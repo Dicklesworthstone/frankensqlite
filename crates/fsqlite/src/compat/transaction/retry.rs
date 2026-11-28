@@ -269,8 +269,7 @@ impl RetryRun<'_> {
     where
         F: for<'tx, 'conn> AsyncFnMut(&'tx Transaction<'conn>) -> Result<T, FrankenError>,
     {
-        self.conn
-            .begin_transaction()
+        tx.poll_begin(self.conn.begin_transaction())
             .await
             .map_err(AttemptFailure::database)?;
         if let Some(reason) = self.stop_reason() {
@@ -281,7 +280,7 @@ impl RetryRun<'_> {
         // not the same as a callback executing COMMIT then returning Busy.
         let retryable_abort =
             tx.retryable_abort.get() && result.as_ref().is_err_and(FrankenError::is_transient);
-        if (tx.finalized.get() || !self.conn.in_transaction()) && !retryable_abort {
+        if (tx.finalized.get() || !tx.owns_active_transaction()) && !retryable_abort {
             return Err(AttemptFailure {
                 reason: Some(RetryStopReason::TransactionEnded),
                 error: result.err().map(Box::new),
@@ -302,7 +301,7 @@ impl RetryRun<'_> {
             tx.finalized.set(true);
             return Ok(());
         }
-        if tx.finalized.get() {
+        if tx.finalized.get() || !tx.owns_active_transaction() {
             // The callback ended its scope and opened something else. Never
             // accidentally roll back that replacement transaction.
             return Err(None);
@@ -401,6 +400,7 @@ impl TransactionRetryExt for Connection {
             // admission future must not bypass Transaction::drop cleanup.
             let mut tx = Transaction {
                 conn: self,
+                begin_generation: Cell::new(None),
                 finalized: Cell::new(false),
                 allow_sql_transaction_control: false,
                 retryable_abort: Cell::new(false),

@@ -42,11 +42,30 @@ pub use retry::{RetryPolicy, RetryStopReason, TransactionRetryError, Transaction
 pub struct Transaction<'a> {
     conn: &'a Connection,
     finalized: Cell<bool>,
+    begin_generation: Cell<Option<u64>>,
     // Only the retry owner may end a replayable transaction. Ordinary scoped
     // transactions keep their existing SQL transaction-control behavior.
     allow_sql_transaction_control: bool,
     #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
     retryable_abort: Cell<bool>,
+}
+
+// Bind ownership at the poll that actually admits BEGIN. Between polls a
+// different future can enter a transaction on the same connection. Record
+// the transition even when admission unwinds, so Drop still owns cleanup.
+struct BeginPoll<'a> {
+    conn: &'a Connection,
+    before: Option<u64>,
+    owned: &'a Cell<Option<u64>>,
+}
+
+impl Drop for BeginPoll<'_> {
+    fn drop(&mut self) {
+        let after = self.conn.active_begin_generation();
+        if self.before != after && self.owned.get().is_none() {
+            self.owned.set(after);
+        }
+    }
 }
 
 impl<'a> Transaction<'a> {
@@ -85,21 +104,45 @@ impl<'a> Transaction<'a> {
         // Pending. A live caller's transaction was excluded above.
         let transaction = Self {
             conn,
+            begin_generation: Cell::new(None),
             finalized: Cell::new(false),
             allow_sql_transaction_control: true,
             #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
             retryable_abort: Cell::new(false),
         };
-        transaction.observe_transaction_state(begin.await)?;
-        transaction.ensure_active()?;
+        transaction.poll_begin(begin).await?;
         Ok(transaction)
+    }
+
+    async fn poll_begin(
+        &self,
+        begin: impl Future<Output = Result<(), FrankenError>>,
+    ) -> Result<(), FrankenError> {
+        let mut begin = std::pin::pin!(begin);
+        let result = std::future::poll_fn(|cx| {
+            let _observation = BeginPoll {
+                conn: self.conn,
+                before: self.conn.active_begin_generation(),
+                owned: &self.begin_generation,
+            };
+            begin.as_mut().poll(cx)
+        })
+        .await;
+        self.observe_transaction_state(result)?;
+        self.ensure_active()
+    }
+
+    fn owns_active_transaction(&self) -> bool {
+        self.begin_generation
+            .get()
+            .is_some_and(|owned| self.conn.active_begin_generation() == Some(owned))
     }
 
     fn ensure_active(&self) -> Result<(), FrankenError> {
         if self.finalized.get() {
             return Err(FrankenError::NoActiveTransaction);
         }
-        if !self.conn.in_transaction() {
+        if !self.owns_active_transaction() {
             self.finalized.set(true);
             return Err(FrankenError::NoActiveTransaction);
         }
@@ -141,14 +184,16 @@ impl<'a> Transaction<'a> {
         &self,
         result: Result<T, FrankenError>,
     ) -> Result<T, FrankenError> {
-        if !self.conn.in_transaction() {
+        if !self.owns_active_transaction() {
             self.finalized.set(true);
             // Only an observed transient engine failure certifies a retryable
             // abort. Successful SQL COMMIT/ROLLBACK must never gain that
             // status merely because the callback later returns Busy.
             #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-            self.retryable_abort
-                .set(result.as_ref().is_err_and(FrankenError::is_transient));
+            self.retryable_abort.set(
+                !self.conn.in_transaction()
+                    && result.as_ref().is_err_and(FrankenError::is_transient),
+            );
         }
         result
     }
@@ -343,7 +388,7 @@ impl Drop for Transaction<'_> {
         // rusqlite contract -- an abandoned transaction's writes are never
         // visible to a later statement -- without blocking in `Drop` and
         // without owning a runtime.
-        if !self.finalized.get() {
+        if !self.finalized.get() && self.owns_active_transaction() {
             self.conn.mark_transaction_cleanup_required();
             tracing::debug!(
                 target: "fsqlite::compat",
@@ -629,6 +674,56 @@ mod tests {
     }
 
     #[test]
+    fn parked_admission_does_not_claim_another_callers_begin() {
+        asupersync::test_utils::run_test(|| async {
+            use std::future::poll_fn;
+            use std::task::Poll;
+
+            let conn = Connection::open(":memory:").await.unwrap();
+            conn.execute("CREATE TABLE data(value INTEGER)")
+                .await
+                .unwrap();
+            for resume in [false, true] {
+                let parked = Cell::new(false);
+                let ready = Cell::new(false);
+                let mut admission = Box::pin(Transaction::new_with_begin(
+                    &conn,
+                    poll_fn(|_| {
+                        parked.set(true);
+                        if ready.get() {
+                            Poll::Ready(Err(FrankenError::Busy))
+                        } else {
+                            Poll::Pending
+                        }
+                    }),
+                ));
+                poll_fn(|cx| {
+                    assert!(admission.as_mut().poll(cx).is_pending());
+                    if parked.get() {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+
+                let mut owner = conn.transaction().await.unwrap();
+                owner.execute("INSERT INTO data VALUES (2)").await.unwrap();
+                if resume {
+                    ready.set(true);
+                    assert!(matches!(admission.as_mut().await, Err(FrankenError::Busy)));
+                }
+                drop(admission);
+                owner
+                    .commit()
+                    .await
+                    .expect("only the admitting future owns cleanup");
+            }
+            assert_eq!(conn.query("SELECT * FROM data").await.unwrap().len(), 2);
+        });
+    }
+
+    #[test]
     fn admission_error_before_begin_does_not_poison_later_scope() {
         asupersync::test_utils::run_test(|| async {
             let conn = Connection::open(":memory:").await.unwrap();
@@ -758,6 +853,50 @@ mod tests {
                 rows[0].get_typed::<String>(0).unwrap(),
                 "replacement_transaction"
             );
+        });
+    }
+
+    #[test]
+    fn replaced_transaction_is_safe_from_stale_operations_and_drop() {
+        asupersync::test_utils::run_test(|| async {
+            let conn = Connection::open(":memory:").await.unwrap();
+            conn.execute("CREATE TABLE data(value INTEGER)")
+                .await
+                .unwrap();
+            for begin in ["BEGIN", "BEGIN DEFERRED", "SAVEPOINT replacement"] {
+                for operation in ["query", "write", "commit", "rollback", "drop"] {
+                    let mut stale = conn.transaction().await.unwrap();
+                    stale.execute("INSERT INTO data VALUES (1)").await.unwrap();
+                    conn.execute("ROLLBACK").await.unwrap();
+                    conn.execute(begin).await.unwrap();
+                    conn.execute("INSERT INTO data VALUES (2)").await.unwrap();
+                    if operation != "drop" {
+                        let result = match operation {
+                            "query" => stale.query("SELECT * FROM data").await.map(|_| ()),
+                            "write" => stale
+                                .execute("INSERT INTO data VALUES (3)")
+                                .await
+                                .map(|_| ()),
+                            "commit" => stale.commit().await,
+                            "rollback" => stale.rollback().await,
+                            _ => unreachable!(),
+                        };
+                        assert!(matches!(result, Err(FrankenError::NoActiveTransaction)));
+                    }
+                    drop(stale);
+                    conn.execute("COMMIT")
+                        .await
+                        .expect("the replacement still owns its row");
+                    assert_eq!(
+                        conn.query_row("SELECT value FROM data")
+                            .await
+                            .unwrap()
+                            .get(0),
+                        Some(&SqliteValue::Integer(2))
+                    );
+                    assert_eq!(conn.execute("DELETE FROM data").await.unwrap(), 1);
+                }
+            }
         });
     }
 

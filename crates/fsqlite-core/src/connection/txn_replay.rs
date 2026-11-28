@@ -504,6 +504,15 @@ impl Connection {
         }
     }
 
+    /// Identity of the live application BEGIN on this connection. An outer
+    /// SAVEPOINT and an autocommit statement have no such identity.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn active_begin_generation(&self) -> Option<u64> {
+        (self.in_transaction.get() && !self.implicit_txn.get())
+            .then(|| self.txn_replay.begin_generation.get())
+    }
+
     /// The tail of a successful BEGIN. `promoted_plain` is a plain BEGIN that
     /// `concurrent_mode_default` promoted.
     pub(super) fn txn_replay_note_begin(&self, promoted_plain: bool) {
