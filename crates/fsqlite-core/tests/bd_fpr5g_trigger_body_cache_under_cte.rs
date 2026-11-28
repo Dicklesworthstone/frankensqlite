@@ -348,6 +348,66 @@ fn renamed_trigger_tables_and_columns_roll_back_with_the_transaction() {
 }
 
 #[test]
+fn same_named_triggers_survive_ddl_and_rollback_in_their_own_catalogs() {
+    const SCRIPT: &[&str] = &[
+        "CREATE TABLE src(n)",
+        "CREATE TABLE log(tag, n)",
+        "CREATE TEMP TRIGGER same AFTER INSERT ON main.src BEGIN \
+           INSERT INTO log VALUES ('temp', NEW.n); END",
+        "CREATE TRIGGER Same AFTER INSERT ON src BEGIN \
+           INSERT INTO log VALUES ('main', NEW.n); END",
+        "CREATE TABLE scratch(n)",
+        "DROP TABLE scratch",
+        "INSERT INTO src VALUES (1)",
+        "SAVEPOINT s",
+        "DROP TRIGGER main.Same",
+        "INSERT INTO src VALUES (2)",
+        "SELECT * FROM log ORDER BY n, tag",
+        "ROLLBACK TO s",
+        "RELEASE s",
+        "INSERT INTO src VALUES (3)",
+        "DROP TRIGGER SAME",
+        "INSERT INTO src VALUES (4)",
+        "SELECT * FROM log ORDER BY n, tag",
+        "SELECT name FROM main.sqlite_master WHERE type = 'trigger'",
+        "SELECT name FROM temp.sqlite_master WHERE type = 'trigger'",
+    ];
+    let _serial = serial();
+    asupersync::test_utils::run_test(|| async {
+        assert_script_matches_stock(SCRIPT, "schema-qualified trigger names").await;
+    });
+}
+
+#[test]
+fn recursion_guard_allows_another_catalogs_trigger_of_the_same_name() {
+    const SCRIPT: &[&str] = &[
+        "PRAGMA recursive_triggers = OFF",
+        "CREATE TABLE src(n)",
+        "CREATE TABLE dest(n)",
+        "CREATE TABLE log(n)",
+        "CREATE TRIGGER shared AFTER INSERT ON src BEGIN INSERT INTO dest VALUES (NEW.n); END",
+        "CREATE TEMP TRIGGER SHARED AFTER INSERT ON main.dest BEGIN INSERT INTO log VALUES (NEW.n); END",
+        "INSERT INTO src VALUES (1)",
+        "SELECT * FROM log ORDER BY n",
+        "DROP TRIGGER temp.SHARED",
+        "CREATE TEMP TRIGGER SHARED BEFORE INSERT ON main.dest BEGIN INSERT INTO log VALUES (NEW.n); END",
+        "INSERT INTO src VALUES (2)",
+        "SELECT * FROM log ORDER BY n",
+        "DROP TRIGGER shared",
+        "DROP TRIGGER main.shared",
+        "CREATE VIEW v AS SELECT n FROM dest",
+        "CREATE TEMP TRIGGER shared AFTER INSERT ON main.src BEGIN INSERT INTO v VALUES (NEW.n); END",
+        "CREATE TRIGGER SHARED INSTEAD OF INSERT ON v BEGIN INSERT INTO log VALUES (NEW.n); END",
+        "INSERT INTO src VALUES (3)",
+        "SELECT * FROM log ORDER BY n",
+    ];
+    let _serial = serial();
+    asupersync::test_utils::run_test(|| async {
+        assert_script_matches_stock(SCRIPT, "recursion across trigger catalogs").await;
+    });
+}
+
+#[test]
 fn recursive_triggers_off_stops_only_self_reentry() {
     const SCRIPT: &[&str] = &[
         "CREATE TABLE r(n INTEGER)",

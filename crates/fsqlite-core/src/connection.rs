@@ -12137,24 +12137,76 @@ struct ViewDef {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct ScopedViewIndices {
+struct ScopedCatalogIndices {
     main: Option<usize>,
     temp: Option<usize>,
 }
 
-fn build_scoped_view_index(views: &[ViewDef]) -> HashMap<String, ScopedViewIndices> {
-    let mut index = HashMap::with_capacity(views.len());
-    for (position, view) in views.iter().enumerate() {
-        let entry = index
-            .entry(view.name.to_ascii_lowercase())
-            .or_insert_with(ScopedViewIndices::default);
-        if view.temporary {
+type ScopedCatalogIndex = HashMap<String, ScopedCatalogIndices>;
+
+fn build_scoped_catalog_index<'a>(
+    objects: impl ExactSizeIterator<Item = (&'a str, bool)>,
+) -> ScopedCatalogIndex {
+    let mut index = ScopedCatalogIndex::with_capacity(objects.len());
+    for (position, (name, temporary)) in objects.enumerate() {
+        let entry = index.entry(name.to_ascii_lowercase()).or_default();
+        if temporary {
             entry.temp = Some(position);
         } else {
             entry.main = Some(position);
         }
     }
     index
+}
+
+fn build_scoped_view_index(views: &[ViewDef]) -> ScopedCatalogIndex {
+    build_scoped_catalog_index(views.iter().map(|v| (v.name.as_str(), v.temporary)))
+}
+
+fn build_scoped_trigger_index(triggers: &[Arc<TriggerDef>]) -> ScopedCatalogIndex {
+    build_scoped_catalog_index(triggers.iter().map(|t| (t.name.as_str(), t.temporary)))
+}
+
+fn scoped_catalog_position(
+    index: &ScopedCatalogIndex,
+    name: &str,
+    scope: PragmaSchemaScope,
+) -> Option<usize> {
+    let indices = if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        index.get(&name.to_ascii_lowercase())
+    } else {
+        index.get(name)
+    }?;
+    match scope {
+        PragmaSchemaScope::Unqualified => indices.temp.or(indices.main),
+        PragmaSchemaScope::Main => indices.main,
+        PragmaSchemaScope::Temp => indices.temp,
+    }
+}
+
+/// Check every object's exact slot, including both entries of a shadowed name.
+#[cfg(any(test, debug_assertions))]
+fn validate_scoped_catalog_index<'a>(
+    index: &ScopedCatalogIndex,
+    objects: impl ExactSizeIterator<Item = (&'a str, bool)>,
+) {
+    let slots = index
+        .values()
+        .map(|v| usize::from(v.main.is_some()) + usize::from(v.temp.is_some()))
+        .sum::<usize>();
+    assert_eq!(slots, objects.len(), "catalog index slot count mismatch");
+    for (position, (name, temporary)) in objects.enumerate() {
+        let scope = if temporary {
+            PragmaSchemaScope::Temp
+        } else {
+            PragmaSchemaScope::Main
+        };
+        assert_eq!(
+            scoped_catalog_position(index, name, scope),
+            Some(position),
+            "incorrect catalog index for {name} in {scope:?}"
+        );
+    }
 }
 
 /// Connection-local differential stream events emitted to subscribers.
@@ -12545,8 +12597,13 @@ impl TriggerFrame {
     }
 }
 
+struct ActiveTrigger {
+    name: String,
+    temporary: bool,
+}
+
 struct TriggerFrameGuard<'a> {
-    stack: &'a RefCell<Vec<String>>,
+    stack: &'a RefCell<Vec<ActiveTrigger>>,
     _fk_check_suppression: BoolCellRestoreGuard<'a>,
 }
 
@@ -16282,16 +16339,15 @@ pub struct Connection {
     /// HashMap side-index for O(1) view lookup by lowercase name and exact
     /// local namespace. TEMP and MAIN views may coexist under the same name;
     /// unqualified lookup selects TEMP before MAIN.
-    views_by_name: RefCell<HashMap<String, ScopedViewIndices>>,
+    views_by_name: RefCell<ScopedCatalogIndex>,
     /// Trigger definitions stored in-memory, shared so that firing a trigger
     /// and snapshotting the list clone pointers, not definitions (bd-fpr5g).
     triggers: TxnRestorableCell<Vec<Arc<TriggerDef>>>,
-    /// HashMap side-index for O(1) trigger name lookup. See `schema_by_name` for semantics.
-    triggers_by_name: RefCell<HashMap<String, usize>>,
-    /// Names of the triggers executing, outermost first: its depth is the
-    /// trigger recursion depth, and `recursive_triggers = OFF` refuses a name
-    /// already on it. A trigger's OLD/NEW frame stays with its firing loop.
-    trigger_frame_stack: RefCell<Vec<String>>,
+    /// Trigger name lookup in the MAIN and TEMP catalogs, as for views.
+    triggers_by_name: RefCell<ScopedCatalogIndex>,
+    /// Catalog identity of each executing trigger, outermost first.
+    /// A trigger's OLD/NEW frame stays with its firing loop.
+    trigger_frame_stack: RefCell<Vec<ActiveTrigger>>,
     /// Scalar/aggregate/window function registry shared with the VDBE engine.
     /// Wrapped in `RefCell` to allow UDF registration after connection creation.
     func_registry: RefCell<Arc<FunctionRegistry>>,
@@ -57160,8 +57216,12 @@ impl Connection {
             None if !self.temp_table_names.borrow().contains(&name.to_ascii_lowercase()) => {
                 Some(PragmaSchemaScope::Unqualified)
             }
-            Some(schema) if schema.eq_ignore_ascii_case("main") => Some(PragmaSchemaScope::Main),
-            Some(schema) if schema.eq_ignore_ascii_case("temp") => Some(PragmaSchemaScope::Temp),
+            Some(schema) if schema.eq_ignore_ascii_case("main") => {
+                        Some(PragmaSchemaScope::Main)
+                    }
+            Some(schema) if schema.eq_ignore_ascii_case("temp") => {
+                        Some(PragmaSchemaScope::Temp)
+                    }
             _ => None,
         };
         if let Some(view) = view_scope.and_then(|scope| self.view_index_for_scope(name, scope)) {
@@ -59164,12 +59224,7 @@ impl Connection {
         drop(views);
 
         let triggers = self.triggers.borrow();
-        let mut triggers_idx = self.triggers_by_name.borrow_mut();
-        triggers_idx.clear();
-        triggers_idx.reserve(triggers.len());
-        for (i, trigger) in triggers.iter().enumerate() {
-            triggers_idx.insert(trigger.name.to_ascii_lowercase(), i);
-        }
+        *self.triggers_by_name.borrow_mut() = build_scoped_trigger_index(&triggers);
     }
 
     /// O(1) lookup of a table's index into the `schema` Vec by case-insensitive name.
@@ -59276,17 +59331,11 @@ impl Connection {
     /// Index of a view in one exact local namespace, or under SQLite's
     /// unqualified TEMP-then-MAIN search order.
     fn view_index_for_scope(&self, name: &str, scope: PragmaSchemaScope) -> Option<usize> {
-        let views_idx = self.views_by_name.borrow();
-        let indices = if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
-            views_idx.get(&name.to_ascii_lowercase()).copied()
-        } else {
-            views_idx.get(name).copied()
-        }?;
-        match scope {
-            PragmaSchemaScope::Unqualified => indices.temp.or(indices.main),
-            PragmaSchemaScope::Main => indices.main,
-            PragmaSchemaScope::Temp => indices.temp,
-        }
+        scoped_catalog_position(&self.views_by_name.borrow(), name, scope)
+    }
+
+    fn trigger_index_for_scope(&self, name: &str, scope: PragmaSchemaScope) -> Option<usize> {
+        scoped_catalog_position(&self.triggers_by_name.borrow(), name, scope)
     }
 
     /// Debug-only invariant check: the HashMap side-indices agree with the backing Vecs.
@@ -59330,47 +59379,20 @@ impl Connection {
         drop(schema_idx);
         drop(schema);
 
-        let views = self.views.borrow();
-        let views_idx = self.views_by_name.borrow();
-        let indexed_view_count = views_idx
-            .values()
-            .map(|indices| {
-                usize::from(indices.main.is_some()) + usize::from(indices.temp.is_some())
-            })
-            .sum::<usize>();
-        assert_eq!(
-            views.len(),
-            indexed_view_count,
-            "views_by_name slot count mismatch"
+        validate_scoped_catalog_index(
+            &self.views_by_name.borrow(),
+            self.views
+                .borrow()
+                .iter()
+                .map(|view| (view.name.as_str(), view.temporary)),
         );
-        for (name, indices) in views_idx.iter() {
-            for (index, temporary) in [(indices.main, false), (indices.temp, true)] {
-                let Some(index) = index else {
-                    continue;
-                };
-                let entry = views
-                    .get(index)
-                    .unwrap_or_else(|| panic!("views_by_name[{name}] -> out-of-bounds {index}"));
-                assert!(entry.name.eq_ignore_ascii_case(name));
-                assert_eq!(entry.temporary, temporary);
-            }
-        }
-        drop(views_idx);
-        drop(views);
-
-        let triggers = self.triggers.borrow();
-        let triggers_idx = self.triggers_by_name.borrow();
-        assert_eq!(
-            triggers.len(),
-            triggers_idx.len(),
-            "triggers_by_name size mismatch",
+        validate_scoped_catalog_index(
+            &self.triggers_by_name.borrow(),
+            self.triggers
+                .borrow()
+                .iter()
+                .map(|trigger| (trigger.name.as_str(), trigger.temporary)),
         );
-        for (k, &i) in triggers_idx.iter() {
-            let entry = triggers
-                .get(i)
-                .unwrap_or_else(|| panic!("triggers_by_name[{k}] -> out-of-bounds {i}"));
-            assert!(entry.name.eq_ignore_ascii_case(k));
-        }
     }
 
     /// No-op in release builds; the invariant check only runs with
@@ -81283,37 +81305,24 @@ impl Connection {
             }
             DropObjectType::Trigger => {
                 let schema_name = drop_stmt.name.schema.as_deref();
-                let mut triggers = self.triggers.borrow_mut();
-                let trigger_idx = match schema_name {
+                let scope = match schema_name {
                     Some(schema) if schema.eq_ignore_ascii_case("temp") => {
-                        triggers.iter().position(|trigger| {
-                            trigger.temporary && trigger.name.eq_ignore_ascii_case(obj_name)
-                        })
+                        Some(PragmaSchemaScope::Temp)
                     }
                     Some(schema) if schema.eq_ignore_ascii_case("main") => {
-                        triggers.iter().position(|trigger| {
-                            !trigger.temporary && trigger.name.eq_ignore_ascii_case(obj_name)
-                        })
+                        Some(PragmaSchemaScope::Main)
                     }
                     Some(_) => None,
-                    None => triggers
-                        .iter()
-                        .position(|trigger| {
-                            trigger.temporary && trigger.name.eq_ignore_ascii_case(obj_name)
-                        })
-                        .or_else(|| {
-                            triggers.iter().position(|trigger| {
-                                !trigger.temporary && trigger.name.eq_ignore_ascii_case(obj_name)
-                            })
-                        }),
+                    None => Some(PragmaSchemaScope::Unqualified),
                 };
-                if let Some(idx) = trigger_idx {
-                    let trigger = triggers.remove(idx);
+                if let Some(idx) =
+                    scope.and_then(|scope| self.trigger_index_for_scope(obj_name, scope))
+                {
+                    let trigger = self.triggers.borrow_mut().remove(idx);
                     // bd-5xi8y: dropping a TEMP trigger mutates only connection-local
                     // TEMP state, so do not touch main sqlite_master or the main
                     // schema cookie (which runs on a read-only main txn).
                     dropped_connection_local = trigger.temporary;
-                    drop(triggers);
                     if !trigger.temporary
                         && let Err(err) = self
                             .delete_sqlite_master_typed_row("trigger", obj_name)
@@ -85911,12 +85920,21 @@ impl Connection {
         (!loaded.iter().all(|&column_loaded| column_loaded)).then_some(loaded)
     }
 
-    fn push_trigger_frame(&self, trigger_name: &str) -> TriggerFrameGuard<'_> {
+    fn trigger_recursion_suppressed(&self, trigger: &TriggerDef) -> bool {
+        !self.pragma_state.borrow().recursive_triggers
+            && self.trigger_frame_stack.borrow().iter().any(|active| {
+                active.temporary == trigger.temporary
+                    && active.name.eq_ignore_ascii_case(&trigger.name)
+            })
+    }
+
+    fn push_trigger_frame(&self, trigger_name: &str, temporary: bool) -> TriggerFrameGuard<'_> {
         #[cfg(test)]
         record_trigger_stack_probe(trigger_probe_site::FRAME_PUSH);
-        self.trigger_frame_stack
-            .borrow_mut()
-            .push(trigger_name.to_owned());
+        self.trigger_frame_stack.borrow_mut().push(ActiveTrigger {
+            name: trigger_name.to_owned(),
+            temporary,
+        });
         TriggerFrameGuard {
             stack: &self.trigger_frame_stack,
             _fk_check_suppression: BoolCellRestoreGuard::new(
@@ -90168,11 +90186,6 @@ impl Connection {
         old_rowid: Option<i64>,
         new_rowid: Option<i64>,
     ) -> Result<bool> {
-        // NOTE: recursive_triggers guard moved into the per-trigger loop
-        // below. C SQLite checks by trigger NAME (the same trigger cannot
-        // re-enter itself), not by table name. This allows trigger A on
-        // table T to fire trigger B on table T during A's body.
-
         // Fire same-event triggers in reverse-creation order (LIFO, newest
         // first) to match C SQLite, whose per-table trigger list is built by
         // prepending so the most recently created trigger fires first.
@@ -90212,16 +90225,7 @@ impl Connection {
             new_loaded.as_deref(),
         )?;
         for trigger in matching {
-            // PRAGMA recursive_triggers (default OFF): when disabled, the
-            // same trigger cannot re-enter itself (checked by trigger NAME,
-            // matching C SQLite). Sibling triggers on the same table CAN fire.
-            if !self.pragma_state.borrow().recursive_triggers
-                && self
-                    .trigger_frame_stack
-                    .borrow()
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(&trigger.name))
-            {
+            if self.trigger_recursion_suppressed(&trigger) {
                 continue;
             }
             // F-PGM.11: charge the recursion budget only when a matching,
@@ -90230,7 +90234,7 @@ impl Connection {
             // execute, and would also charge triggers suppressed by
             // `recursive_triggers = OFF`.
             self.ensure_trigger_admission_available()?;
-            let _frame_guard = self.push_trigger_frame(&trigger.name);
+            let _frame_guard = self.push_trigger_frame(&trigger.name, trigger.temporary);
             // Evaluate the bound WHEN predicate against the current OLD/NEW frame.
             let pin_main_relations = self.trigger_pins_main_relations(&trigger);
             if !trigger_when_matches(
@@ -90286,9 +90290,6 @@ impl Connection {
         // F-PGM.11: Enforce trigger recursion depth limit (see fire_before_triggers).
         #[cfg(test)]
         record_trigger_stack_probe(trigger_probe_site::FIRE_TRIGGERS);
-        // NOTE: recursive_triggers guard moved into the per-trigger loop
-        // below. C SQLite checks by trigger NAME, not table name.
-
         // Reverse-creation (LIFO, newest first) order to match C SQLite — see
         // fire_before_triggers (bd-5vr3b). Stable across reopen because
         // `self.triggers` is always in creation order.
@@ -90313,20 +90314,11 @@ impl Connection {
         let base_frame =
             self.make_trigger_frame(target, old_values, new_values, old_rowid, new_rowid, None)?;
         for trigger in matching {
-            // PRAGMA recursive_triggers (default OFF): when disabled, the
-            // same trigger cannot re-enter itself (checked by trigger NAME,
-            // matching C SQLite). Sibling triggers on the same table CAN fire.
-            if !self.pragma_state.borrow().recursive_triggers
-                && self
-                    .trigger_frame_stack
-                    .borrow()
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(&trigger.name))
-            {
+            if self.trigger_recursion_suppressed(&trigger) {
                 continue;
             }
             self.ensure_trigger_admission_available()?;
-            let _frame_guard = self.push_trigger_frame(&trigger.name);
+            let _frame_guard = self.push_trigger_frame(&trigger.name, trigger.temporary);
             let pin_main_relations = self.trigger_pins_main_relations(&trigger);
             if !trigger_when_matches(
                 self,
@@ -90872,17 +90864,11 @@ impl Connection {
             new_rowid: None,
         };
         for trigger in matching {
-            if !self.pragma_state.borrow().recursive_triggers
-                && self
-                    .trigger_frame_stack
-                    .borrow()
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(&trigger.name))
-            {
+            if self.trigger_recursion_suppressed(&trigger) {
                 continue;
             }
             self.ensure_trigger_admission_available()?;
-            let _frame_guard = self.push_trigger_frame(&trigger.name);
+            let _frame_guard = self.push_trigger_frame(&trigger.name, trigger.temporary);
             let pin_main_relations = self.trigger_pins_main_relations(&trigger);
             if !trigger_when_matches(
                 self,
@@ -93213,12 +93199,7 @@ impl Connection {
             .map(|(i, table)| (table.name.to_ascii_lowercase(), i))
             .collect();
         let new_views_by_name = build_scoped_view_index(&state.views);
-        let new_triggers_by_name: HashMap<String, usize> = state
-            .triggers
-            .iter()
-            .enumerate()
-            .map(|(i, trigger)| (trigger.name.to_ascii_lowercase(), i))
-            .collect();
+        let new_triggers_by_name = build_scoped_trigger_index(&state.triggers);
         (*self.schema.borrow_mut()).clone_from(&state.schema);
         *self.schema_by_name.borrow_mut() = new_schema_by_name;
         (*self.temp_table_names.borrow_mut()).clone_from(&state.temp_table_names);
@@ -131035,11 +131016,7 @@ impl Connection {
                 .map(|(i, table)| (table.name.to_ascii_lowercase(), i))
                 .collect();
             let new_views_by_name = build_scoped_view_index(&new_views);
-            let new_triggers_by_name: HashMap<String, usize> = new_triggers
-                .iter()
-                .enumerate()
-                .map(|(i, trigger)| (trigger.name.to_ascii_lowercase(), i))
-                .collect();
+            let new_triggers_by_name = build_scoped_trigger_index(&new_triggers);
 
             // Atomic publish: each data Vec is swapped in together with its side
             // index, and no fallible or reentrant call is interleaved between any
@@ -230210,7 +230187,7 @@ mod tests {
                 .await
                 .unwrap();
                 assert_eq!(conn.fk_enforcement_enabled(), foreign_keys);
-                let frame_guard = conn.push_trigger_frame("trg");
+                let frame_guard = conn.push_trigger_frame("trg", false);
                 assert_eq!(conn.trigger_frame_stack.borrow().len(), 1);
                 assert_eq!(conn.fk_enforcement_enabled(), foreign_keys);
 
@@ -230222,7 +230199,7 @@ mod tests {
 
                 // Trigger checks resume without releasing the enclosing FK
                 // action's recursion charge, and never override PRAGMA OFF.
-                let nested_frame_guard = conn.push_trigger_frame("trg");
+                let nested_frame_guard = conn.push_trigger_frame("trg", false);
                 assert_eq!(conn.fk_cascade_depth.get(), 1);
                 assert_eq!(conn.active_recursive_program_depth(), 3);
                 assert!(!conn.fk_action_checks_suppressed.get());
@@ -230750,7 +230727,7 @@ mod tests {
             .await
             .unwrap();
 
-            let frame_guard = conn.push_trigger_frame("trg");
+            let frame_guard = conn.push_trigger_frame("trg", false);
             let fk_guard = conn.enter_fk_cascade().unwrap();
             conn.with_attached_connection("aux", |child| {
                 assert_eq!(
@@ -230838,7 +230815,7 @@ mod tests {
     /// main-schema trigger program — SQL cannot hold one open across a
     /// qualified statement, see [`build_cross_schema_fk_chain`]).
     fn push_parent_program_frame(conn: &Connection) -> TriggerFrameGuard<'_> {
-        conn.push_trigger_frame("start_trg")
+        conn.push_trigger_frame("start_trg", false)
     }
 
     /// bd-wymdl.3 criterion 2: an active main program plus a delegated
@@ -230939,7 +230916,7 @@ mod tests {
             let aux_sql = format!("ATTACH DATABASE '{}' AS aux;", aux_path.to_string_lossy());
             let conn = Connection::open(":memory:").await.unwrap();
 
-            let frame_guard = conn.push_trigger_frame("trg");
+            let frame_guard = conn.push_trigger_frame("trg", false);
             let error = conn
                 .execute(&aux_sql)
                 .await
@@ -267311,38 +267288,20 @@ SELECT x FROM t;
             }
         }
         {
-            let views = conn.views.borrow();
-            let idx = conn.views_by_name.borrow();
-            let indexed_count = idx
-                .values()
-                .map(|indices| {
-                    usize::from(indices.main.is_some()) + usize::from(indices.temp.is_some())
-                })
-                .sum::<usize>();
-            assert_eq!(views.len(), indexed_count, "views_by_name size mismatch");
-            for (name, indices) in idx.iter() {
-                for (position, temporary) in [(indices.main, false), (indices.temp, true)] {
-                    let Some(position) = position else {
-                        continue;
-                    };
-                    let entry = views.get(position).unwrap_or_else(|| {
-                        panic!("views_by_name[{name}] -> out-of-bounds {position}")
-                    });
-                    assert!(entry.name.eq_ignore_ascii_case(name));
-                    assert_eq!(entry.temporary, temporary);
-                }
-            }
-        }
-        {
-            let triggers = conn.triggers.borrow();
-            let idx = conn.triggers_by_name.borrow();
-            assert_eq!(triggers.len(), idx.len(), "triggers_by_name size mismatch");
-            for (k, &i) in idx.iter() {
-                let entry = triggers
-                    .get(i)
-                    .unwrap_or_else(|| panic!("triggers_by_name[{k}] -> out-of-bounds {i}"));
-                assert!(entry.name.eq_ignore_ascii_case(k));
-            }
+            validate_scoped_catalog_index(
+                &conn.views_by_name.borrow(),
+                conn.views
+                    .borrow()
+                    .iter()
+                    .map(|view| (view.name.as_str(), view.temporary)),
+            );
+            validate_scoped_catalog_index(
+                &conn.triggers_by_name.borrow(),
+                conn.triggers
+                    .borrow()
+                    .iter()
+                    .map(|trigger| (trigger.name.as_str(), trigger.temporary)),
+            );
         }
     }
 
@@ -347387,7 +347346,7 @@ mod pager_routing_tests {
 
             // At aggregate depth 49, one trigger frame is admissible.
             conn.ensure_trigger_admission_available().unwrap();
-            conn.trigger_frame_stack.borrow_mut().push("tr".to_owned());
+            let trigger_frame = conn.push_trigger_frame("tr", false);
 
             // The active trigger now consumes slot 50. Neither another trigger
             // nor an FK action may be admitted independently of it.
@@ -347412,7 +347371,7 @@ mod pager_routing_tests {
                 "failed aggregate admission changed the FK depth"
             );
 
-            conn.trigger_frame_stack.borrow_mut().clear();
+            drop(trigger_frame);
             conn.fk_cascade_depth.set(0);
         });
     }
