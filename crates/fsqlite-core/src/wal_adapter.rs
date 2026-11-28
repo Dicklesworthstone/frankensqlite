@@ -5599,6 +5599,18 @@ where
         Ok(())
     }
 
+    /// `<db>-wal-cert`: this database's durable commit-certificate records.
+    ///
+    /// bd-rjezr: unlike `-wal` and `-shm`, which the last closer removes as
+    /// stock's does once every frame is in the database file
+    /// (`SimplePager::remove_wal_files_if_sole_attachment`), this file stays
+    /// beside the database after every close, and a stock close never touches
+    /// it. The next open reads it here. Its records outlive the WAL
+    /// generation they certify: the newest is the continuity anchor that a
+    /// commit admitted across a WAL reset proves itself against (bd-5eult),
+    /// and when no current-generation record exists it continues the
+    /// certificate clock (bd-30ip9, `retained_prior_generation_certificate`),
+    /// which a missing or recreated `-wal` is to it: a reset generation.
     fn certificate_sidecar_path(&self) -> PathBuf {
         let mut path = self.wal_path.as_os_str().to_owned();
         path.push("-cert");

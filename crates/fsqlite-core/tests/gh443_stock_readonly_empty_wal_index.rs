@@ -172,7 +172,14 @@ fn commit_binds_stock_unindexed_empty_index_after_fsqlite_truncate_checkpoint() 
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
             .await
             .expect("truncate checkpoint");
-        conn.close().await.expect("close");
+        // bd-rjezr: since a `close()` that finds every frame in the database
+        // file removes `-wal` and `-shm` as stock's does (the stock reader
+        // then meets the first test's shape), fsqlite's own index stays on
+        // disk only after a close that keeps the WAL: this one, or a process
+        // that drops its connection or exits without closing it.
+        conn.close_without_checkpoint()
+            .await
+            .expect("close keeping the WAL");
     });
 
     // `szPage` is the native-endian u16 at offset 14 of the WAL-index header;

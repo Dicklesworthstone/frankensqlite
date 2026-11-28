@@ -1394,7 +1394,9 @@ const ADMIT_CHECKPOINT_BOUND: Duration = Duration::from_millis(BUSY_TIMEOUT_MS *
 /// The fsqlite peer P. "armed": BEGIN and write `s`, say `peer-armed`, then
 /// COMMIT on `peer-go` (it waits for the stock child's WRITE, as T does).
 /// "fresh": open, say `peer-armed`, and on `peer-go` commit one autocommit
-/// row into `s`.
+/// row into `s`. "attached" (bd-rjezr): as "fresh", but it attaches with a
+/// read of `t` before `peer-armed`, and on `peer-go` reads `t` again (its
+/// count goes to `peer-read`) before its commit.
 #[test]
 fn fsqlite_peer_child() {
     let Ok(spec) = std::env::var(PEER_CHILD_ENV) else {
@@ -1406,12 +1408,18 @@ fn fsqlite_peer_child() {
     };
     let db = db.to_owned();
     let dir = PathBuf::from(dir);
-    let fresh = mode == "fresh";
+    let attached = mode == "attached";
+    let fresh = mode == "fresh" || attached;
     asupersync::test_utils::run_test(|| async move {
         let peer = Connection::open(db.as_str()).await.expect("peer open");
         peer.execute(&format!("PRAGMA busy_timeout={BUSY_TIMEOUT_MS}"))
             .await
             .expect("peer busy_timeout");
+        if attached {
+            peer.query_row("SELECT count(*) FROM t")
+                .await
+                .expect("the peer attaches with a read");
+        }
         if !fresh {
             peer.execute("BEGIN").await.expect("peer BEGIN");
             peer.execute("INSERT INTO s(v) VALUES ('peer')")
@@ -1423,6 +1431,14 @@ fn fsqlite_peer_child() {
             wait_for(&dir.join("peer-go"), Duration::from_secs(60)),
             "the parent never released the peer"
         );
+        if attached {
+            let seen = peer
+                .query_row("SELECT count(*) FROM t")
+                .await
+                .expect("the peer's read after the release");
+            let seen = seen.values()[0].as_integer().expect("count");
+            std::fs::write(dir.join("peer-read"), seen.to_string()).expect("peer-read");
+        }
         let commit = if fresh {
             peer.execute("INSERT INTO s(v) VALUES ('peer')").await
         } else {
@@ -2372,6 +2388,17 @@ fn stock_attached_child() {
         wait_for(&dir.join("release"), Duration::from_secs(60)),
         "the attached stock child was never released"
     );
+    // bd-rjezr: a peer that outlived another process's close reads and
+    // commits before it closes.
+    if dir.join("commit-on-release").exists() {
+        let seen: i64 = stock
+            .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+            .expect("stock peer read after the release");
+        std::fs::write(dir.join("peer-read"), seen.to_string()).expect("peer-read");
+        stock
+            .execute_batch("INSERT INTO s(v) VALUES ('peer')")
+            .expect("stock peer commit after the release");
+    }
     stock
         .close()
         .map_err(|(_, error)| error)
@@ -2653,4 +2680,661 @@ fn a_close_beside_an_attached_process_leaves_the_wal_to_the_last_closer_as_stock
         frank.integrity, "ok",
         "fsqlite close beside an attached process"
     );
+}
+
+// bd-rjezr: what the last close leaves beside the database file.
+//
+// Stock 3.54.1's sqlite3WalClose tries EXCLUSIVE on the database file, which
+// it gets only when no other connection, in any process, still holds the
+// file (each holds SHARED from its first read until it closes). Holding it,
+// it runs a passive checkpoint, which then backfills every frame, and on
+// success unlinks `-shm` and deletes `-wal` (unless SQLITE_FCNTL_PERSIST_WAL).
+// A close that cannot take EXCLUSIVE leaves both to the last closer. Every
+// shape below runs live on stock and on fsqlite, and fsqlite must leave the
+// same `-wal` and `-shm` as stock after each close. fsqlite also keeps its own
+// files (`FSQLITE_OWN_COMPANIONS`): `-wal-cert` holds bd-5eult's continuity
+// anchor and, after a reset, the record that continues the certificate clock
+// (bd-30ip9), so the last closer leaves it. After each shape both engines
+// read the database: journal_mode, integrity_check and the rows; fsqlite then
+// commits once more and closes alone, which must also leave no `-wal`/`-shm`.
+//
+// Negative cases a naive fix fails:
+// - a close beside a peer still attached, in another process or in this one,
+//   removes nothing that peer needs: its next read and commit succeed, and
+//   stock integrity_check is ok;
+// - a last closer that only read never checkpoints (bd-lcuoc), so it must
+//   leave a WAL that holds frames the database file lacks, and lose no row.
+
+/// fsqlite's own files beside a database, which stock does not write; the
+/// close rule above keeps them.
+const FSQLITE_OWN_COMPANIONS: [&str; 5] = [
+    "-wal-cert",
+    "-wal-cert-head",
+    "-fsqlite-ns-gate",
+    "-fsqlite-ns-use",
+    ".fsqlite-migration-state",
+];
+
+/// The files beside `db` whose names extend its own (`-wal`, `-shm`,
+/// `-wal-cert`, ...), as those suffixes, sorted.
+fn companions(db: &Path) -> Vec<String> {
+    let name = db
+        .file_name()
+        .expect("database file name")
+        .to_string_lossy()
+        .into_owned();
+    let mut found: Vec<String> = std::fs::read_dir(db.parent().expect("database directory"))
+        .expect("read the database directory")
+        .filter_map(|entry| {
+            let file = entry.ok()?.file_name().to_string_lossy().into_owned();
+            file.strip_prefix(name.as_str())
+                .filter(|suffix| !suffix.is_empty())
+                .map(str::to_owned)
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// [`companions`] without fsqlite's own files: what stock's must equal.
+fn stock_visible_companions(db: &Path) -> Vec<String> {
+    companions(db)
+        .into_iter()
+        .filter(|suffix| !FSQLITE_OWN_COMPANIONS.contains(&suffix.as_str()))
+        .collect()
+}
+
+/// One engine's reading of a closed database.
+#[derive(Debug, PartialEq, Eq)]
+struct EngineView {
+    journal_mode: String,
+    integrity: String,
+    t: Vec<String>,
+    s: Vec<String>,
+}
+
+fn stock_view(db: &Path) -> EngineView {
+    let stock = rusqlite::Connection::open(db).expect("stock open");
+    let text = |sql: &str| -> String {
+        stock
+            .query_row(sql, [], |row| row.get(0))
+            .unwrap_or_else(|error| panic!("stock {sql}: {error}"))
+    };
+    let rows = |table: &str| -> Vec<String> {
+        let mut stmt = stock
+            .prepare(&format!("SELECT v FROM {table} ORDER BY id"))
+            .expect("prepare");
+        stmt.query_map([], |row| row.get(0))
+            .expect("query")
+            .collect::<rusqlite::Result<_>>()
+            .expect("rows")
+    };
+    EngineView {
+        journal_mode: text("PRAGMA journal_mode"),
+        integrity: text("PRAGMA integrity_check"),
+        t: rows("t"),
+        s: rows("s"),
+    }
+}
+
+async fn frank_view(db: &Path) -> EngineView {
+    let conn = Connection::open(db.to_str().expect("utf8 path"))
+        .await
+        .expect("fsqlite open");
+    let mut text = Vec::new();
+    for sql in ["PRAGMA journal_mode", "PRAGMA integrity_check"] {
+        let row = conn
+            .query_row(sql)
+            .await
+            .unwrap_or_else(|error| panic!("fsqlite {sql}: {error}"));
+        text.push(
+            row.values()[0]
+                .as_text()
+                .unwrap_or_else(|| panic!("fsqlite {sql}: not text"))
+                .to_owned(),
+        );
+    }
+    let mut tables = Vec::new();
+    for table in ["t", "s"] {
+        let rows = conn
+            .query(&format!("SELECT v FROM {table} ORDER BY id"))
+            .await
+            .expect("fsqlite rows");
+        tables.push(
+            rows.iter()
+                .map(|row| row.values()[0].as_text().expect("text v").to_owned())
+                .collect::<Vec<_>>(),
+        );
+    }
+    conn.close().await.expect("fsqlite reader close");
+    let s = tables.pop().expect("s");
+    let t = tables.pop().expect("t");
+    let integrity = text.pop().expect("integrity");
+    let journal_mode = text.pop().expect("journal_mode");
+    EngineView {
+        journal_mode,
+        integrity,
+        t,
+        s,
+    }
+}
+
+/// Who else is attached when the writer closes, and who closes last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LastClose {
+    /// Nothing else is attached: the writer's close is the last.
+    WriterAlone,
+    /// A peer process of the same engine attached, read, committed a row
+    /// into `s` and closed while the writer was still open.
+    PeerProcessLeftFirst,
+    /// A peer process of the same engine stays attached across the writer's
+    /// close; it then reads, commits a row into `s`, and closes last.
+    PeerProcessClosesLast,
+    /// A second connection of this process stays open across the writer's
+    /// close; it then reads, commits a row into `s`, and closes last.
+    SiblingClosesLast,
+}
+
+/// What `-wal` and `-shm` (stock-visible companions) the writer's close and
+/// the last close left, and fsqlite's full list after the last close.
+struct LastCloseOutcome {
+    after_writer_close: Vec<String>,
+    after_last_close: Vec<String>,
+    all_after_last_close: Vec<String>,
+    /// What the peer (or sibling) read from `t` after the writer's close.
+    peer_saw: Option<i64>,
+}
+
+/// Release an attached peer process: it reads `t`, commits `peer` into `s`
+/// and closes. Returns the count of `t` it read.
+fn release_peer_process(dir: &Path, peer: ChildGuard, engine: Closer) -> i64 {
+    match engine {
+        Closer::Stock => std::fs::write(dir.join("release"), b"").expect("release"),
+        Closer::Fsqlite => std::fs::write(dir.join("peer-go"), b"").expect("peer-go"),
+    }
+    peer.finish();
+    std::fs::read_to_string(dir.join("peer-read"))
+        .expect("the peer's read")
+        .trim()
+        .parse()
+        .expect("count")
+}
+
+fn attach_peer_process(dir: &Path, db: &Path, engine: Closer) -> ChildGuard {
+    match engine {
+        Closer::Stock => {
+            std::fs::write(dir.join("commit-on-release"), b"").expect("commit-on-release");
+            attach_stock_child(dir)
+        }
+        Closer::Fsqlite => {
+            let peer = spawn_peer(db, dir, "attached");
+            assert!(
+                wait_for(&dir.join("peer-armed"), Duration::from_secs(60)),
+                "the fsqlite peer never attached"
+            );
+            peer
+        }
+    }
+}
+
+/// The writer commits [`CLOSE_ROWS`] into `t` on a stock-created WAL
+/// database and closes; `shape` says who else is attached and closes last.
+fn last_close_shape(dir: &Path, engine: Closer, shape: LastClose) -> LastCloseOutcome {
+    let db = seed(dir);
+    let mut peer = matches!(
+        shape,
+        LastClose::PeerProcessLeftFirst | LastClose::PeerProcessClosesLast
+    )
+    .then(|| attach_peer_process(dir, &db, engine));
+    let mut peer_saw = None;
+    let after_writer_close;
+    match engine {
+        Closer::Stock => {
+            let open = || {
+                let conn = rusqlite::Connection::open(&db).expect("stock open");
+                conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
+                    .expect("busy_timeout");
+                conn
+            };
+            let writer = open();
+            let sibling = (shape == LastClose::SiblingClosesLast).then(|| {
+                let sibling = open();
+                let _: i64 = sibling
+                    .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+                    .expect("sibling read");
+                sibling
+            });
+            for row in CLOSE_ROWS {
+                writer
+                    .execute_batch(&format!("INSERT INTO t(v) VALUES ('{row}')"))
+                    .expect("stock commit");
+            }
+            if shape == LastClose::PeerProcessLeftFirst {
+                peer_saw = Some(release_peer_process(
+                    dir,
+                    peer.take().expect("peer"),
+                    engine,
+                ));
+            }
+            writer
+                .close()
+                .map_err(|(_, error)| error)
+                .expect("stock close");
+            after_writer_close = stock_visible_companions(&db);
+            if let Some(sibling) = sibling {
+                let seen: i64 = sibling
+                    .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+                    .expect("sibling read after the writer's close");
+                sibling
+                    .execute_batch("INSERT INTO s(v) VALUES ('peer')")
+                    .expect("sibling commit after the writer's close");
+                sibling
+                    .close()
+                    .map_err(|(_, error)| error)
+                    .expect("sibling close");
+                peer_saw = Some(seen);
+            }
+        }
+        Closer::Fsqlite => {
+            let mut steps = None;
+            let (slot, peer_slot, saw, db_path) = (&mut steps, &mut peer, &mut peer_saw, &db);
+            asupersync::test_utils::run_test(|| async move {
+                let writer = open_frank(db_path, 0).await;
+                let sibling = if shape == LastClose::SiblingClosesLast {
+                    let sibling = open_frank(db_path, 0).await;
+                    sibling
+                        .query_row("SELECT count(*) FROM t")
+                        .await
+                        .expect("sibling read");
+                    Some(sibling)
+                } else {
+                    None
+                };
+                for row in CLOSE_ROWS {
+                    writer
+                        .execute(&format!("INSERT INTO t(v) VALUES ('{row}')"))
+                        .await
+                        .expect("fsqlite commit");
+                }
+                if shape == LastClose::PeerProcessLeftFirst {
+                    *saw = Some(release_peer_process(
+                        dir,
+                        peer_slot.take().expect("peer"),
+                        engine,
+                    ));
+                }
+                writer.close().await.expect("fsqlite close");
+                let after = stock_visible_companions(db_path);
+                if let Some(sibling) = sibling {
+                    let seen = sibling
+                        .query_row("SELECT count(*) FROM t")
+                        .await
+                        .expect("sibling read after the writer's close");
+                    let seen = seen.values()[0].as_integer().expect("count");
+                    sibling
+                        .execute("INSERT INTO s(v) VALUES ('peer')")
+                        .await
+                        .expect("sibling commit after the writer's close");
+                    sibling.close().await.expect("sibling close");
+                    *saw = Some(seen);
+                }
+                *slot = Some(after);
+            });
+            after_writer_close = steps.expect("the fsqlite writer ran");
+        }
+    }
+    if let Some(peer) = peer.take() {
+        peer_saw = Some(release_peer_process(dir, peer, engine));
+    }
+    LastCloseOutcome {
+        after_writer_close,
+        after_last_close: stock_visible_companions(&db),
+        all_after_last_close: companions(&db),
+        peer_saw,
+    }
+}
+
+/// Both engines read both shapes' databases alike, and as `t` and `s`:
+/// journal_mode `wal`, integrity_check `ok`, the rows. Then fsqlite commits
+/// once more into its own and closes alone; returns the stock-visible files
+/// that close left (stock's lone close leaves none).
+fn assert_both_engines_read_alike(
+    context: &str,
+    stock_db: &Path,
+    frank_db: &Path,
+    s: &[&str],
+) -> Vec<String> {
+    let expected = EngineView {
+        journal_mode: "wal".to_owned(),
+        integrity: "ok".to_owned(),
+        t: all_close_rows(),
+        s: s.iter().copied().map(str::to_owned).collect(),
+    };
+    let mut views = Vec::new();
+    for db in [stock_db, frank_db] {
+        let mut slot = None;
+        let (out, path) = (&mut slot, db);
+        asupersync::test_utils::run_test(|| async move {
+            *out = Some(frank_view(path).await);
+        });
+        views.push(("fsqlite", slot.expect("the fsqlite reader ran")));
+        views.push(("stock", stock_view(db)));
+    }
+    for (index, (engine, view)) in views.iter().enumerate() {
+        let database = if index < 2 { "stock's" } else { "fsqlite's" };
+        assert_eq!(
+            view, &expected,
+            "{context}: {engine} reading {database} database after the last close"
+        );
+    }
+    let path = frank_db;
+    asupersync::test_utils::run_test(|| async move {
+        let conn = open_frank(path, 0).await;
+        conn.execute("INSERT INTO s(v) VALUES ('reopened')")
+            .await
+            .expect("fsqlite commit after the reopen");
+        conn.close().await.expect("fsqlite close after the reopen");
+    });
+    let left = stock_visible_companions(frank_db);
+    let after = stock_view(frank_db);
+    assert_eq!(
+        (after.integrity.as_str(), after.s.last().map(String::as_str)),
+        ("ok", Some("reopened")),
+        "{context}: stock reading fsqlite's database after its reopen and commit"
+    );
+    left
+}
+
+/// bd-rjezr keeper. The last close of a WAL database removes `-wal` and
+/// `-shm`, as stock's does, whoever else attached and left before it: the
+/// writer alone, after a peer process that left first, the peer process
+/// that outlived the writer, and a second connection of the writer's process
+/// that outlived it. Stock, live, removes both in every shape; fsqlite must
+/// leave the same, keep `-wal-cert` (bd-5eult's anchor and bd-30ip9's clock
+/// seed), and both engines must read the result alike.
+#[test]
+fn the_last_close_removes_the_wal_and_shm_as_stock_does() {
+    if is_a_child() {
+        return;
+    }
+    // Every shape runs; the file mismatches are reported together.
+    let mut mismatches = Vec::new();
+    for shape in [
+        LastClose::WriterAlone,
+        LastClose::PeerProcessLeftFirst,
+        LastClose::PeerProcessClosesLast,
+        LastClose::SiblingClosesLast,
+    ] {
+        let context = format!("last close, {shape:?}");
+        let stock_dir = tempfile::tempdir().expect("tempdir");
+        let frank_dir = tempfile::tempdir().expect("tempdir");
+        let stock = last_close_shape(stock_dir.path(), Closer::Stock, shape);
+        let frank = last_close_shape(frank_dir.path(), Closer::Fsqlite, shape);
+        assert_eq!(
+            stock.after_last_close,
+            Vec::<String>::new(),
+            "{context}: stock oracle, the last close removes -wal and -shm"
+        );
+        assert_eq!(
+            frank.peer_saw, stock.peer_saw,
+            "{context}: the rows of t the peer read"
+        );
+        if frank.after_last_close != stock.after_last_close {
+            mismatches.push(format!(
+                "{context}: fsqlite's last close left {:?} (all files {:?}), stock's {:?}",
+                frank.after_last_close, frank.all_after_last_close, stock.after_last_close
+            ));
+        }
+        assert!(
+            frank
+                .all_after_last_close
+                .iter()
+                .any(|suffix| suffix == "-wal-cert"),
+            "{context}: the last closer keeps -wal-cert: {:?}",
+            frank.all_after_last_close
+        );
+        let s: &[&str] = if shape == LastClose::WriterAlone {
+            &["seed"]
+        } else {
+            &["seed", "peer"]
+        };
+        let reopened = assert_both_engines_read_alike(
+            &context,
+            &stock_dir.path().join("ckpt.db"),
+            &frank_dir.path().join("ckpt.db"),
+            s,
+        );
+        if !reopened.is_empty() {
+            mismatches.push(format!(
+                "{context}: fsqlite reopened the database, committed and closed alone, and left \
+                 {reopened:?}; stock's lone close leaves none"
+            ));
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "the last close must leave -wal and -shm as stock's does:\n{}",
+        mismatches.join("\n")
+    );
+}
+
+/// bd-rjezr negative keeper. A close beside a peer that is still attached
+/// removes nothing that peer needs, as stock's: stock, live, leaves `-wal`
+/// and `-shm` to the peer, in another process or in the closer's own. The
+/// peer then reads every row the closer committed and commits its own; both
+/// engines read the result alike. A close that removed the WAL or `-shm`
+/// under the peer fails here (its commit would land in an unlinked file).
+#[test]
+fn a_close_beside_an_attached_peer_leaves_the_wal_and_shm_to_it_as_stock_does() {
+    if is_a_child() {
+        return;
+    }
+    for shape in [
+        LastClose::PeerProcessClosesLast,
+        LastClose::SiblingClosesLast,
+    ] {
+        let context = format!("close beside an attached peer, {shape:?}");
+        let (stock_dir, frank_dir) = (
+            tempfile::tempdir().expect("tempdir"),
+            tempfile::tempdir().expect("tempdir"),
+        );
+        let stock = last_close_shape(stock_dir.path(), Closer::Stock, shape);
+        let frank = last_close_shape(frank_dir.path(), Closer::Fsqlite, shape);
+        assert_eq!(
+            stock.after_writer_close,
+            ["-shm", "-wal"],
+            "{context}: stock oracle, the writer's close leaves both to the peer"
+        );
+        assert_eq!(
+            frank.after_writer_close, stock.after_writer_close,
+            "{context}: the files the writer's close left (fsqlite's own excluded)"
+        );
+        assert_eq!(
+            (frank.peer_saw, stock.peer_saw),
+            (Some(9), Some(9)),
+            "{context}: the rows of t the peer read after the writer's close"
+        );
+        // Only rows and integrity here: what the peer's own last close leaves
+        // is the keeper above's.
+        let expected_s = ["seed", "peer"].map(str::to_owned);
+        for db in [
+            stock_dir.path().join("ckpt.db"),
+            frank_dir.path().join("ckpt.db"),
+        ] {
+            let view = stock_view(&db);
+            assert_eq!(
+                (view.integrity.as_str(), view.t, view.s),
+                ("ok", all_close_rows(), expected_s.to_vec()),
+                "{context}: stock reading {}",
+                db.display()
+            );
+        }
+    }
+}
+
+/// bd-rjezr negative keeper. A last closer that only read never
+/// checkpoints (bd-lcuoc: a consumer that only read leaves the database
+/// file's bytes as they were), so it must leave a WAL holding frames the
+/// database file lacks, and lose no row. A stock writer of this process
+/// commits [`CLOSE_ROWS`] beside an attached fsqlite reader and closes; it
+/// cannot take EXCLUSIVE beside the reader's claim, so it folds nothing in.
+/// (Stock's own reader would fold the WAL in at its last close; fsqlite's
+/// does not, by bd-lcuoc's rule, so only rows and integrity are compared.)
+/// A close that deleted the WAL here would lose every row.
+#[test]
+fn a_last_closer_that_only_read_leaves_the_wal_it_did_not_fold() {
+    if is_a_child() {
+        return;
+    }
+    let context = "a last closer that only read";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = seed(dir.path());
+    let path = &db;
+    let mut saw = None;
+    let slot = &mut saw;
+    asupersync::test_utils::run_test(|| async move {
+        let reader = open_frank(path, 0).await;
+        reader
+            .query_row("SELECT count(*) FROM t")
+            .await
+            .expect("the reader attaches");
+        let stock = rusqlite::Connection::open(path).expect("stock open");
+        stock
+            .busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
+            .expect("busy_timeout");
+        for row in CLOSE_ROWS {
+            stock
+                .execute_batch(&format!("INSERT INTO t(v) VALUES ('{row}')"))
+                .expect("stock commit beside the reader");
+        }
+        stock
+            .close()
+            .map_err(|(_, error)| error)
+            .expect("stock close beside the reader");
+        let seen = reader
+            .query_row("SELECT count(*) FROM t")
+            .await
+            .expect("the reader's read after the writer's close");
+        *slot = seen.values()[0].as_integer();
+        reader.close().await.expect("the reader's close");
+    });
+    assert_eq!(saw, Some(9), "{context}: the reader's count of t");
+    assert!(
+        matches!(wal_left(&db), WalLeft::Pending { .. }),
+        "{context}: the WAL after the reader's close is {:?}; every row is still only there",
+        wal_left(&db)
+    );
+    assert_eq!(
+        stock_visible_companions(&db),
+        ["-shm", "-wal"],
+        "{context}: the files the reader's close left"
+    );
+    assert_eq!(
+        t_in_database_file_alone(&db, "reader"),
+        ["seed"],
+        "{context}: the reader's close folded nothing into the database file"
+    );
+    let mut slot = None;
+    let (out, path) = (&mut slot, &db);
+    asupersync::test_utils::run_test(|| async move {
+        *out = Some(frank_view(path).await);
+    });
+    let expected = EngineView {
+        journal_mode: "wal".to_owned(),
+        integrity: "ok".to_owned(),
+        t: all_close_rows(),
+        s: vec!["seed".to_owned()],
+    };
+    assert_eq!(
+        slot.expect("the fsqlite reader ran"),
+        expected,
+        "{context}: fsqlite reading it"
+    );
+    assert_eq!(stock_view(&db), expected, "{context}: stock reading it");
+}
+
+/// bd-rjezr keeper. A last closer that only read, on a WAL database whose
+/// frames are all in the database file (here: one that a stock close left
+/// with no `-wal` or `-shm`), removes the `-wal` and `-shm` its own open
+/// created, as stock's does: stock, live, opens read-write, reads, and its
+/// close leaves neither. The open must have created both (otherwise the
+/// close removed nothing), and both engines must read the database as the
+/// seed left it. The negative is the keeper above: a WAL holding frames the
+/// reader did not fold stays.
+#[test]
+fn a_last_closer_that_only_read_removes_the_wal_and_shm_it_found_complete_as_stock_does() {
+    if is_a_child() {
+        return;
+    }
+    let context = "a last closer that only read, every frame in the database file";
+    let mut outcomes = Vec::new();
+    for engine in [Closer::Stock, Closer::Fsqlite] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = seed(dir.path());
+        assert_eq!(
+            stock_visible_companions(&db),
+            Vec::<String>::new(),
+            "{context}: the seed's stock close left no -wal or -shm"
+        );
+        let (seen, during) = match engine {
+            Closer::Stock => {
+                let stock = rusqlite::Connection::open(&db).expect("stock open");
+                let seen: i64 = stock
+                    .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+                    .expect("stock read");
+                let during = stock_visible_companions(&db);
+                stock
+                    .close()
+                    .map_err(|(_, error)| error)
+                    .expect("stock reader close");
+                (seen, during)
+            }
+            Closer::Fsqlite => {
+                let mut slot = None;
+                let (out, path) = (&mut slot, &db);
+                asupersync::test_utils::run_test(|| async move {
+                    let reader = open_frank(path, 0).await;
+                    let seen = reader
+                        .query_row("SELECT count(*) FROM t")
+                        .await
+                        .expect("fsqlite read");
+                    let seen = seen.values()[0].as_integer().expect("count");
+                    let during = stock_visible_companions(path);
+                    reader.close().await.expect("fsqlite reader close");
+                    *out = Some((seen, during));
+                });
+                slot.expect("the fsqlite reader ran")
+            }
+        };
+        outcomes.push((
+            engine,
+            seen,
+            during,
+            stock_visible_companions(&db),
+            stock_view(&db),
+        ));
+    }
+    let expected = EngineView {
+        journal_mode: "wal".to_owned(),
+        integrity: "ok".to_owned(),
+        t: vec!["seed".to_owned()],
+        s: vec!["seed".to_owned()],
+    };
+    for (engine, seen, during, after, view) in &outcomes {
+        assert_eq!(*seen, 1, "{context}: {engine:?} read the seed row");
+        assert_eq!(
+            during,
+            &["-shm", "-wal"],
+            "{context}: {engine:?}'s open created -wal and -shm"
+        );
+        assert_eq!(
+            after,
+            &Vec::<String>::new(),
+            "{context}: {engine:?}'s last close removed -wal and -shm (stock is the oracle)"
+        );
+        assert_eq!(
+            view, &expected,
+            "{context}: stock reading the database {engine:?} closed"
+        );
+    }
 }

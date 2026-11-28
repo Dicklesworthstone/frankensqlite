@@ -1343,7 +1343,19 @@ fn gh294_read_only_wal_rejects_unusable_reader_registration() {
             )
             .await
             .expect("seed WAL-backed row");
-        writer.close().await.expect("settle source generation");
+        // bd-rjezr: a default close() now removes a fully backfilled WAL and
+        // its -shm, as stock's last close does. Settle the generation the way
+        // that close used to leave it: every frame backfilled by a checkpoint
+        // that keeps the WAL, then a close that keeps it.
+        let checkpoint = writer
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)")
+            .await
+            .expect("backfill the source generation");
+        assert_eq!(checkpoint.get(0), Some(&SqliteValue::Integer(0)));
+        writer
+            .close_without_checkpoint()
+            .await
+            .expect("settle source generation");
         assert!(suffixed_path(&source, "-wal").is_file());
         assert!(suffixed_path(&source, "-shm").is_file());
 
@@ -1582,14 +1594,18 @@ fn gh294_default_flags_schema_only_open_preserves_every_database_artifact() {
         let namespace_gate = suffixed_path(&path, "-fsqlite-ns-gate");
         let namespace_use = suffixed_path(&path, "-fsqlite-ns-use");
         let wal = suffixed_path(&path, "-wal");
+        let shm = suffixed_path(&path, "-shm");
         let wal_certificate = suffixed_path(&path, "-wal-cert");
         assert!(
             namespace_gate.exists() && namespace_use.exists(),
             "writer must publish the namespace sidecars"
         );
+        // bd-rjezr: the writer's last close, with every frame in the main
+        // file, removes `-wal` and `-shm` as stock's does, and keeps the WAL
+        // certificate (fsqlite's continuity record of this database).
         assert!(
-            wal.exists() && wal_certificate.exists(),
-            "fixture must retain a WAL companion plus certificate for readback"
+            !wal.exists() && !shm.exists() && wal_certificate.exists(),
+            "the fixture writer's last close must remove -wal and -shm and keep -wal-cert"
         );
         let sentinel_modified = UNIX_EPOCH + Duration::from_hours(262_968);
         File::options()
@@ -1605,6 +1621,12 @@ fn gh294_default_flags_schema_only_open_preserves_every_database_artifact() {
         // Cycle 2: the same session shape but with the default `close()` path,
         // whose passive checkpoint is exactly what GH #294 observed mutating
         // the main-file header change counter and timestamps on every open.
+        // bd-rjezr: the open of a WAL database without `-wal` and `-shm`
+        // creates both, as stock's open does. `close_without_checkpoint`
+        // keeps the WAL by contract, so cycle 1 leaves exactly those two
+        // beside the untouched artifacts, its `-wal` holding no frame; the
+        // last `close()` removes them again, as stock's does, so cycle 2
+        // leaves the directory exactly as the fixture left it.
         for close_with_checkpoint in [false, true] {
             let reader = open_with_flags(
                 path_str,
@@ -1641,7 +1663,6 @@ fn gh294_default_flags_schema_only_open_preserves_every_database_artifact() {
                     .expect("close schema-only default-flag connection without a checkpoint");
             }
 
-            #[cfg_attr(not(target_vendor = "apple"), allow(unused_mut))]
             let mut after = snapshot_directory_files(dir.path());
             #[cfg(target_vendor = "apple")]
             accept_apple_last_writable_unmap_ctime(
@@ -1649,6 +1670,25 @@ fn gh294_default_flags_schema_only_open_preserves_every_database_artifact() {
                 &mut after,
                 &suffixed_path(&path, "-shm"),
             );
+            if !close_with_checkpoint {
+                for (created, is_wal) in [(&wal, true), (&shm, false)] {
+                    let name = created.file_name().expect("WAL companion file name");
+                    let snapshot = after.remove(name).unwrap_or_else(|| {
+                        panic!(
+                            "GH #294 cycle 1: the open must create {} as stock's does",
+                            created.display()
+                        )
+                    });
+                    if is_wal {
+                        assert!(
+                            snapshot.bytes.len() <= 32,
+                            "GH #294 cycle 1: the WAL the open created must hold no frame, \
+                             got {} bytes",
+                            snapshot.bytes.len()
+                        );
+                    }
+                }
+            }
             assert_eq!(
                 after, before,
                 "GH #294 default-flag schema-only open/query (close_with_checkpoint={close_with_checkpoint}) must preserve exact artifact keys plus all bytes, modification times, and Unix change times"

@@ -37712,6 +37712,102 @@ where
             .main_file_attached_elsewhere(cx)
     }
 
+    /// bd-rjezr: the last closer's removal of `-wal` and `-shm`, as stock
+    /// 3.54.1's `sqlite3WalClose` does after its EXCLUSIVE lock and its
+    /// checkpoint.
+    ///
+    /// The caller is this process's only connection to the database, and it
+    /// is closing with `close()`: after its close-time checkpoint returned,
+    /// or with no checkpoint to run because it never wrote (bd-lcuoc).
+    /// This takes EXCLUSIVE on the database file
+    /// without waiting: no other process's attachment allows it, since each
+    /// holds the SHARED range until it closes, as stock's connections do.
+    /// Under it, the WAL-index must show every frame of the WAL backfilled
+    /// into the database file; a WAL with frames nobody folded (a reader-only
+    /// closer never checkpoints) stays. Only then is `-shm` unlinked (the VFS
+    /// refuses while another handle of this process owns it, or another
+    /// process holds its dead-man-switch byte) and `-wal` deleted, in stock's
+    /// order. Any refusal answers `Ok(false)`, and an error is returned as
+    /// is; either way both files stay, which a later open recovers. Kept
+    /// beside the database: `-wal-cert` (see the WAL adapter's
+    /// `certificate_sidecar_path`), and the whole WAL of a database with a
+    /// `-wal-fec`, whose repair data describe that WAL.
+    pub async fn remove_wal_files_if_sole_attachment(&self, cx: &Cx) -> Result<bool> {
+        // Stock tries EXCLUSIVE once, without its busy handler.
+        let cx = &cx
+            .clone()
+            .with_busy_wait_budget(BusyWaitBudget::new(Duration::ZERO));
+        let mut wal_path = self.db_path.clone().into_os_string();
+        wal_path.push("-wal");
+        let wal_path = PathBuf::from(wal_path);
+        let mut fec_path = wal_path.clone().into_os_string();
+        fec_path.push("-fec");
+        if self
+            .vfs
+            .access(cx, Path::new(&fec_path), AccessFlags::EXISTS)?
+        {
+            return Ok(false);
+        }
+        let _maintenance_lease = self.maintenance_gate.enter_exclusive_maintenance()?;
+        let db_file = {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_| FrankenError::internal("SimplePager lock poisoned"))?;
+            if inner.journal_mode != JournalMode::Wal
+                || inner.access_mode.is_readonly()
+                || inner.active_transactions > 0
+                || inner.writer_active
+                || inner.checkpoint_active
+            {
+                return Ok(false);
+            }
+            Arc::clone(&inner.db_file)
+        };
+        {
+            let mut file = shared_db_file_write(&db_file, cx).await?;
+            file.lock(cx, LockLevel::Shared)?;
+            if let Err(error) = file.lock(cx, LockLevel::Exclusive) {
+                file.unlock(cx, LockLevel::None)?;
+                return match error {
+                    FrankenError::Busy | FrankenError::BusyRecovery => Ok(false),
+                    error => Err(error),
+                };
+            }
+        }
+        let removed = async {
+            // The WAL-index's header and backfill mark, read under EXCLUSIVE:
+            // no appender or checkpointer of any process can move them now.
+            let complete = {
+                let source = self.wal_index_shm_source()?;
+                let region = source.map_region(cx, 0, false).await?;
+                match fsqlite_wal::wal_index::read_shared_wal_index_header(&region)? {
+                    Some(header) => {
+                        fsqlite_wal::wal_index::read_shared_wal_index_backfill(&region, &header)?
+                            == header.mx_frame
+                    }
+                    None => false,
+                }
+            };
+            if !complete {
+                return Ok(false);
+            }
+            shared_db_file_write(&db_file, cx)
+                .await?
+                .shm_unmap(cx, true)?;
+            self.vfs.delete(cx, &wal_path, false)?;
+            Ok::<bool, FrankenError>(true)
+        }
+        .await;
+        let unlock = shared_db_file_write(&db_file, cx)
+            .await?
+            .unlock(cx, LockLevel::None);
+        match (removed, unlock) {
+            (Ok(removed), Ok(())) => Ok(removed),
+            (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+        }
+    }
+
     /// bd-ioq6x: the close-time fold of this connection's OWN abandonment
     /// pool. A transaction that rolled back after a sibling grew past its EOF
     /// pages parks them here; with no later commit on this connection they

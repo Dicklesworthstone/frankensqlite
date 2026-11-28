@@ -6166,6 +6166,21 @@ impl PagerBackend {
         }
     }
 
+    /// bd-rjezr: the last closer's removal of `-wal` and `-shm`
+    /// (`SimplePager::remove_wal_files_if_sole_attachment`). An in-memory
+    /// pager has neither file.
+    async fn remove_wal_files_if_sole_attachment(&self, cx: &Cx) -> Result<bool> {
+        match self {
+            Self::Memory(_) => Ok(false),
+            #[cfg(all(feature = "native", target_os = "linux"))]
+            Self::IoUring(p) => p.remove_wal_files_if_sole_attachment(cx).await,
+            #[cfg(all(feature = "native", unix))]
+            Self::Unix(p) => p.remove_wal_files_if_sole_attachment(cx).await,
+            #[cfg(all(feature = "native", target_os = "windows"))]
+            Self::Windows(p) => p.remove_wal_files_if_sole_attachment(cx).await,
+        }
+    }
+
     async fn export_bytes(&self, cx: &Cx) -> Result<Vec<u8>> {
         match self {
             Self::Memory(p) => p.export_database_bytes(cx).await,
@@ -33792,6 +33807,9 @@ impl Connection {
             }
         }
 
+        // bd-rjezr: set when the close-time checkpoint gave way to transient
+        // contention; the WAL then stays for the next open.
+        let mut wal_preserved_for_next_open = false;
         if checkpoint_on_close
             && !self.pager.is_memory()
             && self.pager.journal_mode() == JournalMode::Wal
@@ -33831,6 +33849,7 @@ impl Connection {
                     // `close()` itself fail. Skip the checkpoint instead.
                     // Non-transient errors (corruption, I/O) still propagate.
                     Err(error) if error.is_transient() => {
+                        wal_preserved_for_next_open = true;
                         tracing::debug!(
                             target: "fsqlite.close",
                             %error,
@@ -33840,6 +33859,45 @@ impl Connection {
                     }
                     Err(error) => return Err(error),
                 }
+            }
+        }
+
+        // bd-rjezr: as stock's sqlite3WalClose, the last closer removes -wal
+        // and -shm once every frame is in the database file, whether or not it
+        // wrote: a writer after its close-time checkpoint above, a reader with
+        // nothing to fold (a reader never checkpoints, bd-lcuoc, so a WAL with
+        // frames it did not fold stays). Only `close()` does this;
+        // `close_without_checkpoint` and `Drop` keep the WAL as documented.
+        // Only this process's sole connection tries. Beside an open sibling
+        // the VFS refuses the -shm unlink anyway (the sibling owns the
+        // mapping), and the attempt would hold PENDING and EXCLUSIVE on the
+        // database file against the sibling's next read. The pager takes
+        // EXCLUSIVE without waiting and confirms the backfill under it. A
+        // refusal keeps both files, which the next open recovers, as a close
+        // beside an attached peer must.
+        if checkpoint_on_close
+            && !best_effort
+            && !wal_preserved_for_next_open
+            && !self.pager.is_memory()
+            && self.pager.journal_mode() == JournalMode::Wal
+            && !self.pager.is_readonly()
+            && self
+                ._shared_mvcc_state
+                .open_connection_count
+                .load(AtomicOrdering::Acquire)
+                == 1
+        {
+            match self.pager.remove_wal_files_if_sole_attachment(&cx).await {
+                Ok(removed) => tracing::debug!(
+                    target: "fsqlite.close",
+                    removed,
+                    "last-close -wal and -shm removal"
+                ),
+                Err(error) => tracing::debug!(
+                    target: "fsqlite.close",
+                    %error,
+                    "last-close -wal and -shm removal refused; both stay for the next open"
+                ),
             }
         }
 
@@ -310963,8 +311021,18 @@ mod pager_routing_tests {
                 "the ordinary public reserved opener is the WAL control"
             );
             public.close().await.expect("close public-open control");
+            // bd-rjezr: the public control's last close removes its fully
+            // backfilled -wal, as stock's does; the database file keeps the
+            // WAL format, and that retained artifact is the control.
             assert!(
-                public_wal.exists(),
+                !public_wal.exists(),
+                "the public control's last close removes its -wal as stock's does"
+            );
+            let public_image =
+                std::fs::read(&public_target).expect("reread public-open control after its close");
+            assert_eq!(
+                (public_image[18], public_image[19]),
+                (2, 2),
                 "the retained control artifact proves public semantics were unchanged"
             );
         });

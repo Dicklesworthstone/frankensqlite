@@ -28,7 +28,8 @@ async fn scalar_int(conn: &Connection, sql: &str) -> i64 {
 /// Drive `rows` single-row autocommit inserts (each a commit, so the
 /// post-commit adaptive auto-checkpoint runs) into a fresh WAL database at
 /// `path` configured with the given `journal_size_limit`, then return the
-/// on-disk `-wal` file size in bytes.
+/// on-disk `-wal` file size in bytes, read while the connection is still
+/// open.
 async fn wal_bytes_after_writes(path: &str, journal_size_limit: i64, rows: i64) -> u64 {
     let conn = Connection::open(path).await.expect("open");
     conn.execute("PRAGMA journal_mode=WAL").await.expect("wal");
@@ -58,10 +59,13 @@ async fn wal_bytes_after_writes(path: &str, journal_size_limit: i64, rows: i64) 
         .await
         .expect("insert");
     }
-    conn.close().await.expect("close");
-
+    // bd-rjezr: read before the close. The last close of a WAL database now
+    // removes a fully backfilled `-wal`, as stock's does, so its size after
+    // the close says nothing about the limit; the limit bounds the live WAL.
     let wal_path = format!("{path}-wal");
-    std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0)
+    let wal_bytes = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    conn.close().await.expect("close");
+    wal_bytes
 }
 
 #[test]

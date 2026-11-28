@@ -441,8 +441,11 @@ fn attaching_to_a_fully_backfilled_wal_creates_no_repair_artifacts() {
         let conn = open_without_opt_in(&db).await;
         conn.execute("CREATE TABLE t(value INTEGER);").await.unwrap();
         conn.execute("INSERT INTO t VALUES (1);").await.unwrap();
-        // The default close backfills every frame and keeps the WAL.
-        conn.close().await.unwrap();
+        // bd-rjezr: a default close() now removes a fully backfilled WAL, as
+        // stock's does. Backfill every frame with a checkpoint that does not
+        // reset the WAL, then close keeping it.
+        conn.execute("PRAGMA wal_checkpoint(PASSIVE);").await.unwrap();
+        conn.close_without_checkpoint().await.unwrap();
     });
     let wal = wal_path(&db);
     let sidecar = wal_fec_path_for_wal(&wal);
