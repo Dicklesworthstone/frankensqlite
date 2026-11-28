@@ -6,10 +6,10 @@
 //! same savepoints as application writes. This is an explicit capture scope,
 //! not a preupdate hook installed on every Connection.
 //!
-//! Requires ordinary main tables with declared primary keys, no generated
-//! columns, no application triggers, and recursive_triggers=ON (including
-//! REPLACE's implicit deletes). NULL primary keys are not recorded, matching
-//! SQLite Session. The indirect flag applies to the entire scope; trigger depth
+//! Requires ordinary main tables with declared primary keys, no application
+//! triggers, and recursive_triggers=ON (including REPLACE's implicit deletes).
+//! Generated columns require an explicit [`GeneratedColumns::Recompute`] policy.
+//! NULL primary keys are not recorded, matching SQLite Session. The indirect flag applies to the entire scope; trigger depth
 //! is not inferred. Selected tables define the replication subset, including
 //! any foreign-key-cascade destinations the caller needs to replicate.
 //! Key changes use canonical DELETE/INSERT records, including case-only changes
@@ -46,6 +46,7 @@ use fsqlite_types::cx::Cx;
 use fsqlite_types::serial_type::{varint_len, write_varint};
 use fsqlite_types::value::SqliteValue;
 
+use crate::compat::changeset::GeneratedColumns;
 use crate::compat::{Transaction, TransactionExt};
 use crate::{Connection, FrankenError, Row};
 
@@ -262,6 +263,18 @@ impl<'a> ChangesetCapture<'a> {
         cx: &'a Cx,
         options: CaptureOptions,
     ) -> CaptureResult<Self> {
+        Self::begin_with_generated_columns(connection, cx, options, GeneratedColumns::Reject).await
+    }
+
+    /// Capture writable Session fields with an explicit generated-column policy.
+    /// Generated values occupy no wire slots or journal cells. The physical
+    /// schema still counts toward the column limit.
+    pub async fn begin_with_generated_columns(
+        connection: &'a mut Connection,
+        cx: &'a Cx,
+        options: CaptureOptions,
+        generated_columns: GeneratedColumns,
+    ) -> CaptureResult<Self> {
         options.validate()?;
         checkpoint(cx)?;
         let transaction = connection.transaction().await?;
@@ -274,14 +287,14 @@ impl<'a> ChangesetCapture<'a> {
             main_version: 0,
             temp_version: 0,
         };
-        if let Err(error) = capture.install().await {
+        if let Err(error) = capture.install(generated_columns).await {
             return Err(capture.rollback_after(error).await);
         }
         capture.poisoned = false;
         Ok(capture)
     }
 
-    async fn install(&mut self) -> CaptureResult<()> {
+    async fn install(&mut self, generated_columns: GeneratedColumns) -> CaptureResult<()> {
         if scalar(&self.transaction, "PRAGMA recursive_triggers").await? != 1 {
             return Err(CaptureError::Schema(
                 "enable recursive_triggers before capture to observe REPLACE deletes",
@@ -313,7 +326,8 @@ impl<'a> ChangesetCapture<'a> {
         }
         for table in &self.options.tables {
             checkpoint(self.cx)?;
-            let plan = read_plan(&self.transaction, table, self.plans.len()).await?;
+            let plan = read_plan(&self.transaction, table, self.plans.len(), generated_columns)
+                .await?;
             self.plans.push(plan);
         }
         self.transaction.execute(&format!(
@@ -565,6 +579,7 @@ async fn read_plan(
     transaction: &Transaction<'_>,
     requested: &str,
     ordinal: usize,
+    generated_columns: GeneratedColumns,
 ) -> CaptureResult<TablePlan> {
     for row in transaction
         .query(&format!("PRAGMA temp.table_list({})", literal(requested)))
@@ -609,22 +624,29 @@ async fn read_plan(
     let mut pk_ordinals = Vec::new();
     let mut flags = Vec::new();
     for (index, row) in columns.iter().enumerate() {
-        if count(row, 0)? != index || count(row, 6)? != 0 {
-            return Err(CaptureError::Schema(
-                "hidden/generated columns are not supported",
-            ));
+        if count(row, 0)? != index {
+            return Err(CaptureError::Schema("invalid physical column ordinal"));
         }
+        let hidden = integer(row, 6)?;
+        let pk = integer(row, 5)?;
+        if generated_columns.skips(hidden, pk) {
+            continue;
+        }
+        if hidden != 0 {
+            return Err(CaptureError::Schema("unsupported hidden or generated column"));
+        }
+        let writable = names.len();
         let name = text(row, 1)?;
         validate_name(name)?;
         names.push(name.to_owned());
-        let pk = count(row, 5)?;
-        pk_ordinals.push(u8::try_from(pk).map_err(|_| {
+        let pk = u8::try_from(pk).map_err(|_| {
             CaptureError::Schema("primary-key ordinal exceeds the Session wire domain")
-        })?);
+        })?;
+        pk_ordinals.push(pk);
         flags.push(pk != 0);
         if pk != 0 {
-            keys.push(index);
-            ordinals.push(pk);
+            keys.push(writable);
+            ordinals.push(usize::from(pk));
         }
     }
     ordinals.sort_unstable();

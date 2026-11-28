@@ -27,6 +27,72 @@ async fn values(connection: &Connection, sql: &str, columns: usize) -> Vec<Vec<S
 }
 
 #[test]
+fn generated_columns_capture_and_apply_writable_images_across_different_layouts() {
+    use crate::compat::changeset::dependencies::{ApplyOptions, apply_with_generated_columns};
+    use fsqlite_ext_session::ConflictAction;
+
+    asupersync::test_utils::run_test(|| async {
+        let mut source = database(
+            "CREATE TABLE items(twice INT AS (qty*2) STORED, qty INTEGER, \
+             label INT AS (qty+id) VIRTUAL, region INTEGER NOT NULL, id INTEGER NOT NULL, \
+             PRIMARY KEY(id,region)); \
+             INSERT INTO items(qty,region,id) VALUES(5,4,1),(9,4,2)",
+        )
+        .await;
+        let mut replica = database(
+            "CREATE TABLE items(qty INTEGER, region INTEGER NOT NULL, id INTEGER NOT NULL, \
+             twice INT AS (qty*2) VIRTUAL, extra INTEGER DEFAULT 17, PRIMARY KEY(id,region)); \
+             INSERT INTO items(qty,region,id) VALUES(5,4,1),(9,4,2)",
+        )
+        .await;
+        let cx = Cx::new();
+        let mut capture = ChangesetCapture::begin_with_generated_columns(
+            &mut source,
+            &cx,
+            CaptureOptions::new(["items"]),
+            GeneratedColumns::Recompute,
+        )
+        .await
+        .unwrap();
+        capture
+            .execute_batch(
+                "UPDATE items SET qty=11 WHERE region=4 AND id=1; \
+                 DELETE FROM items WHERE region=4 AND id=2; \
+                 INSERT INTO items(qty,region,id) VALUES(8,5,2)",
+            )
+            .await
+            .unwrap();
+        let captured = capture.commit().await.unwrap();
+        assert_eq!(captured.changes, 3);
+        // T, three writable columns, then their declared PK ordinals.
+        assert_eq!(&captured.bytes[..5], &[b'T', 3, 0, 2, 1]);
+        let decoded = Changeset::decode(&captured.bytes).unwrap();
+        assert_eq!(decoded.tables[0].info.pk_flags, [false, true, true]);
+        let report = apply_with_generated_columns(
+            &mut replica,
+            &decoded,
+            ApplyOptions::default(),
+            GeneratedColumns::Recompute,
+            |_| ConflictAction::Abort,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.applied, 3);
+        let sql = "SELECT id,region,qty,twice FROM items ORDER BY id,region";
+        let expected = vec![
+            [1, 4, 11, 22].map(SqliteValue::Integer).to_vec(),
+            [2, 5, 8, 16].map(SqliteValue::Integer).to_vec(),
+        ];
+        assert_eq!(values(&source, sql, 4).await, expected);
+        assert_eq!(values(&replica, sql, 4).await, expected);
+        assert_eq!(
+            values(&replica, "SELECT extra FROM items WHERE region=5", 1).await,
+            vec![vec![SqliteValue::Integer(17)]]
+        );
+    });
+}
+
+#[test]
 fn live_capture_coalesces_and_applies_the_encoded_changeset() {
     asupersync::test_utils::run_test(|| async {
         let schema = "CREATE TABLE items(id INTEGER PRIMARY KEY,value TEXT,payload BLOB); INSERT INTO items VALUES(1,'old',x'00ff'),(2,'gone',NULL),(3,'stable',x'80');";
