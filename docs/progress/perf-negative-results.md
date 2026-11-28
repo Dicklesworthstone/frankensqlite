@@ -149,6 +149,24 @@ share on a named workload, a named redesign or bead it waits for, a gate value t
 - Retry: none for this lever. What is left on the bead: the same-size UPDATE (upd_50k x3.40) is VDBE dispatch, not
   page work (round 5 profile).
 
+## 2026-11-28 - LANDED (847bf30e5; correctness with an Ir gain inside its prediction band; exact Ir, stock 3.54.1 live): grouped cores move key-only HAVING terms into WHERE, as stock's havingToWhere does (bd-5caej, with bd-rzsg2's WHERE-alias resolution; SQL lane round 22)
+
+- Rows: gb_having (sql21/irtable21.sh: `... GROUP BY a % 10 HAVING a % 10 > 4`, a key-only HAVING in a FROM
+  subquery body), the GROUP BY rows (group_by_1000_groups, gb_a_sum_c, gb_a_mod10, gb_id_mod100k, gb_id),
+  window_row_number, gb_offset, win_offset.
+- Files: crates/fsqlite-core/src/connection.rs (rewrite_subquery_statement's grouped-core rewrite,
+  expr_is_constant_or_group_by, the group evaluators' CASE arms).
+- Prediction posted on bd-5caej before the build: gb_having -20% to -45% Ir; every other row within +-0.1%.
+- Result (arms P = origin/main 64d5f1d29, ELF 0e615591; F = P + 847bf30e5 + 8f71149b2, ELF 318c32a4; job A5,
+  ovh-a, one job; callgrind on thinkstation1): gb_having 4,901,565,070 -> 3,154,580,389 Ir (-35.64%, x2.784 ->
+  x1.792 stock); group_by_1000_groups +0.0018%, gb_a_sum_c +0.0000%, gb_a_mod10 -0.0004%, gb_id_mod100k -0.0001%,
+  gb_id -0.0001%, window_row_number +0.0001%, gb_offset +0.0000%, win_offset -0.0007%. Answers equal stock on every
+  row. Time cells VOID (judge A/A fails; bd-j0jc0/bd-gvews), none taken.
+- Why it pays: half the rows stop at WHERE instead of joining a group the fallback executor materializes and
+  aggregates. The same move should let an index serve a key-only HAVING (unmeasured).
+- Not covered by the rewrite (unchanged there): a core with a non-table FROM source, USING or NATURAL joins, or a
+  schema qualifier other than `main.`; INSERT ... SELECT and EXPLAIN statements.
+
 ## 2026-11-28 - LANDED (correctness, ddcc02461; exact Ir, stock 3.54.1 live) with one REJECTED variant: grouped and window executors skip OFFSET rows' result columns (bd-7td98, bd-5odn4, bd-rk5gq, bd-m1shk; SQL lane rounds 19-22)
 
 - Rows: gb_offset, win_offset (sql21/irtable21.sh shapes), window_row_number, the GROUP BY rows
