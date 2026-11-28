@@ -6781,6 +6781,33 @@ impl CursorBackend {
         }
     }
 
+    /// bd-yb70u: a same-rowid rewrite whose cell size changed, in place when
+    /// the leaf allows it (see `BtCursor::table_overwrite_current_payload_resized_no_overflow`).
+    async fn table_overwrite_current_payload_resized_no_overflow(
+        &mut self,
+        cx: &Cx,
+        rowid: i64,
+        data: &[u8],
+    ) -> Result<bool> {
+        match self {
+            Self::Mem(c) => {
+                c.table_overwrite_current_payload_resized_no_overflow(cx, rowid, data)
+                    .await
+            }
+            Self::Temp(c) => {
+                c.table_overwrite_current_payload_resized_no_overflow(cx, rowid, data)
+                    .await
+            }
+            Self::Txn(c) => {
+                c.table_overwrite_current_payload_resized_no_overflow(cx, rowid, data)
+                    .await
+            }
+            Self::TimeTravel(_) => Err(FrankenError::Internal(
+                "time-travel cursors are read-only: table_insert not permitted".to_owned(),
+            )),
+        }
+    }
+
     async fn table_refresh_rightmost_leaf_cache_after_insert(
         &mut self,
         cx: &Cx,
@@ -16819,7 +16846,8 @@ impl VdbeEngine {
                                 };
                                 if overwrite_in_place {
                                     // The cursor is still on the old row: overwrite
-                                    // a same-size cell, else replace it at the same
+                                    // a same-size cell, else resize it in place
+                                    // (bd-yb70u), else replace it at the same
                                     // position (delete, then insert into the gap).
                                     if !lean_future(|| {
                                         sc.cursor.table_overwrite_current_payload_same_size_no_overflow(
@@ -16827,6 +16855,12 @@ impl VdbeEngine {
                                         )
                                     })
                                     .await?
+                                        && !lean_future(|| {
+                                            sc.cursor.table_overwrite_current_payload_resized_no_overflow(
+                                                &sc.cx, rowid, blob,
+                                            )
+                                        })
+                                        .await?
                                     {
                                         let positioned = !sc.cursor.eof()
                                             && lean_future(|| sc.cursor.rowid(&sc.cx)).await? == rowid;

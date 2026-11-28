@@ -13486,6 +13486,43 @@ impl<P: PageWriter> BtCursor<P> {
         result
     }
 
+    /// Rewrite the currently positioned leaf-table row in place when its new
+    /// record has a different size (bd-yb70u), as the same-rowid UPDATE that
+    /// [`Self::table_overwrite_current_payload_same_size_no_overflow`] refuses
+    /// would otherwise do with a delete and an insert.
+    ///
+    /// It runs only when the old and the new cell are both local (no overflow)
+    /// and the leaf is compact with descending pointers (no freeblock, no
+    /// fragmented bytes, its lowest cell at the content offset) and has room
+    /// for any growth. The cells physically below the row (the pointers after
+    /// it, as the order descends) move by the size difference with one
+    /// memmove, their pointers follow, and the new cell takes the old one's
+    /// slot under the same upper bound. The leaf stays compact and descending
+    /// and holds the rows the delete and insert would leave in it; the cursor
+    /// stays on the row. Like the same-size overwrite, it rewrites only this
+    /// table cell and publishes the page through the pager. It returns
+    /// `false`, having changed nothing, in every other case; callers then
+    /// delete and insert.
+    #[doc(hidden)]
+    pub async fn table_overwrite_current_payload_resized_no_overflow(
+        &mut self,
+        cx: &Cx,
+        rowid: i64,
+        payload: &[u8],
+    ) -> Result<bool> {
+        let result = self
+            .with_btree_op(cx, BtreeOpType::Delete, async |cursor| {
+                cursor
+                    .overwrite_current_table_payload_resized_no_overflow(cx, rowid, payload)
+                    .await
+            })
+            .await;
+        if matches!(result, Ok(true)) {
+            self.bump_row_image_epoch();
+        }
+        result
+    }
+
     /// Capture the currently positioned table leaf for batched payload patches.
     ///
     /// The returned run is private to the caller until it is flushed back
@@ -13704,6 +13741,156 @@ impl<P: PageWriter> BtCursor<P> {
         self.pager
             .write_page_data(cx, leaf_page_no, staged_page)
             .await?;
+        self.at_eof = false;
+        Ok(true)
+    }
+
+    async fn overwrite_current_table_payload_resized_no_overflow(
+        &mut self,
+        cx: &Cx,
+        rowid: i64,
+        payload: &[u8],
+    ) -> Result<bool> {
+        observe_cursor_cancellation(cx)?;
+        let depth = self.stack.len();
+        if depth == 0 || self.at_eof {
+            return Ok(false);
+        }
+        let top = &self.stack[depth - 1];
+        let header = top.header;
+        let idx = usize::from(top.cell_idx);
+        let cell_count = top.cell_pointers.len();
+        if header.page_type != BtreePageType::LeafTable
+            || header.first_freeblock != 0
+            || header.fragmented_free_bytes != 0
+            || cell_count != usize::from(header.cell_count)
+            || idx >= cell_count
+        {
+            return Ok(false);
+        }
+        let leaf_page_no = top.page_no;
+        let usable = self.usable_size as usize;
+        let content_offset = header.content_offset(self.usable_size);
+        let known_descending =
+            self.descending_leaf_image == Some((leaf_page_no, top.page_data.image_token()));
+        if usize::from(top.cell_pointers[cell_count - 1]) != content_offset
+            || !(known_descending || cell_ptrs_are_descending(&top.cell_pointers))
+        {
+            return Ok(false);
+        }
+        // Parsed without the cell-slot cache, as the same-size overwrite does:
+        // the rewrite gives the leaf a new image token.
+        let old_cell = self.parse_cell_at_uncached(top, top.cell_idx)?;
+        if old_cell.rowid != Some(rowid) || old_cell.overflow_page.is_some() {
+            return Ok(false);
+        }
+        // The new cell exactly as the insert would encode it, all local.
+        let Ok(payload_size) = u32::try_from(payload.len()) else {
+            return Ok(false);
+        };
+        let local =
+            cell::local_payload_size(payload_size, self.usable_size, BtreePageType::LeafTable);
+        if (local as usize) < payload.len() {
+            return Ok(false);
+        }
+        let mut size_varint = [0u8; 9];
+        let size_len = write_varint(&mut size_varint, u64::from(payload_size));
+        let mut rowid_varint = [0u8; 9];
+        let rowid_len = write_varint(&mut rowid_varint, u64::from_ne_bytes(rowid.to_ne_bytes()));
+        let new_size = size_len + rowid_len + payload.len();
+
+        // In a compact descending leaf the cell spans its pointer up to the
+        // previous pointer (the page end for the first); the cells below it
+        // fill [content_offset, old_ptr) without a gap.
+        let old_ptr = usize::from(top.cell_pointers[idx]);
+        let upper = if idx == 0 {
+            usable
+        } else {
+            usize::from(top.cell_pointers[idx - 1])
+        };
+        let header_offset = cell::header_offset_for_page(leaf_page_no);
+        let ptr_array_start = header_offset + usize::from(header.page_type.header_size());
+        let ptr_array_end = ptr_array_start + cell_count * 2;
+        if old_ptr >= upper || upper > usable || content_offset > old_ptr || new_size > upper {
+            return Ok(false);
+        }
+        let new_ptr = upper - new_size;
+        // Where the cells below land: shifted by the size difference.
+        let Some(new_content_offset) = (content_offset + new_ptr).checked_sub(old_ptr) else {
+            return Ok(false);
+        };
+        if new_content_offset < ptr_array_end {
+            return Ok(false);
+        }
+        let (Ok(new_ptr_u16), Ok(old_ptr_u16), Ok(cell_content_offset)) = (
+            u16::try_from(new_ptr),
+            u16::try_from(old_ptr),
+            u32::try_from(new_content_offset),
+        ) else {
+            return Ok(false);
+        };
+        let mut new_header = header;
+        new_header.cell_content_offset = cell_content_offset;
+        let scrub_cells = self.pager.secure_delete_mode().scrubs_cells();
+
+        // Each pointer after the cell is below old_ptr and moves with it to
+        // below new_ptr, so none leaves the u16 range in either direction.
+        let mut ptrs = std::mem::take(&mut self.stack[depth - 1].cell_pointers);
+        let shift = |ptr: u16| ptr.wrapping_add(new_ptr_u16).wrapping_sub(old_ptr_u16);
+        let mut rewrite = |page: &mut [u8]| {
+            if content_offset < old_ptr {
+                page.copy_within(content_offset..old_ptr, new_content_offset);
+            }
+            let rowid_at = new_ptr + size_len;
+            let payload_at = rowid_at + rowid_len;
+            page[new_ptr..rowid_at].copy_from_slice(&size_varint[..size_len]);
+            page[rowid_at..payload_at].copy_from_slice(&rowid_varint[..rowid_len]);
+            page[payload_at..upper].copy_from_slice(payload);
+            new_header.write(page, header_offset);
+            let tail = &mut page[ptr_array_start + idx * 2..ptr_array_end];
+            let (slots, _) = tail.as_chunks_mut::<2>();
+            slots[0] = new_ptr_u16.to_be_bytes();
+            for (slot, &ptr) in slots[1..].iter_mut().zip(&ptrs[idx + 1..]) {
+                *slot = shift(ptr).to_be_bytes();
+            }
+            if scrub_cells && new_content_offset > content_offset {
+                // A smaller cell leaves copies of moved cells below the new
+                // content offset, as the compacting delete does.
+                page[content_offset..new_content_offset].fill(0);
+            }
+        };
+        let image = if let Some(image) =
+            self.try_rewrite_top_page_in_staged_image(depth, leaf_page_no, &mut rewrite)
+        {
+            image
+        } else {
+            // A leaf the transaction has not staged yet: a rewritten copy goes
+            // through the pager, and the entry takes it only once written.
+            let mut image = self.stack[depth - 1].page_data.clone();
+            rewrite(image.as_bytes_mut());
+            if let Err(error) = self
+                .pager
+                .write_page_data(cx, leaf_page_no, image.clone())
+                .await
+            {
+                self.stack[depth - 1].cell_pointers = ptrs;
+                return Err(error);
+            }
+            image
+        };
+        ptrs[idx] = new_ptr_u16;
+        for ptr in &mut ptrs[idx + 1..] {
+            *ptr = shift(*ptr);
+        }
+        let image_token = image.image_token();
+        let top = &mut self.stack[depth - 1];
+        top.cell_pointers = ptrs;
+        top.header = new_header;
+        top.mutation_counter = Self::page_mutation_counter(&image);
+        top.page_data = image;
+        self.descending_leaf_image = Some((leaf_page_no, image_token));
+        self.clear_rightmost_leaf_cache();
+        self.clear_seek_cache();
         self.at_eof = false;
         Ok(true)
     }
@@ -24018,6 +24205,281 @@ mod tests {
             assert_eq!(cursor.payload(&cx).await.unwrap(), b"bbbbBBBB");
             assert!(cursor.next(&cx).await.unwrap());
             assert_eq!(cursor.payload(&cx).await.unwrap(), b"cccccccc");
+        });
+    }
+
+    /// The leaf the cursor stands on is compact with descending pointers: no
+    /// freeblock or fragment, and its cells tile [content offset, usable end)
+    /// in pointer order, each ending where the previous one starts.
+    fn assert_top_leaf_compact_and_descending<P: PageWriter>(cursor: &BtCursor<P>, what: &str) {
+        let top = cursor.stack.last().unwrap();
+        let bytes = top.page_data.as_bytes();
+        let header_offset = cell::header_offset_for_page(top.page_no);
+        let header = BtreePageHeader::parse(bytes, header_offset).unwrap();
+        assert_eq!(
+            header, top.header,
+            "{what}: the entry's header is the page's"
+        );
+        let ptrs = cell::read_cell_pointers(bytes, &header, header_offset).unwrap();
+        assert_eq!(
+            ptrs, top.cell_pointers,
+            "{what}: the entry's pointers are the page's"
+        );
+        assert_eq!(
+            (header.first_freeblock, header.fragmented_free_bytes),
+            (0, 0),
+            "{what}: no freeblock or fragment"
+        );
+        let mut end = USABLE as usize;
+        for (i, &ptr) in ptrs.iter().enumerate() {
+            let cell =
+                CellRef::parse(bytes, usize::from(ptr), BtreePageType::LeafTable, USABLE).unwrap();
+            let cell_end = cell.payload_offset
+                + cell.local_size as usize
+                + if cell.overflow_page.is_some() { 4 } else { 0 };
+            assert_eq!(
+                cell_end, end,
+                "{what}: cell {i} ends where the one before it starts"
+            );
+            end = usize::from(ptr);
+        }
+        assert_eq!(
+            end,
+            header.content_offset(USABLE),
+            "{what}: the lowest cell is at the content offset"
+        );
+    }
+
+    /// bd-yb70u: a same-rowid rewrite whose cell size changed, made in place
+    /// on a compact descending leaf, leaves the rows the ordinary delete and
+    /// insert leave (on a reference store that never resizes in place), on a
+    /// store with staged images and on one without, and every leaf it
+    /// rewrites compact with descending pointers. It refuses, changing
+    /// nothing, a cell whose payload would overflow, growth past the leaf's
+    /// free space, another rowid than the cursor's, and a leaf whose pointers
+    /// do not descend. A rewrite that left the cells below unmoved, or their
+    /// pointers unshifted, loses rows or breaks the tiling.
+    #[test]
+    fn test_resized_overwrite_matches_delete_insert_and_keeps_leaves_compact() {
+        async fn refused<P: PageWriter>(
+            cursor: &mut BtCursor<P>,
+            cx: &Cx,
+            rowid: i64,
+            payload: &[u8],
+            what: &str,
+        ) {
+            let top = cursor.stack.last().unwrap();
+            let shown = (top.page_no, top.page_data.image_token(), top.cell_idx);
+            let before = cursor.pager.read_page(cx, shown.0).await.unwrap();
+            assert!(
+                !cursor
+                    .table_overwrite_current_payload_resized_no_overflow(cx, rowid, payload)
+                    .await
+                    .unwrap(),
+                "{what}: refused"
+            );
+            let top = cursor.stack.last().unwrap();
+            assert_eq!(
+                (top.page_no, top.page_data.image_token(), top.cell_idx),
+                shown,
+                "{what}: the cursor is unchanged"
+            );
+            assert_eq!(
+                cursor.pager.read_page(cx, shown.0).await.unwrap(),
+                before,
+                "{what}: the page is unchanged"
+            );
+        }
+        fn resized_payload(rowid: i64, round: i64) -> Vec<u8> {
+            let len = 20 + usize::try_from((rowid * 37 + round * 53) % 90).unwrap();
+            (0..len)
+                .map(|i| u8::try_from((rowid + round + i64::try_from(i).unwrap()) % 251).unwrap())
+                .collect()
+        }
+        // One UPDATE round as the engine's one-pass scan makes it: rewrite
+        // where the cursor stands, else delete and insert, then step.
+        async fn update_round<P: PageWriter>(
+            cursor: &mut BtCursor<P>,
+            cx: &Cx,
+            round: i64,
+            in_place: bool,
+        ) -> usize {
+            let mut resized = 0;
+            assert!(cursor.first(cx).await.unwrap());
+            loop {
+                let rowid = cursor.rowid(cx).await.unwrap();
+                let payload = resized_payload(rowid, round);
+                let same_size = cursor
+                    .table_overwrite_current_payload_same_size_no_overflow(cx, rowid, &payload)
+                    .await
+                    .unwrap();
+                if !same_size
+                    && in_place
+                    && cursor
+                        .table_overwrite_current_payload_resized_no_overflow(cx, rowid, &payload)
+                        .await
+                        .unwrap()
+                {
+                    resized += 1;
+                    assert_eq!(cursor.rowid(cx).await.unwrap(), rowid);
+                    assert_eq!(cursor.payload(cx).await.unwrap(), payload);
+                    assert_top_leaf_compact_and_descending(cursor, &format!("row {rowid}"));
+                } else if !same_size {
+                    cursor.delete(cx).await.unwrap();
+                    cursor
+                        .table_insert_prechecked_absent(cx, rowid, &payload)
+                        .await
+                        .unwrap();
+                    if cursor.eof() || cursor.rowid(cx).await.unwrap() != rowid {
+                        assert!(cursor.table_move_to(cx, rowid).await.unwrap().is_found());
+                    }
+                }
+                if !cursor.next(cx).await.unwrap() {
+                    break;
+                }
+            }
+            resized
+        }
+
+        let _leaf_cursor_guard = LEAF_REUSE_CURSOR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        run_async(async {
+            let cx = Cx::new();
+            let mut reference = BtCursor::new(
+                MemPageStore::with_empty_table(pn(2), USABLE),
+                pn(2),
+                USABLE,
+                true,
+            );
+            let mut staged = BtCursor::new(
+                ImageKeepingStore::new(MemPageStore::with_empty_table(pn(2), USABLE), false),
+                pn(2),
+                USABLE,
+                true,
+            );
+            let mut unstaged = BtCursor::new(
+                MemPageStore::with_empty_table(pn(2), USABLE),
+                pn(2),
+                USABLE,
+                true,
+            );
+            for rowid in 1..=600 {
+                let payload = payload_for_rowid(rowid);
+                reference.table_insert(&cx, rowid, &payload).await.unwrap();
+                staged.table_insert(&cx, rowid, &payload).await.unwrap();
+                unstaged.table_insert(&cx, rowid, &payload).await.unwrap();
+            }
+            for round in 0..3 {
+                assert_eq!(update_round(&mut reference, &cx, round, false).await, 0);
+                let on_staged = update_round(&mut staged, &cx, round, true).await;
+                let on_unstaged = update_round(&mut unstaged, &cx, round, true).await;
+                let want = scan_table_rows(&mut reference).await;
+                assert_eq!(want.len(), 600);
+                assert_eq!(
+                    scan_table_rows(&mut staged).await,
+                    want,
+                    "round {round}, staged"
+                );
+                assert_eq!(
+                    scan_table_rows(&mut unstaged).await,
+                    want,
+                    "round {round}, unstaged"
+                );
+                assert!(
+                    on_staged > 150 && on_unstaged > 150,
+                    "round {round}: rows resize in place: staged {on_staged}, unstaged {on_unstaged}"
+                );
+            }
+
+            // Refusals, on the staged store: another rowid, a payload that
+            // would overflow, and growth past the leaf's free space.
+            assert!(staged.table_move_to(&cx, 300).await.unwrap().is_found());
+            refused(
+                &mut staged,
+                &cx,
+                301,
+                &resized_payload(301, 9),
+                "another rowid",
+            )
+            .await;
+            refused(
+                &mut staged,
+                &cx,
+                300,
+                &vec![7_u8; 5_000],
+                "an overflowing payload",
+            )
+            .await;
+            // Growth one byte past the free space, on the first leaf where
+            // that payload still stays local.
+            let mut grown = 0;
+            for rowid in 300..=600 {
+                assert!(staged.table_move_to(&cx, rowid).await.unwrap().is_found());
+                let free = {
+                    let top = staged.stack.last().unwrap();
+                    top.header.content_offset(USABLE)
+                        - (cell::header_offset_for_page(top.page_no)
+                            + usize::from(top.header.page_type.header_size())
+                            + top.cell_pointers.len() * 2)
+                };
+                let old_len = staged.payload(&cx).await.unwrap().len();
+                if old_len + free + 1 > 3_000 {
+                    continue;
+                }
+                refused(
+                    &mut staged,
+                    &cx,
+                    rowid,
+                    &vec![9_u8; old_len + free + 1],
+                    "growth past the free space",
+                )
+                .await;
+                assert_eq!(
+                    staged.payload(&cx).await.unwrap(),
+                    resized_payload(rowid, 2)
+                );
+                grown += 1;
+                break;
+            }
+            assert_eq!(grown, 1, "no leaf with under 3,000 bytes free was found");
+
+            // A leaf whose pointers do not descend although its last pointer
+            // is at the content offset: each insert takes the lowest free
+            // bytes, so rows 1, 3, 2, 4 leave row 2 below row 3 while row 4
+            // ends lowest. Only the descending check refuses it.
+            let mut disturbed = BtCursor::new(
+                MemPageStore::with_empty_table(pn(2), USABLE),
+                pn(2),
+                USABLE,
+                true,
+            );
+            for rowid in [1, 3, 2, 4] {
+                disturbed
+                    .table_insert(&cx, rowid, &payload_for_rowid(rowid))
+                    .await
+                    .unwrap();
+            }
+            assert!(disturbed.table_move_to(&cx, 1).await.unwrap().is_found());
+            let top = disturbed.stack.last().unwrap();
+            assert!(
+                !cell_ptrs_are_descending(&top.cell_pointers),
+                "rows 1, 3, 2, 4 leave the leaf's pointers out of order: {:?}",
+                top.cell_pointers
+            );
+            assert_eq!(
+                top.cell_pointers.last().map(|&ptr| usize::from(ptr)),
+                Some(top.header.content_offset(USABLE)),
+                "the last pointer is at the content offset"
+            );
+            refused(
+                &mut disturbed,
+                &cx,
+                1,
+                &resized_payload(1, 7),
+                "pointers out of order",
+            )
+            .await;
         });
     }
 
