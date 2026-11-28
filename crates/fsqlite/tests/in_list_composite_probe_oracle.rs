@@ -4,6 +4,10 @@
 //! column's (or the leading equality's) whole run. The rows match rusqlite's as a set (without an
 //! ORDER BY the order follows the chosen index), on a file database in strict mode so they come
 //! from the program under test; the opcode checks read the probe record's field count.
+// The layout of `frank_rows`'s async body needs a query depth of 130, over rustc's default 128
+// ("queries overflow the depth limit!"; the target stopped compiling on main by 2026-11-28). This
+// is the same compiler limit the crate's other async test files raise.
+#![recursion_limit = "512"]
 
 use fsqlite::Connection;
 use fsqlite_types::SqliteValue;

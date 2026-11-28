@@ -1067,10 +1067,11 @@ fn value_ref(value: &SqliteValue) -> ValueRef<'_> {
     }
 }
 
-/// User-defined SQL functions, as rusqlite's `functions` module: register a
-/// closure with [`Connection::create_scalar_function`] or an aggregate with
-/// [`Connection::create_aggregate_function`], or a window aggregate with
-/// [`Connection::create_window_function`].
+/// User-defined SQL functions, as rusqlite's `functions` module.
+///
+/// Register a closure with [`Connection::create_scalar_function`] or an
+/// aggregate with [`Connection::create_aggregate_function`], or a window
+/// aggregate with [`Connection::create_window_function`].
 pub mod functions {
     use std::marker::PhantomData;
     use std::panic::{AssertUnwindSafe, catch_unwind};

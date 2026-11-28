@@ -822,7 +822,10 @@ fn open_with_flags_read_write_without_create_opens_empty_db_as_stock() {
             .query("SELECT name FROM sqlite_master")
             .await
             .expect("read the initially empty schema");
-        assert!(tables.is_empty(), "zero-byte database initially has no tables");
+        assert!(
+            tables.is_empty(),
+            "zero-byte database initially has no tables"
+        );
         conn.execute("CREATE TABLE t(x INTEGER)")
             .await
             .expect("first write initializes the empty database");
@@ -1007,7 +1010,7 @@ fn gh543_existing_identity_bound_writable_open_bootstraps_zero_length_main() {
             Connection::open_existing_with_expected_identity_and_env(
                 path_str,
                 other_identity,
-                ConnectionEnv::default()
+                fsqlite::ConnectionEnv::default()
             )
             .await
             .is_err(),
@@ -1018,7 +1021,7 @@ fn gh543_existing_identity_bound_writable_open_bootstraps_zero_length_main() {
         let conn = Connection::open_existing_with_expected_identity_and_env(
             path_str,
             identity,
-            ConnectionEnv::default(),
+            fsqlite::ConnectionEnv::default(),
         )
         .await
         .expect("matching identity bootstraps the empty existing database");
@@ -1032,7 +1035,9 @@ fn gh543_existing_identity_bound_writable_open_bootstraps_zero_length_main() {
         drop(guard);
 
         let stock = RusqliteConnection::open(&path).unwrap();
-        let actual: i64 = stock.query_row("SELECT x FROM t", [], |row| row.get(0)).unwrap();
+        let actual: i64 = stock
+            .query_row("SELECT x FROM t", [], |row| row.get(0))
+            .unwrap();
         assert_eq!(actual, 91);
     });
 }
@@ -1045,8 +1050,7 @@ fn gh543_existing_writable_open_refuses_sidecars_on_empty_main() {
             let dir = tempfile::TempDir::new().unwrap();
             let path = dir.path().join("zero.db");
             std::fs::write(&path, []).unwrap();
-            std::fs::write(suffixed_path(&path, suffix), b"untrusted recovery artifact")
-                .unwrap();
+            std::fs::write(suffixed_path(&path, suffix), b"untrusted recovery artifact").unwrap();
             let before = snapshot_directory_files(dir.path());
             assert!(
                 open_with_flags(path.to_str().unwrap(), OpenFlags::SQLITE_OPEN_READ_WRITE)

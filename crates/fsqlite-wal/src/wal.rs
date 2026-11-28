@@ -3875,7 +3875,7 @@ mod tests {
                     reader
                         .refresh(&rcx)
                         .expect("concurrent refresh must never fail with WalCorrupt");
-                    if iterations % 5 == 0 {
+                    if iterations.is_multiple_of(5) {
                         let (fresh_file, _) = rvfs
                             .open(&rcx, Some(&path), open_flags)
                             .expect("reopen file");

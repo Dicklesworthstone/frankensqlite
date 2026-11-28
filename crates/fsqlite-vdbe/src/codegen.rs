@@ -38905,10 +38905,12 @@ fn without_rowid_conflict_checks<'a, T>(
         .chain(after.iter().map(Some))
 }
 
-/// SQLite's uniqueness list for a WITHOUT ROWID UPSERT: None denotes the
-/// clustered primary key, Some(offset) a UNIQUE secondary index. The first
-/// conflicting constraint determines which existing row a targetless clause
-/// updates. Both bytecode and trigger dispatch probe in this order.
+/// SQLite's uniqueness list for a WITHOUT ROWID UPSERT.
+///
+/// None denotes the clustered primary key, Some(offset) a UNIQUE secondary
+/// index. The first conflicting constraint determines which existing row a
+/// targetless clause updates. Both bytecode and trigger dispatch probe in this
+/// order.
 #[must_use]
 pub fn without_rowid_upsert_probe_order(table: &TableSchema) -> Vec<Option<usize>> {
     let secondary: Vec<_> = indexes_in_conflict_check_order(table)

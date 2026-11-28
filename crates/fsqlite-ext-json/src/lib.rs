@@ -14448,7 +14448,7 @@ mod multi_path_lexical_parity_tests {
 
     #[test]
     fn json_extract_preserves_escaped_string_tokens_across_json5_translation() {
-        let input = r#"{first:'Infini\u0074y', second:'plain', n:1E+2}"#;
+        let input = r"{first:'Infini\u0074y', second:'plain', n:1E+2}";
         let result = json_extract(input, &["$.first", "$.second", "$.n"]).unwrap();
         assert_eq!(
             result,
@@ -14507,6 +14507,8 @@ mod json5_reserved_key_parity_tests {
     }
 
     #[test]
+    // `{n:Infinity}` and `{n:NaN}` are JSON5 inputs, not format strings.
+    #[allow(clippy::literal_string_with_formatting_args)]
     fn reserved_words_remain_valid_as_values_and_quoted_keys() {
         assert_eq!(json("{n:Infinity}").unwrap(), r#"{"n":9e999}"#);
         assert_eq!(json("{n:NaN}").unwrap(), r#"{"n":null}"#);

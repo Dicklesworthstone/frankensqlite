@@ -3005,7 +3005,7 @@ pub mod fast_page_array_ab {
             &mut self,
             pool: &PageBufPool,
         ) -> Option<(PageNumber, PageBuf)> {
-            Self::take_any_clean_from_pool(self, pool, |_| true)
+            Self::take_any_clean_from_pool(self, pool)
         }
 
         fn clear(&mut self) -> usize {

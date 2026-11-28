@@ -44599,23 +44599,29 @@ mod tests {
             engine.enable_storage_cursors(true);
             engine.set_database(db);
             engine.set_reject_mem_fallback(false);
+            // The index cursor takes its collations and the engine's shared
+            // registry when it opens; CANCEL_SORT is registered there below,
+            // once the cursor's Cx exists.
+            engine.set_index_collations_by_root_page(HashMap::from([(
+                root,
+                vec![Some("CANCEL_SORT".to_owned())],
+            )]));
             assert!(run_async(engine.open_storage_cursor(0, root, true)).unwrap());
 
             let calls = Arc::new(AtomicUsize::new(0));
             let signal_at = Arc::new(AtomicUsize::new(usize::MAX));
-            let registry = Arc::new(Mutex::new(CollationRegistry::new()));
+            let registry = Arc::clone(&engine.collation_registry);
             let cursor = engine.storage_cursors.get_mut(&0).unwrap();
+            assert_eq!(
+                cursor.cursor.index_collations(),
+                [Some("CANCEL_SORT".to_owned())]
+            );
             registry.lock().unwrap().register(CancellingSortCollation {
                 cx: cursor.cx.clone(),
                 signal,
                 calls: Arc::clone(&calls),
                 signal_at: Arc::clone(&signal_at),
             });
-            cursor.cursor.set_index_collation_context(
-                vec![Some("CANCEL_SORT".to_owned())],
-                Arc::clone(&registry),
-                TextEncoding::Utf8,
-            );
             let mut sorter = SorterCursor::with_collation_registry(
                 1,
                 vec![SortKeyOrder::Asc],

@@ -130982,7 +130982,6 @@ impl Connection {
                     },
                 );
 
-                let mut primary_key_constraints = primary_key_constraints;
                 let without_rowid_pk_terms = bound_table_autoindexes.into_iter().flat_map(|bound| bound.implicit_slots())
                     .find_map(|slot| slot.without_rowid_pk_terms(&mut primary_key_constraints))
                     .unwrap_or_default();

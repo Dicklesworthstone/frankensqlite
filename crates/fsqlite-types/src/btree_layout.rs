@@ -1172,16 +1172,17 @@ mod tests {
         out
     }
 
+    /// One parsed cell's logical references: left child, rowid, payload size,
+    /// local payload bytes and first overflow page.
+    type ParsedCellRefs = (Option<u32>, Option<i64>, u32, Vec<u8>, Option<u32>);
+
     /// Parse all logical pointer references out of a B-tree page (and verify
     /// every cell parses cleanly) so proptest can check
     /// `parse(rewrite(page, map)) == map(parse(page))`.
     fn extract_btree_logical_refs(
         page: &[u8],
         usable_size: u32,
-    ) -> (
-        Option<u32>,
-        Vec<(Option<u32>, Option<i64>, u32, Vec<u8>, Option<u32>)>,
-    ) {
+    ) -> (Option<u32>, Vec<ParsedCellRefs>) {
         let usable = usable_prefix(page, usable_size);
         let header = BtreePageHeader::parse(usable, 0).expect("valid btree header");
         let ptrs = read_cell_pointers(usable, &header, 0).expect("valid cell ptrs");

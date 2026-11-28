@@ -490,7 +490,7 @@ fn savepoint_preserves_pages_committed_by_a_departed_writer() {
         let next = owner.allocate_page(&cx).await.unwrap();
         assert_ne!(next, occupied, "a savepoint reissued a committed page");
         owner.rollback(&cx).await.unwrap();
-        let mut reader = pager.begin(&cx, TransactionMode::ReadOnly).await.unwrap();
+        let reader = pager.begin(&cx, TransactionMode::ReadOnly).await.unwrap();
         assert_eq!(reader.get_page(&cx, occupied).await.unwrap().as_ref(), payload);
         assert_no_pending_certificate(&state);
     });
