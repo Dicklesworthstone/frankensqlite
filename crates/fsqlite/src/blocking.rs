@@ -2357,7 +2357,7 @@ impl Statement<'_> {
     pub fn raw_query(&mut self) -> Rows<'_> {
         Rows {
             stmt: None,
-            deferred: Some(Box::new(PendingQuery { stmt: self })),
+            deferred: Some(self),
             pending: Vec::new().into_iter(),
             current: None,
         }
@@ -2371,16 +2371,11 @@ impl Statement<'_> {
         }
     }
 
-    /// Run the query; step through its rows with [`Rows::next`].
+    /// Bind parameters now. The first [`Rows::next`] executes the statement
+    /// and materializes its result.
     pub fn query<P: Params>(&mut self, params: P) -> Result<Rows<'_>> {
         params.bind_to(&self.slots, &mut self.bindings)?;
-        let rows = self.run_query()?;
-        Ok(Rows {
-            stmt: Some(self),
-            deferred: None,
-            pending: rows.into_iter(),
-            current: None,
-        })
+        Ok(self.raw_query())
     }
 
     /// Run the query and map each row with `f`.
@@ -2478,33 +2473,26 @@ fn column_index(names: &[String], name: &str) -> Result<usize> {
 
 // Preserve the original connection lifetime behind this object. A mutable
 // reference to Statement<'stmt> would incorrectly require that lifetime to
-// equal the shorter borrow used by Rows. Only the shared reference returned
-// after execution is shortened.
+// equal the shorter borrow used by Rows. Return a shared view after stepping.
 trait DeferredQuery<'stmt> {
     fn statement(&self) -> &Statement<'stmt>;
-    fn run(self: Box<Self>) -> (&'stmt Statement<'stmt>, Result<Vec<crate::Row>>);
+    fn run(&mut self) -> Result<Vec<crate::Row>>;
 }
 
-struct PendingQuery<'stmt, 'conn> {
-    stmt: &'stmt mut Statement<'conn>,
-}
-
-impl<'stmt, 'conn: 'stmt> DeferredQuery<'stmt> for PendingQuery<'stmt, 'conn> {
+impl<'stmt, 'conn: 'stmt> DeferredQuery<'stmt> for Statement<'conn> {
     fn statement(&self) -> &Statement<'stmt> {
-        self.stmt
+        self
     }
 
-    fn run(self: Box<Self>) -> (&'stmt Statement<'stmt>, Result<Vec<crate::Row>>) {
-        let stmt = self.stmt;
-        let result = stmt.run_query();
-        (stmt, result)
+    fn run(&mut self) -> Result<Vec<crate::Row>> {
+        self.run_query()
     }
 }
 
 /// The rows of a query, stepped with [`Rows::next`].
 pub struct Rows<'stmt> {
     stmt: Option<&'stmt Statement<'stmt>>,
-    deferred: Option<Box<dyn DeferredQuery<'stmt> + 'stmt>>,
+    deferred: Option<&'stmt mut dyn DeferredQuery<'stmt>>,
     pending: std::vec::IntoIter<crate::Row>,
     current: Option<Row<'stmt>>,
 }
@@ -2515,9 +2503,8 @@ impl<'stmt> Rows<'stmt> {
     pub fn next(&mut self) -> Result<Option<&Row<'stmt>>> {
         self.current = None;
         if let Some(query) = self.deferred.take() {
-            let (stmt, result) = query.run();
-            self.pending = result?.into_iter();
-            self.stmt = Some(stmt);
+            self.pending = query.run()?.into_iter();
+            self.stmt = Some(query.statement());
         }
         let Some(stmt) = self.stmt else {
             return Ok(None);
@@ -3399,6 +3386,49 @@ mod tests {
             ]
         );
         assert_eq!(actual.2, (2, "new".to_owned()));
+    }
+
+    macro_rules! bound_query_lifecycle {
+        ($m:ident) => {{
+            let conn = $m::Connection::open_in_memory().unwrap();
+            conn.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+                .unwrap();
+            let mut insert = conn
+                .prepare("INSERT INTO t VALUES (?1) RETURNING id")
+                .unwrap();
+            assert!(
+                insert.query([]).is_err(),
+                "binding errors occur before stepping"
+            );
+            drop(insert.query([1]).unwrap());
+            drop(insert.query_map([2], |row| row.get::<_, i64>(0)).unwrap());
+            drop(
+                insert
+                    .query_and_then([3], |row| -> $m::Result<i64> { row.get(0) })
+                    .unwrap(),
+            );
+
+            let mut select = conn.prepare("SELECT id FROM t ORDER BY id").unwrap();
+            let mut rows = select.query([]).unwrap();
+            let id = insert.query_row([2], |row| row.get::<_, i64>(0)).unwrap();
+            let first = rows.next().unwrap().unwrap().get::<_, i64>(0).unwrap();
+            assert!(rows.next().unwrap().is_none());
+            let mut duplicate = insert.query_map([2], |row| row.get::<_, i64>(0)).unwrap();
+            let error = duplicate.next().unwrap().unwrap_err();
+            assert!(
+                duplicate.next().is_none(),
+                "each step error is yielded once"
+            );
+            (id, first, error.sqlite_error().unwrap().extended_code)
+        }};
+    }
+
+    #[test]
+    fn bound_queries_defer_effects_snapshots_and_step_errors_like_rusqlite() {
+        let stock = bound_query_lifecycle!(stock);
+        assert_eq!(stock.0, 2);
+        assert_eq!(stock.1, 2);
+        assert_eq!(bound_query_lifecycle!(ours), stock);
     }
 
     macro_rules! numeric_parameter_name_scenario {
