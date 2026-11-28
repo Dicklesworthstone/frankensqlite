@@ -94,6 +94,26 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-11-28 - LANDED (correctness, ddcc02461; exact Ir, stock 3.54.1 live) with one REJECTED variant: grouped and window executors skip OFFSET rows' result columns (bd-7td98, bd-5odn4, bd-rk5gq, bd-m1shk; SQL lane rounds 19-22)
+
+- Rows: gb_offset, win_offset (sql21/irtable21.sh shapes), window_row_number, the GROUP BY rows
+  (group_by_1000_groups, gb_a_sum_c, gb_a_mod10, gb_id_mod100k, gb_id) and gb_having.
+- Files: crates/fsqlite-core/src/connection.rs (execute_group_by_select, execute_group_by_join_select_inner,
+  execute_window_select, the simple streaming GROUP BY lanes, try_execute_group_by_storage_substrate).
+- Landed result (vs-parent maintenance numbers; ratios vs stock): gb_offset 4,893,496,932 -> 4,682,579,404 Ir
+  (-4.31%, x1.714 -> x1.640); win_offset 5,932,132,746 -> 1,348,419,871 (-77.27%, x3.867 -> x0.879);
+  window_row_number 3,454,645,462 -> 3,451,690,986 (-0.086%); GROUP BY rows within +-0.01%, gb_having +0.027%.
+  Jobs A1 (ovh-a) and A3 (hz4, symbolized arms P/K/R in one job); time cells VOID (judge A/A fails;
+  bd-j0jc0/bd-gvews), none taken.
+- REJECTED variant (r21 tree T1): the window executor trimmed its output-order vector in place for the
+  early window (`drain(..offset)` + `truncate(limit)` on a `let mut` order, then `for ri in order`).
+  window_row_number +0.349% Ir (+12.05M, stable over 3 runs per arm), all of it in
+  Connection::execute_window_select::{closure#0} (symbolized arms, job A2). Control R (no early window) equals
+  the parent, so the cost was the mutable vector loop, not the window logic. Replaced by iterating a slice range of
+  the immutable order (`for &ri in &order[window_rows]`, the whole range without a window): -0.086%.
+- Retry condition: none for the in-place trim; a loop over an owned Vec where a slice suffices is the thing to
+  avoid in this executor.
+
 ## 2026-11-28 - WIN: compiled flat zero-copy correlated-EXISTS scan evaluator, pinned memo frames, sync EXISTS truthiness, fused unconstrained cross/inner join+WHERE with left-prefix pushdown, and streaming recursive CTE consumer filter (bd-m2tjm / GH#419)
 
 - Target: GH#419 (`sudo.sql` 1 puzzle + `sudomid3.sql` 2 harder puzzles from GH#419), plus general
