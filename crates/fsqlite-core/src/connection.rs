@@ -47495,9 +47495,9 @@ impl Connection {
                                 .iter()
                                 .any(|idx| idx.name.eq_ignore_ascii_case(&drop.name.name))
                     }),
-                    DropObjectType::Trigger => self.triggers.borrow().iter().any(|trigger| {
-                        trigger.temporary && trigger.name.eq_ignore_ascii_case(&drop.name.name)
-                    }),
+                    DropObjectType::Trigger => self
+                        .trigger_index_for_scope(&drop.name.name, PragmaSchemaScope::Temp)
+                        .is_some(),
                 }
             }
             _ => false,
@@ -82056,7 +82056,9 @@ impl Connection {
                         let mut triggers = self.triggers.borrow_mut();
                         let mut i = 0;
                         while i < triggers.len() {
-                            if triggers[i].table_name.eq_ignore_ascii_case(obj_name) {
+                            if triggers[i].table_name.eq_ignore_ascii_case(obj_name)
+                                && triggers[i].bound_table_schema.eq_ignore_ascii_case("main")
+                            {
                                 let trigger = triggers.remove(i);
                                 if !trigger.temporary {
                                     triggers_to_drop.push(trigger.name.clone());
@@ -86660,11 +86662,15 @@ impl Connection {
             }
         }
 
-        let triggers = self.triggers.borrow();
-        if triggers.iter().any(|trigger| {
-            trigger.temporary == is_temp_trigger
-                && trigger.name.eq_ignore_ascii_case(trigger_name)
-        }) {
+        let trigger_scope = if is_temp_trigger {
+            PragmaSchemaScope::Temp
+        } else {
+            PragmaSchemaScope::Main
+        };
+        if self
+            .trigger_index_for_scope(trigger_name, trigger_scope)
+            .is_some()
+        {
             if stmt.if_not_exists {
                 return Ok(None);
             }
@@ -86672,7 +86678,6 @@ impl Connection {
                 "trigger {trigger_name} already exists"
             )));
         }
-        drop(triggers);
 
         // bd-82fon: stock refuses a qualified INSERT, UPDATE or DELETE target
         // in the body only of a trigger outside the TEMP schema
