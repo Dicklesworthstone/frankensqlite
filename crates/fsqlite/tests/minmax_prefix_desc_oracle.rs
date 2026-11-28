@@ -2,8 +2,10 @@
 //!
 //! Covers `(a, b ASC)` and `(a, b DESC)` across ordinary hits, mixed/all-NULL `b` groups, absent and
 //! boundary prefixes, `a = NULL`, wrappers, and empty tables. The DESC `MAX(b)` and both ASC extrema
-//! use the single-row covering seek. DESC `MIN(b)` uses the covering equality-prefix walk; its
-//! partial-key probe must enter the `a=?` block regardless of the next term's direction.
+//! use the single-row covering seek. DESC `MIN(b)` seeks the end of the `a=?` block (`SeekLT`),
+//! covering, as stock SQLite 3.54.1 does (checked live; bd-5kdea modelled stock's lone min/max index
+//! choice, bd-2p6wk); its partial-key probe must land in the `a=?` block regardless of the next
+//! term's direction.
 
 use fsqlite::Connection;
 use fsqlite_types::SqliteValue;
@@ -69,6 +71,28 @@ async fn seek_shape(conn: &Connection, sql: &str) -> (bool, bool, bool) {
         }
     }
     (ge, le, rowid)
+}
+
+/// True when the EXPLAIN of `sql` contains the given opcode name.
+async fn has_op(conn: &Connection, sql: &str, want: &str) -> bool {
+    conn.query(&format!("EXPLAIN {sql}"))
+        .await
+        .unwrap()
+        .iter()
+        .any(
+            |row| matches!(row.values().get(1), Some(SqliteValue::Text(op)) if op.to_string() == want),
+        )
+}
+
+/// The same opcode check on stock SQLite's EXPLAIN, live.
+fn stock_has_op(conn: &rusqlite::Connection, sql: &str, want: &str) -> bool {
+    let mut stmt = conn.prepare(&format!("EXPLAIN {sql}")).unwrap();
+    let ops = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>();
+    ops.iter().any(|op| op == want)
 }
 
 /// Byte-exact comparison of one query across frank and C SQLite.
@@ -188,16 +212,25 @@ fn minmax_prefix_desc_matches_sqlite() {
             }
         }
 
-        // DESC MAX: one covering seek to the block front. DESC MIN: covering prefix walk over index keys.
+        // DESC MAX: one covering seek to the block front. DESC MIN: one covering seek to the block
+        // end (SeekLT), not a walk from its front, as stock does.
         assert_eq!(
             seek_shape(&f, "SELECT MAX(b) FROM t_desc WHERE a = 5").await,
             (true, false, false),
             "MAX(b) on (a, b DESC) must SeekGE the block front, covering (no SeekLE / SeekRowid)"
         );
-        assert_eq!(
-            seek_shape(&f, "SELECT MIN(b) FROM t_desc WHERE a = 5").await,
-            (true, false, false),
-            "MIN(b) on (a, b DESC) must walk the sought prefix using covering index keys"
+        let desc_min = "SELECT MIN(b) FROM t_desc WHERE a = 5";
+        assert!(
+            stock_has_op(&r, desc_min, "SeekLT")
+                && !stock_has_op(&r, desc_min, "SeekGE")
+                && !stock_has_op(&r, desc_min, "SeekRowid"),
+            "stock seeks the a=? block end (SeekLT), covering, for MIN(b) on (a, b DESC)"
+        );
+        assert!(
+            has_op(&f, desc_min, "SeekLT").await
+                && !has_op(&f, desc_min, "SeekGE").await
+                && !has_op(&f, desc_min, "SeekRowid").await,
+            "MIN(b) on (a, b DESC) must seek the a=? block end (SeekLT), covering, as stock does"
         );
 
         // ASC extrema each use their one-row covering end seek.

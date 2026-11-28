@@ -1,9 +1,10 @@
 //! bd-minmax-index-seek follow-on: `SELECT MAX(a)/MIN(a)` where `a` is the LEADING key term of a
 //! composite `(a, b)` index (but has no single-column index) now seeks the index end (Column 0),
 //! instead of full-scanning. HARD GATE: byte-identical to C SQLite (rusqlite) across leading `a`-NULLs
-//! (MIN skips), all-NULL and empty tables, the COALESCE wrapper, and the decline cases (a NOCASE
-//! leading term) which fall to the scan and must still match. Plus an opcode gate: the fast path emits
-//! `Last` (MAX) off the composite index; the NOCASE leading term does not.
+//! (MIN skips), all-NULL and empty tables, the COALESCE wrapper, and a NOCASE leading term, which
+//! must still match. Plus an opcode gate: the fast path emits `Last` (MAX) off the composite index.
+//! A NOCASE column's own NOCASE index orders `MAX(nc)` too, so it seeks that index end as stock
+//! SQLite 3.54.1 does (checked live; bd-5kdea modelled stock's lone min/max index choice, bd-2p6wk).
 
 use fsqlite::Connection;
 use fsqlite_types::SqliteValue;
@@ -65,6 +66,17 @@ async fn has_op(conn: &Connection, sql: &str, want: &str) -> bool {
         )
 }
 
+/// The same opcode check on stock SQLite's EXPLAIN, live.
+fn stock_has_op(conn: &rusqlite::Connection, sql: &str, want: &str) -> bool {
+    let mut stmt = conn.prepare(&format!("EXPLAIN {sql}")).unwrap();
+    let ops = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>();
+    ops.iter().any(|op| op == want)
+}
+
 /// Byte-exact comparison of one query across frank and C SQLite.
 async fn cmp(f: &Connection, r: &rusqlite::Connection, sql: &str) {
     assert_eq!(
@@ -82,7 +94,7 @@ fn minmax_composite_leading_matches_sqlite() {
         let schema = [
             "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, nc TEXT COLLATE NOCASE, nb INTEGER, s INTEGER);",
             "CREATE INDEX idx_ab ON t(a, b);", // a leading (composite), no single-col index on a
-            "CREATE INDEX idx_ncnb ON t(nc, nb);", // NOCASE leading -> MAX(nc) declines
+            "CREATE INDEX idx_ncnb ON t(nc, nb);", // NOCASE leading, NOCASE order -> MAX(nc) seeks
             "CREATE INDEX idx_s ON t(s);",     // single-col control (existing path)
         ];
         for stmt in schema {
@@ -153,14 +165,19 @@ fn minmax_composite_leading_matches_sqlite() {
         cmp(&f, &r, "SELECT MAX(a) FROM e").await;
         cmp(&f, &r, "SELECT MIN(a) FROM e").await;
 
-        // Opcode gate: MAX(a) seeks the composite index end (Last); the NOCASE leading term does not.
+        // Opcode gate: MAX(a) seeks the composite index end (Last). So does MAX(nc): the NOCASE
+        // column's NOCASE index orders its MAX, and stock 3.54.1 seeks that index end (bd-2p6wk).
         assert!(
             has_op(&f, "SELECT MAX(a) FROM t", "Last").await,
             "MAX(a) (composite leading term) must seek the index end (Last)"
         );
         assert!(
-            !has_op(&f, "SELECT MAX(nc) FROM t", "Last").await,
-            "MAX(nc) (NOCASE leading term) must decline the index-end seek"
+            stock_has_op(&r, "SELECT MAX(nc) FROM t", "Last"),
+            "stock seeks the NOCASE index end (Last) for MAX(nc)"
+        );
+        assert!(
+            has_op(&f, "SELECT MAX(nc) FROM t", "Last").await,
+            "MAX(nc) (NOCASE leading term, NOCASE index) must seek the index end (Last), as stock does"
         );
     });
 }

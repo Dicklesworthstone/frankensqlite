@@ -3,8 +3,10 @@
 //! instead of full-scanning. A DESC index stores the extremum at the opposite end from ASC and puts
 //! NULLs at the bottom. HARD GATE: byte-identical to C SQLite (rusqlite) across trailing `v`-NULLs
 //! (MIN must skip them from the end), all-NULL and empty tables, the COALESCE wrapper, and a NOCASE
-//! DESC index (declines to the scan, must still match). Opcode gate: MIN(v DESC) uses `Prev`; MAX(v
-//! DESC) is a single seek (no scan `Next`); NOCASE declines.
+//! DESC index (must still match). Opcode gate: MIN(v DESC) uses `Prev`; MAX(v DESC) is a single seek
+//! (no scan `Next`). The NOCASE column's own NOCASE DESC index orders `MIN(nc)`, so it walks back
+//! with `Prev` as stock SQLite 3.54.1 does (checked live; bd-5kdea modelled stock's lone min/max
+//! index choice, bd-2p6wk).
 
 use fsqlite::Connection;
 use fsqlite_types::SqliteValue;
@@ -65,6 +67,17 @@ async fn has_op(conn: &Connection, sql: &str, want: &str) -> bool {
         )
 }
 
+/// The same opcode check on stock SQLite's EXPLAIN, live.
+fn stock_has_op(conn: &rusqlite::Connection, sql: &str, want: &str) -> bool {
+    let mut stmt = conn.prepare(&format!("EXPLAIN {sql}")).unwrap();
+    let ops = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>();
+    ops.iter().any(|op| op == want)
+}
+
 /// Byte-exact comparison of one query across frank and C SQLite.
 async fn cmp(f: &Connection, r: &rusqlite::Connection, sql: &str) {
     assert_eq!(
@@ -83,7 +96,7 @@ fn minmax_desc_index_matches_sqlite() {
             "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, w INTEGER, u INTEGER, nc TEXT COLLATE NOCASE);",
             "CREATE INDEX idx_v_desc ON t(v DESC);", // DESC single-column
             "CREATE INDEX idx_w_desc ON t(w DESC, u);", // DESC-leading composite
-            "CREATE INDEX idx_nc_desc ON t(nc DESC);", // NOCASE DESC -> declines
+            "CREATE INDEX idx_nc_desc ON t(nc DESC);", // NOCASE DESC, NOCASE order
         ];
         for stmt in schema {
             f.execute(stmt).await.unwrap();
@@ -118,7 +131,7 @@ fn minmax_desc_index_matches_sqlite() {
             // DESC-leading composite w.
             "SELECT MAX(w) FROM t",
             "SELECT MIN(w) FROM t",
-            // NOCASE DESC nc -> declines to the scan, must still match.
+            // NOCASE DESC nc, must still match.
             "SELECT MAX(nc) FROM t",
             "SELECT MIN(nc) FROM t",
         ] {
@@ -162,12 +175,20 @@ fn minmax_desc_index_matches_sqlite() {
             "MAX(v) on a DESC index must be a single seek (no scan Next)"
         );
         assert!(
-            has_op(&f, "SELECT MAX(nc) FROM t", "Next").await,
-            "MAX(nc) (NOCASE DESC) must decline to the full scan"
+            stock_has_op(&r, "SELECT MAX(nc) FROM t", "Next"),
+            "stock reads MAX(nc) from the NOCASE DESC index front in a Next loop"
         );
         assert!(
-            !has_op(&f, "SELECT MIN(nc) FROM t", "Prev").await,
-            "MIN(nc) (NOCASE DESC) must decline the DESC seek"
+            has_op(&f, "SELECT MAX(nc) FROM t", "Next").await,
+            "MAX(nc) (NOCASE DESC) must read the index front in a Next loop, as stock does"
+        );
+        assert!(
+            stock_has_op(&r, "SELECT MIN(nc) FROM t", "Prev"),
+            "stock walks the NOCASE DESC index back from its end (Prev) for MIN(nc)"
+        );
+        assert!(
+            has_op(&f, "SELECT MIN(nc) FROM t", "Prev").await,
+            "MIN(nc) (NOCASE DESC index, NOCASE compare) must walk back with Prev, as stock does"
         );
     });
 }

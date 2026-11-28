@@ -92,6 +92,40 @@ async fn has_op(conn: &Connection, sql: &str, want: &str) -> bool {
         )
 }
 
+/// EXPLAIN opcode names of `sql` on frank.
+async fn frank_ops(conn: &Connection, sql: &str) -> Vec<String> {
+    conn.query(&format!("EXPLAIN {sql}"))
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|row| match row.values().get(1) {
+            Some(SqliteValue::Text(op)) => Some(op.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// EXPLAIN opcode names of `sql` on stock SQLite, live.
+fn stock_ops(conn: &rusqlite::Connection, sql: &str) -> Vec<String> {
+    let mut stmt = conn.prepare(&format!("EXPLAIN {sql}")).unwrap();
+    stmt.query_map([], |row| row.get::<_, String>(1))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// An ordered walk of a whole index: a Rewind/Next loop with no seek to either end.
+fn walks_whole_index(ops: &[String]) -> bool {
+    ops.iter().any(|op| op == "Rewind")
+        && ops.iter().any(|op| op == "Next")
+        && !ops.iter().any(|op| {
+            matches!(
+                op.as_str(),
+                "Last" | "SeekGT" | "SeekGE" | "SeekLT" | "SeekLE"
+            )
+        })
+}
+
 /// Byte-exact comparison of one MIN/MAX query across frank and C SQLite.
 async fn cmp(f: &Connection, r: &rusqlite::Connection, sql: &str) {
     assert_eq!(
@@ -240,9 +274,17 @@ fn minmax_index_seek_matches_sqlite() {
                 && !has_op(&f, "SELECT MAX(d) FROM t", "Next").await,
             "MAX(d) (DESC index) must use a single Rewind end seek without a Next scan"
         );
+        // A BINARY MIN cannot use the NOCASE index's order. Stock 3.54.1 reads that narrow covering
+        // index from end to end, with no end seek; bd-5kdea modelled stock's choice (bd-2p6wk).
+        let binary_min = "SELECT MIN(c COLLATE BINARY) FROM t";
         assert!(
-            !uses_index_seek(&f, "SELECT MIN(c COLLATE BINARY) FROM t").await,
-            "MIN(c COLLATE BINARY) (NOCASE index, BINARY compare) must not use the mismatched index"
+            walks_whole_index(&stock_ops(&r, binary_min)),
+            "stock walks the whole NOCASE index for a BINARY MIN"
+        );
+        assert!(
+            walks_whole_index(&frank_ops(&f, binary_min).await),
+            "MIN(c COLLATE BINARY) (NOCASE index, BINARY compare) must not seek the mismatched \
+             index's end; it walks the whole index, as stock does"
         );
     });
 }

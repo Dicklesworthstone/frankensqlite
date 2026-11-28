@@ -5,6 +5,9 @@
 //! boundary `a` values (first/last/below/above), the COALESCE wrapper, and the decline cases (a DESC
 //! second term, a single-column index) which fall to the group scan and must still match. Plus an
 //! opcode gate: the fast path uses SeekLE (MAX) / SeekGE (MIN), covering (no SeekRowid); declines don't.
+//! A NOCASE second term over its own NOCASE order seeks too, as stock SQLite 3.54.1 does (checked
+//! live; bd-5kdea modelled stock's lone min/max index choice, bd-2p6wk), and its NOCASE tie
+//! representative must be stock's.
 
 use fsqlite::Connection;
 use fsqlite_types::SqliteValue;
@@ -74,6 +77,17 @@ async fn seek_shape(conn: &Connection, sql: &str) -> (bool, bool, bool) {
     (le, ge, rowid)
 }
 
+/// True when stock SQLite's EXPLAIN of `sql` contains the given opcode name, live.
+fn stock_has_op(conn: &rusqlite::Connection, sql: &str, want: &str) -> bool {
+    let mut stmt = conn.prepare(&format!("EXPLAIN {sql}")).unwrap();
+    let ops = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>();
+    ops.iter().any(|op| op == want)
+}
+
 #[test]
 fn minmax_prefix_seek_matches_sqlite() {
     asupersync::test_utils::run_test(|| async {
@@ -125,6 +139,14 @@ fn minmax_prefix_seek_matches_sqlite() {
             f.execute(&stmt).await.unwrap();
             r.execute_batch(&stmt).unwrap();
         }
+        // Each group above is single-case in c (its case follows a's parity). Add upper-case twins
+        // of group a=5's NOCASE extremes ('k37', 'k05'), NULL in every other column, so the
+        // NOCASE MAX/MIN below must pick stock's tie among NOCASE-equal values.
+        for (id, c) in [(601, "K37"), (602, "K05")] {
+            let stmt = format!("INSERT INTO t VALUES ({id}, 5, NULL, NULL, NULL, '{c}', NULL, 5);");
+            f.execute(&stmt).await.unwrap();
+            r.execute_batch(&stmt).unwrap();
+        }
 
         let queries = [
             // INT b: normal, NULL-mixed group (a=3), all-NULL group (a=8), absent groups, boundaries.
@@ -140,10 +162,12 @@ fn minmax_prefix_seek_matches_sqlite() {
             "SELECT MIN(b) FROM t WHERE a = 999",
             "SELECT MAX(b) FROM t WHERE a = -1",
             "SELECT MIN(b) FROM t WHERE a = -1",
-            // TEXT (BINARY) / REAL b. NOTE: NOCASE `b` (column c) is intentionally NOT byte-exact-checked:
-            // the lever declines a non-BINARY collation (its index tie representative may differ from the
-            // scan's), verified by the opcode gate below; the group-scan fallback's NOCASE tie choice is
-            // out of scope for this lever.
+            // TEXT (BINARY) / REAL / NOCASE b. Stock seeks the NOCASE column's block end too, so the
+            // tie representative among NOCASE-equal values ('k37'/'K37', 'k05'/'K05') must be stock's.
+            "SELECT MAX(c) FROM t WHERE a = 5",
+            "SELECT MIN(c) FROM t WHERE a = 5",
+            "SELECT MAX(c) FROM t WHERE a = 4",
+            "SELECT MIN(c) FROM t WHERE a = 4",
             "SELECT MAX(w) FROM t WHERE a = 5",
             "SELECT MIN(w) FROM t WHERE a = 5",
             "SELECT MAX(x) FROM t WHERE a = 5",
@@ -186,8 +210,12 @@ fn minmax_prefix_seek_matches_sqlite() {
             "MAX(d) WHERE a=? (DESC second term) must decline the SeekLE prefix seek"
         );
         assert!(
-            !seek_shape(&f, "SELECT MAX(c) FROM t WHERE a = 5").await.0,
-            "MAX(c) WHERE a=? (NOCASE second term) must decline the SeekLE prefix seek"
+            stock_has_op(&r, "SELECT MAX(c) FROM t WHERE a = 5", "SeekLE"),
+            "stock seeks the NOCASE second term's a=? block end (SeekLE) for MAX(c)"
+        );
+        assert!(
+            seek_shape(&f, "SELECT MAX(c) FROM t WHERE a = 5").await.0,
+            "MAX(c) WHERE a=? (NOCASE second term, NOCASE order) must SeekLE the prefix, as stock does"
         );
         assert!(
             seek_shape(&f, "SELECT MAX(b) FROM t WHERE e = 5").await.2,

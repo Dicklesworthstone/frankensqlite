@@ -1,7 +1,10 @@
 //! bd-minmax-redundant-not-null: `SELECT MIN(col)/MAX(col) [, ...] FROM t WHERE col IS NOT NULL` takes
 //! the same index-seek fast path as the no-WHERE form (the filter is redundant — MIN/MAX ignore NULLs).
 //! Byte-identical to C SQLite; declines when the filter is on a different column, is IS NULL, or the
-//! aggregates aren't all MIN/MAX over that column.
+//! aggregates aren't all MIN/MAX over that column. A filter on a different column is not redundant,
+//! but stock SQLite 3.54.1 still reads `MAX(v)` from the `v` index end (`Last`), testing the filter
+//! row by row, and so does frank (checked live; bd-5kdea modelled stock's lone min/max index
+//! choice, bd-2p6wk).
 use fsqlite::Connection;
 use fsqlite_types::SqliteValue;
 fn render(v: &SqliteValue) -> String {
@@ -47,6 +50,16 @@ async fn has_op(c: &Connection, s: &str, w: &str) -> bool {
         .unwrap()
         .iter()
         .any(|r| matches!(r.values().get(1), Some(SqliteValue::Text(op)) if op.to_string() == w))
+}
+/// The same opcode check on stock SQLite's EXPLAIN, live.
+fn stock_has_op(c: &rusqlite::Connection, s: &str, w: &str) -> bool {
+    let mut stmt = c.prepare(&format!("EXPLAIN {s}")).unwrap();
+    let ops = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>();
+    ops.iter().any(|op| op == w)
 }
 /// Byte-exact comparison of one query across frank and C SQLite.
 async fn cmp(f: &Connection, r: &rusqlite::Connection, s: &str) {
@@ -107,14 +120,20 @@ fn minmax_not_null_matches_sqlite() {
             r.execute_batch(&s).unwrap();
         }
         cmp(&f, &r, "SELECT MIN(v), MAX(v) FROM n WHERE v IS NOT NULL").await;
-        // Opcode gate: MAX(v) WHERE v IS NOT NULL uses the index seek (Last); different-column filter does not.
+        // Opcode gate: MAX(v) WHERE v IS NOT NULL uses the index seek (Last). A different-column
+        // filter is tested row by row on a walk from the same index end, as stock does.
         assert!(
             has_op(&f, "SELECT MAX(v) FROM t WHERE v IS NOT NULL", "Last").await,
             "MAX(v) WHERE v IS NOT NULL must use the index-end seek (Last)"
         );
         assert!(
-            !has_op(&f, "SELECT MAX(v) FROM t WHERE w IS NOT NULL", "Last").await,
-            "MAX(v) WHERE w IS NOT NULL (different column) must decline"
+            stock_has_op(&r, "SELECT MAX(v) FROM t WHERE w IS NOT NULL", "Last"),
+            "stock walks the v index from its end (Last) for MAX(v) WHERE w IS NOT NULL"
+        );
+        assert!(
+            has_op(&f, "SELECT MAX(v) FROM t WHERE w IS NOT NULL", "Last").await,
+            "MAX(v) WHERE w IS NOT NULL (different column) must walk the v index from its end \
+             (Last), as stock does"
         );
     });
 }
