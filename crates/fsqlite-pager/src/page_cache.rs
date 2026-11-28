@@ -2510,7 +2510,11 @@ impl FastPageArray {
     ///
     /// The cursor advances past every successful victim so a saturated
     /// sequential scan does not repeatedly walk the sparse-array prefix.
-    fn take_any_clean_from_pool(&mut self, pool: &PageBufPool) -> Option<(PageNumber, PageBuf)> {
+    fn take_any_clean_from_pool(
+        &mut self,
+        pool: &PageBufPool,
+        eligible: impl Fn(PageNumber) -> bool,
+    ) -> Option<(PageNumber, PageBuf)> {
         if self.count == 0 || self.pages.is_empty() {
             self.next_eviction_scan_start = 0;
             return None;
@@ -2520,14 +2524,18 @@ impl FastPageArray {
         let start = self.next_eviction_scan_start.min(len);
         // Resident slots of `start..len`, then of `0..start`.
         let pages = &self.pages;
-        let idx = pages
+        let (idx, page_no) = pages
             .occupied_from(start)
             .take_while(|&idx| idx < len)
             .chain(pages.occupied_from(0).take_while(|&idx| idx < start))
-            .find(|&idx| {
-                pages
-                    .get(idx)
-                    .is_some_and(|entry| !entry.is_dirty() && entry.buf.returns_to_pool(pool))
+            .find_map(|idx| {
+                let entry = pages.get(idx)?;
+                if entry.is_dirty() || !entry.buf.returns_to_pool(pool) {
+                    return None;
+                }
+                let raw = u32::try_from(idx + 1).expect("resident fast-array index fits u32");
+                let page_no = PageNumber::new(raw).expect("valid resident page number");
+                eligible(page_no).then_some((idx, page_no))
             })?;
 
         let entry = self
@@ -2541,10 +2549,6 @@ impl FastPageArray {
             idx + 1
         };
         self.evictions = self.evictions.saturating_add(1);
-        let raw_page_no =
-            u32::try_from(idx + 1).expect("resident fast-array index must fit in a page number");
-        let page_no = PageNumber::new(raw_page_no)
-            .expect("resident fast-array index must be a valid page number");
         Some((page_no, entry.buf))
     }
 
@@ -2699,7 +2703,7 @@ pub mod fast_page_array_ab {
             &mut self,
             pool: &PageBufPool,
         ) -> Option<(PageNumber, PageBuf)> {
-            self.0.take_any_clean_from_pool(pool)
+            self.0.take_any_clean_from_pool(pool, |_| true)
         }
 
         fn clear(&mut self) -> usize {
@@ -3001,7 +3005,7 @@ pub mod fast_page_array_ab {
             &mut self,
             pool: &PageBufPool,
         ) -> Option<(PageNumber, PageBuf)> {
-            Self::take_any_clean_from_pool(self, pool)
+            Self::take_any_clean_from_pool(self, pool, |_| true)
         }
 
         fn clear(&mut self) -> usize {
@@ -3811,9 +3815,11 @@ impl PageCacheShard {
         &mut self,
         pool: &PageBufPool,
         flat_slots: &FlatPageSlots,
+        eligible: impl Fn(PageNumber) -> bool,
     ) -> Option<(PageNumber, PageBuf)> {
         let page_no = self.pages.iter().find_map(|(&page_no, entry)| {
-            (!entry.is_dirty()
+            (eligible(page_no)
+                && !entry.is_dirty()
                 && entry.buf.returns_to_pool(pool)
                 && !flat_slots.contains_stable(page_no))
             .then_some(page_no)
@@ -4264,9 +4270,9 @@ impl ShardedPageCache {
     /// Low-level constructors leave this target unbounded; SQL connection
     /// bootstrap explicitly applies its default after opening the pager.
     ///
-    /// Clean pages are reclaimed immediately when no miss flight is active.
-    /// Dirty pages are preserved, and trimming is retried after publication,
-    /// successful writeback, and read-flight completion or cancellation.
+    /// Clean pool-backed pages can be reclaimed during a read of another page.
+    /// Dirty pages and pages with outstanding miss reads are retained. Trimming
+    /// runs again after publication, writeback, or a read completing or cancelling.
     /// A zero target allows transient reads and retains no eligible pages.
     pub fn set_cache_page_budget(&self, page_budget: usize) {
         // Rebuild only the existing policy's bounded history. This is a cold
@@ -4336,15 +4342,6 @@ impl ShardedPageCache {
         if self.budget_resident_pages() <= budget {
             return;
         }
-        // A flight may have read stale VFS bytes while a writer publishes a
-        // newer cache image. Keep that image resident until the flight has
-        // resolved its callback (GH #197), including for a zero target. The
-        // existing flight-registration lock closes the registration/eviction
-        // race. It is never held across I/O or a user callback.
-        let flights = self.in_flight_reads.lock();
-        if !flights.is_empty() {
-            return;
-        }
         let excess = self
             .budget_resident_pages()
             .saturating_sub(self.cache_page_budget());
@@ -4358,7 +4355,6 @@ impl ShardedPageCache {
                 break;
             }
         }
-        drop(flights);
     }
 
     /// Set the eviction policy used by [`Self::evict_any`].
@@ -5217,13 +5213,19 @@ impl ShardedPageCache {
 
     /// Walk the flat tier's occupied slots from its persistent eviction
     /// cursor and atomically reclaim the first eligible buffer.
-    fn take_clean_buffer_from_flat_slots(&self) -> Option<(PageNumber, PageBuf)> {
+    fn take_clean_buffer_from_flat_slots(
+        &self,
+        eligible: impl Fn(PageNumber) -> bool,
+    ) -> Option<(PageNumber, PageBuf)> {
         let start = self
             .flat_slots
             .eviction_cursor
             .fetch_add(1, Ordering::Relaxed);
         self.flat_slots
             .find_map_occupied_from(start, |idx, page_no| {
+                if !eligible(page_no) {
+                    return None;
+                }
                 let buffer = self.take_clean_buffer_at(page_no, Some(idx))?;
                 self.flat_slots
                     .eviction_cursor
@@ -5243,7 +5245,10 @@ impl ShardedPageCache {
 
     /// Probe overflow shards in round-robin order and reclaim the first
     /// eligible clean buffer without allocating a cache-wide snapshot.
-    fn take_clean_buffer_from_overflow(&self) -> Option<(PageNumber, PageBuf)> {
+    fn take_clean_buffer_from_overflow(
+        &self,
+        eligible: impl Fn(PageNumber) -> bool,
+    ) -> Option<(PageNumber, PageBuf)> {
         let start = self
             .overflow_clean_probe_cursor
             .fetch_add(1, Ordering::Relaxed)
@@ -5251,7 +5256,7 @@ impl ShardedPageCache {
         for offset in 0..self.shards.len() {
             let idx = start.wrapping_add(offset) & self.shard_mask;
             let mut shard = self.shards[idx].lock();
-            let reclaimed = shard.take_any_clean_from_pool(&self.pool, &self.flat_slots);
+            let reclaimed = shard.take_any_clean_from_pool(&self.pool, &self.flat_slots, &eligible);
             drop(shard);
             if let Some((page_no, buffer)) = reclaimed {
                 self.forget_eviction_page(page_no);
@@ -5277,10 +5282,26 @@ impl ShardedPageCache {
     /// walk; explicit [`Self::evict_any`] calls continue to honor the
     /// configured policy.
     fn take_clean_buffer_entry(&self) -> Option<(PageNumber, PageBuf)> {
+        // Hold the registration lock through selection and removal of one
+        // victim. A VFS read may already have copied stale bytes while a
+        // writer installs newer clean bytes in the cache (GH #197). Only
+        // that page is pinned until its read completes or is cancelled.
+        let flights = self.in_flight_reads.lock();
+        if flights.is_empty() {
+            self.take_clean_buffer_if(|_| true)
+        } else {
+            self.take_clean_buffer_if(|page_no| !flights.contains_key(&page_no))
+        }
+    }
+
+    fn take_clean_buffer_if(
+        &self,
+        eligible: impl Fn(PageNumber) -> bool,
+    ) -> Option<(PageNumber, PageBuf)> {
         if self.use_fast_path.load(Ordering::Relaxed)
             && let Some(ref fast) = self.fast_array
         {
-            let reclaimed = fast.lock().take_any_clean_from_pool(&self.pool);
+            let reclaimed = fast.lock().take_any_clean_from_pool(&self.pool, &eligible);
             if let Some((page_no, buffer)) = reclaimed {
                 self.remove_overflow_duplicate(page_no);
                 self.forget_eviction_page(page_no);
@@ -5289,8 +5310,8 @@ impl ShardedPageCache {
             return None;
         }
 
-        self.take_clean_buffer_from_flat_slots()
-            .or_else(|| self.take_clean_buffer_from_overflow())
+        self.take_clean_buffer_from_flat_slots(&eligible)
+            .or_else(|| self.take_clean_buffer_from_overflow(eligible))
     }
 
     pub(crate) fn take_clean_buffer(&self) -> Option<PageBuf> {
@@ -6294,12 +6315,7 @@ mod tests {
     enum ControlledReadMode {
         Delayed,
         FirstPendingThenReady,
-        PublishReplacement {
-            cache: Arc<ShardedPageCache>,
-            page_no: PageNumber,
-            replacement_byte: u8,
-            dirty: bool,
-        },
+        AfterFirstRead(Box<dyn Fn() + Send + Sync>),
     }
 
     struct ControlledReadFile {
@@ -6332,15 +6348,24 @@ mod tests {
             replacement_byte: u8,
             dirty: bool,
         ) -> Self {
+            Self::after_first_read(bytes, move || {
+                if dirty {
+                    cache
+                        .insert_fresh(page_no, |bytes| bytes.fill(replacement_byte))
+                        .expect("install controlled dirty replacement");
+                } else {
+                    let mut replacement = cache.pool().acquire().expect("clean replacement");
+                    replacement.as_mut_slice().fill(replacement_byte);
+                    cache.insert_buffer(page_no, replacement);
+                }
+            })
+        }
+
+        fn after_first_read(bytes: Vec<u8>, action: impl Fn() + Send + Sync + 'static) -> Self {
             Self {
                 bytes: bytes.into(),
                 read_calls: AtomicUsize::new(0),
-                mode: ControlledReadMode::PublishReplacement {
-                    cache,
-                    page_no,
-                    replacement_byte,
-                    dirty,
-                },
+                mode: ControlledReadMode::AfterFirstRead(Box::new(action)),
             }
         }
 
@@ -6377,7 +6402,7 @@ mod tests {
                     std::future::pending::<()>().await;
                 }
                 ControlledReadMode::FirstPendingThenReady
-                | ControlledReadMode::PublishReplacement { .. } => {}
+                | ControlledReadMode::AfterFirstRead(_) => {}
             }
 
             let offset = usize::try_from(offset).map_err(|_| {
@@ -6391,25 +6416,9 @@ mod tests {
             buf[copied..].fill(0);
 
             if read_index == 0
-                && let ControlledReadMode::PublishReplacement {
-                    cache,
-                    page_no,
-                    replacement_byte,
-                    dirty,
-                } = &self.mode
+                && let ControlledReadMode::AfterFirstRead(action) = &self.mode
             {
-                if *dirty {
-                    cache
-                        .insert_fresh(*page_no, |bytes| bytes.fill(*replacement_byte))
-                        .expect("install controlled dirty replacement");
-                } else {
-                    let mut replacement = cache
-                        .pool()
-                        .acquire()
-                        .expect("acquire controlled clean replacement");
-                    replacement.as_mut_slice().fill(*replacement_byte);
-                    cache.insert_buffer(*page_no, replacement);
-                }
+                action();
             }
             Ok(copied)
         }
@@ -8341,6 +8350,65 @@ mod tests {
     }
 
     #[test]
+    fn clean_reclaim_keeps_a_newer_image_until_the_read_finishes_in_every_tier() {
+        run_async_test(|| async {
+            for (fast, overflow) in [(true, false), (false, false), (false, true)] {
+                let mut cache = ShardedPageCache::with_pool_and_shards_and_flat_capacity(
+                    PageBufPool::new(PageSize::DEFAULT, 64),
+                    PageSize::DEFAULT,
+                    4,
+                    64,
+                );
+                if fast {
+                    cache.enable_fast_path();
+                }
+                if overflow {
+                    // Fill page one's probe chain with dirty pages: its new
+                    // image and the second clean candidate must use overflow.
+                    let bucket = cache.flat_slots.hash_pgno(1);
+                    for page in track_q_collision_pages(&cache.flat_slots, bucket, MAX_PROBE_LENGTH + 1)
+                        .into_iter().skip(1)
+                    {
+                        cache.insert_fresh(page, |bytes| bytes.fill(0xDD)).unwrap();
+                    }
+                }
+                let dirty = cache.budget_resident_pages();
+                let cache = Arc::new(cache);
+                let writing = Arc::clone(&cache);
+                let file = ControlledReadFile::after_first_read(
+                    vec![0x11; PageSize::DEFAULT.as_usize()],
+                    move || {
+                        let mut newer = writing.pool.acquire().unwrap();
+                        newer.as_mut_slice().fill(0xA9);
+                        writing.insert_buffer(PageNumber::ONE, newer);
+                        if overflow {
+                            assert!(writing.shards[writing.shard_index(PageNumber::ONE)]
+                                .lock().contains(PageNumber::ONE));
+                        }
+                        // The newer image is clean but cannot be given to a
+                        // writer as a spare buffer while this read is pending.
+                        assert!(!writing.evict_clean_any());
+
+                        let bucket = writing.flat_slots.hash_pgno(1);
+                        let spare = *track_q_collision_pages(&writing.flat_slots, bucket, MAX_PROBE_LENGTH + 2)
+                            .last().unwrap();
+                        writing.insert_buffer(spare, writing.pool.acquire().unwrap());
+                        assert!(writing.evict_clean_any());
+                        assert!(!writing.contains(spare));
+                        writing.set_cache_page_budget(dirty);
+                        assert_eq!(writing.budget_resident_pages(), dirty + 1);
+                    },
+                );
+                let cx = Cx::new();
+                let bytes = cache.read_page_copy(&cx, &file, PageNumber::ONE).await.unwrap();
+                assert!(bytes.iter().all(|&byte| byte == 0xA9));
+                assert_eq!(file.read_calls(), 1);
+                assert_eq!(cache.budget_resident_pages(), dirty);
+            }
+        });
+    }
+
+    #[test]
     fn cache_page_budget_cancelled_read_reclaims_and_hands_off_at_zero() {
         use std::future::Future;
         use std::task::{Context, Poll, Waker};
@@ -8355,12 +8423,12 @@ mod tests {
         let mut task_cx = Context::from_waker(Waker::noop());
         assert!(leader.as_mut().poll(&mut task_cx).is_pending());
         assert!(follower.as_mut().poll(&mut task_cx).is_pending());
-        cache.insert_buffer(PageNumber::new(2).unwrap(), cache.pool.acquire().unwrap());
-        assert_eq!(
-            cache.budget_resident_pages(),
-            1,
-            "active flight defers trimming"
-        );
+        // More admissions than the entire buffer pool while page 1's I/O is
+        // suspended. Its flight cannot pin any of these unrelated pages.
+        for raw in 2..=128 {
+            cache.insert_buffer(PageNumber::new(raw).unwrap(), cache.pool.acquire().unwrap());
+            assert_eq!(cache.budget_resident_pages(), 0, "page {raw} stayed pinned");
+        }
         drop(leader);
         assert_eq!(
             cache.budget_resident_pages(),
@@ -9787,7 +9855,7 @@ mod tests {
                     .iter()
                     .filter(|snapshot| snapshot.dirty)
                     .count();
-                let got = walked.take_clean_buffer_from_flat_slots();
+                let got = walked.take_clean_buffer_from_flat_slots(|_| true);
                 let want = linear_take(&reference);
                 assert_eq!(
                     got.as_ref().map(|(page, _)| *page),
