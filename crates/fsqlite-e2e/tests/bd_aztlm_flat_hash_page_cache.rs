@@ -38,14 +38,25 @@ struct WriterStats {
 }
 
 async fn observe_rollback(conn: &fsqlite::Connection, stats: &mut WriterStats) -> Option<String> {
-    match conn.execute("ROLLBACK;").await {
-        Ok(_) => None,
-        Err(err) if err.is_transient() => {
-            stats.transient_rollback_errors = stats.transient_rollback_errors.saturating_add(1);
-            None
+    for attempt in 0..=MAX_RETRIES_PER_TXN {
+        match conn.execute("ROLLBACK;").await {
+            Ok(_) => return None,
+            Err(err) if err.is_transient() => {
+                stats.transient_rollback_errors = stats.transient_rollback_errors.saturating_add(1);
+                // A peer can hold the recovery fence while ROLLBACK refreshes
+                // the pager after releasing the transaction's locks.
+                if matches!(err, fsqlite::FrankenError::BusyRecovery) && !conn.in_transaction() {
+                    return None;
+                }
+                if !conn.in_transaction() || attempt == MAX_RETRIES_PER_TXN {
+                    return Some(err.to_string());
+                }
+                thread::sleep(Duration::from_millis(RETRY_SLEEP_MS));
+            }
+            Err(err) => return Some(err.to_string()),
         }
-        Err(err) => Some(err.to_string()),
     }
+    unreachable!("the final rollback attempt returns")
 }
 
 fn emit_track_q_e2e_log(test_name: &str, phase: &str, payload: serde_json::Value) {
@@ -364,8 +375,13 @@ fn bd_aztlm_flat_hash_four_concurrent_writers_no_data_loss() {
                                     Err(err) if err.is_transient() => {
                                         retries_this_row += 1;
                                         stats.retries = stats.retries.saturating_add(1);
-                                        if let Some(rollback_err) =
-                                            observe_rollback(&conn, &mut stats).await
+                                        // A refused snapshot can already have ended its
+                                        // transaction. Plain BUSY still requires ROLLBACK.
+                                        let already_ended = matches!(
+                                            err, fsqlite::FrankenError::BusySnapshot { .. }
+                                        ) && !conn.in_transaction();
+                                        if !already_ended
+                                            && let Some(rollback_err) = observe_rollback(&conn, &mut stats).await
                                         {
                                             return Err(format!(
                                                 "writer={writer_id} round={round}: transient COMMIT error `{err}` was followed by non-transient ROLLBACK error `{rollback_err}`"
