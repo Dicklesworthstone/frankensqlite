@@ -1196,17 +1196,21 @@ impl VfsFile for MemoryFile {
 
     fn truncate(&mut self, _cx: &Cx, size: u64) -> Result<()> {
         self.ensure_writable()?;
-        let size = u64_to_usize(size, "truncate size")?;
+        let new_len = u64_to_usize(size, "truncate size")?;
         let mut inner = self.vfs.lock().map_err(|_| lock_err())?;
         let mut storage = self.storage.lock().map_err(|_| lock_err())?;
         let old_len = storage.data.len();
         let old_reserved = storage.data.capacity();
-        // SQLite xTruncate semantics: only shrink, never extend.
-        if size < storage.data.len() {
-            storage.data.truncate(size);
+        if new_len > old_len {
+            // Grow to the requested EOF through the same fallible, budgeted
+            // zero-fill path as a write beyond the end of the file.
+            return Self::write_into_storage(&mut inner, &mut storage, &[0], size - 1);
+        }
+        if new_len < old_len {
+            storage.data.truncate(new_len);
 
             // Opportunistically shrink allocation if we've truncated significantly.
-            if storage.data.capacity() > 1024 && size < storage.data.capacity() / 2 {
+            if storage.data.capacity() > 1024 && new_len < storage.data.capacity() / 2 {
                 storage.data.shrink_to_fit();
             }
         }
@@ -2863,16 +2867,27 @@ mod tests {
     }
 
     #[test]
-    fn truncate_beyond_size_is_noop() {
-        // Vec::truncate with a length larger than current is a no-op.
+    fn truncate_growth_zero_fills_and_respects_capacity() {
         let cx = Cx::new();
-        let vfs = make_vfs();
+        let vfs = MemoryVfs::new_with_config(MemoryVfsConfig {
+            initial_reserve_bytes: 0,
+            growth_chunk_bytes: 1,
+            max_bytes: Some(8),
+        });
         let flags = VfsOpenFlags::MAIN_DB | VfsOpenFlags::CREATE | VfsOpenFlags::READWRITE;
         let (mut file, _) = vfs.open(&cx, Some(Path::new("tb.db")), flags).unwrap();
 
-        file.write(&cx, b"hi", 0).unwrap();
-        file.truncate(&cx, 100).unwrap();
-        assert_eq!(file.file_size(&cx).unwrap(), 2);
+        file.write(&cx, b"history", 0).unwrap();
+        file.truncate(&cx, 2).unwrap();
+        file.truncate(&cx, 7).unwrap();
+        let mut bytes = [0xff; 7];
+        assert_eq!(file.read(&cx, &mut bytes, 0).unwrap(), bytes.len());
+        assert_eq!(&bytes, b"hi\0\0\0\0\0");
+        let before = vfs.usage_snapshot().unwrap();
+        assert_eq!(before.file_bytes, 7);
+        assert!(matches!(file.truncate(&cx, 9), Err(FrankenError::OutOfMemory)));
+        assert_eq!(vfs.usage_snapshot().unwrap(), before);
+        assert_eq!(file.file_size(&cx).unwrap(), 7);
     }
 
     #[test]

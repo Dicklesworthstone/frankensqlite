@@ -22,8 +22,7 @@ use fsqlite_vfs::{SyncKind, VfsFile, VfsWriteCompletion};
 use tracing::{debug, info};
 
 use crate::checkpoint::{
-    CheckpointMode, CheckpointPlan, CheckpointPostAction, CheckpointProgress, CheckpointState,
-    plan_checkpoint,
+    CheckpointMode, CheckpointPlan, CheckpointPostAction, CheckpointState, plan_checkpoint,
 };
 use crate::checksum::{
     WAL_FRAME_HEADER_SIZE, WalFrameHeader, WalHeader, WalSalts, Xxh3Checksum128,
@@ -314,8 +313,14 @@ pub async fn execute_checkpoint<F: VfsFile>(
         wal.durable_sync(cx, SyncKind::FullDurable)?;
 
         // Pass 2: Bind each sorted write to the bytes validated in pass 1.
+        // A complete checkpoint installs the final commit's database extent.
+        // Writing a discarded page first can exhaust the target's capacity even
+        // when the final database fits. A reader-limited pass keeps its full
+        // validated window until a complete checkpoint can truncate the file.
+        let final_db_size = last_db_size.filter(|_| plan.completes_checkpoint());
         let mut sorted_pages = latest_frames
             .into_iter()
+            .filter(|(page, _)| final_db_size.is_none_or(|size| page.get() <= size))
             .map(|(page, (frame_index, source_checksum))| {
                 source_checksum
                     .map(|source_checksum| CheckpointPageExpectation {
@@ -375,15 +380,9 @@ pub async fn execute_checkpoint<F: VfsFile>(
 
         // If the checkpoint completed fully, truncate the database to the last
         // committed size.
-        if matches!(plan.progress, CheckpointProgress::Complete)
-            && let Some(db_size) = last_db_size
-        {
+        if let Some(db_size) = final_db_size {
             target.truncate_db(cx, db_size).await?;
             target.sync_db(cx).await?;
-            // Earlier commits may have written pages beyond the final size.
-            // After durable truncation those pages are intentionally absent;
-            // only the surviving database extent can be read back for reset.
-            expected_pages.retain(|expected| expected.page.get() <= db_size);
         }
     }
 
@@ -1796,7 +1795,12 @@ mod tests {
 
     #[test]
     fn test_checkpoint_shrink_verifies_only_surviving_pages_before_reset() {
-        for mode in [CheckpointMode::Restart, CheckpointMode::Truncate] {
+        for mode in [
+            CheckpointMode::Passive,
+            CheckpointMode::Full,
+            CheckpointMode::Restart,
+            CheckpointMode::Truncate,
+        ] {
             let cx = test_cx();
             let vfs = MemoryVfs::new();
             let file = open_wal_file(&vfs, &cx);
@@ -1806,7 +1810,14 @@ mod tests {
             let final_page = sample_page(1);
             wal.append_frame(&cx, 1, &final_page, 2)
                 .expect("newer shrinking commit");
-            let mut target = ReadbackTarget::new(&vfs, &cx);
+            // The main database can hold the committed image but cannot hold
+            // page 4, which belonged to an earlier snapshot.
+            let target_vfs = MemoryVfs::new_with_config(fsqlite_vfs::MemoryVfsConfig {
+                initial_reserve_bytes: 0,
+                growth_chunk_bytes: final_page.len(),
+                max_bytes: Some(2 * final_page.len()),
+            });
+            let mut target = ReadbackTarget::new(&target_vfs, &cx);
             let state = CheckpointState {
                 total_frames: 2,
                 backfilled_frames: 0,
@@ -1817,7 +1828,7 @@ mod tests {
             assert_eq!(result.db_size_pages, Some(2));
             assert_eq!(result.frames_backfilled, 2);
             assert_eq!(target.truncate_to, Some(2));
-            assert_eq!(target.written_pages.len(), 2);
+            assert_eq!(target.written_pages, vec![PageNumber::ONE]);
             assert_eq!(
                 target.read_pages,
                 vec![PageNumber::ONE],
@@ -1839,10 +1850,12 @@ mod tests {
                 .read(&cx, &mut observed, 0)
                 .expect("surviving page");
             assert_eq!(observed, final_page);
-            assert!(result.wal_was_reset);
-            assert_eq!(wal.frame_count(), 0);
-            assert_eq!(wal.header().checkpoint_seq, 1);
-            assert_eq!((target.gate_acquired, target.gate_released), (1, 1));
+            let reset = matches!(mode, CheckpointMode::Restart | CheckpointMode::Truncate);
+            assert_eq!(result.wal_was_reset, reset);
+            assert_eq!(wal.frame_count(), if reset { 0 } else { 2 });
+            assert_eq!(wal.header().checkpoint_seq, u32::from(reset));
+            assert_eq!(target.gate_acquired, u32::from(reset));
+            assert_eq!(target.gate_released, u32::from(reset));
         }
     }
 
