@@ -39,6 +39,7 @@ use super::{
     ReplicationEnvelope, SqlChangesetApplyReport, StreamApplyError, begin, blob, checkpoint,
     protocol, rollback, row_text,
 };
+use crate::compat::changeset::GeneratedColumns;
 use crate::compat::changeset_stream::verified::ChangesetFrame;
 use crate::compat::changeset_stream::{ChangesetStreamLimits, ChangesetStreamReader};
 use crate::{Connection, FrankenError, Row, SqliteValue};
@@ -410,6 +411,19 @@ pub async fn record(
     body: &[u8],
     limits: OutboxLimits,
 ) -> Result<OutboxCommit> {
+    record_with_generated_columns(conn, cx, previous, body, limits, GeneratedColumns::Reject).await
+}
+
+/// Record a local ordered message using the source's generated-column policy.
+/// Writable rows, their generated constraints and the queued message commit together.
+pub async fn record_with_generated_columns(
+    conn: &mut Connection,
+    cx: &Cx,
+    previous: ReplicaCheckpoint,
+    body: &[u8],
+    limits: OutboxLimits,
+    generated_columns: GeneratedColumns,
+) -> Result<OutboxCommit> {
     checkpoint(cx)?;
     let byte_len = u64::try_from(body.len()).map_err(|_| FrankenError::TooBig)?;
     if byte_len > limits.input.max_input_bytes {
@@ -445,7 +459,7 @@ pub async fn record(
         let first = reader.next(cx).await.map_err(StreamApplyError::from)?;
         let report = match first {
             Some(first) => super::apply_rows(conn, cx, &mut reader, first,
-                &mut |_| super::ConflictAction::Abort, Some(STREAM_TABLE)).await?,
+                &mut |_| super::ConflictAction::Abort, Some(STREAM_TABLE), generated_columns).await?,
             None => SqlChangesetApplyReport::default(),
         };
         drop(reader);
@@ -705,6 +719,54 @@ mod tests {
             sequence: commit.envelope.sequence(),
             tip: commit.envelope.id(),
         }
+    }
+
+    #[test]
+    fn generated_constraint_failure_rolls_back_source_rows_and_outbox_position() {
+        asupersync::test_utils::run_test(|| async {
+            let cx = Cx::new();
+            let mut source = Connection::open(":memory:").await.unwrap();
+            source.execute(
+                "CREATE TABLE t(chars INT AS (length(v)) STORED CHECK(chars <= 3), \
+                 id INTEGER PRIMARY KEY, v TEXT)",
+            )
+            .await
+            .unwrap();
+            let start = initialize(&mut source, &cx, baseline()).await.unwrap();
+            let rejected = wire(&[(1, "ok"), (2, "too long")]);
+            let result = record_with_generated_columns(
+                &mut source,
+                &cx,
+                baseline(),
+                &rejected,
+                OutboxLimits::default(),
+                GeneratedColumns::Recompute,
+            )
+            .await;
+            assert!(result.is_err());
+            assert_eq!(count(&source, "t").await, 0);
+            assert_eq!(state(&mut source, &cx, baseline().stream_id).await.unwrap(), start);
+
+            let accepted = wire(&[(2, "two")]);
+            let committed = record_with_generated_columns(
+                &mut source,
+                &cx,
+                baseline(),
+                &accepted,
+                OutboxLimits::default(),
+                GeneratedColumns::Recompute,
+            )
+            .await
+            .unwrap();
+            let row = source.query_row("SELECT chars FROM t WHERE id=2").await.unwrap();
+            assert_eq!(row.get(0), Some(&SqliteValue::Integer(3)));
+            let pending = next_pending(&mut source, &cx, baseline().stream_id, 1 << 20)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(pending.envelope(), &committed.envelope);
+            assert_eq!(pending.body(), accepted.as_slice());
+        });
     }
 
     #[test]

@@ -22,7 +22,7 @@ use fsqlite_ast::Statement;
 use fsqlite_parser::Parser;
 use fsqlite_types::{PayloadHash, cx::Cx};
 
-use super::{ApplyTransaction, ConflictAction, StreamApplyError, apply_rows};
+use super::{ApplyTransaction, ConflictAction, StreamApplyError, StreamApplyOptions, apply_rows};
 use crate::compat::changeset::SqlChangesetApplyReport;
 use crate::compat::changeset_stream::verified::{
     ChangesetFrame, MAX_CHANGESET_FRAME_CHUNKS, VerifiedChangesetReader,
@@ -553,8 +553,22 @@ pub async fn apply<R: AsyncRead + Unpin>(
     input: &mut R,
     message: &ReplicationEnvelope,
     expected_id: PayloadHash,
-    mut limits: ChangesetStreamLimits,
+    limits: ChangesetStreamLimits,
 ) -> Result<ReplicaApplyReceipt, ReplicaApplyError> {
+    apply_with_options(conn, cx, input, message, expected_id, limits.into()).await
+}
+
+/// Apply an ordered message with the receiver's local schema policy. Writable
+/// rows and the verified sequence cursor share the same commit.
+pub async fn apply_with_options<R: AsyncRead + Unpin>(
+    conn: &mut Connection,
+    cx: &Cx,
+    input: &mut R,
+    message: &ReplicationEnvelope,
+    expected_id: PayloadHash,
+    options: StreamApplyOptions,
+) -> Result<ReplicaApplyReceipt, ReplicaApplyError> {
+    let mut limits = options.limits;
     checkpoint(cx)?;
     if message.id() != expected_id {
         return Err(protocol("ordered changeset envelope identity mismatch"));
@@ -587,6 +601,7 @@ pub async fn apply<R: AsyncRead + Unpin>(
                         first,
                         &mut |_| ConflictAction::Abort,
                         Some(CURSOR_TABLE),
+                        options.generated_columns,
                     )
                     .await?
                 }
@@ -801,6 +816,77 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn ordered_generated_columns_commit_with_the_cursor_and_roll_back_a_late_constraint() {
+        use crate::compat::changeset::GeneratedColumns;
+
+        asupersync::test_utils::run_test(|| async {
+            let mut conn = Connection::open(":memory:").await.unwrap();
+            conn.execute(
+                "CREATE TABLE t(chars INT AS (length(v)) STORED CHECK(chars <= 3), \
+                 id INTEGER PRIMARY KEY, v TEXT)",
+            )
+            .await
+            .unwrap();
+            let cx = Cx::new();
+            initialize(&mut conn, &cx, baseline()).await.unwrap();
+            let options = StreamApplyOptions {
+                generated_columns: GeneratedColumns::Recompute,
+                ..StreamApplyOptions::default()
+            };
+            let bytes = wire(vec![insert(1, "one")]);
+            let message = envelope(baseline(), &bytes);
+            let receipt = apply_with_options(
+                &mut conn,
+                &cx,
+                &mut Input::new(bytes.clone()),
+                &message,
+                message.id(),
+                options,
+            )
+            .await
+            .unwrap();
+            let row = conn
+                .query_row("SELECT chars FROM t WHERE id=1")
+                .await
+                .unwrap();
+            assert_eq!(row.get(0), Some(&SqliteValue::Integer(3)));
+            let retry = apply_with_options(
+                &mut conn,
+                &cx,
+                &mut Input::new(bytes),
+                &message,
+                message.id(),
+                options,
+            )
+            .await
+            .unwrap();
+            assert_eq!(retry.disposition, ReplicaDisposition::AlreadyApplied);
+
+            let second = wire(vec![insert(2, "two"), insert(3, "long")]);
+            let message = envelope(receipt.checkpoint, &second);
+            assert!(
+                apply_with_options(
+                    &mut conn,
+                    &cx,
+                    &mut Input::new(second),
+                    &message,
+                    message.id(),
+                    options,
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(count(&conn, "t").await, 1);
+            assert_eq!(
+                current_checkpoint(&mut conn, &cx, message.stream_id())
+                    .await
+                    .unwrap(),
+                Some(receipt.checkpoint)
+            );
+        });
     }
 
     #[test]

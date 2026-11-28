@@ -811,13 +811,29 @@ pub mod streaming {
     use fsqlite_types::cx::Cx;
 
     use super::{
-        ApplyTransaction, Changeset, ConflictAction, Connection, FrankenError, RowOutcome,
-        SqlChangesetApplyError, SqlChangesetApplyReport, SqlChangesetConflict, TableChangeset,
-        TablePlan, apply_row, validate,
+        ApplyTransaction, Changeset, ConflictAction, Connection, FrankenError, GeneratedColumns,
+        RowOutcome, SqlChangesetApplyError, SqlChangesetApplyReport, SqlChangesetConflict,
+        TableChangeset, TablePlan, apply_row, validate,
     };
     use crate::compat::changeset_stream::{
         ChangesetStreamError, ChangesetStreamLimits, ChangesetStreamReader, StreamedChange,
     };
+
+    /// Resource limits and the receiver's schema policy for one Session stream.
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct StreamApplyOptions {
+        pub limits: ChangesetStreamLimits,
+        pub generated_columns: GeneratedColumns,
+    }
+
+    impl From<ChangesetStreamLimits> for StreamApplyOptions {
+        fn from(limits: ChangesetStreamLimits) -> Self {
+            Self {
+                limits,
+                generated_columns: GeneratedColumns::Reject,
+            }
+        }
+    }
 
     /// Input failures are not row conflicts and cannot be omitted by a handler.
     /// A rollback error preserves both the original failure and cleanup failure.
@@ -938,7 +954,22 @@ pub mod streaming {
         R: AsyncRead + Unpin,
         F: FnMut(SqlChangesetConflict<'_>) -> ConflictAction,
     {
-        apply_checked(conn, cx, input, limits, None, |_| Ok(()), handler).await
+        apply_with_options(conn, cx, input, limits.into(), handler).await
+    }
+
+    /// Apply a stream with explicit resource, schema and conflict policies.
+    pub async fn apply_with_options<R, F>(
+        conn: &mut Connection,
+        cx: &Cx,
+        input: R,
+        options: StreamApplyOptions,
+        handler: F,
+    ) -> Result<SqlChangesetApplyReport, StreamApplyError>
+    where
+        R: AsyncRead + Unpin,
+        F: FnMut(SqlChangesetConflict<'_>) -> ConflictAction,
+    {
+        apply_checked(conn, cx, input, options, None, |_| Ok(()), handler).await
     }
 
     /// Apply an exact-length message only after its completion verifier accepts.
@@ -994,11 +1025,30 @@ pub mod streaming {
         V: FnOnce(&R) -> Result<(), String>,
         F: FnMut(SqlChangesetConflict<'_>) -> ConflictAction,
     {
+        apply_verified_with_options(conn, cx, input, limits.into(), expected_bytes, verify, handler)
+            .await
+    }
+
+    /// Apply an exact-length verified stream using the receiver's schema policy.
+    pub async fn apply_verified_with_options<R, V, F>(
+        conn: &mut Connection,
+        cx: &Cx,
+        input: R,
+        options: StreamApplyOptions,
+        expected_bytes: u64,
+        verify: V,
+        handler: F,
+    ) -> Result<SqlChangesetApplyReport, StreamApplyError>
+    where
+        R: AsyncRead + Unpin,
+        V: FnOnce(&R) -> Result<(), String>,
+        F: FnMut(SqlChangesetConflict<'_>) -> ConflictAction,
+    {
         apply_checked(
             conn,
             cx,
             input,
-            limits,
+            options,
             Some(expected_bytes),
             verify,
             handler,
@@ -1010,7 +1060,7 @@ pub mod streaming {
         conn: &mut Connection,
         cx: &Cx,
         mut input: R,
-        mut limits: ChangesetStreamLimits,
+        options: StreamApplyOptions,
         expected_bytes: Option<u64>,
         verify: V,
         mut handler: F,
@@ -1024,6 +1074,7 @@ pub mod streaming {
             return Err(FrankenError::NestedTransaction.into());
         }
         checkpoint(cx)?;
+        let mut limits = options.limits;
         if let Some(expected) = expected_bytes {
             if expected > limits.max_input_bytes {
                 return Err(ChangesetStreamError::Limit {
@@ -1050,7 +1101,16 @@ pub mod streaming {
         if let Err(error) = conn.begin_transaction().await {
             return Err(rollback(&mut transaction, error.into()).await);
         }
-        let result = apply_rows(conn, cx, &mut reader, first, &mut handler, None).await;
+        let result = apply_rows(
+            conn,
+            cx,
+            &mut reader,
+            first,
+            &mut handler,
+            None,
+            options.generated_columns,
+        )
+        .await;
         let report = match result {
             Ok(report) => report,
             Err(error) => return Err(rollback(&mut transaction, error).await),
@@ -1119,6 +1179,7 @@ pub mod streaming {
         first: StreamedChange,
         handler: &mut F,
         excluded_table: Option<&str>,
+        generated_columns: GeneratedColumns,
     ) -> Result<SqlChangesetApplyReport, StreamApplyError>
     where
         R: AsyncRead + Unpin,
@@ -1164,10 +1225,7 @@ pub mod streaming {
                 other => other,
             })?;
             if plan.is_none() {
-                plan = Some(
-                    TablePlan::load(conn, &single.tables[0], super::GeneratedColumns::Reject)
-                        .await?,
-                );
+                plan = Some(TablePlan::load(conn, &single.tables[0], generated_columns).await?);
             }
             let table_plan = plan.as_ref().ok_or_else(|| {
                 FrankenError::internal("streamed changeset lost its validated table plan")
