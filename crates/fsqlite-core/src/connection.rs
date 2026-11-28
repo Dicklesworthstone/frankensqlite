@@ -50268,6 +50268,28 @@ impl Connection {
                 .into_owned();
             return Ok(Cow::Owned(rewritten));
         }
+        // bd-5caej / bd-rzsg2: a grouped core's WHERE reads its result
+        // aliases, and stock's havingToWhere moves every top-level AND term of
+        // its HAVING that reads only GROUP BY terms and constants into WHERE
+        // before the aggregate loop, so a row such a term excludes never joins
+        // a group or steps an aggregate: `SELECT abs(x), sum(abs(x)) FROM e
+        // GROUP BY x HAVING x > -5` answers in stock and overflowed here on
+        // the excluded row. Every statement passes this stage, so codegen and
+        // the fallback executors both see the resolved names and moved terms.
+        // Placeholders are numbered first, so a moved `?` keeps the number its
+        // place in the text gave it.
+        if let Statement::Select(select) = statement
+            && self.select_has_grouped_core_rewrite(select)
+        {
+            let mut rewritten = canonicalize_select_placeholders(select)?;
+            if self.rewrite_grouped_cores(&mut rewritten) {
+                let rewritten = Statement::Select(rewritten);
+                let rewritten = Box::pin(self.rewrite_subquery_statement(&rewritten, params))
+                    .await?
+                    .into_owned();
+                return Ok(Cow::Owned(rewritten));
+            }
+        }
         let has_rewritable_subquery = statement_contains_rewritable_subquery(statement);
         if has_rewritable_subquery
             && let Statement::Select(select) = statement
@@ -50578,6 +50600,167 @@ impl Connection {
             }
             other => Ok(Cow::Borrowed(other)),
         }
+    }
+
+    /// bd-5caej / bd-rzsg2: whether a grouped core of `select` (its own, a
+    /// compound arm's, a FROM subquery's or a CTE body's) has a name that
+    /// [`Self::grouped_core_rewrite`] resolves or a HAVING term it moves.
+    fn select_has_grouped_core_rewrite(&self, select: &SelectStatement) -> bool {
+        let mut found = false;
+        visit_select_cores(select, &mut Vec::new(), &mut |core, ctes| {
+            found = found || self.grouped_core_rewrite(core, ctes).is_some();
+        });
+        found
+    }
+
+    /// bd-5caej / bd-rzsg2: apply [`Self::grouped_core_rewrite`] to every
+    /// grouped core of `select`. Returns whether any core changed.
+    fn rewrite_grouped_cores(&self, select: &mut SelectStatement) -> bool {
+        let mut rewrote = false;
+        visit_select_cores_mut(select, &mut Vec::new(), &mut |core, ctes| {
+            let Some(rewrite) = self.grouped_core_rewrite(core, ctes) else {
+                return;
+            };
+            let SelectCore::Select {
+                where_clause,
+                having,
+                ..
+            } = core
+            else {
+                return;
+            };
+            rewrote = true;
+            if let Some(resolved) = rewrite.where_clause {
+                *where_clause = Some(Box::new(resolved));
+            }
+            if rewrite.moved.is_empty() {
+                return;
+            }
+            let Some(having_expr) = having.take() else {
+                return;
+            };
+            let mut conjuncts = Vec::new();
+            split_owned_and_conjuncts(*having_expr, &mut conjuncts);
+            let mut moved = rewrite.moved.into_iter().peekable();
+            let mut kept = None;
+            for (index, conjunct) in conjuncts.into_iter().enumerate() {
+                match moved.next_if(|(moved_index, _)| *moved_index == index) {
+                    Some((_, term)) => {
+                        // A never-true constant (NULL) leaves WHERE without a
+                        // row, so stock never evaluates HAVING. It also stays
+                        // in HAVING, where the never-true fold of the rewrite
+                        // below drops a sibling subquery instead of running it
+                        // eagerly (bd-815xj).
+                        if and_operand_is_constant_never_true(&term) {
+                            kept = Some(and_conjunct(kept, conjunct));
+                        }
+                        *where_clause = Some(Box::new(and_conjunct(
+                            where_clause.take().map(|expr| *expr),
+                            term,
+                        )));
+                    }
+                    None => kept = Some(and_conjunct(kept, conjunct)),
+                }
+            }
+            *having = kept.map(Box::new);
+        });
+        rewrote
+    }
+
+    /// The name resolution stock performs on a grouped core before its
+    /// aggregate loop, which the grouped executors and the grouped codegen do
+    /// not repeat:
+    /// - bd-rzsg2: a WHERE name that no FROM column has reads the result
+    ///   column aliased so (`SELECT p AS x, q FROM s WHERE x > 5 GROUP BY q`
+    ///   failed with "no such column: x"); an alias of an aggregate or window
+    ///   call stays a name, so its misuse error is still raised;
+    /// - bd-5caej: havingToWhere. Each top-level AND term of HAVING for which
+    ///   sqlite3ExprIsConstantOrGroupBy holds (every column it reads is inside
+    ///   a GROUP BY term whose collation is BINARY; no aggregate, non-constant
+    ///   function or subquery) moves to the end of WHERE, in HAVING order,
+    ///   with the result aliases it names resolved, as stock resolves them
+    ///   before the move. The always-false `0` and `FALSE` stay.
+    ///
+    /// Only a core with GROUP BY whose FROM sources are all tables this
+    /// connection knows, joined without USING or NATURAL, is examined; `None`
+    /// when nothing changes.
+    fn grouped_core_rewrite(
+        &self,
+        core: &SelectCore,
+        ctes: &[String],
+    ) -> Option<GroupedCoreRewrite> {
+        let SelectCore::Select {
+            columns,
+            from: Some(from),
+            where_clause,
+            group_by,
+            having,
+            ..
+        } = core
+        else {
+            return None;
+        };
+        if group_by.is_empty() || (where_clause.is_none() && having.is_none()) {
+            return None;
+        }
+        let schema = self.schema.borrow();
+        let sources = having_push_sources(from, ctes, &schema)?;
+        let resolved_where = where_clause
+            .as_deref()
+            .and_then(|expr| substitute_result_aliases(expr, columns, &sources, false));
+        let moved = having.as_deref().map_or_else(Vec::new, |having| {
+            self.movable_having_terms(having, columns, group_by, &sources)
+        });
+        (resolved_where.is_some() || !moved.is_empty()).then_some(GroupedCoreRewrite {
+            where_clause: resolved_where,
+            moved,
+        })
+    }
+
+    /// bd-5caej: the top-level AND terms of `having` that stock's
+    /// havingToWhere moves into WHERE, as (index among the terms, the term as
+    /// WHERE reads it); see [`Self::grouped_core_rewrite`].
+    fn movable_having_terms(
+        &self,
+        having: &Expr,
+        columns: &[ResultColumn],
+        group_by: &[Expr],
+        sources: &[HavingPushSource<'_>],
+    ) -> Vec<(usize, Expr)> {
+        let keys: Vec<Expr> = group_by
+            .iter()
+            .filter_map(|term| {
+                let term = resolve_group_by_term_for_push(term, columns, sources)?;
+                (having_push_columns_resolve(&term, sources)
+                    && group_by_term_collation_is_binary(&term, sources))
+                .then(|| {
+                    strip_collate_wrappers(&canonical_having_push_expr(&term, sources)).clone()
+                })
+            })
+            .collect();
+        let function_registry = self.func_registry.borrow();
+        let mut conjuncts = Vec::new();
+        collect_and_conjuncts(having, &mut conjuncts);
+        conjuncts
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, conjunct)| {
+                let term = substitute_result_aliases(conjunct, columns, sources, true)
+                    .unwrap_or_else(|| conjunct.clone());
+                let always_false =
+                    matches!(term, Expr::Literal(Literal::Integer(0) | Literal::False, _));
+                // An aggregate is never constant; a registry scalar of the same
+                // name (max/min with one argument) must not make it look so.
+                (!always_false
+                    && !expr_contains_agg(&term)
+                    && expr_is_constant_or_group_by(
+                        &canonical_having_push_expr(&term, sources),
+                        &keys,
+                        function_registry.as_ref(),
+                    ))
+                .then_some((index, term))
+            })
+            .collect()
     }
 
     fn attached_target_update_requires_eager_in_subquery_rewrite(
@@ -64208,7 +64391,7 @@ impl Connection {
                 return Ok(());
             }
             let function_registry = self.func_registry.borrow();
-            if values_expr_is_query_constant(only, function_registry.as_ref()) {
+            if expr_is_constant_or_group_by(only, &[], function_registry.as_ref()) {
                 return Err(FrankenError::FunctionError("row value misused".to_owned()));
             }
         }
@@ -64238,7 +64421,7 @@ impl Connection {
             return Ok(());
         }
         let function_registry = self.func_registry.borrow();
-        if values_expr_is_query_constant(only, function_registry.as_ref()) {
+        if expr_is_constant_or_group_by(only, &[], function_registry.as_ref()) {
             return Err(FrankenError::FunctionError("row value misused".to_owned()));
         }
         Ok(())
@@ -158810,11 +158993,31 @@ fn eval_group_agg_join_expr(
             else_expr,
             ..
         } => {
+            // bd-5caej: stock finalizes every aggregate of the group before it
+            // evaluates a CASE, so an aggregate in a branch the CASE does not
+            // take still raises its error (a sum() overflow). The branches
+            // not taken step their aggregates once the taken one is known.
+            let step_untaken = |taken: Option<usize>| -> Result<()> {
+                for (index, (when_expr, then_expr)) in whens.iter().enumerate() {
+                    if taken.is_some_and(|taken| index > taken) {
+                        step_group_aggregate_calls(when_expr, group_rows, col_map)?;
+                    }
+                    if taken != Some(index) {
+                        step_group_aggregate_calls(then_expr, group_rows, col_map)?;
+                    }
+                }
+                match (taken, else_expr.as_deref()) {
+                    (Some(_), Some(else_e)) => {
+                        step_group_aggregate_calls(else_e, group_rows, col_map)
+                    }
+                    _ => Ok(()),
+                }
+            };
             let base = operand
                 .as_ref()
                 .map(|e| eval_group_agg_join_expr(e, group_rows, col_map))
                 .transpose()?;
-            for (when_expr, then_expr) in whens {
+            for (index, (when_expr, then_expr)) in whens.iter().enumerate() {
                 let when_val = eval_group_agg_join_expr(when_expr, group_rows, col_map)?;
                 let matches = if let (Some(operand_expr), Some(b)) =
                     (operand.as_deref(), base.as_ref())
@@ -158827,9 +159030,12 @@ fn eval_group_agg_join_expr(
                     is_sqlite_truthy(&when_val)
                 };
                 if matches {
-                    return eval_group_agg_join_expr(then_expr, group_rows, col_map);
+                    let value = eval_group_agg_join_expr(then_expr, group_rows, col_map)?;
+                    step_untaken(Some(index))?;
+                    return Ok(value);
                 }
             }
+            step_untaken(None)?;
             if let Some(else_e) = else_expr {
                 eval_group_agg_join_expr(else_e, group_rows, col_map)
             } else {
@@ -168143,8 +168349,28 @@ fn evaluate_having_value(
             ..
         } => {
             let eval = |e| evaluate_having_value(e, values, columns, group_rows, col_map);
+            // bd-5caej: stock finalizes every aggregate of the group before
+            // HAVING, so an aggregate in a branch the CASE does not take
+            // still raises its error; those branches step their aggregates
+            // once the taken one is known.
+            let step_untaken = |taken: Option<usize>| -> Result<()> {
+                for (index, (when_expr, then_expr)) in whens.iter().enumerate() {
+                    if taken.is_some_and(|taken| index > taken) {
+                        step_group_aggregate_calls(when_expr, group_rows, col_map)?;
+                    }
+                    if taken != Some(index) {
+                        step_group_aggregate_calls(then_expr, group_rows, col_map)?;
+                    }
+                }
+                match (taken, else_expr.as_deref()) {
+                    (Some(_), Some(else_e)) => {
+                        step_group_aggregate_calls(else_e, group_rows, col_map)
+                    }
+                    _ => Ok(()),
+                }
+            };
             let base = operand.as_deref().map(eval).transpose()?;
-            for (when_expr, then_expr) in whens {
+            for (index, (when_expr, then_expr)) in whens.iter().enumerate() {
                 let when_val = eval(when_expr)?;
                 let matches = if let (Some(operand_expr), Some(b)) =
                     (operand.as_deref(), base.as_ref())
@@ -168159,9 +168385,12 @@ fn evaluate_having_value(
                     is_sqlite_truthy(&when_val)
                 };
                 if matches {
-                    return eval(then_expr);
+                    let value = eval(then_expr)?;
+                    step_untaken(Some(index))?;
+                    return Ok(value);
                 }
             }
+            step_untaken(None)?;
             Ok(else_expr
                 .as_deref()
                 .map(eval)
@@ -177779,7 +178008,7 @@ fn deferred_values_donor_row_index(
 
 fn values_row_is_query_constant(row: &[Expr], function_registry: &FunctionRegistry) -> bool {
     row.iter()
-        .all(|expr| values_expr_is_query_constant(expr, function_registry))
+        .all(|expr| expr_is_constant_or_group_by(expr, &[], function_registry))
 }
 
 fn values_row_is_constant_without_affinity(
@@ -177790,10 +178019,19 @@ fn values_row_is_constant_without_affinity(
         && row.iter().all(|expr| !values_expr_has_affinity(expr))
 }
 
-/// Match `sqlite3ExprIsConstant()` for the VALUES coroutine decision without
+/// Match `sqlite3ExprIsConstant()` (with `group_by` empty), or
+/// `sqlite3ExprIsConstantOrGroupBy()` (bd-5caej: a node equal to one of the
+/// `group_by` terms, apart from an outer COLLATE, counts as constant), without
 /// invoking application code. Slow-changing built-ins are query-constant;
-/// volatile application replacements are not.
-fn values_expr_is_query_constant(expr: &Expr, function_registry: &FunctionRegistry) -> bool {
+/// volatile application replacements are not. The VALUES coroutine decision
+/// passes no GROUP BY terms; HAVING's move into WHERE passes the core's
+/// BINARY-collated GROUP BY terms, both sides in the canonical form of
+/// [`canonical_having_push_expr`].
+fn expr_is_constant_or_group_by(
+    expr: &Expr,
+    group_by: &[Expr],
+    function_registry: &FunctionRegistry,
+) -> bool {
     // bd-di4he: NO semantic short-circuits here. sqlite3ExprIsConstant() is
     // purely syntactic — `random() AND 0`, `0 AND random()`, and
     // `random() IN ()` are all NON-constant to stock SQLite, which forces
@@ -177801,12 +178039,16 @@ fn values_expr_is_query_constant(expr: &Expr, function_registry: &FunctionRegist
     // the rightmost core. Folding them to constants here froze donor row 0
     // and dropped the CAST donor affinity the bundled-3.53.2 oracle requires
     // ((VALUES(1),(random() AND 0),(CAST(1 AS NUMERIC))) = '1' is 1).
+    if !group_by.is_empty() {
+        let node = strip_collate_wrappers(expr);
+        if group_by.iter().any(|term| term == node) {
+            return true;
+        }
+    }
+    let constant = |child: &Expr| expr_is_constant_or_group_by(child, group_by, function_registry);
     match expr {
         Expr::Literal(_, _) | Expr::Placeholder(_, _) => true,
-        Expr::BinaryOp { left, right, .. } => {
-            values_expr_is_query_constant(left, function_registry)
-                && values_expr_is_query_constant(right, function_registry)
-        }
+        Expr::BinaryOp { left, right, .. } => constant(left) && constant(right),
         Expr::JsonAccess {
             expr: left,
             path: right,
@@ -177816,25 +178058,19 @@ fn values_expr_is_query_constant(expr: &Expr, function_registry: &FunctionRegist
             function_registry
                 .resolve_scalar(json_access_function_name(*arrow), 2)
                 .is_some_and(|resolved| resolved.query_constancy().is_query_constant())
-                && values_expr_is_query_constant(left, function_registry)
-                && values_expr_is_query_constant(right, function_registry)
+                && constant(left)
+                && constant(right)
         }
         Expr::UnaryOp { expr, .. }
         | Expr::Cast { expr, .. }
         | Expr::Collate { expr, .. }
-        | Expr::IsNull { expr, .. } => values_expr_is_query_constant(expr, function_registry),
+        | Expr::IsNull { expr, .. } => constant(expr),
         Expr::Between {
             expr, low, high, ..
-        } => {
-            values_expr_is_query_constant(expr, function_registry)
-                && values_expr_is_query_constant(low, function_registry)
-                && values_expr_is_query_constant(high, function_registry)
-        }
+        } => constant(expr) && constant(low) && constant(high),
         Expr::In { expr, set, .. } => {
-            values_expr_is_query_constant(expr, function_registry)
-                && matches!(set, InSet::List(values) if values
-                    .iter()
-                    .all(|value| values_expr_is_query_constant(value, function_registry)))
+            constant(expr)
+                && matches!(set, InSet::List(values) if values.iter().all(constant))
         }
         Expr::Like {
             expr,
@@ -177852,11 +178088,9 @@ fn values_expr_is_query_constant(expr: &Expr, function_registry: &FunctionRegist
             function_registry
                 .resolve_scalar(name, arity)
                 .is_some_and(|resolved| resolved.query_constancy().is_query_constant())
-                && values_expr_is_query_constant(expr, function_registry)
-                && values_expr_is_query_constant(pattern, function_registry)
-                && escape
-                    .as_deref()
-                    .is_none_or(|value| values_expr_is_query_constant(value, function_registry))
+                && constant(expr)
+                && constant(pattern)
+                && escape.as_deref().is_none_or(constant)
         }
         Expr::Case {
             operand,
@@ -177864,16 +178098,11 @@ fn values_expr_is_query_constant(expr: &Expr, function_registry: &FunctionRegist
             else_expr,
             ..
         } => {
-            operand
-                .as_deref()
-                .is_none_or(|value| values_expr_is_query_constant(value, function_registry))
-                && whens.iter().all(|(condition, value)| {
-                    values_expr_is_query_constant(condition, function_registry)
-                        && values_expr_is_query_constant(value, function_registry)
-                })
-                && else_expr
-                    .as_deref()
-                    .is_none_or(|value| values_expr_is_query_constant(value, function_registry))
+            operand.as_deref().is_none_or(constant)
+                && whens
+                    .iter()
+                    .all(|(condition, value)| constant(condition) && constant(value))
+                && else_expr.as_deref().is_none_or(constant)
         }
         Expr::FunctionCall {
             name,
@@ -177893,20 +178122,613 @@ fn values_expr_is_query_constant(expr: &Expr, function_registry: &FunctionRegist
             let Ok(arity) = i32::try_from(args.len()) else {
                 return false;
             };
-            args.iter()
-                .all(|value| values_expr_is_query_constant(value, function_registry))
+            args.iter().all(constant)
                 && function_registry
                     .resolve_scalar(name, arity)
                     .is_some_and(|resolved| resolved.query_constancy().is_query_constant())
         }
-        Expr::RowValue(values, _) => values
-            .iter()
-            .all(|value| values_expr_is_query_constant(value, function_registry)),
+        Expr::RowValue(values, _) => values.iter().all(constant),
         Expr::BoundOuterValue { .. }
         | Expr::Column(_, _)
         | Expr::Subquery(_, _)
         | Expr::Exists { .. }
         | Expr::Raise { .. } => false,
+    }
+}
+
+/// bd-5caej: a FROM source a HAVING term moved into WHERE may read: the label
+/// a column reference qualifies it with, and its table.
+struct HavingPushSource<'s> {
+    label: &'s str,
+    table: &'s TableSchema,
+}
+
+/// bd-5caej / bd-rzsg2: what [`Connection::grouped_core_rewrite`] changes in
+/// one grouped core: its WHERE with result aliases resolved (when any was),
+/// and the HAVING terms moved to the end of WHERE.
+struct GroupedCoreRewrite {
+    where_clause: Option<Expr>,
+    moved: Vec<(usize, Expr)>,
+}
+
+/// bd-5caej: the sources of `from` when each is a table of `schema` that no
+/// CTE in scope (`ctes`) shadows, joined without USING or NATURAL (those
+/// change which source an unqualified name reads); `None` otherwise. A
+/// `main.` qualifier (a stored view's body carries one on every table) is
+/// accepted when no other table has that name.
+fn having_push_sources<'s>(
+    from: &'s FromClause,
+    ctes: &[String],
+    schema: &'s [TableSchema],
+) -> Option<Vec<HavingPushSource<'s>>> {
+    let source = |item: &'s TableOrSubquery| -> Option<HavingPushSource<'s>> {
+        let TableOrSubquery::Table { name, alias, .. } = item else {
+            return None;
+        };
+        let main_qualified = name
+            .schema
+            .as_deref()
+            .is_some_and(|qualifier| qualifier.eq_ignore_ascii_case("main"));
+        if (name.schema.is_some() && !main_qualified)
+            || ctes.iter().any(|cte| cte.eq_ignore_ascii_case(&name.name))
+        {
+            return None;
+        }
+        let mut named = schema
+            .iter()
+            .filter(|table| table.name.eq_ignore_ascii_case(&name.name));
+        let table = named.next()?;
+        if main_qualified && named.next().is_some() {
+            return None;
+        }
+        Some(HavingPushSource {
+            label: alias.as_deref().unwrap_or(&name.name),
+            table,
+        })
+    };
+    let mut sources = vec![source(&from.source)?];
+    for join in &from.joins {
+        if join.join_type.natural || matches!(join.constraint, Some(JoinConstraint::Using(_))) {
+            return None;
+        }
+        sources.push(source(&join.table)?);
+    }
+    Some(sources)
+}
+
+/// bd-5caej: the (source, column) a column reference reads among `sources`,
+/// `usize::MAX` for the rowid of a table without an INTEGER PRIMARY KEY;
+/// `None` when it names no column of the sources (a result alias, an outer
+/// column) or more than one.
+fn resolve_having_push_column(
+    column: &ColumnRef,
+    sources: &[HavingPushSource<'_>],
+) -> Option<(usize, usize)> {
+    if column.schema.is_some() {
+        return None;
+    }
+    let mut found = None;
+    for (source_index, source) in sources.iter().enumerate() {
+        if column
+            .table
+            .as_deref()
+            .is_some_and(|label| !label.eq_ignore_ascii_case(source.label))
+        {
+            continue;
+        }
+        let columns = &source.table.columns;
+        let column_index = match columns
+            .iter()
+            .position(|info| info.name.eq_ignore_ascii_case(&column.column))
+        {
+            Some(index) => index,
+            None if !source.table.without_rowid && is_rowid_alias(&column.column) => columns
+                .iter()
+                .position(|info| info.is_ipk)
+                .unwrap_or(usize::MAX),
+            None => continue,
+        };
+        if found.replace((source_index, column_index)).is_some() {
+            return None;
+        }
+    }
+    found
+}
+
+/// bd-5caej: `expr` with each column reference it resolves among `sources`
+/// replaced by one spelling per (source, column), and function and collation
+/// names lowercased, so two expressions stock's sqlite3ExprCompare finds equal
+/// compare equal here. A reference that does not resolve is left as written.
+fn canonical_having_push_expr(expr: &Expr, sources: &[HavingPushSource<'_>]) -> Expr {
+    let mut canonical = expr.clone();
+    walk_expr_mut(
+        &mut canonical,
+        UNPLACED_AGGREGATE_WALK_SITE,
+        false,
+        &mut |node, _| {
+            match node {
+                Expr::Column(column, _) => {
+                    if let Some((source, index)) = resolve_having_push_column(column, sources) {
+                        *column = ColumnRef {
+                            schema: None,
+                            table: Some(Arc::from(format!("\u{1}{source}"))),
+                            column: Arc::from(index.to_string()),
+                        };
+                    }
+                }
+                Expr::FunctionCall { name, .. } => name.make_ascii_lowercase(),
+                Expr::Collate { collation, .. } => collation.make_ascii_lowercase(),
+                _ => {}
+            }
+            true
+        },
+    );
+    canonical
+}
+
+/// bd-5caej: a GROUP BY term as stock compares it with HAVING: an integer
+/// names that result column, and a name no source column has names the
+/// result alias (columns first, as stock resolves GROUP BY). `None` for an
+/// ordinal stock rejects or over a `*` result list.
+fn resolve_group_by_term_for_push(
+    term: &Expr,
+    columns: &[ResultColumn],
+    sources: &[HavingPushSource<'_>],
+) -> Option<Expr> {
+    match term {
+        Expr::Literal(fsqlite_ast::Literal::Integer(ordinal), _) => {
+            let index = usize::try_from(*ordinal).ok()?.checked_sub(1)?;
+            match columns.get(index)? {
+                ResultColumn::Expr { expr, .. }
+                    if columns
+                        .iter()
+                        .all(|column| matches!(column, ResultColumn::Expr { .. })) =>
+                {
+                    Some(expr.clone())
+                }
+                _ => None,
+            }
+        }
+        Expr::Column(column, _)
+            if column.table.is_none() && resolve_having_push_column(column, sources).is_none() =>
+        {
+            Some(result_alias_expr(columns, &column.column).unwrap_or(term).clone())
+        }
+        _ => Some(term.clone()),
+    }
+}
+
+/// bd-5caej: whether a GROUP BY term's collation is BINARY, as stock's
+/// sqlite3ExprNNCollSeq reads it: an outer COLLATE names it, a column has its
+/// declared one, CAST and unary `+` pass their operand's, and any other
+/// expression is BINARY unless an explicit COLLATE inside it (which stock
+/// would follow) makes this unsure, when it counts as not BINARY.
+fn group_by_term_collation_is_binary(term: &Expr, sources: &[HavingPushSource<'_>]) -> bool {
+    match term {
+        Expr::Collate { collation, .. } => collation.eq_ignore_ascii_case("binary"),
+        Expr::Column(column, _) => {
+            resolve_having_push_column(column, sources).is_some_and(|(source, index)| {
+                sources[source]
+                    .table
+                    .columns
+                    .get(index)
+                    .and_then(|info| info.collation.as_deref())
+                    .is_none_or(|collation| collation.eq_ignore_ascii_case("binary"))
+            })
+        }
+        Expr::Cast { expr, .. }
+        | Expr::UnaryOp {
+            op: fsqlite_ast::UnaryOp::Plus,
+            expr,
+            ..
+        } => group_by_term_collation_is_binary(expr, sources),
+        other => !expr_contains_explicit_collate(other),
+    }
+}
+
+/// bd-5caej / bd-rzsg2: whether every column `expr` reads outside its
+/// subqueries resolves among `sources`. Only such an expression replaces an
+/// alias or serves as a GROUP BY term to compare with, so a rewritten core
+/// has no name left for a second rewrite to replace (the rewrite stage runs
+/// again on its own output).
+fn having_push_columns_resolve(expr: &Expr, sources: &[HavingPushSource<'_>]) -> bool {
+    let mut resolves = true;
+    for_each_column_ref_in_expr(expr, &mut |column| {
+        resolves &= resolve_having_push_column(column, sources).is_some();
+    });
+    resolves
+}
+
+/// bd-5caej / bd-rzsg2: `expr` with every name that reads no source column
+/// but a result alias replaced by the aliased expression, as stock resolves
+/// WHERE and HAVING (the replacement is not searched again); `None` when no
+/// name was replaced. Without `aggregate_aliases` (WHERE) an alias of an
+/// aggregate or window call stays a name, for the misuse error.
+fn substitute_result_aliases(
+    expr: &Expr,
+    columns: &[ResultColumn],
+    sources: &[HavingPushSource<'_>],
+    aggregate_aliases: bool,
+) -> Option<Expr> {
+    // Most WHERE and HAVING clauses name no alias: look before cloning.
+    let mut names_alias = false;
+    for_each_column_ref_in_expr(expr, &mut |column| {
+        names_alias |=
+            substituted_result_alias(column, columns, sources, aggregate_aliases).is_some();
+    });
+    if !names_alias {
+        return None;
+    }
+    let mut resolved = expr.clone();
+    let mut substituted = false;
+    walk_expr_mut(
+        &mut resolved,
+        UNPLACED_AGGREGATE_WALK_SITE,
+        false,
+        &mut |node, _| {
+            if let Expr::Column(column, _) = node
+                && let Some(aliased) =
+                    substituted_result_alias(column, columns, sources, aggregate_aliases)
+            {
+                *node = aliased.clone();
+                substituted = true;
+                return false;
+            }
+            true
+        },
+    );
+    substituted.then_some(resolved)
+}
+
+/// The result expression [`substitute_result_aliases`] puts in place of
+/// `column`: the first one aliased so, when `column` is unqualified, reads no
+/// source column, and the expression's own columns all resolve.
+fn substituted_result_alias<'c>(
+    column: &ColumnRef,
+    columns: &'c [ResultColumn],
+    sources: &[HavingPushSource<'_>],
+    aggregate_aliases: bool,
+) -> Option<&'c Expr> {
+    if column.table.is_some() || resolve_having_push_column(column, sources).is_some() {
+        return None;
+    }
+    result_alias_expr(columns, &column.column).filter(|aliased| {
+        having_push_columns_resolve(aliased, sources)
+            && (aggregate_aliases
+                || !(expr_contains_agg(aliased) || expr_has_window_function(aliased)))
+    })
+}
+
+/// The top-level AND terms of `expr`, left to right (stock's havingToWhere
+/// walk: only an AND node is entered).
+fn collect_and_conjuncts<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+    if let Expr::BinaryOp {
+        left,
+        op: BinaryOp::And,
+        right,
+        ..
+    } = expr
+    {
+        collect_and_conjuncts(left, out);
+        collect_and_conjuncts(right, out);
+    } else {
+        out.push(expr);
+    }
+}
+
+/// [`collect_and_conjuncts`] taking `expr` apart.
+fn split_owned_and_conjuncts(expr: Expr, out: &mut Vec<Expr>) {
+    if let Expr::BinaryOp {
+        left,
+        op: BinaryOp::And,
+        right,
+        ..
+    } = expr
+    {
+        split_owned_and_conjuncts(*left, out);
+        split_owned_and_conjuncts(*right, out);
+    } else {
+        out.push(expr);
+    }
+}
+
+/// `left AND right`, or `right` alone.
+fn and_conjunct(left: Option<Expr>, right: Expr) -> Expr {
+    match left {
+        None => right,
+        Some(left) => {
+            let span = right.span();
+            Expr::BinaryOp {
+                left: Box::new(left),
+                op: BinaryOp::And,
+                right: Box::new(right),
+                span,
+            }
+        }
+    }
+}
+
+/// bd-5caej: visit every SELECT core of `select` with the CTE names in scope:
+/// the WITH queries, the core and each compound arm, the cores of FROM
+/// subqueries (also inside parenthesized joins) and of scalar, EXISTS and IN
+/// subqueries, recursively.
+fn visit_select_cores(
+    select: &SelectStatement,
+    ctes: &mut Vec<String>,
+    visit: &mut dyn FnMut(&SelectCore, &[String]),
+) {
+    let scope = ctes.len();
+    if let Some(with) = &select.with {
+        ctes.extend(with.ctes.iter().map(|cte| cte.name.clone()));
+        for cte in &with.ctes {
+            visit_select_cores(&cte.query, ctes, visit);
+        }
+    }
+    let mut nested = Vec::new();
+    for core in std::iter::once(&select.body.select)
+        .chain(select.body.compounds.iter().map(|(_, core)| core))
+    {
+        if let SelectCore::Select { from: Some(from), .. } = core {
+            visit_from_select_cores(from, ctes, visit);
+        }
+        visit(core, ctes);
+        for_each_select_core_expr(core, &mut |expr| collect_direct_subqueries(expr, &mut nested));
+    }
+    for term in &select.order_by {
+        collect_direct_subqueries(&term.expr, &mut nested);
+    }
+    if let Some(limit) = &select.limit {
+        collect_direct_subqueries(&limit.limit, &mut nested);
+        if let Some(offset) = &limit.offset {
+            collect_direct_subqueries(offset, &mut nested);
+        }
+    }
+    for subquery in nested {
+        visit_select_cores(subquery, ctes, visit);
+    }
+    ctes.truncate(scope);
+}
+
+fn visit_from_select_cores(
+    from: &FromClause,
+    ctes: &mut Vec<String>,
+    visit: &mut dyn FnMut(&SelectCore, &[String]),
+) {
+    for source in std::iter::once(&from.source).chain(from.joins.iter().map(|join| &join.table)) {
+        match source {
+            TableOrSubquery::Subquery { query, .. } => visit_select_cores(query, ctes, visit),
+            TableOrSubquery::ParenJoin(inner) => visit_from_select_cores(inner, ctes, visit),
+            TableOrSubquery::Table { .. } | TableOrSubquery::TableFunction { .. } => {}
+        }
+    }
+}
+
+/// [`visit_select_cores`] with mutable cores.
+fn visit_select_cores_mut(
+    select: &mut SelectStatement,
+    ctes: &mut Vec<String>,
+    visit: &mut dyn FnMut(&mut SelectCore, &[String]),
+) {
+    let scope = ctes.len();
+    if let Some(with) = &mut select.with {
+        ctes.extend(with.ctes.iter().map(|cte| cte.name.clone()));
+        for cte in &mut with.ctes {
+            visit_select_cores_mut(&mut cte.query, ctes, visit);
+        }
+    }
+    for core in std::iter::once(&mut select.body.select)
+        .chain(select.body.compounds.iter_mut().map(|(_, core)| core))
+    {
+        if let SelectCore::Select { from: Some(from), .. } = core {
+            visit_from_select_cores_mut(from, ctes, visit);
+        }
+        visit(core, ctes);
+        for expr in select_core_exprs_mut(core) {
+            visit_expr_select_cores_mut(expr, ctes, visit);
+        }
+    }
+    for term in &mut select.order_by {
+        visit_expr_select_cores_mut(&mut term.expr, ctes, visit);
+    }
+    if let Some(limit) = &mut select.limit {
+        visit_expr_select_cores_mut(&mut limit.limit, ctes, visit);
+        if let Some(offset) = &mut limit.offset {
+            visit_expr_select_cores_mut(offset, ctes, visit);
+        }
+    }
+    ctes.truncate(scope);
+}
+
+fn visit_from_select_cores_mut(
+    from: &mut FromClause,
+    ctes: &mut Vec<String>,
+    visit: &mut dyn FnMut(&mut SelectCore, &[String]),
+) {
+    for source in
+        std::iter::once(&mut from.source).chain(from.joins.iter_mut().map(|join| &mut join.table))
+    {
+        match source {
+            TableOrSubquery::Subquery { query, .. } => visit_select_cores_mut(query, ctes, visit),
+            TableOrSubquery::ParenJoin(inner) => visit_from_select_cores_mut(inner, ctes, visit),
+            TableOrSubquery::Table { .. } | TableOrSubquery::TableFunction { .. } => {}
+        }
+    }
+}
+
+/// [`visit_select_cores_mut`] for the SELECTs `expr` holds (scalar, EXISTS
+/// and IN subqueries), each with its own nested ones.
+fn visit_expr_select_cores_mut(
+    expr: &mut Expr,
+    ctes: &mut Vec<String>,
+    visit: &mut dyn FnMut(&mut SelectCore, &[String]),
+) {
+    walk_expr_mut(expr, UNPLACED_AGGREGATE_WALK_SITE, false, &mut |node, _| {
+        if let Some(subquery) = direct_subquery_mut(node) {
+            visit_select_cores_mut(subquery, ctes, visit);
+        }
+        true
+    });
+}
+
+/// Visit the expressions of `core` a nested SELECT may sit in: the result
+/// list, the join constraints, WHERE, GROUP BY, HAVING, or a VALUES row.
+/// Every SELECT statement passes the rewrite stage that walks them, so this
+/// allocates nothing.
+fn for_each_select_core_expr<'a>(core: &'a SelectCore, visit: &mut dyn FnMut(&'a Expr)) {
+    match core {
+        SelectCore::Select {
+            columns,
+            from,
+            where_clause,
+            group_by,
+            having,
+            ..
+        } => {
+            for column in columns {
+                if let ResultColumn::Expr { expr, .. } = column {
+                    visit(expr);
+                }
+            }
+            for join in from.iter().flat_map(|from| &from.joins) {
+                if let Some(JoinConstraint::On(expr)) = &join.constraint {
+                    visit(expr);
+                }
+            }
+            if let Some(expr) = where_clause.as_deref() {
+                visit(expr);
+            }
+            for expr in group_by {
+                visit(expr);
+            }
+            if let Some(expr) = having.as_deref() {
+                visit(expr);
+            }
+        }
+        SelectCore::Values(rows) => {
+            for expr in rows.iter().flatten() {
+                visit(expr);
+            }
+        }
+    }
+}
+
+/// [`for_each_select_core_expr`]'s expressions, for mutation.
+fn select_core_exprs_mut(core: &mut SelectCore) -> Vec<&mut Expr> {
+    let mut exprs = Vec::new();
+    match core {
+        SelectCore::Select {
+            columns,
+            from,
+            where_clause,
+            group_by,
+            having,
+            ..
+        } => {
+            exprs.extend(columns.iter_mut().filter_map(|column| match column {
+                ResultColumn::Expr { expr, .. } => Some(expr),
+                ResultColumn::Star | ResultColumn::TableStar(_) => None,
+            }));
+            exprs.extend(from.iter_mut().flat_map(|from| from.joins.iter_mut()).filter_map(
+                |join| match &mut join.constraint {
+                    Some(JoinConstraint::On(expr)) => Some(expr),
+                    _ => None,
+                },
+            ));
+            exprs.extend(where_clause.as_deref_mut());
+            exprs.extend(group_by.iter_mut());
+            exprs.extend(having.as_deref_mut());
+        }
+        SelectCore::Values(rows) => exprs.extend(rows.iter_mut().flatten()),
+    }
+    exprs
+}
+
+/// The SELECTs `expr` holds directly (scalar, EXISTS and IN subqueries, not
+/// the ones nested inside those), in pre-order.
+fn collect_direct_subqueries<'e>(expr: &'e Expr, out: &mut Vec<&'e SelectStatement>) {
+    match expr {
+        Expr::Subquery(subquery, _) | Expr::Exists { subquery, .. } => out.push(subquery),
+        Expr::In { expr, set, .. } => {
+            collect_direct_subqueries(expr, out);
+            match set {
+                InSet::Subquery(subquery) => out.push(subquery),
+                InSet::List(items) => {
+                    for item in items {
+                        collect_direct_subqueries(item, out);
+                    }
+                }
+                InSet::Table(_) => {}
+            }
+        }
+        Expr::BinaryOp { left, right, .. }
+        | Expr::JsonAccess {
+            expr: left,
+            path: right,
+            ..
+        } => {
+            collect_direct_subqueries(left, out);
+            collect_direct_subqueries(right, out);
+        }
+        Expr::UnaryOp { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Collate { expr, .. }
+        | Expr::IsNull { expr, .. } => collect_direct_subqueries(expr, out),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_direct_subqueries(expr, out);
+            collect_direct_subqueries(low, out);
+            collect_direct_subqueries(high, out);
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            collect_direct_subqueries(expr, out);
+            collect_direct_subqueries(pattern, out);
+            if let Some(escape) = escape {
+                collect_direct_subqueries(escape, out);
+            }
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            if let Some(operand) = operand {
+                collect_direct_subqueries(operand, out);
+            }
+            for (when, then) in whens {
+                collect_direct_subqueries(when, out);
+                collect_direct_subqueries(then, out);
+            }
+            if let Some(else_expr) = else_expr {
+                collect_direct_subqueries(else_expr, out);
+            }
+        }
+        Expr::FunctionCall { args, filter, .. } => {
+            if let FunctionArgs::List(args) = args {
+                for arg in args {
+                    collect_direct_subqueries(arg, out);
+                }
+            }
+            if let Some(filter) = filter {
+                collect_direct_subqueries(filter, out);
+            }
+        }
+        Expr::RowValue(items, _) => {
+            for item in items {
+                collect_direct_subqueries(item, out);
+            }
+        }
+        Expr::Literal(..)
+        | Expr::BoundOuterValue { .. }
+        | Expr::Column(..)
+        | Expr::Raise { .. }
+        | Expr::Placeholder(..) => {}
     }
 }
 
