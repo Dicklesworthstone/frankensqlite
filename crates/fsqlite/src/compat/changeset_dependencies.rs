@@ -13,8 +13,8 @@
 
 use super::{
     ApplyResult, ApplyTransaction, Changeset, ChangesetRow, ConflictAction, ConflictType,
-    Connection, FrankenError, RowOutcome, SqlChangesetApplyReport, SqlChangesetConflict,
-    TableChangeset, TablePlan, apply_row, quote_identifier, schema, validate,
+    Connection, FrankenError, GeneratedColumns, RowOutcome, SqlChangesetApplyReport,
+    SqlChangesetConflict, TableChangeset, TablePlan, apply_row, quote_identifier, schema, validate,
 };
 use crate::SqliteValue;
 
@@ -292,6 +292,22 @@ pub async fn apply_with_options<F>(
     conn: &mut Connection,
     changeset: &Changeset,
     options: ApplyOptions,
+    handler: F,
+) -> ApplyResult<SqlChangesetApplyReport>
+where
+    F: FnMut(SqlChangesetConflict<'_>) -> ConflictAction,
+{
+    apply_with_generated_columns(conn, changeset, options, GeneratedColumns::Reject, handler).await
+}
+
+/// Apply a buffered changeset or patchset with an explicit generated-column policy.
+/// With `Recompute`, key masks and row images address writable columns only.
+/// Target constraints, conflict handling, trailing defaults and rollback apply normally.
+pub async fn apply_with_generated_columns<F>(
+    conn: &mut Connection,
+    changeset: &Changeset,
+    options: ApplyOptions,
+    generated_columns: GeneratedColumns,
     mut handler: F,
 ) -> ApplyResult<SqlChangesetApplyReport>
 where
@@ -323,7 +339,7 @@ where
             .iter()
             .filter(|table| !table.rows.is_empty())
         {
-            plans.push((table, TablePlan::load(conn, table).await?));
+            plans.push((table, TablePlan::load(conn, table, generated_columns).await?));
         }
         let mut report = SqlChangesetApplyReport::default();
         let mut attempts_left = options.retry_limits.max_retry_attempts;

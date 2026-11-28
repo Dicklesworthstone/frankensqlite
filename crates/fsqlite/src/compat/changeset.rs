@@ -8,8 +8,9 @@
 //!
 //! Targets are ordinary tables in `main`, with an explicit non-NULL primary
 //! key. Extra trailing target columns may use defaults. Missing/incompatible
-//! schemas are errors, not SQLite's silent table-skipping policy. Generated,
-//! virtual and internal tables are not accepted. This is not a preupdate-hook
+//! schemas are errors. For generated columns, opt in to writable-column Session
+//! layouts with [`dependencies::apply_with_generated_columns`]. Virtual and
+//! internal tables are not accepted. This is not a preupdate-hook
 //! recorder, a rebaser, or an implementation of the C session API.
 //!
 //! Enable the `session` Cargo feature. Decode using the existing
@@ -302,6 +303,23 @@ fn text(row: &Row, index: usize) -> Option<&str> {
     }
 }
 
+/// How Session operations handle generated columns on ordinary tables.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GeneratedColumns {
+    /// Require all columns to be writable.
+    #[default]
+    Reject,
+    /// Replicate writable columns in declaration order. The receiver evaluates
+    /// its own generated expressions using its locally provisioned schema.
+    Recompute,
+}
+
+impl GeneratedColumns {
+    pub(crate) fn skips(self, hidden: i64, pk: i64) -> bool {
+        self == Self::Recompute && matches!(hidden, 2 | 3) && pk == 0
+    }
+}
+
 struct TablePlan {
     name: String,
     qualified: String,
@@ -311,7 +329,11 @@ struct TablePlan {
 }
 
 impl TablePlan {
-    async fn load(conn: &Connection, table: &TableChangeset) -> ApplyResult<Self> {
+    async fn load(
+        conn: &Connection,
+        table: &TableChangeset,
+        generated_columns: GeneratedColumns,
+    ) -> ApplyResult<Self> {
         let name = &table.info.name;
         let entries = conn.query_with_params(
             "SELECT name, sql FROM main.sqlite_schema WHERE type='table' AND name = ?1 COLLATE NOCASE",
@@ -333,9 +355,7 @@ impl TablePlan {
                 quote_identifier(canonical)
             ))
             .await?;
-        if columns.len() < table.info.column_count {
-            return Err(schema(name, "target has fewer columns than the changeset"));
-        }
+        let mut writable = 0;
         let mut names = Vec::with_capacity(table.info.column_count);
         for (index, column) in columns.iter().enumerate() {
             let Some(SqliteValue::Integer(cid)) = column.get(0) else {
@@ -344,18 +364,22 @@ impl TablePlan {
             let Some(SqliteValue::Integer(pk)) = column.get(5) else {
                 return Err(schema(name, "missing primary-key metadata"));
             };
-            if usize::try_from(*cid).ok() != Some(index)
-                || !matches!(column.get(6), Some(SqliteValue::Integer(0)))
-            {
-                return Err(schema(
-                    name,
-                    "hidden or generated columns are not supported",
-                ));
+            if usize::try_from(*cid).ok() != Some(index) || *pk < 0 {
+                return Err(schema(name, "invalid column or primary-key ordinal"));
             }
-            if (*pk > 0) != table.info.pk_flags.get(index).copied().unwrap_or(false) {
+            let Some(SqliteValue::Integer(hidden)) = column.get(6) else {
+                return Err(schema(name, "missing column visibility metadata"));
+            };
+            if generated_columns.skips(*hidden, *pk) {
+                continue;
+            }
+            if *hidden != 0 {
+                return Err(schema(name, "unsupported hidden or generated column"));
+            }
+            if (*pk > 0) != table.info.pk_flags.get(writable).copied().unwrap_or(false) {
                 return Err(schema(name, "primary-key columns differ"));
             }
-            if index < table.info.column_count {
+            if writable < table.info.column_count {
                 let column_name =
                     text(column, 1).ok_or_else(|| schema(name, "missing column name"))?;
                 if column_name.contains('\0') {
@@ -363,6 +387,13 @@ impl TablePlan {
                 }
                 names.push(quote_identifier(column_name));
             }
+            writable += 1;
+        }
+        if writable < table.info.column_count {
+            return Err(schema(
+                name,
+                "target has fewer writable columns than the changeset",
+            ));
         }
         let qualified = format!("main.{}", quote_identifier(canonical));
         let placeholders = (1..=names.len())
@@ -1133,7 +1164,10 @@ pub mod streaming {
                 other => other,
             })?;
             if plan.is_none() {
-                plan = Some(TablePlan::load(conn, &single.tables[0]).await?);
+                plan = Some(
+                    TablePlan::load(conn, &single.tables[0], super::GeneratedColumns::Reject)
+                        .await?,
+                );
             }
             let table_plan = plan.as_ref().ok_or_else(|| {
                 FrankenError::internal("streamed changeset lost its validated table plan")
@@ -1284,6 +1318,59 @@ mod tests {
                     vec![SqliteValue::Integer(2), SqliteValue::Text("gone".into())],
                 ]
             );
+        });
+    }
+
+    #[test]
+    fn generated_columns_apply_uses_writable_positions_and_preserves_defaults() {
+        asupersync::test_utils::run_test(|| async {
+            let mut conn = Connection::open(":memory:").await.unwrap();
+            conn.execute(
+                "CREATE TABLE t(doubled INTEGER AS (n*2) STORED, id INTEGER PRIMARY KEY, \
+                 plus_one INTEGER AS (n+1) VIRTUAL, n INTEGER, local INTEGER DEFAULT 42)",
+            )
+            .await
+            .unwrap();
+            let payload = changes(vec![insert(vec![int(7), int(12)])]);
+            assert!(matches!(
+                apply_changeset(&mut conn, &payload).await,
+                Err(SqlChangesetApplyError::Schema { .. })
+            ));
+            let apply = dependencies::apply_with_generated_columns(
+                &mut conn,
+                &payload,
+                dependencies::ApplyOptions::default(),
+                GeneratedColumns::Recompute,
+                |_| ConflictAction::Abort,
+            )
+            .await
+            .unwrap();
+            assert_eq!(apply.applied, 1);
+            assert_eq!(
+                rows(&conn, "SELECT id,n,doubled,plus_one,local FROM t", 5).await,
+                vec![[7, 12, 24, 13, 42].map(SqliteValue::Integer).to_vec()]
+            );
+        });
+    }
+
+    #[test]
+    fn generated_columns_cannot_fill_missing_wire_slots() {
+        asupersync::test_utils::run_test(|| async {
+            let mut conn = Connection::open(":memory:").await.unwrap();
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, doubled INT AS (id*2))")
+                .await
+                .unwrap();
+            let payload = changes(vec![insert(vec![int(7), int(12)])]);
+            let result = dependencies::apply_with_generated_columns(
+                &mut conn,
+                &payload,
+                dependencies::ApplyOptions::default(),
+                GeneratedColumns::Recompute,
+                |_| ConflictAction::Abort,
+            )
+            .await;
+            assert!(matches!(result, Err(SqlChangesetApplyError::Schema { .. })));
+            assert!(rows(&conn, "SELECT id FROM t", 1).await.is_empty());
         });
     }
 
