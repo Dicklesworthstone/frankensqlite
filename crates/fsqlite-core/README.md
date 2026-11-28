@@ -78,6 +78,15 @@ fsqlite-types = "0.5.1"
 asupersync = { version = "0.6.2", default-features = false }
 ```
 
+These dependencies describe the **published `0.5.1` release**. Git/path
+consumers of main from `2fd94f0f7` onward need **asupersync 0.7.0** instead;
+main's unchanged package marker does not update the registry release. Keep
+`fsqlite-core`, `fsqlite-types`, the rest of the engine, and the caller's runtime
+on a coherent set of sources. Matching the asupersync version string is not
+enough if one edge uses a path/Git package and another uses the registry. See
+the [downstream upgrade record](../../UPGRADE_LOG.md#november-28-2026--asupersync-070-downstream-coordination)
+before advancing application pins.
+
 The caller owns the asupersync runtime that polls the engine's futures. This
 complete program keeps the `!Send`, `!Sync` connection on one thread and
 explicitly closes it before shutting down the runtime.

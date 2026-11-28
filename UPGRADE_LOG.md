@@ -1,5 +1,141 @@
 # Dependency Upgrade Log
 
+## November 28, 2026 — asupersync 0.7.0 downstream coordination
+
+**Status: the SQLite source change has landed; downstream admission and a
+registry release of this runtime change remain pending.** This record joins
+the existing NFp4-01 rollout, rather than claiming a second completed train.
+It records source observations and the receipts explicitly identified below;
+it does not certify unrun suites or close the existing work items.
+
+### Release and package identity boundary
+
+| Source | asupersync requirement | Meaning for a downstream caller |
+|---|---|---|
+| Published/tagged [`fsqlite 0.5.1`](https://github.com/Dicklesworthstone/frankensqlite/blob/v0.5.1/Cargo.toml) | Registry `^0.6.2`, defaults off | The existing registry README examples still apply. |
+| SQLite main from [`2fd94f0f7`](https://github.com/Dicklesworthstone/frankensqlite/commit/2fd94f0f7a7525f4676f46830df2226406b5f74c), inspected at `c2f0e44fb20a0707293815d13131de8625bc7db4` | Registry `^0.7.0`, defaults off | A Git/path consumer must align its runtime and all interacting siblings. The source still says package `0.5.1`; that is not registry publication. |
+
+The chosen published runtime is **asupersync 0.7.0**, tag `v0.7.0` at
+`d6364ac476b51b5dea9abeb10d7897d96ac8fba3`, crate SHA-256
+`dd9be531765145b804069bc42322f736ef5b03e73717f0ff139110126eca7bf2`.
+NFp4-01 records that all 1,349 packaged tracked source files match that tag.
+Current asupersync main has subsequent feature changes; it is not a substitute
+for the published archive merely because the package version matches.
+
+`Cx` crosses the public API, and native context/blocking-pool discovery uses
+shared runtime state. The acceptance condition is one **Cargo package identity
+(name, version, source)** across that process's runtime boundary. A registry
+0.7.0 and a Git/path 0.7.0 are different packages. A patch with version 0.7.0
+also cannot satisfy a sibling's `^0.6.2` requirement. Align all direct engine
+edges (`fsqlite`, `fsqlite-core`, `fsqlite-types`, etc.) to one release or Git
+revision; changing only the facade can leave a mixed engine graph.
+
+A future registry release must explicitly account for this public runtime
+type break; do not imply that the existing 0.5.1 archive changed. Preserve
+native/async-api features, each consumer's required runtime features, and the
+current compiler floor while qualifying the runtime change. This task does
+not admit an MSRV reduction or a different runtime profile.
+
+### Existing work and the next dependency order
+
+The authoritative sibling rollout is FrankenRobotics
+[`frob-nfp4-01-xoi3e` (NFp4-01)](https://github.com/Dicklesworthstone/franken_robotics/blob/a8e899bc59d5e16be0cf6a7300c8870cc3b2e20d/.beads/issues.jsonl),
+assigned to **AzurePond**, with V=0.7.0 already chosen. Its November 27 handoff
+records the following boundaries. Re-read the owning tracker before taking
+over a lane; the entries here are a dated snapshot, not file reservations.
+
+| Lane | Verified state / existing owner record | Next gate |
+|---|---|---|
+| Runtime provenance | `asupersync-nfp4-01-usjz5j`, recorded at `b4bd86a2aa480ec6fe3ba67c55d63b304b3db442` | Retain the published archive/tag provenance when selecting consumer pins. |
+| FrankenSQLite | `2fd94f0f7` landed; mirror `bd-nfp4-01-9y312` reported in the local tracker | Finish runtime-boundary and central suites; resolve the read-path performance admission below. The handoff says five unrelated convergent-creation conflicts prevented the mirror's JSONL export; its absence from this checkout is not completion. |
+| FrankenTorch | Peer `6d9adb75` moved to `^0.7.0`; current main `ca6b730a` still declares 0.7.0 | The handoff's all-target gate is blocked by four pre-existing `ft-nn::manual_seed` compile errors. A resolved tree is not qualification. |
+| FrankenSim | [Issue #6](https://github.com/Dicklesworthstone/frankensim/issues/6), `frankensim-epic-foundations-huq.19`, NFp4-01 | Preserve peer-owned work; reconcile runtime/SQLite/constellation pins together. The recorded baseline `fsci-special =0.4.0` vs path 0.5.1 mismatch blocks the before-tree receipt. Qualify the registry-resolvable `fs-exec` boundary and the one-runtime/constellation negative controls. |
+| FastMCP | [Issue #111](https://github.com/Dicklesworthstone/fastmcp_rust/issues/111), mirror `bd-nfp4-01-mz75z`; current main `ee4f26cd` remains `=0.6.2` | Continue the existing owner lane at its recorded `v0140-rebased` pin, not a competing main edit. Its recorded RCH lease is `selection_unconfirmed`, without terminal acknowledgement: establish its terminal state before replay. Re-derive FND-04 against the new archive, then run its DSR/RCH qualification and MCP checks. |
+| FrankenSearch | [Issue #77](https://github.com/Dicklesworthstone/frankensearch/issues/77); `58225124` remains `^0.6.2` with registry SQLite 0.5.x | Admit the SQLite source/release and runtime together; pass the shadow serving-latency and cancellation regressions plus the product quality gate. The strict-metadata-filter part of #77 has already landed. |
+| SQLModel | [`62a644b5`](https://github.com/Dicklesworthstone/sqlmodel_rust/blob/62a644b51cc349e2366081e99c742a8dc0b5270b/crates/sqlmodel-frankensqlite/Cargo.toml) uses runtime 0.6.2 and four direct SQLite 0.5.1 crates | Advance the runtime plus facade/core/types/error as one change; qualify context handoff, pool/session cancellation, close/drop and storage behavior. |
+| Application callers | FrankenTerm [`7af86d7e`](https://github.com/Dicklesworthstone/frankenterm/blob/7af86d7e9ced4a96250a1b994122034292347872/Cargo.toml) has exact runtime 0.6.2, macro 0.6.0 and older exact FastMCP/Search Git pins | Consume admitted library families together, updating both exact package constraints and Git revisions. Re-run each shipped target/feature graph and behavioral gates. Older 0.5-runtime stacks need their own admission; a SQLite-main change does not invalidate their immutable pins. |
+
+In practical order: finish the existing sibling qualifications and SQLite
+source admission; qualify the SQLite release and dependent Search/SQLModel
+families; finish the existing FastMCP lane; then move application pins as a
+coherent set. Independent qualifications can run in parallel under their
+owners' resource and reservation rules. Registry consumers cannot obtain
+SQLite's new runtime edge with `cargo update` until a compatible engine
+release is published. An immutable Git candidate can establish integration
+evidence before that publication, but is not a new registry release.
+
+FrankenRobotics' inspected `franken-stack.lock` still names SQLite revision
+`8a4b4a5fa047423cce6cc4ef6158cf23bd8ab771`, which predates the 0.7.0 change,
+while its Cargo.lock contains one asupersync 0.7.0. That lock count alone does
+not admit the pinned stack. The existing FD-ASUP-01/FD-FSQL-01 work must align
+the source pins and run INT-ASUP-01/02 and INT-FSQL-01/02. `check-stack` without
+the owning workflow's `--write-receipt` step is only a check, not a persisted
+admission receipt. Do not move those pins around the existing gates.
+
+### What the receipts establish
+
+The upstream change's commit message records:
+
+- SQLite `cargo tree -d --locked`: no duplicate asupersync; formatting and UBS
+  passed (zero critical findings).
+- SQLite workspace/all-target checking, RCH `30126601991619699`: passed.
+- FrankenRobotics `0f171277`, `frob-fsim --lib --no-default-features --features
+  ledger`, RCH `30126601991619702`: passed with the SQLite patch.
+- Both RCH jobs acknowledged terminal completion and released their sources.
+- **Central suites were still pending.** These historical checks do not certify
+  a later application graph or release.
+
+FastMCP's [November 27 #111 response](https://github.com/Dicklesworthstone/fastmcp_rust/issues/111#issuecomment-7226905669)
+also corrects the old optional-Tokio explanation: its banned-dependency fence
+already passed 8/8 with the trial 0.7.0 lock. Do not weaken that fence. The
+archive-bound FND-04 result was 16/21 on the trial versus 17/21 on the baseline:
+one new exact-pin failure and four shared failures. Changing only its pinned
+version/checksum is not re-deriving the observations. Likewise, the earlier
+FrankenSearch two-runtime compile in #77 did not meet the one-runtime or
+behavioral acceptance criteria.
+
+After aligning manifests, let Cargo regenerate the lock in the candidate
+workspace. Capture `cargo metadata --locked --format-version 1` and `cargo
+tree --locked -d`, inspect the asupersync package IDs and their reverse edges,
+then repeat for each shipped target/feature profile (including the enabled
+ledger/storage paths). Inspect activated normal/build runtime edges, not
+just a target/feature-blind lockfile count. Preserve the repository's banned
+dependency policy and prove production does not inherit test-only features.
+
+Existing SQLite boundary keepers are available; use the owning repository's
+build runner and record the exact source, command, target, counts and result:
+
+```bash
+cargo test --locked -p fsqlite-core --test bd_2lt76_1_bridge
+cargo test --locked -p fsqlite-core --test detach_runtime_env_connection_stays_usable
+cargo test --locked -p fsqlite --no-default-features --features async-api --test async_api_storage_migration
+cargo test --locked -p fsqlite --test gh424_runtime_context_open_latency
+cargo test --locked -p fsqlite --features async-api --test async_drop_skips_detached_checkpoint
+```
+
+These cover caller-owned native contexts, cancellation, file-backed commit and
+reopen, connection teardown, the async storage facade and dirty-drop
+persistence. They supplement each downstream's own tests; they do not replace
+the central suites, model E2E, cross-platform qualification or release gates.
+
+### Open performance admission: bd-ci4kt
+
+`bd-ci4kt` is in progress with **OliveGrove**. Its November 28 comment 15083
+supersedes the older estimate in the title: a same-job A/B at `2fd94f0f7`,
+changing only the dependency manifests/lock, measured **5,942.0 → 6,864.6
+instructions per extra page read (+15.5%)**. The ten-join workload increased
+instructions **3.71% at cache size -2000** and **0.17% at -128000**. Stock SQLite
+3.54.1 ran in the same invocation; answers and physical read counts matched.
+
+The attribution is asupersync's RwLock acquire/release causality sampling and
+waiter-grant work. The later receipt explicitly excludes timer reads from
+the delta. These are workload-specific instruction measurements, not a
+universal wall-clock slowdown. The bead's close probe remains unmet: recover
+the per-miss cost to within 1% of the parent, or establish what the extra cost
+buys and record the owner's acceptance. Carry that open result into release
+admission; source alignment or a passing compile does not establish
+performance neutrality.
+
 ## November 21, 2026 — v0.5.1 pre-release dependency sweep
 
 - **Batch 1 — compatible-range `Cargo.lock` refresh (43 entries):** `ar_archive_writer` 0.5.5,
