@@ -35,8 +35,9 @@ use std::collections::VecDeque;
 use fsqlite_error::{FrankenError, Result};
 use fsqlite_types::SqliteValue;
 
+use crate::agg_builtins::{SumFunc, SumState, aggregate_float};
 use crate::builtins::text_from_bytes;
-use crate::{FunctionRegistry, WindowFunction};
+use crate::{AggregateFunction, FunctionRegistry, WindowFunction};
 
 // ═══════════════════════════════════════════════════════════════════════════
 // row_number()
@@ -940,26 +941,8 @@ impl WindowFunction for NthValueFunc {
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub struct WindowSumState {
-    sum: f64,
-    err: f64,
-    has_value: bool,
-    is_int: bool,
-    int_sum: i64,
-    overflowed: bool,
-}
-
-/// Kahan-Babuska-Neumaier compensated summation step matching upstream
-/// aggregate precision behavior.
-#[inline]
-fn kbn_step(sum: &mut f64, err: &mut f64, value: f64) {
-    let s = *sum;
-    let t = s + value;
-    if s.abs() > value.abs() {
-        *err += (s - t) + value;
-    } else {
-        *err += (value - t) + s;
-    }
-    *sum = t;
+    sum: SumState,
+    non_null_count: usize,
 }
 
 pub struct WindowSumFunc;
@@ -969,78 +952,34 @@ impl WindowFunction for WindowSumFunc {
 
     fn initial_state(&self) -> Self::State {
         WindowSumState {
-            sum: 0.0,
-            err: 0.0,
-            has_value: false,
-            is_int: true,
-            int_sum: 0,
-            overflowed: false,
+            sum: SumFunc.initial_state(),
+            non_null_count: 0,
         }
     }
 
     fn step(&self, state: &mut Self::State, args: &[SqliteValue]) -> Result<()> {
-        if args.is_empty() || args[0].is_null() {
-            return Ok(());
-        }
-        let value = args[0].to_sum_numeric_value();
-        if value.is_null() {
-            return Ok(());
-        }
-        state.has_value = true;
-        match value {
-            SqliteValue::Integer(i) => {
-                if state.is_int && !state.overflowed {
-                    match state.int_sum.checked_add(i) {
-                        Some(s) => state.int_sum = s,
-                        None => state.overflowed = true,
-                    }
-                }
-                kbn_step(&mut state.sum, &mut state.err, i as f64);
-            }
-            SqliteValue::Float(f) => {
-                state.is_int = false;
-                kbn_step(&mut state.sum, &mut state.err, f);
-            }
-            SqliteValue::Null | SqliteValue::Text(_) | SqliteValue::Blob(_) => {}
+        if let Some(value) = args.first()
+            && state.sum.add_value(value)
+        {
+            state.non_null_count += 1;
         }
         Ok(())
     }
 
     fn inverse(&self, state: &mut Self::State, args: &[SqliteValue]) -> Result<()> {
-        if args.is_empty() || args[0].is_null() {
-            return Ok(());
-        }
-        let value = args[0].to_sum_numeric_value();
-        match value {
-            SqliteValue::Integer(i) => {
-                if state.is_int && !state.overflowed {
-                    match state.int_sum.checked_sub(i) {
-                        Some(s) => state.int_sum = s,
-                        None => state.overflowed = true,
-                    }
-                }
-                kbn_step(&mut state.sum, &mut state.err, -(i as f64));
-            }
-            SqliteValue::Float(f) => {
-                state.is_int = false;
-                kbn_step(&mut state.sum, &mut state.err, -f);
-            }
-            SqliteValue::Null | SqliteValue::Text(_) | SqliteValue::Blob(_) => {}
+        if let Some(value) = args.first()
+            && state.sum.remove_value(value)
+        {
+            state.non_null_count -= 1;
         }
         Ok(())
     }
 
     fn value(&self, state: &Self::State) -> Result<SqliteValue> {
-        if !state.has_value {
-            return Ok(SqliteValue::Null);
-        }
-        if state.is_int && state.overflowed {
-            return Err(FrankenError::IntegerOverflow);
-        }
-        if state.is_int {
-            Ok(SqliteValue::Integer(state.int_sum))
+        if state.non_null_count == 0 {
+            Ok(SqliteValue::Null)
         } else {
-            Ok(SqliteValue::Float(state.sum + state.err))
+            state.sum.sum_result()
         }
     }
 
@@ -1060,32 +999,26 @@ impl WindowFunction for WindowSumFunc {
 pub struct WindowTotalFunc;
 
 impl WindowFunction for WindowTotalFunc {
-    type State = f64;
+    type State = WindowSumState;
 
     fn initial_state(&self) -> Self::State {
-        0.0
+        WindowSumFunc.initial_state()
     }
 
     fn step(&self, state: &mut Self::State, args: &[SqliteValue]) -> Result<()> {
-        if !args.is_empty() && !args[0].is_null() {
-            *state += args[0].to_float();
-        }
-        Ok(())
+        WindowSumFunc.step(state, args)
     }
 
     fn inverse(&self, state: &mut Self::State, args: &[SqliteValue]) -> Result<()> {
-        if !args.is_empty() && !args[0].is_null() {
-            *state -= args[0].to_float();
-        }
-        Ok(())
+        WindowSumFunc.inverse(state, args)
     }
 
     fn value(&self, state: &Self::State) -> Result<SqliteValue> {
-        Ok(SqliteValue::Float(*state))
+        Ok(aggregate_float(state.sum.real_total()))
     }
 
     fn finalize(&self, state: Self::State) -> Result<SqliteValue> {
-        Ok(SqliteValue::Float(state))
+        self.value(&state)
     }
 
     fn num_args(&self) -> i32 {
@@ -1253,11 +1186,7 @@ impl WindowFunction for WindowMaxFunc {
     }
 }
 
-pub struct WindowAvgState {
-    sum: f64,
-    err: f64,
-    count: i64,
-}
+pub type WindowAvgState = WindowSumState;
 
 pub struct WindowAvgFunc;
 
@@ -1265,38 +1194,23 @@ impl WindowFunction for WindowAvgFunc {
     type State = WindowAvgState;
 
     fn initial_state(&self) -> Self::State {
-        WindowAvgState {
-            sum: 0.0,
-            err: 0.0,
-            count: 0,
-        }
+        WindowSumFunc.initial_state()
     }
 
     fn step(&self, state: &mut Self::State, args: &[SqliteValue]) -> Result<()> {
-        if args.is_empty() || args[0].is_null() {
-            return Ok(());
-        }
-        kbn_step(&mut state.sum, &mut state.err, args[0].to_float());
-        state.count += 1;
-        Ok(())
+        WindowSumFunc.step(state, args)
     }
 
     fn inverse(&self, state: &mut Self::State, args: &[SqliteValue]) -> Result<()> {
-        if args.is_empty() || args[0].is_null() {
-            return Ok(());
-        }
-        kbn_step(&mut state.sum, &mut state.err, -args[0].to_float());
-        state.count -= 1;
-        Ok(())
+        WindowSumFunc.inverse(state, args)
     }
 
     fn value(&self, state: &Self::State) -> Result<SqliteValue> {
-        if state.count == 0 {
+        if state.non_null_count == 0 {
             Ok(SqliteValue::Null)
         } else {
-            #[allow(clippy::cast_precision_loss)]
-            Ok(SqliteValue::Float(
-                (state.sum + state.err) / state.count as f64,
+            Ok(aggregate_float(
+                state.sum.real_total() / state.non_null_count as f64,
             ))
         }
     }
@@ -2172,6 +2086,29 @@ mod tests {
     fn test_window_sum_non_numeric_text_returns_real_zero() {
         let results = run_window_partition(&WindowSumFunc, &[vec![text("abc")]]);
         assert_eq!(results, vec![float(0.0)]);
+    }
+
+    #[test]
+    fn moving_numeric_windows_retain_low_integer_bits_and_empty_frame_semantics() {
+        let mut state = WindowSumFunc.initial_state();
+        WindowSumFunc.step(&mut state, &[int(i64::MIN)]).unwrap();
+        WindowSumFunc.step(&mut state, &[float(0.0)]).unwrap();
+        WindowSumFunc.step(&mut state, &[int(9_007_199_254_740_993)]).unwrap();
+        WindowSumFunc.inverse(&mut state, &[int(i64::MIN)]).unwrap();
+        WindowSumFunc.step(&mut state, &[int(-9_007_199_254_740_992)]).unwrap();
+        assert_eq!(WindowSumFunc.value(&state).unwrap(), float(1.0));
+        assert_eq!(WindowTotalFunc.value(&state).unwrap(), float(1.0));
+        assert_eq!(WindowAvgFunc.value(&state).unwrap(), float(1.0 / 3.0));
+        for value in [
+            float(0.0),
+            int(9_007_199_254_740_993),
+            int(-9_007_199_254_740_992),
+        ] {
+            WindowSumFunc.inverse(&mut state, &[value]).unwrap();
+        }
+        assert_eq!(WindowSumFunc.value(&state).unwrap(), SqliteValue::Null);
+        assert_eq!(WindowAvgFunc.value(&state).unwrap(), SqliteValue::Null);
+        assert_eq!(WindowTotalFunc.value(&state).unwrap(), float(0.0));
     }
 
     #[test]

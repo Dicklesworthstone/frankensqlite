@@ -128,3 +128,44 @@ fn window_order_desc_nulls_first_gh248() {
         .await;
     });
 }
+
+#[test]
+fn numeric_windows_preserve_large_integer_residuals_and_infinities() {
+    asupersync::test_utils::run_test(|| async {
+        let f = Connection::open(":memory:").await.unwrap();
+        let r = rusqlite::Connection::open_in_memory().unwrap();
+        for sql in [
+            "CREATE TABLE samples(id INTEGER PRIMARY KEY, g, x)",
+            "INSERT INTO samples(g,x) VALUES \
+                (1,9007199254740993),(1,0.0),(1,-9007199254740992), \
+                (2,1e16),(2,1.0),(2,-1e16),(2,0.0),(2,NULL), \
+                (3,1e999),(3,1.0),(3,-1e999), \
+                (4,NULL),(4,'7'),(4,X'32')",
+        ] {
+            f.execute(sql).await.unwrap();
+            r.execute_batch(sql).unwrap();
+        }
+        for frame in [
+            "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
+            "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING",
+        ] {
+            let sql = format!(
+                "SELECT id, sum(x) OVER w, total(x) OVER w, avg(x) OVER w, \
+                 typeof(sum(x) OVER w) FROM samples \
+                 WINDOW w AS (PARTITION BY g ORDER BY id {frame}) ORDER BY id"
+            );
+            assert_agree(&f, &r, &sql).await;
+        }
+        // The first frame in each partition is empty. Later frames slide past
+        // large values and select only the rows immediately before this one.
+        assert_agree(
+            &f,
+            &r,
+            "SELECT id, sum(x) OVER w, total(x) OVER w, avg(x) OVER w \
+             FROM samples WHERE g IN (1,2) \
+             WINDOW w AS (PARTITION BY g ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) \
+             ORDER BY id",
+        )
+        .await;
+    });
+}

@@ -115,7 +115,7 @@ fn kahan_add_integer(sum: &mut f64, compensation: &mut f64, value: i64) {
     }
 }
 
-fn aggregate_float(value: f64) -> SqliteValue {
+pub(crate) fn aggregate_float(value: f64) -> SqliteValue {
     if value.is_nan() {
         SqliteValue::Null
     } else {
@@ -432,7 +432,7 @@ impl SumState {
     /// them unchanged); only TEXT and BLOB go through that coercion, which
     /// builds an owned value.
     #[inline]
-    fn add_value(&mut self, value: &SqliteValue) -> bool {
+    pub(crate) fn add_value(&mut self, value: &SqliteValue) -> bool {
         match *value {
             SqliteValue::Integer(value) => self.add_integer(value),
             SqliteValue::Float(value) => self.add_float(value),
@@ -475,7 +475,49 @@ impl SumState {
         true
     }
 
-    fn real_total(&self) -> f64 {
+    /// Remove a contribution to a moving window without rounding an integer
+    /// through f64 or negating i64::MIN. Keep approximate mode once entered.
+    pub(crate) fn remove_value(&mut self, value: &SqliteValue) -> bool {
+        match value.to_sum_numeric_value() {
+            SqliteValue::Integer(n) => {
+                if self.all_integer && !self.overflowed {
+                    if let Some(total) = self.int_sum.checked_sub(n) {
+                        self.int_sum = total;
+                        return true;
+                    }
+                    (self.float_sum, self.float_compensation) = split_sum_integer(self.int_sum);
+                    self.overflowed = true;
+                } else if self.overflowed {
+                    self.all_integer = false;
+                    self.overflowed = false;
+                }
+                let (high, low) = split_sum_integer(n);
+                kahan_add(&mut self.float_sum, &mut self.float_compensation, -high);
+                if low != 0.0 {
+                    kahan_add(&mut self.float_sum, &mut self.float_compensation, -low);
+                }
+                true
+            }
+            SqliteValue::Float(f) if !f.is_nan() => self.add_float(-f),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn sum_result(&self) -> Result<SqliteValue> {
+        if !self.has_values {
+            return Ok(SqliteValue::Null);
+        }
+        if self.all_integer && self.overflowed {
+            return Err(FrankenError::IntegerOverflow);
+        }
+        if self.all_integer {
+            Ok(SqliteValue::Integer(self.int_sum))
+        } else {
+            Ok(aggregate_float(self.real_total()))
+        }
+    }
+
+    pub(crate) fn real_total(&self) -> f64 {
         if self.all_integer && !self.overflowed {
             self.int_sum as f64
         } else {
@@ -510,17 +552,7 @@ impl AggregateFunction for SumFunc {
     }
 
     fn finalize(&self, state: Self::State) -> Result<SqliteValue> {
-        if !state.has_values {
-            return Ok(SqliteValue::Null);
-        }
-        if state.all_integer && state.overflowed {
-            return Err(FrankenError::IntegerOverflow);
-        }
-        if state.all_integer {
-            Ok(SqliteValue::Integer(state.int_sum))
-        } else {
-            Ok(aggregate_float(state.real_total()))
-        }
+        state.sum_result()
     }
 
     fn num_args(&self) -> i32 {
