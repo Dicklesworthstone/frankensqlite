@@ -94,6 +94,61 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-11-28 - WIN (landed as 9c0272aba; past its gain kill line and above its band's midpoint: upd_50k_grow -544.16M Ir (-29.98%), x4.88 -> x3.42 stock 3.54.1; time cells VOID (judge A/A fails; bd-j0jc0/bd-gvews)). SUPERSEDES the 2026-11-27 REJECTED entry below (36a91403e), under the allocator-split regression line adopted on bd-yb70u (ruling of 2026-11-27 ~18:30Z). A size-changing UPDATE rewrites its cell in place on a compact descending table leaf (bd-yb70u, trig lane rounds 5-12, lever Y1)
+
+- What changed since the rejection: the gate, not the lever.
+  - The rejection's line (+0.2% Ir on every other row) flipped on semantically null allocation changes on
+    trig_values_20000. On r9's P ELF, 4 transient 4,112-byte blocks moved the row by +0.020% to +0.359%,
+    depending only on where they landed, and 2 of 10 such nulls crossed +0.2% (trig lane r10).
+  - The coordinator adopted the allocator-split line for regression rows whose delta sits inside glibc malloc/free
+    internals. Such a row fails if any of these holds:
+    - its non-allocator self cost is worse than +0.2%;
+    - dhat total blocks or total bytes increase;
+    - its allocator-internal delta exceeds the maximum of at least 10 nulls on its parent ELF.
+  - The ruling's integrity check: over the trig lane's malloc-dominated kills, the line admits 1 row (Y1, a WIN)
+    and moves none the other way (lever 6 stays rejected on its gain line; lever 2b is not malloc-attributed).
+    That is n = 1. The line was adopted on the null demonstration, and condition 2 makes it stricter than the old
+    line for any lever that adds allocations.
+- Re-judged on the tip in round 11 (arms y11b, vmi1227854, origin/main 7eaa52659; P f4d3e75439261d2a, L
+  b5afb1d28e912c00): upd_50k_grow -544.16M (x4.88 -> x3.42); the other 12 posted rows within +0.079%, so no row
+  needed the split. The split on trig_values_20000 anyway (the rejection's row), rep 0:
+
+  | measure | L - P |
+  |---|---|
+  | total Ir | +1.88M (+0.087%) |
+  | glibc malloc/free internals | +1.61M (+0.075%) |
+  | non-allocator self cost | +0.28M (+0.013%) |
+  | dhat total blocks / bytes | -5 / -16,416 |
+  | 11 nulls on P's ELF (allocshim) | -0.22M to +7.25M (-0.010% to +0.331%) |
+
+  It passes all three conditions. The same code measured +0.271% on r9's tip and +0.079% on r11's: the null effect.
+- Not re-measured on the landing base: round 12's three-arm job (t12ad, vmi1227854) died (P's rustc SIGKILLed
+  on a cold target, then the 8,400 s bound). Between 7eaa52659 and the landing base, fsqlite-btree changed only in
+  an index-key compare (9d724215d), and fsqlite-vdbe outside the overwrite arm, among it SharedTxnPageIo's
+  staged-write and free-page checks (7a2d60fe8, bd-t26cs), which Y1's page publish goes through; hence the gate
+  was rerun on the landing base.
+- Gate on the landing base (round 12, origin/main 325462ee2 + Y1; rebased onto 3b883687b with no btree, vdbe or
+  pager change in between):
+  - the keeper file on main's sources 6/0; fsqlite-btree lib 593/0 (12 ignored); fsqlite-vdbe lib 1295/0;
+  - 21 fsqlite-core UPDATE / upsert / trigger binaries green, bd_2jbl5's whole binary included (3/3, 40 s);
+  - fsqlite crate UPDATE binaries 5/5; fsqlite-e2e UPDATE binaries 5/5 (45 tests);
+  - clippy -D warnings: btree + vdbe --all-targets clean; fsqlite-core --lib + keeper target clean apart from
+    main's known reds (bd-d1vcl #1, #2), with identical diagnostic sets on main's sources.
+- The bd_2jbl5 whole-binary stall seen once in round 11's gate is not Y1's: 0 of 3 runs stalled on either arm in
+  one job (y11gpi, vmi1227854). It is bd-w4pr1.37 (fsync amplification and throwaway io_uring rings in that test on
+  vmi storage), fixed by 35f9812f0, which is in the landing base.
+- Time: VOID (judge A/A fails; bd-j0jc0/bd-gvews). Ir plus correctness decide, per the owner's time-void policy of
+  2026-11-28. Y1 was never killed on a time LOSE; its rejection was on Ir.
+- Files:
+  - crates/fsqlite-btree/src/cursor.rs: `table_overwrite_current_payload_resized_no_overflow` and the btree keeper;
+  - crates/fsqlite-vdbe/src/engine.rs: the CursorBackend wrapper and the call before the delete + insert fallback;
+  - crates/fsqlite-core/tests/bd_yb70u_dml_trigger_row_order_oracle.rs: the stock-differential and two-writer
+    keepers.
+- Evidence: scratchpad trig11/ir_y11.json, cg_y11/, dhat_y11.json, nulls_y11.json, split_ir.py;
+  frankensqlite-trig12g/.rch/t12gae, t12gba, t12geb, t12gfa (gate.out); bd-yb70u comments of rounds 9-12.
+- Retry: none for this lever. What is left on the bead: the same-size UPDATE (upd_50k x3.40) is VDBE dispatch, not
+  page work (round 5 profile).
+
 ## 2026-11-28 - LANDED (correctness, ddcc02461; exact Ir, stock 3.54.1 live) with one REJECTED variant: grouped and window executors skip OFFSET rows' result columns (bd-7td98, bd-5odn4, bd-rk5gq, bd-m1shk; SQL lane rounds 19-22)
 
 - Rows: gb_offset, win_offset (sql21/irtable21.sh shapes), window_row_number, the GROUP BY rows
