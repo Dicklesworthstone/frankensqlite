@@ -222,6 +222,15 @@ use crate::{
 
 const VDBE_EXECUTION_CHECKPOINT_INTERVAL: u64 = 4096;
 
+/// Maximum records between full checkpoints inside a bulk opcode.
+///
+/// Spill/merge and bulk-index validation loops consult the native deadline
+/// and budget planes at most this many records apart. A locally requested
+/// interrupt is observed at the next record. Sorting itself is checked on
+/// both sides of the library sort, whose comparator calls are not individually
+/// interruptible.
+const VDBE_BULK_CHECKPOINT_INTERVAL: usize = 256;
+
 fn validate_schema_function_invocation(
     context: SchemaEvaluationContext,
     function_name: &str,
@@ -389,6 +398,14 @@ fn observe_requested_execution_cancellation(cx: &Cx) -> Result<()> {
     } else {
         Ok(())
     }
+}
+
+#[inline]
+fn observe_bulk_execution_cancellation(cx: &Cx, completed: usize) -> Result<()> {
+    if completed.is_multiple_of(VDBE_BULK_CHECKPOINT_INTERVAL) || cx.is_cancel_requested() {
+        observe_execution_cancellation(cx)?;
+    }
+    Ok(())
 }
 
 /// Pages a one-thread snapshot count walks between two full checkpoints
@@ -3042,9 +3059,7 @@ impl SorterCursor {
 
     /// Sort the in-memory rows, write them to a tracked VFS temp file, and clear them.
     fn spill_to_disk(&mut self) -> Result<()> {
-        if self.cx.is_cancel_requested() {
-            return Err(FrankenError::Abort);
-        }
+        observe_execution_cancellation(&self.cx)?;
         if !self.temp_store.is_file_backed() {
             self.spill_threshold = usize::MAX;
             return self.temp_store.check_memory_limit(self.memory_used);
@@ -3099,6 +3114,10 @@ impl SorterCursor {
         };
         drop(coll_guard);
 
+        // A user collation can request an interrupt during the sort. Do not
+        // publish a spill run or allocate its temp file after that request.
+        observe_execution_cancellation(&self.cx)?;
+
         let temp_file = self.temp_store.create_temp_file(&self.cx, "sorter_run")?;
         let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
         let mut flush_offset: u64 = 0;
@@ -3106,14 +3125,14 @@ impl SorterCursor {
         let mut bytes_written: u64 = 0;
 
         let write_result: Result<()> = (|| {
+            let mut emitted = 0_usize;
             for (at, row) in self.rows.iter().enumerate() {
-                if at.trailing_zeros() >= 8 && self.cx.is_cancel_requested() {
-                    return Err(FrankenError::Abort);
-                }
                 #[allow(clippy::cast_possible_truncation)]
                 let len_bytes = (row.blob.len() as u32).to_le_bytes();
                 let copies = run_counts.as_ref().map_or(1, |counts| counts[at]);
                 for _ in 0..copies {
+                    observe_bulk_execution_cancellation(&self.cx, emitted)?;
+                    emitted = emitted.wrapping_add(1);
                     buf.extend_from_slice(&len_bytes);
                     buf.extend_from_slice(&row.blob);
                     bytes_written = bytes_written.saturating_add(4 + row.blob.len() as u64);
@@ -3129,11 +3148,13 @@ impl SorterCursor {
                 temp_file.write_at(&self.cx, flush_offset, &buf)?;
                 buf.clear();
             }
-            Ok(())
+            observe_execution_cancellation(&self.cx)
         })();
 
         if let Err(err) = write_result {
-            let _ = temp_file.close_with_cx(&self.cx);
+            let cleanup_cx = self.spill_cleanup_cx();
+            let _mask = cleanup_cx.masked();
+            let _ = temp_file.close_with_cx(&cleanup_cx);
             return Err(err);
         }
 
@@ -3283,9 +3304,20 @@ impl SorterCursor {
     /// Sort the sorter, merging any spilled runs with in-memory rows.
     ///
     /// After this call, `self.rows` contains the fully sorted result and
-    /// `self.spill_runs` is drained.
-    #[allow(clippy::too_many_lines)]
+    /// `self.spill_runs` is drained. Failure discards the incomplete result
+    /// and closes every spill file before returning to the statement owner.
     fn sort(&mut self) -> Result<()> {
+        let result = observe_execution_cancellation(&self.cx)
+            .and_then(|()| self.sort_inner())
+            .and_then(|()| observe_execution_cancellation(&self.cx));
+        if result.is_err() {
+            self.reset();
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn sort_inner(&mut self) -> Result<()> {
         // Lock collation registry once for entire sort operation.
         let coll_guard = self
             .collation_registry
@@ -3394,9 +3426,7 @@ impl SorterCursor {
         }
 
         // Collect all runs: disk runs first, then in-memory remainder.
-        if self.cx.is_cancel_requested() {
-            return Err(FrankenError::Abort);
-        }
+        observe_execution_cancellation(&self.cx)?;
         let mut run_iters: Vec<RunIterator> = Vec::with_capacity(self.spill_runs.len() + 1);
         for run in &self.spill_runs {
             run_iters.push(RunIterator::from_temp_file(
@@ -3419,7 +3449,8 @@ impl SorterCursor {
         let mut merged: Vec<SorterRow> = Vec::with_capacity(self.rows_sorted_total as usize);
 
         // Advance all iterators to their first element.
-        for iter in &mut run_iters {
+        for (at, iter) in run_iters.iter_mut().enumerate() {
+            observe_bulk_execution_cancellation(&self.cx, at)?;
             iter.advance()?;
         }
 
@@ -3442,13 +3473,7 @@ impl SorterCursor {
         });
         let mut merge_steps: usize = 0;
         loop {
-            if merge_steps.trailing_zeros() >= 8 && self.cx.is_cancel_requested() {
-                drop(run_iters);
-                for run in self.spill_runs.drain(..) {
-                    let _ = run.file.close_with_cx(&self.cx);
-                }
-                return Err(FrankenError::Abort);
-            }
+            observe_bulk_execution_cancellation(&self.cx, merge_steps)?;
             merge_steps = merge_steps.saturating_add(1);
             // The run whose head sorts first. An exhausted run is at the
             // root only once every run is.
@@ -3479,11 +3504,10 @@ impl SorterCursor {
 
         // Close and unlink all VFS temp run files immediately.
         drop(run_iters);
-        for run in self.spill_runs.drain(..) {
-            let _ = run.file.close_with_cx(&self.cx);
-        }
-        self.rows = merged;
+        // Release the registry before mutably borrowing the whole sorter.
         drop(coll_guard);
+        self.close_spill_runs();
+        self.rows = merged;
         self.invalidate_output_row_cache();
         self.memory_used = 0;
         Ok(())
@@ -3502,9 +3526,37 @@ impl SorterCursor {
         self.invalidate_output_row_cache();
         self.memory_used = 0;
         self.next_source_sequence = 0;
-        // Close and unlink VFS temp run files.
+        self.close_spill_runs();
+    }
+
+    /// Keep trace attribution while shedding the failed operation's local and
+    /// native cancellation. Native backends may consult their attached task
+    /// directly, so masking a child of the cancelled context is insufficient.
+    fn spill_cleanup_cx(&self) -> Cx {
+        let cx = Cx::detached_rebind().with_trace_context(
+            self.cx.trace_id(),
+            self.cx.decision_id(),
+            self.cx.policy_id(),
+        );
+        #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+        if let Some(native_task_cx) = asupersync::Cx::current() {
+            cx.set_native_cx(native_task_cx);
+        }
+        cx
+    }
+
+    /// Close all spilled runs under a cancellation mask.
+    ///
+    /// Closing with the cancelled context can mark a tracked file closed while
+    /// its backend refuses the close, leaving no drop-time retry for that resource.
+    fn close_spill_runs(&mut self) {
+        if self.spill_runs.is_empty() {
+            return;
+        }
+        let cleanup_cx = self.spill_cleanup_cx();
+        let _mask = cleanup_cx.masked();
         for run in self.spill_runs.drain(..) {
-            let _ = run.file.close_with_cx(&self.cx);
+            let _ = run.file.close_with_cx(&cleanup_cx);
         }
     }
 
@@ -3516,9 +3568,7 @@ impl SorterCursor {
 
 impl Drop for SorterCursor {
     fn drop(&mut self) {
-        for run in self.spill_runs.drain(..) {
-            let _ = run.file.close_with_cx(&self.cx);
-        }
+        self.close_spill_runs();
     }
 }
 
@@ -12829,7 +12879,8 @@ impl VdbeEngine {
         let mut previous: Option<&SorterRow> = None;
         // The previous row's rowid, when the pair before this one needed it.
         let mut previous_rowid: Option<i64> = None;
-        for row in &sorter.rows {
+        for (at, row) in sorter.rows.iter().enumerate() {
+            observe_bulk_execution_cancellation(&sc.cx, at)?;
             if row.values.len() != key_columns {
                 return Ok(false);
             }
@@ -12882,6 +12933,8 @@ impl VdbeEngine {
             previous = Some(row);
             previous_rowid = rowid;
         }
+
+        observe_execution_cancellation(&sc.cx)?;
 
         let stored = sc
             .cursor
@@ -12988,16 +13041,25 @@ impl VdbeEngine {
         if staged.ends.is_empty() {
             return Ok(());
         }
+        observe_execution_cancellation(&sc.cx)?;
         let mut order: Vec<usize> = (0..staged.ends.len()).collect();
         order.sort_unstable_by(|&lhs, &rhs| {
             sc.cursor
                 .compare_index_records(staged.record(lhs), staged.record(rhs))
         });
-        let ascends = order.windows(2).all(|pair| {
-            sc.cursor
+        observe_execution_cancellation(&sc.cx)?;
+        let mut ascends = true;
+        for (at, pair) in order.windows(2).enumerate() {
+            observe_bulk_execution_cancellation(&sc.cx, at)?;
+            if sc.cursor
                 .compare_index_records(staged.record(pair[0]), staged.record(pair[1]))
-                == Ordering::Less
-        });
+                != Ordering::Less
+            {
+                ascends = false;
+                break;
+            }
+        }
+        observe_execution_cancellation(&sc.cx)?;
         if ascends && sc.cursor.index_root_is_empty_leaf(&sc.cx).await? {
             let stored = sc
                 .cursor
@@ -44280,6 +44342,308 @@ mod tests {
     // ── External Sort Tests (bd-1rw.4) ──────────────────────────────────
 
     use crate::VDBE_OBSERVABILITY_LOCK;
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+    fn signal_sorter_context(cx: &Cx, signal: AggregateSignal) {
+        match signal {
+            AggregateSignal::Requested => {
+                cx.cancel_with_reason(fsqlite_types::cx::CancelReason::UserInterrupt);
+            }
+            AggregateSignal::NativeTimeout => {
+                let native = asupersync::Cx::for_testing();
+                native.set_cancel_reason(asupersync::types::CancelReason::timeout());
+                cx.set_native_cx(native);
+            }
+            AggregateSignal::NativeBudget => {
+                cx.set_native_cx(asupersync::Cx::for_testing_with_budget(
+                    asupersync::Budget::INFINITE.with_poll_quota(0),
+                ));
+            }
+        }
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+    struct CancellingSortCollation {
+        cx: Cx,
+        signal: AggregateSignal,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        signal_at: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+    impl fsqlite_func::collation::CollationFunction for CancellingSortCollation {
+        fn name(&self) -> &str {
+            "CANCEL_SORT"
+        }
+
+        fn compare(&self, left: &[u8], right: &[u8]) -> Ordering {
+            let calls = self.calls.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+            if calls == self.signal_at.load(AtomicOrdering::Relaxed) {
+                signal_sorter_context(&self.cx, self.signal);
+            }
+            left.cmp(right)
+        }
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+    #[test]
+    fn test_sorter_cancellation_before_sort_and_during_collation_discards_output() {
+        for signal in [
+            AggregateSignal::Requested,
+            AggregateSignal::NativeTimeout,
+            AggregateSignal::NativeBudget,
+        ] {
+            for top_n in [None, Some(4)] {
+                // The integer path never calls a collation. Cancellation
+                // already present at SorterSort must still stop it.
+                let mut sorter = SorterCursor::with_collation_registry(
+                    1,
+                    vec![SortKeyOrder::Asc],
+                    Vec::new(),
+                    Arc::new(Mutex::new(CollationRegistry::new())),
+                    top_n,
+                    TextEncoding::Utf8,
+                );
+                for value in [3_i64, 1, 4, 2] {
+                    let values = vec![SqliteValue::Integer(value)];
+                    sorter
+                        .insert_row(values.clone(), encode_record(&values))
+                        .unwrap();
+                }
+                signal_sorter_context(&sorter.cx, signal);
+                assert!(matches!(sorter.sort(), Err(FrankenError::Abort)));
+                assert!(sorter.rows.is_empty());
+                assert!(sorter.position.is_none());
+
+                // A short ORDER BY can finish before the statement loop's
+                // next checkpoint. A real collation requests cancellation
+                // during the sort, after its entry checkpoint.
+                let cx = Cx::new();
+                let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let signal_at = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+                let registry = Arc::new(Mutex::new(CollationRegistry::new()));
+                registry.lock().unwrap().register(CancellingSortCollation {
+                    cx: cx.clone(),
+                    signal,
+                    calls: Arc::clone(&calls),
+                    signal_at: Arc::clone(&signal_at),
+                });
+                let mut sorter = SorterCursor::with_collation_registry_and_temp_store(
+                    1,
+                    vec![SortKeyOrder::Asc],
+                    vec![Some("CANCEL_SORT".to_owned())],
+                    registry,
+                    top_n,
+                    TextEncoding::Utf8,
+                    TempStoreRuntime::default(),
+                    cx,
+                );
+                for value in ["c", "a", "d", "b"] {
+                    let values = vec![SqliteValue::Text(value.into())];
+                    sorter
+                        .insert_row(values.clone(), encode_record(&values))
+                        .unwrap();
+                }
+                calls.store(0, AtomicOrdering::Relaxed);
+                signal_at.store(1, AtomicOrdering::Relaxed);
+                assert!(matches!(sorter.sort(), Err(FrankenError::Abort)));
+                assert!(calls.load(AtomicOrdering::Relaxed) > 0);
+                assert!(sorter.rows.is_empty());
+                assert!(sorter.position.is_none());
+                assert_eq!(sorter.memory_used, 0);
+            }
+        }
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+    #[test]
+    fn test_sorter_merge_cancellation_is_bounded_and_closes_spill_files() {
+        use crate::temp_store::{
+            OsTempFileBackend, TempFileBackend, TempFileHandle, TempStoreMode,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        struct CheckedCloseBackend(Arc<AtomicUsize>);
+        struct CheckedCloseFile {
+            inner: Box<dyn TempFileHandle>,
+            closed: Arc<AtomicUsize>,
+            trace_context: (u64, u64, u64),
+        }
+
+        impl TempFileBackend for CheckedCloseBackend {
+            fn create_temp_file(&self, cx: &Cx, purpose: &str) -> Result<Box<dyn TempFileHandle>> {
+                Ok(Box::new(CheckedCloseFile {
+                    inner: OsTempFileBackend.create_temp_file(cx, purpose)?,
+                    closed: Arc::clone(&self.0),
+                    trace_context: (cx.trace_id(), cx.decision_id(), cx.policy_id()),
+                }))
+            }
+        }
+
+        impl TempFileHandle for CheckedCloseFile {
+            fn write_at(&self, cx: &Cx, offset: u64, data: &[u8]) -> Result<()> {
+                self.inner.write_at(cx, offset, data)
+            }
+
+            fn read_at(&self, cx: &Cx, offset: u64, buf: &mut [u8]) -> Result<usize> {
+                self.inner.read_at(cx, offset, buf)
+            }
+
+            fn file_size(&self, cx: &Cx) -> Result<u64> {
+                self.inner.file_size(cx)
+            }
+
+            fn truncate(&self, cx: &Cx, size: u64) -> Result<()> {
+                self.inner.truncate(cx, size)
+            }
+
+            fn close(&self, cx: &Cx) -> Result<()> {
+                // The cancellation that stopped the merge must not stop
+                // resource cleanup. Count actual backend closes, not just
+                // TrackedTempFile's optimistic accounting.
+                assert!(!cx.is_cancel_requested());
+                assert_eq!(
+                    (cx.trace_id(), cx.decision_id(), cx.policy_id()),
+                    self.trace_context
+                );
+                if let Some(native) = cx.attached_native_cx() {
+                    native.checkpoint().map_err(|_| FrankenError::Abort)?;
+                }
+                cx.checkpoint().map_err(|_| FrankenError::Abort)?;
+                self.inner.close(cx)?;
+                self.closed.fetch_add(1, AtomicOrdering::Relaxed);
+                Ok(())
+            }
+        }
+
+        for signal in [
+            AggregateSignal::Requested,
+            AggregateSignal::NativeTimeout,
+            AggregateSignal::NativeBudget,
+        ] {
+            let cx = Cx::new();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let signal_at = Arc::new(AtomicUsize::new(usize::MAX));
+            let closed = Arc::new(AtomicUsize::new(0));
+            let stats = Arc::new(TempStoreStats::new());
+            let runtime = TempStoreRuntime::new(
+                TempStoreMode::File,
+                4 * 1024 * 1024,
+                None,
+                Some(Arc::new(CheckedCloseBackend(Arc::clone(&closed)))),
+                Arc::clone(&stats),
+            );
+            let registry = Arc::new(Mutex::new(CollationRegistry::new()));
+            registry.lock().unwrap().register(CancellingSortCollation {
+                cx: cx.clone(),
+                signal,
+                calls: Arc::clone(&calls),
+                signal_at: Arc::clone(&signal_at),
+            });
+            let mut sorter = SorterCursor::with_collation_registry_and_temp_store(
+                1,
+                vec![SortKeyOrder::Asc],
+                vec![Some("CANCEL_SORT".to_owned())],
+                registry,
+                None,
+                TextEncoding::Utf8,
+                runtime,
+                cx,
+            );
+            // Interleaved runs require comparisons throughout the merge.
+            // Each run fits in one read buffer, so cancellation cannot rely
+            // on another I/O boundary to interrupt those comparisons.
+            for parity in 0..2 {
+                for value in (0..1024).rev() {
+                    let key = format!("{:06}", value * 2 + parity);
+                    let values = vec![SqliteValue::Text(key.into())];
+                    sorter
+                        .insert_row(values.clone(), encode_record(&values))
+                        .unwrap();
+                }
+                sorter.spill_to_disk().unwrap();
+            }
+            assert_eq!(sorter.spill_runs.len(), 2);
+            assert!(sorter.rows.is_empty());
+            calls.store(0, AtomicOrdering::Relaxed);
+            signal_at.store(13, AtomicOrdering::Relaxed);
+            assert!(matches!(sorter.sort(), Err(FrankenError::Abort)));
+            let comparisons = calls.load(AtomicOrdering::Relaxed);
+            assert!(
+                (13..=13 + VDBE_BULK_CHECKPOINT_INTERVAL).contains(&comparisons),
+                "{signal:?}: {comparisons} comparisons after a signal at 13"
+            );
+            assert!(sorter.rows.is_empty());
+            assert!(sorter.spill_runs.is_empty());
+            assert_eq!(stats.snapshot().active_temp_files, 0);
+            assert_eq!(closed.load(AtomicOrdering::Relaxed), 2);
+        }
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+    #[test]
+    fn test_sorter_bulk_index_validation_cancellation_stops_before_writing() {
+        use std::sync::atomic::AtomicUsize;
+
+        let _guard = VDBE_OBSERVABILITY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for signal in [
+            AggregateSignal::Requested,
+            AggregateSignal::NativeTimeout,
+            AggregateSignal::NativeBudget,
+        ] {
+            let mut engine = VdbeEngine::new(16);
+            let mut db = MemDatabase::new();
+            let root = db.allocate_root_page();
+            engine.enable_storage_cursors(true);
+            engine.set_database(db);
+            engine.set_reject_mem_fallback(false);
+            assert!(run_async(engine.open_storage_cursor(0, root, true)).unwrap());
+
+            let calls = Arc::new(AtomicUsize::new(0));
+            let signal_at = Arc::new(AtomicUsize::new(usize::MAX));
+            let registry = Arc::new(Mutex::new(CollationRegistry::new()));
+            let cursor = engine.storage_cursors.get_mut(&0).unwrap();
+            registry.lock().unwrap().register(CancellingSortCollation {
+                cx: cursor.cx.clone(),
+                signal,
+                calls: Arc::clone(&calls),
+                signal_at: Arc::clone(&signal_at),
+            });
+            cursor.cursor.set_index_collation_context(
+                vec![Some("CANCEL_SORT".to_owned())],
+                Arc::clone(&registry),
+                TextEncoding::Utf8,
+            );
+            let mut sorter = SorterCursor::with_collation_registry(
+                1,
+                vec![SortKeyOrder::Asc],
+                vec![Some("CANCEL_SORT".to_owned())],
+                registry,
+                None,
+                TextEncoding::Utf8,
+            );
+            for value in 0..1024_i64 {
+                let key = SqliteValue::Text(format!("{value:06}").into());
+                let blob = encode_record(&[key.clone(), SqliteValue::Integer(value)]);
+                sorter.insert_row(vec![key], blob).unwrap();
+            }
+            sorter.sort().unwrap();
+            engine.sorters.insert(1, sorter);
+            calls.store(0, AtomicOrdering::Relaxed);
+            signal_at.store(13, AtomicOrdering::Relaxed);
+            let outcome = run_async(engine.bulk_load_index_from_sorter(0, 1, 0, "t.k"));
+            assert!(matches!(outcome, Err(FrankenError::Abort)));
+            let comparisons = calls.load(AtomicOrdering::Relaxed);
+            assert!(
+                (13..=13 + VDBE_BULK_CHECKPOINT_INTERVAL).contains(&comparisons),
+                "{signal:?}: validated {comparisons} pairs after a signal at 13"
+            );
+            let cursor = engine.storage_cursors.get_mut(&0).unwrap();
+            assert!(run_async(cursor.cursor.index_root_is_empty_leaf(&Cx::new())).unwrap());
+        }
+    }
 
     fn run_sorter_metric_program() -> Vec<Vec<SqliteValue>> {
         run_program(|b| {
