@@ -45,7 +45,7 @@ use fsqlite_wal::{
     TransactionConflictPageBaseline, TransactionConflictSnapshot, WAL_HEADER_SIZE, WalFile,
     WalGenerationIdentity, WalHeader, WalSalts, durable_certificate_record_version_is_honored,
     durable_certificate_record_version_is_legacy, execute_checkpoint,
-    validate_wal_header_checksum,
+    read_wal_header_torn_tolerant,
 };
 use tracing::debug;
 #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
@@ -4826,23 +4826,21 @@ where
         {
             return Ok(false);
         }
-        let mut header_buf = [0_u8; WAL_HEADER_SIZE];
-        let bytes_read = path_file.read(cx, &mut header_buf, 0).await?;
-        if bytes_read < WAL_HEADER_SIZE {
+        let Some((path_header, _)) = read_wal_header_torn_tolerant(
+            path_file,
+            cx,
+            "path refresh",
+            self.inner.wal.frame_count(),
+        )
+        .await?
+        else {
             // bd-reality-check-1022-llk6g.5.6: a header-less handle names a
             // path that still has no header, when both are the same known
             // file. Its next writer binds a header under the append gate.
             let same_known_file =
                 matches!(identities, (Some(path), Some(current)) if path == current);
             return Ok(self.inner.wal.is_headerless() && same_known_file);
-        }
-
-        let path_header = WalHeader::from_bytes(&header_buf)?;
-        if !validate_wal_header_checksum(&header_buf, path_header.big_endian_checksum())? {
-            return Err(FrankenError::WalCorrupt {
-                detail: "WAL header checksum mismatch during path refresh".to_owned(),
-            });
-        }
+        };
 
         let current_header = self.inner.inner().header();
         Ok(path_header.magic == current_header.magic
@@ -8711,6 +8709,15 @@ mod tests {
 
         fn file_identity(&self) -> Result<Option<fsqlite_vfs::FileIdentity>> {
             self.inner.file_identity()
+        }
+
+        fn acquire_wal_header_lock<'a>(
+            &'a self,
+            cx: &'a Cx,
+            exclusive: bool,
+        ) -> impl std::future::Future<Output = Result<fsqlite_vfs::WalHeaderLockGuard>> + Send + 'a
+        {
+            self.inner.acquire_wal_header_lock(cx, exclusive)
         }
 
         async fn read<'a>(
@@ -17542,5 +17549,268 @@ mod tests {
             .expect("write via dyn");
         target.truncate_db(&cx, 5).expect("truncate via dyn");
         target.sync_db(&cx).expect("sync via dyn");
+    }
+
+    #[derive(Clone)]
+    struct TornHeaderOnceVfs {
+        inner: MemoryVfs,
+        corrupt_remaining: Arc<std::sync::atomic::AtomicUsize>,
+        header_reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct TornHeaderOnceFile {
+        inner: fsqlite_vfs::MemoryFile,
+        corrupt_remaining: Arc<std::sync::atomic::AtomicUsize>,
+        header_reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Vfs for TornHeaderOnceVfs {
+        type File = TornHeaderOnceFile;
+
+        fn name(&self) -> &'static str {
+            "torn_header_once"
+        }
+
+        fn is_memory(&self) -> bool {
+            true
+        }
+
+        fn open(
+            &self,
+            cx: &Cx,
+            path: Option<&Path>,
+            flags: VfsOpenFlags,
+        ) -> Result<(Self::File, VfsOpenFlags)> {
+            let (inner, out) = self.inner.open(cx, path, flags)?;
+            Ok((
+                TornHeaderOnceFile {
+                    inner,
+                    corrupt_remaining: Arc::clone(&self.corrupt_remaining),
+                    header_reads: Arc::clone(&self.header_reads),
+                },
+                out,
+            ))
+        }
+
+        fn delete(&self, cx: &Cx, path: &Path, sync_dir: bool) -> Result<()> {
+            self.inner.delete(cx, path, sync_dir)
+        }
+
+        fn access(&self, cx: &Cx, path: &Path, flags: AccessFlags) -> Result<bool> {
+            self.inner.access(cx, path, flags)
+        }
+
+        fn full_pathname(&self, cx: &Cx, path: &Path) -> Result<PathBuf> {
+            self.inner.full_pathname(cx, path)
+        }
+
+        fn path_file_identity(
+            &self,
+            cx: &Cx,
+            path: &Path,
+        ) -> Result<Option<fsqlite_vfs::FileIdentity>> {
+            self.inner.path_file_identity(cx, path)
+        }
+    }
+
+    impl VfsFile for TornHeaderOnceFile {
+        fn wal_reader_mark_exclusive_acquire(&mut self, cx: &Cx, reader_slot: u32) -> Result<()> {
+            self.inner
+                .wal_reader_mark_exclusive_acquire(cx, reader_slot)
+        }
+
+        fn close(&mut self, cx: &Cx) -> Result<()> {
+            self.inner.close(cx)
+        }
+
+        fn file_identity(&self) -> Result<Option<fsqlite_vfs::FileIdentity>> {
+            self.inner.file_identity()
+        }
+
+        fn acquire_wal_header_lock<'a>(
+            &'a self,
+            cx: &'a Cx,
+            exclusive: bool,
+        ) -> impl std::future::Future<Output = Result<fsqlite_vfs::WalHeaderLockGuard>> + Send + 'a
+        {
+            self.inner.acquire_wal_header_lock(cx, exclusive)
+        }
+
+        async fn read(&self, cx: &Cx, buf: &mut [u8], offset: u64) -> Result<usize> {
+            let n = self.inner.read(cx, buf, offset).await?;
+            if offset == 0 && n >= WAL_HEADER_SIZE {
+                self.header_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let prev = self
+                    .corrupt_remaining
+                    .try_update(
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                        |v| v.checked_sub(1),
+                    )
+                    .ok();
+                if prev.is_some() {
+                    buf[WAL_HEADER_SIZE - 1] ^= 0xFF;
+                }
+            }
+            Ok(n)
+        }
+
+        async fn write(&self, cx: &Cx, buf: &[u8], offset: u64) -> Result<()> {
+            self.inner.write(cx, buf, offset).await
+        }
+
+        fn truncate(&mut self, cx: &Cx, size: u64) -> Result<()> {
+            self.inner.truncate(cx, size)
+        }
+
+        fn sync(&mut self, cx: &Cx, flags: SyncFlags) -> Result<()> {
+            self.inner.sync(cx, flags)
+        }
+
+        fn file_size(&self, cx: &Cx) -> Result<u64> {
+            self.inner.file_size(cx)
+        }
+
+        fn lock(&mut self, cx: &Cx, level: fsqlite_types::LockLevel) -> Result<()> {
+            self.inner.lock(cx, level)
+        }
+
+        fn unlock(&mut self, cx: &Cx, level: fsqlite_types::LockLevel) -> Result<()> {
+            self.inner.unlock(cx, level)
+        }
+
+        fn lock_external_shared_snapshot(&mut self, cx: &Cx) -> Result<()> {
+            self.inner.lock_external_shared_snapshot(cx)
+        }
+
+        fn restore_external_shared_snapshot_attempt(&mut self, cx: &Cx) -> Result<()> {
+            self.inner.restore_external_shared_snapshot_attempt(cx)
+        }
+
+        fn owns_external_wal_append_write(&self, cx: &Cx) -> Result<bool> {
+            self.inner.owns_external_wal_append_write(cx)
+        }
+
+        fn lock_external_wal_append(&mut self, cx: &Cx) -> Result<()> {
+            self.inner.lock_external_wal_append(cx)
+        }
+
+        fn lock_external_wal_recovery(&mut self, cx: &Cx) -> Result<()> {
+            self.inner.lock_external_wal_recovery(cx)
+        }
+
+        fn restore_external_wal_append_attempt(&mut self, cx: &Cx) -> Result<()> {
+            self.inner.restore_external_wal_append_attempt(cx)
+        }
+
+        fn lock_external_maintenance(&mut self, cx: &Cx, wal_mode: bool) -> Result<()> {
+            self.inner.lock_external_maintenance(cx, wal_mode)
+        }
+
+        fn restore_external_maintenance_attempt(&mut self, cx: &Cx) -> Result<()> {
+            self.inner.restore_external_maintenance_attempt(cx)
+        }
+
+        fn check_reserved_lock(&self, cx: &Cx) -> Result<bool> {
+            self.inner.check_reserved_lock(cx)
+        }
+
+        fn shm_map(
+            &mut self,
+            cx: &Cx,
+            region: u32,
+            size: u32,
+            extend: bool,
+        ) -> Result<fsqlite_vfs::ShmRegion> {
+            self.inner.shm_map(cx, region, size, extend)
+        }
+
+        fn shm_lock(&mut self, cx: &Cx, offset: u32, n: u32, flags: u32) -> Result<()> {
+            self.inner.shm_lock(cx, offset, n, flags)
+        }
+
+        fn shm_barrier(&self) {
+            self.inner.shm_barrier();
+        }
+
+        fn shm_unmap(&mut self, cx: &Cx, delete: bool) -> Result<()> {
+            self.inner.shm_unmap(cx, delete)
+        }
+    }
+
+    #[test]
+    fn bd_m4vw5_path_header_matches_current_handle_retries_torn_header_read() {
+        asupersync::test_utils::run_test(|| async {
+            let cx = test_cx();
+            let vfs = TornHeaderOnceVfs {
+                inner: MemoryVfs::new(),
+                corrupt_remaining: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                header_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            };
+            let db_path = Path::new("/bd_m4vw5_path_refresh.db");
+            let wal_path = Path::new("/bd_m4vw5_path_refresh.db-wal");
+            let flags = VfsOpenFlags::READWRITE | VfsOpenFlags::CREATE | VfsOpenFlags::WAL;
+            let (file, _) = vfs.open(&cx, Some(wal_path), flags).expect("open wal");
+            let wal = WalFile::create(
+                &cx,
+                file,
+                PAGE_SIZE,
+                0,
+                WalSalts {
+                    salt1: 0x1122_3344,
+                    salt2: 0x5566_7788,
+                },
+            )
+            .await
+            .expect("create wal");
+            let backend = PathRefreshingWalBackend::new(
+                vfs.clone(),
+                db_path,
+                wal_path,
+                PAGE_SIZE,
+                wal,
+                false,
+                None,
+            );
+
+            // Inject a single torn checksum read; path_header_matches_current_handle
+            // must retry and recognize the live generation rather than failing
+            // immediately with WalCorrupt.
+            let (mut probe_file, _) = vfs
+                .open(&cx, Some(wal_path), VfsOpenFlags::READWRITE | VfsOpenFlags::WAL)
+                .expect("open probe");
+            vfs.header_reads
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            vfs.corrupt_remaining
+                .store(1, std::sync::atomic::Ordering::SeqCst);
+            let matched = backend
+                .path_header_matches_current_handle(&cx, &probe_file)
+                .await
+                .expect("transient torn header read must recover on retry");
+            assert!(matched, "live header must match after torn-read retry");
+            assert_eq!(
+                vfs.header_reads.load(std::sync::atomic::Ordering::SeqCst),
+                2,
+                "recovery takes exactly two header reads"
+            );
+
+            // Persistent checksum corruption must still fail closed with WalCorrupt.
+            vfs.header_reads
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            vfs.corrupt_remaining
+                .store(2, std::sync::atomic::Ordering::SeqCst);
+            let err = backend
+                .path_header_matches_current_handle(&cx, &probe_file)
+                .await
+                .expect_err("persistent header corruption must still fail closed");
+            assert!(matches!(err, FrankenError::WalCorrupt { .. }));
+            assert_eq!(
+                vfs.header_reads.load(std::sync::atomic::Ordering::SeqCst),
+                2,
+                "both attempts are exhausted before reporting WalCorrupt"
+            );
+            probe_file.close(&cx).expect("close probe");
+        });
     }
 }

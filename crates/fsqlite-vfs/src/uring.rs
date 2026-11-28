@@ -1949,6 +1949,15 @@ impl VfsFile for IoUringFile {
         self.inner.write_page_batch(cx, writes)
     }
 
+    fn acquire_wal_header_lock<'a>(
+        &'a self,
+        cx: &'a Cx,
+        exclusive: bool,
+    ) -> impl std::future::Future<Output = Result<crate::traits::WalHeaderLockGuard>> + Send + 'a
+    {
+        self.inner.acquire_wal_header_lock(cx, exclusive)
+    }
+
     fn shm_lock(&mut self, cx: &Cx, offset: u32, n: u32, flags: u32) -> Result<()> {
         self.inner.shm_lock(cx, offset, n, flags)
     }

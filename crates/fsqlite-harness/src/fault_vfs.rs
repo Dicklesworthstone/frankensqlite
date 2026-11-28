@@ -648,6 +648,19 @@ impl<F: VfsFile> VfsFile for FaultInjectingFile<F> {
         self.inner.file_identity()
     }
 
+    #[allow(clippy::manual_async_fn)]
+    fn acquire_wal_header_lock<'a>(
+        &'a self,
+        cx: &'a Cx,
+        exclusive: bool,
+    ) -> impl std::future::Future<Output = Result<fsqlite_vfs::WalHeaderLockGuard>> + Send + 'a
+    {
+        async move {
+            self.state.ensure_power_on()?;
+            self.inner.acquire_wal_header_lock(cx, exclusive).await
+        }
+    }
+
     // bd-h9o9r: the desugared form is deliberate — it declares an explicit
     // `+ Send` bound that `async fn` sugar cannot express.
     #[allow(clippy::manual_async_fn)]

@@ -10,7 +10,9 @@ use crate::shm::{
     SQLITE_SHM_EXCLUSIVE, SQLITE_SHM_LOCK, SQLITE_SHM_SHARED, SQLITE_SHM_UNLOCK, ShmRegion,
     WAL_CKPT_LOCK, WAL_TOTAL_LOCKS, WAL_WRITE_LOCK,
 };
-use crate::traits::{FileIdentity, Vfs, VfsFile, VfsWriteCompletion};
+use crate::traits::{
+    FileIdentity, Vfs, VfsFile, VfsWriteCompletion, WalHeaderLockGuard, yield_once,
+};
 use fsqlite_error::{FrankenError, Result};
 use fsqlite_types::LockLevel;
 use fsqlite_types::cx::Cx;
@@ -26,6 +28,9 @@ const WASM_LINEAR_MEMORY_PAGE_BYTES: usize = 64 * 1024;
 struct FileStorage {
     data: Vec<u8>,
     identity_id: u64,
+    wal_header_readers: u32,
+    wal_header_writers: u32,
+    wal_header_writers_waiting: u32,
 }
 
 impl FileStorage {
@@ -38,6 +43,9 @@ impl FileStorage {
         Ok(Self {
             data,
             identity_id: next_memory_identity_id(),
+            wal_header_readers: 0,
+            wal_header_writers: 0,
+            wal_header_writers_waiting: 0,
         })
     }
 }
@@ -1236,6 +1244,141 @@ impl VfsFile for MemoryFile {
             self.lock_level = level;
         }
         Ok(())
+    }
+
+    #[allow(clippy::manual_async_fn)]
+    fn acquire_wal_header_lock<'a>(
+        &'a self,
+        cx: &'a Cx,
+        exclusive: bool,
+    ) -> impl std::future::Future<Output = Result<WalHeaderLockGuard>> + Send + 'a {
+        async move {
+            const WAL_HEADER_LOCK_FAST_YIELDS: u32 = 16;
+            #[cfg(not(target_arch = "wasm32"))]
+            const WAL_HEADER_LOCK_TIMEOUT_MS: u64 = 2_000;
+            #[cfg(not(target_arch = "wasm32"))]
+            const WAL_HEADER_LOCK_INITIAL_BACKOFF: std::time::Duration =
+                std::time::Duration::from_micros(50);
+            #[cfg(not(target_arch = "wasm32"))]
+            const WAL_HEADER_LOCK_MAX_BACKOFF: std::time::Duration =
+                std::time::Duration::from_millis(1);
+            #[cfg(target_arch = "wasm32")]
+            const WAL_HEADER_LOCK_WASM_MAX_YIELDS: u32 = 10_000;
+
+            struct ExclusiveWaiterGuard {
+                storage: Arc<Mutex<FileStorage>>,
+                active: bool,
+            }
+
+            impl Drop for ExclusiveWaiterGuard {
+                fn drop(&mut self) {
+                    if self.active {
+                        let mut storage = self
+                            .storage
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        storage.wal_header_writers_waiting =
+                            storage.wal_header_writers_waiting.saturating_sub(1);
+                    }
+                }
+            }
+
+            checkpoint_or_abort(cx)?;
+            if exclusive {
+                self.ensure_writable()?;
+            }
+            let storage_arc = Arc::clone(&self.storage);
+            let mut waiter = ExclusiveWaiterGuard {
+                storage: Arc::clone(&storage_arc),
+                active: false,
+            };
+            let mut spins = 0_u32;
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut wait_started = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut backoff = WAL_HEADER_LOCK_INITIAL_BACKOFF;
+
+            loop {
+                let acquired = {
+                    let mut storage = storage_arc.lock().map_err(|_| lock_err())?;
+                    if exclusive {
+                        if storage.wal_header_writers == 0 && storage.wal_header_readers == 0 {
+                            storage.wal_header_writers = 1;
+                            if waiter.active {
+                                storage.wal_header_writers_waiting =
+                                    storage.wal_header_writers_waiting.saturating_sub(1);
+                                waiter.active = false;
+                            }
+                            true
+                        } else {
+                            if !waiter.active {
+                                storage.wal_header_writers_waiting =
+                                    storage.wal_header_writers_waiting.saturating_add(1);
+                                waiter.active = true;
+                            }
+                            false
+                        }
+                    } else if storage.wal_header_writers == 0
+                        && storage.wal_header_writers_waiting == 0
+                    {
+                        storage.wal_header_readers =
+                            storage.wal_header_readers.checked_add(1).ok_or_else(|| {
+                                FrankenError::internal("WAL header shared reader count overflow")
+                            })?;
+                        true
+                    } else {
+                        false
+                    }
+                };
+
+                if acquired {
+                    let release_storage = Arc::clone(&storage_arc);
+                    return Ok(WalHeaderLockGuard::with_release(move || {
+                        let mut storage = release_storage
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if exclusive {
+                            storage.wal_header_writers =
+                                storage.wal_header_writers.saturating_sub(1);
+                        } else {
+                            storage.wal_header_readers =
+                                storage.wal_header_readers.saturating_sub(1);
+                        }
+                    }));
+                }
+
+                checkpoint_or_abort(cx)?;
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let budget = std::time::Duration::from_millis(WAL_HEADER_LOCK_TIMEOUT_MS);
+                    let started = *wait_started.get_or_insert_with(std::time::Instant::now);
+                    let remaining = budget.saturating_sub(started.elapsed());
+                    let remaining = cx
+                        .busy_wait_budget()
+                        .map_or(remaining, |shared| remaining.min(shared.remaining()));
+                    if remaining.is_zero() {
+                        return Err(FrankenError::Busy);
+                    }
+                    if spins < WAL_HEADER_LOCK_FAST_YIELDS {
+                        spins = spins.saturating_add(1);
+                        yield_once().await;
+                        std::thread::yield_now();
+                    } else {
+                        yield_once().await;
+                        std::thread::sleep(backoff.min(remaining));
+                        backoff = (backoff * 2).min(WAL_HEADER_LOCK_MAX_BACKOFF);
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    if spins >= WAL_HEADER_LOCK_WASM_MAX_YIELDS {
+                        return Err(FrankenError::Busy);
+                    }
+                    spins = spins.saturating_add(1);
+                    yield_once().await;
+                }
+            }
+        }
     }
 
     fn lock_external_shared_snapshot(&mut self, cx: &Cx) -> Result<()> {
@@ -4319,5 +4462,53 @@ mod tests {
         assert_eq!(snap.initial_reserve_bytes, 4096);
         assert_eq!(snap.growth_chunk_bytes, 8192);
         assert_eq!(snap.max_bytes, Some(1_048_576));
+    }
+
+    #[test]
+    fn bd_m4vw5_memory_wal_header_lock_shared_exclusive_and_cancel_safety() {
+        let cx = Cx::new();
+        let vfs = MemoryVfs::new();
+        let path = Path::new("/mem_wal_hdr_lock.db-wal");
+        let flags = VfsOpenFlags::READWRITE | VfsOpenFlags::CREATE | VfsOpenFlags::WAL;
+
+        let (mut f1, _) = vfs.open(&cx, Some(path), flags).expect("open f1");
+        let (mut f2, _) = vfs.open(&cx, Some(path), flags).expect("open f2");
+
+        let r1 = crate::block_on_test_io(&cx, f1.acquire_wal_header_lock(&cx, false))
+            .expect("shared r1");
+        let r2 = crate::block_on_test_io(&cx, f2.acquire_wal_header_lock(&cx, false))
+            .expect("shared r2");
+
+        // Zero-budget exclusive fails Busy without wedging wal_header_writers_waiting.
+        let busy_cx = Cx::new().with_busy_wait_budget(fsqlite_types::cx::BusyWaitBudget::new(
+            std::time::Duration::ZERO,
+        ));
+        assert!(matches!(
+            crate::block_on_test_io(&busy_cx, f1.acquire_wal_header_lock(&busy_cx, true)),
+            Err(FrankenError::Busy)
+        ));
+
+        // Additional shared reader still succeeds after failed exclusive attempt.
+        let r3 = crate::block_on_test_io(&cx, f2.acquire_wal_header_lock(&cx, false))
+            .expect("shared r3 not starved");
+        drop(r1);
+        drop(r2);
+        drop(r3);
+
+        // Exclusive lock excludes shared readers until dropped.
+        let w1 = crate::block_on_test_io(&cx, f1.acquire_wal_header_lock(&cx, true))
+            .expect("exclusive w1");
+        assert!(matches!(
+            crate::block_on_test_io(&busy_cx, f2.acquire_wal_header_lock(&busy_cx, false)),
+            Err(FrankenError::Busy)
+        ));
+        drop(w1);
+
+        let r4 = crate::block_on_test_io(&cx, f2.acquire_wal_header_lock(&cx, false))
+            .expect("shared r4 after exclusive drop");
+        drop(r4);
+
+        f1.close(&cx).expect("close f1");
+        f2.close(&cx).expect("close f2");
     }
 }

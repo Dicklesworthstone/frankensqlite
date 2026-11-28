@@ -6434,12 +6434,28 @@ where
 /// classifies as empty. An unsupported format version on a checksum-valid
 /// header stays a hard error and is left to [`WalFile::open`].
 async fn wal_sidecar_treated_as_empty<F: VfsFile>(cx: &Cx, file: &F) -> Result<bool> {
-    let mut header_buf = [0_u8; fsqlite_wal::WAL_HEADER_SIZE];
-    let bytes_read = file.read(cx, &mut header_buf, 0).await?;
-    if bytes_read < header_buf.len() {
-        return Ok(true);
+    // Coordinate with concurrent `WalFile::create`/`reset` header rewrites
+    // (`bd-m4vw5`) and retain one retry as defense in depth against
+    // non-cooperating external peers (`bd-mlz2t` / GH #292) so a transient
+    // torn header read never causes a live WAL to be discarded as empty.
+    const MAX_ATTEMPTS: usize = 2;
+    for attempt in 1..=MAX_ATTEMPTS {
+        let mut header_buf = [0_u8; fsqlite_wal::WAL_HEADER_SIZE];
+        let bytes_read = {
+            let _header_lock = file.acquire_wal_header_lock(cx, false).await?;
+            file.read_fully(cx, &mut header_buf, 0).await?
+        };
+        if bytes_read < header_buf.len() {
+            return Ok(true);
+        }
+        if !fsqlite_wal::wal_header_treated_as_empty(&header_buf) {
+            return Ok(false);
+        }
+        if attempt == MAX_ATTEMPTS {
+            return Ok(true);
+        }
     }
-    Ok(fsqlite_wal::wal_header_treated_as_empty(&header_buf))
+    Ok(true)
 }
 
 async fn open_valid_wal_for_install<V: Vfs>(
@@ -255545,6 +255561,190 @@ mod tests {
             let reopened = fsqlite_wal::WalFile::open(&cx, file).await.unwrap();
             assert_eq!(reopened.frame_count(), 1);
             assert_eq!(reopened.header().salts, salts);
+        });
+    }
+
+    #[test]
+    fn bd_m4vw5_wal_sidecar_treated_as_empty_retries_torn_header_read() {
+        struct ScriptedWalEmptyFile {
+            headers: Vec<[u8; fsqlite_wal::WAL_HEADER_SIZE]>,
+            reads: std::sync::atomic::AtomicUsize,
+        }
+
+        impl VfsFile for ScriptedWalEmptyFile {
+            fn wal_reader_mark_exclusive_acquire(
+                &mut self,
+                _: &Cx,
+                _: u32,
+            ) -> std::result::Result<(), FrankenError> {
+                Err(FrankenError::Unsupported)
+            }
+
+            fn close(&mut self, _cx: &Cx) -> std::result::Result<(), FrankenError> {
+                Ok(())
+            }
+
+            fn read<'a>(
+                &'a self,
+                _cx: &'a Cx,
+                buf: &'a mut [u8],
+                offset: u64,
+            ) -> impl std::future::Future<Output = std::result::Result<usize, FrankenError>> + Send + 'a
+            {
+                assert_eq!(offset, 0);
+                let idx = self
+                    .reads
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    .min(self.headers.len() - 1);
+                let n = buf.len().min(fsqlite_wal::WAL_HEADER_SIZE);
+                buf[..n].copy_from_slice(&self.headers[idx][..n]);
+                std::future::ready(Ok(n))
+            }
+
+            fn write<'a>(
+                &'a self,
+                _cx: &'a Cx,
+                _buf: &'a [u8],
+                _offset: u64,
+            ) -> impl std::future::Future<Output = std::result::Result<(), FrankenError>> + Send + 'a
+            {
+                std::future::ready(Err(FrankenError::Unsupported))
+            }
+
+            fn truncate(&mut self, _cx: &Cx, _size: u64) -> std::result::Result<(), FrankenError> {
+                Err(FrankenError::Unsupported)
+            }
+
+            fn sync(&mut self, _cx: &Cx, _flags: SyncFlags) -> std::result::Result<(), FrankenError> {
+                Ok(())
+            }
+
+            fn file_size(&self, _cx: &Cx) -> std::result::Result<u64, FrankenError> {
+                Ok(u64::try_from(fsqlite_wal::WAL_HEADER_SIZE).unwrap_or(32))
+            }
+
+            fn lock(&mut self, _cx: &Cx, _level: LockLevel) -> std::result::Result<(), FrankenError> {
+                Ok(())
+            }
+
+            fn unlock(&mut self, _cx: &Cx, _level: LockLevel) -> std::result::Result<(), FrankenError> {
+                Ok(())
+            }
+
+            fn lock_external_shared_snapshot(&mut self, _cx: &Cx) -> std::result::Result<(), FrankenError> {
+                Err(FrankenError::Unsupported)
+            }
+
+            fn restore_external_shared_snapshot_attempt(&mut self, _cx: &Cx) -> std::result::Result<(), FrankenError> {
+                Ok(())
+            }
+
+            fn owns_external_wal_append_write(&self, _cx: &Cx) -> std::result::Result<bool, FrankenError> {
+                Err(FrankenError::Unsupported)
+            }
+
+            fn lock_external_wal_append(&mut self, _cx: &Cx) -> std::result::Result<(), FrankenError> {
+                Err(FrankenError::Unsupported)
+            }
+
+            fn lock_external_wal_recovery(&mut self, _cx: &Cx) -> std::result::Result<(), FrankenError> {
+                Err(FrankenError::Unsupported)
+            }
+
+            fn restore_external_wal_append_attempt(&mut self, _cx: &Cx) -> std::result::Result<(), FrankenError> {
+                Ok(())
+            }
+
+            fn lock_external_maintenance(&mut self, _cx: &Cx, _wal_mode: bool) -> std::result::Result<(), FrankenError> {
+                Err(FrankenError::Unsupported)
+            }
+
+            fn restore_external_maintenance_attempt(&mut self, _cx: &Cx) -> std::result::Result<(), FrankenError> {
+                Ok(())
+            }
+
+            fn check_reserved_lock(&self, _cx: &Cx) -> std::result::Result<bool, FrankenError> {
+                Ok(false)
+            }
+
+            fn shm_map(
+                &mut self,
+                _cx: &Cx,
+                _region: u32,
+                _size: u32,
+                _extend: bool,
+            ) -> std::result::Result<ShmRegion, FrankenError> {
+                Err(FrankenError::Unsupported)
+            }
+
+            fn shm_lock(
+                &mut self,
+                _cx: &Cx,
+                _offset: u32,
+                _n: u32,
+                _flags: u32,
+            ) -> std::result::Result<(), FrankenError> {
+                Ok(())
+            }
+
+            fn shm_barrier(&self) {}
+
+            fn shm_unmap(&mut self, _cx: &Cx, _delete: bool) -> std::result::Result<(), FrankenError> {
+                Ok(())
+            }
+        }
+
+        asupersync::test_utils::run_test(|| async {
+            let cx = Cx::new();
+            let valid = fsqlite_wal::WalHeader {
+                magic: fsqlite_wal::WAL_MAGIC_LE,
+                format_version: fsqlite_wal::WAL_FORMAT_VERSION,
+                page_size: PageSize::DEFAULT.get(),
+                checkpoint_seq: 1,
+                salts: fsqlite_wal::WalSalts {
+                    salt1: 0x1111_2222,
+                    salt2: 0x3333_4444,
+                },
+                checksum: fsqlite_wal::SqliteWalChecksum::default(),
+            }
+            .to_bytes()
+            .expect("serialize valid header");
+            let mut corrupt = valid;
+            corrupt[fsqlite_wal::WAL_HEADER_SIZE - 1] ^= 0xFF;
+
+            // Transient torn header: must retry once and NOT treat the live WAL as empty.
+            let torn = ScriptedWalEmptyFile {
+                headers: vec![corrupt, valid],
+                reads: std::sync::atomic::AtomicUsize::new(0),
+            };
+            assert!(
+                !super::wal_sidecar_treated_as_empty(&cx, &torn)
+                    .await
+                    .expect("torn probe succeeds"),
+                "transient torn header must not cause a live WAL to be classified as empty"
+            );
+            assert_eq!(
+                torn.reads.load(std::sync::atomic::Ordering::SeqCst),
+                2,
+                "transient torn header takes exactly two reads"
+            );
+
+            // Persistent corruption: still treated as empty per GH #292 after exhausting retries.
+            let bad = ScriptedWalEmptyFile {
+                headers: vec![corrupt],
+                reads: std::sync::atomic::AtomicUsize::new(0),
+            };
+            assert!(
+                super::wal_sidecar_treated_as_empty(&cx, &bad)
+                    .await
+                    .expect("corrupt probe succeeds"),
+                "persistently invalid header must still be treated as empty"
+            );
+            assert_eq!(
+                bad.reads.load(std::sync::atomic::Ordering::SeqCst),
+                2,
+                "both attempts are exhausted before classifying as empty"
+            );
         });
     }
 

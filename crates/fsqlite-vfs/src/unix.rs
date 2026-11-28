@@ -50,6 +50,7 @@ use crate::shm::{
 use crate::traits::{
     FileIdentity, ForeignWalParticipation, MAX_MMAP_SIZE, ReadOnlyMmapView, SyncKind, Vfs, VfsFile,
     VfsMmapCounters, VfsMmapStatus, VfsWriteCompletion, VfsWriteCompletionSource,
+    WalHeaderLockGuard, yield_once,
 };
 
 fn checkpoint_or_abort(cx: &Cx) -> Result<()> {
@@ -771,6 +772,84 @@ fn posix_unlock(file: &impl AsFd, start: u64, len: u64) -> Result<()> {
     Ok(())
 }
 
+/// Byte offset on the `-wal` file used to interlock 32-byte WAL header
+/// rewrites (`create`/`reset`) against concurrent header reads
+/// (`open`/`refresh`/`rebuild`) across processes (`bd-m4vw5`).
+///
+/// Placed immediately past SQLite's 1 GiB main-database lock range
+/// (`0x4000_0000..0x4000_0200`) so it never overlaps WAL header/frame bytes
+/// or SQLite's five-level main-DB lock bytes, and stock SQLite never takes
+/// POSIX locks on `-wal`.
+const WAL_HEADER_LOCK_BYTE: u64 = 0x4000_0200;
+const WAL_HEADER_LOCK_MIN_BUDGET_MS: u64 = 2_000;
+const WAL_HEADER_LOCK_INITIAL_BACKOFF: Duration = Duration::from_micros(50);
+const WAL_HEADER_LOCK_MAX_BACKOFF: Duration = Duration::from_millis(1);
+const WAL_HEADER_LOCK_FAST_YIELDS: u32 = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WalHeaderOsLockOutcome {
+    Acquired,
+    WouldBlock,
+    Unsupported,
+}
+
+/// Issue a non-blocking byte-range advisory lock on [`WAL_HEADER_LOCK_BYTE`]
+/// without ever falling back to whole-file `flock(2)`.
+#[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
+fn posix_wal_header_lock_byte_range(
+    file: &impl AsFd,
+    lock_type: impl Into<i32>,
+) -> Result<WalHeaderOsLockOutcome> {
+    let lock_type_i32: i32 = lock_type.into();
+    let flock = libc::flock {
+        l_type: lock_type_i32 as libc::c_short,
+        l_whence: libc::SEEK_SET as libc::c_short,
+        l_start: WAL_HEADER_LOCK_BYTE as libc::off_t,
+        l_len: 1,
+        l_pid: 0,
+        #[cfg(target_os = "freebsd")]
+        l_sysid: 0,
+    };
+
+    loop {
+        let res = {
+            #[cfg(target_os = "linux")]
+            {
+                nix::fcntl::fcntl(file.as_fd(), nix::fcntl::FcntlArg::F_OFD_SETLK(&flock))
+                    .map(|_| ())
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                #[cfg(target_os = "macos")]
+                let cmd = DARWIN_F_OFD_SETLK;
+                #[cfg(not(target_os = "macos"))]
+                let cmd = libc::F_SETLK;
+                // SAFETY: `cmd` accepts `const struct flock *` and `flock` is
+                // fully initialized and outlives the call.
+                let ret = unsafe {
+                    libc::fcntl(file.as_fd().as_raw_fd(), cmd, std::ptr::from_ref(&flock))
+                };
+                if ret == -1 {
+                    Err(nix::errno::Errno::last())
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        match res {
+            Ok(()) => return Ok(WalHeaderOsLockOutcome::Acquired),
+            Err(nix::errno::Errno::EINTR) => {}
+            Err(nix::errno::Errno::EACCES | nix::errno::Errno::EAGAIN) => {
+                return Ok(WalHeaderOsLockOutcome::WouldBlock);
+            }
+            Err(
+                nix::errno::Errno::EINVAL | nix::errno::Errno::ENOTSUP | nix::errno::Errno::ENOSYS,
+            ) => return Ok(WalHeaderOsLockOutcome::Unsupported),
+            Err(err) => return Err(FrankenError::Io(err.into())),
+        }
+    }
+}
+
 /// Query whether a lock would succeed without acquiring it.
 ///
 /// Uses the matching OFD/classic `fcntl` query and returns the kernel-filled
@@ -872,6 +951,19 @@ struct InodeInfo {
     /// caller can detect the silent downgrade (GH #343 / bd-qll76). Always
     /// `false` on Linux, which never falls back.
     flock_fallback_engaged: bool,
+    /// Active in-process shared WAL header readers (`bd-m4vw5`).
+    wal_header_readers: u32,
+    /// Active in-process exclusive WAL header writer (`0` or `1`, `bd-m4vw5`).
+    wal_header_writers: u32,
+    /// Pending in-process exclusive WAL header writers waiting for current
+    /// readers/writer to finish (prevents writer starvation; cancel-safe via
+    /// RAII waiter guard).
+    wal_header_writers_waiting: u32,
+    /// Whether this process currently holds an OS byte-range lock on
+    /// [`WAL_HEADER_LOCK_BYTE`] via `self.file`. Included in
+    /// [`Self::has_lock_claims`] so classic POSIX platforms defer redundant fd
+    /// closes while held.
+    wal_header_os_lock_held: bool,
     /// The `(dev, ino)` this generation is currently registered under in the
     /// process-wide inode table — the identity every handle sharing this
     /// state reports from `file_identity`.
@@ -900,6 +992,10 @@ impl InodeInfo {
             n_exclusive: 0,
             deferred_close_files: Vec::new(),
             flock_fallback_engaged: false,
+            wal_header_readers: 0,
+            wal_header_writers: 0,
+            wal_header_writers_waiting: 0,
+            wal_header_os_lock_held: false,
         }
     }
 
@@ -910,6 +1006,7 @@ impl InodeInfo {
             || self.n_pending != 0
             || self.n_transient_shared_pending != 0
             || self.n_exclusive != 0
+            || self.wal_header_os_lock_held
     }
 
     /// Close redundant descriptors only while the inode mutex proves that no
@@ -6395,6 +6492,186 @@ impl VfsFile for UnixFile {
 
     fn set_busy_timeout_ms(&mut self, ms: u64) {
         self.busy_timeout_ms = ms;
+    }
+
+    #[allow(clippy::manual_async_fn)]
+    fn acquire_wal_header_lock<'a>(
+        &'a self,
+        cx: &'a Cx,
+        exclusive: bool,
+    ) -> impl std::future::Future<Output = Result<WalHeaderLockGuard>> + Send + 'a {
+        async move {
+            struct ExclusiveWaiterGuard {
+                inode_info: Arc<Mutex<InodeInfo>>,
+                active: bool,
+            }
+
+            impl Drop for ExclusiveWaiterGuard {
+                fn drop(&mut self) {
+                    if self.active {
+                        let mut info = self
+                            .inode_info
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        info.wal_header_writers_waiting =
+                            info.wal_header_writers_waiting.saturating_sub(1);
+                    }
+                }
+            }
+
+            enum TryOutcome {
+                Acquired,
+                Contended { cross_process: bool },
+            }
+
+            checkpoint_or_abort_if_cancel_published(cx)?;
+            if self.closed {
+                return Err(FrankenError::internal("unix file is closed"));
+            }
+            if self.takes_no_locks() {
+                return Ok(WalHeaderLockGuard::noop());
+            }
+            let inode_info = Arc::clone(
+                self.inode_info
+                    .as_ref()
+                    .ok_or_else(|| FrankenError::internal("unix file is closed"))?,
+            );
+
+            let budget =
+                Duration::from_millis(self.busy_timeout_ms.max(WAL_HEADER_LOCK_MIN_BUDGET_MS));
+            let mut wait_started = None;
+            let mut spins = 0_u32;
+            let mut backoff = WAL_HEADER_LOCK_INITIAL_BACKOFF;
+            let mut waiter = ExclusiveWaiterGuard {
+                inode_info: Arc::clone(&inode_info),
+                active: false,
+            };
+
+            loop {
+                let outcome = {
+                    let mut info = inode_info
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if exclusive {
+                        if info.wal_header_writers > 0 || info.wal_header_readers > 0 {
+                            if !waiter.active {
+                                info.wal_header_writers_waiting =
+                                    info.wal_header_writers_waiting.saturating_add(1);
+                                waiter.active = true;
+                            }
+                            TryOutcome::Contended {
+                                cross_process: false,
+                            }
+                        } else {
+                            match posix_wal_header_lock_byte_range(&*info.file, libc::F_WRLCK)? {
+                                WalHeaderOsLockOutcome::Acquired => {
+                                    info.wal_header_os_lock_held = true;
+                                    info.wal_header_writers = 1;
+                                    if waiter.active {
+                                        info.wal_header_writers_waiting =
+                                            info.wal_header_writers_waiting.saturating_sub(1);
+                                        waiter.active = false;
+                                    }
+                                    TryOutcome::Acquired
+                                }
+                                WalHeaderOsLockOutcome::Unsupported => {
+                                    info.wal_header_os_lock_held = false;
+                                    info.wal_header_writers = 1;
+                                    if waiter.active {
+                                        info.wal_header_writers_waiting =
+                                            info.wal_header_writers_waiting.saturating_sub(1);
+                                        waiter.active = false;
+                                    }
+                                    TryOutcome::Acquired
+                                }
+                                WalHeaderOsLockOutcome::WouldBlock => {
+                                    if !waiter.active {
+                                        info.wal_header_writers_waiting =
+                                            info.wal_header_writers_waiting.saturating_add(1);
+                                        waiter.active = true;
+                                    }
+                                    TryOutcome::Contended {
+                                        cross_process: true,
+                                    }
+                                }
+                            }
+                        }
+                    } else if info.wal_header_writers > 0 || info.wal_header_writers_waiting > 0 {
+                        TryOutcome::Contended {
+                            cross_process: false,
+                        }
+                    } else if info.wal_header_readers > 0 {
+                        info.wal_header_readers =
+                            info.wal_header_readers.checked_add(1).ok_or_else(|| {
+                                FrankenError::internal("WAL header shared reader count overflow")
+                            })?;
+                        TryOutcome::Acquired
+                    } else {
+                        match posix_wal_header_lock_byte_range(&*info.file, libc::F_RDLCK)? {
+                            WalHeaderOsLockOutcome::Acquired => {
+                                info.wal_header_os_lock_held = true;
+                                info.wal_header_readers = 1;
+                                TryOutcome::Acquired
+                            }
+                            WalHeaderOsLockOutcome::Unsupported => {
+                                info.wal_header_os_lock_held = false;
+                                info.wal_header_readers = 1;
+                                TryOutcome::Acquired
+                            }
+                            WalHeaderOsLockOutcome::WouldBlock => TryOutcome::Contended {
+                                cross_process: true,
+                            },
+                        }
+                    }
+                };
+
+                match outcome {
+                    TryOutcome::Acquired => {
+                        let release_inode = Arc::clone(&inode_info);
+                        return Ok(WalHeaderLockGuard::with_release(move || {
+                            let mut info = release_inode
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if exclusive {
+                                info.wal_header_writers = info.wal_header_writers.saturating_sub(1);
+                            } else {
+                                info.wal_header_readers = info.wal_header_readers.saturating_sub(1);
+                            }
+                            if info.wal_header_writers == 0 && info.wal_header_readers == 0 {
+                                if info.wal_header_os_lock_held {
+                                    let _ = posix_wal_header_lock_byte_range(
+                                        &*info.file,
+                                        libc::F_UNLCK,
+                                    );
+                                    info.wal_header_os_lock_held = false;
+                                }
+                                info.close_deferred_files_if_unlocked();
+                            }
+                        }));
+                    }
+                    TryOutcome::Contended { cross_process } => {
+                        checkpoint_or_abort(cx)?;
+                        let started = *wait_started.get_or_insert_with(Instant::now);
+                        let remaining = budget.saturating_sub(started.elapsed());
+                        let remaining = cx
+                            .busy_wait_budget()
+                            .map_or(remaining, |shared| remaining.min(shared.remaining()));
+                        if remaining.is_zero() {
+                            return Err(FrankenError::Busy);
+                        }
+                        if !cross_process && spins < WAL_HEADER_LOCK_FAST_YIELDS {
+                            spins = spins.saturating_add(1);
+                            yield_once().await;
+                            std::thread::yield_now();
+                        } else {
+                            yield_once().await;
+                            std::thread::sleep(backoff.min(remaining));
+                            backoff = (backoff * 2).min(WAL_HEADER_LOCK_MAX_BACKOFF);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn set_mmap_size(&self, cx: &Cx, limit_bytes: u64) -> Result<VfsMmapStatus> {
@@ -13991,5 +14268,154 @@ mod tests {
         assert_eq!(s_closed.mapped_bytes, 0);
         assert_eq!(s_closed.configured_limit_bytes, 0);
         assert!(s_closed.unmap_count > unmaps_before);
+    }
+
+    #[test]
+    fn bd_m4vw5_unix_wal_header_lock_shared_exclusive_cancel_and_nolock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal_path = dir.path().join("header_lock.db-wal");
+        let cx = Cx::new();
+        let vfs = UnixVfs::new();
+        let flags = VfsOpenFlags::READWRITE | VfsOpenFlags::CREATE | VfsOpenFlags::WAL;
+
+        let (mut f1, _) = vfs.open(&cx, Some(&wal_path), flags).expect("open f1");
+        let (mut f2, _) = vfs.open(&cx, Some(&wal_path), flags).expect("open f2");
+        let (mut nolock, _) = vfs
+            .open(
+                &cx,
+                Some(&wal_path),
+                VfsOpenFlags::READONLY | VfsOpenFlags::WAL | VfsOpenFlags::NO_LOCK,
+            )
+            .expect("open nolock");
+
+        // Concurrent shared readers overlap without blocking.
+        let r1 = crate::block_on_test_io(&cx, f1.acquire_wal_header_lock(&cx, false))
+            .expect("shared r1");
+        let r2 = crate::block_on_test_io(&cx, f2.acquire_wal_header_lock(&cx, false))
+            .expect("shared r2");
+
+        // A cancelled exclusive writer aborts immediately and cleans up its
+        // waiter counter so subsequent shared readers are never starved.
+        let cancel_cx = Cx::new();
+        cancel_cx.cancel();
+        let err = crate::block_on_test_io(&cancel_cx, f1.acquire_wal_header_lock(&cancel_cx, true))
+            .expect_err("cancelled exclusive waiter must abort");
+        assert!(matches!(err, FrankenError::Abort));
+
+        // Zero-budget exclusive attempt returns Busy while readers hold shared,
+        // and cleans up wal_header_writers_waiting on return.
+        let busy_cx =
+            Cx::new().with_busy_wait_budget(fsqlite_types::cx::BusyWaitBudget::new(Duration::ZERO));
+        let err = crate::block_on_test_io(&busy_cx, f1.acquire_wal_header_lock(&busy_cx, true))
+            .expect_err("zero-budget exclusive must fail Busy while readers active");
+        assert!(matches!(err, FrankenError::Busy));
+
+        // Shared reader still succeeds immediately after failed/cancelled writers.
+        let r3 = crate::block_on_test_io(&cx, f2.acquire_wal_header_lock(&cx, false))
+            .expect("shared r3 not starved after cancelled writer");
+        drop(r1);
+        drop(r2);
+        drop(r3);
+
+        // Exclusive lock blocks a second reader/writer until dropped, while
+        // NO_LOCK handles remain lock-free.
+        let w1 = crate::block_on_test_io(&cx, f1.acquire_wal_header_lock(&cx, true))
+            .expect("exclusive w1");
+        let nolock_guard = crate::block_on_test_io(&cx, nolock.acquire_wal_header_lock(&cx, false))
+            .expect("NO_LOCK handle returns noop guard");
+        drop(nolock_guard);
+
+        let err = crate::block_on_test_io(&busy_cx, f2.acquire_wal_header_lock(&busy_cx, false))
+            .expect_err("zero-budget shared reader must fail Busy while exclusive held");
+        assert!(matches!(err, FrankenError::Busy));
+
+        // Exclusive writer on a background thread unblocks as soon as w1 drops.
+        let f2_handle = std::thread::spawn(move || {
+            let tcx = Cx::new();
+            let g = crate::block_on_test_io(&tcx, f2.acquire_wal_header_lock(&tcx, false))
+                .expect("shared acquires once exclusive drops");
+            drop(g);
+            f2.close(&tcx).expect("close f2");
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        drop(w1);
+        f2_handle.join().expect("reader thread joined");
+
+        nolock.close(&cx).expect("close nolock");
+        f1.close(&cx).expect("close f1");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bd_m4vw5_unix_wal_header_lock_cross_ofd_kernel_exclusion() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal_path = dir.path().join("cross_ofd.db-wal");
+        let cx = Cx::new();
+        let vfs = UnixVfs::new();
+        let flags = VfsOpenFlags::READWRITE | VfsOpenFlags::CREATE | VfsOpenFlags::WAL;
+
+        let (mut f1, _) = vfs.open(&cx, Some(&wal_path), flags).expect("open f1");
+        // Independent OS open file description simulates a second process under
+        // Linux F_OFD_SETLK semantics (locks belong to the OFD, not the PID).
+        let peer_ofd = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&wal_path)
+            .expect("open independent peer OFD");
+
+        // 1. Peer holds exclusive OS lock on WAL_HEADER_LOCK_BYTE: UnixFile
+        //    shared and exclusive acquisitions must both see WouldBlock -> Busy.
+        assert_eq!(
+            posix_wal_header_lock_byte_range(&peer_ofd, libc::F_WRLCK).expect("peer wrlck"),
+            WalHeaderOsLockOutcome::Acquired
+        );
+        let busy_cx =
+            Cx::new().with_busy_wait_budget(fsqlite_types::cx::BusyWaitBudget::new(Duration::ZERO));
+        assert!(matches!(
+            crate::block_on_test_io(&busy_cx, f1.acquire_wal_header_lock(&busy_cx, false)),
+            Err(FrankenError::Busy)
+        ));
+        assert!(matches!(
+            crate::block_on_test_io(&busy_cx, f1.acquire_wal_header_lock(&busy_cx, true)),
+            Err(FrankenError::Busy)
+        ));
+
+        // 2. Peer downgrades to shared OS lock: UnixFile shared succeeds while
+        //    UnixFile exclusive is blocked.
+        assert_eq!(
+            posix_wal_header_lock_byte_range(&peer_ofd, libc::F_RDLCK).expect("peer rdlck"),
+            WalHeaderOsLockOutcome::Acquired
+        );
+        let r = crate::block_on_test_io(&busy_cx, f1.acquire_wal_header_lock(&busy_cx, false))
+            .expect("shared coexists with peer shared OFD lock");
+        drop(r);
+        assert!(matches!(
+            crate::block_on_test_io(&busy_cx, f1.acquire_wal_header_lock(&busy_cx, true)),
+            Err(FrankenError::Busy)
+        ));
+
+        // 3. Peer releases: UnixFile acquires exclusive, blocking peer OFD
+        //    until the guard drops.
+        assert_eq!(
+            posix_wal_header_lock_byte_range(&peer_ofd, libc::F_UNLCK).expect("peer unlck"),
+            WalHeaderOsLockOutcome::Acquired
+        );
+        let w = crate::block_on_test_io(&cx, f1.acquire_wal_header_lock(&cx, true))
+            .expect("UnixFile exclusive after peer unlock");
+        assert_eq!(
+            posix_wal_header_lock_byte_range(&peer_ofd, libc::F_RDLCK).expect("probe peer rdlck"),
+            WalHeaderOsLockOutcome::WouldBlock,
+            "UnixFile exclusive guard must hold OS byte-range lock against peer OFD"
+        );
+        drop(w);
+        assert_eq!(
+            posix_wal_header_lock_byte_range(&peer_ofd, libc::F_WRLCK)
+                .expect("peer wrlck after drop"),
+            WalHeaderOsLockOutcome::Acquired,
+            "dropping UnixFile guard must release OS byte-range lock"
+        );
+        let _ = posix_wal_header_lock_byte_range(&peer_ofd, libc::F_UNLCK);
+        drop(peer_ofd);
+        f1.close(&cx).expect("close f1");
     }
 }

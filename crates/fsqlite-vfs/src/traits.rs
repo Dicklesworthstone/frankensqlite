@@ -1929,6 +1929,100 @@ pub trait VfsFile: Send + Sync {
     fn inject_mmap_failure(&self, _remaining_failures: u64) -> Result<()> {
         Err(FrankenError::Unsupported)
     }
+
+    /// Acquire a short-lived leaf lock protecting the 32-byte WAL header
+    /// against torn reads during concurrent `WalFile::create` / `WalFile::reset`
+    /// rewrites (`bd-m4vw5`).
+    ///
+    /// - `exclusive = false`: shared reader lock held only across reading
+    ///   bytes `0..32`. Concurrent readers never block one another.
+    /// - `exclusive = true`: exclusive writer lock held only across writing
+    ///   bytes `0..32` (and optional truncation to 32 bytes), released before
+    ///   `sync()`.
+    ///
+    /// Normal WAL frame appends (`offset >= 32`) never acquire this lock, so
+    /// concurrent MVCC writers are never serialized by it.
+    ///
+    /// The returned [`WalHeaderLockGuard`] owns its release handle (`'static`)
+    /// so callers may perform `&mut self` truncation while still holding the
+    /// guard. The default implementation returns a no-op guard for backends or
+    /// mock test files that do not coordinate header access.
+    fn acquire_wal_header_lock<'a>(
+        &'a self,
+        _cx: &'a Cx,
+        _exclusive: bool,
+    ) -> impl std::future::Future<Output = Result<WalHeaderLockGuard>> + Send + 'a {
+        std::future::ready(Ok(WalHeaderLockGuard::noop()))
+    }
+}
+
+/// RAII guard for a shared (reader) or exclusive (writer) WAL header lock
+/// acquired via [`VfsFile::acquire_wal_header_lock`] (`bd-m4vw5`).
+///
+/// Strictly a leaf lock: held only across 32-byte WAL header reads or 32-byte
+/// WAL header rewrites (+ optional truncation to 32 bytes), never across frame
+/// scans, `sync()`, or normal frame appends.
+pub struct WalHeaderLockGuard {
+    release: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl std::fmt::Debug for WalHeaderLockGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WalHeaderLockGuard")
+            .field("active", &self.release.is_some())
+            .finish()
+    }
+}
+
+impl WalHeaderLockGuard {
+    /// Construct a no-op guard for backends or stubs without header locking.
+    #[must_use]
+    pub const fn noop() -> Self {
+        Self { release: None }
+    }
+
+    /// Construct a guard that executes `release` when dropped.
+    #[must_use]
+    pub fn with_release(release: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            release: Some(Box::new(release)),
+        }
+    }
+}
+
+impl Drop for WalHeaderLockGuard {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            release();
+        }
+    }
+}
+
+/// Cooperative async yield without requiring an executor-specific dependency.
+///
+/// Used when retrying a contended WAL header lock so single-threaded async
+/// executors can always make progress on the task holding the guard.
+pub(crate) async fn yield_once() {
+    struct YieldOnce(bool);
+
+    impl std::future::Future for YieldOnce {
+        type Output = ();
+
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<()> {
+            if self.0 {
+                std::task::Poll::Ready(())
+            } else {
+                self.0 = true;
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }
+        }
+    }
+
+    YieldOnce(false).await;
 }
 
 /// Default upper bound for `PRAGMA mmap_size` (`0x7fff_0000` = `2 GiB - 64 KiB`),

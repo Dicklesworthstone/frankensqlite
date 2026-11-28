@@ -449,6 +449,15 @@ impl<F: VfsFile> VfsFile for TracingFile<F> {
         self.inner.main_file_attached_elsewhere(cx)
     }
 
+    fn acquire_wal_header_lock<'a>(
+        &'a self,
+        cx: &'a Cx,
+        exclusive: bool,
+    ) -> impl std::future::Future<Output = Result<crate::traits::WalHeaderLockGuard>> + Send + 'a
+    {
+        self.inner.acquire_wal_header_lock(cx, exclusive)
+    }
+
     fn lock_external_wal_append(&mut self, cx: &Cx) -> Result<()> {
         GLOBAL_VFS_METRICS.lock_ops.fetch_add(1, Ordering::Relaxed);
         vfs_trace_lock!(

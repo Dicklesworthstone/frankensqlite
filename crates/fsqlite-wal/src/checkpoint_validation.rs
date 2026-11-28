@@ -10,8 +10,8 @@ use fsqlite_vfs::VfsFile;
 
 use super::CheckpointState;
 use crate::checksum::{
-    SqliteWalChecksum, WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE, WalFrameHeader, WalHeader,
-    Xxh3Checksum128, compute_wal_frame_checksum, wal_header_checksum,
+    SqliteWalChecksum, WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE, WalFrameHeader, Xxh3Checksum128,
+    compute_wal_frame_checksum,
 };
 use crate::wal::WalFile;
 
@@ -55,34 +55,26 @@ pub(super) fn validate_checkpoint_state<F: VfsFile>(
 }
 
 /// Verify the physical generation against the handle's accepted header.
-/// A checksum-torn header receives one retry, as in the WAL replay path.
+/// Coordinates with concurrent header rewrites via the shared WAL header lock
+/// and retains a one-retry torn-read guard for non-cooperating peers.
 pub(super) async fn checkpoint_header_checksum<F: VfsFile>(
     wal: &WalFile<F>,
     cx: &Cx,
 ) -> Result<SqliteWalChecksum> {
-    for _ in 0..2 {
-        let mut bytes = [0_u8; WAL_HEADER_SIZE];
-        let read = wal.file().read(cx, &mut bytes, 0).await?;
-        if read != WAL_HEADER_SIZE {
-            return Err(FrankenError::WalCorrupt {
-                detail: format!("short checkpoint WAL header: got {read}, need {WAL_HEADER_SIZE}"),
-            });
-        }
-        let header = WalHeader::from_bytes(&bytes)?;
-        let checksum = wal_header_checksum(&bytes, header.big_endian_checksum())?;
-        if header.checksum != checksum {
-            continue;
-        }
-        if &header != wal.header() {
-            return Err(FrankenError::WalCorrupt {
-                detail: "WAL generation changed before checkpoint validation".to_owned(),
-            });
-        }
-        return Ok(checksum);
+    let Some((header, checksum)) =
+        crate::wal::read_wal_header_torn_tolerant(wal.file(), cx, "checkpoint", wal.frame_count())
+            .await?
+    else {
+        return Err(FrankenError::WalCorrupt {
+            detail: format!("short checkpoint WAL header: need {WAL_HEADER_SIZE}"),
+        });
+    };
+    if &header != wal.header() {
+        return Err(FrankenError::WalCorrupt {
+            detail: "WAL generation changed before checkpoint validation".to_owned(),
+        });
     }
-    Err(FrankenError::WalCorrupt {
-        detail: "WAL header checksum mismatch during checkpoint".to_owned(),
-    })
+    Ok(checksum)
 }
 
 /// One validated frame of a checkpoint window: its header, and the digest of

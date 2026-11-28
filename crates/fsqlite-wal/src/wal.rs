@@ -145,22 +145,24 @@ fn log_replay_decision(
     );
 }
 
-/// Read and validate the 32-byte WAL header, tolerating a torn read.
+/// Read and validate the 32-byte WAL header under the shared WAL header
+/// interlock, tolerating a torn read from non-cooperating external peers.
 ///
-/// FrankenSQLite rewrites the WAL header in place with a plain 32-byte write
-/// during `create`/`reset`, with no interlock against concurrent openers or
-/// refreshers (bd-mlz2t / GH #292). A reader that catches such a rewrite
-/// mid-flight sees a header whose checksum fails; re-read once — mirroring stock
-/// SQLite's `walIndexTryHdr` double read — before concluding the header is
-/// corrupt, so a transient torn read does not spuriously discard a live WAL
-/// generation view. A structural parse failure remains fatal on the first
-/// attempt.
+/// FrankenSQLite rewrites the WAL header in place during `create`/`reset`
+/// while holding the exclusive WAL header lock (`bd-m4vw5`). Readers acquire
+/// the matching shared lock only across the 32-byte read so cooperating
+/// in-process and cross-process openers/refreshers never observe half-written
+/// bytes. The two-attempt retry (`bd-mlz2t` / GH #292, mirroring stock
+/// SQLite's `walIndexTryHdr` double read) remains in place as defense in depth
+/// against external writers (e.g. stock SQLite) that do not participate in
+/// `-wal` header locking. A structural parse failure remains fatal on the
+/// first attempt.
 ///
 /// `Ok(None)` means the file is shorter than a header. Stock SQLite's
 /// `wal_checkpoint(TRUNCATE)` leaves its WAL at zero bytes until the next
 /// commit writes a new header, and stock reads such a WAL as one with no
 /// frames (bd-yxqs9). Each caller decides what that means for it.
-async fn read_wal_header_torn_tolerant<F: VfsFile>(
+pub async fn read_wal_header_torn_tolerant<F: VfsFile>(
     file: &F,
     cx: &Cx,
     context: &'static str,
@@ -169,7 +171,10 @@ async fn read_wal_header_torn_tolerant<F: VfsFile>(
     const MAX_ATTEMPTS: usize = 2;
     for attempt in 1..=MAX_ATTEMPTS {
         let mut header_buf = [0u8; WAL_HEADER_SIZE];
-        let header_read = file.read_fully(cx, &mut header_buf, 0).await?;
+        let header_read = {
+            let _header_lock = file.acquire_wal_header_lock(cx, false).await?;
+            file.read_fully(cx, &mut header_buf, 0).await?
+        };
         if header_read < WAL_HEADER_SIZE {
             log_replay_decision(context, 0, frame_count, "header_short_read");
             return Ok(None);
@@ -1184,11 +1189,17 @@ impl<F: VfsFile> WalFile<F> {
         // Cache the actual on-disk checksum, not the serialization placeholder.
         // Native generation validation compares parsed headers with this value.
         let header = WalHeader::from_bytes(&header_bytes)?;
-        file.write(cx, &header_bytes, 0).await?;
-        file.truncate(
-            cx,
-            u64::try_from(WAL_HEADER_SIZE).expect("header size fits u64"),
-        )?;
+        // Interlock the 32-byte header write + truncation against concurrent
+        // header readers (`open`/`refresh`/`rebuild`, bd-m4vw5). Released
+        // before `sync()` so readers never stall on disk durability barriers.
+        {
+            let _header_lock = file.acquire_wal_header_lock(cx, true).await?;
+            file.write(cx, &header_bytes, 0).await?;
+            file.truncate(
+                cx,
+                u64::try_from(WAL_HEADER_SIZE).expect("header size fits u64"),
+            )?;
+        }
         // Make the fresh header + truncation durable before any frame is
         // appended. Without this barrier a crash can leave the previous WAL
         // generation's frames on disk behind a header they could
@@ -1665,17 +1676,20 @@ impl<F: VfsFile> WalFile<F> {
             return Ok(false);
         }
 
-        let mut header_buf = [0u8; WAL_HEADER_SIZE];
-        let header_read = self.file.read_fully(cx, &mut header_buf, 0).await?;
-        if header_read < WAL_HEADER_SIZE {
+        let Some((disk_header, _)) = read_wal_header_torn_tolerant(
+            &self.file,
+            cx,
+            "prepared append validation",
+            start_frame_index,
+        )
+        .await?
+        else {
             return Err(FrankenError::WalCorrupt {
                 detail: format!(
-                    "WAL file too small for header during prepared append validation: read {header_read}, need {WAL_HEADER_SIZE}"
+                    "WAL file too small for header during prepared append validation: need {WAL_HEADER_SIZE}"
                 ),
             });
-        }
-
-        let disk_header = WalHeader::from_bytes(&header_buf)?;
+        };
         Ok(WalGenerationIdentity::from_header(&disk_header) == generation)
     }
 
@@ -2985,30 +2999,38 @@ impl<F: VfsFile> WalFile<F> {
             &format!("checkpoint_seq={new_checkpoint_seq}"),
         )?;
 
-        preflight.hand_off();
-        if let Some(completion) = completion {
-            self.file
-                .write_tracked(cx, &header_bytes, 0, completion)
-                .await?;
-        } else {
-            self.file.write(cx, &header_bytes, 0).await?;
-        }
-
-        // H9 fault hook: crash after header write, before truncate.
-        // Simulates power loss leaving new salts in the header but old
-        // frames still on disk. Recovery must see the salt mismatch and
-        // discard all old-generation frames.
-        #[cfg(any(test, feature = "fault-injection"))]
+        // Acquire the exclusive WAL header lock BEFORE handing off `preflight`
+        // so an error or dropped future prior to entering the VFS write still
+        // terminalizes `completion` via `VfsWritePreflight::drop`. Hold the
+        // lock only across the header write + optional truncation, releasing
+        // before `sync()` (`bd-m4vw5`).
         {
-            let old_fc = self.frame_count;
-            crate::fault_hooks::maybe_inject_crash_header_truncate(old_fc, new_checkpoint_seq)?;
-        }
+            let _header_lock = self.file.acquire_wal_header_lock(cx, true).await?;
+            preflight.hand_off();
+            if let Some(completion) = completion {
+                self.file
+                    .write_tracked(cx, &header_bytes, 0, completion)
+                    .await?;
+            } else {
+                self.file.write(cx, &header_bytes, 0).await?;
+            }
 
-        if truncate_file {
-            self.file.truncate(
-                cx,
-                u64::try_from(WAL_HEADER_SIZE).expect("header size fits u64"),
-            )?;
+            // H9 fault hook: crash after header write, before truncate.
+            // Simulates power loss leaving new salts in the header but old
+            // frames still on disk. Recovery must see the salt mismatch and
+            // discard all old-generation frames.
+            #[cfg(any(test, feature = "fault-injection"))]
+            {
+                let old_fc = self.frame_count;
+                crate::fault_hooks::maybe_inject_crash_header_truncate(old_fc, new_checkpoint_seq)?;
+            }
+
+            if truncate_file {
+                self.file.truncate(
+                    cx,
+                    u64::try_from(WAL_HEADER_SIZE).expect("header size fits u64"),
+                )?;
+            }
         }
 
         // Sync the WAL header to stable storage before writing new frames,
@@ -3506,6 +3528,390 @@ mod tests {
                 .is_some()
         );
         assert_eq!(good.read_count(), 1, "a valid header does not retry");
+    }
+
+    // bd-m4vw5: split 32-byte WAL header writes at offset 0 into two 16-byte
+    // writes separated by a deterministic signal window so a concurrent reader
+    // races right into the middle of the rewrite. Without a header write/read
+    // interlock, the reader observes a half-written header and fails; with the
+    // interlock, the reader waits until the write+truncate completes and reads
+    // the full new header cleanly on attempt 1.
+    struct SplitHeaderState {
+        in_header_write: std::sync::atomic::AtomicBool,
+        reads_during_write: std::sync::atomic::AtomicUsize,
+        header_reads: std::sync::atomic::AtomicUsize,
+        half_written_mu: std::sync::Mutex<bool>,
+        half_written_cv: std::sync::Condvar,
+    }
+
+    impl SplitHeaderState {
+        fn new() -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                in_header_write: std::sync::atomic::AtomicBool::new(false),
+                reads_during_write: std::sync::atomic::AtomicUsize::new(0),
+                header_reads: std::sync::atomic::AtomicUsize::new(0),
+                half_written_mu: std::sync::Mutex::new(false),
+                half_written_cv: std::sync::Condvar::new(),
+            })
+        }
+
+        fn reset_signal(&self) {
+            *self.half_written_mu.lock().unwrap() = false;
+            self.reads_during_write
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            self.header_reads
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn signal_half_written(&self) {
+            let mut flag = self.half_written_mu.lock().unwrap();
+            *flag = true;
+            self.half_written_cv.notify_all();
+        }
+
+        fn wait_half_written(&self) {
+            let mut flag = self.half_written_mu.lock().unwrap();
+            while !*flag {
+                flag = self.half_written_cv.wait(flag).unwrap();
+            }
+        }
+    }
+
+    struct SplitHeaderWriteFile {
+        inner: <MemoryVfs as Vfs>::File,
+        state: std::sync::Arc<SplitHeaderState>,
+        split_writes: bool,
+    }
+
+    impl VfsFile for SplitHeaderWriteFile {
+        fn wal_reader_mark_exclusive_acquire(&mut self, cx: &Cx, reader_slot: u32) -> Result<()> {
+            self.inner
+                .wal_reader_mark_exclusive_acquire(cx, reader_slot)
+        }
+
+        fn close(&mut self, cx: &Cx) -> Result<()> {
+            self.inner.close(cx)
+        }
+
+        fn file_identity(&self) -> Result<Option<fsqlite_vfs::FileIdentity>> {
+            self.inner.file_identity()
+        }
+
+        fn acquire_wal_header_lock<'a>(
+            &'a self,
+            cx: &'a Cx,
+            exclusive: bool,
+        ) -> impl std::future::Future<Output = Result<fsqlite_vfs::WalHeaderLockGuard>> + Send + 'a
+        {
+            self.inner.acquire_wal_header_lock(cx, exclusive)
+        }
+
+        async fn read(&self, cx: &Cx, buf: &mut [u8], offset: u64) -> Result<usize> {
+            if offset == 0 && !buf.is_empty() {
+                self.state
+                    .header_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if self
+                    .state
+                    .in_header_write
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    self.state
+                        .reads_during_write
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            self.inner.read(cx, buf, offset).await
+        }
+
+        async fn write(&self, cx: &Cx, buf: &[u8], offset: u64) -> Result<()> {
+            if self.split_writes && offset == 0 && buf.len() == WAL_HEADER_SIZE {
+                self.state
+                    .in_header_write
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                self.inner.write(cx, &buf[..16], 0).await?;
+                self.state.signal_half_written();
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                let res = self.inner.write(cx, &buf[16..], 16).await;
+                self.state
+                    .in_header_write
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                return res;
+            }
+            self.inner.write(cx, buf, offset).await
+        }
+
+        fn truncate(&mut self, cx: &Cx, size: u64) -> Result<()> {
+            self.inner.truncate(cx, size)
+        }
+
+        fn sync(&mut self, cx: &Cx, flags: SyncFlags) -> Result<()> {
+            self.inner.sync(cx, flags)
+        }
+
+        fn file_size(&self, cx: &Cx) -> Result<u64> {
+            self.inner.file_size(cx)
+        }
+
+        fn lock(&mut self, cx: &Cx, level: fsqlite_types::LockLevel) -> Result<()> {
+            self.inner.lock(cx, level)
+        }
+
+        fn unlock(&mut self, cx: &Cx, level: fsqlite_types::LockLevel) -> Result<()> {
+            self.inner.unlock(cx, level)
+        }
+
+        fn lock_external_shared_snapshot(&mut self, cx: &Cx) -> Result<()> {
+            self.inner.lock_external_shared_snapshot(cx)
+        }
+
+        fn restore_external_shared_snapshot_attempt(&mut self, cx: &Cx) -> Result<()> {
+            self.inner.restore_external_shared_snapshot_attempt(cx)
+        }
+
+        fn owns_external_wal_append_write(&self, cx: &Cx) -> Result<bool> {
+            self.inner.owns_external_wal_append_write(cx)
+        }
+
+        fn lock_external_wal_append(&mut self, cx: &Cx) -> Result<()> {
+            self.inner.lock_external_wal_append(cx)
+        }
+
+        fn lock_external_wal_recovery(&mut self, cx: &Cx) -> Result<()> {
+            self.inner.lock_external_wal_recovery(cx)
+        }
+
+        fn restore_external_wal_append_attempt(&mut self, cx: &Cx) -> Result<()> {
+            self.inner.restore_external_wal_append_attempt(cx)
+        }
+
+        fn lock_external_maintenance(&mut self, cx: &Cx, wal_mode: bool) -> Result<()> {
+            self.inner.lock_external_maintenance(cx, wal_mode)
+        }
+
+        fn restore_external_maintenance_attempt(&mut self, cx: &Cx) -> Result<()> {
+            self.inner.restore_external_maintenance_attempt(cx)
+        }
+
+        fn check_reserved_lock(&self, cx: &Cx) -> Result<bool> {
+            self.inner.check_reserved_lock(cx)
+        }
+
+        fn shm_map(
+            &mut self,
+            cx: &Cx,
+            region: u32,
+            size: u32,
+            extend: bool,
+        ) -> Result<fsqlite_vfs::ShmRegion> {
+            self.inner.shm_map(cx, region, size, extend)
+        }
+
+        fn shm_lock(&mut self, cx: &Cx, offset: u32, n: u32, flags: u32) -> Result<()> {
+            self.inner.shm_lock(cx, offset, n, flags)
+        }
+
+        fn shm_barrier(&self) {
+            self.inner.shm_barrier();
+        }
+
+        fn shm_unmap(&mut self, cx: &Cx, delete: bool) -> Result<()> {
+            self.inner.shm_unmap(cx, delete)
+        }
+    }
+
+    #[test]
+    fn bd_m4vw5_reset_and_create_interlock_prevents_torn_header_reads() {
+        let cx = test_cx();
+        let vfs = MemoryVfs::new();
+        let state = SplitHeaderState::new();
+
+        // Seed an initial valid WAL generation (no split during initial setup).
+        let writer_file = SplitHeaderWriteFile {
+            inner: open_wal_file(&vfs, &cx),
+            state: std::sync::Arc::clone(&state),
+            split_writes: false,
+        };
+        let mut writer_wal = WalFile::create(
+            &cx,
+            writer_file,
+            PAGE_SIZE,
+            0,
+            WalSalts {
+                salt1: 10,
+                salt2: 20,
+            },
+        )
+        .expect("initial create");
+        writer_wal
+            .append_frame(&cx, 1, &sample_page(0x11), 1)
+            .expect("append initial frame");
+
+        // Open a concurrent reader handle on the same WAL file.
+        let reader_file = SplitHeaderWriteFile {
+            inner: open_wal_file(&vfs, &cx),
+            state: std::sync::Arc::clone(&state),
+            split_writes: false,
+        };
+        let mut reader_wal = WalFile::open(&cx, reader_file).expect("open reader");
+        assert_eq!(reader_wal.frame_count(), 1);
+
+        // Subtest A: `reset` vs concurrent `refresh`.
+        // Enable split writes on the writer handle; when `reset` writes bytes
+        // 0..16, the reader wakes up and calls `refresh`. The interlock must
+        // keep the reader out until `reset` completes bytes 16..32 + truncate.
+        writer_wal.file_mut().split_writes = true;
+        state.reset_signal();
+        let reset_salts = WalSalts {
+            salt1: 30,
+            salt2: 40,
+        };
+        let reader_state = std::sync::Arc::clone(&state);
+        let reader_handle = std::thread::spawn(move || {
+            let rcx = test_cx();
+            reader_state.wait_half_written();
+            reader_wal
+                .refresh(&rcx)
+                .expect("refresh must wait for reset interlock and read complete header");
+            reader_wal
+        });
+        writer_wal
+            .reset(&cx, 1, reset_salts, true)
+            .expect("reset succeeds");
+        let reader_wal = reader_handle.join().expect("reader thread joined");
+        assert_eq!(
+            state
+                .reads_during_write
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "refresh must never read WAL header bytes while reset write is in flight"
+        );
+        assert_eq!(reader_wal.header().salts, reset_salts);
+        assert_eq!(reader_wal.frame_count(), 0);
+        reader_wal.close(&cx).expect("close reader");
+        writer_wal.close(&cx).expect("close writer");
+
+        // Subtest B: `create` vs concurrent `open`.
+        state.reset_signal();
+        let create_salts = WalSalts {
+            salt1: 50,
+            salt2: 60,
+        };
+        let create_writer_file = SplitHeaderWriteFile {
+            inner: open_wal_file(&vfs, &cx),
+            state: std::sync::Arc::clone(&state),
+            split_writes: true,
+        };
+        let open_reader_file = SplitHeaderWriteFile {
+            inner: open_wal_file(&vfs, &cx),
+            state: std::sync::Arc::clone(&state),
+            split_writes: false,
+        };
+        let reader_state = std::sync::Arc::clone(&state);
+        let open_handle = std::thread::spawn(move || {
+            let rcx = test_cx();
+            reader_state.wait_half_written();
+            WalFile::open(&rcx, open_reader_file)
+                .expect("open must wait for create interlock and read complete header")
+        });
+        let created_wal = WalFile::create(&cx, create_writer_file, PAGE_SIZE, 2, create_salts)
+            .expect("create succeeds");
+        let opened_wal = open_handle.join().expect("open thread joined");
+        assert_eq!(
+            state
+                .reads_during_write
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "open must never read WAL header bytes while create write is in flight"
+        );
+        assert_eq!(
+            state.header_reads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "open must succeed on attempt 1 without needing a torn-read retry"
+        );
+        assert_eq!(opened_wal.header().salts, create_salts);
+        assert_eq!(opened_wal.header().checkpoint_seq, 2);
+        opened_wal.close(&cx).expect("close opened");
+        created_wal.close(&cx).expect("close created");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bd_m4vw5_unix_vfs_concurrent_reset_vs_open_refresh_stress() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal_path = dir.path().join("stress.db-wal");
+        let cx = test_cx();
+        let vfs = fsqlite_vfs::UnixVfs::new();
+        let flags = VfsOpenFlags::READWRITE | VfsOpenFlags::CREATE | VfsOpenFlags::WAL;
+
+        let (writer_file, _) = vfs.open(&cx, Some(&wal_path), flags).expect("open writer");
+        let mut writer = WalFile::create(
+            &cx,
+            writer_file,
+            PAGE_SIZE,
+            0,
+            WalSalts { salt1: 1, salt2: 2 },
+        )
+        .expect("create initial WAL");
+        writer
+            .append_frame(&cx, 1, &sample_page(0xAA), 1)
+            .expect("initial append");
+
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut reader_handles = Vec::new();
+        for tid in 0..3_usize {
+            let path = wal_path.clone();
+            let done_flag = std::sync::Arc::clone(&done);
+            reader_handles.push(std::thread::spawn(move || {
+                let rcx = test_cx();
+                let rvfs = fsqlite_vfs::UnixVfs::new();
+                let open_flags = VfsOpenFlags::READWRITE | VfsOpenFlags::WAL;
+                let (file, _) = rvfs
+                    .open(&rcx, Some(&path), open_flags)
+                    .expect("open reader");
+                let mut reader = WalFile::open(&rcx, file).expect("initial reader open");
+                let mut iterations = 0_usize;
+                while !done_flag.load(std::sync::atomic::Ordering::Acquire) || iterations < 10 {
+                    reader
+                        .refresh(&rcx)
+                        .expect("concurrent refresh must never fail with WalCorrupt");
+                    if iterations % 5 == 0 {
+                        let (fresh_file, _) = rvfs
+                            .open(&rcx, Some(&path), open_flags)
+                            .expect("reopen file");
+                        let reopened = WalFile::open(&rcx, fresh_file)
+                            .expect("concurrent open must never fail with WalCorrupt");
+                        assert_eq!(reopened.page_size(), usize::try_from(PAGE_SIZE).unwrap());
+                        reopened.close(&rcx).expect("close reopened");
+                    }
+                    iterations += 1;
+                    if tid == 0 && iterations > 5_000 {
+                        break;
+                    }
+                }
+                reader.close(&rcx).expect("close reader");
+                iterations
+            }));
+        }
+
+        for seq in 1..=50_u32 {
+            let salts = WalSalts {
+                salt1: seq.wrapping_mul(0x9E37_79B1).max(1),
+                salt2: seq.wrapping_mul(0x85EB_CA77).max(1),
+            };
+            writer
+                .reset(&cx, seq, salts, seq % 2 == 0)
+                .expect("reset WAL");
+            let page = sample_page(u8::try_from(seq & 0xFF).unwrap_or(1));
+            writer.append_frame(&cx, 1, &page, 1).expect("append frame");
+        }
+        done.store(true, std::sync::atomic::Ordering::Release);
+
+        for handle in reader_handles {
+            let iterations = handle.join().expect("reader thread clean");
+            assert!(iterations >= 10);
+        }
+        writer.close(&cx).expect("close writer");
     }
 
     fn track_c_scratch_run_summary(runs: &[TrackCScratchBenchRun]) -> Value {

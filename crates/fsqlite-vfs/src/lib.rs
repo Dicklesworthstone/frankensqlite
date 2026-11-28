@@ -1162,7 +1162,7 @@ pub use traits::{
     PrivateDatabaseCleanupEntryReceipt, PrivateDatabaseCleanupEntryState,
     PrivateDatabaseCleanupFailure, PrivateDatabaseCleanupFailureStage,
     PrivateDatabaseCleanupOutcome, ReadOnlyMmapView, SyncKind, Vfs, VfsFile, VfsMmapStatus,
-    VfsWriteCompletion, VfsWriteCompletionState, VfsWriteCompletionWait,
+    VfsWriteCompletion, VfsWriteCompletionState, VfsWriteCompletionWait, WalHeaderLockGuard,
     active_database_mmap_count,
 };
 #[cfg(all(feature = "native", unix))]
