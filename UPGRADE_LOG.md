@@ -67,10 +67,15 @@ evidence before that publication, but is not a new registry release.
 FrankenRobotics' inspected `franken-stack.lock` still names SQLite revision
 `8a4b4a5fa047423cce6cc4ef6158cf23bd8ab771`, which predates the 0.7.0 change,
 while its Cargo.lock contains one asupersync 0.7.0. That lock count alone does
-not admit the pinned stack. The existing FD-ASUP-01/FD-FSQL-01 work must align
-the source pins and run INT-ASUP-01/02 and INT-FSQL-01/02. `check-stack` without
-the owning workflow's `--write-receipt` step is only a check, not a persisted
-admission receipt. Do not move those pins around the existing gates.
+not admit the pinned stack. Continue the runtime switch-over through NFp4-01
+and FD-ASUP-01. [BD-008 / INT-ASUP-01](https://github.com/Dicklesworthstone/franken_robotics/blob/a8e899bc59d5e16be0cf6a7300c8870cc3b2e20d/planning/fable/beads/defs/U33b/BD-008.md)
+proves the single-runtime graph; [BD-009 / INT-FSQL-01](https://github.com/Dicklesworthstone/franken_robotics/blob/a8e899bc59d5e16be0cf6a7300c8870cc3b2e20d/planning/fable/beads/defs/U33a/BD-009.md)
+qualifies the ledger's open/write/forced-kill recovery behavior at the new
+pins. Re-run the applicable existing gates and leave unavailable gates pending
+under the switch-over rules. FD-FSQL-01 / INT-FSQL-02 remains with the separate
+S3-FIFO memo-eviction work. `check-stack` without the owning workflow's
+`--write-receipt --reason pin-move --gate <INT-...>` step is only a check, not a
+persisted admission receipt. Do not move those pins around the existing gates.
 
 ### What the receipts establish
 
