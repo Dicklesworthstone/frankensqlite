@@ -234,6 +234,10 @@ CREATE INDEX mi_a ON mi(a);";
 
 /// `@T@` is replaced by `m` and by `w`.
 const MIXED_SPELLING_STRICT: &[&str] = &[
+    // bd-m1shk: a DESC ORDER BY over the GROUP BY key runs the program since
+    // d5ae43248 (bd-vbqub).
+    "SELECT a, total(n), count(n) FROM @T@ GROUP BY a ORDER BY a DESC",
+    "SELECT a, max(n) FROM @T@ GROUP BY a ORDER BY a DESC",
     "SELECT a, count(*) FROM @T@ GROUP BY a HAVING count(*) > 1 ORDER BY a",
     "SELECT a, count(*) FROM @T@ GROUP BY a HAVING count(*) + 0 > 1 ORDER BY a",
     "SELECT a, count(*) FROM @T@ GROUP BY a ORDER BY a",
@@ -283,10 +287,14 @@ fn mixed_integer_real_group_by_key_spelling_matches_stock_on_a_strict_file_datab
         f.execute("PRAGMA fsqlite.parity_cert_strict = ON")
             .await
             .unwrap();
+        // bd-m1shk: since d5ae43248 (bd-vbqub) the GROUP BY program takes an
+        // ORDER BY naming the GROUP BY terms in DESC as well (it runs under
+        // strict mode in the first list below); a result expression of the
+        // key, which the program cannot compile, is still refused.
         let error = f
-            .query("SELECT a, total(n), count(n) FROM m GROUP BY a ORDER BY a DESC")
+            .query("SELECT a + 0, count(*) FROM m GROUP BY a")
             .await
-            .expect_err("DESC ORDER BY over GROUP BY needs the grouped evaluator");
+            .expect_err("a key expression in the result needs the grouped evaluator");
         assert!(
             error
                 .to_string()

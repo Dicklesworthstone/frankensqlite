@@ -30635,6 +30635,10 @@ impl Connection {
 
         let program = match self.compile_table_select(select).await {
             Ok(program) => program,
+            // bd-rk5gq: a shape codegen cannot compile (`abs(x)` over a GROUP
+            // BY x key) is the caller's fallback, which strict mode refuses
+            // as one; only a real error surfaces from the compile.
+            Err(FrankenError::NotImplemented(_)) => return Ok(None),
             Err(err) if *self.reject_mem_fallback_strict.borrow() => return Err(err),
             Err(_) => return Ok(None),
         };
@@ -48162,13 +48166,16 @@ impl Connection {
                         return Ok(Vec::new());
                     }
                     bound.limit = None;
-                    let mut rows =
-                        boxed_future(|| self.execute_group_by_join_select(cx, &bound, None))
-                            .await?;
+                    // bd-7td98: without DISTINCT the executor applies the window.
+                    let window = if distinct { None } else { resolved_limit };
+                    let mut rows = boxed_future(|| {
+                        self.execute_group_by_join_select(cx, &bound, None, window)
+                    })
+                    .await?;
                     if distinct {
                         dedup_rows_collated(&mut rows, &distinct_collations, &distinct_coll_snap);
+                        apply_resolved_expression_limit(&mut rows, resolved_limit);
                     }
-                    apply_resolved_expression_limit(&mut rows, resolved_limit);
                     return Ok(rows);
                 }
                 if !custom_implicit_aggregate
@@ -48360,13 +48367,16 @@ impl Connection {
                         return Ok(Vec::new());
                     }
                     bound.limit = None;
-                    let mut rows =
-                        boxed_future(|| self.execute_group_by_join_select(cx, &bound, None))
-                            .await?;
+                    // bd-7td98: without DISTINCT the executor applies the window.
+                    let window = if distinct { None } else { resolved_limit };
+                    let mut rows = boxed_future(|| {
+                        self.execute_group_by_join_select(cx, &bound, None, window)
+                    })
+                    .await?;
                     if distinct {
                         dedup_rows_collated(&mut rows, &distinct_collations, &distinct_coll_snap);
+                        apply_resolved_expression_limit(&mut rows, resolved_limit);
                     }
-                    apply_resolved_expression_limit(&mut rows, resolved_limit);
                     Ok(rows)
                 } else if custom_implicit_aggregate {
                     self.admit_select_mem_fallback(cx, "custom_aggregate_fallback")
@@ -48380,12 +48390,17 @@ impl Connection {
                         return Ok(Vec::new());
                     }
                     bound.limit = None;
-                    let mut rows =
-                        boxed_future(|| self.execute_group_by_select(&bound, None)).await?;
+                    // bd-7td98: without DISTINCT the executor applies the
+                    // window, skipping OFFSET groups before their results.
+                    let window = if distinct { None } else { resolved_limit };
+                    let mut rows = boxed_future(|| {
+                        self.execute_group_by_select(&bound, None, window)
+                    })
+                    .await?;
                     if distinct {
                         dedup_rows_collated(&mut rows, &distinct_collations, &distinct_coll_snap);
+                        apply_resolved_expression_limit(&mut rows, resolved_limit);
                     }
-                    apply_resolved_expression_limit(&mut rows, resolved_limit);
                     Ok(rows)
                 } else if implicit_aggregate
                     && self
@@ -48410,12 +48425,17 @@ impl Connection {
                         return Ok(Vec::new());
                     }
                     bound.limit = None;
-                    let mut rows =
-                        boxed_future(|| self.execute_group_by_select(&bound, None)).await?;
+                    // bd-7td98: without DISTINCT the executor applies the
+                    // window, skipping OFFSET groups before their results.
+                    let window = if distinct { None } else { resolved_limit };
+                    let mut rows = boxed_future(|| {
+                        self.execute_group_by_select(&bound, None, window)
+                    })
+                    .await?;
                     if distinct {
                         dedup_rows_collated(&mut rows, &distinct_collations, &distinct_coll_snap);
+                        apply_resolved_expression_limit(&mut rows, resolved_limit);
                     }
-                    apply_resolved_expression_limit(&mut rows, resolved_limit);
                     Ok(rows)
                 } else if (has_group_by(select) || ordered_aggregate)
                     && !self.select_grouped_inner_join_count_sum_is_vdbe_eligible(select)
@@ -48456,12 +48476,17 @@ impl Connection {
                     self.admit_select_mem_fallback(cx, "group_by_fallback")
                         .await?;
                     bound.limit = None;
-                    let mut rows =
-                        boxed_future(|| self.execute_group_by_select(&bound, None)).await?;
+                    // bd-7td98: without DISTINCT the executor applies the
+                    // window, skipping OFFSET groups before their results.
+                    let window = if distinct { None } else { resolved_limit };
+                    let mut rows = boxed_future(|| {
+                        self.execute_group_by_select(&bound, None, window)
+                    })
+                    .await?;
                     if distinct {
                         dedup_rows_collated(&mut rows, &distinct_collations, &distinct_coll_snap);
+                        apply_resolved_expression_limit(&mut rows, resolved_limit);
                     }
-                    apply_resolved_expression_limit(&mut rows, resolved_limit);
                     Ok(rows)
                 } else if has_window_functions(select) {
                     // Window function fallback: materialize rows, sort by
@@ -48484,11 +48509,14 @@ impl Connection {
                         return Ok(Vec::new());
                     }
                     bound.limit = None;
-                    let mut rows = boxed_future(|| self.execute_window_select(&bound, None)).await?;
+                    // bd-7td98: without DISTINCT the executor applies the window.
+                    let window = if distinct { None } else { resolved_limit };
+                    let mut rows =
+                        boxed_future(|| self.execute_window_select(&bound, None, window)).await?;
                     if distinct {
                         dedup_rows_collated(&mut rows, &distinct_collations, &distinct_coll_snap);
+                        apply_resolved_expression_limit(&mut rows, resolved_limit);
                     }
-                    apply_resolved_expression_limit(&mut rows, resolved_limit);
                     Ok(rows)
                 } else if self.has_primary_live_vtab_source(select) {
                     // Live virtual-table instances are not yet emitted through
@@ -48600,11 +48628,10 @@ impl Connection {
                             return Ok(Vec::new());
                         }
                         bound.limit = None;
-                        let mut rows =
-                            boxed_future(|| self.execute_group_by_join_select(cx, &bound, None))
-                                .await?;
-                        apply_resolved_expression_limit(&mut rows, resolved_limit);
-                        Ok(rows)
+                        boxed_future(|| {
+                            self.execute_group_by_join_select(cx, &bound, None, resolved_limit)
+                        })
+                        .await
                     } else {
                         boxed_future(|| self.execute_join_select(&bound, None)).await
                     }
@@ -60403,9 +60430,8 @@ impl Connection {
                 return Ok(Vec::new());
             }
             bound.limit = None;
-            let mut rows = self.execute_group_by_join_select(cx, &bound, None).await?;
-            apply_resolved_expression_limit(&mut rows, resolved_limit);
-            Ok(rows)
+            self.execute_group_by_join_select(cx, &bound, None, resolved_limit)
+                .await
         } else {
             self.execute_join_select(&bound, None).await
         }
@@ -92984,9 +93010,9 @@ impl Connection {
             || self.has_implicit_aggregation_with_registry(shape)
             || has_ordered_aggregate(shape)
         {
-            lean_future(|| self.execute_group_by_join_select(cx, bound, None)).await
+            lean_future(|| self.execute_group_by_join_select(cx, bound, None, None)).await
         } else if has_window_functions(shape) {
-            lean_future(|| self.execute_window_select(bound, None)).await
+            lean_future(|| self.execute_window_select(bound, None, None)).await
         } else {
             lean_future(|| self.execute_join_select(bound, None)).await
         }
@@ -105277,7 +105303,8 @@ impl Connection {
                 // JSON parse errors must stay unevaluated. Source arity and
                 // column names have already been checked above.
                 if rows.is_empty() {
-                    return self.with_fallback_function_registry(|| grouping.finish().map(Some));
+                    return self
+                        .with_fallback_function_registry(|| grouping.finish(None).map(Some));
                 }
                 inputs.push(rows);
             }
@@ -105320,7 +105347,7 @@ impl Connection {
                     }
                 }
             })?;
-            return self.with_fallback_function_registry(|| grouping.finish().map(Some));
+            return self.with_fallback_function_registry(|| grouping.finish(None).map(Some));
         }
         self.scan_table_function_rows(
             name,
@@ -105340,7 +105367,7 @@ impl Connection {
             },
         )
         .await?;
-        grouping.finish().map(Some)
+        grouping.finish(None).map(Some)
     }
 
     /// Expressions whose evaluation can be interleaved across streaming
@@ -105385,15 +105412,17 @@ impl Connection {
 
     /// Handle GROUP BY + JOIN by materializing the join first, then applying
     /// GROUP BY aggregation directly on the joined rows.
+    /// `output_window` as for [`Self::execute_group_by_select`] (bd-7td98).
     async fn execute_group_by_join_select(
         &self,
         cx: &Cx,
         select: &SelectStatement,
         params: Option<&[SqliteValue]>,
+        output_window: Option<ResolvedExpressionLimit>,
     ) -> Result<Vec<Row>> {
         // bd-24pa2: a reference to a column no source has surfaces from the
         // row evaluator as an internal error; report it as SQLite does.
-        self.execute_group_by_join_select_inner(cx, select, params)
+        self.execute_group_by_join_select_inner(cx, select, params, output_window)
             .await
             .map_err(nested_order_column_error)
     }
@@ -105404,16 +105433,18 @@ impl Connection {
         cx: &Cx,
         select: &SelectStatement,
         params: Option<&[SqliteValue]>,
+        output_window: Option<ResolvedExpressionLimit>,
     ) -> Result<Vec<Row>> {
         self.validate_join_using_columns(select)?;
         // Build a col_map with original table labels before materialization so
         // the internal join scan can project hidden rowid slots in the same
         // order later aggregation uses.
         let col_map = self.build_join_col_map(select);
-        if let Some(rows) = self
+        if let Some(mut rows) = self
             .try_execute_streaming_table_function_aggregate(select, params, &col_map)
             .await?
         {
+            apply_resolved_expression_limit(&mut rows, output_window);
             return Ok(rows);
         }
         // Indices that JOIN ... USING / NATURAL JOIN coalesce away, so an
@@ -105901,12 +105932,50 @@ impl Connection {
             })
             .collect();
 
+        // bd-7td98: as in `execute_group_by_select`, groups in output order
+        // when stock needs no sorter, OFFSET groups skipped before their
+        // result columns and nothing computed past the LIMIT.
+        let early_window = output_window
+            .filter(|_| !is_distinct_select(select))
+            .and_then(|window| {
+                order_by_follows_group_keys(&select.order_by, &group_by_exprs, &expanded_columns, "")
+                    .map(|descending| (window, descending))
+            });
+        if let Some((_, descending)) = &early_window
+            && descending.iter().any(|&desc| desc)
+        {
+            groups.sort_by(|(k1, _), (k2, _)| {
+                for (i, (av, bv)) in k1.iter().zip(k2.iter()).enumerate() {
+                    let coll = group_collations.get(i).and_then(|c| c.as_deref());
+                    let ord = cmp_sqlite_values_collated_snapshot(av, bv, coll, &coll_snap);
+                    if ord != std::cmp::Ordering::Equal {
+                        return if descending[i] { ord.reverse() } else { ord };
+                    }
+                }
+                std::cmp::Ordering::Equal
+            });
+        }
+        let mut offset_groups_left = early_window.as_ref().map_or(0, |(window, _)| {
+            usize::try_from(window.offset.max(0)).unwrap_or(usize::MAX)
+        });
+        let group_row_limit = early_window.as_ref().and_then(|(window, _)| {
+            (window.limit >= 0).then(|| usize::try_from(window.limit).unwrap_or(usize::MAX))
+        });
+        let having_reads_result_values = having_expr.is_some_and(|having| {
+            having_may_read_result_values(having, &expanded_columns, &col_map)
+        });
+        // bd-5odn4: otherwise HAVING decides a group before its result columns.
+        let having_first = having_expr.filter(|_| !having_reads_result_values);
+
         // Step 6: Build result rows from groups.
         let empty_group_row = vec![SqliteValue::Null; col_map.len()];
         let mut result = Vec::with_capacity(groups.len());
         let mut result_group_indices = Vec::with_capacity(groups.len());
         let mut result_extrema = Vec::new();
         for (group_index, (_key, group_rows)) in groups.iter().enumerate() {
+            if group_row_limit.is_some_and(|limit| result.len() >= limit) {
+                break;
+            }
             let (bare_index, tracked_value) = if let Some(tracking) = &tracking {
                 let (index, value) = self
                     .join_minmax_bare_extremum(tracking, group_rows, &col_map, using_skip, &coll_snap)
@@ -105926,6 +105995,30 @@ impl Connection {
                 Vec::new()
             };
             let mut values = Vec::with_capacity(result_descriptors.len());
+            let dropped_by_having = match having_first {
+                Some(having) => {
+                    let group_row_refs: Vec<&Vec<SqliteValue>> = group_rows.iter().collect();
+                    !self
+                        .join_group_by_having_passes(
+                            having,
+                            &having_owned_plan,
+                            &owned_group_rows,
+                            &values,
+                            &expanded_columns,
+                            &GroupRows::with_bare_row(&group_row_refs, bare_row, cached),
+                            representative_row,
+                            &col_map,
+                            using_skip,
+                        )
+                        .await?
+                }
+                None => false,
+            };
+            // bd-7td98 / bd-5odn4: a group HAVING drops or OFFSET skips still
+            // computes its aggregates, as stock finalizes them before HAVING and
+            // codeOffset, but no other part of its result columns.
+            let skip_result_columns =
+                !having_reads_result_values && (dropped_by_having || offset_groups_left > 0);
             for ((desc, owned_plan), &tracked) in result_descriptors
                 .iter()
                 .zip(&result_owned_plans)
@@ -105940,6 +106033,18 @@ impl Connection {
                     continue;
                 }
                 match desc {
+                    GroupByColumn::Plain(expr)
+                        if skip_result_columns
+                            && owned_plan.is_empty()
+                            && !expr_has_any_subquery(expr) =>
+                    {
+                        let refs: Vec<&Vec<SqliteValue>> = group_rows.iter().collect();
+                        let rows = GroupRows::with_bare_row(&refs, bare_row, cached);
+                        self.with_fallback_function_registry(|| {
+                            step_group_aggregate_calls(expr, &rows, &col_map)
+                        })?;
+                        values.push(SqliteValue::Null);
+                    }
                     GroupByColumn::Plain(expr) => {
                         let owned_bound;
                         let expr: &Expr = if owned_plan.is_empty() {
@@ -106294,47 +106399,33 @@ impl Connection {
                     }
                 }
             }
-            if let Some(having) = having_expr {
-                let owned_having;
-                let having = if having_owned_plan.is_empty() {
-                    having
-                } else {
-                    owned_having = self
-                        .bind_owned_subquery_aggregates(
-                            having,
-                            &having_owned_plan,
-                            &owned_group_rows,
-                            &col_map,
-                            using_skip,
-                        )
-                        .await?;
-                    &owned_having
-                };
-                let resolved_having;
-                let effective_having = if expr_has_any_subquery(having) {
-                    resolved_having = self
-                        .resolve_having_subqueries_with_using(
-                            having,
-                            representative_row,
-                            &col_map,
-                            using_skip,
-                        )
-                        .await?;
-                    &resolved_having
-                } else {
-                    having
-                };
+            if dropped_by_having {
+                continue;
+            }
+            // (A HAVING that reads no result value already ran above.)
+            if let Some(having) = having_expr.filter(|_| having_first.is_none()) {
                 // HAVING's bare columns read the min()/max() extremum row too.
                 let group_row_refs: Vec<&Vec<SqliteValue>> = group_rows.iter().collect();
-                if !self.evaluate_having_predicate_with_registry(
-                    effective_having,
-                    &values,
-                    &expanded_columns,
-                    &GroupRows::with_bare_row(&group_row_refs, bare_row, cached),
-                    &col_map,
-                )? {
+                if !self
+                    .join_group_by_having_passes(
+                        having,
+                        &having_owned_plan,
+                        &owned_group_rows,
+                        &values,
+                        &expanded_columns,
+                        &GroupRows::with_bare_row(&group_row_refs, bare_row, cached),
+                        representative_row,
+                        &col_map,
+                        using_skip,
+                    )
+                    .await?
+                {
                     continue;
                 }
+            }
+            if offset_groups_left > 0 {
+                offset_groups_left -= 1;
+                continue;
             }
             result.push(Row { values });
             result_group_indices.push(group_index);
@@ -106469,6 +106560,9 @@ impl Connection {
         }
         if let Some(ref limit_clause) = select.limit {
             self.apply_limit_clause(&mut result, limit_clause, None)?;
+        }
+        if early_window.is_none() {
+            apply_resolved_expression_limit(&mut result, output_window);
         }
 
         Ok(result)
@@ -112324,10 +112418,17 @@ impl Connection {
     /// Execute a GROUP BY aggregate SELECT via post-execution processing:
     /// scan all rows, group by key columns, compute aggregates per group.
     #[allow(clippy::too_many_lines)]
+    /// `output_window` is the statement's resolved LIMIT/OFFSET when the
+    /// caller leaves it to this executor (its `select` then has no LIMIT).
+    /// bd-7td98: where stock emits groups without a final sorter (no ORDER BY,
+    /// or one that names the GROUP BY terms), an OFFSET-skipped group's result
+    /// columns are never computed and no group past the LIMIT is, as stock's
+    /// codeOffset runs before them.
     async fn execute_group_by_select(
         &self,
         select: &SelectStatement,
         params: Option<&[SqliteValue]>,
+        output_window: Option<ResolvedExpressionLimit>,
     ) -> Result<Vec<Row>> {
         if !select.body.compounds.is_empty() {
             return Err(FrankenError::NotImplemented(
@@ -112356,7 +112457,8 @@ impl Connection {
                     _ => None,
                 }
             };
-            if let Some(result) = memo_result {
+            if let Some(mut result) = memo_result {
+                apply_resolved_expression_limit(&mut result, output_window);
                 return Ok(result);
             }
         }
@@ -112728,7 +112830,7 @@ impl Connection {
             && select.order_by.is_empty()
             && select.limit.is_none()
             && params.is_none_or(<[SqliteValue]>::is_empty)
-            && let Some(result) = self.try_execute_rowid_bucket_sum_group_by_mem_scan(
+            && let Some(mut result) = self.try_execute_rowid_bucket_sum_group_by_mem_scan(
                 table_schema.root_page,
                 &table_schema,
                 effective_label,
@@ -112746,6 +112848,7 @@ impl Connection {
                 group_by_exprs,
                 result_descriptors,
             });
+            apply_resolved_expression_limit(&mut result, output_window);
             return Ok(result);
         }
 
@@ -112886,6 +112989,31 @@ impl Connection {
             self.select_uses_builtin_minmax_bare_tracking_with_keys(select, &variant_group_keys);
         // Subquery keys must bind the current outer row before forming the group.
         // The context-free streaming accumulator cannot perform a nested SELECT.
+        // bd-7td98: stock emits the groups in GROUP BY order when the ORDER BY
+        // is absent or names the GROUP BY terms (in any directions; the GROUP
+        // BY takes them), and skips the OFFSET groups before their result
+        // columns. Every lane below walks the groups in that order and does
+        // the same. Otherwise a sorter orders the computed rows, and the window
+        // applies after it.
+        let early_window = output_window
+            .filter(|_| !is_distinct_select(select))
+            .and_then(|window| {
+                order_by_follows_group_keys(
+                    &select.order_by,
+                    &group_by_exprs,
+                    &expanded_columns,
+                    effective_label,
+                )
+                .map(|descending| (window, descending))
+            });
+        // The streaming lanes walk their groups in key order, or reversed when
+        // every term is DESC.
+        let streaming_window = early_window.as_ref().and_then(|(window, descending)| {
+            let reversed = !descending.is_empty() && descending.iter().all(|&desc| desc);
+            (reversed || descending.iter().all(|&desc| !desc)).then(|| {
+                StreamingGroupWindow::new(*window, reversed)
+            })
+        });
         let simple_streaming_outputs = if minmax_bare_tracking.is_some()
             || keys_have_subqueries
             || self.scalar_function_overridden.get()
@@ -112922,6 +113050,7 @@ impl Connection {
                 &group_by_exprs,
                 simple_streaming_outputs,
                 &col_map,
+                streaming_window,
             )? {
                 if !select.order_by.is_empty() {
                     sort_rows_by_order_terms(
@@ -112934,6 +113063,9 @@ impl Connection {
                 }
                 if let Some(ref limit_clause) = select.limit {
                     self.apply_limit_clause(&mut result, limit_clause, None)?;
+                }
+                if streaming_window.is_none() {
+                    apply_resolved_expression_limit(&mut result, output_window);
                 }
                 return Ok(result);
             }
@@ -112956,6 +113088,7 @@ impl Connection {
                 &group_by_exprs,
                 &simple_streaming_outputs,
                 &col_map,
+                streaming_window,
             )?;
             if !select.order_by.is_empty() {
                 sort_rows_by_order_terms(
@@ -112968,6 +113101,9 @@ impl Connection {
             }
             if let Some(ref limit_clause) = select.limit {
                 self.apply_limit_clause(&mut result, limit_clause, None)?;
+            }
+            if streaming_window.is_none() {
+                apply_resolved_expression_limit(&mut result, output_window);
             }
             return Ok(result);
         }
@@ -113018,12 +113154,47 @@ impl Connection {
             groups.push((Vec::new(), Vec::new()));
         }
 
+        // bd-7td98: walk the groups in the ORDER BY's directions (see
+        // `early_window`).
+        if let Some((_, descending)) = &early_window
+            && descending.iter().any(|&desc| desc)
+        {
+            groups.sort_by(|(k1, _), (k2, _)| {
+                for (i, (av, bv)) in k1.iter().zip(k2.iter()).enumerate() {
+                    let coll = group_collations.get(i).and_then(|c| c.as_deref());
+                    let ord = cmp_sqlite_values_collated_snapshot(av, bv, coll, &coll_snap);
+                    if ord != std::cmp::Ordering::Equal {
+                        return if descending[i] { ord.reverse() } else { ord };
+                    }
+                }
+                std::cmp::Ordering::Equal
+            });
+        }
+        let mut offset_groups_left = early_window.as_ref().map_or(0, |(window, _)| {
+            usize::try_from(window.offset.max(0)).unwrap_or(usize::MAX)
+        });
+        let group_row_limit = early_window.as_ref().and_then(|(window, _)| {
+            (window.limit >= 0).then(|| usize::try_from(window.limit).unwrap_or(usize::MAX))
+        });
+        // HAVING reads a result column through an alias (or a name only the
+        // result columns provide): those groups' result columns are needed.
+        let having_reads_result_values = having_expr.is_some_and(|having| {
+            having_may_read_result_values(having, &expanded_columns, &col_map)
+        });
+        // bd-5odn4: otherwise HAVING decides a group before its result
+        // columns, as in stock's output subroutine, so a group it drops never
+        // computes them.
+        let having_first = having_expr.filter(|_| !having_reads_result_values);
+
         // Build result rows from groups.
         let empty_group_row = vec![SqliteValue::Null; col_map.len()];
         let mut result = Vec::with_capacity(groups.len());
         let mut result_group_indices = Vec::with_capacity(groups.len());
         let mut result_extrema = Vec::new();
         for (group_index, (_key, group_rows)) in groups.iter().enumerate() {
+            if group_row_limit.is_some_and(|limit| result.len() >= limit) {
+                break;
+            }
             let mut values = Vec::with_capacity(result_descriptors.len());
             // bd-xplxa: representative row for bare (non-aggregate) columns — the
             // min/max extremum row when that tracking pattern applies, otherwise
@@ -113163,8 +113334,40 @@ impl Connection {
                 .as_ref()
                 .zip(minmax_cache.as_ref().map(|(_, value)| value));
             let representative_row = repr_row.unwrap_or(&empty_group_row);
+            let dropped_by_having = match having_first {
+                Some(having) => {
+                    let group_row_refs: Vec<&Vec<SqliteValue>> = group_rows.iter().collect();
+                    !self
+                        .group_by_having_passes(
+                            having,
+                            &values,
+                            &expanded_columns,
+                            &GroupRows::with_bare_row(&group_row_refs, repr_row, cached),
+                            representative_row,
+                            &col_map,
+                        )
+                        .await?
+                }
+                None => false,
+            };
+            // bd-7td98 / bd-5odn4: a group HAVING drops or OFFSET skips still
+            // computes its aggregates (stock's finalizeAggFunctions runs before
+            // HAVING and codeOffset, so an aggregate's error still fails the
+            // statement), but no other part of its result columns.
+            let skip_result_columns =
+                !having_reads_result_values && (dropped_by_having || offset_groups_left > 0);
             for (descriptor_index, desc) in result_descriptors.iter().enumerate() {
                 match desc {
+                    GroupByColumn::Plain(expr)
+                        if skip_result_columns && !expr_has_any_subquery(expr) =>
+                    {
+                        let refs: Vec<&Vec<SqliteValue>> = group_rows.iter().collect();
+                        let rows = GroupRows::with_bare_row(&refs, repr_row, cached);
+                        self.with_fallback_function_registry(|| {
+                            step_group_aggregate_calls(expr, &rows, &col_map)
+                        })?;
+                        values.push(SqliteValue::Null);
+                    }
                     GroupByColumn::Plain(expr) => {
                         let val = if self.expr_contains_aggregate_with_registry(expr) {
                             let inlined_expr;
@@ -113487,30 +113690,33 @@ impl Connection {
                     }
                 }
             }
+            if dropped_by_having {
+                continue;
+            }
             // Apply HAVING filter: skip groups that don't satisfy the predicate.
-            if let Some(having) = having_expr {
-                let resolved_having;
-                let effective_having = if expr_has_any_subquery(having) {
-                    resolved_having = self
-                        .resolve_having_subqueries(having, representative_row, &col_map)
-                        .await?;
-                    &resolved_having
-                } else {
-                    having
-                };
+            // (A HAVING that reads no result value already ran above.)
+            if let Some(having) = having_expr.filter(|_| having_first.is_none()) {
                 // bd-xik4y / bd-5i14u: HAVING's bare columns read the same
                 // row as the result columns: the min()/max() extremum row when
                 // that tracking applies.
                 let group_row_refs: Vec<&Vec<SqliteValue>> = group_rows.iter().collect();
-                if !self.evaluate_having_predicate_with_registry(
-                    effective_having,
-                    &values,
-                    &expanded_columns,
-                    &GroupRows::with_bare_row(&group_row_refs, repr_row, cached),
-                    &col_map,
-                )? {
+                if !self
+                    .group_by_having_passes(
+                        having,
+                        &values,
+                        &expanded_columns,
+                        &GroupRows::with_bare_row(&group_row_refs, repr_row, cached),
+                        representative_row,
+                        &col_map,
+                    )
+                    .await?
+                {
                     continue;
                 }
+            }
+            if offset_groups_left > 0 {
+                offset_groups_left -= 1;
+                continue;
             }
             result.push(Row { values });
             result_group_indices.push(group_index);
@@ -113623,6 +113829,9 @@ impl Connection {
         if let Some(ref limit_clause) = select.limit {
             self.apply_limit_clause(&mut result, limit_clause, None)?;
         }
+        if early_window.is_none() {
+            apply_resolved_expression_limit(&mut result, output_window);
+        }
 
         Ok(result)
     }
@@ -113691,6 +113900,7 @@ impl Connection {
         group_by_exprs: &[Expr],
         outputs: &[SimpleStreamingGroupByOutput],
         col_map: &[(String, String, bool)],
+        window: Option<StreamingGroupWindow>,
     ) -> Result<Option<Vec<Row>>> {
         if !self.memdb_rows_loaded.get()
             || !self.memdb_storage_count_shortcuts_safe.get()
@@ -113724,6 +113934,7 @@ impl Connection {
                 group_by_exprs,
                 outputs,
                 col_map,
+                window,
             )?
         };
 
@@ -115009,10 +115220,10 @@ impl Connection {
             || select_has_in_subquery_operand_requiring_semantic_fallback(&gb_select, self)
             || select_has_correlated_in_subquery(&gb_select, self);
         let grouped_rows = if join_like_phase_one {
-            self.execute_group_by_join_select(cx, &gb_select, params)
+            self.execute_group_by_join_select(cx, &gb_select, params, None)
                 .await?
         } else {
-            self.execute_group_by_select(&gb_select, params).await?
+            self.execute_group_by_select(&gb_select, params, None).await?
         };
 
         // ── Phase 2: Apply window functions to grouped rows ────────────────
@@ -115664,11 +115875,17 @@ impl Connection {
     /// 3. Group rows into partitions
     /// 4. For each partition, step/value through each window function
     /// 5. Assemble result rows with window values alongside plain columns
+    ///
+    /// `output_window` is the statement's resolved LIMIT/OFFSET when the
+    /// caller leaves it to this executor. bd-7td98: without an outer ORDER BY
+    /// or DISTINCT, stock emits the rows in window order and skips the OFFSET
+    /// rows before their result columns, and computes none past the LIMIT.
     #[allow(clippy::too_many_lines)]
     async fn execute_window_select(
         &self,
         select: &SelectStatement,
         params: Option<&[SqliteValue]>,
+        output_window: Option<ResolvedExpressionLimit>,
     ) -> Result<Vec<Row>> {
         let SelectCore::Select {
             columns,
@@ -116868,9 +117085,26 @@ impl Connection {
                     .map(JoinEvalCollationContextGuard::push);
                 Some(self.eval_join_expr_with_using_registry(expr, row, &col_map, using_skip))
             };
+        // The row loop walks the window's slice of the output order, the whole
+        // order without one.
+        let early_window =
+            output_window.filter(|_| select.order_by.is_empty() && !is_distinct_select(select));
+        let window_rows = early_window.map_or(0..output_order.len(), |window| {
+            let start = usize::try_from(window.offset.max(0))
+                .unwrap_or(usize::MAX)
+                .min(output_order.len());
+            let end = if window.limit >= 0 {
+                start
+                    .saturating_add(usize::try_from(window.limit).unwrap_or(usize::MAX))
+                    .min(output_order.len())
+            } else {
+                output_order.len()
+            };
+            start..end
+        });
         let mut result = Vec::with_capacity(total_rows);
         let mut result_raw_indices: Vec<usize> = Vec::with_capacity(total_rows);
-        for ri in output_order {
+        for &ri in &output_order[window_rows] {
             let mut values = Vec::with_capacity(col_kinds.len());
             for kind in &col_kinds {
                 match kind {
@@ -117016,6 +117250,9 @@ impl Connection {
         // Apply LIMIT/OFFSET.
         if let Some(ref limit_clause) = select.limit {
             self.apply_limit_clause(&mut result, limit_clause, None)?;
+        }
+        if early_window.is_none() {
+            apply_resolved_expression_limit(&mut result, output_window);
         }
 
         Ok(result)
@@ -125908,6 +126145,89 @@ impl Connection {
     ) -> Result<Expr> {
         self.inline_subqueries_in_expr_with_using(expr, row, col_map, using_skip)
             .await
+    }
+
+    /// Whether one group of [`Self::execute_group_by_select`] passes `having`.
+    /// `values` are the group's result columns, or empty when HAVING reads
+    /// none of them (bd-5odn4: it then runs before they are computed).
+    async fn group_by_having_passes(
+        &self,
+        having: &Expr,
+        values: &[SqliteValue],
+        columns: &[ResultColumn],
+        rows: &GroupRows<'_>,
+        representative_row: &[SqliteValue],
+        col_map: &[(String, String, bool)],
+    ) -> Result<bool> {
+        let resolved_having;
+        let effective_having = if expr_has_any_subquery(having) {
+            resolved_having = self
+                .resolve_having_subqueries(having, representative_row, col_map)
+                .await?;
+            &resolved_having
+        } else {
+            having
+        };
+        self.evaluate_having_predicate_with_registry(
+            effective_having,
+            values,
+            columns,
+            rows,
+            col_map,
+        )
+    }
+
+    /// As [`Self::group_by_having_passes`], for
+    /// [`Self::execute_group_by_join_select`]: an owned subquery aggregate in
+    /// HAVING is bound over the group first.
+    async fn join_group_by_having_passes(
+        &self,
+        having: &Expr,
+        having_owned_plan: &[Vec<bool>],
+        owned_group_rows: &[&Vec<SqliteValue>],
+        values: &[SqliteValue],
+        columns: &[ResultColumn],
+        rows: &GroupRows<'_>,
+        representative_row: &[SqliteValue],
+        col_map: &[(String, String, bool)],
+        using_skip: Option<&HashSet<usize>>,
+    ) -> Result<bool> {
+        let owned_having;
+        let having = if having_owned_plan.is_empty() {
+            having
+        } else {
+            owned_having = self
+                .bind_owned_subquery_aggregates(
+                    having,
+                    having_owned_plan,
+                    owned_group_rows,
+                    col_map,
+                    using_skip,
+                )
+                .await?;
+            &owned_having
+        };
+        let resolved_having;
+        let effective_having = if expr_has_any_subquery(having) {
+            resolved_having = self
+                .resolve_having_subqueries_with_using(
+                    having,
+                    representative_row,
+                    col_map,
+                    using_skip,
+                )
+                .await?;
+            &resolved_having
+        } else {
+            having
+        };
+        self.evaluate_having_predicate_with_registry(
+            effective_having,
+            values,
+            columns,
+            rows,
+            col_map,
+        )
     }
 
     /// Compile an INSERT through the VDBE codegen. `params` are the parameters
@@ -159235,6 +159555,26 @@ fn finalize_simple_streaming_group_by_row(
         .collect()
 }
 
+/// bd-7td98: finalizes the aggregates of a group that OFFSET skips, for their
+/// errors, without its result columns. Of the streaming outputs only sum()
+/// can fail when it finalizes (an integer overflow); count, avg, min and max
+/// cannot.
+fn finalize_simple_streaming_group_by_aggregates(
+    state: &SimpleStreamingGroupByState,
+    outputs: &[SimpleStreamingGroupByOutput],
+) -> Result<()> {
+    for (output, accumulator) in outputs.iter().zip(state.accumulators.iter()) {
+        if let (
+            SimpleStreamingGroupByOutput::SumValue { .. },
+            SimpleStreamingGroupByAccumulator::Sum(sum),
+        ) = (output, accumulator)
+        {
+            SumFunc.finalize(sum.clone())?;
+        }
+    }
+    Ok(())
+}
+
 /// Groups rows one at a time into [`SimpleStreamingGroupByState`]s, for
 /// callers that produce rows from a loop they cannot turn into an iterator.
 struct SimpleStreamingGroupBy<'a> {
@@ -159287,7 +159627,9 @@ impl<'a> SimpleStreamingGroupBy<'a> {
         Ok(())
     }
 
-    fn finish(self) -> Result<Vec<Row>> {
+    /// `window`: bd-7td98, the OFFSET groups are skipped and nothing past the
+    /// LIMIT is finalized, in key order or reversed.
+    fn finish(self, window: Option<StreamingGroupWindow>) -> Result<Vec<Row>> {
         let Self {
             mut groups,
             group_by_exprs,
@@ -159316,8 +159658,23 @@ impl<'a> SimpleStreamingGroupBy<'a> {
                     .unwrap_or_else(|| a.len().cmp(&b.len()))
             });
         }
+        let window = window.unwrap_or(StreamingGroupWindow {
+            offset: 0,
+            limit: usize::MAX,
+            reversed: false,
+        });
+        if window.reversed {
+            groups.reverse();
+        }
+        let mut groups = groups.into_iter();
+        // bd-7td98: an OFFSET group still finalizes its aggregates, as stock's
+        // finalizeAggFunctions runs before codeOffset (its sum() overflow fails
+        // the statement); only its result columns are never computed.
+        for (_, state) in groups.by_ref().take(window.offset) {
+            finalize_simple_streaming_group_by_aggregates(&state, outputs)?;
+        }
         groups
-            .into_iter()
+            .take(window.limit)
             .map(|(_, state)| {
                 Ok(Row {
                     values: finalize_simple_streaming_group_by_row(&state, outputs, col_map)?,
@@ -159327,11 +159684,35 @@ impl<'a> SimpleStreamingGroupBy<'a> {
     }
 }
 
+/// bd-7td98: the groups a streaming GROUP BY lane finalizes: `limit` of them
+/// after `offset`, in key order or `reversed`.
+#[derive(Debug, Clone, Copy)]
+struct StreamingGroupWindow {
+    offset: usize,
+    limit: usize,
+    reversed: bool,
+}
+
+impl StreamingGroupWindow {
+    fn new(window: ResolvedExpressionLimit, reversed: bool) -> Self {
+        Self {
+            offset: usize::try_from(window.offset.max(0)).unwrap_or(usize::MAX),
+            limit: if window.limit < 0 {
+                usize::MAX
+            } else {
+                usize::try_from(window.limit).unwrap_or(usize::MAX)
+            },
+            reversed,
+        }
+    }
+}
+
 fn execute_simple_streaming_group_by_rows<I>(
     raw_rows: I,
     group_by_exprs: &[Expr],
     outputs: &[SimpleStreamingGroupByOutput],
     col_map: &[(String, String, bool)],
+    window: Option<StreamingGroupWindow>,
 ) -> Result<Vec<Row>>
 where
     I: IntoIterator<Item = Vec<SqliteValue>>,
@@ -159340,7 +159721,7 @@ where
     for row in raw_rows {
         grouping.push(&row)?;
     }
-    grouping.finish()
+    grouping.finish(window)
 }
 
 fn execute_simple_streaming_group_by_select(
@@ -159348,12 +159729,14 @@ fn execute_simple_streaming_group_by_select(
     group_by_exprs: &[Expr],
     outputs: &[SimpleStreamingGroupByOutput],
     col_map: &[(String, String, bool)],
+    window: Option<StreamingGroupWindow>,
 ) -> Result<Vec<Row>> {
     execute_simple_streaming_group_by_rows(
         raw_rows.into_iter().map(|row| row.values),
         group_by_exprs,
         outputs,
         col_map,
+        window,
     )
 }
 
@@ -198970,6 +199353,196 @@ fn resolve_group_by_aliases(
             }
         }
     }
+}
+
+/// bd-7td98: whether a grouped SELECT's groups come out in its ORDER BY
+/// order without a sorter, as in stock, where an ORDER BY that names the GROUP
+/// BY terms one for one gives the GROUP BY its directions and is then dropped.
+/// `Some(descending flag per group key)` when it does (empty for no ORDER BY),
+/// `None` when stock sorts the result rows: a different term or count, a
+/// COLLATE the GROUP BY term lacks, or a NULLS placement that is not the
+/// direction's default.
+fn order_by_follows_group_keys(
+    order_by: &[OrderingTerm],
+    group_by_exprs: &[Expr],
+    columns: &[ResultColumn],
+    table_label: &str,
+) -> Option<Vec<bool>> {
+    if order_by.is_empty() {
+        return Some(Vec::new());
+    }
+    if order_by.len() != group_by_exprs.len() {
+        return None;
+    }
+    let result_expr = |index: usize| match columns.get(index) {
+        Some(ResultColumn::Expr { expr, .. }) => Some(expr),
+        _ => None,
+    };
+    let unqualified_column = |expr: &Expr| match expr {
+        Expr::Column(column_ref, _)
+            if column_ref
+                .table
+                .as_deref()
+                .is_none_or(|table| table.eq_ignore_ascii_case(table_label)) =>
+        {
+            Some(column_ref.column.to_ascii_lowercase())
+        }
+        _ => None,
+    };
+    order_by
+        .iter()
+        .zip(group_by_exprs)
+        .map(|(term, group_expr)| {
+            let descending = matches!(term.direction, Some(SortDirection::Desc));
+            let default_nulls = if descending {
+                NullsOrder::Last
+            } else {
+                NullsOrder::First
+            };
+            if term.nulls.is_some_and(|nulls| nulls != default_nulls) {
+                return None;
+            }
+            let order_expr = match &term.expr {
+                Expr::Literal(Literal::Integer(ordinal), _) => {
+                    result_expr(usize::try_from(*ordinal).ok()?.checked_sub(1)?)?
+                }
+                Expr::Column(column_ref, _) if column_ref.table.is_none() => columns
+                    .iter()
+                    .find_map(|column| match column {
+                        ResultColumn::Expr {
+                            expr,
+                            alias: Some(alias),
+                        } if alias.eq_ignore_ascii_case(&column_ref.column) => Some(expr),
+                        _ => None,
+                    })
+                    .unwrap_or(&term.expr),
+                expr => expr,
+            };
+            let same_term = match (unqualified_column(order_expr), unqualified_column(group_expr)) {
+                (Some(order_name), Some(group_name)) => order_name == group_name,
+                _ => exprs_match(order_expr, group_expr),
+            };
+            same_term.then_some(descending)
+        })
+        .collect()
+}
+
+/// bd-7td98: whether evaluating `having` may read the group's computed
+/// result columns, through a result alias or a name that no source column
+/// provides (`evaluate_having_value` resolves those from the result values).
+/// bd-7td98 / bd-5odn4: steps every aggregate call of `expr` (a result column
+/// of a group that HAVING drops or OFFSET skips) over the group and discards
+/// the values. Stock finalizes a group's aggregates before HAVING and
+/// codeOffset, so an aggregate's error (a sum() overflow, a failing argument)
+/// still fails the statement, while the expression around the calls (the
+/// abs() of `abs(sum(x))`) is never computed. The walk follows
+/// [`expr_contains_agg`].
+fn step_group_aggregate_calls(
+    expr: &Expr,
+    rows: &GroupRows<'_>,
+    col_map: &[(String, String, bool)],
+) -> Result<()> {
+    if !expr_contains_agg(expr) {
+        return Ok(());
+    }
+    let step = |child: &Expr| step_group_aggregate_calls(child, rows, col_map);
+    match expr {
+        Expr::FunctionCall {
+            name, args, over, ..
+        } => {
+            if over.is_none()
+                && is_current_aggregate_or_json_fn(name, args)
+                && !is_scalar_max_min(name, args)
+            {
+                return eval_group_agg_join_expr(expr, rows, col_map).map(drop);
+            }
+            match args {
+                FunctionArgs::List(exprs) => exprs.iter().try_for_each(step),
+                FunctionArgs::Star => Ok(()),
+            }
+        }
+        Expr::BinaryOp { left, right, .. } => {
+            step(left)?;
+            step(right)
+        }
+        Expr::UnaryOp { expr: inner, .. }
+        | Expr::IsNull { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. }
+        | Expr::Collate { expr: inner, .. } => step(inner),
+        Expr::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => {
+            step(inner)?;
+            step(low)?;
+            step(high)
+        }
+        Expr::In {
+            expr: inner, set, ..
+        } => {
+            step(inner)?;
+            match set {
+                InSet::List(exprs) => exprs.iter().try_for_each(step),
+                InSet::Subquery(_) | InSet::Table(_) => Ok(()),
+            }
+        }
+        Expr::Like {
+            expr: inner,
+            pattern,
+            escape,
+            ..
+        } => {
+            step(inner)?;
+            step(pattern)?;
+            escape.as_deref().map_or(Ok(()), step)
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            if let Some(operand) = operand {
+                step(operand)?;
+            }
+            for (when, then) in whens {
+                step(when)?;
+                step(then)?;
+            }
+            else_expr.as_deref().map_or(Ok(()), step)
+        }
+        Expr::JsonAccess {
+            expr: inner, path, ..
+        } => {
+            step(inner)?;
+            step(path)
+        }
+        Expr::RowValue(values, _) => values.iter().try_for_each(step),
+        _ => Ok(()),
+    }
+}
+
+fn having_may_read_result_values(
+    having: &Expr,
+    columns: &[ResultColumn],
+    col_map: &[(String, String, bool)],
+) -> bool {
+    let mut reads = false;
+    for_each_column_ref_in_expr(having, &mut |column_ref| {
+        reads |= find_col_in_map(col_map, column_ref.table.as_deref(), &column_ref.column, None)
+            .is_err()
+            || (column_ref.table.is_none()
+                && columns.iter().any(|column| {
+                    matches!(
+                        column,
+                        ResultColumn::Expr { alias: Some(alias), .. }
+                            if alias.eq_ignore_ascii_case(&column_ref.column)
+                    )
+                }));
+    });
+    reads
 }
 
 fn is_sqlite_true_or_false_name(name: &str) -> bool {
@@ -302180,7 +302753,7 @@ mod pager_routing_tests {
                 // locked. It is safe on run_test's current-thread runtime, where
                 // no other task can interleave and re-enter the borrow.
                 let _schema_write = conn.schema.borrow_mut();
-                window_select_outcome = Some(conn.execute_window_select(&select, None).await);
+                window_select_outcome = Some(conn.execute_window_select(&select, None, None).await);
             });
         }));
 
@@ -349304,7 +349877,7 @@ mod join_projection_prune_tests {
                     conn.join_materialization_profile.replace(Default::default());
                     let cx = conn.op_cx().unwrap();
                     let fallback = conn
-                        .execute_group_by_join_select(&cx, &select, None)
+                        .execute_group_by_join_select(&cx, &select, None, None)
                         .await
                         .unwrap();
                     assert_eq!(values_of(&fallback), stock_rows(&stock, sql, []), "{sql}");
