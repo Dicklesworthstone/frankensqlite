@@ -3919,6 +3919,8 @@ impl InFlightPageRead {
     }
 }
 
+type InFlightReads = HashMap<PageNumber, Arc<InFlightPageRead>, foldhash::fast::FixedState>;
+
 enum InFlightReadRole<'a> {
     Leader(InFlightReadLeader<'a>),
     Follower(Arc<InFlightPageRead>),
@@ -4036,8 +4038,7 @@ pub struct ShardedPageCache {
     /// read; later tasks await the same completion notification and retry the
     /// cache instead of amplifying disk I/O. Keyed with foldhash like the
     /// shards: every page miss inserts and removes its flight (bd-w4pr1.13.18).
-    in_flight_reads:
-        Mutex<HashMap<PageNumber, Arc<InFlightPageRead>, foldhash::fast::FixedState>>,
+    in_flight_reads: Mutex<InFlightReads>,
     /// Bayesian-mixture e-value evictor (IMPL-19 / AAC-P5).
     ///
     /// Present only when the `evalue-eviction` cargo feature is enabled.
@@ -4349,8 +4350,11 @@ impl ShardedPageCache {
         // admitting pages. Every admission retries after releasing its tier
         // lock, and no dirty entry is discarded to satisfy the target.
         for _ in 0..excess {
+            // Serialize this check with the removal: two overlapping trims
+            // that observe one page over budget should evict only one page.
+            let flights = self.in_flight_reads.lock();
             if self.budget_resident_pages() <= self.cache_page_budget()
-                || self.take_clean_buffer().is_none()
+                || self.take_clean_buffer_outside_flights(&flights).is_none()
             {
                 break;
             }
@@ -5282,11 +5286,17 @@ impl ShardedPageCache {
     /// walk; explicit [`Self::evict_any`] calls continue to honor the
     /// configured policy.
     fn take_clean_buffer_entry(&self) -> Option<(PageNumber, PageBuf)> {
-        // Hold the registration lock through selection and removal of one
-        // victim. A VFS read may already have copied stale bytes while a
-        // writer installs newer clean bytes in the cache (GH #197). Only
-        // that page is pinned until its read completes or is cancelled.
-        let flights = self.in_flight_reads.lock();
+        self.take_clean_buffer_outside_flights(&self.in_flight_reads.lock())
+    }
+
+    // The registration lock covers selection and removal of one victim. A
+    // VFS read may have copied stale bytes while a writer installs newer
+    // clean bytes in the cache (GH #197). Only that page is pinned until
+    // its read completes or is cancelled.
+    fn take_clean_buffer_outside_flights(
+        &self,
+        flights: &InFlightReads,
+    ) -> Option<(PageNumber, PageBuf)> {
         if flights.is_empty() {
             self.take_clean_buffer_if(|_| true)
         } else {
