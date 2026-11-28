@@ -60566,7 +60566,14 @@ impl Connection {
         let Statement::Select(select) = statement else {
             return false;
         };
+        select_contains_prepared_dispatch_subquery(select, self)
+            || self.select_requires_dispatch_beyond_subqueries(select)
+    }
 
+    /// Every reason `prepared_select_requires_dispatch` gives except a
+    /// subquery the compiled program cannot answer
+    /// (`select_contains_prepared_dispatch_subquery`).
+    fn select_requires_dispatch_beyond_subqueries(&self, select: &SelectStatement) -> bool {
         let expression_only = is_expression_only_select(select);
         let has_ordered_aggregate = has_ordered_aggregate(select);
         let has_implicit_aggregate = self.has_implicit_aggregation_with_registry(select);
@@ -60577,7 +60584,6 @@ impl Connection {
             self.select_grouped_inner_join_count_sum_is_vdbe_eligible(select);
         let has_vdbe_eligible_group_by =
             self.select_group_by_storage_substrate_is_vdbe_eligible(select);
-        let has_dispatch_only_subquery = select_contains_prepared_dispatch_subquery(select, self);
         let has_semantic_in_operand =
             select_has_in_subquery_operand_requiring_semantic_fallback(select, self);
         let has_dynamic_expression_only_limit =
@@ -60605,7 +60611,6 @@ impl Connection {
         prefer_memdb_hash_join_dispatch
             || prefer_memdb_hash_grouped_join_dispatch
             || has_owned_subquery_aggregate
-            || has_dispatch_only_subquery
             || has_semantic_in_operand
             || has_dynamic_expression_only_limit
             || has_expression_only_where
@@ -60637,6 +60642,75 @@ impl Connection {
                     .select_uses_builtin_minmax_bare_tracking(select)
                     .is_some()
                 && !self.select_minmax_bare_tracking_is_vdbe_eligible(select))
+    }
+
+    /// bd-msu6d: whether statement dispatch runs `select`, a compound arm, as
+    /// a compiled program although a prepared statement of it re-dispatches.
+    /// That holds when its only dispatch-only subqueries are correlated
+    /// EXISTS in the result list that `emit_exists_subquery` answers by
+    /// scanning one base table: `exists_subquery_supported_by_vdbe` sends
+    /// every correlated EXISTS but the count semijoin to dispatch, and
+    /// dispatch then compiles all but the shapes
+    /// `select_has_unsupported_correlated_exists_subquery` names. The arm
+    /// must run that program, whose OFFSET check precedes its result columns
+    /// as in stock, instead of being replayed with its skipped rows projected.
+    fn compound_arm_compiles_like_dispatch(&self, select: &SelectStatement) -> bool {
+        let SelectCore::Select {
+            columns,
+            from: Some(_),
+            where_clause,
+            group_by,
+            having: None,
+            windows,
+            ..
+        } = &select.body.select
+        else {
+            return false;
+        };
+        if !group_by.is_empty()
+            || !windows.is_empty()
+            || has_window_functions(select)
+            || has_ordered_aggregate(select)
+            || self.has_implicit_aggregation_with_registry(select)
+            || where_clause
+                .as_ref()
+                .is_some_and(|expr| expr_requires_prepared_select_dispatch(expr, self))
+        {
+            return false;
+        }
+        let mut compiled_exists = false;
+        for column in columns {
+            let ResultColumn::Expr { expr, .. } = column else {
+                continue;
+            };
+            if expr_has_in_subquery_operand_requiring_semantic_fallback(expr, self)
+                || expr_contains_subquery_match(expr, &mut |subquery| match subquery {
+                    SubqueryExprRef::Scalar(inner) => {
+                        !scalar_subquery_supported_by_vdbe(inner, self, None)
+                    }
+                    SubqueryExprRef::Exists(inner) => {
+                        if exists_subquery_supported_by_vdbe(inner, self) {
+                            return false;
+                        }
+                        let compiled = is_correlated_subquery_in_connection(inner, self)
+                            && exists_subquery_answered_by_table_scan(inner, self);
+                        compiled_exists |= compiled;
+                        !compiled
+                    }
+                    SubqueryExprRef::In(inner) => !in_subquery_supported_by_vdbe(inner, self),
+                })
+            {
+                return false;
+            }
+        }
+        // The dispatcher's own routes ahead of its compiled program, so the
+        // arm runs where its plain SELECT runs.
+        compiled_exists
+            && !self.select_requires_dispatch_beyond_subqueries(select)
+            && !select_has_unsupported_correlated_scalar_subquery(select, self)
+            && !select_has_unsupported_correlated_exists_subquery(select, self)
+            && !select_has_correlated_in_subquery(select, self)
+            && !where_should_route_to_fallback_for_shortcircuit(self, select)
     }
 
     fn select_correlated_exists_where_requires_fallback(&self, select: &SelectStatement) -> bool {
@@ -117498,11 +117572,24 @@ impl Connection {
             }
         ) || select_contains_rewritable_in_table_name(select)
             || extract_temporal_clause(select).is_some()
-            || self.prepared_select_requires_dispatch(&Statement::Select(select.clone()))
         {
             return Ok(None);
         }
-        let program = match self.compile_table_select(select).await {
+        // bd-msu6d: an arm a prepared statement would re-dispatch runs here
+        // only if dispatch compiles it too, and then compiles what dispatch
+        // compiles, after the same subquery rewrite.
+        let dispatched = self.prepared_select_requires_dispatch(&Statement::Select(select.clone()));
+        if dispatched && !self.compound_arm_compiles_like_dispatch(select) {
+            return Ok(None);
+        }
+        let rewritten;
+        let compiled_select = if dispatched {
+            rewritten = lean_future(|| self.rewrite_subqueries(select, params)).await?;
+            &rewritten
+        } else {
+            select
+        };
+        let program = match self.compile_table_select(compiled_select).await {
             Ok(program) => program,
             Err(FrankenError::NotImplemented(_)) => return Ok(None),
             Err(error) => return Err(error),
