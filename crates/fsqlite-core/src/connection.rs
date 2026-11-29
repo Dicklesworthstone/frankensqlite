@@ -50531,6 +50531,22 @@ impl Connection {
                 return Ok(Cow::Owned(rewritten));
             }
         }
+        // bd-8gd1n: a subquery reads the enclosing core's result aliases
+        // (`SELECT p AS x FROM s WHERE EXISTS (SELECT 1 FROM u WHERE u.b =
+        // x)`); substituted here like the grouped rewrite above, after the
+        // placeholders are numbered, so a moved `?` keeps its number.
+        if let Statement::Select(select) = statement
+            && select_may_read_outer_alias_in_subquery(select)
+        {
+            let mut rewritten = canonicalize_select_placeholders(select)?;
+            if self.rewrite_outer_alias_references(&mut rewritten) {
+                let rewritten = Statement::Select(rewritten);
+                let rewritten = Box::pin(self.rewrite_subquery_statement(&rewritten, params))
+                    .await?
+                    .into_owned();
+                return Ok(Cow::Owned(rewritten));
+            }
+        }
         let has_rewritable_subquery = statement_contains_rewritable_subquery(statement);
         if has_rewritable_subquery
             && let Statement::Select(select) = statement
@@ -50852,6 +50868,82 @@ impl Connection {
             found = found || self.grouped_core_rewrite(core, ctes).is_some();
         });
         found
+    }
+
+    /// bd-8gd1n: a subquery in a top-level core's WHERE or HAVING (or in a
+    /// simple SELECT's ORDER BY) sees that core's result aliases, as stock
+    /// resolves names outward through the enclosing SELECTs: in `SELECT p AS
+    /// x FROM s WHERE EXISTS (SELECT 1 FROM u WHERE u.b = x)` the inner `x` is
+    /// `s.p`. Substitutes each such alias there (see [`OuterAliasScope`]) so
+    /// codegen and the fallback executors read the outer column. A core whose
+    /// subqueries this cannot see every name of is left as written. Returns
+    /// whether `select` changed.
+    fn rewrite_outer_alias_references(&self, select: &mut SelectStatement) -> bool {
+        let schema = self.schema.borrow();
+        let ctes: Vec<String> = select.with.as_ref().map_or_else(Vec::new, |with| {
+            with.ctes.iter().map(|cte| cte.name.clone()).collect()
+        });
+        let simple = select.body.compounds.is_empty();
+        let mut changed = false;
+        for index in 0..=select.body.compounds.len() {
+            let core = if index == 0 {
+                &select.body.select
+            } else {
+                &select.body.compounds[index - 1].1
+            };
+            let Some(outer) = OuterAliasScope::for_core(core, &ctes, &schema) else {
+                continue;
+            };
+            let core = if index == 0 {
+                &mut select.body.select
+            } else {
+                &mut select.body.compounds[index - 1].1
+            };
+            let SelectCore::Select {
+                where_clause,
+                having,
+                ..
+            } = core
+            else {
+                continue;
+            };
+            let mut levels = Vec::new();
+            let mut new_where = where_clause.clone();
+            let mut new_having = having.clone();
+            let mut new_order_by = (simple && index == 0).then(|| select.order_by.clone());
+            let mut core_changed = Some(false);
+            let order_exprs = new_order_by
+                .iter_mut()
+                .flatten()
+                .map(|term| &mut term.expr);
+            for expr in new_where
+                .as_deref_mut()
+                .into_iter()
+                .chain(new_having.as_deref_mut())
+                .chain(order_exprs)
+            {
+                core_changed = core_changed.and_then(|done| {
+                    substitute_outer_aliases_in_expr(
+                        expr,
+                        false,
+                        &outer,
+                        &ctes,
+                        &schema,
+                        &mut levels,
+                    )
+                    .map(|changed| done | changed)
+                });
+            }
+            if core_changed == Some(true) {
+                *where_clause = new_where;
+                *having = new_having;
+                if let Some(order_by) = new_order_by {
+                    select.order_by = order_by;
+                }
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// bd-5caej / bd-rzsg2: apply [`Self::grouped_core_rewrite`] to every
@@ -178817,6 +178909,281 @@ fn substituted_result_alias<'c>(
             && (aggregate_aliases
                 || !(expr_contains_agg(aliased) || expr_has_window_function(aliased)))
     })
+}
+
+/// bd-8gd1n: the result aliases of one SELECT core that a subquery in its
+/// WHERE or HAVING (or in the ORDER BY of a simple SELECT) reads, as stock's
+/// lookupName finds them: walking the name contexts outward, each scope's
+/// FROM columns come before its result aliases, so a name the subquery's own
+/// scopes and this core's FROM columns do not have reads this core's alias.
+struct OuterAliasScope {
+    /// Lowercase alias, and the aliased expression with every column spelled
+    /// `label.column` (`None` when the first result column so aliased is an
+    /// aggregate, a window call, holds a subquery or reads a column these
+    /// sources do not have: that name is left for the executors).
+    aliases: Vec<(String, Option<Expr>)>,
+    /// The labels of this core's FROM sources.
+    labels: Vec<String>,
+    /// The lowercase names this core's FROM columns answer to.
+    column_names: HashSet<String>,
+}
+
+impl OuterAliasScope {
+    /// The core's aliases, when its FROM sources are all tables this
+    /// connection knows ([`having_push_sources`]) and an alias can be
+    /// substituted; `None` otherwise.
+    fn for_core(core: &SelectCore, ctes: &[String], schema: &[TableSchema]) -> Option<Self> {
+        let SelectCore::Select { columns, from, .. } = core else {
+            return None;
+        };
+        let sources = match from {
+            Some(from) => having_push_sources(from, ctes, schema)?,
+            None => Vec::new(),
+        };
+        let mut aliases: Vec<(String, Option<Expr>)> = Vec::new();
+        for column in columns {
+            let ResultColumn::Expr {
+                expr,
+                alias: Some(alias),
+            } = column
+            else {
+                continue;
+            };
+            let name = alias.to_ascii_lowercase();
+            if aliases.iter().any(|(known, _)| *known == name) {
+                continue;
+            }
+            let mut subqueries = Vec::new();
+            collect_direct_subqueries(expr, &mut subqueries);
+            let replacement = (subqueries.is_empty()
+                && !expr_contains_agg(expr)
+                && !expr_has_window_function(expr)
+                && having_push_columns_resolve(expr, &sources))
+            .then(|| qualify_source_columns(expr, &sources));
+            aliases.push((name, replacement));
+        }
+        if aliases.iter().all(|(_, replacement)| replacement.is_none()) {
+            return None;
+        }
+        let mut column_names = HashSet::new();
+        for source in &sources {
+            insert_source_column_names(&mut column_names, source.table);
+        }
+        Some(Self {
+            aliases,
+            labels: sources.iter().map(|source| source.label.to_owned()).collect(),
+            column_names,
+        })
+    }
+
+    fn replacement(&self, name: &str) -> Option<&Expr> {
+        self.aliases
+            .iter()
+            .find(|(alias, _)| alias == name)
+            .and_then(|(_, replacement)| replacement.as_ref())
+    }
+}
+
+/// bd-8gd1n: `expr`, whose columns all resolve among `sources` outside its
+/// subqueries, with each column reference spelled `label.column`, so that it
+/// reads the same source from inside a subquery.
+fn qualify_source_columns(expr: &Expr, sources: &[HavingPushSource<'_>]) -> Expr {
+    let mut qualified = expr.clone();
+    walk_expr_mut(
+        &mut qualified,
+        UNPLACED_AGGREGATE_WALK_SITE,
+        false,
+        &mut |node, _| {
+            if let Expr::Column(column, _) = node
+                && let Some((source, _)) = resolve_having_push_column(column, sources)
+            {
+                column.table = Some(Arc::from(sources[source].label));
+            }
+            true
+        },
+    );
+    qualified
+}
+
+/// bd-8gd1n: the lowercase names a table's columns answer to, its rowid
+/// aliases included.
+fn insert_source_column_names(names: &mut HashSet<String>, table: &TableSchema) {
+    names.extend(table.columns.iter().map(|info| info.name.to_ascii_lowercase()));
+    if !table.without_rowid {
+        names.extend(["rowid", "oid", "_rowid_"].map(str::to_owned));
+    }
+}
+
+/// bd-8gd1n: substitute `outer`'s aliases inside `select`, a subquery of the
+/// core they belong to. `levels` holds, for each scope between that core and
+/// this point, the lowercase names its FROM columns and result aliases answer
+/// to (every alias counts, wherever it would be visible: a name one of them
+/// has is never substituted). `None`, with nothing changed that counts, when a
+/// scope has a WITH clause, a source whose columns this rewrite cannot see,
+/// or a source labelled like one the replacements read.
+fn substitute_outer_aliases_in_select(
+    select: &mut SelectStatement,
+    outer: &OuterAliasScope,
+    ctes: &[String],
+    schema: &[TableSchema],
+    levels: &mut Vec<HashSet<String>>,
+) -> Option<bool> {
+    if select.with.is_some() {
+        return None;
+    }
+    let simple = select.body.compounds.is_empty();
+    let mut changed = false;
+    for core in std::iter::once(&mut select.body.select)
+        .chain(select.body.compounds.iter_mut().map(|(_, core)| core))
+    {
+        let mut names = HashSet::new();
+        if let SelectCore::Select { columns, from, .. } = core {
+            if let Some(from) = from {
+                for source in having_push_sources(from, ctes, schema)? {
+                    if outer
+                        .labels
+                        .iter()
+                        .any(|label| label.eq_ignore_ascii_case(source.label))
+                    {
+                        return None;
+                    }
+                    insert_source_column_names(&mut names, source.table);
+                }
+            }
+            for column in columns.iter() {
+                if let ResultColumn::Expr {
+                    alias: Some(alias), ..
+                } = column
+                {
+                    names.insert(alias.to_ascii_lowercase());
+                }
+            }
+        }
+        levels.push(names);
+        let mut core_changed = Some(false);
+        for expr in select_core_exprs_mut(core) {
+            core_changed = core_changed.and_then(|done| {
+                substitute_outer_aliases_in_expr(expr, true, outer, ctes, schema, levels)
+                    .map(|changed| done | changed)
+            });
+        }
+        // A simple SELECT's ORDER BY reads its core's scope.
+        if simple {
+            for term in &mut select.order_by {
+                core_changed = core_changed.and_then(|done| {
+                    substitute_outer_aliases_in_expr(
+                        &mut term.expr,
+                        true,
+                        outer,
+                        ctes,
+                        schema,
+                        levels,
+                    )
+                    .map(|changed| done | changed)
+                });
+            }
+        }
+        levels.pop();
+        changed |= core_changed?;
+    }
+    Some(changed)
+}
+
+/// bd-8gd1n: [`substitute_outer_aliases_in_select`] for one expression: with
+/// `inside_subquery`, an unqualified name no scope in `levels` and no FROM
+/// column of `outer`'s core has, but an alias of that core does, is replaced
+/// by the aliased expression; without it (an expression of that core itself)
+/// only its subqueries are rewritten.
+fn substitute_outer_aliases_in_expr(
+    expr: &mut Expr,
+    inside_subquery: bool,
+    outer: &OuterAliasScope,
+    ctes: &[String],
+    schema: &[TableSchema],
+    levels: &mut Vec<HashSet<String>>,
+) -> Option<bool> {
+    let mut changed = false;
+    let mut refused = false;
+    walk_expr_mut(
+        expr,
+        UNPLACED_AGGREGATE_WALK_SITE,
+        false,
+        &mut |node, _| {
+            if refused {
+                return false;
+            }
+            match node {
+                Expr::Column(column, _) => {
+                    if inside_subquery && column.table.is_none() && column.schema.is_none() {
+                        let name = column.column.to_ascii_lowercase();
+                        if !levels.iter().any(|names| names.contains(&name))
+                            && !outer.column_names.contains(&name)
+                            && let Some(replacement) = outer.replacement(&name)
+                        {
+                            *node = replacement.clone();
+                            changed = true;
+                        }
+                    }
+                    false
+                }
+                Expr::Exists { subquery, .. } | Expr::Subquery(subquery, _) => {
+                    match substitute_outer_aliases_in_select(subquery, outer, ctes, schema, levels)
+                    {
+                        Some(inner_changed) => changed |= inner_changed,
+                        None => refused = true,
+                    }
+                    false
+                }
+                Expr::In {
+                    set: InSet::Subquery(subquery),
+                    ..
+                } => {
+                    match substitute_outer_aliases_in_select(subquery, outer, ctes, schema, levels)
+                    {
+                        Some(inner_changed) => changed |= inner_changed,
+                        None => refused = true,
+                    }
+                    // The walk goes on into the IN operand.
+                    !refused
+                }
+                _ => true,
+            }
+        },
+    );
+    (!refused).then_some(changed)
+}
+
+/// bd-8gd1n: whether a top-level core of `select` (its own or a compound
+/// arm's) has a result alias and a subquery in its WHERE or HAVING, or a
+/// simple `select` has one in its ORDER BY: only such a statement can read an
+/// enclosing alias from a subquery. Looks only at the result list and the
+/// expressions' own nodes, so a statement without one pays almost nothing.
+fn select_may_read_outer_alias_in_subquery(select: &SelectStatement) -> bool {
+    let has_subquery = |expr: &Expr| {
+        let mut subqueries = Vec::new();
+        collect_direct_subqueries(expr, &mut subqueries);
+        !subqueries.is_empty()
+    };
+    std::iter::once(&select.body.select)
+        .chain(select.body.compounds.iter().map(|(_, core)| core))
+        .any(|core| {
+            let SelectCore::Select {
+                columns,
+                where_clause,
+                having,
+                ..
+            } = core
+            else {
+                return false;
+            };
+            columns
+                .iter()
+                .any(|column| matches!(column, ResultColumn::Expr { alias: Some(_), .. }))
+                && (where_clause.as_deref().is_some_and(has_subquery)
+                    || having.as_deref().is_some_and(has_subquery)
+                    || (select.body.compounds.is_empty()
+                        && select.order_by.iter().any(|term| has_subquery(&term.expr))))
+        })
 }
 
 /// The top-level AND terms of `expr`, left to right (stock's havingToWhere
