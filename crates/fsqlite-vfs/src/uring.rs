@@ -1,9 +1,10 @@
 //! Linux `io_uring`-backed VFS.
 //!
 //! This backend preserves Unix lock and SHM semantics by delegating lock/SHM
-//! operations to [`UnixFile`]. Data-path read/write can use `io_uring` when it
-//! is available at runtime, and transparently falls back to the Unix path when
-//! `io_uring` initialization fails.
+//! operations to [`UnixFile`]. Data-path reads can use `io_uring` when it is
+//! available at runtime, and transparently fall back to the Unix path when
+//! `io_uring` initialization fails. Writes always take the Unix path
+//! (bd-2sf0f; see [`IoUringFile`]).
 //! The shared driver requires synchronous cancellation support (Linux 6.0+)
 //! to retain submitted buffers safely across driver errors. Kernels without
 //! that operation use the same Unix fallback.
@@ -35,7 +36,6 @@ use nix::sys::eventfd::{EfdFlags, EventFd};
 use fsqlite_error::{FrankenError, Result};
 use fsqlite_observability::{
     io_uring_latency_snapshot, record_io_uring_read_latency, record_io_uring_read_unix_fallback,
-    record_io_uring_write_latency, record_io_uring_write_unix_fallback,
 };
 use fsqlite_types::LockLevel;
 use fsqlite_types::cx::Cx;
@@ -43,7 +43,7 @@ use fsqlite_types::flags::{AccessFlags, SyncFlags, VfsOpenFlags};
 use tracing::{info, trace, warn};
 
 use crate::shm::ShmRegion;
-use crate::traits::{FileIdentity, Vfs, VfsFile, VfsWriteCompletion, VfsWriteCompletionSource};
+use crate::traits::{FileIdentity, Vfs, VfsFile, VfsWriteCompletion};
 use crate::unix::{
     INLINE_IO_MAX_BYTES, UnixFile, UnixVfs, checkpoint_or_abort_if_cancel_published, read_full_at,
 };
@@ -52,21 +52,20 @@ use crate::unix::{
 compile_error!("fsqlite-vfs on Linux requires `linux-asupersync-uring`");
 
 const IO_URING_READ_CONFORMAL_BREACH_MSG: &str = "io_uring read conformal tail breach";
-const IO_URING_WRITE_CONFORMAL_BREACH_MSG: &str = "io_uring write conformal tail breach";
 const IO_URING_READ_ERROR_FALLBACK_MSG: &str = "io_uring read error fallback";
-const IO_URING_WRITE_ERROR_FALLBACK_MSG: &str = "io_uring write error fallback";
 const IO_URING_DRIVER_FAILED_MSG: &str = "shared io_uring driver failed";
 /// bd-2sf0f: the runtime's disable reason when a ring read passed
 /// [`IO_URING_READ_DEADLINE`] without a completion.
 #[cfg(feature = "linux-asupersync-uring")]
 const IO_URING_READ_DEADLINE_MSG: &str = "io_uring read deadline";
-/// bd-2sf0f: how long a submitted ring request may go without a completion
-/// before the driver acts on it. A READ past it is answered `TimedOut` (its
+/// bd-2sf0f: how long a submitted ring read may go without a completion
+/// before the driver acts on it. A read past it is answered `TimedOut` (its
 /// caller rereads through the Unix path, and the runtime is disabled: this
-/// ring lost or stalled a completion). A WRITE past it is reported once and
-/// still waited for, because a second write of a range must never be issued
-/// while the first may still land (2026-11-19 rule). Far above any device
-/// read, far below busy_timeout scales.
+/// ring lost or stalled a completion). Writes never use the ring: a second
+/// write of a range must never be issued while the first may still land
+/// (2026-11-19 rule), so a ring write the kernel never answers could not be
+/// recovered (see [`IoUringFile`]). Far above any device read, far below
+/// busy_timeout scales.
 #[cfg(feature = "linux-asupersync-uring")]
 const IO_URING_READ_DEADLINE: Duration = Duration::from_secs(5);
 const IO_URING_MAX_RW_CHUNK_BYTES: usize = 64 * 1024;
@@ -169,29 +168,10 @@ fn nowait_reads_unsupported(error: &io::Error) -> bool {
     )
 }
 #[cfg(all(test, feature = "linux-asupersync-uring"))]
-static FORCE_ASUPERSYNC_WRITE_FAIL: AtomicBool = AtomicBool::new(false);
-#[cfg(all(test, feature = "linux-asupersync-uring"))]
-static FORCE_ASUPERSYNC_WRITE_ABORT: AtomicBool = AtomicBool::new(false);
-#[cfg(all(test, feature = "linux-asupersync-uring"))]
 static FORCE_ASUPERSYNC_DRIVER_WAIT_FAIL: AtomicBool = AtomicBool::new(false);
-/// `IoUringRuntime::hold_cqes` bits.
+/// `IoUringRuntime::hold_cqes` bit: hold the CQEs of in-flight reads.
 #[cfg(all(test, feature = "linux-asupersync-uring"))]
 const HOLD_READ_CQES: u8 = 1;
-#[cfg(all(test, feature = "linux-asupersync-uring"))]
-const HOLD_WRITE_CQES: u8 = 2;
-
-/// bd-2sf0f: a ring write still in flight past [`IO_URING_READ_DEADLINE`],
-/// as the driver reports it once (at warn level) and keeps waiting.
-#[cfg(feature = "linux-asupersync-uring")]
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct LateWriteReport {
-    request_id: u64,
-    opcode: &'static str,
-    file_kind: &'static str,
-    offset: u64,
-    len: usize,
-    age_ms: u64,
-}
 
 /// The kind of database file `file` is, from its path's suffix: `main`,
 /// `wal`, `wal-cert`, `shm`, `journal`, `temp` (an unlinked file), `other`
@@ -337,50 +317,27 @@ fn enforce_conformal_breach_policy(
 #[derive(Debug)]
 enum DriverCompletion {
     Read { data: Vec<u8>, bytes_read: usize },
-    Write { bytes_written: usize },
     Cancelled,
     Failed(io::Error),
 }
 
-#[cfg(feature = "linux-asupersync-uring")]
-#[derive(Debug)]
-enum DriverRequestKind {
-    Read(Vec<u8>),
-    Write(Vec<u8>),
-}
-
-#[cfg(feature = "linux-asupersync-uring")]
-impl DriverRequestKind {
-    const fn operation(&self) -> &'static str {
-        match self {
-            Self::Read(_) => "read",
-            Self::Write(_) => "write",
-        }
-    }
-
-    fn len(&self) -> usize {
-        match self {
-            Self::Read(data) | Self::Write(data) => data.len(),
-        }
-    }
-}
-
+/// One ring READ (bd-2sf0f: the ring serves reads only; every write takes
+/// the Unix file's pwrite path, see [`IoUringFile`]).
 #[cfg(feature = "linux-asupersync-uring")]
 #[derive(Debug)]
 struct DriverRequest {
     id: u64,
     file: Arc<File>,
     offset: u64,
-    kind: DriverRequestKind,
+    /// The read's target, owned here until the kernel answers the request.
+    data: Vec<u8>,
     /// The waiter's answer. `None` once the read deadline answered it
     /// (bd-2sf0f): the request stays in flight, its buffer owned here, until
     /// its CQE arrives.
     completion: Option<SendPermit<DriverCompletion>>,
-    write_completion: Option<VfsWriteCompletionSource>,
     /// When the driver staged the request's SQE (bd-2sf0f).
     staged_at: Option<Instant>,
-    /// Whether the driver has acted on the request passing the deadline:
-    /// a read answered `TimedOut`, a write reported (bd-2sf0f).
+    /// Whether the read deadline has answered the request (bd-2sf0f).
     past_deadline: bool,
 }
 
@@ -414,54 +371,29 @@ impl DriverRequest {
             );
             return;
         };
-        let operation = self.kind.operation();
-        let completion_event = match &self.kind {
-            DriverRequestKind::Read(_) => "read_at_complete",
-            DriverRequestKind::Write(_) => "write_at_complete",
-        };
-        if let Some(write_completion) = &mut self.write_completion {
-            let write_succeeded = result >= 0
-                && matches!(
-                    &self.kind,
-                    DriverRequestKind::Write(data)
-                        if usize::try_from(result).ok() == Some(data.len())
-                );
-            if write_succeeded {
-                write_completion.complete_success();
-            } else {
-                write_completion.complete_error();
-            }
-        }
+        let request_id = self.id;
         let completion = if result == -libc::ECANCELED {
             DriverCompletion::Cancelled
         } else if result < 0 {
             DriverCompletion::Failed(io::Error::from_raw_os_error(-result))
         } else {
             let transferred = usize::try_from(result).expect("nonnegative i32 must fit usize");
-            match self.kind {
-                DriverRequestKind::Read(data) if transferred <= data.len() => {
-                    DriverCompletion::Read {
-                        data,
-                        bytes_read: transferred,
-                    }
+            if transferred <= self.data.len() {
+                DriverCompletion::Read {
+                    data: self.data,
+                    bytes_read: transferred,
                 }
-                DriverRequestKind::Write(data) if transferred <= data.len() => {
-                    DriverCompletion::Write {
-                        bytes_written: transferred,
-                    }
-                }
-                DriverRequestKind::Read(_) | DriverRequestKind::Write(_) => {
-                    DriverCompletion::Failed(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "io_uring completion exceeded submitted buffer length",
-                    ))
-                }
+            } else {
+                DriverCompletion::Failed(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "io_uring completion exceeded submitted buffer length",
+                ))
             }
         };
         trace!(
-            event = completion_event,
-            request_id = self.id,
-            operation,
+            event = "read_at_complete",
+            request_id,
+            operation = "read",
             result,
             "io_uring request completed"
         );
@@ -469,9 +401,6 @@ impl DriverRequest {
     }
 
     fn fail(mut self, kind: io::ErrorKind, message: &str) {
-        if let Some(write_completion) = &mut self.write_completion {
-            write_completion.complete_error();
-        }
         self.answer(DriverCompletion::Failed(io::Error::new(
             kind,
             message.to_owned(),
@@ -479,9 +408,6 @@ impl DriverRequest {
     }
 
     fn cancel(mut self) {
-        if let Some(write_completion) = &mut self.write_completion {
-            write_completion.complete_error();
-        }
         self.answer(DriverCompletion::Cancelled);
     }
 }
@@ -588,20 +514,17 @@ struct IoUringRuntime {
     /// Test-only: [`IO_URING_READ_DEADLINE`] for this runtime.
     #[cfg(test)]
     read_deadline: Duration,
-    /// Test-only: the driver holds back the CQEs of in-flight requests of
-    /// these kinds (`HOLD_READ_CQES`, `HOLD_WRITE_CQES`), as a ring that
-    /// consumed an SQE and posted no completion looks to it (bd-2sf0f).
+    /// Test-only: while it is not zero (`HOLD_READ_CQES`, or every bit), the
+    /// driver holds back the CQEs of in-flight reads, as a ring that consumed
+    /// an SQE and posted no completion looks to it (bd-2sf0f).
     #[cfg(test)]
     hold_cqes: AtomicU8,
     #[cfg(test)]
     held_cqes: Mutex<Vec<(u64, i32)>>,
-    /// Test-only: every report of a write past the deadline.
-    #[cfg(test)]
-    late_write_reports: Mutex<Vec<LateWriteReport>>,
     /// Test-only: the conformal latency policy still records this runtime's
     /// samples but does not disable it (bd-dti3t). The policy's sample window
     /// is process-wide, so in a test binary the other tests' samples decide
-    /// whether this runtime's next write breaches it.
+    /// whether this runtime's next read breaches it.
     #[cfg(test)]
     latency_policy_suspended: AtomicBool,
     /// io-wq worker limits registered on `ring`; `None` when uncapped.
@@ -736,8 +659,6 @@ impl IoUringRuntime {
                 #[cfg(test)]
                 held_cqes: Mutex::new(Vec::new()),
                 #[cfg(test)]
-                late_write_reports: Mutex::new(Vec::new()),
-                #[cfg(test)]
                 latency_policy_suspended: AtomicBool::new(false),
                 iowq_max_workers,
                 initial_status,
@@ -757,10 +678,7 @@ impl IoUringRuntime {
     fn disable(&self, reason: &'static str) {
         if !self.disabled.swap(true, Ordering::AcqRel) {
             let _ = self.disable_reason.set(reason);
-            if matches!(
-                reason,
-                IO_URING_READ_CONFORMAL_BREACH_MSG | IO_URING_WRITE_CONFORMAL_BREACH_MSG
-            ) {
+            if reason == IO_URING_READ_CONFORMAL_BREACH_MSG {
                 info!(
                     backend = Self::backend_name(),
                     reason, "io_uring backend disabled; falling back to unix path"
@@ -818,14 +736,53 @@ impl IoUringRuntime {
         len: usize,
         offset: u64,
     ) -> Result<(u64, Receiver<DriverCompletion>)> {
-        self.enqueue(
-            cx,
-            native_cx,
-            file,
+        let data = self.take_read_buffer(len);
+        checkpoint_or_abort(cx)?;
+        if !self.is_available() {
+            return Err(FrankenError::Io(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "shared io_uring runtime is unavailable",
+            )));
+        }
+        let (sender, receiver) = oneshot::channel();
+        let completion = sender.reserve(native_cx).map_err(|_| FrankenError::Abort)?;
+        let (id, wake_driver) = {
+            let mut queue = self
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Pair admission with failure cleanup under the queue lock. An
+            // earlier availability check cannot exclude a concurrent disable.
+            if !self.is_available() {
+                return Err(FrankenError::Io(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "shared io_uring runtime was disabled before admission",
+                )));
+            }
+            let id = queue.allocate_request_id();
+            queue.pending.push_back(DriverRequest {
+                id,
+                file,
+                offset,
+                data,
+                completion: Some(completion),
+                staged_at: None,
+                past_deadline: false,
+            });
+            (id, std::mem::take(&mut queue.waiting))
+        };
+        if wake_driver {
+            self.wake_driver();
+        }
+        trace!(
+            event = "read_at_start",
+            request_id = id,
+            operation = "read",
             offset,
-            DriverRequestKind::Read(self.take_read_buffer(len)),
-            None,
-        )
+            len,
+            "io_uring request enqueued"
+        );
+        Ok((id, receiver))
     }
 
     /// A `len`-byte read target, reused from an earlier read when one is
@@ -861,91 +818,6 @@ impl IoUringRuntime {
         if pool.len() < READ_BUFFER_POOL_MAX_BUFFERS {
             pool.push(buffer);
         }
-    }
-
-    #[cfg(feature = "linux-asupersync-uring")]
-    fn enqueue_write(
-        self: &Arc<Self>,
-        cx: &Cx,
-        native_cx: &NativeCx,
-        file: Arc<File>,
-        data: Vec<u8>,
-        offset: u64,
-        write_completion: Option<VfsWriteCompletion>,
-    ) -> Result<(u64, Receiver<DriverCompletion>)> {
-        self.enqueue(
-            cx,
-            native_cx,
-            file,
-            offset,
-            DriverRequestKind::Write(data),
-            write_completion,
-        )
-    }
-
-    #[cfg(feature = "linux-asupersync-uring")]
-    fn enqueue(
-        self: &Arc<Self>,
-        cx: &Cx,
-        native_cx: &NativeCx,
-        file: Arc<File>,
-        offset: u64,
-        kind: DriverRequestKind,
-        write_completion: Option<VfsWriteCompletion>,
-    ) -> Result<(u64, Receiver<DriverCompletion>)> {
-        checkpoint_or_abort(cx)?;
-        if !self.is_available() {
-            return Err(FrankenError::Io(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "shared io_uring runtime is unavailable",
-            )));
-        }
-        let operation = kind.operation();
-        let event = match &kind {
-            DriverRequestKind::Read(_) => "read_at_start",
-            DriverRequestKind::Write(_) => "write_at_start",
-        };
-        let len = kind.len();
-        let (sender, receiver) = oneshot::channel();
-        let completion = sender.reserve(native_cx).map_err(|_| FrankenError::Abort)?;
-        let (id, wake_driver) = {
-            let mut queue = self
-                .queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // Pair admission with failure cleanup under the queue lock. An
-            // earlier availability check cannot exclude a concurrent disable.
-            if !self.is_available() {
-                return Err(FrankenError::Io(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "shared io_uring runtime was disabled before admission",
-                )));
-            }
-            let id = queue.allocate_request_id();
-            queue.pending.push_back(DriverRequest {
-                id,
-                file,
-                offset,
-                kind,
-                completion: Some(completion),
-                write_completion: write_completion.map(VfsWriteCompletionSource::new),
-                staged_at: None,
-                past_deadline: false,
-            });
-            (id, std::mem::take(&mut queue.waiting))
-        };
-        if wake_driver {
-            self.wake_driver();
-        }
-        trace!(
-            event,
-            request_id = id,
-            operation,
-            offset,
-            len,
-            "io_uring request enqueued"
-        );
-        Ok((id, receiver))
     }
 
     #[cfg(feature = "linux-asupersync-uring")]
@@ -1168,24 +1040,16 @@ impl IoUringRuntime {
                     .get_mut(&id)
                     .expect("newly inserted request must remain present");
                 request.staged_at = Some(now);
-                let len = u32::try_from(request.kind.len())
+                let len = u32::try_from(request.data.len())
                     .expect("VFS chunks are bounded below u32::MAX");
-                let entry = match &mut request.kind {
-                    DriverRequestKind::Read(data) => opcode::Read::new(
-                        types::Fd(request.file.as_raw_fd()),
-                        data.as_mut_ptr(),
-                        len,
-                    )
-                    .offset(request.offset)
-                    .build()
-                    .user_data(id),
-                    DriverRequestKind::Write(data) => {
-                        opcode::Write::new(types::Fd(request.file.as_raw_fd()), data.as_ptr(), len)
-                            .offset(request.offset)
-                            .build()
-                            .user_data(id)
-                    }
-                };
+                let entry = opcode::Read::new(
+                    types::Fd(request.file.as_raw_fd()),
+                    request.data.as_mut_ptr(),
+                    len,
+                )
+                .offset(request.offset)
+                .build()
+                .user_data(id);
                 if let Err(error) = push_submission(&mut ring, &entry) {
                     submission_error = Some(error);
                     break;
@@ -1309,22 +1173,17 @@ impl IoUringRuntime {
         }
     }
 
-    /// bd-2sf0f: act once on each in-flight request staged at least the read
+    /// bd-2sf0f: act once on each in-flight read staged at least the read
     /// deadline before `now`, and return when the next one can pass it.
     ///
-    /// A READ is answered `TimedOut`. Its caller rereads the range through
+    /// The read is answered `TimedOut`. Its caller rereads the range through
     /// the Unix path (`read_data_path`'s fallback), and the runtime is
     /// disabled first, so the process stops using a ring that lost or stalled
     /// a completion and the disable reason names the deadline. The request
     /// stays in flight with its buffer, which the kernel may still write,
     /// until its CQE arrives; its cancellation is queued. Abandoning a read is
     /// safe: it changes no file byte, and a second read of the range is
-    /// harmless.
-    ///
-    /// A WRITE is reported once at warn level and still waited for: a second
-    /// write of a range must never be issued while the first may still land
-    /// (2026-11-19 rule). The report names the request, so the next capture
-    /// of a stuck ring says which request it was.
+    /// harmless. (No write ever waits on the ring; see [`IoUringFile`].)
     #[cfg(feature = "linux-asupersync-uring")]
     fn enforce_request_deadlines(
         &self,
@@ -1349,34 +1208,7 @@ impl IoUringRuntime {
             }
             request.past_deadline = true;
             let age_ms = duration_to_millis_saturated(now.duration_since(staged_at));
-            let len = request.kind.len();
-            if matches!(request.kind, DriverRequestKind::Write(_)) {
-                let report = LateWriteReport {
-                    request_id: request.id,
-                    opcode: "IORING_OP_WRITE",
-                    file_kind: ring_file_kind(&request.file),
-                    offset: request.offset,
-                    len,
-                    age_ms,
-                };
-                warn!(
-                    event = "io_uring_write_past_deadline",
-                    request_id = report.request_id,
-                    opcode = report.opcode,
-                    file_kind = report.file_kind,
-                    offset = report.offset,
-                    len = report.len,
-                    age_ms = report.age_ms,
-                    "an io_uring write is still in flight past the deadline; still waiting for \
-                     its completion (writes have no deadline, bd-2sf0f)"
-                );
-                #[cfg(test)]
-                self.late_write_reports
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(report);
-                continue;
-            }
+            let len = request.data.len();
             self.disable(IO_URING_READ_DEADLINE_MSG);
             warn!(
                 event = "io_uring_read_deadline",
@@ -1436,14 +1268,14 @@ impl IoUringRuntime {
              are leaked and the driver stops (bd-2sf0f)"
         );
         for (_, request) in inflight.drain() {
-            let DriverRequest { kind, .. } = request;
-            let (DriverRequestKind::Read(data) | DriverRequestKind::Write(data)) = kind;
+            let DriverRequest { data, .. } = request;
             std::mem::forget(data);
         }
     }
 
-    /// Test-only: keep back the CQEs of in-flight requests whose kind
-    /// `hold_cqes` names, releasing them once it no longer does.
+    /// Test-only: while `hold_cqes` is not zero, keep back the CQEs of
+    /// in-flight reads, releasing them once it is zero again. Cancellation
+    /// CQEs are never held.
     #[cfg(all(test, feature = "linux-asupersync-uring"))]
     fn hold_test_cqes(
         &self,
@@ -1461,10 +1293,10 @@ impl IoUringRuntime {
         let mut released = Vec::with_capacity(held.len() + completed.len());
         let mut still_held = Vec::new();
         for (user_data, result) in held.drain(..).chain(completed) {
-            let bit = match inflight.get(&user_data).map(|request| &request.kind) {
-                Some(DriverRequestKind::Read(_)) => HOLD_READ_CQES,
-                Some(DriverRequestKind::Write(_)) => HOLD_WRITE_CQES,
-                None => 0,
+            let bit = if inflight.contains_key(&user_data) {
+                HOLD_READ_CQES
+            } else {
+                0
             };
             if hold & bit == 0 {
                 released.push((user_data, result));
@@ -1573,8 +1405,7 @@ impl IoUringRuntime {
                 }
                 true
             });
-            // Preserve successful writes and their completion obligations when
-            // the kernel finished them before the driver failed.
+            // Deliver the reads the kernel finished before the driver failed.
             self.finish_completions(inflight, completed);
         }
         // Remaining entries never reached the kernel. The ring is disabled,
@@ -1632,7 +1463,6 @@ impl IoUringVfs {
     fn wrap_unix_file(
         &self,
         file: UnixFile,
-        open_flags: VfsOpenFlags,
         out_flags: VfsOpenFlags,
     ) -> (IoUringFile, VfsOpenFlags) {
         (
@@ -1640,7 +1470,6 @@ impl IoUringVfs {
                 inner: file,
                 runtime: Arc::clone(&self.runtime),
                 hot_reads: AtomicU8::new(HOT_READS_UNPROBED),
-                writes_inline: open_flags.contains(VfsOpenFlags::WAL),
             },
             out_flags,
         )
@@ -1654,18 +1483,20 @@ impl Default for IoUringVfs {
 }
 
 /// File handle for [`IoUringVfs`].
+///
+/// bd-2sf0f: only reads use the shared ring. Every write takes the Unix
+/// file's pwrite path, on the caller's thread, followed by the caller's own
+/// sync, as the Unix VFS orders them. A ring write the kernel never answers
+/// could be neither waited out nor retried: a retry, or any later writer of
+/// its range in any process, would race its late landing, and a stale page
+/// landing after a newer one is corruption. A read the kernel never answers
+/// is safe to abandon (see [`IO_URING_READ_DEADLINE`]).
 #[derive(Debug)]
 pub struct IoUringFile {
     inner: UnixFile,
     runtime: Arc<IoUringRuntime>,
     /// One of the `HOT_READS_*` routes.
     hot_reads: AtomicU8,
-    /// bd-2sf0f: a file opened with `VfsOpenFlags::WAL` (the WAL and its
-    /// `-wal-cert` sidecars) takes every write through the Unix file's pwrite
-    /// path. A COMMIT's own WAL or certificate write never waits on a ring
-    /// request the kernel may hold without completing it, and holds RESERVED
-    /// and WAL WRITE meanwhile. Its reads stay on io_uring.
-    writes_inline: bool,
 }
 
 impl Vfs for IoUringVfs {
@@ -1682,7 +1513,7 @@ impl Vfs for IoUringVfs {
         flags: VfsOpenFlags,
     ) -> Result<(Self::File, VfsOpenFlags)> {
         let (file, out_flags) = self.unix.open(cx, path, flags)?;
-        Ok(self.wrap_unix_file(file, flags, out_flags))
+        Ok(self.wrap_unix_file(file, out_flags))
     }
 
     fn open_with_expected_identity(
@@ -1695,7 +1526,7 @@ impl Vfs for IoUringVfs {
         let (file, out_flags) =
             self.unix
                 .open_with_expected_identity(cx, path, flags, expected_identity)?;
-        Ok(self.wrap_unix_file(file, flags, out_flags))
+        Ok(self.wrap_unix_file(file, out_flags))
     }
 
     fn open_reserved_with_expected_identity(
@@ -1708,7 +1539,7 @@ impl Vfs for IoUringVfs {
         let (file, out_flags) =
             self.unix
                 .open_reserved_with_expected_identity(cx, path, flags, expected_identity)?;
-        Ok(self.wrap_unix_file(file, flags, out_flags))
+        Ok(self.wrap_unix_file(file, out_flags))
     }
 
     fn delete(&self, cx: &Cx, path: &Path, sync_dir: bool) -> Result<()> {
@@ -1935,12 +1766,10 @@ impl VfsFile for IoUringFile {
     }
 
     // bd-trfah/bd-bjm5d: forward the batch write to the wrapped UnixFile.
-    // Without this, the trait default loops `self.write`, which falls back
-    // per page through the uring gate — one blocking-pool hop per page —
-    // and the UnixFile single-hop batch override (4.9x on group-16 batches)
-    // is unreachable on Linux, where IoUringFile wraps every file-backed
-    // database. The uring data path has no batch submission today; when it
-    // grows one, this forward becomes the fallback arm.
+    // Without this, the trait default loops `self.write` page by page, and
+    // the UnixFile single-hop batch override (4.9x on group-16 batches) is
+    // unreachable on Linux, where IoUringFile wraps every file-backed
+    // database. Writes never use the ring (bd-2sf0f; see `IoUringFile`).
     fn write_page_batch<'a>(
         &'a self,
         cx: &'a Cx,
@@ -2176,11 +2005,6 @@ impl IoUringFile {
                     record_io_uring_read_unix_fallback();
                     return self.inner.read(cx, buf, offset).await;
                 }
-                DriverCompletion::Write { .. } => {
-                    return Err(FrankenError::Io(io::Error::other(
-                        "shared io_uring returned a write completion for a read request",
-                    )));
-                }
             };
             checkpoint_or_abort(cx)?;
 
@@ -2249,128 +2073,16 @@ impl IoUringFile {
         }
     }
 
+    // bd-2sf0f: every write takes the Unix file's pwrite path (see
+    // `IoUringFile`). These keep the entry checks the ring path had: a
+    // cancelled caller gets `Abort` before any byte moves, and an empty write
+    // completes without a syscall.
     async fn write_data_path(&self, cx: &Cx, buf: &[u8], offset: u64) -> Result<()> {
         checkpoint_or_abort(cx)?;
         if buf.is_empty() {
             return Ok(());
         }
-        if self.writes_inline {
-            return self.inner.write(cx, buf, offset).await;
-        }
-        if !self.runtime.is_available() {
-            record_io_uring_write_unix_fallback();
-            return self.inner.write(cx, buf, offset).await;
-        }
-        // See `read_data_path`: do not substitute `NativeCx::current()` here.
-        let Some(native_cx) = cx.attached_native_cx() else {
-            record_io_uring_write_unix_fallback();
-            return self.inner.write(cx, buf, offset).await;
-        };
-        let file = self.inner.canonical_file()?;
-
-        let start = Instant::now();
-        let mut total = 0_usize;
-        while total < buf.len() {
-            checkpoint_or_abort(cx)?;
-            let chunk_end = next_chunk_end(total, buf.len());
-            let off = offset
-                .checked_add(u64::try_from(total).expect("usize must fit into u64"))
-                .ok_or_else(|| {
-                    FrankenError::Io(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "offset overflow during async io_uring write",
-                    ))
-                })?;
-
-            #[cfg(test)]
-            if FORCE_ASUPERSYNC_WRITE_ABORT.load(Ordering::Acquire) {
-                return Err(FrankenError::Abort);
-            }
-
-            #[cfg(test)]
-            if FORCE_ASUPERSYNC_WRITE_FAIL.load(Ordering::Acquire) {
-                self.runtime.disable(IO_URING_WRITE_ERROR_FALLBACK_MSG);
-                record_io_uring_write_unix_fallback();
-                return self.inner.write(cx, buf, offset).await;
-            }
-
-            let (request_id, mut receiver) = self.runtime.enqueue_write(
-                cx,
-                &native_cx,
-                Arc::clone(&file),
-                buf[total..chunk_end].to_vec(),
-                off,
-                None,
-            )?;
-            let mut cancel_guard =
-                RequestCancellationGuard::new(Arc::clone(&self.runtime), request_id);
-            asupersync::runtime::yield_now().await;
-            if let Err(error) = self.runtime.ensure_driver(&native_cx) {
-                drop(cancel_guard);
-                warn!(
-                    error = %error,
-                    "shared io_uring driver unavailable for this context; using Unix async I/O"
-                );
-                record_io_uring_write_unix_fallback();
-                return self.inner.write(cx, buf, offset).await;
-            }
-
-            let completion = receiver
-                .recv(&native_cx)
-                .await
-                .map_err(|error| match error {
-                    oneshot::RecvError::Cancelled => FrankenError::Abort,
-                    oneshot::RecvError::Closed | oneshot::RecvError::PolledAfterCompletion => {
-                        FrankenError::Io(io::Error::other(format!(
-                            "shared io_uring response channel failed: {error}"
-                        )))
-                    }
-                })?;
-            cancel_guard.disarm();
-            let advanced = match completion {
-                DriverCompletion::Write { bytes_written } => bytes_written,
-                DriverCompletion::Cancelled => return Err(FrankenError::Abort),
-                DriverCompletion::Failed(error) => {
-                    let error = FrankenError::Io(error);
-                    if !should_fallback_to_unix_on_uring_error(&error) {
-                        return Err(error);
-                    }
-                    if should_disable_runtime_on_uring_fallback(&error) {
-                        self.runtime.disable(IO_URING_WRITE_ERROR_FALLBACK_MSG);
-                    }
-                    record_io_uring_write_unix_fallback();
-                    return self.inner.write(cx, buf, offset).await;
-                }
-                DriverCompletion::Read { .. } => {
-                    return Err(FrankenError::Io(io::Error::other(
-                        "shared io_uring returned a read completion for a write request",
-                    )));
-                }
-            };
-            checkpoint_or_abort(cx)?;
-
-            if advanced == 0 {
-                return Err(FrankenError::Io(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "async io_uring write advanced by 0 bytes",
-                )));
-            }
-            let remaining = chunk_end - total;
-            total += advanced.min(remaining);
-        }
-
-        let elapsed = start.elapsed();
-        if record_io_uring_write_latency(elapsed).sustained_breach {
-            let snapshot = io_uring_latency_snapshot();
-            enforce_conformal_breach_policy(
-                &self.runtime,
-                "write",
-                elapsed,
-                snapshot.write_conformal_upper_bound_us,
-                IO_URING_WRITE_CONFORMAL_BREACH_MSG,
-            );
-        }
-        Ok(())
+        self.inner.write(cx, buf, offset).await
     }
 
     async fn write_data_path_tracked(
@@ -2388,128 +2100,7 @@ impl IoUringFile {
             completion.complete_success();
             return Ok(());
         }
-        if self.writes_inline {
-            return self.inner.write_tracked(cx, buf, offset, completion).await;
-        }
-        if !self.runtime.is_available() {
-            record_io_uring_write_unix_fallback();
-            return self.inner.write_tracked(cx, buf, offset, completion).await;
-        }
-        // See `read_data_path`: do not substitute `NativeCx::current()` here.
-        let Some(native_cx) = cx.attached_native_cx() else {
-            record_io_uring_write_unix_fallback();
-            return self.inner.write_tracked(cx, buf, offset, completion).await;
-        };
-        if u32::try_from(buf.len()).is_err() {
-            record_io_uring_write_unix_fallback();
-            return self.inner.write_tracked(cx, buf, offset, completion).await;
-        }
-        let write_range_is_valid = u64::try_from(buf.len())
-            .ok()
-            .and_then(|len| offset.checked_add(len))
-            .is_some();
-        if !write_range_is_valid {
-            completion.complete_error();
-            return Err(FrankenError::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "offset overflow during tracked async io_uring write",
-            )));
-        }
-        let file = match self.inner.canonical_file() {
-            Ok(file) => file,
-            Err(error) => {
-                completion.complete_error();
-                return Err(error);
-            }
-        };
-
-        #[cfg(test)]
-        if FORCE_ASUPERSYNC_WRITE_ABORT.load(Ordering::Acquire) {
-            completion.complete_error();
-            return Err(FrankenError::Abort);
-        }
-
-        #[cfg(test)]
-        if FORCE_ASUPERSYNC_WRITE_FAIL.load(Ordering::Acquire) {
-            self.runtime.disable(IO_URING_WRITE_ERROR_FALLBACK_MSG);
-            record_io_uring_write_unix_fallback();
-            return self.inner.write_tracked(cx, buf, offset, completion).await;
-        }
-
-        let start = Instant::now();
-        let enqueue_result = self.runtime.enqueue_write(
-            cx,
-            &native_cx,
-            file,
-            buf.to_vec(),
-            offset,
-            Some(completion.clone()),
-        );
-        let (request_id, mut receiver) = match enqueue_result {
-            Ok(request) => request,
-            Err(error) => {
-                completion.complete_error();
-                return Err(error);
-            }
-        };
-        let mut cancel_guard = RequestCancellationGuard::new(Arc::clone(&self.runtime), request_id);
-        asupersync::runtime::yield_now().await;
-        if let Err(error) = self.runtime.ensure_driver(&native_cx) {
-            drop(cancel_guard);
-            return Err(FrankenError::Io(io::Error::other(format!(
-                "cannot start tracked shared io_uring write: {error}"
-            ))));
-        }
-
-        let driver_completion = receiver
-            .recv(&native_cx)
-            .await
-            .map_err(|error| match error {
-                oneshot::RecvError::Cancelled => FrankenError::Abort,
-                oneshot::RecvError::Closed | oneshot::RecvError::PolledAfterCompletion => {
-                    FrankenError::Io(io::Error::other(format!(
-                        "tracked shared io_uring response channel failed: {error}"
-                    )))
-                }
-            })?;
-        cancel_guard.disarm();
-
-        match driver_completion {
-            DriverCompletion::Write { bytes_written } if bytes_written == buf.len() => {}
-            DriverCompletion::Write { bytes_written } => {
-                return Err(FrankenError::Io(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    format!(
-                        "tracked async io_uring write completed only {bytes_written} of {} bytes",
-                        buf.len()
-                    ),
-                )));
-            }
-            DriverCompletion::Cancelled => return Err(FrankenError::Abort),
-            DriverCompletion::Failed(error) => return Err(FrankenError::Io(error)),
-            DriverCompletion::Read { .. } => {
-                return Err(FrankenError::Io(io::Error::other(
-                    "shared io_uring returned a read completion for a tracked write request",
-                )));
-            }
-        }
-
-        // The CQE driver has already set Success. A cancellation observed here
-        // must not erase proof that the bytes reached the completion source.
-        checkpoint_or_abort(cx)?;
-
-        let elapsed = start.elapsed();
-        if record_io_uring_write_latency(elapsed).sustained_breach {
-            let snapshot = io_uring_latency_snapshot();
-            enforce_conformal_breach_policy(
-                &self.runtime,
-                "write",
-                elapsed,
-                snapshot.write_conformal_upper_bound_us,
-                IO_URING_WRITE_CONFORMAL_BREACH_MSG,
-            );
-        }
-        Ok(())
+        self.inner.write_tracked(cx, buf, offset, completion).await
     }
 
     async fn write_data_path_owned(&self, cx: &Cx, buf: Vec<u8>, offset: u64) -> Result<()> {
@@ -2517,19 +2108,7 @@ impl IoUringFile {
         if buf.is_empty() {
             return Ok(());
         }
-        if self.writes_inline {
-            return self.inner.write_owned(cx, buf, offset).await;
-        }
-        if !self.runtime.is_available() {
-            record_io_uring_write_unix_fallback();
-            return self.inner.write_owned(cx, buf, offset).await;
-        }
-        // See `read_data_path`: do not substitute `NativeCx::current()` here.
-        if cx.attached_native_cx().is_none() {
-            record_io_uring_write_unix_fallback();
-            return self.inner.write_owned(cx, buf, offset).await;
-        }
-        self.write_data_path(cx, &buf, offset).await
+        self.inner.write_owned(cx, buf, offset).await
     }
 
     async fn write_data_path_owned_tracked(
@@ -2547,138 +2126,9 @@ impl IoUringFile {
             completion.complete_success();
             return Ok(());
         }
-        if self.writes_inline {
-            return self
-                .inner
-                .write_owned_tracked(cx, buf, offset, completion)
-                .await;
-        }
-        if !self.runtime.is_available() {
-            record_io_uring_write_unix_fallback();
-            return self
-                .inner
-                .write_owned_tracked(cx, buf, offset, completion)
-                .await;
-        }
-        // See `read_data_path`: do not substitute `NativeCx::current()` here.
-        let Some(native_cx) = cx.attached_native_cx() else {
-            record_io_uring_write_unix_fallback();
-            return self
-                .inner
-                .write_owned_tracked(cx, buf, offset, completion)
-                .await;
-        };
-        let expected_len = buf.len();
-        if u32::try_from(expected_len).is_err() {
-            record_io_uring_write_unix_fallback();
-            return self
-                .inner
-                .write_owned_tracked(cx, buf, offset, completion)
-                .await;
-        }
-        let write_range_is_valid = u64::try_from(expected_len)
-            .ok()
-            .and_then(|len| offset.checked_add(len))
-            .is_some();
-        if !write_range_is_valid {
-            completion.complete_error();
-            return Err(FrankenError::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "offset overflow during tracked async io_uring write",
-            )));
-        }
-        let file = match self.inner.canonical_file() {
-            Ok(file) => file,
-            Err(error) => {
-                completion.complete_error();
-                return Err(error);
-            }
-        };
-
-        #[cfg(test)]
-        if FORCE_ASUPERSYNC_WRITE_ABORT.load(Ordering::Acquire) {
-            completion.complete_error();
-            return Err(FrankenError::Abort);
-        }
-
-        #[cfg(test)]
-        if FORCE_ASUPERSYNC_WRITE_FAIL.load(Ordering::Acquire) {
-            self.runtime.disable(IO_URING_WRITE_ERROR_FALLBACK_MSG);
-            record_io_uring_write_unix_fallback();
-            return self
-                .inner
-                .write_owned_tracked(cx, buf, offset, completion)
-                .await;
-        }
-
-        let start = Instant::now();
-        let enqueue_result =
-            self.runtime
-                .enqueue_write(cx, &native_cx, file, buf, offset, Some(completion.clone()));
-        let (request_id, mut receiver) = match enqueue_result {
-            Ok(request) => request,
-            Err(error) => {
-                completion.complete_error();
-                return Err(error);
-            }
-        };
-        let mut cancel_guard = RequestCancellationGuard::new(Arc::clone(&self.runtime), request_id);
-        asupersync::runtime::yield_now().await;
-        if let Err(error) = self.runtime.ensure_driver(&native_cx) {
-            drop(cancel_guard);
-            return Err(FrankenError::Io(io::Error::other(format!(
-                "cannot start tracked shared io_uring write: {error}"
-            ))));
-        }
-
-        let driver_completion = receiver
-            .recv(&native_cx)
+        self.inner
+            .write_owned_tracked(cx, buf, offset, completion)
             .await
-            .map_err(|error| match error {
-                oneshot::RecvError::Cancelled => FrankenError::Abort,
-                oneshot::RecvError::Closed | oneshot::RecvError::PolledAfterCompletion => {
-                    FrankenError::Io(io::Error::other(format!(
-                        "tracked shared io_uring response channel failed: {error}"
-                    )))
-                }
-            })?;
-        cancel_guard.disarm();
-
-        match driver_completion {
-            DriverCompletion::Write { bytes_written } if bytes_written == expected_len => {}
-            DriverCompletion::Write { bytes_written } => {
-                return Err(FrankenError::Io(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    format!(
-                        "tracked async io_uring write completed only {bytes_written} of {expected_len} bytes"
-                    ),
-                )));
-            }
-            DriverCompletion::Cancelled => return Err(FrankenError::Abort),
-            DriverCompletion::Failed(error) => return Err(FrankenError::Io(error)),
-            DriverCompletion::Read { .. } => {
-                return Err(FrankenError::Io(io::Error::other(
-                    "shared io_uring returned a read completion for a tracked write request",
-                )));
-            }
-        }
-
-        // The CQE driver has already set Success. A cancellation observed here
-        // must not erase proof that the bytes reached the completion source.
-        checkpoint_or_abort(cx)?;
-
-        let elapsed = start.elapsed();
-        if record_io_uring_write_latency(elapsed).sustained_breach {
-            let snapshot = io_uring_latency_snapshot();
-            enforce_conformal_breach_policy(
-                &self.runtime,
-                "write",
-                elapsed,
-                snapshot.write_conformal_upper_bound_us,
-                IO_URING_WRITE_CONFORMAL_BREACH_MSG,
-            );
-        }
-        Ok(())
     }
 }
 
@@ -2855,12 +2305,13 @@ mod tests {
 
     /// bd-2sf0f: a file opened with `VfsOpenFlags::WAL` (the WAL and its
     /// `-wal-cert` sidecars) writes through the Unix pwrite path, so its
-    /// writes add no io_uring submission, and the bytes land. Negative: a
-    /// main-file write through the same runtime still goes through the ring.
-    /// Red on main, where the WAL writes are ring submissions.
+    /// writes add no io_uring submission, and the bytes land; so does a
+    /// main-database file since every write left the ring. Negative: reads
+    /// through the same runtime still go through the ring. Red on 20fa52bc6's
+    /// parent, where the WAL writes were ring submissions.
     #[cfg(feature = "linux-asupersync-uring")]
     #[test]
-    fn bd_2sf0f_wal_writes_take_the_pwrite_path_and_main_file_writes_the_ring() {
+    fn bd_2sf0f_wal_and_main_file_writes_take_the_pwrite_path_and_reads_the_ring() {
         let _guard = io_uring_test_guard();
         let cx = Cx::new();
         let vfs = IoUringVfs::new();
@@ -2897,9 +2348,18 @@ mod tests {
 
         let before_main = submitted();
         block_on_test(&cx, main.write(&cx, &[0xAB; 4096], 0)).expect("main write");
+        assert_eq!(
+            submitted(),
+            before_main,
+            "a main-file write must not be an io_uring submission either"
+        );
+        let mut page = vec![0_u8; 4096];
+        let n = block_on_test(&cx, main.read(&cx, &mut page, 0)).expect("main read");
+        assert_eq!(n, page.len());
+        assert!(page.iter().all(|byte| *byte == 0xAB));
         assert!(
             submitted() > before_main,
-            "negative: a main-file write still goes through the ring"
+            "negative: a main-file read still goes through the ring"
         );
     }
 
@@ -3249,105 +2709,174 @@ mod tests {
         test_runtime().block_on(proof);
     }
 
-    /// bd-2sf0f (write diagnostics): a ring WRITE still in flight past the
-    /// deadline is reported once, naming its opcode, file kind, offset,
-    /// length and age, and is still waited for: it is not answered while its
-    /// CQE is held, it completes as written once the CQE arrives, and the
-    /// runtime stays enabled. No behavior change for writes.
+    /// bd-2sf0f (writes): a main-database write (a file opened without the
+    /// WAL flag: checkpoint backfill, the page-1 header, a rollback-mode
+    /// commit) never waits on a ring completion. With the runtime holding
+    /// every write CQE back (as a ring that consumed the SQE and posted no
+    /// completion looks to it), the write returns at once, submits nothing
+    /// to the ring, and its bytes are on disk exactly once. A ring write the
+    /// kernel never answers could otherwise neither be waited out nor be
+    /// retried: a retry, or any later writer of the range, races its late
+    /// landing. Negative: the same file's reads still go to the ring, and
+    /// the runtime stays enabled. Red on main, where the write is a ring
+    /// submission answered only when the watchdog releases its CQE.
     #[cfg(feature = "linux-asupersync-uring")]
     #[test]
-    fn bd_2sf0f_a_write_past_the_deadline_is_reported_once_and_still_waited_for() {
-        const DEADLINE: Duration = Duration::from_millis(200);
+    fn bd_2sf0f_a_main_file_write_whose_ring_cqe_is_held_does_not_wait_for_it() {
+        const PAGE: usize = 4096;
         let _guard = io_uring_test_guard();
-        let proof = test_runtime().handle().spawn(async {
-            let driver_cx = NativeCx::current().expect("runtime task should install Cx");
-            let native_cx = NativeCx::for_testing();
-            let cx = Cx::new();
-            cx.set_native_cx(native_cx.clone());
-            let mut runtime = IoUringRuntime::new();
-            assert!(
-                runtime.is_available(),
-                "requires io_uring: {}",
-                runtime.status()
-            );
-            runtime.read_deadline = DEADLINE;
-            let runtime = Arc::new(runtime);
-            let _release = ReleaseHeldCqes(Arc::clone(&runtime));
-            runtime.hold_cqes.store(HOLD_WRITE_CQES, Ordering::Release);
-            let dir = tempfile::tempdir().expect("tempdir");
-            let path = dir.path().join("late_write.db");
-            let file = Arc::new(
-                std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(&path)
-                    .expect("open"),
-            );
-            let (request_id, mut receiver) = runtime
-                .enqueue_write(
-                    &cx,
-                    &native_cx,
-                    Arc::clone(&file),
-                    vec![0x5A; 4096],
-                    8192,
-                    None,
-                )
-                .expect("write should enqueue");
-            let started = Instant::now();
-            runtime
-                .ensure_driver(&driver_cx)
-                .expect("driver should start");
-            while started.elapsed() < DEADLINE * 3 {
-                assert!(
-                    matches!(receiver.try_recv(), Err(oneshot::TryRecvError::Empty)),
-                    "a write must not be answered while its CQE is held"
-                );
-                asupersync::runtime::yield_now().await;
+        let cx = Cx::new();
+        let vfs = IoUringVfs::new();
+        assert!(vfs.is_available(), "requires io_uring: {}", vfs.status());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("held_write.db");
+        std::fs::write(&path, vec![0_u8; PAGE * 2]).expect("seed write");
+        let (file, _) = vfs
+            .open(&cx, Some(&path), open_flags_create_unlocked())
+            .expect("open should succeed");
+        let runtime = Arc::clone(&vfs.runtime);
+        // Nothing but this test's hold may slow or disable this runtime: the
+        // latency window is process-wide (bd-dti3t).
+        runtime
+            .latency_policy_suspended
+            .store(true, Ordering::Release);
+        let submitted = || runtime.submitted_requests.load(Ordering::Acquire);
+
+        let before = submitted();
+        let mut page = vec![0xFF_u8; PAGE];
+        let read = block_on_test(&cx, file.read(&cx, &mut page, 0)).expect("ring read");
+        assert_eq!((read, page.iter().all(|byte| *byte == 0)), (PAGE, true));
+        assert_eq!(
+            submitted() - before,
+            1,
+            "negative: the main file's reads are the ring's"
+        );
+
+        let _release = ReleaseHeldCqes(Arc::clone(&runtime));
+        // Every CQE is held, whatever its request's kind.
+        runtime.hold_cqes.store(u8::MAX, Ordering::Release);
+        // Watchdog: a ring write nothing answers would block this thread for
+        // good.
+        let (answered, watchdog_rx) = std::sync::mpsc::channel::<()>();
+        let watchdog_runtime = Arc::clone(&runtime);
+        let watchdog = std::thread::spawn(move || {
+            if watchdog_rx
+                .recv_timeout(IO_URING_READ_DEADLINE + Duration::from_secs(3))
+                .is_err()
+            {
+                watchdog_runtime.hold_cqes.store(0, Ordering::Release);
             }
-            assert!(
-                runtime.is_available(),
-                "a write past the deadline must not disable the runtime"
-            );
-            let reports = runtime.late_write_reports.lock().unwrap().clone();
-            assert_eq!(reports.len(), 1, "reported exactly once: {reports:?}");
-            let report = &reports[0];
-            assert_eq!(
-                (
-                    report.request_id,
-                    report.opcode,
-                    report.file_kind,
-                    report.offset,
-                    report.len
-                ),
-                (request_id, "IORING_OP_WRITE", "main", 8192, 4096)
-            );
-            assert!(
-                report.age_ms >= 200,
-                "the reported age is the request's: {report:?}"
-            );
-            runtime.hold_cqes.store(0, Ordering::Release);
-            let completion = receiver
-                .recv(&native_cx)
-                .await
-                .expect("the released write completes");
-            assert!(
-                matches!(
-                    completion,
-                    DriverCompletion::Write {
-                        bytes_written: 4096
-                    }
-                ),
-                "{completion:?}"
-            );
-            let mut back = vec![0_u8; 4096];
-            file.read_exact_at(&mut back, 8192).expect("read back");
-            assert!(back.iter().all(|byte| *byte == 0x5A));
-            assert!(runtime.is_available());
-            assert_eq!(runtime.late_write_reports.lock().unwrap().len(), 1);
         });
-        test_runtime().block_on(proof);
+        let image: Vec<u8> = (0..PAGE)
+            .map(|index| u8::try_from(index % 249).expect("below 249") ^ 0x5A)
+            .collect();
+        let before = submitted();
+        let started = Instant::now();
+        let second_page = u64::try_from(PAGE).expect("page size fits u64");
+        let wrote = block_on_test(&cx, file.write(&cx, &image, second_page));
+        let took = started.elapsed();
+        let _ = answered.send(());
+        watchdog.join().expect("watchdog thread");
+        runtime.hold_cqes.store(0, Ordering::Release);
+        wrote.expect("the main-file write succeeds");
+        assert!(
+            took < Duration::from_secs(1),
+            "a main-file write must not wait on a ring completion: answered after {took:?}"
+        );
+        assert_eq!(
+            submitted() - before,
+            0,
+            "a main-file write must not be an io_uring submission"
+        );
+        let on_disk = std::fs::read(&path).expect("read the file back");
+        assert_eq!(on_disk.len(), PAGE * 2, "the write extended nothing");
+        assert!(
+            on_disk[..PAGE].iter().all(|byte| *byte == 0),
+            "the write touched only its own range"
+        );
+        assert_eq!(&on_disk[PAGE..], &image[..], "the bytes landed as written");
+        assert!(
+            runtime.is_available(),
+            "negative: the runtime stays enabled for reads"
+        );
+    }
+
+    /// bd-2sf0f (writes), the other write entry points that checkpoint and
+    /// journal code use: `write_owned` and `write_owned_tracked` (whose
+    /// completion token must report success) on a main-database file, then
+    /// `sync`. With every write CQE held, each write returns at once and
+    /// submits nothing to the ring, and every page reads back as written.
+    /// Red on main, where each write waits for the watchdog to release its
+    /// CQE.
+    #[cfg(feature = "linux-asupersync-uring")]
+    #[test]
+    fn bd_2sf0f_owned_and_tracked_main_file_writes_do_not_wait_on_held_ring_cqes() {
+        const PAGE: usize = 4096;
+        let _guard = io_uring_test_guard();
+        let cx = Cx::new();
+        let vfs = IoUringVfs::new();
+        assert!(vfs.is_available(), "requires io_uring: {}", vfs.status());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("held_tracked_write.db");
+        let (mut file, _) = vfs
+            .open(&cx, Some(&path), open_flags_create_unlocked())
+            .expect("open should succeed");
+        let runtime = Arc::clone(&vfs.runtime);
+        runtime
+            .latency_policy_suspended
+            .store(true, Ordering::Release);
+        let submitted = || runtime.submitted_requests.load(Ordering::Acquire);
+        let _release = ReleaseHeldCqes(Arc::clone(&runtime));
+        // Every CQE is held, whatever its request's kind.
+        runtime.hold_cqes.store(u8::MAX, Ordering::Release);
+        let (answered, watchdog_rx) = std::sync::mpsc::channel::<()>();
+        let watchdog_runtime = Arc::clone(&runtime);
+        let watchdog = std::thread::spawn(move || {
+            if watchdog_rx
+                .recv_timeout(IO_URING_READ_DEADLINE + Duration::from_secs(3))
+                .is_err()
+            {
+                watchdog_runtime.hold_cqes.store(0, Ordering::Release);
+            }
+        });
+
+        let before = submitted();
+        let started = Instant::now();
+        let owned = block_on_test(&cx, file.write_owned(&cx, vec![0xA1; PAGE], 0));
+        let owned_took = started.elapsed();
+        let completion = VfsWriteCompletion::new();
+        let started = Instant::now();
+        let second_page = u64::try_from(PAGE).expect("page size fits u64");
+        let tracked = block_on_test(
+            &cx,
+            file.write_owned_tracked(&cx, vec![0xB2; PAGE], second_page, completion.clone()),
+        );
+        let tracked_took = started.elapsed();
+        let _ = answered.send(());
+        watchdog.join().expect("watchdog thread");
+        runtime.hold_cqes.store(0, Ordering::Release);
+        owned.expect("the owned write succeeds");
+        tracked.expect("the tracked write succeeds");
+        assert!(
+            owned_took < Duration::from_secs(1) && tracked_took < Duration::from_secs(1),
+            "main-file writes must not wait on a ring completion: owned {owned_took:?}, \
+             tracked {tracked_took:?}"
+        );
+        assert_eq!(
+            submitted() - before,
+            0,
+            "main-file writes must not be io_uring submissions"
+        );
+        assert_eq!(
+            completion.state(),
+            crate::traits::VfsWriteCompletionState::Success,
+            "the tracked write's completion reports success"
+        );
+        file.sync(&cx, SyncFlags::NORMAL).expect("sync");
+        let on_disk = std::fs::read(&path).expect("read the file back");
+        assert_eq!(on_disk.len(), PAGE * 2);
+        assert!(on_disk[..PAGE].iter().all(|byte| *byte == 0xA1));
+        assert!(on_disk[PAGE..].iter().all(|byte| *byte == 0xB2));
     }
 
     #[cfg(feature = "linux-asupersync-uring")]
@@ -3599,114 +3128,6 @@ mod tests {
     }
 
     #[test]
-    fn test_driver_failure_preserves_completed_write_and_durability_observer() {
-        let _guard = io_uring_test_guard();
-        let runtime = Arc::new(IoUringRuntime::new());
-        assert!(runtime.is_available(), "{}", runtime.status());
-        let cx = Cx::new();
-        let native_cx = NativeCx::for_testing();
-        let directory = tempfile::tempdir().expect("create completed write directory");
-        let path = directory.path().join("completed-write.db");
-        let file = Arc::new(File::create(&path).expect("create completed write file"));
-        let completion = VfsWriteCompletion::new();
-        let (id, mut receiver) = runtime
-            .enqueue_write(
-                &cx,
-                &native_cx,
-                file,
-                b"survives".to_vec(),
-                0,
-                Some(completion.clone()),
-            )
-            .expect("enqueue actual tracked write");
-        let request = runtime.queue.lock().unwrap().pending.pop_front().unwrap();
-        let mut inflight = HashMap::from([(id, request)]);
-        {
-            let request = inflight.get(&id).unwrap();
-            let DriverRequestKind::Write(data) = &request.kind else {
-                panic!("expected write request");
-            };
-            let entry = opcode::Write::new(
-                types::Fd(request.file.as_raw_fd()),
-                data.as_ptr(),
-                u32::try_from(data.len()).unwrap(),
-            )
-            .offset(0)
-            .build()
-            .user_data(id);
-            let mut ring = runtime.ring.as_ref().unwrap().lock().unwrap();
-            push_submission(&mut ring, &entry).expect("queue actual write");
-            ring.submit_and_wait(1).expect("wait for actual write CQE");
-            runtime.fail_driver(
-                Some(&mut ring),
-                &mut inflight,
-                &io::Error::other("injected driver failure after completed write"),
-            );
-        }
-        assert!(inflight.is_empty());
-        assert_eq!(std::fs::read(path).unwrap(), b"survives");
-        block_on_test(&cx, async {
-            assert!(matches!(
-                receiver
-                    .recv(&native_cx)
-                    .await
-                    .expect("actual write result"),
-                DriverCompletion::Write { bytes_written: 8 }
-            ));
-            assert_eq!(
-                completion.wait().await,
-                crate::traits::VfsWriteCompletionState::Success
-            );
-        });
-    }
-
-    #[test]
-    fn tracked_write_completion_cqe_survives_observer_drop() {
-        use std::future::{Future as _, poll_fn};
-        use std::task::Poll;
-
-        let cx = Cx::new();
-        let directory = tempfile::tempdir().expect("create io_uring CQE tempdir");
-        let path = directory.path().join("tracked-cqe.db");
-        let file = Arc::new(File::create(path).expect("create io_uring CQE file"));
-        let completion = VfsWriteCompletion::new();
-        let source_completion = completion.clone();
-
-        block_on_test(&cx, async {
-            let native_cx = NativeCx::current().expect("runtime must install native Cx");
-            let (sender, mut receiver) = oneshot::channel();
-            let permit = sender
-                .reserve(&native_cx)
-                .expect("reserve CQE completion permit");
-            let mut observer = Box::pin(receiver.recv(&native_cx));
-            poll_fn(|task_cx| match observer.as_mut().poll(task_cx) {
-                Poll::Pending => Poll::Ready(()),
-                Poll::Ready(_) => panic!("CQE observer cannot complete before the source"),
-            })
-            .await;
-            drop(observer);
-            drop(receiver);
-
-            DriverRequest {
-                id: 7,
-                file,
-                offset: 0,
-                kind: DriverRequestKind::Write(vec![1, 2, 3, 4]),
-                completion: Some(permit),
-                write_completion: Some(VfsWriteCompletionSource::new(source_completion)),
-                staged_at: None,
-                past_deadline: false,
-            }
-            .complete(4);
-
-            assert_eq!(
-                completion.wait().await,
-                crate::traits::VfsWriteCompletionState::Success
-            );
-        });
-    }
-
-    #[test]
     fn test_io_uring_vfs_name_and_status() {
         let vfs = IoUringVfs::new();
         assert_eq!(vfs.name(), "io_uring");
@@ -3883,12 +3304,14 @@ mod tests {
 
     /// bd-0oa1b keepers on the real ring. The latency window is process-wide,
     /// so the body runs in a child process of this test binary, filtered to
-    /// this test alone, where no other test's samples share it.
+    /// this test alone, where no other test's samples share it. The policy is
+    /// driven by ring READS: since bd-2sf0f no write uses the ring, and reads
+    /// and writes share `enforce_conformal_breach_policy`.
     #[cfg(feature = "linux-asupersync-uring")]
     #[test]
-    fn test_conformal_policy_spares_early_writes_and_disables_on_a_sustained_breach() {
+    fn test_conformal_policy_spares_early_reads_and_disables_on_a_sustained_breach() {
         const CHILD_ENV: &str = "FSQLITE_BD_0OA1B_POLICY_CHILD";
-        const TEST: &str = "uring::tests::test_conformal_policy_spares_early_writes_and_disables_on_a_sustained_breach";
+        const TEST: &str = "uring::tests::test_conformal_policy_spares_early_reads_and_disables_on_a_sustained_breach";
         if std::env::var_os(CHILD_ENV).is_some() {
             conformal_policy_child_body();
             return;
@@ -3912,67 +3335,66 @@ mod tests {
         let cx = Cx::new();
         let vfs = IoUringVfs::new();
         assert!(vfs.is_available(), "requires io_uring: {}", vfs.status());
+        // Every read takes the ring, cached or not.
+        let _ring_reads = ScopedAtomicFlag::enable(&FORCE_RING_READS);
         reset_io_uring_latency_metrics();
         let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("policy.db");
+        std::fs::write(&path, [0x5A_u8; 4096]).expect("seed write");
         let (mut file, _) = vfs
-            .open(
-                &cx,
-                Some(&dir.path().join("policy.db")),
-                open_flags_create_unlocked(),
-            )
+            .open(&cx, Some(&path), open_flags_create_unlocked())
             .expect("open");
-        let page = [0x5A_u8; 4096];
-        let mut offset = 0_u64;
-        let mut write = |file: &mut IoUringFile| {
-            block_on_test(&cx, file.write(&cx, &page, offset)).expect("write");
-            offset += 4096;
+        let mut page = [0_u8; 4096];
+        let mut read = |file: &mut IoUringFile| {
+            let n = block_on_test(&cx, file.read(&cx, &mut page, 0)).expect("read");
+            assert_eq!(n, page.len());
         };
 
-        // A process's first 99 ring writes cannot breach, whatever their
+        // A process's first 99 ring reads cannot breach, whatever their
         // latencies: with fewer than 99 calibration scores the 99% conformal
         // bound is unbounded. On main the bound of such a window was its
         // running maximum; the CLI lost io_uring at its 58th ring write.
         for _ in 0..99 {
-            write(&mut file);
+            read(&mut file);
         }
         let early = io_uring_latency_snapshot();
         assert_eq!(
-            early.write_samples_total, 99,
-            "every early write went through the ring"
+            early.read_samples_total, 99,
+            "every early read went through the ring"
         );
-        assert_eq!(early.write_tail_violations_total, 0);
+        assert_eq!(early.read_tail_violations_total, 0);
         assert!(
             vfs.is_available(),
-            "early writes must not disable io_uring: {}",
+            "early reads must not disable io_uring: {}",
             vfs.status()
         );
 
         // A sustained breach on a full window still disables it. Calibrate
-        // the window at 1 ns, so that every real ring write exceeds the bound
+        // the window at 1 ns, so that every real ring read exceeds the bound
         // until about 11 of them have entered the window; the policy needs 10
         // violations among the last 64 calibrated samples.
         for _ in 0..2_000 {
-            let _ = record_io_uring_write_latency(Duration::from_nanos(1));
+            let _ = record_io_uring_read_latency(Duration::from_nanos(1));
         }
         for violation in 1..10 {
-            write(&mut file);
+            read(&mut file);
             assert!(
                 vfs.is_available(),
                 "{violation} violations are not a sustained breach: {}",
                 vfs.status()
             );
         }
-        write(&mut file);
+        read(&mut file);
         let status = vfs.status();
         assert!(
             !vfs.is_available(),
             "the tenth violation is a sustained breach: {status}"
         );
         assert!(
-            status.contains(IO_URING_WRITE_CONFORMAL_BREACH_MSG),
+            status.contains(IO_URING_READ_CONFORMAL_BREACH_MSG),
             "{status}"
         );
-        assert_eq!(io_uring_latency_snapshot().write_tail_violations_total, 10);
+        assert_eq!(io_uring_latency_snapshot().read_tail_violations_total, 10);
         file.close(&cx).expect("close");
     }
 
@@ -3996,9 +3418,15 @@ mod tests {
 
         let snapshot = io_uring_latency_snapshot();
         if vfs.is_available() {
-            assert!(
-                snapshot.write_samples_total >= 1 || snapshot.write_unix_fallbacks_total >= 1,
-                "write path should either record io_uring latency or fallback"
+            // bd-2sf0f: a write takes the Unix path by design, which is
+            // neither a ring sample nor a fallback.
+            assert_eq!(
+                (
+                    snapshot.write_samples_total,
+                    snapshot.write_unix_fallbacks_total
+                ),
+                (0, 0),
+                "the write path records no io_uring latency and no fallback"
             );
             assert!(
                 snapshot.read_samples_total >= 1 || snapshot.read_unix_fallbacks_total >= 1,
@@ -4464,13 +3892,15 @@ mod tests {
             .expect("read should succeed via unix path");
 
         let snapshot = io_uring_latency_snapshot();
-        assert!(
-            snapshot.unix_fallbacks_total >= 2,
-            "disabled runtime should record fallback for both write/read ops"
+        // bd-2sf0f: a write takes the Unix path by design, so only the read
+        // is a fallback.
+        assert_eq!(
+            snapshot.unix_fallbacks_total, snapshot.read_unix_fallbacks_total,
+            "every fallback a disabled runtime records is a read's"
         );
-        assert!(
-            snapshot.write_unix_fallbacks_total >= 1,
-            "disabled runtime should record write fallback"
+        assert_eq!(
+            snapshot.write_unix_fallbacks_total, 0,
+            "a write is never an io_uring fallback"
         );
         assert!(
             snapshot.read_unix_fallbacks_total >= 1,
@@ -4592,13 +4022,19 @@ mod tests {
         // multiplexed through io_uring (3d1dc5c9d) rather than always falling back.
         // The invariant this test protects — temp-file I/O does not disable the
         // runtime — is asserted above via `vfs.is_available()` / `!runtime.is_disabled()`;
-        // here we confirm both ops were exercised end-to-end through the data path,
-        // recording either an io_uring latency sample or a unix fallback.
+        // here we confirm the read was exercised end-to-end through the data
+        // path, recording either an io_uring latency sample or a unix
+        // fallback. Since bd-2sf0f a write takes the Unix path by design and
+        // records neither, so the read above returning the written bytes is
+        // the write's end-to-end proof.
         let snapshot = io_uring_latency_snapshot();
         assert!(
-            (snapshot.write_samples_total >= 1 || snapshot.write_unix_fallbacks_total >= 1)
+            (
+                snapshot.write_samples_total,
+                snapshot.write_unix_fallbacks_total
+            ) == (0, 0)
                 && (snapshot.read_samples_total >= 1 || snapshot.read_unix_fallbacks_total >= 1),
-            "temp-file I/O should record an io_uring latency sample or a unix fallback for both ops"
+            "temp-file I/O should record no write sample or fallback, and a read sample or fallback"
         );
     }
 
@@ -4648,13 +4084,16 @@ mod tests {
         // a7e67f666). When a7e67f666 made read/write async, the ops were wrapped in
         // `block_on_test`, which attaches a native `Cx`; with io_uring available and a
         // native `Cx` present, the retained canonical descriptor is multiplexed through
-        // the shared io_uring ring (3d1dc5c9d) instead of falling back. The behavior
-        // this test proves is therefore that main-db I/O rides io_uring on the canonical
-        // fd — recording io_uring latency samples, not unix fallbacks.
+        // the shared io_uring ring (3d1dc5c9d) instead of falling back. Since
+        // bd-2sf0f only reads ride the ring: the behavior this test proves is
+        // that main-db reads ride io_uring on the canonical fd, recording io_uring
+        // latency samples, not unix fallbacks, and that its writes take the Unix
+        // path by design, recording neither.
         let snapshot = io_uring_latency_snapshot();
         assert!(
-            snapshot.write_samples_total >= 1 && snapshot.read_samples_total >= 1,
-            "main-db I/O should multiplex the canonical fd through io_uring and record latency samples"
+            snapshot.write_samples_total == 0 && snapshot.read_samples_total >= 1,
+            "main-db reads should multiplex the canonical fd through io_uring and record latency \
+             samples; its writes take the Unix path"
         );
     }
 
@@ -4735,11 +4174,18 @@ mod tests {
             .open(&cx, Some(&path), open_flags_create_unlocked())
             .expect("open should succeed");
 
-        let _force_abort = ScopedAtomicFlag::enable(&FORCE_ASUPERSYNC_WRITE_ABORT);
+        // bd-2sf0f: writes take the Unix path, so the abort comes from the
+        // caller's own cancellation, checked before any byte moves.
+        cx.cancel();
         let err = block_on_test(&cx, file.write(&cx, b"abort", 0))
             .expect_err("write should propagate abort");
 
         assert!(matches!(err, FrankenError::Abort));
+        assert_eq!(
+            std::fs::metadata(&path).expect("stat").len(),
+            0,
+            "an aborted write moves no byte"
+        );
         assert!(vfs.is_available(), "abort should not disable io_uring");
         assert!(!vfs.runtime.is_disabled());
 
@@ -4821,35 +4267,6 @@ mod tests {
         let mut buf = [0_u8; 8];
         let n = block_on_test(&cx, file.read(&cx, &mut buf, 0))
             .expect("read should succeed via unix fallback");
-        assert_eq!(n, 8);
-        assert_eq!(&buf, b"fallback");
-    }
-
-    #[cfg(feature = "linux-asupersync-uring")]
-    #[test]
-    fn test_asupersync_write_error_disables_runtime_and_falls_back() {
-        let _guard = io_uring_test_guard();
-        let cx = Cx::new();
-        let vfs = IoUringVfs::new();
-        if !vfs.is_available() {
-            return;
-        }
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("asupersync_forced_write_failure.db");
-        let (file, _) = vfs
-            .open(&cx, Some(&path), open_flags_create_unlocked())
-            .expect("open should succeed");
-
-        let _force_write_fail = ScopedAtomicFlag::enable(&FORCE_ASUPERSYNC_WRITE_FAIL);
-        block_on_test(&cx, file.write(&cx, b"fallback", 0))
-            .expect("write should succeed via unix fallback");
-
-        assert!(vfs.runtime.is_disabled());
-        assert!(!vfs.is_available());
-
-        let mut buf = [0_u8; 8];
-        let n = block_on_test(&cx, file.read(&cx, &mut buf, 0))
-            .expect("read should use unix path after runtime disable");
         assert_eq!(n, 8);
         assert_eq!(&buf, b"fallback");
     }
