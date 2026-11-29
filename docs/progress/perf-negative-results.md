@@ -94,6 +94,79 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-11-29 - WIN (landed as 1ef136e93; exact instruction counts, past its gain kill line and in or beyond its band: -82.7k user instructions per FULL autocommit INSERT with io_uring allowed, x12.19 -> x8.50 stock 3.54.1; the ring-refused rows unchanged; time cells VOID (judge A/A fails; bd-j0jc0/bd-gvews), not needed for the verdict): a cached read that reaches the end of the file is answered inline instead of taking two io_uring round trips (bd-36hu8, commit-path lane rounds 5-6, lever R1)
+
+- Target: the default configuration (io_uring available). Every autocommit commit read its 156-byte -wal-cert record
+  with a 157-byte read. preadv2(RWF_NOWAIT) answered 156, and read_hot_inline (bd-w4pr1.13.19) sent every short
+  transfer to the shared ring. The ring path then made 2 requests: the range, then the missing byte (0 back). Each
+  request started the driver with spawn_blocking through the attached runtime. Per INSERT: about 41k on the
+  three-lane worker, 6.4k on the blocking thread and about 15k on the statement path, plus the runtime's park.
+- Before (a4/A, 19721134a, perf stat), over the refused configuration: +81.9k user instructions, +103k kernel
+  instructions and +3.5 context switches per INSERT. The commit-path probes ran refused, so earlier verdicts
+  measured the cheaper, non-default configuration.
+- Change (crates/fsqlite-vfs/src/uring.rs): read_nowait_to_end continues RWF_NOWAIT reads from where a short
+  transfer stopped:
+  - 0 bytes = end of file: zero-fill the tail and return the count, as the ring loop and the memory-backed route do;
+  - EAGAIN = uncached: the ring reads the whole range;
+  - other errors route as before.
+  bd-2sf0f's read deadline, writes, syncs and certificates are untouched.
+  - Kernel check (ext4, 7.0): 1 byte at exact EOF -> 0; past EOF -> 0; evicted -> EAGAIN.
+  - Rebased by hand over bd-2sf0f option A (54f41cf61) and bd-ot56g (1a5c02c3d): the same lines, at new offsets.
+- The bd-q8501 engagement receipt (core lib test_default_open_inside_consumer_runtime_engages_io_uring_data_path)
+  gains a cold read; its assertion is unchanged.
+  - Under option A its workload's writes never reach the ring, and its cached reads are inline.
+  - Its only ring samples were this defect's -wal-cert reads.
+  - It now also scans a C SQLite database of about 1 MB, evicted with POSIX_FADV_DONTNEED, through a default open.
+  - Gate: with the cold read it is GREEN (core lib 4251/0 on 9312199aa + R1). Mutant m36ug (R1 without the cold
+    read) is RED at the samples assertion.
+- Prediction, posted before the build (bd-36hu8, 2026-11-28 ~17:30Z):
+  - ins_full allowed -74k..-80k callgrind;
+  - gain kill -20k;
+  - mechanism line: io_uring_enter at most 40 on 400 INSERTs;
+  - regression +0.2% on every row in both configurations.
+- Result on the landing base (after option A and bd-ot56g). Arms in ONE rch job on hz2: A = 9312199aa,
+  717c1f8b8dba5884; B = A + R1, e5424918912d45d0. Stock 84a5d033 ran live. perf stat: 7 interleaved reps; callgrind:
+  exact.
+  - allowed:
+    - FULL: perf stat 267.7k -> 185.0k (-82.7k, -30.9%). Callgrind 259,185 -> 180,691, x12.19 -> x8.50 stock
+      (21,261). instr:k -112.2k; ctx 6.8 -> 2.8.
+    - NORMAL -82.3k (-31.1%), x12.22 -> x8.45.
+    - txn10 -87.6k per txn (-12.6%), x4.66 -> x4.10.
+    - point -104 (-0.14%).
+    - io_uring_enter 804 -> 0; futex 1,662 -> 59. Option A had left this traffic in place.
+  - refused: FULL -1,050 (-0.57%), NORMAL +353 (+0.19%, overlapping ranges), txn10 -160, point +39.
+  - pwrite64 811 and fdatasync 408 are unchanged in both configurations.
+- Result before option A. Arms in ONE rch job on hz4: A = 6c24826ed, 34647a493cb24504; B = A + R1, f4524c9c49619657.
+  perf stat: 7 reps; callgrind: 2 passes.
+  - allowed: FULL 267.3k -> 184.1k (-83.2k, -31.1%; callgrind -75.3k / -68.0k; instr:k -99.3k; ctx 7.7 -> 3.7);
+    NORMAL -74.0k; txn10 -87.5k; point +15. io_uring_enter 812 -> 26.
+  - refused: FULL +196 (+0.11%), NORMAL -830, txn10 +762 (+0.13%), point -158.
+  - Exact: the changed code runs 0 Ir per unit in the refused configuration and on point. Callgrind's non-allocator
+    self delta there is -27..+28 Ir per unit. The totals' malloc/memcpy swing equals the same-ELF pass-to-pass spread.
+  - Durability: identical write+sync syscall sequences A == B in both configurations.
+  - Time: VOID (judge A/A fails; bd-j0jc0/bd-gvews).
+- Callgrind on this engine moves about 1% per unit between runs of the same ELF, because it serializes threads. For
+  +0.2% regression lines, use perf stat reps plus the allocator split, not one callgrind pair.
+- Keepers:
+  - test_nowait_read_proves_the_end_of_the_file_and_leaves_uncached_bytes_to_the_ring, with the negative case
+    short + EAGAIN -> ring;
+  - test_hot_reads_route_inline_and_ring_only_files_keep_the_ring: its one "past EOF is left to the ring" assertion
+    pinned the old routing. It is replaced by "exact bytes + zero tail inline, no ring submission".
+  - Mutants on 6c24826ed (k36m) and again on the landing base: m36a is RED on the new keeper (its negative case) with
+    the routing keeper green; m36b is RED on both keepers.
+- Gate (no red anywhere):
+  - on 9312199aa + R1:
+    - clippy -D warnings rc 0: vfs (all targets), core (all targets), core lib in test mode;
+    - vfs crate 550/0/2 + 4/0 + 10/0;
+    - core lib 4251/0/4;
+    - core keepers20 rc 0;
+  - on 8866e092c + R1: the 15 cross-process e2e targets 111/0/3;
+  - on 6c24826ed + R1: keepers20 + core lib rc 0, and the 19-target e2e concurrent set rc 0.
+- Retry / widen:
+  - The certificate reader asks 157 bytes for a 156-byte record. Asking 156 would save the second preadv2 (about
+    300 Ir), but it changes the reader's trailing-byte check, so it needs its own argument.
+  - Every commit-path Ir table now quotes both io_uring configurations.
+
 ## 2026-11-29 - WIN (landed as bb77b9e31; inside its prediction band, past its gain kill line: trig_srcw_20000 -313.12M Ir (-13.13%), x8.19 -> x7.12 stock 3.54.1; time cells VOID (judge A/A fails; bd-j0jc0/bd-gvews), not needed for the verdict): a trigger body UPDATE or DELETE whose WHERE has a FALSE or NULL conjunct over OLD/NEW alone runs no program for that firing (bd-fpr5g, trig lane rounds 11-13, lever W3)
 
 - Target: trig_srcw_20000's third body statement, `UPDATE src SET w = w + 1 WHERE i = NEW.id + 1 AND
