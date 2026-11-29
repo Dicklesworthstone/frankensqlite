@@ -110,7 +110,11 @@ const MAX_RETRY_SLEEP_MS: u64 = 25;
 // change to either retry algorithm must update the matching identity and
 // advance the report schema before the resulting measurements can compare
 // with prior artifacts.
-const CSQLITE_RETRY_ALGORITHM: &str = "csqlite.per-operation.fixed-1ms.busy-or-locked.max-512.v1";
+// v2 (bd-hu85x): BEGIN joined INSERT and COMMIT as a retried operation, since
+// `BEGIN IMMEDIATE` can return SQLITE_BUSY once busy_timeout expires.
+const CSQLITE_RETRY_ALGORITHM: &str =
+    "csqlite.per-operation-begin-insert-commit.fixed-1ms.busy-or-locked.max-512.v2";
+const CSQLITE_BULK_RETRY_UNIT: &str = "individual BEGIN, INSERT or COMMIT operation";
 const FSQLITE_RETRY_BACKOFF_ALGORITHM: &str = "fsqlite.whole-transaction.step-exp-every-8-cap-25ms-plus-thread-attempt-jitter-0-to-4ms.max-512-or-timeout.v1";
 const CSQLITE_ONE_ROW_RETRY_ALGORITHM: &str = "csqlite.whole-one-row-transaction.fixed-1ms.busy-or-locked.max-512-or-shared-worker-timeout.v1";
 const FSQLITE_ONE_ROW_RETRY_BACKOFF_ALGORITHM: &str = "fsqlite.prepare-rollback-cleanup-or-whole-one-row-transaction.step-exp-every-8-cap-25ms-plus-thread-attempt-jitter-0-to-4ms.max-512-or-shared-worker-timeout.v3";
@@ -160,10 +164,11 @@ impl SynchronousMode {
     }
 }
 
-/// How the stock arm opens each short transaction (bd-acuhw). `Deferred` is
-/// the v10 one-row contract's `BEGIN`; `Immediate` takes the write lock at
-/// `BEGIN IMMEDIATE`, as stock-SQLite OLTP writers usually do, so a writer
-/// waits in the busy handler before its first statement instead of at it.
+/// How the stock arm opens each write transaction (bd-acuhw, bd-hu85x).
+/// `Deferred` is a plain `BEGIN`: the write lock is taken by the first INSERT.
+/// `Immediate` takes it at `BEGIN IMMEDIATE`, as SQLite's documentation advises
+/// for writers, so a writer waits in the busy handler before its first
+/// statement instead of at it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StockBegin {
     Deferred,
@@ -177,22 +182,103 @@ impl StockBegin {
             Self::Immediate => "BEGIN IMMEDIATE",
         }
     }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Deferred => "deferred",
+            Self::Immediate => "immediate",
+        }
+    }
+}
+
+/// Whether the stock arm's application serializes its own writers
+/// (bd-hu85x). With `None`, every wait for SQLite's single WAL write lock is
+/// SQLite's own busy handler (`busy_timeout=5000`), which sleeps 1, 2, 5, 10,
+/// 15, 20, 25, 25, 25, 50, 50 and then 100 ms between attempts and is never
+/// woken early. `AppMutex` is one in-process mutex held from BEGIN through
+/// COMMIT, so a waiting writer wakes as soon as the previous one commits; the
+/// busy handler stays installed behind it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StockWriterLock {
+    None,
+    AppMutex,
+}
+
+impl StockWriterLock {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::AppMutex => "app-mutex",
+        }
+    }
+}
+
+/// The stock arm's writer discipline (bd-hu85x): how each write transaction
+/// begins, and whether the application serializes its writers. The default
+/// is the best stock configuration measured on bd-hu85x for the run's
+/// transaction shape, so headline ratios are taken against a competently
+/// configured incumbent. Every other combination is a labeled diagnostic,
+/// among them the arm used before bd-hu85x (deferred `BEGIN`, waits left to
+/// the busy handler).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StockWriterConfig {
+    begin: StockBegin,
+    lock: StockWriterLock,
+}
+
+impl StockWriterConfig {
+    /// The best stock configuration measured on bd-hu85x (thinkstation1,
+    /// 2/4/8 writers, separate and shared tables, 3 reps each):
+    /// - one bulk transaction per writer: the writer mutex. Busy-handler waits
+    ///   left stock asleep for most of the run, at 8 writers about 101k rows/s
+    ///   against 1.6-2.2M rows/s under the mutex (16-22x);
+    /// - many short transactions per writer: the busy handler alone, which
+    ///   ran 1.3-1.9x faster than the mutex, probably because the writer that
+    ///   holds the lock commits transaction after transaction on one warm
+    ///   connection while its peers sleep, where the mutex can hand the lock
+    ///   to another connection at every COMMIT. BEGIN IMMEDIATE and a deferred
+    ///   BEGIN were within each other's rep ranges; IMMEDIATE is what SQLite's
+    ///   documentation advises.
+    const fn best_for(granularity: TransactionGranularity) -> Self {
+        match granularity {
+            TransactionGranularity::Bulk => Self {
+                begin: StockBegin::Immediate,
+                lock: StockWriterLock::AppMutex,
+            },
+            TransactionGranularity::OneRow => Self {
+                begin: StockBegin::Immediate,
+                lock: StockWriterLock::None,
+            },
+        }
+    }
+
+    fn is_best_for(self, granularity: TransactionGranularity) -> bool {
+        self == Self::best_for(granularity)
+    }
+
+    /// `best-default`, or `diagnostic` when the run uses another stock
+    /// configuration; printed on every claim line.
+    fn role(self, granularity: TransactionGranularity) -> &'static str {
+        if self.is_best_for(granularity) {
+            "best-default"
+        } else {
+            "diagnostic"
+        }
+    }
 }
 
 /// The OLTP short-transaction shape of the one-row mode (bd-acuhw): every
 /// transaction inserts `rows_per_transaction` consecutive rows of its writer.
-/// The defaults (one row, deferred `BEGIN`) are the v10 one-row contract.
+/// The default (one row) is the v10 one-row contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ShortTransactionShape {
     rows_per_transaction: usize,
-    stock_begin: StockBegin,
 }
 
 impl Default for ShortTransactionShape {
     fn default() -> Self {
         Self {
             rows_per_transaction: 1,
-            stock_begin: StockBegin::Deferred,
         }
     }
 }
@@ -298,6 +384,7 @@ fn retry_policy_receipt_for_granularity(
     retry_timeout: Duration,
     retry_timeout_overridden: bool,
     transaction_granularity: TransactionGranularity,
+    stock_writers: StockWriterConfig,
 ) -> Result<RetryPolicyReceipt, String> {
     let (
         csqlite_retry_unit,
@@ -306,7 +393,7 @@ fn retry_policy_receipt_for_granularity(
         fsqlite_retry_backoff_algorithm,
     ) = match transaction_granularity {
         TransactionGranularity::Bulk => (
-            "individual INSERT or COMMIT operation",
+            CSQLITE_BULK_RETRY_UNIT,
             CSQLITE_RETRY_ALGORITHM,
             "whole BEGIN CONCURRENT transaction attempt",
             FSQLITE_RETRY_BACKOFF_ALGORITHM,
@@ -333,6 +420,8 @@ fn retry_policy_receipt_for_granularity(
         csqlite_retry_sleep_ms: RETRY_SLEEP_MS,
         csqlite_retry_unit: csqlite_retry_unit.to_owned(),
         csqlite_retry_algorithm: csqlite_retry_algorithm.to_owned(),
+        csqlite_begin: stock_writers.begin.sql().to_owned(),
+        csqlite_writer_lock: stock_writers.lock.label().to_owned(),
         shared_worker_retry_timeout_ms: one_row_mode.then_some(retry_timeout_ms),
         shared_worker_retry_timeout_overridden: one_row_mode.then_some(retry_timeout_overridden),
         fsqlite_transaction_timeout_ms: retry_timeout_ms,
@@ -355,6 +444,7 @@ fn retry_policy_receipt(
         fsqlite_timeout,
         fsqlite_timeout_overridden,
         TransactionGranularity::Bulk,
+        StockWriterConfig::best_for(TransactionGranularity::Bulk),
     )
 }
 
@@ -1679,9 +1769,11 @@ struct Options {
     /// deadline across every transaction attempted by a worker. When unset,
     /// the budget scales with threads x rows (bd-caa6u).
     retry_timeout_secs: Option<u64>,
-    /// One-row mode only: rows per transaction and the stock arm's BEGIN
-    /// (bd-acuhw).
+    /// One-row mode only: rows per transaction (bd-acuhw).
     short_transaction: ShortTransactionShape,
+    /// Both modes: the stock arm's BEGIN and writer lock (bd-hu85x), the best
+    /// configuration for the transaction shape unless a flag overrides a part.
+    stock_writers: StockWriterConfig,
 }
 
 impl Default for Options {
@@ -1700,6 +1792,7 @@ impl Default for Options {
             synchronous: SynchronousMode::Normal,
             retry_timeout_secs: None,
             short_transaction: ShortTransactionShape::default(),
+            stock_writers: StockWriterConfig::best_for(TransactionGranularity::Bulk),
         }
     }
 }
@@ -1711,7 +1804,7 @@ fn print_usage_and_exit(code: i32) -> ! {
          [--apples-to-apples] \\\n\
          [--separate-tables] [--one-row-per-transaction] [--retry-timeout-secs=N] \\\n\
          [--synchronous=normal|full] [--rows-per-transaction=K] \\\n\
-         [--stock-begin=deferred|immediate]\n\
+         [--stock-begin=deferred|immediate] [--stock-writer-lock=app-mutex|none]\n\
          \n\
          defaults: --rows-per-thread={DEFAULT_ROWS_PER_THREAD} \
          --threads=1,2,4,8,16,32,64,128 --iters={DEFAULT_ITERS}\n\
@@ -1722,8 +1815,13 @@ fn print_usage_and_exit(code: i32) -> ! {
          note: --one-row-per-transaction retries each complete one-row transaction and emits the\n\
          non-citable v10 report; the default bulk transaction retains the v7 analyzer contract.\n\
          note: --rows-per-transaction=K (one-row mode only; K divides --rows-per-thread) makes every\n\
-         transaction insert K consecutive rows (bd-acuhw OLTP shape); --stock-begin=immediate opens\n\
-         the stock arm's transactions with BEGIN IMMEDIATE. The defaults are the v10 contract.\n\
+         transaction insert K consecutive rows (bd-acuhw OLTP shape). K = 1 is the v10 contract.\n\
+         note: the stock arm's writers default to the best stock configuration measured on bd-hu85x\n\
+         for the transaction shape, busy_timeout=5000 in both: bulk mode takes BEGIN IMMEDIATE under\n\
+         one in-process writer mutex held through COMMIT (--stock-writer-lock=app-mutex); one-row\n\
+         mode takes BEGIN IMMEDIATE and leaves waits to SQLite's busy handler (--stock-writer-lock=none).\n\
+         Overriding either part gives a labeled diagnostic; --stock-begin=deferred\n\
+         --stock-writer-lock=none is the stock arm used before bd-hu85x.\n\
          note: --rows-per-thread=0 reduces the run to shared-file worker open + synchronized start,\n\
          which is the minimal repro for the 13+ thread startup-open failure."
     );
@@ -1759,6 +1857,8 @@ where
 {
     let mut opts = Options::default();
     let mut history_json_explicit = false;
+    let mut stock_begin = None;
+    let mut stock_writer_lock = None;
     let mut args = args.into_iter().map(Into::into);
     while let Some(arg) = args.next() {
         if arg == "--apples-to-apples" {
@@ -1851,8 +1951,7 @@ where
                 opts.short_transaction.rows_per_transaction = rows;
             }
             "--stock-begin" => {
-                opts.short_transaction.stock_begin = match val.trim().to_ascii_lowercase().as_str()
-                {
+                stock_begin = Some(match val.trim().to_ascii_lowercase().as_str() {
                     "deferred" => StockBegin::Deferred,
                     "immediate" => StockBegin::Immediate,
                     _ => {
@@ -1860,7 +1959,18 @@ where
                             "invalid --stock-begin: {val}; expected deferred or immediate"
                         )));
                     }
-                };
+                });
+            }
+            "--stock-writer-lock" => {
+                stock_writer_lock = Some(match val.trim().to_ascii_lowercase().as_str() {
+                    "none" => StockWriterLock::None,
+                    "app-mutex" => StockWriterLock::AppMutex,
+                    _ => {
+                        return Err(ParseArgsError::Message(format!(
+                            "invalid --stock-writer-lock: {val}; expected app-mutex or none"
+                        )));
+                    }
+                });
             }
             other => {
                 return Err(ParseArgsError::Message(format!(
@@ -1869,11 +1979,17 @@ where
             }
         }
     }
+    // bd-hu85x: the best stock configuration for the transaction shape, with
+    // each explicitly given part overriding it.
+    let best_stock = StockWriterConfig::best_for(opts.transaction_granularity);
+    opts.stock_writers = StockWriterConfig {
+        begin: stock_begin.unwrap_or(best_stock.begin),
+        lock: stock_writer_lock.unwrap_or(best_stock.lock),
+    };
     if opts.short_transaction != ShortTransactionShape::default() {
         if opts.transaction_granularity != TransactionGranularity::OneRow {
             return Err(ParseArgsError::Message(
-                "--rows-per-transaction and --stock-begin need --one-row-per-transaction"
-                    .to_owned(),
+                "--rows-per-transaction needs --one-row-per-transaction".to_owned(),
             ));
         }
         if !opts
@@ -2147,6 +2263,13 @@ struct RetryPolicyReceipt {
     csqlite_retry_unit: String,
     #[serde(default)]
     csqlite_retry_algorithm: String,
+    /// bd-hu85x: the stock arm's writer discipline, `BEGIN` or `BEGIN
+    /// IMMEDIATE`, and `none` or `app-mutex`. Reports from before bd-hu85x
+    /// lack both fields, read back empty, and so never match a current run.
+    #[serde(default)]
+    csqlite_begin: String,
+    #[serde(default)]
+    csqlite_writer_lock: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shared_worker_retry_timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3181,10 +3304,13 @@ fn valid_truth_settings(
         return None;
     }
     let retry_policy = configuration.retry_policy.clone()?;
+    // bd-hu85x: only the best-default stock arm is history-comparable; a
+    // diagnostic stock configuration never becomes a baseline.
     let expected_retry_policy = retry_policy_receipt_for_granularity(
         fsqlite_retry_timeout(row.threads, rows_per_thread),
         false,
         transaction_granularity,
+        StockWriterConfig::best_for(transaction_granularity),
     )
     .ok()?;
     if retry_policy != expected_retry_policy {
@@ -4798,6 +4924,21 @@ fn run_fsqlite_one_row_transactions_inner(
     Ok(())
 }
 
+/// Takes the stock arm's in-process writer mutex when the run uses one
+/// (bd-hu85x); `None` leaves every wait to SQLite's busy handler.
+fn lock_stock_writer(
+    writer_lock: Option<&Mutex<()>>,
+    tid: usize,
+) -> Result<Option<std::sync::MutexGuard<'_, ()>>, String> {
+    writer_lock
+        .map(|lock| {
+            lock.lock()
+                .map_err(|_| format!("[sqlite t{tid}] stock writer mutex poisoned"))
+        })
+        .transpose()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_rusqlite_one_row_transactions(
     conn: &rusqlite::Connection,
     stmt: &mut rusqlite::Statement<'_>,
@@ -4805,6 +4946,8 @@ fn run_rusqlite_one_row_transactions(
     base: i64,
     rows_per_thread: usize,
     short_transaction: ShortTransactionShape,
+    stock_begin: StockBegin,
+    writer_lock: Option<&Mutex<()>>,
     retry_timeout: Duration,
 ) -> Result<(usize, usize, u64), String> {
     let mut attempted_writes = 0usize;
@@ -4812,7 +4955,7 @@ fn run_rusqlite_one_row_transactions(
     let mut statements_executed = 0u64;
     let worker_retry_deadline = OneRowWorkerRetryDeadline::new(retry_timeout);
     let rows_per_transaction = short_transaction.rows_per_transaction.max(1);
-    let begin_sql = short_transaction.stock_begin.sql();
+    let begin_sql = stock_begin.sql();
     for first_row in (0..rows_per_thread).step_by(rows_per_transaction) {
         let mut rows = Vec::with_capacity(rows_per_transaction);
         for row_index in first_row..(first_row + rows_per_transaction).min(rows_per_thread) {
@@ -4828,6 +4971,8 @@ fn run_rusqlite_one_row_transactions(
         let mut retries = 0usize;
 
         'attempt: loop {
+            // Held from BEGIN through COMMIT; released before any retry sleep.
+            let writer_guard = lock_stock_writer(writer_lock, tid)?;
             if let Err(error) = conn.execute_batch(begin_sql) {
                 if one_row_failure_disposition(
                     OneRowRetryStage::Begin,
@@ -4840,6 +4985,7 @@ fn run_rusqlite_one_row_transactions(
                     retried_transactions = retried_transactions
                         .checked_add(1)
                         .ok_or_else(|| format!("[sqlite t{tid}] retry counter overflow"))?;
+                    drop(writer_guard);
                     thread::sleep(Duration::from_millis(RETRY_SLEEP_MS));
                     continue;
                 }
@@ -4883,6 +5029,7 @@ fn run_rusqlite_one_row_transactions(
                             retried_transactions = retried_transactions
                                 .checked_add(1)
                                 .ok_or_else(|| format!("[sqlite t{tid}] retry counter overflow"))?;
+                            drop(writer_guard);
                             thread::sleep(Duration::from_millis(RETRY_SLEEP_MS));
                             continue 'attempt;
                         }
@@ -4896,7 +5043,10 @@ fn run_rusqlite_one_row_transactions(
             }
 
             match conn.execute_batch("COMMIT") {
-                Ok(()) => break,
+                Ok(()) => {
+                    drop(writer_guard);
+                    break;
+                }
                 Err(error) => {
                     conn.execute_batch("ROLLBACK").map_err(|rollback_error| {
                         format!(
@@ -4916,6 +5066,7 @@ fn run_rusqlite_one_row_transactions(
                         retried_transactions = retried_transactions
                             .checked_add(1)
                             .ok_or_else(|| format!("[sqlite t{tid}] retry counter overflow"))?;
+                        drop(writer_guard);
                         thread::sleep(Duration::from_millis(RETRY_SLEEP_MS));
                         continue;
                     }
@@ -5295,6 +5446,7 @@ fn run_rusqlite(
     separate_tables: bool,
     transaction_granularity: TransactionGranularity,
     short_transaction: ShortTransactionShape,
+    stock_writers: StockWriterConfig,
     retry_timeout: Duration,
     wal_autocheckpoint_pages: i64,
     synchronous: SynchronousMode,
@@ -5327,12 +5479,16 @@ fn run_rusqlite(
     let startup_gate = Arc::new((Mutex::new(StartupGateState::default()), Condvar::new()));
     let (startup_tx, startup_rx) = mpsc::channel::<StartupOutcome>();
     let mut handles = Vec::with_capacity(threads);
+    // bd-hu85x: one writer mutex per run, shared by this run's workers only.
+    let writer_lock =
+        (stock_writers.lock == StockWriterLock::AppMutex).then(|| Arc::new(Mutex::new(())));
 
     let worker_startup_started = Instant::now();
     for tid in 0..threads {
         let path = Arc::clone(&path);
         let startup_gate = Arc::clone(&startup_gate);
         let startup_tx = startup_tx.clone();
+        let writer_lock = writer_lock.clone();
         let handle = thread::spawn(move || -> Result<WorkerWork, String> {
             use rusqlite::OpenFlags;
             let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -5405,6 +5561,8 @@ fn run_rusqlite(
                         base,
                         rows_per_thread,
                         short_transaction,
+                        stock_writers.begin,
+                        writer_lock.as_deref(),
                         retry_timeout,
                     )?;
                 arm_cost::note_os_threads();
@@ -5418,12 +5576,28 @@ fn run_rusqlite(
                 });
             }
 
-            conn.execute_batch("BEGIN")
-                .map_err(|error| format!("[sqlite t{tid}] BEGIN failed: {error}"))?;
+            // The INSERT is prepared before the writer lock is taken: a
+            // statement needs no write lock to compile (bd-hu85x).
+            let mut stmt = conn
+                .prepare(&insert_sql)
+                .map_err(|error| format!("[sqlite t{tid}] prepare failed: {error}"))?;
+            // Held from BEGIN through COMMIT (bd-hu85x).
+            let writer_guard = lock_stock_writer(writer_lock.as_deref(), tid)?;
+            let mut retry = 0usize;
+            while let Err(error) = conn.execute_batch(stock_writers.begin.sql()) {
+                if retry >= MAX_RETRIES || !csqlite_error_is_retryable(&error) {
+                    return Err(format!(
+                        "[sqlite t{tid}] {} failed after {retry} retries: {error}",
+                        stock_writers.begin.sql()
+                    ));
+                }
+                retry += 1;
+                retried_operations = retried_operations
+                    .checked_add(1)
+                    .ok_or_else(|| format!("[sqlite t{tid}] retry counter overflow"))?;
+                thread::sleep(Duration::from_millis(RETRY_SLEEP_MS));
+            }
             {
-                let mut stmt = conn
-                    .prepare(&insert_sql)
-                    .map_err(|error| format!("[sqlite t{tid}] prepare failed: {error}"))?;
                 #[allow(clippy::cast_possible_wrap)]
                 for i in 0..rows_per_thread as i64 {
                     let id = base + i;
@@ -5489,6 +5663,7 @@ fn run_rusqlite(
                     }
                 }
             }
+            drop(writer_guard);
 
             arm_cost::note_os_threads();
             Ok(WorkerWork {
@@ -5653,14 +5828,16 @@ fn run(opts: Options) -> Result<(), String> {
         .map(|value| value.get());
 
     eprintln!(
-        "mt-mvcc-bench: rows_per_thread={} rows_per_transaction={} stock_begin={:?} threads={:?} paired_rounds={} bootstrap_reps={} synchronous={} wal_autocheckpoint={} available_parallelism={available_parallelism:?} apples_to_apples={} separate_tables={} transaction_granularity={}",
+        "mt-mvcc-bench: rows_per_thread={} rows_per_transaction={} stock_begin={:?} stock_writer_lock={} stock_writers={} threads={:?} paired_rounds={} bootstrap_reps={} synchronous={} wal_autocheckpoint={} available_parallelism={available_parallelism:?} apples_to_apples={} separate_tables={} transaction_granularity={}",
         opts.rows_per_thread,
         arm_cost::rows_per_transaction(
             opts.transaction_granularity,
             opts.short_transaction,
             opts.rows_per_thread,
         ),
-        opts.short_transaction.stock_begin.sql(),
+        opts.stock_writers.begin.sql(),
+        opts.stock_writers.lock.label(),
+        opts.stock_writers.role(opts.transaction_granularity),
         opts.threads,
         opts.iters,
         CONTRACT_BOOTSTRAP_REPS,
@@ -5686,6 +5863,19 @@ fn run(opts: Options) -> Result<(), String> {
          verifier) ends through Drop, never an awaited close(), so no close-time checkpoint runs; \
          WAL state left after a run is not part of the measurement"
     );
+    if !opts.stock_writers.is_best_for(opts.transaction_granularity) {
+        let best = StockWriterConfig::best_for(opts.transaction_granularity);
+        eprintln!(
+            "mt-mvcc-bench: DIAGNOSTIC STOCK ARM stock_begin={:?} stock_writer_lock={}: not the \
+             best stock configuration measured on bd-hu85x for {} (stock_begin={:?} \
+             stock_writer_lock={}); its F/C ratios are diagnostics, never a claim against stock",
+            opts.stock_writers.begin.sql(),
+            opts.stock_writers.lock.label(),
+            opts.transaction_granularity.label(),
+            best.begin.sql(),
+            best.lock.label(),
+        );
+    }
     if wal_autocheckpoint_overridden {
         eprintln!(
             "mt-mvcc-bench: DIAGNOSTIC OVERRIDE wal_autocheckpoint={wal_autocheckpoint_pages} applied to BOTH \
@@ -5708,6 +5898,7 @@ fn run(opts: Options) -> Result<(), String> {
             retry_timeout,
             opts.retry_timeout_secs.is_some(),
             opts.transaction_granularity,
+            opts.stock_writers,
         )?;
         let configuration = configuration_receipt(
             n,
@@ -5745,6 +5936,7 @@ fn run(opts: Options) -> Result<(), String> {
                     opts.separate_tables,
                     opts.transaction_granularity,
                     opts.short_transaction,
+                    opts.stock_writers,
                     retry_timeout,
                     wal_autocheckpoint_pages,
                     opts.synchronous,
@@ -5757,6 +5949,7 @@ fn run(opts: Options) -> Result<(), String> {
                     opts.separate_tables,
                     opts.transaction_granularity,
                     opts.short_transaction,
+                    opts.stock_writers,
                     retry_timeout,
                     wal_autocheckpoint_pages,
                     opts.synchronous,
@@ -5769,6 +5962,7 @@ fn run(opts: Options) -> Result<(), String> {
                     opts.separate_tables,
                     opts.transaction_granularity,
                     opts.short_transaction,
+                    opts.stock_writers,
                     retry_timeout,
                     wal_autocheckpoint_pages,
                     opts.synchronous,
@@ -6007,9 +6201,12 @@ fn run(opts: Options) -> Result<(), String> {
         );
         human_output!(
             opts.json_stdout,
-            "case={} threads={n} synchronous={} claim_f_over_c ratio_median={:.6} ci95=[{:.6},{:.6}] cv_pct={:.3} mad={:.6} fsqlite_p50_wps={:.3} sqlite_p50_wps={:.3} fsqlite_offered={} fsqlite_attempted={} fsqlite_committed={} fsqlite_retried={} fsqlite_failed={} sqlite_offered={} sqlite_attempted={} sqlite_committed={} sqlite_retried={} sqlite_failed={}",
+            "case={} threads={n} synchronous={} stock_writers={}:{}:{} claim_f_over_c ratio_median={:.6} ci95=[{:.6},{:.6}] cv_pct={:.3} mad={:.6} fsqlite_p50_wps={:.3} sqlite_p50_wps={:.3} fsqlite_offered={} fsqlite_attempted={} fsqlite_committed={} fsqlite_retried={} fsqlite_failed={} sqlite_offered={} sqlite_attempted={} sqlite_committed={} sqlite_retried={} sqlite_failed={}",
             workload_shape(opts.separate_tables),
             opts.synchronous.pragma_value(),
+            opts.stock_writers.role(opts.transaction_granularity),
+            opts.stock_writers.begin.label(),
+            opts.stock_writers.lock.label(),
             contract.claim_ratio_median,
             contract.claim_ratio_ci95_low,
             contract.claim_ratio_ci95_high,
@@ -6527,6 +6724,7 @@ mod tests {
             fsqlite_retry_timeout(1, 1),
             false,
             TransactionGranularity::OneRow,
+            StockWriterConfig::best_for(TransactionGranularity::OneRow),
         )
         .expect("one-row test retry policy must be representable");
         let configuration = configuration_receipt(
@@ -7038,12 +7236,20 @@ mod tests {
 
     #[test]
     fn one_row_retry_policy_reports_engine_specific_retry_truth() {
+        let legacy_stock = StockWriterConfig {
+            begin: StockBegin::Deferred,
+            lock: StockWriterLock::None,
+        };
         let policy = retry_policy_receipt_for_granularity(
             Duration::from_secs(7),
             false,
             TransactionGranularity::OneRow,
+            legacy_stock,
         )
         .expect("one-row retry timeout must fit the report");
+        // bd-hu85x: the receipt names the stock arm's writer discipline.
+        assert_eq!(policy.csqlite_begin, "BEGIN");
+        assert_eq!(policy.csqlite_writer_lock, "none");
         assert_eq!(policy.csqlite_max_operation_retries, 0);
         assert_eq!(policy.csqlite_max_transaction_retries, Some(MAX_RETRIES));
         assert_eq!(policy.shared_worker_retry_timeout_ms, Some(7_000));
@@ -7066,6 +7272,9 @@ mod tests {
         assert_eq!(bulk.shared_worker_retry_timeout_ms, None);
         assert_eq!(bulk.shared_worker_retry_timeout_overridden, None);
         assert_eq!(bulk.csqlite_retry_algorithm, CSQLITE_RETRY_ALGORITHM);
+        assert_eq!(bulk.csqlite_retry_unit, CSQLITE_BULK_RETRY_UNIT);
+        assert_eq!(bulk.csqlite_begin, "BEGIN IMMEDIATE");
+        assert_eq!(bulk.csqlite_writer_lock, "app-mutex");
     }
 
     fn sample_result(elapsed_ms: u64, total_rows: usize, failed_rows: usize) -> RunResult {
@@ -7920,8 +8129,13 @@ mod tests {
             "passed"
         );
 
+        // bd-hu85x: a report from before the stock writer receipt (no
+        // csqlite_begin / csqlite_writer_lock) measured another stock arm and
+        // is never a baseline.
         for field in [
             "csqlite_retry_algorithm",
+            "csqlite_begin",
+            "csqlite_writer_lock",
             "fsqlite_retry_backoff_algorithm",
             "fsqlite_retryable_errors",
         ] {
@@ -8230,6 +8444,7 @@ mod tests {
             fsqlite_retry_timeout(8, DEFAULT_ROWS_PER_THREAD),
             false,
             TransactionGranularity::OneRow,
+            StockWriterConfig::best_for(TransactionGranularity::OneRow),
         )
         .expect("one-row validation policy must be representable");
         let truth = row.truth.as_mut().expect("test row truth");
@@ -8511,6 +8726,7 @@ mod tests {
             true,
             TransactionGranularity::OneRow,
             ShortTransactionShape::default(),
+            StockWriterConfig::best_for(TransactionGranularity::OneRow),
             retry_timeout,
             DEFAULT_WAL_AUTOCHECKPOINT_PAGES,
             SynchronousMode::Normal,
@@ -8544,14 +8760,19 @@ mod tests {
 
     /// bd-acuhw: K-row short transactions on a shared table commit every
     /// row exactly once on both engines, the stock arm opening each with
-    /// BEGIN IMMEDIATE; the work accounting sees K INSERTs per transaction.
+    /// BEGIN IMMEDIATE under the in-process writer mutex (bd-hu85x's one-row
+    /// diagnostic, so the mutex path of one-row mode runs); the work
+    /// accounting sees K INSERTs per transaction.
     #[test]
     fn short_transactions_commit_exact_shared_table_state_on_both_engines() {
         let threads = 3;
         let rows_per_thread = 12;
         let shape = ShortTransactionShape {
             rows_per_transaction: 4,
-            stock_begin: StockBegin::Immediate,
+        };
+        let stock_writers = StockWriterConfig {
+            begin: StockBegin::Immediate,
+            lock: StockWriterLock::AppMutex,
         };
         let retry_timeout = fsqlite_retry_timeout(threads, rows_per_thread);
         let sqlite = run_rusqlite(
@@ -8560,6 +8781,7 @@ mod tests {
             false,
             TransactionGranularity::OneRow,
             shape,
+            stock_writers,
             retry_timeout,
             DEFAULT_WAL_AUTOCHECKPOINT_PAGES,
             SynchronousMode::Full,
@@ -8596,14 +8818,12 @@ mod tests {
             "--one-row-per-transaction",
             "--rows-per-thread=12",
             "--rows-per-transaction=4",
-            "--stock-begin=immediate",
         ])
         .expect("a dividing short-transaction shape parses");
         assert_eq!(
             parsed.short_transaction,
             ShortTransactionShape {
                 rows_per_transaction: 4,
-                stock_begin: StockBegin::Immediate,
             }
         );
         assert_eq!(
@@ -8614,16 +8834,142 @@ mod tests {
         );
         for bad in [
             vec!["--rows-per-thread=12", "--rows-per-transaction=4"],
-            vec!["--stock-begin=immediate"],
             vec![
                 "--one-row-per-transaction",
                 "--rows-per-thread=10",
                 "--rows-per-transaction=4",
             ],
             vec!["--one-row-per-transaction", "--rows-per-transaction=0"],
+        ] {
+            assert!(parse_args_from(bad.clone()).is_err(), "{bad:?}");
+        }
+    }
+
+    /// bd-hu85x: the stock arm defaults to the best measured configuration
+    /// for the transaction shape: BEGIN IMMEDIATE under the in-process writer
+    /// mutex in bulk mode, BEGIN IMMEDIATE with the busy handler alone in
+    /// one-row mode. One overridden part makes the run a labeled diagnostic
+    /// (the negative case: bulk mode's best is a diagnostic in one-row mode
+    /// and back), the pre-bd-hu85x arm parses only as a diagnostic, and
+    /// unknown values are refused.
+    #[test]
+    fn stock_writer_flags_default_to_the_best_configuration_for_the_shape() {
+        let bulk = parse_args_from(std::iter::empty::<&str>()).expect("bulk defaults parse");
+        assert_eq!(
+            bulk.stock_writers,
+            StockWriterConfig {
+                begin: StockBegin::Immediate,
+                lock: StockWriterLock::AppMutex,
+            }
+        );
+        assert_eq!(
+            bulk.stock_writers.role(TransactionGranularity::Bulk),
+            "best-default"
+        );
+        let one_row =
+            parse_args_from(["--one-row-per-transaction"]).expect("one-row defaults parse");
+        assert_eq!(
+            one_row.stock_writers,
+            StockWriterConfig {
+                begin: StockBegin::Immediate,
+                lock: StockWriterLock::None,
+            }
+        );
+        assert_eq!(
+            one_row.stock_writers.role(TransactionGranularity::OneRow),
+            "best-default"
+        );
+        assert_eq!(
+            bulk.stock_writers.role(TransactionGranularity::OneRow),
+            "diagnostic"
+        );
+        assert_eq!(
+            one_row.stock_writers.role(TransactionGranularity::Bulk),
+            "diagnostic"
+        );
+        let one_row_mutex =
+            parse_args_from(["--one-row-per-transaction", "--stock-writer-lock=app-mutex"])
+                .expect("the one-row writer-mutex diagnostic parses");
+        assert_eq!(one_row_mutex.stock_writers.begin, StockBegin::Immediate);
+        assert_eq!(
+            one_row_mutex
+                .stock_writers
+                .role(TransactionGranularity::OneRow),
+            "diagnostic"
+        );
+        let legacy = parse_args_from(["--stock-begin=deferred", "--stock-writer-lock=none"])
+            .expect("the pre-bd-hu85x stock arm parses in bulk mode");
+        assert_eq!(
+            legacy.stock_writers,
+            StockWriterConfig {
+                begin: StockBegin::Deferred,
+                lock: StockWriterLock::None,
+            }
+        );
+        assert_eq!(
+            legacy.stock_writers.role(TransactionGranularity::Bulk),
+            "diagnostic"
+        );
+        for bad in [
+            vec!["--stock-begin=exclusive"],
+            vec!["--stock-writer-lock=spin"],
             vec!["--one-row-per-transaction", "--stock-begin=exclusive"],
         ] {
             assert!(parse_args_from(bad.clone()).is_err(), "{bad:?}");
+        }
+    }
+
+    /// bd-hu85x: every stock writer discipline commits the exact bulk state on
+    /// a shared table. The negative case a broken writer mutex would fail is
+    /// the row count and integrity check under 4 contending writers; a
+    /// diagnostic configuration's receipt never validates as the default's.
+    #[test]
+    fn every_stock_writer_configuration_commits_exact_bulk_state() {
+        let threads = 4;
+        let rows_per_thread = 25;
+        let retry_timeout = fsqlite_retry_timeout(threads, rows_per_thread);
+        for stock_writers in [
+            StockWriterConfig::best_for(TransactionGranularity::Bulk),
+            StockWriterConfig::best_for(TransactionGranularity::OneRow),
+            StockWriterConfig {
+                begin: StockBegin::Deferred,
+                lock: StockWriterLock::None,
+            },
+        ] {
+            let result = run_rusqlite(
+                threads,
+                rows_per_thread,
+                false,
+                TransactionGranularity::Bulk,
+                ShortTransactionShape::default(),
+                stock_writers,
+                retry_timeout,
+                DEFAULT_WAL_AUTOCHECKPOINT_PAGES,
+                SynchronousMode::Normal,
+            )
+            .expect("C SQLite bulk workload must complete");
+            assert!(result.correctness_valid(), "{stock_writers:?}: {result:#?}");
+            assert_eq!(
+                result.committed_state.observed_rows, 100,
+                "{stock_writers:?}"
+            );
+            assert_eq!(
+                result.committed_state.integrity_check,
+                ["ok"],
+                "{stock_writers:?}"
+            );
+            let receipt = retry_policy_receipt_for_granularity(
+                retry_timeout,
+                false,
+                TransactionGranularity::Bulk,
+                stock_writers,
+            )
+            .expect("bulk receipt");
+            assert_eq!(
+                receipt == default_retry_policy(threads, rows_per_thread),
+                stock_writers.is_best_for(TransactionGranularity::Bulk),
+                "{stock_writers:?}"
+            );
         }
     }
 
