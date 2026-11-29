@@ -127,7 +127,8 @@ schedule, where retrying at once cost throughput at 8 writers on one shared
 table. The bulk schedule before 2026-11-29 slept 1-5 ms after every conflict,
 with a jitter fixed per thread id (thread 0 always slept 4 ms).
 `bench_concurrent_writers` still backs off 0.1-1.1 ms after a FrankenSQLite
-conflict; its rows are smoke only.
+conflict; its rows are smoke only. (Report schema v9, bd-ztu7j, changed only
+the other sections: their per-sample setup left the timed window.)
 
 **Matched durability is an invariant, not a detail.** `synchronous` is a
 *per-connection* pragma — the setup connection's setting does NOT carry to the

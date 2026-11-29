@@ -147,7 +147,10 @@ const FSQLITE_CONCURRENT_WRITER_DISCIPLINE: &str =
 // v8 (bd-k3bvv): each concurrent sample receipt names its engine's writer
 // discipline; v7 concurrent-writer rows used the busy-handler stock arm and
 // are not comparable with v8 rows.
-const JSON_REPORT_SCHEMA_V8: &str = "fsqlite-e2e.comprehensive-bench-report.v8";
+// v9 (bd-ztu7j): the INSERT, mixed-OLTP and single-thread baseline rows time
+// only their workload (database, PRAGMAs, schema and seed rows are built
+// untimed); their v8 timings included that setup and are not comparable.
+const JSON_REPORT_SCHEMA_V9: &str = "fsqlite-e2e.comprehensive-bench-report.v9";
 const BENCHMARK_PROVENANCE_SCHEMA_V4: &str = "fsqlite-e2e.benchmark-provenance.v4";
 const CI_REGRESSION_GATE_SCHEMA_V2: &str = "fsqlite-e2e.comprehensive-bench-ci-regression-gate.v2";
 const CI_REGRESSION_GATE_BEAD_ID: &str = "bd-m4tju";
@@ -4651,7 +4654,7 @@ fn build_json_report(
         .collect();
 
     JsonBenchmarkReport {
-        schema_version: JSON_REPORT_SCHEMA_V8.to_owned(),
+        schema_version: JSON_REPORT_SCHEMA_V9.to_owned(),
         generated_at_utc: chrono_stamp(),
         total_elapsed_ms: u64::try_from(total_elapsed.as_millis()).unwrap_or(u64::MAX),
         config,
@@ -4667,7 +4670,7 @@ fn build_json_report(
 fn benchmark_json_schema() -> serde_json::Value {
     serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "$id": "https://frankensqlite.dev/schemas/fsqlite-e2e/comprehensive-bench-report.v8.json",
+        "$id": "https://frankensqlite.dev/schemas/fsqlite-e2e/comprehensive-bench-report.v9.json",
         "title": "FrankenSQLite comprehensive benchmark JSON report",
         "type": "object",
         "additionalProperties": false,
@@ -4684,7 +4687,7 @@ fn benchmark_json_schema() -> serde_json::Value {
         ],
         "properties": {
             "schema_version": {
-                "const": JSON_REPORT_SCHEMA_V8
+                "const": JSON_REPORT_SCHEMA_V9
             },
             "generated_at_utc": {
                 "type": "string"
@@ -10869,7 +10872,7 @@ mod tests {
             sample_provenance(),
         );
 
-        assert_eq!(json.schema_version, JSON_REPORT_SCHEMA_V8);
+        assert_eq!(json.schema_version, JSON_REPORT_SCHEMA_V9);
         assert_eq!(json.environment.git_head_unix_ts, Some(1_700_000_000));
         assert_eq!(json.environment.git_dirty, Some(false));
         assert_eq!(
@@ -11125,7 +11128,7 @@ mod tests {
 
         let written = std::fs::read_to_string(report_path).expect("JSON report should be written");
         assert!(
-            written.contains(JSON_REPORT_SCHEMA_V8),
+            written.contains(JSON_REPORT_SCHEMA_V9),
             "written JSON should include the benchmark schema version"
         );
     }
@@ -11276,7 +11279,7 @@ mod tests {
 
         assert_eq!(
             schema["properties"]["schema_version"]["const"],
-            JSON_REPORT_SCHEMA_V8
+            JSON_REPORT_SCHEMA_V9
         );
         assert_eq!(
             schema["properties"]["ci_regression_gate"]["properties"]["bead_id"]["const"],
