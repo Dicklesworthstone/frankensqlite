@@ -564,6 +564,28 @@ pub trait WalBackend: Send + Sync {
         None
     }
 
+    /// The pinned read snapshot and its complete page index: for each page
+    /// the snapshot finds in the WAL, its latest frame (bd-ci4kt). A page
+    /// that is not a key is one [`Self::read_page_pinned`] answers as no
+    /// frame, so a transaction that captures this at BEGIN, together with
+    /// that same snapshot, reads such a page from the database file without
+    /// asking the backend (or taking its lock) again.
+    ///
+    /// The snapshot must equal [`Self::pinned_read_snapshot`], and the index
+    /// must never change for it (publication replaces it copy-on-write).
+    /// `None`, the default, for a backend that pins no snapshot, whose page
+    /// index is partial, or that refuses pinned reads (a pending checkpoint
+    /// reset): every page is then looked up.
+    #[must_use]
+    fn pinned_snapshot_page_index(
+        &self,
+    ) -> Option<(
+        WalPublicationSnapshot,
+        Arc<crate::snapshot_reader::WalPageIndex>,
+    )> {
+        None
+    }
+
     /// Return an authorized logical horizon for the currently pinned reader
     /// snapshot, if the backend can prove one.
     ///

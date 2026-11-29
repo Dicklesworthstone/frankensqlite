@@ -2895,6 +2895,25 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
         })
     }
 
+    /// bd-ci4kt: the pinned snapshot's shared page index (as in
+    /// `pinned_snapshot_frames`, without the WAL file). A page it lacks is
+    /// one `pinned_page_read` answers as no frame. Declined where that
+    /// answer needs more than the index: a pending checkpoint reset (every
+    /// pinned read is refused) or a partial index (a miss is scanned for).
+    fn pinned_snapshot_page_index(&self) -> Option<(WalPublicationSnapshot, Arc<WalPageIndex>)> {
+        if self.pending_checkpoint_reset.is_some() {
+            return None;
+        }
+        let snapshot = self.read_snapshot.as_ref()?;
+        if snapshot.index_is_partial {
+            return None;
+        }
+        Some((
+            wal_publication_snapshot_from_published(snapshot),
+            Arc::clone(&snapshot.page_index),
+        ))
+    }
+
     fn refresh_published_snapshot<'a>(
         &'a mut self,
         cx: &'a Cx,
@@ -7462,6 +7481,10 @@ where
 
     fn pinned_snapshot_frames(&self) -> Option<fsqlite_pager::WalSnapshotFrames> {
         WalBackend::pinned_snapshot_frames(&self.inner)
+    }
+
+    fn pinned_snapshot_page_index(&self) -> Option<(WalPublicationSnapshot, Arc<WalPageIndex>)> {
+        WalBackend::pinned_snapshot_page_index(&self.inner)
     }
 
     fn pinned_logical_read_snapshot<'a>(

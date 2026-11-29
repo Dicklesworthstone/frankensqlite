@@ -6464,12 +6464,21 @@ async fn with_wal_backend_read<T>(
     f(guard.as_ref(), cx).await
 }
 
+/// The WAL view a transaction captures at BEGIN: its conflict snapshot and,
+/// when that snapshot is the backend's pinned one with a complete page index,
+/// the index itself (bd-ci4kt, see
+/// [`traits::WalBackend::pinned_snapshot_page_index`]).
+struct WalBeginSnapshot {
+    conflict_snapshot: Option<traits::WalPublicationSnapshot>,
+    page_index: Option<Arc<crate::snapshot_reader::WalPageIndex>>,
+}
+
 async fn capture_wal_conflict_snapshot_at_begin(
     wal_backend: &SharedWalBackend,
     cx: &Cx,
     snapshot_initialized: bool,
     other_transactions_active: bool,
-) -> Result<Option<traits::WalPublicationSnapshot>> {
+) -> Result<WalBeginSnapshot> {
     // bd-dk9ra reconciliation of two contracts def2ed8c5 collapsed into one
     // active-count test: (A) every pager begin drives wal.begin_transaction —
     // a parked WAL begin must be reachable and cancellable with exact
@@ -6490,9 +6499,24 @@ async fn capture_wal_conflict_snapshot_at_begin(
     }
     with_wal_backend_read(wal_backend, cx, |wal, _| {
         Box::pin(async move {
-            Ok(wal
-                .pinned_read_snapshot()
-                .or_else(|| wal.published_snapshot()))
+            let pinned = wal.pinned_read_snapshot();
+            // Taken under the same guard as the snapshot, and kept only when
+            // it belongs to exactly that snapshot. The transaction reads
+            // through this pin until it ends: a WAL-mode commit is never
+            // retained, a begin with another transaction active keeps an
+            // existing pin, and no checkpoint or recovery runs while one is
+            // active. So the index answers each of its page misses as the
+            // pinned lookup would, and a page committed after this point is
+            // outside the snapshot either way.
+            let page_index = pinned.and_then(|pinned| {
+                wal.pinned_snapshot_page_index()
+                    .filter(|(publication, _)| *publication == pinned)
+                    .map(|(_, page_index)| page_index)
+            });
+            Ok(WalBeginSnapshot {
+                conflict_snapshot: pinned.or_else(|| wal.published_snapshot()),
+                page_index,
+            })
         })
     })
     .await
@@ -18483,7 +18507,10 @@ where
                 if eager_writer && inner.writer_active {
                     return Err(FrankenError::Busy);
                 }
-                let wal_conflict_snapshot = if inner.journal_mode == JournalMode::Wal {
+                let WalBeginSnapshot {
+                    conflict_snapshot: wal_conflict_snapshot,
+                    page_index: wal_snapshot_page_index,
+                } = if inner.journal_mode == JournalMode::Wal {
                     capture_wal_conflict_snapshot_at_begin(
                         &self.wal_backend,
                         cx,
@@ -18492,7 +18519,10 @@ where
                     )
                     .await?
                 } else {
-                    None
+                    WalBeginSnapshot {
+                        conflict_snapshot: None,
+                        page_index: None,
+                    }
                 };
                 let active_transactions_after_begin =
                     inner.active_transactions.checked_add(1).ok_or_else(|| {
@@ -18557,6 +18587,7 @@ where
                     whole_image_replace: false,
                     whole_image_reserved_per_page: None,
                     wal_conflict_snapshot,
+                    wal_snapshot_page_index,
                     published_visible_commit_seq: Cell::new(bound_visible_commit_seq),
                     published_db_size: Cell::new(bound_db_size),
                     write_set: PagePageMap::default(),
@@ -18729,7 +18760,10 @@ where
                 admission.mark_writer_baton_owned();
             }
 
-            let wal_conflict_snapshot = if inner.journal_mode == JournalMode::Wal {
+            let WalBeginSnapshot {
+                conflict_snapshot: wal_conflict_snapshot,
+                page_index: wal_snapshot_page_index,
+            } = if inner.journal_mode == JournalMode::Wal {
                 capture_wal_conflict_snapshot_at_begin(
                     &self.wal_backend,
                     cx,
@@ -18738,7 +18772,10 @@ where
                 )
                 .await?
             } else {
-                None
+                WalBeginSnapshot {
+                    conflict_snapshot: None,
+                    page_index: None,
+                }
             };
 
             // GH#399: publish the pinned WAL horizon to the cross-process
@@ -18823,6 +18860,7 @@ where
                 whole_image_replace: false,
                 whole_image_reserved_per_page: None,
                 wal_conflict_snapshot,
+                wal_snapshot_page_index,
                 published_visible_commit_seq: Cell::new(bound_visible_commit_seq),
                 published_db_size: Cell::new(bound_db_size),
                 write_set: PagePageMap::default(),
@@ -26591,6 +26629,11 @@ where
     /// The backend's shared pinned snapshot can be replaced when a sibling
     /// transaction begins, so commit-time FCW validation must not reread it.
     wal_conflict_snapshot: Option<traits::WalPublicationSnapshot>,
+    /// bd-ci4kt: the complete page index of the WAL snapshot this transaction
+    /// pinned at BEGIN (`None` when it pinned none, or the index is partial).
+    /// A page-cache miss on a page it lacks is a pinned-lookup miss, read from
+    /// the database file without asking the WAL backend.
+    wal_snapshot_page_index: Option<Arc<crate::snapshot_reader::WalPageIndex>>,
     /// Visible commit sequence at snapshot capture. This remains fixed during
     /// reads; transaction-owned commit paths may advance it after publishing
     /// their own writes.
@@ -33035,7 +33078,18 @@ where
             }
 
             // WAL mode fast path: try shared-lock read first (bd-db300.3.8.7).
-            let pinned_wal_miss = if self.journal_mode == JournalMode::Wal {
+            let pinned_wal_miss = if self.journal_mode != JournalMode::Wal {
+                false
+            } else if self
+                .wal_snapshot_page_index
+                .as_ref()
+                .is_some_and(|page_index| !page_index.contains_key(&page_no.get()))
+            {
+                // bd-ci4kt: the pinned snapshot holds no frame of this page,
+                // as its own index says; the lookup would take the backend's
+                // lock to give that same answer.
+                true
+            } else {
                 let lookup = lookup_page_in_wal_backend(&self.wal_backend, cx, page_no).await?;
                 if let Some(image) = lookup.data {
                     if dk9ra_trace_enabled()
@@ -33056,8 +33110,6 @@ where
                     return Ok(page);
                 }
                 lookup.pinned
-            } else {
-                false
             };
 
             let inner = self
@@ -76772,6 +76824,205 @@ mod tests {
                 0,
                 "pinned reads never take the write-lock fallback"
             );
+        });
+    }
+
+    /// bd-ci4kt: a transaction that pinned a snapshot with a complete page
+    /// index reads a page the index lacks from the file without a WAL lookup,
+    /// and still reads a page the index holds from the WAL. An index offered
+    /// for any other publication than the pinned snapshot is ignored.
+    #[test]
+    fn test_get_page_skips_the_wal_lookup_only_for_pages_the_pinned_index_lacks() {
+        asupersync::test_utils::run_test(|| async {
+            use crate::snapshot_reader::WalPageIndex;
+            use crate::traits::{WalBackend, WalPublicationSnapshot};
+
+            /// Pins `snapshot`, whose WAL holds one page (`wal_page`), offers
+            /// that page index as belonging to `index_publication`, and counts
+            /// every lookup, pinned or not.
+            struct IndexedOnePageWal {
+                wal_page: u32,
+                image: Vec<u8>,
+                snapshot: WalPublicationSnapshot,
+                index_publication: WalPublicationSnapshot,
+                pinned_calls: Arc<Mutex<usize>>,
+                fallback_calls: Arc<Mutex<usize>>,
+            }
+
+            impl WalBackend for IndexedOnePageWal {
+                fn begin_transaction<'a>(&'a mut self, _cx: &'a Cx) -> WalFuture<'a, ()> {
+                    Box::pin(async { Ok(()) })
+                }
+
+                fn pinned_read_snapshot(&self) -> Option<WalPublicationSnapshot> {
+                    Some(self.snapshot)
+                }
+
+                fn pinned_snapshot_page_index(
+                    &self,
+                ) -> Option<(WalPublicationSnapshot, Arc<WalPageIndex>)> {
+                    let mut page_index = WalPageIndex::default();
+                    page_index.insert(self.wal_page, 0);
+                    Some((self.index_publication, Arc::new(page_index)))
+                }
+
+                fn append_frame<'a>(
+                    &'a mut self,
+                    _cx: &'a Cx,
+                    _page_number: u32,
+                    _page_data: &'a [u8],
+                    _db_size_if_commit: u32,
+                ) -> WalFuture<'a, ()> {
+                    Box::pin(async { Ok(()) })
+                }
+
+                fn read_page<'a>(
+                    &'a mut self,
+                    _cx: &'a Cx,
+                    page_number: u32,
+                ) -> WalFuture<'a, Option<Vec<u8>>> {
+                    Box::pin(async move {
+                        *self.fallback_calls.lock().unwrap() += 1;
+                        Ok((page_number == self.wal_page).then(|| self.image.clone()))
+                    })
+                }
+
+                fn read_page_pinned<'a>(
+                    &'a self,
+                    _cx: &'a Cx,
+                    page_number: u32,
+                ) -> WalFuture<'a, Option<WalPageImage>> {
+                    Box::pin(async move {
+                        *self.pinned_calls.lock().unwrap() += 1;
+                        Ok((page_number == self.wal_page)
+                            .then(|| WalPageImage::Owned(self.image.clone())))
+                    })
+                }
+
+                fn supports_pinned_reads(&self) -> bool {
+                    true
+                }
+
+                fn sync(&mut self, _cx: &Cx) -> fsqlite_error::Result<()> {
+                    Ok(())
+                }
+
+                fn frame_count(&self) -> usize {
+                    0
+                }
+
+                fn checkpoint<'a>(
+                    &'a mut self,
+                    _cx: &'a Cx,
+                    mode: crate::traits::CheckpointMode,
+                    _writer: &'a mut dyn crate::traits::CheckpointPageWriter,
+                    _backfilled_frames: u32,
+                    _oldest_reader_frame: Option<u32>,
+                ) -> WalFuture<'a, crate::traits::CheckpointResult> {
+                    Box::pin(async move {
+                        Ok(crate::traits::CheckpointResult {
+                            total_frames: 0,
+                            frames_backfilled: 0,
+                            completed: true,
+                            wal_was_reset: false,
+                            requested_mode: mode,
+                            effective_mode: mode,
+                        })
+                    })
+                }
+            }
+
+            let snapshot = WalPublicationSnapshot {
+                publication_seq: 1,
+                generation: fsqlite_wal::WalGenerationIdentity {
+                    checkpoint_seq: 0,
+                    salts: fsqlite_wal::checksum::WalSalts {
+                        salt1: 0x0C14_0C14,
+                        salt2: 0x4B70_4B70,
+                    },
+                },
+                last_commit_frame: Some(0),
+                commit_count: 1,
+                latest_frame_entries: 1,
+                index_is_partial: false,
+            };
+            let other_publication = WalPublicationSnapshot {
+                publication_seq: 2,
+                ..snapshot
+            };
+            for (case, index_publication) in [("own", snapshot), ("other", other_publication)] {
+                let vfs = MemoryVfs::new();
+                let path = PathBuf::from(format!("/pinned_index_{case}.db"));
+                let cx = Cx::new();
+                let page_size = PageSize::DEFAULT.as_usize();
+                // As in the test above: two pages in the file, written by a
+                // pager that is then dropped, so the reader holds neither.
+                let (file_page, wal_page) = {
+                    let writer = SimplePager::open(vfs.clone(), &path, PageSize::DEFAULT)
+                        .await
+                        .unwrap();
+                    let mut txn = writer.begin(&cx, TransactionMode::Immediate).await.unwrap();
+                    let file_page = txn.allocate_page(&cx).await.unwrap();
+                    txn.write_page(&cx, file_page, &vec![0x11; page_size])
+                        .await
+                        .unwrap();
+                    let wal_page = txn.allocate_page(&cx).await.unwrap();
+                    txn.write_page(&cx, wal_page, &vec![0x22; page_size])
+                        .await
+                        .unwrap();
+                    txn.commit(&cx).await.unwrap();
+                    (file_page, wal_page)
+                };
+                let pager = SimplePager::open(vfs, &path, PageSize::DEFAULT)
+                    .await
+                    .unwrap();
+                let pinned_calls = Arc::new(Mutex::new(0_usize));
+                let fallback_calls = Arc::new(Mutex::new(0_usize));
+                pager
+                    .set_wal_backend(Box::new(IndexedOnePageWal {
+                        wal_page: wal_page.get(),
+                        image: vec![0x33; page_size],
+                        snapshot,
+                        index_publication,
+                        pinned_calls: Arc::clone(&pinned_calls),
+                        fallback_calls: Arc::clone(&fallback_calls),
+                    }))
+                    .unwrap();
+                pager.set_journal_mode(&cx, JournalMode::Wal).await.unwrap();
+                pager.cache.clear();
+
+                let reader = pager.begin(&cx, TransactionMode::ReadOnly).await.unwrap();
+                let before = *pinned_calls.lock().unwrap();
+                let page = reader.get_page(&cx, file_page).await.unwrap();
+                assert_eq!(
+                    page.as_ref(),
+                    vec![0x11; page_size].as_slice(),
+                    "case={case}: a page the snapshot's WAL lacks comes from the file"
+                );
+                let expected_lookups = usize::from(case == "other");
+                assert_eq!(
+                    *pinned_calls.lock().unwrap() - before,
+                    expected_lookups,
+                    "case={case}: the pinned index answers a page it lacks without a lookup; \
+                     an index of another publication is never used"
+                );
+
+                // The naive skip (read every miss from the file) fails here:
+                // the file's image of this page is older than the WAL's.
+                let before = *pinned_calls.lock().unwrap();
+                let page = reader.get_page(&cx, wal_page).await.unwrap();
+                assert_eq!(
+                    page.as_ref(),
+                    vec![0x33; page_size].as_slice(),
+                    "case={case}: a page the pinned index holds is read from the WAL"
+                );
+                assert_eq!(*pinned_calls.lock().unwrap() - before, 1, "case={case}");
+                assert_eq!(
+                    *fallback_calls.lock().unwrap(),
+                    0,
+                    "case={case}: pinned reads never take the write-lock fallback"
+                );
+            }
         });
     }
 
