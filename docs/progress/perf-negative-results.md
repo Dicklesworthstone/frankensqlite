@@ -94,6 +94,100 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-11-29 - HARNESS (fairness, not a lever): mt-mvcc-bench's FrankenSQLite arm retries a failed bulk transaction at once; its retry schedule is chosen per shape by measurement, as bd-hu85x chose stock's (bd-emim5)
+
+- Target: mt-mvcc-bench's fsqlite arm, the wait between retries of a transaction that failed with a transient error.
+  Touched: `crates/fsqlite-e2e/src/bin/mt_mvcc_bench.rs` (`FsqliteRetryPolicy` legacy | immediate | exp-50us,
+  `--fsqlite-retry`, per-shape default, `DIAGNOSTIC FSQLITE RETRY`, claim line `fsqlite_retry=<role>:<schedule>`,
+  retry receipt `fsqlite_retry_policy` / `fsqlite_retry_sleep_base_us` / `fsqlite_retry_sleep_cap_us` and one
+  algorithm identity per schedule), the e2e README and `docs/bench-methodology-concurrent-writers.md`.
+- Before: 1 ms doubling every 8 attempts (cap 25 ms) plus (7 * tid + 3 * attempt) mod 5 ms, so thread 0's first retry
+  always slept 4 ms. r2 (bd-emim5, 2026-11-29 07:45Z) ranked it 47% of the 2-writer bulk shared-table gap: the loser's
+  page-lock wait had already waited for the winner's commit, so the sleep followed a conflict that was over.
+- Evidence: one ELF b354e1509b3e9a7e (hz3), three schedules, 2/4/8 writers, bulk and one-row, separate and shared
+  tables, 5 invocations each, order rotated. thinkstation1, governor performance. Stock SQLite 3.54.1 (bundled) live
+  at its bd-hu85x best default. Writes/s are standing numbers only (time is VOID as a verdict). Data:
+  scratchpad `ct3/cells/cells.tsv`; the table is on bd-emim5 (2026-11-29 ~10:15Z).
+  - Bulk: `immediate` is the best median at every count on both layouts; nothing beats it outside the rep ranges.
+    Separate tables 240k/322k/303k -> 486k/501k/360k writes/s (2.03x/1.56x/1.19x, all outside the ranges). Shared table
+    447k/300k/227k -> 629k/334k/300k (1.41x/1.11x/1.32x). F/C 0.129-0.236 -> 0.171-0.353.
+  - One-row: legacy stays. Nothing beat it outside the ranges, and `immediate` lost at 8 writers shared (6.47-7.03k
+    against 7.06-7.85k writes/s), retrying 7x as often.
+  - `exp-50us` (25-50 us, doubling) was below `immediate` in every bulk cell and below legacy at 8 writers separate.
+  - At 10,000 rows per writer, L and I are within each other's ranges in all six bulk cells (scratchpad `ct3/big`).
+  - The stock arm's numbers matched across all three schedules' invocations (the control). fsqlite still loses every
+    2/4/8-writer cell to stock (largest F/C 0.353).
+- REJECTED as defaults (kept as labeled diagnostics): `exp-50us` for every shape; `immediate` for one-row
+  transactions. Retry condition for one-row `immediate`: a one-row engine path that no longer fails a whole
+  transaction on the shared right-edge leaf (fewer than 2x the legacy schedule's retries at 8 writers).
+- Lead (not attributed): any sleep before a bulk retry, even 25-50 us, costs more than the sleep; this matches r2's
+  unattributed "+1.2 ms on a retry after a 4 ms sleep". Candidates are CPU idle-state exit and cache refill.
+- Commit: 6fdf4d990 (bench, README, methodology doc) on main and master 2026-11-29.
+- Retry condition: none for the old bulk schedule. Bulk reports before this commit used a 1-5 ms sleep after every
+  conflict; they are not history-comparable (their retry receipt lacks the new fields).
+
+## 2026-11-29 - HARNESS (fairness, not a lever): realdb-e2e's stock arm defaults to BEGIN IMMEDIATE under a writer mutex with busy_timeout=5000; it ran with the busy handler off and slept 2-250 ms after every SQLITE_BUSY (bd-5p6y2)
+
+- Target: `realdb-e2e`'s C SQLite executor (`crates/fsqlite-e2e/src/sqlite_executor.rs`), used by `realdb-e2e run
+  --engine sqlite3`, the bench matrix and evidence-pack. Touched: `sqlite_executor.rs` (`SqliteBeginMode`,
+  `SqliteWriterLock`, `SqliteWriterDiscipline::{BEST, LEGACY_INSTRUMENTED}`, `busy_timeout_ms`, one writer mutex per
+  run around writing batches, a `stock_writers=` receipt in every stock report's `correctness.notes`), `realdb_e2e.rs`
+  (`--stock-begin`, `--stock-writer-lock`, `--stock-busy-timeout-ms`, `DIAGNOSTIC STOCK ARM`), `lib.rs` (the harness
+  settings keep the instrumented discipline), `tests/bd_1r0ha_3_concurrent_writer_e2e.rs`, and a dated correction in
+  `docs/planning/STATE_OF_THE_CODEBASE_AND_NEXT_STEPS.md`.
+- Before: deferred `BEGIN` (rusqlite's default), `PRAGMA busy_timeout=0`, and the executor's own 1 ms << attempt
+  backoff (2, 4, 8 ... 250 ms) before re-running the batch. In hot_page_contention every worker updates the same 10
+  rows, so stock slept through most of a c8 run. The STATE_OF_THE_CODEBASE c8 "near parity / 1.40x / outright MVCC
+  win" rows (2026-03-13 matrix) rest on that arm.
+- Evidence: realdb-e2e release-perf 8984af9f7241befb (hz3), `run --concurrency 1,4,8 --repeat 5`, 3 invocations per arm,
+  order rotated, three stand-in fixtures, stock SQLite 3.54.1 (bundled) live in every rotation. The stand-ins are the
+  frankensqlite, frankentui and frankensearch projects' beads databases of 2026-03-09 (sha 6ffafcc6, c0ff9da1,
+  04de3b4f); the canonical goldens are not on this host. Arms: L = the arm before; D = BEGIN IMMEDIATE +
+  busy_timeout=5000; M = D under one in-process writer mutex; F = fsqlite MVCC, unchanged. thinkstation1, governor
+  performance; ops/s are standing numbers only (time is VOID as a verdict). Data: scratchpad `ct3/rd`, `ct3/rd_ci` and
+  `ct3/rd_mrw`.
+  - hot_page_contention, M best at every c4 and c8 cell: stock at c8 1.0-1.5k (L) and 4.1k (D) against 24-28k (M)
+    ops/s. fsqlite is 0.62-0.74x M at c4 and 0.06-0.11x at c8; against L it read 1.98-2.04x and 1.01-2.70x.
+  - commutative_inserts_disjoint_keys: M best at c4 and c8; fsqlite 0.64-0.74x M at c4 and 0.10-0.22x at c8.
+  - mixed_read_write: M best at c4 and c8; fsqlite 1.10-1.27x M at c4 and 0.10-0.14x at c8.
+  - c1: L, D and M overlap in every cell. M has the best median in 20 of the 27 cells, and nothing beats it outside the
+    run ranges.
+- Unfixed, a finding for the coordinator: the c1 rows are not like for like. Stock's c1 timing includes opening its
+  worker connection inside the timed window; fsqlite's c1 path runs sequentially without one. fsqlite reads 7.6-9.4x
+  stock at c1 on hot_page_contention and 29-36x on mixed_read_write.
+- Commit: 97ab09077 on main and master 2026-11-29.
+- Retry condition: none for the old stock arm. Realdb-e2e stock reports before this commit carry no `stock_writers=`
+  note and measured a handicapped incumbent at c4 and c8.
+
+## 2026-11-29 - HARNESS (measurement, not a lever): comprehensive-bench times only each section's workload; every file-backed run removes all its files (bd-ztu7j, bd-jon6m)
+
+- Target: comprehensive-bench's timed windows (every measurement call site audited, both arms) and its temp files.
+  Touched: `crates/fsqlite-e2e/src/bin/comprehensive_bench.rs` (`measure_paired_with_setup`, `measure` with setup, the
+  staged ABBA loop behind `measure_paired_with_teardown`, the INSERT / mixed-OLTP / single-thread-baseline sections,
+  `RunScratchDir` for the concurrent samples and the bridge control, report schema v8 -> v9),
+  `crates/fsqlite-e2e/src/run_workspace.rs` (`RunScratchDir` with its abort-time panic cleanup, moved from
+  mt-mvcc-bench), `crates/fsqlite-e2e/src/bin/mt_mvcc_bench.rs` (uses the library type), and the methodology doc.
+- Before:
+  - The INSERT sections and mixed OLTP built a fresh in-memory database inside every timed sample on both arms: open,
+    PRAGMAs, schema, plus 5,000 seed rows for mixed OLTP. FrankenSQLite also ran 1-3 extra PRAGMAs.
+  - The stock-only single-thread baseline timed file creation, WAL creation, close (checkpoint and -wal removal) and
+    unlink.
+  - FrankenSQLite's -wal, -shm and other sidecars leaked next to every NamedTempFile database: the concurrent samples
+    and the bridge control.
+- Evidence: parent 4d011fde9bedb771 vs step 7b7ebedff9c99654 (one rch job, hz3), P S alternated, 3 rounds, `--quick`,
+  filters insert / oltp / concurrent. thinkstation1, governor performance; stock SQLite 3.54.1 (bundled) live in every
+  run. Standing numbers only (time is VOID as a verdict). Data: scratchpad `ct3/cbrun2/rows.tsv`; tables on bd-ztu7j
+  (2026-11-29 ~11:10Z).
+  - 9 of 29 paired F/C ratios moved by more than 5%. The 100-row INSERT rows rose 37-57%: stock's untimed setup share
+    was larger, so fsqlite reads 4.3-5.3x slower instead of 3.1-3.4x.
+  - Others: medium_6col 100 rows +8%, medium 1000 rows -5%, autocommit 100 and 1000 rows -6.5% and -7.5%.
+  - The 2-writer concurrent row -7%: unchanged code, overlapping ranges, noise.
+  - The baseline rows fell from about 49 ms to 0.74 / 1.40 / 2.60 ms.
+  - No README or doc row quotes these ratios.
+- Commits: ade66eb26 (sections, RunScratchDir) and 338176dfa (report schema v9) on main and master 2026-11-29.
+- Retry condition: none. v8 reports of the INSERT, mixed-OLTP and baseline sections included setup in their timings
+  and are not comparable with v9 rows.
+
 ## 2026-11-29 - WIN (landed as 4924f4097; inside its prediction band, far past its gain kill line: tb_join_200k 11,557.9M -> 6,055.2M Ir, x7.88 -> x4.13 stock 3.54.1; join_no_index_5k_x_5k missed its band low by 2.8M; time cells VOID (judge A/A fails; bd-j0jc0/bd-gvews), not needed for the verdict): a join's staged automatic index that outgrows its temp budget writes sorted runs and merges them into one bulk load, and sorts on cached leading-INTEGER keys (bd-lavaz, serial read lane round 21, lever SR)
 
 - Target: tb_join_200k (`SELECT count(*), sum(w1.x), sum(w2.y) FROM w2 JOIN w1 ON w1.k = w2.k`, two unindexed
