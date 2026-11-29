@@ -1481,9 +1481,19 @@ fn shm_mapping_description(file: &Arc<File>) -> Arc<File> {
     Arc::clone(file)
 }
 
+/// A map of one `-shm` file's local state, keyed by a region number or by an
+/// owner id this process mints (bd-fuwx0, O-C1). No key is chosen by a caller,
+/// so SipHash's flooding resistance buys nothing, while every commit maps
+/// regions and moves lock holders through these maps. Nothing reads them in
+/// iteration order: their iterations are `any`, `sum`, `len` and `is_empty`.
+type ShmKeyedMap<K, V> = HashMap<K, V, foldhash::fast::FixedState>;
+
+/// The set form of [`ShmKeyedMap`], under the same argument.
+type ShmKeyedSet<K> = HashSet<K, foldhash::fast::FixedState>;
+
 #[derive(Debug, Default)]
 struct ShmSlotState {
-    shared_holders: HashMap<u64, u32>,
+    shared_holders: ShmKeyedMap<u64, u32>,
     exclusive_owner: Option<u64>,
 }
 
@@ -1493,14 +1503,14 @@ struct ShmInfo {
     file: Arc<File>,
     /// The descriptor the `-shm` is mapped through ([`shm_mapping_description`]).
     map_file: Arc<File>,
-    regions: HashMap<u32, ShmRegion>,
+    regions: ShmKeyedMap<u32, ShmRegion>,
     /// A short backing or failed allocation must be rechecked before a cached
     /// alias escapes. Failed allocation can extend EOF while leaving holes.
     backing_check_required: bool,
     slots: Vec<ShmSlotState>,
-    owner_refs: HashMap<u64, u32>,
+    owner_refs: ShmKeyedMap<u64, u32>,
     /// Mapping owners keep the descriptor/locks alive after normal unmap.
-    mapping_owners: HashSet<u64>,
+    mapping_owners: ShmKeyedSet<u64>,
     /// Terminal receipt: this canonical pathname was unlinked under authority.
     namespace_unlinked: bool,
 }
@@ -1516,13 +1526,13 @@ impl ShmInfo {
         Self {
             file,
             map_file,
-            regions: HashMap::new(),
+            regions: ShmKeyedMap::default(),
             backing_check_required: false,
             slots: std::iter::repeat_with(ShmSlotState::default)
                 .take(slot_count)
                 .collect(),
-            owner_refs: HashMap::new(),
-            mapping_owners: HashSet::new(),
+            owner_refs: ShmKeyedMap::default(),
+            mapping_owners: ShmKeyedSet::default(),
             namespace_unlinked: false,
         }
     }
@@ -1571,7 +1581,7 @@ impl ShmInfo {
 /// itself: callers evaluate this only when a log line is emitted, and it
 /// checks the file length before touching the mapping.
 fn diagnostic_read_marks(
-    regions: &HashMap<u32, ShmRegion>,
+    regions: &ShmKeyedMap<u32, ShmRegion>,
     file: &File,
 ) -> Option<[u32; WAL_NREADER_USIZE]> {
     let marks_end = SHM_READ_MARK_OFFSET + WAL_NREADER_USIZE * 4;
@@ -3637,7 +3647,7 @@ impl UnixFile {
             {
                 std::mem::take(&mut info.regions)
             } else {
-                HashMap::new()
+                ShmKeyedMap::default()
             }
         };
 
@@ -3661,7 +3671,7 @@ impl UnixFile {
         slot: u32,
         requested_mode: &'static str,
         observed_mode: &'static str,
-        regions: &HashMap<u32, ShmRegion>,
+        regions: &ShmKeyedMap<u32, ShmRegion>,
         file: &File,
     ) {
         // bd-cdgfp: a Busy slot attempt is routine contention that its caller

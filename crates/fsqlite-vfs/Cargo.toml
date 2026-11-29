@@ -13,6 +13,7 @@ wasm = ["fsqlite-types/wasm"]
 linux-asupersync-uring = ["native", "dep:asupersync"]
 
 [dependencies]
+foldhash = "0.2.0"
 smallvec = "1.15"
 fsqlite-types = { workspace = true, default-features = false }
 fsqlite-error = { workspace = true }

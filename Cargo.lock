@@ -1560,6 +1560,7 @@ version = "0.5.1"
 dependencies = [
  "advisory-lock",
  "asupersync",
+ "foldhash",
  "fsqlite-error",
  "fsqlite-observability",
  "fsqlite-types",
