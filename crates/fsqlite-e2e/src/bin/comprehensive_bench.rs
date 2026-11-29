@@ -130,7 +130,19 @@ const ROW_COUNTS_QUICK: &[usize] = &[100, 1_000, 10_000];
 const CONCURRENT_THREAD_COUNTS: &[usize] = &[2, 4, 8];
 const CONCURRENT_ROWS_PER_THREAD: usize = 1_000;
 const CONCURRENT_RANGE_SIZE: i64 = 1_000_000;
-const JSON_REPORT_SCHEMA_V7: &str = "fsqlite-e2e.comprehensive-bench-report.v7";
+/// The concurrent-writer section's stock writer discipline (bd-k3bvv), kept
+/// aligned with `mt_mvcc_bench`'s default for one bulk transaction per writer:
+/// the best stock configuration for that shape measured on bd-hu85x
+/// (fa19ef5cc). The arm used before it opened a deferred `BEGIN` and left
+/// every wait to SQLite's default busy handler, whose 1, 2, 5 ... 100 ms
+/// sleeps are never woken early when the lock frees.
+const CSQLITE_CONCURRENT_WRITER_DISCIPLINE: &str = "BEGIN IMMEDIATE under one in-process writer mutex held from BEGIN through COMMIT; busy_timeout=5000";
+const FSQLITE_CONCURRENT_WRITER_DISCIPLINE: &str =
+    "BEGIN CONCURRENT; whole-transaction retry with backoff on transient errors";
+// v8 (bd-k3bvv): each concurrent sample receipt names its engine's writer
+// discipline; v7 concurrent-writer rows used the busy-handler stock arm and
+// are not comparable with v8 rows.
+const JSON_REPORT_SCHEMA_V8: &str = "fsqlite-e2e.comprehensive-bench-report.v8";
 const BENCHMARK_PROVENANCE_SCHEMA_V4: &str = "fsqlite-e2e.benchmark-provenance.v4";
 const CI_REGRESSION_GATE_SCHEMA_V2: &str = "fsqlite-e2e.comprehensive-bench-ci-regression-gate.v2";
 const CI_REGRESSION_GATE_BEAD_ID: &str = "bd-m4tju";
@@ -2788,6 +2800,7 @@ struct JsonConcurrentSampleReadiness {
     expected_id_sum: i64,
     database_id_sum: i64,
     timed_scope: String,
+    writer_discipline: String,
     workers: Vec<JsonConcurrentWorkerReceipt>,
 }
 
@@ -4526,7 +4539,7 @@ fn build_json_report(
         .collect();
 
     JsonBenchmarkReport {
-        schema_version: JSON_REPORT_SCHEMA_V7.to_owned(),
+        schema_version: JSON_REPORT_SCHEMA_V8.to_owned(),
         generated_at_utc: chrono_stamp(),
         total_elapsed_ms: u64::try_from(total_elapsed.as_millis()).unwrap_or(u64::MAX),
         config,
@@ -4542,7 +4555,7 @@ fn build_json_report(
 fn benchmark_json_schema() -> serde_json::Value {
     serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "$id": "https://frankensqlite.dev/schemas/fsqlite-e2e/comprehensive-bench-report.v7.json",
+        "$id": "https://frankensqlite.dev/schemas/fsqlite-e2e/comprehensive-bench-report.v8.json",
         "title": "FrankenSQLite comprehensive benchmark JSON report",
         "type": "object",
         "additionalProperties": false,
@@ -4559,7 +4572,7 @@ fn benchmark_json_schema() -> serde_json::Value {
         ],
         "properties": {
             "schema_version": {
-                "const": JSON_REPORT_SCHEMA_V7
+                "const": JSON_REPORT_SCHEMA_V8
             },
             "generated_at_utc": {
                 "type": "string"
@@ -5423,12 +5436,18 @@ fn benchmark_json_schema() -> serde_json::Value {
                     "phase", "sample_index", "engine", "expected_cpu_affinity",
                     "expected_workers", "expected_rows", "completed_rows",
                     "database_rows", "expected_id_sum", "database_id_sum",
-                    "timed_scope", "workers"
+                    "timed_scope", "writer_discipline", "workers"
                 ],
                 "properties": {
                     "phase": {"enum": ["warmup", "measured"]},
                     "sample_index": {"type": "integer", "minimum": 0},
                     "engine": {"enum": ["csqlite", "fsqlite"]},
+                    "writer_discipline": {
+                        "enum": [
+                            CSQLITE_CONCURRENT_WRITER_DISCIPLINE,
+                            FSQLITE_CONCURRENT_WRITER_DISCIPLINE
+                        ]
+                    },
                     "expected_cpu_affinity": {"type": "string", "minLength": 1},
                     "expected_workers": {"type": "integer", "minimum": 1},
                     "expected_rows": {"type": "integer", "minimum": 1},
@@ -8358,11 +8377,15 @@ fn send_concurrent_event(
         .map_err(|error| format!("concurrent coordinator stopped receiving events: {error}"))
 }
 
+/// One stock concurrent writer: `BEGIN IMMEDIATE` under the sample's writer
+/// mutex, held from BEGIN through COMMIT (and through ROLLBACK on failure),
+/// with `busy_timeout=5000` behind it (`CSQLITE_CONCURRENT_WRITER_DISCIPLINE`).
 fn csqlite_concurrent_worker(
     path: &str,
     worker_index: usize,
     gate: &ConcurrentSampleGate,
     sender: &mpsc::SyncSender<ConcurrentWorkerEvent>,
+    writer_lock: &Mutex<()>,
 ) -> Result<(), String> {
     let setup = (|| {
         let conn = rusqlite::Connection::open(path)
@@ -8404,30 +8427,41 @@ fn csqlite_concurrent_worker(
     )?;
     gate.wait_for(ConcurrentGatePhase::Run)?;
 
-    let transaction = (|| {
-        conn.execute_batch("BEGIN")
-            .map_err(|error| format!("C SQLite worker {worker_index} BEGIN failed: {error}"))?;
-        #[allow(clippy::cast_possible_wrap)]
-        let base = worker_index as i64 * CONCURRENT_RANGE_SIZE;
-        {
-            let mut statement = conn
-                .prepare("INSERT INTO bench VALUES (?1, ('t' || ?1), (?1 * 7))")
-                .map_err(|error| {
-                    format!("C SQLite worker {worker_index} prepare failed: {error}")
+    #[allow(clippy::cast_possible_wrap)]
+    let base = worker_index as i64 * CONCURRENT_RANGE_SIZE;
+    // The INSERT is prepared before the writer mutex is taken: compiling a
+    // statement needs no write lock (as in mt_mvcc_bench).
+    let transaction = conn
+        .prepare("INSERT INTO bench VALUES (?1, ('t' || ?1), (?1 * 7))")
+        .map_err(|error| format!("C SQLite worker {worker_index} prepare failed: {error}"))
+        .and_then(|mut statement| {
+            let _writer = writer_lock
+                .lock()
+                .map_err(|_| format!("C SQLite worker {worker_index} writer mutex poisoned"))?;
+            let outcome = (|| {
+                conn.execute_batch("BEGIN IMMEDIATE").map_err(|error| {
+                    format!("C SQLite worker {worker_index} BEGIN IMMEDIATE failed: {error}")
                 })?;
-            #[allow(clippy::cast_possible_wrap)]
-            for row_index in 0..CONCURRENT_ROWS_PER_THREAD as i64 {
-                statement
-                    .execute(rusqlite::params![base + row_index])
-                    .map_err(|error| {
-                        format!("C SQLite worker {worker_index} INSERT {row_index} failed: {error}")
-                    })?;
+                #[allow(clippy::cast_possible_wrap)]
+                for row_index in 0..CONCURRENT_ROWS_PER_THREAD as i64 {
+                    statement
+                        .execute(rusqlite::params![base + row_index])
+                        .map_err(|error| {
+                            format!(
+                                "C SQLite worker {worker_index} INSERT {row_index} failed: {error}"
+                            )
+                        })?;
+                }
+                conn.execute_batch("COMMIT").map_err(|error| {
+                    format!("C SQLite worker {worker_index} COMMIT failed: {error}")
+                })?;
+                Ok::<_, String>(CONCURRENT_ROWS_PER_THREAD)
+            })();
+            if outcome.is_err() {
+                let _ = conn.execute_batch("ROLLBACK");
             }
-        }
-        conn.execute_batch("COMMIT")
-            .map_err(|error| format!("C SQLite worker {worker_index} COMMIT failed: {error}"))?;
-        Ok::<_, String>(CONCURRENT_ROWS_PER_THREAD)
-    })();
+            outcome
+        });
     match transaction {
         Ok(completed_rows) => send_concurrent_event(
             sender,
@@ -8437,7 +8471,6 @@ fn csqlite_concurrent_worker(
             },
         )?,
         Err(error) => {
-            let _ = conn.execute_batch("ROLLBACK");
             send_concurrent_event(
                 sender,
                 ConcurrentWorkerEvent::Done {
@@ -8855,6 +8888,7 @@ fn expected_concurrent_id_sum(worker_count: usize) -> Result<i64, String> {
 
 struct ConcurrentSampleContext<'a> {
     engine: &'a str,
+    writer_discipline: &'static str,
     phase: &'a str,
     sample_index: usize,
     worker_count: usize,
@@ -8873,6 +8907,7 @@ where
 {
     let ConcurrentSampleContext {
         engine,
+        writer_discipline,
         phase,
         sample_index,
         worker_count,
@@ -9024,6 +9059,7 @@ where
             timed_scope:
                 "gate release through receipt of every worker's committed row count; runtime, file, schema, connection setup, PRAGMA verification, postflight verification, work oracle, and teardown excluded"
                     .to_owned(),
+            writer_discipline: writer_discipline.to_owned(),
             workers,
         },
     })
@@ -9045,38 +9081,34 @@ fn run_csqlite_concurrent_sample(
         .to_str()
         .ok_or_else(|| "C SQLite benchmark path is not UTF-8".to_owned())?
         .to_owned();
-    {
-        let setup = rusqlite::Connection::open(&path)
-            .map_err(|error| format!("C SQLite setup open failed: {error}"))?;
-        configure_csqlite_concurrent_worker(&setup)?;
-        setup
-            .execute_batch(
-                "CREATE TABLE bench \
-                 (id INTEGER PRIMARY KEY, name TEXT, score INTEGER);",
-            )
-            .map_err(|error| format!("C SQLite setup schema failed: {error}"))?;
-    }
+    // Held until every worker has finished (see prepare_csqlite_concurrent_database).
+    let setup = prepare_csqlite_concurrent_database(&path)?;
 
     let expected_cpu_affinity = concurrent_expected_cpu_affinity()?;
     let gate = Arc::new(ConcurrentSampleGate::new());
     let capacity = worker_count.saturating_mul(3).max(1);
     let (sender, receiver) = mpsc::sync_channel(capacity);
+    // One writer mutex per sample, shared by this sample's workers only
+    // (bd-k3bvv; mt_mvcc_bench's bulk default).
+    let writer_lock = Arc::new(Mutex::new(()));
     let handles = (0..worker_count)
         .map(|worker_index| {
             let path = path.clone();
             let gate = Arc::clone(&gate);
             let sender = sender.clone();
+            let writer_lock = Arc::clone(&writer_lock);
             spawn_bench_task(&runtime, move || {
-                csqlite_concurrent_worker(&path, worker_index, &gate, &sender)
+                csqlite_concurrent_worker(&path, worker_index, &gate, &sender, &writer_lock)
             })
         })
         .collect::<Vec<_>>();
     drop(sender);
 
     let verify_path = path.clone();
-    coordinate_concurrent_sample(
+    let sample = coordinate_concurrent_sample(
         ConcurrentSampleContext {
             engine: "csqlite",
+            writer_discipline: CSQLITE_CONCURRENT_WRITER_DISCIPLINE,
             phase,
             sample_index,
             worker_count,
@@ -9099,7 +9131,29 @@ fn run_csqlite_concurrent_sample(
                 .map_err(|_| "C SQLite work oracle count was negative".to_owned())?;
             Ok((count, sum))
         },
-    )
+    );
+    drop(setup);
+    sample
+}
+
+/// Creates the concurrent-writer sample database with the worker PRAGMAs and
+/// returns its setup connection OPEN; the caller holds it until every worker
+/// has finished (bd-k3bvv, as `mt_mvcc_bench` does since bd-w4pr1.27).
+/// Closing the last stock connection checkpoints and deletes the `-wal`, so
+/// the first worker COMMIT would re-create it inside the timed window and pay
+/// a WAL-header and a directory fdatasync that FrankenSQLite, which keeps its
+/// `-wal` after close, never pays.
+fn prepare_csqlite_concurrent_database(path: &str) -> Result<rusqlite::Connection, String> {
+    let setup = rusqlite::Connection::open(path)
+        .map_err(|error| format!("C SQLite setup open failed: {error}"))?;
+    configure_csqlite_concurrent_worker(&setup)?;
+    setup
+        .execute_batch(
+            "CREATE TABLE bench \
+             (id INTEGER PRIMARY KEY, name TEXT, score INTEGER);",
+        )
+        .map_err(|error| format!("C SQLite setup schema failed: {error}"))?;
+    Ok(setup)
 }
 
 fn run_fsqlite_concurrent_sample(
@@ -9118,18 +9172,18 @@ fn run_fsqlite_concurrent_sample(
         .to_str()
         .ok_or_else(|| "FrankenSQLite benchmark path is not UTF-8".to_owned())?
         .to_owned();
-    {
-        let setup = fsqlite_e2e::block_on(fsqlite::Connection::open_with_page_size(
-            &path,
-            benchmark_page_size_bytes(),
-        ))
-        .map_err(|error| format!("FrankenSQLite setup open failed: {error}"))?;
-        configure_fsqlite_concurrent_worker(&setup)?;
-        fsqlite_e2e::block_on(
-            setup.execute("CREATE TABLE bench (id INTEGER PRIMARY KEY, name TEXT, score INTEGER)"),
-        )
-        .map_err(|error| format!("FrankenSQLite setup schema failed: {error}"))?;
-    }
+    // Held until every worker has finished, like the stock arm's setup
+    // connection (bd-k3bvv).
+    let setup = fsqlite_e2e::block_on(fsqlite::Connection::open_with_page_size(
+        &path,
+        benchmark_page_size_bytes(),
+    ))
+    .map_err(|error| format!("FrankenSQLite setup open failed: {error}"))?;
+    configure_fsqlite_concurrent_worker(&setup)?;
+    fsqlite_e2e::block_on(
+        setup.execute("CREATE TABLE bench (id INTEGER PRIMARY KEY, name TEXT, score INTEGER)"),
+    )
+    .map_err(|error| format!("FrankenSQLite setup schema failed: {error}"))?;
 
     let expected_cpu_affinity = concurrent_expected_cpu_affinity()?;
     let gate = Arc::new(ConcurrentSampleGate::new());
@@ -9148,9 +9202,10 @@ fn run_fsqlite_concurrent_sample(
     drop(sender);
 
     let verify_path = path.clone();
-    coordinate_concurrent_sample(
+    let sample = coordinate_concurrent_sample(
         ConcurrentSampleContext {
             engine: "fsqlite",
+            writer_discipline: FSQLITE_CONCURRENT_WRITER_DISCIPLINE,
             phase,
             sample_index,
             worker_count,
@@ -9181,7 +9236,9 @@ fn run_fsqlite_concurrent_sample(
             let sum = fsqlite_integer(row, 1, "FrankenSQLite concurrent work oracle sum");
             Ok((count, sum))
         },
-    )
+    );
+    drop(setup);
+    sample
 }
 
 // ─── Section 4: Concurrent writers ─────────────────────────────────────
@@ -9199,8 +9256,11 @@ fn bench_concurrent_writers(report: &mut BenchReport) {
              `FSQLITE_BENCH_CONCURRENT_SYNC=full` selects an explicitly labelled, \
              gate-ineligible FULL-settings diagnostic. This is a settings \
              match, not proof of equivalent crash/fsync/checkpoint semantics. \
-             C SQLite uses WAL + busy_timeout, FrankenSQLite uses the \
-             MVCC page-lock table via `PRAGMA fsqlite.concurrent_mode=ON` + \
+             C SQLite writers take `BEGIN IMMEDIATE` under one in-process writer \
+             mutex held from BEGIN through COMMIT, with busy_timeout=5000 behind it: \
+             `mt_mvcc_bench`'s default for one bulk transaction per writer, the best \
+             stock configuration for this shape measured on bd-hu85x. FrankenSQLite \
+             uses the MVCC page-lock table via `PRAGMA fsqlite.concurrent_mode=ON` + \
              `BEGIN CONCURRENT`. Every scored worker connection proves its effective \
              PRAGMAs, thread identity, CPU affinity, completed-row count, and an untimed \
              database count/sum oracle. Setup and postflight work are outside the timer. \
@@ -10197,6 +10257,14 @@ mod tests {
             assert!(sample.elapsed > Duration::ZERO);
             let readiness = sample.readiness;
             assert_eq!(readiness.engine, engine);
+            assert_eq!(
+                readiness.writer_discipline,
+                if engine == "csqlite" {
+                    CSQLITE_CONCURRENT_WRITER_DISCIPLINE
+                } else {
+                    FSQLITE_CONCURRENT_WRITER_DISCIPLINE
+                }
+            );
             assert_eq!(readiness.expected_workers, 2);
             assert_eq!(readiness.expected_rows, 2 * CONCURRENT_ROWS_PER_THREAD);
             assert_eq!(readiness.completed_rows, readiness.expected_rows);
@@ -10212,6 +10280,130 @@ mod tests {
                 assert_eq!(worker.setup_cpu_affinity, worker.postflight_cpu_affinity);
             }
         }
+    }
+
+    /// bd-k3bvv: while another holder owns the sample's writer mutex, a stock
+    /// concurrent writer has taken no write lock and committed nothing; once
+    /// the mutex is released it commits its whole share. Negative case: a
+    /// writer that ignores the mutex (the busy-handler arm used before
+    /// bd-k3bvv) holds the WAL write lock or has committed rows during the
+    /// hold, so the probe's `BEGIN IMMEDIATE` at busy_timeout=0 fails or the
+    /// row count is not 0.
+    #[test]
+    fn csqlite_concurrent_writer_waits_for_the_writer_mutex_before_begin() {
+        let directory = tempfile::tempdir().expect("writer-mutex fixture directory");
+        let path = directory
+            .path()
+            .join("bench.db")
+            .to_str()
+            .expect("fixture path is UTF-8")
+            .to_owned();
+        let setup = prepare_csqlite_concurrent_database(&path).expect("sample database");
+        let gate = Arc::new(ConcurrentSampleGate::new());
+        let writer_lock = Arc::new(Mutex::new(()));
+        let (sender, receiver) = mpsc::sync_channel(3);
+        let held = writer_lock.lock().expect("hold the writer mutex");
+        let worker = {
+            let path = path.clone();
+            let gate = Arc::clone(&gate);
+            let writer_lock = Arc::clone(&writer_lock);
+            std::thread::spawn(move || {
+                csqlite_concurrent_worker(&path, 0, &gate, &sender, &writer_lock)
+            })
+        };
+        match receiver
+            .recv_timeout(CONCURRENT_EVENT_TIMEOUT)
+            .expect("worker setup event")
+        {
+            ConcurrentWorkerEvent::Setup { outcome, .. } => {
+                outcome.expect("worker setup");
+            }
+            event => panic!("expected a setup event, observed {event:?}"),
+        }
+        gate.transition(ConcurrentGatePhase::Preparing, ConcurrentGatePhase::Run)
+            .expect("release the worker");
+        std::thread::sleep(Duration::from_millis(300));
+
+        let probe = rusqlite::Connection::open(&path).expect("probe open");
+        probe
+            .execute_batch("PRAGMA busy_timeout=0;")
+            .expect("probe busy_timeout");
+        probe.execute_batch("BEGIN IMMEDIATE").expect(
+            "the worker must not hold the WAL write lock while another holder owns the writer mutex",
+        );
+        let rows_during_hold: i64 = probe
+            .query_row("SELECT COUNT(*) FROM bench", [], |row| row.get(0))
+            .expect("probe count during the hold");
+        probe.execute_batch("ROLLBACK").expect("probe rollback");
+        assert_eq!(
+            rows_during_hold, 0,
+            "the worker committed rows while another holder owned the writer mutex"
+        );
+        assert!(
+            matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "the worker completed while another holder owned the writer mutex"
+        );
+
+        drop(held);
+        match receiver
+            .recv_timeout(CONCURRENT_EVENT_TIMEOUT)
+            .expect("worker completion event")
+        {
+            ConcurrentWorkerEvent::Done { outcome, .. } => {
+                assert_eq!(
+                    outcome.expect("worker transaction"),
+                    CONCURRENT_ROWS_PER_THREAD
+                );
+            }
+            event => panic!("expected a completion event, observed {event:?}"),
+        }
+        gate.transition(ConcurrentGatePhase::Run, ConcurrentGatePhase::Postflight)
+            .expect("advance to postflight");
+        match receiver
+            .recv_timeout(CONCURRENT_EVENT_TIMEOUT)
+            .expect("worker postflight event")
+        {
+            ConcurrentWorkerEvent::Postflight { outcome, .. } => {
+                outcome.expect("worker postflight");
+            }
+            event => panic!("expected a postflight event, observed {event:?}"),
+        }
+        worker
+            .join()
+            .expect("worker thread")
+            .expect("worker result");
+        let rows_after: i64 = probe
+            .query_row("SELECT COUNT(*) FROM bench", [], |row| row.get(0))
+            .expect("probe count after release");
+        assert_eq!(
+            usize::try_from(rows_after).expect("non-negative count"),
+            CONCURRENT_ROWS_PER_THREAD
+        );
+        drop(setup);
+    }
+
+    /// bd-k3bvv: the stock sample's setup connection leaves the `-wal` in
+    /// place while it is open, so no worker COMMIT creates (and syncs) a WAL
+    /// inside the timed window. Negative case: dropping the last stock
+    /// connection checkpoints and deletes the `-wal`, which is the in-window
+    /// WAL creation the sample avoids by holding the connection.
+    #[test]
+    fn csqlite_setup_connection_keeps_the_wal_until_dropped() {
+        let directory = tempfile::tempdir().expect("setup fixture directory");
+        let database = directory.path().join("bench.db");
+        let wal = directory.path().join("bench.db-wal");
+        let setup =
+            prepare_csqlite_concurrent_database(database.to_str().expect("fixture path is UTF-8"))
+                .expect("sample database");
+        assert!(
+            wal.exists(),
+            "the open setup connection must leave the -wal in place"
+        );
+        drop(setup);
+        assert!(
+            !wal.exists(),
+            "closing the last stock connection deletes the -wal; the sample must hold it"
+        );
     }
 
     #[test]
@@ -10458,7 +10650,7 @@ mod tests {
             sample_provenance(),
         );
 
-        assert_eq!(json.schema_version, JSON_REPORT_SCHEMA_V7);
+        assert_eq!(json.schema_version, JSON_REPORT_SCHEMA_V8);
         assert_eq!(json.environment.git_head_unix_ts, Some(1_700_000_000));
         assert_eq!(json.environment.git_dirty, Some(false));
         assert_eq!(
@@ -10714,7 +10906,7 @@ mod tests {
 
         let written = std::fs::read_to_string(report_path).expect("JSON report should be written");
         assert!(
-            written.contains(JSON_REPORT_SCHEMA_V7),
+            written.contains(JSON_REPORT_SCHEMA_V8),
             "written JSON should include the benchmark schema version"
         );
     }
@@ -10865,7 +11057,7 @@ mod tests {
 
         assert_eq!(
             schema["properties"]["schema_version"]["const"],
-            JSON_REPORT_SCHEMA_V7
+            JSON_REPORT_SCHEMA_V8
         );
         assert_eq!(
             schema["properties"]["ci_regression_gate"]["properties"]["bead_id"]["const"],

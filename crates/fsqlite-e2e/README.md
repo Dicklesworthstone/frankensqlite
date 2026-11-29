@@ -75,6 +75,14 @@ Current blocker snapshot from [tests/artifacts/perf/concurrent-showcase-20260424
 
 Those numbers are a blocker, not evidence of an MVCC throughput win yet.
 
+Correction (2026-11-29): that snapshot's stock arm waited in SQLite's default
+busy handler (deferred `BEGIN`, busy_timeout=5000), which understates stock at
+8 and 16 writers. Against stock configured for concurrent writers
+(mt-mvcc-bench's default since fa19ef5cc), fsqlite measured 0.12-0.18x stock in
+every 2/4/8-writer bulk cell and 0.17-0.31x in every one-row cell on
+2026-11-29, stock SQLite 3.54.1 live; see the bd-hu85x entry in
+`docs/progress/perf-negative-results.md`.
+
 ## OLTP Short-Transaction Shape (bd-acuhw)
 
 Group commit can only coalesce when commits from different connections arrive
@@ -94,9 +102,16 @@ rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_<name> \
   rows. It requires `--one-row-per-transaction`, and K must divide
   `--rows-per-thread`. The report's `transaction_contract` receipt records K.
 - `--stock-begin=immediate` opens the stock arm's transactions with
-  `BEGIN IMMEDIATE`. FrankenSQLite keeps its default concurrent mode.
-- Without these flags the run keeps the v10 one-row contract: K = 1, and stock
-  opens with a deferred `BEGIN`.
+  `BEGIN IMMEDIATE`; it is already the default (fa19ef5cc, bd-hu85x), so the
+  flag above only restates it. FrankenSQLite keeps its default concurrent mode.
+- Without `--rows-per-transaction` the run keeps the v10 one-row contract,
+  K = 1.
+- The stock arm defaults to the best stock configuration measured on bd-hu85x
+  for the transaction shape, with busy_timeout=5000 in both: one-row mode takes
+  `BEGIN IMMEDIATE` and leaves waits to SQLite's busy handler; bulk mode takes
+  `BEGIN IMMEDIATE` under one in-process writer mutex held through COMMIT.
+  Overriding `--stock-begin` or `--stock-writer-lock` prints
+  `DIAGNOSTIC STOCK ARM` and labels every claim line `diagnostic`.
 - Per arm, stderr carries an executed-work receipt for both engines:
   `arm_cost engine=… threads=… rows_per_transaction=… committed_rows=…
   transactions=… workload_ms=… process_cpu_ms=… cpu_cores=…

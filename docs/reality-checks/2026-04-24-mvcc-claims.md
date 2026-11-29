@@ -10,6 +10,23 @@ read-side `mt_read_bench` data shipped in commit `ad899fac`
 **Bottom line:** the concurrent-writer write-side story holds.
 The single-threaded and read-side parity claims do NOT.
 
+> **Correction (2026-11-29, bd-k3bvv).** The multi-writer ratios in §2a
+> (2t 0.45×, 4t 1.04×, 8t 3.24×) and the verdicts that rest on them (the
+> bottom line above, P2 in §3, the first bullet of §3a) were measured against
+> a stock arm that opened a deferred `BEGIN` with `busy_timeout=5000`, so
+> stock's writers waited in SQLite's default busy handler, whose sleeps of
+> 1, 2, 5 ... 100 ms are never woken early when the lock frees. Against stock
+> configured for this shape (`BEGIN IMMEDIATE` under one in-process writer
+> mutex, busy_timeout behind it), FrankenSQLite is **0.124×** (2 writers),
+> **0.175×** (4 writers) and **0.136×** (8 writers) stock on the same-table
+> bulk shape: mt-mvcc-bench at fa19ef5cc, stock SQLite 3.54.1 live in the same
+> invocation, 1000 rows per writer (§2a used 500), `synchronous=NORMAL`,
+> median of 3 invocations, measured 2026-11-29 on thinkstation1; writes/s are
+> standing numbers. The measured table and the method are in the 2026-11-29
+> bd-hu85x entry of `docs/progress/perf-negative-results.md` (c584c3930). The
+> 1-writer row and the read-side findings are unaffected. The original text
+> below is unchanged.
+
 ---
 
 ## 1. What the docs claim
@@ -58,6 +75,11 @@ Write-workload shape: one table `bench(id INTEGER PRIMARY KEY, payload
 TEXT)`, each thread inserts into a disjoint rowid range in the same
 table (not separate tables).
 
+> Correction (2026-11-29): the stock column above waited in SQLite's busy
+> handler. Against stock configured for concurrent writers, the 2/4/8-writer
+> same-table bulk cells are 0.124× / 0.175× / 0.136× (see the correction
+> under the bottom line).
+
 ### 2b. Read side — `mt_read_bench` shipped in `ad899fac` (2026-04-24)
 
 `--rows=5000 --reads-per-thread=20000 --threads=1,2,4,8`. Prepared
@@ -105,6 +127,11 @@ Supported (2): P1 shape, P2.
 Overstated (3): P5, P6, P8.
 Unproven / no bench (5): P1 "different tables" angle, P3, P4, P7, P9, P10.
 
+> Correction (2026-11-29): P2's 3.24× was measured against the busy-handler
+> stock arm; the same-table 8-writer bulk cell is 0.136× stock configured for
+> concurrent writers, so P2 is not supported (see the correction under the
+> bottom line). P7's same-table 3.24× reference has the same correction.
+
 ### 3a. The honest headline vs the README headline
 
 README frames the project as "SQLite with concurrent writers so you
@@ -113,6 +140,9 @@ everywhere else." The evidence says:
 
 * Write concurrency beats SQLite at 4t+ and reaches 3.24× at 8t under
   same-table contention — **this is real and reproducible**.
+  *Correction (2026-11-29): reproducible only against the busy-handler stock
+  arm; against stock configured for concurrent writers the 4t and 8t cells
+  are 0.175× and 0.136× (see the correction under the bottom line).*
 * Single-threaded writes and single-threaded rowid reads are
   materially slower than C SQLite (0.56× and 0.07× respectively).
   A user whose app isn't multi-threaded gets a perf regression vs C
@@ -258,6 +288,10 @@ a comment on bd-9e3xf.
 | Write perf / measurable | 4 | 1 | 2 | 1 |
 | Read perf / measurable | 3 | 0 | 1 | 2 |
 | **Total** | **10** | **4** | **3** | **3** |
+
+> Correction (2026-11-29): with P2 not supported (see the correction under
+> the bottom line), "Write perf / measurable" is 0 supported, 3 overstated,
+> 1 no-bench, and the total is 3 supported, 4 overstated, 3 no-bench.
 
 **Recommendation:** land B1 (doc correction) within the current
 release cycle; B2/B3/B4 can be phased. Without B1 the project

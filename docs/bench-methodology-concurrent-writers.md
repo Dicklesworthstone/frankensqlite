@@ -101,6 +101,23 @@ statements on both engines, and transaction-level retry for transient MVCC
 errors. If you change its workload shape, update this document and the README
 performance artifact citations in the same commit.
 
+**The stock arm uses the best stock configuration for the shape, as
+`mt_mvcc_bench` does.** Each `bench_concurrent_writers` worker runs one bulk
+transaction, so its stock writers take `BEGIN IMMEDIATE` under one in-process
+writer mutex held from BEGIN through COMMIT, with `busy_timeout=5000` behind it
+(bd-k3bvv). That is `mt_mvcc_bench`'s bulk default since fa19ef5cc, the best of
+the stock configurations measured on bd-hu85x. A deferred `BEGIN` left to
+SQLite's default busy handler (both benches' stock arm before 2026-11-29) waits
+in sleeps of 1, 2, 5 ... 100 ms that are never woken early, which pinned stock
+at about 101k rows/s at 8 bulk writers. Both engines' setup connections also
+stay open until every worker has finished, as in `mt_mvcc_bench` since
+bd-w4pr1.27: closing the last stock connection deletes the `-wal`, and the
+first worker COMMIT would then re-create it inside the timed window and pay a
+WAL-header and a directory fdatasync that FrankenSQLite never pays. Every
+concurrent sample receipt names its engine's `writer_discipline`, and
+comprehensive-bench report schema v8 marks the change: v7 concurrent rows are
+not comparable with v8 rows.
+
 **Matched durability is an invariant, not a detail.** `synchronous` is a
 *per-connection* pragma — the setup connection's setting does NOT carry to the
 worker connections. A C SQLite connection that never sets it inherits the
@@ -133,6 +150,12 @@ The complete null and claim intervals, exact ELF identities, verdicts, and
 retry predicates are recorded in
 `docs/progress/perf-negative-results.md` under the 2026-07-26 matched-sync
 entry. The README reproduces only the compact result tables.
+
+Correction (2026-11-29): those 2026-07-26 runs used the busy-handler stock arm
+described above. The current measurement against stock configured per shape
+(fsqlite 0.12-0.18x stock in every 2/4/8-writer bulk cell, 0.17-0.31x in every
+one-row cell, stock SQLite 3.54.1 live, 2026-11-29) is the bd-hu85x entry of
+the same ledger (c584c3930).
 
 ## Related
 

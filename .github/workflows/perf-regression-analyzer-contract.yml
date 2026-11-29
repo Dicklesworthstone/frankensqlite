@@ -43,8 +43,9 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
-  # This checks the analyzer's correctness fixtures. It does not execute the
-  # benchmark pipeline or produce performance or release evidence.
+  # scripts/perf_regression_gate.sh is retired (bd-k3bvv); this checks that it
+  # refuses every mode. It does not execute the benchmark pipeline or produce
+  # performance or release evidence.
   analyzer-contract:
     runs-on: ubuntu-latest
     # A cold GitHub-hosted workspace build plus all analyzer fixtures can exceed

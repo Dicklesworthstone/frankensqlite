@@ -1,6 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# RETIRED 2026-11-29 (bd-k3bvv). Every mode refuses with exit 2 before reading
+# its arguments, building, or benchmarking. The guard below accepted only
+# fsqlite-e2e.mt_mvcc_bench_report.v9, which mt-mvcc-bench has not emitted
+# since 97c9d1297 (2026-08-09: one-row reports are v10, bulk reports v7), and
+# it pinned the stock arm's pre-bd-hu85x retry receipt literally (fa19ef5cc
+# changed the stock writer discipline and that receipt). No baseline was ever
+# captured under tests/perf/baselines, and its zero-drop 8-writer rule had no
+# statistically decidable acceptance policy. Measure concurrent writers with
+# mt-mvcc-bench (stock 3.54.1 live in the same invocation) instead. The v9 code
+# is kept below, unreachable, as the starting point for any successor; reviving
+# it means bringing the analyzer and its contract tests to the current report
+# schemas and receipts first.
+echo "[bd-zywqc.2] RETIRED (bd-k3bvv): perf_regression_gate.sh accepts only v9 mt-mvcc-bench reports, which the bench no longer emits, and pins the stock arm's pre-bd-hu85x retry receipt; see the header of scripts/perf_regression_gate.sh. Nothing was built or run." >&2
+exit 2
+
 # bd-zywqc.2: fail-closed v9 concurrent-write performance diagnostic.
 #
 # This guard compares absolute FrankenSQLite throughput emitted by the v9

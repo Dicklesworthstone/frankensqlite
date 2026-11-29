@@ -1,8 +1,9 @@
 //! Contract tests for the bd-zywqc.2 performance regression guard.
 //!
-//! These tests invoke the real shell analyzer against complete v9 evidence and
-//! exercise its measured path with a fake Cargo executable. They never run the
-//! benchmark itself.
+//! The guard is retired (bd-k3bvv, 2026-11-29): `retired` checks that every
+//! mode of scripts/perf_regression_gate.sh refuses before building or
+//! benchmarking. The v7 and v9 analyzer suites below are kept, uncompiled, as
+//! historical executable documentation. None of these tests runs the benchmark.
 
 #![cfg(unix)]
 
@@ -2217,6 +2218,12 @@ fn explicit_capture_refuses_a_broken_baseline_symlink() {
 
 }
 
+// bd-k3bvv retired the guard (see the header of scripts/perf_regression_gate.sh):
+// it accepted only v9 reports, which mt-mvcc-bench has not emitted since
+// 97c9d1297, and pinned the stock arm's pre-bd-hu85x retry receipt. The v9
+// suite is kept as historical executable documentation, like `legacy_v7`, and
+// is not compiled; `retired` below is the active contract.
+#[cfg(any())]
 mod v9 {
     use std::collections::BTreeMap;
     use std::fs;
@@ -3523,5 +3530,128 @@ printf '%s\n' "$FSQLITE_FAKE_COMMIT"
                 .contains("non-citable v9 benchmark unexpectedly created history"),
         );
         assert!(!fixture.path().join("baselines/latest.json").exists());
+    }
+}
+
+/// bd-k3bvv: the retired guard refuses every mode with exit 2 before it reads
+/// its arguments, builds, or benchmarks.
+mod retired {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    fn script_path() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("fsqlite-e2e must live under crates/")
+            .join("scripts/perf_regression_gate.sh")
+    }
+
+    fn entries(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .expect("list fixture directory")
+            .map(|entry| {
+                entry
+                    .expect("fixture directory entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
+    }
+
+    /// Negative case: a retirement that only prints its notice and then falls
+    /// through to the old guard invokes Cargo, which the fake on PATH records,
+    /// and writes run artifacts under the target directory.
+    #[test]
+    fn every_mode_refuses_without_building_or_writing() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let target = fixture.path().join("target");
+        let baselines = fixture.path().join("baselines");
+        let fake_bin = fixture.path().join("fake-bin");
+        for dir in [&target, &baselines, &fake_bin] {
+            fs::create_dir(dir).expect("fixture directory");
+        }
+        let marker = fixture.path().join("cargo-was-invoked");
+        let fake_cargo = fake_bin.join("cargo");
+        fs::write(
+            &fake_cargo,
+            format!(
+                "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> '{}'\n",
+                marker.display()
+            ),
+        )
+        .expect("write fake Cargo");
+        let mut permissions = fs::metadata(&fake_cargo)
+            .expect("fake Cargo metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&fake_cargo, permissions).expect("make fake Cargo executable");
+        let inherited_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut path_entries = vec![fake_bin];
+        path_entries.extend(std::env::split_paths(&inherited_path));
+        let test_path = std::env::join_paths(path_entries).expect("join PATH");
+
+        let report = fixture.path().join("report.json");
+        fs::write(&report, b"{}").expect("placeholder report");
+        let report = report.to_string_lossy().into_owned();
+        let target_arg = target.to_string_lossy().into_owned();
+        let baselines_arg = baselines.to_string_lossy().into_owned();
+        let measured = vec![
+            "--target-dir",
+            target_arg.as_str(),
+            "--baseline-dir",
+            baselines_arg.as_str(),
+            "--max-drop-16t",
+            "0.05",
+            "--max-scaling-drop-8-over-1",
+            "0.05",
+            "--max-scaling-drop-16-over-8",
+            "0.05",
+        ];
+        let mut capture = measured.clone();
+        capture.push("--capture-baseline");
+        let mut analyze = measured.clone();
+        analyze.extend([
+            "--analyze-only-release",
+            report.as_str(),
+            "--analyze-only-release-perf",
+            report.as_str(),
+            "--graph-artifact",
+            report.as_str(),
+        ]);
+        for (mode, arguments) in [
+            ("no arguments", Vec::new()),
+            ("measured", measured),
+            ("capture", capture),
+            ("analyze-only", analyze),
+        ] {
+            let output = Command::new("bash")
+                .env("PATH", &test_path)
+                .arg(script_path())
+                .args(&arguments)
+                .output()
+                .expect("run the retired guard");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(2), "{mode}: {stderr}");
+            assert!(
+                stderr.contains("RETIRED (bd-k3bvv)"),
+                "{mode} must name the retirement: {stderr}"
+            );
+            assert!(output.stdout.is_empty(), "{mode} printed to stdout");
+            assert!(!marker.exists(), "{mode} invoked Cargo");
+            assert_eq!(
+                entries(&target),
+                Vec::<String>::new(),
+                "{mode} wrote run artifacts"
+            );
+            assert_eq!(
+                entries(&baselines),
+                Vec::<String>::new(),
+                "{mode} wrote a baseline"
+            );
+        }
     }
 }
