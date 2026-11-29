@@ -94,6 +94,64 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-11-29 - WIN (landed as c0a6f3f0d; admitted under the time-void policy (owner, 2026-11-28); originally REJECTED in ff82c2f0c on a time LOSE at Ir 1.0000; exact instruction counts, inside its prediction band, past its gain kill line: -1,823 Ir per FULL autocommit INSERT, x8.29 -> x8.21 stock 3.54.1): the WAL-index header copy is stored as one locked run of word stores instead of 12 separately locked stores (bd-fuwx0, commit-path lane rounds 1 and 4, lever L2 = a piece of option O-C3)
+
+- Target, change and soundness: as in the 2026-11-26 REJECTED entry for this lever below (ShmRegion::
+  atomic_store_words_u32_ne, the store-side mirror of atomic_copy_u32_ne; write_shared_header_copy calls it with
+  Release; patch scripts/cm1/lever2.patch of /data/projects/frankensqlite-perf-ds).
+- Why it is admitted now: its only kill was a replicated judge v2b cycles LOSE on order_by_text_limit10, a read that
+  stores no header, at Ir 1.0000. The judge's A/A failed under the performance governor (the 2026-11-27 host entry
+  above), and the owner ruled (2026-11-28) that while it fails its time cells are VOID in both directions; Ir and
+  correctness decide. Time cells here: VOID (judge A/A fails; bd-j0jc0/bd-gvews).
+- Evidence (re-measured on the tip): arms A = origin/main 6861feaf8 + L4, B3 = A + L3, B32 = A + L3 + L2, in ONE
+  rch job on vmi1153651 (CLI d7e343117ec1f60f / 56176bb3fdc9dc9f / b5ad8ac9759d572c); thinkstation1, governor
+  performance; stock 3.54.1 (84a5d033) live. Callgrind per unit (N800 - N400)/400, B32 vs B3 (its landing parent):
+  FULL 7 pairs median -1,823 (-1.03%; pairwise -1,876; band -1.6k to -2.0k, gain kill -1.0k); NORMAL -2,393; txn10
+  -2,141 per commit (-0.36%); point SELECT +30 (+0.04%; prediction 0, line +0.5%). Mechanism:
+  publish_shared_wal_index_header 2,330 -> 373 inclusive per INSERT. Safeguard (r1's unreplicated bulk cpu LOSE
+  1.0415 sits above 3.5% on a row the lever touches): B3 vs B32 on bulk_insert_1M_one_txn, 3 interleaved reps and
+  one strace -c -f each: task-clock 1,109 -> 1,094 ms, user 0.726 -> 0.708 s, sys 0.385 -> 0.407 s, instructions:u
+  6.7881e9 -> 6.7886e9, syscall counts identical (pread64 31,847, pwrite64 7,604, fdatasync 10; futex 96 vs 98).
+  mt-mvcc (r1): 4w VOID twice, 8w 0.960 TIE then VOID; no LOSE.
+- Both io_uring configurations: r4's a4 arms on 19721134a, callgrind 3 runs per arm interleaved, medians per FULL
+  INSERT. B32 vs B3: refused 176,365 -> 174,304 (-2,061); allowed 254,839 -> 253,178 (-1,661; same-ELF spread about
+  2k). Measured before bd-36hu8 R1 (1ef136e93) removed the allowed configuration's ring surcharge.
+- Keeper: shm.rs assert_atomic_store_words_and_bounds (heap and real mmap'd -shm). Mutants:
+  - m2a (the run drops its last word) is RED on the mmap test (shm.rs:1518);
+  - m2b (an invalid run's in-bounds prefix lands before the refusal) is RED on the copy/bounds test (shm.rs:1546).
+  Both held on 6c24826ed and again on 8bf03d51c.
+- Gate: on 8bf03d51c (after bd-ot56g touched unix.rs and wal_index.rs):
+  - clippy -D warnings vfs + wal (all targets): rc 0;
+  - vfs + wal crates: 1895/0/3, wal_fec_pipeline included;
+  - core keepers20: rc 0;
+  - core lib: 4251/0/4.
+  On 15fbf9393 (with bd-36hu8 R1): the 34 e2e cross-process and concurrent-writer targets, 217/0/16. Earlier: the
+  fsqlite crate in batches 1-7 on 19721134a, with every red identical on the parent in the same job. The
+  wal_fec_pipeline flush-deadline flake does not follow the lever: in strict alternation of prebuilt ELFs (h32z,
+  ovh-a), lever 8/8 and parent 8/8 green. The earlier lever 4/11 vs parent 0/11 came from compile-load ordering.
+  Nothing excused.
+- Retry / widen: the header READ side (read_shared_wal_index_header, WalIndexHdr::validate, about 2k per INSERT)
+  and first_empty_shared_hash_slot (about 1.5k) are the next WAL-index publication costs on this row.
+
+## 2026-11-29 - WIN (landed as 9e0004e8e; admitted under the time-void policy (owner, 2026-11-28); originally REJECTED in f3d7d812c on a time LOSE at Ir 1.0000; exact instruction counts, past its gain kill line and above its band: -1,499 Ir per FULL autocommit INSERT, x8.36 -> x8.29 stock 3.54.1): the vfs unix -shm maps hash their region numbers and owner ids with foldhash instead of SipHash (bd-fuwx0, commit-path lane rounds 2 and 4, lever L3 = option O-C1, hashing part 2)
+
+- Target, change and soundness: as in the 2026-11-27 REJECTED entry for this lever below (ShmKeyedMap / ShmKeyedSet
+  in crates/fsqlite-vfs/src/unix.rs, foldhash 0.2.0 added to fsqlite-vfs; patch scripts/cm1/lever3_v2.patch).
+- Why it is admitted now: its only kill was a replicated judge v2b LOSE on gb_a_sum_c (cpu 1.0240 / 1.0197, cycles
+  1.0226 / 1.0311), a read-only GROUP BY, at Ir 1.0000. Under the owner's time-void policy (2026-11-28) those cells
+  are VOID (judge A/A fails; bd-j0jc0/bd-gvews). No LOSE cell of its judge runs exceeded 3.5%, so the policy's
+  syscall safeguard did not apply.
+- Evidence (re-measured on the tip, same job as L2's entry above): B3 vs A (A = origin/main 6861feaf8 + L4): FULL 7
+  pairs median -1,499 (-0.84%; pairwise -1,268; band -0.7k to -1.0k, gain kill -0.5k); NORMAL -824; txn10 -870 per
+  commit (-0.14%); point SELECT -550 (-0.73%; band -0.2k to -0.6k). The RandomState hash lines in the FULL profile
+  fall from 2,186 to 1,527 self Ir per INSERT (what remains hashes PageNumber, SharedDbFileKey and table names
+  elsewhere). mt-mvcc (r2): no LOSE in three passes.
+- Both io_uring configurations (the same a4 arms on 19721134a): B3 vs A, refused 177,494 -> 176,365 (-1,129);
+  allowed 255,339 -> 254,839 (-500, inside the same-ELF spread of about 2k).
+- Gate: as L2's entry above (one combined gate on origin/main + L3 + L2).
+- Retry / widen: the PageNumber-keyed (785 Ir) and SharedDbFileKey-keyed (277 Ir) RandomState hashing left on this
+  row; page numbers come from the database file, so they need their own flooding argument.
+
 ## 2026-11-29 - HARNESS (fairness, not a lever): mt-mvcc-bench's FrankenSQLite arm retries a failed bulk transaction at once; its retry schedule is chosen per shape by measurement, as bd-hu85x chose stock's (bd-emim5)
 
 - Target: mt-mvcc-bench's fsqlite arm, the wait between retries of a transaction that failed with a transient error.
