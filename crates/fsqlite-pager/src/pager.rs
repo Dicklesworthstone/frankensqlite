@@ -72525,6 +72525,25 @@ mod tests {
             let mut txn = pager.begin(&cx, TransactionMode::Immediate).await.unwrap();
             let page_one = txn.allocate_page(&cx).await.unwrap();
             let page_two = txn.allocate_page(&cx).await.unwrap();
+            txn.write_page(&cx, page_one, &sample_page(0x21))
+                .await
+                .unwrap();
+            txn.write_page(&cx, page_two, &sample_page(0x22))
+                .await
+                .unwrap();
+            // A commit that grows the database rewrites page 1's page_count
+            // and flushes now, so it retains no overlay (bd-gjlhh, 66876248e).
+            assert!(
+                txn.commit_and_retain(&cx).await.unwrap(),
+                "bead_id={TRACK_U_BEAD_ID} case=rollback_clear_growth_commit_retains_txn"
+            );
+            assert!(
+                txn.retained_memory_overlay_dirty_pages.is_empty(),
+                "bead_id={TRACK_U_BEAD_ID} case=rollback_clear_growth_commit_flushes"
+            );
+
+            // Rewriting the same pages leaves the size alone: that commit
+            // defers its flush into the retained overlay.
             txn.write_page(&cx, page_one, &original_one).await.unwrap();
             txn.write_page(&cx, page_two, &original_two).await.unwrap();
             assert!(
@@ -72580,8 +72599,30 @@ mod tests {
             for idx in 0..10_000_usize {
                 let page = txn.allocate_page(&cx).await.unwrap();
                 let fill = u8::try_from(idx % 251).expect("modulo fits u8");
-                txn.write_page(&cx, page, &vec![fill; ps]).await.unwrap();
+                // 0xFF: no rewrite fill below (idx % 251) takes this value.
+                txn.write_page(&cx, page, &vec![0xFF; ps]).await.unwrap();
                 pages.push((page, fill));
+            }
+            assert_eq!(
+                txn.write_pages_sorted.len(),
+                pages.len(),
+                "bead_id={TRACK_U_BEAD_ID} case=large_growth_surface_tracks_10k_pages"
+            );
+            // A commit that grows the database rewrites page 1's page_count
+            // and flushes now, so it retains no overlay (bd-gjlhh, 66876248e).
+            assert!(
+                txn.commit_and_retain(&cx).await.unwrap(),
+                "bead_id={TRACK_U_BEAD_ID} case=large_growth_commit_retains_txn"
+            );
+            assert!(
+                txn.retained_memory_overlay_dirty_pages.is_empty(),
+                "bead_id={TRACK_U_BEAD_ID} case=large_growth_commit_flushes"
+            );
+
+            // Rewriting all 10K pages leaves the size alone: that commit
+            // defers its flush into the retained overlay.
+            for &(page, fill) in &pages {
+                txn.write_page(&cx, page, &vec![fill; ps]).await.unwrap();
             }
             assert_eq!(
                 txn.write_pages_sorted.len(),
@@ -72695,6 +72736,25 @@ mod tests {
             let mut txn = pager.begin(&cx, TransactionMode::Immediate).await.unwrap();
             let page_one = txn.allocate_page(&cx).await.unwrap();
             let page_two = txn.allocate_page(&cx).await.unwrap();
+            txn.write_page(&cx, page_one, &sample_page(0x21))
+                .await
+                .unwrap();
+            txn.write_page(&cx, page_two, &sample_page(0x22))
+                .await
+                .unwrap();
+            // A commit that grows the database rewrites page 1's page_count
+            // and flushes now, so it retains no overlay (bd-gjlhh, 66876248e).
+            assert!(
+                txn.commit_and_retain(&cx).await.unwrap(),
+                "bead_id={TRACK_U_BEAD_ID} case=deferred_flush_growth_commit_retains_txn"
+            );
+            assert!(
+                txn.retained_memory_overlay_dirty_pages.is_empty(),
+                "bead_id={TRACK_U_BEAD_ID} case=deferred_flush_growth_commit_flushes"
+            );
+
+            // Rewriting the same pages leaves the size alone: that commit
+            // defers its flush into the retained overlay.
             txn.write_page(&cx, page_one, &original_one).await.unwrap();
             txn.write_page(&cx, page_two, &original_two).await.unwrap();
             assert!(
