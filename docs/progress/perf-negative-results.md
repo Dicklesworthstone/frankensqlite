@@ -37392,3 +37392,28 @@ bead) — likely the interior descent must propagate the UpperBound bias, or the
   handler for cross-process writers, not measured here). comprehensive_bench's concurrent-writer rows still use the
   old stock discipline.
 
+
+## 2026-11-29 - HARNESS (fairness, not a lever): comprehensive_bench's concurrent-writer stock arm aligned with mt-mvcc-bench (BEGIN IMMEDIATE under a writer mutex, setup connection held); perf_regression_gate.sh retired (bd-k3bvv)
+
+- Target: comprehensive_bench `bench_concurrent_writers` (2/4/8 writers x 1000 rows, one shared table, NORMAL).
+  Touched: `crates/fsqlite-e2e/src/bin/comprehensive_bench.rs` (stock workers prepare, then take one in-process writer
+  mutex per sample and run BEGIN IMMEDIATE .. COMMIT under it, busy_timeout=5000 behind it; both engines' setup
+  connections stay open until the workers finish; each sample receipt names its `writer_discipline`; report schema
+  v7 -> v8), `scripts/perf_regression_gate.sh` (retired: every mode refuses with exit 2).
+- Before: a deferred BEGIN left every wait to SQLite's default busy handler (sleeps of 1, 2, 5 ... 100 ms, never woken
+  early), and the stock setup connection closed before the workers, so as the last connection it deleted the -wal and
+  the first worker COMMIT re-created it inside the timed window (WAL-header and directory fdatasync), which
+  FrankenSQLite never paid. Both handicapped stock; mt-mvcc-bench had dropped them in bd-w4pr1.27 and fa19ef5cc.
+- Evidence, one cell before and after: comprehensive-bench release-perf, parent 6daa5feb6724f634 vs step
+  837e84498029c28a, both built in one rch job on hz4; thinkstation1 (governor performance), TMPDIR on the
+  scratch ext4 disk, runs P S P S, stock SQLite 3.54.1 (bundled) live in each run, the bench's own medians,
+  standing numbers only (time is VOID as a verdict). 2 writers: C 18.93 / 18.90 ms -> 0.975 / 0.908 ms with F
+  unchanged (4.31 / 4.34 -> 4.29 / 4.27 ms), so the row goes from fsqlite 4.4x faster to 4.4-4.7x slower.
+  4 writers: C 54.2 / 54.2 -> 1.99 / 2.07 ms (F 12.5 / 12.7 -> 12.8 / 12.2). 8 writers: C 179.7 / 179.6 ->
+  4.45 / 4.59 ms (F 39.9 / 46.5 -> 40.2 / 34.8).
+- perf_regression_gate.sh accepted only mt_mvcc_bench_report.v9 (not emitted since 97c9d1297, 2026-08-09), pinned the
+  pre-bd-hu85x stock retry receipt, never had a captured baseline, and its zero-drop 8-writer rule had no decidable
+  acceptance policy. It is retired in place; its v9 contract suite is kept uncompiled like the legacy v7 suite.
+- Commit: eccd22c89 (comprehensive_bench, docs, gate retirement) and e4ee78b1a (bd-bk16d, mt-mvcc-bench scratch directories), on main and master 2026-11-29.
+- Retry condition: none for the old stock discipline. v7 comprehensive-bench concurrent rows (any report before this
+  commit) compared fsqlite with a handicapped stock arm and are not comparable with v8 rows.
