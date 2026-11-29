@@ -94,6 +94,74 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-11-29 - WIN (landed as 4924f4097; inside its prediction band, far past its gain kill line: tb_join_200k 11,557.9M -> 6,055.2M Ir, x7.88 -> x4.13 stock 3.54.1; join_no_index_5k_x_5k missed its band low by 2.8M; time cells VOID (judge A/A fails; bd-j0jc0/bd-gvews), not needed for the verdict): a join's staged automatic index that outgrows its temp budget writes sorted runs and merges them into one bulk load, and sorts on cached leading-INTEGER keys (bd-lavaz, serial read lane round 21, lever SR)
+
+- Target: tb_join_200k (`SELECT count(*), sum(w1.x), sum(w2.y) FROM w2 JOIN w1 ON w1.k = w2.k`, two unindexed
+  200,000-row tables), the worst read row on the tip (x7.88) with no lever. Lever TB's bound (bd-w4pr1.13.9) held
+  80,384 records in the staged arena under the default 2,048,000-byte budget; past it the index was built from those
+  and the other 119,617 records were inserted one at a time (CursorBackend::index_insert 4,669.8M, 39,000 Ir an
+  insert, 5,361 balance_nonroot), and the 80k sort cost 545M (420 Ir a comparison through compare_index_records).
+- Ledger preflight: 2026-11-12 WIN bd-w4pr1.13.15 (the staged build; its open item is TEXT/REAL keys, not this);
+  2026-11-12 REJECTED general sorter (RSS 1.69x: this keeps the arena and puts runs on disk); 2026-11-28 WIN lever TB
+  (its retry note names the staged build's sort and layout); 2026-11-23 WIN SM1 (the winner tree reused here).
+- Touched: `crates/fsqlite-vdbe/src/engine.rs` (StagedIndexBuild runs, StagedRuns, StagedRunMerge, StagedRunHead,
+  build_staged_index_from_runs, IdxInsert's staged branch, the keyed sort, TrackedTempRunReader::over_span,
+  IndexRecordOrder for CursorBackend), `crates/fsqlite-btree/src/cursor.rs` (index_record_sort_key,
+  compare_index_records_keyed, IndexRecordOrder, index_bulk_load_pulled_keys), `crates/fsqlite-btree/src/lib.rs`,
+  `crates/fsqlite-core/tests/bd_w4pr1_13_9_bounded_autoindex_oracle.rs` (keeper 4; local-only).
+- Change: a record that would take a bounded arena past its budget makes the arena write what it holds, sorted, as
+  one run to the temp runtime's tracked file; the arena starts over with its capacity kept, and only a record that
+  does not fit an empty arena is still refused. The run writer's buffer is taken from the bound (an eighth, at most
+  16 KiB). IdxBulkLoad writes the last records as one more run, frees the arena and merges the runs over
+  SorterMergeTree, each run read through an equal share of the budget (counted by the bound), straight into the bulk
+  load while each record sorts strictly after the one before; from the first that does not, that record and the rest
+  are inserted one at a time. Sorting compares cached leading-INTEGER keys (read once per record) and calls the
+  index comparator only for other pairs; compare_index_records is that comparison with keys read on the spot. The
+  per-record overhead the bound counts is now 32 bytes (end offset + sort entry), so a run holds about 49k of these
+  9-byte records.
+- Prediction (on the bead before the build): tb_join_200k 5,600M-6,800M (kill: gain under 3.0G); jni 78M-84M;
+  every other read row within +-0.1%, writes within +0.2%; peak RSS on the 200k join no more than parent + 2.5 MB.
+- Result: arms in one rch job on ovh-a (P = origin/main 5548bd4ed e07383571ba34f1e, L = P + SR 7beacfa75ae4b718; C2 v1
+  70f50dc92482aa85 in the same job), callgrind on single ELFs on thinkstation1, io_uring refused, stock sqlite3 3.54.1
+  (8056229856cf74fe) live in the same run (rl21/ir4.sh; statement Ir = row minus the arm's own SELECT 1). Every
+  answer equal to stock's.
+  - tb_join_200k 11,557,895,608 -> 6,055,224,947 (-47.61%), x7.884 -> x4.130. Inside the band. preads 296,400 ->
+    29,845 (stock 144,773): the bulk-built index is dense and the inserts' spills are gone.
+  - join_no_index_5k_x_5k 105,208,686 -> 86,847,498 (-17.45%), x4.502 -> x3.716: the band (78-84M) missed by 2.8M.
+  - Other read rows: join_1M_to_pk_1000 +0.039%, count_star +889 Ir (+0.031%), the rest within +-0.01%. Write rows:
+    w_insert_1000_autocommit +0.042%, w_update_point_1000 -0.130%, w_insert_batch_100k -0.014%.
+  - Peak RSS, the 200,000-entry join (3 runs): P 40.3-42.9 MB, L 36.8-37.5 MB.
+  - Where L's row goes now (callgrind): probes index_move_to 2,888M (14.4k a probe; stock about 1.5k), the keyed sort
+    419M (about 100 Ir a comparison through the dyn comparator; predicted 64M), table_move_to 1,001M (our automatic
+    index is not covering), bulk load 275M, merge 352M, runs written 435M.
+  - Time: VOID (judge A/A fails; bd-j0jc0/bd-gvews). No judge was run.
+- Gate (rch, scripts/lavaz/sr_gate.sh; logs perf-grland/.rch/srgate1, srgate1b, srgate2b):
+  - Part 1 on 5548bd4ed + SR (ovh-a): the core keeper file 4/4 (stock live; keeper 4 new), btree comparator and
+    bulk-load unit tests 4/4; mutant m1 (no runs, TB's behaviour) turns keeper 4 red. Its clippy stopped on the new
+    trait's first doc paragraph (fixed), and the vdbe lib tests did not compile there: main's E0599 from 0aed3a13a,
+    fixed on main since by 5308dbb63.
+  - Part 1 again on f90f2e390 + SR (ovh-a): vdbe staged unit tests 6/6, btree 4/4, keeper file 4/4; mutants m1
+    (three vdbe tests red), m2 (runs concatenated: the merge test red), m3 (the record at the ascending break dropped:
+    the content test red), m4 (runs unsorted: the merge test red). Clippy stopped on clippy::type_complexity
+    (fixed in the landed commit by two type aliases).
+  - Part 2 on the landed tree (hz3, -j 1): clippy -D warnings clean on fsqlite-btree and fsqlite-vdbe (all
+    targets) and fsqlite-core (all targets); vdbe lib 1,300/0 (1 ignored); btree lib 593/0 (12 ignored); vdbe
+    golden_bytecode_snapshots 10/10, hot_arm_stream_reachability 1/1, issue_531_grouped_index_input 15/15; core
+    oracles 9 targets 56/0 (1 ignored): bd_w4pr1_13_9_bounded_autoindex_oracle, bd_dwjnq_5_temp_store_oracle,
+    join_composite_index_lookup_oracle, bd_select_distinct_semantics_oracle_probe, join_aggregate_lookup_oracle,
+    join_typeless_affinity_oracle, bd_k8ebx_numeric_text_join_map_oracle, bd_54sjx_grouped_join_scan_order_oracle,
+    hfdt_gbou9l_json_exists.
+  - rustfmt: clean on the fsqlite-btree files; fsqlite-vdbe and fsqlite-core are ignored crates. ubs: 0 critical
+    (engine.rs, cursor.rs, lib.rs, the keeper file).
+  - Removed asserts: one, `assert_eq!(staged_index_budget_spills, 1)` at 1 KiB in
+    test_staged_autoindex_spills_past_its_temp_budget_in_index_order, replaced by "at least 10" (one spill per run
+    now) and "exactly 0" under 64 MiB.
+  - Landed after a conflict-free rebase onto ffbbb75ba; no intervening commit touches fsqlite-vdbe, fsqlite-btree
+    or the keeper file.
+- Retry / next: the probe loop (TempSpillPageStore clones a resident page per load, malloc + 4 KiB copy, and re-decodes
+  its cell pointers since the clone has a fresh image token; spilled pages are calloc'd per read); a covering
+  automatic index (stock's; 200,000 table_move_to); the sort comparator's integer fast path inline before the dyn call.
+
 ## 2026-11-29 - LANDED (correctness, 77d709ff4; inside its regression lines: every posted trig/DML row and a 200k-row generate_series INSERT within +0.157% Ir, stock 3.54.1 live; time VOID): a multi-row INSERT's replay emitter keeps the statement's own rows out of total_changes() until the statement ends, and large INSERT ... SELECTs with triggers and generate_series INSERTs go in through one emitter (bd-wh8bi, trig lane round 13)
 
 - Not a perf lever. It is entered because it adds work to the INSERT replay path every trigger-firing INSERT
