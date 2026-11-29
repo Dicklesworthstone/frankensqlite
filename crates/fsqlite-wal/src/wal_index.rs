@@ -748,14 +748,12 @@ fn write_shared_header_copy(
     offset: usize,
     bytes: &[u8; WAL_INDEX_HDR_BYTES],
 ) -> Result<()> {
-    for (index, word) in bytes.as_chunks::<4>().0.iter().enumerate() {
-        region.atomic_store_u32_ne(
-            offset + index * 4,
-            u32::from_ne_bytes([word[0], word[1], word[2], word[3]]),
-            Ordering::Release,
-        )?;
-    }
-    Ok(())
+    // One range check and one hold of the region's local mutex for the
+    // twelve words, as `read_shared_header_copy` reads them. Each word is
+    // still its own aligned atomic store with release ordering, in ascending
+    // order, as when they were stored one call at a time (bd-fuwx0: a commit
+    // publishes both copies, 24 stores).
+    region.atomic_store_words_u32_ne(offset, bytes, Ordering::Release)
 }
 
 // ── Native-order read/write helpers (internal) ─────────────────────

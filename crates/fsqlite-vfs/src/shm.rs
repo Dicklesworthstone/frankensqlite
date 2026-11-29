@@ -534,6 +534,74 @@ impl ShmRegion {
         Ok(())
     }
 
+    /// Store native-endian `u32` words from `input` while holding the local
+    /// backing mutex once: the store-side mirror of [`Self::atomic_copy_u32_ne`].
+    ///
+    /// Mmap words are still stored individually with `AtomicU32`, in ascending
+    /// offset order and each at `ordering`, as a run of
+    /// [`Self::atomic_store_u32_ne`] calls stores them; only the per-word
+    /// range check and the per-word hold of the local mutex are hoisted
+    /// (bd-fuwx0). Independent mappings may observe any prefix of the run, as
+    /// before. Local aliases, which take the same mutex, now observe none or
+    /// all of it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FrankenError::OutOfRange`] before storing any word if the
+    /// offset or input length is not a multiple of four, or the whole range
+    /// exceeds either the visible or backing length. Empty aligned ranges are
+    /// allowed, including at the end of the region.
+    ///
+    /// # Panics
+    ///
+    /// Nonempty mmap stores panic for `Acquire` or `AcqRel` ordering, like
+    /// `AtomicU32::store`.
+    pub fn atomic_store_words_u32_ne(
+        &self,
+        offset: usize,
+        input: &[u8],
+        ordering: Ordering,
+    ) -> Result<()> {
+        if !offset.is_multiple_of(4) || !input.len().is_multiple_of(4) {
+            return Err(FrankenError::OutOfRange {
+                what: "SHM atomic u32 store run".to_owned(),
+                value: format!("unaligned offset={offset} length={}", input.len()),
+            });
+        }
+        #[cfg(not(unix))]
+        let _ = ordering;
+        match &self.backing {
+            ShmRegionBacking::Heap(data) => {
+                let mut guard = data
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let range = self.checked_range(
+                    offset,
+                    input.len(),
+                    guard.len(),
+                    "SHM atomic u32 store run",
+                )?;
+                guard[range].copy_from_slice(input);
+            }
+            #[cfg(unix)]
+            ShmRegionBacking::Mmap(m) => {
+                self.checked_range(offset, input.len(), m.len, "SHM atomic u32 store run")?;
+                let _guard = m
+                    .mutex
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for (index, bytes) in input.as_chunks::<4>().0.iter().enumerate() {
+                    // SAFETY: The whole aligned range was checked before the
+                    // loop. The mapping and its local exclusion lock remain
+                    // live, and each reference is used only for one word store.
+                    unsafe { atomic_u32_at(m, offset + index * 4) }
+                        .store(u32::from_ne_bytes(*bytes), ordering);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Atomically store a native-endian `u32` at the given byte offset.
     ///
     /// Uses the same backing and access protocol as [`Self::atomic_load_u32_ne`].
@@ -1429,6 +1497,63 @@ mod tests {
         assert!(empty.atomic_store_u16_ne(0, 0, Ordering::Relaxed).is_err());
     }
 
+    /// bd-fuwx0: a run of word stores lands exactly where a word-at-a-time run
+    /// does, and an invalid run stores nothing.
+    fn assert_atomic_store_words_and_bounds(region: &ShmRegion) {
+        let end = region.len();
+        let shared = region.share();
+        let mut run = [0_u8; 12];
+        for (index, value) in [0x0102_0304_u32, u32::MAX, 0xA5A5_5A5A]
+            .into_iter()
+            .enumerate()
+        {
+            run[index * 4..index * 4 + 4].copy_from_slice(&value.to_ne_bytes());
+        }
+        region
+            .atomic_store_words_u32_ne(end - 12, &run, Ordering::Release)
+            .unwrap();
+        for (index, word) in run.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(
+                shared
+                    .atomic_load_u32_ne(end - 12 + index * 4, Ordering::Acquire)
+                    .unwrap(),
+                u32::from_ne_bytes(*word),
+                "word {index} of the run"
+            );
+        }
+        let mut copied = [0_u8; 12];
+        shared
+            .atomic_copy_u32_ne(end - 12, &mut copied, Ordering::Acquire)
+            .unwrap();
+        assert_eq!(copied, run, "the run must land in ascending order");
+        let before = region.lock()[end - 16..].to_vec();
+        for (offset, length) in [
+            (end - 9, 8),
+            (end - 12, 6),
+            (end - 8, 12),
+            (usize::MAX - 3, 4),
+        ] {
+            assert!(matches!(
+                region.atomic_store_words_u32_ne(offset, &[0x77; 12][..length], Ordering::Release),
+                Err(FrankenError::OutOfRange { .. })
+            ));
+            assert_eq!(
+                region.lock()[end - 16..].to_vec(),
+                before,
+                "an invalid run must not store any word"
+            );
+        }
+        region
+            .atomic_store_words_u32_ne(end, &[], Ordering::Release)
+            .unwrap();
+        assert!(
+            region
+                .atomic_store_words_u32_ne(usize::MAX - 3, &[], Ordering::Release)
+                .is_err()
+        );
+        assert_eq!(region.lock()[end - 16..].to_vec(), before);
+    }
+
     fn assert_atomic_copy_words_and_bounds(region: &ShmRegion) {
         let shared = region.share();
         let mut expected_words = [0_u8; 8];
@@ -1621,6 +1746,7 @@ mod tests {
     #[test]
     fn test_shm_region_atomic_copy_words_and_bounds() {
         assert_atomic_copy_words_and_bounds(&ShmRegion::new(16));
+        assert_atomic_store_words_and_bounds(&ShmRegion::new(16));
         assert_atomic_clear_nonzero_words(&ShmRegion::new(16));
         assert_atomic_first_zero_slot(&ShmRegion::new(16));
         let empty = ShmRegion::new(0);
@@ -1742,6 +1868,7 @@ mod tests {
         let region = file.shm_map(&cx, 0, SHM_SEGMENT_SIZE, true).unwrap();
         assert!(region.is_mmap_backed());
         assert_atomic_copy_words_and_bounds(&region);
+        assert_atomic_store_words_and_bounds(&region);
         assert_atomic_clear_nonzero_words(&region);
         assert_atomic_first_zero_slot(&region);
         let shared = region.share();
