@@ -94,6 +94,32 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-11-29 - LANDED (correctness, 1dde1687c with 253ccb2cb and eef9b923b; exact Ir, stock 3.54.1 live): a grouped or windowed UNION ALL arm skips the compound's OFFSET rows before their result columns (bd-7td98 residual; with bd-cogtm and bd-8gd1n in the same tree; SQL lane round 23, YellowLynx)
+
+- Rows: the bead's GROUP BY rows (group_by_1000_groups, gb_a_sum_c, gb_a_mod10, gb_id_mod100k, gb_id), the window
+  row window_row_number, the OFFSET shapes gb_offset, win_offset, gb_having, and two new compound-OFFSET rows
+  (scratchpad sql23/irtable23.sh): cu_gb_offset = `SELECT count(*), sum(s) FROM (SELECT a % 10 g, abs(sum(c)) s FROM
+  t GROUP BY a % 10 UNION ALL SELECT 0, 0 LIMIT 3 OFFSET 5)`, cu_win_offset = `SELECT count(*), sum(v) FROM (SELECT
+  abs(c) v, row_number() OVER () rn FROM t UNION ALL SELECT 0, 0 LIMIT 5 OFFSET 400000)`; scan_filter_agg and
+  count_star as prepare-path controls (bd-cogtm and bd-8gd1n run on every SELECT's validation and rewrite).
+- Files: crates/fsqlite-core/src/connection.rs (execute_union_all_arm_with_offset_limit, the select dispatch's grouped
+  and window lanes, execute_group_by_select, execute_group_by_join_select(_inner), execute_window_select, the simple
+  streaming GROUP BY lanes, apply_resolved_expression_limit; bd-cogtm: validate_select_semantics,
+  validate_fromless_projection_shape, the column-reference resolver; bd-8gd1n: rewrite_subquery_statement).
+- Arms: job A1 (ovh-a, one job): P = origin/main 90e139174 (connection ec8643c8, ELF 8aa29c41), F = the r23 tree
+  8af55b6ea (connection 54301371, ELF 01dd2a21); the landed commits are that tree rebased over main's one-line
+  connection.rs change 5308dbb63. Scratchpad sql23/ir_23.out.
+- Result (vs-parent maintenance numbers; ratios vs stock): cu_win_offset 3,185,244,260 -> 1,347,704,317 Ir (-57.69%,
+  x2.076 -> x0.879); cu_gb_offset -0.014% (x1.641, the aggregation dominates); GROUP BY rows -0.037% .. +0.000%;
+  window_row_number +0.087% (3,447,824,264 -> 3,450,825,069; inside the bead's +0.1% line); gb_offset -0.043%,
+  gb_having -0.032%, scan_filter_agg -0.001%, count_star -0.092%. win_offset +0.224% (1,344,361,460 ->
+  1,347,377,961): the same +3.0M as window_row_number, a fixed per-input-row shift in the window executor's code
+  (the change adds no per-row work there; it is not one of the bead's line rows). Every answer equals stock. Time
+  cells VOID (judge A/A fails; bd-j0jc0/bd-gvews), none taken.
+- Retry condition: if the window executor's +3M (+3 Ir per input row) matters, compare symbolized arms per function;
+  a variant that leaves execute_window_select's signature unchanged (OFFSET progress through an out parameter) is
+  the first thing to try.
+
 ## 2026-11-29 - LANDED (robustness, not a perf lever; owner decision 2026-11-29, option A; admitted under the time-void policy, owner 2026-11-28): every IoUringFile write takes the Unix pwrite path, and the ring serves reads only (bd-2sf0f, 54f41cf61)
 
 - What: crates/fsqlite-vfs/src/uring.rs only. The four write data paths forward to the wrapped UnixFile (pwrite on
