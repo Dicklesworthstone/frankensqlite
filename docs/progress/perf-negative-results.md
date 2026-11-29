@@ -37226,3 +37226,39 @@ bead) — likely the interior descent must propagate the UpperBound bias, or the
     only;
   - a variant that adds less text to the binary (the deadline scan out of line, #[cold]), judged the same way.
 
+## 2026-11-29 - HARNESS (fairness, not a lever): mt-mvcc-bench's stock arm waited in SQLite's busy-handler sleeps; its default is now the best stock configuration per transaction shape, and every 2/4/8-writer cell is a LOSS for fsqlite (main 0.12-0.31x stock) where 8-writer bulk had read 2.2-2.9x (bd-hu85x)
+
+- Target: every mt-mvcc-bench F/C row, bulk and one-row, at 2-8 writers. Touched:
+  `crates/fsqlite-e2e/src/bin/mt_mvcc_bench.rs` (stock writer discipline: `--stock-begin` now applies to bulk mode
+  too, new `--stock-writer-lock=app-mutex|none`, per-shape defaults, `csqlite_begin` / `csqlite_writer_lock` in the
+  retry receipt, the claim line names `stock_writers=<best-default|diagnostic>:<begin>:<lock>`).
+- What the stock arm did before: busy_timeout=5000 and a deferred BEGIN (one-row: `--stock-begin` optional). The
+  bench's own fixed-1 ms retry on SQLITE_BUSY never ran (sqlite_retried=0 in every cell): with a deferred BEGIN the
+  first INSERT takes the write lock in sqlite3BtreeBeginTrans while inTransaction==TRANS_NONE, so a busy lock goes to
+  SQLite's default busy handler, which sleeps 1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50, then 100 ms and is never woken
+  early. At 8 bulk writers stock used 0.06-0.08 CPU cores and was pinned at ~101k rows/s in every rep.
+- Evidence (one ELF a63a5bd99c2b0a2c, release-perf, origin/main 502c157e6 + the switch, built on vmi1153651;
+  thinkstation1, 64 CPUs, governor performance; 2/4/8 writers, 1000 rows/writer, iters 3, synchronous=NORMAL,
+  separate and shared tables, 3 rotated invocations per configuration; stock 3.54.1 live; writes/s standing only,
+  time VOID under the time-void policy). L = deferred BEGIN + busy handler (before), D = BEGIN IMMEDIATE + busy
+  handler, M = BEGIN IMMEDIATE under an in-process writer mutex:
+  - bulk: M best in all 6 cells (1.6-2.3M rows/s; L 1.17-1.31M / 0.44-0.46M / 0.10M at 2/4/8, so M/L 1.6x / 4-5x /
+    16-22x); L and D the same. At 10,000 rows/writer M still best (2.1-2.9M vs 0.60-1.71M).
+  - one-row: L = D best (30-43k rows/s); M 1.3-1.9x slower (21-25k), probably because the busy handler lets the lock
+    holder commit run after run on one warm connection while the mutex hands the lock between connections.
+  - fsqlite (main) against the best stock arm, same-invocation paired F/C: bulk separate 0.127 / 0.127 / 0.124
+    (was 0.278 / 0.716 / 2.872 against L), bulk shared 0.124 / 0.175 / 0.136 (was 0.352 / 0.703 / 2.183), one-row
+    separate 0.193 / 0.233 / 0.313, one-row shared 0.174 / 0.176 / 0.196 (one-row unchanged: its stock arm was
+    already near its best).
+  - Old-binary cross-check (r25 P arm 6ba36788e9276763, its own stock arm) reproduces L: 101,100 vs 101,092 rows/s.
+  - Pre-registered prediction (bead comment before the cells): met except "one-row M above L/D", refuted.
+- Default now: bulk -> BEGIN IMMEDIATE + writer mutex; one-row -> BEGIN IMMEDIATE + busy handler. Other
+  combinations print `DIAGNOSTIC STOCK ARM`, label every claim line `diagnostic`, and are never history-comparable.
+- Commit: fa19ef5cc (on main and master 2026-11-29). Cells: bd-hu85x comments of 2026-11-28 23:05Z (prediction)
+  and 2026-11-29 01:15Z (table).
+- Retry condition: none for the old arm. Every mt-mvcc-bench bulk F/C above 1.0 at 4+ writers measured before this
+  commit compared fsqlite with stock asleep in its busy handler and is not a win. Re-open the per-shape choice only
+  with a stock configuration measured faster than these in the same invocation (e.g. a custom short-sleep busy
+  handler for cross-process writers, not measured here). comprehensive_bench's concurrent-writer rows still use the
+  old stock discipline.
+
