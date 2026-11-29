@@ -94,6 +94,46 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-11-29 - WIN (landed as f304f0881; inside its prediction band, past its gain kill line: trig_cte_20000 -34.68M Ir, x8.55 -> x8.40 stock 3.54.1; time cells VOID (judge A/A fails; bd-j0jc0/bd-gvews), not needed for the verdict): a trigger WHEN guard is bound once per binding shape, and each firing writes only its own OLD/NEW values into it (bd-fpr5g, trig lane rounds 11-13, lever W2)
+
+- Target: after W1 (2408be7c5), `trigger_when_matches` still cost 85.5M inclusive on trig_cte_20000 (20,000
+  firings): the synchronous twin 31.2M, and the per-firing rebuild of a tree whose shape never changes
+  (`bind_trigger_when_skeleton` 28.9M, the Expr clone and drop, row-value lowering, the structural check).
+- Change (`crates/fsqlite-core/src/connection.rs`):
+  - a per-connection cache of WHEN templates (`trigger_when_template_truth`), keyed like lever 3a's body templates
+    through one shared `TriggerBindingShape`: the trigger by Arc identity, main-relation pinning, the DQS setting,
+    the schema generation and the frame's shape;
+  - each template holds the guard bound as today (W1's literal tree) and bound with a numbered parameter per OLD/NEW
+    reference, with the binder's keys; it is admitted only where W1 takes the twin for every row of the shape, and a
+    guard that is not admitted is cached as declined;
+  - per firing, `refill_trigger_when_values` writes the row's values over the parameter leaves of the literal tree
+    and the twin evaluates it; a missing value, a mismatch or a twin decline takes today's path.
+  - Keeper: `bd_fpr5g_trigger_body_cache_under_cte::trigger_when_templates_take_each_rows_values_across_shapes_and_schema_changes`
+    (stock 3.54.1, :memory: and a file). Mutants a-d (no refill, keys without prefix, templates found by name, a
+    decline taken as FALSE) are each red.
+- Prediction (bead, round 11, before any code): the four 20k trigger rows -30M to -50M each, trig_src_9999 -15M to
+  -25M, every other row within +-0.1%.
+- Kill lines: trig_cte gaining under 20M; any other row above +0.2% Ir (allocator split where malloc-internal); a
+  replicated judge v2b time LOSE above 1% once the judge A/A passes; any answer that differs from stock.
+- Result (arms t12ca, vmi1227854, one job at 325462ee2 + Y1: L 5d434ac627c0bbf0, W 4ea64baabd3538b7; callgrind,
+  2 reps, minimum; stock 3.54.1 live; every answer equal):
+  - trig_cte_20000 1,981.19M -> 1,946.50M (-34.68M; x8.55 -> x8.40);
+  - trig_values_20000 -35.68M (x1.83 -> x1.80), trig_src_20000 -36.17M (x7.55 -> x7.41), trig_srcw_20000 -37.90M
+    (x8.32 -> x8.19), trig_src_9999 -18.41M (x7.34 -> x7.20);
+  - the eight non-trigger rows: largest +0.016% (is_notrig_20000); no row needed the allocator split.
+  - Time: VOID (judge A/A fails; bd-j0jc0/bd-gvews). No judge was run.
+- Gate: on 325462ee2 + Y1 + W2 (round 12) and again on d623bfa89 + W2 (rounds 12-13, after da840826c changed the
+  guard's callers): 35 fsqlite-core trigger binaries green (166 tests on the second base); fsqlite-core lib 4251/0;
+  the 8 fsqlite-e2e trigger binaries 44/0 (first base); clippy -D warnings with diagnostic sets equal to main's;
+  mutant c red on both bases.
+- Left on the guard (W's profile): 48.6M inclusive on trig_cte_20000, of which the twin is 31.2M and the refill
+  9.9M. The rest of the row's gap to stock is the body statements (lever W3 on bd-fpr5g targets a body UPDATE whose
+  WHERE has a FALSE conjunct over NEW alone).
+- Evidence: scratchpad trig12/ir_w2.json, ir_w2.out, cg_w2/; frankensqlite-trig12g/.rch/t12gr2a and t13gqa
+  (gate.out); bd-fpr5g comments of rounds 11-13.
+- Retry: none for this lever. A cheaper twin evaluation of the refilled tree is the next guard lever, only if the
+  twin's share of a trigger row stays above about 1.5%.
+
 ## 2026-11-29 - WIN (landed as df53ed717; exact instruction counts, past its prediction band's favorable end by 11.5 Ir a miss and far past its gain kill line: -1,111.5 Ir per extra read on join_100k, x19.57 -> x16.39 stock 3.54.1 per miss; rowid_lookups_200k x4.925 -> x4.634; time cells VOID (judge A/A fails; bd-j0jc0/bd-gvews), not needed for the verdict): a page-cache miss on a page the transaction's pinned WAL snapshot holds no frame of skips the WAL-backend lookup and its asupersync RwLock (bd-ci4kt, serial read lane round 20, lever C1)
 
 - Target: the WAL-backend lookup (`lookup_page_in_wal_backend`: the backend's asupersync RwLock, its guard and the
