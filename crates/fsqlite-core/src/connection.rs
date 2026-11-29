@@ -64609,6 +64609,18 @@ impl Connection {
             .map_err(|(err, _)| err)
     }
 
+    /// bd-cogtm: resolve the names of the clauses stock resolves before a
+    /// simple (non-compound) SELECT's ORDER BY, in its order: the result's
+    /// stars, LIMIT and OFFSET, the result columns, HAVING, then WHERE.
+    fn validate_simple_select_names_before_order(&self, select: &SelectStatement) -> Result<()> {
+        if is_expression_only_select(select) {
+            return validate_fromless_projection_shape(select);
+        }
+        self.with_fallback_function_registry(|| {
+            SelectColumnReferenceResolver::new(self).validate_select_before_order(select)
+        })
+    }
+
     fn validate_select_column_references_with_span(
         &self,
         select: &SelectStatement,
@@ -176758,11 +176770,29 @@ fn expression_only_limit_requires_dynamic_evaluation(select: &SelectStatement) -
     })
 }
 
+/// The first name a LIMIT or OFFSET expression reads (outside its
+/// subqueries). Stock resolves LIMIT and OFFSET in an empty name context, so
+/// any such name is missing (bd-cogtm).
+fn limit_clause_first_column_ref(limit: &fsqlite_ast::LimitClause) -> Option<&ColumnRef> {
+    first_external_column_ref(&limit.limit, &[]).or_else(|| {
+        limit
+            .offset
+            .as_ref()
+            .and_then(|offset| first_external_column_ref(offset, &[]))
+    })
+}
+
+fn limit_clause_names_a_column(limit: &fsqlite_ast::LimitClause) -> bool {
+    limit_clause_first_column_ref(limit).is_some()
+}
+
 /// Enforce the static projection rule for a SELECT without a FROM source.
 ///
 /// This must run before the LIMIT-zero short circuit: SQLite resolves `*`
 /// during statement preparation and reports the missing source even though no
-/// result expression will be executed.
+/// result expression will be executed. bd-cogtm: the names are checked in
+/// stock's order, LIMIT and OFFSET (after star expansion), then the result
+/// columns, then WHERE.
 fn validate_fromless_projection_shape(select: &SelectStatement) -> Result<()> {
     let SelectCore::Select {
         columns,
@@ -176789,6 +176819,11 @@ fn validate_fromless_projection_shape(select: &SelectStatement) -> Result<()> {
             }
         }
     }
+    if let Some(col_ref) = select.limit.as_ref().and_then(limit_clause_first_column_ref) {
+        return Err(FrankenError::NoSuchColumn {
+            name: format_external_column_ref_name(col_ref),
+        });
+    }
     for column in columns {
         if let ResultColumn::Expr { expr, .. } = column
             && let Some(col_ref) = first_external_column_ref(expr, &[])
@@ -176801,18 +176836,6 @@ fn validate_fromless_projection_shape(select: &SelectStatement) -> Result<()> {
     let output_aliases = collect_select_core_result_aliases(&select.body.select);
     if let Some(col_ref) = where_clause.as_deref().and_then(|where_clause| {
         first_external_column_ref_with_locals(where_clause, &[], &output_aliases)
-    }) {
-        return Err(FrankenError::NoSuchColumn {
-            name: format_external_column_ref_name(col_ref),
-        });
-    }
-    if let Some(col_ref) = select.limit.as_ref().and_then(|limit| {
-        first_external_column_ref(&limit.limit, &[]).or_else(|| {
-            limit
-                .offset
-                .as_ref()
-                .and_then(|offset| first_external_column_ref(offset, &[]))
-        })
     }) {
         return Err(FrankenError::NoSuchColumn {
             name: format_external_column_ref_name(col_ref),
@@ -183044,6 +183067,29 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
         })
     }
 
+    /// bd-cogtm: the part of [`Self::validate_select`] stock resolves before
+    /// a simple SELECT's ORDER BY (the source layout, LIMIT and OFFSET, then
+    /// the result columns, HAVING and WHERE). A compound has nothing to check
+    /// here: the column-reference preflight resolves every compound.
+    fn validate_select_before_order(&mut self, select: &'select SelectStatement) -> Result<()> {
+        if !select.body.compounds.is_empty() {
+            return Ok(());
+        }
+        with_view_expansion_stack(|| {
+            let cte_scope_depth = self.cte_scopes.len();
+            if let Some(with) = &select.with {
+                self.cte_scopes.push(&with.ctes);
+            }
+            let result: Result<()> = (|| {
+                let scope = self.prepare_core_scope(&select.body.select)?;
+                self.validate_limit(select)?;
+                self.validate_core_before_order(&select.body.select, &scope)
+            })();
+            self.cte_scopes.truncate(cte_scope_depth);
+            result
+        })
+    }
+
     fn validate_limit(&mut self, select: &'select SelectStatement) -> Result<()> {
         let Some(limit) = &select.limit else {
             return Ok(());
@@ -183134,6 +183180,7 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
                 columns,
                 from,
                 where_clause,
+                group_by,
                 having,
                 windows,
                 ..
@@ -183152,6 +183199,21 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
                                 ));
                             }
                         }
+                    }
+                    // bd-cogtm: stock (resolveSelectStep) refuses the HAVING
+                    // of a query that neither GROUP BY nor a result-column
+                    // aggregate makes an aggregate before it resolves the
+                    // HAVING's names (see the structure resolver's check).
+                    if having.is_some()
+                        && group_by.is_empty()
+                        && !columns.iter().any(|column| {
+                            matches!(column, ResultColumn::Expr { expr, .. }
+                                if self.connection.expr_contains_aggregate_with_registry(expr))
+                        })
+                    {
+                        return Err(FrankenError::FunctionError(
+                            "HAVING clause on a non-aggregate query".to_owned(),
+                        ));
                     }
                     if let Some(predicate) = having {
                         self.validate_expr(predicate, scope, SelectOutputAliasUse::Having)?;
@@ -184779,7 +184841,23 @@ impl<'a> SelectStructureResolver<'a> {
                     Self::validate_core_shape_before_limit(core)?;
                 }
                 let top_windows = select_core_named_windows(&select.body.select);
+                // bd-cogtm: stock resolves a SELECT's names clause by clause
+                // (LIMIT and OFFSET, the result columns, HAVING, WHERE, ORDER
+                // BY, GROUP BY) and reports the first it cannot resolve. A
+                // simple top-level SELECT (one the column-reference preflight
+                // did not resolve) has only its ORDER BY names resolved here,
+                // the others later, so the clauses ahead of a failing LIMIT or
+                // ORDER BY are resolved first. A statement that fails neither
+                // pays nothing for it.
+                let resolve_names_in_stock_order = semantic_depth == 0
+                    && !self.view_definition_mode
+                    && !self.column_reference_preflight_completed
+                    && select.body.compounds.is_empty();
                 if let Some(limit) = &select.limit {
+                    if resolve_names_in_stock_order && limit_clause_names_a_column(limit) {
+                        self.connection
+                            .validate_simple_select_names_before_order(select)?;
+                    }
                     self.validate_expr(&limit.limit, top_windows)?;
                     if let Some(offset) = &limit.offset {
                         self.validate_expr(offset, top_windows)?;
@@ -184792,12 +184870,18 @@ impl<'a> SelectStructureResolver<'a> {
                         for term in &select.order_by {
                             self.validate_expr(&term.expr, top_windows)?;
                         }
-                    } else {
-                        self.validate_noncompound_order_terms(
-                            select,
-                            top_windows,
-                            outer_ctes.as_deref().unwrap_or_default(),
-                        )?;
+                    } else if let Err(order_error) = self.validate_noncompound_order_terms(
+                        select,
+                        top_windows,
+                        outer_ctes.as_deref().unwrap_or_default(),
+                    ) {
+                        // An ORDER BY name, ordinal or aggregate stock refuses
+                        // only after the names of the clauses before it.
+                        if resolve_names_in_stock_order {
+                            self.connection
+                                .validate_simple_select_names_before_order(select)?;
+                        }
+                        return Err(order_error);
                     }
                     self.validate_core_after_order(&select.body.select, top_windows)?;
                     return Ok(());
