@@ -12773,13 +12773,26 @@ fn trigger_event_matches(
 /// join-evaluator fallback.
 async fn trigger_when_matches(
     connection: &Connection,
-    trigger: &TriggerDef,
+    trigger: &Arc<TriggerDef>,
     frame: Option<&TriggerFrame>,
     pin_main_relations: bool,
 ) -> Result<bool> {
     let Some(expr) = trigger.when_clause.as_ref() else {
         return Ok(true);
     };
+    // bd-fpr5g W2: a guard the synchronous twin evaluates is bound once per
+    // binding shape; a firing writes only its own values into that tree.
+    if let Some(active_frame) = frame
+        && let Some(truth) = trigger_when_template_truth(
+            connection,
+            trigger,
+            expr,
+            active_frame,
+            pin_main_relations,
+        )
+    {
+        return truth;
+    }
     let mut bound_expr = expr.clone();
     // bd-s7gqh: a WHEN clause is not a statement, so it does not pass the
     // statement rewrite stage; check and expand its row values here.
@@ -12851,6 +12864,137 @@ fn trigger_when_is_sync_evaluable(expr: &Expr) -> bool {
             }) && else_expr
                 .as_deref()
                 .is_none_or(trigger_when_is_sync_evaluable)
+        }
+        _ => false,
+    }
+}
+
+/// bd-fpr5g W2: `trigger`'s WHEN guard `when` for `frame`'s row, through the
+/// guard's template for the frame's binding shape (bound on the shape's first
+/// firing). `None` when the template does not answer: a guard the twin does
+/// not evaluate, a value that does not resolve, or the twin declining a leaf.
+/// The caller then binds and evaluates the guard for this row alone.
+fn trigger_when_template_truth(
+    connection: &Connection,
+    trigger: &Arc<TriggerDef>,
+    when: &Expr,
+    frame: &TriggerFrame,
+    pin_main_relations: bool,
+) -> Option<Result<bool>> {
+    let dqs_enabled = connection.dqs_enabled.get();
+    let schema_generation = connection.schema_generation();
+    let cached = connection
+        .trigger_when_templates
+        .borrow()
+        .iter()
+        .find(|template| {
+            template.shape.fits(
+                trigger,
+                pin_main_relations,
+                dqs_enabled,
+                schema_generation,
+                frame,
+            )
+        })
+        .cloned();
+    let template = cached.unwrap_or_else(|| {
+        let shape = TriggerBindingShape::new(
+            trigger,
+            pin_main_relations,
+            dqs_enabled,
+            schema_generation,
+            frame,
+        );
+        let template = Rc::new(TriggerWhenTemplate::bind(shape, when, frame));
+        let mut templates = connection.trigger_when_templates.borrow_mut();
+        templates.retain(|kept| kept.shape.schema_generation == schema_generation);
+        if templates.len() >= TRIGGER_BODY_TEMPLATE_LIMIT {
+            templates.clear();
+        }
+        templates.push(Rc::clone(&template));
+        template
+    });
+    let guard = template.guard.as_ref()?;
+    let values = guard
+        .keys
+        .iter()
+        .map(|(prefix, column)| frame.lookup_value(prefix.as_deref(), column))
+        .collect::<Option<SmallVec<[SqliteValue; 4]>>>()?;
+    let mut bound = guard.bound.try_borrow_mut().ok()?;
+    if !refill_trigger_when_values(&mut bound, &guard.parameters, &values) {
+        return None;
+    }
+    let row: [SqliteValue; 0] = [];
+    let col_map: [(String, String, bool); 0] = [];
+    connection
+        .try_eval_expr_truthiness_sync(&bound, true, &row, &col_map)
+        .map(|truth| truth.map(|truth| truth.unwrap_or(false)))
+}
+
+/// bd-fpr5g W2: writes `values` into `bound` wherever `parameters`, the same
+/// guard bound with a `?N` parameter for each OLD/NEW reference, has `?N`:
+/// the literal the binder writes for the N-th value. Every other node is
+/// left as bound. `false` when the two trees differ anywhere else, which one
+/// guard bound twice for one binding shape never does.
+fn refill_trigger_when_values(bound: &mut Expr, parameters: &Expr, values: &[SqliteValue]) -> bool {
+    match (bound, parameters) {
+        (bound, Expr::Placeholder(PlaceholderType::Numbered(number), _)) => {
+            let Some(value) = usize::try_from(*number)
+                .ok()
+                .and_then(|number| number.checked_sub(1))
+                .and_then(|index| values.get(index))
+            else {
+                return false;
+            };
+            *bound = value_to_literal_expr(value.clone());
+            true
+        }
+        (Expr::Literal(..), Expr::Literal(..)) => true,
+        (
+            Expr::BinaryOp { left, right, .. },
+            Expr::BinaryOp {
+                left: parameter_left,
+                right: parameter_right,
+                ..
+            },
+        ) => {
+            refill_trigger_when_values(left, parameter_left, values)
+                && refill_trigger_when_values(right, parameter_right, values)
+        }
+        (Expr::UnaryOp { expr: inner, .. }, Expr::UnaryOp { expr: parameter, .. })
+        | (Expr::Cast { expr: inner, .. }, Expr::Cast { expr: parameter, .. })
+        | (Expr::Collate { expr: inner, .. }, Expr::Collate { expr: parameter, .. })
+        | (Expr::IsNull { expr: inner, .. }, Expr::IsNull { expr: parameter, .. }) => {
+            refill_trigger_when_values(inner, parameter, values)
+        }
+        (
+            Expr::Case {
+                operand: None,
+                whens,
+                else_expr,
+                ..
+            },
+            Expr::Case {
+                operand: None,
+                whens: parameter_whens,
+                else_expr: parameter_else,
+                ..
+            },
+        ) => {
+            whens.len() == parameter_whens.len()
+                && whens.iter_mut().zip(parameter_whens).all(
+                    |((when_expr, then_expr), (parameter_when, parameter_then))| {
+                        refill_trigger_when_values(when_expr, parameter_when, values)
+                            && refill_trigger_when_values(then_expr, parameter_then, values)
+                    },
+                )
+                && match (else_expr, parameter_else) {
+                    (Some(else_expr), Some(parameter_else)) => {
+                        refill_trigger_when_values(else_expr, parameter_else, values)
+                    }
+                    (None, None) => true,
+                    _ => false,
+                }
         }
         _ => false,
     }
@@ -17143,6 +17287,9 @@ pub struct Connection {
     /// bd-fpr5g lever 3a: trigger body statements bound once for every
     /// firing row of the same frame shape (`Connection::trigger_body_template`).
     trigger_body_templates: RefCell<Vec<Rc<TriggerBodyTemplate>>>,
+    /// bd-fpr5g W2: trigger WHEN guards bound once for every firing row of
+    /// the same frame shape (`trigger_when_template_truth`).
+    trigger_when_templates: RefCell<Vec<Rc<TriggerWhenTemplate>>>,
     /// bd-w78tx: the triggers whose relations
     /// `Connection::validate_dml_trigger_relations` found, for one schema
     /// generation.
@@ -19094,6 +19241,7 @@ impl Connection {
             returning_fold_spared_target: RefCell::new(None),
             prepared_cache: RefCell::new(LruCache::new(default_statement_cache_capacity())),
             trigger_body_templates: RefCell::new(Vec::new()),
+            trigger_when_templates: RefCell::new(Vec::new()),
             trigger_relation_checks: RefCell::new(TriggerRelationChecks::default()),
             statement_reuse_trace: RefCell::new(StatementReuseTraceState::default()),
             planner_directive_cache: RefCell::new(
@@ -19837,6 +19985,7 @@ impl Connection {
             returning_fold_spared_target: RefCell::new(None),
             prepared_cache: RefCell::new(LruCache::new(default_statement_cache_capacity())),
             trigger_body_templates: RefCell::new(Vec::new()),
+            trigger_when_templates: RefCell::new(Vec::new()),
             trigger_relation_checks: RefCell::new(TriggerRelationChecks::default()),
             statement_reuse_trace: RefCell::new(StatementReuseTraceState::default()),
             planner_directive_cache: RefCell::new(
@@ -90268,23 +90417,21 @@ impl Connection {
                     apply_trigger_conflict_override(&mut statement, conflict);
                     self.resolve_trigger_statement_dqs(trigger, index, &mut statement);
                     let template = Rc::new(TriggerBodyTemplate {
-                        trigger: Arc::clone(trigger),
+                        shape: TriggerBindingShape::new(
+                            trigger,
+                            pin_main_relations,
+                            dqs_enabled,
+                            schema_generation,
+                            frame,
+                        ),
                         index,
-                        pin_main_relations,
                         conflict,
-                        dqs_enabled,
-                        schema_generation,
-                        table_name: frame.table_name.clone(),
-                        column_count: frame.column_names.len(),
-                        column_collations: frame.column_collations.clone(),
-                        rowid_alias_col_idx: frame.rowid_alias_col_idx,
-                        rows: TriggerBodyTemplate::frame_rows(frame),
                         statement,
                         keys,
                         kernel: RefCell::new(insert_batch::TriggerBodyKernelSlot::Pending),
                     });
                     let mut templates = self.trigger_body_templates.borrow_mut();
-                    templates.retain(|kept| kept.schema_generation == schema_generation);
+                    templates.retain(|kept| kept.shape.schema_generation == schema_generation);
                     if templates.len() >= TRIGGER_BODY_TEMPLATE_LIMIT {
                         templates.clear();
                     }
@@ -192427,21 +192574,21 @@ fn select_exact_result_width(select: &SelectStatement) -> Option<usize> {
     }
 }
 
-/// bd-fpr5g lever 3a: a parameter-bound trigger body statement, bound once
-/// for every firing row whose frame has the same shape.
+/// bd-fpr5g: what binding a trigger's OLD/NEW references depends on besides
+/// the row's values: the trigger (by identity; holding it keeps its address
+/// from being reused), main-relation pinning, the DQS setting, the schema
+/// generation, and the frame's shape (its table, columns and collations, and
+/// which rows and rowids it has).
 ///
-/// Binding rewrites each OLD/NEW reference into a `?N` parameter. Which
-/// references it rewrites, and how, depends on the frame's shape (its table,
-/// columns and collations, and which rows and rowids it has), never on the
-/// row's values. So the bound statement is the same for every such row, and
-/// only the parameter values change: `keys` names the reference each `?N`
-/// takes, in order, and `TriggerFrame::lookup_value` reads it as the binder
-/// does.
-struct TriggerBodyTemplate {
+/// Binding rewrites each OLD/NEW reference into a value or a `?N` parameter.
+/// Which references it rewrites, and how (a collation wrapper, the rowid's
+/// CAST), depends on these, never on the row's values. So a body statement or
+/// a WHEN guard bound once serves every row whose shape fits, and only the
+/// values change: a template's `keys` name the reference each `?N` takes, in
+/// order, and `TriggerFrame::lookup_value` reads it as the binder does.
+struct TriggerBindingShape {
     trigger: Arc<TriggerDef>,
-    index: usize,
     pin_main_relations: bool,
-    conflict: Option<fsqlite_ast::ConflictAction>,
     dqs_enabled: bool,
     schema_generation: u64,
     table_name: String,
@@ -192449,14 +192596,29 @@ struct TriggerBodyTemplate {
     column_collations: Vec<Option<String>>,
     rowid_alias_col_idx: Option<usize>,
     rows: [bool; 4],
-    /// The bound statement, with the firing statement's conflict override.
-    statement: Statement,
-    keys: Vec<(Option<String>, String)>,
-    /// bd-fpr5g lever 3b: the statement's compiled program, once captured.
-    kernel: RefCell<insert_batch::TriggerBodyKernelSlot>,
 }
 
-impl TriggerBodyTemplate {
+impl TriggerBindingShape {
+    fn new(
+        trigger: &Arc<TriggerDef>,
+        pin_main_relations: bool,
+        dqs_enabled: bool,
+        schema_generation: u64,
+        frame: &TriggerFrame,
+    ) -> Self {
+        Self {
+            trigger: Arc::clone(trigger),
+            pin_main_relations,
+            dqs_enabled,
+            schema_generation,
+            table_name: frame.table_name.clone(),
+            column_count: frame.column_names.len(),
+            column_collations: frame.column_collations.clone(),
+            rowid_alias_col_idx: frame.rowid_alias_col_idx,
+            rows: Self::frame_rows(frame),
+        }
+    }
+
     /// Which of OLD, NEW and their rowids `frame` has.
     fn frame_rows(frame: &TriggerFrame) -> [bool; 4] {
         [
@@ -192467,6 +192629,41 @@ impl TriggerBodyTemplate {
         ]
     }
 
+    fn fits(
+        &self,
+        trigger: &Arc<TriggerDef>,
+        pin_main_relations: bool,
+        dqs_enabled: bool,
+        schema_generation: u64,
+        frame: &TriggerFrame,
+    ) -> bool {
+        Arc::ptr_eq(&self.trigger, trigger)
+            && self.pin_main_relations == pin_main_relations
+            && self.dqs_enabled == dqs_enabled
+            && self.schema_generation == schema_generation
+            && self.rows == Self::frame_rows(frame)
+            && self.column_count == frame.column_names.len()
+            && self.rowid_alias_col_idx == frame.rowid_alias_col_idx
+            && self.table_name == frame.table_name
+            && self.column_collations == frame.column_collations
+    }
+}
+
+/// bd-fpr5g lever 3a: a parameter-bound trigger body statement, bound once
+/// for every firing row whose binding shape fits (see
+/// [`TriggerBindingShape`]).
+struct TriggerBodyTemplate {
+    shape: TriggerBindingShape,
+    index: usize,
+    conflict: Option<fsqlite_ast::ConflictAction>,
+    /// The bound statement, with the firing statement's conflict override.
+    statement: Statement,
+    keys: Vec<(Option<String>, String)>,
+    /// bd-fpr5g lever 3b: the statement's compiled program, once captured.
+    kernel: RefCell<insert_batch::TriggerBodyKernelSlot>,
+}
+
+impl TriggerBodyTemplate {
     #[allow(clippy::too_many_arguments)]
     fn fits(
         &self,
@@ -192478,17 +192675,15 @@ impl TriggerBodyTemplate {
         schema_generation: u64,
         frame: &TriggerFrame,
     ) -> bool {
-        Arc::ptr_eq(&self.trigger, trigger)
-            && self.index == index
-            && self.pin_main_relations == pin_main_relations
+        self.index == index
             && self.conflict == conflict
-            && self.dqs_enabled == dqs_enabled
-            && self.schema_generation == schema_generation
-            && self.rows == Self::frame_rows(frame)
-            && self.column_count == frame.column_names.len()
-            && self.rowid_alias_col_idx == frame.rowid_alias_col_idx
-            && self.table_name == frame.table_name
-            && self.column_collations == frame.column_collations
+            && self.shape.fits(
+                trigger,
+                pin_main_relations,
+                dqs_enabled,
+                schema_generation,
+                frame,
+            )
     }
 
     /// This row's parameter values, or `None` when a reference the template
@@ -192501,8 +192696,72 @@ impl TriggerBodyTemplate {
     }
 }
 
-/// Templates kept per connection before the cache starts over.
+/// Templates of each kind (body statements, WHEN guards) kept per connection
+/// before that cache starts over.
 const TRIGGER_BODY_TEMPLATE_LIMIT: usize = 256;
+
+/// bd-fpr5g W2: a trigger's WHEN guard, bound once for every firing row whose
+/// binding shape fits (see [`TriggerBindingShape`]).
+struct TriggerWhenTemplate {
+    shape: TriggerBindingShape,
+    /// `None` when the guard is not one `trigger_when_matches` evaluates on
+    /// the synchronous twin: each firing then binds it as before.
+    guard: Option<TriggerWhenTwinGuard>,
+}
+
+/// A WHEN guard bound for the synchronous twin, twice: with a `?N` parameter
+/// for each OLD/NEW reference (`parameters`, whose references `keys` names in
+/// order), and with values (`bound`, the tree the twin evaluates). The two
+/// trees differ only where `parameters` has `?N`; each firing writes its own
+/// values there (`refill_trigger_when_values`), as the binder would.
+struct TriggerWhenTwinGuard {
+    parameters: Expr,
+    keys: Vec<(Option<String>, String)>,
+    bound: RefCell<Expr>,
+}
+
+impl TriggerWhenTemplate {
+    /// Binds the guard `when` for `frame`'s shape. The guard runs on the twin
+    /// only where `trigger_when_matches` would take the twin for every row of
+    /// this shape: its bound tree has no subquery parameters and passes
+    /// `trigger_when_is_sync_evaluable`, and no DQS rewrite applies to it.
+    fn bind(shape: TriggerBindingShape, when: &Expr, frame: &TriggerFrame) -> Self {
+        let guard = Self::bind_twin_guard(&shape, when, frame);
+        Self { shape, guard }
+    }
+
+    fn bind_twin_guard(
+        shape: &TriggerBindingShape,
+        when: &Expr,
+        frame: &TriggerFrame,
+    ) -> Option<TriggerWhenTwinGuard> {
+        // `Connection::resolve_trigger_when_dqs` rewrites names against the
+        // schema; such a guard keeps the per-row path.
+        if shape.dqs_enabled && !shape.trigger.dqs_quoted_when_spans.is_empty() {
+            return None;
+        }
+        let mut lowered = when.clone();
+        fsqlite_ast::row_value::check_and_lower_row_values_in_expr(&mut lowered).ok()?;
+        if shape.pin_main_relations {
+            qualify_persistent_view_expr(&mut lowered, &mut Vec::new());
+        }
+        let mut bound = lowered.clone();
+        if !bind_trigger_when_expr(&mut bound, frame).is_empty()
+            || !trigger_when_is_sync_evaluable(&bound)
+        {
+            return None;
+        }
+        let mut parameters = lowered;
+        let (keys, _) = collect_trigger_bound_params_with_keys(true, || {
+            bind_trigger_when_skeleton(&mut parameters, frame);
+        });
+        Some(TriggerWhenTwinGuard {
+            parameters,
+            keys,
+            bound: RefCell::new(bound),
+        })
+    }
+}
 
 /// A bound trigger body statement: a shared template's, or one bound for this
 /// row alone.

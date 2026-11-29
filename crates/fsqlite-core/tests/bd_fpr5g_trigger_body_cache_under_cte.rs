@@ -44,6 +44,13 @@
 //! program; its keeper replays across a chunk boundary, through RAISE,
 //! conflict overrides, a source-writing trigger, a view read in a body and a
 //! rollback.
+//!
+//! Lever W1 evaluates a WHEN guard of literals and operators on the
+//! synchronous twin; lever W2 binds such a guard once per trigger and frame
+//! shape, and each firing writes only its own OLD / NEW values into that
+//! bound tree. Their keepers run guards over rows that make them TRUE, FALSE
+//! and NULL, and W2's also between drops, re-creations, ALTERs, TEMP objects
+//! and a savepoint rollback, which change a template's trigger or shape.
 
 use fsqlite_core::connection::{
     Connection, hot_path_profile_snapshot, reset_hot_path_profile, set_hot_path_profile_enabled,
@@ -1112,5 +1119,165 @@ fn trigger_when_guards_fire_on_stocks_rows_on_both_evaluators() {
             );
             assert_eq!(fired.len(), WHEN_UPDATE_GUARDS.len(), "{fired:?}");
         }
+    });
+}
+
+/// Lever W2's script. The guards log `(tag, rowid)` into `lg`; unguarded
+/// triggers log every firing their table could see: tag 0 for an INSERT into
+/// `s`, 100 for an UPDATE of `s`, 200 and 300 for `r`, 400 for `c`.
+/// - One template is refilled with every storage class in turn: `s.v` has no
+///   type, and its rows hold integers, reals, text, blobs and NULLs.
+/// - OLD and NEW of one column (tags 5 and 6), one column named twice in
+///   different case (5), the rowid through its aliases on a table with an
+///   INTEGER PRIMARY KEY (4) and on one without, through a plain UPDATE and
+///   an UPSERT's DO UPDATE (7 and 8).
+/// - At the end, a TEMP trigger with the main trigger `t1`'s name on the same
+///   table and another guard (21 and 11): two triggers of one name, one frame
+///   shape and one schema generation, which only their identity tells apart.
+/// - Guards the twin declines on some rows (9, 10), and a DQS guard (17).
+/// - Between firings: the main trigger `t1` dropped and created again with
+///   another guard (11), a column added (12), a table recreated with a
+///   NOCASE column where it had BINARY (13, 14), a TEMP table that pins the
+///   main triggers' relations, and a savepoint rolled back across a DROP
+///   TRIGGER.
+const WHEN_TEMPLATE_SCRIPT: &[&str] = &[
+    "CREATE TABLE s(id INTEGER PRIMARY KEY, v)",
+    "CREATE TABLE r(k TEXT UNIQUE, c INTEGER)",
+    "CREATE TABLE lg(tag, id)",
+    "CREATE TRIGGER a0 AFTER INSERT ON s BEGIN INSERT INTO lg VALUES (0, NEW.id); END",
+    "CREATE TRIGGER a100 AFTER UPDATE ON s BEGIN INSERT INTO lg VALUES (100, NEW.id); END",
+    "CREATE TRIGGER a200 AFTER INSERT ON r BEGIN INSERT INTO lg VALUES (200, NEW.rowid); END",
+    "CREATE TRIGGER a300 AFTER UPDATE ON r BEGIN INSERT INTO lg VALUES (300, NEW.rowid); END",
+    "CREATE TRIGGER t1 AFTER INSERT ON s WHEN NEW.v > 2 BEGIN \
+       INSERT INTO lg VALUES (1, NEW.id); END",
+    "CREATE TRIGGER n1 AFTER INSERT ON s WHEN NOT (NEW.v > 2) OR (NEW.v > 2) IS NULL BEGIN \
+       INSERT INTO lg VALUES (1001, NEW.id); END",
+    "CREATE TRIGGER t2 AFTER INSERT ON s WHEN NEW.v IS NULL OR NEW.v = x'01' BEGIN \
+       INSERT INTO lg VALUES (2, NEW.id); END",
+    "CREATE TRIGGER t3 AFTER INSERT ON s WHEN NEW.v || '' = '3' BEGIN \
+       INSERT INTO lg VALUES (3, NEW.id); END",
+    "CREATE TRIGGER t4 AFTER INSERT ON s WHEN NEW.id % 3 = 1 AND NEW.rowid = NEW.id BEGIN \
+       INSERT INTO lg VALUES (4, NEW.id); END",
+    "CREATE TRIGGER t5 AFTER UPDATE ON s WHEN OLD.v IS NOT NEW.v AND new.V > 2 AND NEW.v < 9 \
+       BEGIN INSERT INTO lg VALUES (5, NEW.id); END",
+    "CREATE TRIGGER t6 AFTER UPDATE ON s WHEN OLD.v > NEW.v BEGIN \
+       INSERT INTO lg VALUES (6, NEW.id); END",
+    "CREATE TRIGGER t7 AFTER UPDATE ON r WHEN NEW.rowid % 2 = 0 AND OLD.oid = NEW._rowid_ \
+       BEGIN INSERT INTO lg VALUES (7, NEW.rowid); END",
+    "CREATE TRIGGER t8 AFTER INSERT ON r WHEN NEW.rowid > 2 BEGIN \
+       INSERT INTO lg VALUES (8, NEW.rowid); END",
+    "CREATE TRIGGER t9 AFTER INSERT ON s WHEN (NEW.v > 3 AND NEW.v < 6) = 1 BEGIN \
+       INSERT INTO lg VALUES (9, NEW.id); END",
+    "CREATE TRIGGER t10 AFTER INSERT ON s WHEN \
+       CASE WHEN NEW.v > 4 THEN (NEW.v > 5 OR NEW.v IS NULL) = 1 ELSE 0 END BEGIN \
+       INSERT INTO lg VALUES (10, NEW.id); END",
+    "INSERT INTO s(v) VALUES (1), (3), ('a'), (2.5), (x'01'), (NULL), (5), ('2'), (x'00'), \
+       (-7), (3.0), (4), (NULL), ('3')",
+    "SELECT tag, id FROM lg ORDER BY tag, id",
+    "INSERT INTO s(v) VALUES (6)",
+    "INSERT INTO s(v) VALUES ('x')",
+    "UPDATE s SET v = v + 1 WHERE id % 2 = 0",
+    "UPDATE s SET v = v - 4 WHERE id % 3 = 0",
+    "SELECT tag, id FROM lg ORDER BY tag, id",
+    "INSERT INTO r VALUES ('a', 1), ('b', 2), ('c', 3), ('d', 4)",
+    "UPDATE r SET c = c + 1",
+    "INSERT INTO r VALUES ('b', 10), ('e', 5) ON CONFLICT(k) DO UPDATE SET c = excluded.c",
+    "INSERT INTO r VALUES ('d', 7) ON CONFLICT(k) DO UPDATE SET c = c + excluded.c",
+    "SELECT tag, id FROM lg ORDER BY tag, id",
+    "DROP TRIGGER main.t1",
+    "CREATE TRIGGER t1 AFTER INSERT ON s WHEN NEW.v < 2 BEGIN \
+       INSERT INTO lg VALUES (11, NEW.id); END",
+    "INSERT INTO s(v) VALUES (1), (3), ('a'), (NULL), (0)",
+    "SELECT tag, id FROM lg ORDER BY tag, id",
+    "ALTER TABLE s ADD COLUMN w TEXT COLLATE NOCASE",
+    "CREATE TRIGGER t12 AFTER INSERT ON s WHEN NEW.w = 'Y' AND NEW.v > 0 BEGIN \
+       INSERT INTO lg VALUES (12, NEW.id); END",
+    "CREATE TRIGGER t17 AFTER INSERT ON s WHEN NEW.w = \"Y\" BEGIN \
+       INSERT INTO lg VALUES (17, NEW.id); END",
+    "INSERT INTO s(v, w) VALUES (1, 'y'), (2, 'Y'), (3, 'n'), (4, NULL), (NULL, 'Y')",
+    "SELECT tag, id FROM lg ORDER BY tag, id",
+    "CREATE TABLE c(id INTEGER PRIMARY KEY, b TEXT)",
+    "CREATE TRIGGER a400 AFTER INSERT ON c BEGIN INSERT INTO lg VALUES (400, NEW.id); END",
+    "CREATE TRIGGER c1 AFTER INSERT ON c WHEN NEW.b = 'Y' BEGIN \
+       INSERT INTO lg VALUES (13, NEW.id); END",
+    "INSERT INTO c(b) VALUES ('y'), ('Y'), ('n')",
+    "DROP TABLE c",
+    "CREATE TABLE c(id INTEGER PRIMARY KEY, b TEXT COLLATE NOCASE)",
+    "CREATE TRIGGER a400 AFTER INSERT ON c BEGIN INSERT INTO lg VALUES (400, NEW.id); END",
+    "CREATE TRIGGER c1 AFTER INSERT ON c WHEN NEW.b = 'Y' BEGIN \
+       INSERT INTO lg VALUES (14, NEW.id); END",
+    "INSERT INTO c(b) VALUES ('y'), ('Y'), ('n')",
+    "SELECT tag, id FROM lg ORDER BY tag, id",
+    "CREATE TEMP TABLE lg(tag, id)",
+    "INSERT INTO s(v) VALUES (5), (1), (NULL)",
+    "SELECT tag, id FROM main.lg ORDER BY tag, id",
+    "SELECT tag, id FROM temp.lg ORDER BY tag, id",
+    "DROP TABLE temp.lg",
+    "SAVEPOINT sp",
+    "DROP TRIGGER t2",
+    "INSERT INTO s(v) VALUES (NULL)",
+    "ROLLBACK TO sp",
+    "RELEASE sp",
+    "INSERT INTO s(v) VALUES (NULL), (x'01'), (4)",
+    "SELECT tag, id FROM lg ORDER BY tag, id",
+    // Last, with no DDL after it: a TEMP trigger named like the main `t1`, on
+    // the same table, with another guard. (When this was written, fsqlite's
+    // trigger name index keyed on the name alone, and its debug-build schema
+    // check tripped on the next DDL while both existed: bd-gqg6d, fixed by
+    // da840826c.)
+    "CREATE TEMP TRIGGER t1 AFTER INSERT ON main.s WHEN NEW.v > 4 BEGIN \
+       INSERT INTO lg VALUES (21, NEW.id); END",
+    "INSERT INTO s(v) VALUES (1), (5), ('a'), (NULL), (7), (3)",
+    "SELECT tag, id FROM lg ORDER BY tag, id",
+    "SELECT count(*), sum(id), sum(length(v)) FROM s",
+];
+
+/// Each guard's tag, and the tag of the unguarded trigger that logs every
+/// firing it could see.
+const WHEN_TEMPLATE_TAGS: &[(u32, u32)] = &[
+    (1, 0),
+    (1001, 0),
+    (2, 0),
+    (3, 0),
+    (4, 0),
+    (5, 100),
+    (6, 100),
+    (7, 300),
+    (8, 200),
+    (9, 0),
+    (10, 0),
+    (11, 0),
+    (12, 0),
+    (13, 400),
+    (14, 400),
+    (17, 0),
+    (21, 0),
+];
+
+#[test]
+fn trigger_when_templates_take_each_rows_values_across_shapes_and_schema_changes() {
+    let _serial = serial();
+    // Not vacuous, on stock: every guard fires on some rows and not on every
+    // row its table saw.
+    let probe = rusqlite::Connection::open_in_memory().unwrap();
+    for sql in WHEN_TEMPLATE_SCRIPT {
+        if !sql.starts_with("SELECT") {
+            probe.execute_batch(sql).unwrap();
+        }
+    }
+    for (tag, seen_tag) in WHEN_TEMPLATE_TAGS {
+        let count = |tag: u32| -> usize {
+            stock_rows(&probe, &format!("SELECT count(*) FROM lg WHERE tag = {tag}"))[0][0]
+                .parse()
+                .unwrap()
+        };
+        let (fired, seen) = (count(*tag), count(*seen_tag));
+        assert!(
+            fired > 0 && fired < seen,
+            "guard {tag} fired on {fired} of the {seen} firings its table saw"
+        );
+    }
+    asupersync::test_utils::run_test(|| async {
+        assert_marked_script_matches_stock(WHEN_TEMPLATE_SCRIPT, "when templates").await;
     });
 }
