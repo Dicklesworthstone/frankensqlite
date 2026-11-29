@@ -4945,15 +4945,15 @@ fn run_fsqlite_one_row_transactions_inner(
                 OneRowAttempt::Retry { stage, error } => (stage, error, 0),
                 OneRowAttempt::RollbackRequired { stage, error } => {
                     let rollback_started = std::time::Instant::now();
-                    // bd-reality-check-1022-llk6g.5.1: a COMMIT refused with
-                    // BusySnapshot rolls its transaction back itself, so the
-                    // connection is out of it and there is nothing to roll
-                    // back. Any other failure that leaves a transaction (or
-                    // leaves none after another error) keeps the mandatory,
-                    // fail-closed ROLLBACK.
-                    let rolled_back_by_commit = stage == OneRowRetryStage::Commit
-                        && matches!(error, fsqlite::FrankenError::BusySnapshot { .. })
-                        && !conn.in_transaction();
+                    // bd-reality-check-1022-llk6g.5.1, bd-3yi6t: a COMMIT that
+                    // fails with anything but a plain BUSY or a deferred
+                    // foreign-key violation rolls its transaction back itself,
+                    // as stock's does, so the connection is out of it and
+                    // there is nothing to roll back. Any other failure that
+                    // leaves a transaction (or leaves none after another
+                    // error) keeps the mandatory, fail-closed ROLLBACK.
+                    let rolled_back_by_commit =
+                        stage == OneRowRetryStage::Commit && !conn.in_transaction();
                     let rollback_outcome = if rolled_back_by_commit {
                         Ok(0)
                     } else {

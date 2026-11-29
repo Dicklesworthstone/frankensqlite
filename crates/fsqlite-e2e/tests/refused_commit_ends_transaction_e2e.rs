@@ -35,6 +35,32 @@
 //! so its COMMIT must decide like any other: commit when the peer wrote other
 //! pages, refuse once with BusySnapshot (and end the transaction) when the
 //! peer wrote the same page. An fsqlite peer keeps committing.
+//!
+//! bd-3yi6t: every class of COMMIT failure leaves the transaction as stock
+//! 3.54.1 leaves it. Stock keeps the transaction open after a failed COMMIT
+//! only for a plain SQLITE_BUSY (`sqlite3VdbeHalt` hands BUSY back for the
+//! read-only COMMIT and `OP_AutoCommit` restores the transaction) and for a
+//! deferred foreign-key violation (`OP_AutoCommit` checks it before it
+//! halts). Every other commit error goes through `sqlite3RollbackAll`, with
+//! autocommit on afterwards. The classes and their keepers:
+//! - SQLITE_BUSY (5) keeps it open: the two BUSY cases above;
+//! - a deferred foreign-key violation (787) keeps it open, against stock live;
+//! - SQLITE_BUSY_SNAPSHOT (517) ends it: the write skew above;
+//! - SQLITE_BUSY_RECOVERY (261) ends it: a peer runs recovery over a torn WAL
+//!   index header while the COMMIT needs the index. On main 66ebcb25f the
+//!   transaction stayed open;
+//! - an I/O error ends it: the write that appends the transaction fails with
+//!   EFBIG under a file-size limit, stock and fsqlite each in a child, live.
+//!   On main 66ebcb25f fsqlite's transaction stayed open.
+//!
+//! Stock reaches 517 and 261 at COMMIT only through an injected VFS (its
+//! writer holds WAL WRITE from its first write, so its COMMIT never reads the
+//! index again). A shim VFS over unix that returns the code from the main
+//! file's `xLock(EXCLUSIVE)` during COMMIT, on the bundled 3.54.1
+//! amalgamation, shows autocommit on after both and "cannot rollback - no
+//! transaction is active" from the next ROLLBACK (corruption lane r18,
+//! 2026-11-29): stock's automatic-rollback shape (`stock_auto_rollback`),
+//! which those two cases compare with.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -45,6 +71,12 @@ use fsqlite_error::FrankenError;
 
 const SQLITE_BUSY: i32 = 5;
 const SQLITE_BUSY_SNAPSHOT: i32 = 517;
+#[cfg(target_os = "linux")]
+const SQLITE_BUSY_RECOVERY: i32 = 261;
+const SQLITE_CONSTRAINT_FOREIGNKEY: i32 = 787;
+#[cfg(target_os = "linux")]
+const SQLITE_IOERR: i32 = 10;
+const IOERR_CHILD_ENV: &str = "FSQLITE_REFUSED_COMMIT_IOERR_CHILD";
 const HOLDER_ENV: &str = "FSQLITE_REFUSED_COMMIT_HOLDER";
 const STOCK_HOLDER_ENV: &str = "FSQLITE_REFUSED_COMMIT_STOCK_HOLDER";
 const PEER_ENV: &str = "FSQLITE_OPEN_TRANSACTION_PEER";
@@ -2410,4 +2442,431 @@ fn plain_statement_contending_on_a_held_page_still_logs_its_contention() {
         requester, holder,
         "the requester is the other transaction: {line}"
     );
+}
+
+/// What a COMMIT refused by a deferred foreign-key violation leaves: its
+/// code, whether the transaction is still open, whether the COMMIT after the
+/// application resolves the violation (in that same transaction) succeeds, and
+/// the durable child rows.
+#[derive(Debug, PartialEq, Eq)]
+struct DeferredFkCommit {
+    code: i32,
+    open_after: bool,
+    resolved_commit_ok: bool,
+    children: Vec<i64>,
+}
+
+const DEFERRED_FK_SCHEMA: &str = "PRAGMA journal_mode=WAL;
+     CREATE TABLE p(id INTEGER PRIMARY KEY);
+     CREATE TABLE c(id INTEGER PRIMARY KEY,
+                    pid INTEGER REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED);";
+
+fn stock_children(db: &Path) -> Vec<i64> {
+    let stock = rusqlite::Connection::open(db).expect("stock open");
+    let mut stmt = stock
+        .prepare("SELECT id FROM c ORDER BY id")
+        .expect("prepare");
+    stmt.query_map([], |row| row.get(0))
+        .expect("query")
+        .collect::<rusqlite::Result<_>>()
+        .expect("children")
+}
+
+fn stock_deferred_fk_commit(db: &Path) -> DeferredFkCommit {
+    rusqlite::Connection::open(db)
+        .expect("stock seed open")
+        .execute_batch(DEFERRED_FK_SCHEMA)
+        .expect("stock schema");
+    let stock = rusqlite::Connection::open(db).expect("stock open");
+    stock
+        .execute_batch("PRAGMA foreign_keys=ON; BEGIN; INSERT INTO c VALUES (1, 7);")
+        .expect("stock transaction with a dangling deferred key");
+    let code = match stock.execute_batch("COMMIT") {
+        Err(rusqlite::Error::SqliteFailure(error, _)) => error.extended_code,
+        other => panic!("stock COMMIT with a dangling deferred key must fail, got {other:?}"),
+    };
+    let open_after = !stock.is_autocommit();
+    stock
+        .execute_batch("INSERT INTO p VALUES (7)")
+        .expect("stock resolves the violation");
+    let resolved_commit_ok = stock.execute_batch("COMMIT").is_ok();
+    drop(stock);
+    DeferredFkCommit {
+        code,
+        open_after,
+        resolved_commit_ok,
+        children: stock_children(db),
+    }
+}
+
+/// bd-3yi6t, the deferred foreign-key class: a COMMIT refused by a deferred
+/// violation keeps the transaction open, so the application can resolve the
+/// violation and COMMIT again, as stock does, live. An implementation that
+/// ends the transaction on every COMMIT error fails here: the parent row then
+/// commits on its own and the second COMMIT finds no transaction.
+#[test]
+fn deferred_foreign_key_commit_keeps_the_transaction_open_like_stock() {
+    if std::env::var_os(IOERR_CHILD_ENV).is_some() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let stock = stock_deferred_fk_commit(&dir.path().join("stock.db"));
+    assert_eq!(
+        (stock.code, stock.open_after),
+        (SQLITE_CONSTRAINT_FOREIGNKEY, true),
+        "stock: a deferred foreign-key violation at COMMIT keeps the transaction"
+    );
+
+    let db = dir.path().join("frank.db");
+    rusqlite::Connection::open(&db)
+        .expect("seed open")
+        .execute_batch(DEFERRED_FK_SCHEMA)
+        .expect("schema");
+    let path = db.to_str().expect("utf8 path").to_owned();
+    let mut observed = None;
+    let observed_slot = &mut observed;
+    asupersync::test_utils::run_test(|| async move {
+        let conn = Connection::open(&path).await.expect("open");
+        conn.execute("PRAGMA foreign_keys=ON")
+            .await
+            .expect("foreign_keys");
+        conn.execute("BEGIN").await.expect("BEGIN");
+        conn.execute("INSERT INTO c VALUES (1, 7)")
+            .await
+            .expect("INSERT with a dangling deferred key");
+        let error = conn
+            .execute("COMMIT")
+            .await
+            .expect_err("COMMIT with a dangling deferred key fails");
+        let code = error.extended_error_code();
+        let open_after = conn.in_transaction();
+        let resolved_commit_ok = match conn.execute("INSERT INTO p VALUES (7)").await {
+            Ok(_) => conn.execute("COMMIT").await.is_ok(),
+            Err(_) => false,
+        };
+        conn.close().await.expect("close");
+        *observed_slot = Some((code, open_after, resolved_commit_ok));
+    });
+    let (code, open_after, resolved_commit_ok) = observed.expect("fsqlite ran");
+    let frank = DeferredFkCommit {
+        code,
+        open_after,
+        resolved_commit_ok,
+        children: stock_children(&db),
+    };
+    assert_eq!(frank, stock, "fsqlite against stock 3.54.1, live");
+    assert_eq!(stock_integrity(&db), "ok");
+}
+
+/// A peer running recovery of the WAL index: it holds the index's RECOVER
+/// lock (byte 122 of `-shm`) while the index header is torn, its two copies
+/// differing as a writer that died between writing them leaves them. That is
+/// stock's condition for SQLITE_BUSY_RECOVERY. The lock is an OFD lock on this
+/// handle's own open file description, so it conflicts with fsqlite's locks
+/// in this process; dropping the peer releases it. The torn header stays for
+/// the next transaction to recover.
+#[cfg(target_os = "linux")]
+struct RecoveringPeer {
+    _shm: std::fs::File,
+}
+
+#[cfg(target_os = "linux")]
+impl RecoveringPeer {
+    fn start(db: &Path) -> Self {
+        use nix::libc;
+        use std::os::unix::fs::FileExt as _;
+        let shm = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(format!("{}-shm", db.display()))
+            .expect("open -shm");
+        let recover = libc::flock {
+            l_type: libc::c_short::try_from(libc::F_WRLCK).expect("F_WRLCK fits"),
+            l_whence: libc::c_short::try_from(libc::SEEK_SET).expect("SEEK_SET fits"),
+            l_start: 122,
+            l_len: 1,
+            l_pid: 0,
+        };
+        nix::fcntl::fcntl(&shm, nix::fcntl::FcntlArg::F_OFD_SETLK(&recover))
+            .expect("the peer takes RECOVER");
+        // Copy 1's iChange (bytes 8..12) no longer matches copy 2's.
+        let mut change = [0_u8; 4];
+        shm.read_exact_at(&mut change, 8).expect("read iChange");
+        let torn = u32::from_ne_bytes(change).wrapping_add(1);
+        shm.write_all_at(&torn.to_ne_bytes(), 8)
+            .expect("tear the index header");
+        Self { _shm: shm }
+    }
+}
+
+/// bd-3yi6t, the BUSY_RECOVERY class: a COMMIT that needs the WAL index while
+/// a peer runs recovery over it fails with SQLITE_BUSY_RECOVERY once
+/// busy_timeout runs out, and that ends the transaction, as stock's
+/// `sqlite3RollbackAll` does for every commit error but a plain BUSY: autocommit
+/// on, ROLLBACK reports what stock reports, the row is gone, and once the
+/// peer is done the retried transaction commits. On main 66ebcb25f the
+/// transaction stayed open.
+#[cfg(target_os = "linux")]
+#[test]
+fn busy_recovery_commit_rolls_the_transaction_back_like_stock() {
+    if std::env::var_os(IOERR_CHILD_ENV).is_some() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let stock = stock_auto_rollback(&dir.path().join("stock.db"));
+    assert!(
+        stock.autocommit_after_error,
+        "stock: autocommit after an automatic rollback"
+    );
+    assert!(
+        stock.next_begin_ok,
+        "stock: BEGIN after an automatic rollback"
+    );
+
+    let db = dir.path().join("recovery.db");
+    rusqlite::Connection::open(&db)
+        .expect("seed open")
+        .execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE t(id INTEGER PRIMARY KEY, w INTEGER NOT NULL, s TEXT NOT NULL);
+             INSERT INTO t VALUES (1, 0, 'seed');",
+        )
+        .expect("seed");
+    let path = db.to_str().expect("utf8 path").to_owned();
+    let peer_db = db.clone();
+    asupersync::test_utils::run_test(|| async move {
+        let conn = Connection::open(&path).await.expect("open");
+        conn.execute("PRAGMA busy_timeout=200")
+            .await
+            .expect("busy_timeout");
+        conn.execute("INSERT INTO t VALUES (2, 1, 'fsqlite')")
+            .await
+            .expect("an fsqlite commit before the transaction");
+        conn.execute("BEGIN").await.expect("BEGIN");
+        conn.execute("INSERT INTO t VALUES (3, 1, 'refused')")
+            .await
+            .expect("INSERT");
+        let peer = RecoveringPeer::start(&peer_db);
+        let error = conn
+            .execute("COMMIT")
+            .await
+            .expect_err("COMMIT while a peer runs recovery over the index fails");
+        assert!(
+            matches!(error, FrankenError::BusyRecovery),
+            "the refusal must be BUSY_RECOVERY, got {error:?}"
+        );
+        assert_eq!(error.extended_error_code(), SQLITE_BUSY_RECOVERY);
+        assert!(
+            !conn.in_transaction(),
+            "a COMMIT that fails with BUSY_RECOVERY ends its transaction, as stock's does"
+        );
+        let rollback_error = conn
+            .execute("ROLLBACK")
+            .await
+            .expect_err("nothing is left to roll back")
+            .to_string();
+        assert_eq!(
+            rollback_error, stock.rollback_error,
+            "ROLLBACK after the automatic rollback reports what stock reports"
+        );
+        drop(peer);
+        conn.execute("BEGIN")
+            .await
+            .expect("BEGIN once the peer is done");
+        conn.execute("INSERT INTO t VALUES (3, 1, 'retried')")
+            .await
+            .expect("retried INSERT");
+        conn.execute("COMMIT").await.expect("retried COMMIT");
+        assert_eq!(fsqlite_ids(&conn).await, vec![1, 2, 3]);
+        conn.close().await.expect("close");
+    });
+    assert_eq!(
+        stock_rows(&db),
+        vec![
+            (1, "seed".to_owned()),
+            (2, "fsqlite".to_owned()),
+            (3, "retried".to_owned()),
+        ],
+        "a fresh stock connection sees every committed row and not the refused one"
+    );
+    assert_eq!(stock_integrity(&db), "ok");
+}
+
+/// How one engine's transaction stands after a COMMIT that failed with an
+/// I/O error, as the child reports it, plus the rows stock reads afterwards.
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+struct IoErrorCommit {
+    /// Primary result code of the failed COMMIT.
+    primary: i32,
+    open_after: bool,
+    /// What the ROLLBACK issued right after it reports.
+    rollback: String,
+    /// The next transaction (BEGIN; INSERT 'after'; COMMIT) committed.
+    next_committed: bool,
+    /// Each row of `t`: the text, or the type of anything else.
+    durable: Vec<String>,
+}
+
+/// The marker before the I/O-error child's result line. libtest prints the
+/// test's name without a newline before the test runs, so the line is found
+/// by this marker, not by its start.
+#[cfg(target_os = "linux")]
+const IOERR_RESULT: &str = "IOERR_RESULT ";
+
+/// The child for the I/O-error class. COMMIT runs under an RLIMIT_FSIZE 64
+/// KiB above the largest file the engine has, so the write that appends the
+/// transaction's 1 MiB row fails with EFBIG, the error a process file-size
+/// limit gives a real application (stock: SQLITE_IOERR_WRITE). SIGXFSZ is
+/// blocked first, on this thread and so on every thread the engine starts
+/// from it, so the write returns the error instead of killing the process.
+/// The limit is lifted right after the COMMIT. Stock (rusqlite) and fsqlite
+/// run the same steps: `BEGIN; INSERT <1 MiB>; [limit] COMMIT; [no limit]
+/// ROLLBACK; BEGIN; INSERT 'after'; COMMIT`.
+#[cfg(target_os = "linux")]
+#[test]
+fn ioerr_commit_child() {
+    use nix::sys::resource::{Resource, getrlimit, setrlimit};
+    let Ok(spec) = std::env::var(IOERR_CHILD_ENV) else {
+        return;
+    };
+    let (engine, db) = spec.split_once('|').expect("child spec");
+    let db = PathBuf::from(db);
+    nix::sys::signal::SigSet::from(nix::sys::signal::Signal::SIGXFSZ)
+        .thread_block()
+        .expect("block SIGXFSZ");
+    let (soft, hard) = getrlimit(Resource::RLIMIT_FSIZE).expect("getrlimit");
+    let limit = |db: &Path| -> u64 {
+        ["", "-wal", "-shm", "-wal-cert"]
+            .iter()
+            .filter_map(|suffix| std::fs::metadata(format!("{}{suffix}", db.display())).ok())
+            .map(|meta| meta.len())
+            .max()
+            .unwrap_or(0)
+            + 64 * 1024
+    };
+    let insert = "INSERT INTO t(v) VALUES (randomblob(1048576))";
+    if engine == "stock" {
+        let conn = rusqlite::Connection::open(&db).expect("stock open");
+        conn.execute_batch(&format!("BEGIN; {insert};"))
+            .expect("stock transaction");
+        setrlimit(Resource::RLIMIT_FSIZE, limit(&db), hard).expect("limit");
+        let commit = conn.execute_batch("COMMIT");
+        setrlimit(Resource::RLIMIT_FSIZE, soft, hard).expect("lift the limit");
+        let code = match commit {
+            Err(rusqlite::Error::SqliteFailure(error, _)) => error.extended_code,
+            other => panic!("stock COMMIT under the limit must fail, got {other:?}"),
+        };
+        let open_after = !conn.is_autocommit();
+        let rollback = conn
+            .execute_batch("ROLLBACK")
+            .map_or_else(|error| error.to_string(), |()| "ok".to_owned());
+        let next = conn
+            .execute_batch("BEGIN; INSERT INTO t(v) VALUES ('after'); COMMIT;")
+            .is_ok();
+        println!("\n{IOERR_RESULT}{code}|{open_after}|{next}|{rollback}");
+        return;
+    }
+    let path = db.to_str().expect("utf8 path").to_owned();
+    asupersync::test_utils::run_test(|| async move {
+        let conn = Connection::open(&path).await.expect("open");
+        conn.execute("BEGIN").await.expect("BEGIN");
+        conn.execute(insert).await.expect("INSERT");
+        setrlimit(Resource::RLIMIT_FSIZE, limit(&db), hard).expect("limit");
+        let commit = conn.execute("COMMIT").await;
+        setrlimit(Resource::RLIMIT_FSIZE, soft, hard).expect("lift the limit");
+        let code = commit
+            .expect_err("COMMIT under the limit must fail")
+            .extended_error_code();
+        let open_after = conn.in_transaction();
+        let rollback = conn
+            .execute("ROLLBACK")
+            .await
+            .map_or_else(|error| error.to_string(), |_| "ok".to_owned());
+        let next = conn.execute("BEGIN").await.is_ok()
+            && conn
+                .execute("INSERT INTO t(v) VALUES ('after')")
+                .await
+                .is_ok()
+            && conn.execute("COMMIT").await.is_ok();
+        conn.close().await.expect("close");
+        println!("\n{IOERR_RESULT}{code}|{open_after}|{next}|{rollback}");
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn io_error_commit(engine: &str, db: &Path) -> IoErrorCommit {
+    rusqlite::Connection::open(db)
+        .expect("seed open")
+        .execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT NOT NULL);
+             INSERT INTO t(v) VALUES ('seed');",
+        )
+        .expect("seed");
+    let output = Command::new(std::env::current_exe().expect("test binary path"))
+        .args([
+            "--exact",
+            "ioerr_commit_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(IOERR_CHILD_ENV, format!("{engine}|{}", db.display()))
+        .output()
+        .expect("run the I/O-error child");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{engine} I/O-error child failed: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result = stdout
+        .split_once(IOERR_RESULT)
+        .and_then(|(_, rest)| rest.lines().next())
+        .unwrap_or_else(|| panic!("{engine} child printed no result: {stdout}"));
+    let mut fields = result.splitn(4, '|');
+    let mut field = || fields.next().expect("result field");
+    let code: i32 = field().parse().expect("code");
+    let open_after = field() == "true";
+    let next_committed = field() == "true";
+    let rollback = field().to_owned();
+    let stock = rusqlite::Connection::open(db).expect("stock open");
+    let mut stmt = stock
+        .prepare("SELECT CASE typeof(v) WHEN 'text' THEN v ELSE typeof(v) END FROM t ORDER BY id")
+        .expect("prepare");
+    let durable = stmt
+        .query_map([], |row| row.get(0))
+        .expect("query")
+        .collect::<rusqlite::Result<_>>()
+        .expect("rows");
+    IoErrorCommit {
+        primary: code & 0xff,
+        open_after,
+        rollback,
+        next_committed,
+        durable,
+    }
+}
+
+/// bd-3yi6t, the I/O-error class: a COMMIT whose append fails with an I/O
+/// error ends its transaction, as stock's does, live: autocommit on, ROLLBACK
+/// reports "no transaction is active", the row is gone, and the next
+/// transaction commits. On main 66ebcb25f fsqlite's transaction stayed open.
+#[cfg(target_os = "linux")]
+#[test]
+fn io_error_commit_rolls_the_transaction_back_like_stock() {
+    if std::env::var_os(IOERR_CHILD_ENV).is_some() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let stock = io_error_commit("stock", &dir.path().join("stock.db"));
+    assert_eq!(
+        (stock.primary, stock.open_after),
+        (SQLITE_IOERR, false),
+        "stock: an I/O error at COMMIT ends the transaction ({stock:?})"
+    );
+    let db = dir.path().join("frank.db");
+    let frank = io_error_commit("fsqlite", &db);
+    assert_eq!(frank, stock, "fsqlite against stock 3.54.1, live");
+    assert_eq!(stock_integrity(&db), "ok");
 }

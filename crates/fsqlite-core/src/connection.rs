@@ -626,6 +626,22 @@ const fn busy_family_error(last_was_recovery: bool) -> FrankenError {
     }
 }
 
+/// bd-3yi6t: whether a COMMIT that failed with `error` keeps its transaction
+/// open, as stock 3.54.1 decides it. Stock keeps it only when the commit
+/// returned exactly SQLITE_BUSY (5) and for a deferred foreign-key violation;
+/// every other commit error rolls the transaction back (checked live, class by
+/// class: refused_commit_ends_transaction_e2e). The extended code decides, as
+/// the C API reports it, so every error reported as plain SQLITE_BUSY keeps
+/// the transaction. A cancelled or interrupted COMMIT stopped waiting, as a
+/// busy handler that gives up does, and keeps it too.
+const fn commit_error_keeps_transaction(error: &FrankenError) -> bool {
+    error.extended_error_code() == 5
+        || matches!(
+            error,
+            FrankenError::ForeignKeyViolation | FrankenError::Abort | FrankenError::Interrupt
+        )
+}
+
 // Test-only PRAGMA dispatch fault injection for the bd-tc8u7 retry boundary.
 //
 // The injected error is consumed before any PRAGMA state changes. Keeping the
@@ -95053,9 +95069,10 @@ impl Connection {
     /// through here: `COMMIT`, `commit_transaction()`, and `RELEASE` of the
     /// savepoint that implicitly began the transaction. Committing main alone
     /// left an enrolled child's transaction open, so its writes vanished at the
-    /// next ROLLBACK. On a retryable main-commit error the children stay
-    /// mid-transaction, as the error leaves main; a refused snapshot ends both
-    /// (see `end_transaction_after_refused_commit`).
+    /// next ROLLBACK. On a main-commit error that keeps the transaction open
+    /// the children stay mid-transaction, as the error leaves main; an error
+    /// that ends the transaction ends both (see
+    /// `end_transaction_after_refused_commit`).
     async fn execute_commit_with_attached_participants(&self, cx: &Cx) -> Result<()> {
         if let Err(error) = Box::pin(self.execute_commit_with_cx(cx)).await {
             return Err(Box::pin(self.end_transaction_after_refused_commit(cx, error)).await);
@@ -95063,29 +95080,32 @@ impl Connection {
         Box::pin(self.commit_attached_participants(cx)).await
     }
 
-    /// bd-reality-check-1022-llk6g.5.1: a COMMIT refused with `BusySnapshot`
-    /// ends its transaction. The snapshot is stale against a peer's durable
-    /// commit, so the same transaction cannot commit: the pager never retries
-    /// a BusySnapshot flush, and an in-process FCW/SSI refusal has already
-    /// aborted the MVCC session. Left open, every later statement of the
-    /// connection landed in it: the next `BEGIN` failed "cannot start a
+    /// bd-reality-check-1022-llk6g.5.1, bd-3yi6t: a failed COMMIT ends its
+    /// transaction as stock 3.54.1's does. Stock keeps the transaction open
+    /// after a failed COMMIT only for a plain SQLITE_BUSY (`sqlite3VdbeHalt`
+    /// hands BUSY back for the read-only COMMIT and `OP_AutoCommit` restores
+    /// the transaction, so the application may COMMIT again) and for a
+    /// deferred foreign-key violation (`OP_AutoCommit` checks it before it
+    /// halts). Every other commit error goes through `sqlite3RollbackAll`, with
+    /// autocommit on afterwards: SQLITE_BUSY_SNAPSHOT, SQLITE_BUSY_RECOVERY, an
+    /// I/O error, a full disk (see `commit_error_keeps_transaction`).
+    ///
+    /// Left open after such an error, the transaction absorbed every later
+    /// statement of the connection: the next `BEGIN` failed "cannot start a
     /// transaction within a transaction" and later rows were lost with it, or
     /// a later COMMIT made rows durable whose COMMIT had been reported failed.
-    /// Stock documents that an error may roll a transaction back, with
-    /// autocommit on afterwards; this runs the full ROLLBACK teardown and
-    /// returns the refusal unchanged (SQLITE_BUSY_SNAPSHOT).
+    /// This runs the full ROLLBACK teardown and returns the error unchanged.
     ///
-    /// Every other COMMIT error leaves the transaction as the error left it:
-    /// `Busy`/`BusyRecovery` are retryable (the peer may finish), as in stock,
-    /// and a deferred foreign-key violation keeps the transaction open for the
-    /// application to resolve. A teardown that is itself refused retryably
-    /// restores the transaction, so the caller's own ROLLBACK still works.
+    /// A commit whose pager attempt is no longer `NotCommitted` may be durable
+    /// and is never rolled back here. A teardown that is itself refused
+    /// retryably restores the transaction, so the caller's own ROLLBACK still
+    /// works.
     async fn end_transaction_after_refused_commit(
         &self,
         cx: &Cx,
         error: FrankenError,
     ) -> FrankenError {
-        let refused_uncommitted = matches!(error, FrankenError::BusySnapshot { .. })
+        let refused_uncommitted = !commit_error_keeps_transaction(&error)
             && self.in_transaction.get()
             && self
                 .active_txn

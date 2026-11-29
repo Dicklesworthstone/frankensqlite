@@ -375,10 +375,12 @@ fn bd_aztlm_flat_hash_four_concurrent_writers_no_data_loss() {
                                     Err(err) if err.is_transient() => {
                                         retries_this_row += 1;
                                         stats.retries = stats.retries.saturating_add(1);
-                                        // A refused snapshot can already have ended its
-                                        // transaction. Plain BUSY still requires ROLLBACK.
-                                        let already_ended = matches!(
-                                            err, fsqlite::FrankenError::BusySnapshot { .. }
+                                        // A COMMIT error other than a plain BUSY can
+                                        // already have ended its transaction, as stock's
+                                        // does (BusySnapshot, BusyRecovery; bd-3yi6t).
+                                        // Plain BUSY still requires ROLLBACK.
+                                        let already_ended = !matches!(
+                                            err, fsqlite::FrankenError::Busy
                                         ) && !conn.in_transaction();
                                         if !already_ended
                                             && let Some(rollback_err) = observe_rollback(&conn, &mut stats).await

@@ -1285,12 +1285,14 @@ fn query_rusqlite_database_state(conn: &rusqlite::Connection) -> Result<Database
     .map_err(|error| format!("C SQLite postflight query failed: {error}"))
 }
 
-/// bd-reality-check-1022-llk6g.5.1: a COMMIT refused with BusySnapshot rolls
-/// its transaction back itself; a ROLLBACK after it would report "no
-/// transaction is active". Every other COMMIT failure keeps the mandatory
-/// ROLLBACK.
-fn commit_refusal_rolled_back(conn: &fsqlite::Connection, error: &fsqlite::FrankenError) -> bool {
-    matches!(error, fsqlite::FrankenError::BusySnapshot { .. }) && !conn.in_transaction()
+/// bd-reality-check-1022-llk6g.5.1, bd-3yi6t: a COMMIT that fails with
+/// anything but a plain BUSY or a deferred foreign-key violation rolls its
+/// transaction back itself, as stock's does; a ROLLBACK after it would report
+/// "no transaction is active". As a stock client asks autocommit, this asks
+/// whether the connection is still in its transaction: a failure that kept it
+/// keeps the mandatory ROLLBACK.
+fn commit_refusal_rolled_back(conn: &fsqlite::Connection) -> bool {
+    !conn.in_transaction()
 }
 
 async fn rollback_fsqlite(conn: &fsqlite::Connection, context: &str) -> Result<(), String> {
@@ -1370,7 +1372,7 @@ fn execute_fsqlite_write(
             match conn.execute("COMMIT").await {
                 Ok(_) => Ok(WriteAttempt::Committed),
                 Err(error) if error.is_transient() && attempt < MAX_RETRIES => {
-                    if !commit_refusal_rolled_back(conn, &error) {
+                    if !commit_refusal_rolled_back(conn) {
                         rollback_fsqlite(
                             conn,
                             &format!("transient commit failure for row {id}: {error}"),
@@ -1380,7 +1382,7 @@ fn execute_fsqlite_write(
                     Ok(WriteAttempt::Retry)
                 }
                 Err(error) => {
-                    if !commit_refusal_rolled_back(conn, &error) {
+                    if !commit_refusal_rolled_back(conn) {
                         rollback_fsqlite(conn, &format!("commit failed for row {id}: {error}"))
                             .await?;
                     }
