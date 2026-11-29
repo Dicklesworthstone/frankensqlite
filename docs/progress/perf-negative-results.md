@@ -94,6 +94,23 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-11-29 - LANDED (correctness, 77d709ff4; inside its regression lines: every posted trig/DML row and a 200k-row generate_series INSERT within +0.157% Ir, stock 3.54.1 live; time VOID): a multi-row INSERT's replay emitter keeps the statement's own rows out of total_changes() until the statement ends, and large INSERT ... SELECTs with triggers and generate_series INSERTs go in through one emitter (bd-wh8bi, trig lane round 13)
+
+- Not a perf lever. It is entered because it adds work to the INSERT replay path every trigger-firing INSERT
+  takes: per replayed row, a total_changes() subtract, a deferred counter and one change-tracking sync.
+- Regression lines (posted on the bead before the build): the 13 trig/DML rows and ins_series_200k (scratchpad
+  trig13/wl), +0.2% Ir each.
+- Result (arms t13bb, vmi1227854, one job at f90f2e390: L d1d670642c43eb5f, W c59d14aaedc76027; callgrind,
+  2 reps, minimum; every answer equal to stock's): trig_srcw_20000 +0.157%, trig_src_9999 +0.045%, the rest
+  within +-0.02%; ins_series_200k +0.005%.
+- Moving the staged chunks and the generate_series chunks onto one emitter also removed per-chunk prepares. No
+  gain is claimed for that: none was measured beyond +-0.02%.
+- Evidence: scratchpad trig13/ir_wh.json, ir_wh.out, cg_wh/; frankensqlite-trig12g/.rch/t13wc and t13vb;
+  frankensqlite-trig1ab/.rch/t13bb.
+- Retry: not applicable (correctness). Only if a profile of a trigger-firing INSERT shows
+  sync_change_tracking_context above 0.5%: the sync after each hidden row could then be dropped where no
+  source reads the counters (flush_per_row false).
+
 ## 2026-11-29 - WIN (landed as 1ef136e93; exact instruction counts, past its gain kill line and in or beyond its band: -82.7k user instructions per FULL autocommit INSERT with io_uring allowed, x12.19 -> x8.50 stock 3.54.1; the ring-refused rows unchanged; time cells VOID (judge A/A fails; bd-j0jc0/bd-gvews), not needed for the verdict): a cached read that reaches the end of the file is answered inline instead of taking two io_uring round trips (bd-36hu8, commit-path lane rounds 5-6, lever R1)
 
 - Target: the default configuration (io_uring available). Every autocommit commit read its 156-byte -wal-cert record
