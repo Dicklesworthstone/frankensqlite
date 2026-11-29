@@ -112,6 +112,12 @@ rch exec -- env CARGO_TARGET_DIR=${TMPDIR:-/tmp}/rch_target_<name> \
   `BEGIN IMMEDIATE` under one in-process writer mutex held through COMMIT.
   Overriding `--stock-begin` or `--stock-writer-lock` prints
   `DIAGNOSTIC STOCK ARM` and labels every claim line `diagnostic`.
+- The FrankenSQLite arm's wait between retries of a failed attempt likewise
+  defaults to the best schedule measured on bd-emim5 for the transaction
+  shape: bulk mode retries at once (`--fsqlite-retry=immediate`); one-row
+  mode keeps the 1-29 ms schedule (`legacy`). Another `--fsqlite-retry`
+  (`legacy`, `immediate` or `exp-50us`) prints `DIAGNOSTIC FSQLITE RETRY`, and
+  the claim line names it as `fsqlite_retry=diagnostic:<schedule>`.
 - Per arm, stderr carries an executed-work receipt for both engines:
   `arm_cost engine=… threads=… rows_per_transaction=… committed_rows=…
   transactions=… workload_ms=… process_cpu_ms=… cpu_cores=…

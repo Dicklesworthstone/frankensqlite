@@ -118,6 +118,17 @@ concurrent sample receipt names its engine's `writer_discipline`, and
 comprehensive-bench report schema v8 marks the change: v7 concurrent rows are
 not comparable with v8 rows.
 
+**The FrankenSQLite arm's retry schedule is chosen the same way.** In
+`mt_mvcc_bench` the wait before retrying a transaction that failed with a
+transient error is the best schedule measured on bd-emim5 for the shape
+(`--fsqlite-retry`): bulk mode retries at once, since the page conflict it lost
+already waited for the winner's commit; one-row mode keeps the 1-29 ms
+schedule, where retrying at once cost throughput at 8 writers on one shared
+table. The bulk schedule before 2026-11-29 slept 1-5 ms after every conflict,
+with a jitter fixed per thread id (thread 0 always slept 4 ms).
+`bench_concurrent_writers` still backs off 0.1-1.1 ms after a FrankenSQLite
+conflict; its rows are smoke only.
+
 **Matched durability is an invariant, not a detail.** `synchronous` is a
 *per-connection* pragma — the setup connection's setting does NOT carry to the
 worker connections. A C SQLite connection that never sets it inherits the

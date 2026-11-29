@@ -54,7 +54,11 @@
 //!   BEGIN/INSERT/COMMIT transaction after any retryable stage failure. The
 //!   FrankenSQLite arm also retries transient statement-preparation failures
 //!   before the first transaction under the same shared worker deadline. The
-//!   default bulk mode retains its v7 engine-specific retry policy. Hard row-
+//!   default bulk mode retries the whole BEGIN CONCURRENT transaction. Between
+//!   attempts the FrankenSQLite arm waits as its retry schedule says, the best
+//!   measured on bd-emim5 for the shape unless `--fsqlite-retry` overrides it:
+//!   no wait for bulk (`immediate`; the conflict it lost is already over) and
+//!   the legacy 1-29 ms schedule for one-row transactions. Hard row-
 //!   level failures remain separate from offered, attempted, retried, and
 //!   database-proven committed work so a failed arm cannot inflate throughput.
 //! * Every engine run creates its database in a fresh private directory under
@@ -117,9 +121,21 @@ const MAX_RETRY_SLEEP_MS: u64 = 25;
 const CSQLITE_RETRY_ALGORITHM: &str =
     "csqlite.per-operation-begin-insert-commit.fixed-1ms.busy-or-locked.max-512.v2";
 const CSQLITE_BULK_RETRY_UNIT: &str = "individual BEGIN, INSERT or COMMIT operation";
+// The FrankenSQLite arm's retry schedules (`FsqliteRetryPolicy`), one identity
+// per schedule and transaction shape. The `legacy` pair is the only schedule
+// before bd-emim5's retry-discipline measurement.
 const FSQLITE_RETRY_BACKOFF_ALGORITHM: &str = "fsqlite.whole-transaction.step-exp-every-8-cap-25ms-plus-thread-attempt-jitter-0-to-4ms.max-512-or-timeout.v1";
+const FSQLITE_IMMEDIATE_RETRY_ALGORITHM: &str =
+    "fsqlite.whole-transaction.immediate-no-sleep.max-512-or-timeout.v1";
+const FSQLITE_EXP_RETRY_ALGORITHM: &str =
+    "fsqlite.whole-transaction.exp-50us-doubling-cap-25ms-equal-jitter.max-512-or-timeout.v1";
 const CSQLITE_ONE_ROW_RETRY_ALGORITHM: &str = "csqlite.whole-one-row-transaction.fixed-1ms.busy-or-locked.max-512-or-shared-worker-timeout.v1";
 const FSQLITE_ONE_ROW_RETRY_BACKOFF_ALGORITHM: &str = "fsqlite.prepare-rollback-cleanup-or-whole-one-row-transaction.step-exp-every-8-cap-25ms-plus-thread-attempt-jitter-0-to-4ms.max-512-or-shared-worker-timeout.v3";
+const FSQLITE_ONE_ROW_IMMEDIATE_RETRY_ALGORITHM: &str = "fsqlite.prepare-rollback-cleanup-or-whole-one-row-transaction.immediate-no-sleep.max-512-or-shared-worker-timeout.v1";
+const FSQLITE_ONE_ROW_EXP_RETRY_ALGORITHM: &str = "fsqlite.prepare-rollback-cleanup-or-whole-one-row-transaction.exp-50us-doubling-cap-25ms-equal-jitter.max-512-or-shared-worker-timeout.v1";
+/// First ceiling of the `exp-50us` schedule; it doubles per attempt up to
+/// `MAX_RETRY_SLEEP_MS`.
+const FSQLITE_EXP_RETRY_BASE_US: u64 = 50;
 const CSQLITE_ONE_ROW_RETRY_UNIT: &str = "whole one-row BEGIN/INSERT/COMMIT transaction attempt";
 const FSQLITE_ONE_ROW_RETRY_UNIT: &str = "statement preparation, retryable ROLLBACK cleanup, or whole one-row BEGIN CONCURRENT/INSERT/COMMIT transaction attempt";
 const FSQLITE_RETRYABLE_ERRORS: &str = "Busy|BusyRecovery|BusySnapshot|DatabaseLocked|\
@@ -269,6 +285,140 @@ impl StockWriterConfig {
     }
 }
 
+/// How the FrankenSQLite arm waits before it retries an attempt that failed
+/// with a retryable error (bd-emim5 retry-discipline measurement): the
+/// counterpart of `StockWriterConfig`, chosen per transaction shape by
+/// measurement in the same way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FsqliteRetryPolicy {
+    /// The schedule used before bd-emim5's measurement: 1 ms, doubling every
+    /// 8 attempts up to 25 ms, plus a jitter of (7 * tid + 3 * attempt) mod 5
+    /// ms. The jitter is a fixed function of the thread id, so thread 0's
+    /// first retry always sleeps 4 ms and thread 1's 1 ms.
+    Legacy,
+    /// No sleep: the next attempt starts at once. A page conflict already
+    /// parks the loser on the page lock until the holder commits (the
+    /// engine's wait for the conflicting committer, bounded by busy_timeout),
+    /// and a first-committer-wins refusal at COMMIT comes after the winner has
+    /// committed, so there is nothing left to wait for.
+    Immediate,
+    /// 50 us ceiling doubling per attempt up to 25 ms, with equal jitter: each
+    /// wait is drawn from [ceiling / 2, ceiling] by a hash of (thread,
+    /// attempt).
+    Exp50us,
+}
+
+impl FsqliteRetryPolicy {
+    const ALL: [Self; 3] = [Self::Legacy, Self::Immediate, Self::Exp50us];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Immediate => "immediate",
+            Self::Exp50us => "exp-50us",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        let raw = raw.trim().to_ascii_lowercase();
+        Self::ALL.into_iter().find(|policy| policy.label() == raw)
+    }
+
+    /// The best schedule measured on bd-emim5 (thinkstation1, 2/4/8 writers,
+    /// separate and shared tables, 5 invocations each, chosen per shape as
+    /// bd-hu85x chose stock's configuration); separate and shared tables had
+    /// the same best, so only the transaction shape decides:
+    /// - one bulk transaction per writer: `immediate`, the best median at
+    ///   every writer count on both layouts, 1.19-2.03x the legacy schedule's
+    ///   writes/s on separate tables and 1.11-1.41x on one shared table; the
+    ///   legacy schedule's 1-5 ms sleeps followed a conflict that was already
+    ///   over, and `exp-50us` was below `immediate` everywhere. At 10,000 rows
+    ///   per writer the two were within each other's rep ranges in all six
+    ///   bulk cells: the sleep is a smaller share of a longer transaction;
+    /// - many short transactions per writer: `legacy`. No schedule beat it
+    ///   outside the rep ranges, and `immediate` was below it at 8 writers on
+    ///   one shared table (6.47-7.03k against 7.06-7.85k writes/s), retrying
+    ///   7x as often on the shared right-edge leaf.
+    const fn best_for(granularity: TransactionGranularity) -> Self {
+        match granularity {
+            TransactionGranularity::Bulk => Self::Immediate,
+            TransactionGranularity::OneRow => Self::Legacy,
+        }
+    }
+
+    fn is_best_for(self, granularity: TransactionGranularity) -> bool {
+        self == Self::best_for(granularity)
+    }
+
+    /// `best-default`, or `diagnostic` when the run uses another schedule;
+    /// printed on every claim line.
+    fn role(self, granularity: TransactionGranularity) -> &'static str {
+        if self.is_best_for(granularity) {
+            "best-default"
+        } else {
+            "diagnostic"
+        }
+    }
+
+    const fn algorithm(self, granularity: TransactionGranularity) -> &'static str {
+        match (self, granularity) {
+            (Self::Legacy, TransactionGranularity::Bulk) => FSQLITE_RETRY_BACKOFF_ALGORITHM,
+            (Self::Legacy, TransactionGranularity::OneRow) => {
+                FSQLITE_ONE_ROW_RETRY_BACKOFF_ALGORITHM
+            }
+            (Self::Immediate, TransactionGranularity::Bulk) => FSQLITE_IMMEDIATE_RETRY_ALGORITHM,
+            (Self::Immediate, TransactionGranularity::OneRow) => {
+                FSQLITE_ONE_ROW_IMMEDIATE_RETRY_ALGORITHM
+            }
+            (Self::Exp50us, TransactionGranularity::Bulk) => FSQLITE_EXP_RETRY_ALGORITHM,
+            (Self::Exp50us, TransactionGranularity::OneRow) => FSQLITE_ONE_ROW_EXP_RETRY_ALGORITHM,
+        }
+    }
+
+    /// The first wait and the largest wait the schedule can request, in
+    /// microseconds, for the retry receipt.
+    const fn sleep_bounds_us(self) -> (u64, u64) {
+        match self {
+            Self::Legacy => (RETRY_SLEEP_MS * 1_000, (MAX_RETRY_SLEEP_MS + 4) * 1_000),
+            Self::Immediate => (0, 0),
+            Self::Exp50us => (FSQLITE_EXP_RETRY_BASE_US, MAX_RETRY_SLEEP_MS * 1_000),
+        }
+    }
+
+    /// The wait before retry number `attempt` (1-based) of thread `tid`.
+    fn wait(self, tid: usize, attempt: usize) -> Duration {
+        match self {
+            Self::Legacy => {
+                let exp_shift = (attempt / 8).min(5);
+                let base_ms = RETRY_SLEEP_MS
+                    .saturating_mul(1_u64 << exp_shift)
+                    .min(MAX_RETRY_SLEEP_MS);
+                let jitter_ms =
+                    ((tid as u64).wrapping_mul(7) + (attempt as u64).wrapping_mul(3)) % 5;
+                Duration::from_millis(base_ms.saturating_add(jitter_ms))
+            }
+            Self::Immediate => Duration::ZERO,
+            Self::Exp50us => {
+                let doublings = u32::try_from(attempt.saturating_sub(1).min(20)).unwrap_or(20);
+                let ceiling_us = FSQLITE_EXP_RETRY_BASE_US
+                    .saturating_mul(1_u64 << doublings)
+                    .min(MAX_RETRY_SLEEP_MS * 1_000);
+                let half_us = ceiling_us / 2;
+                let jitter_us = splitmix64(((tid as u64) << 32) ^ attempt as u64) % (half_us + 1);
+                Duration::from_micros(half_us + jitter_us)
+            }
+        }
+    }
+}
+
+/// SplitMix64's finalizer: a cheap, well-mixed hash for retry jitter.
+const fn splitmix64(seed: u64) -> u64 {
+    let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 /// The OLTP short-transaction shape of the one-row mode (bd-acuhw): every
 /// transaction inserts `rows_per_transaction` consecutive rows of its writer.
 /// The default (one row) is the v10 one-row contract.
@@ -387,26 +537,22 @@ fn retry_policy_receipt_for_granularity(
     retry_timeout_overridden: bool,
     transaction_granularity: TransactionGranularity,
     stock_writers: StockWriterConfig,
+    fsqlite_retry: FsqliteRetryPolicy,
 ) -> Result<RetryPolicyReceipt, String> {
-    let (
-        csqlite_retry_unit,
-        csqlite_retry_algorithm,
-        fsqlite_retry_unit,
-        fsqlite_retry_backoff_algorithm,
-    ) = match transaction_granularity {
-        TransactionGranularity::Bulk => (
-            CSQLITE_BULK_RETRY_UNIT,
-            CSQLITE_RETRY_ALGORITHM,
-            "whole BEGIN CONCURRENT transaction attempt",
-            FSQLITE_RETRY_BACKOFF_ALGORITHM,
-        ),
-        TransactionGranularity::OneRow => (
-            CSQLITE_ONE_ROW_RETRY_UNIT,
-            CSQLITE_ONE_ROW_RETRY_ALGORITHM,
-            FSQLITE_ONE_ROW_RETRY_UNIT,
-            FSQLITE_ONE_ROW_RETRY_BACKOFF_ALGORITHM,
-        ),
-    };
+    let (csqlite_retry_unit, csqlite_retry_algorithm, fsqlite_retry_unit) =
+        match transaction_granularity {
+            TransactionGranularity::Bulk => (
+                CSQLITE_BULK_RETRY_UNIT,
+                CSQLITE_RETRY_ALGORITHM,
+                "whole BEGIN CONCURRENT transaction attempt",
+            ),
+            TransactionGranularity::OneRow => (
+                CSQLITE_ONE_ROW_RETRY_UNIT,
+                CSQLITE_ONE_ROW_RETRY_ALGORITHM,
+                FSQLITE_ONE_ROW_RETRY_UNIT,
+            ),
+        };
+    let (fsqlite_retry_sleep_base_us, fsqlite_retry_sleep_cap_us) = fsqlite_retry.sleep_bounds_us();
     let retry_timeout_ms = retry_timeout_millis(retry_timeout)?;
     let one_row_mode = transaction_granularity == TransactionGranularity::OneRow;
     Ok(RetryPolicyReceipt {
@@ -428,10 +574,13 @@ fn retry_policy_receipt_for_granularity(
         shared_worker_retry_timeout_overridden: one_row_mode.then_some(retry_timeout_overridden),
         fsqlite_transaction_timeout_ms: retry_timeout_ms,
         fsqlite_max_transaction_retries: MAX_RETRIES,
-        fsqlite_retry_sleep_base_ms: RETRY_SLEEP_MS,
-        fsqlite_retry_sleep_cap_ms: MAX_RETRY_SLEEP_MS + 4,
+        fsqlite_retry_policy: fsqlite_retry.label().to_owned(),
+        fsqlite_retry_sleep_base_us: Some(fsqlite_retry_sleep_base_us),
+        fsqlite_retry_sleep_cap_us: Some(fsqlite_retry_sleep_cap_us),
         fsqlite_retry_unit: fsqlite_retry_unit.to_owned(),
-        fsqlite_retry_backoff_algorithm: fsqlite_retry_backoff_algorithm.to_owned(),
+        fsqlite_retry_backoff_algorithm: fsqlite_retry
+            .algorithm(transaction_granularity)
+            .to_owned(),
         fsqlite_retryable_errors: FSQLITE_RETRYABLE_ERRORS.to_owned(),
         fsqlite_timeout_overridden: retry_timeout_overridden,
     })
@@ -447,6 +596,7 @@ fn retry_policy_receipt(
         fsqlite_timeout_overridden,
         TransactionGranularity::Bulk,
         StockWriterConfig::best_for(TransactionGranularity::Bulk),
+        FsqliteRetryPolicy::best_for(TransactionGranularity::Bulk),
     )
 }
 
@@ -1776,6 +1926,10 @@ struct Options {
     /// Both modes: the stock arm's BEGIN and writer lock (bd-hu85x), the best
     /// configuration for the transaction shape unless a flag overrides a part.
     stock_writers: StockWriterConfig,
+    /// Both modes: the FrankenSQLite arm's retry schedule (bd-emim5), the
+    /// best schedule for the run's shape unless `--fsqlite-retry` overrides
+    /// it.
+    fsqlite_retry: FsqliteRetryPolicy,
 }
 
 impl Default for Options {
@@ -1795,6 +1949,7 @@ impl Default for Options {
             retry_timeout_secs: None,
             short_transaction: ShortTransactionShape::default(),
             stock_writers: StockWriterConfig::best_for(TransactionGranularity::Bulk),
+            fsqlite_retry: FsqliteRetryPolicy::best_for(TransactionGranularity::Bulk),
         }
     }
 }
@@ -1806,7 +1961,8 @@ fn print_usage_and_exit(code: i32) -> ! {
          [--apples-to-apples] \\\n\
          [--separate-tables] [--one-row-per-transaction] [--retry-timeout-secs=N] \\\n\
          [--synchronous=normal|full] [--rows-per-transaction=K] \\\n\
-         [--stock-begin=deferred|immediate] [--stock-writer-lock=app-mutex|none]\n\
+         [--stock-begin=deferred|immediate] [--stock-writer-lock=app-mutex|none] \\\n\
+         [--fsqlite-retry=legacy|immediate|exp-50us]\n\
          \n\
          defaults: --rows-per-thread={DEFAULT_ROWS_PER_THREAD} \
          --threads=1,2,4,8,16,32,64,128 --iters={DEFAULT_ITERS}\n\
@@ -1824,6 +1980,11 @@ fn print_usage_and_exit(code: i32) -> ! {
          mode takes BEGIN IMMEDIATE and leaves waits to SQLite's busy handler (--stock-writer-lock=none).\n\
          Overriding either part gives a labeled diagnostic; --stock-begin=deferred\n\
          --stock-writer-lock=none is the stock arm used before bd-hu85x.\n\
+         note: the FrankenSQLite arm's retry schedule defaults to the best schedule measured on\n\
+         bd-emim5 for the shape: immediate (no wait) for bulk mode, legacy for one-row mode; another\n\
+         --fsqlite-retry gives a labeled diagnostic. legacy is the bulk schedule used before (1 ms\n\
+         doubling every 8 attempts, plus a fixed per-thread 0-4 ms jitter); immediate retries at once;\n\
+         exp-50us waits 25-50 us, doubling per attempt to 25 ms.\n\
          note: --rows-per-thread=0 reduces the run to shared-file worker open + synchronized start,\n\
          which is the minimal repro for the 13+ thread startup-open failure."
     );
@@ -1861,6 +2022,7 @@ where
     let mut history_json_explicit = false;
     let mut stock_begin = None;
     let mut stock_writer_lock = None;
+    let mut fsqlite_retry = None;
     let mut args = args.into_iter().map(Into::into);
     while let Some(arg) = args.next() {
         if arg == "--apples-to-apples" {
@@ -1974,6 +2136,13 @@ where
                     }
                 });
             }
+            "--fsqlite-retry" => {
+                fsqlite_retry = Some(FsqliteRetryPolicy::parse(&val).ok_or_else(|| {
+                    ParseArgsError::Message(format!(
+                        "invalid --fsqlite-retry: {val}; expected legacy, immediate or exp-50us"
+                    ))
+                })?);
+            }
             other => {
                 return Err(ParseArgsError::Message(format!(
                     "unknown argument: {other}"
@@ -1988,6 +2157,9 @@ where
         begin: stock_begin.unwrap_or(best_stock.begin),
         lock: stock_writer_lock.unwrap_or(best_stock.lock),
     };
+    // bd-emim5: likewise the best FrankenSQLite retry schedule for the shape.
+    opts.fsqlite_retry =
+        fsqlite_retry.unwrap_or_else(|| FsqliteRetryPolicy::best_for(opts.transaction_granularity));
     if opts.short_transaction != ShortTransactionShape::default() {
         if opts.transaction_granularity != TransactionGranularity::OneRow {
             return Err(ParseArgsError::Message(
@@ -2278,8 +2450,17 @@ struct RetryPolicyReceipt {
     shared_worker_retry_timeout_overridden: Option<bool>,
     fsqlite_transaction_timeout_ms: u64,
     fsqlite_max_transaction_retries: usize,
-    fsqlite_retry_sleep_base_ms: u64,
-    fsqlite_retry_sleep_cap_ms: u64,
+    /// bd-emim5: the FrankenSQLite arm's retry schedule (`legacy`,
+    /// `immediate` or `exp-50us`) and its first and largest wait in
+    /// microseconds. Reports from before the schedule became selectable lack
+    /// these fields and read back empty or `None` (never `Some(0)`, which is
+    /// the `immediate` schedule's bound), so they never match a current run.
+    #[serde(default)]
+    fsqlite_retry_policy: String,
+    #[serde(default)]
+    fsqlite_retry_sleep_base_us: Option<u64>,
+    #[serde(default)]
+    fsqlite_retry_sleep_cap_us: Option<u64>,
     fsqlite_retry_unit: String,
     #[serde(default)]
     fsqlite_retry_backoff_algorithm: String,
@@ -2358,8 +2539,12 @@ fn transaction_contract_is_valid(
                             && policy.csqlite_retry_unit == contract.csqlite_retry_unit
                             && policy.fsqlite_retry_unit == contract.fsqlite_retry_unit
                             && policy.csqlite_retry_algorithm == CSQLITE_ONE_ROW_RETRY_ALGORITHM
-                            && policy.fsqlite_retry_backoff_algorithm
-                                == FSQLITE_ONE_ROW_RETRY_BACKOFF_ALGORITHM
+                            && FsqliteRetryPolicy::parse(&policy.fsqlite_retry_policy).is_some_and(
+                                |fsqlite_retry| {
+                                    policy.fsqlite_retry_backoff_algorithm
+                                        == fsqlite_retry.algorithm(TransactionGranularity::OneRow)
+                                },
+                            )
                     })
                 })
         }
@@ -2521,22 +2706,25 @@ struct FsqliteRetryBudget {
     attempts: usize,
     started: Instant,
     timeout: Duration,
+    policy: FsqliteRetryPolicy,
 }
 
 impl FsqliteRetryBudget {
-    fn new(timeout: Duration) -> Self {
+    fn new(timeout: Duration, policy: FsqliteRetryPolicy) -> Self {
         Self {
             attempts: 0,
             started: Instant::now(),
             timeout,
+            policy,
         }
     }
 
-    const fn with_started(started: Instant, timeout: Duration) -> Self {
+    const fn with_started(started: Instant, timeout: Duration, policy: FsqliteRetryPolicy) -> Self {
         Self {
             attempts: 0,
             started,
             timeout,
+            policy,
         }
     }
 
@@ -2544,17 +2732,15 @@ impl FsqliteRetryBudget {
         self.attempts
     }
 
+    /// The wait before the next retry, or `None` once the attempt count or
+    /// the wall-clock budget is spent. A zero wait (the `immediate` schedule)
+    /// means retry at once; `thread::sleep` returns without a syscall for it.
     fn next_wait(&mut self, tid: usize) -> Option<Duration> {
         if self.attempts >= MAX_RETRIES || self.started.elapsed() >= self.timeout {
             return None;
         }
         self.attempts += 1;
-        let exp_shift = (self.attempts / 8).min(5);
-        let base_ms = RETRY_SLEEP_MS
-            .saturating_mul(1_u64 << exp_shift)
-            .min(MAX_RETRY_SLEEP_MS);
-        let jitter_ms = ((tid as u64).wrapping_mul(7) + (self.attempts as u64).wrapping_mul(3)) % 5;
-        Some(Duration::from_millis(base_ms.saturating_add(jitter_ms)))
+        Some(self.policy.wait(tid, self.attempts))
     }
 }
 
@@ -2577,8 +2763,8 @@ impl OneRowWorkerRetryDeadline {
         Self { started, timeout }
     }
 
-    const fn fsqlite_budget(self) -> FsqliteRetryBudget {
-        FsqliteRetryBudget::with_started(self.started, self.timeout)
+    const fn fsqlite_budget(self, policy: FsqliteRetryPolicy) -> FsqliteRetryBudget {
+        FsqliteRetryBudget::with_started(self.started, self.timeout, policy)
     }
 
     fn allows_retry(self, retries: usize) -> bool {
@@ -3307,12 +3493,14 @@ fn valid_truth_settings(
     }
     let retry_policy = configuration.retry_policy.clone()?;
     // bd-hu85x: only the best-default stock arm is history-comparable; a
-    // diagnostic stock configuration never becomes a baseline.
+    // diagnostic stock configuration never becomes a baseline. bd-emim5: the
+    // same holds for the FrankenSQLite retry schedule.
     let expected_retry_policy = retry_policy_receipt_for_granularity(
         fsqlite_retry_timeout(row.threads, rows_per_thread),
         false,
         transaction_granularity,
         StockWriterConfig::best_for(transaction_granularity),
+        FsqliteRetryPolicy::best_for(transaction_granularity),
     )
     .ok()?;
     if retry_policy != expected_retry_policy {
@@ -4601,13 +4789,14 @@ fn prepare_fsqlite_one_row_with_retry<'context, Context, Prepared, Prepare>(
     context: &'context Context,
     tid: usize,
     worker_retry_deadline: OneRowWorkerRetryDeadline,
+    retry_policy: FsqliteRetryPolicy,
     mut prepare: Prepare,
 ) -> Result<(Prepared, usize), String>
 where
     Context: ?Sized,
     Prepare: FnMut(&'context Context) -> Result<Prepared, fsqlite::FrankenError>,
 {
-    let mut retry_budget = worker_retry_deadline.fsqlite_budget();
+    let mut retry_budget = worker_retry_deadline.fsqlite_budget(retry_policy);
     loop {
         match prepare(context) {
             Ok(prepared) => return Ok((prepared, retry_budget.attempts())),
@@ -4797,6 +4986,7 @@ mod one_row_stage_profile {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_fsqlite_one_row_transactions(
     conn: &fsqlite::Connection,
     stmt: &fsqlite::PreparedStatement<'_>,
@@ -4805,6 +4995,7 @@ fn run_fsqlite_one_row_transactions(
     rows_per_thread: usize,
     rows_per_transaction: usize,
     worker_retry_deadline: OneRowWorkerRetryDeadline,
+    retry_policy: FsqliteRetryPolicy,
 ) -> Result<(usize, usize, u64), String> {
     use one_row_stage_profile as profile;
     let mut attempted_writes = 0usize;
@@ -4821,6 +5012,7 @@ fn run_fsqlite_one_row_transactions(
         rows_per_thread,
         rows_per_transaction,
         worker_retry_deadline,
+        retry_policy,
         &mut attempted_writes,
         &mut retried_transactions,
         &mut statements_executed,
@@ -4843,6 +5035,7 @@ fn run_fsqlite_one_row_transactions_inner(
     rows_per_thread: usize,
     rows_per_transaction: usize,
     worker_retry_deadline: OneRowWorkerRetryDeadline,
+    retry_policy: FsqliteRetryPolicy,
     attempted_writes: &mut usize,
     retried_transactions: &mut usize,
     statements_executed: &mut u64,
@@ -4867,7 +5060,7 @@ fn run_fsqlite_one_row_transactions_inner(
                 fsqlite::SqliteValue::Text(format!("tid{tid}_i{row_index}").into()),
             ]);
         }
-        let mut retry_budget = worker_retry_deadline.fsqlite_budget();
+        let mut retry_budget = worker_retry_deadline.fsqlite_budget(retry_policy);
 
         loop {
             let outcome = fsqlite_e2e::block_on(async {
@@ -5198,6 +5391,7 @@ fn run_fsqlite(
     transaction_granularity: TransactionGranularity,
     short_transaction: ShortTransactionShape,
     retry_timeout: Duration,
+    retry_policy: FsqliteRetryPolicy,
     wal_autocheckpoint_pages: i64,
     synchronous: SynchronousMode,
     scratch_root: &Path,
@@ -5290,6 +5484,7 @@ fn run_fsqlite(
                     &conn,
                     tid,
                     worker_retry_deadline,
+                    retry_policy,
                     |worker_conn| fsqlite_e2e::block_on(worker_conn.prepare(&insert_sql)),
                 )?;
                 let (attempted_writes, transaction_retries, statements_executed) =
@@ -5301,6 +5496,7 @@ fn run_fsqlite(
                         rows_per_thread,
                         short_transaction.rows_per_transaction,
                         worker_retry_deadline,
+                        retry_policy,
                     )?;
                 let retried_operations = prepare_retries
                     .checked_add(transaction_retries)
@@ -5333,7 +5529,7 @@ fn run_fsqlite(
                 Insert(i64),
                 Commit,
             }
-            let mut retry_budget = FsqliteRetryBudget::new(retry_timeout);
+            let mut retry_budget = FsqliteRetryBudget::new(retry_timeout, retry_policy);
             let mut attempted_writes = 0usize;
             let mut retried_operations = 0usize;
             let mut statements_executed = 0u64;
@@ -5921,7 +6117,7 @@ fn run(opts: Options) -> Result<(), String> {
         .map(|value| value.get());
 
     eprintln!(
-        "mt-mvcc-bench: rows_per_thread={} rows_per_transaction={} stock_begin={:?} stock_writer_lock={} stock_writers={} threads={:?} paired_rounds={} bootstrap_reps={} synchronous={} wal_autocheckpoint={} available_parallelism={available_parallelism:?} apples_to_apples={} separate_tables={} transaction_granularity={}",
+        "mt-mvcc-bench: rows_per_thread={} rows_per_transaction={} stock_begin={:?} stock_writer_lock={} stock_writers={} fsqlite_retry={}:{} threads={:?} paired_rounds={} bootstrap_reps={} synchronous={} wal_autocheckpoint={} available_parallelism={available_parallelism:?} apples_to_apples={} separate_tables={} transaction_granularity={}",
         opts.rows_per_thread,
         arm_cost::rows_per_transaction(
             opts.transaction_granularity,
@@ -5931,6 +6127,8 @@ fn run(opts: Options) -> Result<(), String> {
         opts.stock_writers.begin.sql(),
         opts.stock_writers.lock.label(),
         opts.stock_writers.role(opts.transaction_granularity),
+        opts.fsqlite_retry.role(opts.transaction_granularity),
+        opts.fsqlite_retry.label(),
         opts.threads,
         opts.iters,
         CONTRACT_BOOTSTRAP_REPS,
@@ -5969,6 +6167,16 @@ fn run(opts: Options) -> Result<(), String> {
             best.lock.label(),
         );
     }
+    if !opts.fsqlite_retry.is_best_for(opts.transaction_granularity) {
+        eprintln!(
+            "mt-mvcc-bench: DIAGNOSTIC FSQLITE RETRY fsqlite_retry={}: not the best FrankenSQLite \
+             retry schedule measured on bd-emim5 for {} (fsqlite_retry={}); its F/C ratios are \
+             diagnostics, never a claim against stock",
+            opts.fsqlite_retry.label(),
+            opts.transaction_granularity.label(),
+            FsqliteRetryPolicy::best_for(opts.transaction_granularity).label(),
+        );
+    }
     if wal_autocheckpoint_overridden {
         eprintln!(
             "mt-mvcc-bench: DIAGNOSTIC OVERRIDE wal_autocheckpoint={wal_autocheckpoint_pages} applied to BOTH \
@@ -5994,6 +6202,7 @@ fn run(opts: Options) -> Result<(), String> {
             opts.retry_timeout_secs.is_some(),
             opts.transaction_granularity,
             opts.stock_writers,
+            opts.fsqlite_retry,
         )?;
         let configuration = configuration_receipt(
             n,
@@ -6091,6 +6300,7 @@ fn run(opts: Options) -> Result<(), String> {
                     opts.transaction_granularity,
                     opts.short_transaction,
                     retry_timeout,
+                    opts.fsqlite_retry,
                     wal_autocheckpoint_pages,
                     opts.synchronous,
                     &scratch_root,
@@ -6300,12 +6510,14 @@ fn run(opts: Options) -> Result<(), String> {
         );
         human_output!(
             opts.json_stdout,
-            "case={} threads={n} synchronous={} stock_writers={}:{}:{} claim_f_over_c ratio_median={:.6} ci95=[{:.6},{:.6}] cv_pct={:.3} mad={:.6} fsqlite_p50_wps={:.3} sqlite_p50_wps={:.3} fsqlite_offered={} fsqlite_attempted={} fsqlite_committed={} fsqlite_retried={} fsqlite_failed={} sqlite_offered={} sqlite_attempted={} sqlite_committed={} sqlite_retried={} sqlite_failed={}",
+            "case={} threads={n} synchronous={} stock_writers={}:{}:{} fsqlite_retry={}:{} claim_f_over_c ratio_median={:.6} ci95=[{:.6},{:.6}] cv_pct={:.3} mad={:.6} fsqlite_p50_wps={:.3} sqlite_p50_wps={:.3} fsqlite_offered={} fsqlite_attempted={} fsqlite_committed={} fsqlite_retried={} fsqlite_failed={} sqlite_offered={} sqlite_attempted={} sqlite_committed={} sqlite_retried={} sqlite_failed={}",
             workload_shape(opts.separate_tables),
             opts.synchronous.pragma_value(),
             opts.stock_writers.role(opts.transaction_granularity),
             opts.stock_writers.begin.label(),
             opts.stock_writers.lock.label(),
+            opts.fsqlite_retry.role(opts.transaction_granularity),
+            opts.fsqlite_retry.label(),
             contract.claim_ratio_median,
             contract.claim_ratio_ci95_low,
             contract.claim_ratio_ci95_high,
@@ -6824,6 +7036,7 @@ mod tests {
             false,
             TransactionGranularity::OneRow,
             StockWriterConfig::best_for(TransactionGranularity::OneRow),
+            FsqliteRetryPolicy::best_for(TransactionGranularity::OneRow),
         )
         .expect("one-row test retry policy must be representable");
         let configuration = configuration_receipt(
@@ -7344,6 +7557,7 @@ mod tests {
             false,
             TransactionGranularity::OneRow,
             legacy_stock,
+            FsqliteRetryPolicy::Legacy,
         )
         .expect("one-row retry timeout must fit the report");
         // bd-hu85x: the receipt names the stock arm's writer discipline.
@@ -7769,7 +7983,8 @@ mod tests {
         assert_eq!(policy.csqlite_retry_algorithm, CSQLITE_RETRY_ALGORITHM);
         assert_eq!(
             policy.fsqlite_retry_backoff_algorithm,
-            FSQLITE_RETRY_BACKOFF_ALGORITHM
+            FsqliteRetryPolicy::best_for(TransactionGranularity::Bulk)
+                .algorithm(TransactionGranularity::Bulk)
         );
         assert_eq!(policy.fsqlite_retryable_errors, FSQLITE_RETRYABLE_ERRORS);
 
@@ -8230,11 +8445,15 @@ mod tests {
 
         // bd-hu85x: a report from before the stock writer receipt (no
         // csqlite_begin / csqlite_writer_lock) measured another stock arm and
-        // is never a baseline.
+        // is never a baseline. bd-emim5: likewise one from before the
+        // FrankenSQLite retry schedule receipt.
         for field in [
             "csqlite_retry_algorithm",
             "csqlite_begin",
             "csqlite_writer_lock",
+            "fsqlite_retry_policy",
+            "fsqlite_retry_sleep_base_us",
+            "fsqlite_retry_sleep_cap_us",
             "fsqlite_retry_backoff_algorithm",
             "fsqlite_retryable_errors",
         ] {
@@ -8544,6 +8763,7 @@ mod tests {
             false,
             TransactionGranularity::OneRow,
             StockWriterConfig::best_for(TransactionGranularity::OneRow),
+            FsqliteRetryPolicy::best_for(TransactionGranularity::OneRow),
         )
         .expect("one-row validation policy must be representable");
         let truth = row.truth.as_mut().expect("test row truth");
@@ -8605,7 +8825,8 @@ mod tests {
 
     #[test]
     fn retry_budget_allows_busy_timeout_scaled_retries() {
-        let mut budget = FsqliteRetryBudget::new(fsqlite_retry_timeout(8, 1000));
+        let mut budget =
+            FsqliteRetryBudget::new(fsqlite_retry_timeout(8, 1000), FsqliteRetryPolicy::Legacy);
         let mut waits = Vec::new();
         for _ in 0..MAX_RETRIES {
             waits.push(
@@ -8627,14 +8848,170 @@ mod tests {
         assert_eq!(waits[39], Duration::from_millis(25));
     }
 
+    /// bd-emim5: each retry schedule waits as its receipt says, and keeps the
+    /// same attempt and wall-clock budget.
+    #[test]
+    fn retry_schedules_wait_as_their_receipts_state() {
+        for policy in FsqliteRetryPolicy::ALL {
+            let mut budget = FsqliteRetryBudget::new(Duration::from_secs(60), policy);
+            let (base_us, cap_us) = policy.sleep_bounds_us();
+            let mut waits = Vec::new();
+            for _ in 0..MAX_RETRIES {
+                waits.push(
+                    budget
+                        .next_wait(3)
+                        .expect("every schedule allows the configured retry count"),
+                );
+            }
+            assert!(budget.next_wait(3).is_none(), "{policy:?}");
+            assert!(
+                waits
+                    .iter()
+                    .all(|wait| wait.as_micros() <= u128::from(cap_us)),
+                "{policy:?} exceeded its {cap_us} us cap"
+            );
+            match policy {
+                FsqliteRetryPolicy::Legacy => {
+                    assert_eq!(base_us, 1_000);
+                    // 1 ms + (7 * 3 + 3) mod 5 = 4 ms jitter.
+                    assert_eq!(waits[0], Duration::from_millis(5));
+                }
+                FsqliteRetryPolicy::Immediate => {
+                    assert_eq!((base_us, cap_us), (0, 0));
+                    assert!(waits.iter().all(Duration::is_zero));
+                }
+                FsqliteRetryPolicy::Exp50us => {
+                    assert_eq!(base_us, FSQLITE_EXP_RETRY_BASE_US);
+                    // Retry n waits within [ceiling / 2, ceiling], ceiling =
+                    // 50 us * 2^(n - 1), capped at 25 ms.
+                    for (index, wait) in waits.iter().enumerate() {
+                        let ceiling_us = (FSQLITE_EXP_RETRY_BASE_US << index.min(20))
+                            .min(MAX_RETRY_SLEEP_MS * 1_000);
+                        let micros = wait.as_micros();
+                        assert!(
+                            micros >= u128::from(ceiling_us / 2)
+                                && micros <= u128::from(ceiling_us),
+                            "exp-50us retry {} waited {micros} us, ceiling {ceiling_us} us",
+                            index + 1
+                        );
+                    }
+                    assert!(waits[0] < Duration::from_millis(1));
+                    // The jitter varies with the thread: a schedule that
+                    // ignores it would hand every writer the same waits.
+                    let other_thread: Vec<_> = (1..=MAX_RETRIES)
+                        .map(|attempt| policy.wait(4, attempt))
+                        .collect();
+                    assert_ne!(waits, other_thread);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn retry_policy_flag_parses_every_schedule_and_refuses_others() {
+        for policy in FsqliteRetryPolicy::ALL {
+            let opts = parse_args_from([format!("--fsqlite-retry={}", policy.label())])
+                .expect("every schedule label parses");
+            assert_eq!(opts.fsqlite_retry, policy);
+            assert_eq!(
+                FsqliteRetryPolicy::parse(&policy.label().to_uppercase()),
+                Some(policy)
+            );
+        }
+        assert!(matches!(
+            parse_args_from(["--fsqlite-retry=sleep-1ms"]),
+            Err(ParseArgsError::Message(message)) if message.contains("--fsqlite-retry")
+        ));
+        assert_eq!(FsqliteRetryPolicy::parse(""), None);
+    }
+
+    #[test]
+    fn retry_receipts_name_the_schedule_and_only_the_best_is_comparable() {
+        for granularity in [TransactionGranularity::Bulk, TransactionGranularity::OneRow] {
+            let mut algorithms = Vec::new();
+            for policy in FsqliteRetryPolicy::ALL {
+                let receipt = retry_policy_receipt_for_granularity(
+                    Duration::from_secs(7),
+                    false,
+                    granularity,
+                    StockWriterConfig::best_for(granularity),
+                    policy,
+                )
+                .expect("retry receipt must be representable");
+                assert_eq!(receipt.fsqlite_retry_policy, policy.label());
+                let (base_us, cap_us) = policy.sleep_bounds_us();
+                assert_eq!(
+                    (
+                        receipt.fsqlite_retry_sleep_base_us,
+                        receipt.fsqlite_retry_sleep_cap_us
+                    ),
+                    (Some(base_us), Some(cap_us))
+                );
+                assert_eq!(
+                    receipt.fsqlite_retry_backoff_algorithm,
+                    policy.algorithm(granularity)
+                );
+                algorithms.push(receipt.fsqlite_retry_backoff_algorithm);
+            }
+            algorithms.sort();
+            algorithms.dedup();
+            assert_eq!(
+                algorithms.len(),
+                FsqliteRetryPolicy::ALL.len(),
+                "every schedule needs its own history identity"
+            );
+            let best = FsqliteRetryPolicy::best_for(granularity);
+            assert_eq!(best.role(granularity), "best-default");
+            for policy in FsqliteRetryPolicy::ALL {
+                if policy != best {
+                    assert_eq!(policy.role(granularity), "diagnostic");
+                }
+            }
+        }
+        // bd-emim5's measured defaults: no sleep after a bulk conflict, the
+        // legacy schedule for one-row transactions. Negative case: each
+        // shape's best is a diagnostic in the other.
+        assert_eq!(
+            FsqliteRetryPolicy::best_for(TransactionGranularity::Bulk),
+            FsqliteRetryPolicy::Immediate
+        );
+        assert_eq!(
+            FsqliteRetryPolicy::best_for(TransactionGranularity::OneRow),
+            FsqliteRetryPolicy::Legacy
+        );
+        assert_eq!(
+            FsqliteRetryPolicy::Immediate.role(TransactionGranularity::OneRow),
+            "diagnostic"
+        );
+        assert_eq!(
+            FsqliteRetryPolicy::Legacy.role(TransactionGranularity::Bulk),
+            "diagnostic"
+        );
+        for (args, expected) in [
+            (vec![], FsqliteRetryPolicy::Immediate),
+            (vec!["--separate-tables"], FsqliteRetryPolicy::Immediate),
+            (
+                vec!["--one-row-per-transaction"],
+                FsqliteRetryPolicy::Legacy,
+            ),
+            (
+                vec!["--one-row-per-transaction", "--fsqlite-retry=exp-50us"],
+                FsqliteRetryPolicy::Exp50us,
+            ),
+        ] {
+            let opts = parse_args_from(args.clone()).expect("default flags parse");
+            assert_eq!(opts.fsqlite_retry, expected, "{args:?}");
+        }
+    }
+
     #[test]
     fn one_row_retry_budgets_share_one_expiring_worker_deadline() {
         let started = Instant::now()
             .checked_sub(Duration::from_secs(2))
             .expect("test instant must support a two-second lookback");
         let deadline = OneRowWorkerRetryDeadline::with_started(started, Duration::from_secs(1));
-        let mut first_row = deadline.fsqlite_budget();
-        let mut later_row = deadline.fsqlite_budget();
+        let mut first_row = deadline.fsqlite_budget(FsqliteRetryPolicy::Immediate);
+        let mut later_row = deadline.fsqlite_budget(FsqliteRetryPolicy::Legacy);
 
         assert!(first_row.next_wait(0).is_none());
         assert!(later_row.next_wait(0).is_none());
@@ -8711,14 +9088,20 @@ mod tests {
     fn one_row_prepare_retries_transient_error_and_counts_it() {
         let mut prepare_calls = 0usize;
         let deadline = OneRowWorkerRetryDeadline::new(Duration::from_secs(1));
-        let (prepared, retries) = prepare_fsqlite_one_row_with_retry(&(), 0, deadline, |&()| {
-            prepare_calls += 1;
-            if prepare_calls == 1 {
-                Err(fsqlite::FrankenError::BusyRecovery)
-            } else {
-                Ok("prepared")
-            }
-        })
+        let (prepared, retries) = prepare_fsqlite_one_row_with_retry(
+            &(),
+            0,
+            deadline,
+            FsqliteRetryPolicy::Exp50us,
+            |&()| {
+                prepare_calls += 1;
+                if prepare_calls == 1 {
+                    Err(fsqlite::FrankenError::BusyRecovery)
+                } else {
+                    Ok("prepared")
+                }
+            },
+        )
         .expect("transient PREPARE failure must recover inside the shared deadline");
 
         assert_eq!(prepared, "prepared");
@@ -8733,10 +9116,16 @@ mod tests {
             .expect("test instant supports a two-second lookback");
         let deadline = OneRowWorkerRetryDeadline::with_started(started, Duration::from_secs(1));
         let mut prepare_calls = 0usize;
-        let error = prepare_fsqlite_one_row_with_retry(&(), 0, deadline, |&()| {
-            prepare_calls += 1;
-            Err::<(), _>(fsqlite::FrankenError::BusyRecovery)
-        })
+        let error = prepare_fsqlite_one_row_with_retry(
+            &(),
+            0,
+            deadline,
+            FsqliteRetryPolicy::Immediate,
+            |&()| {
+                prepare_calls += 1;
+                Err::<(), _>(fsqlite::FrankenError::BusyRecovery)
+            },
+        )
         .expect_err("expired shared deadline must reject a retryable PREPARE failure");
 
         assert_eq!(prepare_calls, 1);
@@ -8746,7 +9135,8 @@ mod tests {
 
     #[test]
     fn one_row_rollback_cleanup_retries_busy_recovery_within_shared_budget() {
-        let mut retry_budget = FsqliteRetryBudget::new(Duration::from_secs(1));
+        let mut retry_budget =
+            FsqliteRetryBudget::new(Duration::from_secs(1), FsqliteRetryPolicy::Immediate);
         let mut rollback_calls = 0usize;
 
         let retries = rollback_fsqlite_one_row_with_retry(0, &mut retry_budget, || {
@@ -8769,7 +9159,11 @@ mod tests {
         let started = Instant::now()
             .checked_sub(Duration::from_secs(2))
             .expect("test instant supports a two-second lookback");
-        let mut retry_budget = FsqliteRetryBudget::with_started(started, Duration::from_secs(1));
+        let mut retry_budget = FsqliteRetryBudget::with_started(
+            started,
+            Duration::from_secs(1),
+            FsqliteRetryPolicy::Legacy,
+        );
         let mut rollback_calls = 0usize;
 
         let error = rollback_fsqlite_one_row_with_retry(0, &mut retry_budget, || {
@@ -8786,7 +9180,8 @@ mod tests {
 
     #[test]
     fn one_row_rollback_cleanup_rejects_nonretryable_errors_without_retrying() {
-        let mut retry_budget = FsqliteRetryBudget::new(Duration::from_secs(1));
+        let mut retry_budget =
+            FsqliteRetryBudget::new(Duration::from_secs(1), FsqliteRetryPolicy::Exp50us);
         let mut rollback_calls = 0usize;
 
         let error = rollback_fsqlite_one_row_with_retry(0, &mut retry_budget, || {
@@ -8839,6 +9234,7 @@ mod tests {
             TransactionGranularity::OneRow,
             ShortTransactionShape::default(),
             retry_timeout,
+            FsqliteRetryPolicy::Immediate,
             DEFAULT_WAL_AUTOCHECKPOINT_PAGES,
             SynchronousMode::Normal,
             &std::env::temp_dir(),
@@ -8896,6 +9292,7 @@ mod tests {
             TransactionGranularity::OneRow,
             shape,
             retry_timeout,
+            FsqliteRetryPolicy::Exp50us,
             DEFAULT_WAL_AUTOCHECKPOINT_PAGES,
             SynchronousMode::Full,
             &std::env::temp_dir(),
@@ -9067,6 +9464,7 @@ mod tests {
                 false,
                 TransactionGranularity::Bulk,
                 stock_writers,
+                FsqliteRetryPolicy::best_for(TransactionGranularity::Bulk),
             )
             .expect("bulk receipt");
             assert_eq!(
@@ -9124,6 +9522,7 @@ mod tests {
                 granularity,
                 ShortTransactionShape::default(),
                 retry_timeout,
+                FsqliteRetryPolicy::best_for(granularity),
                 DEFAULT_WAL_AUTOCHECKPOINT_PAGES,
                 SynchronousMode::Normal,
                 root.path(),
@@ -9185,6 +9584,7 @@ mod tests {
             TransactionGranularity::Bulk,
             ShortTransactionShape::default(),
             retry_timeout,
+            FsqliteRetryPolicy::Legacy,
             DEFAULT_WAL_AUTOCHECKPOINT_PAGES,
             SynchronousMode::Normal,
             &missing,
