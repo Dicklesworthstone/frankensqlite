@@ -94,6 +94,60 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-11-29 - WIN (landed as df53ed717; exact instruction counts, past its prediction band's favorable end by 11.5 Ir a miss and far past its gain kill line: -1,111.5 Ir per extra read on join_100k, x19.57 -> x16.39 stock 3.54.1 per miss; rowid_lookups_200k x4.925 -> x4.634; time cells VOID (judge A/A fails; bd-j0jc0/bd-gvews), not needed for the verdict): a page-cache miss on a page the transaction's pinned WAL snapshot holds no frame of skips the WAL-backend lookup and its asupersync RwLock (bd-ci4kt, serial read lane round 20, lever C1)
+
+- Target: the WAL-backend lookup (`lookup_page_in_wal_backend`: the backend's asupersync RwLock, its guard and the
+  pinned-index lookup) that every page-cache miss in WAL mode made, almost always to learn that the pinned snapshot
+  holds no frame of the page. asupersync 0.7.0 (2fd94f0f7) raised that lock's cost (task-causality sampling on
+  acquire and release, `grant_next_waiters` on every release; bd-ci4kt's same-job A/B, +922.6 Ir per extra read).
+- Ledger preflight: 2026-11-12 WIN (one pinned lookup per miss, not two) and 2026-11-14 WIN (bd-w4pr1.13.18 lever 2,
+  the lookup without boxed futures) left the lookup at about 480 Ir with the retry condition "widen only with a
+  profile that puts it above 2% of a row"; on 0.7.0 it was 4.2% of join_100k at -2000. No entry rejects skipping it.
+- Touched: `crates/fsqlite-pager/src/traits.rs` (`WalBackend::pinned_snapshot_page_index`, default `None`),
+  `crates/fsqlite-core/src/wal_adapter.rs` (both adapters: the pinned snapshot and its copy-on-write page index;
+  `None` with no pin, a partial index or a pending checkpoint reset), `crates/fsqlite-pager/src/pager.rs` (the
+  index captured with the conflict snapshot under the same backend guard and kept only for exactly that
+  publication; `SimpleTransaction::wal_snapshot_page_index`; `get_nonresident_page` reads a page the index lacks
+  through `read_page_copy_outside_wal`; a pager unit test), `crates/fsqlite-core/tests/
+  bd_ci4kt_pinned_index_page_miss_oracle.rs` (keeper; local-only: no workflow names fsqlite-core/tests).
+- Why the index is the authority for the whole transaction: the backend's pin moves only at a begin with no other
+  transaction active (or none pinned), a WAL-mode commit is never retained, the committed-state refresh runs only
+  with no transaction active, and the pager refuses a checkpoint while any transaction is active.
+- Prediction (on the bead before the build, r19): -800 to -1,100 Ir per extra read; kill lines: under 400, any read
+  row worse than +0.1% Ir, a write row worse than +0.2%, a keeper red, an answer unlike stock's.
+- Result: arms in one rch job on hz4 (P = 325462ee2 with the fix reversed, fsqlite b8afe7e3a6bd65a8; C = with it,
+  2412453edea01fd2), callgrind on thinkstation1, io_uring refused, stock sqlite3 3.54.1 (8056229856cf74fe) live in
+  the same runs; answers equal stock's everywhere.
+  - join_100k per extra read 6,823.6 -> 5,712.1 (stock 348.6), preads 456,441 / 4,059 in both arms; the ten joins at
+    -2000 -4.52%, at -128000 -0.33%.
+  - rowid_lookups_200k 2,261.7M -> 2,127.9M (-5.92%); every 1M-row scan row about -5.4M (one skipped lookup per
+    page miss): scan_filter_agg -0.45%, gb_a_mod10 -0.49%, order_by_text_limit10 -0.46%, the others -0.12% to -0.37%.
+  - Regression rows: tb_join_200k +0.024%, join_no_index_5k_x_5k +0.001%, tb_in_sub_5k +0.002% (line +0.1%); write
+    rows w_insert_1000_autocommit -0.34%, w_update_point_1000 -1.05%, w_insert_batch_100k +0.014% (line +0.2%).
+  - Syscalls: on byte-identical copies of one database both arms make the same reads (rowid_lookups_200k 185,663
+    pread64 each).
+- Keepers: the new oracle (writer and reader on one WAL file, a PASSIVE checkpoint inside the reader's snapshot,
+  W1 pages from the WAL, W2-only pages with their pre-W2 image, appended rows invisible, the reader's next snapshot
+  seeing W2; base rows in the file and in the WAL; stock live) green on the parent and the fix; mutant m1 (every miss
+  skips the lookup) turns it red (a stale schema page: "no such table") and the unit test red; mutant m2 (each begin
+  takes the previous begin's index) survives: equivalent on this shape, where the begin before each reader
+  transaction pins the same frames; the unit test's "other publication" case covers the publication check.
+- Gate (rch, perf-grab at 325462ee2 + the change unless noted; patched trees touched, every test step compiled the
+  pager): clippy -D warnings, pager and core, all targets, clean on the parent and on the fix with main's three
+  bd-d1vcl reds patched for that step only (vmi1153651); fsqlite-core lib 4,249 passed, 0 failed (hz4); 24
+  fsqlite-core WAL / snapshot / cache keeper targets 118 passed, 0 failed; 19 fsqlite-e2e MVCC / concurrent-writer /
+  WAL targets 146 passed, 1 failed (bd_aztlm_flat_hash_four_concurrent_writers_no_data_loss, bd-2p6wk item 3: 3/3
+  red on the parent and 3/3 on the fix in one job on ovh-a, the same COMMIT-busy-then-ROLLBACK assertion);
+  fsqlite-pager lib 1,162 passed, 3 failed (test_dirty_bitmap_*, bd-c9pxw retained-overlay asserts on MemoryVfs:
+  identical on the parent in one job on hz4). On C1 rebased onto ed96be0f6 (hz4): keeper green, the flat-hash
+  target 2/2 green (main fixed it in 64d5f1d29); its clippy and pager lib test stop at main's own E0061 in
+  page_cache.rs:3008 (coord/FINDING_serial_r20_pager_libtest_E0061.md). Landed after a conflict-free rebase onto
+  97df620cd, whose new commits touch none of these files. ubs on traits.rs, wal_adapter.rs and the keeper: 0
+  critical. rustfmt: ignored crates (fsqlite-pager, fsqlite-core).
+- Retry / widen: the database file's asupersync RwLock on the same misses is the rest of bd-ci4kt's 0.7.0 delta
+  (about 340 Ir a miss after C1; lever C2's prediction is on the bead). The upstream fix belongs in asupersync
+  (coord/FINDING_serial_r19_asupersync_070_rwlock_cost.md).
+
 ## 2026-11-28 - WIN (landed as 9c0272aba; past its gain kill line and above its band's midpoint: upd_50k_grow -544.16M Ir (-29.98%), x4.88 -> x3.42 stock 3.54.1; time cells VOID (judge A/A fails; bd-j0jc0/bd-gvews)). SUPERSEDES the 2026-11-27 REJECTED entry below (36a91403e), under the allocator-split regression line adopted on bd-yb70u (ruling of 2026-11-27 ~18:30Z). A size-changing UPDATE rewrites its cell in place on a compact descending table leaf (bd-yb70u, trig lane rounds 5-12, lever Y1)
 
 - What changed since the rejection: the gate, not the lever.
