@@ -11,6 +11,7 @@ use std::fmt::Write as _;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, Once, PoisonError, TryLockError};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
@@ -237,6 +238,125 @@ pub fn workspace_summary(workspace: &RunWorkspace) -> String {
         );
     }
     out
+}
+
+// ── Benchmark run scratch directories (bd-bk16d, bd-jon6m) ──────────
+
+/// One engine run's private directory under a scratch root (TMPDIR by
+/// default).
+///
+/// The run's database and every file an engine creates beside it
+/// live inside it: stock's `-wal`/`-shm`, and FrankenSQLite's `-wal`, `-shm`,
+/// `.fsqlite-shm`, `.fsqlite-migration-state` and any later sidecar. A
+/// `NamedTempFile` removes only the database itself, so every FrankenSQLite
+/// run left its WAL and sidecars behind (bd-bk16d in mt-mvcc-bench, bd-jon6m
+/// in comprehensive-bench). Dropping the directory removes everything in it,
+/// after a successful run and on every error return. Under `panic = "abort"`
+/// (the release profiles) no drop runs, so a panic hook removes every live
+/// run directory before the process aborts.
+#[derive(Debug)]
+pub struct RunScratchDir {
+    dir: tempfile::TempDir,
+    database: String,
+}
+
+/// Run directories that exist right now, for the abort-time panic hook.
+static LIVE_RUN_SCRATCH_DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+impl RunScratchDir {
+    /// Creates `<scratch_root>/<bench>-<engine>-<random>/` with the database
+    /// path `bench.db` inside it (the file itself is left to the engine).
+    ///
+    /// # Errors
+    ///
+    /// Returns `"<engine> run directory creation under <root> failed: ..."`
+    /// when the directory cannot be created, e.g. a missing scratch root.
+    pub fn new(scratch_root: &Path, bench: &str, engine: &str) -> Result<Self, String> {
+        install_run_scratch_panic_cleanup();
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("{bench}-{engine}-"))
+            .tempdir_in(scratch_root)
+            .map_err(|error| {
+                format!(
+                    "{engine} run directory creation under {} failed: {error}",
+                    scratch_root.display()
+                )
+            })?;
+        let database = dir
+            .path()
+            .join("bench.db")
+            .to_str()
+            .ok_or_else(|| format!("{engine} run directory path is not UTF-8"))?
+            .to_owned();
+        lock_run_scratch_registry(&LIVE_RUN_SCRATCH_DIRS).push(dir.path().to_path_buf());
+        Ok(Self { dir, database })
+    }
+
+    /// The run's database path.
+    #[must_use]
+    pub fn database(&self) -> &str {
+        &self.database
+    }
+
+    /// The run directory.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+impl Drop for RunScratchDir {
+    fn drop(&mut self) {
+        let path = self.dir.path();
+        lock_run_scratch_registry(&LIVE_RUN_SCRATCH_DIRS).retain(|live| live != path);
+        // `TempDir`'s own drop then removes the directory and its contents.
+    }
+}
+
+/// Whether any live run directory sits under `root`; a finished run's
+/// directory must not stay registered for the abort-time cleanup.
+#[must_use]
+pub fn run_scratch_dir_registered_under(root: &Path) -> bool {
+    lock_run_scratch_registry(&LIVE_RUN_SCRATCH_DIRS)
+        .iter()
+        .any(|live| live.starts_with(root))
+}
+
+fn lock_run_scratch_registry(registry: &Mutex<Vec<PathBuf>>) -> MutexGuard<'_, Vec<PathBuf>> {
+    registry.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Removes every directory in `registry` and empties it; returns how many
+/// were removed. Best effort: it runs inside a panic hook.
+fn remove_registered_run_scratch_dirs(registry: &Mutex<Vec<PathBuf>>) -> usize {
+    let mut live = match registry.try_lock() {
+        Ok(live) => live,
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        // Held for a push or a retain by another thread; never wait in a
+        // panic hook.
+        Err(TryLockError::WouldBlock) => return 0,
+    };
+    live.drain(..)
+        .filter(|path| std::fs::remove_dir_all(path).is_ok())
+        .count()
+}
+
+/// Under `panic = "abort"`, removes the live run directories before the
+/// previous hook prints the panic and the process aborts. Unwinding builds
+/// (tests) keep the default hook: drops clean up there, and a panicking test
+/// must not remove a concurrently running test's directories.
+fn install_run_scratch_panic_cleanup() {
+    static INSTALL: Once = Once::new();
+    if !cfg!(panic = "abort") {
+        return;
+    }
+    INSTALL.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            remove_registered_run_scratch_dirs(&LIVE_RUN_SCRATCH_DIRS);
+            previous(info);
+        }));
+    });
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────
@@ -615,5 +735,98 @@ mod tests {
             "workspace sidecar copy must be writable"
         );
         std::fs::write(copied_wal, b"workspace-sidecar-write-ok").unwrap();
+    }
+
+    fn entries(root: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// bd-jon6m: dropping a run directory removes the database and every
+    /// sidecar beside it and unregisters it. Negative case: the same files
+    /// beside a `NamedTempFile` database (the arm before bd-bk16d/bd-jon6m)
+    /// outlive the temp file's drop.
+    #[test]
+    fn run_scratch_dir_drop_removes_the_database_and_every_sidecar() {
+        let root = tempfile::tempdir().unwrap();
+        let sidecars = ["-wal", "-shm", ".fsqlite-shm", ".fsqlite-migration-state"];
+        {
+            let run = RunScratchDir::new(root.path(), "unit-bench", "fsqlite").unwrap();
+            assert!(run.path().starts_with(root.path()));
+            assert_eq!(Path::new(run.database()), run.path().join("bench.db"));
+            std::fs::write(run.database(), b"db").unwrap();
+            for suffix in sidecars {
+                std::fs::write(format!("{}{suffix}", run.database()), b"x").unwrap();
+            }
+            assert!(run_scratch_dir_registered_under(root.path()));
+        }
+        assert_eq!(entries(root.path()), Vec::<String>::new());
+        assert!(!run_scratch_dir_registered_under(root.path()));
+
+        let leaked_root = tempfile::tempdir().unwrap();
+        let leaked_names = {
+            let database = tempfile::NamedTempFile::new_in(leaked_root.path()).unwrap();
+            let path = database.path().to_str().unwrap().to_owned();
+            for suffix in sidecars {
+                std::fs::write(format!("{path}{suffix}"), b"x").unwrap();
+            }
+            database
+                .path()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
+        let mut expected: Vec<String> = sidecars
+            .iter()
+            .map(|suffix| format!("{leaked_names}{suffix}"))
+            .collect();
+        expected.sort();
+        assert_eq!(entries(leaked_root.path()), expected);
+    }
+
+    #[test]
+    fn run_scratch_dir_refuses_a_missing_root() {
+        let parent = tempfile::tempdir().unwrap();
+        let missing = parent.path().join("missing");
+        let error = RunScratchDir::new(&missing, "unit-bench", "csqlite").unwrap_err();
+        assert!(
+            error.contains("csqlite run directory creation under"),
+            "{error}"
+        );
+        assert!(!missing.exists());
+    }
+
+    /// bd-bk16d: the abort-time cleanup (the panic hook's body under
+    /// `panic = "abort"`, where no drop runs) removes every registered run
+    /// directory with its contents and empties the registry. It is exercised
+    /// on a private registry: a panicking test must never touch another
+    /// test's live directories.
+    #[test]
+    fn abort_time_cleanup_removes_every_registered_run_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let mut registered = Vec::new();
+        for engine in ["fsqlite", "csqlite"] {
+            let dir = root.path().join(format!("mt-mvcc-bench-{engine}-abort"));
+            std::fs::create_dir(&dir).unwrap();
+            for name in [
+                "bench.db",
+                "bench.db-wal",
+                "bench.db-shm",
+                "bench.db.fsqlite-shm",
+            ] {
+                std::fs::write(dir.join(name), b"x").unwrap();
+            }
+            registered.push(dir);
+        }
+        let registry = Mutex::new(registered);
+        assert_eq!(remove_registered_run_scratch_dirs(&registry), 2);
+        assert_eq!(entries(root.path()), Vec::<String>::new());
+        assert!(lock_run_scratch_registry(&registry).is_empty());
+        assert_eq!(remove_registered_run_scratch_dirs(&registry), 0);
     }
 }

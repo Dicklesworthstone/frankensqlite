@@ -33,6 +33,7 @@ use fsqlite_core::connection::{
     HotPathProfileSnapshot, hot_path_profile_enabled, hot_path_profile_snapshot,
     reset_hot_path_profile, set_hot_path_profile_enabled,
 };
+use fsqlite_e2e::run_workspace::RunScratchDir;
 #[cfg(feature = "bridge-experiment")]
 use rand::RngExt as _;
 #[cfg(feature = "bridge-experiment")]
@@ -126,6 +127,10 @@ const TARGET_DURATION: Duration = Duration::from_secs(5);
 
 const ROW_COUNTS: &[usize] = &[100, 1_000, 10_000, 100_000];
 const ROW_COUNTS_QUICK: &[usize] = &[100, 1_000, 10_000];
+
+/// Name prefix of every file-backed benchmark run's private scratch directory
+/// under TMPDIR (bd-jon6m).
+const BENCH_SCRATCH_NAME: &str = "comprehensive-bench";
 
 const CONCURRENT_THREAD_COUNTS: &[usize] = &[2, 4, 8];
 const CONCURRENT_ROWS_PER_THREAD: usize = 1_000;
@@ -402,11 +407,19 @@ impl Measurement {
     }
 }
 
-fn measure<F: FnMut()>(label: &str, row_count: usize, mut f: F) -> Measurement {
+/// Single-arm measurement. Each sample's state comes from `setup`, built
+/// before the timer starts, and is dropped after it stops (bd-ztu7j), so only
+/// `f` is timed.
+fn measure<S, State, F>(label: &str, row_count: usize, mut setup: S, mut f: F) -> Measurement
+where
+    S: FnMut() -> State,
+    F: FnMut(&mut State),
+{
     // Warmup
     for w in 0..WARMUP_ITERS {
         eprint!("\r    [{label}] warmup {}/{WARMUP_ITERS}...", w + 1);
-        f();
+        let mut state = setup();
+        f(&mut state);
     }
 
     let mut durations = Vec::new();
@@ -420,9 +433,11 @@ fn measure<F: FnMut()>(label: &str, row_count: usize, mut f: F) -> Measurement {
             iter + 1,
             total_elapsed.as_secs_f64()
         );
+        let mut state = setup();
         let start = Instant::now();
-        f();
+        f(&mut state);
         let elapsed = start.elapsed();
+        drop(state);
         durations.push(elapsed);
         total_elapsed += elapsed;
 
@@ -609,6 +624,74 @@ where
     F: FnMut(),
     TF: FnMut(),
 {
+    measure_paired_staged(
+        csqlite_label,
+        fsqlite_label,
+        row_count,
+        || (),
+        |()| csqlite(),
+        |()| csqlite_teardown(),
+        || (),
+        |()| fsqlite(),
+        |()| fsqlite_teardown(),
+    )
+}
+
+/// Paired ABBA measurement whose per-sample setup runs outside the timed
+/// window (bd-ztu7j): each sample builds its arm's state (a fresh database,
+/// its PRAGMAs, schema and seed rows) untimed, times only the workload on it,
+/// then drops the state (closing the connection) untimed.
+fn measure_paired_with_setup<CS, CState, C, FS, FState, F>(
+    csqlite_label: &str,
+    fsqlite_label: &str,
+    row_count: usize,
+    csqlite_setup: CS,
+    csqlite: C,
+    fsqlite_setup: FS,
+    fsqlite: F,
+) -> (Measurement, Measurement)
+where
+    CS: FnMut() -> CState,
+    C: FnMut(&mut CState),
+    FS: FnMut() -> FState,
+    F: FnMut(&mut FState),
+{
+    measure_paired_staged(
+        csqlite_label,
+        fsqlite_label,
+        row_count,
+        csqlite_setup,
+        csqlite,
+        drop,
+        fsqlite_setup,
+        fsqlite,
+        drop,
+    )
+}
+
+/// The paired ABBA loop behind `measure_paired_with_teardown` and
+/// `measure_paired_with_setup`: per sample and arm, `setup` (untimed), then
+/// the timed `run` on its state, then `teardown` of that state (untimed).
+#[allow(clippy::too_many_arguments)]
+fn measure_paired_staged<CS, CState, C, CT, FS, FState, F, FT>(
+    csqlite_label: &str,
+    fsqlite_label: &str,
+    row_count: usize,
+    mut csqlite_setup: CS,
+    mut csqlite: C,
+    mut csqlite_teardown: CT,
+    mut fsqlite_setup: FS,
+    mut fsqlite: F,
+    mut fsqlite_teardown: FT,
+) -> (Measurement, Measurement)
+where
+    CS: FnMut() -> CState,
+    C: FnMut(&mut CState),
+    CT: FnMut(CState),
+    FS: FnMut() -> FState,
+    F: FnMut(&mut FState),
+    FT: FnMut(FState),
+{
     let config = DEFAULT_MEASURE_CONFIG;
     for iteration in 0..config.warmup_iters {
         eprint!(
@@ -616,16 +699,22 @@ where
             iteration + 1,
             config.warmup_iters
         );
+        let mut run_csqlite_warmup = || {
+            let mut state = csqlite_setup();
+            csqlite(&mut state);
+            csqlite_teardown(state);
+        };
+        let mut run_fsqlite_warmup = || {
+            let mut state = fsqlite_setup();
+            fsqlite(&mut state);
+            fsqlite_teardown(state);
+        };
         if iteration.is_multiple_of(2) {
-            csqlite();
-            csqlite_teardown();
-            fsqlite();
-            fsqlite_teardown();
+            run_csqlite_warmup();
+            run_fsqlite_warmup();
         } else {
-            fsqlite();
-            fsqlite_teardown();
-            csqlite();
-            csqlite_teardown();
+            run_fsqlite_warmup();
+            run_csqlite_warmup();
         }
     }
 
@@ -633,8 +722,9 @@ where
     let mut fsqlite_durations = Vec::new();
     let mut csqlite_total = Duration::ZERO;
     let mut fsqlite_total = Duration::ZERO;
-    // bd-h9pzn: only the FrankenSQLite closure/teardown bumps the work meter,
-    // so the whole measured loop's delta is the FrankenSQLite arm's work.
+    // bd-h9pzn: only the FrankenSQLite closures bump the work meter, so the
+    // whole measured loop's delta is the FrankenSQLite arm's work (its setup
+    // and teardown statements included).
     let work_before = work_meter_snapshot();
     for measured_iteration in 0..config.max_iters {
         eprint!(
@@ -646,29 +736,32 @@ where
             fsqlite_total.as_secs_f64()
         );
         let iteration = config.warmup_iters + measured_iteration;
-        // Teardown runs outside the timed window, immediately after the
-        // arm's own sample, matching `measure_with_teardown` semantics.
-        let run_csqlite = |csqlite: &mut C, teardown: &mut TC| {
+        // Setup runs before the timer starts and teardown after it stops,
+        // each immediately around the arm's own sample, matching
+        // `measure_with_teardown` semantics.
+        let mut run_csqlite = || {
+            let mut state = csqlite_setup();
             let start = Instant::now();
-            csqlite();
+            csqlite(&mut state);
             let elapsed = start.elapsed();
-            teardown();
+            csqlite_teardown(state);
             elapsed
         };
-        let run_fsqlite = |fsqlite: &mut F, teardown: &mut TF| {
+        let mut run_fsqlite = || {
+            let mut state = fsqlite_setup();
             let start = Instant::now();
-            fsqlite();
+            fsqlite(&mut state);
             let elapsed = start.elapsed();
-            teardown();
+            fsqlite_teardown(state);
             elapsed
         };
         let (csqlite_elapsed, fsqlite_elapsed) = if iteration.is_multiple_of(2) {
-            let csqlite_elapsed = run_csqlite(&mut csqlite, &mut csqlite_teardown);
-            let fsqlite_elapsed = run_fsqlite(&mut fsqlite, &mut fsqlite_teardown);
+            let csqlite_elapsed = run_csqlite();
+            let fsqlite_elapsed = run_fsqlite();
             (csqlite_elapsed, fsqlite_elapsed)
         } else {
-            let fsqlite_elapsed = run_fsqlite(&mut fsqlite, &mut fsqlite_teardown);
-            let csqlite_elapsed = run_csqlite(&mut csqlite, &mut csqlite_teardown);
+            let fsqlite_elapsed = run_fsqlite();
+            let csqlite_elapsed = run_csqlite();
             (csqlite_elapsed, fsqlite_elapsed)
         };
         csqlite_durations.push(csqlite_elapsed);
@@ -1394,6 +1487,25 @@ async fn apply_pragmas_fsqlite_async(conn: &fsqlite::Connection) {
             .await
             .unwrap_or_else(|error| panic!("failed to set SSI e-process alpha: {error}"));
     }
+}
+
+/// A fresh in-memory C SQLite database with the benchmark PRAGMAs and one
+/// INSERT benchmark table, built outside the timed window (bd-ztu7j).
+fn csqlite_insert_bench_connection(create_sql: &str) -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    apply_pragmas_csqlite(&conn);
+    conn.execute_batch(&format!("{create_sql};")).unwrap();
+    conn
+}
+
+/// The FrankenSQLite counterpart of [`csqlite_insert_bench_connection`].
+fn fsqlite_insert_bench_connection(create_sql: &str) -> fsqlite::Connection {
+    fsqlite_e2e::block_on(async {
+        let conn = open_fsqlite_memory_connection_for_benchmark_async().await;
+        apply_pragmas_fsqlite_async(&conn).await;
+        fs_execute_async(&conn, create_sql).await;
+        conn
+    })
 }
 
 fn normalize_csqlite_value(value: rusqlite::types::ValueRef<'_>) -> String {
@@ -7020,15 +7132,14 @@ fn bench_insert_by_row_count(
         let insert_sql = record_size.insert_sql_csqlite();
         let create_sql = record_size.create_table_sql();
         // bd-fd1ra: interleave the arms per iteration (paired AB/BA) instead
-        // of measuring all C samples and then all F samples.
-        let (csqlite_m, fsqlite_m) = measure_paired(
+        // of measuring all C samples and then all F samples. bd-ztu7j: each
+        // sample's fresh database, PRAGMAs and table are built untimed.
+        let (csqlite_m, fsqlite_m) = measure_paired_with_setup(
             &format!("csqlite_{count}"),
             &format!("fsqlite_{count}"),
             count,
-            || {
-                let conn = rusqlite::Connection::open_in_memory().unwrap();
-                apply_pragmas_csqlite(&conn);
-                conn.execute_batch(&format!("{create_sql};")).unwrap();
+            || csqlite_insert_bench_connection(create_sql),
+            |conn| {
                 conn.execute_batch("BEGIN").unwrap();
                 let mut stmt = conn.prepare(insert_sql).unwrap();
                 #[allow(clippy::cast_possible_wrap)]
@@ -7037,15 +7148,13 @@ fn bench_insert_by_row_count(
                 }
                 conn.execute_batch("COMMIT").unwrap();
             },
-            || {
+            || fsqlite_insert_bench_connection(create_sql),
+            |conn| {
                 // bd-zavyn: one runtime entry per timed sample.
                 fsqlite_e2e::block_on(async {
-                    let conn = open_fsqlite_memory_connection_for_benchmark_async().await;
-                    apply_pragmas_fsqlite_async(&conn).await;
-                    fs_execute_async(&conn, create_sql).await;
-                    fs_execute_async(&conn, "BEGIN").await;
+                    fs_execute_async(conn, "BEGIN").await;
                     #[allow(clippy::cast_possible_wrap)]
-                    let stmt = fs_prepare_async(&conn, record_size.insert_sql_csqlite()).await;
+                    let stmt = fs_prepare_async(conn, record_size.insert_sql_csqlite()).await;
                     for i in 0..count as i64 {
                         fs_stmt_execute_with_params_async(
                             &stmt,
@@ -7053,7 +7162,7 @@ fn bench_insert_by_row_count(
                         )
                         .await;
                     }
-                    fs_execute_async(&conn, "COMMIT").await;
+                    fs_execute_async(conn, "COMMIT").await;
                 });
             },
         );
@@ -7093,28 +7202,25 @@ fn bench_insert_by_txn_strategy(report: &mut BenchReport, row_counts: &[usize]) 
 
             let insert_sql = record_size.insert_sql_csqlite();
             let create_sql = record_size.create_table_sql();
-            // bd-fd1ra: paired ABBA interleaving between arms.
-            let (cs, fs) = measure_paired(
+            // bd-fd1ra: paired ABBA interleaving between arms. bd-ztu7j:
+            // setup untimed.
+            let (cs, fs) = measure_paired_with_setup(
                 &format!("cs_auto_{count}"),
                 &format!("fs_auto_{count}"),
                 count,
-                || {
-                    let conn = rusqlite::Connection::open_in_memory().unwrap();
-                    apply_pragmas_csqlite(&conn);
-                    conn.execute_batch(&format!("{create_sql};")).unwrap();
+                || csqlite_insert_bench_connection(create_sql),
+                |conn| {
                     let mut stmt = conn.prepare(insert_sql).unwrap();
                     #[allow(clippy::cast_possible_wrap)]
                     for i in 0..count as i64 {
                         stmt.execute(rusqlite::params![i]).unwrap();
                     }
                 },
-                || {
+                || fsqlite_insert_bench_connection(create_sql),
+                |conn| {
                     // bd-zavyn: one runtime entry per timed sample.
                     fsqlite_e2e::block_on(async {
-                        let conn = open_fsqlite_memory_connection_for_benchmark_async().await;
-                        apply_pragmas_fsqlite_async(&conn).await;
-                        fs_execute_async(&conn, create_sql).await;
-                        let stmt = fs_prepare_async(&conn, record_size.insert_sql_csqlite()).await;
+                        let stmt = fs_prepare_async(conn, record_size.insert_sql_csqlite()).await;
                         #[allow(clippy::cast_possible_wrap)]
                         for i in 0..count as i64 {
                             fs_stmt_execute_with_params_async(
@@ -7148,15 +7254,14 @@ fn bench_insert_by_txn_strategy(report: &mut BenchReport, row_counts: &[usize]) 
 
         let insert_sql = record_size.insert_sql_csqlite();
         let create_sql = record_size.create_table_sql();
-        // bd-fd1ra: paired ABBA interleaving between arms.
-        let (cs, fs) = measure_paired(
+        // bd-fd1ra: paired ABBA interleaving between arms. bd-ztu7j: setup
+        // untimed.
+        let (cs, fs) = measure_paired_with_setup(
             &format!("cs_batch_{count}"),
             &format!("fs_batch_{count}"),
             count,
-            || {
-                let conn = rusqlite::Connection::open_in_memory().unwrap();
-                apply_pragmas_csqlite(&conn);
-                conn.execute_batch(&format!("{create_sql};")).unwrap();
+            || csqlite_insert_bench_connection(create_sql),
+            |conn| {
                 let mut stmt = conn.prepare(insert_sql).unwrap();
                 let num_batches = count.div_ceil(batch_size);
                 #[allow(clippy::cast_possible_wrap)]
@@ -7170,17 +7275,15 @@ fn bench_insert_by_txn_strategy(report: &mut BenchReport, row_counts: &[usize]) 
                     conn.execute_batch("COMMIT").unwrap();
                 }
             },
-            || {
+            || fsqlite_insert_bench_connection(create_sql),
+            |conn| {
                 // bd-zavyn: one runtime entry per timed sample.
                 fsqlite_e2e::block_on(async {
-                    let conn = open_fsqlite_memory_connection_for_benchmark_async().await;
-                    apply_pragmas_fsqlite_async(&conn).await;
-                    fs_execute_async(&conn, create_sql).await;
-                    let stmt = fs_prepare_async(&conn, record_size.insert_sql_csqlite()).await;
+                    let stmt = fs_prepare_async(conn, record_size.insert_sql_csqlite()).await;
                     let num_batches = count.div_ceil(batch_size);
                     #[allow(clippy::cast_possible_wrap)]
                     for batch in 0..num_batches {
-                        fs_execute_async(&conn, "BEGIN").await;
+                        fs_execute_async(conn, "BEGIN").await;
                         let start = (batch * batch_size) as i64;
                         let end = ((batch + 1) * batch_size).min(count) as i64;
                         for i in start..end {
@@ -7190,7 +7293,7 @@ fn bench_insert_by_txn_strategy(report: &mut BenchReport, row_counts: &[usize]) 
                             )
                             .await;
                         }
-                        fs_execute_async(&conn, "COMMIT").await;
+                        fs_execute_async(conn, "COMMIT").await;
                     }
                 });
             },
@@ -7220,15 +7323,14 @@ fn bench_insert_by_txn_strategy(report: &mut BenchReport, row_counts: &[usize]) 
 
         let insert_sql = record_size.insert_sql_csqlite();
         let create_sql = record_size.create_table_sql();
-        // bd-fd1ra: paired ABBA interleaving between arms.
-        let (cs, fs) = measure_paired(
+        // bd-fd1ra: paired ABBA interleaving between arms. bd-ztu7j: setup
+        // untimed.
+        let (cs, fs) = measure_paired_with_setup(
             &format!("cs_txn_{count}"),
             &format!("fs_txn_{count}"),
             count,
-            || {
-                let conn = rusqlite::Connection::open_in_memory().unwrap();
-                apply_pragmas_csqlite(&conn);
-                conn.execute_batch(&format!("{create_sql};")).unwrap();
+            || csqlite_insert_bench_connection(create_sql),
+            |conn| {
                 conn.execute_batch("BEGIN").unwrap();
                 let mut stmt = conn.prepare(insert_sql).unwrap();
                 #[allow(clippy::cast_possible_wrap)]
@@ -7237,15 +7339,13 @@ fn bench_insert_by_txn_strategy(report: &mut BenchReport, row_counts: &[usize]) 
                 }
                 conn.execute_batch("COMMIT").unwrap();
             },
-            || {
+            || fsqlite_insert_bench_connection(create_sql),
+            |conn| {
                 // bd-zavyn: one runtime entry per timed sample.
                 fsqlite_e2e::block_on(async {
-                    let conn = open_fsqlite_memory_connection_for_benchmark_async().await;
-                    apply_pragmas_fsqlite_async(&conn).await;
-                    fs_execute_async(&conn, create_sql).await;
-                    fs_execute_async(&conn, "BEGIN").await;
+                    fs_execute_async(conn, "BEGIN").await;
                     #[allow(clippy::cast_possible_wrap)]
-                    let stmt = fs_prepare_async(&conn, record_size.insert_sql_csqlite()).await;
+                    let stmt = fs_prepare_async(conn, record_size.insert_sql_csqlite()).await;
                     for i in 0..count as i64 {
                         fs_stmt_execute_with_params_async(
                             &stmt,
@@ -7253,7 +7353,7 @@ fn bench_insert_by_txn_strategy(report: &mut BenchReport, row_counts: &[usize]) 
                         )
                         .await;
                     }
-                    fs_execute_async(&conn, "COMMIT").await;
+                    fs_execute_async(conn, "COMMIT").await;
                 });
             },
         );
@@ -7294,15 +7394,14 @@ fn bench_insert_by_record_size(report: &mut BenchReport) {
 
         let insert_sql = record_size.insert_sql_csqlite();
         let create_sql = record_size.create_table_sql();
-        // bd-fd1ra: paired ABBA interleaving between arms.
-        let (cs, fs) = measure_paired(
+        // bd-fd1ra: paired ABBA interleaving between arms. bd-ztu7j: setup
+        // untimed.
+        let (cs, fs) = measure_paired_with_setup(
             &format!("cs_{}", record_size.name()),
             &format!("fs_{}", record_size.name()),
             count,
-            || {
-                let conn = rusqlite::Connection::open_in_memory().unwrap();
-                apply_pragmas_csqlite(&conn);
-                conn.execute_batch(&format!("{create_sql};")).unwrap();
+            || csqlite_insert_bench_connection(create_sql),
+            |conn| {
                 conn.execute_batch("BEGIN").unwrap();
                 let mut stmt = conn.prepare(insert_sql).unwrap();
                 #[allow(clippy::cast_possible_wrap)]
@@ -7311,15 +7410,13 @@ fn bench_insert_by_record_size(report: &mut BenchReport) {
                 }
                 conn.execute_batch("COMMIT").unwrap();
             },
-            || {
+            || fsqlite_insert_bench_connection(create_sql),
+            |conn| {
                 // bd-zavyn: one runtime entry per timed sample.
                 fsqlite_e2e::block_on(async {
-                    let conn = open_fsqlite_memory_connection_for_benchmark_async().await;
-                    apply_pragmas_fsqlite_async(&conn).await;
-                    fs_execute_async(&conn, create_sql).await;
-                    fs_execute_async(&conn, "BEGIN").await;
+                    fs_execute_async(conn, "BEGIN").await;
                     #[allow(clippy::cast_possible_wrap)]
-                    let stmt = fs_prepare_async(&conn, record_size.insert_sql_csqlite()).await;
+                    let stmt = fs_prepare_async(conn, record_size.insert_sql_csqlite()).await;
                     for i in 0..count as i64 {
                         fs_stmt_execute_with_params_async(
                             &stmt,
@@ -7327,7 +7424,7 @@ fn bench_insert_by_record_size(report: &mut BenchReport) {
                         )
                         .await;
                     }
-                    fs_execute_async(&conn, "COMMIT").await;
+                    fs_execute_async(conn, "COMMIT").await;
                 });
             },
         );
@@ -9065,6 +9162,7 @@ where
 }
 
 fn run_csqlite_concurrent_sample(
+    scratch_root: &std::path::Path,
     worker_count: usize,
     phase: &str,
     sample_index: usize,
@@ -9073,13 +9171,10 @@ fn run_csqlite_concurrent_sample(
         .blocking_threads(worker_count, worker_count)
         .build()
         .map_err(|error| format!("could not build C SQLite benchmark runtime: {error}"))?;
-    let temporary = tempfile::NamedTempFile::new()
-        .map_err(|error| format!("could not create C SQLite benchmark file: {error}"))?;
-    let path = temporary
-        .path()
-        .to_str()
-        .ok_or_else(|| "C SQLite benchmark path is not UTF-8".to_owned())?
-        .to_owned();
+    // bd-jon6m: the database and everything beside it are removed with the
+    // run directory when this returns.
+    let run_dir = RunScratchDir::new(scratch_root, BENCH_SCRATCH_NAME, "csqlite")?;
+    let path = run_dir.database().to_owned();
     // Held until every worker has finished (see prepare_csqlite_concurrent_database).
     let setup = prepare_csqlite_concurrent_database(&path)?;
 
@@ -9156,6 +9251,7 @@ fn prepare_csqlite_concurrent_database(path: &str) -> Result<rusqlite::Connectio
 }
 
 fn run_fsqlite_concurrent_sample(
+    scratch_root: &std::path::Path,
     worker_count: usize,
     phase: &str,
     sample_index: usize,
@@ -9164,13 +9260,11 @@ fn run_fsqlite_concurrent_sample(
         .blocking_threads(worker_count, worker_count)
         .build()
         .map_err(|error| format!("could not build FrankenSQLite benchmark runtime: {error}"))?;
-    let temporary = tempfile::NamedTempFile::new()
-        .map_err(|error| format!("could not create FrankenSQLite benchmark file: {error}"))?;
-    let path = temporary
-        .path()
-        .to_str()
-        .ok_or_else(|| "FrankenSQLite benchmark path is not UTF-8".to_owned())?
-        .to_owned();
+    // bd-jon6m: FrankenSQLite's `-wal`, `-shm` and other sidecars are removed
+    // with the run directory when this returns; a `NamedTempFile` removed
+    // only the database.
+    let run_dir = RunScratchDir::new(scratch_root, BENCH_SCRATCH_NAME, "fsqlite")?;
+    let path = run_dir.database().to_owned();
     // Held until every worker has finished, like the stock arm's setup
     // connection (bd-k3bvv).
     let setup = fsqlite_e2e::block_on(fsqlite::Connection::open_with_page_size(
@@ -9271,6 +9365,8 @@ fn bench_concurrent_writers(report: &mut BenchReport) {
         ),
     );
     let profile_concurrent_enabled = bench_env_flag("FSQLITE_BENCH_PROFILE_CONCURRENT");
+    // Every sample makes and removes its own directory here (bd-jon6m).
+    let scratch_root = std::env::temp_dir();
 
     for &n_threads in CONCURRENT_THREAD_COUNTS {
         let total_rows = n_threads * CONCURRENT_ROWS_PER_THREAD;
@@ -9294,8 +9390,12 @@ fn bench_concurrent_writers(report: &mut BenchReport) {
             &concurrent_measurement_label("cs", n_threads, sync_mode),
             &concurrent_measurement_label("fs", n_threads, sync_mode),
             total_rows,
-            |phase, sample_index| run_csqlite_concurrent_sample(n_threads, phase, sample_index),
-            |phase, sample_index| run_fsqlite_concurrent_sample(n_threads, phase, sample_index),
+            |phase, sample_index| {
+                run_csqlite_concurrent_sample(&scratch_root, n_threads, phase, sample_index)
+            },
+            |phase, sample_index| {
+                run_fsqlite_concurrent_sample(&scratch_root, n_threads, phase, sample_index)
+            },
         );
         let fsqlite_concurrent_profile =
             if let Some((previous_hot_path_profile_enabled, wal_before)) = profile_scope {
@@ -9373,13 +9473,18 @@ fn bench_concurrent_writers(report: &mut BenchReport) {
         let total_rows = n_threads * CONCURRENT_ROWS_PER_THREAD;
         eprint!("  Benchmarking C SQLite single-thread baseline ({total_rows} rows)... ");
 
+        // bd-ztu7j: the database file, its WAL, PRAGMAs and table are made
+        // before the timer starts, and the connection close (a checkpoint and
+        // the `-wal` removal) and the file removal happen after it stops, as
+        // in the gate-timed concurrent rows above.
         let cs_single = measure(
             &concurrent_single_measurement_label(n_threads, sync_mode),
             total_rows,
             || {
-                let tmp = tempfile::NamedTempFile::new().unwrap();
-                let path = tmp.path().to_str().unwrap().to_owned();
-                let conn = rusqlite::Connection::open(&path).unwrap();
+                let run_dir =
+                    RunScratchDir::new(&std::env::temp_dir(), BENCH_SCRATCH_NAME, "csqlite")
+                        .unwrap();
+                let conn = rusqlite::Connection::open(run_dir.database()).unwrap();
                 conn.execute_batch(&format!(
                     "PRAGMA page_size = {};\
                  PRAGMA journal_mode = WAL;\
@@ -9390,7 +9495,10 @@ fn bench_concurrent_writers(report: &mut BenchReport) {
                     concurrent_sync_mode()
                 ))
                 .unwrap();
-
+                // The connection is dropped before its directory.
+                (conn, run_dir)
+            },
+            |(conn, _run_dir)| {
                 conn.execute_batch("BEGIN").unwrap();
                 let mut stmt = conn
                     .prepare("INSERT INTO bench VALUES (?1, ('t' || ?1), (?1 * 7))")
@@ -10238,18 +10346,23 @@ mod tests {
         );
     }
 
+    /// Also the bd-jon6m keeper: after both engines' samples, their scratch
+    /// root lists nothing (FrankenSQLite's `-wal`, `-shm` and other sidecars
+    /// went with each run directory; a `NamedTempFile` database left them,
+    /// see `run_scratch_dir_drop_removes_the_database_and_every_sidecar`).
     #[test]
     fn concurrent_samples_prove_real_worker_settings_and_completed_work() {
         let _serial = engine_test_serializer();
+        let scratch_root = tempfile::tempdir().expect("concurrent sample scratch root");
         for (engine, sample) in [
             (
                 "csqlite",
-                run_csqlite_concurrent_sample(2, "measured", 0)
+                run_csqlite_concurrent_sample(scratch_root.path(), 2, "measured", 0)
                     .expect("C SQLite concurrent sample should complete"),
             ),
             (
                 "fsqlite",
-                run_fsqlite_concurrent_sample(2, "measured", 0)
+                run_fsqlite_concurrent_sample(scratch_root.path(), 2, "measured", 0)
                     .expect("FrankenSQLite concurrent sample should complete"),
             ),
         ] {
@@ -10279,6 +10392,21 @@ mod tests {
                 assert_eq!(worker.setup_cpu_affinity, worker.postflight_cpu_affinity);
             }
         }
+        let leftovers: Vec<String> = std::fs::read_dir(scratch_root.path())
+            .expect("list the concurrent sample scratch root")
+            .map(|entry| {
+                entry
+                    .expect("scratch root entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(
+            leftovers,
+            Vec::<String>::new(),
+            "concurrent samples left files in their scratch root"
+        );
     }
 
     /// bd-k3bvv: while another holder owns the sample's writer mutex, a stock
@@ -10438,6 +10566,98 @@ mod tests {
         assert_eq!(fs.iter_count(), MAX_ITERS);
         assert_eq!(cs.row_count, 7);
         assert_eq!(fs.row_count, 7);
+    }
+
+    /// bd-ztu7j keeper: per-sample setup (here a 4 ms stand-in for opening a
+    /// database, its PRAGMAs, schema and seed rows) and the state's drop stay
+    /// outside the timed window of both paired arms and of the single-arm
+    /// `measure`; each sample gets fresh state. Negative case: the same 4 ms
+    /// inside the timed closure, as the INSERT, mixed-OLTP and single-thread
+    /// baseline rows did before, is in every sample.
+    #[test]
+    fn per_sample_setup_and_drop_stay_outside_the_timed_window() {
+        struct SlowDrop<'a>(&'a Cell<usize>);
+        impl Drop for SlowDrop<'_> {
+            fn drop(&mut self) {
+                std::thread::sleep(Duration::from_millis(4));
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let setup_cost = Duration::from_millis(4);
+        let cs_setups = Cell::new(0usize);
+        let fs_setups = Cell::new(0usize);
+        let drops = Cell::new(0usize);
+        let (cs, fs) = measure_paired_with_setup(
+            "cs-setup-test",
+            "fs-setup-test",
+            3,
+            || {
+                std::thread::sleep(setup_cost);
+                cs_setups.set(cs_setups.get() + 1);
+                (SlowDrop(&drops), 0_u32)
+            },
+            |(_, uses)| {
+                // Fresh state per sample: never reused across samples.
+                assert_eq!(*uses, 0);
+                *uses += 1;
+            },
+            || {
+                std::thread::sleep(setup_cost);
+                fs_setups.set(fs_setups.get() + 1);
+                (SlowDrop(&drops), 0_u32)
+            },
+            |(_, uses)| {
+                assert_eq!(*uses, 0);
+                *uses += 1;
+            },
+        );
+        let expected_calls = WARMUP_ITERS + MAX_ITERS;
+        assert_eq!(cs_setups.get(), expected_calls);
+        assert_eq!(fs_setups.get(), expected_calls);
+        assert_eq!(drops.get(), 2 * expected_calls);
+        assert_eq!(cs.iter_count(), MAX_ITERS);
+        assert_eq!(fs.iter_count(), MAX_ITERS);
+        for measurement in [&cs, &fs] {
+            assert!(
+                measurement
+                    .durations
+                    .iter()
+                    .all(|sample| *sample < setup_cost),
+                "{}: setup or drop was timed: {:?}",
+                measurement.label,
+                measurement.durations
+            );
+        }
+
+        let single = measure(
+            "single-setup-test",
+            3,
+            || {
+                std::thread::sleep(setup_cost);
+                SlowDrop(&drops)
+            },
+            |_| {},
+        );
+        assert!(
+            single.durations.iter().all(|sample| *sample < setup_cost),
+            "single-arm setup or drop was timed: {:?}",
+            single.durations
+        );
+
+        let (setup_inside, _) = measure_paired(
+            "cs-setup-inside",
+            "fs-setup-inside",
+            3,
+            || std::thread::sleep(setup_cost),
+            || {},
+        );
+        assert!(
+            setup_inside
+                .durations
+                .iter()
+                .all(|sample| *sample >= setup_cost),
+            "setup inside the timed closure must be in every sample"
+        );
     }
 
     #[test]
@@ -13064,30 +13284,29 @@ fn bench_mixed_oltp(report: &mut BenchReport) {
 
     eprint!("  Benchmarking mixed OLTP (paired arms)... ");
 
-    // bd-fd1ra: paired ABBA interleaving between arms.
-    let (cs, fs) = measure_paired(
+    let create_sql = "CREATE TABLE bench (id INTEGER PRIMARY KEY, name TEXT, score INTEGER)";
+    let seed_sql = "INSERT INTO bench VALUES (?1, ('name_' || ?1), (?1 * 7))";
+    // bd-fd1ra: paired ABBA interleaving between arms. bd-ztu7j: each
+    // sample's database and its 5K seed rows are built untimed; the timer
+    // covers the 5K operations (and their statement preparation) only.
+    let (cs, fs) = measure_paired_with_setup(
         "cs_oltp",
         "fs_oltp",
         ops,
         || {
-            let conn = rusqlite::Connection::open_in_memory().unwrap();
-            apply_pragmas_csqlite(&conn);
-            conn.execute_batch(
-                "CREATE TABLE bench (id INTEGER PRIMARY KEY, name TEXT, score INTEGER);",
-            )
-            .unwrap();
+            let conn = csqlite_insert_bench_connection(create_sql);
             conn.execute_batch("BEGIN").unwrap();
             {
-                let mut stmt = conn
-                    .prepare("INSERT INTO bench VALUES (?1, ('name_' || ?1), (?1 * 7))")
-                    .unwrap();
+                let mut stmt = conn.prepare(seed_sql).unwrap();
                 #[allow(clippy::cast_possible_wrap)]
                 for i in 1..=seed_rows as i64 {
                     stmt.execute(rusqlite::params![i]).unwrap();
                 }
             }
             conn.execute_batch("COMMIT").unwrap();
-
+            conn
+        },
+        |conn| {
             let mut rng = Rng64::new(42);
             #[allow(clippy::cast_possible_wrap)]
             let mut next_id = seed_rows as i64 + 1;
@@ -13146,23 +13365,9 @@ fn bench_mixed_oltp(report: &mut BenchReport) {
             std::hint::black_box(final_state);
         },
         || {
-            // bd-zavyn: one runtime entry per timed sample. This body previously
-            // re-entered the runtime once per seed row and once per operation
-            // (~10k entries per sample) — the largest single instrument
-            // distortion in the whole matrix.
+            let conn = fsqlite_insert_bench_connection(create_sql);
             fsqlite_e2e::block_on(async {
-                let conn = open_fsqlite_memory_connection_for_benchmark_async().await;
-                apply_pragmas_fsqlite_async(&conn).await;
-                fs_execute_async(
-                    &conn,
-                    "CREATE TABLE bench (id INTEGER PRIMARY KEY, name TEXT, score INTEGER)",
-                )
-                .await;
-                let seed_insert = fs_prepare_async(
-                    &conn,
-                    "INSERT INTO bench VALUES (?1, ('name_' || ?1), (?1 * 7))",
-                )
-                .await;
+                let seed_insert = fs_prepare_async(&conn, seed_sql).await;
                 fs_execute_async(&conn, "BEGIN").await;
                 #[allow(clippy::cast_possible_wrap)]
                 for i in 1..=seed_rows as i64 {
@@ -13173,26 +13378,34 @@ fn bench_mixed_oltp(report: &mut BenchReport) {
                     .await;
                 }
                 fs_execute_async(&conn, "COMMIT").await;
-
+            });
+            conn
+        },
+        |conn| {
+            // bd-zavyn: one runtime entry per timed sample. This body previously
+            // re-entered the runtime once per seed row and once per operation
+            // (~10k entries per sample) — the largest single instrument
+            // distortion in the whole matrix.
+            fsqlite_e2e::block_on(async {
                 let mut rng = Rng64::new(42);
                 #[allow(clippy::cast_possible_wrap)]
                 let mut next_id = seed_rows as i64 + 1;
-                let select_pt = fs_prepare_async(&conn, "SELECT * FROM bench WHERE id = ?1").await;
+                let select_pt = fs_prepare_async(conn, "SELECT * FROM bench WHERE id = ?1").await;
                 let select_range = fs_prepare_async(
-                    &conn,
+                    conn,
                     "SELECT COUNT(*) FROM bench WHERE id >= ?1 AND id < ?2",
                 )
                 .await;
                 let select_agg =
-                    fs_prepare_async(&conn, "SELECT COUNT(*), SUM(score) FROM bench").await;
+                    fs_prepare_async(conn, "SELECT COUNT(*), SUM(score) FROM bench").await;
                 let insert = fs_prepare_async(
-                    &conn,
+                    conn,
                     "INSERT INTO bench VALUES (?1, ('name_' || ?1), (?1 * 7))",
                 )
                 .await;
                 let update =
-                    fs_prepare_async(&conn, "UPDATE bench SET score = ?2 WHERE id = ?1").await;
-                let delete = fs_prepare_async(&conn, "DELETE FROM bench WHERE id = ?1").await;
+                    fs_prepare_async(conn, "UPDATE bench SET score = ?2 WHERE id = ?1").await;
+                let delete = fs_prepare_async(conn, "DELETE FROM bench WHERE id = ?1").await;
 
                 #[allow(clippy::cast_possible_wrap)]
                 for _ in 0..ops {
@@ -13253,7 +13466,7 @@ fn bench_mixed_oltp(report: &mut BenchReport) {
                     }
                 }
                 let final_stmt =
-                    fs_prepare_async(&conn, "SELECT COUNT(*), COALESCE(SUM(score), 0) FROM bench")
+                    fs_prepare_async(conn, "SELECT COUNT(*), COALESCE(SUM(score), 0) FROM bench")
                         .await;
                 let final_state = fs_stmt_query_row_async(&final_stmt).await;
                 std::hint::black_box(final_state);
@@ -16029,13 +16242,11 @@ async fn parameter_control_open_memory(context: &str) -> Result<fsqlite::Connect
 #[cfg(feature = "bridge-experiment")]
 async fn parameter_control_open_file(
     context: &str,
-) -> Result<(fsqlite::Connection, tempfile::NamedTempFile), String> {
-    let temporary = tempfile::NamedTempFile::new()
-        .map_err(|error| format!("{context}: could not create temporary database: {error}"))?;
-    let path = temporary
-        .path()
-        .to_str()
-        .ok_or_else(|| format!("{context}: temporary database path is not UTF-8"))?;
+) -> Result<(fsqlite::Connection, RunScratchDir), String> {
+    // bd-jon6m: removed with the database's sidecars when the caller drops it.
+    let temporary = RunScratchDir::new(&std::env::temp_dir(), BENCH_SCRATCH_NAME, "fsqlite")
+        .map_err(|error| format!("{context}: {error}"))?;
+    let path = temporary.database();
     let conn = bridge_result(
         fsqlite::Connection::open_with_page_size(path, benchmark_page_size_bytes()).await,
         context,
