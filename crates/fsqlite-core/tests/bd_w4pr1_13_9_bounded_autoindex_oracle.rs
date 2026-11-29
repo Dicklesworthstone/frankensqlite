@@ -285,6 +285,47 @@ fn tight_budget_join_autoindex_spills_within_the_budget_like_stock() {
     }
 }
 
+/// Keeper 4 (bd-lavaz, lever SR). Under the default budget the scorecard's
+/// `tb_join_200k` builds its 200,000-entry automatic index from sorted runs:
+/// the arena writes what it holds each time the next record would pass the
+/// budget and staging goes on, so the statement records several budget
+/// spills. Lever TB built the index from the first arena and inserted every
+/// later record into the b-tree, which records exactly one. Rows equal
+/// stock's, in stock's order; no arena or merge counted past the budget; no
+/// temp file stays open.
+#[test]
+fn default_budget_large_join_autoindex_is_built_from_sorted_runs() {
+    asupersync::test_utils::run_test(|| async move {
+        let arms = open_arms(true, false, &large_setup()).await;
+        let (before, after) = same_rows(
+            &arms,
+            "SELECT count(*), sum(w1.x), sum(w2.y) FROM w2 JOIN w1 ON w1.k = w2.k",
+        )
+        .await;
+        assert_eq!(
+            after.staged_index_builds,
+            before.staged_index_builds + 1,
+            "{before:?} -> {after:?}"
+        );
+        assert!(
+            after.staged_index_budget_spills >= before.staged_index_budget_spills + 2,
+            "a 200,000-entry index must be built from two or more runs: {before:?} -> {after:?}"
+        );
+        same_rows(
+            &arms,
+            "SELECT w2.y, w1.x FROM w2 JOIN w1 ON w1.k = w2.k WHERE w2.y % 4999 = 0",
+        )
+        .await;
+        let stats = arms.franken.temp_store_stats();
+        assert!(
+            stats.in_memory_index_bytes_peak > 0
+                && stats.in_memory_index_bytes_peak <= bytes(DEFAULT_BUDGET),
+            "{stats:?}"
+        );
+        assert_eq!(stats.active_temp_files, 0, "{stats:?}");
+    });
+}
+
 /// Keeper 3. IN (subquery), NOT IN and DISTINCT open a membership set under
 /// the default budget and never spill it for the budget there; under 64 KiB
 /// the 5,000-key sets spill into the b-tree. Keys mix NULL, INTEGER, REAL

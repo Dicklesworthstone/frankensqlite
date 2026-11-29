@@ -158,8 +158,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use fsqlite_btree::cursor::{CursorPositionStamp, FirstIndexKeyIntegerLocalRunSegment};
 use fsqlite_btree::{
-    BtCursor, BtreeCursorOps, BtreePageHeader, BtreePageType, MemPageStore, PageReader, PageWriter,
-    SeekResult, header_offset_for_page,
+    BtCursor, BtreeCursorOps, BtreePageHeader, BtreePageType, IndexRecordOrder, MemPageStore,
+    PageReader, PageWriter, SeekResult, header_offset_for_page,
 };
 use fsqlite_error::{
     ErrorCode, FrankenError, Result, SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_CONSTRAINT_ROWID,
@@ -3596,6 +3596,21 @@ impl TrackedTempRunReader {
         }
     }
 
+    /// A reader over `file[start..end]` through a `buffer`-byte read
+    /// buffer: one run of a staged index build, whose runs share one file
+    /// (bd-lavaz).
+    fn over_span(file: Arc<TrackedTempFile>, cx: Cx, start: u64, end: u64, buffer: usize) -> Self {
+        Self {
+            file,
+            cx,
+            offset: start,
+            total_len: end,
+            buf: vec![0u8; buffer.max(1)],
+            buf_pos: 0,
+            buf_len: 0,
+        }
+    }
+
     fn read_exact_or_eof(&mut self, mut dst: &mut [u8]) -> Result<bool> {
         let mut total_read = 0usize;
         while !dst.is_empty() {
@@ -6374,6 +6389,35 @@ enum CursorBackend {
     TimeTravel(BtCursor<TimeTravelPageIo>),
 }
 
+/// The order of the index under this cursor ([`BtCursor::compare_index_records`]).
+/// A time-travel cursor has no index comparison context and orders records
+/// by their bytes.
+impl IndexRecordOrder for CursorBackend {
+    fn index_record_sort_key(&self, record: &[u8]) -> Option<i64> {
+        match self {
+            Self::Mem(c) => c.index_record_sort_key(record),
+            Self::Temp(c) => c.index_record_sort_key(record),
+            Self::Txn(c) => c.index_record_sort_key(record),
+            Self::TimeTravel(_) => None,
+        }
+    }
+
+    fn compare_index_records_keyed(
+        &self,
+        lhs: &[u8],
+        lhs_key: Option<i64>,
+        rhs: &[u8],
+        rhs_key: Option<i64>,
+    ) -> Ordering {
+        match self {
+            Self::Mem(c) => c.compare_index_records_keyed(lhs, lhs_key, rhs, rhs_key),
+            Self::Temp(c) => c.compare_index_records_keyed(lhs, lhs_key, rhs, rhs_key),
+            Self::Txn(c) => c.compare_index_records_keyed(lhs, lhs_key, rhs, rhs_key),
+            Self::TimeTravel(_) => lhs.cmp(rhs),
+        }
+    }
+}
+
 impl std::fmt::Debug for CursorBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -7047,14 +7091,20 @@ impl CursorBackend {
         }
     }
 
-    /// Order two stored index keys as this cursor's index orders them
-    /// ([`BtCursor::compare_index_records`]).
-    fn compare_index_records(&self, lhs: &[u8], rhs: &[u8]) -> std::cmp::Ordering {
+    /// [`Self::index_bulk_load_sorted_keys`] taking each key from `next`
+    /// ([`BtCursor::index_bulk_load_pulled_keys`]).
+    async fn index_bulk_load_pulled_keys<K, F>(&mut self, cx: &Cx, next: F) -> Result<u64>
+    where
+        K: AsRef<[u8]>,
+        F: FnMut(&dyn IndexRecordOrder) -> Option<K>,
+    {
         match self {
-            Self::Mem(c) => c.compare_index_records(lhs, rhs),
-            Self::Temp(c) => c.compare_index_records(lhs, rhs),
-            Self::Txn(c) => c.compare_index_records(lhs, rhs),
-            Self::TimeTravel(_) => lhs.cmp(rhs),
+            Self::Mem(c) => c.index_bulk_load_pulled_keys(cx, next).await,
+            Self::Temp(c) => c.index_bulk_load_pulled_keys(cx, next).await,
+            Self::Txn(c) => c.index_bulk_load_pulled_keys(cx, next).await,
+            Self::TimeTravel(_) => Err(FrankenError::Internal(
+                "time-travel cursors are read-only: index bulk load not permitted".to_owned(),
+            )),
         }
     }
 
@@ -7250,10 +7300,13 @@ impl Drop for ShortcutBound {
 /// per record; the general sorter kept a decoded copy of every key as well.
 ///
 /// With a [`ShortcutBound`] the arena counts its two vectors' capacities,
-/// each record's slot in the sort order `build_staged_index` makes included,
-/// and grows them only within the bound: an insert that does not fit is
-/// refused, and the caller builds the index from what is held and inserts
-/// that record, and every later one, into the b-tree (bd-w4pr1.13.9).
+/// each record's entry in the sort order `build_staged_index` makes included,
+/// and grows them only within the bound (bd-w4pr1.13.9). An insert that does
+/// not fit makes the arena write what it holds, sorted, as one run to a temp
+/// file and start over with its capacity kept (bd-lavaz); `build_staged_index`
+/// then merges the runs into the index in one pass. Only a record that does
+/// not fit an empty arena is refused: the caller builds the index from what is
+/// held and inserts that record, and every later one, into the b-tree.
 #[derive(Debug)]
 struct StagedIndexBuild {
     /// The records, back to back.
@@ -7261,11 +7314,46 @@ struct StagedIndexBuild {
     /// Where each record ends in `bytes`.
     ends: Vec<usize>,
     bound: Option<ShortcutBound>,
+    /// Where a bounded build writes its runs: the temp-store runtime its
+    /// spillable b-tree spills through. `None` without a bound.
+    runtime: Option<TempStoreRuntime>,
+    /// The runs written so far, once the arena first outgrew its bound.
+    runs: Option<StagedRuns>,
 }
 
+/// The sorted runs of a [`StagedIndexBuild`] that outgrew its bound
+/// (bd-lavaz), back to back in one temp file. A run is its records in index
+/// order, each a little-endian `u32` length and then the record.
+#[derive(Debug)]
+struct StagedRuns {
+    file: Arc<TrackedTempFile>,
+    /// Each run's start and end offset in `file`.
+    spans: Vec<(u64, u64)>,
+    /// Where the next run starts.
+    end: u64,
+    /// The records the runs hold.
+    records: u64,
+}
+
+/// One record's place in a [`StagedIndexBuild`]'s sort: its
+/// [`BtCursor::index_record_sort_key`], read once, and its position.
+type StagedSortEntry = (Option<i64>, usize);
+
 /// What a bounded [`StagedIndexBuild`] counts per record besides its bytes:
-/// its end offset, and its slot in `build_staged_index`'s sort order.
-const STAGED_RECORD_OVERHEAD: usize = 2 * std::mem::size_of::<usize>();
+/// its end offset, and its entry in `build_staged_index`'s sort order.
+const STAGED_RECORD_OVERHEAD: usize =
+    std::mem::size_of::<usize>() + std::mem::size_of::<StagedSortEntry>();
+/// The most of its bound a [`StagedIndexBuild`] that can write runs keeps
+/// for the buffer it writes a run through, and the share of the bound it
+/// keeps at most: an eighth.
+const STAGED_RUN_WRITE_BUFFER_MAX: usize = 16 * 1024;
+
+/// The bytes of its bound a [`StagedIndexBuild`] that can write runs keeps
+/// for its run writer's buffer, so that the arena and that buffer together
+/// stay within `limit`.
+fn staged_run_write_buffer(limit: usize) -> usize {
+    (limit / 8).clamp(1, STAGED_RUN_WRITE_BUFFER_MAX)
+}
 /// The least a bounded [`StagedIndexBuild`] grows its record bytes to.
 const STAGED_MIN_BYTES: usize = 1024;
 /// The least a bounded [`StagedIndexBuild`] grows its record count to.
@@ -7318,12 +7406,100 @@ fn staged_capacities(
 }
 
 impl StagedIndexBuild {
-    const fn new(bound: Option<ShortcutBound>) -> Self {
+    /// A build bounded by `bound`, if any, that writes its runs through
+    /// `runtime`, if any. A bounded build with a runtime keeps a share of its
+    /// bound for its run writer's buffer ([`staged_run_write_buffer`]).
+    fn new(bound: Option<ShortcutBound>, runtime: Option<TempStoreRuntime>) -> Self {
+        let mut bound = bound;
+        let runtime = bound.as_ref().and(runtime);
+        if runtime.is_some()
+            && let Some(bound) = bound.as_mut()
+        {
+            bound.limit = bound
+                .limit
+                .saturating_sub(staged_run_write_buffer(bound.limit));
+        }
         Self {
             bytes: Vec::new(),
             ends: Vec::new(),
             bound,
+            runtime,
+            runs: None,
         }
+    }
+
+    /// Whether a record the arena refused can be taken by writing what the
+    /// arena holds as a run: the build can write runs and holds something.
+    const fn can_spill_run(&self) -> bool {
+        self.runtime.is_some() && !self.ends.is_empty()
+    }
+
+    /// The records' positions in index order, each with its sort key: the
+    /// order `order` gives them, comparing two records by their leading
+    /// INTEGER terms read once each where both have one and they differ.
+    fn sorted_entries(&self, order: &dyn IndexRecordOrder) -> Vec<StagedSortEntry> {
+        let mut entries: Vec<StagedSortEntry> = (0..self.ends.len())
+            .map(|at| (order.index_record_sort_key(self.record(at)), at))
+            .collect();
+        entries.sort_unstable_by(|&(lhs_key, lhs), &(rhs_key, rhs)| {
+            order.compare_index_records_keyed(self.record(lhs), lhs_key, self.record(rhs), rhs_key)
+        });
+        entries
+    }
+
+    /// Write the arena's records, in index order, as one run at the end of
+    /// the run file (opened on the first run), and empty the arena, keeping
+    /// its capacity (bd-lavaz). The run goes out through a buffer of at most
+    /// the share of the bound [`Self::new`] kept for it.
+    fn spill_run(&mut self, order: &dyn IndexRecordOrder, cx: &Cx) -> Result<()> {
+        let Some(runtime) = self.runtime.as_ref() else {
+            return Err(FrankenError::internal(
+                "staged index run requested without a temp runtime",
+            ));
+        };
+        let entries = self.sorted_entries(order);
+        observe_execution_cancellation(cx)?;
+        if self.runs.is_none() {
+            self.runs = Some(StagedRuns {
+                file: runtime.create_temp_file(cx, "staged_index_runs")?,
+                spans: Vec::new(),
+                end: 0,
+                records: 0,
+            });
+        }
+        let runs = self
+            .runs
+            .as_mut()
+            .expect("the run file was opened above");
+        let capacity = self
+            .bound
+            .as_ref()
+            .map_or(STAGED_RUN_WRITE_BUFFER_MAX, |bound| {
+                staged_run_write_buffer(bound.limit)
+            });
+        let start = runs.end;
+        let mut buffer: Vec<u8> = Vec::with_capacity(capacity);
+        for (at, &(_, position)) in entries.iter().enumerate() {
+            observe_bulk_execution_cancellation(cx, at)?;
+            let record = staged_record(&self.bytes, &self.ends, position);
+            let len = u32::try_from(record.len()).map_err(|_| FrankenError::TooBig)?;
+            if !buffer.is_empty() && buffer.len() + 4 + record.len() > capacity {
+                runs.file.write_at(cx, runs.end, &buffer)?;
+                runs.end += buffer.len() as u64;
+                buffer.clear();
+            }
+            buffer.extend_from_slice(&len.to_le_bytes());
+            buffer.extend_from_slice(record);
+        }
+        if !buffer.is_empty() {
+            runs.file.write_at(cx, runs.end, &buffer)?;
+            runs.end += buffer.len() as u64;
+        }
+        runs.spans.push((start, runs.end));
+        runs.records += entries.len() as u64;
+        self.bytes.clear();
+        self.ends.clear();
+        Ok(())
     }
 
     /// Stage `record`, or, with nothing staged, `false` when holding it would
@@ -7351,8 +7527,178 @@ impl StagedIndexBuild {
     }
 
     fn record(&self, index: usize) -> &[u8] {
-        let start = if index == 0 { 0 } else { self.ends[index - 1] };
-        &self.bytes[start..self.ends[index]]
+        staged_record(&self.bytes, &self.ends, index)
+    }
+}
+
+/// Record `index` of a [`StagedIndexBuild`]'s arena.
+fn staged_record<'a>(bytes: &'a [u8], ends: &[usize], index: usize) -> &'a [u8] {
+    let start = if index == 0 { 0 } else { ends[index - 1] };
+    &bytes[start..ends[index]]
+}
+
+/// A record of a staged build's merge (bd-lavaz).
+type StagedRecord = smallvec::SmallVec<[u8; 32]>;
+
+/// A record of a staged build's merge with its
+/// [`BtCursor::index_record_sort_key`].
+type StagedKeyedRecord = (StagedRecord, Option<i64>);
+
+/// One run of a staged build's merge (bd-lavaz): a reader over its span of
+/// the run file and its current record with that record's sort key, `None`
+/// once the run is exhausted.
+struct StagedRunHead {
+    reader: TrackedTempRunReader,
+    current: Option<StagedKeyedRecord>,
+}
+
+impl StagedRunHead {
+    /// Read the run's next record into `current`.
+    fn advance(&mut self, order: &dyn IndexRecordOrder) -> Result<()> {
+        let mut len = [0u8; 4];
+        if !self.reader.read_exact_or_eof(&mut len)? {
+            self.current = None;
+            return Ok(());
+        }
+        let len = u32::from_le_bytes(len) as usize;
+        let mut record = self.current.take().map(|(record, _)| record).unwrap_or_default();
+        record.clear();
+        record.resize(len, 0);
+        if !self.reader.read_exact_or_eof(&mut record)? && len > 0 {
+            return Err(FrankenError::internal("staged index run ends inside a record"));
+        }
+        let key = order.index_record_sort_key(&record);
+        self.current = Some((record, key));
+        Ok(())
+    }
+}
+
+/// The k-way merge of a staged build's runs (bd-lavaz), over the sorter's
+/// winner tree ([`SorterMergeTree`]): each record costs one comparison per
+/// level of the tree. Equal heads go to the run written first. The merge
+/// owns the run file, which closes when the merge is dropped.
+struct StagedRunMerge {
+    heads: Vec<StagedRunHead>,
+    tree: SorterMergeTree,
+    /// The last record [`Self::next_ascending`] gave, with its sort key.
+    last: Option<StagedKeyedRecord>,
+    /// The record that ended [`Self::next_ascending`]'s strictly ascending
+    /// stream, not yet taken.
+    pending: Option<StagedRecord>,
+    /// The error that ended [`Self::next_ascending`]'s stream.
+    failure: Option<FrankenError>,
+    /// The records taken so far.
+    taken: u64,
+    _file: Arc<TrackedTempFile>,
+}
+
+/// Whether run `right`'s head sorts strictly before run `left`'s; an
+/// exhausted run never does, and every live head sorts before one.
+fn staged_run_goes_first(
+    heads: &[StagedRunHead],
+    order: &dyn IndexRecordOrder,
+    left: usize,
+    right: usize,
+) -> bool {
+    match (
+        heads.get(left).and_then(|head| head.current.as_ref()),
+        heads.get(right).and_then(|head| head.current.as_ref()),
+    ) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some((lhs, lhs_key)), Some((rhs, rhs_key))) => {
+            order.compare_index_records_keyed(rhs, *rhs_key, lhs, *lhs_key) == Ordering::Less
+        }
+    }
+}
+
+impl StagedRunMerge {
+    /// Open the merge of `runs`, each read through an equal share of
+    /// `budget` (at least a byte; a record longer than its run's buffer is
+    /// read in pieces), and read every run's first record. Also returns the
+    /// bytes the read buffers hold.
+    fn open(
+        runs: StagedRuns,
+        budget: usize,
+        order: &dyn IndexRecordOrder,
+        cx: &Cx,
+    ) -> Result<(Self, usize)> {
+        let buffer = (budget / runs.spans.len().max(1)).max(1);
+        let mut heads = Vec::with_capacity(runs.spans.len());
+        for (at, &(start, end)) in runs.spans.iter().enumerate() {
+            observe_bulk_execution_cancellation(cx, at)?;
+            let mut head = StagedRunHead {
+                reader: TrackedTempRunReader::over_span(
+                    Arc::clone(&runs.file),
+                    cx.clone(),
+                    start,
+                    end,
+                    buffer,
+                ),
+                current: None,
+            };
+            head.advance(order)?;
+            heads.push(head);
+        }
+        let tree = SorterMergeTree::new(heads.len(), &mut |left, right| {
+            staged_run_goes_first(&heads, order, left, right)
+        });
+        let buffered = buffer.saturating_mul(heads.len());
+        Ok((
+            Self {
+                heads,
+                tree,
+                last: None,
+                pending: None,
+                failure: None,
+                taken: 0,
+                _file: runs.file,
+            },
+            buffered,
+        ))
+    }
+
+    /// The next record in index order, with its sort key.
+    fn next_keyed(&mut self, order: &dyn IndexRecordOrder) -> Result<Option<StagedKeyedRecord>> {
+        let run = self.tree.root();
+        let Some(head) = self.heads.get_mut(run) else {
+            return Ok(None);
+        };
+        let Some((record, key)) = head.current.take() else {
+            return Ok(None);
+        };
+        head.advance(order)?;
+        let heads = &self.heads;
+        self.tree.replay(run, &mut |left, right| {
+            staged_run_goes_first(heads, order, left, right)
+        });
+        self.taken += 1;
+        Ok(Some((record, key)))
+    }
+
+    /// The next record while each sorts strictly after the one before:
+    /// `None` at the end, at an error (kept in `failure`), or at the first
+    /// record that does not sort after its predecessor (kept in `pending`).
+    fn next_ascending(&mut self, order: &dyn IndexRecordOrder) -> Option<StagedRecord> {
+        if self.failure.is_some() || self.pending.is_some() {
+            return None;
+        }
+        let (record, key) = match self.next_keyed(order) {
+            Ok(Some(next)) => next,
+            Ok(None) => return None,
+            Err(error) => {
+                self.failure = Some(error);
+                return None;
+            }
+        };
+        if let Some((last, last_key)) = self.last.as_ref()
+            && order.compare_index_records_keyed(last, *last_key, &record, key) != Ordering::Less
+        {
+            self.pending = Some(record);
+            return None;
+        }
+        self.last = Some((record.clone(), key));
+        Some(record)
     }
 }
 
@@ -13030,49 +13376,62 @@ impl VdbeEngine {
     /// out in one pass. Otherwise they are inserted one at a time in sorted
     /// order. Either way the index holds exactly the staged records, as if
     /// each had been inserted when it arrived.
+    ///
+    /// A build that wrote sorted runs (bd-lavaz) writes what it still holds
+    /// as one more run and merges the runs: the merged records are laid out
+    /// in one pass while each sorts strictly after the one before, and from
+    /// the first that does not, that one and the rest are inserted one at a
+    /// time in merged order.
     async fn build_staged_index(&mut self, cursor_id: i32) -> Result<()> {
         let collect_vdbe_metrics = self.collect_vdbe_metrics;
         let Some(sc) = self.storage_cursors.get_mut(&cursor_id) else {
             return Ok(());
         };
-        let Some(staged) = sc.staged_build.take() else {
+        let Some(mut staged) = sc.staged_build.take() else {
             return Ok(());
         };
-        if staged.ends.is_empty() {
-            return Ok(());
-        }
-        observe_execution_cancellation(&sc.cx)?;
-        let mut order: Vec<usize> = (0..staged.ends.len()).collect();
-        order.sort_unstable_by(|&lhs, &rhs| {
-            sc.cursor
-                .compare_index_records(staged.record(lhs), staged.record(rhs))
-        });
-        observe_execution_cancellation(&sc.cx)?;
-        let mut ascends = true;
-        for (at, pair) in order.windows(2).enumerate() {
-            observe_bulk_execution_cancellation(&sc.cx, at)?;
-            if sc.cursor
-                .compare_index_records(staged.record(pair[0]), staged.record(pair[1]))
-                != Ordering::Less
-            {
-                ascends = false;
-                break;
-            }
-        }
-        observe_execution_cancellation(&sc.cx)?;
-        if ascends && sc.cursor.index_root_is_empty_leaf(&sc.cx).await? {
-            let stored = sc
-                .cursor
-                .index_bulk_load_sorted_keys(&sc.cx, order.iter().map(|&i| staged.record(i)))
-                .await?;
-            if usize::try_from(stored).ok() != Some(order.len()) {
-                return Err(FrankenError::internal(
-                    "staged index build stored a different number of records than it staged",
-                ));
-            }
+        if staged.runs.is_some() {
+            Self::build_staged_index_from_runs(sc, &mut staged).await?;
         } else {
-            for &i in &order {
-                lean_future(|| sc.cursor.index_insert(&sc.cx, staged.record(i))).await?;
+            if staged.ends.is_empty() {
+                return Ok(());
+            }
+            observe_execution_cancellation(&sc.cx)?;
+            let order = staged.sorted_entries(&sc.cursor);
+            observe_execution_cancellation(&sc.cx)?;
+            let mut ascends = true;
+            for (at, pair) in order.windows(2).enumerate() {
+                observe_bulk_execution_cancellation(&sc.cx, at)?;
+                let ((lhs_key, lhs), (rhs_key, rhs)) = (pair[0], pair[1]);
+                if sc.cursor.compare_index_records_keyed(
+                    staged.record(lhs),
+                    lhs_key,
+                    staged.record(rhs),
+                    rhs_key,
+                ) != Ordering::Less
+                {
+                    ascends = false;
+                    break;
+                }
+            }
+            observe_execution_cancellation(&sc.cx)?;
+            if ascends && sc.cursor.index_root_is_empty_leaf(&sc.cx).await? {
+                let stored = sc
+                    .cursor
+                    .index_bulk_load_sorted_keys(
+                        &sc.cx,
+                        order.iter().map(|&(_, i)| staged.record(i)),
+                    )
+                    .await?;
+                if usize::try_from(stored).ok() != Some(order.len()) {
+                    return Err(FrankenError::internal(
+                        "staged index build stored a different number of records than it staged",
+                    ));
+                }
+            } else {
+                for &(_, i) in &order {
+                    lean_future(|| sc.cursor.index_insert(&sc.cx, staged.record(i))).await?;
+                }
             }
         }
         sc.last_rightmost_unique_index_prefix = None;
@@ -13086,6 +13445,63 @@ impl VdbeEngine {
             self.mark_storage_table_dirty(cursor_id);
         }
         self.temp_store_runtime.stats().record_staged_index_build();
+        Ok(())
+    }
+
+    /// [`Self::build_staged_index`] for a build that wrote sorted runs
+    /// (bd-lavaz). The arena's last records go out as one more run and the
+    /// arena is freed; the runs' read buffers then share its budget, and the
+    /// bound counts them. The run file closes when the merge ends.
+    async fn build_staged_index_from_runs(
+        sc: &mut StorageCursor,
+        staged: &mut StagedIndexBuild,
+    ) -> Result<()> {
+        if !staged.ends.is_empty() {
+            staged.spill_run(&sc.cursor, &sc.cx)?;
+        }
+        staged.bytes = Vec::new();
+        staged.ends = Vec::new();
+        let Some(runs) = staged.runs.take() else {
+            return Ok(());
+        };
+        let records = runs.records;
+        let budget = staged
+            .bound
+            .as_ref()
+            .map_or(STAGED_RUN_WRITE_BUFFER_MAX, |bound| bound.limit);
+        observe_execution_cancellation(&sc.cx)?;
+        let (mut merge, buffered) = StagedRunMerge::open(runs, budget, &sc.cursor, &sc.cx)?;
+        if let Some(bound) = staged.bound.as_mut() {
+            bound.held = bound.held.max(buffered);
+        }
+        if sc.cursor.index_root_is_empty_leaf(&sc.cx).await? {
+            let stored = sc
+                .cursor
+                .index_bulk_load_pulled_keys(&sc.cx, |order| merge.next_ascending(order))
+                .await?;
+            if let Some(error) = merge.failure.take() {
+                return Err(error);
+            }
+            if stored + u64::from(merge.pending.is_some()) != merge.taken {
+                return Err(FrankenError::internal(
+                    "staged index build laid out a different number of records than it merged",
+                ));
+            }
+        }
+        if let Some(record) = merge.pending.take() {
+            lean_future(|| sc.cursor.index_insert(&sc.cx, &record)).await?;
+        }
+        let mut at = 0_usize;
+        while let Some((record, _)) = merge.next_keyed(&sc.cursor)? {
+            observe_bulk_execution_cancellation(&sc.cx, at)?;
+            at += 1;
+            lean_future(|| sc.cursor.index_insert(&sc.cx, &record)).await?;
+        }
+        if merge.taken != records {
+            return Err(FrankenError::internal(
+                "staged index build merged a different number of records than it staged",
+            ));
+        }
         Ok(())
     }
 
@@ -15662,9 +16078,16 @@ impl VdbeEngine {
                                 bound: shortcut_bound(),
                             }))
                         };
+                        // bd-lavaz: a bounded staged build writes sorted
+                        // runs through the same temp runtime.
                         let staged_build = (membership_set.is_none()
                             && (op.p5 & OPFLAG_STAGED_BUILD) != 0)
-                            .then(|| Box::new(StagedIndexBuild::new(shortcut_bound())));
+                            .then(|| {
+                                Box::new(StagedIndexBuild::new(
+                                    shortcut_bound(),
+                                    use_spillable_temp_btree.then(|| temp_runtime.clone()),
+                                ))
+                            });
                         let backend = if use_spillable_temp_btree {
                             let store = TempSpillPageStore::with_empty_index(
                                 root_pgno,
@@ -17609,14 +18032,15 @@ impl VdbeEngine {
                     // bd-w4pr1.13.15: a staged build keeps a plain insert's
                     // record until IdxBulkLoad builds the index from all of
                     // them. An insert with index semantics a plain one lacks
-                    // builds the index first and takes the ordinary path, as
-                    // does one that would take the arena past its temp budget
-                    // (bd-w4pr1.13.9): the index is built from the records
-                    // held, and this one and every later one go to the b-tree.
-                    if let Some(staged) = self
-                        .storage_cursors
-                        .get_mut(&cursor_id)
-                        .and_then(|sc| sc.staged_build.as_deref_mut())
+                    // builds the index first and takes the ordinary path.
+                    // One that would take the arena past its temp budget
+                    // (bd-w4pr1.13.9) makes the arena write what it holds as
+                    // a sorted run and is staged in the emptied arena
+                    // (bd-lavaz); one that does not fit even then builds the
+                    // index from the records held, and this one and every
+                    // later one go to the b-tree.
+                    if let Some(sc) = self.storage_cursors.get_mut(&cursor_id)
+                        && let Some(staged) = sc.staged_build.as_deref_mut()
                     {
                         if op.p5 == 0 {
                             if staged.try_push(&key_blob) {
@@ -17629,6 +18053,21 @@ impl VdbeEngine {
                             self.temp_store_runtime
                                 .stats()
                                 .record_staged_index_budget_spill();
+                            if staged.can_spill_run() {
+                                if let Err(error) = staged.spill_run(&sc.cursor, &sc.cx) {
+                                    if sideband_active {
+                                        self.make_record_lookaside.replace_cleared_buf(key_blob);
+                                    }
+                                    return Err(error);
+                                }
+                                if staged.try_push(&key_blob) {
+                                    if sideband_active {
+                                        self.make_record_lookaside.replace_cleared_buf(key_blob);
+                                    }
+                                    pc += 1;
+                                    continue;
+                                }
+                            }
                         }
                         if let Err(error) = self.build_staged_index(cursor_id).await {
                             if sideband_active {
@@ -36655,7 +37094,8 @@ mod tests {
         for limit in [0_usize, 1, 100, 1024, 4096, 65_536, 2_048_000] {
             for record_len in [1_usize, 6, 37, 300] {
                 let stats = Arc::new(TempStoreStats::new());
-                let mut staged = StagedIndexBuild::new(Some(ShortcutBound::new(limit, &stats)));
+                let mut staged =
+                    StagedIndexBuild::new(Some(ShortcutBound::new(limit, &stats)), None);
                 let record: Vec<u8> = (0..record_len)
                     .map(|i| u8::try_from(i % 251).unwrap())
                     .collect();
@@ -36692,7 +37132,7 @@ mod tests {
             }
         }
         // Unbounded (temp_store MEMORY): never refused.
-        let mut staged = StagedIndexBuild::new(None);
+        let mut staged = StagedIndexBuild::new(None, None);
         for _ in 0..100_000 {
             assert!(staged.try_push(&[1, 2, 3, 4, 5, 6]));
         }
@@ -36845,13 +37285,15 @@ mod tests {
         stored
     }
 
-    /// bd-w4pr1.13.9 (lever TB): a join's staged automatic index under a FILE
-    /// temp budget too small for its records builds from what it holds when
-    /// the next record would pass the budget, takes the rest into the
-    /// spillable b-tree, and holds exactly the inserted records in index
-    /// order, (key, rowid). A spill that laid the held records out unsorted
-    /// fails here; so does a bound that never spills (the spill count), or
-    /// one that counts past the budget (the peak).
+    /// bd-w4pr1.13.9 (lever TB), bd-lavaz (lever SR): a join's staged
+    /// automatic index under a FILE temp budget too small for its records
+    /// writes what it holds as a sorted run each time the next record would
+    /// pass the budget, merges the runs, and holds exactly the inserted
+    /// records in index order, (key, rowid). A spill that laid the held
+    /// records out unsorted fails here; so does a bound that never spills or
+    /// spills once and gives up on staging (the spill count: one per run
+    /// now, where TB recorded exactly one), or one that counts past the
+    /// budget (the peak).
     #[test]
     fn test_staged_autoindex_spills_past_its_temp_budget_in_index_order() {
         use crate::temp_store::{OsTempFileBackend, TempStoreMode, TempStoreRuntime, TempStoreStats};
@@ -36867,21 +37309,30 @@ mod tests {
                 ])
             })
             .collect();
-        for (budget, spills) in [(1024_usize, 1_u64), (64 << 20, 0)] {
+        for (budget, spills) in [(1024_usize, true), (64 << 20, false)] {
             let (runtime, stats) = tb_file_runtime(budget);
             assert_eq!(run_staged_autoindex(runtime, &rows), expected, "budget {budget}");
             let snapshot = stats.snapshot();
             assert_eq!(snapshot.staged_index_builds, 1, "budget {budget}: {snapshot:?}");
-            assert_eq!(
-                snapshot.staged_index_budget_spills, spills,
-                "budget {budget}: {snapshot:?}"
-            );
+            if spills {
+                // About 14 records a run under 1 KiB: dozens of runs.
+                assert!(
+                    snapshot.staged_index_budget_spills >= 10,
+                    "budget {budget}: one spill per run: {snapshot:?}"
+                );
+            } else {
+                assert_eq!(snapshot.staged_index_budget_spills, 0, "{snapshot:?}");
+            }
             assert!(
                 snapshot.in_memory_index_bytes_peak > 0
                     && snapshot.in_memory_index_bytes_peak <= u64::try_from(budget).unwrap(),
                 "budget {budget}: {snapshot:?}"
             );
-            if spills > 0 {
+            assert_eq!(
+                snapshot.active_temp_files, 0,
+                "budget {budget}: the run file and the page spill file close: {snapshot:?}"
+            );
+            if spills {
                 assert!(
                     snapshot.temp_index_spill_events > 0,
                     "the index past a 1 KiB budget must spill pages: {snapshot:?}"
@@ -36901,6 +37352,188 @@ mod tests {
         let snapshot = stats.snapshot();
         assert_eq!(snapshot.staged_index_builds, 1);
         assert_eq!(snapshot.staged_index_budget_spills, 0);
+    }
+
+    /// Run an automatic-index program that inserts `records` (serialized
+    /// records, in this order) under `temp_runtime`, staged
+    /// (`OPFLAG_STAGED_BUILD`, built by `IdxBulkLoad`) or plain (each `IdxInsert`
+    /// into the b-tree as it comes), with `collations` as the index's P4, and
+    /// return the index's records in scan order.
+    fn run_autoindex_records(
+        temp_runtime: crate::temp_store::TempStoreRuntime,
+        records: &[Vec<u8>],
+        collations: &P4,
+        staged: bool,
+    ) -> Vec<Vec<u8>> {
+        let mut engine = VdbeEngine::new(16);
+        engine.set_temp_store_runtime(temp_runtime);
+        let mut b = ProgramBuilder::new();
+        let end = b.emit_label();
+        b.emit_jump_to_label(Opcode::Init, 0, 0, end, P4::None, 0);
+        let r_record = b.alloc_reg();
+        let flags = if staged { OPFLAG_STAGED_BUILD } else { 0 };
+        b.emit_op(Opcode::OpenAutoindex, 1, 2, 0, collations.clone(), flags);
+        for record in records {
+            b.emit_op(Opcode::Blob, 0, r_record, 0, P4::Blob(record.clone()), 0);
+            b.emit_op(Opcode::IdxInsert, 1, r_record, 0, P4::None, 0);
+        }
+        if staged {
+            b.emit_op(Opcode::IdxBulkLoad, 1, 0, 1, P4::None, 0);
+        }
+        b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+        b.resolve_label(end);
+        let program = b.finish().expect("program should build");
+        run_async(engine.execute(&program)).expect("autoindex program should run");
+        let cursor = engine
+            .storage_cursors
+            .get_mut(&1)
+            .expect("autoindex cursor should remain open");
+        let mut stored = Vec::new();
+        if run_async(cursor.cursor.first(&cursor.cx)).expect("index scan should start") {
+            loop {
+                stored.push(run_async(cursor.cursor.payload(&cursor.cx)).expect("index payload"));
+                if !run_async(cursor.cursor.next(&cursor.cx)).expect("index scan should advance") {
+                    break;
+                }
+            }
+        }
+        stored
+    }
+
+    /// bd-lavaz (lever SR): the runs a bounded staged build writes merge into
+    /// one strictly ascending stream in index order, every record once, with
+    /// nothing pending and no failure, and the run file closes with the
+    /// merge. The build's index content alone cannot show this: a merge that
+    /// concatenated its runs, or a run written unsorted, breaks the ascending
+    /// stream early and the rest is inserted one at a time, which still
+    /// builds the right index, slowly. Both fail here.
+    #[test]
+    fn test_staged_runs_merge_into_one_ascending_stream() {
+        let root = PageNumber::new(2).unwrap();
+        let order = BtCursor::new(MemPageStore::with_empty_index(root, 4096), root, 4096, false);
+        let cx = Cx::new();
+        let record = |key: i64, rowid: i64| {
+            fsqlite_types::record::serialize_record(&[
+                SqliteValue::Integer(key),
+                SqliteValue::Integer(rowid),
+            ])
+        };
+        let inserted: Vec<Vec<u8>> = (1..=2_000_i64)
+            .map(|i| record((i * 7919) % 1009 - 500, i))
+            .collect();
+        let (runtime, stats) = tb_file_runtime(4096);
+        let mut staged = StagedIndexBuild::new(
+            Some(ShortcutBound::new(runtime.budget_bytes(), &stats)),
+            Some(runtime),
+        );
+        for record in &inserted {
+            if !staged.try_push(record) {
+                assert!(staged.can_spill_run());
+                staged.spill_run(&order, &cx).expect("run written");
+                assert!(staged.try_push(record), "an emptied arena takes a short record");
+            }
+        }
+        staged.spill_run(&order, &cx).expect("last run written");
+        let runs = staged.runs.take().expect("runs written");
+        assert!(runs.spans.len() >= 4, "{} runs", runs.spans.len());
+        assert_eq!(runs.records, 2_000);
+        assert_eq!(stats.snapshot().active_temp_files, 1);
+        let (mut merge, buffered) =
+            StagedRunMerge::open(runs, 4096, &order, &cx).expect("merge opens");
+        assert!(buffered <= 4096, "read buffers {buffered}");
+        let mut merged = Vec::new();
+        while let Some(record) = merge.next_ascending(&order) {
+            merged.push(record.to_vec());
+        }
+        assert!(merge.pending.is_none(), "the stream broke at a record");
+        assert!(merge.failure.is_none(), "{:?}", merge.failure);
+        assert_eq!(merge.taken, 2_000);
+        let mut expected = inserted.clone();
+        expected.sort_by(|lhs, rhs| order.compare_index_records(lhs, rhs));
+        assert!(merged == expected, "the merge is not the sorted records");
+        drop(merge);
+        assert_eq!(stats.snapshot().active_temp_files, 0);
+    }
+
+    /// bd-lavaz (lever SR), keeper: a staged automatic index that writes
+    /// sorted runs holds exactly what the same inserts made one at a time
+    /// into the b-tree hold, in the same order: integer keys with duplicate
+    /// keys; keys of every storage class (NULL, INTEGER, REAL equal and
+    /// unequal to an INTEGER, TEXT in two cases, BLOB) under BINARY and under
+    /// NOCASE; records inserted twice; and a record too long for the smaller
+    /// budgets among short ones. Under 1 KiB and 4 KiB budgets (many runs)
+    /// and an unspilled 64 MiB one. A merge that concatenated its runs,
+    /// dropped the record at which the strictly ascending stream breaks, or
+    /// wrote a run unsorted fails it; so does a staged build whose duplicate
+    /// records do not collapse as the one-at-a-time inserts collapse them,
+    /// one that counts past its budget, and one that leaves its run file
+    /// open.
+    #[test]
+    fn test_staged_autoindex_runs_hold_what_one_at_a_time_inserts_hold() {
+        let int = SqliteValue::Integer;
+        let text = |s: &str| SqliteValue::Text(s.into());
+        let record = |values: &[SqliteValue]| fsqlite_types::record::serialize_record(values);
+        let ints: Vec<Vec<u8>> = (1..=900_i64)
+            .map(|i| record(&[int((i * 7919) % 97), int(i)]))
+            .collect();
+        let mixed: Vec<Vec<u8>> = (1..=700_i64)
+            .map(|i| {
+                let small = i % 50;
+                let key = match i % 7 {
+                    0 => SqliteValue::Null,
+                    1 => int(small),
+                    #[allow(clippy::cast_precision_loss)]
+                    2 => SqliteValue::Float(small as f64),
+                    #[allow(clippy::cast_precision_loss)]
+                    3 => SqliteValue::Float(small as f64 + 0.5),
+                    4 => text(&format!("K{}", i % 40)),
+                    5 => text(&format!("k{}", i % 40)),
+                    _ => SqliteValue::Blob(vec![7; usize::try_from(i % 5).unwrap()].into()),
+                };
+                record(&[key, int(i)])
+            })
+            .collect();
+        let mut twice = ints.clone();
+        twice.extend(ints.iter().step_by(3).cloned());
+        let mut long = ints[..300].to_vec();
+        long.push(record(&[text(&"x".repeat(3000)), int(901)]));
+        long.extend(ints[300..600].iter().cloned());
+        let nocase = P4::Str("NOCASE,BINARY".to_owned());
+        let cases: [(&str, &Vec<Vec<u8>>, &P4); 5] = [
+            ("ints", &ints, &P4::None),
+            ("mixed binary", &mixed, &P4::None),
+            ("mixed nocase", &mixed, &nocase),
+            ("twice", &twice, &P4::None),
+            ("long", &long, &P4::None),
+        ];
+        for (name, records, collations) in cases {
+            let (plain_runtime, _) = tb_file_runtime(64 << 20);
+            let expected = run_autoindex_records(plain_runtime, records, collations, false);
+            assert!(expected.len() >= 600, "{name}: {} records", expected.len());
+            for budget in [1024_usize, 4096, 64 << 20] {
+                let (runtime, stats) = tb_file_runtime(budget);
+                let actual = run_autoindex_records(runtime, records, collations, true);
+                assert!(actual == expected, "{name} budget {budget}: index differs");
+                let snapshot = stats.snapshot();
+                assert_eq!(snapshot.staged_index_builds, 1, "{name} budget {budget}");
+                if budget < 64 << 20 {
+                    assert!(
+                        snapshot.staged_index_budget_spills >= 2,
+                        "{name} budget {budget}: runs: {snapshot:?}"
+                    );
+                } else {
+                    assert_eq!(snapshot.staged_index_budget_spills, 0, "{name}");
+                }
+                assert!(
+                    snapshot.in_memory_index_bytes_peak <= u64::try_from(budget).unwrap(),
+                    "{name} budget {budget}: {snapshot:?}"
+                );
+                assert_eq!(
+                    snapshot.active_temp_files, 0,
+                    "{name} budget {budget}: {snapshot:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -6342,9 +6342,38 @@ impl<P: PageReader> BtCursor<P> {
     /// [`Self::compare_index_key_bytes_with_bias`] with `rhs` decoded.
     #[must_use]
     pub fn compare_index_records(&self, lhs: &[u8], rhs: &[u8]) -> std::cmp::Ordering {
-        if matches!(self.index_key_compare_encoding(), TextEncoding::Utf8)
-            && let (Some(left), Some(right)) =
-                (record_leading_integer(lhs), record_leading_integer(rhs))
+        self.compare_index_records_keyed(
+            lhs,
+            self.index_record_sort_key(lhs),
+            rhs,
+            self.index_record_sort_key(rhs),
+        )
+    }
+
+    /// The term [`Self::compare_index_records`] orders `record` by before
+    /// decoding it: its leading INTEGER term, on an index that compares
+    /// stored bytes. A caller sorting many records reads it once per record
+    /// and passes it to [`Self::compare_index_records_keyed`].
+    #[must_use]
+    pub fn index_record_sort_key(&self, record: &[u8]) -> Option<i64> {
+        if matches!(self.index_key_compare_encoding(), TextEncoding::Utf8) {
+            record_leading_integer(record)
+        } else {
+            None
+        }
+    }
+
+    /// [`Self::compare_index_records`] with each record's
+    /// [`Self::index_record_sort_key`] already read.
+    #[must_use]
+    pub fn compare_index_records_keyed(
+        &self,
+        lhs: &[u8],
+        lhs_key: Option<i64>,
+        rhs: &[u8],
+        rhs_key: Option<i64>,
+    ) -> std::cmp::Ordering {
+        if let (Some(left), Some(right)) = (lhs_key, rhs_key)
             && left != right
         {
             let ord = left.cmp(&right);
@@ -7430,6 +7459,41 @@ enum TableLeafDeleteRewrite {
     Rebuilt(PageData),
 }
 
+/// How an index orders its stored records ([`BtCursor::compare_index_records`]).
+///
+/// It serves a caller that orders records while the cursor is otherwise
+/// borrowed: [`BtCursor::index_bulk_load_pulled_keys`] hands it to the closure
+/// that supplies the next key.
+pub trait IndexRecordOrder {
+    /// [`BtCursor::index_record_sort_key`].
+    fn index_record_sort_key(&self, record: &[u8]) -> Option<i64>;
+
+    /// [`BtCursor::compare_index_records_keyed`].
+    fn compare_index_records_keyed(
+        &self,
+        lhs: &[u8],
+        lhs_key: Option<i64>,
+        rhs: &[u8],
+        rhs_key: Option<i64>,
+    ) -> std::cmp::Ordering;
+}
+
+impl<P: PageReader> IndexRecordOrder for BtCursor<P> {
+    fn index_record_sort_key(&self, record: &[u8]) -> Option<i64> {
+        Self::index_record_sort_key(self, record)
+    }
+
+    fn compare_index_records_keyed(
+        &self,
+        lhs: &[u8],
+        lhs_key: Option<i64>,
+        rhs: &[u8],
+        rhs_key: Option<i64>,
+    ) -> std::cmp::Ordering {
+        Self::compare_index_records_keyed(self, lhs, lhs_key, rhs, rhs_key)
+    }
+}
+
 impl<P: PageWriter> BtCursor<P> {
     /// Free all pages in the B-tree rooted at `page_no`, including `page_no`
     /// itself, any overflow chains attached to cells, and all child subtrees.
@@ -8120,9 +8184,22 @@ impl<P: PageWriter> BtCursor<P> {
     /// The caller proves the order, and uniqueness for a UNIQUE index: this
     /// function never compares two keys. It writes nothing and returns an
     /// error unless [`Self::index_root_is_empty_leaf`] holds.
-    pub async fn index_bulk_load_sorted_keys<'k, I>(&mut self, cx: &Cx, keys: I) -> Result<u64>
+    pub async fn index_bulk_load_sorted_keys<'k, I>(&mut self, cx: &Cx, mut keys: I) -> Result<u64>
     where
         I: Iterator<Item = &'k [u8]>,
+    {
+        self.index_bulk_load_pulled_keys(cx, |_| keys.next()).await
+    }
+
+    /// [`Self::index_bulk_load_sorted_keys`] taking each key from `next`,
+    /// which is handed this cursor's [`IndexRecordOrder`] between the build's
+    /// page writes: a caller merging sorted runs of records orders their
+    /// heads with the index's own comparison while the build holds the
+    /// cursor. The build ends at the first `None`.
+    pub async fn index_bulk_load_pulled_keys<K, F>(&mut self, cx: &Cx, mut next: F) -> Result<u64>
+    where
+        K: AsRef<[u8]>,
+        F: FnMut(&dyn IndexRecordOrder) -> Option<K>,
     {
         if !self.index_root_is_empty_leaf(cx).await? {
             return Err(FrankenError::internal(
@@ -8139,10 +8216,10 @@ impl<P: PageWriter> BtCursor<P> {
         let mut cell_body = Vec::new();
         let mut stored = 0u64;
 
-        for key in keys {
+        while let Some(key) = next(&*self) {
             // Overflow pages, if the key needs any, are written here; the cell
             // body then names the first of them wherever the key ends up.
-            self.encode_index_leaf_cell_into(cx, key, &mut cell_body)
+            self.encode_index_leaf_cell_into(cx, key.as_ref(), &mut cell_body)
                 .await?;
             stored += 1;
             if let Some(divider) = held_divider.take() {

@@ -41,8 +41,8 @@ pub use cracking::{
     CrackedColumn, CrackingMetricsSnapshot, cracking_metrics_snapshot, reset_cracking_metrics,
 };
 pub use cursor::{
-    BtCursor, CursorPositionStamp, MemPageStore, PageReader, PageWriter, TableAppendHint,
-    TeardownTask, TransactionPageIo,
+    BtCursor, CursorPositionStamp, IndexRecordOrder, MemPageStore, PageReader, PageWriter,
+    TableAppendHint, TeardownTask, TransactionPageIo,
 };
 pub use instrumentation::{
     BtreeCopyProfileSnapshot, BtreeLeafReuseSnapshot, BtreeMetricsSnapshot, BtreeOpType,
