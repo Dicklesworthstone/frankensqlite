@@ -20120,6 +20120,22 @@ impl Connection {
                     .request_first_attach_exclusive(&op_cx)
                     .await
                     .is_ok();
+            // bd-ot56g: an open that finds no `-shm` (every last close removes
+            // it, bd-rjezr) makes the same first-attach EXCLUSIVE try. If it
+            // wins on a file that is still empty, the WAL-index recovery in
+            // `refresh_published_snapshot` below writes no zeros into regions
+            // that already read zero. The claim is downgraded right after that
+            // recovery, so a concurrent opener waits only through it.
+            #[cfg(feature = "native")]
+            let fresh_shm_requested = !hole_reclaim_requested
+                && !pager_is_memory
+                && !conn.pager.is_readonly()
+                && !std::path::Path::new(&format!("{}-shm", conn.path)).exists()
+                && conn
+                    .pager
+                    .request_first_attach_exclusive(&op_cx)
+                    .await
+                    .is_ok();
             conn.bootstrap_journal_mode_from_storage(storage_was_empty)
                 .await?;
             conn.bootstrap_pragma_state_from_storage();
@@ -20129,6 +20145,13 @@ impl Connection {
             #[cfg(all(feature = "native", unix))]
             if !conn.pager.is_memory() {
                 conn.pager.refresh_published_snapshot(&op_cx).await?;
+            }
+            // bd-ot56g: the fresh `-shm`'s recovery ran above under the claim.
+            // A claim that cannot be downgraded would keep every other opener
+            // out until this connection closes, so it fails the open instead.
+            #[cfg(feature = "native")]
+            if fresh_shm_requested {
+                conn.pager.end_first_attach_exclusive(&op_cx).await?;
             }
             // 5D.4 (bd-3bsn): Load initial state from pager instead of compat_persist.
             // Fresh private `:memory:` opens start from the same empty MemDatabase

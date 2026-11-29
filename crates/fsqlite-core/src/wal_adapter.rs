@@ -2075,7 +2075,8 @@ impl<F: VfsFile> WalBackendAdapter<F> {
     /// A failed or dropped rebuild leaves both advertised headers invalid.
     async fn recover_native_index(&mut self, cx: &Cx) -> Result<()> {
         use fsqlite_wal::wal_index::{
-            WAL_SHM_SEGMENT_BYTES, append_native_wal_index_entry, invalidate_shared_wal_index_header,
+            WAL_SHM_SEGMENT_BYTES, append_native_wal_index_entry,
+            install_shared_wal_index_region_into_zeroed, invalidate_shared_wal_index_header,
             publish_shared_wal_index_header, replace_shared_wal_index_region,
             reset_shared_wal_index_recovery_marks,
         };
@@ -2085,6 +2086,11 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         }
         let source = self.wal_index_shm_source.clone().ok_or(FrankenError::Unsupported)?;
         let region_zero = source.map_region(cx, 0, true).await?;
+        // bd-ot56g: whether this attachment won the first-attach EXCLUSIVE
+        // claim on an empty -shm and still holds it, so every region still
+        // reads zero. Taken here, once, whatever this recovery then decides:
+        // no later recovery may rely on it.
+        let shm_was_empty = source.take_first_attach_shm_was_empty(cx).await?;
         // A peer may have repaired the observed header before we obtained the
         // canonical owner. Preserve its full header and checkpoint progress if
         // it now names the complete committed tail of this WAL generation.
@@ -2134,9 +2140,13 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             WalIndexFrameLocation::new(maximum_frame)?.region
         };
         let mut next_frame = 1_u64;
-        let mut scratch = vec![0; WAL_SHM_SEGMENT_BYTES];
-        for number in 0..=last_region {
-            scratch.fill(0);
+        // bd-ot56g: regions that read zero (see `shm_was_empty`) take only
+        // the scratch's nonzero words, and an empty WAL installs nothing.
+        let region_count = if shm_was_empty && maximum_frame == 0 { 0 } else { last_region + 1 };
+        let mut scratch = Vec::<u8>::new();
+        for number in 0..region_count {
+            scratch.clear();
+            scratch.resize(WAL_SHM_SEGMENT_BYTES, 0);
             while next_frame <= u64::from(maximum_frame) {
                 let frame = u32::try_from(next_frame).map_err(|_| FrankenError::DatabaseFull)?;
                 if WalIndexFrameLocation::new(frame)?.region != number {
@@ -2158,7 +2168,11 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             let region = if number == 0 { region_zero.share() } else {
                 source.map_region(cx, number, true).await?
             };
-            replace_shared_wal_index_region(&region, number, &scratch)?;
+            if shm_was_empty {
+                install_shared_wal_index_region_into_zeroed(&region, number, &scratch)?;
+            } else {
+                replace_shared_wal_index_region(&region, number, &scratch)?;
+            }
         }
         // Entries rewritten, header still invalidated: a recovery that dies
         // here must leave the next opener a full recovery to redo (GH#534).

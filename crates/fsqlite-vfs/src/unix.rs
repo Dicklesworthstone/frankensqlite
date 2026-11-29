@@ -2499,7 +2499,12 @@ enum FirstAttachDms {
     /// The next first attachment tries EXCLUSIVE before SHARED.
     Requested,
     /// The try won: the DMS byte is held EXCLUSIVE until the downgrade.
-    Held,
+    Held {
+        /// bd-ot56g: the `-shm` file was empty when the try won, and no WAL
+        /// index recovery has consumed that yet (see
+        /// [`VfsFile::take_first_attach_shm_was_empty`]).
+        shm_was_empty: bool,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -3233,8 +3238,8 @@ impl UnixFile {
         // when no owner in this process and no other process holds the byte.
         if self.first_attach_dms == FirstAttachDms::Requested {
             self.first_attach_dms = FirstAttachDms::Idle;
-            if self.try_first_attach_exclusive_dms(&info)? {
-                self.first_attach_dms = FirstAttachDms::Held;
+            if let Some(shm_was_empty) = self.try_first_attach_exclusive_dms(&info)? {
+                self.first_attach_dms = FirstAttachDms::Held { shm_was_empty };
                 return Ok(info);
             }
         }
@@ -3252,9 +3257,17 @@ impl UnixFile {
     /// claim records this owner as the EXCLUSIVE owner AND as its ordinary
     /// SHARED holder, so the downgrade (or close) leaves exactly the claim an
     /// ordinary attachment holds.
-    fn try_first_attach_exclusive_dms(&mut self, info: &Arc<Mutex<ShmInfo>>) -> Result<bool> {
+    ///
+    /// `None`: the try lost. `Some(empty)`: it won, and `empty` says whether
+    /// the `-shm` file had zero length then (bd-ot56g). That is read under
+    /// the won claim: no connection of any process is attached, so no other
+    /// writer can extend or fill the file until the downgrade.
+    fn try_first_attach_exclusive_dms(
+        &mut self,
+        info: &Arc<Mutex<ShmInfo>>,
+    ) -> Result<Option<bool>> {
         if self.shm_dms_lifetime_claim {
-            return Ok(false);
+            return Ok(None);
         }
         let slot_idx = usize::try_from(SQLITE_SHM_DMS_SLOT).expect("DMS slot fits usize");
         let mut info = info
@@ -3262,11 +3275,12 @@ impl UnixFile {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let slot_state = &info.slots[slot_idx];
         if slot_state.exclusive_owner.is_some() || !slot_state.shared_holders.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         if !posix_lock(&*info.file, libc::F_WRLCK, sqlite_shm_dms_lock_byte(), 1)? {
-            return Ok(false);
+            return Ok(None);
         }
+        let shm_was_empty = info.file.metadata().is_ok_and(|meta| meta.len() == 0);
         let slot_state = &mut info.slots[slot_idx];
         slot_state.exclusive_owner = Some(self.shm_owner_id);
         slot_state.shared_holders.insert(self.shm_owner_id, 1);
@@ -3274,9 +3288,10 @@ impl UnixFile {
         lock_debug!(
             slot = SQLITE_SHM_DMS_SLOT,
             requested_mode = "first-attach-exclusive",
+            shm_was_empty,
             "acquired shm DMS exclusive as the first attacher"
         );
-        Ok(true)
+        Ok(Some(shm_was_empty))
     }
 
     /// SQLite takes EXCLUSIVE on the main file to decide whether its WAL
@@ -6242,7 +6257,7 @@ impl VfsFile for UnixFile {
     }
 
     fn holds_first_attach_exclusive(&self) -> bool {
-        self.first_attach_dms == FirstAttachDms::Held
+        matches!(self.first_attach_dms, FirstAttachDms::Held { .. })
     }
 
     fn end_first_attach_exclusive(&mut self, _cx: &Cx) -> Result<()> {
@@ -6252,7 +6267,7 @@ impl VfsFile for UnixFile {
                 self.first_attach_dms = FirstAttachDms::Idle;
                 return Ok(());
             }
-            FirstAttachDms::Held => {}
+            FirstAttachDms::Held { .. } => {}
         }
         let Some(info_arc) = self.shm_info.as_ref().map(Arc::clone) else {
             // Close already released the claim with the attachment.
@@ -6278,6 +6293,15 @@ impl VfsFile for UnixFile {
             "downgraded shm DMS exclusive to shared"
         );
         Ok(())
+    }
+
+    fn take_first_attach_shm_was_empty(&mut self) -> bool {
+        // A close released the claim with the attachment.
+        let attached = self.shm_info.is_some();
+        match &mut self.first_attach_dms {
+            FirstAttachDms::Held { shm_was_empty } => std::mem::take(shm_was_empty) && attached,
+            FirstAttachDms::Idle | FirstAttachDms::Requested => false,
+        }
     }
 
     // --- GH#399: cross-process WAL reader registration (C SQLite `aReadMark`) ---
@@ -11093,6 +11117,114 @@ mod tests {
         reader1
             .shm_lock(&cx, slot, 1, SQLITE_SHM_UNLOCK | SQLITE_SHM_SHARED)
             .unwrap();
+    }
+
+    /// bd-ot56g keeper: a first attachment reports its `-shm` empty only when
+    /// it won the first-attach EXCLUSIVE claim on a zero-length file, only
+    /// while it holds that claim, and only once. Negatives: a peer attached
+    /// first (another attachment of this process, or a foreign open file
+    /// description holding the DMS byte SHARED on an empty `-shm`), a won
+    /// claim on a `-shm` that already holds bytes, and a downgraded claim.
+    #[test]
+    fn bd_ot56g_first_attach_reports_an_empty_shm_only_under_its_won_claim() {
+        let cx = Cx::new();
+        let vfs = UnixVfs::new();
+
+        // The -shm is absent: the won claim found it empty, once.
+        let (_fresh_dir, path) = make_temp_path("ot56g-fresh.db");
+        let (mut file, _) = vfs.open(&cx, Some(&path), open_flags_create()).unwrap();
+        file.request_first_attach_exclusive();
+        let region = file.shm_map(&cx, 0, SHM_SEGMENT_SIZE, true).unwrap();
+        assert!(
+            file.holds_first_attach_exclusive(),
+            "no peer: the claim is won"
+        );
+        assert!(
+            region.lock().iter().all(|byte| *byte == 0),
+            "a region of a -shm found empty reads zero"
+        );
+        assert!(
+            file.take_first_attach_shm_was_empty(),
+            "won on an absent -shm"
+        );
+        assert!(!file.take_first_attach_shm_was_empty(), "answered once");
+        assert!(
+            file.holds_first_attach_exclusive(),
+            "taking the answer keeps the claim"
+        );
+        file.close(&cx).unwrap();
+
+        // Downgraded before anyone asked: no answer.
+        let (_downgraded_dir, path) = make_temp_path("ot56g-downgraded.db");
+        let (mut file, _) = vfs.open(&cx, Some(&path), open_flags_create()).unwrap();
+        file.request_first_attach_exclusive();
+        file.shm_map(&cx, 0, SHM_SEGMENT_SIZE, true).unwrap();
+        file.end_first_attach_exclusive(&cx).unwrap();
+        assert!(
+            !file.take_first_attach_shm_was_empty(),
+            "the downgrade ends the answer"
+        );
+        file.close(&cx).unwrap();
+
+        // Negative: another attachment of this process attached first.
+        let (_local_dir, path) = make_temp_path("ot56g-local-peer.db");
+        let (mut peer, _) = vfs.open(&cx, Some(&path), open_flags_create()).unwrap();
+        let (mut file, _) = vfs.open(&cx, Some(&path), open_flags_create()).unwrap();
+        peer.shm_map(&cx, 0, SHM_SEGMENT_SIZE, true).unwrap();
+        file.request_first_attach_exclusive();
+        file.shm_map(&cx, 0, SHM_SEGMENT_SIZE, true).unwrap();
+        assert!(
+            !file.holds_first_attach_exclusive(),
+            "a local peer is attached"
+        );
+        assert!(
+            !file.take_first_attach_shm_was_empty(),
+            "a local peer attached first"
+        );
+        file.close(&cx).unwrap();
+        peer.close(&cx).unwrap();
+
+        // Negative: a foreign attachment holds the DMS byte SHARED on a -shm
+        // that is still empty.
+        let (_foreign_dir, path) = make_temp_path("ot56g-foreign-peer.db");
+        let foreign = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(sqlite_shm_path(&path))
+            .unwrap();
+        assert!(posix_lock(&foreign, libc::F_RDLCK, sqlite_shm_dms_lock_byte(), 1).unwrap());
+        let (mut file, _) = vfs.open(&cx, Some(&path), open_flags_create()).unwrap();
+        file.request_first_attach_exclusive();
+        file.shm_map(&cx, 0, SHM_SEGMENT_SIZE, true).unwrap();
+        assert!(
+            !file.holds_first_attach_exclusive(),
+            "a foreign peer holds the DMS byte"
+        );
+        assert!(
+            !file.take_first_attach_shm_was_empty(),
+            "a foreign peer attached first, though the -shm was empty"
+        );
+        file.close(&cx).unwrap();
+        drop(foreign);
+
+        // Negative: the claim is won, but the -shm already holds bytes.
+        let (_stale_dir, path) = make_temp_path("ot56g-stale.db");
+        let segment = usize::try_from(SHM_SEGMENT_SIZE).expect("segment size fits usize");
+        std::fs::write(sqlite_shm_path(&path), vec![0xA5_u8; segment]).unwrap();
+        let (mut file, _) = vfs.open(&cx, Some(&path), open_flags_create()).unwrap();
+        file.request_first_attach_exclusive();
+        file.shm_map(&cx, 0, SHM_SEGMENT_SIZE, true).unwrap();
+        assert!(
+            file.holds_first_attach_exclusive(),
+            "no peer: the claim is won"
+        );
+        assert!(
+            !file.take_first_attach_shm_was_empty(),
+            "the -shm held bytes when the claim was won"
+        );
+        file.close(&cx).unwrap();
     }
 
     #[test]

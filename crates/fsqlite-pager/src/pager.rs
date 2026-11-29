@@ -5619,6 +5619,17 @@ impl<F: VfsFile> WalIndexShmSource<F> {
             extend,
         )
     }
+
+    /// bd-ot56g: whether the attachment's won first-attach claim found an empty `-shm`.
+    ///
+    /// Then every WAL-index region still reads zero (see
+    /// `VfsFile::take_first_attach_shm_was_empty`). Consumes the answer: only
+    /// the first WAL-index recovery may rely on it.
+    pub async fn take_first_attach_shm_was_empty(&self, cx: &Cx) -> Result<bool> {
+        Ok(shared_db_file_write(&self.db_file, cx)
+            .await?
+            .take_first_attach_shm_was_empty())
+    }
 }
 
 /// An exact native reader claim and the shared publication it protects.

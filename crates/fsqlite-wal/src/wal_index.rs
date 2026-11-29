@@ -649,6 +649,31 @@ pub fn replace_shared_wal_index_region(
     number: u32,
     scratch: &[u8],
 ) -> Result<()> {
+    store_shared_wal_index_region(region, number, scratch, false)
+}
+
+/// bd-ot56g: [`replace_shared_wal_index_region`] into a region that reads zero.
+///
+/// Every byte reads zero when the recovery owner's attachment found its
+/// `-shm` empty under its won first-attach EXCLUSIVE claim, which no other
+/// connection has attached since. Only the scratch's nonzero words are
+/// stored, page words before hash slots as before; storing its zeros would
+/// change no byte. The caller's ownership requirements are those of
+/// [`replace_shared_wal_index_region`].
+pub fn install_shared_wal_index_region_into_zeroed(
+    region: &ShmRegion,
+    number: u32,
+    scratch: &[u8],
+) -> Result<()> {
+    store_shared_wal_index_region(region, number, scratch, true)
+}
+
+fn store_shared_wal_index_region(
+    region: &ShmRegion,
+    number: u32,
+    scratch: &[u8],
+    region_reads_zero: bool,
+) -> Result<()> {
     validate_shared_segment(region)?;
     if scratch.len() != WAL_SHM_SEGMENT_BYTES {
         return Err(FrankenError::WalCorrupt {
@@ -664,18 +689,16 @@ pub fn replace_shared_wal_index_region(
         0
     };
     for offset in (page_start..WAL_SHM_PAGE_ARRAY_BYTES).step_by(4) {
-        region.atomic_store_u32_ne(
-            offset,
-            u32::from_ne_bytes(scratch[offset..offset + 4].try_into().expect("page word")),
-            Ordering::Release,
-        )?;
+        let word = u32::from_ne_bytes(scratch[offset..offset + 4].try_into().expect("page word"));
+        if word != 0 || !region_reads_zero {
+            region.atomic_store_u32_ne(offset, word, Ordering::Release)?;
+        }
     }
     for offset in (WAL_SHM_PAGE_ARRAY_BYTES..WAL_SHM_SEGMENT_BYTES).step_by(2) {
-        region.atomic_store_u16_ne(
-            offset,
-            u16::from_ne_bytes(scratch[offset..offset + 2].try_into().expect("hash slot")),
-            Ordering::Release,
-        )?;
+        let slot = u16::from_ne_bytes(scratch[offset..offset + 2].try_into().expect("hash slot"));
+        if slot != 0 || !region_reads_zero {
+            region.atomic_store_u16_ne(offset, slot, Ordering::Release)?;
+        }
     }
     Ok(())
 }
@@ -2239,6 +2262,62 @@ mod tests {
             lookup_native_wal_index_frame(&regions[1].lock(), 1, 8193, 4063).unwrap(),
             None
         );
+    }
+
+    /// bd-ot56g: into regions that read zero, installing only the scratch's
+    /// nonzero words leaves exactly the bytes the full replacement leaves,
+    /// in region 0 (behind the header) and in a later region, page words and
+    /// hash slots alike, and an accepted header still refuses it. Negative:
+    /// on a region that does not read zero the two differ, so the zeroed
+    /// variant may never stand in for a recovery's full replacement there.
+    #[test]
+    fn bd_ot56g_installing_into_zeroed_regions_matches_the_full_replacement() {
+        let mut scratch = vec![0; WAL_SHM_SEGMENT_BYTES];
+        for (number, frames) in [(0_u32, 1..=300_u32), (1, 4063..=4100)] {
+            scratch.fill(0);
+            for frame in frames {
+                append_native_wal_index_entry(&mut scratch, frame, 3 + frame * 7).unwrap();
+            }
+            assert!(
+                scratch[WAL_SHM_PAGE_ARRAY_BYTES..]
+                    .iter()
+                    .any(|byte| *byte != 0),
+                "precondition: the scratch fills hash slots too"
+            );
+            let replaced = ShmRegion::from_vec(vec![0; WAL_SHM_SEGMENT_BYTES]);
+            let installed = ShmRegion::from_vec(vec![0; WAL_SHM_SEGMENT_BYTES]);
+            replace_shared_wal_index_region(&replaced, number, &scratch).unwrap();
+            install_shared_wal_index_region_into_zeroed(&installed, number, &scratch).unwrap();
+            assert_eq!(
+                installed.lock().to_vec(),
+                replaced.lock().to_vec(),
+                "region {number}: the same bytes as the full replacement"
+            );
+            assert!(
+                installed.lock().iter().any(|byte| *byte != 0),
+                "region {number}: the entries were installed"
+            );
+
+            let stale = ShmRegion::from_vec(vec![0x5c; WAL_SHM_SEGMENT_BYTES]);
+            let stale_replaced = ShmRegion::from_vec(vec![0x5c; WAL_SHM_SEGMENT_BYTES]);
+            if number == 0 {
+                invalidate_shared_wal_index_header(&stale).unwrap();
+                invalidate_shared_wal_index_header(&stale_replaced).unwrap();
+            }
+            install_shared_wal_index_region_into_zeroed(&stale, number, &scratch).unwrap();
+            replace_shared_wal_index_region(&stale_replaced, number, &scratch).unwrap();
+            assert_ne!(
+                stale.lock().to_vec(),
+                stale_replaced.lock().to_vec(),
+                "region {number}: stale words survive the zeroed install, as its contract says"
+            );
+        }
+        let accepted = ShmRegion::from_vec(vec![0; WAL_SHM_SEGMENT_BYTES]);
+        publish_shared_wal_index_header(&accepted, &shared_header_fixture(4096, 7)).unwrap();
+        assert!(matches!(
+            install_shared_wal_index_region_into_zeroed(&accepted, 0, &scratch),
+            Err(FrankenError::BusyRecovery)
+        ));
     }
 
     #[test]

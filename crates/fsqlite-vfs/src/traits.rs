@@ -1789,6 +1789,20 @@ pub trait VfsFile: Send + Sync {
         Ok(())
     }
 
+    /// bd-ot56g: whether the won first-attach claim found an empty `-shm`.
+    ///
+    /// `true` only while this handle still holds the won first-attach
+    /// EXCLUSIVE claim (see [`Self::holds_first_attach_exclusive`]) and the
+    /// `-shm` file had zero length when it won it. Then every byte of every
+    /// WAL-index region still reads zero: no other connection has been
+    /// attached since the file was empty, none can attach until the
+    /// downgrade, and an index writer must first rebuild the invalid all-zero
+    /// header. Answers `true` at most once per claim: the first WAL-index
+    /// recovery consumes it, so a later recovery cannot rely on it.
+    fn take_first_attach_shm_was_empty(&mut self) -> bool {
+        false
+    }
+
     // --- Cross-process WAL reader registration (GH#399) ---
     //
     // These mirror C SQLite's `aReadMark` / `WAL_READ_LOCK(i)` protocol so a
