@@ -15,7 +15,7 @@ use fsqlite_e2e::oplog::{
 };
 use fsqlite_e2e::perf_runner::{FsqliteHotPathProfileConfig, profile_fsqlite_hot_path_oplog};
 use fsqlite_e2e::report::EngineRunReport;
-use fsqlite_e2e::sqlite_executor::{SqliteExecConfig, run_oplog_sqlite};
+use fsqlite_e2e::sqlite_executor::{SqliteExecConfig, SqliteWriterDiscipline, run_oplog_sqlite};
 use fsqlite_e2e::{E2eResult, HarnessSettings, block_on};
 use fsqlite_types::SqliteValue;
 use serde_json::json;
@@ -72,6 +72,9 @@ fn sqlite_exec_config() -> SqliteExecConfig {
 
     SqliteExecConfig {
         pragmas,
+        begin_mode: SqliteWriterDiscipline::LEGACY_INSTRUMENTED.begin_mode,
+        writer_lock: SqliteWriterDiscipline::LEGACY_INSTRUMENTED.writer_lock,
+        busy_timeout_ms: SqliteWriterDiscipline::LEGACY_INSTRUMENTED.busy_timeout_ms,
         max_busy_retries: 1_000,
         busy_backoff: Duration::from_micros(200),
         busy_backoff_max: Duration::from_millis(2),

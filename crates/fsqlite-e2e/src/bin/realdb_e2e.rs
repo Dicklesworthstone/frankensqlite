@@ -70,7 +70,9 @@ use fsqlite_e2e::perf_runner::{
 use fsqlite_e2e::report::{EngineInfo, RunRecordV1, RunRecordV1Args};
 use fsqlite_e2e::report_render::render_benchmark_summaries_markdown;
 use fsqlite_e2e::run_workspace::{WorkspaceConfig, create_workspace_with_label};
-use fsqlite_e2e::sqlite_executor::{SqliteExecConfig, run_oplog_sqlite};
+use fsqlite_e2e::sqlite_executor::{
+    SqliteBeginMode, SqliteExecConfig, SqliteWriterDiscipline, SqliteWriterLock, run_oplog_sqlite,
+};
 
 const HOT_PATH_INLINE_BUNDLE_SCHEMA_V1: &str = "fsqlite-e2e.hot_path_inline_bundle.v1";
 const HOT_PATH_INLINE_BUNDLE_PREFIX: &str = "HOT_PATH_INLINE_BUNDLE_JSON=";
@@ -4756,6 +4758,7 @@ fn cmd_run(argv: &[String]) -> i32 {
     let mut skip_environment_metadata = false;
     let mut pretty: bool = false;
     let mut output_jsonl: Option<PathBuf> = None;
+    let mut stock_writers = SqliteWriterDiscipline::BEST;
 
     let mut i = 0;
     while i < argv.len() {
@@ -4767,6 +4770,17 @@ fn cmd_run(argv: &[String]) -> i32 {
                     return 2;
                 }
                 engine = Some(argv[i].clone());
+            }
+            flag @ ("--stock-begin" | "--stock-writer-lock" | "--stock-busy-timeout-ms") => {
+                i += 1;
+                let Some(value) = argv.get(i) else {
+                    eprintln!("error: {flag} requires a value");
+                    return 2;
+                };
+                if let Err(error) = apply_stock_writer_flag(&mut stock_writers, flag, value) {
+                    eprintln!("error: {error}");
+                    return 2;
+                }
             }
             "--db" => {
                 i += 1;
@@ -4873,6 +4887,7 @@ fn cmd_run(argv: &[String]) -> i32 {
             &concurrency,
             repeat,
             run_mode,
+            stock_writers,
             pretty,
             output_jsonl.as_deref(),
         ),
@@ -4955,13 +4970,14 @@ fn report_has_failure(report: &fsqlite_e2e::report::EngineRunReport) -> bool {
 }
 
 /// Execute a workload against C SQLite via rusqlite and print JSON results.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn run_sqlite3_engine(
     db_name: &str,
     workload_name: &str,
     concurrency: &[u16],
     repeat: usize,
     run_mode: RunModeOptions,
+    stock_writers: SqliteWriterDiscipline,
     pretty: bool,
     output_jsonl: Option<&Path>,
 ) -> i32 {
@@ -4995,7 +5011,16 @@ fn run_sqlite3_engine(
     let config = SqliteExecConfig {
         run_integrity_check: run_mode.run_integrity_check,
         ..SqliteExecConfig::default()
-    };
+    }
+    .with_writer_discipline(stock_writers);
+    eprintln!("stock_writers={}", stock_writers.receipt());
+    if stock_writers != SqliteWriterDiscipline::BEST {
+        eprintln!(
+            "DIAGNOSTIC STOCK ARM: not the best stock writer discipline measured on bd-5p6y2 \
+             ({}); ratios against this arm are diagnostics, never a claim against stock",
+            SqliteWriterDiscipline::BEST.receipt()
+        );
+    }
     let sqlite_version = rusqlite::version().to_owned();
     let environment = run_mode.environment(compiled_cargo_profile());
 
@@ -5384,9 +5409,56 @@ OPTIONS:
                             Keep RunRecordV1 output but mark environment as suppressed
     --output-jsonl <PATH>   Append a single JSONL record to PATH
     --pretty                Pretty-print JSON to stdout (default: JSONL)
+    --stock-begin <deferred|immediate>
+    --stock-writer-lock <none|app-mutex>
+    --stock-busy-timeout-ms <MS>
+                            For sqlite3: override a part of the stock writer
+                            discipline. The default is the best one measured on
+                            bd-5p6y2; any override is a labeled diagnostic, and
+                            deferred + none + 0 is the arm used before bd-5p6y2
     -h, --help              Show this help message
 ";
     let _ = io::stdout().write_all(text.as_bytes());
+}
+
+/// Parses one `--stock-*` value of `realdb-e2e run` into `discipline`
+/// (bd-5p6y2). Returns the error text for an unknown flag value.
+fn apply_stock_writer_flag(
+    discipline: &mut SqliteWriterDiscipline,
+    flag: &str,
+    value: &str,
+) -> Result<(), String> {
+    match flag {
+        "--stock-begin" => {
+            discipline.begin_mode = match value {
+                "deferred" => SqliteBeginMode::Deferred,
+                "immediate" => SqliteBeginMode::Immediate,
+                _ => {
+                    return Err(format!(
+                        "invalid --stock-begin `{value}` (deferred|immediate)"
+                    ));
+                }
+            };
+        }
+        "--stock-writer-lock" => {
+            discipline.writer_lock = match value {
+                "none" => SqliteWriterLock::None,
+                "app-mutex" => SqliteWriterLock::AppMutex,
+                _ => {
+                    return Err(format!(
+                        "invalid --stock-writer-lock `{value}` (none|app-mutex)"
+                    ));
+                }
+            };
+        }
+        "--stock-busy-timeout-ms" => {
+            discipline.busy_timeout_ms = value
+                .parse()
+                .map_err(|_| format!("invalid --stock-busy-timeout-ms `{value}`"))?;
+        }
+        other => return Err(format!("unknown stock writer flag `{other}`")),
+    }
+    Ok(())
 }
 
 // ── bench ───────────────────────────────────────────────────────────────

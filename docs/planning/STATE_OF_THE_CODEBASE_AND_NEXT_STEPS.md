@@ -1046,7 +1046,7 @@ That tension is at the center of the current performance disaster.
 
 The optimistic case is real.
 
-If two writers genuinely touch different pages, then FrankenSQLite should be able to let both proceed concurrently while stock SQLite serializes them through its single-writer regime. The `hot_page_contention` family shows that this is not just theoretical: on some high-concurrency rows, MVCC does approach or beat SQLite.
+If two writers genuinely touch different pages, then FrankenSQLite should be able to let both proceed concurrently while stock SQLite serializes them through its single-writer regime. The `hot_page_contention` family shows that this is not just theoretical: on some high-concurrency rows, MVCC does approach or beat SQLite. (Correction, 2026-11-29, bd-5p6y2: those rows used a stock arm that slept 2-250 ms after every SQLITE_BUSY. Against stock configured with a writer mutex, MVCC is 0.06-0.11x stock at c8; see the 27-row matrix.)
 
 So the concurrent-writer thesis is not imaginary. It is just not being realized broadly enough, and it is being crushed by other costs.
 
@@ -1245,6 +1245,16 @@ Concurrency tier design at a high level:
 
 All numbers below come from the complete baseline artifacts above. `SW%` means FrankenSQLite single-writer as a percent of SQLite throughput. `MVCC%` means FrankenSQLite MVCC as a percent of SQLite throughput.
 
+Correction (2026-11-29, bd-5p6y2): the SQLite column came from realdb-e2e's stock arm as it was then. That arm used a deferred `BEGIN` with SQLite's busy handler off (`busy_timeout=0`) and slept 2-250 ms after every SQLITE_BUSY, so at c4 and c8 it spent most of its run asleep.
+
+- Re-measured on 2026-11-29 with `realdb-e2e run` (stock SQLite 3.54.1, thinkstation1, 15 runs per cell). Stock used `BEGIN IMMEDIATE` under an in-process writer mutex with `busy_timeout=5000`, the best of three configurations and now realdb-e2e's default. FrankenSQLite MVCC against that stock arm:
+  - `hot_page_contention`: 0.62-0.74x at c4 and 0.06-0.11x at c8. Stock runs 24-28k ops/s at c8, against 1.0-1.5k for the old arm.
+  - `commutative_inserts_disjoint_keys`: 0.64-0.74x at c4 and 0.10-0.22x at c8.
+  - `mixed_read_write`: 1.10-1.27x at c4 and 0.10-0.14x at c8.
+- The fixtures were stand-ins: the same projects' beads databases from 2026-03-09. The canonical goldens are not on that host, and these workloads write only their own tables.
+- Neither measurement compares the c1 rows like for like. The stock c1 timing includes opening its worker connection inside the timed window, while FrankenSQLite's c1 path runs sequentially without one.
+- Data: the bd-5p6y2 comments and the 2026-11-29 bd-5p6y2 entry in `docs/progress/perf-negative-results.md`.
+
 #### Fixture: `frankensqlite`
 
 | Workload | C | SQLite ops/s | SW ops/s | MVCC ops/s | SW% | MVCC% | SW retries | MVCC retries | Subsystems stressed | High-level signature |
@@ -1322,6 +1332,7 @@ The full matrix makes several broad points unavoidable:
 - The engine is not merely failing on one or two pathological rows. It loses badly across almost the whole table.
 - The single-writer lane is too slow almost everywhere, which proves there is a large baseline efficiency deficit independent of MVCC.
 - The concurrent-writer machinery does have real value in a narrow slice of the matrix, mainly `hot_page_contention` at `c8`.
+  - Correction (2026-11-29, bd-5p6y2): not against a competently configured stock arm. Stock is 9-17x faster there; see the correction at the top of the 27-row matrix.
 - The flagship `commutative_inserts_disjoint_keys` family is the clearest evidence that SQL-level independence is not becoming physical-page independence in the current implementation.
 - Retry counts become extreme exactly where MVCC collapses hardest, which is strong evidence that false shared surfaces plus expensive retry machinery are a central part of the disaster.
 
@@ -1478,6 +1489,7 @@ What that implies:
 - At `c1`, MVCC and single-writer are both still only about `0.12x` to `0.14x` of SQLite. Again, the baseline cost is poor before concurrency benefits matter.
 - At `c4`, MVCC begins to outperform FrankenSQLite single-writer meaningfully, but it is still far behind SQLite.
 - At `c8`, MVCC is near parity or better on this family: about `0.94x` on `frankensqlite`, `1.40x` on `frankentui`, and `1.11x` on `frankensearch`.
+  - Correction (2026-11-29, bd-5p6y2): those c8 ratios were taken against a stock arm that slept 2-250 ms after every SQLITE_BUSY with its busy handler off. Against stock running `BEGIN IMMEDIATE` under a writer mutex with `busy_timeout=5000`, MVCC is 0.06-0.11x stock at c8 and 0.62-0.74x at c4. See the correction at the top of the 27-row matrix.
 
 This is the strongest evidence that the core concurrent-writer thesis is not fundamentally impossible. When the conflict pattern matches the engine's strengths, MVCC can beat its own single-writer mode and sometimes beat SQLite. But the win is much smaller and much rarer than the project goal requires.
 

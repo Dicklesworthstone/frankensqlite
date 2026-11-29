@@ -296,10 +296,15 @@ impl HarnessSettings {
     #[must_use]
     pub fn to_sqlite_exec_config(&self) -> sqlite_executor::SqliteExecConfig {
         let defaults = sqlite_executor::SqliteExecConfig::default();
+        let instrumented = sqlite_executor::SqliteWriterDiscipline::LEGACY_INSTRUMENTED;
         sqlite_executor::SqliteExecConfig {
             // Keep engine-internal busy handlers disabled so the harness sees
-            // and counts every retryable stall itself.
+            // and counts every retryable stall itself (bd-5p6y2: the
+            // instrumented discipline, not the best stock configuration).
             pragmas: self.to_instrumented_retry_pragmas(),
+            begin_mode: instrumented.begin_mode,
+            writer_lock: instrumented.writer_lock,
+            busy_timeout_ms: instrumented.busy_timeout_ms,
             max_busy_retries: defaults.max_busy_retries,
             busy_backoff: defaults.busy_backoff,
             busy_backoff_max: defaults.busy_backoff_max,

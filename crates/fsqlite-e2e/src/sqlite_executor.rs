@@ -10,24 +10,92 @@
 //! separate canonicalization steps (VACUUM/exports) in other beads.
 
 use std::path::Path;
-use std::sync::Barrier;
+use std::sync::{Barrier, Mutex};
 use std::time::{Duration, Instant};
 
 use rusqlite::ffi::ErrorCode;
 use rusqlite::types::Value;
-use rusqlite::{Connection, Transaction, params_from_iter};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params_from_iter};
 
 use crate::oplog::{ExpectedResult, OpKind, OpLog, OpRecord};
 use crate::report::{CorrectnessReport, EngineRunReport};
 use crate::{E2eError, E2eResult};
 
+/// How the C SQLite executor opens each transaction batch (bd-5p6y2).
+///
+/// `Deferred` is a plain `BEGIN`: the write lock is taken by the first write.
+/// `Immediate` takes it at `BEGIN IMMEDIATE`, as SQLite's documentation
+/// advises for writers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqliteBeginMode {
+    Deferred,
+    Immediate,
+}
+
+impl SqliteBeginMode {
+    /// The CLI and receipt spelling.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Deferred => "deferred",
+            Self::Immediate => "immediate",
+        }
+    }
+
+    const fn behavior(self) -> TransactionBehavior {
+        match self {
+            Self::Deferred => TransactionBehavior::Deferred,
+            Self::Immediate => TransactionBehavior::Immediate,
+        }
+    }
+}
+
+/// Whether the C SQLite executor's application serializes its own writers
+/// (bd-5p6y2).
+///
+/// `AppMutex` is one in-process mutex per run, held from BEGIN
+/// through COMMIT of every batch and released before any retry sleep, so a
+/// waiting writer wakes as soon as the previous one commits. With `None`,
+/// every wait for SQLite's single write lock is SQLite's busy handler
+/// (`busy_timeout_ms`) or, with a zero timeout, this executor's own retry
+/// backoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqliteWriterLock {
+    None,
+    AppMutex,
+}
+
+impl SqliteWriterLock {
+    /// The CLI and receipt spelling.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::AppMutex => "app-mutex",
+        }
+    }
+}
+
 /// Execution configuration for the C SQLite (rusqlite) OpLog executor.
 #[derive(Debug, Clone)]
 pub struct SqliteExecConfig {
-    /// PRAGMA statements executed once per worker connection before running.
+    /// PRAGMA statements executed once per worker connection before running,
+    /// after `busy_timeout_ms` is applied (so a `busy_timeout` PRAGMA here
+    /// wins over it).
     ///
     /// Each entry should be a complete statement, e.g. `"PRAGMA journal_mode=WAL;"`.
     pub pragmas: Vec<String>,
+
+    /// How each transaction batch begins (bd-5p6y2).
+    pub begin_mode: SqliteBeginMode,
+
+    /// Whether writers are serialized by an in-process mutex (bd-5p6y2).
+    pub writer_lock: SqliteWriterLock,
+
+    /// SQLite's own busy handler timeout, applied to every connection before
+    /// `pragmas`. Zero leaves every busy wait to this executor's retry
+    /// backoff.
+    pub busy_timeout_ms: u32,
 
     /// Maximum number of retries for a single transaction batch when SQLite
     /// returns `SQLITE_BUSY` / `SQLITE_LOCKED`.
@@ -44,17 +112,102 @@ pub struct SqliteExecConfig {
     pub run_integrity_check: bool,
 }
 
+/// The stock writer discipline (`begin_mode`, `writer_lock`,
+/// `busy_timeout_ms`) a run uses: the best measured on bd-5p6y2 by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SqliteWriterDiscipline {
+    pub begin_mode: SqliteBeginMode,
+    pub writer_lock: SqliteWriterLock,
+    pub busy_timeout_ms: u32,
+}
+
+impl SqliteWriterDiscipline {
+    /// The best stock writer discipline measured on bd-5p6y2.
+    ///
+    /// `BEGIN IMMEDIATE` under the writer mutex with busy_timeout=5000 behind
+    /// it had the best median in 20 of 27 cells (three workloads, three
+    /// fixtures, c1/c4/c8, 15 runs each, thinkstation1) and every c4 and c8
+    /// cell; nothing beat it outside the run ranges. At c8 on
+    /// hot_page_contention it ran 24-28k ops/s, against 1.0-1.5k for the
+    /// discipline before (busy handler off, 2-250 ms backoff) and 4.1k for
+    /// `BEGIN IMMEDIATE` with the busy handler alone.
+    pub const BEST: Self = Self {
+        begin_mode: SqliteBeginMode::Immediate,
+        writer_lock: SqliteWriterLock::AppMutex,
+        busy_timeout_ms: 5_000,
+    };
+
+    /// The discipline before bd-5p6y2.
+    ///
+    /// A deferred `BEGIN`, SQLite's busy handler off (`busy_timeout=0`), and
+    /// this executor's own backoff of 2, 4, 8 ... 250 ms on every
+    /// SQLITE_BUSY. Kept as a labeled diagnostic and for the harness tests
+    /// that count every busy event themselves.
+    pub const LEGACY_INSTRUMENTED: Self = Self {
+        begin_mode: SqliteBeginMode::Deferred,
+        writer_lock: SqliteWriterLock::None,
+        busy_timeout_ms: 0,
+    };
+
+    /// `best-default` or `diagnostic`, for run receipts.
+    #[must_use]
+    pub fn role(self) -> &'static str {
+        if self == Self::BEST {
+            "best-default"
+        } else {
+            "diagnostic"
+        }
+    }
+
+    /// `<role>:<begin>:<lock>:busy_timeout=<ms>`.
+    #[must_use]
+    pub fn receipt(self) -> String {
+        format!(
+            "{}:{}:{}:busy_timeout={}",
+            self.role(),
+            self.begin_mode.label(),
+            self.writer_lock.label(),
+            self.busy_timeout_ms
+        )
+    }
+}
+
+impl SqliteExecConfig {
+    /// The writer discipline this configuration runs.
+    #[must_use]
+    pub const fn writer_discipline(&self) -> SqliteWriterDiscipline {
+        SqliteWriterDiscipline {
+            begin_mode: self.begin_mode,
+            writer_lock: self.writer_lock,
+            busy_timeout_ms: self.busy_timeout_ms,
+        }
+    }
+
+    /// This configuration with `discipline`'s BEGIN mode, writer lock and
+    /// busy timeout.
+    #[must_use]
+    pub fn with_writer_discipline(self, discipline: SqliteWriterDiscipline) -> Self {
+        Self {
+            begin_mode: discipline.begin_mode,
+            writer_lock: discipline.writer_lock,
+            busy_timeout_ms: discipline.busy_timeout_ms,
+            ..self
+        }
+    }
+}
+
 impl Default for SqliteExecConfig {
     fn default() -> Self {
+        let best = SqliteWriterDiscipline::BEST;
         Self {
             pragmas: vec![
                 "PRAGMA journal_mode=WAL;".to_owned(),
                 "PRAGMA synchronous=NORMAL;".to_owned(),
-                // We want *instrumented* retries, so keep SQLite's internal
-                // busy handler effectively disabled.
-                "PRAGMA busy_timeout=0;".to_owned(),
                 "PRAGMA temp_store=MEMORY;".to_owned(),
             ],
+            begin_mode: best.begin_mode,
+            writer_lock: best.writer_lock,
+            busy_timeout_ms: best.busy_timeout_ms,
             max_busy_retries: 10_000,
             busy_backoff: Duration::from_millis(1),
             busy_backoff_max: Duration::from_millis(250),
@@ -134,6 +287,10 @@ pub fn run_oplog_sqlite(
     }
 
     let barrier = Barrier::new(usize::from(worker_count));
+    // bd-5p6y2: one writer mutex per run when the application serializes its
+    // writers.
+    let writer_mutex = Mutex::new(());
+    let writer_lock = (config.writer_lock == SqliteWriterLock::AppMutex).then_some(&writer_mutex);
     let started = Instant::now();
 
     let worker_stats: Vec<WorkerStats> = std::thread::scope(|s| {
@@ -143,7 +300,9 @@ pub fn run_oplog_sqlite(
             let cfg = config.clone();
             let db = db_path.to_path_buf();
             let barrier_ref = &barrier;
-            joins.push(s.spawn(move || run_worker(&db, w, &records, barrier_ref, &cfg)));
+            joins.push(
+                s.spawn(move || run_worker(&db, w, &records, barrier_ref, writer_lock, &cfg)),
+            );
         }
 
         joins
@@ -209,7 +368,7 @@ pub fn run_oplog_sqlite(
             raw_sha256: None,
             canonical_sha256: None,
             logical_sha256: None,
-            notes: None,
+            notes: Some(stock_writers_note(config)),
         },
         latency_ms: None,
         first_failure_diagnostic: error.clone(),
@@ -300,7 +459,7 @@ fn run_oplog_sqlite_in_memory(
             raw_sha256: None,
             canonical_sha256: None,
             logical_sha256: None,
-            notes: None,
+            notes: Some(stock_writers_note(config)),
         },
         latency_ms: None,
         first_failure_diagnostic: stats.error.clone(),
@@ -311,6 +470,12 @@ fn run_oplog_sqlite_in_memory(
         runtime_phase_timing: None,
         hot_path_profile: None,
     })
+}
+
+/// The run receipt for the stock arm's writer discipline (bd-5p6y2), e.g.
+/// `stock_writers=best-default:immediate:app-mutex:busy_timeout=5000`.
+fn stock_writers_note(config: &SqliteExecConfig) -> String {
+    format!("stock_writers={}", config.writer_discipline().receipt())
 }
 
 /// Run `PRAGMA integrity_check` on the database at `db_path`.
@@ -335,6 +500,7 @@ fn run_worker(
     worker_id: u16,
     records: &[OpRecord],
     barrier: &Barrier,
+    writer_lock: Option<&Mutex<()>>,
     config: &SqliteExecConfig,
 ) -> WorkerStats {
     let mut stats = WorkerStats {
@@ -372,7 +538,16 @@ fn run_worker(
 
         let mut attempt: u32 = 0;
         loop {
-            match execute_batch(&mut conn, &batch) {
+            // bd-5p6y2: the writer mutex covers BEGIN through COMMIT of a
+            // writing batch and is released before any retry sleep.
+            let outcome = {
+                let _writer_guard = writer_lock.filter(|_| batch.writes()).map(|lock| {
+                    lock.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                });
+                execute_batch(&mut conn, &batch, config.begin_mode)
+            };
+            match outcome {
                 Ok((ok, err)) => {
                     stats.ops_ok += ok;
                     stats.ops_err += err;
@@ -422,7 +597,7 @@ fn replay_worker_batches_serially(
 
         let mut attempt = 0_u32;
         loop {
-            match execute_batch(conn, &batch) {
+            match execute_batch(conn, &batch, config.begin_mode) {
                 Ok((ok, err)) => {
                     stats.ops_ok = stats.ops_ok.saturating_add(ok);
                     stats.ops_err = stats.ops_err.saturating_add(err);
@@ -453,6 +628,7 @@ fn replay_worker_batches_serially(
 }
 
 fn apply_pragmas(conn: &Connection, config: &SqliteExecConfig) -> Result<(), rusqlite::Error> {
+    conn.busy_timeout(Duration::from_millis(u64::from(config.busy_timeout_ms)))?;
     for p in &config.pragmas {
         let mut attempt = 0;
         loop {
@@ -478,6 +654,22 @@ fn apply_pragmas(conn: &Connection, config: &SqliteExecConfig) -> Result<(), rus
 struct Batch {
     ops: Vec<OpRecord>,
     commit: bool,
+}
+
+impl Batch {
+    /// Whether any operation writes. A read-only batch takes neither
+    /// `BEGIN IMMEDIATE` nor the writer mutex (bd-5p6y2): an application that
+    /// serializes its writers lets its readers run.
+    fn writes(&self) -> bool {
+        self.ops.iter().any(|op| match &op.kind {
+            OpKind::Sql { statement } => !statement
+                .split_whitespace()
+                .next()
+                .is_some_and(|word| word.eq_ignore_ascii_case("SELECT")),
+            OpKind::Insert { .. } | OpKind::Update { .. } => true,
+            OpKind::Begin | OpKind::Commit | OpKind::Rollback => false,
+        })
+    }
 }
 
 fn split_into_batches(records: &[OpRecord]) -> Vec<Batch> {
@@ -540,9 +732,18 @@ enum BatchError {
     Fatal(String),
 }
 
-fn execute_batch(conn: &mut Connection, batch: &Batch) -> Result<(u64, u64), BatchError> {
+fn execute_batch(
+    conn: &mut Connection,
+    batch: &Batch,
+    begin_mode: SqliteBeginMode,
+) -> Result<(u64, u64), BatchError> {
+    let begin_mode = if batch.writes() {
+        begin_mode
+    } else {
+        SqliteBeginMode::Deferred
+    };
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(begin_mode.behavior())
         .map_err(|e| classify_rusqlite_error(&e))?;
 
     let mut ok: u64 = 0;
@@ -868,6 +1069,124 @@ mod tests {
             ))
             .unwrap()
         );
+    }
+
+    /// bd-5p6y2: every stock writer discipline applies the hot-page workload
+    /// exactly (every worker's last round wins nothing it should not: the
+    /// counters hold a value written in the last round) with integrity ok, and
+    /// the run receipt names the discipline. Under the writer mutex no batch
+    /// ever meets SQLITE_BUSY, so retries are exactly 0. Negative case: the
+    /// legacy discipline (busy handler off) is a labeled diagnostic, never the
+    /// best default, and its receipt says so.
+    #[test]
+    fn every_stock_writer_discipline_applies_hot_page_contention_exactly() {
+        let worker_count = 4_u16;
+        let rounds = 6_u32;
+        let disciplines = [
+            SqliteWriterDiscipline::LEGACY_INSTRUMENTED,
+            SqliteWriterDiscipline {
+                begin_mode: SqliteBeginMode::Immediate,
+                writer_lock: SqliteWriterLock::None,
+                busy_timeout_ms: 5_000,
+            },
+            SqliteWriterDiscipline {
+                begin_mode: SqliteBeginMode::Immediate,
+                writer_lock: SqliteWriterLock::AppMutex,
+                busy_timeout_ms: 5_000,
+            },
+        ];
+        for discipline in disciplines {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("hot.db");
+            Connection::open(&db_path).unwrap();
+            let oplog =
+                crate::oplog::preset_hot_page_contention("test-fixture", 42, worker_count, rounds);
+            let config = SqliteExecConfig::default().with_writer_discipline(discipline);
+            let report = run_oplog_sqlite(&db_path, &oplog, &config).unwrap();
+            assert!(report.error.is_none(), "{discipline:?}: {:?}", report.error);
+            assert_eq!(report.correctness.integrity_check_ok, Some(true));
+            assert_eq!(
+                report.ops_total,
+                u64::from(worker_count) * u64::from(rounds) * 10,
+                "{discipline:?}"
+            );
+            assert_eq!(
+                report.correctness.notes.as_deref(),
+                Some(format!("stock_writers={}", discipline.receipt()).as_str())
+            );
+            if discipline.writer_lock == SqliteWriterLock::AppMutex {
+                assert_eq!(
+                    report.retries, 0,
+                    "the writer mutex leaves nothing to retry"
+                );
+            }
+            let conn = Connection::open(&db_path).unwrap();
+            let last_round_floor = i64::from(rounds - 1) * i64::from(worker_count);
+            let stale: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM hot WHERE counter < ?1",
+                    [last_round_floor],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(stale, 0, "{discipline:?}: a counter missed the last round");
+        }
+        assert_eq!(
+            SqliteWriterDiscipline::LEGACY_INSTRUMENTED.role(),
+            "diagnostic"
+        );
+        assert_eq!(
+            SqliteWriterDiscipline::BEST.receipt(),
+            "best-default:immediate:app-mutex:busy_timeout=5000"
+        );
+        assert_eq!(
+            SqliteExecConfig::default().writer_discipline(),
+            SqliteWriterDiscipline::BEST
+        );
+    }
+
+    /// bd-5p6y2: a read-only batch takes neither `BEGIN IMMEDIATE` nor the
+    /// writer mutex. Negative case: a batch with any INSERT, UPDATE or
+    /// non-SELECT statement writes.
+    #[test]
+    fn only_batches_with_a_write_count_as_writers() {
+        let op = |kind| OpRecord {
+            op_id: 0,
+            worker: 0,
+            kind,
+            expected: None,
+        };
+        let select = || {
+            op(OpKind::Sql {
+                statement: "  select count(*) FROM hot".to_owned(),
+            })
+        };
+        let read_only = Batch {
+            ops: vec![select(), select()],
+            commit: true,
+        };
+        assert!(!read_only.writes());
+        for write in [
+            op(OpKind::Sql {
+                statement: "UPDATE hot SET counter = 1".to_owned(),
+            }),
+            op(OpKind::Insert {
+                table: "hot".to_owned(),
+                key: 1,
+                values: Vec::new(),
+            }),
+            op(OpKind::Update {
+                table: "hot".to_owned(),
+                key: 1,
+                values: Vec::new(),
+            }),
+        ] {
+            let batch = Batch {
+                ops: vec![select(), write],
+                commit: true,
+            };
+            assert!(batch.writes());
+        }
     }
 
     #[test]
