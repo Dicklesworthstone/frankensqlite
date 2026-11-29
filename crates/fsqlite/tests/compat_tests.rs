@@ -1047,6 +1047,32 @@ fn gh543_existing_identity_bound_writable_open_bootstraps_zero_length_main() {
 fn gh543_existing_writable_open_refuses_sidecars_on_empty_main() {
     asupersync::test_utils::run_test(|| async {
         for suffix in ["-journal", "-wal", "-wal-fec", "-shm"] {
+            // Stock, live: the same pair opens, and its first read removes a
+            // stale -journal or -wal beside the zero-length main file.
+            let stock_dir = tempfile::TempDir::new().unwrap();
+            let stock_path = stock_dir.path().join("zero.db");
+            std::fs::write(&stock_path, []).unwrap();
+            std::fs::write(
+                suffixed_path(&stock_path, suffix),
+                b"untrusted recovery artifact",
+            )
+            .unwrap();
+            let stock = RusqliteConnection::open_with_flags(
+                &stock_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+            )
+            .unwrap();
+            let stock_tables: i64 = stock
+                .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(stock_tables, 0, "{suffix}: stock reads the empty database");
+            assert_eq!(
+                suffixed_path(&stock_path, suffix).exists(),
+                matches!(suffix, "-wal-fec" | "-shm"),
+                "{suffix}: stock deletes only a stale -journal or -wal"
+            );
+            drop(stock);
+
             let dir = tempfile::TempDir::new().unwrap();
             let path = dir.path().join("zero.db");
             std::fs::write(&path, []).unwrap();
@@ -1058,10 +1084,21 @@ fn gh543_existing_writable_open_refuses_sidecars_on_empty_main() {
                     .is_err(),
                 "{suffix}: empty-main writable admission must not recover a sidecar"
             );
+            // A writable admission publishes the file's namespace records
+            // before it decides anything, and they are never unlinked (see
+            // fsqlite-vfs namespace.rs); only a read-only admission publishes
+            // none (GH #535). Stock 3.54.1 opens this pair and deletes a stale
+            // -journal or -wal at its first read; FrankenSQLite refuses the
+            // open instead and leaves the sidecar for the caller (GH #543).
+            let mut after = snapshot_directory_files(dir.path());
+            for record in ["-fsqlite-ns-gate", "-fsqlite-ns-use"] {
+                let record_path = suffixed_path(&path, record);
+                after.remove(record_path.file_name().expect("namespace record name"));
+            }
             assert_eq!(
-                snapshot_directory_files(dir.path()),
-                before,
-                "{suffix}: a refused admission must not touch the main or sidecar"
+                after, before,
+                "{suffix}: a refused admission must not touch the main or sidecar, nor create any file \
+                 but the namespace records"
             );
         }
     });
