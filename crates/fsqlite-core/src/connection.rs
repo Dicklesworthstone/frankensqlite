@@ -10200,24 +10200,63 @@ struct ResolvedExpressionLimit {
     offset: i64,
 }
 
+/// Returns the part of the OFFSET that `rows` was too short to use, which a
+/// UNION ALL compound hands to its next arm (bd-7td98).
 fn apply_resolved_expression_limit(
     rows: &mut Vec<Row>,
     resolved_limit: Option<ResolvedExpressionLimit>,
-) {
+) -> usize {
     let Some(resolved_limit) = resolved_limit else {
-        return;
+        return 0;
     };
     let offset = usize::try_from(resolved_limit.offset.max(0)).unwrap_or(usize::MAX);
     if offset > 0 && offset < rows.len() {
         rows.drain(..offset);
     } else if offset >= rows.len() {
+        let offset_left = offset - rows.len();
         rows.clear();
-        return;
+        return offset_left;
     }
     if resolved_limit.limit >= 0 {
         let limit = usize::try_from(resolved_limit.limit).unwrap_or(usize::MAX);
         rows.truncate(limit);
     }
+    0
+}
+
+/// bd-7td98: a UNION ALL compound asks the grouped or window executor that
+/// runs one of its arms to skip the compound's remaining OFFSET there, before
+/// the result columns, as stock's arms share one OFFSET counter. The request
+/// names the statement depth the arm's dispatch runs at, so a statement
+/// nested inside the arm never takes it.
+#[derive(Debug, Clone, Copy)]
+struct CompoundArmOffsetRequest {
+    depth: usize,
+    offset: usize,
+}
+
+/// bd-7td98: the window a grouped or window executor applies for a UNION ALL
+/// arm that skips the compound's remaining OFFSET (`arm_offset`) itself. The
+/// arm statement's LIMIT counts those rows, and it has no OFFSET of its own.
+fn compound_arm_output_window(
+    resolved_limit: Option<ResolvedExpressionLimit>,
+    arm_offset: Option<usize>,
+) -> Option<ResolvedExpressionLimit> {
+    let Some(arm_offset) = arm_offset else {
+        return resolved_limit;
+    };
+    let offset = i64::try_from(arm_offset).unwrap_or(i64::MAX);
+    Some(match resolved_limit {
+        None => ResolvedExpressionLimit { limit: -1, offset },
+        Some(window) => ResolvedExpressionLimit {
+            limit: if window.limit < 0 {
+                -1
+            } else {
+                window.limit.saturating_sub(offset).max(0)
+            },
+            offset: window.offset.saturating_add(offset),
+        },
+    })
 }
 
 /// Compatibility mask for sqlite3_trace_v2-style callbacks.
@@ -17323,6 +17362,16 @@ pub struct Connection {
     /// writes; every schema/registry change routes through the compilation
     /// cache clears, which drop it.
     group_by_bucket_fast_memo: RefCell<Option<GroupByBucketFastMemo>>,
+    /// bd-7td98: set by a UNION ALL compound around the execution of one arm
+    /// that runs with the compound's remaining OFFSET still to skip (see
+    /// [`CompoundArmOffsetRequest`]). The select dispatch at the request's
+    /// depth takes it when the grouped or window executor runs the arm; that
+    /// executor skips the OFFSET rows before their result columns and the
+    /// dispatch records the OFFSET left over in `compound_arm_offset_left`.
+    compound_arm_offset_request: Cell<Option<CompoundArmOffsetRequest>>,
+    /// bd-7td98: the OFFSET the arm that took `compound_arm_offset_request`
+    /// left over; `None` when no executor took the request.
+    compound_arm_offset_left: Cell<Option<usize>>,
     /// Schema-generation-scoped execution metadata cache for table-backed
     /// statements. Avoids rebuilding structural root-page maps on every VDBE
     /// run while leaving dynamic defaults and sqlite_sequence values live.
@@ -19252,6 +19301,8 @@ impl Connection {
             prepared_indexed_equality_last_result: RefCell::new(None),
             prepared_count_indexed_rowid_probe_last_result: RefCell::new(None),
             group_by_bucket_fast_memo: RefCell::new(None),
+            compound_arm_offset_request: Cell::new(None),
+            compound_arm_offset_left: Cell::new(None),
             table_execution_metadata_cache: RefCell::new(None),
             statement_exec_depth: Cell::new(0),
             attached_schemas: RefCell::new(SchemaRegistry::new()),
@@ -19996,6 +20047,8 @@ impl Connection {
             prepared_indexed_equality_last_result: RefCell::new(None),
             prepared_count_indexed_rowid_probe_last_result: RefCell::new(None),
             group_by_bucket_fast_memo: RefCell::new(None),
+            compound_arm_offset_request: Cell::new(None),
+            compound_arm_offset_left: Cell::new(None),
             table_execution_metadata_cache: RefCell::new(None),
             statement_exec_depth: Cell::new(0),
             // ATTACH/DETACH schema registry (§12.11, bd-7pxb)
@@ -48338,6 +48391,14 @@ impl Connection {
                     }
                 }
                 let distinct = is_distinct_select(select);
+                // bd-7td98: the OFFSET a UNION ALL compound asks this
+                // statement, its arm, to skip in the grouped or window
+                // executor (a DISTINCT arm computes every row, as in stock).
+                let arm_offset = if distinct {
+                    None
+                } else {
+                    self.take_compound_arm_offset_request(select)
+                };
                 let distinct_collations = if distinct {
                     let schema_snap = self.schema.borrow().clone();
                     self.select_result_collations_for_connection(select, &schema_snap)
@@ -48430,8 +48491,12 @@ impl Connection {
                     }
                     bound.limit = None;
                     // bd-7td98: without DISTINCT the executor applies the window.
-                    let window = if distinct { None } else { resolved_limit };
-                    let mut rows = boxed_future(|| {
+                    let window = if distinct {
+                        None
+                    } else {
+                        compound_arm_output_window(resolved_limit, arm_offset)
+                    };
+                    let (mut rows, offset_left) = boxed_future(|| {
                         self.execute_group_by_join_select(cx, &bound, None, window)
                     })
                     .await?;
@@ -48439,6 +48504,7 @@ impl Connection {
                         dedup_rows_collated(&mut rows, &distinct_collations, &distinct_coll_snap);
                         apply_resolved_expression_limit(&mut rows, resolved_limit);
                     }
+                    self.record_compound_arm_offset_left(arm_offset, offset_left);
                     return Ok(rows);
                 }
                 if !custom_implicit_aggregate
@@ -48631,8 +48697,12 @@ impl Connection {
                     }
                     bound.limit = None;
                     // bd-7td98: without DISTINCT the executor applies the window.
-                    let window = if distinct { None } else { resolved_limit };
-                    let mut rows = boxed_future(|| {
+                    let window = if distinct {
+                        None
+                    } else {
+                        compound_arm_output_window(resolved_limit, arm_offset)
+                    };
+                    let (mut rows, offset_left) = boxed_future(|| {
                         self.execute_group_by_join_select(cx, &bound, None, window)
                     })
                     .await?;
@@ -48640,6 +48710,7 @@ impl Connection {
                         dedup_rows_collated(&mut rows, &distinct_collations, &distinct_coll_snap);
                         apply_resolved_expression_limit(&mut rows, resolved_limit);
                     }
+                    self.record_compound_arm_offset_left(arm_offset, offset_left);
                     Ok(rows)
                 } else if custom_implicit_aggregate {
                     self.admit_select_mem_fallback(cx, "custom_aggregate_fallback")
@@ -48655,8 +48726,12 @@ impl Connection {
                     bound.limit = None;
                     // bd-7td98: without DISTINCT the executor applies the
                     // window, skipping OFFSET groups before their results.
-                    let window = if distinct { None } else { resolved_limit };
-                    let mut rows = boxed_future(|| {
+                    let window = if distinct {
+                        None
+                    } else {
+                        compound_arm_output_window(resolved_limit, arm_offset)
+                    };
+                    let (mut rows, offset_left) = boxed_future(|| {
                         self.execute_group_by_select(&bound, None, window)
                     })
                     .await?;
@@ -48664,6 +48739,7 @@ impl Connection {
                         dedup_rows_collated(&mut rows, &distinct_collations, &distinct_coll_snap);
                         apply_resolved_expression_limit(&mut rows, resolved_limit);
                     }
+                    self.record_compound_arm_offset_left(arm_offset, offset_left);
                     Ok(rows)
                 } else if implicit_aggregate
                     && self
@@ -48690,8 +48766,12 @@ impl Connection {
                     bound.limit = None;
                     // bd-7td98: without DISTINCT the executor applies the
                     // window, skipping OFFSET groups before their results.
-                    let window = if distinct { None } else { resolved_limit };
-                    let mut rows = boxed_future(|| {
+                    let window = if distinct {
+                        None
+                    } else {
+                        compound_arm_output_window(resolved_limit, arm_offset)
+                    };
+                    let (mut rows, offset_left) = boxed_future(|| {
                         self.execute_group_by_select(&bound, None, window)
                     })
                     .await?;
@@ -48699,6 +48779,7 @@ impl Connection {
                         dedup_rows_collated(&mut rows, &distinct_collations, &distinct_coll_snap);
                         apply_resolved_expression_limit(&mut rows, resolved_limit);
                     }
+                    self.record_compound_arm_offset_left(arm_offset, offset_left);
                     Ok(rows)
                 } else if (has_group_by(select) || ordered_aggregate)
                     && !self.select_grouped_inner_join_count_sum_is_vdbe_eligible(select)
@@ -48741,8 +48822,12 @@ impl Connection {
                     bound.limit = None;
                     // bd-7td98: without DISTINCT the executor applies the
                     // window, skipping OFFSET groups before their results.
-                    let window = if distinct { None } else { resolved_limit };
-                    let mut rows = boxed_future(|| {
+                    let window = if distinct {
+                        None
+                    } else {
+                        compound_arm_output_window(resolved_limit, arm_offset)
+                    };
+                    let (mut rows, offset_left) = boxed_future(|| {
                         self.execute_group_by_select(&bound, None, window)
                     })
                     .await?;
@@ -48750,6 +48835,7 @@ impl Connection {
                         dedup_rows_collated(&mut rows, &distinct_collations, &distinct_coll_snap);
                         apply_resolved_expression_limit(&mut rows, resolved_limit);
                     }
+                    self.record_compound_arm_offset_left(arm_offset, offset_left);
                     Ok(rows)
                 } else if has_window_functions(select) {
                     // Window function fallback: materialize rows, sort by
@@ -48773,13 +48859,18 @@ impl Connection {
                     }
                     bound.limit = None;
                     // bd-7td98: without DISTINCT the executor applies the window.
-                    let window = if distinct { None } else { resolved_limit };
-                    let mut rows =
+                    let window = if distinct {
+                        None
+                    } else {
+                        compound_arm_output_window(resolved_limit, arm_offset)
+                    };
+                    let (mut rows, offset_left) =
                         boxed_future(|| self.execute_window_select(&bound, None, window)).await?;
                     if distinct {
                         dedup_rows_collated(&mut rows, &distinct_collations, &distinct_coll_snap);
                         apply_resolved_expression_limit(&mut rows, resolved_limit);
                     }
+                    self.record_compound_arm_offset_left(arm_offset, offset_left);
                     Ok(rows)
                 } else if self.has_primary_live_vtab_source(select) {
                     // Live virtual-table instances are not yet emitted through
@@ -48895,6 +48986,7 @@ impl Connection {
                             self.execute_group_by_join_select(cx, &bound, None, resolved_limit)
                         })
                         .await
+                        .map(|(rows, _)| rows)
                     } else {
                         boxed_future(|| self.execute_join_select(&bound, None)).await
                     }
@@ -60918,6 +61010,7 @@ impl Connection {
             bound.limit = None;
             self.execute_group_by_join_select(cx, &bound, None, resolved_limit)
                 .await
+                .map(|(rows, _)| rows)
         } else {
             self.execute_join_select(&bound, None).await
         }
@@ -93458,9 +93551,13 @@ impl Connection {
             || self.has_implicit_aggregation_with_registry(shape)
             || has_ordered_aggregate(shape)
         {
-            lean_future(|| self.execute_group_by_join_select(cx, bound, None, None)).await
+            lean_future(|| self.execute_group_by_join_select(cx, bound, None, None))
+                .await
+                .map(|(rows, _)| rows)
         } else if has_window_functions(shape) {
-            lean_future(|| self.execute_window_select(bound, None, None)).await
+            lean_future(|| self.execute_window_select(bound, None, None))
+                .await
+                .map(|(rows, _)| rows)
         } else {
             lean_future(|| self.execute_join_select(bound, None)).await
         }
@@ -105746,8 +105843,9 @@ impl Connection {
                 // JSON parse errors must stay unevaluated. Source arity and
                 // column names have already been checked above.
                 if rows.is_empty() {
-                    return self
-                        .with_fallback_function_registry(|| grouping.finish(None).map(Some));
+                    return self.with_fallback_function_registry(|| {
+                        grouping.finish(None).map(|(rows, _)| Some(rows))
+                    });
                 }
                 inputs.push(rows);
             }
@@ -105790,7 +105888,9 @@ impl Connection {
                     }
                 }
             })?;
-            return self.with_fallback_function_registry(|| grouping.finish(None).map(Some));
+            return self.with_fallback_function_registry(|| {
+                grouping.finish(None).map(|(rows, _)| Some(rows))
+            });
         }
         self.scan_table_function_rows(
             name,
@@ -105810,7 +105910,7 @@ impl Connection {
             },
         )
         .await?;
-        grouping.finish(None).map(Some)
+        grouping.finish(None).map(|(rows, _)| Some(rows))
     }
 
     /// Expressions whose evaluation can be interleaved across streaming
@@ -105855,14 +105955,15 @@ impl Connection {
 
     /// Handle GROUP BY + JOIN by materializing the join first, then applying
     /// GROUP BY aggregation directly on the joined rows.
-    /// `output_window` as for [`Self::execute_group_by_select`] (bd-7td98).
+    /// `output_window` as for [`Self::execute_group_by_select`] (bd-7td98),
+    /// and so is the OFFSET left over that it returns with the rows.
     async fn execute_group_by_join_select(
         &self,
         cx: &Cx,
         select: &SelectStatement,
         params: Option<&[SqliteValue]>,
         output_window: Option<ResolvedExpressionLimit>,
-    ) -> Result<Vec<Row>> {
+    ) -> Result<(Vec<Row>, usize)> {
         // bd-24pa2: a reference to a column no source has surfaces from the
         // row evaluator as an internal error; report it as SQLite does.
         self.execute_group_by_join_select_inner(cx, select, params, output_window)
@@ -105877,7 +105978,7 @@ impl Connection {
         select: &SelectStatement,
         params: Option<&[SqliteValue]>,
         output_window: Option<ResolvedExpressionLimit>,
-    ) -> Result<Vec<Row>> {
+    ) -> Result<(Vec<Row>, usize)> {
         self.validate_join_using_columns(select)?;
         // Build a col_map with original table labels before materialization so
         // the internal join scan can project hidden rowid slots in the same
@@ -105887,8 +105988,8 @@ impl Connection {
             .try_execute_streaming_table_function_aggregate(select, params, &col_map)
             .await?
         {
-            apply_resolved_expression_limit(&mut rows, output_window);
-            return Ok(rows);
+            let offset_left = apply_resolved_expression_limit(&mut rows, output_window);
+            return Ok((rows, offset_left));
         }
         // Indices that JOIN ... USING / NATURAL JOIN coalesce away, so an
         // unqualified reference to a shared column (e.g. `GROUP BY dept_id`)
@@ -107004,11 +107105,13 @@ impl Connection {
         if let Some(ref limit_clause) = select.limit {
             self.apply_limit_clause(&mut result, limit_clause, None)?;
         }
-        if early_window.is_none() {
-            apply_resolved_expression_limit(&mut result, output_window);
-        }
+        let offset_left = if early_window.is_none() {
+            apply_resolved_expression_limit(&mut result, output_window)
+        } else {
+            offset_groups_left
+        };
 
-        Ok(result)
+        Ok((result, offset_left))
     }
 
     /// Return the representative row index and the tracked aggregate's value.
@@ -112860,19 +112963,21 @@ impl Connection {
 
     /// Execute a GROUP BY aggregate SELECT via post-execution processing:
     /// scan all rows, group by key columns, compute aggregates per group.
-    #[allow(clippy::too_many_lines)]
     /// `output_window` is the statement's resolved LIMIT/OFFSET when the
     /// caller leaves it to this executor (its `select` then has no LIMIT).
     /// bd-7td98: where stock emits groups without a final sorter (no ORDER BY,
     /// or one that names the GROUP BY terms), an OFFSET-skipped group's result
     /// columns are never computed and no group past the LIMIT is, as stock's
-    /// codeOffset runs before them.
+    /// codeOffset runs before them. Returns the rows and the part of the
+    /// window's OFFSET that fewer groups than it left unused (a UNION ALL
+    /// compound hands it to its next arm).
+    #[allow(clippy::too_many_lines)]
     async fn execute_group_by_select(
         &self,
         select: &SelectStatement,
         params: Option<&[SqliteValue]>,
         output_window: Option<ResolvedExpressionLimit>,
-    ) -> Result<Vec<Row>> {
+    ) -> Result<(Vec<Row>, usize)> {
         if !select.body.compounds.is_empty() {
             return Err(FrankenError::NotImplemented(
                 "compound SELECT is not supported with GROUP BY in this connection path".to_owned(),
@@ -112901,8 +113006,8 @@ impl Connection {
                 }
             };
             if let Some(mut result) = memo_result {
-                apply_resolved_expression_limit(&mut result, output_window);
-                return Ok(result);
+                let offset_left = apply_resolved_expression_limit(&mut result, output_window);
+                return Ok((result, offset_left));
             }
         }
 
@@ -113291,8 +113396,8 @@ impl Connection {
                 group_by_exprs,
                 result_descriptors,
             });
-            apply_resolved_expression_limit(&mut result, output_window);
-            return Ok(result);
+            let offset_left = apply_resolved_expression_limit(&mut result, output_window);
+            return Ok((result, offset_left));
         }
 
         let projection_plan = build_group_by_projection_scan_plan(
@@ -113486,15 +113591,17 @@ impl Connection {
             if hot_path_profile_enabled() {
                 FSQLITE_GROUP_BY_STREAMING_FAST_PATH_HITS.fetch_add(1, AtomicOrdering::Relaxed);
             }
-            if let Some(mut result) = self.try_execute_simple_streaming_group_by_mem_scan(
-                table_schema.root_page,
-                projection_source_indices.as_deref(),
-                hidden_rowid_projection.is_some(),
-                &group_by_exprs,
-                simple_streaming_outputs,
-                &col_map,
-                streaming_window,
-            )? {
+            if let Some((mut result, mut offset_left)) = self
+                .try_execute_simple_streaming_group_by_mem_scan(
+                    table_schema.root_page,
+                    projection_source_indices.as_deref(),
+                    hidden_rowid_projection.is_some(),
+                    &group_by_exprs,
+                    simple_streaming_outputs,
+                    &col_map,
+                    streaming_window,
+                )?
+            {
                 if !select.order_by.is_empty() {
                     sort_rows_by_order_terms(
                         &mut result,
@@ -113508,9 +113615,9 @@ impl Connection {
                     self.apply_limit_clause(&mut result, limit_clause, None)?;
                 }
                 if streaming_window.is_none() {
-                    apply_resolved_expression_limit(&mut result, output_window);
+                    offset_left = apply_resolved_expression_limit(&mut result, output_window);
                 }
-                return Ok(result);
+                return Ok((result, offset_left));
             }
         }
 
@@ -113526,7 +113633,7 @@ impl Connection {
         let is_implicit_aggregation = group_by_exprs.is_empty();
 
         if let Some(simple_streaming_outputs) = simple_streaming_outputs {
-            let mut result = execute_simple_streaming_group_by_select(
+            let (mut result, mut offset_left) = execute_simple_streaming_group_by_select(
                 raw_rows,
                 &group_by_exprs,
                 &simple_streaming_outputs,
@@ -113546,9 +113653,9 @@ impl Connection {
                 self.apply_limit_clause(&mut result, limit_clause, None)?;
             }
             if streaming_window.is_none() {
-                apply_resolved_expression_limit(&mut result, output_window);
+                offset_left = apply_resolved_expression_limit(&mut result, output_window);
             }
-            return Ok(result);
+            return Ok((result, offset_left));
         }
 
         // Group rows by evaluating GROUP BY expressions for each row.
@@ -114272,11 +114379,13 @@ impl Connection {
         if let Some(ref limit_clause) = select.limit {
             self.apply_limit_clause(&mut result, limit_clause, None)?;
         }
-        if early_window.is_none() {
-            apply_resolved_expression_limit(&mut result, output_window);
-        }
+        let offset_left = if early_window.is_none() {
+            apply_resolved_expression_limit(&mut result, output_window)
+        } else {
+            offset_groups_left
+        };
 
-        Ok(result)
+        Ok((result, offset_left))
     }
 
     fn try_execute_rowid_bucket_sum_group_by_mem_scan(
@@ -114344,7 +114453,7 @@ impl Connection {
         outputs: &[SimpleStreamingGroupByOutput],
         col_map: &[(String, String, bool)],
         window: Option<StreamingGroupWindow>,
-    ) -> Result<Option<Vec<Row>>> {
+    ) -> Result<Option<(Vec<Row>, usize)>> {
         if !self.memdb_rows_loaded.get()
             || !self.memdb_storage_count_shortcuts_safe.get()
             || self.should_bypass_in_memory_temp_fast_path()
@@ -115662,7 +115771,7 @@ impl Connection {
             || select_has_unsupported_correlated_scalar_subquery(&gb_select, self)
             || select_has_in_subquery_operand_requiring_semantic_fallback(&gb_select, self)
             || select_has_correlated_in_subquery(&gb_select, self);
-        let grouped_rows = if join_like_phase_one {
+        let (grouped_rows, _) = if join_like_phase_one {
             self.execute_group_by_join_select(cx, &gb_select, params, None)
                 .await?
         } else {
@@ -116323,13 +116432,15 @@ impl Connection {
     /// caller leaves it to this executor. bd-7td98: without an outer ORDER BY
     /// or DISTINCT, stock emits the rows in window order and skips the OFFSET
     /// rows before their result columns, and computes none past the LIMIT.
+    /// Returns the rows and the OFFSET left over, as
+    /// [`Self::execute_group_by_select`] does.
     #[allow(clippy::too_many_lines)]
     async fn execute_window_select(
         &self,
         select: &SelectStatement,
         params: Option<&[SqliteValue]>,
         output_window: Option<ResolvedExpressionLimit>,
-    ) -> Result<Vec<Row>> {
+    ) -> Result<(Vec<Row>, usize)> {
         let SelectCore::Select {
             columns,
             from,
@@ -117545,6 +117656,11 @@ impl Connection {
             };
             start..end
         });
+        let early_offset_left = early_window.map_or(0, |window| {
+            usize::try_from(window.offset.max(0))
+                .unwrap_or(usize::MAX)
+                .saturating_sub(output_order.len())
+        });
         let mut result = Vec::with_capacity(total_rows);
         let mut result_raw_indices: Vec<usize> = Vec::with_capacity(total_rows);
         for &ri in &output_order[window_rows] {
@@ -117694,11 +117810,39 @@ impl Connection {
         if let Some(ref limit_clause) = select.limit {
             self.apply_limit_clause(&mut result, limit_clause, None)?;
         }
-        if early_window.is_none() {
-            apply_resolved_expression_limit(&mut result, output_window);
-        }
+        let offset_left = if early_window.is_none() {
+            apply_resolved_expression_limit(&mut result, output_window)
+        } else {
+            early_offset_left
+        };
 
-        Ok(result)
+        Ok((result, offset_left))
+    }
+
+    /// bd-7td98: the OFFSET a UNION ALL compound asked the arm it is running
+    /// to skip itself (`compound_arm_offset_request`), when `select` is that
+    /// arm: the statement dispatched at the request's depth, with no OFFSET of
+    /// its own. `None` for any other statement, which leaves the request.
+    fn take_compound_arm_offset_request(&self, select: &SelectStatement) -> Option<usize> {
+        let request = self.compound_arm_offset_request.get()?;
+        if request.depth != self.statement_exec_depth.get()
+            || select
+                .limit
+                .as_ref()
+                .is_some_and(|clause| clause.offset.is_some())
+        {
+            return None;
+        }
+        self.compound_arm_offset_request.set(None);
+        Some(request.offset)
+    }
+
+    /// bd-7td98: record, for its compound, the OFFSET left over by an arm
+    /// whose dispatch took the compound's request (`arm_offset`).
+    fn record_compound_arm_offset_left(&self, arm_offset: Option<usize>, offset_left: usize) {
+        if arm_offset.is_some() {
+            self.compound_arm_offset_left.set(Some(offset_left));
+        }
     }
 
     /// Execute a supported arm once and retain the OFFSET counter that its
@@ -117938,10 +118082,27 @@ impl Connection {
             order_by: Vec::new(),
             limit: arm_limit,
         };
-        let mut arm_rows = self
+        // bd-7td98: an arm the grouped or window executor runs skips the
+        // remaining OFFSET there, before its rows' result columns, and records
+        // how much of it is left (see `CompoundArmOffsetRequest`). Any other
+        // route leaves the request untaken and returns the OFFSET rows, which
+        // are dropped below. The enclosing request and record come back after
+        // the arm, so a compound nested in an arm never loses its outer one's.
+        let request = (*remaining_offset > 0).then(|| CompoundArmOffsetRequest {
+            depth: self.statement_exec_depth.get().saturating_add(1),
+            offset: *remaining_offset,
+        });
+        let saved_request = self.compound_arm_offset_request.replace(request);
+        let saved_offset_left = self.compound_arm_offset_left.replace(None);
+        let arm_result = self
             .execute_statement(&Statement::Select(arm_select), params)
-            .await?;
-        if *remaining_offset > 0 {
+            .await;
+        self.compound_arm_offset_request.set(saved_request);
+        let arm_offset_left = self.compound_arm_offset_left.replace(saved_offset_left);
+        let mut arm_rows = arm_result?;
+        if let Some(offset_left) = arm_offset_left {
+            *remaining_offset = offset_left;
+        } else if *remaining_offset > 0 {
             if arm_rows.len() <= *remaining_offset {
                 *remaining_offset -= arm_rows.len();
                 return Ok(());
@@ -160102,8 +160263,9 @@ impl<'a> SimpleStreamingGroupBy<'a> {
     }
 
     /// `window`: bd-7td98, the OFFSET groups are skipped and nothing past the
-    /// LIMIT is finalized, in key order or reversed.
-    fn finish(self, window: Option<StreamingGroupWindow>) -> Result<Vec<Row>> {
+    /// LIMIT is finalized, in key order or reversed. Returns the rows and the
+    /// part of the OFFSET that fewer groups than it left unused.
+    fn finish(self, window: Option<StreamingGroupWindow>) -> Result<(Vec<Row>, usize)> {
         let Self {
             mut groups,
             group_by_exprs,
@@ -160140,6 +160302,7 @@ impl<'a> SimpleStreamingGroupBy<'a> {
         if window.reversed {
             groups.reverse();
         }
+        let offset_left = window.offset.saturating_sub(groups.len());
         let mut groups = groups.into_iter();
         // bd-7td98: an OFFSET group still finalizes its aggregates, as stock's
         // finalizeAggFunctions runs before codeOffset (its sum() overflow fails
@@ -160147,14 +160310,15 @@ impl<'a> SimpleStreamingGroupBy<'a> {
         for (_, state) in groups.by_ref().take(window.offset) {
             finalize_simple_streaming_group_by_aggregates(&state, outputs)?;
         }
-        groups
+        let rows = groups
             .take(window.limit)
             .map(|(_, state)| {
                 Ok(Row {
                     values: finalize_simple_streaming_group_by_row(&state, outputs, col_map)?,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        Ok((rows, offset_left))
     }
 }
 
@@ -160187,7 +160351,7 @@ fn execute_simple_streaming_group_by_rows<I>(
     outputs: &[SimpleStreamingGroupByOutput],
     col_map: &[(String, String, bool)],
     window: Option<StreamingGroupWindow>,
-) -> Result<Vec<Row>>
+) -> Result<(Vec<Row>, usize)>
 where
     I: IntoIterator<Item = Vec<SqliteValue>>,
 {
@@ -160204,7 +160368,7 @@ fn execute_simple_streaming_group_by_select(
     outputs: &[SimpleStreamingGroupByOutput],
     col_map: &[(String, String, bool)],
     window: Option<StreamingGroupWindow>,
-) -> Result<Vec<Row>> {
+) -> Result<(Vec<Row>, usize)> {
     execute_simple_streaming_group_by_rows(
         raw_rows.into_iter().map(|row| row.values),
         group_by_exprs,
@@ -351070,7 +351234,7 @@ mod join_projection_prune_tests {
                     };
                     conn.join_materialization_profile.replace(Default::default());
                     let cx = conn.op_cx().unwrap();
-                    let fallback = conn
+                    let (fallback, _) = conn
                         .execute_group_by_join_select(&cx, &select, None, None)
                         .await
                         .unwrap();

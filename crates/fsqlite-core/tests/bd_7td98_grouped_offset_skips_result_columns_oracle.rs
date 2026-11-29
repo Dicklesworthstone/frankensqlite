@@ -22,10 +22,18 @@
 //! computed. `compiled_grouped_offsets_like_stock` checks the grouped
 //! shapes the VDBE compiles, under `fsqlite.parity_cert_strict` ON.
 //!
-//! Not covered, still diverging: a grouped UNION ALL arm under a compound
-//! OFFSET (`SELECT abs(x) FROM e GROUP BY x UNION ALL SELECT 99 LIMIT 1
-//! OFFSET 2`, stock [[3]]) runs with LIMIT + OFFSET and no OFFSET of its own,
-//! because the compound needs the arm's consumed OFFSET to carry it on.
+//! `compound_arms_skip_the_shared_offset_like_stock`: the arms of an
+//! unordered UNION ALL share the compound's one OFFSET counter in stock, so a
+//! grouped or windowed arm skips the OFFSET groups or rows it reaches before
+//! their result columns and leaves the rest of the OFFSET to the next arm
+//! (`SELECT abs(x) FROM e GROUP BY x UNION ALL SELECT 99 LIMIT 1 OFFSET 2`,
+//! stock [[3]]; with OFFSET 3, [[99]]). Such an arm ran with LIMIT + OFFSET
+//! and no OFFSET of its own, and the compound dropped the OFFSET rows after
+//! their result columns: "integer overflow". Negative cases, where stock
+//! fails too: the row at the OFFSET is computed (also in a later arm the
+//! OFFSET does not reach), a skipped group still computes its aggregates, and
+//! UNION, a DISTINCT arm, the compound's ORDER BY or a HAVING that names the
+//! failing alias compute every row. A group HAVING drops consumes no OFFSET.
 
 use fsqlite_core::connection::Connection;
 use fsqlite_types::value::SqliteValue;
@@ -169,6 +177,61 @@ const COMPILED_CASES: &[&str] = &[
     "SELECT x, sum(x) FROM e GROUP BY x LIMIT -1 OFFSET 1",
 ];
 
+/// Grouped and windowed UNION ALL arms under the compound's OFFSET (strict
+/// mode refuses the executors they run in, as for `EXECUTOR_CASES`).
+const COMPOUND_ARM_CASES: &[&str] = &[
+    // The arm skips the OFFSET groups before their result columns.
+    "SELECT abs(x) FROM e GROUP BY x UNION ALL SELECT 99 LIMIT 1 OFFSET 2",
+    "SELECT abs(x) FROM e GROUP BY x UNION ALL SELECT 99 LIMIT 2 OFFSET 2",
+    "SELECT abs(x) FROM e GROUP BY x UNION ALL SELECT 99 LIMIT -1 OFFSET 2",
+    "SELECT abs(x) FROM e GROUP BY x UNION ALL SELECT 99 LIMIT 1 OFFSET 1",
+    "SELECT abs(x), count(*) FROM e GROUP BY x UNION ALL SELECT 99, 0 LIMIT 1 OFFSET 2",
+    "SELECT abs(sum(x)) FROM e GROUP BY x UNION ALL SELECT 99 LIMIT 1 OFFSET 2",
+    "SELECT abs(x) FROM e GROUP BY x HAVING count(*) > 0 UNION ALL SELECT 99 LIMIT 1 OFFSET 2",
+    // The OFFSET the arm's groups did not use carries on to the next arms.
+    "SELECT abs(x) FROM e GROUP BY x UNION ALL SELECT 99 LIMIT 1 OFFSET 3",
+    "SELECT abs(x) FROM e GROUP BY x UNION ALL SELECT 98 UNION ALL SELECT 99 LIMIT 1 OFFSET 4",
+    "SELECT abs(x) FROM e GROUP BY x UNION ALL SELECT 99 LIMIT 1 OFFSET 4",
+    "SELECT abs(x) FROM e GROUP BY x UNION ALL SELECT abs(x) FROM e GROUP BY x LIMIT 1 OFFSET 5",
+    "SELECT abs(x) FROM e GROUP BY x UNION ALL SELECT abs(x) FROM e GROUP BY x LIMIT 1 OFFSET 4",
+    // A group HAVING drops consumes no OFFSET.
+    "SELECT abs(x) FROM e GROUP BY x HAVING x > -5 UNION ALL SELECT 99 LIMIT 1 OFFSET 2",
+    "SELECT abs(x) FROM e GROUP BY x HAVING x > -5 UNION ALL SELECT 99 LIMIT 2 OFFSET 1",
+    // A grouped arm after other arms gets the OFFSET they left.
+    "SELECT 99 UNION ALL SELECT abs(x) FROM e GROUP BY x LIMIT 1 OFFSET 3",
+    "SELECT 99 UNION ALL SELECT abs(x) FROM e GROUP BY x LIMIT 1 OFFSET 2",
+    "SELECT 98 UNION ALL SELECT abs(x) FROM e GROUP BY x UNION ALL SELECT 99 LIMIT 2 OFFSET 3",
+    "SELECT count(*) FROM e UNION ALL SELECT abs(x) FROM e GROUP BY x LIMIT 1 OFFSET 3",
+    "SELECT b FROM u UNION ALL SELECT abs(x) FROM e GROUP BY x LIMIT 2 OFFSET 5",
+    // After a join.
+    "SELECT abs(e.x) FROM e JOIN u ON u.b = e.x GROUP BY e.x UNION ALL SELECT 99 LIMIT 1 OFFSET 2",
+    "SELECT abs(e.x) FROM e JOIN u ON u.b = e.x GROUP BY e.x UNION ALL SELECT 99 LIMIT 1 OFFSET 3",
+    // Window arms: rows in window order.
+    "SELECT abs(x), row_number() OVER () FROM e UNION ALL SELECT 99, 0 LIMIT 1 OFFSET 2",
+    "SELECT abs(x), row_number() OVER (ORDER BY x) FROM e UNION ALL SELECT 99, 0 LIMIT 1 OFFSET 1",
+    "SELECT abs(x), row_number() OVER () FROM e UNION ALL SELECT 99, 0 LIMIT 1 OFFSET 3",
+    "SELECT abs(x), count(*) OVER () FROM e UNION ALL SELECT 99, 0 LIMIT 2 OFFSET 2",
+    "SELECT 7, 7 UNION ALL SELECT abs(x), row_number() OVER () FROM e LIMIT 1 OFFSET 3",
+    // Nothing past the LIMIT: the third group is malformed JSON.
+    "SELECT json(t) FROM j GROUP BY t UNION ALL SELECT 99 LIMIT 2",
+    "SELECT json(t) FROM j GROUP BY t UNION ALL SELECT 99 LIMIT 1 OFFSET 1",
+    // Negative: the row at the OFFSET fails, as in stock.
+    "SELECT abs(x) FROM e GROUP BY x UNION ALL SELECT 99 LIMIT 1 OFFSET 0",
+    "SELECT json(t) FROM j GROUP BY t UNION ALL SELECT 99 LIMIT 1 OFFSET 2",
+    "SELECT abs(x), row_number() OVER () FROM e UNION ALL SELECT 99, 0 LIMIT 1 OFFSET 1",
+    "SELECT 99 UNION ALL SELECT abs(x) FROM e GROUP BY x LIMIT 1 OFFSET 1",
+    // Negative: a skipped group still computes its aggregates.
+    "SELECT abs(x), sum(abs(x)) FROM e GROUP BY x UNION ALL SELECT 99, 0 LIMIT 1 OFFSET 2",
+    "SELECT abs(x), sum(y) FROM so GROUP BY x UNION ALL SELECT 99, 0 LIMIT 1 OFFSET 1",
+    "SELECT x, sum(y) FROM so GROUP BY x UNION ALL SELECT 99, 0 LIMIT 1 OFFSET 1",
+    // Negative: UNION, a DISTINCT arm, the compound's ORDER BY, and a HAVING
+    // that names the failing alias compute every row, as in stock.
+    "SELECT abs(x) FROM e GROUP BY x UNION SELECT 99 LIMIT 1 OFFSET 2",
+    "SELECT DISTINCT abs(x) FROM e GROUP BY x UNION ALL SELECT 99 LIMIT 1 OFFSET 2",
+    "SELECT abs(x) FROM e GROUP BY x UNION ALL SELECT 99 ORDER BY 1 LIMIT 1 OFFSET 2",
+    "SELECT abs(x) AS a FROM e GROUP BY x HAVING a > 0 UNION ALL SELECT 99 LIMIT 1 OFFSET 2",
+];
+
 async fn divergences(cases: &[&str], strict: bool) -> Vec<String> {
     let mut diffs = Vec::new();
     for file_backed in [false, true] {
@@ -214,6 +277,19 @@ async fn divergences(cases: &[&str], strict: bool) -> Vec<String> {
 fn skipped_rows_never_compute_their_results_like_stock() {
     asupersync::test_utils::run_test(|| async {
         let diffs = divergences(EXECUTOR_CASES, false).await;
+        assert!(
+            diffs.is_empty(),
+            "{} divergence(s):\n{}",
+            diffs.len(),
+            diffs.join("\n")
+        );
+    });
+}
+
+#[test]
+fn compound_arms_skip_the_shared_offset_like_stock() {
+    asupersync::test_utils::run_test(|| async {
+        let diffs = divergences(COMPOUND_ARM_CASES, false).await;
         assert!(
             diffs.is_empty(),
             "{} divergence(s):\n{}",
