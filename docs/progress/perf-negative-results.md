@@ -94,6 +94,42 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-11-29 - LANDED (robustness, not a perf lever; owner decision 2026-11-29, option A; admitted under the time-void policy, owner 2026-11-28): every IoUringFile write takes the Unix pwrite path, and the ring serves reads only (bd-2sf0f, 54f41cf61)
+
+- What: crates/fsqlite-vfs/src/uring.rs only. The four write data paths forward to the wrapped UnixFile (pwrite on
+  the caller's thread, then the caller's own sync). The ring's write side is removed: enqueue_write, the Write
+  request kind, the tracked write-completion source, the late-write report, the write disable reasons, the write
+  test hooks and writes_inline. Reads keep the ring and the landed 5 s read deadline (191830de6). 20fa52bc6 had
+  already moved WAL-flagged files to pwrite; this moves main-database writes (checkpoint backfill, the page-1 header),
+  rollback journals and every other file.
+- Why: a ring write the kernel never answers can be neither waited out nor retried. A retry, or any later writer of
+  the range in any process, races its late landing (the 2026-11-19 capture was a stuck IORING_OP_WRITE).
+- Correctness, on 5548bd4ed (rch ovh-a, scratchpad cr17/jg1.log, cr17/jg2.log):
+  - K-W1/K-W2 are RED on main (5 passed, 2 failed; answered at 8.002 s and 8.001 s) and green on A;
+  - vfs lib 548/0 with 2 ignored; the keepers 6/6 x3; clippy -D warnings on fsqlite-vfs all targets rc 0;
+  - crash and fault keepers green: wal 5/0 + 7/0, core qyekq 1/0, e2e 10 + 2 + 4 + 5 + 9;
+  - core lib io_uring tests 7/0, the 14-target core battery rc 0, gh534 fault-injection 12/0.
+  - Tests: 4 ring-write tests (20 assert macros) were deleted with the code they test. bd-0oa1b's conformal keeper
+    now runs on reads.
+- Exact Ir, stock 3.54.1 live. Arms from one rch job on hz4 (M = a6e1a685c, sha a9510a1d; C = M + the patch, sha
+  df05e4b3); thinkstation1, governor performance (scratchpad cr17/local_a.log). Per unit, C/M:
+  - io_uring allowed (perf stat instructions:u, medians of 7): ins_full 0.99733 (x12.77 stock), ins_normal 0.99865
+    (x12.66), txn10 0.99648 (x4.78), point 1.00262 (x3.97);
+  - io_uring refused (callgrind): ins_full 1.00010 (x8.49), ins_normal 1.00358 (x8.37), txn10 0.99840 (x4.10),
+    point 1.00160 (x3.91). The refused configuration does not run the changed code; this is its run-to-run spread.
+  - Every row is inside the posted kill line, 1.005. There is no gain line.
+  - Time cells: VOID (judge A/A fails; bd-j0jc0/bd-gvews).
+- strace -f -c, io_uring allowed (r16's arms on 325462ee2, the same uring.rs change):
+  - point_400: io_uring_enter 20 -> 8, pwrite64 6 -> 14;
+  - ins_full_400: io_uring_enter 812 -> 804, pwrite64 804 -> 811.
+  The ~800 enters left per 400 commits are -wal-cert reads (bd-36hu8 R1's target).
+- bd-28z4i.1 (the io_uring VFS epic) is narrowed to reads by this decision.
+- Retry condition (ring writes): only with a kernel answer for an unanswered write that this ledger can cite. Either a
+  captured stuck write that IORING_OP_ASYNC_CANCEL provably reclaims, or a write path whose handle refuses every later
+  write, sync and unlock until the CQE arrives (option B of the bd-2sf0f design, 2026-11-28), with its own keeper.
+  Ring writes are not a perf lever either: with io_uring allowed, the write rows above held or fell in user
+  instructions under pwrite (C/M 0.996-1.003).
+
 ## 2026-11-29 - WIN (landed as f304f0881; inside its prediction band, past its gain kill line: trig_cte_20000 -34.68M Ir, x8.55 -> x8.40 stock 3.54.1; time cells VOID (judge A/A fails; bd-j0jc0/bd-gvews), not needed for the verdict): a trigger WHEN guard is bound once per binding shape, and each firing writes only its own OLD/NEW values into it (bd-fpr5g, trig lane rounds 11-13, lever W2)
 
 - Target: after W1 (2408be7c5), `trigger_when_matches` still cost 85.5M inclusive on trig_cte_20000 (20,000
