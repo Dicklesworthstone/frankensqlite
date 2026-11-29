@@ -94,6 +94,49 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-11-29 - WIN (landed as bb77b9e31; inside its prediction band, past its gain kill line: trig_srcw_20000 -313.12M Ir (-13.13%), x8.19 -> x7.12 stock 3.54.1; time cells VOID (judge A/A fails; bd-j0jc0/bd-gvews), not needed for the verdict): a trigger body UPDATE or DELETE whose WHERE has a FALSE or NULL conjunct over OLD/NEW alone runs no program for that firing (bd-fpr5g, trig lane rounds 11-13, lever W3)
+
+- Target: trig_srcw_20000's third body statement, `UPDATE src SET w = w + 1 WHERE i = NEW.id + 1 AND
+  NEW.n % 100 = 0`, changes a row on 1 firing in 100, but its compiled program ran on every firing (setup, a
+  rowid seek, then the FALSE conjunct): about 21k Ir a firing, against about 1.7k for stock's whole
+  statement. Stock codes a WHERE term that reads no table once, ahead of its loop, in WHERE order (where.c).
+- Change (`crates/fsqlite-core/src/connection.rs`):
+  - when lever 3a binds a body template (a plain UPDATE or DELETE that does not target a view), its WHERE's AND
+    conjuncts are taken in order. A conjunct W2's refill can fill from the template's ?N parameters, and that
+    the synchronous twin evaluates, is a guard. A conjunct that cannot raise (columns, ?N, literals, the
+    twin's operators) is passed over. Any other conjunct ends the collection.
+  - Per firing, the guards are refilled and evaluated in order. At the first FALSE or NULL guard whose
+    earlier guards were TRUE, changes() is set to 0 and no program runs. A TRUE result, a decline, an error or
+    a refill miss runs the program.
+  - The guards are armed only after one clean program run, so a body statement whose program fails before
+    reading a row stays refused on every firing.
+  - Keeper: `bd_fpr5g_trigger_body_cache_under_cte::trigger_body_where_terms_over_old_and_new_alone_match_stock`
+    (stock 3.54.1, :memory: and a file). Mutants a-f (guard inverted, OR split, changes() not reset, a
+    decline taken as FALSE, no stop at a raising term, no arming) are each red. Mutant e first stayed
+    green, which is why case e4 was added: a raising term that reads NEW and raises on one firing only.
+- Prediction (bead, round 11, before any code): trig_srcw_20000 -200M to -330M; every other row within
+  +-0.1%.
+- Kill lines: trig_srcw gaining under 100M; any other row above +0.2% Ir (allocator split where
+  malloc-internal); a replicated judge v2b time LOSE above 1% once the judge A/A passes; any answer that
+  differs from stock.
+- Result (arms t13ag, vmi1227854, one job at 5548bd4ed + W2: L 21744dbe30128544, W a9ba6d1040066aae;
+  callgrind, 2 reps, minimum; stock 3.54.1 live; every answer equal):
+  - trig_srcw_20000 2,384.58M -> 2,071.46M (-313.12M, x8.19 -> x7.12);
+  - the other 12 rows: trig_src_20000 +0.142%, trig_cte_20000 +0.075%, trig_src_9999 +0.070%, the rest
+    within +-0.05%. All are under the +0.2% line, so none needed the allocator split. The +0.1% band of the
+    prediction was missed on trig_src_20000, inside the kill line.
+  - Time: VOID (judge A/A fails; bd-j0jc0/bd-gvews). No judge was run.
+- Gate (round 13): t13kb (hz2) and t13mb (hz4). The keeper file was 14/0 on W2 and on W3. The 35 fsqlite-core
+  trigger binaries were green. fsqlite-core lib 4251/0. The 8 fsqlite-e2e trigger binaries were 44/0. clippy
+  diagnostic sets were equal to W2's.
+- Two infra losses before these arms: t13aa on vmi1227854 lost its W arm to a vanished nix rmeta (KNOWN
+  01:40Z pattern), and the hz4 attempt was killed by its disk monitor. Both are in coord/rch_kills.txt.
+- Evidence: scratchpad trig13/ir_w3.json, ir_w3.out, cg_w3/; frankensqlite-trig12g/.rch/t13kb, t13mb
+  (gate.out); frankensqlite-trig1ab/.rch/t13ag/arms.out; bd-fpr5g comments of rounds 11-13.
+- Retry: none for this lever. A body UPDATE or DELETE whose OLD/NEW conjunct sits behind a function or
+  subquery term keeps running its program (the collection stops there, by design). Widen it only with a
+  stock check of constant-term order for that term class.
+
 ## 2026-11-29 - WIN on its gain line, MISS on its target (landed as 1a5c02c3d; base -1.20M Ir, x3.40 -> x2.64 stock 3.54.1; the bead's +0.5%-of-pre-b4bcb0645 target is missed by +1.7%): the open after a last close writes no zeros into a fresh -shm found empty under its won first-attach claim (bd-ot56g)
 
 - Target: the per-process open regression from b4bcb0645 (bd-rjezr). The last close removes -wal and -shm, so the
