@@ -92,6 +92,18 @@ fn wait_for(path: &Path, limit: Duration) -> bool {
     true
 }
 
+/// Write a file the other process reads as soon as `wait_for` sees it: write
+/// it under a temporary name and rename it into place, so it never exists
+/// empty or partly written. `std::fs::write` creates the file before it
+/// writes the bytes, and a reader polling for existence can read between the
+/// two (bd-1exg8: an empty `waiting-result`).
+fn write_complete(path: &Path, contents: impl AsRef<[u8]>) {
+    let mut partial = path.as_os_str().to_owned();
+    partial.push(".partial");
+    std::fs::write(&partial, contents).expect("write the partial file");
+    std::fs::rename(&partial, path).expect("rename the complete file into place");
+}
+
 /// What the stock child does before its checkpoint.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Script {
@@ -1097,11 +1109,26 @@ mod peer_first_admission {
         ))
     }
 
+    /// `/proc/locks` is listed a page at a time, and each page restarts its
+    /// walk at an index into the kernel's lock list. A list that other
+    /// processes change between two pages can skip an entry, so one listing
+    /// can miss a lock that is held throughout (bd-1exg8: 4 and 31 of 3000
+    /// listings missed a held lock while three processes churned locks, 0
+    /// of 3000 without the churn). A lock counts as absent only when this
+    /// many consecutive listings all miss it.
+    const LOCK_LISTINGS: usize = 3;
+
+    /// Whether any of [`LOCK_LISTINGS`] consecutive listings shows a lock on
+    /// `db` or its `-shm` that `held` matches.
+    fn held_in_any_listing(db: &Path, held: impl Fn(&str) -> bool) -> bool {
+        (0..LOCK_LISTINGS).any(|_| file_locks_held(db).split(',').any(&held))
+    }
+
     /// Only the waiting child has fsqlite/OFD reader locks in this shape;
     /// the parent is stock and takes POSIX locks. Bytes 123..=127 are the
     /// stock-visible WAL reader marks. DMS at byte 128 is not a read mark.
     fn has_fsqlite_reader_mark(db: &Path) -> bool {
-        file_locks_held(db).split(',').any(|lock| {
+        held_in_any_listing(db, |lock| {
             let Some(range) = lock.strip_prefix("shm:OFDLCK:READ:-1:") else {
                 return false;
             };
@@ -1126,7 +1153,7 @@ mod peer_first_admission {
     /// (bytes 120..=122). As above, only the waiting child takes OFD locks
     /// at this point of the shape.
     fn has_fsqlite_write_side_lock(db: &Path) -> bool {
-        file_locks_held(db).split(',').any(|lock| {
+        held_in_any_listing(db, |lock| {
             let fields: Vec<&str> = lock.splitn(5, ':').collect();
             let [file, "OFDLCK", _, _, range] = fields[..] else {
                 return false;
@@ -1182,11 +1209,11 @@ mod peer_first_admission {
                 let commit = conn.execute("COMMIT").await;
                 let replays =
                     fsqlite_core::connection::txn_replay_counts().attempts - replays_before;
-                std::fs::write(
-                    dir.join("waiting-result"),
+                // The parent reads this the moment it exists.
+                write_complete(
+                    &dir.join("waiting-result"),
                     format!("{commit:?} replay_attempts={replays}"),
-                )
-                .expect("commit result");
+                );
             } else {
                 assert_eq!(role, "peer");
                 conn.execute("INSERT INTO s(v) VALUES ('peer')")
