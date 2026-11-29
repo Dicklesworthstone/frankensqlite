@@ -94,6 +94,34 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-11-29 - WIN on its gain line, MISS on its target (landed as 1a5c02c3d; base -1.20M Ir, x3.40 -> x2.64 stock 3.54.1; the bead's +0.5%-of-pre-b4bcb0645 target is missed by +1.7%): the open after a last close writes no zeros into a fresh -shm found empty under its won first-attach claim (bd-ot56g)
+
+- Target: the per-process open regression from b4bcb0645 (bd-rjezr). The last close removes -wal and -shm, so the
+  next open recovers the WAL index into a new -shm. Rows: whole-run open + SELECT 1 ("base") and count_star.
+- Touched:
+  - crates/fsqlite-vfs/src/{unix,traits,uring}.rs: a won first-attach EXCLUSIVE DMS try records whether the -shm had
+    zero length; VfsFile::take_first_attach_shm_was_empty answers once, only while the claim is held.
+  - crates/fsqlite-core/src/connection.rs: an open that finds no -shm requests the try, and downgrades after
+    refresh_published_snapshot.
+  - crates/fsqlite-core/src/wal_adapter.rs: recover_native_index skips the region loop when the WAL is empty.
+  - crates/fsqlite-wal/src/wal_index.rs: install_shared_wal_index_region_into_zeroed stores nonzero words only.
+  - crates/fsqlite-pager/src/pager.rs: the WalIndexShmSource accessor.
+- Evidence: arms from one rch job on hz2 (L 1eba1878, M d3dbbfee = d67f292ab, X 622ad5d8 = d67f292ab minus
+  b4bcb0645's code); thinkstation1, callgrind with io_uring refused and perf stat with io_uring allowed; stock 3.54.1
+  live. Scratchpad cr17/local_ot.log and cr17/local_ot2.log.
+  - base: L - M -1,200,545 Ir (-22.4%; the prediction was -1.21M +- 0.06M, the gain kill -1.0M). L/X 1.0166 refused,
+    1.0196 allowed.
+  - count_star: L - M -1,200,517. L/X 1.0094 refused, 1.0008 allowed.
+  - rowid_lookups_200k L/M 0.99943; scan_filter_agg L/M 0.99907.
+  - Per-unit write rows, L/M: 0.998-1.0002 on perf stat (median of 5); 0.995-1.0015 on callgrind (median of 3).
+- The MISS: about 68k Ir per process of fresh-file work remains against X, with no hot spot (self-cost diff,
+  cr17/cgself.py): the WAL's creation (~25k inclusive), the rest of the fresh recovery (~30k), and the close-time
+  removal (~24k). bd-ot56g stays open for that residual.
+- Retry condition (for the residual, not this lever): a profile of the fresh open/close pair in which one function
+  holds at least 20k of the 68k. Candidates are a precomputed empty-WAL index header that skips the rest of the
+  recovery, or a cheaper close-time completeness check. Do not retry "write only nonzero words" itself: it is landed.
+- Time cells: VOID (judge A/A fails; bd-j0jc0/bd-gvews).
+
 ## 2026-11-29 - LANDED (correctness, 1dde1687c with 253ccb2cb and eef9b923b; exact Ir, stock 3.54.1 live): a grouped or windowed UNION ALL arm skips the compound's OFFSET rows before their result columns (bd-7td98 residual; with bd-cogtm and bd-8gd1n in the same tree; SQL lane round 23, YellowLynx)
 
 - Rows: the bead's GROUP BY rows (group_by_1000_groups, gb_a_sum_c, gb_a_mod10, gb_id_mod100k, gb_id), the window
