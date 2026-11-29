@@ -206000,6 +206000,46 @@ mod tests {
             let _ = conn.query("PRAGMA wal_checkpoint(TRUNCATE);").await;
             let rows = conn.query("SELECT count(*) FROM t;").await.expect("scan");
             assert_eq!(rows.len(), 1);
+
+            // bd-36hu8: since bd-2sf0f option A every write takes the Unix
+            // pwrite path, and a read of cached pages is served inline
+            // (`read_hot_inline`), so the workload above need not reach the
+            // ring at all. Its samples came from the per-commit -wal-cert
+            // read that ends at the end of the file, which bd-36hu8 serves
+            // inline as well. So the receipt also reads a database whose
+            // pages are not in the page cache: written and closed by C
+            // SQLite, evicted with POSIX_FADV_DONTNEED, then read through a
+            // default open, which must send those reads to the ring.
+            let cold_path = dir.path().join("uring-engagement-cold.db");
+            {
+                let seed = rusqlite::Connection::open(&cold_path).expect("seed open");
+                seed.execute_batch(
+                    "CREATE TABLE c(a INTEGER PRIMARY KEY, b TEXT);
+                     WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4000)
+                     INSERT INTO c(b) SELECT hex(zeroblob(125)) FROM n;",
+                )
+                .expect("seed rows");
+            }
+            {
+                let cold_file = std::fs::File::open(&cold_path).expect("cold file");
+                cold_file.sync_all().expect("cold file sync");
+                nix::fcntl::posix_fadvise(
+                    cold_file,
+                    0,
+                    0,
+                    nix::fcntl::PosixFadviseAdvice::POSIX_FADV_DONTNEED,
+                )
+                .expect("evict the cold database from the page cache");
+            }
+            let cold_db = cold_path.to_string_lossy().into_owned();
+            let cold = Connection::open(&cold_db)
+                .await
+                .expect("default open of the cold database");
+            let cold_rows = cold
+                .query("SELECT sum(length(b)) FROM c;")
+                .await
+                .expect("cold scan");
+            assert_eq!(cold_rows[0].values()[0], SqliteValue::Integer(1_000_000));
             let after = fsqlite_observability::io_uring_latency_snapshot();
 
             assert!(

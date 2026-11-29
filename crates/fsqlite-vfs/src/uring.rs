@@ -167,6 +167,46 @@ fn nowait_reads_unsupported(error: &io::Error) -> bool {
         Some(libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS)
     )
 }
+
+/// Read `buf` at `offset` with `read_nowait` (one `preadv2(RWF_NOWAIT)` per
+/// call) up to the end of the buffer or the end of the file: `Some(bytes
+/// read)`, the tail past the end of the file zero-filled as the ring path
+/// leaves it, or `None` when a byte of the range is not in the page cache.
+///
+/// A short transfer alone cannot tell the two apart: the kernel stops at the
+/// first uncached page as it stops at the end of the file. So the read goes on
+/// from where it stopped, as the ring path's own loop does. A `RWF_NOWAIT`
+/// read that transfers nothing is at the end of the file (an uncached page
+/// answers `EAGAIN`, never 0), and `EAGAIN` leaves the whole range to the
+/// ring. Any other error is returned for the caller to route (bd-36hu8: the
+/// 157-byte certificate read that ends at the file's 156th byte used to take
+/// two ring round trips per commit).
+fn read_nowait_to_end<R>(
+    mut read_nowait: R,
+    buf: &mut [u8],
+    offset: u64,
+) -> io::Result<Option<usize>>
+where
+    R: FnMut(&mut [u8], u64) -> io::Result<usize>,
+{
+    let mut total = 0_usize;
+    while total < buf.len() {
+        let off = u64::try_from(total)
+            .ok()
+            .and_then(|done| offset.checked_add(done))
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        match read_nowait(&mut buf[total..], off) {
+            Ok(0) => {
+                buf[total..].fill(0);
+                return Ok(Some(total));
+            }
+            Ok(read) => total += read,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Some(total))
+}
 #[cfg(all(test, feature = "linux-asupersync-uring"))]
 static FORCE_ASUPERSYNC_DRIVER_WAIT_FAIL: AtomicBool = AtomicBool::new(false);
 /// `IoUringRuntime::hold_cqes` bit: hold the CQEs of in-flight reads.
@@ -2061,18 +2101,19 @@ impl IoUringFile {
                 buf[total..].fill(0);
                 Ok(Some(total))
             }
-            HOT_READS_NOWAIT => match pread_nowait(file, buf, offset) {
-                Ok(read) if read == buf.len() => Ok(Some(read)),
-                // Partly cached, or the read reaches the end of the file: the
-                // ring read settles both.
-                Ok(_) => Ok(None),
-                Err(error) => {
-                    if nowait_reads_unsupported(&error) {
-                        self.hot_reads.store(HOT_READS_RING_ONLY, Ordering::Relaxed);
+            HOT_READS_NOWAIT => {
+                match read_nowait_to_end(|chunk, off| pread_nowait(file, chunk, off), buf, offset) {
+                    // Whole, or proven to end at the end of the file. A partly
+                    // cached range is `None`: the ring reads all of it.
+                    Ok(read) => Ok(read),
+                    Err(error) => {
+                        if nowait_reads_unsupported(&error) {
+                            self.hot_reads.store(HOT_READS_RING_ONLY, Ordering::Relaxed);
+                        }
+                        Ok(None)
                     }
-                    Ok(None)
                 }
-            },
+            }
             _ => Ok(None),
         }
     }
@@ -2961,16 +3002,31 @@ mod tests {
         file.hot_reads.store(HOT_READS_RING_ONLY, Ordering::Relaxed);
         assert_eq!(hot(PAGE), None, "a ring-only file reads nothing inline");
         // RWF_NOWAIT: a whole cached page inline (or nothing, where the
-        // filesystem cannot say), and never a short read past the end.
+        // filesystem cannot say). A cached read that runs past the end of the
+        // file is answered inline too, its tail zero-filled, once a second
+        // NOWAIT read proves the end of the file (bd-36hu8); through the
+        // whole read path it then sends nothing to the ring.
         file.hot_reads.store(HOT_READS_NOWAIT, Ordering::Relaxed);
         if let Some(page) = hot(0) {
             assert_eq!(page, expected(0));
+            assert_eq!(
+                hot(PAGE * 2),
+                Some(expected(PAGE * 2)),
+                "a cached read past the end of the file is read inline, its tail zero-filled"
+            );
+            let before = submitted();
+            assert_eq!(read(PAGE * 2), expected(PAGE * 2));
+            assert_eq!(
+                submitted(),
+                before,
+                "a cached read past the end of the file must not reach the ring"
+            );
+        } else if let Some(answer) = hot(PAGE * 2) {
+            // The filesystem could not answer page 0 inline (EAGAIN or
+            // unsupported); whatever it answers inline must be the file's
+            // bytes.
+            assert_eq!(answer, expected(PAGE * 2));
         }
-        assert_eq!(
-            hot(PAGE * 2),
-            None,
-            "a read past the end of the file is left to the ring"
-        );
 
         // The first read probes the filesystem.
         file.hot_reads.store(HOT_READS_UNPROBED, Ordering::Relaxed);
@@ -2998,6 +3054,100 @@ mod tests {
                 "errno {errno}"
             );
         }
+    }
+
+    /// `scripted_nowait_read`'s answer: the outcome, the buffer and each
+    /// call's (offset, length).
+    type ScriptedNowaitRead = (io::Result<Option<usize>>, Vec<u8>, Vec<(u64, usize)>);
+
+    /// bd-36hu8: `read_nowait_to_end` against scripted `RWF_NOWAIT` answers,
+    /// one per call (`Ok(n)` transfers `n` bytes of 0x5A, `Err(errno)`
+    /// fails). Returns the outcome, the buffer (pre-filled with 0xAA, so an
+    /// unwritten byte shows) and each call's (offset, length).
+    fn scripted_nowait_read(
+        answers: &[std::result::Result<usize, i32>],
+        len: usize,
+        offset: u64,
+    ) -> ScriptedNowaitRead {
+        let mut buf = vec![0xAA_u8; len];
+        let mut calls = Vec::new();
+        let mut next = answers.iter();
+        let outcome = read_nowait_to_end(
+            |chunk, off| {
+                calls.push((off, chunk.len()));
+                match next.next().expect("a scripted answer for every call") {
+                    Ok(read) => {
+                        chunk[..*read].fill(0x5A);
+                        Ok(*read)
+                    }
+                    Err(errno) => Err(io::Error::from_raw_os_error(*errno)),
+                }
+            },
+            &mut buf,
+            offset,
+        );
+        (outcome, buf, calls)
+    }
+
+    #[test]
+    fn test_nowait_read_proves_the_end_of_the_file_and_leaves_uncached_bytes_to_the_ring() {
+        // The certificate shape: 157 bytes asked, the file ends after 156.
+        // The second read transfers nothing, which proves the end of the
+        // file: 156 bytes, the last byte zero-filled as the ring path leaves
+        // it, and no ring request.
+        let (outcome, buf, calls) = scripted_nowait_read(&[Ok(156), Ok(0)], 157, 4096);
+        assert_eq!(outcome.expect("no error"), Some(156));
+        assert!(buf[..156].iter().all(|&byte| byte == 0x5A));
+        assert_eq!(
+            buf[156], 0,
+            "the tail past the end of the file is zero-filled"
+        );
+        assert_eq!(calls, vec![(4096, 157), (4096 + 156, 1)]);
+
+        // NEGATIVE: a short transfer that stops at an uncached page. The
+        // file holds bytes 100..200, so the read must go to the ring (None);
+        // treating the short transfer as the end of the file would answer
+        // 100 bytes and a zero-filled tail the file does not hold.
+        let (outcome, _, calls) = scripted_nowait_read(&[Ok(100), Err(libc::EAGAIN)], 200, 0);
+        assert_eq!(
+            outcome.expect("EAGAIN is not an error"),
+            None,
+            "a partly cached range is the ring's to read, all of it"
+        );
+        assert_eq!(calls, vec![(0, 200), (100, 100)]);
+
+        // Whole at once: one call.
+        let (outcome, buf, calls) = scripted_nowait_read(&[Ok(200)], 200, 0);
+        assert_eq!(outcome.expect("no error"), Some(200));
+        assert!(buf.iter().all(|&byte| byte == 0x5A));
+        assert_eq!(calls.len(), 1);
+
+        // Several short transfers, then the end of the file.
+        let (outcome, buf, calls) = scripted_nowait_read(&[Ok(50), Ok(50), Ok(0)], 157, 0);
+        assert_eq!(outcome.expect("no error"), Some(100));
+        assert!(buf[..100].iter().all(|&byte| byte == 0x5A));
+        assert!(buf[100..].iter().all(|&byte| byte == 0));
+        assert_eq!(calls, vec![(0, 157), (50, 107), (100, 57)]);
+
+        // Entirely past the end of the file: nothing read, all zero.
+        let (outcome, buf, _) = scripted_nowait_read(&[Ok(0)], 64, 1 << 20);
+        assert_eq!(outcome.expect("no error"), Some(0));
+        assert!(buf.iter().all(|&byte| byte == 0));
+
+        // Uncached from the first byte.
+        let (outcome, _, _) = scripted_nowait_read(&[Err(libc::EAGAIN)], 64, 0);
+        assert_eq!(outcome.expect("EAGAIN is not an error"), None);
+
+        // Other errors reach the caller, which keeps an unsupported
+        // filesystem on the ring and sends any other failure to the ring read.
+        let (outcome, _, _) = scripted_nowait_read(&[Err(libc::EOPNOTSUPP)], 64, 0);
+        let error = outcome.expect_err("EOPNOTSUPP is returned");
+        assert!(nowait_reads_unsupported(&error));
+        let (outcome, _, _) = scripted_nowait_read(&[Ok(10), Err(libc::EIO)], 64, 0);
+        assert_eq!(
+            outcome.expect_err("EIO is returned").raw_os_error(),
+            Some(libc::EIO)
+        );
     }
 
     #[test]
