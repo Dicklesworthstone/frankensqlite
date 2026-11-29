@@ -51458,25 +51458,34 @@ impl Connection {
             offset += Self::INSERT_SELECT_CHUNK_SIZE;
         }
         if let Some((cx, buffer)) = staged {
+            // bd-wh8bi: the staged rows are one statement's, so they go in
+            // through one emitter, a chunk of the buffer at a time, as morsels
+            // do (GH#435/GH#495). A later chunk's triggers then see neither
+            // an earlier chunk's own rows in total_changes() nor its count in
+            // changes(), and a failure that keeps rows (OR FAIL, RAISE(FAIL))
+            // keeps every earlier chunk's count.
             let chunk = usize::try_from(Self::INSERT_SELECT_CHUNK_SIZE).unwrap_or(usize::MAX);
-            let mut start = 0;
-            while start < buffer.row_count() {
-                let end = start.saturating_add(chunk).min(buffer.row_count());
-                let source_rows: Vec<Row> = buffer
-                    .rows_owned_in(&cx, start..end)?
-                    .into_iter()
-                    .map(|values| Row { values })
-                    .collect();
-                let chunk_outcome = self
-                    .execute_insert_select_materialized_rows_outcome(insert, &source_rows)
-                    .await?;
-                total_outcome.changes =
-                    total_outcome.changes.saturating_add(chunk_outcome.changes);
-                total_outcome
-                    .returning_rows
-                    .extend(chunk_outcome.returning_rows);
-                start = end;
-            }
+            let staged_outcome = Box::pin(self.execute_insert_select_row_stream(
+                insert,
+                true,
+                false,
+                async |emitter| {
+                    let mut start = 0;
+                    while start < buffer.row_count() {
+                        let end = start.saturating_add(chunk).min(buffer.row_count());
+                        for values in buffer.rows_owned_in(&cx, start..end)? {
+                            emitter.emit_row(&values).await?;
+                        }
+                        start = end;
+                    }
+                    Ok(())
+                },
+            ))
+            .await?;
+            total_outcome.changes = total_outcome.changes.saturating_add(staged_outcome.changes);
+            total_outcome
+                .returning_rows
+                .extend(staged_outcome.returning_rows);
         }
         // Each chunk set changes() to its own count; the statement's is the
         // sum (bd-qdve2).
@@ -51760,28 +51769,38 @@ impl Connection {
             return Ok(None);
         };
         let chunk_span = step.saturating_mul(Self::INSERT_SELECT_CHUNK_SIZE - 1);
-        let mut total_outcome = InsertSelectReplayOutcome::default();
-        let mut next_low = Some(start);
-        while let Some(low) = next_low {
-            // `high` is the chunk's last value unless `stop` cuts it short, in
-            // which case the series ends with this chunk.
-            let high = low.saturating_add(chunk_span).min(stop);
-            next_low = high.checked_add(step).filter(|next| *next <= stop);
-            let mut chunk_select = select_stmt.clone();
-            series_chunk_select(&mut chunk_select, low, high, step);
-            let source_rows = self
-                .materialize_insert_select_source_rows(insert, &chunk_select, None)
-                .await?;
-            let chunk_outcome = self
-                .execute_insert_select_materialized_rows_outcome(insert, &source_rows)
-                .await?;
-            total_outcome.changes = total_outcome.changes.saturating_add(chunk_outcome.changes);
-            total_outcome
-                .returning_rows
-                .extend(chunk_outcome.returning_rows);
-        }
-        self.set_statement_change_count(total_outcome.changes);
-        Ok(Some(total_outcome))
+        // bd-wh8bi: the chunks are one statement's, so they go in through one
+        // emitter (see the staged rows in
+        // `execute_insert_select_fallback_outcome_scoped`). The source reads
+        // neither changes() nor total_changes() (`insert_select_series_chunks`
+        // declines one that does), so generating a chunk inside the stream
+        // shows it nothing a chunk boundary would hide.
+        let outcome = Box::pin(self.execute_insert_select_row_stream(
+            insert,
+            true,
+            false,
+            async |emitter| {
+                let mut next_low = Some(start);
+                while let Some(low) = next_low {
+                    // `high` is the chunk's last value unless `stop` cuts it
+                    // short, in which case the series ends with this chunk.
+                    let high = low.saturating_add(chunk_span).min(stop);
+                    next_low = high.checked_add(step).filter(|next| *next <= stop);
+                    let mut chunk_select = select_stmt.clone();
+                    series_chunk_select(&mut chunk_select, low, high, step);
+                    let source_rows = self
+                        .materialize_insert_select_source_rows(insert, &chunk_select, None)
+                        .await?;
+                    for row in &source_rows {
+                        emitter.emit_row(row.values()).await?;
+                    }
+                }
+                Ok(())
+            },
+        ))
+        .await?;
+        self.set_statement_change_count(outcome.changes);
+        Ok(Some(outcome))
     }
 
     async fn execute_materialized_insert_select_statement(
@@ -52482,6 +52501,12 @@ struct InsertSelectReplayEmitter<'conn> {
     /// validates each distinct parent key once at statement end.
     batched_fk: Option<BatchedInsertFkCollector>,
     statement_changes: usize,
+    /// bd-wh8bi: the rows this statement inserted so far, which each replayed
+    /// row's inner statement added to `total_changes()` and the emitter took
+    /// back out. Stock adds a statement's own rows only when it ends, so a
+    /// trigger on a later row must not see them; they go back in when the
+    /// stream ends or fails (`publish_deferred_changes`).
+    deferred_changes: usize,
     returning_rows: Vec<Row>,
     produced_rows: usize,
     error_state_recorded: bool,
@@ -52757,7 +52782,24 @@ struct InsertSelectReplayBatch<'conn> {
 }
 
 impl InsertSelectReplayEmitter<'_> {
+    /// bd-wh8bi: put the statement's own rows that the emitter took out of
+    /// `total_changes()` back in (see `deferred_changes`). Runs once the last
+    /// row is in, and before a failure's accounting, which then sees the
+    /// counters as each row's inner statement left them.
+    fn publish_deferred_changes(&mut self) {
+        if self.deferred_changes == 0 {
+            return;
+        }
+        let total = self.connection.total_changes.get();
+        self.connection
+            .total_changes
+            .set(total.saturating_add(self.deferred_changes));
+        self.deferred_changes = 0;
+        self.connection.sync_change_tracking_context();
+    }
+
     fn record_error_state(&mut self, error: &FrankenError) {
+        self.publish_deferred_changes();
         self.error_state_recorded = true;
         let current_last_insert_rowid = self.connection.current_last_insert_rowid();
         let preserve_rows = self
@@ -52922,6 +52964,16 @@ impl InsertSelectReplayEmitter<'_> {
 
         match row_result {
             Ok(affected) => {
+                // bd-wh8bi: the row's inner statement added its own rows to
+                // total_changes(); stock adds them when the outer statement
+                // ends. Keep completed trigger and FK steps visible, and hide
+                // the rows themselves from the next row's triggers.
+                let total = self.connection.total_changes.get();
+                self.connection
+                    .total_changes
+                    .set(total.saturating_sub(affected));
+                self.deferred_changes = self.deferred_changes.saturating_add(affected);
+                self.connection.sync_change_tracking_context();
                 self.statement_changes = self.statement_changes.saturating_add(affected);
                 Ok(())
             }
@@ -55248,6 +55300,7 @@ impl Connection {
                     batch,
                     batched_fk,
                     statement_changes: 0,
+                    deferred_changes: 0,
                     returning_rows: Vec::new(),
                     produced_rows: 0,
                     error_state_recorded: false,
@@ -55265,6 +55318,7 @@ impl Connection {
                     return Err(error);
                 }
                 emitter.flush_batch_rows().await?;
+                emitter.publish_deferred_changes();
                 emitter.validate_batched_fk().await?;
                 Ok(emitter.into_outcome())
             })

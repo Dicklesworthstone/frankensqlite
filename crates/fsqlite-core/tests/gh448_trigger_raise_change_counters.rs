@@ -19,6 +19,15 @@
 //! - `last_insert_rowid()` is never restored by a failure: it keeps the rowid
 //!   of the last row the statement inserted, even one ABORT rolled back;
 //! - `RAISE(ROLLBACK, msg)` reports `msg`, and in autocommit acts as ABORT.
+//!
+//! bd-wh8bi: `total_changes()` and `changes()` read INSIDE trigger bodies,
+//! during multi-row DELETE, UPDATE, INSERT ... VALUES, INSERT ... SELECT,
+//! UPSERT and INSERT OR REPLACE statements, from BEFORE and AFTER triggers,
+//! with 0, 1 or 2 body writes ahead of the read and from a nested trigger,
+//! also across the 10,000-row chunks of a large INSERT ... SELECT. Stock adds
+//! a body step's rows to `total_changes()` when that step finishes, and the
+//! statement's own rows only when the statement ends, so no firing sees the
+//! rows its statement has already written.
 
 use std::fmt::Write as _;
 
@@ -222,6 +231,161 @@ fn conflict_scripts() -> Vec<Script> {
     scripts
 }
 
+/// bd-wh8bi: the statement under test and the trigger event it fires, by
+/// shape. `upsert` and `replace` also conflict with rows 4 and 5.
+const IN_BODY_STATEMENTS: &[(&str, &str, &str, &str)] = &[
+    ("delete", "DELETE", "OLD", "DELETE FROM t WHERE k <= 5"),
+    ("update", "UPDATE", "NEW", "UPDATE t SET v = v + 1 WHERE k <= 5"),
+    (
+        "insert_values",
+        "INSERT",
+        "NEW",
+        "INSERT INTO t VALUES (11, 0), (12, 0), (13, 0), (14, 0), (15, 0)",
+    ),
+    (
+        "insert_select",
+        "INSERT",
+        "NEW",
+        "INSERT INTO t SELECT k, v FROM src ORDER BY k",
+    ),
+    (
+        "upsert",
+        "INSERT",
+        "NEW",
+        "INSERT INTO t VALUES (4, 0), (11, 0), (5, 0), (12, 0) \
+         ON CONFLICT(k) DO UPDATE SET v = v + 10",
+    ),
+    (
+        "replace",
+        "INSERT",
+        "NEW",
+        "INSERT OR REPLACE INTO t VALUES (4, 7), (11, 0), (5, 7), (12, 0)",
+    ),
+];
+
+fn in_body_observations(explicit_transaction: bool) -> Vec<&'static str> {
+    let mut after = vec![
+        "SELECT changes()",
+        "SELECT total_changes()",
+        "SELECT k, v FROM t ORDER BY k",
+        "SELECT k, tag, tc, c FROM log ORDER BY id",
+    ];
+    if explicit_transaction {
+        after.extend([
+            "COMMIT",
+            "SELECT changes()",
+            "SELECT total_changes()",
+            "SELECT count(*) FROM log",
+        ]);
+    }
+    after
+}
+
+/// bd-wh8bi: triggers that log `total_changes()` and `changes()` from inside
+/// their bodies, after `body_writes` writes of their own; with `nested`, each
+/// of those writes fires a trigger that logs them too.
+fn in_body_counter_scripts() -> Vec<Script> {
+    let mut scripts = Vec::new();
+    for &(shape, event, row_ref, statement) in IN_BODY_STATEMENTS {
+        for timing in ["BEFORE", "AFTER"] {
+            for body_writes in [0, 1, 2] {
+                for nested in [false, true] {
+                    if nested && body_writes == 0 {
+                        continue;
+                    }
+                    for explicit_transaction in [false, true] {
+                        let mut writes = String::new();
+                        for write in 0..body_writes {
+                            let _ = write!(
+                                writes,
+                                "INSERT INTO side(k, w) VALUES ({row_ref}.k, {write}); "
+                            );
+                        }
+                        let read = |tag: &str, row: &str| {
+                            format!(
+                                "INSERT INTO log(k, tag, tc, c) \
+                                 VALUES ({row}.k, '{tag}', total_changes(), changes());"
+                            )
+                        };
+                        let mut setup = vec![
+                            "CREATE TABLE t(k INTEGER PRIMARY KEY, v INTEGER)".to_owned(),
+                            "CREATE TABLE src(k INTEGER PRIMARY KEY, v INTEGER)".to_owned(),
+                            "CREATE TABLE side(id INTEGER PRIMARY KEY, k, w)".to_owned(),
+                            "CREATE TABLE log(id INTEGER PRIMARY KEY, k, tag, tc, c)".to_owned(),
+                            "INSERT INTO t VALUES (1, 0), (2, 0), (3, 0), (4, 0), (5, 0)"
+                                .to_owned(),
+                            "INSERT INTO src VALUES (11, 0), (12, 0), (13, 0), (14, 0), (15, 0)"
+                                .to_owned(),
+                            format!(
+                                "CREATE TRIGGER tr {timing} {event} ON t BEGIN {writes}{} END",
+                                read(timing, row_ref)
+                            ),
+                        ];
+                        if shape == "upsert" {
+                            setup.push(format!(
+                                "CREATE TRIGGER tu {timing} UPDATE ON t BEGIN {writes}{} END",
+                                read("upsert-update", "NEW")
+                            ));
+                        }
+                        if nested {
+                            setup.push(format!(
+                                "CREATE TRIGGER ts AFTER INSERT ON side BEGIN {} END",
+                                read("nested", "NEW")
+                            ));
+                        }
+                        if explicit_transaction {
+                            setup.push("BEGIN".to_owned());
+                            setup.push("INSERT INTO t VALUES (9, 0)".to_owned());
+                        }
+                        scripts.push(Script {
+                            label: format!(
+                                "in-body counters {shape} {timing} body_writes={body_writes} \
+                                 nested={nested} explicit_transaction={explicit_transaction}"
+                            ),
+                            setup,
+                            statement: statement.to_owned(),
+                            after: in_body_observations(explicit_transaction),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    // Across the chunks a large INSERT ... SELECT is inserted in (10,000 source
+    // rows each), and with a RAISE(FAIL) partway through the second chunk.
+    for (label, stop) in [("chunks", "NULL"), ("chunks_fail", "10002")] {
+        for timing in ["BEFORE", "AFTER"] {
+            scripts.push(Script {
+                label: format!("in-body counters {label} {timing}"),
+                setup: vec![
+                    "CREATE TABLE t(k INTEGER PRIMARY KEY, v INTEGER)".to_owned(),
+                    "CREATE TABLE big(k INTEGER PRIMARY KEY, v INTEGER)".to_owned(),
+                    "CREATE TABLE log(id INTEGER PRIMARY KEY, k, tag, tc, c)".to_owned(),
+                    "WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q \
+                     WHERE i < 10005) INSERT INTO big SELECT i, i % 7 FROM q"
+                        .to_owned(),
+                    format!(
+                        "CREATE TRIGGER tr {timing} INSERT ON t BEGIN \
+                         INSERT INTO log(k, tag, tc, c) \
+                         VALUES (NEW.k, '{timing}', total_changes(), changes()); \
+                         SELECT CASE WHEN NEW.k = {stop} THEN RAISE(FAIL, 'stop') END; END"
+                    ),
+                ],
+                statement: "INSERT INTO t SELECT k, v FROM big ORDER BY k".to_owned(),
+                after: vec![
+                    "SELECT changes()",
+                    "SELECT total_changes()",
+                    "SELECT count(*), sum(v) FROM t",
+                    "SELECT count(*), sum(tc), min(tc), max(tc), sum(c) FROM log",
+                    "SELECT k, tc, c FROM log \
+                     WHERE k IN (1, 2, 9999, 10000, 10001, 10002, 10005) ORDER BY id",
+                ],
+            });
+        }
+    }
+    scripts
+}
+
 fn render_fsqlite(value: &SqliteValue) -> String {
     match value {
         SqliteValue::Integer(v) => format!("i:{v}"),
@@ -408,4 +572,76 @@ fn conflict_change_counters_match_stock_in_memory() {
 #[test]
 fn conflict_change_counters_match_stock_file_backed() {
     assert_scripts_match_stock(conflict_scripts(), true);
+}
+
+#[test]
+fn in_body_change_counters_match_stock_in_memory() {
+    assert_scripts_match_stock(in_body_counter_scripts(), false);
+}
+
+#[test]
+fn in_body_change_counters_match_stock_file_backed() {
+    assert_scripts_match_stock(in_body_counter_scripts(), true);
+}
+
+/// bd-wh8bi: a `generate_series` INSERT ... SELECT goes in 10,000 values at a
+/// time (bd-qdve2). rusqlite's bundled SQLite has no `generate_series`, so
+/// stock inserts the same rows from a recursive CTE: its counters do not
+/// depend on the source. Each transcript line is compared without its SQL.
+#[test]
+fn series_insert_in_body_change_counters_match_stock_across_chunks() {
+    let series = "INSERT INTO t SELECT value, value % 7 FROM generate_series(1, 10005)";
+    let cte = "WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q \
+               WHERE i < 10005) INSERT INTO t SELECT i, i % 7 FROM q";
+    let mut pairs = Vec::new();
+    for (timing, stop) in [("AFTER", "NULL"), ("BEFORE", "10002"), ("AFTER", "10002")] {
+        let script = |statement: &str| Script {
+            label: format!("series {timing} stop={stop}"),
+            setup: vec![
+                "CREATE TABLE t(k INTEGER PRIMARY KEY, v INTEGER)".to_owned(),
+                "CREATE TABLE log(id INTEGER PRIMARY KEY, k, tag, tc, c)".to_owned(),
+                "INSERT INTO log(k) VALUES (0), (0)".to_owned(),
+                format!(
+                    "CREATE TRIGGER tr {timing} INSERT ON t BEGIN \
+                     INSERT INTO log(k, tag, tc, c) \
+                     VALUES (NEW.k, '{timing}', total_changes(), changes()); \
+                     SELECT CASE WHEN NEW.k = {stop} THEN RAISE(FAIL, 'stop') END; END"
+                ),
+            ],
+            statement: statement.to_owned(),
+            after: vec![
+                "SELECT changes()",
+                "SELECT total_changes()",
+                "SELECT count(*), sum(v) FROM t",
+                "SELECT count(*), sum(tc), min(tc), max(tc), sum(c) FROM log WHERE k > 0",
+                "SELECT k, tc, c FROM log \
+                 WHERE k IN (1, 2, 9999, 10000, 10001, 10002, 10005) ORDER BY id",
+            ],
+        };
+        pairs.push((script(series), script(cte)));
+    }
+    let strip = |lines: Vec<String>| -> Vec<String> {
+        lines
+            .into_iter()
+            .map(|line| match line.split_once(" => ") {
+                Some((_, outcome)) => outcome.to_owned(),
+                None => line,
+            })
+            .collect()
+    };
+    let expected: Vec<Vec<String>> = pairs
+        .iter()
+        .map(|(_, stock_script)| strip(stock_transcript(stock_script)))
+        .collect();
+    asupersync::test_utils::run_test(|| async move {
+        for ((ours, _), want) in pairs.iter().zip(&expected) {
+            let got = strip(fsqlite_transcript(ours, ":memory:").await);
+            assert!(
+                first_difference(&got, want).is_none(),
+                "{}:{}",
+                ours.label,
+                first_difference(&got, want).unwrap_or_default()
+            );
+        }
+    });
 }
