@@ -51,6 +51,14 @@
 //! bound tree. Their keepers run guards over rows that make them TRUE, FALSE
 //! and NULL, and W2's also between drops, re-creations, ALTERs, TEMP objects
 //! and a savepoint rollback, which change a template's trigger or shape.
+//!
+//! Lever W3 skips a bound body UPDATE or DELETE whose WHERE has an AND
+//! conjunct over OLD / NEW alone that is FALSE or NULL for the firing row, as
+//! stock codes such a constant term once, ahead of its loop. Its keeper runs
+//! such conjuncts TRUE, FALSE and NULL beside column terms, OR operands, twin
+//! declines, a raising constant term before and after one, body statements
+//! stock refuses when it compiles the trigger, and a view's INSTEAD OF
+//! triggers.
 
 use fsqlite_core::connection::{
     Connection, hot_path_profile_snapshot, reset_hot_path_profile, set_hot_path_profile_enabled,
@@ -1279,5 +1287,220 @@ fn trigger_when_templates_take_each_rows_values_across_shapes_and_schema_changes
     }
     asupersync::test_utils::run_test(|| async {
         assert_marked_script_matches_stock(WHEN_TEMPLATE_SCRIPT, "when templates").await;
+    });
+}
+
+/// Lever W3: trigger body UPDATE / DELETE statements whose WHERE has AND
+/// conjuncts over OLD / NEW alone. Each such conjunct is TRUE on some firings,
+/// FALSE on others, and NULL on rows whose value is NULL. `changes()` is read
+/// by the statement after each one (the first body statement of `g1` changes
+/// a row first, so a stale count would show). A row-level trigger on the
+/// bodies' target logs every row they change. `g3`'s OLD / NEW term is an OR
+/// operand, not a conjunct; `g5`'s conjunct is one the synchronous twin
+/// declines at run time; `g6`'s WHERE has no column term at all. `g9` fails a
+/// UNIQUE constraint when its conjunct is TRUE, and `g10` names a column that
+/// does not exist, which refuses the firing statement however its conjunct
+/// comes out; so do `r1`-`r9`, body statements stock refuses when it compiles
+/// the trigger, whose conjunct is FALSE on every firing row. `g12` updates and
+/// deletes through a view's INSTEAD OF triggers. `e1`-`e4` hold stock's
+/// order: a constant term that raises an error raises it only when it comes
+/// before the FALSE conjunct.
+const BODY_GUARD_SCRIPT: &[&str] = &[
+    "CREATE TABLE src(i INTEGER PRIMARY KEY, w INTEGER, x TEXT COLLATE NOCASE)",
+    "WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q WHERE i < 80) \
+       INSERT INTO src SELECT i, 0, 'x' || i FROM q",
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, n, r REAL, s TEXT COLLATE NOCASE)",
+    "CREATE TABLE lg(tag, a, b, c)",
+    "CREATE TABLE uq(k INTEGER PRIMARY KEY, v UNIQUE)",
+    "INSERT INTO uq VALUES (1, 'a'), (2, 'b')",
+    "CREATE TRIGGER s_up AFTER UPDATE ON src BEGIN \
+       INSERT INTO lg VALUES (90, NEW.i, OLD.w, NEW.w); END",
+    "CREATE TRIGGER s_del AFTER DELETE ON src BEGIN \
+       INSERT INTO lg VALUES (91, OLD.i, OLD.w, NULL); END",
+    "CREATE TRIGGER g1 AFTER INSERT ON t BEGIN \
+       INSERT INTO lg VALUES (0, NEW.id, NULL, NULL); \
+       UPDATE src SET w = w + 1 WHERE i = NEW.id AND NEW.n % 3 = 0; \
+       INSERT INTO lg VALUES (1, NEW.id, changes(), NULL); END",
+    "CREATE TRIGGER g2 AFTER INSERT ON t BEGIN \
+       UPDATE src SET w = w + 10 WHERE NEW.n > 5 AND i = NEW.id + 1; \
+       INSERT INTO lg VALUES (2, NEW.id, changes(), NULL); END",
+    "CREATE TABLE o(i INTEGER PRIMARY KEY, w INTEGER)",
+    "INSERT INTO o VALUES (1, 0), (2, 0), (3, 0), (4, 0), (5, 0)",
+    "CREATE TRIGGER g3 AFTER INSERT ON t BEGIN \
+       UPDATE o SET w = w + 1 WHERE i = NEW.id % 5 + 1 OR NEW.n % 4 = 0; \
+       INSERT INTO lg VALUES (3, NEW.id, changes(), NULL); END",
+    "CREATE TRIGGER g4 AFTER INSERT ON t BEGIN \
+       DELETE FROM src WHERE i = NEW.id + 40 AND NEW.s = 'DEL'; \
+       INSERT INTO lg VALUES (4, NEW.id, changes(), NULL); END",
+    "CREATE TRIGGER g5 AFTER INSERT ON t BEGIN \
+       UPDATE src SET w = w + 1000 WHERE i = NEW.id AND (NEW.n > 3 AND NEW.r > 1.0) = 1; \
+       INSERT INTO lg VALUES (5, NEW.id, changes(), NULL); END",
+    "CREATE TRIGGER g6 AFTER INSERT ON t BEGIN \
+       UPDATE src SET w = w + 1 WHERE NEW.n = 7 AND NEW.r < 2.0; \
+       INSERT INTO lg VALUES (6, NEW.id, changes(), NULL); END",
+    "CREATE TRIGGER g7 AFTER UPDATE ON t BEGIN \
+       UPDATE src SET x = NEW.s WHERE i = OLD.id AND OLD.n IS NOT NEW.n AND NEW.s > 'b'; \
+       INSERT INTO lg VALUES (7, NEW.id, changes(), NULL); END",
+    "CREATE TRIGGER g8 BEFORE INSERT ON t BEGIN \
+       UPDATE src SET w = -w WHERE i = 50 AND NEW.r >= 2.5 AND NEW.rowid % 2 = 0; \
+       INSERT INTO lg VALUES (8, NEW.id, changes(), NULL); END",
+    "CREATE TRIGGER g9 AFTER INSERT ON t BEGIN \
+       UPDATE uq SET v = 'a' WHERE k = 2 AND NEW.n = 99; \
+       INSERT INTO lg VALUES (9, NEW.id, changes(), NULL); END",
+    "INSERT INTO t VALUES (1, 3, 1.5, 'del'), (2, 4, 2.5, 'a'), (3, NULL, 0.5, 'DEL'), \
+       (4, 6, 3.0, 'c'), (5, '6', 2.0, 'x'), (6, 7, 1.0, 'Del'), (7, 8, 1.5, NULL), \
+       (8, 9.0, 4.5, 'b'), (9, 12, NULL, 'del'), (10, 7, 1.5, 'z'), (11, 'a', 2.5, 'DEL'), \
+       (12, 5, 0.0, 'q')",
+    "SELECT tag, a, b, c FROM lg ORDER BY tag, a, b, c",
+    "WITH RECURSIVE q(i) AS (SELECT 13 UNION ALL SELECT i + 1 FROM q WHERE i < 42) \
+       INSERT INTO t SELECT i, CASE WHEN i % 11 = 0 THEN NULL ELSE i % 13 END, i * 0.25, \
+       CASE i % 3 WHEN 0 THEN 'del' WHEN 1 THEN 'B' ELSE 'c' END FROM q",
+    "SELECT tag, a, b, c FROM lg ORDER BY tag, a, b, c",
+    "UPDATE t SET n = n + 1 WHERE id % 2 = 0",
+    "UPDATE t SET s = 'zz' WHERE id % 5 = 0",
+    "SELECT tag, a, b, c FROM lg ORDER BY tag, a, b, c",
+    "SELECT i, w, x FROM src ORDER BY i",
+    "SAVEPOINT sp",
+    "INSERT INTO t VALUES (43, 9, 3.5, 'del'), (44, 10, 0.5, 'DEL')",
+    "ROLLBACK TO sp",
+    "RELEASE sp",
+    "ALTER TABLE src ADD COLUMN y",
+    "INSERT INTO t VALUES (45, 9, 3.5, 'del'), (46, 10, 0.5, 'DEL'), (47, 7, 1.0, 'x')",
+    "SELECT tag, a, b, c FROM lg ORDER BY tag, a, b, c",
+    "SELECT i, w, x, y FROM src ORDER BY i",
+    "CREATE TRIGGER g10 AFTER INSERT ON t BEGIN \
+       UPDATE src SET nosuch = 1 WHERE NEW.n = -12345; END",
+    "!INSERT INTO t VALUES (48, 1, 1.0, 'a')",
+    "DROP TRIGGER g10",
+    "!INSERT INTO t VALUES (49, 99, 1.0, 'a')",
+    "INSERT INTO t VALUES (50, 98, 1.0, 'a')",
+    "SELECT tag, a, b, c FROM lg ORDER BY tag, a, b, c",
+    // Body statements stock refuses when it compiles the trigger, each with a
+    // conjunct over NEW that is FALSE on the firing row (r1-r9). The firing
+    // statement must be refused however the conjunct comes out.
+    "CREATE TABLE gc(a, b AS (a + 1))",
+    "INSERT INTO gc(a) VALUES (1)",
+    "CREATE VIEW gv AS SELECT a FROM gc",
+    "CREATE TRIGGER r1 AFTER INSERT ON t BEGIN UPDATE gc SET b = 1 WHERE NEW.n = -1; END",
+    "!INSERT INTO t VALUES (60, 5, 1.0, 'a')",
+    "DROP TRIGGER r1",
+    "CREATE TRIGGER r2 AFTER INSERT ON t BEGIN UPDATE gv SET a = 1 WHERE NEW.n = -1; END",
+    "!INSERT INTO t VALUES (61, 5, 1.0, 'a')",
+    "DROP TRIGGER r2",
+    "CREATE TRIGGER r3 AFTER INSERT ON t BEGIN DELETE FROM gv WHERE NEW.n = -1; END",
+    "!INSERT INTO t VALUES (62, 5, 1.0, 'a')",
+    "DROP TRIGGER r3",
+    "CREATE TRIGGER r4 AFTER INSERT ON t BEGIN \
+       UPDATE src SET w = nosuchfn(1) WHERE NEW.n = -1; END",
+    "!INSERT INTO t VALUES (63, 5, 1.0, 'a')",
+    "DROP TRIGGER r4",
+    "CREATE TRIGGER r5 AFTER INSERT ON t BEGIN \
+       UPDATE src SET w = (SELECT 1, 2) WHERE NEW.n = -1; END",
+    "!INSERT INTO t VALUES (64, 5, 1.0, 'a')",
+    "DROP TRIGGER r5",
+    // (Stock refuses this one already at CREATE TRIGGER.)
+    "!CREATE TRIGGER r6 AFTER INSERT ON t BEGIN \
+       UPDATE src SET (w, x) = (1, 2, 3) WHERE NEW.n = -1; END",
+    "CREATE TRIGGER r7 AFTER INSERT ON t BEGIN \
+       DELETE FROM src WHERE NEW.n = -1 AND (i, w) = (1, 2, 3); END",
+    "!INSERT INTO t VALUES (66, 5, 1.0, 'a')",
+    "DROP TRIGGER r7",
+    "CREATE TRIGGER r8 AFTER INSERT ON t BEGIN \
+       UPDATE src SET w = 1 WHERE NEW.n = -1 AND w = 'a' COLLATE nosuch; END",
+    "!INSERT INTO t VALUES (67, 5, 1.0, 'a')",
+    "DROP TRIGGER r8",
+    "CREATE TRIGGER r9 AFTER INSERT ON t BEGIN \
+       UPDATE src SET w = 1 WHERE NEW.s = 'a' COLLATE nosuch AND NEW.n = -1; END",
+    "!INSERT INTO t VALUES (68, 5, 1.0, 'a')",
+    "DROP TRIGGER r9",
+    // A view target reached through INSTEAD OF triggers, with conjuncts over
+    // NEW that are TRUE on some firings and FALSE on others.
+    "CREATE VIEW vs AS SELECT i, w FROM src",
+    "CREATE TRIGGER vs_up INSTEAD OF UPDATE ON vs BEGIN \
+       INSERT INTO lg VALUES (92, OLD.i, OLD.w, NEW.w); END",
+    "CREATE TRIGGER vs_del INSTEAD OF DELETE ON vs BEGIN \
+       INSERT INTO lg VALUES (93, OLD.i, OLD.w, NULL); END",
+    "CREATE TRIGGER g12 AFTER INSERT ON t BEGIN \
+       UPDATE vs SET w = w + 1 WHERE i = NEW.id - 50 AND NEW.n % 2 = 0; \
+       DELETE FROM vs WHERE NEW.n % 3 = 0 AND i = NEW.id - 49; END",
+    "INSERT INTO t VALUES (69, 2, 1.0, 'a'), (70, 3, 1.0, 'a'), (71, 6, 1.0, 'a'), \
+       (72, NULL, 1.0, 'a'), (73, 9, 1.0, 'a')",
+    "DROP TRIGGER g12",
+    "SELECT tag, a, b, c FROM lg ORDER BY tag, a, b, c",
+    "SELECT count(*) FROM t",
+    // Stock codes constant WHERE terms ahead of its loop in WHERE order: a
+    // FALSE conjunct over NEW before a term that raises leaves first (e1); a
+    // raising constant term before it raises first, also behind a column term
+    // (e2, e3). In e4 the raising term reads NEW and raises on one firing
+    // only, after earlier firings ran the statement cleanly: it must still
+    // raise ahead of the FALSE conjunct that follows it.
+    "CREATE TRIGGER e1 AFTER INSERT ON t BEGIN \
+       UPDATE src SET w = w + 1 WHERE NEW.n = -1 AND abs(-9223372036854775807 - 1) > 0; \
+       INSERT INTO lg VALUES (11, NEW.id, changes(), NULL); END",
+    "INSERT INTO t VALUES (51, 5, 1.0, 'a')",
+    "DROP TRIGGER e1",
+    "CREATE TRIGGER e2 AFTER INSERT ON t BEGIN \
+       UPDATE src SET w = w + 1 WHERE abs(-9223372036854775807 - 1) > 0 AND NEW.n = -1; END",
+    "!INSERT INTO t VALUES (52, 5, 1.0, 'a')",
+    "DROP TRIGGER e2",
+    "CREATE TRIGGER e3 AFTER INSERT ON t BEGIN \
+       UPDATE src SET w = w + 1 WHERE i = 1 AND abs(-9223372036854775807 - 1) > 0 \
+       AND NEW.n = -1; END",
+    "!INSERT INTO t VALUES (53, 5, 1.0, 'a')",
+    "DROP TRIGGER e3",
+    "CREATE TRIGGER e4 AFTER INSERT ON t BEGIN \
+       UPDATE src SET w = w + 1 WHERE abs(NEW.n - 9223372036854775807 - 2) > 0 \
+       AND NEW.n = -1; \
+       INSERT INTO lg VALUES (14, NEW.id, changes(), NULL); END",
+    "INSERT INTO t VALUES (54, 5, 1.0, 'a'), (55, 6, 1.0, 'a')",
+    "!INSERT INTO t VALUES (56, 1, 1.0, 'a')",
+    "INSERT INTO t VALUES (57, 7, 1.0, 'a')",
+    "DROP TRIGGER e4",
+    "SELECT tag, a, b, c FROM lg ORDER BY tag, a, b, c",
+    "SELECT count(*), sum(w), group_concat(x) FROM src",
+    "SELECT i, w FROM o ORDER BY i",
+    "SELECT count(*) FROM t",
+];
+
+#[test]
+fn trigger_body_where_terms_over_old_and_new_alone_match_stock() {
+    let _serial = serial();
+    // Not vacuous, on stock: each guarded statement changed rows on some
+    // firings and none on others, and some firing rows hold a NULL `n`.
+    let probe = rusqlite::Connection::open_in_memory().unwrap();
+    for sql in BODY_GUARD_SCRIPT {
+        if let Some(failing) = sql.strip_prefix('!') {
+            assert!(probe.execute_batch(failing).is_err(), "stock must refuse `{failing}`");
+        } else if !sql.starts_with("SELECT") {
+            probe.execute_batch(sql).unwrap();
+        }
+    }
+    for tag in [1, 2, 4, 5, 6, 7, 8] {
+        let counts = stock_rows(
+            &probe,
+            &format!("SELECT sum(b = 0), sum(b > 0) FROM lg WHERE tag = {tag}"),
+        );
+        let none: u64 = counts[0][0].parse().unwrap();
+        let some: u64 = counts[0][1].parse().unwrap();
+        assert!(
+            none > 0 && some > 0,
+            "body statement {tag} changed no row on {none} firings and rows on {some}"
+        );
+    }
+    for tag in [92, 93] {
+        let rows = stock_rows(&probe, &format!("SELECT count(*) FROM lg WHERE tag = {tag}"));
+        let logged: u64 = rows[0][0].parse().unwrap();
+        assert!(
+            logged > 0 && logged < 5,
+            "view statement {tag} reached its INSTEAD OF trigger on {logged} of 5 firings"
+        );
+    }
+    assert_ne!(
+        stock_rows(&probe, "SELECT count(*) FROM t WHERE n IS NULL")[0][0],
+        "0",
+        "no firing row with a NULL n"
+    );
+    asupersync::test_utils::run_test(|| async {
+        assert_marked_script_matches_stock(BODY_GUARD_SCRIPT, "body where guards").await;
     });
 }

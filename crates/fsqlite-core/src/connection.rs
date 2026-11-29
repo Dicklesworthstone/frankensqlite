@@ -90636,6 +90636,22 @@ impl Connection {
                     });
                     apply_trigger_conflict_override(&mut statement, conflict);
                     self.resolve_trigger_statement_dqs(trigger, index, &mut statement);
+                    // bd-fpr5g W3: a view target is materialized (or reaches
+                    // its INSTEAD OF triggers) through its own query, so its
+                    // statements keep running their program.
+                    let where_guards = match &statement {
+                        Statement::Update(update)
+                            if self.table_binding_resolves_to_view(&update.table.name) =>
+                        {
+                            Vec::new()
+                        }
+                        Statement::Delete(delete)
+                            if self.table_binding_resolves_to_view(&delete.table.name) =>
+                        {
+                            Vec::new()
+                        }
+                        _ => trigger_body_where_guards(&statement, &params),
+                    };
                     let template = Rc::new(TriggerBodyTemplate {
                         shape: TriggerBindingShape::new(
                             trigger,
@@ -90649,6 +90665,8 @@ impl Connection {
                         statement,
                         keys,
                         kernel: RefCell::new(insert_batch::TriggerBodyKernelSlot::Pending),
+                        where_guards,
+                        where_guards_armed: Cell::new(false),
                     });
                     let mut templates = self.trigger_body_templates.borrow_mut();
                     templates.retain(|kept| kept.shape.schema_generation == schema_generation);
@@ -90762,6 +90780,20 @@ impl Connection {
                     .to_owned(),
             });
         }
+        // bd-fpr5g W3: a WHERE conjunct over OLD / NEW alone that is FALSE or
+        // NULL for this firing rules out every row: the statement changes no
+        // row, fires no row trigger and leaves `changes()` at 0, as stock's
+        // constant term does ahead of its loop. Only once the template's
+        // program has run without error: an error the program raises before
+        // it reads a row (stock raises those when it compiles the trigger)
+        // must still be raised on every firing.
+        if let Some(template) = template
+            && template.where_guards_armed.get()
+            && template.where_rules_out_every_row(self, params)
+        {
+            self.set_statement_change_count(0);
+            return Ok(TriggerStatementOutcome::Continue);
+        }
         // bd-wymdl (defect 4a): this is the trigger recursion re-entry point --
         // statement execution re-enters `fire_{before,after}_triggers`, which
         // re-enters here.
@@ -90811,6 +90843,9 @@ impl Connection {
                 .set(previous_trigger_step_changes.saturating_add(step_total_delta));
         }
         result?;
+        if let Some(template) = template {
+            template.where_guards_armed.set(true);
+        }
         Ok(TriggerStatementOutcome::Continue)
     }
 
@@ -193298,9 +193333,143 @@ struct TriggerBodyTemplate {
     keys: Vec<(Option<String>, String)>,
     /// bd-fpr5g lever 3b: the statement's compiled program, once captured.
     kernel: RefCell<insert_batch::TriggerBodyKernelSlot>,
+    /// bd-fpr5g W3: the statement's WHERE conjuncts over OLD / NEW alone
+    /// (see [`trigger_body_where_guards`]).
+    where_guards: Vec<TriggerBodyWhereGuard>,
+    /// bd-fpr5g W3: set once the statement has run through its program
+    /// without error; `where_guards` skip no firing before that.
+    where_guards_armed: Cell<bool>,
+}
+
+/// bd-fpr5g W3: an AND conjunct of a body UPDATE's or DELETE's WHERE that
+/// reads only OLD / NEW values (the template's `?N` parameters) and literals,
+/// through operators the synchronous twin evaluates: as bound (`parameters`),
+/// and with one firing's values written over its `?N` leaves (`bound`, the
+/// tree the twin evaluates; `refill_trigger_when_values`).
+struct TriggerBodyWhereGuard {
+    parameters: Expr,
+    bound: RefCell<Expr>,
+}
+
+/// bd-fpr5g W3: the WHERE conjuncts of the bound body statement `statement`
+/// that the synchronous twin can decide from a firing's parameter values
+/// alone (`params` are the first firing's, used to check that). Only a plain
+/// UPDATE or DELETE has them: no WITH, FROM, ORDER BY or LIMIT. A conjunct
+/// with a column, a function, a subquery or any other node the twin does not
+/// evaluate is left to the statement's program.
+///
+/// Stock codes every constant WHERE term ahead of the loop, in WHERE order,
+/// and leaves at the first FALSE or NULL one. A constant term that can raise
+/// an error (a function, a subquery, LIKE's ESCAPE) and comes before a guard
+/// raises it before the guard decides, so the conjuncts are taken in order
+/// and the collection stops at the first one that is neither a guard nor
+/// built only from nodes that cannot raise (columns, `?N`, literals and the
+/// operators the twin evaluates). A column term is evaluated per row, and
+/// stock reaches no row once a guard is FALSE or NULL.
+fn trigger_body_where_guards(
+    statement: &Statement,
+    params: &[SqliteValue],
+) -> Vec<TriggerBodyWhereGuard> {
+    let where_clause = match statement {
+        Statement::Update(update)
+            if update.with.is_none()
+                && update.from.is_none()
+                && update.order_by.is_empty()
+                && update.limit.is_none() =>
+        {
+            update.where_clause.as_ref()
+        }
+        Statement::Delete(delete)
+            if delete.with.is_none() && delete.order_by.is_empty() && delete.limit.is_none() =>
+        {
+            delete.where_clause.as_ref()
+        }
+        _ => None,
+    };
+    let Some(where_clause) = where_clause else {
+        return Vec::new();
+    };
+    let mut conjuncts = SmallVec::<[&Expr; 4]>::new();
+    collect_same_binary_op_operands_small(where_clause, BinaryOp::And, &mut conjuncts);
+    let mut guards = Vec::new();
+    for conjunct in conjuncts {
+        let mut bound = conjunct.clone();
+        if refill_trigger_when_values(&mut bound, conjunct, params)
+            && trigger_when_is_sync_evaluable(&bound)
+        {
+            guards.push(TriggerBodyWhereGuard {
+                parameters: conjunct.clone(),
+                bound: RefCell::new(bound),
+            });
+        } else if !trigger_body_where_term_cannot_raise(conjunct) {
+            break;
+        }
+    }
+    guards
+}
+
+/// bd-fpr5g W3: whether `expr` is built only from column references, `?N`
+/// parameters, literals and the operators the synchronous twin evaluates
+/// (see [`trigger_when_is_sync_evaluable`]), none of which raises an error.
+fn trigger_body_where_term_cannot_raise(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(..) | Expr::Column(..) | Expr::Placeholder(..) => true,
+        Expr::BinaryOp { left, right, .. } => {
+            trigger_body_where_term_cannot_raise(left)
+                && trigger_body_where_term_cannot_raise(right)
+        }
+        Expr::UnaryOp { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. }
+        | Expr::Collate { expr: inner, .. }
+        | Expr::IsNull { expr: inner, .. } => trigger_body_where_term_cannot_raise(inner),
+        Expr::Case {
+            operand: None,
+            whens,
+            else_expr,
+            ..
+        } => {
+            whens.iter().all(|(when_expr, then_expr)| {
+                trigger_body_where_term_cannot_raise(when_expr)
+                    && trigger_body_where_term_cannot_raise(then_expr)
+            }) && else_expr
+                .as_deref()
+                .is_none_or(trigger_body_where_term_cannot_raise)
+        }
+        _ => false,
+    }
 }
 
 impl TriggerBodyTemplate {
+    /// bd-fpr5g W3: whether one of the statement's WHERE conjuncts over OLD /
+    /// NEW alone is FALSE or NULL for this firing's `params`, every guard
+    /// before it being TRUE. The WHERE then holds for no row, so the statement
+    /// changes no row and fires no row trigger (stock codes such a term once,
+    /// ahead of the statement's loop, in WHERE order). `false` as soon as a
+    /// guard does not refill, the twin declines it or it raises an error:
+    /// the statement's program then runs and decides.
+    fn where_rules_out_every_row(
+        &self,
+        connection: &Connection,
+        params: &[SqliteValue],
+    ) -> bool {
+        let row: [SqliteValue; 0] = [];
+        let col_map: [(String, String, bool); 0] = [];
+        for guard in &self.where_guards {
+            let Ok(mut bound) = guard.bound.try_borrow_mut() else {
+                return false;
+            };
+            if !refill_trigger_when_values(&mut bound, &guard.parameters, params) {
+                return false;
+            }
+            match connection.try_eval_expr_truthiness_sync(&bound, true, &row, &col_map) {
+                Some(Ok(Some(true))) => {}
+                Some(Ok(Some(false) | None)) => return true,
+                Some(Err(_)) | None => return false,
+            }
+        }
+        false
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn fits(
         &self,
