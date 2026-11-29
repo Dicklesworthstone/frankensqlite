@@ -444,7 +444,7 @@ impl SnapshotPageReader {
 
 /// Fill `buf` from `offset` until it is full or the file ends; returns the
 /// bytes read. Interrupted reads are retried.
-fn pread_full(file: &File, buf: &mut [u8], offset: u64) -> Result<usize> {
+pub(crate) fn pread_full(file: &File, buf: &mut [u8], offset: u64) -> Result<usize> {
     let mut total = 0_usize;
     while total < buf.len() {
         let at = offset + total as u64;

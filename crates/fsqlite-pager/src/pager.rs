@@ -6484,6 +6484,60 @@ struct WalBeginSnapshot {
     page_index: Option<Arc<crate::snapshot_reader::WalPageIndex>>,
 }
 
+/// bd-ci4kt lever C2: the database file's positional reader, which a WAL
+/// transaction holding its pinned snapshot's page index
+/// ([`WalBeginSnapshot::page_index`]) takes on its first page-cache miss the
+/// index lacks. Such misses are read into the shared page cache through this
+/// descriptor instead of through the database file's lock.
+///
+/// In WAL mode the database file changes only under a checkpoint, and no
+/// checkpoint copies a frame past a published reader's snapshot (this pager
+/// refuses one while any of its transactions is active; another process's is
+/// held to the reader mark, GH#399), so every page outside the snapshot's WAL
+/// stays as it is in the file for the transaction's life. The descriptor is
+/// the VFS file's own, shared, so it stays open while the transaction holds
+/// it. It is taken only for a plaintext database whose file has mmap off, so
+/// [`VfsFile::read`] would be a plain positional read too; this reads as that
+/// does: cancellation checked before and, once a cancel is published, after;
+/// interrupted and short reads retried; the bytes past the end zeroed.
+#[derive(Debug, Clone)]
+struct SnapshotDbFileReader(Arc<std::fs::File>);
+
+/// bd-ci4kt lever C2: what a pager has decided about its database file's
+/// positional reader ([`SnapshotDbFileReader`]).
+#[derive(Debug, Clone)]
+enum PositionalDbReader {
+    /// Not decided yet: the next pinned-index miss tries to take it.
+    Undecided,
+    /// The file offers none, mmap is on or the database is encrypted.
+    Unavailable,
+    /// Taken.
+    Ready(SnapshotDbFileReader),
+}
+
+impl SnapshotDbFileReader {
+    fn read_now(&self, cx: &Cx, buf: &mut [u8], offset: u64) -> Result<usize> {
+        cx.checkpoint().map_err(|_| FrankenError::Abort)?;
+        let total = crate::snapshot_reader::pread_full(&self.0, buf, offset)?;
+        buf[total..].fill(0);
+        if cx.published_cancel_requested() {
+            cx.checkpoint().map_err(|_| FrankenError::Abort)?;
+        }
+        Ok(total)
+    }
+}
+
+impl crate::page_cache::PageFileRead for SnapshotDbFileReader {
+    fn read_page_bytes<'a>(
+        &'a self,
+        cx: &'a Cx,
+        buf: &'a mut [u8],
+        offset: u64,
+    ) -> impl Future<Output = Result<usize>> + Send + 'a {
+        std::future::ready(self.read_now(cx, buf, offset))
+    }
+}
+
 async fn capture_wal_conflict_snapshot_at_begin(
     wal_backend: &SharedWalBackend,
     cx: &Cx,
@@ -9312,6 +9366,13 @@ async fn carry_refresh_state_past_own_flush<F: VfsFile>(
 // committed_metadata_needs_refresh, freelist_repair_pending); not one state machine.
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct PagerInner<F: VfsFile> {
+    /// bd-ci4kt lever C2: the database file's positional reader
+    /// ([`SnapshotDbFileReader`]) for page misses a transaction's pinned WAL
+    /// index lacks, taken by the first such miss under a try of the file's
+    /// read lock. `PRAGMA mmap_size` makes it undecided again. Declared
+    /// before `db_file`, so it is dropped first: the descriptor is the file
+    /// handle's own and never outlives it here.
+    positional_db_reader: PositionalDbReader,
     /// Handle to the main database file.
     db_file: SharedDbFile<F>,
     /// Optional compatibility page-encryption codec shared with `SimplePager`,
@@ -11235,7 +11296,8 @@ impl<F: VfsFile> PagerInner<F> {
             cache.record_external_read();
             return Ok(data);
         }
-        self.read_page_copy_outside_wal(cx, cache, page_no).await
+        self.read_page_copy_outside_wal(cx, cache, page_no, None)
+            .await
     }
 
     /// GH#543: whether this pager reads a main file of `file_size` bytes as
@@ -11248,13 +11310,49 @@ impl<F: VfsFile> PagerInner<F> {
         file_size == 0 && self.access_mode.is_readonly()
     }
 
+    /// bd-ci4kt lever C2: the database file's positional reader for a page a
+    /// transaction's pinned WAL index lacks (kept in the `positional_db_reader`
+    /// field), taken on the first such miss under a try of the file's read lock, as
+    /// [`TransactionHandle::snapshot_page_reader`] takes it, and kept for the
+    /// pager's life. `None` for a file that offers none, an encrypted
+    /// database or a file with mmap on (kept until `PRAGMA mmap_size` resets
+    /// it), and while the lock is contended (tried again on the next miss):
+    /// the caller then reads under the lock.
+    fn positional_db_reader(&mut self) -> Option<SnapshotDbFileReader> {
+        match &self.positional_db_reader {
+            PositionalDbReader::Ready(reader) => return Some(reader.clone()),
+            PositionalDbReader::Unavailable => return None,
+            PositionalDbReader::Undecided => {}
+        }
+        let reader = if self.page_cipher.is_enabled() {
+            None
+        } else {
+            let guard = self.db_file.try_read().ok()?;
+            (guard.mmap_status().configured_limit_bytes == 0)
+                .then(|| guard.positional_reader())
+                .flatten()
+                .map(SnapshotDbFileReader)
+        };
+        self.positional_db_reader = reader
+            .clone()
+            .map_or(PositionalDbReader::Unavailable, PositionalDbReader::Ready);
+        reader
+    }
+
     /// [`Self::read_page_copy`] for a page the WAL is already known not to
-    /// hold for this reader: cache → disk.
+    /// hold for this reader: cache → disk. With `db_reader` (bd-ci4kt lever
+    /// C2: a transaction's positional reader for a page its pinned snapshot
+    /// index lacks), a plaintext page the cache lacks is read into it
+    /// through that reader, without the database file's lock. A page the
+    /// cache holds is copied out by `get_copy` either way: its hit path is
+    /// cheaper than the cache read's (C2b, which skipped it, cost
+    /// tb_join_200k +0.108% on 62,521 shared-cache hits).
     async fn read_page_copy_outside_wal(
         &self,
         cx: &Cx,
         cache: &ShardedPageCache,
         page_no: PageNumber,
+        db_reader: Option<&SnapshotDbFileReader>,
     ) -> Result<Vec<u8>> {
         // Reads of yet-unallocated pages should observe zero-filled content.
         // This is relied upon by savepoint rollback semantics for pages that
@@ -11277,7 +11375,9 @@ impl<F: VfsFile> PagerInner<F> {
             return Ok(data);
         }
 
-        let first_read = {
+        let first_read = if let Some(db_reader) = db_reader {
+            cache.read_page_copy(cx, db_reader, page_no).await
+        } else {
             let db_file = async_rwlock_read_for_page(&self.db_file, cx, "database-file").await?;
             cache.read_page_copy(cx, &*db_file, page_no).await
         };
@@ -24352,6 +24452,7 @@ where
             recovery_fence,
             maintenance_open_lease: Mutex::new(Some(maintenance_open_lease)),
             inner: Arc::new(Mutex::new(PagerInner {
+                positional_db_reader: PositionalDbReader::Undecided,
                 db_file,
                 page_cipher: page_cipher.clone(),
                 vfs_busy_timeout_ms: 0,
@@ -24887,6 +24988,7 @@ where
             recovery_fence,
             maintenance_open_lease: Mutex::new(Some(maintenance_open_lease)),
             inner: Arc::new(Mutex::new(PagerInner {
+                positional_db_reader: PositionalDbReader::Undecided,
                 db_file,
                 page_cipher: page_cipher.clone(),
                 vfs_busy_timeout_ms: 0,
@@ -25008,7 +25110,15 @@ where
             Arc::clone(&inner.db_file)
         };
         let file = shared_db_file_read(&db_file, cx).await?;
-        file.set_mmap_size(cx, limit_bytes)
+        let status = file.set_mmap_size(cx, limit_bytes);
+        drop(file);
+        // bd-ci4kt lever C2: the positional reader is kept only while mmap is
+        // off; decide again on the next pinned-index miss.
+        self.inner
+            .lock()
+            .map_err(|_| FrankenError::internal("SimplePager lock poisoned"))?
+            .positional_db_reader = PositionalDbReader::Undecided;
+        status
     }
 
     /// Observe live ordinary database file memory-mapping status (`bd-dwjnq.3`).
@@ -33101,6 +33211,7 @@ where
             }
 
             // WAL mode fast path: try shared-lock read first (bd-db300.3.8.7).
+            let mut index_miss = false;
             let pinned_wal_miss = if self.journal_mode != JournalMode::Wal {
                 false
             } else if self
@@ -33111,6 +33222,7 @@ where
                 // bd-ci4kt: the pinned snapshot holds no frame of this page,
                 // as its own index says; the lookup would take the backend's
                 // lock to give that same answer.
+                index_miss = true;
                 true
             } else {
                 let lookup = lookup_page_in_wal_backend(&self.wal_backend, cx, page_no).await?;
@@ -33135,7 +33247,7 @@ where
                 lookup.pinned
             };
 
-            let inner = self
+            let mut inner = self
                 .inner
                 .lock()
                 .map_err(|_| FrankenError::internal("SimpleTransaction lock poisoned"))?;
@@ -33145,8 +33257,15 @@ where
             // cost a second lookup (620 instructions) per page miss. An
             // unpinned lookup reads the latest state, so it is asked again.
             let data = if pinned_wal_miss {
+                // bd-ci4kt lever C2: a page the pinned index lacks is read
+                // through the file's positional reader, without its lock.
+                let db_reader = if index_miss {
+                    inner.positional_db_reader()
+                } else {
+                    None
+                };
                 inner
-                    .read_page_copy_outside_wal(cx, &self.cache, page_no)
+                    .read_page_copy_outside_wal(cx, &self.cache, page_no, db_reader.as_ref())
                     .await?
             } else {
                 inner
@@ -77102,6 +77221,19 @@ mod tests {
                     "case={case}: the pinned index answers a page it lacks without a lookup; \
                      an index of another publication is never used"
                 );
+                // bd-ci4kt lever C2: an in-memory file offers no positional
+                // reader, so the miss above read through the VFS under the
+                // file's lock, and the pager keeps that answer; a transaction
+                // whose index is not its own never asks for one.
+                let positional = pager.inner.lock().unwrap().positional_db_reader.clone();
+                if case == "own" {
+                    assert!(
+                        matches!(positional, PositionalDbReader::Unavailable),
+                        "case={case}: MemoryVfs has no positional reader"
+                    );
+                } else {
+                    assert!(matches!(positional, PositionalDbReader::Undecided), "case={case}");
+                }
 
                 // The naive skip (read every miss from the file) fails here:
                 // the file's image of this page is older than the WAL's.
@@ -77118,6 +77250,110 @@ mod tests {
                     0,
                     "case={case}: pinned reads never take the write-lock fallback"
                 );
+            }
+
+            // bd-ci4kt lever C2: on a file with a positional reader, the
+            // transaction takes it on its first miss its index lacks, reads
+            // that page and later ones through it (the file's bytes), and
+            // still reads a page its index holds from the WAL, whose image
+            // differs from the file's. A read of a WAL page through the
+            // reader (a bypass that ignores the index) fails here.
+            #[cfg(all(feature = "native", unix))]
+            {
+                let directory = tempfile::tempdir().unwrap();
+                let path = directory.path().join("pinned_index_positional.db");
+                let cx = Cx::new();
+                let page_size = PageSize::DEFAULT.as_usize();
+                let (file_page, second_file_page, wal_page, mmap_page) = {
+                    let writer = SimplePager::open(UnixVfs::new(), &path, PageSize::DEFAULT)
+                        .await
+                        .unwrap();
+                    let mut txn = writer.begin(&cx, TransactionMode::Immediate).await.unwrap();
+                    let file_page = txn.allocate_page(&cx).await.unwrap();
+                    txn.write_page(&cx, file_page, &vec![0x11; page_size])
+                        .await
+                        .unwrap();
+                    let second_file_page = txn.allocate_page(&cx).await.unwrap();
+                    txn.write_page(&cx, second_file_page, &vec![0x44; page_size])
+                        .await
+                        .unwrap();
+                    let wal_page = txn.allocate_page(&cx).await.unwrap();
+                    txn.write_page(&cx, wal_page, &vec![0x22; page_size])
+                        .await
+                        .unwrap();
+                    // Read only after mmap is on, so no earlier read leaves it
+                    // in the pager's published pages.
+                    let mmap_page = txn.allocate_page(&cx).await.unwrap();
+                    txn.write_page(&cx, mmap_page, &vec![0x55; page_size])
+                        .await
+                        .unwrap();
+                    txn.commit(&cx).await.unwrap();
+                    (file_page, second_file_page, wal_page, mmap_page)
+                };
+                let pager = SimplePager::open(UnixVfs::new(), &path, PageSize::DEFAULT)
+                    .await
+                    .unwrap();
+                let pinned_calls = Arc::new(Mutex::new(0_usize));
+                pager
+                    .set_wal_backend(Box::new(IndexedOnePageWal {
+                        wal_page: wal_page.get(),
+                        image: vec![0x33; page_size],
+                        snapshot,
+                        index_publication: snapshot,
+                        pinned_calls: Arc::clone(&pinned_calls),
+                        fallback_calls: Arc::new(Mutex::new(0_usize)),
+                    }))
+                    .unwrap();
+                pager.set_journal_mode(&cx, JournalMode::Wal).await.unwrap();
+                pager.cache.clear();
+                let mut reader = pager.begin(&cx, TransactionMode::ReadOnly).await.unwrap();
+                assert!(
+                    matches!(
+                        pager.inner.lock().unwrap().positional_db_reader,
+                        PositionalDbReader::Undecided
+                    ),
+                    "taken on a miss, not at BEGIN"
+                );
+                let page = reader.get_page(&cx, file_page).await.unwrap();
+                assert_eq!(page.as_ref(), vec![0x11; page_size].as_slice());
+                assert!(
+                    matches!(
+                        pager.inner.lock().unwrap().positional_db_reader,
+                        PositionalDbReader::Ready(_)
+                    ),
+                    "a file on disk offers its positional reader"
+                );
+                let page = reader.get_page(&cx, second_file_page).await.unwrap();
+                assert_eq!(page.as_ref(), vec![0x44; page_size].as_slice());
+                let before = *pinned_calls.lock().unwrap();
+                let page = reader.get_page(&cx, wal_page).await.unwrap();
+                assert_eq!(
+                    page.as_ref(),
+                    vec![0x33; page_size].as_slice(),
+                    "a page the pinned index holds is read from the WAL, never the file"
+                );
+                assert_eq!(*pinned_calls.lock().unwrap() - before, 1);
+                reader.commit(&cx).await.unwrap();
+
+                // `PRAGMA mmap_size` resets the pager's choice, and with mmap
+                // on the next index miss reads through the VFS again.
+                pager.set_mmap_size(&cx, 1 << 20).await.unwrap();
+                assert!(matches!(
+                    pager.inner.lock().unwrap().positional_db_reader,
+                    PositionalDbReader::Undecided
+                ));
+                pager.cache.clear();
+                let mut reader = pager.begin(&cx, TransactionMode::ReadOnly).await.unwrap();
+                let page = reader.get_page(&cx, mmap_page).await.unwrap();
+                assert_eq!(page.as_ref(), vec![0x55; page_size].as_slice());
+                assert!(
+                    matches!(
+                        pager.inner.lock().unwrap().positional_db_reader,
+                        PositionalDbReader::Unavailable
+                    ),
+                    "no positional reader while mmap is on"
+                );
+                reader.commit(&cx).await.unwrap();
             }
         });
     }

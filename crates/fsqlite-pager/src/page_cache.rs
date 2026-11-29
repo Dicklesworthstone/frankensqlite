@@ -3971,6 +3971,33 @@ impl Drop for InFlightReadLeader<'_> {
     }
 }
 
+/// What [`ShardedPageCache::read_page`] reads a page it lacks from.
+///
+/// Any [`VfsFile`] serves, through [`VfsFile::read`], and so does the
+/// positional reader of the database file a WAL transaction takes for its
+/// pinned-index misses (bd-ci4kt lever C2).
+pub trait PageFileRead {
+    /// Read `buf.len()` bytes at `offset` as [`VfsFile::read`] does: the
+    /// bytes read, the rest of `buf` zeroed.
+    fn read_page_bytes<'a>(
+        &'a self,
+        cx: &'a Cx,
+        buf: &'a mut [u8],
+        offset: u64,
+    ) -> impl std::future::Future<Output = Result<usize>> + Send + 'a;
+}
+
+impl<F: VfsFile> PageFileRead for F {
+    fn read_page_bytes<'a>(
+        &'a self,
+        cx: &'a Cx,
+        buf: &'a mut [u8],
+        offset: u64,
+    ) -> impl std::future::Future<Output = Result<usize>> + Send + 'a {
+        self.read(cx, buf, offset)
+    }
+}
+
 pub struct ShardedPageCache {
     /// CAS-based flat hash page cache (bd-eorms, pcache1 pattern).
     /// Tried first for all lookups; cache misses are lock-free.
@@ -4919,7 +4946,8 @@ impl ShardedPageCache {
         result
     }
 
-    /// Read a page from a VFS file into the cache.
+    /// Read a page from a VFS file (or another [`PageFileRead`] source) into
+    /// the cache.
     ///
     /// If the page is already cached, returns the cached data via the callback.
     /// Otherwise, acquires a buffer from the pool, reads from VFS, caches it,
@@ -4927,7 +4955,7 @@ impl ShardedPageCache {
     pub async fn read_page<R>(
         &self,
         cx: &Cx,
-        file: &impl VfsFile,
+        file: &impl PageFileRead,
         page_no: PageNumber,
         f: impl FnOnce(&[u8]) -> R,
     ) -> Result<R> {
@@ -4958,7 +4986,7 @@ impl ShardedPageCache {
                     tracing::debug!(page = page_no.get(), "page-cache read dispatch");
                     let mut buf = self.pool.acquire()?;
                     let offset = page_offset(page_no, self.page_size);
-                    let bytes_read = file.read(cx, buf.as_mut_slice(), offset).await?;
+                    let bytes_read = file.read_page_bytes(cx, buf.as_mut_slice(), offset).await?;
                     if bytes_read < self.page_size.as_usize() {
                         return Err(FrankenError::DatabaseCorrupt {
                             detail: format!(
@@ -5877,7 +5905,7 @@ impl ShardedPageCache {
     pub async fn read_page_copy(
         &self,
         cx: &Cx,
-        file: &impl VfsFile,
+        file: &impl PageFileRead,
         page_no: PageNumber,
     ) -> Result<Vec<u8>> {
         self.read_page(cx, file, page_no, |data| data.to_vec())
