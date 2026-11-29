@@ -9926,9 +9926,14 @@ mod tests {
     #[test]
     #[allow(clippy::literal_string_with_formatting_args)]
     fn json5_nonfinite_visitor_preserves_keys_strings_and_finite_types() {
+        // Keys spelled like nonfinite tokens are quoted: stock 3.54.1 refuses an
+        // unquoted reserved token in key position as malformed JSON (GH #482).
+        for bare in ["{Infinity:1}", "{NaN:'NaN'}"] {
+            assert!(parse_json5_text(bare).is_err(), "{bare}");
+        }
         let value = parse_json5_text(
             r"{
-                Infinity:1, NaN:'NaN',
+                'Infinity':1, 'NaN':'NaN',
                 u:18446744073709551615, i:-9223372036854775808,
                 z:-0.0, v:'\v', s:'\\Infinity', b:true, n:null, a:[]
             }",
