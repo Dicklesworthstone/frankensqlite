@@ -27,6 +27,7 @@ xxhash-rust = { workspace = true }
 [dev-dependencies]
 asupersync = { workspace = true }
 proptest = { workspace = true }
+tempfile = { workspace = true }
 
 [[bench]]
 name = "cell_parse_hot_paths"

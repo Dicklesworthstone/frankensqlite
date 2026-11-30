@@ -1148,6 +1148,7 @@ dependencies = [
  "proptest",
  "serde",
  "smallvec",
+ "tempfile",
  "tracing",
  "xxhash-rust",
 ]

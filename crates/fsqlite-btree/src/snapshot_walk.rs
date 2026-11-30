@@ -16,13 +16,15 @@
 //! a walk gets what is left, and with nothing left the serial path runs.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread::ThreadId;
 
 use fsqlite_error::{FrankenError, Result};
 use fsqlite_pager::{SnapshotPageBuf, SnapshotPageReader};
-use fsqlite_types::PageNumber;
+use fsqlite_types::limits::BTREE_MAX_DEPTH;
+use fsqlite_types::{PageNumber, PageNumberBuildHasher};
 
 use crate::cell::{self, BtreePageHeader};
 
@@ -75,8 +77,15 @@ pub fn split_subtrees(
 ) -> Result<BtreeSplit> {
     let mut buf = reader.new_buffer();
     let mut frontier = vec![root];
+    // Only the prefix expanded to choose the split is retained here, not the
+    // pages subsequently scanned by workers. A repeated child makes these
+    // proposed subtrees overlap or leads back to an already expanded page.
+    let mut seen = HashSet::<PageNumber, PageNumberBuildHasher>::default();
+    seen.insert(root);
+    let mut depth = 0_usize;
     let mut cells_above = 0_u64;
     while frontier.len() < min_parts {
+        check_walk_depth(depth)?;
         let mut next = Vec::with_capacity(frontier.len().saturating_mul(64));
         for &page_no in &frontier {
             let page = cell::usable_prefix(reader.read_page(page_no, &mut buf)?, usable_size);
@@ -91,10 +100,12 @@ pub fn split_subtrees(
                 });
             }
             cells_above += u64::from(header.cell_count);
-            push_children(page, page_no, &header, &mut next)?;
+            push_children(page, page_no, &header, reader.db_size(), &mut next, &mut seen)?;
         }
         frontier = next;
+        depth += 1;
     }
+    check_walk_depth(depth)?;
     // The frontier may itself be the leaves: its first page says which.
     let first = frontier[0];
     let page = cell::usable_prefix(reader.read_page(first, &mut buf)?, usable_size);
@@ -112,18 +123,55 @@ pub fn split_subtrees(
     })
 }
 
+/// Bound each split or subtree path by the cursor's SQLite depth limit.
+/// Upstream SQLite declares paths beyond `BTCURSOR_MAX_DEPTH` corrupt
+/// (src/btreeInt.h); the shared `BTREE_MAX_DEPTH` uses that same limit.
+/// Subtree depth starts at its assigned root: this is a traversal safety
+/// bound, not a full-tree integrity check across independently assigned roots.
+fn check_walk_depth(depth: usize) -> Result<()> {
+    if depth >= usize::from(BTREE_MAX_DEPTH) {
+        return Err(FrankenError::DatabaseCorrupt {
+            detail: format!("snapshot B-tree walk exceeds maximum depth of {BTREE_MAX_DEPTH}"),
+        });
+    }
+    Ok(())
+}
+
 /// Append the child pages of interior page `page_no`, left to right.
+///
+/// `seen` tracks the split prefix, or is cleared for each interior page by
+/// the depth-first walker. Neither walk retains every scanned leaf.
 fn push_children(
     page: &[u8],
     page_no: PageNumber,
     header: &BtreePageHeader,
+    db_size: u32,
     out: &mut Vec<PageNumber>,
+    seen: &mut HashSet<PageNumber, PageNumberBuildHasher>,
 ) -> Result<()> {
     let right = header
         .right_child
         .ok_or_else(|| FrankenError::DatabaseCorrupt {
             detail: format!("interior page {} has no right child", page_no.get()),
         })?;
+    let mut push = |child: PageNumber| {
+        if child == page_no || child == PageNumber::ONE || child.get() > db_size {
+            return Err(FrankenError::DatabaseCorrupt {
+                detail: format!(
+                    "invalid child page {} of B-tree page {}",
+                    child.get(),
+                    page_no.get()
+                ),
+            });
+        }
+        if !seen.insert(child) {
+            return Err(FrankenError::DatabaseCorrupt {
+                detail: format!("repeated B-tree child page {}", child.get()),
+            });
+        }
+        out.push(child);
+        Ok(())
+    };
     let pointers =
         cell::header_offset_for_page(page_no) + usize::from(header.page_type.header_size());
     for idx in 0..usize::from(header.cell_count) {
@@ -137,9 +185,9 @@ fn push_children(
                     page_no.get()
                 ),
             })?;
-        out.push(cell::CellRef::read_interior_left_child(page, ptr)?);
+        push(cell::CellRef::read_interior_left_child(page, ptr)?)?;
     }
-    out.push(right);
+    push(right)?;
     Ok(())
 }
 
@@ -149,20 +197,33 @@ fn push_children(
 fn walk_subtree(
     reader: &SnapshotPageReader,
     buf: &mut SnapshotPageBuf,
-    stack: &mut Vec<PageNumber>,
+    stack: &mut Vec<(PageNumber, usize)>,
     root: PageNumber,
     usable_size: u32,
     stop: &(dyn Fn() -> bool + Sync),
     visit: &mut dyn FnMut(LeafPage<'_>) -> Result<bool>,
 ) -> Result<Option<u64>> {
     stack.clear();
-    stack.push(root);
+    stack.push((root, 0));
+    // Pending siblings need only a depth tag. Under depth-first traversal,
+    // entries above that depth still describe their common ancestors after
+    // returning from the previous sibling. This bounds cycle state by depth,
+    // independently of the number of leaves in the database.
+    let mut ancestors = [PageNumber::ONE; BTREE_MAX_DEPTH as usize];
     let mut interior_cells = 0_u64;
     let mut children = Vec::new();
-    while let Some(page_no) = stack.pop() {
+    let mut seen_children = HashSet::<PageNumber, PageNumberBuildHasher>::default();
+    while let Some((page_no, depth)) = stack.pop() {
         if stop() {
             return Ok(None);
         }
+        check_walk_depth(depth)?;
+        if ancestors[..depth].contains(&page_no) {
+            return Err(FrankenError::DatabaseCorrupt {
+                detail: format!("cycle in snapshot B-tree at page {}", page_no.get()),
+            });
+        }
+        ancestors[depth] = page_no;
         let page = cell::usable_prefix(reader.read_page(page_no, buf)?, usable_size);
         let header = cell::parse_page_header(page, page_no)?;
         if header.page_type.is_leaf() {
@@ -177,8 +238,16 @@ fn walk_subtree(
         }
         interior_cells += u64::from(header.cell_count);
         children.clear();
-        push_children(page, page_no, &header, &mut children)?;
-        stack.extend(children.iter().rev());
+        seen_children.clear();
+        push_children(
+            page,
+            page_no,
+            &header,
+            reader.db_size(),
+            &mut children,
+            &mut seen_children,
+        )?;
+        stack.extend(children.iter().rev().map(|&child| (child, depth + 1)));
     }
     Ok(Some(interior_cells))
 }
@@ -712,6 +781,320 @@ pub fn count_entries_on_this_thread(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TEST_PAGE_SIZE: usize = 512;
+
+    fn snapshot_fixture(pages: &[Vec<u8>]) -> SnapshotPageReader {
+        use std::io::Write;
+        use std::sync::Arc;
+
+        let mut file = tempfile::tempfile().expect("snapshot fixture");
+        // Fixtures start at page 2 so page 1's database header does not share
+        // the B-tree header offset used by the pages under test.
+        file.write_all(&[0; TEST_PAGE_SIZE]).expect("header page");
+        for page in pages {
+            assert_eq!(page.len(), TEST_PAGE_SIZE);
+            file.write_all(page).expect("B-tree fixture page");
+        }
+        SnapshotPageReader::new(
+            Arc::new(file),
+            None,
+            TEST_PAGE_SIZE,
+            u32::try_from(pages.len() + 1).unwrap(),
+        )
+    }
+
+    fn interior_fixture(children: &[u32], separators: &[u8]) -> Vec<u8> {
+        use crate::cell::BtreePageType;
+
+        assert_eq!(children.len(), separators.len() + 1);
+        let mut page = vec![0; TEST_PAGE_SIZE];
+        for (idx, (&child, &rowid)) in children.iter().zip(separators).enumerate() {
+            let at = TEST_PAGE_SIZE - (idx + 1) * 5;
+            page[at..at + 4].copy_from_slice(&child.to_be_bytes());
+            page[at + 4] = rowid;
+            let ptr = 12 + idx * 2;
+            page[ptr..ptr + 2].copy_from_slice(&u16::try_from(at).unwrap().to_be_bytes());
+        }
+        BtreePageHeader {
+            page_type: BtreePageType::InteriorTable,
+            first_freeblock: 0,
+            cell_count: u16::try_from(separators.len()).unwrap(),
+            cell_content_offset: u32::try_from(TEST_PAGE_SIZE - separators.len() * 5).unwrap(),
+            fragmented_free_bytes: 0,
+            right_child: PageNumber::new(*children.last().unwrap()),
+        }
+        .write(&mut page, 0);
+        page
+    }
+
+    fn leaf_fixture(rowid: u8) -> Vec<u8> {
+        use crate::cell::BtreePageType;
+
+        let mut page = vec![0; TEST_PAGE_SIZE];
+        // A complete table-leaf cell: two-byte record, one-byte rowid, and
+        // the record header for one NULL column.
+        let at = TEST_PAGE_SIZE - 4;
+        page[at..].copy_from_slice(&[2, rowid, 2, 0]);
+        page[8..10].copy_from_slice(&u16::try_from(at).unwrap().to_be_bytes());
+        BtreePageHeader {
+            page_type: BtreePageType::LeafTable,
+            first_freeblock: 0,
+            cell_count: 1,
+            cell_content_offset: u32::try_from(at).unwrap(),
+            fragmented_free_bytes: 0,
+            right_child: None,
+        }
+        .write(&mut page, 0);
+        page
+    }
+
+    fn split_with_deadline(reader: SnapshotPageReader, min_parts: usize) -> Result<BtreeSplit> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = split_subtrees(
+                &reader,
+                PageNumber::new(2).unwrap(),
+                u32::try_from(TEST_PAGE_SIZE).unwrap(),
+                min_parts,
+            );
+            let _ = tx.send(result);
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a corrupt snapshot split must terminate");
+        worker.join().expect("split worker");
+        result
+    }
+
+    fn assert_corrupt_walk(reader: &SnapshotPageReader) {
+        let checks = AtomicUsize::new(0);
+        let mut buf = reader.new_buffer();
+        let mut stack = Vec::new();
+        let result = walk_subtree(
+            reader,
+            &mut buf,
+            &mut stack,
+            PageNumber::new(2).unwrap(),
+            u32::try_from(TEST_PAGE_SIZE).unwrap(),
+            // A regressed implementation must fail the assertion, rather
+            // than leave this corruption regression spinning indefinitely.
+            &|| checks.fetch_add(1, Ordering::Relaxed) >= 64,
+            &mut |_| Ok(true),
+        );
+        assert!(
+            matches!(result, Err(FrankenError::DatabaseCorrupt { .. })),
+            "corrupt topology must be refused before the cancellation budget: {result:?}"
+        );
+    }
+
+    #[test]
+    fn snapshot_split_and_walk_refuse_self_multi_page_and_branching_cycles() {
+        let fixtures = [
+            vec![interior_fixture(&[2], &[])],
+            vec![
+                interior_fixture(&[3], &[]),
+                interior_fixture(&[2], &[]),
+            ],
+            vec![
+                interior_fixture(&[3, 4], &[1]),
+                interior_fixture(&[2, 5], &[1]),
+                leaf_fixture(2),
+                leaf_fixture(1),
+            ],
+        ];
+        for pages in fixtures {
+            let reader = snapshot_fixture(&pages);
+            assert_corrupt_walk(&reader);
+            assert!(matches!(
+                split_with_deadline(reader, 4),
+                Err(FrankenError::DatabaseCorrupt { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn snapshot_child_edges_refuse_duplicates_header_page_and_out_of_range_pages() {
+        for children in [[3, 3], [1, 3], [4, 3]] {
+            let reader = snapshot_fixture(&[
+                interior_fixture(&children, &[1]),
+                leaf_fixture(2),
+            ]);
+            assert_corrupt_walk(&reader);
+            assert!(matches!(
+                split_with_deadline(reader, 2),
+                Err(FrankenError::DatabaseCorrupt { .. })
+            ));
+        }
+
+        // Two different expanded parents may not hand the same subtree to
+        // the workers, even though each parent has only one child.
+        let reader = snapshot_fixture(&[
+            interior_fixture(&[3, 4], &[1]),
+            interior_fixture(&[5], &[]),
+            interior_fixture(&[5], &[]),
+            leaf_fixture(1),
+        ]);
+        assert!(matches!(
+            split_with_deadline(reader, 3),
+            Err(FrankenError::DatabaseCorrupt { .. })
+        ));
+    }
+
+    #[test]
+    fn snapshot_walk_preserves_order_and_sibling_ancestry_on_a_deeper_tree() {
+        // An uneven fanout, with all leaves at the same depth.
+        let reader = snapshot_fixture(&[
+            interior_fixture(&[3, 4], &[3]),
+            interior_fixture(&[5, 6, 7], &[1, 2]),
+            interior_fixture(&[8, 9], &[4]),
+            leaf_fixture(1),
+            leaf_fixture(2),
+            leaf_fixture(3),
+            leaf_fixture(4),
+            leaf_fixture(5),
+        ]);
+        let root = PageNumber::new(2).unwrap();
+        let split = split_subtrees(&reader, root, 512, 3).unwrap();
+        assert_eq!(
+            split.subtrees.iter().map(|page| page.get()).collect::<Vec<_>>(),
+            vec![5, 6, 7, 8, 9]
+        );
+        assert_eq!(split.cells_above, 4);
+        assert_eq!(split.leaf_pages, 5);
+
+        let mut buf = reader.new_buffer();
+        let mut stack = Vec::new();
+        let mut leaves = Vec::new();
+        let count = walk_subtree(
+            &reader,
+            &mut buf,
+            &mut stack,
+            root,
+            512,
+            &|| false,
+            &mut |leaf| {
+                leaves.push(leaf.page_no.get());
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(count, Some(4));
+        assert_eq!(leaves, vec![5, 6, 7, 8, 9]);
+
+        // Reuse the pending-page buffer across independently assigned roots.
+        leaves.clear();
+        for subtree in [3, 4] {
+            assert!(
+                walk_subtree(
+                    &reader,
+                    &mut buf,
+                    &mut stack,
+                    PageNumber::new(subtree).unwrap(),
+                    512,
+                    &|| false,
+                    &mut |leaf| {
+                        leaves.push(leaf.page_no.get());
+                        Ok(true)
+                    },
+                )
+                .unwrap()
+                .is_some()
+            );
+        }
+        assert_eq!(leaves, vec![5, 6, 7, 8, 9]);
+    }
+
+    #[test]
+    fn snapshot_single_child_chains_progress_and_obey_the_cursor_depth_limit() {
+        for levels in [1, usize::from(BTREE_MAX_DEPTH), usize::from(BTREE_MAX_DEPTH) + 1] {
+            let mut pages = Vec::new();
+            for level in 0..levels - 1 {
+                pages.push(interior_fixture(&[u32::try_from(level + 3).unwrap()], &[]));
+            }
+            pages.push(leaf_fixture(1));
+            let reader = snapshot_fixture(&pages);
+            if levels > usize::from(BTREE_MAX_DEPTH) {
+                assert_corrupt_walk(&reader);
+                assert!(matches!(
+                    split_with_deadline(reader, 2),
+                    Err(FrankenError::DatabaseCorrupt { .. })
+                ));
+                continue;
+            }
+            let expected_leaf = u32::try_from(levels + 1).unwrap();
+            let split = split_subtrees(&reader, PageNumber::new(2).unwrap(), 512, 2).unwrap();
+            assert_eq!(split.subtrees, vec![PageNumber::new(expected_leaf).unwrap()]);
+            let mut leaves = Vec::new();
+            assert_eq!(
+                walk_subtree(
+                    &reader,
+                    &mut reader.new_buffer(),
+                    &mut Vec::new(),
+                    PageNumber::new(2).unwrap(),
+                    512,
+                    &|| false,
+                    &mut |leaf| {
+                        leaves.push(leaf.page_no.get());
+                        Ok(true)
+                    },
+                )
+                .unwrap(),
+                Some(0)
+            );
+            assert_eq!(leaves, vec![expected_leaf]);
+        }
+    }
+
+    #[test]
+    fn snapshot_split_checks_depth_when_the_last_expansion_reaches_the_target() {
+        let mut pages = Vec::new();
+        for level in 0..usize::from(BTREE_MAX_DEPTH) - 1 {
+            pages.push(interior_fixture(&[u32::try_from(level + 3).unwrap()], &[]));
+        }
+        let left = u32::from(BTREE_MAX_DEPTH) + 2;
+        pages.push(interior_fixture(&[left, left + 1], &[1]));
+        pages.push(leaf_fixture(1));
+        pages.push(leaf_fixture(2));
+        assert!(matches!(
+            split_with_deadline(snapshot_fixture(&pages), 2),
+            Err(FrankenError::DatabaseCorrupt { .. })
+        ));
+    }
+
+    #[test]
+    fn snapshot_walk_still_honors_cancellation_and_visitor_stop() {
+        let reader = snapshot_fixture(&[leaf_fixture(1)]);
+        let root = PageNumber::new(2).unwrap();
+        let mut buf = reader.new_buffer();
+        let mut stack = Vec::new();
+        assert_eq!(
+            walk_subtree(
+                &reader,
+                &mut buf,
+                &mut stack,
+                root,
+                512,
+                &|| true,
+                &mut |_| panic!("cancelled walk must not visit"),
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            walk_subtree(
+                &reader,
+                &mut buf,
+                &mut stack,
+                root,
+                512,
+                &|| false,
+                &mut |_| Ok(false),
+            )
+            .unwrap(),
+            None
+        );
+    }
 
     #[test]
     fn test_bd_dwjnq_7_walk_telemetry_filters_caller_and_drains_helper_grants() {
