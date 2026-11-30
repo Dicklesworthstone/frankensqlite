@@ -52,7 +52,7 @@ use std::thread::{self, Thread};
 use std::time::Duration;
 
 use fsqlite_error::FrankenError;
-use fsqlite_parser::{BindParameterSlots, bind_parameter_slots};
+use fsqlite_parser::{BindParameterSlots, bind_parameter_slots, parse_first_statement_with_tail};
 use fsqlite_types::SmallText;
 use fsqlite_types::value::SqliteValue;
 
@@ -1836,11 +1836,10 @@ impl Connection {
     }
 
     /// Run one statement with `params`; returns the number of rows changed.
+    /// A SQL batch is rejected before any of its statements can execute; use
+    /// [`Connection::execute_batch`] to run multiple statements.
     pub fn execute<P: Params>(&self, sql: &str, params: P) -> Result<usize> {
-        let slots = self.slots(sql);
-        let mut values = vec![SqliteValue::Null; slots.count];
-        params.bind_to(&slots, &mut values)?;
-        Ok(block_on(self.as_async().execute_with_params(sql, &values))?)
+        self.prepare(sql)?.execute(params)
     }
 
     /// Run every statement in `sql`, without parameters.
@@ -1850,19 +1849,81 @@ impl Connection {
 
     /// Compile `sql` into a statement.
     pub fn prepare(&self, sql: &str) -> Result<Statement<'_>> {
+        // Match the C-string boundary even if a NUL appears only in a comment
+        // or after the first statement. Avoid allocating on the normal path.
+        if sql.as_bytes().contains(&0) {
+            let _validated_sql = std::ffi::CString::new(sql)?;
+        }
+        let stmt: Box<dyn EngineStatement + '_> = match block_on(self.as_async().prepare(sql)) {
+            Ok(stmt) => Box::new(stmt),
+            Err(error) => self.prepare_empty_or_multiple(sql, error)?,
+        };
         let slots = self.slots(sql);
-        let stmt = block_on(self.as_async().prepare(sql))?;
         let names = stmt.column_names();
         let reprepare_count = stmt.reprepare_count();
         Ok(Statement {
             conn: self,
             sql: sql.to_owned(),
-            stmt: Box::new(stmt),
+            stmt,
             bindings: vec![SqliteValue::Null; slots.count],
             slots,
             names,
             reprepare_count,
         })
+    }
+
+    /// The core requires exactly one statement. rusqlite also represents an
+    /// empty prepared handle, and validates a batch's later statements before
+    /// rejecting the batch. Keep this extra parsing off successful prepares.
+    fn prepare_empty_or_multiple(
+        &self,
+        sql: &str,
+        original_error: FrankenError,
+    ) -> Result<Box<dyn EngineStatement + '_>> {
+        // These are the core parser's two single-statement boundary refusals.
+        // In particular, never turn an operational error (cancellation, busy,
+        // corruption, encryption) into a successful empty prepared handle or
+        // retry preparation after such an error.
+        let boundary_refusal = match &original_error {
+            FrankenError::ParseError { detail, .. } => detail == "no SQL statement provided",
+            FrankenError::NotImplemented(detail) => {
+                detail == "multiple statements are not supported in this API path"
+            }
+            _ => false,
+        };
+        if !boundary_refusal {
+            return Err(original_error.into());
+        }
+        let first_end = match parse_first_statement_with_tail(sql) {
+            Ok(None) => return Ok(Box::new(EmptyStatement)),
+            Ok(Some((_, end))) if end < sql.len() => end,
+            _ => return Err(original_error.into()),
+        };
+        let first = block_on(self.as_async().prepare(&sql[..first_end]))?;
+        let mut tail = &sql[first_end..];
+        let mut multiple = false;
+        loop {
+            match parse_first_statement_with_tail(tail) {
+                Ok(None) => break,
+                Ok(Some((_, end))) => {
+                    // Preparing must not run earlier writes or use their schema
+                    // changes to make a later statement valid.
+                    let _prepared = block_on(self.as_async().prepare(&tail[..end]))?;
+                    multiple = true;
+                    tail = &tail[end..];
+                }
+                Err(_) => {
+                    // Preserve the core's SQLite error formatting for the tail.
+                    let _prepared = block_on(self.as_async().prepare(tail))?;
+                    return Err(original_error.into());
+                }
+            }
+        }
+        if multiple {
+            Err(Error::MultipleStatement)
+        } else {
+            Ok(Box::new(first))
+        }
     }
 
     /// [`Connection::prepare`]; the engine caches compiled statements itself.
@@ -2203,6 +2264,37 @@ impl EngineStatement for crate::PreparedStatement<'_> {
 
     fn reprepare_count(&self) -> u64 {
         Self::reprepare_count(self)
+    }
+}
+
+/// sqlite3_prepare_v2 succeeds with a NULL statement for comments, separators,
+/// or empty text. A later step on that handle reports SQLITE_MISUSE.
+struct EmptyStatement;
+
+impl EmptyStatement {
+    fn step_error() -> Error {
+        Error::SqliteFailure(
+            ffi::Error::new(ffi::SQLITE_MISUSE),
+            Some("bad parameter or other API misuse".to_owned()),
+        )
+    }
+}
+
+impl EngineStatement for EmptyStatement {
+    fn execute(&self, _values: &[SqliteValue]) -> Result<usize> {
+        Err(Self::step_error())
+    }
+
+    fn query(&self, _values: &[SqliteValue]) -> Result<Vec<crate::Row>> {
+        Err(Self::step_error())
+    }
+
+    fn column_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn reprepare_count(&self) -> u64 {
+        0
     }
 }
 
@@ -2953,6 +3045,116 @@ mod tests {
 
     mod ours {
         pub use crate::blocking::*;
+    }
+
+    /// Single-statement APIs must finish preparation before binding or stepping
+    /// any statement, including when the tail itself is invalid.
+    macro_rules! statement_boundary_scenario {
+        ($m:ident) => {{
+            fn outcome<T: std::fmt::Debug>(result: $m::Result<T>) -> String {
+                match result {
+                    Ok(value) => format!("ok {value:?}"),
+                    Err($m::Error::MultipleStatement) => "multiple-statements".to_owned(),
+                    Err($m::Error::NulError(_)) => "nul".to_owned(),
+                    Err($m::Error::InvalidParameterCount(given, needed)) => {
+                        format!("parameters {given}/{needed}")
+                    }
+                    Err(error) => format!("sql-error {:?}", error.sqlite_error_code()),
+                }
+            }
+            let conn = $m::Connection::open_in_memory().unwrap();
+            conn.execute_batch("CREATE TABLE events(id INTEGER PRIMARY KEY, value TEXT)")
+                .unwrap();
+            conn.execute("INSERT INTO events VALUES (1, 'initial'), (2, 'second')", [])
+                .unwrap();
+            let mut trace = Vec::new();
+            for sql in [
+                "INSERT INTO events VALUES (3, 'first'); DELETE FROM events",
+                "INSERT INTO events VALUES (3, 'first'); SELECT ?2",
+                "INSERT INTO events VALUES (3, 'first'); INSERT INTO missing VALUES(1)",
+                "INSERT INTO events VALUES (3, 'first'); SELEC 1",
+                "INSERT INTO events VALUES (3, 'first')\0; DELETE FROM events",
+                "SELECT 1; SELECT 2; SELECT 3",
+            ] {
+                trace.push(format!("prepare {}", outcome(conn.prepare(sql).map(|_| ()))));
+                trace.push(format!("execute {}", outcome(conn.execute(sql, []))));
+                trace.push(format!(
+                    "state {:?}",
+                    conn.query_row("SELECT count(*), sum(id) FROM events", [], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                    })
+                    .unwrap()
+                ));
+            }
+            conn.execute_batch("BEGIN").unwrap();
+            conn.execute("INSERT INTO events VALUES (6, 'earlier write')", [])
+                .unwrap();
+            trace.push(format!(
+                "transaction {}",
+                outcome(conn.execute("INSERT INTO events VALUES (7, 'rejected'); DELETE FROM events", []))
+            ));
+            trace.push(format!(
+                "transaction active {} state {:?}",
+                !conn.is_autocommit(),
+                conn.query_row("SELECT count(*), sum(id) FROM events", [], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                })
+                .unwrap()
+            ));
+            conn.execute_batch("COMMIT").unwrap();
+            trace.push(format!(
+                "committed {} state {:?}",
+                conn.is_autocommit(),
+                conn.query_row("SELECT count(*), sum(id) FROM events", [], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                })
+                .unwrap()
+            ));
+            for sql in ["", " \n\t", "; ;", "-- ?1\n/* :not_a_parameter; */;", "; /* tail */"] {
+                let mut stmt = conn.prepare(sql).unwrap();
+                trace.push(format!(
+                    "empty {} {} {}",
+                    stmt.column_count(),
+                    stmt.parameter_count(),
+                    outcome(stmt.execute([]))
+                ));
+                trace.push(format!(
+                    "empty-row {}",
+                    outcome(stmt.query([]).unwrap().next().map(|row| row.is_some()))
+                ));
+                trace.push(format!("empty-bind {}", outcome(stmt.execute([1]))));
+            }
+            for sql in [
+                "INSERT INTO events VALUES (3, 'semi;colon'); -- tail",
+                "INSERT INTO events VALUES (4, 'quote'';colon'); /* ; SELECT ?1 */ ; ;",
+                "CREATE TRIGGER audit AFTER INSERT ON events WHEN new.id = 5 BEGIN UPDATE events SET value='trigger;body' WHERE id=1; UPDATE events SET value='twice' WHERE id=2; END; -- tail",
+                "INSERT INTO events VALUES (5, 'fifth')",
+            ] {
+                trace.push(outcome(conn.execute(sql, [])));
+            }
+            trace.push(format!(
+                "final {:?}",
+                conn.prepare("SELECT id, value FROM events ORDER BY id")
+                    .unwrap()
+                    .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+                    .unwrap()
+                    .collect::<$m::Result<Vec<_>>>()
+                    .unwrap()
+            ));
+            trace
+        }};
+    }
+
+    #[test]
+    fn single_statement_boundaries_and_empty_sql_match_rusqlite() {
+        let expected = statement_boundary_scenario!(stock);
+        assert_eq!(expected[0], "prepare multiple-statements");
+        assert_eq!(expected[1], "execute multiple-statements");
+        assert_eq!(expected[2], "state (2, 3)");
+        assert_eq!(expected[18], "transaction multiple-statements");
+        assert_eq!(expected[19], "transaction active true state (3, 9)");
+        assert_eq!(expected[20], "committed true state (3, 9)");
+        assert_eq!(statement_boundary_scenario!(ours), expected);
     }
 
     /// Reuse a single statement, including after failed binding attempts. The
