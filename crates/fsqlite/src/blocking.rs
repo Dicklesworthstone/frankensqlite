@@ -1679,27 +1679,22 @@ fn quote_identifier(name: &str) -> String {
 
 /// A parameter value as SQL literal text, for `PRAGMA name = value`.
 fn sql_literal(value: &dyn ToSql) -> Result<String> {
-    use std::fmt::Write as _;
-    Ok(match bind_one(value)? {
-        SqliteValue::Null => "NULL".to_owned(),
-        SqliteValue::Integer(i) => i.to_string(),
-        SqliteValue::Float(f) => format!("{f:?}"),
-        SqliteValue::Text(text) => {
-            format!(
-                "'{}'",
-                String::from_utf8_lossy(text.as_bytes_direct()).replace('\'', "''")
-            )
+    let output = value.to_sql()?;
+    let value = match &output {
+        ToSqlOutput::Borrowed(value) => *value,
+        ToSqlOutput::Owned(value) => ValueRef::from(value),
+    };
+    match value {
+        ValueRef::Integer(i) => Ok(i.to_string()),
+        ValueRef::Real(f) => Ok(f.to_string()),
+        ValueRef::Text(bytes) => {
+            Ok(format!("'{}'", std::str::from_utf8(bytes)?.replace('\'', "''")))
         }
-        SqliteValue::Blob(bytes) => {
-            let mut literal = String::with_capacity(bytes.len() * 2 + 3);
-            literal.push_str("x'");
-            for byte in bytes.iter() {
-                let _ = write!(literal, "{byte:02x}");
-            }
-            literal.push('\'');
-            literal
-        }
-    })
+        _ => Err(Error::SqliteFailure(
+            ffi::Error::new(ffi::SQLITE_MISUSE),
+            Some(format!("Unsupported value \"{value:?}\"")),
+        )),
+    }
 }
 
 /// Entries kept in a connection's parameter-layout cache before it is reset.
@@ -2025,11 +2020,26 @@ impl Connection {
         self.execute_batch(&format!("PRAGMA busy_timeout = {millis}"))
     }
 
-    fn pragma_sql(schema: Option<DatabaseName<'_>>, name: &str) -> String {
-        schema.map_or_else(
+    fn pragma_sql(schema: Option<DatabaseName<'_>>, name: &str) -> Result<String> {
+        // A pragma name is an identifier, never a fragment of SQL. In
+        // particular, validate it before invoking a caller's ToSql conversion.
+        let valid = !name.is_empty()
+            && name.chars().enumerate().all(|(index, ch)| {
+                ch.is_ascii_alphabetic()
+                    || ch == '_'
+                    || ch > '\x7f'
+                    || (index > 0 && (ch.is_ascii_digit() || ch == '$'))
+            });
+        if !valid {
+            return Err(Error::SqliteFailure(
+                ffi::Error::new(ffi::SQLITE_MISUSE),
+                Some(format!("Invalid pragma \"{name}\"")),
+            ));
+        }
+        Ok(schema.map_or_else(
             || format!("PRAGMA {name}"),
             |schema| format!("PRAGMA {schema}.{name}"),
-        )
+        ))
     }
 
     /// `PRAGMA [schema.]name = value`.
@@ -2042,9 +2052,14 @@ impl Connection {
     ) -> Result<()> {
         let sql = format!(
             "{} = {}",
-            Self::pragma_sql(schema, name),
+            Self::pragma_sql(schema, name)?,
             sql_literal(&value)?
         );
+        // Unlike the query helpers, this path goes through execute_batch.
+        // Reject a NUL in a schema or value before any pragma can take effect.
+        if sql.as_bytes().contains(&0) {
+            let _validated_sql = std::ffi::CString::new(sql.as_str())?;
+        }
         self.execute_batch(&sql)
     }
 
@@ -2063,7 +2078,7 @@ impl Connection {
     {
         let sql = format!(
             "{} = {}",
-            Self::pragma_sql(schema, name),
+            Self::pragma_sql(schema, name)?,
             sql_literal(&value)?
         );
         self.query_row(&sql, [], f)
@@ -2079,7 +2094,7 @@ impl Connection {
     where
         F: FnOnce(&Row<'_>) -> Result<T>,
     {
-        self.query_row(&Self::pragma_sql(schema, name), [], f)
+        self.query_row(&Self::pragma_sql(schema, name)?, [], f)
     }
 
     /// Read a pragma's rows (`PRAGMA [schema.]name`), calling `f` on each.
@@ -2092,7 +2107,34 @@ impl Connection {
     where
         F: FnMut(&Row<'_>) -> Result<()>,
     {
-        let mut stmt = self.prepare(&Self::pragma_sql(schema, name))?;
+        let mut stmt = self.prepare(&Self::pragma_sql(schema, name)?)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            f(row)?;
+        }
+        Ok(())
+    }
+
+    /// Read the rows of an argument-bearing pragma, calling the callback on each.
+    ///
+    /// For example, pragma(None, "table_info", "accounts", callback) inspects a
+    /// table. The name must be a SQLite identifier; the value is quoted as
+    /// data. Integer, real, and UTF-8 text values are accepted, as in rusqlite.
+    /// A callback error stops iteration and is returned to the caller.
+    #[allow(clippy::needless_pass_by_value)] // rusqlite's signature
+    pub fn pragma<F, V>(
+        &self,
+        schema: Option<DatabaseName<'_>>,
+        name: &str,
+        value: V,
+        mut f: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&Row<'_>) -> Result<()>,
+        V: ToSql,
+    {
+        let sql = format!("{}({})", Self::pragma_sql(schema, name)?, sql_literal(&value)?);
+        let mut stmt = self.prepare(&sql)?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             f(row)?;
@@ -3045,6 +3087,239 @@ mod tests {
 
     mod ours {
         pub use crate::blocking::*;
+    }
+
+    /// Pragma helpers must treat names as identifiers and values as data,
+    /// including before preparation can apply a pragma's side effects.
+    macro_rules! pragma_helper_scenario {
+        ($m:ident, $schema:expr, $nul_schema:expr) => {{
+            fn outcome<T>(result: $m::Result<T>) -> String {
+                match result {
+                    Ok(_) => "ok".to_owned(),
+                    Err($m::Error::NulError(_)) => "nul".to_owned(),
+                    Err($m::Error::Utf8Error(_)) => "utf8".to_owned(),
+                    Err($m::Error::QueryReturnedNoRows) => "no-rows".to_owned(),
+                    Err(error) => format!("sql {:?}", error.sqlite_error_code()),
+                }
+            }
+
+            struct ObservedValue<'a>(&'a std::cell::Cell<usize>);
+            impl $m::ToSql for ObservedValue<'_> {
+                fn to_sql(&self) -> $m::Result<$m::types::ToSqlOutput<'_>> {
+                    self.0.set(self.0.get() + 1);
+                    Ok($m::types::ToSqlOutput::Owned($m::types::Value::Integer(9)))
+                }
+            }
+
+            let conn = $m::Connection::open_in_memory().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                 CREATE TABLE accounts(
+                     id INTEGER PRIMARY KEY,
+                     parent_id INTEGER REFERENCES parent(id),
+                     balance INTEGER
+                 );
+                 CREATE INDEX accounts_balance ON accounts(balance);
+                 CREATE TABLE \"odd'table\"(id INTEGER, \"odd\"\"column\" TEXT);
+                 INSERT INTO parent VALUES (1);
+                 INSERT INTO accounts VALUES (1, 1, 100), (2, 1, 200);
+                 PRAGMA user_version=5;
+                 BEGIN;
+                 INSERT INTO accounts VALUES (3, 1, 50);",
+            )
+            .unwrap();
+            let conversions = std::cell::Cell::new(0);
+            let callbacks = std::cell::Cell::new(0);
+            let mut trace = Vec::new();
+            for name in [
+                "user_version=77; DELETE FROM accounts; --",
+                "user_version; DELETE FROM accounts; --",
+                "",
+                "user version",
+                "user_version()",
+                "1user_version",
+                "user_version\0",
+                "\"user_version\"",
+            ] {
+                trace.push(outcome(conn.pragma_update(
+                    None,
+                    name,
+                    ObservedValue(&conversions),
+                )));
+                trace.push(outcome(conn.pragma_update_and_check(
+                    None,
+                    name,
+                    ObservedValue(&conversions),
+                    |_| {
+                        callbacks.set(callbacks.get() + 1);
+                        Ok(())
+                    },
+                )));
+                trace.push(outcome(conn.pragma_query_value(None, name, |_| {
+                    callbacks.set(callbacks.get() + 1);
+                    Ok(())
+                })));
+                trace.push(outcome(conn.pragma_query(None, name, |_| {
+                    callbacks.set(callbacks.get() + 1);
+                    Ok(())
+                })));
+                trace.push(outcome(conn.pragma(
+                    None,
+                    name,
+                    ObservedValue(&conversions),
+                    |_| {
+                        callbacks.set(callbacks.get() + 1);
+                        Ok(())
+                    },
+                )));
+            }
+            assert_eq!(conversions.get(), 0, "invalid names must not convert values");
+            assert_eq!(callbacks.get(), 0, "invalid names must not invoke callbacks");
+            assert!(trace.iter().all(|entry| entry == "sql Some(ApiMisuse)"));
+
+            trace.push(outcome(conn.pragma_update(
+                Some($nul_schema),
+                "user_version",
+                ObservedValue(&conversions),
+            )));
+            assert_eq!(conversions.get(), 1, "schema NUL is checked after conversion");
+            trace.push(outcome(conn.pragma_update(None, "user_version", "7\0")));
+            trace.push(outcome(conn.pragma(
+                None,
+                "table_info",
+                "accounts\0",
+                |_| Ok(()),
+            )));
+            trace.push(outcome(conn.pragma_update(
+                None,
+                "user_version",
+                $m::types::Null,
+            )));
+            trace.push(outcome(conn.pragma_update(
+                None,
+                "user_version",
+                vec![1_u8, 2],
+            )));
+            trace.push(outcome(conn.pragma_update(
+                None,
+                "user_version",
+                $m::types::ToSqlOutput::Borrowed($m::types::ValueRef::Text(&[0xff])),
+            )));
+            trace.push(format!(
+                "active {} rows {:?} version {}",
+                !conn.is_autocommit(),
+                conn.query_row("SELECT count(*), sum(balance) FROM accounts", [], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                })
+                .unwrap(),
+                conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .unwrap(),
+            ));
+            conn.execute_batch("COMMIT").unwrap();
+            assert!(conn.is_autocommit());
+            assert_eq!(
+                conn.query_row("SELECT sum(balance) FROM accounts", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap(),
+                350,
+                "rejected helpers must preserve earlier writes",
+            );
+
+            // An attached schema name is also data, even when it contains SQL.
+            assert!(conn.pragma_update(Some($schema), "user_version", 9).is_err());
+            let mut columns = Vec::new();
+            conn.pragma(None, "table_info", "accounts", |row| {
+                columns.push(row.get::<_, String>(1)?);
+                Ok(())
+            })
+            .unwrap();
+            trace.push(format!("columns {columns:?}"));
+            let mut index = Vec::new();
+            conn.pragma(None, "index_info", "accounts_balance", |row| {
+                index.push((row.get::<_, i64>(1)?, row.get::<_, String>(2)?));
+                Ok(())
+            })
+            .unwrap();
+            trace.push(format!("index {index:?}"));
+            let mut foreign_keys = Vec::new();
+            conn.pragma(None, "foreign_key_list", "accounts", |row| {
+                foreign_keys.push((
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ));
+                Ok(())
+            })
+            .unwrap();
+            trace.push(format!("foreign keys {foreign_keys:?}"));
+            let mut quoted_columns = Vec::new();
+            conn.pragma(None, "table_info", "odd'table", |row| {
+                quoted_columns.push(row.get::<_, String>(1)?);
+                Ok(())
+            })
+            .unwrap();
+            trace.push(format!("quoted columns {quoted_columns:?}"));
+
+            let mut unexpected_rows = 0;
+            conn.pragma(
+                None,
+                "table_info",
+                "accounts'); DELETE FROM accounts; --",
+                |_| {
+                    unexpected_rows += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(unexpected_rows, 0, "quoted text must stay one pragma value");
+            let mut visited = 0;
+            trace.push(outcome(conn.pragma(None, "table_info", "accounts", |_| {
+                visited += 1;
+                Err($m::Error::QueryReturnedNoRows)
+            })));
+            assert_eq!(visited, 1, "callback errors must stop iteration");
+            assert_eq!(
+                conn.query_row("SELECT count(*) FROM accounts", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap(),
+                3,
+            );
+            trace
+        }};
+    }
+
+    #[test]
+    fn pragma_helpers_validate_inputs_and_support_arguments_like_rusqlite() {
+        let theirs = pragma_helper_scenario!(
+            stock,
+            "main\"; DELETE FROM accounts; --",
+            "main\0"
+        );
+        let mine = pragma_helper_scenario!(
+            ours,
+            DatabaseName::Attached("main\"; DELETE FROM accounts; --"),
+            DatabaseName::Attached("main\0")
+        );
+        assert_eq!(mine, theirs);
+        assert!(
+            mine.iter()
+                .any(|entry| entry == "active true rows (3, 350) version 5")
+        );
+        assert!(
+            mine.iter()
+                .any(|entry| entry == "columns [\"id\", \"parent_id\", \"balance\"]")
+        );
+        assert!(mine.iter().any(|entry| entry == "index [(2, \"balance\")]"));
+        assert!(
+            mine.iter()
+                .any(|entry| entry == "foreign keys [(\"parent\", \"parent_id\", \"id\")]")
+        );
+        assert!(
+            mine.iter()
+                .any(|entry| entry == "quoted columns [\"id\", \"odd\\\"column\"]")
+        );
     }
 
     /// Single-statement APIs must finish preparation before binding or stepping
