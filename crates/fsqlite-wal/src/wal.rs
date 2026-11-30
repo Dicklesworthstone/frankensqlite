@@ -2567,6 +2567,14 @@ impl<F: VfsFile> WalFile<F> {
     /// `buf` must be at least `frame_size` bytes. The frame header is parsed
     /// from the beginning of the buffer, and the page data follows immediately
     /// after at offset `WAL_FRAME_HEADER_SIZE`.
+    ///
+    /// Validate the frame's salts and payload checksum before returning its
+    /// bytes. Open/replay validation cannot detect damage that occurs after
+    /// this handle admitted the frame. The preceding checksum comes from the
+    /// admitted header cache, or one header read beyond that cache's bound;
+    /// this does not rescan the whole checksum chain.
+    ///
+    /// The caller must still keep the WAL generation pinned during the read.
     pub async fn read_frame_into(
         &self,
         cx: &Cx,
@@ -2601,7 +2609,46 @@ impl<F: VfsFile> WalFile<F> {
             });
         }
 
-        WalFrameHeader::from_bytes(&buf[..WAL_FRAME_HEADER_SIZE])
+        let header = WalFrameHeader::from_bytes(&buf[..WAL_FRAME_HEADER_SIZE])?;
+        if header.salts != self.header.salts {
+            return Err(FrankenError::WalCorrupt {
+                detail: format!(
+                    "WAL frame {frame_index} salts do not match the admitted generation"
+                ),
+            });
+        }
+
+        let previous_checksum = if let Some(previous_index) = frame_index.checked_sub(1) {
+            // Headers in the cache were validated during replay or produced by
+            // this handle's append. Beyond the cap, read only the predecessor
+            // header, not its payload or the entire prefix.
+            let previous = self.read_frame_header(cx, previous_index).await?;
+            if previous.salts != self.header.salts {
+                return Err(FrankenError::WalCorrupt {
+                    detail: format!(
+                        "WAL predecessor frame {previous_index} salts do not match the admitted generation while reading frame {frame_index}"
+                    ),
+                });
+            }
+            previous.checksum
+        } else {
+            self.header.checksum
+        };
+        let expected = compute_wal_frame_checksum(
+            &buf[..frame_size],
+            self.page_size,
+            previous_checksum,
+            self.big_endian_checksum,
+        )?;
+        if header.checksum != expected {
+            return Err(FrankenError::WalCorrupt {
+                detail: format!(
+                    "WAL frame {frame_index} checksum mismatch: expected {expected:?}, found {:?}",
+                    header.checksum
+                ),
+            });
+        }
+        Ok(header)
     }
 
     /// Read just the frame header at a given 0-based index.
@@ -4216,6 +4263,187 @@ mod tests {
         assert_eq!(data, page);
 
         wal.close(&cx).expect("close WAL");
+    }
+
+    #[test]
+    fn test_read_frame_rejects_damage_after_admission() {
+        // Damage an already admitted frame without changing the file length.
+        // Refresh cannot rediscover this damage from the WAL header or tail;
+        // each physical full-frame read must check the bytes it returns.
+        for cap in [0, 1, DEFAULT_RECORDED_FRAME_HEADER_CAP] {
+            for frame_index in [0_usize, 2] {
+                for byte_in_frame in [0, 4, 8, 12, 16, 20, WAL_FRAME_HEADER_SIZE + 42] {
+                    let cx = test_cx();
+                    let vfs = MemoryVfs::new();
+                    let mut writer = WalFile::create(
+                        &cx,
+                        open_wal_file(&vfs, &cx),
+                        PAGE_SIZE,
+                        0,
+                        test_salts(),
+                    )
+                    .expect("create WAL");
+                    for page_number in 1..=3_u8 {
+                        writer
+                            .append_frame(
+                                &cx,
+                                u32::from(page_number),
+                                &sample_page(page_number),
+                                u32::from(page_number),
+                            )
+                            .expect("append committed frame");
+                    }
+                    let mut reader =
+                        WalFile::open(&cx, open_wal_file(&vfs, &cx)).expect("admit all frames");
+                    reader.set_recorded_frame_header_cap(cap);
+                    let expected_page = sample_page(u8::try_from(frame_index + 1).unwrap());
+                    assert_eq!(
+                        reader.read_frame(&cx, frame_index).expect("valid frame").1,
+                        expected_page
+                    );
+
+                    let offset = reader.frame_offset(frame_index)
+                        + u64::try_from(byte_in_frame).unwrap();
+                    let mut byte = [0_u8; 1];
+                    writer.file().read(&cx, &mut byte, offset).expect("read byte");
+                    byte[0] ^= 0x80;
+                    writer.file().write(&cx, &byte, offset).expect("damage frame");
+                    reader.refresh(&cx).expect("same-size refresh");
+                    assert_eq!(reader.frame_count(), 3);
+
+                    let mut frame = vec![0_u8; reader.frame_size()];
+                    assert!(
+                        matches!(
+                            reader.read_frame_into(&cx, frame_index, &mut frame).wait(),
+                            Err(FrankenError::WalCorrupt { .. })
+                        ),
+                        "cap={cap}, frame={frame_index}, byte={byte_in_frame}"
+                    );
+                    assert!(matches!(
+                        reader.read_frame(&cx, frame_index).wait(),
+                        Err(FrankenError::WalCorrupt { .. })
+                    ));
+                    // Raw headers remain available for inspection and recovery.
+                    reader
+                        .read_frame_header_on_disk(&cx, frame_index)
+                        .expect("raw header remains readable");
+                    let unaffected = if frame_index == 0 { 2 } else { 0 };
+                    assert_eq!(
+                        reader.read_frame(&cx, unaffected).expect("unaffected frame").1,
+                        sample_page(u8::try_from(unaffected + 1).unwrap())
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_read_frame_rejects_foreign_uncached_predecessor() {
+        for cap in [0, 1] {
+            let cx = test_cx();
+            let vfs = MemoryVfs::new();
+            let mut wal = WalFile::create(
+                &cx,
+                open_wal_file(&vfs, &cx),
+                PAGE_SIZE,
+                0,
+                test_salts(),
+            )
+            .expect("create WAL");
+            for page_number in 1..=3_u8 {
+                wal.append_frame(
+                    &cx,
+                    u32::from(page_number),
+                    &sample_page(page_number),
+                    u32::from(page_number),
+                )
+                .expect("append committed frame");
+            }
+            wal.set_recorded_frame_header_cap(cap);
+            assert_eq!(wal.read_frame(&cx, 2).expect("valid frame").1, sample_page(3));
+            // Salts are not covered by a frame's payload checksum. Its
+            // predecessor's checksum is usable only in the admitted generation.
+            let foreign_salt = (test_salts().salt1 ^ 1).to_be_bytes();
+            wal.file()
+                .write(&cx, &foreign_salt, wal.frame_offset(1) + 8)
+                .expect("replace predecessor salt");
+            assert!(matches!(
+                wal.read_frame(&cx, 2).wait(),
+                Err(FrankenError::WalCorrupt { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn test_read_frame_uses_admitted_predecessor_checksum() {
+        let cx = test_cx();
+        let vfs = MemoryVfs::new();
+        let mut wal = WalFile::create(
+            &cx,
+            open_wal_file(&vfs, &cx),
+            PAGE_SIZE,
+            0,
+            test_salts(),
+        )
+        .expect("create WAL");
+        wal.append_frame(&cx, 1, &sample_page(1), 1).expect("first frame");
+        wal.append_frame(&cx, 2, &sample_page(2), 2).expect("second frame");
+        let original = wal.read_frame_header(&cx, 0).expect("admitted predecessor");
+        let checksum_offset = wal.frame_offset(0) + 16;
+        let damaged = (original.checksum.s1 ^ 1).to_be_bytes();
+        wal.file()
+            .write(&cx, &damaged, checksum_offset)
+            .expect("damage predecessor checksum");
+
+        // The cached predecessor is an admitted checksum anchor, so reading an
+        // undamaged later frame neither rereads nor replays the damaged prefix.
+        assert_eq!(wal.read_frame(&cx, 1).expect("cached seed").1, sample_page(2));
+        assert!(matches!(
+            wal.read_frame(&cx, 0).wait(),
+            Err(FrankenError::WalCorrupt { .. })
+        ));
+        wal.set_recorded_frame_header_cap(0);
+        assert!(matches!(
+            wal.read_frame(&cx, 1).wait(),
+            Err(FrankenError::WalCorrupt { .. })
+        ));
+        wal.file()
+            .write(&cx, &original.checksum.s1.to_be_bytes(), checksum_offset)
+            .expect("restore predecessor");
+        assert_eq!(wal.read_frame(&cx, 1).expect("restored seed").1, sample_page(2));
+    }
+
+    #[test]
+    fn test_read_frame_validates_big_endian_frames_and_oversized_buffers() {
+        for cap in [0, DEFAULT_RECORDED_FRAME_HEADER_CAP] {
+            let cx = test_cx();
+            let vfs = MemoryVfs::new();
+            let file = open_wal_file(&vfs, &cx);
+            let header = WalHeader {
+                magic: crate::checksum::WAL_MAGIC_BE,
+                format_version: WAL_FORMAT_VERSION,
+                page_size: PAGE_SIZE,
+                checkpoint_seq: 0,
+                salts: test_salts(),
+                checksum: SqliteWalChecksum::default(),
+            };
+            file.write(&cx, &header.to_bytes().expect("header"), 0)
+                .expect("write big-endian WAL header");
+            let mut wal = WalFile::open(&cx, file).expect("open big-endian WAL");
+            wal.set_recorded_frame_header_cap(cap);
+            wal.append_frame(&cx, 1, &sample_page(1), 0).expect("first frame");
+            wal.append_frame(&cx, 2, &sample_page(2), 2).expect("commit frame");
+            assert!(wal.big_endian_checksum());
+            assert_eq!(wal.read_frame(&cx, 0).expect("header seed").1, sample_page(1));
+            let frame_size = wal.frame_size();
+            let mut bytes = vec![0xA5; frame_size + 16];
+            let frame_header = wal
+                .read_frame_into(&cx, 1, &mut bytes)
+                .expect("predecessor seed");
+            assert_eq!(frame_header.page_number, 2);
+            assert_eq!(&bytes[WAL_FRAME_HEADER_SIZE..frame_size], sample_page(2).as_slice());
+            assert_eq!(&bytes[frame_size..], &[0xA5; 16]);
+        }
     }
 
     #[test]

@@ -13248,6 +13248,71 @@ mod tests {
     }
 
     #[test]
+    fn test_adapter_rejects_payload_corruption_after_snapshot_admission() {
+        let cx = test_cx();
+        let vfs = MemoryVfs::new();
+        let mut adapter = make_adapter(&vfs, &cx);
+        let first = sample_page(0x10);
+        let second = sample_page(0x20);
+        adapter.append_frame(&cx, 1, &first, 0).expect("append first");
+        adapter.append_frame(&cx, 2, &second, 2).expect("append commit");
+        adapter.sync(&cx).expect("publish valid frames");
+        adapter.begin_transaction(&cx).expect("pin valid snapshot");
+        assert!(adapter.read_page_pinned_without_io(2).is_none());
+
+        // Corrupt a not-yet-cached page after its checksum chain was admitted.
+        // Neither the file size nor generation changes, so refresh and index
+        // validation cannot detect this. Every full-frame reader must check
+        // the bytes it actually returns before they enter the page cache.
+        let offset = u64::try_from(
+            WAL_HEADER_SIZE + adapter.wal.frame_size() + WAL_FRAME_HEADER_SIZE + 128,
+        )
+        .unwrap();
+        let mut file = open_wal_file(&vfs, &cx);
+        file.write(&cx, &[second[128] ^ 1], offset)
+            .expect("inject payload bit flip");
+
+        assert_eq!(
+            adapter.read_page(&cx, 1).expect("uncorrupted page remains readable"),
+            Some(first)
+        );
+        assert_wal_corrupt(
+            adapter.read_page(&cx, 2).wait(),
+            "ordinary snapshot read after payload corruption",
+        );
+        assert_wal_corrupt(
+            adapter.read_page_pinned(&cx, 2).wait(),
+            "shared pinned snapshot read after payload corruption",
+        );
+        assert_wal_corrupt(
+            adapter.read_page_at_appended_tail(&cx, 2).wait(),
+            "appended-tail read after payload corruption",
+        );
+        assert!(
+            adapter.read_page_pinned_without_io(2).is_none(),
+            "a failed frame read must not seed the shared page cache"
+        );
+
+        file.write(&cx, &[second[128]], offset)
+            .expect("restore valid payload");
+        assert_eq!(
+            adapter.read_page_pinned(&cx, 2).expect("read restored page"),
+            Some(WalPageImage::Owned(second.clone()))
+        );
+        assert_eq!(
+            adapter.read_page(&cx, 2).expect("read validated cached page"),
+            Some(second.clone())
+        );
+        assert_eq!(
+            adapter
+                .read_page_at_appended_tail(&cx, 2)
+                .expect("read restored appended tail"),
+            Some(second)
+        );
+        file.close(&cx).expect("close corruption fixture");
+    }
+
+    #[test]
     fn test_adapter_read_page_not_found() {
         let cx = test_cx();
         let vfs = MemoryVfs::new();
