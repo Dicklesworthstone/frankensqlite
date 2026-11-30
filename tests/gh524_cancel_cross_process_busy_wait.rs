@@ -538,7 +538,7 @@ fn exhausted_commit_busy_budget_does_not_replan_behind_another_process_writer() 
 #[cfg(feature = "native")]
 fn assert_uncontended_zero_budget_commit(db: &str) {
     asupersync::test_utils::run_test(|| async {
-        let conn = Connection::open(&db).await.expect("reopen after refusal");
+        let conn = Connection::open(db).await.expect("reopen after refusal");
         let rows = conn
             .query("SELECT count(*) FROM t WHERE x = 4;")
             .await

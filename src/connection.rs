@@ -364,27 +364,27 @@ struct BeginBusyRetryHandoff {
 /// retry for a second full budget (2.00x at every timeout, since 2cce5f3d8).
 /// The budget starts at the statement's FIRST wait, not at statement start,
 /// so a long statement that meets a transient late still gets a full budget.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// The pager and connection retry loops carry the same budget, including a
+/// caller-supplied clock. Neither layer may restart the wait after refusal.
+#[derive(Debug, Clone, Default)]
 enum BusyBudgetScope {
     /// No statement retry is armed; every wait loop owns its own budget.
     #[default]
     Inactive,
-    /// A statement retry is armed and nothing has waited yet.
-    Armed,
-    /// The statement's first wait began here; later waits count from it.
-    Started(Instant),
+    /// Its clock starts at the statement's first contention, in either layer.
+    Armed(BusyWaitBudget),
 }
 
 /// Disarms the statement's shared busy budget when the arming scope ends.
 struct BusyBudgetScopeGuard<'a> {
-    scope: &'a Cell<BusyBudgetScope>,
+    scope: &'a RefCell<BusyBudgetScope>,
     owner: bool,
 }
 
 impl Drop for BusyBudgetScopeGuard<'_> {
     fn drop(&mut self) {
         if self.owner {
-            self.scope.set(BusyBudgetScope::Inactive);
+            *self.scope.borrow_mut() = BusyBudgetScope::Inactive;
         }
     }
 }
@@ -14518,7 +14518,7 @@ pub struct Connection {
     /// `connection/conformal_retry.rs` for the coverage proof sketch.
     conformal_retry_budget: ConformalRetryBudgetCell,
     /// GH#423: the current statement's shared `busy_timeout` budget.
-    busy_budget_scope: Cell<BusyBudgetScope>,
+    busy_budget_scope: RefCell<BusyBudgetScope>,
     // ── AAC-P6: Regenerative-renewal statement micro-batcher ────────────────
     /// PRAGMA fsqlite.stmt_microbatch — enable/disable the renewal-amortization
     /// ceremony coalescer for consecutive identical prepared-statement
@@ -16052,7 +16052,7 @@ impl Connection {
             time_travel_capture_enabled: Cell::new(true),
             time_travel_commit_delta: RefCell::new(None),
             conformal_retry_budget: RefCell::new(ConformalRetryBudget::default()),
-            busy_budget_scope: Cell::new(BusyBudgetScope::Inactive),
+            busy_budget_scope: RefCell::new(BusyBudgetScope::Inactive),
             // AAC-P6: renewal-amortization micro-batcher — default SAFE on,
             // 16-row burst budget, 200 µs staleness deadline.
             stmt_microbatch_enabled: Cell::new(true),
@@ -16654,7 +16654,7 @@ impl Connection {
             time_travel_capture_enabled: Cell::new(true),
             time_travel_commit_delta: RefCell::new(None),
             conformal_retry_budget: RefCell::new(ConformalRetryBudget::default()),
-            busy_budget_scope: Cell::new(BusyBudgetScope::Inactive),
+            busy_budget_scope: RefCell::new(BusyBudgetScope::Inactive),
             // AAC-P6: renewal-amortization micro-batcher — default SAFE on,
             // 16-row burst budget, 200 µs staleness deadline.
             stmt_microbatch_enabled: Cell::new(true),
@@ -25795,6 +25795,7 @@ impl Connection {
             .unwrap_or(&self.root_cx)
             .clone()
             .with_decision_id(next_decision_id());
+        let op_cx = self.with_statement_busy_budget(op_cx);
         if tracing::enabled!(target: "fsqlite::cx", tracing::Level::DEBUG) {
             tracing::debug!(
                 target: "fsqlite::cx",
@@ -27128,9 +27129,9 @@ impl Connection {
             Err(err) => return Err(err),
         };
 
-        let busy_timeout_ms = self.pragma_state.borrow().busy_timeout_ms.max(0) as u64;
-        let deadline = Duration::from_millis(busy_timeout_ms);
-        let started = self.busy_budget_start();
+        let budget = self.busy_retry_budget(cx);
+        let deadline = budget.timeout();
+        let started = budget.start();
         let mut handoff = BeginBusyRetryHandoff::default();
 
         while let Some(wait) = handoff.next_wait(started, deadline) {
@@ -27169,9 +27170,12 @@ impl Connection {
     /// Arm the shared busy budget for one statement (GH#423). A nested arming
     /// inside an already-armed statement leaves the outer scope in charge.
     fn arm_busy_budget_scope(&self) -> BusyBudgetScopeGuard<'_> {
-        let owner = self.busy_budget_scope.get() == BusyBudgetScope::Inactive;
+        let owner = matches!(*self.busy_budget_scope.borrow(), BusyBudgetScope::Inactive);
         if owner {
-            self.busy_budget_scope.set(BusyBudgetScope::Armed);
+            let timeout_ms =
+                u64::try_from(self.pragma_state.borrow().busy_timeout_ms.max(0)).unwrap_or(0);
+            *self.busy_budget_scope.borrow_mut() =
+                BusyBudgetScope::Armed(BusyWaitBudget::new(Duration::from_millis(timeout_ms)));
         }
         BusyBudgetScopeGuard {
             scope: &self.busy_budget_scope,
@@ -27179,18 +27183,33 @@ impl Connection {
         }
     }
 
-    /// Start of the `busy_timeout` budget for a wait loop that begins now:
-    /// the armed statement's first wait if there is one, otherwise now.
-    fn busy_budget_start(&self) -> Instant {
-        match self.busy_budget_scope.get() {
-            BusyBudgetScope::Inactive => Instant::now(),
-            BusyBudgetScope::Armed => {
-                let now = Instant::now();
-                self.busy_budget_scope.set(BusyBudgetScope::Started(now));
-                now
-            }
-            BusyBudgetScope::Started(started) => started,
+    /// The retry uses the operation's actual clock and cannot widen either
+    /// its supplied timeout or the connection's configured timeout.
+    fn busy_retry_budget(&self, cx: &Cx) -> BusyWaitBudget {
+        let timeout_ms =
+            u64::try_from(self.pragma_state.borrow().busy_timeout_ms.max(0)).unwrap_or(0);
+        let timeout = Duration::from_millis(timeout_ms);
+        if let Some(budget) = cx.busy_wait_budget() {
+            return budget.with_timeout(timeout);
         }
+        match &*self.busy_budget_scope.borrow() {
+            BusyBudgetScope::Inactive => BusyWaitBudget::new(timeout),
+            BusyBudgetScope::Armed(budget) => budget.with_timeout(timeout),
+        }
+    }
+
+    /// Attach the statement budget before the pager's first attempt. A caller
+    /// budget keeps its existing clock and may only become more restrictive.
+    fn with_statement_busy_budget(&self, cx: Cx) -> Cx {
+        let scope = self.busy_budget_scope.borrow();
+        let BusyBudgetScope::Armed(budget) = &*scope else {
+            return cx;
+        };
+        let effective = cx.busy_wait_budget().map_or_else(
+            || budget.clone(),
+            |provided| provided.with_timeout(budget.timeout()),
+        );
+        cx.with_busy_wait_budget(effective)
     }
 
     fn strict_multi_process_busy_refusal(
@@ -30082,6 +30101,7 @@ impl Connection {
         params: &[SqliteValue],
     ) -> Result<usize> {
         let autocommit_entry = self.autocommit_conflict_retry_boundary();
+        let _busy_budget_scope = autocommit_entry.then(|| self.arm_busy_budget_scope());
         let mut result = self
             .execute_prepared_with_params_after_background_status(stmt, params, false)
             .await;
@@ -30102,9 +30122,9 @@ impl Connection {
         }
         let retry_cx = self.op_cx_after_background_status();
         retry_cx.checkpoint().map_err(|_| FrankenError::Abort)?;
-        let busy_timeout_ms = self.pragma_state.borrow().busy_timeout_ms.max(0) as u64;
-        let deadline = Duration::from_millis(busy_timeout_ms);
-        let started = Instant::now();
+        let budget = self.busy_retry_budget(&retry_cx);
+        let deadline = budget.timeout();
+        let started = budget.start();
         let mut handoff = BeginBusyRetryHandoff::default();
         while let Some(wait) = handoff.next_wait(started, deadline) {
             retry_cx.checkpoint().map_err(|_| FrankenError::Abort)?;
@@ -39845,9 +39865,9 @@ impl Connection {
             // without a second attempt.
             let retry_cx = self.op_cx_after_background_status();
             retry_cx.checkpoint().map_err(|_| FrankenError::Abort)?;
-            let busy_timeout_ms = self.pragma_state.borrow().busy_timeout_ms.max(0) as u64;
-            let deadline = Duration::from_millis(busy_timeout_ms);
-            let started = self.busy_budget_start();
+            let budget = self.busy_retry_budget(&retry_cx);
+            let deadline = budget.timeout();
+            let started = budget.start();
             let mut handoff = BeginBusyRetryHandoff::default();
             while let Some(wait) = handoff.next_wait(started, deadline) {
                 retry_cx.checkpoint().map_err(|_| FrankenError::Abort)?;
@@ -77709,6 +77729,12 @@ impl Connection {
                 "cannot commit - no transaction is active".to_owned(),
             ));
         }
+        // The first pager attempt and any safe readmission share one clock.
+        // A caller's exhausted budget still permits the initial probe, while
+        // mandatory settlement below remains independent of admission expiry.
+        let _busy_budget_scope = self.arm_busy_budget_scope();
+        let commit_cx = self.with_statement_busy_budget(cx.clone());
+        let cx = &commit_cx;
         let commit_metrics_started =
             (!fsqlite_observability::metrics::metrics_disabled()).then(Instant::now);
         // AAC-P6: txn boundary — the micro-batch epoch ends at COMMIT.
@@ -77931,8 +77957,9 @@ impl Connection {
             if matches!(commit_res, Err(FrankenError::Busy)) {
                 let busy_timeout_ms = self.pragma_state.borrow().busy_timeout_ms.max(0) as u64;
                 if busy_timeout_ms > 0 {
-                    let deadline = Duration::from_millis(busy_timeout_ms);
-                    let started = Instant::now();
+                    let budget = self.busy_retry_budget(cx);
+                    let deadline = budget.timeout();
+                    let started = budget.start();
                     let mut handoff = BeginBusyRetryHandoff::default();
 
                     while let Some(wait) = handoff.next_wait(started, deadline) {
