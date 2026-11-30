@@ -7,17 +7,19 @@
 //! may overwrite while the transaction's reader mark is published. A
 //! [`SnapshotPageReader`] captures those facts once, as shared handles, so
 //! threads outside the connection can read pages of exactly that snapshot with
-//! positional reads into a buffer of their own: no transaction state, no lock,
-//! no allocation per page.
+//! positional reads into a buffer of their own, without mutable transaction
+//! state or an allocation per page once the buffer is sized.
 //!
-//! The reader is only as long-lived as the transaction that offered it: the
-//! reader mark that keeps the database file and the WAL stable is released
-//! when that transaction ends, so every thread using a reader must be joined
-//! before the transaction commits or rolls back.
+//! A reader offered by a transaction expires when that transaction starts
+//! committing, rolling back, or upgrading to a writer, or is dropped. Reads
+//! that race expiry return `BusySnapshot`, never bytes from a replacement
+//! snapshot. Low-level constructors instead require the caller to keep the
+//! corresponding reader mark pinned for every read.
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock, RwLockReadGuard};
 
 use fsqlite_error::{FrankenError, Result};
 use fsqlite_types::PageNumber;
@@ -30,6 +32,65 @@ use crate::{PageCipherSlot, decrypt_page_after_read};
 const WAL_HEADER_BYTES: u64 = 32;
 /// Bytes of the header that precede a page image in a WAL frame.
 const WAL_FRAME_HEADER_BYTES: usize = 24;
+
+/// One logical transaction's permission to read its pinned snapshot.
+///
+/// Positional I/O is checked on both sides rather than blocking transaction
+/// teardown on disk I/O. Only a mapped memory copy holds a read guard: teardown
+/// must drain those copies before releasing the mark that prevents truncation.
+#[derive(Debug)]
+pub(crate) struct SnapshotReaderLifetime {
+    active: AtomicBool,
+    mapped_reads: RwLock<()>,
+}
+
+impl SnapshotReaderLifetime {
+    pub(crate) fn new() -> Self {
+        Self {
+            active: AtomicBool::new(true),
+            mapped_reads: RwLock::new(()),
+        }
+    }
+
+    pub(crate) fn invalidate(&self) {
+        // Publish expiry before draining mapped reads so new readers cannot
+        // prolong the drain. The owner must call this before dropping its WAL
+        // reader mark; the lock never covers pread or page decryption.
+        self.active.store(false, Ordering::SeqCst);
+        let _drain = self
+            .mapped_reads
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+
+    fn ensure_active(&self) -> Result<()> {
+        if self.active.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(FrankenError::BusySnapshot {
+                conflicting_pages: "snapshot page reader is no longer active".to_owned(),
+            })
+        }
+    }
+
+    fn read<T>(&self, read: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.ensure_active()?;
+        let result = read();
+        // Even an I/O or frame-validation error can be caused by a concurrent
+        // expiry followed by WAL reuse. Report the expired snapshot instead.
+        self.ensure_active()?;
+        result
+    }
+
+    fn mapped_read_guard(&self) -> Result<RwLockReadGuard<'_, ()>> {
+        let guard = self
+            .mapped_reads
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.ensure_active()?;
+        Ok(guard)
+    }
+}
 
 /// A WAL page index, keyed with foldhash (bd-w4pr1.13.18).
 ///
@@ -66,6 +127,7 @@ struct SnapshotPages {
     page_size: usize,
     db_size: u32,
     page_cipher: PageCipherSlot,
+    lifetime: Option<Arc<SnapshotReaderLifetime>>,
 }
 
 /// One thread's buffer for [`SnapshotPageReader::read_page`]: room for one
@@ -79,6 +141,9 @@ impl SnapshotPageReader {
     /// A reader of the snapshot whose WAL frames are `wal` (`None`: no
     /// committed frame is visible) and whose database holds `db_size` pages
     /// of `page_size` bytes in `db_file`.
+    ///
+    /// This low-level constructor does not own a reader mark. The caller must
+    /// keep the database and WAL snapshot pinned until all readers finish.
     #[must_use]
     pub fn new(
         db_file: Arc<File>,
@@ -90,6 +155,7 @@ impl SnapshotPageReader {
     }
 
     /// A reader of an optionally encrypted committed WAL snapshot.
+    /// The caller must keep the snapshot pinned until all readers finish.
     #[must_use]
     pub fn new_with_cipher(
         db_file: Arc<File>,
@@ -104,6 +170,7 @@ impl SnapshotPageReader {
     /// A reader of an optionally encrypted committed WAL snapshot that serves
     /// database-file pages through `db_mmap` when covered and falls back
     /// cleanly to `pread` otherwise (`bd-dwjnq.3`).
+    /// The caller must keep the snapshot pinned until all readers finish.
     #[must_use]
     pub fn new_with_cipher_and_mmap(
         db_file: Arc<File>,
@@ -122,8 +189,17 @@ impl SnapshotPageReader {
                 page_size,
                 db_size,
                 page_cipher,
+                lifetime: None,
             }),
         }
+    }
+
+    /// Attach the exact logical transaction's expiry token before sharing.
+    pub(crate) fn with_lifetime(mut self, lifetime: Arc<SnapshotReaderLifetime>) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("snapshot reader has not been shared before attaching its lifetime")
+            .lifetime = Some(lifetime);
+        self
     }
 
     /// Mapped byte prefix captured by this snapshot reader (`0` when unmapped).
@@ -159,9 +235,29 @@ impl SnapshotPageReader {
     /// make); any other page is read from the database file, a short read
     /// past its end reading as zeros. A page beyond the snapshot's database
     /// size is an error.
+    ///
+    /// Transaction-provided readers return `BusySnapshot` after expiry,
+    /// including reads racing transaction teardown. A buffer from another
+    /// reader is resized as needed when the page sizes differ.
     pub fn read_page<'b>(&self, page_no: PageNumber, buf: &'b mut SnapshotPageBuf) -> Result<&'b [u8]> {
+        if let Some(lifetime) = &self.inner.lifetime {
+            lifetime.read(|| self.read_pinned_page(page_no, buf))
+        } else {
+            self.read_pinned_page(page_no, buf)
+        }
+    }
+
+    fn read_pinned_page<'b>(
+        &self,
+        page_no: PageNumber,
+        buf: &'b mut SnapshotPageBuf,
+    ) -> Result<&'b [u8]> {
         let pages = &*self.inner;
         let page_size = pages.page_size;
+        let frame_size = WAL_FRAME_HEADER_BYTES + page_size;
+        if buf.bytes.len() < frame_size {
+            buf.bytes.resize(frame_size, 0);
+        }
         let pgno = page_no.get();
         if pgno > pages.db_size {
             return Err(FrankenError::DatabaseCorrupt {
@@ -183,7 +279,6 @@ impl SnapshotPageReader {
                     detail: format!("page {pgno} indexed at uncommitted frame {frame}"),
                 });
             }
-            let frame_size = WAL_FRAME_HEADER_BYTES + page_size;
             let offset = u64::try_from(frame)
                 .ok()
                 .and_then(|frame| frame.checked_mul(frame_size as u64))
@@ -208,6 +303,14 @@ impl SnapshotPageReader {
                     ),
                 });
             }
+            let salts = frames.publication.generation.salts;
+            if frame_bytes[8..12] != salts.salt1.to_be_bytes()
+                || frame_bytes[12..16] != salts.salt2.to_be_bytes()
+            {
+                return Err(FrankenError::WalCorrupt {
+                    detail: format!("WAL frame {frame} belongs to another snapshot generation"),
+                });
+            }
             if let Some(active) = pages.page_cipher.get() {
                 decrypt_page_after_read(
                     &active,
@@ -220,7 +323,15 @@ impl SnapshotPageReader {
         let offset = u64::from(pgno - 1) * page_size as u64;
         let page = &mut buf.bytes[..page_size];
         let read = if let Some(mmap) = &pages.db_mmap {
-            if mmap.read_exact_at(offset, page) {
+            let copied = {
+                let _guard = pages
+                    .lifetime
+                    .as_ref()
+                    .map(|lifetime| lifetime.mapped_read_guard())
+                    .transpose()?;
+                mmap.read_exact_at(offset, page)
+            };
+            if copied {
                 page_size
             } else {
                 mmap.record_pread_fallback();
@@ -378,6 +489,134 @@ mod tests {
             reader.read_page(PageNumber::new(2).unwrap(), &mut buf).unwrap(),
             &[9_u8; 16]
         );
+    }
+
+    #[test]
+    fn a_reused_wal_frame_with_the_same_page_number_is_refused() {
+        let wal = wal_file(&[(2, 20)]);
+        let mut snapshot = publication(Some(0));
+        // The index and page number remain plausible after WAL reuse, but
+        // either salt changing means these bytes are from another generation.
+        for salts in [
+            WalSalts { salt1: 1, salt2: 0 },
+            WalSalts { salt1: 0, salt2: 1 },
+        ] {
+            snapshot.generation.salts = salts;
+            let frames = WalSnapshotFrames {
+                publication: snapshot,
+                file: Arc::clone(&wal),
+                page_index: Arc::new(std::iter::once((2, 0)).collect::<WalPageIndex>()),
+            };
+            let reader = SnapshotPageReader::new(temp_file(&[0; 32]), Some(frames), 16, 2);
+            assert!(matches!(
+                reader.read_page(PageNumber::new(2).unwrap(), &mut reader.new_buffer()),
+                Err(FrankenError::WalCorrupt { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn scratch_buffers_can_be_reused_across_different_page_sizes() {
+        let small = SnapshotPageReader::new(temp_file(&[3; 16]), None, 16, 1);
+        let large = SnapshotPageReader::new(temp_file(&[7; 4096]), None, 4096, 1);
+        let mut buf = small.new_buffer();
+        assert_eq!(large.read_page(PageNumber::ONE, &mut buf).unwrap(), &[7; 4096]);
+        assert_eq!(small.read_page(PageNumber::ONE, &mut buf).unwrap(), &[3; 16]);
+
+        // Also exercise the larger frame-header-plus-page scratch requirement.
+        let frames = WalSnapshotFrames {
+            publication: publication(Some(0)),
+            file: wal_file(&[(1, 9)]),
+            page_index: Arc::new(std::iter::once((1, 0)).collect::<WalPageIndex>()),
+        };
+        let wal_reader = SnapshotPageReader::new(temp_file(&[0; 16]), Some(frames), 16, 1);
+        let tiny = SnapshotPageReader::new(temp_file(&[0; 1]), None, 1, 1);
+        let mut tiny_buf = tiny.new_buffer();
+        assert_eq!(
+            wal_reader.read_page(PageNumber::ONE, &mut tiny_buf).unwrap(),
+            &[9; 16]
+        );
+    }
+
+    #[test]
+    fn expired_readers_and_clones_never_observe_a_replacement_snapshot() {
+        let lifetime = Arc::new(SnapshotReaderLifetime::new());
+        let reader = SnapshotPageReader::new(temp_file(&[4; 16]), None, 16, 1)
+            .with_lifetime(Arc::clone(&lifetime));
+        let clone = reader.clone();
+        let mut buf = reader.new_buffer();
+        assert_eq!(reader.read_page(PageNumber::ONE, &mut buf).unwrap(), &[4; 16]);
+
+        lifetime.invalidate();
+        for expired in [&reader, &clone] {
+            assert!(matches!(
+                expired.read_page(PageNumber::ONE, &mut buf),
+                Err(FrankenError::BusySnapshot { .. })
+            ));
+        }
+        let next = SnapshotPageReader::new(temp_file(&[8; 16]), None, 16, 1)
+            .with_lifetime(Arc::new(SnapshotReaderLifetime::new()));
+        assert_eq!(next.read_page(PageNumber::ONE, &mut buf).unwrap(), &[8; 16]);
+        assert!(matches!(
+            clone.read_page(PageNumber::ONE, &mut buf),
+            Err(FrankenError::BusySnapshot { .. })
+        ));
+    }
+
+    #[test]
+    fn expiry_during_io_refuses_the_result_without_waiting_for_the_io() {
+        let lifetime = Arc::new(SnapshotReaderLifetime::new());
+        let worker_lifetime = Arc::clone(&lifetime);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            worker_lifetime.read(|| {
+                started_tx.send(()).unwrap();
+                resume_rx.recv().unwrap();
+                Ok([7; 16])
+            })
+        });
+        started_rx.recv().unwrap();
+        // The exact production read wrapper is paused after admission. Expiry
+        // must complete without waiting for this positional I/O, and the later
+        // successful I/O result must still be refused by the second check.
+        let (expired_tx, expired_rx) = std::sync::mpsc::channel();
+        let invalidator = std::thread::spawn(move || {
+            lifetime.invalidate();
+            assert!(lifetime.mapped_read_guard().is_err());
+            expired_tx.send(()).unwrap();
+        });
+        let expired_without_io = expired_rx.recv_timeout(std::time::Duration::from_secs(2));
+        resume_tx.send(()).unwrap();
+        let result = worker.join().unwrap();
+        invalidator.join().unwrap();
+        assert!(expired_without_io.is_ok(), "expiry must not wait for disk I/O");
+        assert!(matches!(
+            result,
+            Err(FrankenError::BusySnapshot { .. })
+        ));
+    }
+
+    #[test]
+    fn expiry_drains_mapped_copies_before_returning_to_the_unpinning_owner() {
+        let lifetime = Arc::new(SnapshotReaderLifetime::new());
+        let copy = lifetime.mapped_read_guard().unwrap();
+        let invalidated = Arc::clone(&lifetime);
+        let (expired_tx, expired_rx) = std::sync::mpsc::channel();
+        let invalidator = std::thread::spawn(move || {
+            invalidated.invalidate();
+            expired_tx.send(()).unwrap();
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while lifetime.ensure_active().is_ok() && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let admission_closed = lifetime.ensure_active().is_err();
+        let returned_before_copy_finished = expired_rx.try_recv().is_ok();
+        drop(copy);
+        invalidator.join().unwrap();
+        assert!(admission_closed, "expiry must close new read admission");
+        assert!(!returned_before_copy_finished, "the mmap copy must finish before unpinning");
     }
 
     #[test]

@@ -720,3 +720,94 @@ fn test_mmap_size_unsupported_memory_and_planted_stored_only_negative_control() 
         pos.close().await.expect("close pos");
     });
 }
+
+#[test]
+fn test_snapshot_page_reader_expires_before_wal_reuse_and_mmap_truncation() {
+    let _shared_guard = GLOBAL_MMAP_TEST_GUARD
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    run_test(|| async {
+        let dir = TempDir::new().expect("tempdir");
+        for mmap_limit in [0, 4_194_304] {
+            for ending in ["COMMIT", "ROLLBACK", "CLOSE", "DROP", "WRITE"] {
+                let db_path = dir.path().join(format!("expired-{mmap_limit}-{ending}.db"));
+                let stock_path = dir.path().join(format!("seed-stock-{mmap_limit}-{ending}.db"));
+                seed_multi_page_db(&db_path, &stock_path, 40).await;
+                let mut owner = Some(
+                    Connection::open(db_path.to_str().unwrap()).await.expect("open snapshot owner"),
+                );
+                let conn = owner.as_ref().unwrap();
+                conn.execute(&format!("PRAGMA mmap_size={mmap_limit}"))
+                    .await
+                    .expect("configure snapshot mapping");
+                conn.execute("BEGIN").await.expect("begin snapshot");
+                assert_eq!(
+                    fsqlite_query(conn, "SELECT count(*) FROM items").await,
+                    vec![vec![SqliteValue::Integer(40)]]
+                );
+                let reader = conn.active_snapshot_page_reader().expect("lend snapshot reader");
+                let clone = reader.clone();
+                let last_page = PageNumber::new(reader.db_size()).unwrap();
+                let mut buf = reader.new_buffer();
+                reader.read_page(last_page, &mut buf).expect("read pinned snapshot");
+                assert_eq!(reader.mapped_bytes() > 0, mmap_limit > 0);
+
+                match ending {
+                    "COMMIT" | "ROLLBACK" => {
+                        conn.execute(ending).await.expect("end snapshot transaction");
+                    }
+                    "CLOSE" => owner.take().unwrap().close().await.expect("close snapshot owner"),
+                    "DROP" => drop(owner.take()),
+                    "WRITE" => {
+                        conn.execute("UPDATE items SET grp=99 WHERE id=1")
+                            .await
+                            .expect("upgrade snapshot owner to writer");
+                        assert!(matches!(
+                            clone.read_page(last_page, &mut buf),
+                            Err(fsqlite_error::FrankenError::BusySnapshot { .. })
+                        ));
+                        conn.execute("ROLLBACK").await.expect("rollback upgrade");
+                    }
+                    _ => unreachable!(),
+                }
+                assert!(matches!(
+                    clone.read_page(last_page, &mut buf),
+                    Err(fsqlite_error::FrankenError::BusySnapshot { .. })
+                ), "{ending} must expire every clone, mmap_limit={mmap_limit}");
+
+                if let Some(conn) = owner {
+                    // Reusing the same connection must allocate a fresh token.
+                    conn.execute("BEGIN").await.expect("begin next logical transaction");
+                    let _ = fsqlite_query(&conn, "SELECT count(*) FROM items").await;
+                    let next = conn.active_snapshot_page_reader().expect("lend next snapshot");
+                    next.read_page(PageNumber::ONE, &mut buf).expect("fresh reader is live");
+                    assert!(matches!(
+                        reader.read_page(PageNumber::ONE, &mut buf),
+                        Err(fsqlite_error::FrankenError::BusySnapshot { .. })
+                    ));
+                    conn.execute("COMMIT").await.expect("end next transaction");
+                    conn.close().await.expect("close reused owner");
+                }
+
+                // Keep the stale clone and its mmap alive while the database
+                // shrinks and the WAL is restarted at the same frame offsets.
+                let writer = Connection::open(db_path.to_str().unwrap()).await.expect("open writer");
+                writer.execute("DELETE FROM items WHERE id > 1").await.expect("shrink rows");
+                writer.execute("VACUUM").await.expect("vacuum with an expired reader alive");
+                writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").await.expect("restart WAL");
+                writer.execute("INSERT INTO items VALUES (41, 1, 'replacement')")
+                    .await
+                    .expect("write replacement WAL generation");
+                assert!(matches!(
+                    clone.read_page(last_page, &mut buf),
+                    Err(fsqlite_error::FrankenError::BusySnapshot { .. })
+                ), "expired read must refuse before touching a truncated mapping or reused WAL");
+                writer.close().await.expect("close writer");
+
+                let stock = rusqlite::Connection::open(&db_path).expect("stock opens final image");
+                assert_eq!(stock.query_row("SELECT count(*) FROM items", [], |row| row.get::<_, i64>(0)).unwrap(), 2);
+                assert_eq!(stock.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0)).unwrap(), "ok");
+            }
+        }
+    });
+}

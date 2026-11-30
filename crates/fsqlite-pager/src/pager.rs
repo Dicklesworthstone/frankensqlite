@@ -18599,6 +18599,7 @@ where
                     whole_image_reserved_per_page: None,
                     wal_conflict_snapshot,
                     wal_snapshot_page_index,
+                    snapshot_reader_lifetime: RefCell::new(None),
                     published_visible_commit_seq: Cell::new(bound_visible_commit_seq),
                     published_db_size: Cell::new(bound_db_size),
                     write_set: PagePageMap::default(),
@@ -18872,6 +18873,7 @@ where
                 whole_image_reserved_per_page: None,
                 wal_conflict_snapshot,
                 wal_snapshot_page_index,
+                snapshot_reader_lifetime: RefCell::new(None),
                 published_visible_commit_seq: Cell::new(bound_visible_commit_seq),
                 published_db_size: Cell::new(bound_db_size),
                 write_set: PagePageMap::default(),
@@ -26645,6 +26647,9 @@ where
     /// A page-cache miss on a page it lacks is a pinned-lookup miss, read from
     /// the database file without asking the WAL backend.
     wal_snapshot_page_index: Option<Arc<crate::snapshot_reader::WalPageIndex>>,
+    /// Lazily shared only when this transaction lends a cross-thread reader.
+    /// Retire it before any path can release or advance the pinned snapshot.
+    snapshot_reader_lifetime: RefCell<Option<Arc<crate::snapshot_reader::SnapshotReaderLifetime>>>,
     /// Visible commit sequence at snapshot capture. This remains fixed during
     /// reads; transaction-owned commit paths may advance it after publishing
     /// their own writes.
@@ -32324,6 +32329,12 @@ where
         Ok(())
     }
 
+    fn invalidate_snapshot_readers(&self) {
+        if let Some(lifetime) = self.snapshot_reader_lifetime.borrow_mut().take() {
+            lifetime.invalidate();
+        }
+    }
+
     // bd-h9o9r: a sync mutex guard is held across an await in this
     // function's body; reachable-deadlock audit and lock-scope repair
     // belong to the Phase-C pager reconstruction.
@@ -32336,6 +32347,7 @@ where
         if self.is_writer {
             return Ok(());
         }
+        self.invalidate_snapshot_readers();
         if self
             .group_commit_queue
             .has_process_root_finalization_attempt()
@@ -33751,6 +33763,7 @@ where
     #[allow(clippy::await_holding_lock)]
     fn commit<'a>(&'a mut self, cx: &'a Cx) -> impl Future<Output = Result<()>> + 'a {
         async move {
+            self.invalidate_snapshot_readers();
             if self.finished {
                 return Ok(());
             }
@@ -34999,6 +35012,7 @@ where
         cx: &'a Cx,
     ) -> impl Future<Output = Result<crate::traits::PagerCommitState>> + 'a {
         async move {
+            self.invalidate_snapshot_readers();
             if self.finished {
                 return Ok(self.pager_commit_state());
             }
@@ -35066,6 +35080,7 @@ where
     #[allow(clippy::await_holding_lock)]
     fn commit_and_retain<'a>(&'a mut self, cx: &'a Cx) -> impl Future<Output = Result<bool>> + 'a {
         async move {
+            self.invalidate_snapshot_readers();
             if self.memory_commit_finalization_pending {
                 self.finish_published_memory_commit(cx).await?;
                 return Ok(false);
@@ -35883,6 +35898,13 @@ where
             let guard = self.db_file.try_read().ok()?;
             (guard.positional_reader()?, guard.read_only_mmap_view())
         };
+        let lifetime = Arc::clone(
+            self.snapshot_reader_lifetime
+                .borrow_mut()
+                .get_or_insert_with(|| {
+                    Arc::new(crate::snapshot_reader::SnapshotReaderLifetime::new())
+                }),
+        );
         Some(
             crate::snapshot_reader::SnapshotPageReader::new_with_cipher_and_mmap(
                 db_file,
@@ -35891,7 +35913,8 @@ where
                 self.published_db_size.get(),
                 self.page_cipher.clone(),
                 db_mmap,
-            ),
+            )
+            .with_lifetime(lifetime),
         )
     }
 
@@ -36045,6 +36068,7 @@ where
     #[allow(clippy::await_holding_lock)]
     fn rollback<'a>(&'a mut self, cx: &'a Cx) -> impl Future<Output = Result<()>> + 'a {
         async move {
+            self.invalidate_snapshot_readers();
             if self.finished {
                 return Ok(());
             }
@@ -36663,6 +36687,7 @@ where
     V::File: 'static,
 {
     fn drop(&mut self) {
+        self.invalidate_snapshot_readers();
         if self.finished {
             return;
         }

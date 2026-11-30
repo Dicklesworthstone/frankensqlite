@@ -1609,8 +1609,11 @@ pub trait TransactionHandle: sealed::Sealed + Send {
     ///
     /// Offered only for a read-only transaction that has written nothing and
     /// whose every page read resolves through one immutable committed
-    /// snapshot; `None`, the default, otherwise. Every thread using the reader
-    /// must be joined before the transaction ends.
+    /// snapshot; `None`, the default, otherwise. Readers expire with
+    /// `BusySnapshot` when the transaction starts committing, rolling back,
+    /// upgrading to a writer, or is dropped. Reads that race expiry are also
+    /// refused. Join worker threads before ending the transaction to receive
+    /// their results rather than an expired-snapshot error.
     fn snapshot_page_reader(&self) -> Option<crate::snapshot_reader::SnapshotPageReader> {
         None
     }
