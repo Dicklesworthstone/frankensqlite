@@ -196,6 +196,23 @@ impl Sqlite3 {
     }
 }
 
+/// Keep the parent connection borrowed for the whole C execution call,
+/// including nested callbacks and error reporting after an engine panic.
+struct ExecConnectionGuard<'a>(&'a Sqlite3);
+
+impl<'a> ExecConnectionGuard<'a> {
+    fn new(handle: &'a Sqlite3) -> Self {
+        handle.register_statement();
+        Self(handle)
+    }
+}
+
+impl Drop for ExecConnectionGuard<'_> {
+    fn drop(&mut self) {
+        self.0.release_statement();
+    }
+}
+
 fn cleanup_temporary_database_artifacts(path: &Path) {
     let journal_path = {
         let mut jp = path.as_os_str().to_owned();
@@ -791,8 +808,9 @@ pub unsafe extern "C" fn sqlite3_open(filename: *const c_char, pp_db: *mut *mut 
 /// Close a database connection.
 ///
 /// # Safety
-/// `db` must have been obtained from `sqlite3_open` and must not be used
-/// after this call.
+/// `db` must be null or a live handle obtained from `sqlite3_open`.
+/// A successful close invalidates the handle. A `SQLITE_BUSY` or other error
+/// leaves it open so the caller can finalize statements and retry.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_close(db: *mut Sqlite3) -> c_int {
     COMPAT_CLOSE.fetch_add(1, Ordering::Relaxed);
@@ -804,15 +822,20 @@ pub unsafe extern "C" fn sqlite3_close(db: *mut Sqlite3) -> c_int {
 
     tracing::info!(target: "fsqlite.compat", "sqlite3_close");
 
-    let mut handle = Box::from_raw(db);
-    if handle.active_statement_count() != 0 {
-        handle.set_error_message_and_code(
-            "unable to close due to unfinalized statements",
-            SQLITE_BUSY,
-        );
-        let _ = Box::into_raw(handle);
-        return SQLITE_BUSY;
+    // Prepared statements retain shared borrows of handle.conn. Even a
+    // rejected close must not reconstruct an owning Box while those borrows
+    // are live: Box carries the same uniqueness requirement as &mut.
+    {
+        let handle = &*db;
+        if handle.active_statement_count() != 0 {
+            handle.set_error_message_and_code(
+                "unable to close due to unfinalized statements",
+                SQLITE_BUSY,
+            );
+            return SQLITE_BUSY;
+        }
     }
+    let mut handle = Box::from_raw(db);
 
     let close_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         block_on(handle.conn.close_in_place())
@@ -872,6 +895,11 @@ pub unsafe extern "C" fn sqlite3_exec(
     }
 
     let handle = &*db;
+    // sqlite3_exec has no exposed Sqlite3Stmt, but its callbacks still borrow
+    // this connection. Refuse a reentrant close instead of freeing the parent
+    // underneath the call. Keep this guard outside catch_unwind so error
+    // reporting remains protected, and let nested executions count separately.
+    let _connection_guard = ExecConnectionGuard::new(handle);
     let Ok(sql_str) = CStr::from_ptr(sql).to_str() else {
         let err = FrankenError::ParseError {
             offset: 0,
@@ -3104,23 +3132,57 @@ mod tests {
         unsafe {
             let db = open_memory();
 
-            let sql = CString::new("SELECT 1;").unwrap();
-            let mut stmt: *mut Sqlite3Stmt = ptr::null_mut();
-            assert_eq!(
-                sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()),
-                SQLITE_OK
-            );
-            assert!(!stmt.is_null());
+            let stmt = prepare(db, "SELECT 1 AS n UNION ALL SELECT 2");
+            let other = prepare(db, "SELECT 9");
+            assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
 
             let rc = sqlite3_close(db);
             assert_eq!(rc, SQLITE_BUSY);
             assert_eq!(sqlite3_errcode(db), SQLITE_BUSY);
             let msg = CStr::from_ptr(sqlite3_errmsg(db)).to_str().unwrap();
             assert!(msg.contains("unfinalized statements"));
+            assert_eq!(sqlite3_column_int64(stmt, 0), 1);
+            assert_eq!(
+                CStr::from_ptr(sqlite3_column_name(stmt, 0)).to_bytes(),
+                b"n"
+            );
+            assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+            assert_eq!(sqlite3_column_int64(stmt, 0), 2);
 
+            assert_eq!(sqlite3_reset(stmt), SQLITE_OK);
+            assert_eq!(sqlite3_close(db), SQLITE_BUSY);
             assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
             assert_eq!(sqlite3_column_int64(stmt, 0), 1);
             assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+            assert_eq!(sqlite3_close(db), SQLITE_BUSY);
+            assert_eq!(sqlite3_step(other), SQLITE_ROW);
+            assert_eq!(sqlite3_column_int64(other, 0), 9);
+            assert_eq!(sqlite3_finalize(other), SQLITE_OK);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    #[test]
+    fn test_busy_close_preserves_failed_statement_reset_and_rebinding() {
+        unsafe {
+            let db = open_memory();
+            schema_exec_ok(
+                db,
+                "CREATE TABLE t(x INTEGER PRIMARY KEY); INSERT INTO t VALUES(1)",
+            );
+            let stmt = prepare(db, "INSERT INTO t VALUES(?1)");
+            assert_eq!(sqlite3_bind_int(stmt, 1, 1), SQLITE_OK);
+            assert_eq!(sqlite3_step(stmt), SQLITE_CONSTRAINT);
+            assert_eq!(sqlite3_close(db), SQLITE_BUSY);
+
+            // The connection's BUSY error must not replace the failed step's
+            // result, nor invalidate the borrowed prepared plan.
+            assert_eq!(sqlite3_reset(stmt), SQLITE_CONSTRAINT);
+            assert_eq!(sqlite3_reset(stmt), SQLITE_OK);
+            assert_eq!(sqlite3_bind_int(stmt, 1, 2), SQLITE_OK);
+            assert_eq!(sqlite3_step(stmt), SQLITE_DONE);
+            assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+            assert_eq!(schema_query_int(db, "SELECT count(*) FROM t"), 2);
             assert_eq!(sqlite3_close(db), SQLITE_OK);
         }
     }
@@ -3386,6 +3448,92 @@ mod tests {
             assert_eq!(rc, SQLITE_ABORT);
 
             sqlite3_close(db);
+        }
+    }
+
+    #[test]
+    fn test_exec_keeps_connection_live_through_nested_callbacks_and_early_returns() {
+        struct CallbackState {
+            db: *mut Sqlite3,
+            abort: bool,
+            closes: Vec<c_int>,
+            nested: Vec<c_int>,
+        }
+
+        unsafe extern "C" fn callback(
+            parg: *mut c_void,
+            _ncols: c_int,
+            _values: *mut *mut c_char,
+            _names: *mut *mut c_char,
+        ) -> c_int {
+            let state = &mut *parg.cast::<CallbackState>();
+            state.nested.push(sqlite3_exec(
+                state.db,
+                c"SELECT 99".as_ptr(),
+                None,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ));
+            state.closes.push(sqlite3_close(state.db));
+            c_int::from(state.abort)
+        }
+
+        // Closing from a running exec callback violates SQLite's documented
+        // caller contract. This is a defensive lifetime regression: reject
+        // the misuse without freeing a parent that the execution still uses.
+        for (abort, tail, expected_rc, expected_rows, expected_changes) in [
+            (false, "INSERT INTO t VALUES(1)", SQLITE_OK, 2, 1),
+            (true, "INSERT INTO t VALUES(1)", SQLITE_ABORT, 1, 0),
+            (false, "SELECT * FROM missing", SQLITE_ERROR, 2, 0),
+            (false, "SELEC invalid", SQLITE_ERROR, 2, 0),
+        ] {
+            unsafe {
+                let db = open_memory();
+                schema_exec_ok(db, "CREATE TABLE t(x)");
+                let mut state = CallbackState {
+                    db,
+                    abort,
+                    closes: Vec::new(),
+                    nested: Vec::new(),
+                };
+                let sql = CString::new(format!("SELECT 1 UNION ALL SELECT 2; {tail}")).unwrap();
+                let mut error = ptr::null_mut();
+                let rc = sqlite3_exec(
+                    db,
+                    sql.as_ptr(),
+                    Some(callback),
+                    std::ptr::from_mut(&mut state).cast(),
+                    &mut error,
+                );
+                assert_eq!(rc, expected_rc, "{tail}");
+                assert_eq!(state.closes, vec![SQLITE_BUSY; expected_rows]);
+                assert_eq!(state.nested, vec![SQLITE_OK; expected_rows]);
+                assert_eq!(
+                    schema_query_int(db, "SELECT count(*) FROM t"),
+                    expected_changes
+                );
+                if expected_rc == SQLITE_OK {
+                    assert!(error.is_null());
+                } else {
+                    assert!(!error.is_null());
+                    sqlite3_free(error.cast());
+                }
+                assert_eq!(sqlite3_close(db), SQLITE_OK);
+            }
+        }
+    }
+
+    #[test]
+    fn test_exec_guard_preserves_other_statement_registration() {
+        unsafe {
+            let db = open_memory();
+            let stmt = prepare(db, "SELECT 7");
+            schema_exec_ok(db, "SELECT 1; SELECT 2");
+            assert_eq!(sqlite3_close(db), SQLITE_BUSY);
+            assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+            assert_eq!(sqlite3_column_int64(stmt, 0), 7);
+            assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
         }
     }
 
