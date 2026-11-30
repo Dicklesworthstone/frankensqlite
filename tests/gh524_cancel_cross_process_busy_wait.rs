@@ -578,6 +578,96 @@ fn assert_uncontended_zero_budget_commit(db: &str) {
     });
 }
 
+/// The default statement budget must cover both pager admission and outer
+/// retries. Stock SQLite runs live against the same held-writer fixture.
+#[cfg(feature = "native")]
+#[test]
+fn refused_writes_spend_one_busy_timeout_with_a_live_stock_reference() {
+    for timeout_ms in [300, 1_000] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = seeded_database(&dir);
+        let stock_elapsed = stock_refused_write_elapsed(&db, timeout_ms);
+        for explicit in [false, true] {
+            let elapsed = native_refused_write_elapsed(&db, timeout_ms, explicit);
+            assert!(
+                elapsed >= Duration::from_millis(timeout_ms),
+                "refusal must honor the configured wait: {timeout_ms}ms explicit={explicit} elapsed={elapsed:?}"
+            );
+            assert!(
+                elapsed <= stock_elapsed + Duration::from_millis(100),
+                "pager and connection must share one budget: {timeout_ms}ms explicit={explicit} native={elapsed:?} stock={stock_elapsed:?}"
+            );
+            eprintln!(
+                "busy timeout {timeout_ms}ms explicit={explicit}: native={elapsed:?} stock={stock_elapsed:?}"
+            );
+        }
+        let stock = rusqlite::Connection::open(&db).expect("stock durable oracle");
+        let extra: i64 = stock
+            .query_row("SELECT count(*) FROM t WHERE x != 1", [], |row| row.get(0))
+            .expect("refused writes stay absent");
+        assert_eq!(extra, 0);
+    }
+}
+
+#[cfg(feature = "native")]
+fn stock_refused_write_elapsed(db: &str, timeout_ms: u64) -> Duration {
+    let stock = rusqlite::Connection::open(db).expect("stock waiter");
+    stock
+        .busy_timeout(Duration::from_millis(timeout_ms))
+        .expect("stock busy timeout");
+    let peer = Peer::hold_writer(db);
+    let started = Instant::now();
+    let refusal = stock.execute("INSERT INTO t VALUES (9)", []);
+    let elapsed = started.elapsed();
+    peer.release();
+    assert!(
+        matches!(refusal, Err(rusqlite::Error::SqliteFailure(error, _))
+            if error.code == rusqlite::ErrorCode::DatabaseBusy),
+        "stock must reach real writer contention: {refusal:?}"
+    );
+    elapsed
+}
+
+#[cfg(feature = "native")]
+fn native_refused_write_elapsed(db: &str, timeout_ms: u64, explicit: bool) -> Duration {
+    let mut observed = None;
+    asupersync::test_utils::run_test(|| async {
+        let conn = Connection::open(db).await.expect("native waiter");
+        conn.execute(&format!("PRAGMA busy_timeout = {timeout_ms}"))
+            .await
+            .expect("native busy timeout");
+        if explicit {
+            conn.execute("BEGIN").await.expect("concurrent BEGIN");
+            conn.execute("INSERT INTO t VALUES (4)")
+                .await
+                .expect("stage concurrent write before peer");
+        }
+        let peer = Peer::hold_writer(db);
+        let started = Instant::now();
+        let refusal = conn
+            .execute(if explicit {
+                "COMMIT"
+            } else {
+                "INSERT INTO t VALUES (6)"
+            })
+            .await;
+        let elapsed = started.elapsed();
+        let transaction_open = conn.in_transaction();
+        peer.release();
+        if transaction_open {
+            conn.execute("ROLLBACK").await.expect("rollback refusal");
+        }
+        conn.close().await.expect("close refused waiter");
+        assert!(matches!(
+            refusal,
+            Err(FrankenError::Busy | FrankenError::BusyRecovery)
+        ));
+        assert_eq!(transaction_open, explicit);
+        observed = Some(elapsed);
+    });
+    observed.expect("native waiter completed")
+}
+
 /// Negative control: cancellation support must not cut a normal wait short.
 /// An uncancelled `BEGIN IMMEDIATE` keeps waiting while the peer holds the
 /// writer and is admitted once the peer lets go. A loop that gave up on its
