@@ -60,6 +60,8 @@ use fsqlite_vfs::{Vfs, VfsFile};
 const PEER_ENV: &str = "FSQLITE_GH524_PEER_DB";
 const PEER_TEST: &str = "gh524_peer_holds_the_writer";
 #[cfg(feature = "native")]
+const STOCK_PEER_TEST: &str = "gh524_stock_peer_holds_the_writer";
+#[cfg(feature = "native")]
 const EXCLUSIVE_PEER_TEST: &str = "gh524_peer_holds_an_exclusive_main_file_lock";
 #[cfg(feature = "native")]
 const READER_PEER_TEST: &str = "gh524_peer_holds_all_wal_reader_slots";
@@ -95,6 +97,28 @@ fn gh524_peer_holds_the_writer() {
         conn.execute("ROLLBACK;").await.expect("peer rollback");
         conn.close().await.expect("peer close");
     });
+}
+
+/// The stock reference and native waiter contend on the same physical WAL
+/// writer lock. A native staged writer alone need not hold that stock lock.
+#[cfg(feature = "native")]
+#[test]
+fn gh524_stock_peer_holds_the_writer() {
+    let Some(db) = std::env::var_os(PEER_ENV) else {
+        return;
+    };
+    let stock = rusqlite::Connection::open(db).expect("stock peer open");
+    stock
+        .execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE; INSERT INTO t VALUES(100)")
+        .expect("stock peer holds the physical WAL writer");
+    println!("{READY}");
+    std::io::stdout().flush().expect("flush stock readiness");
+    let mut sink = Vec::new();
+    let _ = std::io::stdin().read_to_end(&mut sink);
+    stock
+        .execute_batch("ROLLBACK")
+        .expect("stock peer rollback");
+    stock.close().expect("stock peer close");
 }
 
 /// Block every bootstrap mode, including read-only schema loading, at the
@@ -615,7 +639,7 @@ fn stock_refused_write_elapsed(db: &str, timeout_ms: u64) -> Duration {
     stock
         .busy_timeout(Duration::from_millis(timeout_ms))
         .expect("stock busy timeout");
-    let peer = Peer::hold_writer(db);
+    let peer = Peer::hold(db, STOCK_PEER_TEST);
     let started = Instant::now();
     let refusal = stock.execute("INSERT INTO t VALUES (9)", []);
     let elapsed = started.elapsed();
@@ -642,7 +666,7 @@ fn native_refused_write_elapsed(db: &str, timeout_ms: u64, explicit: bool) -> Du
                 .await
                 .expect("stage concurrent write before peer");
         }
-        let peer = Peer::hold_writer(db);
+        let peer = Peer::hold(db, STOCK_PEER_TEST);
         let started = Instant::now();
         let refusal = conn
             .execute(if explicit {
