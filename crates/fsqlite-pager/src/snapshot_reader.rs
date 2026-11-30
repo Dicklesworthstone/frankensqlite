@@ -19,11 +19,14 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock, RwLockReadGuard};
+use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard};
 
 use fsqlite_error::{FrankenError, Result};
 use fsqlite_types::PageNumber;
 use fsqlite_vfs::ReadOnlyMmapView;
+use fsqlite_wal::checksum::{
+    WAL_HEADER_SIZE, WalFrameHeader, WalHeader, compute_wal_frame_checksum, wal_header_checksum,
+};
 
 use crate::traits::WalPublicationSnapshot;
 use crate::{PageCipherSlot, decrypt_page_after_read};
@@ -124,10 +127,59 @@ struct SnapshotPages {
     db_mmap: Option<ReadOnlyMmapView>,
     /// `None` when the snapshot sees no committed WAL frame.
     wal: Option<WalSnapshotFrames>,
+    /// Only successful admission is cached; a failed read can be retried after
+    /// repair. Clones share this header, but never cache unverified page bytes.
+    wal_header: OnceLock<WalHeader>,
     page_size: usize,
     db_size: u32,
     page_cipher: PageCipherSlot,
     lifetime: Option<Arc<SnapshotReaderLifetime>>,
+}
+
+impl SnapshotPages {
+    fn validated_wal_header(&self, frames: &WalSnapshotFrames) -> Result<&WalHeader> {
+        if let Some(header) = self.wal_header.get() {
+            return Ok(header);
+        }
+        let mut bytes = [0_u8; WAL_HEADER_SIZE];
+        let read = pread_full(&frames.file, &mut bytes, 0)?;
+        if read != bytes.len() {
+            return Err(FrankenError::WalCorrupt {
+                detail: format!(
+                    "short snapshot WAL header read: got {read}, need {}",
+                    bytes.len()
+                ),
+            });
+        }
+        let header = WalHeader::from_bytes(&bytes)?;
+        let expected = wal_header_checksum(&bytes, header.big_endian_checksum())?;
+        if header.checksum != expected {
+            return Err(FrankenError::WalCorrupt {
+                detail: "snapshot WAL header checksum mismatch".to_owned(),
+            });
+        }
+        if usize::try_from(header.page_size).ok() != Some(self.page_size) {
+            return Err(FrankenError::WalCorrupt {
+                detail: format!(
+                    "snapshot WAL page size {} does not match reader page size {}",
+                    header.page_size, self.page_size
+                ),
+            });
+        }
+        let generation = frames.publication.generation;
+        if header.checkpoint_seq != generation.checkpoint_seq || header.salts != generation.salts {
+            return Err(FrankenError::WalCorrupt {
+                detail: "snapshot WAL header belongs to another generation".to_owned(),
+            });
+        }
+        // Racing first readers may validate the same pinned header. Publish
+        // only success, without holding a lock across positional I/O.
+        let _ = self.wal_header.set(header);
+        Ok(self
+            .wal_header
+            .get()
+            .expect("successful validation initializes the snapshot WAL header"))
+    }
 }
 
 /// One thread's buffer for [`SnapshotPageReader::read_page`]: room for one
@@ -186,6 +238,7 @@ impl SnapshotPageReader {
                 db_file,
                 db_mmap,
                 wal,
+                wal_header: OnceLock::new(),
                 page_size,
                 db_size,
                 page_cipher,
@@ -230,11 +283,11 @@ impl SnapshotPageReader {
 
     /// The image of `page_no` in this snapshot, read into `buf`.
     ///
-    /// A page the snapshot finds in the WAL is read from its frame, whose
-    /// header must name the page (the check the connection's own WAL reads
-    /// make); any other page is read from the database file, a short read
-    /// past its end reading as zeros. A page beyond the snapshot's database
-    /// size is an error.
+    /// A page the snapshot finds in the WAL is read from its frame after
+    /// validating the WAL header, snapshot generation, page number and frame
+    /// checksum. Validation precedes decryption. Any other page is read from
+    /// the database file, a short read past its end reading as zeros. A page
+    /// beyond the snapshot's database size is an error.
     ///
     /// Transaction-provided readers return `BusySnapshot` after expiry,
     /// including reads racing transaction teardown. A buffer from another
@@ -279,6 +332,7 @@ impl SnapshotPageReader {
                     detail: format!("page {pgno} indexed at uncommitted frame {frame}"),
                 });
             }
+            let wal_header = pages.validated_wal_header(frames)?;
             let offset = u64::try_from(frame)
                 .ok()
                 .and_then(|frame| frame.checked_mul(frame_size as u64))
@@ -293,22 +347,54 @@ impl SnapshotPageReader {
                     detail: format!("short read at frame {frame}: got {read}, need {frame_size}"),
                 });
             }
-            let header_page =
-                u32::from_be_bytes([frame_bytes[0], frame_bytes[1], frame_bytes[2], frame_bytes[3]]);
-            if header_page != pgno {
+            let header = WalFrameHeader::from_bytes(frame_bytes)?;
+            if header.page_number != pgno {
                 return Err(FrankenError::WalCorrupt {
                     detail: format!(
                         "WAL page index integrity failure: expected page {pgno} at frame \
-                         {frame}, found page {header_page}"
+                         {frame}, found page {}",
+                        header.page_number
                     ),
                 });
             }
-            let salts = frames.publication.generation.salts;
-            if frame_bytes[8..12] != salts.salt1.to_be_bytes()
-                || frame_bytes[12..16] != salts.salt2.to_be_bytes()
-            {
+            if header.salts != wal_header.salts {
                 return Err(FrankenError::WalCorrupt {
                     detail: format!("WAL frame {frame} belongs to another snapshot generation"),
+                });
+            }
+            let previous_checksum = if frame == 0 {
+                wal_header.checksum
+            } else {
+                // A frame checksum includes its predecessor's stored checksum.
+                // Read that header alone; rescanning the entire prefix for each
+                // page would make a parallel table scan quadratic.
+                let mut previous_bytes = [0_u8; WAL_FRAME_HEADER_BYTES];
+                let previous_offset = offset - frame_size as u64;
+                let read = pread_full(&frames.file, &mut previous_bytes, previous_offset)?;
+                if read != previous_bytes.len() {
+                    return Err(FrankenError::WalCorrupt {
+                        detail: format!("short predecessor header read for WAL frame {frame}"),
+                    });
+                }
+                let previous = WalFrameHeader::from_bytes(&previous_bytes)?;
+                if previous.salts != wal_header.salts {
+                    return Err(FrankenError::WalCorrupt {
+                        detail: format!(
+                            "predecessor of WAL frame {frame} belongs to another snapshot generation"
+                        ),
+                    });
+                }
+                previous.checksum
+            };
+            let expected = compute_wal_frame_checksum(
+                frame_bytes,
+                page_size,
+                previous_checksum,
+                wal_header.big_endian_checksum(),
+            )?;
+            if header.checksum != expected {
+                return Err(FrankenError::WalCorrupt {
+                    detail: format!("snapshot WAL frame {frame} checksum mismatch"),
                 });
             }
             if let Some(active) = pages.page_cipher.get() {
@@ -390,10 +476,15 @@ fn pread(_file: &File, _buf: &mut [u8], _offset: u64) -> std::io::Result<usize> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::io::{Seek, SeekFrom, Write};
 
     use fsqlite_wal::WalGenerationIdentity;
-    use fsqlite_wal::checksum::WalSalts;
+    use fsqlite_wal::checksum::{
+        SqliteWalChecksum, WAL_FORMAT_VERSION, WAL_MAGIC_BE, WAL_MAGIC_LE, WalSalts,
+        write_wal_frame_checksum,
+    };
+
+    const WAL_PAGE_SIZE: usize = 512;
 
     fn temp_file(bytes: &[u8]) -> Arc<File> {
         let mut file = tempfile::tempfile().expect("tempfile");
@@ -415,22 +506,74 @@ mod tests {
         }
     }
 
-    /// A WAL of `frames`, each `(page number, fill byte)`, with page size 16.
-    fn wal_file(frames: &[(u32, u8)]) -> Arc<File> {
-        let mut bytes = vec![0xAA_u8; WAL_HEADER_BYTES as usize];
-        for &(pgno, fill) in frames {
-            let mut header = [0_u8; WAL_FRAME_HEADER_BYTES];
-            header[..4].copy_from_slice(&pgno.to_be_bytes());
-            bytes.extend_from_slice(&header);
-            bytes.extend_from_slice(&[fill; 16]);
+    fn test_wal_header(magic: u32) -> WalHeader {
+        WalHeader {
+            magic,
+            format_version: WAL_FORMAT_VERSION,
+            page_size: u32::try_from(WAL_PAGE_SIZE).unwrap(),
+            checkpoint_seq: 0,
+            salts: WalSalts::default(),
+            checksum: SqliteWalChecksum::default(),
         }
-        temp_file(&bytes)
+    }
+
+    /// A structurally valid WAL with a checksum chain and a commit at each
+    /// frame. The fixtures may pin an earlier commit than the physical tail.
+    fn wal_bytes(header: WalHeader, frames: &[(u32, u8)]) -> Vec<u8> {
+        let mut bytes = header.to_bytes().expect("WAL header").to_vec();
+        let mut previous = WalHeader::from_bytes(&bytes).unwrap().checksum;
+        let page_size = usize::try_from(header.page_size).unwrap();
+        let db_size = frames.iter().map(|&(pgno, _)| pgno).max().unwrap_or(0);
+        for &(pgno, fill) in frames {
+            let start = bytes.len();
+            let frame_header = WalFrameHeader {
+                page_number: pgno,
+                db_size,
+                salts: header.salts,
+                checksum: SqliteWalChecksum::default(),
+            };
+            bytes.extend_from_slice(&frame_header.to_bytes());
+            bytes.resize(start + WAL_FRAME_HEADER_BYTES + page_size, fill);
+            previous = write_wal_frame_checksum(
+                &mut bytes[start..],
+                page_size,
+                previous,
+                header.big_endian_checksum(),
+            )
+            .expect("frame checksum");
+        }
+        bytes
+    }
+
+    fn wal_file(frames: &[(u32, u8)]) -> Arc<File> {
+        temp_file(&wal_bytes(test_wal_header(WAL_MAGIC_LE), frames))
+    }
+
+    fn overwrite_at(file: &File, offset: usize, bytes: &[u8]) {
+        let mut writer = file.try_clone().expect("clone writable fixture");
+        writer
+            .seek(SeekFrom::Start(u64::try_from(offset).unwrap()))
+            .expect("seek fixture");
+        writer.write_all(bytes).expect("overwrite fixture");
+    }
+
+    fn two_page_reader(wal: Arc<File>) -> SnapshotPageReader {
+        let frames = WalSnapshotFrames {
+            publication: publication(Some(1)),
+            file: wal,
+            page_index: Arc::new(
+                [(1_u32, 0_usize), (2, 1)]
+                    .into_iter()
+                    .collect::<WalPageIndex>(),
+            ),
+        };
+        SnapshotPageReader::new(temp_file(&[]), Some(frames), WAL_PAGE_SIZE, 2)
     }
 
     #[test]
     fn pages_resolve_through_the_snapshot_frames_then_the_database_file() {
-        // Database: three pages of 16 bytes, filled 1, 2, 3.
-        let db: Vec<u8> = (1_u8..=3).flat_map(|fill| [fill; 16]).collect();
+        // Database: three SQLite-sized pages, filled 1, 2, 3.
+        let db: Vec<u8> = (1_u8..=3).flat_map(|fill| [fill; WAL_PAGE_SIZE]).collect();
         // WAL: frame 0 = page 2 (fill 20), frame 1 = page 2 (fill 21),
         // frame 2 = page 3 (fill 30, after the snapshot's last commit).
         let wal = wal_file(&[(2, 20), (2, 21), (3, 30)]);
@@ -439,27 +582,27 @@ mod tests {
             file: wal,
             page_index: Arc::new(std::iter::once((2_u32, 1_usize)).collect::<WalPageIndex>()),
         };
-        let reader = SnapshotPageReader::new(temp_file(&db), Some(frames), 16, 4);
+        let reader = SnapshotPageReader::new(temp_file(&db), Some(frames), WAL_PAGE_SIZE, 4);
         let mut buf = reader.new_buffer();
         let page = |n: u32, buf: &mut SnapshotPageBuf| {
             reader
                 .read_page(PageNumber::new(n).unwrap(), buf)
                 .map(<[u8]>::to_vec)
         };
-        assert_eq!(page(1, &mut buf).unwrap(), vec![1; 16]);
+        assert_eq!(page(1, &mut buf).unwrap(), vec![1; WAL_PAGE_SIZE]);
         // The snapshot's latest frame of page 2, not the database image.
-        assert_eq!(page(2, &mut buf).unwrap(), vec![21; 16]);
+        assert_eq!(page(2, &mut buf).unwrap(), vec![21; WAL_PAGE_SIZE]);
         // Page 3's frame is past the snapshot: the database image.
-        assert_eq!(page(3, &mut buf).unwrap(), vec![3; 16]);
+        assert_eq!(page(3, &mut buf).unwrap(), vec![3; WAL_PAGE_SIZE]);
         // Page 4 is inside the snapshot but past the file's end: zeros.
-        assert_eq!(page(4, &mut buf).unwrap(), vec![0; 16]);
+        assert_eq!(page(4, &mut buf).unwrap(), vec![0; WAL_PAGE_SIZE]);
         // Page 5 is past the snapshot.
         assert!(page(5, &mut buf).is_err());
     }
 
     #[test]
     fn a_frame_that_names_another_page_or_lies_past_the_commit_is_refused() {
-        let db = vec![9_u8; 32];
+        let db = vec![9_u8; 2 * WAL_PAGE_SIZE];
         let wal = wal_file(&[(1, 10), (2, 20)]);
         // The index claims page 2 lives in frame 0, which holds page 1.
         let wrong_page = WalSnapshotFrames {
@@ -467,7 +610,7 @@ mod tests {
             file: Arc::clone(&wal),
             page_index: Arc::new(std::iter::once((2_u32, 0_usize)).collect::<WalPageIndex>()),
         };
-        let reader = SnapshotPageReader::new(temp_file(&db), Some(wrong_page), 16, 2);
+        let reader = SnapshotPageReader::new(temp_file(&db), Some(wrong_page), WAL_PAGE_SIZE, 2);
         let mut buf = reader.new_buffer();
         assert!(reader.read_page(PageNumber::new(2).unwrap(), &mut buf).is_err());
         // The index names a frame past the snapshot's last commit frame.
@@ -476,7 +619,7 @@ mod tests {
             file: wal,
             page_index: Arc::new(std::iter::once((2_u32, 1_usize)).collect::<WalPageIndex>()),
         };
-        let reader = SnapshotPageReader::new(temp_file(&db), Some(past_commit), 16, 2);
+        let reader = SnapshotPageReader::new(temp_file(&db), Some(past_commit), WAL_PAGE_SIZE, 2);
         assert!(reader.read_page(PageNumber::new(2).unwrap(), &mut buf).is_err());
         // With no committed frame visible, every page is the database's.
         let empty = WalSnapshotFrames {
@@ -484,10 +627,10 @@ mod tests {
             file: wal_file(&[(2, 20)]),
             page_index: Arc::new(std::iter::once((2_u32, 0_usize)).collect::<WalPageIndex>()),
         };
-        let reader = SnapshotPageReader::new(temp_file(&db), Some(empty), 16, 2);
+        let reader = SnapshotPageReader::new(temp_file(&db), Some(empty), WAL_PAGE_SIZE, 2);
         assert_eq!(
             reader.read_page(PageNumber::new(2).unwrap(), &mut buf).unwrap(),
-            &[9_u8; 16]
+            &[9_u8; WAL_PAGE_SIZE]
         );
     }
 
@@ -507,7 +650,8 @@ mod tests {
                 file: Arc::clone(&wal),
                 page_index: Arc::new(std::iter::once((2, 0)).collect::<WalPageIndex>()),
             };
-            let reader = SnapshotPageReader::new(temp_file(&[0; 32]), Some(frames), 16, 2);
+            let reader =
+                SnapshotPageReader::new(temp_file(&[]), Some(frames), WAL_PAGE_SIZE, 2);
             assert!(matches!(
                 reader.read_page(PageNumber::new(2).unwrap(), &mut reader.new_buffer()),
                 Err(FrankenError::WalCorrupt { .. })
@@ -529,13 +673,171 @@ mod tests {
             file: wal_file(&[(1, 9)]),
             page_index: Arc::new(std::iter::once((1, 0)).collect::<WalPageIndex>()),
         };
-        let wal_reader = SnapshotPageReader::new(temp_file(&[0; 16]), Some(frames), 16, 1);
+        let wal_reader =
+            SnapshotPageReader::new(temp_file(&[]), Some(frames), WAL_PAGE_SIZE, 1);
         let tiny = SnapshotPageReader::new(temp_file(&[0; 1]), None, 1, 1);
         let mut tiny_buf = tiny.new_buffer();
         assert_eq!(
             wal_reader.read_page(PageNumber::ONE, &mut tiny_buf).unwrap(),
-            &[9; 16]
+            &[9; WAL_PAGE_SIZE]
         );
+    }
+
+    #[test]
+    fn frame_damage_is_refused_before_and_after_header_admission() {
+        for magic in [WAL_MAGIC_LE, WAL_MAGIC_BE] {
+            for frame in 0..2_usize {
+                for warm_header in [false, true] {
+                    for byte_in_frame in [4, 8, 12, 16, 20, WAL_FRAME_HEADER_BYTES + 42] {
+                        let bytes = wal_bytes(test_wal_header(magic), &[(1, 10), (2, 20)]);
+                        let wal = temp_file(&bytes);
+                        let reader = two_page_reader(Arc::clone(&wal));
+                        let page_no = PageNumber::new(u32::try_from(frame + 1).unwrap()).unwrap();
+                        let expected = vec![if frame == 0 { 10 } else { 20 }; WAL_PAGE_SIZE];
+                        let mut buf = reader.new_buffer();
+                        if warm_header {
+                            assert_eq!(
+                                reader.read_page(page_no, &mut buf).unwrap(),
+                                expected.as_slice()
+                            );
+                            assert!(reader.inner.wal_header.get().is_some());
+                        }
+                        let offset = WAL_HEADER_SIZE
+                            + frame * (WAL_FRAME_HEADER_BYTES + WAL_PAGE_SIZE)
+                            + byte_in_frame;
+                        overwrite_at(&wal, offset, &[bytes[offset] ^ 0x80]);
+                        assert!(
+                            matches!(
+                                reader.read_page(page_no, &mut buf),
+                                Err(FrankenError::WalCorrupt { .. })
+                            ),
+                            "magic={magic:#x}, frame={frame}, warm={warm_header}, byte={byte_in_frame}"
+                        );
+                        // A failed frame check never publishes bad page bytes;
+                        // restoring the same pinned frame makes it readable.
+                        overwrite_at(&wal, offset, &bytes[offset..offset + 1]);
+                        assert_eq!(
+                            reader.read_page(page_no, &mut buf).unwrap(),
+                            expected.as_slice()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn predecessor_salts_and_checksum_are_checked() {
+        for byte_in_header in [8, 12, 16, 20] {
+            let bytes = wal_bytes(test_wal_header(WAL_MAGIC_LE), &[(1, 10), (2, 20)]);
+            let wal = temp_file(&bytes);
+            let reader = two_page_reader(Arc::clone(&wal));
+            let page_two = PageNumber::new(2).unwrap();
+            let mut buf = reader.new_buffer();
+            assert_eq!(reader.read_page(page_two, &mut buf).unwrap(), &[20; WAL_PAGE_SIZE]);
+            // The target frame stays untouched. A foreign predecessor salt
+            // cannot be caught by the rolling checksum because salts are not
+            // covered; a changed checksum cannot be used as a valid seed.
+            let offset = WAL_HEADER_SIZE + byte_in_header;
+            overwrite_at(&wal, offset, &[bytes[offset] ^ 0x80]);
+            assert!(matches!(
+                reader.read_page(page_two, &mut buf),
+                Err(FrankenError::WalCorrupt { .. })
+            ));
+            overwrite_at(&wal, offset, &bytes[offset..offset + 1]);
+            assert_eq!(reader.read_page(page_two, &mut buf).unwrap(), &[20; WAL_PAGE_SIZE]);
+        }
+    }
+
+    #[test]
+    fn invalid_or_short_headers_are_not_cached_and_can_be_retried() {
+        let valid = wal_bytes(test_wal_header(WAL_MAGIC_LE), &[(1, 10), (2, 20)]);
+        for damaged_byte in [None, Some(0), Some(4), Some(8), Some(12), Some(16), Some(24), Some(28)] {
+            let wal = if let Some(offset) = damaged_byte {
+                let mut damaged = valid.clone();
+                damaged[offset] ^= 0x80;
+                temp_file(&damaged)
+            } else {
+                temp_file(&valid[..WAL_HEADER_SIZE - 1])
+            };
+            let reader = two_page_reader(Arc::clone(&wal));
+            let mut buf = reader.new_buffer();
+            assert!(matches!(
+                reader.read_page(PageNumber::ONE, &mut buf),
+                Err(FrankenError::WalCorrupt { .. })
+            ));
+            assert!(reader.inner.wal_header.get().is_none());
+            overwrite_at(&wal, 0, &valid);
+            assert_eq!(
+                reader.read_page(PageNumber::ONE, &mut buf).unwrap(),
+                &[10; WAL_PAGE_SIZE]
+            );
+            assert!(reader.inner.wal_header.get().is_some());
+        }
+    }
+
+    #[test]
+    fn valid_header_must_match_snapshot_generation_and_page_size() {
+        let header = test_wal_header(WAL_MAGIC_LE);
+        for mismatched in [
+            WalHeader {
+                checkpoint_seq: 1,
+                ..header
+            },
+            WalHeader {
+                salts: WalSalts { salt1: 1, salt2: 0 },
+                ..header
+            },
+            WalHeader {
+                salts: WalSalts { salt1: 0, salt2: 1 },
+                ..header
+            },
+            WalHeader {
+                page_size: 4096,
+                ..header
+            },
+        ] {
+            // Reserialize both header and frames: these are fully checksummed
+            // WALs, so a checksum failure cannot mask a missing identity check.
+            let wal = temp_file(&wal_bytes(mismatched, &[(1, 10), (2, 20)]));
+            let reader = two_page_reader(wal);
+            assert!(matches!(
+                reader.read_page(PageNumber::ONE, &mut reader.new_buffer()),
+                Err(FrankenError::WalCorrupt { .. })
+            ));
+            assert!(reader.inner.wal_header.get().is_none());
+        }
+    }
+
+    #[test]
+    fn expiry_overrides_header_and_frame_validation_failures() {
+        for damage_header in [false, true] {
+            let bytes = wal_bytes(test_wal_header(WAL_MAGIC_LE), &[(1, 10), (2, 20)]);
+            let wal = temp_file(&bytes);
+            let lifetime = Arc::new(SnapshotReaderLifetime::new());
+            let reader = two_page_reader(Arc::clone(&wal))
+                .with_lifetime(Arc::clone(&lifetime));
+            let mut buf = reader.new_buffer();
+            if !damage_header {
+                reader.read_page(PageNumber::ONE, &mut buf).unwrap();
+            }
+            let offset = if damage_header {
+                24
+            } else {
+                WAL_HEADER_SIZE + WAL_FRAME_HEADER_BYTES + 42
+            };
+            overwrite_at(&wal, offset, &[bytes[offset] ^ 0x80]);
+            // Exercise the production lifetime wrapper with teardown immediately
+            // after admission and before the real positional read. Its second
+            // activity check must override either kind of validation failure.
+            let result = lifetime.read(|| {
+                lifetime.invalidate();
+                let result = reader.read_pinned_page(PageNumber::ONE, &mut buf);
+                assert!(matches!(&result, Err(FrankenError::WalCorrupt { .. })));
+                result
+            });
+            assert!(matches!(result, Err(FrankenError::BusySnapshot { .. })));
+        }
     }
 
     #[test]
