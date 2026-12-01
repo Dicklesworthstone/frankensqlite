@@ -282,6 +282,16 @@ pub struct TransactionFrameBatch {
     /// write-set entries and avoid returning aliased lease tails to the local
     /// freelist.
     pub eof_renumbered: bool,
+    /// bd-emim5 (b) step 2: `Some` when the submitting transaction allows its
+    /// fresh pages (every frame above `conflict_snapshot.snapshot_db_size`,
+    /// which it then wrote as one contiguous run) to be renumbered past growth
+    /// a peer committed after its snapshot. The list names the frames it wrote
+    /// as raw pages (overflow pages), sorted; every other frame is a b-tree
+    /// page. `None`: the batch is never renumbered.
+    pub relocatable_raw_pages: Option<Vec<u32>>,
+    /// bd-emim5 (b) step 2: set by the flusher that renumbered this batch: the
+    /// shift added to every frame above the snapshot size (0: not renumbered).
+    pub relocated_by: u32,
 }
 
 /// WAL conflict horizon captured by a submitting transaction.
@@ -350,6 +360,8 @@ impl TransactionFrameBatch {
             whole_image_replace: false,
             eof_allocated_pages: Vec::new(),
             eof_renumbered: false,
+            relocatable_raw_pages: None,
+            relocated_by: 0,
         }
     }
 
@@ -360,6 +372,14 @@ impl TransactionFrameBatch {
         eof_allocated_pages.sort_unstable();
         eof_allocated_pages.dedup();
         self.eof_allocated_pages = eof_allocated_pages;
+        self
+    }
+
+    /// Allow the flusher to renumber this batch's fresh pages (bd-emim5 (b)
+    /// step 2); `raw_pages` names the frames written as raw (overflow) pages.
+    #[must_use]
+    pub fn with_relocatable_raw_pages(mut self, raw_pages: Option<Vec<u32>>) -> Self {
+        self.relocatable_raw_pages = raw_pages;
         self
     }
 

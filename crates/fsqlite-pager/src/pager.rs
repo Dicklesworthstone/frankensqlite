@@ -1383,6 +1383,10 @@ trait PendingGroupCommitTxnAttemptOperation: Send + Sync {
 
     fn allocator_delta(&self) -> PendingGroupCommitAllocatorDelta;
 
+    /// bd-emim5 (b) step 2: the flusher renumbered this batch's fresh pages by
+    /// `shift` before appending it.
+    fn note_relocated_by(&self, shift: u32);
+
     fn complete_authorized_global(
         &self,
         authorization: ParallelWalPublicationAuthorization,
@@ -2484,6 +2488,14 @@ impl GroupCommitQueue {
                 })?;
             let apply_allocator_delta =
                 normalized_pager_inners.insert(operation.pager_inner_identity());
+            if let Some(relocated) = batches
+                .iter()
+                .find(|batch| batch.context.batch_id == *batch_id)
+                .map(|batch| batch.relocated_by)
+                .filter(|&shift| shift != 0)
+            {
+                operation.note_relocated_by(relocated);
+            }
             operation.complete_authorized_global(
                 ParallelWalPublicationAuthorization {
                     durability_receipt: durability_receipt.clone(),
@@ -9540,6 +9552,10 @@ pub(crate) struct PagerInner<F: VfsFile> {
     /// The flusher's size floor as last derived, and the WAL-index header it
     /// was derived at (see [`DurableDbSizeFloor`]).
     durable_db_size_floor: Option<DurableDbSizeFloor>,
+    /// bd-emim5 (b) step 2: renumbers a sole growing batch's fresh pages past a
+    /// peer's committed growth when this pager flushes it (installed by
+    /// fsqlite-core; `None` refuses such a batch as before).
+    commit_page_relocator: Option<Arc<dyn traits::CommitPageRelocator>>,
     /// Visible WAL commit count paired with the cached base counter. External
     /// checkpoints can move commits from WAL into the main database while the
     /// summed visible commit sequence stays the same; this keeps that physical
@@ -10028,6 +10044,10 @@ struct PendingGroupCommitTxnAttemptState {
     eof_renumbered: bool,
     transaction_exit_complete: bool,
     terminal: bool,
+    /// bd-emim5 (b) step 2: the shift the flusher added to this batch's fresh
+    /// pages (0: not renumbered). The owner's staged pages keep their old
+    /// numbers, so a renumbered commit never files them into the cache.
+    relocated_by: u32,
 }
 
 struct PendingGroupCommitTxnAttempt<F: VfsFile> {
@@ -10118,6 +10138,7 @@ impl<F: VfsFile + 'static> PendingGroupCommitTxnAttempt<F> {
                 eof_renumbered: false,
                 transaction_exit_complete: false,
                 terminal: false,
+                relocated_by: 0,
             }),
         }
     }
@@ -10144,6 +10165,15 @@ impl<F: VfsFile + 'static> PendingGroupCommitTxnAttempt<F> {
         self.whole_image_cache = Some(cache);
         self.whole_image_reserved_per_page = Some(reserved_per_page);
         self
+    }
+
+    /// bd-emim5 (b) step 2: the shift the flusher added to this batch's fresh
+    /// pages (0: not renumbered).
+    fn relocated_by(&self) -> u32 {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .relocated_by
     }
 
     fn admit(&self, consumer: Arc<GroupCommitEpochConsumer>, batch_id: u64) -> Result<()> {
@@ -10391,6 +10421,13 @@ impl<F: VfsFile + 'static> PendingGroupCommitTxnAttemptOperation
 
     fn allocator_delta(&self) -> PendingGroupCommitAllocatorDelta {
         self.allocator_delta.clone()
+    }
+
+    fn note_relocated_by(&self, shift: u32) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .relocated_by = shift;
     }
 
     fn complete_authorized_global(
@@ -15334,6 +15371,184 @@ fn group_commit_final_db_size(current_db_size: u32, batches: &[TransactionFrameB
         })
 }
 
+/// bd-emim5 (b) step 2: group-commit batches whose fresh pages a flusher
+/// renumbered past a peer's committed growth, process-wide (a test vacuity
+/// count; one relaxed add per renumbered batch).
+static RELOCATED_GROWTH_BATCHES: AtomicU64 = AtomicU64::new(0);
+
+/// The number of group-commit batches this process renumbered (bd-emim5 (b)
+/// step 2).
+#[must_use]
+pub fn relocated_growth_batches_total() -> u64 {
+    RELOCATED_GROWTH_BATCHES.load(AtomicOrdering::Relaxed)
+}
+
+/// Page-1 header bytes a growing commit sets itself: the change counter and
+/// page count (24..32), the freelist head and count (32..40, promoted to the
+/// durable header for every batch without a freelist publication), and
+/// version-valid-for with the writing library's version number (92..100,
+/// which a stock SQLite peer's commit rewrites with its own).
+fn page_one_byte_is_growth_field(offset: usize) -> bool {
+    (24..40).contains(&offset) || (92..100).contains(&offset)
+}
+
+/// bd-emim5 (b) step 2 (gate change S4): whether a batch's page-1 image
+/// equals the durable page 1 everywhere a growing commit does not set
+/// (see [`page_one_byte_is_growth_field`]). A peer that changed anything else
+/// (the schema cookie, `user_version`, a sqlite_master row) refuses the
+/// renumbering, and a renumbered batch whose page 1 no longer matches under
+/// the append gate is refused.
+fn page_one_matches_durable_outside_growth_fields(frame: &[u8], durable: &[u8]) -> bool {
+    frame.len() == durable.len()
+        && frame.len() >= DATABASE_HEADER_SIZE
+        && frame
+            .iter()
+            .zip(durable)
+            .enumerate()
+            .all(|(offset, (ours, theirs))| ours == theirs || page_one_byte_is_growth_field(offset))
+}
+
+/// The pages a group-commit batch occupies once it commits: its highest frame
+/// or its commit size, whichever is larger.
+fn group_commit_batch_extent(batch: &TransactionFrameBatch) -> u32 {
+    batch
+        .frames
+        .iter()
+        .map(|frame| frame.page_number.max(frame.db_size_if_commit))
+        .max()
+        .unwrap_or(0)
+}
+
+/// bd-emim5 (b) step 2: renumber a growing batch's fresh pages past
+/// `durable_floor`: the page count a peer committed after the batch's
+/// snapshot, raised to the extent of every earlier batch of the same epoch.
+/// Returns the shift (0: nothing to renumber). Every frame above the snapshot
+/// size moves by the same shift, so the moved range is
+/// `(durable_floor, durable_floor + k]` and the frames stay sorted. The
+/// relocator rewrites every pointer to the moved pages (and refuses unless each
+/// is named exactly once); page 1 is rebuilt from the durable page 1 with the
+/// new page count; the conflict pages and baselines follow the renumbering.
+/// On a refusal the batch is unchanged and the overlap check or the append
+/// gate refuses it as before (the snapshot conflict scan, the bd-9inpb
+/// EOF-growth gate).
+fn relocate_growing_batch(
+    batch: &mut TransactionFrameBatch,
+    durable_floor: u32,
+    durable_page_one: Option<&[u8]>,
+    relocator: &dyn traits::CommitPageRelocator,
+) -> std::result::Result<u32, String> {
+    let Some(raw_pages) = batch.relocatable_raw_pages.as_ref() else {
+        return Err("the batch is not relocatable".to_owned());
+    };
+    let base = batch
+        .conflict_snapshot
+        .map_or(0, |snapshot| snapshot.snapshot_db_size);
+    if base == 0 || durable_floor <= base {
+        return Ok(0);
+    }
+    let fresh_start = batch.frames.partition_point(|frame| frame.page_number <= base);
+    let fresh = &batch.frames[fresh_start..];
+    if fresh.is_empty() {
+        return Ok(0);
+    }
+    if fresh
+        .iter()
+        .zip(base + 1..)
+        .any(|(frame, expected)| frame.page_number != expected)
+        || !batch.frames[..fresh_start]
+            .windows(2)
+            .all(|pair| pair[0].page_number < pair[1].page_number)
+    {
+        return Err("the fresh pages are not one sorted run from the snapshot size".to_owned());
+    }
+    if batch.route_watch_pages.iter().any(|&page| page > base) {
+        return Err("a route-watch page lies above the snapshot size".to_owned());
+    }
+    let first_moved = base + 1;
+    let last_moved = base + u32::try_from(fresh.len()).map_err(|_| "too many fresh pages")?;
+    let shift = durable_floor - base;
+    let moved_top = last_moved
+        .checked_add(shift)
+        .ok_or("the renumbered pages would overflow the page number range")?;
+    let page_one_index = batch
+        .frames
+        .iter()
+        .position(|frame| frame.page_number == 1);
+    if let Some(index) = page_one_index {
+        let Some(durable) = durable_page_one else {
+            return Err("no durable page 1 to rebuild page 1 from".to_owned());
+        };
+        if !page_one_matches_durable_outside_growth_fields(&batch.frames[index].page_data, durable)
+        {
+            return Err("page 1 changed beyond its growth fields since the snapshot".to_owned());
+        }
+    }
+    let page_size = batch
+        .frames
+        .first()
+        .map_or(0, |frame| frame.page_data.len());
+    let reserved = durable_page_one
+        .and_then(|page| page.get(20).copied())
+        .or_else(|| {
+            page_one_index.and_then(|index| batch.frames[index].page_data.get(20).copied())
+        })
+        .ok_or("no page 1 to read the reserved bytes from")?;
+    let usable_size = u32::try_from(page_size)
+        .map_err(|_| "page size")?
+        .checked_sub(u32::from(reserved))
+        .ok_or("reserved bytes exceed the page size")?;
+    {
+        let mut frames: Vec<traits::RelocationFrame<'_>> = batch
+            .frames
+            .iter_mut()
+            .map(|frame| traits::RelocationFrame {
+                page_number: frame.page_number,
+                raw: raw_pages.binary_search(&frame.page_number).is_ok(),
+                data: frame.page_data.as_mut_slice(),
+            })
+            .collect();
+        relocator.rewrite_moved_page_references(
+            &mut frames,
+            first_moved,
+            last_moved,
+            shift,
+            usable_size,
+        )?;
+    }
+    let renumber = |page: u32| if page > base { page + shift } else { page };
+    let mut commit_db_size = moved_top;
+    for frame in &mut batch.frames {
+        frame.page_number = renumber(frame.page_number);
+        if frame.db_size_if_commit != 0 {
+            frame.db_size_if_commit = frame.db_size_if_commit.max(moved_top);
+            commit_db_size = commit_db_size.max(frame.db_size_if_commit);
+        }
+    }
+    if let (Some(index), Some(durable)) = (page_one_index, durable_page_one) {
+        let frame = &mut batch.frames[index].page_data;
+        let mut rebuilt = durable.to_vec();
+        rebuilt[24..28].copy_from_slice(&frame[24..28]);
+        rebuilt[92..100].copy_from_slice(&frame[92..100]);
+        rebuilt[28..32].copy_from_slice(&commit_db_size.to_be_bytes());
+        *frame = rebuilt;
+    }
+    for page in &mut batch.conflict_pages {
+        *page = renumber(*page);
+    }
+    for baseline in &mut batch.conflict_page_baselines {
+        baseline.page_number = renumber(baseline.page_number);
+    }
+    // bd-reality-check-1022-llk6g.5.3's fresh-page list keeps naming this
+    // batch's fresh frames (all moved by the same shift, so still sorted): the
+    // append gate classifies a later peer's growth into them as an EOF alias.
+    for page in &mut batch.eof_allocated_pages {
+        *page = renumber(*page);
+    }
+    batch.relocated_by = shift;
+    RELOCATED_GROWTH_BATCHES.fetch_add(1, AtomicOrdering::Relaxed);
+    Ok(shift)
+}
+
 fn promote_group_commit_page_one_headers(
     batches: &mut [TransactionFrameBatch],
     final_db_size: u32,
@@ -18692,7 +18907,7 @@ where
                     recovery_fence: Arc::clone(&self.recovery_fence),
                     read_only_pager: inner.access_mode.is_readonly(),
                     pointer_map: inner.pointer_map,
-                    truncated_db_size: None,
+                    page_space_edits: None,
                     vacuum_override_freelist: None,
                     vacuum_relocated_conflict_pages: Vec::new(),
                     whole_image_replace: false,
@@ -18966,7 +19181,7 @@ where
                 recovery_fence: Arc::clone(&self.recovery_fence),
                 read_only_pager,
                 pointer_map,
-                truncated_db_size: None,
+                page_space_edits: None,
                 vacuum_override_freelist: None,
                 vacuum_relocated_conflict_pages: Vec::new(),
                 whole_image_replace: false,
@@ -21395,7 +21610,7 @@ where
                 }
 
                 txn.writes_observed = true;
-                txn.truncated_db_size = Some(new_page_count);
+                txn.set_truncated_db_size(Some(new_page_count));
                 txn.vacuum_override_freelist = Some(rebuilt_freelist);
                 txn.pointer_map = PointerMapState::from_header(
                     candidate.header.largest_root_page,
@@ -24502,6 +24717,7 @@ where
                 committed_wal_generation: None,
                 wal_refresh_signature: None,
                 durable_db_size_floor: None,
+                commit_page_relocator: None,
                 committed_wal_visible_commit_count: 0,
             })),
             writer_idle: Arc::new(Condvar::new()),
@@ -24564,6 +24780,25 @@ where
         };
         cache.enable_fast_path();
         true
+    }
+
+    /// bd-emim5 (b) step 2: install the relocator this pager uses, when it
+    /// flushes a group-commit epoch, to renumber a sole growing batch's fresh
+    /// pages past growth a peer committed after the batch's snapshot. Without
+    /// one, such a batch is refused (`BusySnapshot`) as before.
+    ///
+    /// # Errors
+    ///
+    /// Fails only when the pager state lock is poisoned.
+    pub fn set_commit_page_relocator(
+        &self,
+        relocator: Arc<dyn traits::CommitPageRelocator>,
+    ) -> Result<()> {
+        self.inner
+            .lock()
+            .map_err(|_| FrankenError::internal("SimplePager lock poisoned"))?
+            .commit_page_relocator = Some(relocator);
+        Ok(())
     }
 
     /// Report whether the page cache fast path has been enabled.
@@ -25043,6 +25278,7 @@ where
                 committed_wal_generation: None,
                 wal_refresh_signature: None,
                 durable_db_size_floor: None,
+                commit_page_relocator: None,
                 committed_wal_visible_commit_count: 0,
             })),
             writer_idle: Arc::new(Condvar::new()),
@@ -26371,6 +26607,24 @@ impl SavepointJournal {
     }
 }
 
+/// A transaction's page-number-space state that few transactions set, boxed on
+/// first use. Every statement allocates its transaction value, read-only ones
+/// included, so this keeps it from growing for the transactions that set none
+/// of it (bd-emim5 (b) step 2: the raw-page list in the value itself cost the
+/// point SELECT +24 bytes in each of two per-statement blocks).
+#[derive(Debug, Default)]
+struct PageSpaceEdits {
+    /// Explicit post-vacuum database page count when auto_vacuum=FULL or
+    /// PRAGMA incremental_vacuum shrinks the database within this transaction.
+    truncated_db_size: Option<u32>,
+    /// bd-emim5 (b) step 2: pages written as raw (overflow) pages in a
+    /// Concurrent WAL transaction without a pointer map, in write order (with
+    /// repeats). A commit relocator parses each written page as what it is; a
+    /// stale entry only makes a relocation refuse (a child pointer naming a raw
+    /// page). Cleared with `allocated_from_eof` at the transaction's end.
+    raw_page_writes: Vec<u32>,
+}
+
 #[derive(Debug)]
 enum StagedPageBacking {
     Buffered(PageBuf),
@@ -26735,9 +26989,10 @@ where
     read_only_pager: bool,
     /// Pointer-map / auto_vacuum metadata active for this transaction (bd-1q134).
     pointer_map: PointerMapState,
-    /// Explicit post-vacuum database page count when auto_vacuum=FULL or
-    /// PRAGMA incremental_vacuum shrinks the database within this transaction.
-    truncated_db_size: Option<u32>,
+    /// Page-number-space state few transactions set (an explicit shrink, raw
+    /// page writes): `None` until one of them is set. Read through
+    /// [`Self::truncated_db_size`].
+    page_space_edits: Option<Box<PageSpaceEdits>>,
     /// Exact surviving freelist computed by auto_vacuum / incremental_vacuum.
     vacuum_override_freelist: Option<Vec<PageNumber>>,
     /// Tail pages relocated away by auto_vacuum; included in MVCC conflict
@@ -27893,7 +28148,7 @@ where
     }
 
     fn live_db_size_with_inner(&self, inner: &PagerInner<V::File>) -> u32 {
-        if let Some(shrunk) = self.truncated_db_size {
+        if let Some(shrunk) = self.truncated_db_size() {
             return self
                 .max_live_written_page()
                 .map_or(shrunk, |page| shrunk.max(page.get()));
@@ -28293,7 +28548,7 @@ where
 
     #[must_use]
     fn committed_db_size_with_inner(&self, inner: &PagerInner<V::File>) -> u32 {
-        if let Some(shrunk) = self.truncated_db_size {
+        if let Some(shrunk) = self.truncated_db_size() {
             return self
                 .max_live_written_page()
                 .map_or(shrunk, |page| shrunk.max(page.get()));
@@ -28497,7 +28752,7 @@ where
             && self.journal_mode == JournalMode::Wal
             && !self.pointer_map.uses_pointer_map()
             && self.vacuum_override_freelist.is_none()
-            && self.truncated_db_size.is_none()
+            && self.truncated_db_size().is_none()
             && !self.whole_image_replace
             && !freelist_repair_pending
     }
@@ -29030,7 +29285,7 @@ where
         if self.mode != TransactionMode::Concurrent
             || self.journal_mode != JournalMode::Wal
             || inner.active_transactions != 1
-            || self.truncated_db_size.is_some()
+            || self.truncated_db_size().is_some()
             || self.vacuum_override_freelist.is_some()
             || !self.savepoint_stack.is_empty()
             || !self.savepoint_quarantined_allocations.is_empty()
@@ -29051,6 +29306,63 @@ where
         // event as a page handed to the transaction, and these pages are not.
         self.page_lease.clear();
         inner.next_page = lowest.get();
+    }
+
+    /// The explicit post-vacuum page count, when auto_vacuum=FULL or PRAGMA
+    /// incremental_vacuum shrinks the database within this transaction.
+    fn truncated_db_size(&self) -> Option<u32> {
+        self.page_space_edits
+            .as_ref()
+            .and_then(|edits| edits.truncated_db_size)
+    }
+
+    /// Clearing allocates nothing; setting a size boxes the page-space state on
+    /// first use.
+    fn set_truncated_db_size(&mut self, size: Option<u32>) {
+        if size.is_none() && self.page_space_edits.is_none() {
+            return;
+        }
+        self.page_space_edits
+            .get_or_insert_with(Box::default)
+            .truncated_db_size = size;
+    }
+
+    /// bd-emim5 (b) step 2: forget the raw-page list at the transaction's end
+    /// (the box, if any, stays for a retained transaction's next use).
+    fn clear_raw_page_writes(&mut self) {
+        if let Some(edits) = self.page_space_edits.as_deref_mut() {
+            edits.raw_page_writes.clear();
+        }
+    }
+
+    /// bd-emim5 (b) step 2: the transaction-level conditions under which a
+    /// flusher may renumber this commit's fresh pages past a peer's committed
+    /// growth, and the pages it wrote as raw (overflow) pages, sorted. Concurrent
+    /// WAL without a pointer map, page cipher, vacuum relocation or shrink; no
+    /// abandoned reservation reclaimed into this commit and no returned page
+    /// above the snapshot size (their numbers would go back to the allocator
+    /// unrenumbered). The batch adds its own conditions.
+    fn relocatable_raw_pages(&self, returned_pages: &[PageNumber]) -> Option<Vec<u32>> {
+        let relocatable = self.mode == TransactionMode::Concurrent
+            && self.journal_mode == JournalMode::Wal
+            && !self.pointer_map.uses_pointer_map()
+            && !self.page_cipher.is_enabled()
+            && self.vacuum_override_freelist.is_none()
+            && self.vacuum_relocated_conflict_pages.is_empty()
+            && self.truncated_db_size().is_none()
+            && self.reclaimed_abandoned_reservations.is_empty()
+            && returned_pages
+                .iter()
+                .all(|page| page.get() <= self.original_db_size);
+        relocatable.then(|| {
+            let mut pages = self
+                .page_space_edits
+                .as_ref()
+                .map_or_else(Vec::new, |edits| edits.raw_page_writes.clone());
+            pages.sort_unstable();
+            pages.dedup();
+            pages
+        })
     }
 
     fn prepare_unstaged_allocations(&mut self) -> PendingReturnedAllocations {
@@ -29776,6 +30088,7 @@ where
             Vec::new(),
             Vec::new(),
             CommitPlannedFreelistInput::default(),
+            None,
             queue,
             &mut publication_authorization,
             None,
@@ -29830,6 +30143,11 @@ where
         // bd-yh9gm: commit-planned freelist reconciliation metadata for WAL
         // Concurrent commits.
         commit_planned_freelist: CommitPlannedFreelistInput,
+        // bd-emim5 (b) step 2: `Some(raw pages written)` when the transaction
+        // allows its fresh pages to be renumbered at commit (Concurrent WAL,
+        // no pointer map or cipher, no vacuum override, no returned page above
+        // its snapshot size); the batch adds its own conditions below.
+        relocatable_raw_pages: Option<Vec<u32>>,
         queue: &GroupCommitQueueRef,
         publication_authorization: &mut Option<ParallelWalPublicationAuthorization>,
         txn_attempt: Option<&Arc<PendingGroupCommitTxnAttempt<V::File>>>,
@@ -29969,6 +30287,32 @@ where
             allocation_base_db_size,
         )
         .with_route_watch(route_watch_pages, route_watch_complete);
+        // bd-emim5 (b) step 2: the batch's own conditions for renumbering its
+        // fresh pages at the flusher. No freelist publication, freed or
+        // consumed freelist page, no commit-planned synthetic or zeroed trunk
+        // page (bd-yh9gm) and no explicit shrink (their page lists name old
+        // numbers), and the fresh pages are one run from the snapshot size
+        // + 1 (so the commit leaves no unwritten page among them).
+        let relocatable_raw_pages = relocatable_raw_pages.filter(|_| {
+            let fresh_start = write_pages_sorted
+                .partition_point(|page| page.get() <= allocation_base_db_size);
+            let fresh = &write_pages_sorted[fresh_start..];
+            allocation_base_db_size > 0
+                && explicit_db_size_shrink.is_none()
+                && published_durable_freelist.is_none()
+                && freelist_publication_freed_pages.is_empty()
+                && freelist_publication_consumed_pages.is_empty()
+                && commit_planned_freelist
+                    .synthetic_freelist_trunk_pages
+                    .is_empty()
+                && commit_planned_freelist.zeroed_freelist_trunks.is_empty()
+                && !fresh.is_empty()
+                && fresh
+                    .iter()
+                    .zip(allocation_base_db_size + 1..)
+                    .all(|(page, expected)| page.get() == expected)
+        });
+        let batch = batch.with_relocatable_raw_pages(relocatable_raw_pages);
         let carries_freelist_publication = published_durable_freelist.is_some();
         let batch = batch
             .with_whole_image_replace(whole_image_replace)
@@ -30315,6 +30659,177 @@ where
                 };
 
                 let t_flush_frame_prep_start = detailed_metrics.then(Instant::now);
+                // Compute the consolidated commit size before borrowing frame
+                // refs so synthetic Page 1 headers can be promoted to the same
+                // db_size carried by the final WAL commit marker.
+                let batch_count = batches.len();
+                let (flush_base_db_size, remembered_floor, floor_db_file) = {
+                    #[cfg(test)]
+                    record_commit_fast_path_lock(CommitFastPathLockClass::PagerInner);
+                    let inner = inner_arc
+                        .lock()
+                        .map_err(|_| FrankenError::internal("SimpleTransaction lock poisoned"))?;
+                    (
+                        inner.db_size,
+                        inner.durable_db_size_floor.clone(),
+                        Arc::clone(&inner.db_file),
+                    )
+                };
+                // bd-vnxjd: the flusher connection's `inner.db_size` lags the
+                // durable image whenever PEER connections grew the file since
+                // this connection's last refresh. Certifying that stale size
+                // REGRESSES db_size in the WAL commit marker / certificate /
+                // page-1 header, and the close-time checkpoint then truncates
+                // committed peer growth away (kqari forensic receipts: cert
+                // #2387 certified 168, fourteen stale delete commits then
+                // certified 165, checkpoint produced a 165-page file with a
+                // 168 header — malformed + destroyed pages). Floor the flush
+                // base with the latest durable certificate's size. Advisory
+                // here (errors and cert-less backends fall back to 0); the
+                // append gate below fail-closes the residual race.
+                //
+                // The floor this flusher's own last flush certified is still
+                // the floor while the WAL-index header that flush published is
+                // the published one (see `DurableDbSizeFloor`), so only a
+                // header some other publisher has moved sends this back to the
+                // WAL and the certificate sidecar.
+                let published_header = match remembered_floor {
+                    Some(_) => observe_vouched_wal_index_header(cx, wal_backend, &floor_db_file)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|(header, _)| header),
+                    None => None,
+                };
+                let durable_certified_db_size = if let Some(remembered) = remembered_floor
+                    .as_ref()
+                    .filter(|remembered| Some(remembered.shm_header) == published_header)
+                {
+                    remembered.db_size
+                } else {
+                    match wal_backend_handle(wal_backend) {
+                        Ok(backend) => {
+                            match async_rwlock_write(&backend, cx, "WAL backend").await {
+                                Ok(mut wal_guard) => wal_guard
+                                    .as_mut()
+                                    .current_parallel_wal_db_size_floor(cx)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or(0),
+                                Err(_) => 0,
+                            }
+                        }
+                        Err(_) => 0,
+                    }
+                };
+                // bd-9inpb: preserve the PRE-floor snapshot base. Our newly
+                // allocated EOF pages start at flush_snapshot_db_size + 1;
+                // flooring flush_base up to the durable certificate fixes the
+                // CERTIFIED size but NOT the physical page numbers already baked
+                // into our frames, so a peer that grew into that range since our
+                // snapshot leaves us aliasing its pages. The append-gate check
+                // below catches that and fails closed.
+                let flush_snapshot_db_size = flush_base_db_size;
+                let flush_base_db_size = flush_base_db_size.max(durable_certified_db_size);
+                // bd-emim5 (b) step 2 (gate change S3): a growing batch whose
+                // fresh pages carry numbers that a peer's committed growth (this
+                // floor read) or an earlier batch of this epoch already takes
+                // has them renumbered here, past the floor and every earlier
+                // batch, before the cross-batch overlap check and the append
+                // gate. Everything after runs unchanged on the renumbered
+                // batches: the overlap check, the snapshot conflict scan (a
+                // committed page a peer changed still refuses), the freelist
+                // guards, and the bd-9inpb EOF-growth gate as the backstop
+                // (growth that lands after this read leaves renumbered frames
+                // inside (snapshot, floor] and is refused). A batch that is not
+                // renumbered is refused as before.
+                if batches
+                    .iter()
+                    .any(|batch| batch.relocatable_raw_pages.is_some())
+                {
+                    let (relocator, db_file, page_cipher) = {
+                        let inner = inner_arc.lock().map_err(|_| {
+                            FrankenError::internal("SimpleTransaction lock poisoned")
+                        })?;
+                        (
+                            inner.commit_page_relocator.clone(),
+                            Arc::clone(&inner.db_file),
+                            inner.page_cipher.clone(),
+                        )
+                    };
+                    if let Some(relocator) = relocator {
+                        // Read once, at the first batch that needs it.
+                        let mut durable_page_one: Option<Vec<u8>> = None;
+                        let mut durable_page_one_read = false;
+                        let mut epoch_top = durable_certified_db_size;
+                        for batch in &mut batches {
+                            let base = batch
+                                .conflict_snapshot
+                                .map_or(0, |snapshot| snapshot.snapshot_db_size);
+                            if batch.relocatable_raw_pages.is_some()
+                                && base > 0
+                                && epoch_top > base
+                            {
+                                if !durable_page_one_read {
+                                    durable_page_one_read = true;
+                                    let page_size = batch
+                                        .frames
+                                        .first()
+                                        .map_or(0, |frame| frame.page_data.len());
+                                    let image = if page_size >= DATABASE_HEADER_SIZE {
+                                        match wal_backend_handle(wal_backend) {
+                                            Ok(backend) => match async_rwlock_write(
+                                                &backend,
+                                                cx,
+                                                "WAL backend",
+                                            )
+                                            .await
+                                            {
+                                                Ok(mut wal_guard) => read_durable_page_under_gate(
+                                                    cx,
+                                                    wal_guard.as_mut(),
+                                                    &db_file,
+                                                    &page_cipher,
+                                                    page_size,
+                                                    1,
+                                                )
+                                                .await
+                                                .ok()
+                                                .flatten(),
+                                                Err(_) => None,
+                                            },
+                                            Err(_) => None,
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    durable_page_one = image;
+                                }
+                                match relocate_growing_batch(
+                                    batch,
+                                    epoch_top,
+                                    durable_page_one.as_deref(),
+                                    relocator.as_ref(),
+                                ) {
+                                    Ok(shift) => tracing::debug!(
+                                        target: "fsqlite.pager.commit",
+                                        shift,
+                                        floor = epoch_top,
+                                        "renumbered a growing batch's fresh pages past committed and in-epoch growth (bd-emim5)"
+                                    ),
+                                    Err(reason) => tracing::debug!(
+                                        target: "fsqlite.pager.commit",
+                                        reason = reason.as_str(),
+                                        floor = epoch_top,
+                                        "a growing batch was not renumbered; the overlap check and append gate decide it (bd-emim5)"
+                                    ),
+                                }
+                            }
+                            epoch_top = epoch_top.max(group_commit_batch_extent(batch));
+                        }
+                    }
+                }
                 let conflicting_pages = conflicting_pages_across_group_commit_batches(&batches);
                 if dk9ra_trace_enabled() && !batches.is_empty() {
                     let per_batch: Vec<(u32, u32)> = batches
@@ -30423,79 +30938,8 @@ where
                     return Err(error);
                 }
 
-                // Compute the consolidated commit size before borrowing frame
-                // refs so synthetic Page 1 headers can be promoted to the same
-                // db_size carried by the final WAL commit marker.
-                let batch_count = batches.len();
-                let (flush_base_db_size, remembered_floor, floor_db_file) = {
-                    #[cfg(test)]
-                    record_commit_fast_path_lock(CommitFastPathLockClass::PagerInner);
-                    let inner = inner_arc
-                        .lock()
-                        .map_err(|_| FrankenError::internal("SimpleTransaction lock poisoned"))?;
-                    (
-                        inner.db_size,
-                        inner.durable_db_size_floor.clone(),
-                        Arc::clone(&inner.db_file),
-                    )
-                };
-                // bd-vnxjd: the flusher connection's `inner.db_size` lags the
-                // durable image whenever PEER connections grew the file since
-                // this connection's last refresh. Certifying that stale size
-                // REGRESSES db_size in the WAL commit marker / certificate /
-                // page-1 header, and the close-time checkpoint then truncates
-                // committed peer growth away (kqari forensic receipts: cert
-                // #2387 certified 168, fourteen stale delete commits then
-                // certified 165, checkpoint produced a 165-page file with a
-                // 168 header — malformed + destroyed pages). Floor the flush
-                // base with the latest durable certificate's size. Advisory
-                // here (errors and cert-less backends fall back to 0); the
-                // append gate below fail-closes the residual race.
-                //
-                // The floor this flusher's own last flush certified is still
-                // the floor while the WAL-index header that flush published is
-                // the published one (see `DurableDbSizeFloor`), so only a
-                // header some other publisher has moved sends this back to the
-                // WAL and the certificate sidecar.
-                let published_header = match remembered_floor {
-                    Some(_) => observe_vouched_wal_index_header(cx, wal_backend, &floor_db_file)
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|(header, _)| header),
-                    None => None,
-                };
-                let durable_certified_db_size = if let Some(remembered) = remembered_floor
-                    .as_ref()
-                    .filter(|remembered| Some(remembered.shm_header) == published_header)
-                {
-                    remembered.db_size
-                } else {
-                    match wal_backend_handle(wal_backend) {
-                        Ok(backend) => {
-                            match async_rwlock_write(&backend, cx, "WAL backend").await {
-                                Ok(mut wal_guard) => wal_guard
-                                    .as_mut()
-                                    .current_parallel_wal_db_size_floor(cx)
-                                    .await
-                                    .ok()
-                                    .flatten()
-                                    .unwrap_or(0),
-                                Err(_) => 0,
-                            }
-                        }
-                        Err(_) => 0,
-                    }
-                };
-                // bd-9inpb: preserve the PRE-floor snapshot base. Our newly
-                // allocated EOF pages start at flush_snapshot_db_size + 1;
-                // flooring flush_base up to the durable certificate fixes the
-                // CERTIFIED size but NOT the physical page numbers already baked
-                // into our frames, so a peer that grew into that range since our
-                // snapshot leaves us aliasing its pages. The append-gate check
-                // below catches that and fails closed.
-                let flush_snapshot_db_size = flush_base_db_size;
-                let flush_base_db_size = flush_base_db_size.max(durable_certified_db_size);
+                // The flush base and the durable floor were read before the
+                // cross-batch overlap check (see bd-emim5 (b) step 2 there).
                 let consolidated_db_size = group_commit_final_db_size(flush_base_db_size, &batches);
                 let promoted_page_one_headers =
                     promote_group_commit_page_one_headers(&mut batches, consolidated_db_size);
@@ -30983,6 +31427,53 @@ where
                                                 .map(u32::to_string)
                                                 .collect::<Vec<_>>()
                                                 .join(","),
+                                        });
+                                    }
+                                }
+                                // bd-emim5 (b) step 2 (gate change S4, added):
+                                // a renumbered batch's page 1 was rebuilt
+                                // from the durable page 1 read before this
+                                // gate. It must still match the durable page
+                                // 1 read here outside the growth fields, or a
+                                // peer's page-1 change that landed in between
+                                // would be written over.
+                                for batch in batches.iter().filter(|batch| batch.relocated_by != 0) {
+                                    let Some(page_one) =
+                                        batch.frames.iter().find(|frame| frame.page_number == 1)
+                                    else {
+                                        continue;
+                                    };
+                                    let page_cipher = {
+                                        let inner = inner_arc.lock().map_err(|_| {
+                                            FrankenError::internal(
+                                                "SimpleTransaction lock poisoned",
+                                            )
+                                        })?;
+                                        inner.page_cipher.clone()
+                                    };
+                                    let durable_page_one = read_durable_page_under_gate(
+                                        cx,
+                                        wal,
+                                        &db_file,
+                                        &page_cipher,
+                                        page_one.page_data.len(),
+                                        1,
+                                    )
+                                    .await?;
+                                    if !durable_page_one.as_deref().is_some_and(|durable| {
+                                        page_one_matches_durable_outside_growth_fields(
+                                            &page_one.page_data,
+                                            durable,
+                                        )
+                                    }) {
+                                        tracing::debug!(
+                                            target: "fsqlite.wal.conflict",
+                                            "a renumbered batch's page 1 no longer matches the \
+                                             durable page 1; failing closed with BusySnapshot \
+                                             (bd-emim5)"
+                                        );
+                                        return Err(FrankenError::BusySnapshot {
+                                            conflicting_pages: "1".to_owned(),
                                         });
                                     }
                                 }
@@ -32789,7 +33280,11 @@ where
             .set(publication_intent.visible_commit_seq);
         self.published_db_size.set(publication_intent.db_size);
 
-        let eof_renumbered = attempt.was_eof_renumbered();
+        // bd-emim5 (b) step 2 / bd-reality-check-1022-llk6g.5.3: a renumbered
+        // commit's staged pages keep their old numbers (now a peer's pages),
+        // so they never enter the cache; the published group plane holds the
+        // renumbered images.
+        let eof_renumbered = attempt.was_eof_renumbered() || attempt.relocated_by() != 0;
         if release {
             if self.single_connection_fast_path_enabled()
                 && !self.whole_image_replace
@@ -32819,6 +33314,7 @@ where
         self.allocated_from_freelist.clear();
         self.allocated_from_durable_freelist.clear();
         self.allocated_from_eof.clear();
+        self.clear_raw_page_writes();
         self.page_lease.clear();
         self.savepoint_quarantined_allocations.clear();
         self.clear_savepoints();
@@ -33681,7 +34177,7 @@ where
                 let lease_start = self.page_lease.len();
 
                 for _ in 0..batch {
-                    let mut raw = if let Some(shrunk) = self.truncated_db_size {
+                    let mut raw = if let Some(shrunk) = self.truncated_db_size() {
                         let eof_max = self
                             .allocated_from_eof
                             .iter()
@@ -33720,7 +34216,7 @@ where
                     if next == raw {
                         break;
                     }
-                    if self.truncated_db_size.is_none() || next > inner.next_page {
+                    if self.truncated_db_size().is_none() || next > inner.next_page {
                         inner.next_page = next;
                     }
                     if let Some(page) = PageNumber::new(raw) {
@@ -34265,6 +34761,7 @@ where
             let mut returned_allocations = self.prepare_unstaged_allocations();
             let retained_allocations = returned_allocations.retained_by_transaction;
             let pending_returned_pages = returned_allocations.all_pages();
+            let relocatable_raw_pages = self.relocatable_raw_pages(&pending_returned_pages);
 
             // Declared outside the block so it survives to Phase C where freed
             // pages are promoted into inner.freelist after successful WAL commit.
@@ -34348,7 +34845,7 @@ where
                         Arc::clone(&self.writer_idle),
                         cleanup_child_cx(cx),
                         committed_db_size,
-                        self.truncated_db_size,
+                        self.truncated_db_size(),
                         self.vacuum_override_freelist.clone(),
                         self.pointer_map,
                         self.mode,
@@ -34534,9 +35031,9 @@ where
                         page1_bytes[24..28].copy_from_slice(&new_change_counter.to_be_bytes());
                         if self.journal_mode != JournalMode::Wal
                             || wal_page1_plan.requires_page_count_advance()
-                            || self.truncated_db_size.is_some()
+                            || self.truncated_db_size().is_some()
                         {
-                            let new_db_size = if let Some(shrunk) = self.truncated_db_size {
+                            let new_db_size = if let Some(shrunk) = self.truncated_db_size() {
                                 shrunk
                             } else {
                                 committed_db_size.max(existing_page_count)
@@ -34627,7 +35124,7 @@ where
                     &cross_process_conflict_page_baselines,
                     route_watch_pages,
                     !self.txn_read_cache_incomplete.get(),
-                    self.truncated_db_size,
+                    self.truncated_db_size(),
                     self.whole_image_replace,
                     eof_allocated_pages,
                     published_durable_freelist.take(),
@@ -34654,6 +35151,7 @@ where
                             .collect(),
                         reserved_per_page: commit_planned_reserved_per_page,
                     },
+                    relocatable_raw_pages,
                     &self.group_commit_queue,
                     &mut wal_publication_authorization,
                     wal_attempt.as_ref(),
@@ -34689,7 +35187,7 @@ where
                 .await;
                 let result = match result {
                     Ok(()) => {
-                        if let Some(target_db_size) = self.truncated_db_size {
+                        if let Some(target_db_size) = self.truncated_db_size() {
                             let target_bytes =
                                 u64::from(target_db_size) * u64::from(inner.page_size.get());
                             let mut db_file = shared_db_file_write(&inner.db_file, cx).await?;
@@ -34726,7 +35224,7 @@ where
                         journal_path: &self.journal_path,
                         write_set: &self.write_set,
                         original_db_size: self.original_db_size,
-                        truncated_db_size: self.truncated_db_size,
+                        truncated_db_size: self.truncated_db_size(),
                         allocated_from_freelist: &alias_check_restored,
                     },
                     &mut self.owned_rollback_recovery,
@@ -34823,7 +35321,7 @@ where
                 }
                 inner.pointer_map = self.pointer_map;
                 let previous_db_size = inner.db_size;
-                if let Some(shrunk) = self.truncated_db_size {
+                if let Some(shrunk) = self.truncated_db_size() {
                     inner.db_size = shrunk;
                     inner.next_page = if shrunk >= 2 {
                         shrunk.saturating_add(1)
@@ -35283,7 +35781,7 @@ where
                     &pending_free_pages_for_retain,
                 );
             let mut db_size_changed_for_retain =
-                committed_db_size != inner.db_size || self.truncated_db_size.is_some();
+                committed_db_size != inner.db_size || self.truncated_db_size().is_some();
             let mut single_connection_fast_path = self.single_connection_fast_path_enabled();
             let mut metadata_only_single_connection_fast_path = single_connection_fast_path
                 && !freelist_dirty_for_retain
@@ -35312,7 +35810,7 @@ where
                     &pending_free_pages_for_retain,
                 );
                 db_size_changed_for_retain =
-                    committed_db_size != inner.db_size || self.truncated_db_size.is_some();
+                    committed_db_size != inner.db_size || self.truncated_db_size().is_some();
                 single_connection_fast_path = self.single_connection_fast_path_enabled();
                 metadata_only_single_connection_fast_path = single_connection_fast_path
                     && !freelist_dirty_for_retain
@@ -35328,6 +35826,7 @@ where
             let mut returned_allocations = self.prepare_unstaged_allocations();
             let retained_allocations = returned_allocations.retained_by_transaction;
             let pending_returned_pages = returned_allocations.all_pages();
+            let relocatable_raw_pages = self.relocatable_raw_pages(&pending_returned_pages);
             let mut pending_free_pages = pending_returned_pages.clone();
             pending_free_pages.extend(self.freed_pages.iter().copied());
             let mut pending_freed: Vec<PageNumber> = std::mem::take(&mut self.freed_pages);
@@ -35374,7 +35873,7 @@ where
                         Arc::clone(&self.writer_idle),
                         cleanup_child_cx(cx),
                         committed_db_size,
-                        self.truncated_db_size,
+                        self.truncated_db_size(),
                         self.vacuum_override_freelist.clone(),
                         self.pointer_map,
                         self.mode,
@@ -35565,9 +36064,9 @@ where
                         page1_bytes[24..28].copy_from_slice(&new_change_counter.to_be_bytes());
                         if self.journal_mode != JournalMode::Wal
                             || wal_page1_plan.requires_page_count_advance()
-                            || self.truncated_db_size.is_some()
+                            || self.truncated_db_size().is_some()
                         {
-                            let new_db_size = if let Some(shrunk) = self.truncated_db_size {
+                            let new_db_size = if let Some(shrunk) = self.truncated_db_size() {
                                 shrunk
                             } else {
                                 committed_db_size.max(existing_page_count)
@@ -35640,7 +36139,7 @@ where
                         &cross_process_conflict_page_baselines,
                         route_watch_pages,
                         !self.txn_read_cache_incomplete.get(),
-                        self.truncated_db_size,
+                        self.truncated_db_size(),
                         false,
                         eof_allocated_pages,
                         published_durable_freelist.take(),
@@ -35667,6 +36166,7 @@ where
                                 .collect(),
                             reserved_per_page: commit_planned_reserved_per_page,
                         },
+                        relocatable_raw_pages,
                         &self.group_commit_queue,
                         &mut wal_publication_authorization,
                         wal_attempt.as_ref(),
@@ -35711,7 +36211,7 @@ where
                             }
                             return Err(e);
                         }
-                        if let Some(target_db_size) = self.truncated_db_size {
+                        if let Some(target_db_size) = self.truncated_db_size() {
                             let target_bytes =
                                 u64::from(target_db_size) * u64::from(inner.page_size.get());
                             let mut db_file = shared_db_file_write(&inner.db_file, cx).await?;
@@ -35734,7 +36234,7 @@ where
                             journal_path: &self.journal_path,
                             write_set: &self.write_set,
                             original_db_size: self.original_db_size,
-                            truncated_db_size: self.truncated_db_size,
+                            truncated_db_size: self.truncated_db_size(),
                             allocated_from_freelist: &alias_check_restored,
                         },
                         &mut self.owned_rollback_recovery,
@@ -35807,7 +36307,7 @@ where
                 }
                 inner.pointer_map = self.pointer_map;
                 let previous_db_size = inner.db_size;
-                if let Some(shrunk) = self.truncated_db_size {
+                if let Some(shrunk) = self.truncated_db_size() {
                     inner.db_size = shrunk;
                     inner.next_page = if shrunk >= 2 {
                         shrunk.saturating_add(1)
@@ -35915,7 +36415,7 @@ where
                 self.savepoint_quarantined_allocations.clear();
                 self.clear_savepoints();
                 self.rolled_back_pages.clear();
-                self.truncated_db_size = None;
+                self.set_truncated_db_size(None);
                 self.vacuum_override_freelist = None;
                 self.vacuum_relocated_conflict_pages.clear();
                 self.writes_observed = false;
@@ -35969,7 +36469,7 @@ where
             || self.memory_commit_finalization_pending
             || !self.write_set.is_empty()
             || !self.reclaimed_abandoned_reservations.is_empty()
-            || self.truncated_db_size.is_some()
+            || self.truncated_db_size().is_some()
             || self.vacuum_override_freelist.is_some()
             // A global repair belongs to the next actual writer. Read-only
             // and lazy concurrent transactions do not publish it on commit;
@@ -36191,6 +36691,7 @@ where
             if self.finished {
                 return Ok(());
             }
+            self.clear_raw_page_writes();
             if self.memory_commit_finalization_pending {
                 self.finish_published_memory_commit(cx).await?;
                 return Err(FrankenError::internal(
@@ -36356,7 +36857,7 @@ where
             allocated_from_eof_len: self.allocated_from_eof.len(),
             writes_observed: self.writes_observed,
             pointer_map: self.pointer_map,
-            truncated_db_size: self.truncated_db_size,
+            truncated_db_size: self.truncated_db_size(),
             vacuum_override_freelist: self.vacuum_override_freelist.clone(),
             vacuum_relocated_conflict_pages: self.vacuum_relocated_conflict_pages.clone(),
             commit_snapshot: None,
@@ -36509,7 +37010,7 @@ where
         let sealed = entry.commit_snapshot.is_some();
 
         self.pointer_map = restored_pointer_map;
-        self.truncated_db_size = restored_truncated_db_size;
+        self.set_truncated_db_size(restored_truncated_db_size);
         self.vacuum_override_freelist = restored_vacuum_override_freelist;
         self.vacuum_relocated_conflict_pages = restored_vacuum_relocated_conflict_pages;
 
@@ -36587,6 +37088,18 @@ where
 
     fn is_page_freed(&self, page_no: PageNumber) -> bool {
         self.contains_freed_page(page_no)
+    }
+
+    fn note_raw_page_write(&mut self, page_no: PageNumber) {
+        if self.mode == TransactionMode::Concurrent
+            && self.journal_mode == JournalMode::Wal
+            && !self.pointer_map.uses_pointer_map()
+        {
+            self.page_space_edits
+                .get_or_insert_with(Box::default)
+                .raw_page_writes
+                .push(page_no.get());
+        }
     }
 
     fn set_auto_vacuum_state(&mut self, mode: AutoVacuumMode, largest_root_page: u32) {
@@ -36699,7 +37212,7 @@ where
             if self.write_set.contains_key(&ptrmap_page) {
                 return Ok(());
             }
-            let current_db_size = self.truncated_db_size.unwrap_or_else(|| {
+            let current_db_size = self.truncated_db_size().unwrap_or_else(|| {
                 self.inner.lock().map_or(0, |inner| inner.db_size)
             });
             if ptrmap_page.get() <= current_db_size {
@@ -36788,7 +37301,7 @@ where
                 }
             }
         }
-        self.truncated_db_size = Some(new_db_size);
+        self.set_truncated_db_size(Some(new_db_size));
         self.allocated_from_eof
             .retain(|page| page.get() <= new_db_size);
         self.vacuum_override_freelist = Some(remaining_freelist);
@@ -40063,7 +40576,7 @@ mod tests {
                 Arc::clone(&txn.writer_idle),
                 txn.cleanup_cx.clone(),
                 txn.original_db_size,
-                txn.truncated_db_size,
+                txn.truncated_db_size(),
                 txn.vacuum_override_freelist.clone(),
                 txn.pointer_map,
                 txn.mode,
@@ -40138,7 +40651,7 @@ mod tests {
                 Arc::clone(&txn.writer_idle),
                 txn.cleanup_cx.clone(),
                 txn.original_db_size,
-                txn.truncated_db_size,
+                txn.truncated_db_size(),
                 txn.vacuum_override_freelist.clone(),
                 txn.pointer_map,
                 txn.mode,
@@ -40524,7 +41037,7 @@ mod tests {
                 Arc::clone(&txn.writer_idle),
                 txn.cleanup_cx.clone(),
                 txn.original_db_size,
-                txn.truncated_db_size,
+                txn.truncated_db_size(),
                 txn.vacuum_override_freelist.clone(),
                 txn.pointer_map,
                 txn.mode,
@@ -40599,7 +41112,7 @@ mod tests {
                         Arc::clone(&txn.writer_idle),
                         txn.cleanup_cx.clone(),
                         txn.original_db_size,
-                        txn.truncated_db_size,
+                        txn.truncated_db_size(),
                         txn.vacuum_override_freelist.clone(),
                         txn.pointer_map,
                         txn.mode,
@@ -40662,7 +41175,7 @@ mod tests {
                 Arc::clone(&txn.writer_idle),
                 txn.cleanup_cx.clone(),
                 txn.original_db_size,
-                txn.truncated_db_size,
+                txn.truncated_db_size(),
                 txn.vacuum_override_freelist.clone(),
                 txn.pointer_map,
                 txn.mode,
@@ -40733,7 +41246,7 @@ mod tests {
                 Arc::clone(&txn.writer_idle),
                 txn.cleanup_cx.clone(),
                 txn.original_db_size,
-                txn.truncated_db_size,
+                txn.truncated_db_size(),
                 txn.vacuum_override_freelist.clone(),
                 txn.pointer_map,
                 txn.mode,
@@ -68043,6 +68556,178 @@ mod tests {
                 }
             }
         });
+    }
+
+    /// A relocator that records its call and accepts (or refuses) every set.
+    #[derive(Debug, Default)]
+    struct BdEmim5RecordingRelocator {
+        refuse: bool,
+        calls: Mutex<Vec<(u32, u32, u32, u32)>>,
+    }
+
+    impl traits::CommitPageRelocator for BdEmim5RecordingRelocator {
+        fn rewrite_moved_page_references(
+            &self,
+            _frames: &mut [traits::RelocationFrame<'_>],
+            first_moved: u32,
+            last_moved: u32,
+            shift: u32,
+            usable_size: u32,
+        ) -> std::result::Result<(), String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((first_moved, last_moved, shift, usable_size));
+            if self.refuse {
+                Err("refused".to_owned())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn bd_emim5_page_one(db_size: u32, change_counter: u32, user_version: u32) -> Vec<u8> {
+        let mut page = vec![0_u8; 4096];
+        page[..16].copy_from_slice(b"SQLite format 3\0");
+        page[16..18].copy_from_slice(&4096_u16.to_be_bytes());
+        page[20] = 8; // reserved bytes per page
+        page[24..28].copy_from_slice(&change_counter.to_be_bytes());
+        page[28..32].copy_from_slice(&db_size.to_be_bytes());
+        page[60..64].copy_from_slice(&user_version.to_be_bytes());
+        page[92..96].copy_from_slice(&change_counter.to_be_bytes());
+        page[100] = 0x0D;
+        page
+    }
+
+    /// A growing batch on a 10-page snapshot: page 1, committed page 3 and
+    /// fresh pages 11..=13.
+    fn bd_emim5_growing_batch(page_one: Vec<u8>) -> TransactionFrameBatch {
+        let frame = |page_number: u32, page_data: Vec<u8>, db_size_if_commit: u32| FrameSubmission {
+            page_number,
+            page_data,
+            db_size_if_commit,
+        };
+        let mut batch = TransactionFrameBatch::new(vec![
+            frame(1, page_one, 0),
+            frame(3, vec![3; 4096], 0),
+            frame(11, vec![11; 4096], 0),
+            frame(12, vec![12; 4096], 0),
+            frame(13, vec![13; 4096], 13),
+        ])
+        .with_relocatable_raw_pages(Some(vec![12]));
+        batch.conflict_pages = vec![3, 11, 12, 13];
+        batch.conflict_snapshot = Some(TransactionConflictSnapshot {
+            generation: fsqlite_wal::WalGenerationIdentity {
+                checkpoint_seq: 0,
+                salts: fsqlite_wal::checksum::WalSalts { salt1: 0, salt2: 0 },
+            },
+            last_commit_frame: None,
+            commit_count: 0,
+            snapshot_db_size: 10,
+        });
+        batch
+    }
+
+    /// bd-emim5 (b) step 2 keeper (gate change S4 and the renumbering): a sole
+    /// growing batch's fresh pages move by floor - snapshot size, its commit
+    /// size and conflict pages follow, and its page 1 is the durable page 1
+    /// with the new page count and its own change counter. A durable page 1
+    /// that differs beyond the growth fields (here `user_version`), fresh pages
+    /// that are not one run, a batch that is not relocatable, or a relocator
+    /// refusal leave the batch unchanged. Mutant "skip the page-1 comparison":
+    /// RED (the user_version case renumbers).
+    #[test]
+    fn test_sole_growing_batch_renumbers_past_the_floor_and_rebuilds_page_one_bd_emim5() {
+        let mut ours = bd_emim5_page_one(13, 5, 0);
+        ours[96..100].copy_from_slice(&3_054_001_u32.to_be_bytes());
+        // The peer that grew the file is another library (stock SQLite writes
+        // its own version number at 96..100).
+        let mut durable = bd_emim5_page_one(20, 9, 0);
+        durable[96..100].copy_from_slice(&3_046_001_u32.to_be_bytes());
+        let relocator = BdEmim5RecordingRelocator::default();
+        let mut batch = bd_emim5_growing_batch(ours.clone());
+        let shift = relocate_growing_batch(&mut batch, 20, Some(&durable), &relocator)
+            .expect("renumbers");
+        assert_eq!(shift, 10);
+        assert_eq!(
+            *relocator.calls.lock().unwrap(),
+            vec![(11, 13, 10, 4096 - 8)],
+            "the relocator moves exactly the fresh run, with the usable size"
+        );
+        assert_eq!(
+            batch.frames.iter().map(|f| f.page_number).collect::<Vec<_>>(),
+            vec![1, 3, 21, 22, 23],
+            "fresh frames move past the floor, committed ones stay, order is kept"
+        );
+        assert_eq!(batch.frames[4].db_size_if_commit, 23);
+        assert_eq!(batch.conflict_pages, vec![3, 21, 22, 23]);
+        assert_eq!(batch.relocated_by, 10);
+        let page_one = &batch.frames[0].page_data;
+        assert_eq!(&page_one[28..32], &23_u32.to_be_bytes(), "the new page count");
+        assert_eq!(&page_one[24..28], &5_u32.to_be_bytes(), "its own change counter");
+        assert_eq!(&page_one[92..96], &5_u32.to_be_bytes());
+        assert_eq!(page_one[96..100], ours[96..100], "its own library version number");
+        assert_eq!(page_one[..24], durable[..24]);
+        assert_eq!(page_one[32..92], durable[32..92]);
+        assert_eq!(page_one[100..], durable[100..]);
+
+        // A floor at or below the snapshot size: nothing to renumber.
+        let mut untouched = bd_emim5_growing_batch(ours.clone());
+        assert_eq!(
+            relocate_growing_batch(&mut untouched, 10, Some(&durable), &relocator),
+            Ok(0)
+        );
+        assert_eq!(untouched.frames[2].page_number, 11);
+
+        let refused = |mut batch: TransactionFrameBatch, durable: &[u8], relocator: &BdEmim5RecordingRelocator, why: &str| {
+            let before: Vec<_> = batch
+                .frames
+                .iter()
+                .map(|f| (f.page_number, f.page_data.clone(), f.db_size_if_commit))
+                .collect();
+            assert!(
+                relocate_growing_batch(&mut batch, 20, Some(durable), relocator).is_err(),
+                "{why}: refused"
+            );
+            let after: Vec<_> = batch
+                .frames
+                .iter()
+                .map(|f| (f.page_number, f.page_data.clone(), f.db_size_if_commit))
+                .collect();
+            assert_eq!(after, before, "{why}: the batch is unchanged");
+            assert_eq!(batch.relocated_by, 0, "{why}");
+            assert_eq!(batch.conflict_pages, vec![3, 11, 12, 13], "{why}");
+        };
+        let quiet = BdEmim5RecordingRelocator::default();
+        refused(
+            bd_emim5_growing_batch(ours.clone()),
+            &bd_emim5_page_one(20, 9, 7),
+            &quiet,
+            "a peer changed user_version on page 1",
+        );
+        assert!(
+            quiet.calls.lock().unwrap().is_empty(),
+            "a page-1 mismatch refuses before any pointer is rewritten"
+        );
+        let mut gap = bd_emim5_growing_batch(ours.clone());
+        gap.frames.remove(3);
+        refused(gap, &durable, &quiet, "fresh pages that are not one run");
+        refused(
+            bd_emim5_growing_batch(ours.clone()).with_relocatable_raw_pages(None),
+            &durable,
+            &quiet,
+            "a batch its owner did not mark relocatable",
+        );
+        let refusing = BdEmim5RecordingRelocator {
+            refuse: true,
+            ..BdEmim5RecordingRelocator::default()
+        };
+        refused(
+            bd_emim5_growing_batch(ours),
+            &durable,
+            &refusing,
+            "the relocator refuses",
+        );
     }
 
     /// bd-emim5 (b) step 1 keeper: `allocated_page_is_private_eof` is true

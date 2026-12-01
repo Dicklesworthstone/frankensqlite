@@ -22,10 +22,22 @@
 //!
 //! The run must have flushed at least one epoch of two or more
 //! transactions, or the cuts would never land inside a batch.
+//!
+//! bd-emim5 (b) step 2 adds the growing case: two of the writers insert fresh
+//! rows, so each of their transactions grows the file. Both start each round
+//! from the same committed size, so the later one's fresh pages carry the
+//! numbers the earlier one committed and are renumbered past them at commit.
+//! Every cut of that WAL must again be all or nothing per transaction, with
+//! both engines reading the same rows; the run must have flushed a
+//! multi-member epoch and renumbered at least one growing commit.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Mutex};
+
+/// The tests here read process-wide counters (the epoch batch-size histogram,
+/// the renumbered-commit count), so they run one at a time.
+static SERIAL: Mutex<()> = Mutex::new(());
 
 const WRITERS: usize = 6;
 const TXNS_PER_WRITER: i64 = 20;
@@ -271,6 +283,9 @@ fn stock_survivors(image_db: &Path, cut: &str) -> Survivors {
 
 #[test]
 fn every_transaction_of_a_torn_group_commit_batch_is_all_or_nothing() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = tempfile::tempdir().expect("tempdir");
     let live_dir = dir.path().join("live");
     std::fs::create_dir_all(&live_dir).expect("live dir");
@@ -428,6 +443,347 @@ fn every_transaction_of_a_torn_group_commit_batch_is_all_or_nothing() {
                         "{cut}: writer {writer} lost an acknowledged FULL commit"
                     );
                 }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// bd-emim5 (b) step 2: growing members
+// ---------------------------------------------------------------------------
+
+/// Writers that grow the file, besides the `WRITERS` updaters.
+const GROWERS: usize = 2;
+/// Fresh rows per growing transaction: about three new leaves of 300-byte rows.
+const GROW_ROWS_PER_TXN: i64 = 30;
+const GROW_PAYLOAD_BYTES: usize = 300;
+
+fn grow_table(grower: usize) -> String {
+    format!("g{grower}")
+}
+
+fn grow_payload(grower: usize, id: i64) -> String {
+    let stem = format!("g{grower}-row{id}-");
+    stem.repeat(GROW_PAYLOAD_BYTES / stem.len() + 1)[..GROW_PAYLOAD_BYTES].to_owned()
+}
+
+/// One growing writer: `TXNS_PER_WRITER` transactions, each inserting
+/// `GROW_ROWS_PER_TXN` fresh rows, retried whole on a retryable refusal, in
+/// step with the updaters' rounds. Returns how many attempts were retried.
+fn run_grower(
+    path: String,
+    grower: usize,
+    round: Arc<Barrier>,
+    done: Arc<Barrier>,
+    copied: Arc<Barrier>,
+) -> u32 {
+    fsqlite_e2e::block_on(async {
+        let conn = fsqlite::Connection::open(path)
+            .await
+            .expect("open grower connection");
+        configure(&conn).await;
+        let insert = format!(
+            "INSERT INTO {} (id, payload) VALUES (?1, ?2)",
+            grow_table(grower)
+        );
+        let mut retries = 0_u32;
+        for txn in 0..TXNS_PER_WRITER {
+            round.wait();
+            let mut attempts = 0_u32;
+            loop {
+                attempts += 1;
+                assert!(
+                    attempts < 10_000,
+                    "grower {grower} txn {txn} never committed"
+                );
+                if attempts > 1 {
+                    retries += 1;
+                }
+                if let Err(error) = conn.execute("BEGIN").await {
+                    assert!(is_retryable(&error), "BEGIN: {error}");
+                    continue;
+                }
+                let mut failed = None;
+                for k in 0..GROW_ROWS_PER_TXN {
+                    let id = txn * GROW_ROWS_PER_TXN + k;
+                    let params = [
+                        fsqlite::SqliteValue::Integer(id),
+                        fsqlite::SqliteValue::Text(grow_payload(grower, id).into()),
+                    ];
+                    if let Err(error) = conn.execute_with_params(&insert, &params).await {
+                        failed = Some(error);
+                        break;
+                    }
+                }
+                let result = match failed {
+                    Some(error) => Err(error),
+                    None => conn.execute("COMMIT").await.map(|_| ()),
+                };
+                match result {
+                    Ok(()) => break,
+                    Err(error) => {
+                        assert!(is_retryable(&error), "grower {grower} txn {txn}: {error}");
+                        if conn.in_transaction() {
+                            conn.execute("ROLLBACK").await.expect("rollback");
+                        }
+                    }
+                }
+            }
+        }
+        done.wait();
+        copied.wait();
+        conn.close().await.expect("close grower connection");
+        retries
+    })
+}
+
+/// A grower's surviving transactions: its rows are exactly ids
+/// `0..n * GROW_ROWS_PER_TXN` with their committed payloads (whole
+/// transactions, a prefix of its commits); returns n.
+fn grower_txns_from_rows(grower: usize, rows: &[(i64, String)], cut: &str) -> i64 {
+    let n = i64::try_from(rows.len()).expect("fits");
+    assert_eq!(
+        n % GROW_ROWS_PER_TXN,
+        0,
+        "{cut}: grower {grower} has a partially present transaction ({n} rows)"
+    );
+    for (expected, (id, text)) in (0_i64..).zip(rows) {
+        assert_eq!(
+            *id, expected,
+            "{cut}: grower {grower}'s rows are not a prefix of its commits"
+        );
+        assert_eq!(
+            text,
+            &grow_payload(grower, *id),
+            "{cut}: grower {grower} row {id} holds the wrong payload"
+        );
+    }
+    n / GROW_ROWS_PER_TXN
+}
+
+fn fsqlite_grower_survivors(image_db: &Path, cut: &str) -> Vec<i64> {
+    fsqlite_e2e::block_on(async {
+        let conn = fsqlite::Connection::open(image_db.display().to_string())
+            .await
+            .unwrap_or_else(|error| panic!("{cut}: FrankenSQLite reopen: {error}"));
+        let mut txns = Vec::new();
+        for grower in 0..GROWERS {
+            let sql = format!("SELECT id, payload FROM {} ORDER BY id", grow_table(grower));
+            let rows = conn
+                .query(&sql)
+                .await
+                .unwrap_or_else(|error| panic!("{cut}: {sql}: {error}"));
+            let rows: Vec<(i64, String)> = rows
+                .iter()
+                .map(|row| {
+                    let id = row
+                        .get(0)
+                        .and_then(fsqlite::SqliteValue::as_integer)
+                        .expect("integer id");
+                    let text = match row.get(1) {
+                        Some(fsqlite::SqliteValue::Text(text)) => text.as_ref().to_owned(),
+                        other => panic!("{cut}: non-text payload {other:?}"),
+                    };
+                    (id, text)
+                })
+                .collect();
+            let label = format!("{cut} [FrankenSQLite]");
+            txns.push(grower_txns_from_rows(grower, &rows, &label));
+        }
+        conn.close().await.expect("close image");
+        txns
+    })
+}
+
+fn stock_grower_survivors(image_db: &Path, cut: &str) -> Vec<i64> {
+    let conn = rusqlite::Connection::open(image_db).expect("stock open");
+    (0..GROWERS)
+        .map(|grower| {
+            let sql = format!("SELECT id, payload FROM {} ORDER BY id", grow_table(grower));
+            let mut stmt = conn.prepare(&sql).expect("stock prepare");
+            let rows: Vec<(i64, String)> = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .expect("stock query")
+                .collect::<Result<_, _>>()
+                .expect("stock rows");
+            let label = format!("{cut} [stock]");
+            grower_txns_from_rows(grower, &rows, &label)
+        })
+        .collect()
+}
+
+#[test]
+fn every_transaction_of_a_torn_batch_with_growing_members_is_all_or_nothing() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let live_dir = dir.path().join("live");
+    std::fs::create_dir_all(&live_dir).expect("live dir");
+    let live_db = live_dir.join("live.db");
+    let path = live_db.display().to_string();
+
+    fsqlite_e2e::block_on(async {
+        let conn = fsqlite::Connection::open(path.clone())
+            .await
+            .expect("open schema connection");
+        conn.execute("PRAGMA page_size=4096;")
+            .await
+            .expect("page_size");
+        configure(&conn).await;
+        for writer in 0..WRITERS {
+            conn.execute(&format!(
+                "CREATE TABLE {} (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);",
+                table(writer)
+            ))
+            .await
+            .expect("create table");
+            let insert = format!(
+                "INSERT INTO {} (id, payload) VALUES (?1, ?2)",
+                table(writer)
+            );
+            conn.execute("BEGIN").await.expect("begin seed");
+            for id in 0..TXNS_PER_WRITER * ROWS_PER_TXN {
+                let params = [
+                    fsqlite::SqliteValue::Integer(id),
+                    fsqlite::SqliteValue::Text(seed(writer, id).into()),
+                ];
+                conn.execute_with_params(&insert, &params)
+                    .await
+                    .expect("seed row");
+            }
+            conn.execute("COMMIT").await.expect("commit seed");
+        }
+        for grower in 0..GROWERS {
+            conn.execute(&format!(
+                "CREATE TABLE {} (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);",
+                grow_table(grower)
+            ))
+            .await
+            .expect("create grower table");
+        }
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            .await
+            .expect("checkpoint the seed");
+        conn.close().await.expect("close schema connection");
+    });
+
+    fsqlite_wal::GLOBAL_CONSOLIDATION_METRICS.reset();
+    let relocated_before = fsqlite_pager::relocated_growth_batches_total();
+    let members = WRITERS + GROWERS;
+    let round = Arc::new(Barrier::new(members));
+    let done = Arc::new(Barrier::new(members + 1));
+    let copied = Arc::new(Barrier::new(members + 1));
+    let mut handles: Vec<_> = (0..WRITERS)
+        .map(|writer| {
+            let (path, round, done, copied) = (
+                path.clone(),
+                Arc::clone(&round),
+                Arc::clone(&done),
+                Arc::clone(&copied),
+            );
+            std::thread::spawn(move || run_writer(path, writer, round, done, copied))
+        })
+        .collect();
+    handles.extend((0..GROWERS).map(|grower| {
+        let (path, round, done, copied) = (
+            path.clone(),
+            Arc::clone(&round),
+            Arc::clone(&done),
+            Arc::clone(&copied),
+        );
+        std::thread::spawn(move || run_grower(path, grower, round, done, copied))
+    }));
+    done.wait();
+
+    let wal = std::fs::read(format!("{path}-wal")).expect("read live WAL");
+    let base = dir.path().join("base");
+    copy_live_files(&live_db, &base, &wal);
+    copied.wait();
+    let retries: u32 = handles
+        .into_iter()
+        .map(|handle| handle.join().expect("writer thread"))
+        .sum();
+    let relocated = fsqlite_pager::relocated_growth_batches_total() - relocated_before;
+
+    let histogram = fsqlite_wal::GLOBAL_CONSOLIDATION_METRICS
+        .snapshot()
+        .flush_batch_size_histogram;
+    let multi_member_epochs: u64 = histogram[1..].iter().sum();
+    eprintln!(
+        "bd-emim5 growing crash-mid-batch: epoch batch-size histogram {histogram:?}, {retries} \
+         retried attempts, {relocated} renumbered growing commits"
+    );
+    assert!(
+        multi_member_epochs > 0,
+        "no epoch flushed two or more transactions ({histogram:?}): no cut can land inside a batch"
+    );
+    assert!(
+        relocated > 0,
+        "vacuity: no growing commit was renumbered past its peer's growth, so no cut tests one"
+    );
+
+    assert!(
+        wal.len() > WAL_HEADER_BYTES,
+        "the run left frames in the WAL"
+    );
+    let frames = (wal.len() - WAL_HEADER_BYTES) / WAL_FRAME_BYTES;
+    let mut previous: Option<(Survivors, Vec<i64>)> = None;
+    for frame in 0..=frames {
+        let end = WAL_HEADER_BYTES + frame * WAL_FRAME_BYTES;
+        for (kind, len) in [("boundary", end), ("torn", end + WAL_FRAME_BYTES / 2)] {
+            if len > wal.len() {
+                continue;
+            }
+            let cut = format!("cut after {frame} of {frames} frames ({kind})");
+            let fsqlite_dir = dir.path().join(format!("f{frame}-{kind}"));
+            let stock_dir = dir.path().join(format!("s{frame}-{kind}"));
+            let fsqlite_image = copy_live_files(&base.join("live.db"), &fsqlite_dir, &wal[..len]);
+            let stock_image = copy_live_files(&base.join("live.db"), &stock_dir, &wal[..len]);
+            let ours = (
+                fsqlite_survivors(&fsqlite_image, &cut),
+                fsqlite_grower_survivors(&fsqlite_image, &cut),
+            );
+            let theirs = (
+                stock_survivors(&stock_image, &cut),
+                stock_grower_survivors(&stock_image, &cut),
+            );
+            std::fs::remove_dir_all(&fsqlite_dir).expect("drop the FrankenSQLite image");
+            std::fs::remove_dir_all(&stock_dir).expect("drop the stock image");
+            assert_eq!(
+                ours, theirs,
+                "{cut}: FrankenSQLite and stock read different rows"
+            );
+            if let Some((previous_updates, previous_growth)) = &previous {
+                for writer in 0..WRITERS {
+                    assert!(
+                        ours.0[&writer].len() >= previous_updates[&writer].len(),
+                        "{cut}: writer {writer} lost a transaction a shorter cut kept"
+                    );
+                }
+                for grower in 0..GROWERS {
+                    assert!(
+                        ours.1[grower] >= previous_growth[grower],
+                        "{cut}: grower {grower} lost a transaction a shorter cut kept"
+                    );
+                }
+            }
+            if kind == "boundary" {
+                previous = Some(ours.clone());
+            }
+            if frame == frames && kind == "boundary" {
+                for writer in 0..WRITERS {
+                    assert_eq!(
+                        i64::try_from(ours.0[&writer].len()).expect("fits"),
+                        TXNS_PER_WRITER,
+                        "{cut}: writer {writer} lost an acknowledged FULL commit"
+                    );
+                }
+                assert_eq!(
+                    ours.1,
+                    vec![TXNS_PER_WRITER; GROWERS],
+                    "{cut}: a grower lost an acknowledged FULL commit"
+                );
             }
         }
     }

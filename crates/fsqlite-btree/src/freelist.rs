@@ -980,6 +980,220 @@ pub async fn ptrmap_verify_all_invariants<P: PageReader + PageWriter>(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Commit-time renumbering of a transaction's fresh pages (bd-emim5 (b) step 2)
+// ---------------------------------------------------------------------------
+
+/// The kinds of page pointer a commit-time renumbering rewrites.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelocationPointerKind {
+    /// An interior page's right-most child (header bytes 8..12).
+    InteriorRightChild,
+    /// An interior cell's left child (the cell's first 4 bytes).
+    InteriorLeftChild,
+    /// A payload cell's first overflow page (the 4 bytes after its local payload).
+    CellOverflowHead,
+    /// An overflow page's next page (bytes 0..4).
+    OverflowNext,
+}
+
+impl RelocationPointerKind {
+    /// Whether the page this pointer names is an overflow (raw) page.
+    const fn names_raw_page(self) -> bool {
+        matches!(self, Self::CellOverflowHead | Self::OverflowNext)
+    }
+}
+
+/// One page pointer found in a commit's pages.
+#[derive(Debug, Clone, Copy)]
+struct FoundPagePointer {
+    frame: usize,
+    offset: usize,
+    target: u32,
+    kind: RelocationPointerKind,
+}
+
+fn be_u32_at(data: &[u8], offset: usize) -> std::result::Result<u32, String> {
+    data.get(offset..offset + 4)
+        .map(|bytes| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        .ok_or_else(|| format!("pointer at {offset} lies past the page"))
+}
+
+/// Every page pointer in one commit page: an overflow page's next pointer, or a
+/// b-tree page's child and overflow pointers. A non-raw page that does not
+/// parse as a b-tree page is an error (the caller refuses the renumbering).
+fn collect_frame_page_pointers(
+    index: usize,
+    frame: &fsqlite_pager::RelocationFrame<'_>,
+    usable_size: u32,
+    out: &mut Vec<FoundPagePointer>,
+) -> std::result::Result<(), String> {
+    let data: &[u8] = &*frame.data;
+    if frame.raw {
+        let next = be_u32_at(data, 0)?;
+        if next != 0 {
+            out.push(FoundPagePointer {
+                frame: index,
+                offset: 0,
+                target: next,
+                kind: RelocationPointerKind::OverflowNext,
+            });
+        }
+        return Ok(());
+    }
+    let page_no = PageNumber::new(frame.page_number).ok_or("a frame for page 0")?;
+    let hdr_off = header_offset_for_page(page_no);
+    let header = BtreePageHeader::parse(data, hdr_off)
+        .map_err(|error| format!("page {}: not a b-tree page ({error})", frame.page_number))?;
+    let cell_ptrs = read_cell_pointers(data, &header, hdr_off)
+        .map_err(|error| format!("page {}: cell pointers ({error})", frame.page_number))?;
+    if header.page_type.is_interior() {
+        out.push(FoundPagePointer {
+            frame: index,
+            offset: hdr_off + 8,
+            target: be_u32_at(data, hdr_off + 8)?,
+            kind: RelocationPointerKind::InteriorRightChild,
+        });
+    }
+    let has_payload = matches!(
+        header.page_type,
+        BtreePageType::LeafTable | BtreePageType::LeafIndex | BtreePageType::InteriorIndex
+    );
+    for cell_ptr in cell_ptrs {
+        let cell_off = usize::from(cell_ptr);
+        if header.page_type.is_interior() {
+            out.push(FoundPagePointer {
+                frame: index,
+                offset: cell_off,
+                target: be_u32_at(data, cell_off)?,
+                kind: RelocationPointerKind::InteriorLeftChild,
+            });
+        }
+        if has_payload {
+            let cell =
+                CellRef::parse(data, cell_off, header.page_type, usable_size).map_err(|error| {
+                    format!("page {} cell at {cell_off}: {error}", frame.page_number)
+                })?;
+            if let Some(overflow) = cell.overflow_page {
+                let at = cell.payload_offset + cell.local_size as usize;
+                if be_u32_at(data, at)? != overflow.get() {
+                    return Err(format!(
+                        "page {} cell at {cell_off}: overflow pointer not where the cell ends",
+                        frame.page_number
+                    ));
+                }
+                out.push(FoundPagePointer {
+                    frame: index,
+                    offset: at,
+                    target: overflow.get(),
+                    kind: RelocationPointerKind::CellOverflowHead,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rewrite every pointer to a page in `first_moved..=last_moved`, in `frames`,
+/// to that page plus `shift` (see [`fsqlite_pager::CommitPageRelocator`]).
+///
+/// Every reference to a fresh page lives in a page the same transaction wrote,
+/// so the references are derived here from the commit's own images rather than
+/// from a map kept while writing (which a balance that moves divider cells would
+/// leave stale). Before any byte changes, each moved page must be a frame and be
+/// named exactly once, by a pointer of its kind: a child pointer for a b-tree
+/// page, an overflow pointer for a raw page. Zero references (a root a schema
+/// record names, a leaked page), two, or a kind mismatch refuse.
+///
+/// # Errors
+///
+/// The reason for a refusal; no byte has changed.
+pub fn relocate_commit_page_references(
+    frames: &mut [fsqlite_pager::RelocationFrame<'_>],
+    first_moved: u32,
+    last_moved: u32,
+    shift: u32,
+    usable_size: u32,
+) -> std::result::Result<(), String> {
+    if first_moved < 2 || first_moved > last_moved || shift == 0 {
+        return Err(format!(
+            "invalid moved range {first_moved}..={last_moved} by {shift}"
+        ));
+    }
+    last_moved
+        .checked_add(shift)
+        .filter(|&top| top <= MAX_PAGE_COUNT)
+        .ok_or("the moved range would pass the largest page number")?;
+    let mut frame_of = HashMap::with_capacity(frames.len());
+    for (index, frame) in frames.iter().enumerate() {
+        if frame_of.insert(frame.page_number, index).is_some() {
+            return Err(format!("two frames for page {}", frame.page_number));
+        }
+    }
+    let mut found = Vec::new();
+    for (index, frame) in frames.iter().enumerate() {
+        collect_frame_page_pointers(index, frame, usable_size, &mut found)?;
+    }
+    found.retain(|pointer| (first_moved..=last_moved).contains(&pointer.target));
+    let mut references = HashMap::<u32, u32>::with_capacity(found.len());
+    for pointer in &found {
+        let &target_frame = frame_of.get(&pointer.target).ok_or_else(|| {
+            format!(
+                "moved page {} is not one of the commit's pages",
+                pointer.target
+            )
+        })?;
+        if frames[target_frame].raw != pointer.kind.names_raw_page() {
+            return Err(format!(
+                "page {} is named by {:?} but is {} page",
+                pointer.target,
+                pointer.kind,
+                if frames[target_frame].raw {
+                    "a raw"
+                } else {
+                    "a b-tree"
+                }
+            ));
+        }
+        *references.entry(pointer.target).or_default() += 1;
+    }
+    for page in first_moved..=last_moved {
+        if !frame_of.contains_key(&page) {
+            return Err(format!(
+                "moved page {page} is not one of the commit's pages"
+            ));
+        }
+        match references.get(&page).copied().unwrap_or(0) {
+            1 => {}
+            0 => return Err(format!("moved page {page} is named by no page pointer")),
+            n => return Err(format!("moved page {page} is named by {n} page pointers")),
+        }
+    }
+    for pointer in &found {
+        let renumbered = pointer.target + shift;
+        frames[pointer.frame].data[pointer.offset..pointer.offset + 4]
+            .copy_from_slice(&renumbered.to_be_bytes());
+    }
+    Ok(())
+}
+
+/// The b-tree layer's [`fsqlite_pager::CommitPageRelocator`] (bd-emim5 (b) step 2).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BtreeCommitPageRelocator;
+
+impl fsqlite_pager::CommitPageRelocator for BtreeCommitPageRelocator {
+    fn rewrite_moved_page_references(
+        &self,
+        frames: &mut [fsqlite_pager::RelocationFrame<'_>],
+        first_moved: u32,
+        last_moved: u32,
+        shift: u32,
+        usable_size: u32,
+    ) -> std::result::Result<(), String> {
+        relocate_commit_page_references(frames, first_moved, last_moved, shift, usable_size)
+    }
+}
+
 /// Read the entire freelist from the database, starting from the first
 /// trunk page.
 ///
@@ -1060,6 +1274,184 @@ mod tests {
     use std::collections::HashMap;
 
     const PENDING_BYTE_OFFSET: u32 = 0x4000_0000;
+
+    // -- bd-emim5 (b) step 2: commit-time renumbering ------------------------
+
+    const RELOC_PAGE: usize = 4096;
+    const RELOC_USABLE: u32 = 4096;
+
+    /// An interior table page: `cells` as (left child, rowid < 128).
+    fn reloc_interior(right: u32, cells: &[(u32, u8)]) -> Vec<u8> {
+        let mut page = vec![0_u8; RELOC_PAGE];
+        page[0] = 0x05;
+        let mut content = RELOC_PAGE;
+        for (i, &(left, rowid)) in cells.iter().enumerate() {
+            content -= 5;
+            page[content..content + 4].copy_from_slice(&left.to_be_bytes());
+            page[content + 4] = rowid;
+            let at = 12 + 2 * i;
+            page[at..at + 2].copy_from_slice(&u16::try_from(content).unwrap().to_be_bytes());
+        }
+        page[3..5].copy_from_slice(&u16::try_from(cells.len()).unwrap().to_be_bytes());
+        page[5..7].copy_from_slice(&u16::try_from(content).unwrap().to_be_bytes());
+        page[8..12].copy_from_slice(&right.to_be_bytes());
+        page
+    }
+
+    /// A table leaf with one cell: a 5000-byte payload whose first overflow page
+    /// is `overflow`, or a 3-byte payload when `overflow` is `None`.
+    fn reloc_leaf(overflow: Option<u32>) -> Vec<u8> {
+        let mut cell = Vec::new();
+        match overflow {
+            Some(first) => {
+                let payload: u32 = 5000;
+                let local = crate::cell::local_payload_size(
+                    payload,
+                    RELOC_USABLE,
+                    BtreePageType::LeafTable,
+                );
+                assert!(local < payload, "the cell overflows");
+                cell.extend_from_slice(&[0x80 | u8::try_from(payload >> 7).unwrap(), 0x08]);
+                cell.push(1); // rowid
+                cell.extend(std::iter::repeat_n(0xAB, local as usize));
+                cell.extend_from_slice(&first.to_be_bytes());
+            }
+            None => cell.extend_from_slice(&[3, 1, 2, 1, 7]),
+        }
+        let mut page = vec![0_u8; RELOC_PAGE];
+        page[0] = 0x0D;
+        let content = RELOC_PAGE - cell.len();
+        page[content..].copy_from_slice(&cell);
+        page[3..5].copy_from_slice(&1_u16.to_be_bytes());
+        page[5..7].copy_from_slice(&u16::try_from(content).unwrap().to_be_bytes());
+        page[8..10].copy_from_slice(&u16::try_from(content).unwrap().to_be_bytes());
+        page
+    }
+
+    fn reloc_overflow(next: u32) -> Vec<u8> {
+        let mut page = vec![0xCD_u8; RELOC_PAGE];
+        page[0..4].copy_from_slice(&next.to_be_bytes());
+        page
+    }
+
+    /// Committed interior page 5 names fresh leaves 10 (left child) and 11
+    /// (right child) and committed page 4; leaf 10's cell names overflow page
+    /// 12, whose next page is 13.
+    /// (page number, image, written raw)
+    type RelocPages = Vec<(u32, Vec<u8>, bool)>;
+
+    fn reloc_pages() -> RelocPages {
+        vec![
+            (5, reloc_interior(11, &[(10, 1), (4, 2)]), false),
+            (10, reloc_leaf(Some(12)), false),
+            (11, reloc_leaf(None), false),
+            (12, reloc_overflow(13), true),
+            (13, reloc_overflow(0), true),
+        ]
+    }
+
+    fn reloc_run(
+        pages: &mut [(u32, Vec<u8>, bool)],
+        first: u32,
+        last: u32,
+    ) -> std::result::Result<(), String> {
+        let mut frames: Vec<_> = pages
+            .iter_mut()
+            .map(|(page_number, data, raw)| fsqlite_pager::RelocationFrame {
+                page_number: *page_number,
+                data: data.as_mut_slice(),
+                raw: *raw,
+            })
+            .collect();
+        relocate_commit_page_references(&mut frames, first, last, 100, RELOC_USABLE)
+    }
+
+    fn reloc_u32(data: &[u8], at: usize) -> u32 {
+        u32::from_be_bytes(data[at..at + 4].try_into().unwrap())
+    }
+
+    /// bd-emim5 (b) step 2 keeper: every pointer kind to a moved page is
+    /// rewritten, nothing else is, and an incomplete or ambiguous set of
+    /// references refuses without changing a byte. Mutants that skip one kind's
+    /// rewrite fail the first block; one without the exactly-once check fails
+    /// the refusals.
+    #[test]
+    fn test_commit_relocation_rewrites_each_pointer_kind_exactly_once_bd_emim5() {
+        let mut pages = reloc_pages();
+        reloc_run(&mut pages, 10, 13).expect("a complete reference set relocates");
+        let interior_cell = |page: &[u8], i: usize| {
+            usize::from(u16::from_be_bytes([page[12 + 2 * i], page[13 + 2 * i]]))
+        };
+        assert_eq!(reloc_u32(&pages[0].1, 8), 111, "interior right child");
+        assert_eq!(
+            reloc_u32(&pages[0].1, interior_cell(&pages[0].1, 0)),
+            110,
+            "interior left child"
+        );
+        assert_eq!(
+            reloc_u32(&pages[0].1, interior_cell(&pages[0].1, 1)),
+            4,
+            "a committed child is not moved"
+        );
+        assert_eq!(
+            reloc_u32(&pages[1].1, RELOC_PAGE - 4),
+            112,
+            "cell overflow head"
+        );
+        assert_eq!(reloc_u32(&pages[3].1, 0), 113, "overflow next");
+        assert_eq!(reloc_u32(&pages[4].1, 0), 0, "the chain still ends");
+        let fresh = reloc_pages();
+        assert_eq!(
+            pages[2].1, fresh[2].1,
+            "a page with no pointer is unchanged"
+        );
+        assert_eq!(pages[1].1[..RELOC_PAGE - 4], fresh[1].1[..RELOC_PAGE - 4]);
+        assert_eq!(
+            pages[3].1[4..],
+            fresh[3].1[4..],
+            "overflow payload is untouched"
+        );
+
+        // Refusals leave every byte as it was.
+        let refuse = |mutate: &dyn Fn(&mut RelocPages), last: u32, why: &str| {
+            let mut pages = reloc_pages();
+            mutate(&mut pages);
+            let before = pages.clone();
+            let refused = reloc_run(&mut pages, 10, last);
+            assert!(refused.is_err(), "{why}: must refuse");
+            assert_eq!(pages, before, "{why}: a refusal changes no byte");
+        };
+        refuse(
+            &|pages| pages[0].1 = reloc_interior(4, &[(10, 1), (3, 2)]),
+            13,
+            "fresh page 11 named by no pointer (a root a schema record names)",
+        );
+        refuse(
+            &|pages| pages[0].1 = reloc_interior(11, &[(10, 1), (11, 2)]),
+            13,
+            "fresh page 11 named twice",
+        );
+        refuse(
+            &|pages| pages[3].2 = false,
+            13,
+            "an overflow page parsed as a b-tree page",
+        );
+        refuse(
+            &|pages| pages[2].2 = true,
+            13,
+            "a child pointer naming a raw page",
+        );
+        refuse(
+            &|_| {},
+            14,
+            "a moved page that is not one of the commit's pages",
+        );
+        refuse(
+            &|pages| pages.push((7, vec![0_u8; RELOC_PAGE], false)),
+            13,
+            "a written page that is neither a b-tree nor a raw page",
+        );
+    }
 
     #[test]
     fn test_max_leaf_entries() {

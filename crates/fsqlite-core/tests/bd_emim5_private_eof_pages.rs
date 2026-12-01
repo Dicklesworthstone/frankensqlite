@@ -7,17 +7,17 @@
 //! that page waited `busy_timeout` on the first one's in-process page lock and
 //! failed with `Busy` (interleaved on one thread the first never commits while
 //! the second waits: "insert b id 20: Busy", r18's parent run). Step 1 writes
-//! such a page without the page lock; COMMIT still takes the page lock and the
-//! commit-index check for every page it writes, so the later of two growers is
-//! refused there (`BusySnapshot`) and its retry commits.
+//! such a page without the page lock. Step 1 alone refused the later of two
+//! growers at COMMIT (`BusySnapshot`); step 2 renumbers its fresh pages past the
+//! first's growth, so it commits the first time.
 //!
 //! - K-S1a `second_grower_*`: both connections `BEGIN CONCURRENT` and grow their
 //!   own table, interleaved, so both allocate from the same committed size.
-//!   Every INSERT succeeds; the first COMMIT succeeds; the second COMMIT is
-//!   `BusySnapshot` on a page the first committed past the shared size; a full
-//!   retry of the second transaction commits; stock SQLite then reads a clean
-//!   file with every row. RED on the parent at the second grower's first
-//!   end-of-file page.
+//!   Every INSERT succeeds; the first COMMIT succeeds; the second COMMIT
+//!   succeeds too, with its fresh pages past the first's (step 2; under step 1
+//!   alone it was `BusySnapshot` and a full retry); stock SQLite then reads a
+//!   clean file with every row. RED on the parent of step 1 at the second
+//!   grower's first end-of-file page.
 //! - K-S1b `a_committed_page_*` (negative case): a page that existed before both
 //!   transactions began is still locked at the statement, so a second UPDATE of
 //!   the same row waits and fails `Busy`. A version that skips the page lock for
@@ -187,10 +187,10 @@ async fn second_grower(late_first: bool) {
         insert_chunk(&first, "a", chunk).await;
         insert_chunk(&second, "b", chunk).await;
     }
-    let (winner, loser, loser_table) = if late_first {
-        (&second, &first, "a")
+    let (winner, loser) = if late_first {
+        (&second, &first)
     } else {
-        (&first, &second, "b")
+        (&first, &second)
     };
     winner
         .execute("COMMIT")
@@ -203,38 +203,23 @@ async fn second_grower(late_first: bool) {
          ({base_pages} -> {grown})"
     );
 
-    let refused = loser.execute("COMMIT").await;
-    let error = match refused {
-        Err(error) => error,
-        Ok(_) => panic!(
-            "bd-emim5 step 1 (late_first={late_first}): the second grower allocated the pages \
-             the first just committed, so its COMMIT must be refused until relocation exists"
-        ),
-    };
+    // bd-emim5 step 2 (named expectation change): step 1 alone refused this
+    // COMMIT with BusySnapshot on a page in (base, grown] and the second grower
+    // retried its whole transaction; step 2 renumbers its fresh pages past
+    // `grown`, so it commits the first time.
+    let second_commit = loser.execute("COMMIT").await;
     assert!(
-        matches!(error, FrankenError::BusySnapshot { .. }),
-        "bd-emim5 step 1 (late_first={late_first}): the second grower is refused at COMMIT with \
-         BusySnapshot (first committer wins), got {error:?}"
+        second_commit.is_ok(),
+        "bd-emim5 step 2 (late_first={late_first}): the second grower allocated the page \
+         numbers the first just committed; its fresh pages are renumbered past them and it \
+         commits the first time, got {second_commit:?} (pages {:?})",
+        second_commit.as_ref().err().map(pages_of)
     );
-    let pages = pages_of(&error);
+    let relocated = scalar(loser, "PRAGMA page_count").await;
     assert!(
-        pages
-            .iter()
-            .any(|&page| page > base_pages && page <= grown),
-        "bd-emim5 step 1: the refusal names a page the first committed past the shared size \
-         ({base_pages}, {grown}], got {pages:?}"
+        relocated > grown + 10,
+        "vacuity: the second grower's pages lie past the first's ({grown} -> {relocated})"
     );
-    loser.execute("ROLLBACK").await.ok();
-
-    // The retry starts from the grown file and commits.
-    loser
-        .execute("BEGIN CONCURRENT")
-        .await
-        .expect("retry begin");
-    for chunk in 0..CHUNKS {
-        insert_chunk(loser, loser_table, chunk).await;
-    }
-    loser.execute("COMMIT").await.expect("the retry commits");
     for conn in [&first, &second] {
         assert_eq!(scalar(conn, "SELECT count(*) FROM a").await, ROWS);
         assert_eq!(scalar(conn, "SELECT count(*) FROM b").await, ROWS);
@@ -258,12 +243,12 @@ async fn second_grower(late_first: bool) {
 }
 
 #[test]
-fn second_grower_runs_without_waiting_and_is_refused_at_commit_early_allocator_first() {
+fn second_grower_runs_without_waiting_and_commits_relocated_early_allocator_first() {
     asupersync::test_utils::run_test(|| async { second_grower(false).await });
 }
 
 #[test]
-fn second_grower_runs_without_waiting_and_is_refused_at_commit_late_allocator_first() {
+fn second_grower_runs_without_waiting_and_commits_relocated_late_allocator_first() {
     asupersync::test_utils::run_test(|| async { second_grower(true).await });
 }
 

@@ -131,7 +131,8 @@ pub use pager::{
     PagerMetadataPublicationClass, PagerMetadataPublicationContract, PagerPublishedSnapshot,
     ParallelWalPublicationIntent, RollbackCleanup, SimplePager, SimplePagerCheckpointWriter,
     SimpleTransaction, WalCommitSyncPolicy, WalIndexReaderLease, WalIndexShmSource, hole_marker_path, pager_commit_profile_enabled,
-    pager_commit_profile_snapshot, remove_group_commit_queue, reset_pager_commit_profile,
+    pager_commit_profile_snapshot, relocated_growth_batches_total, remove_group_commit_queue,
+    reset_pager_commit_profile,
     reset_staged_page_overwrite_steals_total, set_pager_commit_profile_enabled,
     staged_page_overwrite_steals_total,
 };
@@ -144,8 +145,9 @@ pub use snapshot_reader::{SnapshotPageBuf, SnapshotPageReader, WalPageIndex, Wal
 pub use submodular_prefetch::{Candidate as PrefetchCandidate, expected_gain, greedy_select};
 pub use thompson_partitioner::{BetaArm, RESAMPLE_INTERVAL, ThompsonPartitioner};
 pub use traits::{
-    CheckpointMode, CheckpointPageWriter, CheckpointResult, JournalMode, MemoryMockMvccPager,
-    MemoryMockTransaction, MockCheckpointPageWriter, MockMvccPager, MockTransaction, MvccPager,
-    PagerCommitState, ParallelWalCommitReconciliation, TransactionHandle, TransactionKind,
-    TransactionMode, WalBackend, WalPageImage, WalPublicationSnapshot,
+    CheckpointMode, CheckpointPageWriter, CheckpointResult, CommitPageRelocator, JournalMode,
+    MemoryMockMvccPager, MemoryMockTransaction, MockCheckpointPageWriter, MockMvccPager,
+    MockTransaction, MvccPager, PagerCommitState, ParallelWalCommitReconciliation,
+    RelocationFrame, TransactionHandle, TransactionKind, TransactionMode, WalBackend, WalPageImage,
+    WalPublicationSnapshot,
 };

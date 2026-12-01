@@ -5963,7 +5963,11 @@ impl PageWriter for SharedTxnPageIo {
     ) -> Result<()> {
         let page_size = self.txn.borrow().page_size().as_usize();
         let page_data = normalize_page_data_to_size(page_size, data)?;
-        self.write_page_internal(cx, page_no, page_data).await
+        self.write_page_internal(cx, page_no, page_data).await?;
+        // bd-emim5 (b) step 2: a commit relocator parses this page as an
+        // overflow page, not a b-tree page.
+        self.txn.borrow_mut().note_raw_page_write(page_no);
+        Ok(())
     }
 }
 

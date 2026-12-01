@@ -4512,6 +4512,28 @@ impl PagerBackend {
         matches!(self, Self::Memory(_))
     }
 
+    /// bd-emim5 (b) step 2: install the b-tree layer's commit-page relocator
+    /// on a file-backed pager, so a concurrent transaction whose fresh pages a
+    /// peer's committed growth passed has them renumbered at commit instead of
+    /// being refused. `:memory:` databases have no WAL and need none.
+    fn install_commit_page_relocator(&self) -> Result<()> {
+        match self {
+            Self::Memory(_) => Ok(()),
+            #[cfg(all(feature = "native", target_os = "linux"))]
+            Self::IoUring(pager) => pager.set_commit_page_relocator(Arc::new(
+                fsqlite_btree::freelist::BtreeCommitPageRelocator,
+            )),
+            #[cfg(all(feature = "native", unix))]
+            Self::Unix(pager) => pager.set_commit_page_relocator(Arc::new(
+                fsqlite_btree::freelist::BtreeCommitPageRelocator,
+            )),
+            #[cfg(all(feature = "native", target_os = "windows"))]
+            Self::Windows(pager) => pager.set_commit_page_relocator(Arc::new(
+                fsqlite_btree::freelist::BtreeCommitPageRelocator,
+            )),
+        }
+    }
+
     /// Returns `true` if this backend uses a file-backed VFS.
     #[must_use]
     pub fn is_file_backed(&self) -> bool {
@@ -19823,6 +19845,7 @@ impl Connection {
     ) -> Result<Self> {
         #[cfg(not(all(not(target_arch = "wasm32"), feature = "native")))]
         let _ = locked_key_envelope;
+        pager.install_commit_page_relocator()?;
         let mut attach_env = env.clone();
         attach_env.bootstrap_cx_override = None;
         let bootstrap_cx = env.bootstrap_cx();
@@ -31451,18 +31474,34 @@ impl Connection {
                 synced_roots.clear();
             }
         }
-        let mut pending_pages = {
+        let (mut pending_pages, freed_pending_pages) = {
             let active_txn = self.active_txn.borrow();
-            active_txn
+            let pending_pages = active_txn
                 .as_ref()
                 .map(|txn| txn.pending_conflict_pages_conservative())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            let freed_pending_pages: Vec<PageNumber> = active_txn.as_ref().map_or_else(
+                Vec::new,
+                |txn| {
+                    pending_pages
+                        .iter()
+                        .copied()
+                        .filter(|&page| txn.is_page_freed(page))
+                        .collect()
+                },
+            );
+            (pending_pages, freed_pending_pages)
         };
         if !pending_pages.contains(&root) {
             pending_pages.push(root);
         }
         let registry = lock_unpoisoned(&self.concurrent_registry);
-        self.track_pending_conflict_pages_with_registry(&registry, session_id, &pending_pages)?;
+        self.track_pending_conflict_pages_with_registry(
+            &registry,
+            session_id,
+            &pending_pages,
+            &freed_pending_pages,
+        )?;
         self.memory_concurrent_synced_write_roots
             .borrow_mut()
             .push((session_id, root));
@@ -76724,6 +76763,11 @@ impl Connection {
         } else {
             Vec::new()
         };
+        let freed_pending_pages: Vec<PageNumber> = pending_conflict_pages
+            .iter()
+            .copied()
+            .filter(|&page| txn.is_page_freed(page))
+            .collect();
 
         let mut retained_autocommit_flush_boundary = false;
         // Issue #115: the autocommit (single-statement / retained-batch flush)
@@ -76792,6 +76836,7 @@ impl Connection {
                             self.plan_concurrent_commit_with_registry(
                                 registry,
                                 &pending_conflict_pages,
+                                &freed_pending_pages,
                                 schema_change_boundary,
                             )
                             .and_then(|plan| {
@@ -94596,18 +94641,22 @@ impl Connection {
         pages
     }
 
+    /// `freed_pending_pages` names the pages of `pending_conflict_pages` that
+    /// the pager transaction has freed (bd-t26cs frees a private end-of-file
+    /// page without the in-process page lock, so COMMIT tracks it here).
     fn track_pending_conflict_pages_with_registry(
         &self,
         registry: &ConcurrentRegistry,
         session_id: u64,
         pending_conflict_pages: &[PageNumber],
+        freed_pending_pages: &[PageNumber],
     ) -> Result<()> {
         if pending_conflict_pages.is_empty() {
             return Ok(());
         }
 
         for &page in pending_conflict_pages {
-            let (already_tracked, snapshot_high) = {
+            let (already_tracked, private_eof, snapshot_high) = {
                 let handle = registry.get(session_id).ok_or_else(|| {
                     FrankenError::Internal(
                         "concurrent transaction missing session during pending commit tracking"
@@ -94616,10 +94665,29 @@ impl Connection {
                 })?;
                 (
                     handle.tracks_write_conflict_page(page),
+                    handle.is_private_eof_page(page),
                     handle.snapshot().high,
                 )
             };
             if already_tracked {
+                continue;
+            }
+
+            // bd-emim5 (b) step 2: a fresh end-of-file page that is still
+            // private (not freed) stays off the commit surface: no page lock,
+            // commit-index check, write witness or write-set entry. Its number
+            // is only provisional. A peer's fresh page can carry the same
+            // number (every in-process grower starts at the committed size +
+            // 1); the pager renumbers this transaction's fresh pages past the
+            // durable floor and past every earlier batch of its group-commit
+            // epoch, or refuses the commit (its cross-batch overlap check,
+            // snapshot conflict scan and EOF-growth gate). A page lock keyed by
+            // the provisional number would make this commit wait on, and
+            // block, writers of committed pages that merely share it. A freed
+            // private page keeps its private mark (bd-t26cs) but is tracked,
+            // locked and checked here like any freed page: its commit is not
+            // renumbered.
+            if private_eof && !freed_pending_pages.contains(&page) {
                 continue;
             }
 
@@ -94772,6 +94840,7 @@ impl Connection {
         &self,
         registry: &mut ConcurrentRegistry,
         pending_conflict_pages: &[PageNumber],
+        freed_pending_pages: &[PageNumber],
         schema_change_boundary: bool,
     ) -> Result<Option<PreparedConcurrentCommit>> {
         // MVCC concurrent-writer commit path (bd-14zc / 5E.1):
@@ -94795,6 +94864,7 @@ impl Connection {
             registry,
             session_id,
             pending_conflict_pages,
+            freed_pending_pages,
         ) {
             record_concurrent_commit_plan_error(self, &error);
             let reason = match &error {
@@ -95439,7 +95509,7 @@ impl Connection {
                 Self::maybe_run_auto_vacuum_full_before_commit(cx, txn).await?;
             }
         }
-        let (txn_has_pending_writes, pending_conflict_pages) = {
+        let (txn_has_pending_writes, pending_conflict_pages, freed_pending_pages) = {
             let txn_guard = self.active_txn.borrow();
             let txn_has_pending_writes = txn_guard
                 .as_ref()
@@ -95457,7 +95527,21 @@ impl Connection {
             } else {
                 Vec::new()
             };
-            (txn_has_pending_writes, pending_conflict_pages)
+            let freed_pending_pages: Vec<PageNumber> = txn_guard.as_ref().map_or_else(
+                Vec::new,
+                |txn| {
+                    pending_conflict_pages
+                        .iter()
+                        .copied()
+                        .filter(|&page| txn.is_page_freed(page))
+                        .collect()
+                },
+            );
+            (
+                txn_has_pending_writes,
+                pending_conflict_pages,
+                freed_pending_pages,
+            )
         };
 
         // Attempt pager commit without consuming the handle (retriable on BUSY).
@@ -95547,6 +95631,7 @@ impl Connection {
                 let plan = self.plan_concurrent_commit_with_registry(
                     registry,
                     &pending_conflict_pages,
+                    &freed_pending_pages,
                     schema_cookie_to_publish.is_some(),
                 )?;
                 if let Some(plan) = plan.as_ref() {
@@ -95667,6 +95752,7 @@ impl Connection {
                                 concurrent_commit_plan = self.plan_concurrent_commit_with_registry(
                                     &mut registry,
                                     &pending_conflict_pages,
+                                    &freed_pending_pages,
                                     schema_cookie_to_publish.is_some(),
                                 )?;
                                 if let Some(plan) = concurrent_commit_plan.as_ref() {
@@ -253161,6 +253247,7 @@ mod tests {
                     &registry,
                     session_id,
                     &conflict_surface,
+                    &[],
                 )
                 .expect(
                     "commit planning should track pending conflict pages before SSI validation",
@@ -253247,6 +253334,7 @@ mod tests {
                     &registry,
                     first_session,
                     &first_surface,
+                    &[],
                 )
                 .unwrap();
                 let handle = registry
@@ -253282,6 +253370,7 @@ mod tests {
                     &registry,
                     second_session,
                     &second_surface,
+                    &[],
                 )
                 .expect_err("a newer freed-page publication must fail first-committer-wins")
             };
@@ -253636,6 +253725,7 @@ mod tests {
                     &registry,
                     session_one,
                     &conflict_one,
+                    &[],
                 )
                 .expect("first disjoint growth writer should track only its real conflict surface");
             }
@@ -253645,7 +253735,12 @@ mod tests {
 
             {
                 let registry = lock_unpoisoned(&conn.concurrent_registry);
-                conn.track_pending_conflict_pages_with_registry(&registry, session_two, &conflict_two)
+                conn.track_pending_conflict_pages_with_registry(
+                    &registry,
+                    session_two,
+                    &conflict_two,
+                    &[],
+                )
                 .expect(
                     "stale page-one publish must not block the second disjoint growth writer once page 1 is removed from the FCW surface",
                 );
@@ -254499,7 +254594,7 @@ mod tests {
             let hook_guard = PendingConflictLockWindowHookGuard;
 
             let error = conn
-                .track_pending_conflict_pages_with_registry(&registry, session_id, &[page])
+                .track_pending_conflict_pages_with_registry(&registry, session_id, &[page], &[])
                 .unwrap_err();
             drop(hook_guard);
 

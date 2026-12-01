@@ -799,6 +799,13 @@ impl<T: TransactionHandle + ?Sized> PageWriter for TransactionPageIo<'_, T> {
         page_no: PageNumber,
         data: PageData,
     ) -> impl Future<Output = Result<()>> + 'a {
+        // bd-emim5 (b) step 2: a commit relocator parses this page as an
+        // overflow page, not a b-tree page. Tagged before the write so the
+        // returned future stays the transaction's own: an async wrapper here
+        // would add a nesting level to every future that can reach an
+        // overflow write. (A stale tag from a failed write only makes a
+        // relocation refuse.)
+        self.txn.note_raw_page_write(page_no);
         self.txn.write_page_data(cx, page_no, data)
     }
 }

@@ -884,8 +884,25 @@ impl ConcurrentHandle {
         self.publication_pending
     }
 
+    /// Whether `page` is one of this transaction's private end-of-file pages;
+    /// cheap when it has none.
+    fn reads_private_eof_page(&self, page: PageNumber) -> bool {
+        !self.private_eof_pages.is_empty() && self.private_eof_pages.contains(&page)
+    }
+
     /// Record a page read (for SSI rw-antidependency detection).
+    ///
+    /// bd-emim5 (b) step 2: a read of one of this transaction's own private
+    /// end-of-file pages is not recorded. A peer's fresh page can carry the
+    /// same number (every in-process grower starts at the committed size + 1),
+    /// so the read would pair with the peer's writes as a false
+    /// rw-antidependency. The page holds only this transaction's own rows and
+    /// cells it moved off committed pages it also wrote, so any real conflict
+    /// through it also meets a write-write conflict on that committed page.
     pub fn record_read(&mut self, page: PageNumber) {
+        if self.reads_private_eof_page(page) {
+            return;
+        }
         if self.read_set.insert(page) {
             self.read_index
                 .entry(page)
@@ -915,7 +932,17 @@ impl ConcurrentHandle {
     }
 
     /// Record a granular read witness for fine-grained SSI.
+    ///
+    /// bd-emim5 (b) step 2: a page-level witness (`Page`, `ByteRange`) on one
+    /// of this transaction's private end-of-file pages is not recorded, as in
+    /// [`Self::record_read`]. Cell and key-range witnesses name a b-tree key,
+    /// not a page number, and are kept.
     pub fn record_read_witness(&mut self, key: WitnessKey) {
+        if let WitnessKey::Page(page) | WitnessKey::ByteRange { page, .. } = &key
+            && self.reads_private_eof_page(*page)
+        {
+            return;
+        }
         if let Some(p) = witness_key_page(&key) {
             self.read_set.insert(p);
             self.read_index.entry(p).or_default().push(key);
@@ -9864,6 +9891,46 @@ mod tests {
         );
         let fresh = ConcurrentHandle::new(test_snapshot(20), test_token(9204));
         assert!(!fresh.is_private_eof_page(test_page(40)));
+    }
+
+    /// bd-emim5 (b) step 2 keeper: a read of the transaction's own private
+    /// end-of-file page is no SSI read (a peer's fresh page can carry the same
+    /// number), at page or byte-range grain; every other read still is, and a
+    /// cell witness (a b-tree key, not a page number) is kept. Mutant "record
+    /// private reads": RED.
+    #[test]
+    fn test_reads_of_a_private_eof_page_are_not_ssi_reads_bd_emim5() {
+        let mut handle = ConcurrentHandle::new(test_snapshot(10), test_token(9211));
+        handle.record_read(test_page(41));
+        assert!(
+            handle.read_set().contains(&test_page(41)),
+            "vacuity: before it is private, a read of page 41 is recorded"
+        );
+        let mut handle = ConcurrentHandle::new(test_snapshot(10), test_token(9212));
+        handle.mark_private_eof_page(test_page(41));
+        handle.record_read(test_page(41));
+        handle.record_read_witness(WitnessKey::Page(test_page(41)));
+        handle.record_read_witness(WitnessKey::ByteRange {
+            page: test_page(41),
+            start: 0,
+            len: 8,
+        });
+        assert!(
+            !handle.read_set().contains(&test_page(41)),
+            "a read of the transaction's own private page is not an SSI read"
+        );
+        handle.record_read(test_page(6));
+        assert!(handle.read_set().contains(&test_page(6)), "other reads are");
+        let cell = WitnessKey::Cell {
+            btree_root: test_page(3),
+            leaf_page: test_page(41),
+            tag: 7,
+        };
+        handle.record_read_witness(cell);
+        assert!(
+            handle.read_set().contains(&test_page(3)),
+            "a cell witness names its b-tree's root and key, and is kept"
+        );
     }
 
     /// bd-i0tn6: a classic write skew whose reads and writes happen after an

@@ -1789,6 +1789,13 @@ pub trait TransactionHandle: sealed::Sealed + Send {
         false
     }
 
+    /// bd-emim5 (b) step 2: `page_no` was just written as a raw page (an
+    /// overflow page; see the b-tree `PageWriter::write_raw_page_data`), not
+    /// as a b-tree page. A transaction whose fresh pages may be renumbered at
+    /// commit keeps the set, so the relocator parses each written page as what
+    /// it is. The default records nothing.
+    fn note_raw_page_write(&mut self, _page_no: PageNumber) {}
+
     /// Update transaction-local auto-vacuum mode and `largest_root_page`
     /// (e.g. when initializing an empty database, toggling `FULL <-> INCREMENTAL`,
     /// or packing/compacting root pages).
@@ -1880,6 +1887,58 @@ pub trait TransactionHandle: sealed::Sealed + Send {
     /// The savepoint itself is retained (it can be rolled back to again).
     /// Savepoints created after the named one are discarded.
     fn rollback_to_savepoint(&mut self, cx: &Cx, name: &str) -> Result<()>;
+}
+
+// ---------------------------------------------------------------------------
+// CommitPageRelocator (bd-emim5 (b) step 2)
+// ---------------------------------------------------------------------------
+
+/// One page of a growing commit, as a [`CommitPageRelocator`] sees it.
+#[derive(Debug)]
+pub struct RelocationFrame<'a> {
+    /// The page's number before relocation.
+    pub page_number: u32,
+    /// The full page image. The relocator rewrites page pointers in place.
+    pub data: &'a mut [u8],
+    /// Written as a raw (overflow) page rather than a b-tree page.
+    pub raw: bool,
+}
+
+/// Renumbers a commit's fresh end-of-file pages (bd-emim5 (b) step 2).
+///
+/// A concurrent transaction allocates its new pages above the page count it
+/// saw at BEGIN. When a peer has committed growth over the same numbers by the
+/// time it commits, the pager moves every one of those pages by a constant
+/// shift past the peer's pages, and asks the relocator to rewrite every
+/// pointer to them. Only the commit's own pages can point to them: they did
+/// not exist when its snapshot was taken.
+///
+/// The b-tree layer implements it (fsqlite-btree), which keeps page parsing
+/// out of the pager; fsqlite-core installs it on each pager it opens. Without
+/// one, the commit is refused as before relocation existed.
+pub trait CommitPageRelocator: Send + Sync + std::fmt::Debug {
+    /// Rewrite, in `frames`, every pointer to a page in
+    /// `first_moved..=last_moved` to that page number plus `shift`.
+    ///
+    /// Every page in the range is one of `frames`. The relocator must refuse,
+    /// changing no byte, unless it can parse every frame and finds each moved
+    /// page referenced exactly once, by a pointer of its kind (a child pointer
+    /// for a b-tree page, an overflow pointer for a raw page). A page no
+    /// pointer names (a new table's root, which a schema record names) or one
+    /// named twice makes the set unsafe to move. `usable_size` is the page size
+    /// less the reserved bytes per page. The caller renames the frames.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason for a refusal; the commit is then refused.
+    fn rewrite_moved_page_references(
+        &self,
+        frames: &mut [RelocationFrame<'_>],
+        first_moved: u32,
+        last_moved: u32,
+        shift: u32,
+        usable_size: u32,
+    ) -> std::result::Result<(), String>;
 }
 
 // ---------------------------------------------------------------------------
@@ -2839,6 +2898,10 @@ impl TransactionHandle for TransactionKind {
 
     fn is_page_freed(&self, page_no: PageNumber) -> bool {
         dispatch_transaction_kind!(self, txn => txn.is_page_freed(page_no))
+    }
+
+    fn note_raw_page_write(&mut self, page_no: PageNumber) {
+        dispatch_transaction_kind!(self, txn => txn.note_raw_page_write(page_no));
     }
 
     fn set_auto_vacuum_state(
