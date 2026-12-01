@@ -94,6 +94,54 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-01 - LANDED (correctness, 1f5c4b1c3 and 41375c20d; inside the +0.2% regression line after two rejected versions: ctl_insert_txn_20000 +0.137% Ir, every other posted DML/trigger row within +-0.13%, stock 3.54.1 live; time VOID): an aggregate or window call in a DML value or filter is refused at prepare as stock refuses it, and an INSERT ... SELECT failing in a later chunk counts the earlier chunks' rows (bd-mqsc4, bd-du9sc, trig lane round 14)
+
+- bd-mqsc4 (`crates/fsqlite-core/src/connection.rs`): `reject_dml_aggregate_misuse` runs at the end of
+  validate_statement_select_semantics' INSERT, UPDATE and DELETE arms; trigger bodies are checked in bd-nf30k's
+  compile check. A first version cloned the target table's name for every INSERT, UPDATE and DELETE it
+  validated: ctl_insert_txn_20000 +7.9M Ir (+0.587%, 380 Ir per INSERT; arms t14ml, vmi1227854), over the +0.2%
+  line. A second built nothing until an expression held a misused call and still cost +3.05M (+0.226%, 138 Ir
+  per INSERT, the function's own frame and scan; arms t14ma, vmi1153651). The landed version keeps only a scan
+  in the per-statement path (leaf terms skipped, aggregate names matched without a lowercased copy) and moves
+  the resolution out of line (`reject_dml_aggregate_misuse_found`, #[inline(never)]). A correctness change that
+  costs every statement is measured like a lever: the first version would have been a silent per-statement tax.
+- bd-du9sc: the chunked INSERT ... SELECT fallback (no trigger on the target) adds the rows earlier chunks
+  inserted to a failing chunk's recorded state (`retain_earlier_statement_rows`), so OR FAIL reports them. Error
+  path only.
+- Keepers: `bd_mqsc4_dml_aggregate_misuse_oracle` (5 scenarios pinned to stock 3.54.1, :memory: and a file,
+  direct and prepared; RED on main) with mutants ma, mb, mc, md red; gh448's two chunked tests (RED on main) with
+  mutant da red. Local/rch-only: no workflow runs crates/fsqlite-core/tests.
+- Residuals for the coordinator: UPDATE ... FROM with an aggregate in SET (stock updates through the aggregate
+  query; fsqlite writes NULL); a multi-row VALUES with an aggregate term (stock says "misuse of aggregate: f()" or
+  accepts it, by row position).
+- Result (landed version; arms t14mb in one job on vmi1227854, L = main 4daafa506 740c864c98503dd0, M = L + both
+  fixes b4d1ba9e7fe61aff; callgrind min of 2, answers equal to stock):
+
+  | row | stock | L | M | M - L | M x stock |
+  |---|---|---|---|---|---|
+  | ctl_insert_txn_20000 | 391.09M | 1,346.15M | 1,347.99M | +1.85M (+0.137%) | 3.45 |
+  | upd_50k | 318.71M | 1,077.21M | 1,077.22M | +0.001% | 3.38 |
+  | upd_50k_grow | 371.81M | 1,263.92M | 1,263.92M | +0.001% | 3.40 |
+  | upd_m300k | 1,152.04M | 2,312.35M | 2,312.35M | +0.000% | 2.01 |
+  | del_m300k | 1,021.44M | 1,976.77M | 1,976.77M | +0.000% | 1.94 |
+  | ctl_select_20000 | 197.42M | 916.34M | 916.34M | +0.001% | 4.64 |
+  | is_notrig_20000 | 130.68M | 326.14M | 326.15M | +0.004% | 2.50 |
+  | trig_src_20000 | 262.50M | 1,848.35M | 1,850.22M | +0.101% | 7.05 |
+  | trig_cte_20000 | 231.80M | 1,857.17M | 1,854.85M | -0.125% | 8.00 |
+
+  ctl_insert_txn_20000's scan is 1.56M inclusive (78 Ir per INSERT); trig_src/trig_cte move by layout (the
+  scan totals 1,235 Ir there).
+- Gate (origin/main 4daafa506 / a69fa4a8f + both fixes): keepers green, gh448 10/0 and 21 trigger, INSERT ...
+  SELECT, RETURNING and FK binaries green (t14sd, vmi1227854); mutants ma, mb (t14sd), mc, md, da (t14th, hz3) red
+  on their intended assertions; clippy -D warnings -p fsqlite-core --all-targets 0 diagnostics (t14rd, hz3);
+  fsqlite-core lib 4253/0 and 8 fsqlite-e2e trigger binaries 44/0 (t14ud, hz2).
+- Evidence: scratchpad trig14/ir_mq.json (first version), ir_mq3.json (second), ir_mq4.json (landed);
+  frankensqlite-trig1ab/.rch/t14qa (RED on main), t14sa, t14tg, t14re, t14uc (first-version tree), t14sd, t14th
+  and frankensqlite-trig12g/.rch/t14rd, t14ud (landed tree); bead comments.
+- Retry (the per-statement scan): if `reject_dml_aggregate_misuse` passes 0.1% inclusive in
+  ctl_insert_txn_20000's profile, fold its scan into the expression walk validate_statement_select_semantics
+  already does for the same statement, rather than walking twice.
+
 ## 2026-12-01 - LANDED (correctness, a7c27dac5 with 857e47d07 and 166eae7b6; exact Ir, stock 3.54.1 live): a single-use CTE and a subquery's ORDER BY / LIMIT flatten as stock plans them, so they compile instead of materializing (bd-3kwf5, with bd-hv7fc and bd-57stw)
 
 - Rows (scratchpad sql24/irtable24.sh): two new probe rows for the shapes the change compiles, cte_filter_agg =
