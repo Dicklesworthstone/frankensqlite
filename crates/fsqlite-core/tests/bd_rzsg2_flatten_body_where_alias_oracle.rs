@@ -259,9 +259,16 @@ fn legal_flattening_still_seeks() {
         "SELECT y FROM (SELECT id, q AS y FROM t) WHERE id = 7",
         "SELECT y FROM (SELECT id, q AS y FROM t WHERE y >= 0) WHERE id = 7",
         "SELECT y FROM (SELECT id, id + 0 AS q, q AS y FROM t WHERE q >= 0) WHERE id = 7",
+        // bd-3kwf5: a body's ORDER BY moves into a plain outer query, as stock
+        // 3.54.1 flattens it (EXPLAIN QUERY PLAN: SEARCH t USING INTEGER PRIMARY
+        // KEY (rowid=?)); this was the control before.
+        "SELECT y FROM (SELECT id, q AS y FROM t ORDER BY q) WHERE id = 7",
     ];
-    // Not flattened (the control): a body with ORDER BY.
-    const MATERIALIZED: &[&str] = &["SELECT y FROM (SELECT id, q AS y FROM t ORDER BY q) WHERE id = 7"];
+    // Not flattened (the control): a body with ORDER BY and LIMIT under the
+    // outer WHERE (flattenSubquery restriction 19; stock runs it as a
+    // co-routine that scans t).
+    const MATERIALIZED: &[&str] =
+        &["SELECT y FROM (SELECT id, q AS y FROM t ORDER BY q LIMIT 1000000) WHERE id = 7"];
     let _serial = serial();
     asupersync::test_utils::run_test(|| async {
         let dir = tempfile::tempdir().unwrap();

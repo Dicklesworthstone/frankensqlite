@@ -48483,6 +48483,16 @@ impl Connection {
                 }
                 // CTE (WITH clause): materialize as temporary tables.
                 if select.with.is_some() {
+                    // bd-3kwf5: CTEs stock plans as the subqueries they name,
+                    // where those flatten, run as that flattened statement on
+                    // the compiled path (boxed: the rewrite stays off this frame).
+                    if let Some(rows) = boxed_future(|| {
+                        self.execute_select_with_ctes_flattened(cx, select, params)
+                    })
+                    .await?
+                    {
+                        return Ok(rows);
+                    }
                     self.admit_select_mem_fallback(cx, "with_clause_materialization")
                         .await?;
                     return boxed_future(|| self.execute_with_ctes(select, params)).await;
@@ -119207,6 +119217,110 @@ impl Connection {
         insert.with = Some(with);
     }
 
+    /// bd-3kwf5: a WITH SELECT whose every CTE reference inlines as the
+    /// derived table it names (non-recursive, unhinted or NOT MATERIALIZED,
+    /// referenced once outside a per-row loop, as stock plans such a CTE),
+    /// rewritten as that derived-table statement when its derived table then
+    /// flattens, so it runs on the compiled path instead of materializing.
+    /// `None` keeps the CTE path: a reference left over, a CTE named like a
+    /// schema-qualified relation of the statement, or no flattening.
+    fn select_with_ctes_as_flattenable_subqueries(
+        &self,
+        select: &SelectStatement,
+    ) -> Result<Option<SelectStatement>> {
+        let Some(with) = select.with.as_ref().filter(|with| !with.recursive) else {
+            return Ok(None);
+        };
+        // Only a consumer reading one CTE straight from its FROM, a CTE whose
+        // body reads a table of the database (not another CTE), can flatten.
+        // Decide that before rewriting anything, so a long CTE chain never
+        // builds a deeply nested derived table here (bd-6tmuj's 998-CTE chain
+        // on a 2 MiB stack).
+        let names_cte = |name: &QualifiedName| {
+            name.schema.is_none()
+                && with.ctes.iter().any(|cte| cte.name.eq_ignore_ascii_case(&name.name))
+        };
+        let reads_one_cte_over_a_table = || {
+            let SelectCore::Select {
+                from: Some(from), ..
+            } = &select.body.select
+            else {
+                return false;
+            };
+            let TableOrSubquery::Table { name, .. } = &from.source else {
+                return false;
+            };
+            let Some(cte) = with
+                .ctes
+                .iter()
+                .find(|cte| name.schema.is_none() && cte.name.eq_ignore_ascii_case(&name.name))
+            else {
+                return false;
+            };
+            let SelectCore::Select {
+                from: Some(body_from),
+                ..
+            } = &cte.query.body.select
+            else {
+                return false;
+            };
+            matches!(&body_from.source, TableOrSubquery::Table { name: body_name, .. }
+                if !names_cte(body_name))
+                && from.joins.is_empty()
+                && body_from.joins.is_empty()
+                && cte.query.body.compounds.is_empty()
+        };
+        if !reads_one_cte_over_a_table() {
+            return Ok(None);
+        }
+        // CTE definitions and the outer query share SQLite's parameter slots:
+        // number them before a definition moves.
+        let numbered;
+        let select = if select_contains_any_placeholder(select) {
+            numbered = canonicalize_select_placeholders(select)?;
+            &numbered
+        } else {
+            select
+        };
+        if self.privatize_select_ctes_bound_elsewhere(select).is_some() {
+            return Ok(None);
+        }
+        let Some(mut inlined) = inline_not_materialized_ctes(select, true) else {
+            return Ok(None);
+        };
+        if !prune_unreferenced_ctes(&inlined).is_some_and(|with| with.ctes.is_empty()) {
+            return Ok(None);
+        }
+        inlined.with = None;
+        Ok(flatten_simple_from_subquery_select(self, &inlined)
+            .is_some()
+            .then_some(inlined))
+    }
+
+    /// bd-3kwf5: run a WITH SELECT as the flattened derived-table statement
+    /// [`Self::select_with_ctes_as_flattenable_subqueries`] rewrites it to;
+    /// `None` leaves it to the CTE path. Owed mirror rows are paid first, as
+    /// the view flattening does (bd-w4pr1.13.23), for a nested fallback to
+    /// read; strict mode refuses every fallback, so there the mirror stays as it
+    /// is (bd-hv7fc).
+    async fn execute_select_with_ctes_flattened(
+        &self,
+        cx: &Cx,
+        select: &SelectStatement,
+        params: Option<&[SqliteValue]>,
+    ) -> Result<Option<Vec<Row>>> {
+        let Some(inlined) = self.select_with_ctes_as_flattenable_subqueries(select)? else {
+            return Ok(None);
+        };
+        if self.memdb_rows_owed.get() && !*self.reject_mem_fallback_strict.borrow() {
+            boxed_future(|| self.pay_owed_memdb_rows(cx)).await?;
+        }
+        let inlined = Statement::Select(inlined);
+        boxed_future(|| self.execute_statement(&inlined, params))
+            .await
+            .map(Some)
+    }
+
     async fn execute_with_ctes(
         &self,
         select: &SelectStatement,
@@ -119239,7 +119353,7 @@ impl Connection {
         // the now-unreferenced CTE is dropped by `prune_unreferenced_ctes` below,
         // leaving pure inlining. Returns `None` (untouched) for MATERIALIZED,
         // default, and recursive CTEs, so existing behavior is unchanged.
-        let inlined_not_materialized = inline_not_materialized_ctes(select);
+        let inlined_not_materialized = inline_not_materialized_ctes(select, false);
         let select = inlined_not_materialized.as_ref().unwrap_or(select);
 
         // bd-ct8zm: `LIMIT 0` on a WITH SELECT returns zero rows without
@@ -144926,8 +145040,13 @@ fn prune_unreferenced_ctes(select: &SelectStatement) -> Option<fsqlite_ast::With
 ///
 /// Returns `Some(rewritten)` only when at least one reference was inlined;
 /// `MATERIALIZED`, default (no hint), and recursive CTEs take the original path
-/// untouched.
-fn inline_not_materialized_ctes(select: &SelectStatement) -> Option<SelectStatement> {
+/// untouched. `every_single_use` also inlines an unhinted CTE referenced once
+/// whatever its body and the consumer's LIMIT (bd-3kwf5: stock plans every such
+/// CTE as the subquery it names).
+fn inline_not_materialized_ctes(
+    select: &SelectStatement,
+    every_single_use: bool,
+) -> Option<SelectStatement> {
     let with = select.with.as_ref()?;
     if with.recursive {
         return None;
@@ -144944,7 +145063,9 @@ fn inline_not_materialized_ctes(select: &SelectStatement) -> Option<SelectStatem
         // materialize path so non-deterministic `random()` bodies evaluate once.
         let single_use_unhinted = cte.materialized.is_none()
             && select.body.compounds.is_empty()
-            && (!cte.query.body.compounds.is_empty() || select.limit.is_some())
+            && (every_single_use
+                || !cte.query.body.compounds.is_empty()
+                || select.limit.is_some())
             && cte_has_single_non_looping_ref(select, &cte.name);
         if !explicitly_not_materialized && !single_use_unhinted {
             continue;
@@ -147314,13 +147435,13 @@ fn flatten_from_subquery_select(
     }
 
     let SelectCore::Select {
+        distinct: outer_distinct,
         columns: outer_columns,
         from: Some(outer_from),
         where_clause: outer_where,
         group_by,
         having,
         windows,
-        ..
     } = &select.body.select
     else {
         return None;
@@ -147342,14 +147463,43 @@ fn flatten_from_subquery_select(
         return None;
     };
 
-    // MIN/MAX ties retain the first value's type and collation-equivalent text;
-    // even a count-only projection must still validate and evaluate inner ORDER BY.
-    if inner_query.with.is_some()
-        || !inner_query.body.compounds.is_empty()
-        || !inner_query.order_by.is_empty()
-        || inner_query.limit.is_some()
-    {
+    if inner_query.with.is_some() || !inner_query.body.compounds.is_empty() {
         return None;
+    }
+    // bd-3kwf5: stock flattens a subquery's ORDER BY and LIMIT into a plain
+    // outer projection (`flattenSubquery`). An outer aggregate sees the
+    // subquery's order and rows (MIN/MAX ties keep the first value; 9, 16),
+    // and an outer result that calls a function keeps an ordered subquery as
+    // a co-routine, so both keep the subquery. A LIMIT moves only without an
+    // OFFSET (14), an outer LIMIT (13), WHERE (19) or DISTINCT (21); an
+    // unordered one moves under an outer ORDER BY, which then picks the rows,
+    // as in stock. An ORDER BY with a LIMIT keeps the subquery under an outer
+    // ORDER BY (11); one without a LIMIT is moot there and dropped, as stock's
+    // OmitOrderBy does, after it is resolved like any other.
+    let inner_limit = inner_query.limit.as_ref();
+    let inner_ordered = !inner_query.order_by.is_empty();
+    if inner_ordered || inner_limit.is_some() {
+        let outer_is_plain = outer_columns.iter().all(|column| match column {
+            ResultColumn::Expr { expr, .. } => {
+                !expr_contains_function_call(expr) && !expr_has_any_subquery(expr)
+            }
+            ResultColumn::Star | ResultColumn::TableStar(_) => true,
+        });
+        // An outer DISTINCT also keeps the subquery: which duplicate's sort
+        // key survives is not modelled here.
+        if !outer_is_plain || *outer_distinct != Distinctness::All {
+            return None;
+        }
+        if let Some(limit) = inner_limit
+            && (limit.offset.is_some()
+                || select.limit.is_some()
+                || outer_where.is_some()
+                || (inner_ordered && !select.order_by.is_empty())
+                || expr_has_any_subquery(&limit.limit)
+                || expr_contains_anonymous_placeholder(&limit.limit))
+        {
+            return None;
+        }
     }
 
     let SelectCore::Select {
@@ -147482,6 +147632,23 @@ fn flatten_from_subquery_select(
     {
         return None;
     }
+    // bd-3kwf5: the subquery's ORDER BY, resolved in its own scope, orders
+    // the flattened statement unless an outer ORDER BY makes it moot.
+    let inherited_order_by = if inner_ordered {
+        let terms = inner_order_by_in_source_scope(conn, inner_query, inner_columns)?;
+        if !select.order_by.is_empty() {
+            None
+        } else if terms
+            .iter()
+            .any(|term| order_by_term_captured_by_result_alias(&term.expr, &flattened_columns))
+        {
+            return None;
+        } else {
+            Some(terms)
+        }
+    } else {
+        None
+    };
 
     let mut flattened = select.clone();
     if let SelectCore::Select {
@@ -147495,8 +147662,107 @@ fn flatten_from_subquery_select(
         *from = Some(inner_from.clone());
         *where_clause = combine_where_clauses(inner_where, flattened_where);
     }
-    flattened.order_by = flattened_order_by;
+    flattened.order_by = inherited_order_by.unwrap_or(flattened_order_by);
+    if inner_limit.is_some() {
+        flattened.limit.clone_from(&inner_query.limit);
+    }
     Some(flattened)
+}
+
+/// bd-3kwf5: a flattened subquery's ORDER BY in its source's scope, as stock
+/// resolves it inside the subquery: a bare name (under COLLATE) that is one of
+/// its `AS` names, or a column number (also as `+N`), is that result column's
+/// expression; any other name is a source column, else one of its aliases.
+/// `None` keeps the subquery: a name neither resolves, a number out of range
+/// or beside a `*`, a term that would read as a column number once moved, or
+/// a window function, aggregate, subquery or anonymous placeholder.
+fn inner_order_by_in_source_scope(
+    conn: &Connection,
+    inner_query: &SelectStatement,
+    inner_columns: &[ResultColumn],
+) -> Option<Vec<OrderingTerm>> {
+    let source_columns = conn.select_from_column_names(inner_query)?;
+    let numbered_column = |number: i64| -> Option<Expr> {
+        let index = usize::try_from(number).ok()?.checked_sub(1)?;
+        if inner_columns
+            .iter()
+            .any(|column| !matches!(column, ResultColumn::Expr { .. }))
+        {
+            return None;
+        }
+        match inner_columns.get(index)? {
+            ResultColumn::Expr { expr, .. } => Some(expr.clone()),
+            ResultColumn::Star | ResultColumn::TableStar(_) => None,
+        }
+    };
+    let column_number = |expr: &Expr| match expr {
+        Expr::Literal(Literal::Integer(number), _) => Some(*number),
+        Expr::UnaryOp {
+            op: UnaryOp::Plus,
+            expr: operand,
+            ..
+        } => match **operand {
+            Expr::Literal(Literal::Integer(number), _) => Some(number),
+            _ => None,
+        },
+        _ => None,
+    };
+    inner_query
+        .order_by
+        .iter()
+        .map(|term| {
+            if expr_has_window_function(&term.expr)
+                || expr_has_aggregate(&term.expr)
+                || expr_has_any_subquery(&term.expr)
+                || expr_contains_anonymous_placeholder(&term.expr)
+            {
+                return None;
+            }
+            let mut expr = term.expr.clone();
+            let mut leaf = &mut expr;
+            while let Expr::Collate { expr: inner, .. } = leaf {
+                leaf = inner;
+            }
+            let replacement = if let Expr::Column(column, _) = &*leaf
+                && column.table.is_none()
+            {
+                result_alias_expr(inner_columns, &column.column).cloned()
+            } else if let Some(number) = column_number(&*leaf) {
+                Some(numbered_column(number)?)
+            } else {
+                None
+            };
+            if let Some(result) = replacement {
+                *leaf = result;
+            } else {
+                substitute_result_aliases_in_expr(leaf, inner_columns, &source_columns);
+            }
+            let mut resolved = true;
+            for_each_column_ref_in_expr(&expr, &mut |column| {
+                if column.table.is_none()
+                    && !source_columns.contains(&column.column.to_ascii_lowercase())
+                {
+                    resolved = false;
+                }
+            });
+            let moved = strip_collate_wrappers(&expr);
+            let reads_as_number = column_number(moved).is_some()
+                || matches!(moved, Expr::Literal(Literal::Float(_), _))
+                || matches!(
+                    moved,
+                    Expr::UnaryOp {
+                        op: UnaryOp::Negate | UnaryOp::Plus,
+                        expr: operand,
+                        ..
+                    } if matches!(**operand, Expr::Literal(..))
+                );
+            (resolved && !reads_as_number).then(|| OrderingTerm {
+                expr,
+                direction: term.direction,
+                nulls: term.nulls,
+            })
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Default)]

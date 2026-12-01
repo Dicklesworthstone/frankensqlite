@@ -81,8 +81,11 @@ fn real_mid_scan_cancellation_preserves_diagnostic_provenance() -> TestResult {
                                     assert!(relay.cancel_local(CancelReason::UserInterrupt));
                                 }),
                             });
+                            // bd-3kwf5: a plain single-use CTE now flattens and
+                            // compiles, as stock plans it; MATERIALIZED keeps
+                            // this statement on the materializing fallback.
                             let sql = if fallback {
-                                "WITH c AS (SELECT id FROM cancel_rows) SELECT cancel_during_scan(id) FROM c ORDER BY id"
+                                "WITH c AS MATERIALIZED (SELECT id FROM cancel_rows) SELECT cancel_during_scan(id) FROM c ORDER BY id"
                             } else {
                                 "SELECT cancel_during_scan(id) FROM cancel_rows ORDER BY id"
                             };

@@ -89,6 +89,8 @@ fn projection_cte_public_reads_are_correct_and_never_hydrate_unrelated_rows() {
                 conn.close_without_checkpoint().await.unwrap();
             }
         }
+        let single_use_sql = "WITH c AS (SELECT id FROM a) SELECT id FROM c";
+        let single_use_expected = stock_rows(&stock, single_use_sql);
         drop(stock);
         let conn = Connection::open_existing_schema_only(path.to_string_lossy().into_owned()).await.unwrap();
         let sql = "WITH c(key,val) AS (SELECT id,v FROM a WHERE v>=?2) SELECT ?1,p.key,p.val FROM c p WHERE p.key=?3";
@@ -102,12 +104,27 @@ fn projection_cte_public_reads_are_correct_and_never_hydrate_unrelated_rows() {
             assert_eq!(rows[0].values(), expected.as_slice());
         }
         assert_eq!(conn.memdb_row_hydration_count(), 0, "numbered parameter read");
-        // The new lane does not alter strict materialization refusal.
+        // The new lane does not alter strict materialization refusal where a CTE
+        // materializes (a recursive one). bd-3kwf5: a non-recursive CTE read
+        // once is the subquery stock plans it as, so strict mode now compiles
+        // it (it was this refusal's statement), with stock's rows and no
+        // hydration.
         conn.set_reject_mem_fallback(true);
         conn.set_strict_mem_fallback_rejection(true);
-        let error = conn.query("WITH c AS (SELECT id FROM a) SELECT id FROM c").await.unwrap_err();
+        let error = conn
+            .query("WITH RECURSIVE c(id) AS (SELECT 'k000' UNION ALL SELECT id FROM c WHERE 0) SELECT id FROM c")
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("with_clause_materialization"), "{error}");
-        assert_eq!(conn.memdb_row_hydration_count(), 0, "strict refusal");
+        let single_use: Vec<_> = conn
+            .query(single_use_sql)
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.values().to_vec())
+            .collect();
+        assert_eq!(single_use, single_use_expected, "strict single-use CTE: {single_use_sql}");
+        assert_eq!(conn.memdb_row_hydration_count(), 0, "strict refusal and strict single-use CTE");
         conn.set_strict_mem_fallback_rejection(false);
         conn.set_reject_mem_fallback(false);
         conn.close_without_checkpoint().await.unwrap();
