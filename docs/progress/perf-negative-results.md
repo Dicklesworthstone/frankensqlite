@@ -94,6 +94,58 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-01 - REJECTED as posted (bd-emim5 lever W, not landed): its retry lines pass, but its gain line on F/C fails. W re-runs a pristine BEGIN CONCURRENT transaction's first call after a BusySnapshot refusal instead of failing the transaction. Bulk on one shared table, 2 writers: 0 retries over 9 rounds (P 3 per 3 rounds). One-row shared, 2 writers: 37-49 -> 0. Every Ir row is inside +0.5%, stock SQLite 3.54.1 live. The posted gain line, median F/C at least +0.05 on bulk shared 2w, measured +0.006 (0.243 -> 0.249), and time cells are VOID (judge A/A fails, bd-j0jc0/bd-gvews), so this line cannot pass while that policy holds. Prediction missed on one-row 4/8 writers (single-writer lane r27)
+
+- Target: shared-table writers' first-committer-wins retries (mt-mvcc-bench, one table, bulk and one-row, 2/4/8
+  writers): a writer whose first INSERT waits on a peer's page lock gets BusySnapshot when the peer commits. The
+  application then rolls back, begins again and retries the whole transaction.
+- Change (scratch only; coordinator scratchpad s27/w/lever_w_code.diff, sha 59b906c4fef1, on step 2): inside
+  bd-q4o7z's txn_replay. A first call is restartable when the transaction is explicit BEGIN CONCURRENT and nothing
+  has run in it yet: no earlier statement read or wrote anything. The call is not EXECUTE BATCH, BEGIN or COMMIT, and
+  it calls no application function and writes no virtual table. If such a call is refused with BusySnapshot inside
+  busy_timeout, W rolls back, restores the change counters, runs BEGIN CONCURRENT and re-runs the call on a fresh
+  snapshot. It repeats while the transaction stays pristine, with the BEGIN busy-retry hand-off between attempts. No
+  new lock and no new wait. Concurrent mode stays on, and SSI/FCW are unchanged for any transaction that has read or
+  written.
+- Keeper (coordinator scratchpad s27/keepers/bd_emim5_w_pristine_first_write.rs, 7 tests, file-backed). The 3
+  positives are RED on step 2 (BusySnapshot on page 2) and green with W. The 4 negatives stay BusySnapshot on both:
+  a SELECT before the first write, an earlier write, an application function in the first INSERT (its side-effect
+  count stays 1), and a real write skew where exactly one transaction aborts. Mutant (restart without the pristine
+  check): the read-first and earlier-write negatives go RED. clippy -p fsqlite-core --all-targets -D warnings: clean.
+  W's full gate NOT run.
+- Prediction and kill lines on bd-emim5 (2026-11-29 14:35Z, amended 2026-12-01 ~01:58Z), before any code.
+- Result, exact Ir (callgrind, arms in one rch job on hz2, fsqlite P f619d6dd4b9d2c5f / L 431dac277094903e,
+  P1 L1 Q P2 L2 P3 L3, median pairwise L/P, stock 3.54.1 live): FULL 0.9954 (x8.40 -> x8.38), NORMAL 1.0006, txn10
+  1.0032 over 7 pairs (0.9973-1.0056; A/A 0.9996 1.0038 1.0003; predicted +0.2%, a miss inside the +0.5% line), point
+  1.0030, bulk 1.0009. All pass.
+- Retries (fsqlite_retried per invocation; committed all, failed 0 everywhere; mt-mvcc-bench P a88a536a1a34d2d1 /
+  L c0aea2b7975bd738, `--threads=2,4,8 --iters=3 --rows-per-thread=1000 --synchronous=normal`, 3 invocations per
+  arm):
+  - Bulk, one table: 2w P 3,3,3 -> L 0,0,0, with attempted == committed == 6000 and 3 engine restarts per
+    invocation. 4w 19-20 -> 1-3. 8w 88-92 -> 19-34.
+  - One-row, one table: 2w 37-49 -> 0. 4w 367-495 -> 201-328 over 10 interleaved invocations (predicted 90 or fewer:
+    MISS). 8w 1665-1923 -> 1064-1326 over 10 (predicted 370 or fewer: MISS).
+  - Separate tables: unchanged.
+- Why one-row misses its prediction: restarts are eager. At 8 writers an invocation makes 1848-2668 restart
+  attempts, and only 658-984 of them continue. The others are refused again, so the call restarts once more or the
+  transaction ends in today's whole-transaction retry.
+- Time (VOID as a verdict): bulk shared 2w F/C P 0.243 -> L 0.249. The safeguard check ran because one-row shared
+  showed a time LOSE above 3.5% in 3 invocations (4w 0.218 -> 0.185, 8w 0.267 -> 0.244).
+  - perf stat, whole process, both arms: task-clock +1.7% / +1.8% (4w / 8w), user instructions +3% / +1.9%.
+  - strace -c: W sleeps less (4w 1,485 clock_nanosleep calls and 6.8 s, against 2,327 and 8.6 s) and makes more
+    futex calls at 8w.
+  - 10 interleaved pairs per writer count did not replicate the LOSE: 4w median L/P 0.998 (pairwise median 0.978),
+    8w 1.047.
+- Harness note: every mt-mvcc-bench invocation on both arms exits rc 1 "benchmark evidence is non-comparable or
+  invalid". By design the report is non_citable (bd-uh1fv's requirements) and measurement_evidence_valid=false.
+  The counts here come from the claim lines, whose new `fsqlite_retry=` token broke the probe's own regex.
+- Retry condition: (a) a judge whose A/A passes shows bulk shared 2w F/C rising by at least 0.05. My own prediction
+  already put the gain at +0.012 to +0.036 once the bench's bulk retry became `immediate` (6fdf4d990), which is below
+  the line; or (b) the owner rules that W is judged on retries plus Ir, as step 2 was, with new lines posted on
+  bd-emim5 before a fresh measurement on rebuilt arms; or (c) a W v2 bounds the restarts so that one-row shared keeps
+  failed restarts below continued ones, re-predicted first. The code and keeper stay in scratch; re-apply them on main
+  and run the full gate. Tests that assert a first-write BusySnapshot will need named expectation changes.
+
 ## 2026-12-01 - KEPT (landed as 802e963d1; bd-emim5 (b) step 2): WIN on retries only. Two in-process writers growing the file no longer retry a whole transaction (separate-table bulk at 2 / 4 / 8 writers: 3 / 10-12 / 49-54 retries -> 0), inside every Ir kill line by exact instruction counts after a footprint fix, stock SQLite 3.54.1 live. Concurrent throughput is NOT a win: against the correctly configured stock arm (fa19ef5cc) fsqlite still loses every 2/4/8-writer cell (bulk separate tables 0.34 / 0.53 / 0.62x stock; bulk one table and one-row cells unchanged by the step). Time cells VOID (judge A/A fails, bd-j0jc0/bd-gvews). A concurrent growth commit renumbers its fresh pages past a peer's committed growth at the flusher instead of retrying (single-writer lane r22-r27)
 
 - Target: the separate-table BULK cells (mt-mvcc-bench --separate-tables --threads=N --iters=3
