@@ -715,7 +715,7 @@ mod tests {
                         );
                         // A failed frame check never publishes bad page bytes;
                         // restoring the same pinned frame makes it readable.
-                        overwrite_at(&wal, offset, &bytes[offset..offset + 1]);
+                        overwrite_at(&wal, offset, &bytes[offset..=offset]);
                         assert_eq!(
                             reader.read_page(page_no, &mut buf).unwrap(),
                             expected.as_slice()
@@ -744,7 +744,7 @@ mod tests {
                 reader.read_page(page_two, &mut buf),
                 Err(FrankenError::WalCorrupt { .. })
             ));
-            overwrite_at(&wal, offset, &bytes[offset..offset + 1]);
+            overwrite_at(&wal, offset, &bytes[offset..=offset]);
             assert_eq!(reader.read_page(page_two, &mut buf).unwrap(), &[20; WAL_PAGE_SIZE]);
         }
     }
