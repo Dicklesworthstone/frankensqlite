@@ -223,11 +223,106 @@ struct WorkerStats {
     retries: u64,
     aborts: u64,
     error: Option<String>,
+    /// When the worker finished its last batch, before its connection closed
+    /// (bd-jlznj): the end of the timed window.
+    workload_finished: Option<Instant>,
+}
+
+/// The two rendezvous of a parallel run (bd-jlznj): every worker opens and
+/// configures its connection before `configured`, and the timed window opens
+/// at `start`. The coordinating thread takes part in both.
+struct WorkerBarriers {
+    configured: Barrier,
+    start: Barrier,
+}
+
+impl WorkerBarriers {
+    fn new(worker_count: u16) -> Self {
+        let parties = usize::from(worker_count) + 1;
+        Self {
+            configured: Barrier::new(parties),
+            start: Barrier::new(parties),
+        }
+    }
+
+    /// A worker that failed to open or configure still releases both
+    /// rendezvous, so the run reports its error instead of hanging.
+    fn pass_both(&self) {
+        self.configured.wait();
+        self.start.wait();
+    }
+}
+
+/// The timed window of a parallel run (bd-jlznj): from `started` (the start
+/// rendezvous) to the last worker's finish stamp. A worker without a stamp
+/// (open or configuration failed, or it panicked) ends the window at `joined`.
+pub(crate) fn workload_window(
+    finished: impl IntoIterator<Item = Option<Instant>>,
+    started: Instant,
+    joined: Instant,
+) -> Duration {
+    finished
+        .into_iter()
+        .map(|stamp| stamp.unwrap_or(joined))
+        .max()
+        .unwrap_or(joined)
+        .saturating_duration_since(started)
+}
+
+/// A probe for which connection runs each worker's batches (bd-jlznj): setup
+/// creates a TEMP table, which only the connection that created it can see,
+/// and every worker inserts one row into it.
+#[cfg(test)]
+pub(crate) fn connection_local_probe_oplog(worker_count: u16) -> OpLog {
+    use crate::oplog::{ConcurrencyModel, OpLogHeader, RngSpec};
+
+    let mut records = vec![OpRecord {
+        op_id: 0,
+        worker: 0,
+        kind: OpKind::Sql {
+            statement: "CREATE TEMP TABLE setup_local(id INTEGER PRIMARY KEY);".to_owned(),
+        },
+        expected: None,
+    }];
+    for worker in 0..worker_count {
+        for kind in [
+            OpKind::Begin,
+            OpKind::Sql {
+                statement: format!("INSERT INTO setup_local(id) VALUES ({worker});"),
+            },
+            OpKind::Commit,
+        ] {
+            let op_id = u64::try_from(records.len()).unwrap_or(u64::MAX);
+            records.push(OpRecord {
+                op_id,
+                worker,
+                kind,
+                expected: None,
+            });
+        }
+    }
+    OpLog {
+        header: OpLogHeader {
+            fixture_id: "connection-local-probe".to_owned(),
+            seed: 1,
+            rng: RngSpec::default(),
+            concurrency: ConcurrencyModel {
+                worker_count,
+                transaction_size: 1,
+                commit_order_policy: "free".to_owned(),
+            },
+            preset: None,
+        },
+        records,
+    }
 }
 
 /// Run an OpLog against C SQLite with concurrent worker threads.
 ///
-/// - Uses one rusqlite `Connection` per worker (opened inside the worker thread).
+/// - Uses one rusqlite `Connection` per worker (opened inside the worker thread);
+///   with one worker, the setup connection runs the workload.
+/// - Times only the workload: opening, configuring and closing connections
+///   fall outside `wall_time_ns`, as in the FrankenSQLite executor (bd-jlznj).
 /// - Retries whole transaction batches on `SQLITE_BUSY` / `SQLITE_LOCKED`.
 ///
 /// # Errors
@@ -259,14 +354,16 @@ pub fn run_oplog_sqlite(
         .take_while(|r| matches!(&r.kind, OpKind::Sql { .. }))
         .count();
 
-    // Run setup SQL on a single connection first.
-    if setup_len > 0 {
-        let setup_conn = Connection::open(db_path)?;
-        apply_pragmas(&setup_conn, config)?;
-        for rec in &oplog.records[..setup_len] {
-            if let OpKind::Sql { statement } = &rec.kind {
-                setup_conn.execute_batch(statement)?;
-            }
+    // Run setup SQL on a single connection first (bd-jlznj). As in the
+    // FrankenSQLite executor, it stays open until every worker has finished:
+    // closing the last connection deletes the `-wal`, and the first worker
+    // COMMIT would then re-create it inside the timed window. With one worker,
+    // it also runs the workload, as FrankenSQLite's one-worker path does.
+    let mut setup_conn = Connection::open(db_path)?;
+    apply_pragmas(&setup_conn, config)?;
+    for rec in &oplog.records[..setup_len] {
+        if let OpKind::Sql { statement } = &rec.kind {
+            setup_conn.execute_batch(statement)?;
         }
     }
 
@@ -286,40 +383,60 @@ pub fn run_oplog_sqlite(
         per_worker[idx].push(rec.clone());
     }
 
-    let barrier = Barrier::new(usize::from(worker_count));
-    // bd-5p6y2: one writer mutex per run when the application serializes its
-    // writers.
-    let writer_mutex = Mutex::new(());
-    let writer_lock = (config.writer_lock == SqliteWriterLock::AppMutex).then_some(&writer_mutex);
-    let started = Instant::now();
-
-    let worker_stats: Vec<WorkerStats> = std::thread::scope(|s| {
-        let mut joins = Vec::with_capacity(usize::from(worker_count));
-        for w in 0..worker_count {
-            let records = per_worker[usize::from(w)].clone();
-            let cfg = config.clone();
-            let db = db_path.to_path_buf();
-            let barrier_ref = &barrier;
-            joins.push(
-                s.spawn(move || run_worker(&db, w, &records, barrier_ref, writer_lock, &cfg)),
-            );
-        }
-
-        joins
-            .into_iter()
-            .map(|j| {
-                j.join().unwrap_or_else(|_| WorkerStats {
-                    ops_ok: 0,
-                    ops_err: 0,
-                    retries: 0,
-                    aborts: 0,
-                    error: Some("worker thread panicked".to_owned()),
+    // bd-jlznj: the timed window opens once every worker's connection is open
+    // and configured, and closes when the last worker finishes its last batch,
+    // before any connection closes (the last close checkpoints the WAL). The
+    // FrankenSQLite executor times the same span.
+    let (worker_stats, wall) = if worker_count == 1 {
+        let started = Instant::now();
+        let stats = replay_worker_batches_serially(&mut setup_conn, &per_worker[0], config);
+        (vec![stats], started.elapsed())
+    } else {
+        // bd-5p6y2: one writer mutex per run when the application serializes
+        // its writers.
+        let writer_mutex = Mutex::new(());
+        let writer_lock =
+            (config.writer_lock == SqliteWriterLock::AppMutex).then_some(&writer_mutex);
+        let barriers = WorkerBarriers::new(worker_count);
+        let (worker_stats, started, joined) = std::thread::scope(|s| {
+            let mut joins = Vec::with_capacity(usize::from(worker_count));
+            for w in 0..worker_count {
+                let records = per_worker[usize::from(w)].clone();
+                let cfg = config.clone();
+                let db = db_path.to_path_buf();
+                let barriers_ref = &barriers;
+                joins.push(
+                    s.spawn(move || run_worker(&db, w, &records, barriers_ref, writer_lock, &cfg)),
+                );
+            }
+            barriers.configured.wait();
+            let started = Instant::now();
+            barriers.start.wait();
+            let stats: Vec<WorkerStats> = joins
+                .into_iter()
+                .map(|j| {
+                    j.join().unwrap_or_else(|_| WorkerStats {
+                        ops_ok: 0,
+                        ops_err: 0,
+                        retries: 0,
+                        aborts: 0,
+                        error: Some("worker thread panicked".to_owned()),
+                        workload_finished: None,
+                    })
                 })
-            })
-            .collect()
-    });
+                .collect();
+            (stats, started, Instant::now())
+        });
+        let wall = workload_window(
+            worker_stats.iter().map(|stats| stats.workload_finished),
+            started,
+            joined,
+        );
+        (worker_stats, wall)
+    };
+    // The last close checkpoints the WAL, after the timed window.
+    drop(setup_conn);
 
-    let wall = started.elapsed();
     let wall_ms = duration_to_u64_ms(wall);
     let wall_secs = wall.as_secs_f64();
 
@@ -420,6 +537,7 @@ fn run_oplog_sqlite_in_memory(
         retries: 0,
         aborts: 0,
         error: None,
+        workload_finished: None,
     };
 
     for records in &per_worker {
@@ -499,7 +617,7 @@ fn run_worker(
     db_path: &Path,
     worker_id: u16,
     records: &[OpRecord],
-    barrier: &Barrier,
+    barriers: &WorkerBarriers,
     writer_lock: Option<&Mutex<()>>,
     config: &SqliteExecConfig,
 ) -> WorkerStats {
@@ -509,27 +627,28 @@ fn run_worker(
         retries: 0,
         aborts: 0,
         error: None,
+        workload_finished: None,
     };
 
     let mut conn = match Connection::open(db_path) {
         Ok(c) => c,
         Err(e) => {
             stats.error = Some(format!("worker {worker_id} open failed: {e}"));
-            barrier.wait();
+            barriers.pass_both();
             return stats;
         }
     };
 
     if let Err(e) = apply_pragmas(&conn, config) {
         stats.error = Some(format!("worker {worker_id} pragmas failed: {e}"));
-        barrier.wait();
+        barriers.pass_both();
         return stats;
     }
 
     let batches = split_into_batches(records);
 
-    // Try to align thread start to increase contention realism.
-    barrier.wait();
+    // Every worker starts at once, which also aligns them for contention.
+    barriers.pass_both();
 
     for batch in batches {
         if stats.error.is_some() {
@@ -574,6 +693,8 @@ fn run_worker(
         }
     }
 
+    // Stamped before `conn` drops: its close is outside the timed window.
+    stats.workload_finished = Some(Instant::now());
     stats
 }
 
@@ -588,6 +709,7 @@ fn replay_worker_batches_serially(
         retries: 0,
         aborts: 0,
         error: None,
+        workload_finished: None,
     };
 
     for batch in split_into_batches(records) {
@@ -1335,6 +1457,62 @@ mod tests {
         let report = run_oplog_sqlite(&db_path, &oplog, &SqliteExecConfig::default()).unwrap();
         assert!(report.error.is_none(), "error={:?}", report.error);
         assert_eq!(report.ops_total, 1);
+    }
+
+    /// bd-jlznj: with one worker the stock arm runs the workload on the
+    /// connection that ran the setup, as FrankenSQLite's one-worker path does,
+    /// so no worker open sits on either side of the comparison. Negative case:
+    /// with two workers each opens its own connection, which cannot see the
+    /// setup connection's TEMP table.
+    #[test]
+    fn one_worker_runs_its_batches_on_the_setup_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = run_oplog_sqlite(
+            &dir.path().join("one_worker.db"),
+            &connection_local_probe_oplog(1),
+            &SqliteExecConfig::default(),
+        )
+        .unwrap();
+        assert!(one.error.is_none(), "error={:?}", one.error);
+        assert_eq!(one.ops_total, 1);
+
+        let two = run_oplog_sqlite(
+            &dir.path().join("two_workers.db"),
+            &connection_local_probe_oplog(2),
+            &SqliteExecConfig::default(),
+        )
+        .unwrap();
+        assert!(
+            two.error
+                .as_deref()
+                .is_some_and(|error| error.contains("setup_local")),
+            "worker connections must not see the setup connection's TEMP table: {:?}",
+            two.error
+        );
+    }
+
+    /// bd-jlznj: the parallel timed window ends at the last worker's finish
+    /// stamp, not at the join (which follows every connection close). Negative
+    /// case: a window that ran to the join would read 50 ms here.
+    #[test]
+    fn workload_window_ends_at_the_last_finish_stamp() {
+        let started = Instant::now();
+        let first = started + Duration::from_millis(3);
+        let last = started + Duration::from_millis(7);
+        let joined = started + Duration::from_millis(50);
+        assert_eq!(
+            workload_window([Some(first), Some(last)], started, joined),
+            Duration::from_millis(7)
+        );
+        assert_eq!(
+            workload_window([Some(first), None], started, joined),
+            Duration::from_millis(50),
+            "a worker without a stamp ends the window at the join"
+        );
+        assert_eq!(
+            workload_window(std::iter::empty(), started, joined),
+            Duration::from_millis(50)
+        );
     }
 
     #[test]

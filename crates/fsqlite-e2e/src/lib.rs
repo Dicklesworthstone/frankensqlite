@@ -282,6 +282,9 @@ impl HarnessSettings {
             pragmas: self.to_instrumented_retry_pragmas(),
             concurrent_mode: self.concurrent_mode,
             max_busy_retries: defaults.max_busy_retries,
+            // bd-tnw10: the instrumented harness keeps the legacy schedule, as
+            // its stock side keeps `LEGACY_INSTRUMENTED`.
+            retry_schedule: fsqlite_executor::FsqliteRetrySchedule::Legacy,
             busy_backoff: defaults.busy_backoff,
             busy_backoff_max: defaults.busy_backoff_max,
             collect_hot_path_profile: defaults.collect_hot_path_profile,

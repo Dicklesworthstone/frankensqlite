@@ -126,9 +126,26 @@ already waited for the winner's commit; one-row mode keeps the 1-29 ms
 schedule, where retrying at once cost throughput at 8 writers on one shared
 table. The bulk schedule before 2026-11-29 slept 1-5 ms after every conflict,
 with a jitter fixed per thread id (thread 0 always slept 4 ms).
-`bench_concurrent_writers` still backs off 0.1-1.1 ms after a FrankenSQLite
-conflict; its rows are smoke only. (Report schema v9, bd-ztu7j, changed only
-the other sections: their per-sample setup left the timed window.)
+comprehensive-bench's `bench_concurrent_writers` runs the same bulk shape and
+retries at once too since bd-tnw10 (report schema v10); before, it backed off
+0.1-1.1 ms after every FrankenSQLite conflict. Its rows are smoke only. (Report
+schema v9, bd-ztu7j, changed only the other sections: their per-sample setup
+left the timed window.)
+
+**realdb-e2e follows the same rules (bd-jlznj, bd-tnw10).** Both of its
+executors time only the workload: the window opens once every worker
+connection is open and configured, and closes at the last worker's last batch,
+before any connection closes. Each arm's setup connection stays open until its
+workers finish, and with one worker it runs the workload itself. Before
+2026-12-01 the stock arm's window also held its worker opens, PRAGMAs and the
+last close's WAL checkpoint (20-30 ms per run, against a stock workload of
+0.1-2 ms), while FrankenSQLite's c1 path held none of that: FrankenSQLite read
+1.5-40x stock at c1, and reads 0.09-0.19x since. The FrankenSQLite arm's wait before re-running a batch that failed
+with a busy error is `--fsqlite-retry` (`legacy` 2, 4, 8 ... 250 ms, `immediate`,
+`exp-50us`), defaulting to the best measured on bd-tnw10, `immediate`; every
+report's notes name it as `fsqlite_retry=<best-default|diagnostic>:<schedule>`.
+The instrumented harness settings (`HarnessSettings`) keep `legacy`, as their
+stock side keeps the instrumented stock discipline.
 
 **Matched durability is an invariant, not a detail.** `synchronous` is a
 *per-connection* pragma — the setup connection's setting does NOT carry to the

@@ -47,7 +47,7 @@ use fsqlite_e2e::fixture_select::{
     PLACEMENT_PROFILE_RECOMMENDED_PINNED, build_benchmark_artifact_manifest,
     load_beads_benchmark_campaign,
 };
-use fsqlite_e2e::fsqlite_executor::{FsqliteExecConfig, run_oplog_fsqlite};
+use fsqlite_e2e::fsqlite_executor::{FsqliteExecConfig, FsqliteRetrySchedule, run_oplog_fsqlite};
 use fsqlite_e2e::golden::{format_mismatch_diagnostic, verify_databases};
 use fsqlite_e2e::methodology::{EnvironmentMeta, MethodologyMeta, compiled_cargo_profile};
 use fsqlite_e2e::oplog::{self, OpLog};
@@ -4759,6 +4759,7 @@ fn cmd_run(argv: &[String]) -> i32 {
     let mut pretty: bool = false;
     let mut output_jsonl: Option<PathBuf> = None;
     let mut stock_writers = SqliteWriterDiscipline::BEST;
+    let mut fsqlite_retry = FsqliteRetrySchedule::BEST;
 
     let mut i = 0;
     while i < argv.len() {
@@ -4781,6 +4782,18 @@ fn cmd_run(argv: &[String]) -> i32 {
                     eprintln!("error: {error}");
                     return 2;
                 }
+            }
+            "--fsqlite-retry" => {
+                i += 1;
+                let parsed = argv
+                    .get(i)
+                    .map(String::as_str)
+                    .and_then(FsqliteRetrySchedule::parse);
+                let Some(schedule) = parsed else {
+                    eprintln!("error: --fsqlite-retry requires legacy, immediate or exp-50us");
+                    return 2;
+                };
+                fsqlite_retry = schedule;
             }
             "--db" => {
                 i += 1;
@@ -4897,6 +4910,7 @@ fn cmd_run(argv: &[String]) -> i32 {
             concurrency: &concurrency,
             repeat,
             mvcc: fsqlite_mvcc,
+            retry_schedule: fsqlite_retry,
             run_mode,
             pretty,
             output_jsonl: output_jsonl.as_deref(),
@@ -5136,6 +5150,7 @@ struct FsqliteRunArgs<'a> {
     concurrency: &'a [u16],
     repeat: usize,
     mvcc: bool,
+    retry_schedule: FsqliteRetrySchedule,
     run_mode: RunModeOptions,
     pretty: bool,
     output_jsonl: Option<&'a Path>,
@@ -5149,6 +5164,7 @@ fn run_fsqlite_engine(args: FsqliteRunArgs<'_>) -> i32 {
         concurrency,
         repeat,
         mvcc,
+        retry_schedule,
         run_mode,
         pretty,
         output_jsonl,
@@ -5171,10 +5187,19 @@ fn run_fsqlite_engine(args: FsqliteRunArgs<'_>) -> i32 {
 
     let config = FsqliteExecConfig {
         concurrent_mode: mvcc,
+        retry_schedule,
         run_integrity_check: run_mode.run_integrity_check,
         collect_hot_path_profile: run_mode.hot_path_profile,
         ..FsqliteExecConfig::default()
     };
+    eprintln!("fsqlite_retry={}", retry_schedule.receipt());
+    if retry_schedule != FsqliteRetrySchedule::BEST {
+        eprintln!(
+            "DIAGNOSTIC FSQLITE RETRY: not the best FrankenSQLite retry schedule measured on \
+             bd-tnw10 ({}); ratios from this arm are diagnostics, never a claim against stock",
+            FsqliteRetrySchedule::BEST.receipt()
+        );
+    }
     let environment = run_mode.environment(compiled_cargo_profile());
 
     let mut results: Vec<RunAgg> = Vec::new();
@@ -5416,6 +5441,12 @@ OPTIONS:
                             discipline. The default is the best one measured on
                             bd-5p6y2; any override is a labeled diagnostic, and
                             deferred + none + 0 is the arm used before bd-5p6y2
+    --fsqlite-retry <legacy|immediate|exp-50us>
+                            For fsqlite: the wait before a batch that failed
+                            with a busy error is re-run. The default is the best
+                            one measured on bd-tnw10; any other is a labeled
+                            diagnostic, and legacy (2, 4, 8 ... 250 ms) is the
+                            schedule used before bd-tnw10
     -h, --help              Show this help message
 ";
     let _ = io::stdout().write_all(text.as_bytes());

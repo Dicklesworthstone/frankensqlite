@@ -1255,6 +1255,17 @@ Correction (2026-11-29, bd-5p6y2): the SQLite column came from realdb-e2e's stoc
 - Neither measurement compares the c1 rows like for like. The stock c1 timing includes opening its worker connection inside the timed window, while FrankenSQLite's c1 path runs sequentially without one.
 - Data: the bd-5p6y2 comments and the 2026-11-29 bd-5p6y2 entry in `docs/progress/perf-negative-results.md`.
 
+Correction (2026-12-01, bd-jlznj, bd-tnw10): the 2026-11-29 numbers above still timed different work on the two arms, and FrankenSQLite still slept after a conflict.
+
+- Stock's timed window held its worker opens, PRAGMAs and the last connection close, which checkpoints the WAL: 20-30 ms per run, against a stock workload of 0.1-2 ms. FrankenSQLite's c1 window held none of that, and its c4/c8 window held only its worker opens. Since bd-jlznj both arms time only the workload.
+- FrankenSQLite's arm slept 2, 4, 8 ... 250 ms before re-running a batch after a busy error. Since bd-tnw10 it retries at once, the best of three schedules measured.
+- Re-measured on 2026-12-01 with `realdb-e2e run` (stock SQLite 3.54.1 at the bd-5p6y2 best default, the same stand-in fixtures, thinkstation1, 15 runs per cell). FrankenSQLite MVCC against stock:
+  - `hot_page_contention`: 0.18-0.19x at c1, 0.14x at c4, 0.14x at c8.
+  - `commutative_inserts_disjoint_keys`: 0.09x at c1, 0.14x at c4, 0.66-0.94x at c8.
+  - `mixed_read_write`: 0.17x at c1, 0.18-0.20x at c4, 0.19-0.20x at c8.
+- The 2026-11-29 c1 ratios (FrankenSQLite at 1.5-40x stock) measured that window difference, not the engines. The 2026-03-13 tables below predate both fixes.
+- Data: the bd-jlznj and bd-tnw10 comments and their 2026-12-01 entries in `docs/progress/perf-negative-results.md`.
+
 #### Fixture: `frankensqlite`
 
 | Workload | C | SQLite ops/s | SW ops/s | MVCC ops/s | SW% | MVCC% | SW retries | MVCC retries | Subsystems stressed | High-level signature |

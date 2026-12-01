@@ -83,9 +83,12 @@ pub struct FsqliteExecConfig {
     /// Maximum number of retries for a single transaction batch when
     /// FrankenSQLite returns a BUSY-family transient error.
     pub max_busy_retries: u32,
-    /// Base backoff applied after each busy retry.
+    /// How a worker waits before it re-runs a batch (or a rollback) that
+    /// failed with a BUSY-family error (bd-tnw10).
+    pub retry_schedule: FsqliteRetrySchedule,
+    /// Base backoff of the [`FsqliteRetrySchedule::Legacy`] schedule.
     pub busy_backoff: Duration,
-    /// Maximum backoff cap.
+    /// Backoff cap of the [`FsqliteRetrySchedule::Legacy`] schedule.
     pub busy_backoff_max: Duration,
     /// Run `PRAGMA integrity_check` after the workload completes and populate
     /// [`CorrectnessReport::integrity_check_ok`]. Defaults to `true`.
@@ -100,12 +103,116 @@ impl Default for FsqliteExecConfig {
             pragmas: Vec::new(),
             concurrent_mode: true,
             max_busy_retries: 10_000,
+            retry_schedule: FsqliteRetrySchedule::BEST,
             busy_backoff: Duration::from_millis(1),
             busy_backoff_max: Duration::from_millis(250),
             run_integrity_check: true,
             collect_hot_path_profile: false,
         }
     }
+}
+
+/// How the FrankenSQLite executor waits before it retries (bd-tnw10).
+///
+/// It applies to a transaction batch, or a rollback, that failed with a
+/// BUSY-family error. It is the counterpart of the stock arm's
+/// [`sqlite_executor::SqliteWriterDiscipline`], chosen by measurement in the
+/// same way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FsqliteRetrySchedule {
+    /// The schedule before bd-tnw10: `busy_backoff << attempt`, capped at
+    /// `busy_backoff_max` (2, 4, 8 ... 250 ms with the defaults).
+    Legacy,
+    /// No sleep: the next attempt starts at once. A page conflict already
+    /// parks the loser on the page lock until the holder commits (bounded by
+    /// busy_timeout), and a first-committer-wins refusal at COMMIT comes after
+    /// the winner committed, so there is nothing left to wait for.
+    Immediate,
+    /// 50 us ceiling doubling per attempt up to 25 ms, with equal jitter: each
+    /// wait is drawn from [ceiling / 2, ceiling] by a hash of (worker,
+    /// attempt).
+    Exp50us,
+}
+
+/// First ceiling of [`FsqliteRetrySchedule::Exp50us`].
+const FSQLITE_EXP_RETRY_BASE_US: u64 = 50;
+/// Largest ceiling of [`FsqliteRetrySchedule::Exp50us`].
+const FSQLITE_EXP_RETRY_CAP_US: u64 = 25_000;
+
+impl FsqliteRetrySchedule {
+    pub const ALL: [Self; 3] = [Self::Legacy, Self::Immediate, Self::Exp50us];
+
+    /// The best schedule measured on bd-tnw10: `immediate`. realdb-e2e
+    /// hot_page_contention, commutative_inserts_disjoint_keys and
+    /// mixed_read_write, c1/c4/c8, three fixtures, 15 runs per cell
+    /// (thinkstation1): it had the best median in 15 of the 18 c4/c8 cells,
+    /// and no schedule beat it outside the run ranges in any cell. At c8 it ran
+    /// 36k ops/s on hot_page_contention and 64-67k on mixed_read_write, against
+    /// 3.1k and 1.5k for `legacy`, whose 2-250 ms sleeps followed conflicts
+    /// that were already over. `exp-50us` was below it in every
+    /// hot_page_contention and mixed_read_write c4/c8 cell.
+    pub const BEST: Self = Self::Immediate;
+
+    /// The CLI and receipt spelling.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Immediate => "immediate",
+            Self::Exp50us => "exp-50us",
+        }
+    }
+
+    /// Parse a CLI spelling (`legacy`, `immediate` or `exp-50us`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let raw = raw.trim().to_ascii_lowercase();
+        Self::ALL
+            .into_iter()
+            .find(|schedule| schedule.label() == raw)
+    }
+
+    /// `best-default` or `diagnostic`, for run receipts.
+    #[must_use]
+    pub fn role(self) -> &'static str {
+        if self == Self::BEST {
+            "best-default"
+        } else {
+            "diagnostic"
+        }
+    }
+
+    /// `<role>:<schedule>`, e.g. `best-default:immediate`.
+    #[must_use]
+    pub fn receipt(self) -> String {
+        format!("{}:{}", self.role(), self.label())
+    }
+
+    /// The wait before retry number `attempt` (1-based) of worker `worker_id`.
+    fn wait(self, config: &FsqliteExecConfig, worker_id: u16, attempt: u32) -> Duration {
+        match self {
+            Self::Legacy => backoff_duration(config, attempt),
+            Self::Immediate => Duration::ZERO,
+            Self::Exp50us => {
+                let doublings = attempt.saturating_sub(1).min(20);
+                let ceiling_us = FSQLITE_EXP_RETRY_BASE_US
+                    .saturating_mul(1_u64 << doublings)
+                    .min(FSQLITE_EXP_RETRY_CAP_US);
+                let half_us = ceiling_us / 2;
+                let jitter_us =
+                    splitmix64((u64::from(worker_id) << 32) ^ u64::from(attempt)) % (half_us + 1);
+                Duration::from_micros(half_us + jitter_us)
+            }
+        }
+    }
+}
+
+/// SplitMix64's finalizer: a cheap, well-mixed hash for retry jitter.
+const fn splitmix64(seed: u64) -> u64 {
+    let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -134,10 +241,14 @@ struct WorkerStats {
     fallback_decisions: Vec<FallbackDecisionRecord>,
     fallback_capture_truncated: bool,
     error: Option<String>,
+    /// When the worker finished its last batch, before its connection closed
+    /// (bd-jlznj): the end of the timed window.
+    workload_finished: Option<Instant>,
 }
 
 impl WorkerStats {
     fn merge_from(&mut self, other: Self) {
+        self.workload_finished = self.workload_finished.max(other.workload_finished);
         self.ops_ok += other.ops_ok;
         self.ops_err += other.ops_err;
         self.retries += other.retries;
@@ -1092,6 +1203,7 @@ pub fn run_oplog_fsqlite_with_lane_requirement(
         retry_diagnostics,
         conflict_diagnostics,
         concurrent_mode: config.concurrent_mode,
+        retry_schedule: config.retry_schedule,
         integrity_check_ok,
         parallel_workers: run_parallel_workers,
         storage_wiring,
@@ -1354,8 +1466,10 @@ fn replay_parallel(
     let config_barrier = Barrier::new(usize::from(worker_count) + 1);
     let start_barrier = Barrier::new(usize::from(worker_count) + 1);
 
-    let started = Instant::now();
-    let worker_stats: Vec<WorkerStats> = std::thread::scope(|s| {
+    // bd-jlznj: the timed window opens once every worker's connection is open
+    // and configured, and closes when the last worker finishes its last batch,
+    // before any connection closes. The C SQLite executor times the same span.
+    let (worker_stats, started, joined) = std::thread::scope(|s| {
         let mut joins = Vec::with_capacity(usize::from(worker_count));
         for worker_id in 0..worker_count {
             let records = per_worker_owned[usize::from(worker_id)].clone();
@@ -1375,8 +1489,9 @@ fn replay_parallel(
         }
         config_barrier.wait();
         metrics_capture.reset();
+        let started = Instant::now();
         start_barrier.wait();
-        joins
+        let stats: Vec<WorkerStats> = joins
             .into_iter()
             .map(|join| {
                 join.join().unwrap_or_else(|_| WorkerStats {
@@ -1384,9 +1499,14 @@ fn replay_parallel(
                     ..WorkerStats::default()
                 })
             })
-            .collect()
+            .collect();
+        (stats, started, Instant::now())
     });
-    let wall = started.elapsed();
+    let wall = sqlite_executor::workload_window(
+        worker_stats.iter().map(|stats| stats.workload_finished),
+        started,
+        joined,
+    );
 
     let mut total = WorkerStats::default();
     for stats in worker_stats {
@@ -1469,6 +1589,7 @@ fn run_worker_parallel(
 
     conn.reset_fallback_decision_evidence();
     let mut stats = run_records_with_retry(&conn, worker_id, records, config);
+    stats.workload_finished = Some(Instant::now());
     stats.capture_fallback_decisions(conn.fallback_decision_snapshot());
     stats
 }
@@ -1485,6 +1606,7 @@ struct EngineRunReportArgs {
     retry_diagnostics: Option<String>,
     conflict_diagnostics: Option<String>,
     concurrent_mode: bool,
+    retry_schedule: FsqliteRetrySchedule,
     integrity_check_ok: Option<bool>,
     parallel_workers: bool,
     storage_wiring: Option<StorageWiringReport>,
@@ -1504,6 +1626,7 @@ fn build_report(args: EngineRunReportArgs) -> EngineRunReport {
         retry_diagnostics,
         conflict_diagnostics,
         concurrent_mode,
+        retry_schedule,
         integrity_check_ok,
         parallel_workers,
         storage_wiring,
@@ -1545,6 +1668,9 @@ fn build_report(args: EngineRunReportArgs) -> EngineRunReport {
             )
         },
     );
+    // bd-tnw10: the retry schedule's receipt, the counterpart of the stock
+    // arm's `stock_writers=` note.
+    let notes = format!("{notes}; fsqlite_retry={}", retry_schedule.receipt());
     let notes = if let Some(diagnostics) = retry_diagnostics.as_deref() {
         format!("{notes}; {diagnostics}")
     } else {
@@ -1710,6 +1836,7 @@ async fn execute_batch_with_executor(
     records: &[OpRecord],
     batch: BatchRange,
     config: &FsqliteExecConfig,
+    worker_id: u16,
     stats: &mut WorkerStats,
     attempt: &mut u32,
 ) -> Result<BatchOutcome, BatchError> {
@@ -1749,13 +1876,20 @@ async fn execute_batch_with_executor(
                 timing.body_execution = timing
                     .body_execution
                     .saturating_add(duration_to_u64_ns(op_started.elapsed()));
-                rollback_active_batch(executor.conn, config, stats, attempt, &mut timing)
-                    .await
-                    .map_err(|rollback| BatchError::Fatal {
-                        message: format!("{}; rollback failed: {rollback}", err.message()),
-                        phase: BatchPhase::Rollback,
-                        timing,
-                    })?;
+                rollback_active_batch(
+                    executor.conn,
+                    config,
+                    worker_id,
+                    stats,
+                    attempt,
+                    &mut timing,
+                )
+                .await
+                .map_err(|rollback| BatchError::Fatal {
+                    message: format!("{}; rollback failed: {rollback}", err.message()),
+                    phase: BatchPhase::Rollback,
+                    timing,
+                })?;
                 return Err(match err {
                     OpError::Busy(busy) => BatchError::Busy {
                         busy,
@@ -1794,13 +1928,20 @@ async fn execute_batch_with_executor(
             } else {
                 timing.rollback = duration_to_u64_ns(finalize_started.elapsed());
             }
-            rollback_active_batch(executor.conn, config, stats, attempt, &mut timing)
-                .await
-                .map_err(|rollback| BatchError::Fatal {
-                    message: format!("{err}; rollback failed: {rollback}"),
-                    phase: BatchPhase::Rollback,
-                    timing,
-                })?;
+            rollback_active_batch(
+                executor.conn,
+                config,
+                worker_id,
+                stats,
+                attempt,
+                &mut timing,
+            )
+            .await
+            .map_err(|rollback| BatchError::Fatal {
+                message: format!("{err}; rollback failed: {rollback}"),
+                phase: BatchPhase::Rollback,
+                timing,
+            })?;
             let finalize_phase = if batch.commit {
                 BatchPhase::Commit
             } else {
@@ -1849,6 +1990,7 @@ fn run_records_with_retry(
                 records,
                 batch,
                 config,
+                worker_id,
                 &mut stats,
                 &mut attempt,
             )) {
@@ -1896,11 +2038,13 @@ fn run_records_with_retry(
                         break;
                     }
                     attempt += 1;
-                    let backoff = backoff_duration(config, attempt);
+                    let backoff = config.retry_schedule.wait(config, worker_id, attempt);
                     stats.retry_backoff_time_ns = stats
                         .retry_backoff_time_ns
                         .saturating_add(duration_to_u64_ns(backoff));
-                    std::thread::sleep(backoff);
+                    if !backoff.is_zero() {
+                        std::thread::sleep(backoff);
+                    }
                 }
                 Err(BatchError::Fatal {
                     message,
@@ -1932,6 +2076,7 @@ fn run_records_with_retry(
 async fn rollback_active_batch(
     conn: &Connection,
     config: &FsqliteExecConfig,
+    worker_id: u16,
     stats: &mut WorkerStats,
     attempt: &mut u32,
     timing: &mut BatchTiming,
@@ -1950,10 +2095,12 @@ async fn rollback_active_batch(
         match result {
             Ok(()) | Err(FrankenError::NoActiveTransaction) => return Ok(()),
             Err(err) => {
-                let backoff = record_rollback_retry(err, config, stats, attempt)?;
+                let backoff = record_rollback_retry(err, config, worker_id, stats, attempt)?;
                 // This wait remains inside the batch's single runtime entry.
                 // Attribute it to backoff, not engine rollback execution time.
-                asupersync::time::sleep(asupersync::time::wall_now(), backoff).await;
+                if !backoff.is_zero() {
+                    asupersync::time::sleep(asupersync::time::wall_now(), backoff).await;
+                }
             }
         }
     }
@@ -1962,6 +2109,7 @@ async fn rollback_active_batch(
 fn record_rollback_retry(
     err: FrankenError,
     config: &FsqliteExecConfig,
+    worker_id: u16,
     stats: &mut WorkerStats,
     attempt: &mut u32,
 ) -> Result<Duration, String> {
@@ -1980,7 +2128,7 @@ fn record_rollback_retry(
         ));
     }
     *attempt += 1;
-    let backoff = backoff_duration(config, *attempt);
+    let backoff = config.retry_schedule.wait(config, worker_id, *attempt);
     stats.retry_backoff_time_ns = stats
         .retry_backoff_time_ns
         .saturating_add(duration_to_u64_ns(backoff));
@@ -4864,6 +5012,7 @@ mod tests {
                     commit: true,
                 },
                 &FsqliteExecConfig::default(),
+                0,
                 &mut stats,
                 &mut attempt,
             )
@@ -4888,14 +5037,17 @@ mod tests {
 
     #[test]
     fn rollback_retry_shares_batch_budget_and_records_phase() {
+        // The legacy schedule, named here so its 1 ms << attempt waits stay
+        // pinned whatever the default schedule is (bd-tnw10).
         let config = FsqliteExecConfig {
             max_busy_retries: 3,
+            retry_schedule: FsqliteRetrySchedule::Legacy,
             ..FsqliteExecConfig::default()
         };
         let mut stats = WorkerStats::default();
         let mut attempt = 1;
         assert_eq!(
-            record_rollback_retry(FrankenError::Busy, &config, &mut stats, &mut attempt)
+            record_rollback_retry(FrankenError::Busy, &config, 0, &mut stats, &mut attempt)
                 .expect("first cleanup retry"),
             Duration::from_millis(4)
         );
@@ -4903,6 +5055,7 @@ mod tests {
             record_rollback_retry(
                 FrankenError::BusyRecovery,
                 &config,
+                0,
                 &mut stats,
                 &mut attempt
             )
@@ -4910,7 +5063,7 @@ mod tests {
             Duration::from_millis(8)
         );
         let exhausted =
-            record_rollback_retry(FrankenError::Busy, &config, &mut stats, &mut attempt)
+            record_rollback_retry(FrankenError::Busy, &config, 0, &mut stats, &mut attempt)
                 .expect_err("cleanup must not receive a fresh batch budget");
         assert!(exhausted.contains("max_busy_retries=3"));
         assert_eq!(attempt, 3);
@@ -4939,7 +5092,7 @@ mod tests {
             let mut stats = WorkerStats::default();
             let mut attempt = 0;
             let mut timing = BatchTiming::default();
-            rollback_active_batch(&conn, &config, &mut stats, &mut attempt, &mut timing)
+            rollback_active_batch(&conn, &config, 0, &mut stats, &mut attempt, &mut timing)
                 .await
                 .unwrap();
             assert!(!conn.in_transaction());
@@ -4949,7 +5102,7 @@ mod tests {
                 .unwrap();
             assert_eq!(row.get(0), Some(&SqliteValue::Integer(0)));
 
-            rollback_active_batch(&conn, &config, &mut stats, &mut attempt, &mut timing)
+            rollback_active_batch(&conn, &config, 0, &mut stats, &mut attempt, &mut timing)
                 .await
                 .unwrap();
             assert!(!conn.in_transaction());
@@ -4974,6 +5127,7 @@ mod tests {
                 record_rollback_retry(
                     err,
                     &FsqliteExecConfig::default(),
+                    0,
                     &mut stats,
                     &mut attempt,
                 )
@@ -4997,7 +5151,7 @@ mod tests {
             let mut stats = WorkerStats::default();
             let mut attempt = max_busy_retries;
             assert!(
-                record_rollback_retry(FrankenError::Busy, &config, &mut stats, &mut attempt)
+                record_rollback_retry(FrankenError::Busy, &config, 0, &mut stats, &mut attempt)
                     .is_err()
             );
             assert_eq!(attempt, max_busy_retries);
@@ -5159,6 +5313,7 @@ mod tests {
                 "conflict_stats[page_contentions=7,fcw_drifts=0,ssi_aborts=0,fcw_merge_attempts=0,fcw_merge_successes=0] top_hotspots[p2653:7]".to_owned(),
             ),
             concurrent_mode: true,
+            retry_schedule: FsqliteRetrySchedule::Legacy,
             integrity_check_ok: None,
             parallel_workers: true,
             storage_wiring: None,
@@ -5181,6 +5336,97 @@ mod tests {
                 .is_some_and(|notes| notes.contains("conflict_stats[")),
             "expected conflict diagnostics in report notes"
         );
+        let legacy_receipt = format!("fsqlite_retry={}", FsqliteRetrySchedule::Legacy.receipt());
+        assert!(
+            report
+                .correctness
+                .notes
+                .as_deref()
+                .is_some_and(|notes| notes.contains(&legacy_receipt)),
+            "every fsqlite report names its retry schedule (bd-tnw10)"
+        );
+    }
+
+    /// bd-jlznj: with one worker the FrankenSQLite arm runs the workload on
+    /// the connection that ran the setup, as the stock arm does (see
+    /// `sqlite_executor`'s twin). Negative case: with two workers each opens
+    /// its own connection, which cannot see the setup connection's TEMP table.
+    #[test]
+    fn one_worker_runs_its_batches_on_the_setup_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = run_oplog_fsqlite(
+            &dir.path().join("one_worker.db"),
+            &sqlite_executor::connection_local_probe_oplog(1),
+            &FsqliteExecConfig::default(),
+        )
+        .unwrap();
+        assert!(one.error.is_none(), "error={:?}", one.error);
+        assert_eq!(one.ops_total, 1);
+
+        let two = run_oplog_fsqlite(
+            &dir.path().join("two_workers.db"),
+            &sqlite_executor::connection_local_probe_oplog(2),
+            &FsqliteExecConfig::default(),
+        )
+        .unwrap();
+        assert!(
+            two.error
+                .as_deref()
+                .is_some_and(|error| error.contains("setup_local")),
+            "worker connections must not see the setup connection's TEMP table: {:?}",
+            two.error
+        );
+    }
+
+    /// bd-tnw10: each schedule waits as named; only the measured best is the
+    /// default and carries the `best-default` role. Negative cases: an
+    /// `immediate` that slept, or an unknown schedule name that parsed, fails.
+    #[test]
+    fn retry_schedules_wait_as_named_and_only_the_best_is_the_default() {
+        let config = FsqliteExecConfig::default();
+        assert_eq!(config.retry_schedule, FsqliteRetrySchedule::BEST);
+
+        let legacy = FsqliteRetrySchedule::Legacy;
+        assert_eq!(legacy.wait(&config, 3, 1), Duration::from_millis(2));
+        assert_eq!(legacy.wait(&config, 3, 2), Duration::from_millis(4));
+        assert_eq!(legacy.wait(&config, 3, 20), Duration::from_millis(250));
+
+        for attempt in [1, 2, 9, 10_000] {
+            assert_eq!(
+                FsqliteRetrySchedule::Immediate.wait(&config, 3, attempt),
+                Duration::ZERO
+            );
+        }
+
+        let exp = FsqliteRetrySchedule::Exp50us;
+        let first = exp.wait(&config, 3, 1);
+        assert!(
+            (Duration::from_micros(25)..=Duration::from_micros(50)).contains(&first),
+            "first exp-50us wait {first:?}"
+        );
+        assert_eq!(
+            exp.wait(&config, 3, 1),
+            first,
+            "the jitter is deterministic"
+        );
+        let capped = exp.wait(&config, 3, 12);
+        assert!(
+            (Duration::from_micros(12_500)..=Duration::from_millis(25)).contains(&capped),
+            "capped exp-50us wait {capped:?}"
+        );
+
+        for schedule in FsqliteRetrySchedule::ALL {
+            assert_eq!(
+                FsqliteRetrySchedule::parse(schedule.label()),
+                Some(schedule)
+            );
+            assert_eq!(
+                schedule.role() == "best-default",
+                schedule == FsqliteRetrySchedule::BEST,
+                "{schedule:?}"
+            );
+        }
+        assert_eq!(FsqliteRetrySchedule::parse("exp-1ms"), None);
     }
 
     #[test]

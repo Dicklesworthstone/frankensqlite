@@ -142,15 +142,22 @@ const CONCURRENT_RANGE_SIZE: i64 = 1_000_000;
 /// every wait to SQLite's default busy handler, whose 1, 2, 5 ... 100 ms
 /// sleeps are never woken early when the lock frees.
 const CSQLITE_CONCURRENT_WRITER_DISCIPLINE: &str = "BEGIN IMMEDIATE under one in-process writer mutex held from BEGIN through COMMIT; busy_timeout=5000";
+/// The concurrent-writer section's FrankenSQLite writer discipline (bd-tnw10),
+/// kept aligned with `mt_mvcc_bench`'s default for one bulk transaction per
+/// writer: the retry schedule measured best for that shape on bd-emim5. The arm
+/// before slept 0.1-1.1 ms (a per-worker jitter) after every conflict.
 const FSQLITE_CONCURRENT_WRITER_DISCIPLINE: &str =
-    "BEGIN CONCURRENT; whole-transaction retry with backoff on transient errors";
+    "BEGIN CONCURRENT; whole-transaction retry at once (no sleep) on transient errors";
 // v8 (bd-k3bvv): each concurrent sample receipt names its engine's writer
 // discipline; v7 concurrent-writer rows used the busy-handler stock arm and
 // are not comparable with v8 rows.
 // v9 (bd-ztu7j): the INSERT, mixed-OLTP and single-thread baseline rows time
 // only their workload (database, PRAGMAs, schema and seed rows are built
 // untimed); their v8 timings included that setup and are not comparable.
-const JSON_REPORT_SCHEMA_V9: &str = "fsqlite-e2e.comprehensive-bench-report.v9";
+// v10 (bd-tnw10): the concurrent-writer FrankenSQLite arm retries a failed
+// transaction at once; its v9 rows slept 0.1-1.1 ms after every conflict and
+// are not comparable.
+const JSON_REPORT_SCHEMA_V10: &str = "fsqlite-e2e.comprehensive-bench-report.v10";
 const BENCHMARK_PROVENANCE_SCHEMA_V4: &str = "fsqlite-e2e.benchmark-provenance.v4";
 const CI_REGRESSION_GATE_SCHEMA_V2: &str = "fsqlite-e2e.comprehensive-bench-ci-regression-gate.v2";
 const CI_REGRESSION_GATE_BEAD_ID: &str = "bd-m4tju";
@@ -972,8 +979,6 @@ const BENCH_BUSY_MAX_RETRIES: u32 = 32;
 /// Starting backoff in microseconds (doubles each attempt, capped at
 /// ~100ms via the `min(10)` shift clamp).
 const BENCH_BUSY_BACKOFF_US: u64 = 100;
-/// Deterministic per-thread jitter window for concurrent writer retries.
-const BENCH_BUSY_JITTER_US: u64 = 1_000;
 
 fn is_busy_like(err: &fsqlite::FrankenError) -> bool {
     matches!(
@@ -986,22 +991,13 @@ fn is_busy_like(err: &fsqlite::FrankenError) -> bool {
     )
 }
 
-fn bench_busy_backoff_delay(attempt: u32, jitter_salt: u64) -> Duration {
+fn bench_busy_backoff_delay(attempt: u32) -> Duration {
     let shift = attempt.min(10);
-    let base_us = BENCH_BUSY_BACKOFF_US << shift;
-    let jitter_us = if jitter_salt == 0 {
-        0
-    } else {
-        jitter_salt
-            .wrapping_mul(37)
-            .wrapping_add(u64::from(attempt).wrapping_mul(17))
-            % BENCH_BUSY_JITTER_US
-    };
-    Duration::from_micros(base_us.saturating_add(jitter_us))
+    Duration::from_micros(BENCH_BUSY_BACKOFF_US << shift)
 }
 
-fn sleep_bench_busy_backoff(attempt: u32, jitter_salt: u64) {
-    std::thread::sleep(bench_busy_backoff_delay(attempt, jitter_salt));
+fn sleep_bench_busy_backoff(attempt: u32) {
+    std::thread::sleep(bench_busy_backoff_delay(attempt));
 }
 
 /// Retry `op` with bounded exponential backoff while it returns a
@@ -1015,7 +1011,7 @@ where
         match op() {
             Ok(v) => return Ok(v),
             Err(e) if is_busy_like(&e) && attempt < BENCH_BUSY_MAX_RETRIES => {
-                sleep_bench_busy_backoff(attempt, 0);
+                sleep_bench_busy_backoff(attempt);
                 attempt += 1;
             }
             Err(e) => return Err(e),
@@ -1077,7 +1073,7 @@ where
         match op().await {
             Ok(v) => return Ok(v),
             Err(e) if is_busy_like(&e) && attempt < BENCH_BUSY_MAX_RETRIES => {
-                sleep_bench_busy_backoff(attempt, 0);
+                sleep_bench_busy_backoff(attempt);
                 attempt += 1;
             }
             Err(e) => return Err(e),
@@ -4654,7 +4650,7 @@ fn build_json_report(
         .collect();
 
     JsonBenchmarkReport {
-        schema_version: JSON_REPORT_SCHEMA_V9.to_owned(),
+        schema_version: JSON_REPORT_SCHEMA_V10.to_owned(),
         generated_at_utc: chrono_stamp(),
         total_elapsed_ms: u64::try_from(total_elapsed.as_millis()).unwrap_or(u64::MAX),
         config,
@@ -4670,7 +4666,7 @@ fn build_json_report(
 fn benchmark_json_schema() -> serde_json::Value {
     serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "$id": "https://frankensqlite.dev/schemas/fsqlite-e2e/comprehensive-bench-report.v9.json",
+        "$id": "https://frankensqlite.dev/schemas/fsqlite-e2e/comprehensive-bench-report.v10.json",
         "title": "FrankenSQLite comprehensive benchmark JSON report",
         "type": "object",
         "additionalProperties": false,
@@ -4687,7 +4683,7 @@ fn benchmark_json_schema() -> serde_json::Value {
         ],
         "properties": {
             "schema_version": {
-                "const": JSON_REPORT_SCHEMA_V9
+                "const": JSON_REPORT_SCHEMA_V10
             },
             "generated_at_utc": {
                 "type": "string"
@@ -8613,18 +8609,14 @@ fn csqlite_concurrent_worker(
 enum ConcurrentTxnAttempt {
     Committed,
     /// A transient BEGIN/INSERT/COMMIT failure that already rolled back
-    /// (where required) inside the runtime entry; the caller backs off
-    /// outside the runtime and retries.
+    /// (where required) inside the runtime entry; the caller retries at once.
     Retry,
 }
 
 /// bd-zavyn: one runtime entry per transaction attempt. The previous shape
 /// entered the harness runtime for every BEGIN/prepare/row/COMMIT/ROLLBACK
 /// (`CONCURRENT_ROWS_PER_THREAD + 2` entries per attempt per thread, all
-/// inside the gate-released timed window, FrankenSQLite side only). The
-/// transient-retry backoff sleeps *outside* the entered runtime (Gate 0
-/// requirement: never hold a sync sleep inside a current-thread runtime
-/// that owns engine progress).
+/// inside the gate-released timed window, FrankenSQLite side only).
 fn execute_fsqlite_concurrent_transaction(
     conn: &fsqlite::Connection,
     worker_index: usize,
@@ -8633,7 +8625,6 @@ fn execute_fsqlite_concurrent_transaction(
     let base = worker_index as i64 * CONCURRENT_RANGE_SIZE;
     let mut retry_count = 0_u32;
     const TXN_MAX_RETRIES: u32 = 128;
-    let jitter_salt = u64::try_from(worker_index).map_or(u64::MAX, |value| value.saturating_add(1));
     loop {
         let outcome = fsqlite_e2e::block_on(async {
             if let Err(error) = conn.execute("BEGIN CONCURRENT").await {
@@ -8715,10 +8706,12 @@ fn execute_fsqlite_concurrent_transaction(
 
         match outcome {
             ConcurrentTxnAttempt::Committed => return Ok(CONCURRENT_ROWS_PER_THREAD),
-            ConcurrentTxnAttempt::Retry => {
-                sleep_bench_busy_backoff(retry_count, jitter_salt);
-                retry_count += 1;
-            }
+            // bd-tnw10: retry at once. The loser's page-lock wait already
+            // waited for the winner's commit, and a first-committer-wins
+            // refusal comes after it, so a sleep here follows a conflict that
+            // is over. `immediate` is the best schedule measured for one bulk
+            // transaction per writer on bd-emim5 (mt-mvcc-bench).
+            ConcurrentTxnAttempt::Retry => retry_count += 1,
         }
     }
 }
@@ -10287,25 +10280,13 @@ mod tests {
     }
 
     #[test]
-    fn busy_backoff_delay_caps_and_jitters_deterministically() {
-        assert_eq!(bench_busy_backoff_delay(0, 0), Duration::from_micros(100));
+    fn busy_backoff_delay_doubles_and_caps() {
+        assert_eq!(bench_busy_backoff_delay(0), Duration::from_micros(100));
+        assert_eq!(bench_busy_backoff_delay(3), Duration::from_micros(800));
         assert_eq!(
-            bench_busy_backoff_delay(10, 0),
-            bench_busy_backoff_delay(11, 0),
+            bench_busy_backoff_delay(10),
+            bench_busy_backoff_delay(11),
             "base exponential backoff should cap at attempt 10",
-        );
-
-        let no_jitter = bench_busy_backoff_delay(3, 0);
-        let jittered = bench_busy_backoff_delay(3, 5);
-        assert!(jittered > no_jitter);
-        assert!(
-            jittered < no_jitter + Duration::from_micros(BENCH_BUSY_JITTER_US),
-            "jitter should stay inside the configured window",
-        );
-        assert_eq!(
-            bench_busy_backoff_delay(3, 5),
-            jittered,
-            "same attempt and salt should produce stable jitter",
         );
     }
 
@@ -10872,7 +10853,7 @@ mod tests {
             sample_provenance(),
         );
 
-        assert_eq!(json.schema_version, JSON_REPORT_SCHEMA_V9);
+        assert_eq!(json.schema_version, JSON_REPORT_SCHEMA_V10);
         assert_eq!(json.environment.git_head_unix_ts, Some(1_700_000_000));
         assert_eq!(json.environment.git_dirty, Some(false));
         assert_eq!(
@@ -11128,7 +11109,7 @@ mod tests {
 
         let written = std::fs::read_to_string(report_path).expect("JSON report should be written");
         assert!(
-            written.contains(JSON_REPORT_SCHEMA_V9),
+            written.contains(JSON_REPORT_SCHEMA_V10),
             "written JSON should include the benchmark schema version"
         );
     }
@@ -11279,7 +11260,7 @@ mod tests {
 
         assert_eq!(
             schema["properties"]["schema_version"]["const"],
-            JSON_REPORT_SCHEMA_V9
+            JSON_REPORT_SCHEMA_V10
         );
         assert_eq!(
             schema["properties"]["ci_regression_gate"]["properties"]["bead_id"]["const"],
