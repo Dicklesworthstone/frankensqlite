@@ -28,6 +28,10 @@
 //! a body step's rows to `total_changes()` when that step finishes, and the
 //! statement's own rows only when the statement ends, so no firing sees the
 //! rows its statement has already written.
+//!
+//! bd-du9sc: the same counters when an INSERT ... SELECT into a table without
+//! triggers fails partway through its 10,000-row chunks: under OR FAIL the
+//! rows of every earlier chunk count, not only the failing chunk's.
 
 use std::fmt::Write as _;
 
@@ -582,6 +586,75 @@ fn in_body_change_counters_match_stock_in_memory() {
 #[test]
 fn in_body_change_counters_match_stock_file_backed() {
     assert_scripts_match_stock(in_body_counter_scripts(), true);
+}
+
+/// bd-du9sc: an INSERT ... SELECT from a large table into a table without
+/// triggers goes in 10,000 source rows at a time (bd-qdve2), each chunk
+/// through its own replay. A conflict on the chunks' first and last rows
+/// (keys 1, 10,000, 10,001 and 20,000 of 20,005) under OR FAIL, OR ABORT and
+/// OR ROLLBACK, read in rowid order (keyset chunks) and with an ORDER BY
+/// (OFFSET chunks), in autocommit and inside a transaction: `changes()`,
+/// `total_changes()` and `last_insert_rowid()` must be stock's, before and
+/// after COMMIT. The FAIL cases are the ones that kept a later chunk's count
+/// only; the others pin that nothing else moves.
+fn chunked_conflict_scripts(actions: &[&str]) -> Vec<Script> {
+    let mut scripts = Vec::new();
+    for action in actions {
+        for conflict in [1, 10_000, 10_001, 20_000] {
+            for order_by in ["", " ORDER BY k"] {
+                for explicit_transaction in [false, true] {
+                    let mut setup = vec![
+                        "CREATE TABLE big(k INTEGER PRIMARY KEY, v INTEGER)".to_owned(),
+                        "WITH RECURSIVE q(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM q \
+                         WHERE i < 20005) INSERT INTO big SELECT i, i % 7 FROM q"
+                            .to_owned(),
+                        "CREATE TABLE t(k INTEGER PRIMARY KEY, v INTEGER)".to_owned(),
+                        format!("INSERT INTO t VALUES ({conflict}, 99)"),
+                    ];
+                    if explicit_transaction {
+                        setup.push("BEGIN".to_owned());
+                        setup.push("INSERT INTO t VALUES (30000, 0)".to_owned());
+                    }
+                    let mut after = vec![
+                        "SELECT changes(), total_changes(), last_insert_rowid()",
+                        "SELECT count(*), sum(k), sum(v) FROM t",
+                    ];
+                    if explicit_transaction {
+                        after.extend([
+                            "COMMIT",
+                            "SELECT changes(), total_changes(), last_insert_rowid()",
+                            "SELECT count(*), sum(k), sum(v) FROM t",
+                        ]);
+                    }
+                    scripts.push(Script {
+                        label: format!(
+                            "chunked OR {action} conflict={conflict} order_by={order_by:?} \
+                             explicit_transaction={explicit_transaction}"
+                        ),
+                        setup,
+                        statement: format!(
+                            "INSERT OR {action} INTO t SELECT k, v FROM big{order_by}"
+                        ),
+                        after,
+                    });
+                }
+            }
+        }
+    }
+    scripts
+}
+
+#[test]
+fn chunked_insert_select_conflict_counters_match_stock_in_memory() {
+    assert_scripts_match_stock(
+        chunked_conflict_scripts(&["FAIL", "ABORT", "ROLLBACK"]),
+        false,
+    );
+}
+
+#[test]
+fn chunked_insert_select_fail_counters_match_stock_file_backed() {
+    assert_scripts_match_stock(chunked_conflict_scripts(&["FAIL"]), true);
 }
 
 /// bd-wh8bi: a `generate_series` INSERT ... SELECT goes in 10,000 values at a

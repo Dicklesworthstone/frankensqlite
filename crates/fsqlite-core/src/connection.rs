@@ -28738,6 +28738,24 @@ impl Connection {
         }
     }
 
+    /// bd-du9sc: `rows` an earlier part of the failing statement inserted
+    /// through a replay of its own count among the rows the failure's
+    /// recorded state reports, when that state may keep them (see
+    /// [`Self::restore_failed_statement_tracking`]).
+    fn retain_earlier_statement_rows(&self, rows: usize) {
+        if rows == 0 {
+            return;
+        }
+        if let Some(state) = self
+            .last_table_program_error_state
+            .borrow_mut()
+            .as_mut()
+            .filter(|state| !state.force_statement_rollback)
+        {
+            state.changes = state.changes.saturating_add(rows);
+        }
+    }
+
     fn constraint_error_state_can_preserve_rows(&self) -> bool {
         self.last_table_program_error_state
             .borrow()
@@ -51641,9 +51659,23 @@ impl Connection {
                     }
                 }
             } else {
-                let chunk_outcome = self
+                let chunk_outcome = match self
                     .execute_insert_select_materialized_rows_outcome(insert, &source_rows)
-                    .await?;
+                    .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        // bd-du9sc: each chunk goes in through its own replay,
+                        // whose failure state counts its own rows only. The
+                        // earlier chunks' rows are this statement's too: a
+                        // failure that keeps its rows (OR FAIL) reports them
+                        // in changes() and total_changes() with the failing
+                        // chunk's, as stock does (bd-wh8bi's single emitter
+                        // does the same for a target with triggers).
+                        self.retain_earlier_statement_rows(total_outcome.changes);
+                        return Err(error);
+                    }
+                };
                 total_outcome.changes =
                     total_outcome.changes.saturating_add(chunk_outcome.changes);
                 total_outcome
