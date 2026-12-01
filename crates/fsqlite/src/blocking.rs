@@ -52,7 +52,9 @@ use std::thread::{self, Thread};
 use std::time::Duration;
 
 use fsqlite_error::FrankenError;
-use fsqlite_parser::{BindParameterSlots, bind_parameter_slots, parse_first_statement_with_tail};
+use fsqlite_parser::{
+    BindParameterSlots, ParseErrorKind, bind_parameter_slots, parse_first_statement_with_tail,
+};
 use fsqlite_types::SmallText;
 use fsqlite_types::value::SqliteValue;
 
@@ -284,6 +286,19 @@ pub mod ffi {
 pub enum Error {
     /// The engine failed; the message is the engine's.
     SqliteFailure(ffi::Error, Option<String>),
+    /// SQL text failed to prepare at a token whose byte offset SQLite
+    /// records: an unrecognized token or `near "X": syntax error`.
+    SqlInputError {
+        /// The error code (`SQLITE_ERROR`).
+        error: ffi::Error,
+        /// The engine's message.
+        msg: String,
+        /// The text of the failing preparation: the input from the start of
+        /// the statement that failed, as rusqlite prepares one at a time.
+        sql: String,
+        /// The byte offset of the offending token in `sql`.
+        offset: i32,
+    },
     /// A value could not be converted from its SQL type.
     FromSqlConversionFailure(
         usize,
@@ -399,6 +414,9 @@ impl fmt::Display for Error {
         match self {
             Self::SqliteFailure(error, None) => write!(f, "{error}"),
             Self::SqliteFailure(_, Some(message)) => f.write_str(message),
+            Self::SqlInputError {
+                msg, sql, offset, ..
+            } => write!(f, "{msg} in {sql} at offset {offset}"),
             Self::FromSqlConversionFailure(index, ty, error) => {
                 if *index == UNKNOWN_COLUMN {
                     write!(f, "Conversion error from type {ty}: {error}")
@@ -452,7 +470,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::SqliteFailure(error, _) => Some(error),
+            Self::SqliteFailure(error, _) | Self::SqlInputError { error, .. } => Some(error),
             Self::Utf8Error(error) => Some(error),
             Self::NulError(error) => Some(error),
             Self::FromSqlConversionFailure(_, _, error)
@@ -1701,6 +1719,66 @@ fn sql_literal(value: &dyn ToSql) -> Result<String> {
 /// Entries kept in a connection's parameter-layout cache before it is reset.
 const PARAMETER_CACHE_LIMIT: usize = 512;
 
+/// The SQL text SQLite reads from `sql`. rusqlite passes the text with its
+/// byte length, and `sqlite3_prepare_v3` parses a copy up to the first NUL,
+/// so a NUL ends the SQL: what follows it is never prepared or run.
+fn sql_before_nul(sql: &str) -> &str {
+    sql.find('\0').map_or(sql, |end| &sql[..end])
+}
+
+/// The error for `sql`, the text an API call was given, failing to prepare
+/// (or failing as a batch) with `error`.
+///
+/// SQLite records the byte offset of the offending token for an
+/// unrecognized token and for `near "X": syntax error`, and rusqlite
+/// reports exactly those as [`Error::SqlInputError`]. Its `sql` is the text
+/// of the failing preparation: rusqlite prepares one statement at a time, so
+/// that is the call's text from the failing statement on, including anything
+/// after a NUL. Every other failure, including `incomplete input`, stays
+/// [`Error::SqliteFailure`].
+fn prepare_error(sql: &str, error: FrankenError) -> Error {
+    if matches!(
+        error,
+        FrankenError::SyntaxError { .. } | FrankenError::FunctionError(_)
+    ) {
+        let parsed = sql_before_nul(sql);
+        let mut start = 0;
+        loop {
+            let text = &parsed[start..];
+            match parse_first_statement_with_tail(text) {
+                Ok(Some((_, end))) if end > 0 && end < text.len() => start += end,
+                Ok(_) => break,
+                Err(parse_error) => {
+                    let at_token = parse_error.span.start < parse_error.span.end
+                        && matches!(
+                            parse_error.kind,
+                            ParseErrorKind::Tokenizer | ParseErrorKind::UnexpectedToken
+                        );
+                    let offset = i32::try_from(parse_error.span.start).unwrap_or(i32::MAX);
+                    // Reclassify only the engine's own report of this parse
+                    // failure, never a runtime error that happens to share a
+                    // FunctionError.
+                    let msg = error.to_string();
+                    if at_token
+                        && crate::Connection::parse_error_to_franken_error(text, parse_error)
+                            .to_string()
+                            == msg
+                    {
+                        return Error::SqlInputError {
+                            error: ffi::Error::new(ffi::SQLITE_ERROR),
+                            msg,
+                            sql: sql[start..].to_owned(),
+                            offset,
+                        };
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    error.into()
+}
+
 fn validate_function_name_arity(name: &str, n_arg: i32) -> Result<()> {
     let _validated_name = std::ffi::CString::new(name)?;
     let max_args = i32::from(fsqlite_types::limits::MAX_FUNCTION_ARG);
@@ -1838,28 +1916,25 @@ impl Connection {
         self.prepare(sql)?.execute(params)
     }
 
-    /// Run every statement in `sql`, without parameters.
+    /// Run every statement in `sql`, without parameters. A NUL ends the SQL.
     pub fn execute_batch(&self, sql: &str) -> Result<()> {
-        Ok(block_on(self.as_async().execute_batch(sql))?)
+        block_on(self.as_async().execute_batch(sql_before_nul(sql)))
+            .map_err(|error| prepare_error(sql, error))
     }
 
-    /// Compile `sql` into a statement.
+    /// Compile `sql` into a statement. A NUL ends the SQL, as in SQLite.
     pub fn prepare(&self, sql: &str) -> Result<Statement<'_>> {
-        // Match the C-string boundary even if a NUL appears only in a comment
-        // or after the first statement. Avoid allocating on the normal path.
-        if sql.as_bytes().contains(&0) {
-            let _validated_sql = std::ffi::CString::new(sql)?;
-        }
-        let stmt: Box<dyn EngineStatement + '_> = match block_on(self.as_async().prepare(sql)) {
+        let text = sql_before_nul(sql);
+        let stmt: Box<dyn EngineStatement + '_> = match block_on(self.as_async().prepare(text)) {
             Ok(stmt) => Box::new(stmt),
             Err(error) => self.prepare_empty_or_multiple(sql, error)?,
         };
-        let slots = self.slots(sql);
+        let slots = self.slots(text);
         let names = stmt.column_names();
         let reprepare_count = stmt.reprepare_count();
         Ok(Statement {
             conn: self,
-            sql: sql.to_owned(),
+            sql: text.to_owned(),
             stmt,
             bindings: vec![SqliteValue::Null; slots.count],
             slots,
@@ -1871,9 +1946,10 @@ impl Connection {
     /// The core requires exactly one statement. rusqlite also represents an
     /// empty prepared handle, and validates a batch's later statements before
     /// rejecting the batch. Keep this extra parsing off successful prepares.
+    /// `given` is the caller's text; only what precedes a NUL is SQL.
     fn prepare_empty_or_multiple(
         &self,
-        sql: &str,
+        given: &str,
         original_error: FrankenError,
     ) -> Result<Box<dyn EngineStatement + '_>> {
         // These are the core parser's two single-statement boundary refusals.
@@ -1888,14 +1964,16 @@ impl Connection {
             _ => false,
         };
         if !boundary_refusal {
-            return Err(original_error.into());
+            return Err(prepare_error(given, original_error));
         }
+        let sql = sql_before_nul(given);
         let first_end = match parse_first_statement_with_tail(sql) {
             Ok(None) => return Ok(Box::new(EmptyStatement)),
             Ok(Some((_, end))) if end < sql.len() => end,
-            _ => return Err(original_error.into()),
+            _ => return Err(prepare_error(given, original_error)),
         };
-        let first = block_on(self.as_async().prepare(&sql[..first_end]))?;
+        let first = block_on(self.as_async().prepare(&sql[..first_end]))
+            .map_err(|error| prepare_error(given, error))?;
         let mut tail = &sql[first_end..];
         let mut multiple = false;
         loop {
@@ -1904,14 +1982,16 @@ impl Connection {
                 Ok(Some((_, end))) => {
                     // Preparing must not run earlier writes or use their schema
                     // changes to make a later statement valid.
-                    let _prepared = block_on(self.as_async().prepare(&tail[..end]))?;
+                    let _prepared = block_on(self.as_async().prepare(&tail[..end]))
+                        .map_err(|error| prepare_error(given, error))?;
                     multiple = true;
                     tail = &tail[end..];
                 }
                 Err(_) => {
                     // Preserve the core's SQLite error formatting for the tail.
-                    let _prepared = block_on(self.as_async().prepare(tail))?;
-                    return Err(original_error.into());
+                    let _prepared = block_on(self.as_async().prepare(tail))
+                        .map_err(|error| prepare_error(given, error))?;
+                    return Err(prepare_error(given, original_error));
                 }
             }
         }
@@ -2056,11 +2136,8 @@ impl Connection {
             Self::pragma_sql(schema, name)?,
             sql_literal(&value)?
         );
-        // Unlike the query helpers, this path goes through execute_batch.
-        // Reject a NUL in a schema or value before any pragma can take effect.
-        if sql.as_bytes().contains(&0) {
-            let _validated_sql = std::ffi::CString::new(sql.as_str())?;
-        }
+        // A NUL in a schema or value ends the SQL inside the quoted token, so
+        // the pragma fails to prepare (an unrecognized token) and never runs.
         self.execute_batch(&sql)
     }
 
@@ -2261,6 +2338,7 @@ impl Connection {
 
     /// Close the connection: roll back an open transaction and checkpoint.
     /// Dropping it does the same; `close` reports a failure.
+    #[allow(clippy::result_large_err)] // rusqlite's signature: a failed close returns the connection.
     pub fn close(mut self) -> Result<(), (Self, Error)> {
         let Some(inner) = self.inner.as_mut() else {
             return Ok(());
@@ -3443,10 +3521,86 @@ mod tests {
         assert_eq!(expected[0], "prepare multiple-statements");
         assert_eq!(expected[1], "execute multiple-statements");
         assert_eq!(expected[2], "state (2, 3)");
+        // SQLite parses only up to a NUL, so the NUL statement is the single
+        // INSERT of row 3, and it runs (bd-fs895: these were pinned as a
+        // refusal, which live rusqlite 0.41.1 does not give).
+        assert_eq!(expected[12], "prepare ok ()");
+        assert_eq!(expected[13], "execute ok 1");
+        assert_eq!(expected[14], "state (3, 6)");
         assert_eq!(expected[18], "transaction multiple-statements");
-        assert_eq!(expected[19], "transaction active true state (3, 9)");
-        assert_eq!(expected[20], "committed true state (3, 9)");
+        assert_eq!(expected[19], "transaction active true state (4, 12)");
+        assert_eq!(expected[20], "committed true state (4, 12)");
         assert_eq!(statement_boundary_scenario!(ours), expected);
+    }
+
+    /// SQLite reads SQL only up to its first NUL, and records the byte offset
+    /// of an unrecognized token or of `near "X": syntax error`. rusqlite
+    /// reports exactly those prepare failures as `SqlInputError`, with the text
+    /// of the failing statement's preparation and that offset; every other
+    /// failure, such as `incomplete input` or a missing table, stays
+    /// `SqliteFailure`.
+    macro_rules! sql_input_scenario {
+        ($m:ident) => {{
+            fn outcome<T>(result: $m::Result<T>) -> String {
+                match result {
+                    Ok(_) => "ok".to_owned(),
+                    Err($m::Error::SqlInputError {
+                        error,
+                        msg,
+                        sql,
+                        offset,
+                    }) => format!("input {:?} {msg:?} at {offset} of {sql:?}", error.code),
+                    Err($m::Error::SqliteFailure(error, msg)) => {
+                        format!("failure {:?} {msg:?}", error.code)
+                    }
+                    Err(other) => format!("other {other}"),
+                }
+            }
+            let conn = $m::Connection::open_in_memory().unwrap();
+            conn.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+                .unwrap();
+            let mut trace = Vec::new();
+            for sql in [
+                "SELEC 1",
+                "SELECT 'open",
+                "SELECT 1; SELEC 2",
+                "SELECT 1 FROM t WHERE",
+                "SELECT * FROM missing",
+                "INSERT INTO t VALUES (1, 'a')\0; DELETE FROM t",
+                "PRAGMA user_version = '7\0'",
+                "SELECT 1; SELEC 2\0 tail",
+                "\0DELETE FROM t",
+            ] {
+                trace.push(format!(
+                    "prepare {sql:?}: {}",
+                    outcome(conn.prepare(sql).map(|_| ()))
+                ));
+                trace.push(format!(
+                    "batch {sql:?}: {}",
+                    outcome(conn.execute_batch(sql))
+                ));
+            }
+            trace.push(format!(
+                "rows {:?}",
+                conn.query_row("SELECT count(*), group_concat(id) FROM t", [], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+                })
+                .unwrap()
+            ));
+            trace
+        }};
+    }
+
+    #[test]
+    fn sql_input_errors_and_nul_ended_sql_match_rusqlite() {
+        let expected = sql_input_scenario!(stock);
+        // The stock classes this test exists for, so a scenario edit cannot
+        // make it vacuous: a token error, a non-token parse error, and a NUL
+        // that ends a batch after its first statement.
+        assert!(expected[0].starts_with("prepare \"SELEC 1\": input Unknown"));
+        assert!(expected[6].starts_with("prepare \"SELECT 1 FROM t WHERE\": failure Unknown"));
+        assert_eq!(expected[18], "rows (1, Some(\"1\"))");
+        assert_eq!(sql_input_scenario!(ours), expected);
     }
 
     /// Reuse a single statement, including after failed binding attempts. The
@@ -4423,8 +4577,9 @@ mod tests {
                 }
             }
             // Errors the engine words itself at prepare (arity, index rules):
-            // rusqlite reports those as `SqlInputError`, which this module does
-            // not have yet, so compare only that the statement fails.
+            // rusqlite reports those as `SqlInputError`, which this module
+            // gives only for token errors so far, so compare only that the
+            // statement fails.
             fn fails<T: std::fmt::Debug>(result: $m::Result<T>) -> String {
                 match result {
                     Ok(value) => format!("ok {value:?}"),
