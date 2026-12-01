@@ -94,6 +94,76 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-01 - HARNESS (measurement, not a lever): realdb-e2e's two executors time the same work; stock's window held 20-30 ms of worker opens, PRAGMAs and a closing WAL checkpoint (bd-jlznj)
+
+- Target: realdb-e2e's timed window, both arms (`crates/fsqlite-e2e/src/sqlite_executor.rs` `run_oplog_sqlite`,
+  `crates/fsqlite-e2e/src/fsqlite_executor.rs` `replay_parallel`), also used by the bench matrix, perf_runner and
+  batch_runner. Touched: both executors (a configured/start rendezvous, per-worker finish stamps, `workload_window`;
+  stock runs one worker on its setup connection and keeps that connection open until its workers finish), the
+  methodology doc and a dated correction in `docs/planning/STATE_OF_THE_CODEBASE_AND_NEXT_STEPS.md`.
+- Before: stock timed thread spawn, every worker's open and PRAGMAs, the workload, and every worker close; its setup
+  connection closed first, so the last worker close checkpointed the WAL (with an fsync at synchronous=NORMAL) inside
+  the window. FrankenSQLite timed only the workload at c1 (on its setup connection) and its worker opens at c4/c8,
+  with its setup connection open throughout.
+- Evidence: realdb-e2e parent a1eb6b6aff11ef3f vs step 4e67f40ced8e2091 (one rch job, hz3), `run --concurrency
+  1,4,8 --repeat 5`, 3 invocations per arm, arm order rotated, the bd-5p6y2 stand-in fixtures, stock SQLite 3.54.1
+  live at its bd-5p6y2 best default. thinkstation1, governor performance. Ops/s are standing numbers (time VOID). Data:
+  scratchpad `ct4/rd/cells.tsv`; tables on bd-jlznj (2026-12-01 ~04:45Z).
+  - Stock rose 17-240x at c1 (hot_page_contention 3.8-4.5k -> 264-271k ops/s) and 6-47x at c4/c8 (about 1x on
+    commutative_inserts c8); FrankenSQLite was unchanged at c1 and +3-24% at c4.
+  - c1 F/C 1.5-40x -> 0.09-0.19x: FrankenSQLite loses c1 on all three workloads; the old c1 "wins" were the window.
+- Prediction misses: stock c1 "3-15x" (17-240x), c1 F/C "0.3-1.5x" (0.09-0.19x), c4/c8 F/C "-5-30%" (-5-9x at c4).
+- Keepers: `one_worker_runs_its_batches_on_the_setup_connection` (both executors; negative case at two workers),
+  `workload_window_ends_at_the_last_finish_stamp` (negative case: a window running to the join).
+- Commit: 3d60bcc55 on main and master 2026-12-01.
+- Retry condition: none. realdb-e2e reports before this commit timed different work on the two arms; their c1 rows
+  (and the stock side of every row) are not comparable with later reports.
+
+## 2026-12-01 - HARNESS (fairness, not a lever): realdb-e2e's and comprehensive-bench's FrankenSQLite arms retry a failed batch at once, chosen by measurement as bd-5p6y2 chose stock's (bd-tnw10)
+
+- Target: the wait before the FrankenSQLite arm re-runs a batch that failed with a busy error. Touched:
+  `fsqlite_executor.rs` (`FsqliteRetrySchedule` legacy | immediate | exp-50us, `BEST`, `fsqlite_retry=` note in every
+  report), `realdb_e2e.rs` (`run --fsqlite-retry`, `DIAGNOSTIC FSQLITE RETRY`), `lib.rs` (the instrumented
+  `HarnessSettings` keep legacy, as their stock side keeps `LEGACY_INSTRUMENTED`), `comprehensive_bench.rs` (the
+  concurrent fsqlite arm retries at once; its per-worker jitter is gone; report schema v9 -> v10), methodology doc.
+- Before: realdb-e2e slept 2, 4, 8 ... 250 ms (`1 ms << attempt`); comprehensive-bench's concurrent arm slept
+  0.1-1.1 ms (100 us << attempt plus a per-worker jitter).
+- Evidence: realdb-e2e step 4e67f40ced8e2091, three schedules in the same rotation as bd-jlznj's arms (data scratchpad
+  `ct4/rd/cells.tsv`, table on bd-tnw10). comprehensive-bench parent 77435c5fe3c91c50 vs step c60b113e676488b7
+  (same job), `--quick --filter concurrent`, P S alternated, 5 rounds (scratchpad `ct4/cb/rows.tsv`).
+  - realdb-e2e: immediate has the best median in 15 of 18 c4/c8 cells and nobody beats it outside the run ranges.
+    c8: hot_page_contention 3.1k -> 36k ops/s, mixed_read_write 1.5k -> 64-67k, commutative_inserts 4.4-9.3k ->
+    10.1-10.7k. fsqlite against stock after both fixes: 0.14x (hot_page c4/c8), 0.18-0.20x (mixed), 0.14x and
+    0.66-0.94x (commutative c4, c8).
+  - comprehensive-bench (time ratio F/C, lower is better for fsqlite): 2 writers 4.21 -> 4.50 (ranges overlap),
+    4 writers 6.29 -> 5.95, 8 writers 8.82 -> 6.14.
+- REJECTED as defaults (kept as labeled diagnostics): `legacy` (its sleeps follow conflicts that are already over);
+  `exp-50us` (below immediate in every hot_page_contention and mixed_read_write c4/c8 cell).
+- Commit: 3d60bcc55 on main and master 2026-12-01.
+- Retry condition: re-choose per workload if a realdb workload is added whose c4/c8 cells waste more than 2x the
+  legacy schedule's work under immediate AND lose on ops/s (hot_page_contention already retries 10-12x more under
+  immediate and still wins 1.8-12x).
+
+## 2026-12-01 - MEASURED (attribution, not a lever): the "+1.2 ms on a bulk retry after a sleep" is the retrying thread's key order, not the sleep (bd-emim5 item 3, concurrency-truth lane r4)
+
+- Target: mt-mvcc-bench, 2 writers, bulk, one shared table: r2's rank 3 (+1.2 ms when thread 0 retried after its
+  4 ms legacy sleep) and r3's lead that any sleep before a bulk retry costs more than the sleep.
+- Evidence: one ELF (mt-mvcc-bench f39c82d868868f2c, hz3, origin/main 207d7e3c1 plus an uncommitted measurement
+  patch: per-attempt stage stamps and CPU, wait override, held peer connection, a retry scope for perf/callgrind).
+  12 conditions x 90 rounds, perf stat inside retry attempts only, callgrind `--toggle-collect` on the retry scope.
+  Data: scratchpad `ct4/rt`; table on bd-emim5 (2026-12-01 ~04:40Z).
+  - Thread 0's rowids sort below the winner's 1000 committed rows: its retry takes the general insert path
+    (failed rightmost-leaf probe, root-to-leaf seek, mid-leaf insert) for every row: 19.55M Ir per retry against
+    8.78M for thread 1's appending retry (callgrind, exact), 2.6 ms against 1.3 ms, with no wait at all. On
+    separate tables both threads' retries take 1.4 ms.
+  - The legacy jitter made thread 0 always sleep 4 ms and thread 1 1 ms; that is the whole "after a 4 ms sleep".
+  - A wait costs its own length; an idle 4 ms sleep adds 0.08-0.13 ms to the next retry (same instructions, L3
+    refills +4%, DRAM fills +12%); a 4 ms spin and a 1 ms sleep add nothing. Migration, the peer's close and
+    frequency: no effect.
+- Retry condition (as an engine lever, not a harness change): the general insert path for in-order keys below a
+  table's maximum (5.4k Ir per row of seek, 2.6k Ir per row of failed rightmost probe) shows up in a profile of a
+  workload a user runs, e.g. bulk loads into the middle of a table.
+
 ## 2026-12-01 - WIN (landed as 863fde5e1; inside its prediction band, past its gain kill line: trig_src_20000 -97.56M Ir (-5.01%), x7.42 -> x7.05 stock 3.54.1; time cells VOID (judge A/A fails; bd-j0jc0/bd-gvews), not needed for the verdict): an INSERT ... VALUES row whose terms are all in-range ?NNN placeholders takes its trigger and foreign-key NEW snapshot straight from its parameters (bd-fpr5g, trig lane round 14, lever N1)
 
 - Target: every row an INSERT ... SELECT with triggers replays runs the template `INSERT INTO t VALUES (?1, ...,
