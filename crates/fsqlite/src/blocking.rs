@@ -1687,9 +1687,10 @@ fn sql_literal(value: &dyn ToSql) -> Result<String> {
     match value {
         ValueRef::Integer(i) => Ok(i.to_string()),
         ValueRef::Real(f) => Ok(f.to_string()),
-        ValueRef::Text(bytes) => {
-            Ok(format!("'{}'", std::str::from_utf8(bytes)?.replace('\'', "''")))
-        }
+        ValueRef::Text(bytes) => Ok(format!(
+            "'{}'",
+            std::str::from_utf8(bytes)?.replace('\'', "''")
+        )),
         _ => Err(Error::SqliteFailure(
             ffi::Error::new(ffi::SQLITE_MISUSE),
             Some(format!("Unsupported value \"{value:?}\"")),
@@ -2133,7 +2134,11 @@ impl Connection {
         F: FnMut(&Row<'_>) -> Result<()>,
         V: ToSql,
     {
-        let sql = format!("{}({})", Self::pragma_sql(schema, name)?, sql_literal(&value)?);
+        let sql = format!(
+            "{}({})",
+            Self::pragma_sql(schema, name)?,
+            sql_literal(&value)?
+        );
         let mut stmt = self.prepare(&sql)?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -3097,7 +3102,8 @@ mod tests {
                 match result {
                     Ok(_) => "ok".to_owned(),
                     Err($m::Error::NulError(_)) => "nul".to_owned(),
-                    Err($m::Error::Utf8Error(_)) => "utf8".to_owned(),
+                    // rusqlite's variant also carries the column index.
+                    Err($m::Error::Utf8Error(..)) => "utf8".to_owned(),
                     Err($m::Error::QueryReturnedNoRows) => "no-rows".to_owned(),
                     Err(error) => format!("sql {:?}", error.sqlite_error_code()),
                 }
@@ -3173,8 +3179,16 @@ mod tests {
                     },
                 )));
             }
-            assert_eq!(conversions.get(), 0, "invalid names must not convert values");
-            assert_eq!(callbacks.get(), 0, "invalid names must not invoke callbacks");
+            assert_eq!(
+                conversions.get(),
+                0,
+                "invalid names must not convert values"
+            );
+            assert_eq!(
+                callbacks.get(),
+                0,
+                "invalid names must not invoke callbacks"
+            );
             assert!(trace.iter().all(|entry| entry == "sql Some(ApiMisuse)"));
 
             trace.push(outcome(conn.pragma_update(
@@ -3182,7 +3196,11 @@ mod tests {
                 "user_version",
                 ObservedValue(&conversions),
             )));
-            assert_eq!(conversions.get(), 1, "schema NUL is checked after conversion");
+            assert_eq!(
+                conversions.get(),
+                1,
+                "schema NUL is checked after conversion"
+            );
             trace.push(outcome(conn.pragma_update(None, "user_version", "7\0")));
             trace.push(outcome(conn.pragma(
                 None,
@@ -3227,7 +3245,10 @@ mod tests {
             );
 
             // An attached schema name is also data, even when it contains SQL.
-            assert!(conn.pragma_update(Some($schema), "user_version", 9).is_err());
+            assert!(
+                conn.pragma_update(Some($schema), "user_version", 9)
+                    .is_err()
+            );
             let mut columns = Vec::new();
             conn.pragma(None, "table_info", "accounts", |row| {
                 columns.push(row.get::<_, String>(1)?);
@@ -3292,11 +3313,7 @@ mod tests {
 
     #[test]
     fn pragma_helpers_validate_inputs_and_support_arguments_like_rusqlite() {
-        let theirs = pragma_helper_scenario!(
-            stock,
-            "main\"; DELETE FROM accounts; --",
-            "main\0"
-        );
+        let theirs = pragma_helper_scenario!(stock, "main\"; DELETE FROM accounts; --", "main\0");
         let mine = pragma_helper_scenario!(
             ours,
             DatabaseName::Attached("main\"; DELETE FROM accounts; --"),
