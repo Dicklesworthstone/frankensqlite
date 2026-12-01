@@ -59,6 +59,13 @@
 //! declines, a raising constant term before and after one, body statements
 //! stock refuses when it compiles the trigger, and a view's INSTEAD OF
 //! triggers.
+//!
+//! Lever N1 takes the NEW row of an INSERT ... VALUES row whose terms are all
+//! in-range `?NNN` placeholders (every replayed row's template) from its
+//! parameters, without evaluating the terms. Its keeper logs every NEW column
+//! from replays and from prepared INSERTs whose parameters come in order,
+//! permuted, repeated and mixed with expressions and literals, and checks a
+//! foreign-key child INSERT with permuted parameters.
 
 use fsqlite_core::connection::{
     Connection, hot_path_profile_snapshot, reset_hot_path_profile, set_hot_path_profile_enabled,
@@ -1502,5 +1509,258 @@ fn trigger_body_where_terms_over_old_and_new_alone_match_stock() {
     );
     asupersync::test_utils::run_test(|| async {
         assert_marked_script_matches_stock(BODY_GUARD_SCRIPT, "body where guards").await;
+    });
+}
+
+/// A bound parameter of a [`NEW_ROW_STEPS`] statement.
+#[derive(Debug, Clone, Copy)]
+enum Np {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(&'static str),
+    Blob(&'static [u8]),
+}
+
+impl Np {
+    fn fsqlite(self) -> SqliteValue {
+        match self {
+            Self::Null => SqliteValue::Null,
+            Self::Int(v) => SqliteValue::Integer(v),
+            Self::Real(v) => SqliteValue::Float(v),
+            Self::Text(v) => SqliteValue::Text(v.into()),
+            Self::Blob(v) => SqliteValue::Blob(v.into()),
+        }
+    }
+
+    fn stock(self) -> rusqlite::types::Value {
+        match self {
+            Self::Null => rusqlite::types::Value::Null,
+            Self::Int(v) => rusqlite::types::Value::Integer(v),
+            Self::Real(v) => rusqlite::types::Value::Real(v),
+            Self::Text(v) => rusqlite::types::Value::Text(v.to_owned()),
+            Self::Blob(v) => rusqlite::types::Value::Blob(v.to_vec()),
+        }
+    }
+}
+
+/// Logs every NEW column of `t` (and NEW.rowid) as `typeof:quote`.
+const NEW_ROW_LOG_T: &str = "typeof(NEW.rowid) || ':' || quote(NEW.rowid), \
+    typeof(NEW.id) || ':' || quote(NEW.id), typeof(NEW.a) || ':' || quote(NEW.a), \
+    typeof(NEW.b) || ':' || quote(NEW.b), typeof(NEW.n) || ':' || quote(NEW.n), \
+    typeof(NEW.r) || ':' || quote(NEW.r)";
+
+const NEW_ROW_LOG_W: &str = "typeof(NEW.rowid) || ':' || quote(NEW.rowid), \
+    typeof(NEW.x) || ':' || quote(NEW.x), typeof(NEW.y) || ':' || quote(NEW.y)";
+
+const NEW_ROW_CHECK: &str = "SELECT ord, tag, rid, c1, c2, c3, c4, c5 FROM lg ORDER BY ord";
+
+/// Lever N1 takes the NEW row of an INSERT ... VALUES row of in-range `?NNN`
+/// terms (the template every replayed INSERT ... SELECT row runs) straight
+/// from its parameters. BEFORE and AFTER triggers log every NEW column, with
+/// its storage class, from replayed SELECTs (every class, affinity both ways,
+/// a permuted and a partial column list over DEFAULTs, a NULL and an explicit
+/// INTEGER PRIMARY KEY, a rowid table written through `rowid`), from a
+/// replayed multi-row VALUES, and from prepared single-row INSERTs whose
+/// parameters come in order, permuted, repeated, inside an expression and
+/// beside a literal; a foreign-key child INSERT with
+/// permuted parameters is checked against its parent (no triggers). A step
+/// marked `!` must fail on both engines.
+const NEW_ROW_STEPS: &[(&str, &[Np])] = &[
+    (
+        "CREATE TABLE src(k INTEGER PRIMARY KEY, v1, v2, v3, v4)",
+        &[],
+    ),
+    (
+        "INSERT INTO src VALUES (1, NULL, 7, 2.5, 'txt'), (2, x'beef', '12', '12', -3.0), \
+         (3, 'abc', 0.5, NULL, x'00'), (4, 9223372036854775807, -1, 7.0, 4)",
+        &[],
+    ),
+    (
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b BLOB DEFAULT x'0a', n INTEGER, \
+         r REAL DEFAULT 2.5)",
+        &[],
+    ),
+    ("CREATE TABLE w(x, y)", &[]),
+    (
+        "CREATE TABLE lg(ord INTEGER PRIMARY KEY, tag TEXT, rid, c1, c2, c3, c4, c5)",
+        &[],
+    ),
+    ("SELECT 'triggers'", &[]),
+    ("INSERT INTO t SELECT k, v1, v2, v3, v4 FROM src", &[]),
+    (NEW_ROW_CHECK, &[]),
+    ("DELETE FROM lg", &[]),
+    (
+        "INSERT INTO t(n, a, id) SELECT v3, v2, k + 10 FROM src",
+        &[],
+    ),
+    (NEW_ROW_CHECK, &[]),
+    ("DELETE FROM lg", &[]),
+    ("INSERT INTO t(id, a) SELECT NULL, v4 FROM src", &[]),
+    (NEW_ROW_CHECK, &[]),
+    ("DELETE FROM lg", &[]),
+    (
+        "INSERT INTO w(rowid, y, x) SELECT k + 100, v1, v2 FROM src",
+        &[],
+    ),
+    ("INSERT INTO w(y) SELECT v3 FROM src", &[]),
+    (NEW_ROW_CHECK, &[]),
+    ("DELETE FROM lg", &[]),
+    (
+        "INSERT INTO t(a, id, n) VALUES ('m1', 50, 1), ('m2', 51, '2'), ('m3', NULL, x'01')",
+        &[],
+    ),
+    (NEW_ROW_CHECK, &[]),
+    ("DELETE FROM lg", &[]),
+    (
+        "INSERT INTO t VALUES (?1, ?2, ?3, ?4, ?5)",
+        &[
+            Np::Int(60),
+            Np::Text("p"),
+            Np::Blob(&[1]),
+            Np::Text("33"),
+            Np::Int(4),
+        ],
+    ),
+    (
+        "INSERT INTO t(id, a, n) VALUES (?3, ?1, ?2)",
+        &[Np::Text("q"), Np::Real(7.0), Np::Int(61)],
+    ),
+    (
+        "INSERT INTO t(a, n, r, id) VALUES (?2, ?2, ?1, ?3)",
+        &[Np::Real(1.5), Np::Text("8"), Np::Int(62)],
+    ),
+    // An anonymous `?` after `?2` is left out here: its NEW value is stock's
+    // (?3; the lib test trigger_new_row_snapshot_tests pins the snapshot's
+    // numbering), but main stores parameter 1 in the row, a separate defect
+    // (trig lane r14 finding, coord/FINDING_insert_values_anonymous_after_
+    // numbered_placeholder_from_trig_r14.md).
+    (
+        "INSERT INTO t(id, a) VALUES (?1, ?1 || 'z')",
+        &[Np::Int(64)],
+    ),
+    ("INSERT INTO t(id, a) VALUES (?1, NULL)", &[Np::Int(65)]),
+    (
+        "INSERT INTO t(id, a) VALUES (?2, ?2)",
+        &[Np::Null, Np::Int(66)],
+    ),
+    (
+        "INSERT INTO w(rowid, x) VALUES (?2, ?1)",
+        &[Np::Text("wx"), Np::Int(200)],
+    ),
+    (
+        "!INSERT INTO t(id, a) VALUES (?2, ?1)",
+        &[Np::Text("dup"), Np::Int(60)],
+    ),
+    (NEW_ROW_CHECK, &[]),
+    (
+        "SELECT id, typeof(a), quote(a), quote(b), quote(n), quote(r) FROM t ORDER BY id",
+        &[],
+    ),
+    (
+        "SELECT rowid, quote(x), quote(y) FROM w ORDER BY rowid",
+        &[],
+    ),
+    ("PRAGMA foreign_keys = ON", &[]),
+    ("CREATE TABLE parent(k INTEGER PRIMARY KEY)", &[]),
+    ("INSERT INTO parent VALUES (1), (2)", &[]),
+    (
+        "CREATE TABLE child(c INTEGER PRIMARY KEY, p INTEGER REFERENCES parent(k), q)",
+        &[],
+    ),
+    (
+        "INSERT INTO child(q, p) VALUES (?2, ?1)",
+        &[Np::Int(1), Np::Int(99)],
+    ),
+    (
+        "!INSERT INTO child(q, p) VALUES (?2, ?1)",
+        &[Np::Int(99), Np::Int(1)],
+    ),
+    ("INSERT INTO child(p, q) VALUES (?1, ?1)", &[Np::Int(2)]),
+    ("SELECT c, p, q FROM child ORDER BY c", &[]),
+    ("PRAGMA integrity_check", &[]),
+];
+
+/// The triggers [`NEW_ROW_STEPS`] creates at its `SELECT 'triggers'` step.
+fn new_row_triggers() -> Vec<String> {
+    vec![
+        format!(
+            "CREATE TRIGGER tb BEFORE INSERT ON t BEGIN INSERT INTO lg(tag, rid, c1, c2, c3, c4, \
+             c5) VALUES ('tb', {NEW_ROW_LOG_T}); END"
+        ),
+        format!(
+            "CREATE TRIGGER ta AFTER INSERT ON t BEGIN INSERT INTO lg(tag, rid, c1, c2, c3, c4, \
+             c5) VALUES ('ta', {NEW_ROW_LOG_T}); END"
+        ),
+        format!(
+            "CREATE TRIGGER wb BEFORE INSERT ON w BEGIN INSERT INTO lg(tag, rid, c1, c2) \
+             VALUES ('wb', {NEW_ROW_LOG_W}); END"
+        ),
+        format!(
+            "CREATE TRIGGER wa AFTER INSERT ON w BEGIN INSERT INTO lg(tag, rid, c1, c2) \
+             VALUES ('wa', {NEW_ROW_LOG_W}); END"
+        ),
+    ]
+}
+
+#[test]
+fn trigger_new_rows_from_parameters_match_stock() {
+    let _serial = serial();
+    asupersync::test_utils::run_test(|| async {
+        for file_backed in [false, true] {
+            let stock = rusqlite::Connection::open_in_memory().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let conn = Connection::open(&database_path(&dir, file_backed))
+                .await
+                .unwrap();
+            let context = |sql: &str| format!("new rows: file_backed={file_backed}: {sql}");
+            for &(sql, params) in NEW_ROW_STEPS {
+                if sql == "SELECT 'triggers'" {
+                    for trigger in new_row_triggers() {
+                        stock.execute_batch(&trigger).unwrap();
+                        conn.execute(&trigger)
+                            .await
+                            .unwrap_or_else(|e| panic!("{}: {e}", context(&trigger)));
+                    }
+                    continue;
+                }
+                let stock_params: Vec<_> = params.iter().map(|p| p.stock()).collect();
+                let fsqlite_params: Vec<_> = params.iter().map(|p| p.fsqlite()).collect();
+                if let Some(failing) = sql.strip_prefix('!') {
+                    assert!(
+                        stock
+                            .execute(failing, rusqlite::params_from_iter(&stock_params))
+                            .is_err(),
+                        "stock must refuse `{failing}`"
+                    );
+                    assert!(
+                        conn.execute_with_params(failing, &fsqlite_params)
+                            .await
+                            .is_err(),
+                        "{}: fsqlite must refuse it",
+                        context(failing)
+                    );
+                } else if sql.starts_with("SELECT") || sql.starts_with("PRAGMA integrity") {
+                    assert_eq!(
+                        fsqlite_rows(&conn, sql).await,
+                        stock_rows(&stock, sql),
+                        "{}",
+                        context(sql)
+                    );
+                } else if params.is_empty() {
+                    stock.execute_batch(sql).unwrap();
+                    conn.execute(sql)
+                        .await
+                        .unwrap_or_else(|e| panic!("{}: {e}", context(sql)));
+                } else {
+                    stock
+                        .execute(sql, rusqlite::params_from_iter(&stock_params))
+                        .unwrap();
+                    conn.execute_with_params(sql, &fsqlite_params)
+                        .await
+                        .unwrap_or_else(|e| panic!("{}: {e}", context(sql)));
+                }
+            }
+        }
     });
 }

@@ -15307,6 +15307,83 @@ mod rendered_statement_tests {
     }
 }
 
+/// bd-fpr5g lever N1: the NEW rows an INSERT ... VALUES snapshots for its
+/// triggers and foreign keys. A row of in-range `?NNN` terms takes its
+/// parameters directly; every row must still see SQLite's numbering, where an
+/// anonymous `?` takes the number after the largest one used so far in the
+/// statement, earlier rows included.
+#[cfg(test)]
+mod trigger_new_row_snapshot_tests {
+    use super::*;
+
+    fn int(value: i64) -> SqliteValue {
+        SqliteValue::Integer(value)
+    }
+
+    async fn snapshot(
+        conn: &Connection,
+        sql: &str,
+        params: &[SqliteValue],
+    ) -> Vec<Vec<SqliteValue>> {
+        let statement = Parser::from_sql(sql)
+            .parse_next_statement_with_tail()
+            .expect("parses")
+            .expect("one statement")
+            .0;
+        let Statement::Insert(insert) = statement else {
+            panic!("`{sql}` is an INSERT");
+        };
+        conn.collect_insert_trigger_rows(&insert, Some(params))
+            .await
+            .unwrap_or_else(|error| panic!("`{sql}`: {error}"))
+            .into_iter()
+            .map(|(row, explicit_rowid)| {
+                assert_eq!(explicit_rowid, None, "`{sql}`: no rowid target");
+                row
+            })
+            .collect()
+    }
+
+    #[test]
+    fn values_rows_take_sqlites_parameter_numbering() {
+        asupersync::test_utils::run_test(|| async {
+            let conn = Connection::open(":memory:").await.expect("open");
+            conn.execute("CREATE TABLE t(a, b)").await.expect("create");
+            let params = [int(10), int(20), int(30), int(40)];
+            // `?` after `?2` in the first row is ?3, then ?4.
+            assert_eq!(
+                snapshot(&conn, "INSERT INTO t VALUES (?2, ?1), (?, ?)", &params).await,
+                vec![vec![int(20), int(10)], vec![int(30), int(40)]]
+            );
+            // After `?3`, the anonymous term is ?4; an expression term is
+            // evaluated.
+            assert_eq!(
+                snapshot(&conn, "INSERT INTO t VALUES (?1, ?3), (?, ?2 + 1)", &params).await,
+                vec![vec![int(10), int(30)], vec![int(40), int(21)]]
+            );
+            // In order, repeated, and a literal term.
+            assert_eq!(
+                snapshot(
+                    &conn,
+                    "INSERT INTO t VALUES (?1, ?2), (?4, ?4), (?3, 7)",
+                    &params
+                )
+                .await,
+                vec![
+                    vec![int(10), int(20)],
+                    vec![int(40), int(40)],
+                    vec![int(30), int(7)]
+                ]
+            );
+            // A column list maps the terms onto their columns.
+            assert_eq!(
+                snapshot(&conn, "INSERT INTO t(b, a) VALUES (?1, ?2)", &params).await,
+                vec![vec![int(20), int(10)]]
+            );
+        });
+    }
+}
+
 #[cfg(test)]
 mod plain_statement_tests {
     use super::*;
@@ -52781,7 +52858,7 @@ impl BatchedInsertFkCollector {
                         self.layout.rowid_alias_col_idx,
                         self.layout.explicit_rowid_source,
                         source_row,
-                        &format!("batched FK deferred row {}", row_idx + 1),
+                        format_args!("batched FK deferred row {}", row_idx + 1),
                     )?;
                     conn.deferred_fk_checks
                         .borrow_mut()
@@ -55253,7 +55330,7 @@ impl Connection {
         F: std::ops::AsyncFnMut(&mut InsertSelectReplayEmitter<'_>) -> Result<()>,
     {
         let layout = self.resolve_insert_target_layout(insert)?;
-        if layout.table_columns.is_empty() {
+        if layout.table_column_count == 0 {
             return Err(FrankenError::Internal(format!(
                 "table '{}' has no insertable columns",
                 insert.table.name
@@ -55261,7 +55338,7 @@ impl Connection {
         }
         let source_column_count = layout.targets.len();
         let has_explicit_columns = !insert.columns.is_empty();
-        let table_column_count = layout.table_columns.len();
+        let table_column_count = layout.table_column_count;
         let insert_sql = self.build_insert_select_replay_sql(insert, &layout, 1);
         let collect_returning = !insert.returning.is_empty();
         let _first_row_scope = self.returning_first_row_scope(collect_returning);
@@ -57559,7 +57636,7 @@ impl Connection {
         })?;
         Self::validate_insert_target_columns(table, &insert.table.name, &insert.columns)?;
 
-        let table_columns: Vec<String> = table.columns.iter().map(|col| col.name.clone()).collect();
+        let table_column_count = table.columns.len();
         let default_sqls = table
             .columns
             .iter()
@@ -57591,7 +57668,7 @@ impl Connection {
                 InsertTarget::Column(idx) => Some(*idx) == rowid_alias_col_idx,
             });
             return Ok(InsertTargetLayout {
-                table_columns,
+                table_column_count,
                 default_sqls,
                 targets,
                 rowid_alias_col_idx,
@@ -57619,7 +57696,7 @@ impl Connection {
             InsertTarget::Column(idx) => Some(*idx) == rowid_alias_col_idx,
         });
         Ok(InsertTargetLayout {
-            table_columns,
+            table_column_count,
             default_sqls,
             targets,
             rowid_alias_col_idx,
@@ -67828,7 +67905,7 @@ impl Connection {
         params: Option<&[SqliteValue]>,
     ) -> Result<Vec<(Vec<SqliteValue>, Option<i64>)>> {
         let layout = self.resolve_insert_target_layout(insert)?;
-        let table_column_count = layout.table_columns.len();
+        let table_column_count = layout.table_column_count;
         if layout.default_sqls.len() != table_column_count {
             return Err(FrankenError::Internal(format!(
                 "INSERT trigger snapshot: default row width {} does not match table width {table_column_count}",
@@ -67876,13 +67953,45 @@ impl Connection {
                 let mut bind_state = BindParamState::default();
                 let mut mapped = Vec::with_capacity(rows.len());
                 for (row_idx, row_exprs) in rows.iter().enumerate() {
-                    let mut canonical_exprs = row_exprs.clone();
-                    for expr in &mut canonical_exprs {
-                        canonicalize_expr_placeholders(expr, &mut bind_state)?;
-                    }
-                    let source_values = self
-                        .evaluate_insert_source_row(&canonical_exprs, params)
-                        .await?;
+                    // bd-fpr5g lever N1: a row of in-range `?NNN` terms (the
+                    // template every replayed row runs, `VALUES (?1, ..., ?n)`)
+                    // is its parameters. Canonicalizing leaves such a term as
+                    // it is and the evaluator answers it with
+                    // `params[NNN - 1]`, so the row takes those values without
+                    // the clone, the renumbering and the boxed evaluator. Each
+                    // number is still registered, so a later row's anonymous
+                    // placeholders are numbered as before.
+                    let evaluated;
+                    let source_values: &[SqliteValue] = match params.and_then(|params| {
+                        values_row_param_slots(row_exprs, params.len()).map(|slots| (params, slots))
+                    }) {
+                        Some((params, slots)) => {
+                            for expr in row_exprs {
+                                if let Expr::Placeholder(placeholder, _) = expr {
+                                    placeholder_to_index(placeholder, &mut bind_state)?;
+                                }
+                            }
+                            if slots.iter().copied().eq(0..slots.len()) {
+                                &params[..slots.len()]
+                            } else {
+                                evaluated = slots
+                                    .iter()
+                                    .map(|&slot| params[slot].clone())
+                                    .collect::<Vec<_>>();
+                                &evaluated
+                            }
+                        }
+                        None => {
+                            let mut canonical_exprs = row_exprs.clone();
+                            for expr in &mut canonical_exprs {
+                                canonicalize_expr_placeholders(expr, &mut bind_state)?;
+                            }
+                            evaluated = self
+                                .evaluate_insert_source_row(&canonical_exprs, params)
+                                .await?;
+                            &evaluated
+                        }
+                    };
                     let default_row = self
                         .evaluate_default_row_from_sqls(&layout.default_sqls)
                         .await?;
@@ -67891,8 +68000,8 @@ impl Connection {
                         &layout.targets,
                         layout.rowid_alias_col_idx,
                         layout.explicit_rowid_source,
-                        &source_values,
-                        &format!("INSERT VALUES row {}", row_idx + 1),
+                        source_values,
+                        format_args!("INSERT VALUES row {}", row_idx + 1),
                     )?);
                 }
                 Ok(mapped)
@@ -67912,7 +68021,7 @@ impl Connection {
                         layout.rowid_alias_col_idx,
                         layout.explicit_rowid_source,
                         row.values(),
-                        &format!("INSERT SELECT row {}", row_idx + 1),
+                        format_args!("INSERT SELECT row {}", row_idx + 1),
                     )?);
                 }
                 Ok(mapped)
@@ -71340,7 +71449,9 @@ impl Connection {
         rowid_alias_col_idx: Option<usize>,
         explicit_rowid_source: Option<usize>,
         source_values: &[SqliteValue],
-        context: &str,
+        // Formatted only into the internal error below (bd-fpr5g lever N1:
+        // the callers no longer build a string for every row).
+        context: std::fmt::Arguments<'_>,
     ) -> Result<(Vec<SqliteValue>, Option<i64>)> {
         if source_values.len() != source_targets.len() {
             return Err(FrankenError::Internal(format!(
@@ -192344,6 +192455,27 @@ fn eval_numbered_placeholder_param(
     Ok(params[one_based - 1].clone())
 }
 
+/// bd-fpr5g lever N1: the zero-based parameter slots of a VALUES row whose
+/// every term is a `?NNN` placeholder that canonicalizing leaves as it is
+/// (`1 <= NNN <= MAX_VARIABLE_NUMBER`) and that one of `param_count`
+/// parameters binds. Such a row evaluates to those parameters, in its terms'
+/// order. `None` for a row with any other term.
+fn values_row_param_slots(row: &[Expr], param_count: usize) -> Option<SmallVec<[usize; 8]>> {
+    row.iter()
+        .map(|expr| match expr {
+            Expr::Placeholder(PlaceholderType::Numbered(number), _)
+                if (1..=MAX_VARIABLE_NUMBER).contains(number) =>
+            {
+                usize::try_from(*number)
+                    .ok()
+                    .filter(|&one_based| one_based <= param_count)
+                    .map(|one_based| one_based - 1)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn sqlite_value_to_literal(value: &SqliteValue) -> Literal {
     match value {
         SqliteValue::Null => Literal::Null,
@@ -197504,7 +197636,10 @@ struct InsertSelectReplayOutcome {
 
 #[derive(Debug, Clone)]
 struct InsertTargetLayout {
-    table_columns: Vec<String>,
+    /// The target table's column count. bd-fpr5g lever N1: every reader
+    /// needs only the count, and an INSERT with triggers or foreign keys
+    /// resolves its layout once per row, so the column names are not cloned.
+    table_column_count: usize,
     default_sqls: Vec<Option<String>>,
     targets: Vec<InsertTarget>,
     rowid_alias_col_idx: Option<usize>,
