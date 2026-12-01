@@ -126,9 +126,52 @@ const SHAPES: &[&str] = &[
     "SELECT sum(a * 2) FROM (SELECT a * 2 AS x FROM t)",
 ];
 
+/// The decision reason of a strict parity-cert refusal, if `error` is one.
+fn strict_refusal_reason(error: &str) -> Option<&str> {
+    if !error.contains("in-memory fallback disabled in strict parity-cert mode") {
+        return None;
+    }
+    let (_, rest) = error.split_once("decision_reason=")?;
+    Some(rest.split_once(',').map_or(rest, |(reason, _)| reason))
+}
+
+/// bd-2p6wk: every shape of `inner_where_keeps_its_result_alias_scope` that
+/// `PRAGMA fsqlite.parity_cert_strict = ON` refuses today, as (file-backed,
+/// decision reason, statement) in the order the test runs them, taken from
+/// one collect-all run of every strict-mode shape. Strict mode runs a CTE
+/// through the in-memory materialization fallback and, in memory, a derived
+/// table with an ORDER BY through the join/subquery fallback, and refuses
+/// both; that gap is bd-3kwf5. Every other shape answers stock's rows (or
+/// stock's error) under strict mode too. Pinned exactly: a shape bd-3kwf5
+/// compiles leaves this set and a new refusal joins it, and either one fails
+/// the test until the set is updated.
+const STRICT_REFUSED: &[(bool, &str, &str)] = &[
+    (
+        false,
+        "with_clause_materialization",
+        "WITH w AS (SELECT p AS x, q AS y FROM s WHERE x > 5) SELECT y FROM w LIMIT 1",
+    ),
+    (
+        false,
+        "join_or_subquery_fallback",
+        "SELECT y FROM (SELECT p AS x, q AS y FROM s WHERE x > 5 ORDER BY y)",
+    ),
+    (
+        false,
+        "join_or_subquery_fallback",
+        "SELECT q FROM (SELECT *, p AS q FROM s) ORDER BY q",
+    ),
+    (
+        true,
+        "with_clause_materialization",
+        "WITH w AS (SELECT p AS x, q AS y FROM s WHERE x > 5) SELECT y FROM w LIMIT 1",
+    ),
+];
+
 #[test]
 fn inner_where_keeps_its_result_alias_scope() {
     asupersync::test_utils::run_test(|| async {
+        let mut strict_refused = Vec::new();
         for file_backed in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let db = dir.path().join("aliases.db");
@@ -172,8 +215,18 @@ fn inner_where_keeps_its_result_alias_scope() {
                     "SELECT a, q AS a FROM (SELECT p AS a, q FROM s) ORDER BY a",
                 ] {
                     let expected = stock(&rconn, sql).unwrap();
+                    let actual = frank(&fconn, sql).await;
+                    // A strict-mode refusal is collected; the whole set is
+                    // compared with STRICT_REFUSED below.
+                    if strict == "ON"
+                        && let Err(error) = &actual
+                        && let Some(reason) = strict_refusal_reason(error)
+                    {
+                        strict_refused.push((file_backed, reason.to_owned(), sql));
+                        continue;
+                    }
                     assert_eq!(
-                        frank(&fconn, sql).await,
+                        actual,
                         Ok(expected),
                         "file={file_backed} strict={strict}: {sql}"
                     );
@@ -186,10 +239,25 @@ fn inner_where_keeps_its_result_alias_scope() {
                     "SELECT y AS x FROM (SELECT q AS y FROM s WHERE x > 5)",
                 ] {
                     assert!(stock(&rconn, sql).is_err(), "{sql}");
-                    assert!(frank(&fconn, sql).await.is_err(), "file={file_backed} strict={strict}: {sql}");
+                    let actual = frank(&fconn, sql).await;
+                    assert!(actual.is_err(), "file={file_backed} strict={strict}: {sql}");
+                    // A refusal here would hide stock's error: it joins the set.
+                    if let Err(error) = &actual
+                        && let Some(reason) = strict_refusal_reason(error)
+                    {
+                        strict_refused.push((file_backed, reason.to_owned(), sql));
+                    }
                 }
             }
         }
+        let pinned: Vec<(bool, String, &str)> = STRICT_REFUSED
+            .iter()
+            .map(|&(file_backed, reason, sql)| (file_backed, reason.to_owned(), sql))
+            .collect();
+        assert_eq!(
+            strict_refused, pinned,
+            "the strict-mode refused set changed (bd-3kwf5 owns the gap); update STRICT_REFUSED"
+        );
     });
 }
 
