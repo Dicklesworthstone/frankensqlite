@@ -3723,6 +3723,7 @@ pub fn codegen_select(
                     table,
                     table_alias,
                     required_index,
+                    |index| where_reads_only_index(where_clause.as_deref(), table, table_alias, index),
                 )
                 .is_some()
                     || index_integer_in_list_residual_target(
@@ -24759,39 +24760,267 @@ fn index_matches_required(index: &IndexSchema, required_index: Option<&str>) -> 
     required_index.is_none_or(|name| index.name.eq_ignore_ascii_case(name))
 }
 
+/// Stock's `sqlite3LogEst`: `x` on the planner's logarithmic scale (about
+/// `10 * log2(x)`, so 10 rows is 33 and 1,048,576 rows is 200).
+fn stock_log_est(x: u64) -> i16 {
+    const FRACTION: [i16; 8] = [0, 2, 3, 5, 6, 7, 8, 9];
+    let mut x = x;
+    let mut y: i16 = 40;
+    if x < 8 {
+        if x < 2 {
+            return 0;
+        }
+        while x < 8 {
+            y -= 10;
+            x <<= 1;
+        }
+    } else {
+        // `x >= 8` has at most 60 leading zeros, so the shift is 0..=60.
+        let shift = 60 - x.leading_zeros();
+        y += i16::try_from(shift * 10).expect("a shift of at most 60 fits");
+        x >>= shift;
+    }
+    FRACTION[usize::try_from(x & 7).expect("three bits fit")] + y - 10
+}
+
+/// Stock's `sqlite3LogEstAdd`: the LogEst of the sum of two LogEst values.
+fn stock_log_est_add(a: i16, b: i16) -> i16 {
+    const STEP: [i16; 32] = [
+        10, 10, 9, 9, 8, 8, 7, 7, 7, 6, 6, 6, 5, 5, 5, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2,
+        2, 2,
+    ];
+    let (high, low) = if a >= b { (a, b) } else { (b, a) };
+    if high > low + 49 {
+        high
+    } else if high > low + 31 {
+        high + 1
+    } else {
+        high + STEP[usize::try_from(high - low).expect("a difference of at most 31")]
+    }
+}
+
+/// Stock's `sqlite3GetInt32` applied where `sqlite3AffinityType` finds the
+/// first digit of a declared length: decimal, or hex after `0x`, and `None`
+/// when the value overflows a positive `i32`.
+fn stock_declared_length(digits: &[u8]) -> Option<u64> {
+    if digits.len() > 2
+        && digits[0] == b'0'
+        && matches!(digits[1], b'x' | b'X')
+        && digits[2].is_ascii_hexdigit()
+    {
+        let hex = &digits[2..];
+        let hex = &hex[hex.iter().take_while(|&&c| c == b'0').count()..];
+        let width = hex.iter().take(8).take_while(|c| c.is_ascii_hexdigit()).count();
+        let value = hex[..width].iter().fold(0_u64, |value, &c| {
+            value * 16 + u64::from(char::from(c).to_digit(16).expect("hex digit"))
+        });
+        let more = hex.get(width).is_some_and(u8::is_ascii_hexdigit);
+        return (value & 0x8000_0000 == 0 && !more).then_some(value);
+    }
+    let decimal = &digits[digits.iter().take_while(|&&c| c == b'0').count()..];
+    let width = decimal.iter().take(11).take_while(|c| c.is_ascii_digit()).count();
+    let value = decimal[..width]
+        .iter()
+        .fold(0_u64, |value, &c| value * 10 + u64::from(c - b'0'));
+    (width <= 10 && value <= 2_147_483_647).then_some(value)
+}
+
+/// Stock's `Column.szEst`, a column's estimated size in 4-byte units, as
+/// `sqlite3AddColumn` and `sqlite3AffinityType` set it: 1 for an untyped or a
+/// numeric column, 5 for TEXT, CLOB and BLOB, and `k / 4 + 1` (at most 255) for
+/// a declared length `k` after `CHAR` or `BLOB` (`VARCHAR(255)`, `BLOB(16)`).
+fn stock_column_size_estimate(column: &ColumnInfo) -> u64 {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Affinity {
+        Blob,
+        Text,
+        Numeric,
+        Real,
+        Integer,
+    }
+    let Some(declared) = column.type_name.as_deref().filter(|name| !name.is_empty()) else {
+        return 1;
+    };
+    // sqlite3AddColumn: the standard names keep their size without a scan.
+    if ["TEXT", "BLOB"]
+        .iter()
+        .any(|name| declared.eq_ignore_ascii_case(name))
+    {
+        return 5;
+    }
+    if ["ANY", "INT", "INTEGER", "REAL"]
+        .iter()
+        .any(|name| declared.eq_ignore_ascii_case(name))
+    {
+        return 1;
+    }
+    // sqlite3AffinityType: a rolling window over the last four lower-cased bytes.
+    let bytes = declared.as_bytes();
+    let window = |word: &[u8; 4]| u32::from_be_bytes(*word);
+    let mut hash = 0_u32;
+    let mut affinity = Affinity::Numeric;
+    let mut length_from: Option<usize> = None;
+    for (position, byte) in bytes.iter().enumerate() {
+        hash = (hash << 8).wrapping_add(u32::from(byte.to_ascii_lowercase()));
+        let next = position + 1;
+        if hash == window(b"char") {
+            affinity = Affinity::Text;
+            length_from = Some(next);
+        } else if hash == window(b"clob") || hash == window(b"text") {
+            affinity = Affinity::Text;
+        } else if hash == window(b"blob")
+            && matches!(affinity, Affinity::Numeric | Affinity::Real)
+        {
+            affinity = Affinity::Blob;
+            if bytes.get(next) == Some(&b'(') {
+                length_from = Some(next);
+            }
+        } else if (hash == window(b"real") || hash == window(b"floa") || hash == window(b"doub"))
+            && affinity == Affinity::Numeric
+        {
+            affinity = Affinity::Real;
+        } else if hash & 0x00FF_FFFF == window(b"\0int") {
+            affinity = Affinity::Integer;
+            break;
+        }
+    }
+    let size = if matches!(affinity, Affinity::Blob | Affinity::Text) {
+        length_from.map_or(16, |from| {
+            bytes[from..]
+                .iter()
+                .position(u8::is_ascii_digit)
+                .and_then(|digit| stock_declared_length(&bytes[from + digit..]))
+                .unwrap_or(0)
+        })
+    } else {
+        0
+    };
+    (size / 4 + 1).min(255)
+}
+
+/// Stock's `Table.szTabRow` (`estimateTableWidth`): every column's size
+/// estimate, plus one for a rowid that no INTEGER PRIMARY KEY names.
+fn stock_table_row_log_est(table: &TableSchema) -> i16 {
+    let columns: u64 = table.columns.iter().map(stock_column_size_estimate).sum();
+    let rowid = u64::from(!table.columns.iter().any(|column| column.is_ipk));
+    stock_log_est((columns + rowid) * 4)
+}
+
+/// Stock's `Index.szIdxRow` (`estimateIndexWidth`) for a plain-column index
+/// of a rowid table: its key columns' size estimates plus the trailing rowid.
+fn stock_index_row_log_est(index: &IndexSchema, table: &TableSchema) -> i16 {
+    let keys: u64 = index
+        .columns
+        .iter()
+        .map(|name| {
+            table
+                .column_index(name)
+                .map_or(1, |column| stock_column_size_estimate(&table.columns[column]))
+        })
+        .sum();
+    stock_log_est((keys + 1) * 4)
+}
+
+/// Stock's `(rRun, nOut)` for a loop over `index` that pins its first `pinned`
+/// key terms with `==`, without sqlite_stat1 data (`whereLoopAddBtreeIndex`
+/// over `sqlite3DefaultRowEst`'s estimates for a table of the default
+/// 1,048,576 rows): one key search plus a walk of the pinned rows, and a table
+/// lookup per row unless the index covers the statement.
+fn stock_index_equality_loop_cost(
+    table: &TableSchema,
+    index: &IndexSchema,
+    pinned: usize,
+    covering: bool,
+) -> (i16, i16) {
+    const PINNED_ROWS: [i16; 5] = [33, 32, 30, 28, 26];
+    const TABLE_ROWS: i16 = 200;
+    let rows = if index.is_unique && pinned == index.key_term_count() {
+        0
+    } else {
+        PINNED_ROWS.get(pinned.saturating_sub(1)).copied().unwrap_or(23)
+    };
+    let search = stock_log_est(u64::try_from(TABLE_ROWS).expect("positive")) - 33;
+    let walk = rows
+        + 1
+        + (15 * stock_index_row_log_est(index, table)) / stock_table_row_log_est(table);
+    let index_cost = stock_log_est_add(search, walk);
+    let cost = if covering {
+        index_cost
+    } else {
+        stock_log_est_add(index_cost, rows + 16)
+    };
+    (cost, rows)
+}
+
+/// An index whose equality prefix pins the WHERE, with the prefix's values.
+type EqualityCandidate<'t, 'e> = (&'t IndexSchema, Vec<&'e Expr>);
+
+/// The index stock's planner seeks among `candidates`, each an index whose
+/// equality prefix pins the whole WHERE, listed oldest first (stock keeps
+/// `Table.pIndex` newest first). `whereShortCut` takes the newest UNIQUE index
+/// of at most three key columns that the prefix pins completely; otherwise the
+/// loop with the lowest `(rRun, nOut)` wins, and a later loop that only ties
+/// an earlier one is dropped (`whereLoopFindLesser`), so the newest index wins
+/// a tie. `covering` says whether an index holds every column the statement
+/// reads. This decides the scan order, which decides which of several values a
+/// collation finds equal min() / max() keep (bd-57stw).
+fn stock_preferred_equality_index<'t, 'e>(
+    table: &TableSchema,
+    candidates: Vec<EqualityCandidate<'t, 'e>>,
+    covering: impl Fn(&IndexSchema) -> bool,
+) -> Option<EqualityCandidate<'t, 'e>> {
+    if let Some(position) = candidates.iter().rposition(|(index, prefix)| {
+        index.is_unique
+            && index.key_term_count() <= 3
+            && prefix.len() == index.key_term_count()
+    }) {
+        return candidates.into_iter().nth(position);
+    }
+    let mut best: Option<((i16, i16), EqualityCandidate<'t, 'e>)> = None;
+    for (index, prefix) in candidates.into_iter().rev() {
+        let cost = stock_index_equality_loop_cost(table, index, prefix.len(), covering(index));
+        if best.as_ref().is_none_or(|(best_cost, _)| cost < *best_cost) {
+            best = Some((cost, (index, prefix)));
+        }
+    }
+    best.map(|(_, candidate)| candidate)
+}
+
 fn aggregate_index_eq_seek_target<'t, 'e>(
     where_clause: Option<&'e Expr>,
     table: &'t TableSchema,
     table_alias: Option<&str>,
     required_index: Option<&str>,
-) -> Option<(&'t IndexSchema, Vec<&'e Expr>)> {
+    covering: impl Fn(&IndexSchema) -> bool,
+) -> Option<EqualityCandidate<'t, 'e>> {
     // The seek walks the block pinned by an equality PREFIX of an ASC-leading index (`WHERE a=?` on
     // `(a,b)`, or `WHERE a=? AND b=?` on `(a,b)`). A partial `[prefix..]` probe anchors at the first
     // matching entry even when the next key term is DESC or NULL; a per-term `Ne` stops at the end of
     // the run. It applies no residual filter, so it is only correct when the WHERE is EXACTLY the
     // pinned equalities: `conjunct_count == prefix_len` declines a query with a leftover predicate the
     // seek can't enforce (e.g. `a=? AND b=?` against a shorter `(a)` index would drop `b=?`), letting a
-    // fuller index win.
+    // fuller index win. Among several such indexes the one stock's planner picks wins (bd-57stw): the
+    // walk's order is the order a min()/max() or group_concat() sees the rows in.
     let where_expr = where_clause?;
     if table.without_rowid {
         return None;
     }
     let mut conjuncts = Vec::new();
     collect_conjunctive_terms(where_expr, &mut conjuncts);
-    for index in &table.indexes {
-        if !index_matches_required(index, required_index)
-            || index.key_term_descending(0)
-            || !index.supports_direct_column_lookup()
-        {
-            continue;
-        }
-        let prefix = extract_index_equality_prefix_exprs(index, table, table_alias, where_clause);
-        if prefix.is_empty() || prefix.len() != conjuncts.len() {
-            continue;
-        }
-        return Some((index, prefix));
-    }
-    None
+    let candidates: Vec<_> = table
+        .indexes
+        .iter()
+        .filter(|index| {
+            index_matches_required(index, required_index)
+                && !index.key_term_descending(0)
+                && index.supports_direct_column_lookup()
+        })
+        .filter_map(|index| {
+            let prefix = extract_index_equality_prefix_exprs(index, table, table_alias, where_clause);
+            (!prefix.is_empty() && prefix.len() == conjuncts.len()).then_some((index, prefix))
+        })
+        .collect();
+    stock_preferred_equality_index(table, candidates, covering)
 }
 
 /// An equality-prefix row source. A probe may cover only part of WHERE;
@@ -26247,8 +26476,11 @@ fn count_star_index_range_target<'t, 'e>(
     {
         return Some((index, CountIndexRange::Members(members)));
     }
+    // COUNT(*) reads only the WHERE's columns.
     if let Some((index, values)) =
-        aggregate_index_eq_seek_target(where_clause, table, table_alias, required_index)
+        aggregate_index_eq_seek_target(where_clause, table, table_alias, required_index, |index| {
+            where_reads_only_index(where_clause, table, table_alias, index)
+        })
     {
         let mut planned = Vec::with_capacity(values.len());
         let mut all_exact = true;
@@ -28115,8 +28347,14 @@ fn codegen_select_aggregate(
     // seek below. It takes the first visited row (GH #226) or the min()/max()
     // row, and stock visits the rows in the same ascending key order a seek
     // does; the rowid-order scan this gate used to force returned another row.
+    // bd-57stw: among several indexes the equality pins, stock's choice ranks
+    // one that holds every column the aggregates read ahead of the others.
     let index_eq_seek = if allow_index_seek && having.is_none() {
-        aggregate_index_eq_seek_target(where_clause, table, table_alias, required_index).filter(
+        aggregate_index_eq_seek_target(where_clause, table, table_alias, required_index, |index| {
+            where_reads_only_index(where_clause, table, table_alias, index)
+                && aggregate_reads_only_index_columns(&agg_columns, index, table, table_alias)
+        })
+        .filter(
             |(idx_schema, prefix_exprs)| {
                 // Under `INDEXED BY <idx>`, admit equality seek only when every
                 // pinned term is exact after affinity coercion so misses finalize
@@ -45945,6 +46183,58 @@ pub fn covering_full_scan_index<'t>(
     best.map(|(_, _, index)| index)
 }
 
+/// Whether `where_clause` reads `table` only through the rowid or `index`'s
+/// key columns (stock's covering-index test for the WHERE's columns).
+fn where_reads_only_index(
+    where_clause: Option<&Expr>,
+    table: &TableSchema,
+    table_alias: Option<&str>,
+    index: &IndexSchema,
+) -> bool {
+    where_clause.is_none_or(|w| {
+        expr_reads_only_index_columns_mode(w, table, table_alias, index, false, true)
+    })
+}
+
+/// Whether every value `agg_columns` read (aggregate arguments, FILTER
+/// clauses, extra arguments and bare output columns) comes from the rowid or
+/// one of `index`'s key columns: stock's covering-index test for the
+/// aggregate's result columns (`colUsed & colNotIdxed`, a virtual generated
+/// column never covered). REAL columns count as covered, as in stock.
+fn aggregate_reads_only_index_columns(
+    agg_columns: &[AggColumn],
+    index: &IndexSchema,
+    table: &TableSchema,
+    table_alias: Option<&str>,
+) -> bool {
+    let reads_index = |expr: &Expr| {
+        expr_reads_only_index_columns_mode(expr, table, table_alias, index, false, true)
+    };
+    agg_columns.iter().all(|agg| {
+        if agg.name.is_empty() && !agg.multi_agg_indices.is_empty() {
+            return true;
+        }
+        if let Some(bare) = agg.bare_expr.as_deref() {
+            return !expr_references_scan(bare, table, table_alias) || reads_index(bare);
+        }
+        let filter_ok = agg.filter.as_deref().is_none_or(reads_index);
+        let extra_ok = agg.extra_args.iter().all(reads_index);
+        let arg_ok = if let Some(expr) = agg.arg_expr.as_deref() {
+            reads_index(expr)
+        } else {
+            agg.num_args == 0
+                || agg.arg_is_rowid
+                || agg.arg_col_index.is_some_and(|c| {
+                    table.columns.get(c).is_some_and(|col| {
+                        virtual_generated_column_expr(col, table).is_none()
+                            && index_key_position_of(index, table, c).is_some()
+                    })
+                })
+        };
+        filter_ok && extra_ok && arg_ok
+    })
+}
+
 /// Choose the covering secondary index stock SQLite picks for an ungrouped
 /// aggregate full scan of a rowid table (bd-1bs3h).
 fn aggregate_covering_full_scan_index<'t>(
@@ -45972,48 +46262,9 @@ fn aggregate_covering_full_scan_index<'t>(
         if index_width >= table_width {
             continue;
         }
-        let where_covered = where_clause.is_none_or(|w| {
-            expr_reads_only_index_columns_mode(w, table, table_alias, index, false, true)
-        });
-        if !where_covered {
-            continue;
-        }
-        let aggs_covered = agg_columns.iter().all(|agg| {
-            if agg.name.is_empty() && !agg.multi_agg_indices.is_empty() {
-                return true;
-            }
-            if let Some(bare) = agg.bare_expr.as_deref() {
-                return !expr_references_scan(bare, table, table_alias)
-                    || expr_reads_only_index_columns_mode(
-                        bare,
-                        table,
-                        table_alias,
-                        index,
-                        false,
-                        true,
-                    );
-            }
-            let filter_ok = agg.filter.as_deref().is_none_or(|f| {
-                expr_reads_only_index_columns_mode(f, table, table_alias, index, false, true)
-            });
-            let extra_ok = agg.extra_args.iter().all(|e| {
-                expr_reads_only_index_columns_mode(e, table, table_alias, index, false, true)
-            });
-            let arg_ok = if let Some(expr) = agg.arg_expr.as_deref() {
-                expr_reads_only_index_columns_mode(expr, table, table_alias, index, false, true)
-            } else {
-                agg.num_args == 0
-                    || agg.arg_is_rowid
-                    || agg.arg_col_index.is_some_and(|c| {
-                        table.columns.get(c).is_some_and(|col| {
-                            virtual_generated_column_expr(col, table).is_none()
-                                && index_key_position_of(index, table, c).is_some()
-                        })
-                    })
-            };
-            filter_ok && extra_ok && arg_ok
-        });
-        if !aggs_covered {
+        if !where_reads_only_index(where_clause, table, table_alias, index)
+            || !aggregate_reads_only_index_columns(agg_columns, index, table, table_alias)
+        {
             continue;
         }
         if best.is_none_or(|(best_w, best_ord, _)| {
@@ -57965,8 +58216,9 @@ mod tests {
             right: Box::new(two.clone()),
             span: Span::ZERO,
         };
-        let (idx, targets) = aggregate_index_eq_seek_target(Some(&indexed_eq), &table, None, None)
-            .expect("indexed column equality must select the index seek");
+        let (idx, targets) =
+            aggregate_index_eq_seek_target(Some(&indexed_eq), &table, None, None, |_| true)
+                .expect("indexed column equality must select the index seek");
         assert_eq!(idx.name, "idx_t_k");
         assert_eq!(targets.len(), 1);
         assert!(matches!(targets[0], Expr::Literal(Literal::Integer(2), _)));
@@ -57978,7 +58230,10 @@ mod tests {
             right: Box::new(two.clone()),
             span: Span::ZERO,
         };
-        assert!(aggregate_index_eq_seek_target(Some(&unindexed_eq), &table, None, None).is_none());
+        assert!(
+            aggregate_index_eq_seek_target(Some(&unindexed_eq), &table, None, None, |_| true)
+                .is_none()
+        );
 
         // Rowid / INTEGER PRIMARY KEY has no secondary index: no seek here.
         let rowid_eq = Expr::BinaryOp {
@@ -57987,10 +58242,12 @@ mod tests {
             right: Box::new(two.clone()),
             span: Span::ZERO,
         };
-        assert!(aggregate_index_eq_seek_target(Some(&rowid_eq), &table, None, None).is_none());
+        assert!(
+            aggregate_index_eq_seek_target(Some(&rowid_eq), &table, None, None, |_| true).is_none()
+        );
 
         // No WHERE clause at all: no seek.
-        assert!(aggregate_index_eq_seek_target(None, &table, None, None).is_none());
+        assert!(aggregate_index_eq_seek_target(None, &table, None, None, |_| true).is_none());
 
         // Non-equality predicate: no seek.
         let range = Expr::BinaryOp {
@@ -57999,7 +58256,136 @@ mod tests {
             right: Box::new(two),
             span: Span::ZERO,
         };
-        assert!(aggregate_index_eq_seek_target(Some(&range), &table, None, None).is_none());
+        assert!(
+            aggregate_index_eq_seek_target(Some(&range), &table, None, None, |_| true).is_none()
+        );
+    }
+
+    /// bd-57stw: the planner arithmetic ported from stock 3.54.1 reproduces
+    /// stock's own values (`sqlite3LogEst`, `sqlite3LogEstAdd`, `szEst`).
+    #[test]
+    fn stock_planner_estimates_match_stock_arithmetic() {
+        for (rows, log) in [
+            (0, 0),
+            (1, 0),
+            (2, 10),
+            (8, 30),
+            (10, 33),
+            (12, 36),
+            (28, 48),
+            (64, 60),
+            (200, 76),
+            (1000, 99),
+            (1_048_576, 200),
+        ] {
+            assert_eq!(stock_log_est(rows), log, "LogEst({rows})");
+        }
+        assert_eq!(stock_log_est_add(43, 43), 53);
+        assert_eq!(stock_log_est_add(43, 46), 55);
+        assert_eq!(stock_log_est_add(10, 43), 44);
+        assert_eq!(stock_log_est_add(100, 43), 100);
+
+        let sized = |declared: Option<&str>| {
+            let mut column = ColumnInfo::basic("c", 'B', false);
+            column.type_name = declared.map(str::to_owned);
+            stock_column_size_estimate(&column)
+        };
+        for (declared, size) in [
+            (None, 1),
+            (Some("INTEGER"), 1),
+            (Some("REAL"), 1),
+            (Some("TEXT"), 5),
+            (Some("BLOB"), 5),
+            (Some("CLOB"), 5),
+            (Some("TEXT(40)"), 5),
+            (Some("VARCHAR"), 1),
+            (Some("VARCHAR(255)"), 64),
+            (Some("CHAR(3)"), 1),
+            (Some("NCHAR(8)"), 3),
+            (Some("CHARACTER VARYING(20)"), 6),
+            (Some("BLOB(16)"), 5),
+            (Some("VARCHAR(0x10)"), 5),
+            (Some("VARCHAR(5000)"), 255),
+            (Some("VARCHAR(99999999999)"), 1),
+            (Some("BIGINT"), 1),
+            (Some("CHARINT"), 1),
+            (Some("DECIMAL(10, 2)"), 1),
+            (Some("FLOATING TEXT"), 5),
+        ] {
+            assert_eq!(sized(declared), size, "szEst of {declared:?}");
+        }
+    }
+
+    /// bd-57stw: among indexes that each pin the whole WHERE, the choice is
+    /// stock's: a covering index first, then the smaller cost on the LogEst
+    /// scale (so two widths that round to one cost tie), the newest on a tie,
+    /// and a fully pinned UNIQUE index ahead of everything.
+    #[test]
+    fn stock_preferred_equality_index_follows_stock_costs() {
+        let column = |name: &str, declared: &str, ipk: bool| {
+            let mut column = ColumnInfo::basic(name, if ipk { 'D' } else { 'B' }, ipk);
+            column.type_name = Some(declared.to_owned());
+            column
+        };
+        let index = |name: &str, columns: &[&str], unique: bool| IndexSchema {
+            name: name.to_owned(),
+            root_page: 10,
+            columns: columns.iter().map(|c| (*c).to_owned()).collect(),
+            key_expressions: Vec::new(),
+            key_sort_directions: Vec::new(),
+            where_clause: None,
+            is_unique: unique,
+            key_collations: Vec::new(),
+            conflict_action: None,
+        };
+        let mut table = bd_2dgf5_table();
+        table.columns = vec![
+            column("id", "INTEGER", true),
+            column("a", "INTEGER", false),
+            column("b", "INTEGER", false),
+            column("c", "TEXT", false),
+            column("d", "VARCHAR(24)", false),
+            column("e", "VARCHAR(27)", false),
+        ];
+        let pick = |indexes: Vec<IndexSchema>, covering: &[&str]| {
+            let mut table = table.clone();
+            table.indexes = indexes;
+            let one = Expr::Literal(Literal::Integer(1), Span::ZERO);
+            let candidates = table.indexes.iter().map(|index| (index, vec![&one])).collect();
+            stock_preferred_equality_index(&table, candidates, |index| {
+                covering.contains(&index.name.as_str())
+            })
+            .map(|(index, _)| index.name.clone())
+        };
+        // Width (a, b) = 3 beats (a, c) = 7 when both cover; on a cost tie the
+        // newest wins, whatever the definition order.
+        let ab = index("ab", &["a", "b"], false);
+        let ac = index("ac", &["a", "c"], false);
+        let ab2 = index("ab2", &["a", "b"], false);
+        assert_eq!(pick(vec![ab.clone(), ac.clone()], &["ab", "ac"]), Some("ab".into()));
+        assert_eq!(pick(vec![ac.clone(), ab.clone()], &["ab", "ac"]), Some("ab".into()));
+        assert_eq!(pick(vec![ab.clone(), ab2.clone()], &["ab", "ab2"]), Some("ab2".into()));
+        assert_eq!(pick(vec![ab2.clone(), ab.clone()], &["ab", "ab2"]), Some("ab".into()));
+        // A covering index beats a narrower one that is not.
+        assert_eq!(pick(vec![ac.clone(), ab.clone()], &["ac"]), Some("ac".into()));
+        // VARCHAR(24) and VARCHAR(27) both estimate 7: equal widths, newest.
+        let ad = index("ad", &["a", "d"], false);
+        let ae = index("ae", &["a", "e"], false);
+        assert_eq!(pick(vec![ad.clone(), ae], &["ad", "ae"]), Some("ae".into()));
+        // (a, c) at 1 + 5 + 1 = 7 beats (a, d) at 9 in either order...
+        assert_eq!(pick(vec![ac.clone(), ad.clone()], &["ac", "ad"]), Some("ac".into()));
+        assert_eq!(pick(vec![ad, ac.clone()], &["ac", "ad"]), Some("ac".into()));
+        // ...but (a, b, c) at 8 ties (a, c) on the LogEst scale (15 * 48 / 65
+        // and 15 * 50 / 65 are both 11), so the newest wins, where a plain
+        // "narrowest first" rule would always take (a, c).
+        let abc = index("abc", &["a", "b", "c"], false);
+        assert_eq!(pick(vec![ac.clone(), abc.clone()], &["ac", "abc"]), Some("abc".into()));
+        assert_eq!(pick(vec![abc, ac.clone()], &["ac", "abc"]), Some("ac".into()));
+        // A fully pinned UNIQUE index wins outright, even uncovered and older.
+        let unique_a = index("ua", &["a"], true);
+        assert_eq!(pick(vec![unique_a, ab.clone(), ac], &["ac"]), Some("ua".into()));
+        // No candidate, no choice.
+        assert_eq!(pick(Vec::new(), &[]), None);
     }
 
     #[test]
