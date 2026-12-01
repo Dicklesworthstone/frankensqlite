@@ -51080,9 +51080,18 @@ impl Connection {
         let resolved_where = where_clause
             .as_deref()
             .and_then(|expr| substitute_result_aliases(expr, columns, &sources, false));
-        let moved = having.as_deref().map_or_else(Vec::new, |having| {
+        let mut moved = having.as_deref().map_or_else(Vec::new, |having| {
             self.movable_having_terms(having, columns, group_by, &sources)
         });
+        // bd-2p6wk: a moved never-true constant also stays in HAVING (see
+        // `rewrite_grouped_cores`), and a rewritten statement is rewritten
+        // again, so each pass moved that copy once more and the passes never
+        // ended (`... GROUP BY x HAVING NULL` overflowed the stack). A WHERE
+        // that already holds a never-true constant conjunct keeps no row, so
+        // another such move changes nothing; skipping it ends the passes.
+        if where_clause.as_deref().is_some_and(filter_has_never_true_constant_conjunct) {
+            moved.retain(|(_, term)| !and_operand_is_constant_never_true(term));
+        }
         (resolved_where.is_some() || !moved.is_empty()).then_some(GroupedCoreRewrite {
             where_clause: resolved_where,
             moved,
@@ -177371,6 +177380,14 @@ fn try_fold_constant_value(expr: &Expr) -> Option<SqliteValue> {
 /// falsy value), so a filter-context `AND` with it as one operand is never TRUE.
 fn and_operand_is_constant_never_true(expr: &Expr) -> bool {
     try_fold_constant_value(expr).is_some_and(|value| !is_sqlite_truthy(&value))
+}
+
+/// bd-2p6wk: true when a top-level `AND` conjunct of the filter `expr` is a
+/// constant that can never be TRUE, so the filter keeps no row.
+fn filter_has_never_true_constant_conjunct(expr: &Expr) -> bool {
+    let mut conjuncts = Vec::new();
+    collect_and_conjuncts(expr, &mut conjuncts);
+    conjuncts.into_iter().any(and_operand_is_constant_never_true)
 }
 
 /// True ONLY for the bare integer literal `0` — the single never-true constant

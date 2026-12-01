@@ -121,6 +121,17 @@ const MOVED: &[(&str, &[i64])] = &[
     // A constant NULL moves too: no row reaches a group.
     ("SELECT x, sum(abs(x)) FROM e GROUP BY x HAVING NULL", &[]),
     ("SELECT x, sum(abs(x)) FROM e GROUP BY x HAVING (SELECT 1) AND NULL", &[]),
+    // bd-2p6wk: every never-true constant but the literal 0 and FALSE moves,
+    // beside a key term, and beside a WHERE that already keeps no row (these
+    // recursed without end); the subquery beside a moved NULL is never run
+    // (its sum overflows).
+    ("SELECT x, sum(abs(x)) FROM e GROUP BY x HAVING 0.0", &[]),
+    ("SELECT x, sum(abs(x)) FROM e GROUP BY x HAVING -0", &[]),
+    ("SELECT x, sum(abs(x)) FROM e GROUP BY x HAVING 'a'", &[]),
+    ("SELECT x, sum(abs(x)) FROM e GROUP BY x HAVING x > -5 AND NULL", &[]),
+    ("SELECT x, sum(abs(x)) FROM e WHERE NULL GROUP BY x HAVING NULL", &[]),
+    ("SELECT x, sum(abs(x)) FROM e WHERE 0 GROUP BY x HAVING 'a'", &[]),
+    ("SELECT x, sum(abs(x)) FROM e GROUP BY x HAVING NULL AND (SELECT sum(abs(b)) FROM u)", &[]),
     // A bound parameter is a constant; a result alias names its expression.
     ("SELECT x, sum(abs(x)) FROM e GROUP BY x HAVING x > ?1", &[-5]),
     ("SELECT x AS k, sum(abs(x)) FROM e GROUP BY x HAVING k > -5", &[]),
@@ -179,6 +190,7 @@ const MOVED: &[(&str, &[i64])] = &[
 const KEPT: &[(&str, &[i64])] = &[
     ("SELECT x, sum(abs(x)) FROM e GROUP BY x HAVING x > -5 OR count(*) > 5", &[]),
     ("SELECT x, sum(abs(x)) FROM e GROUP BY x HAVING 0", &[]),
+    ("SELECT x, sum(abs(x)) FROM e GROUP BY x HAVING FALSE", &[]),
     // A one-argument max() is the aggregate, whatever scalar shares its name.
     ("SELECT x, sum(abs(x)) FROM e GROUP BY x HAVING max(x) > -5", &[]),
     ("SELECT x, sum(abs(x)) FROM e GROUP BY x HAVING x > -5 + (random() & 0)", &[]),
