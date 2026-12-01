@@ -30810,11 +30810,14 @@ impl Connection {
     /// VDBE program over the pager, as on a file) instead of rebuilding the
     /// mirror or reading the pager into rows for the in-memory path (20k rows:
     /// 69M against 91M and 82.5M). With the rows loaded the mirror scan stays,
-    /// as it is cheaper still (37.9M). TEMP and materialized tables live only in
-    /// the mirror and keep their path.
+    /// as it is cheaper still (37.9M), except in strict parity-cert mode, which
+    /// refuses that scan: there the substrate runs whatever an earlier statement
+    /// left in the mirror, so the outcome does not depend on connection history
+    /// (bd-hv7fc). TEMP and materialized tables live only in the mirror and
+    /// keep their path.
     fn group_by_substrate_replaces_unloaded_memory_mirror(&self, select: &SelectStatement) -> bool {
         if self.path != ":memory:"
-            || self.memdb_rows_loaded.get()
+            || (self.memdb_rows_loaded.get() && !*self.reject_mem_fallback_strict.borrow())
             || self.time_travel_active.get()
         {
             return false;
