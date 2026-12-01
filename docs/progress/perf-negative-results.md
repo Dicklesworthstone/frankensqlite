@@ -94,6 +94,33 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-01 - LANDED (correctness, a7c27dac5 with 857e47d07 and 166eae7b6; exact Ir, stock 3.54.1 live): a single-use CTE and a subquery's ORDER BY / LIMIT flatten as stock plans them, so they compile instead of materializing (bd-3kwf5, with bd-hv7fc and bd-57stw)
+
+- Rows (scratchpad sql24/irtable24.sh): two new probe rows for the shapes the change compiles, cte_filter_agg =
+  `WITH w AS (SELECT a, c FROM t WHERE a > 500) SELECT count(*), sum(c) FROM w` and sub_order_limit10 = `SELECT id
+  FROM (SELECT id, b FROM t ORDER BY b DESC LIMIT 10)`; order_by_text_limit10 (an ordered LIMIT subquery under an
+  aggregate, which stays unflattened, restriction 9), gb_offset, win_offset, group_by_1000_groups,
+  window_row_number, scan_filter_agg and count_star as controls (the flattener and the dispatch run on every
+  SELECT). The judge database has no secondary index, so bd-57stw's index ranking (several equality-prefix
+  indexes) reaches no measured row.
+- Files: crates/fsqlite-core/src/connection.rs (the dispatch's WITH branch, execute_select_with_ctes_flattened,
+  select_with_ctes_as_flattenable_subqueries, inline_not_materialized_ctes, flatten_from_subquery_select,
+  inner_order_by_in_source_scope; bd-hv7fc: group_by_substrate_replaces_unloaded_memory_mirror);
+  crates/fsqlite-vdbe/src/codegen.rs (bd-57stw: aggregate_index_eq_seek_target and the stock_* cost ports).
+- Arms: job AR1h (hz3, one job): P = main a36747f96 (connection 242da058, ELF 6a42b2f0), F = that tree with the
+  change (connection 55a3d64f, ELF 64708c61). The landed connection.rs adds only the CTE route's one-CTE shape
+  check and its boxing (one Box per WITH statement). Scratchpad sql24/ir_24.out, sql24/ir_table_3kwf5.txt.
+- Result (vs-parent maintenance numbers; ratios vs stock): cte_filter_agg 2,445,044,736 -> 1,236,366,181 Ir
+  (-49.43%, x4.911 -> x2.484); sub_order_limit10 1,416,521,020 -> 1,165,267,069 (-17.74%, x2.198 -> x1.809);
+  controls order_by_text_limit10 +136, scan_filter_agg +1,351, gb_offset +2,619, win_offset +1,046,
+  window_row_number +255 Ir (each <= +0.0001%), group_by_1000_groups -0.31%, count_star -0.06%. Every answer equals
+  stock. Time cells VOID (judge A/A fails; bd-j0jc0/bd-gvews), none taken.
+- Retry condition: none for the landed shapes. Still materializing or refused under strict: a CTE read twice or
+  inside a per-row subquery, MATERIALIZED, recursive, or a chain of CTEs; a subquery whose `*` and an explicit
+  alias expose one name (`SELECT q FROM (SELECT *, p AS q FROM s) ORDER BY q`, bd_5ap77's last strict refusal:
+  needs schema expansion in the flattener's projection map); an ordered subquery under an aggregate, a
+  function-calling or DISTINCT outer query.
+
 ## 2026-12-01 - REJECTED as posted (bd-emim5 lever W, not landed): its retry lines pass, but its gain line on F/C fails. W re-runs a pristine BEGIN CONCURRENT transaction's first call after a BusySnapshot refusal instead of failing the transaction. Bulk on one shared table, 2 writers: 0 retries over 9 rounds (P 3 per 3 rounds). One-row shared, 2 writers: 37-49 -> 0. Every Ir row is inside +0.5%, stock SQLite 3.54.1 live. The posted gain line, median F/C at least +0.05 on bulk shared 2w, measured +0.006 (0.243 -> 0.249), and time cells are VOID (judge A/A fails, bd-j0jc0/bd-gvews), so this line cannot pass while that policy holds. Prediction missed on one-row 4/8 writers (single-writer lane r27)
 
 - Target: shared-table writers' first-committer-wins retries (mt-mvcc-bench, one table, bulk and one-row, 2/4/8
