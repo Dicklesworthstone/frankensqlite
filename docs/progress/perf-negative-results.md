@@ -94,6 +94,52 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-01 - REJECTED on its regression kill lines (not landed; join_100k -567 Ir per extra page read, -11.2%, just under its -600..-700 band and past its 300 gain line; rowid_lookups_200k -1.62% against -5.5..-7.5% predicted; join_no_index_5k_x_5k +0.883%, tb_join_200k +0.250%, w_insert_1000_autocommit +0.429%, each with its non-allocator Ir over its line; stock 3.54.1 live): a dropped page image gives its buffer back to a per-thread pool that the page cache's copies take from, instead of a malloc and a free per page fetch (bd-w37wf, lever C3, serial read lane round 23)
+
+- Target: the page-image copies of a page fetch on file-backed reads larger than the cache. Per extra page read on
+  b3f37229d (join_100k, ten joins at cache -2000 against -128000; bd-ci4kt comment df5f90b2a): 5,044.5 Ir against
+  stock's 348.6, of which 1,427 were the copies and their heap lifecycle (the miss copy-out's memcpy 413 and malloc
+  295, the shared-cache hit copies' memcpy 262 and malloc 200, the b-tree's free of the dropped image 250).
+- Ledger preflight: 2026-11-15 P1 (bd-05xlf, a wider `PageData`; rejected; its retry condition, no wider fetch answer,
+  held: `PageData` kept its size and fields). 2026-05-08 global `PageBuf` recycle cap (the cache's own buffers, not
+  these copies). 2026-11-14 V2 (bd-i3csr.4, a small-Vec reuse whose take/refill overhead ate the saving).
+- Touched, not kept (scratchpad rl23/w37wf_kept/fix.patch, with the keeper and mutants m1/m2):
+  `crates/fsqlite-types/src/lib.rs` (`copy_page_image`; a thread-local pool, one list per legal page size, at most 32
+  buffers and 128 KiB per size; `impl Drop for PageData` handing an owned page-size buffer to the pool; unit tests),
+  `crates/fsqlite-pager/src/page_cache.rs` (the miss copy-out `ShardedPageCache::read_page_copy` and the hit copies in
+  `ShardedPageCache::get_copy` and `FlatPageSlots::get_copy` take a pooled buffer), keeper
+  `crates/fsqlite-core/tests/bd_w37wf_page_buffer_recycle_oracle.rs`.
+- Prediction (bd-ci4kt df5f90b2a; restated with the change on bd-w37wf before the build, 71eb07c14): join_100k -600 to -700 Ir per
+  extra read; rowid_lookups_200k -110M to -150M; scans -0.2% to -0.5%; writes within +-0.2%. Kill: gain under 300; a
+  read row worse than +0.1% Ir, a write row worse than +0.2% (allocator-split line where the delta is in malloc); peak
+  RSS up by more than 128 KiB; preads changed; a keeper red; an answer unlike stock's.
+- Result: arms in one rch job on hz2 (hetzner2; P = origin/main b61515541, CLI 682eaa1bfcefbd39; C = P + C3, CLI
+  ba28f8881eecdad8; fsqlite-types and fsqlite-pager compiled in each arm); callgrind on thinkstation1, io_uring
+  refused, stock sqlite3 3.54.1 (8056229856cf74fe) live in the same runs (scratchpad rl23/ir.out, rl23/ir_table.txt,
+  rl23/permiss.out). Every answer equal to stock's; read syscalls equal on every row.
+  - join_100k per extra read 5,044.5 -> 4,477.4 (-567.1, -11.2%; x14.47 -> x12.84 stock); the ten joins -2.41% at
+    -2000. A miss of the band by 33, past the gain line.
+  - rowid_lookups_200k 1,995.5M -> 1,963.1M (-32.4M, -1.62%): glibc malloc internals -53.7M, everything else +21.3M,
+    so the pool's own pops and pushes cost about 40% of what they saved; prediction missed by 3-5x. Part of the
+    non-allocator swing is memcpy (-77M) against `read_cell_pointers_into` (+91M), which looks like callgrind's
+    per-iteration counting of `rep movsb` moving with the destination buffer, not a real cost change; unconfirmed
+    (no perf stat was run).
+  - Kill lines crossed, none rescued by the allocator split: join_no_index_5k_x_5k +0.883% (non-allocator +0.550%),
+    tb_join_200k +0.250% (non-allocator +0.571%; its largest self increase is `fsqlite_types::recycle_page_buffer`
+    +30.5M: the join's temporary spill b-tree drops page images on every probe and each one now pays the push path,
+    though those buffers never feed a read copy), w_insert_1000_autocommit +0.429% (non-allocator +0.316%).
+    w_insert_batch_100k +0.177% (inside its line). Scans and aggregates -0.03% to -0.11%.
+  - Peak RSS, three reps per arm per row: run-to-run spread 0.5-4 MB, so the 128 KiB line cannot be read from them;
+    tb_join_200k was the one row with every C rep above every P rep (+881 KiB mean), not replicated.
+  - Keepers: written (fsqlite-types `bd_w37wf_*` unit tests with mutants m1, a pooled buffer handed back without a
+    refill, and m2, no bound; the fsqlite-core oracle over four page sizes and journal modes) but never run: the gate
+    was still queued when the Ir verdict came, and it was cancelled before admission.
+- Retry condition: only with a pool that charges nothing to drops that cannot feed a read copy, e.g. the buffer is
+  tagged when a fetch copy fills it and only the b-tree's drop of such an image pushes (temporary spill stores, write
+  sets and staged pages keep the plain free), with push and pop under about 20 Ir each, and measured first on
+  tb_join_200k, join_no_index_5k_x_5k and w_insert_1000_autocommit beside join_100k. Confirm the memcpy accounting with
+  perf stat before quoting rowid_lookups_200k. Not as a `Drop for PageData` on every owned image.
+
 ## 2026-12-01 - LANDED (correctness, 1f5c4b1c3 and 41375c20d; inside the +0.2% regression line after two rejected versions: ctl_insert_txn_20000 +0.137% Ir, every other posted DML/trigger row within +-0.13%, stock 3.54.1 live; time VOID): an aggregate or window call in a DML value or filter is refused at prepare as stock refuses it, and an INSERT ... SELECT failing in a later chunk counts the earlier chunks' rows (bd-mqsc4, bd-du9sc, trig lane round 14)
 
 - bd-mqsc4 (`crates/fsqlite-core/src/connection.rs`): `reject_dml_aggregate_misuse` runs at the end of
