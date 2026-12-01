@@ -94,6 +94,72 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-01 - KEPT (landed as 802e963d1; bd-emim5 (b) step 2): WIN on retries only. Two in-process writers growing the file no longer retry a whole transaction (separate-table bulk at 2 / 4 / 8 writers: 3 / 10-12 / 49-54 retries -> 0), inside every Ir kill line by exact instruction counts after a footprint fix, stock SQLite 3.54.1 live. Concurrent throughput is NOT a win: against the correctly configured stock arm (fa19ef5cc) fsqlite still loses every 2/4/8-writer cell (bulk separate tables 0.34 / 0.53 / 0.62x stock; bulk one table and one-row cells unchanged by the step). Time cells VOID (judge A/A fails, bd-j0jc0/bd-gvews). A concurrent growth commit renumbers its fresh pages past a peer's committed growth at the flusher instead of retrying (single-writer lane r22-r27)
+
+- Target: the separate-table BULK cells (mt-mvcc-bench --separate-tables --threads=N --iters=3
+  --rows-per-thread=1000): one whole 1000-row transaction retried per round at 2 writers (3/3), 10-12 at 4, 49-54 at 8,
+  because both connections' fresh pages carry the same numbers (each connection has its own pager).
+- Change: flusher `relocate_growing_batch` after the pre-gate floor read, before the cross-batch overlap check
+  (in-epoch and committed growth); b-tree `relocate_commit_page_references` derives every pointer from the batch's
+  frames with an exactly-once + kind check (raw-tagged frames are overflow pages); S4 page-1 rebuild from the durable
+  page 1 plus an under-gate re-check; commit planning skips private pages that are not freed (no lock: a lock keyed by
+  a provisional number aliases committed pages of other tables); SSI drops page-level reads of the transaction's own
+  private pages.
+- Footprint fix (r27): r26's arms failed the point SELECT line (median pairwise L/P 1.0095 and, replicated, 1.0055;
+  dhat +48.3 bytes per SELECT in two per-statement blocks, blocks equal; the Ir delta sat in glibc malloc). The cause was
+  `raw_page_writes: Vec<u32>` (24 bytes) in SimpleTransaction, paid by every transaction. It now lives in
+  `page_space_edits: Option<Box<PageSpaceEdits>>`, boxed on the first raw-page write, together with
+  `truncated_db_size` (8 bytes, an explicit vacuum shrink), so the transaction value is exactly its parent's size.
+  Rejected: a bare `Option<Box<Vec<u32>>>` (+8 bytes per transaction: dhat bytes still rise, though the glibc chunk
+  sizes 1184 / 66320 would not move); a raw flag on the staged write-set page (StagedPage 120 -> 128 bytes, every
+  writer's map grows). Result: point SELECT back inside its line (median pairwise L/P 0.9952, 7 pairs 0.9994) and
+  dhat bytes and blocks per SELECT equal to the parent (88,639.2 / 68.01 on both arms).
+- Rebases: r24 onto bd-yh9gm and bd-t26cs (freed private pages are tracked, locked and checked at COMMIT; the freed-page
+  mutant stays GREEN because the pager's guards refuse that grower either way: regression guard, not mutant-sensitive);
+  r25 onto 7dced8123 (append-gate EOF renumbering for cross-process growers; both compose); r26 onto 5548bd4ed and
+  09db17fee (bd-ci4kt C1, a failed COMMIT ends its transaction); r27 onto 737719279 (snapshot readers expire before
+  unpinning, WAL checksums verified in positional reads, bounded snapshot scans). No conflicts after r24.
+- Rejected sub-design (recorded so it is not retried): holding the in-process commit-time page lock on private pages.
+  The lock key is the provisional number, which aliases a peer's committed pages: an explicit COMMIT returns Busy at
+  once on the first collision, and a grower's COMMIT can wait on a peer's statement-time lock for the peer's whole
+  transaction. Retry only with a lock key that cannot alias a page (e.g. a per-file growth token).
+- Ledger preflight: no entry on commit-time relocation. Plan, prediction and kill lines on bd-emim5 (2026-11-26
+  23:15Z, amended ~23:55Z) before any code.
+- Prediction: FULL/NORMAL/txn10/point within +/-0.3%; bulk per INSERT 0 to -0.5%; 2-writer cell 0 retries over 3
+  rounds. Kill: any r18 row worse than +0.5% exact Ir on its median ratio; any churn orphan increase; any keeper change
+  beyond the named one; the cell not at 0 retries over 3 rounds.
+- Result, exact Ir (callgrind on thinkstation1, P1 L1 Q P2 L2 P3 L3, per unit = (N800 - N400)/400, median pairwise
+  L/P, stock 3.54.1 live):
+  - r22 (base 2fd94f0f7): FULL 0.9999, NORMAL 1.0017, txn10 0.9981, point 0.9948, bulk 0.9980.
+  - r24 (base 0eaf6ce27): FULL 0.9996, NORMAL 1.0035, txn10 0.9995, point 1.0033, bulk 0.9992.
+  - r25 (base 325462ee2): FULL 1.0020, NORMAL 1.0025, txn10 1.0020, point 0.9972, bulk 0.9983.
+  - r26 (base 5548bd4ed, before the footprint fix): FULL 1.0018, NORMAL 1.0047, txn10 0.9995, point 1.0095 (KILL;
+    7 pairs 1.0055), bulk 0.9987.
+  - r27 (base 737719279, with the footprint fix; arms in one rch job on hz4, fsqlite P 6a42b2f066d3bf29 / L
+    f619d6dd4b9d2c5f): FULL 0.9977 (x8.40 -> x8.41), NORMAL 0.9935, txn10 1.0007, point 0.9952 (7 pairs 0.9994; A/A
+    1.0089 1.0000 0.9967), bulk 0.9994 (x1.88). dhat on point: bytes 88,639.2 -> 88,639.2, blocks 68.01 -> 68.01.
+- Churn A/B at FSQLITE_CHURN_SCALE=large, 8 + 8 runs in one job (r22): never_used 0, double_grant 0, other
+  complaints 0, integrity ok, 24000/24000 rows in all 16.
+- Retries (fsqlite_retried; committed all, failed 0 in every run; stock retried 0), r26 arms: separate tables 2
+  writers P 3,3,3 -> L 0,0,0; 4 writers P 10-12 -> L 0; 8 writers P 49-54 -> L 0. Bulk on ONE shared table keeps its
+  retries (3 / 11-14 / 63-69 on both arms): true first-committer-wins conflicts on the shared root leaf.
+- Throughput against the stock default (fa19ef5cc), same-invocation F/C, r26 arms, median of 3 invocations
+  (`--threads=2,4,8 --iters=3 --rows-per-thread=1000 --synchronous=normal`; time VOID as a verdict):
+  bulk separate tables P 0.111 / 0.142 / 0.124 -> L 0.341 / 0.526 / 0.618; bulk one table 0.189 / 0.156 / 0.143 ->
+  0.234 / 0.208 / 0.145; one-row separate 0.209 / 0.284 / 0.420 -> 0.227 / 0.277 / 0.423; one-row one table
+  0.205 / 0.218 / 0.352 -> 0.199 / 0.211 / 0.378. Every cell is a LOSS: one fsqlite 1000-row transaction costs 3x
+  stock's (1.50 ms against 0.50 ms in the 1-writer cell).
+- Keepers: fsqlite-core `bd_emim5_disjoint_growers` (18), `bd_emim5_private_eof_pages` K-S1a x2 (the one named
+  expectation change) and bd-t26cs's four keepers unchanged, e2e bd_6a8a5 growing case, btree/pager/mvcc unit
+  keepers; r22's planted mutants red. Gate (r27): the full set on the footprint-fixed tree (keepers, libs, core lib,
+  e2e cross-process + churn, core battery, the fsqlite crate, clippy all targets; only main's own reds, identical on
+  the parent), then keepers, core battery, libs, core lib and clippy again on the landing tree with bd-ci4kt C2c under
+  the step. Details in the commit message.
+- Retry / next: a NON-relocatable grower (DDL, a freed fresh page, auto_vacuum) sharing an epoch with a relocatable
+  one still aborts or retries as before; relocating those needs a reference map for sqlite_master roots and
+  pointer-map pages. Shared-table writers still retry on true first-committer-wins conflicts at their first write:
+  lever W (bd-emim5, amendment 2026-12-01) re-runs a pristine BEGIN CONCURRENT transaction's refused first call.
+
 ## 2026-12-01 - WIN (landed as 1219a3b24; inside its prediction band, past its gain kill line: a prepared INSERT below a table's max key -8,346 Ir a row (-17.5%), x8.44 -> x6.96 stock 3.54.1; interleaved keys -7,671; append and point-SELECT controls -0.08% / +0.011%; tb_join_200k +0.191% in the sweep passed the allocator-split line; time cells VOID (judge A/A fails; bd-j0jc0/bd-gvews)): the prepared direct-insert lane tries the leaf its previous insert below the right edge landed on before probing the right edge and seeking from the root (bd-o7leh, serial read lane round 22)
 
 - Target: prepared single-row INSERTs by explicit rowid below a table's maximum key (bulk loads into the middle of a
