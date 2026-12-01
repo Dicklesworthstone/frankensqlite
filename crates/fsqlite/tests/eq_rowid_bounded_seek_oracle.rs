@@ -53,6 +53,16 @@ fn sqlite_rows(c: &rusqlite::Connection, sql: &str) -> Vec<Vec<String>> {
     .collect()
 }
 
+/// Whether stock's `EXPLAIN QUERY PLAN` answers `sql` from a covering index
+/// alone (no table row read).
+fn stock_plan_is_covering(c: &rusqlite::Connection, sql: &str) -> bool {
+    let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+    stmt.query_map([], |row| row.get::<_, String>(3))
+        .unwrap()
+        .map(Result::unwrap)
+        .any(|detail| detail.contains("COVERING INDEX"))
+}
+
 /// Whether the program opens the index `index` (a read cursor on it).
 async fn opens_index(c: &Connection, sql: &str, index: &str) -> bool {
     c.query(&format!("EXPLAIN {sql}"))
@@ -585,24 +595,75 @@ async fn assert_eq_rowid_bounded_covering_aggregates(path: &str) {
         );
     }
 
-    // Unenforced predicates, repeated bounds, contradictory equalities,
-    // and aggregates that need a non-key column keep the residual filter.
+    // A predicate or an aggregate (FILTER included) that reads a non-key
+    // column keeps the table read, as stock's non-covering
+    // `SEARCH t USING INDEX t_a` plan does.
     for sql in [
         "SELECT count(*) FROM t WHERE a = 5 AND id > 105 AND c = 3",
-        "SELECT count(*) FROM t WHERE a = 5 AND id > 105 AND id >= 305",
-        "SELECT count(*) FROM t WHERE a = 5 AND id < 305 AND id <= 105",
-        "SELECT count(*) FROM t WHERE a = 5 AND a = 6 AND id > 105",
         "SELECT sum(c), count(*) FROM t WHERE a = 5 AND id > 105",
         "SELECT sum(q.c), count(*) FROM t AS q WHERE 5 = q.a AND 105 < q.rowid",
         "SELECT sum(id) FILTER (WHERE c = 3) FROM t WHERE a = 5 AND id > 105",
+        "SELECT sum(id) FILTER (WHERE c = 1) FROM t WHERE a = 5 AND id > 105",
     ] {
         assert_eq!(frank_rows(&f, sql).await, sqlite_rows(&r, sql), "`{sql}`");
+        assert!(
+            !stock_plan_is_covering(&r, sql),
+            "stock 3.54.1 reads the table row for `{sql}`"
+        );
         assert!(
             explain_ops(&f, sql)
                 .await
                 .iter()
                 .any(|(op, _)| op == "SeekRowid"),
             "bd-qrn03: `{sql}` still needs the table row"
+        );
+    }
+
+    // Repeated same-side bounds and contradictory equalities are not all
+    // enforced by the seek, but every conjunct reads only t_a's key and the
+    // rowid, so the whole WHERE is evaluated from the index entry (bd-aj9v4,
+    // 72128f6e9) and no table row is read, as stock's
+    // `SEARCH t USING COVERING INDEX t_a` does. Each case's answer differs
+    // from the same query without its extra conjunct, so a dropped residual
+    // fails the row comparison.
+    for (sql, without_extra_conjunct) in [
+        (
+            "SELECT count(*) FROM t WHERE a = 5 AND id > 105 AND id >= 305",
+            "SELECT count(*) FROM t WHERE a = 5 AND id > 105",
+        ),
+        (
+            "SELECT count(*) FROM t WHERE a = 5 AND id < 305 AND id <= 105",
+            "SELECT count(*) FROM t WHERE a = 5 AND id < 305",
+        ),
+        (
+            "SELECT count(*) FROM t WHERE a = 5 AND a = 6 AND id > 105",
+            "SELECT count(*) FROM t WHERE a = 5 AND id > 105",
+        ),
+        (
+            "SELECT count(*), sum(id) FROM t WHERE a = 5 AND id >= 305 AND id > 105 AND id < 1000 AND id <= 900",
+            "SELECT count(*), sum(id) FROM t WHERE a = 5 AND id >= 305",
+        ),
+    ] {
+        assert_eq!(frank_rows(&f, sql).await, sqlite_rows(&r, sql), "`{sql}`");
+        assert_ne!(
+            sqlite_rows(&r, sql),
+            sqlite_rows(&r, without_extra_conjunct),
+            "non-vacuity: `{sql}` must count fewer rows than `{without_extra_conjunct}`"
+        );
+        assert!(
+            stock_plan_is_covering(&r, sql),
+            "stock 3.54.1 reads `{sql}` from the covering index"
+        );
+        let ops = explain_ops(&f, sql).await;
+        assert!(opens_index(&f, sql, "t_a").await, "`{sql}` must seek t_a");
+        assert!(
+            !ops.iter().any(|(op, _)| op == "SeekRowid"),
+            "bd-qrn03: `{sql}` must evaluate its WHERE from the covering index, as stock does"
+        );
+        assert_eq!(
+            ops.iter().filter(|(op, _)| op == "OpenRead").count(),
+            1,
+            "bd-qrn03: `{sql}` must open only the covering index"
         );
     }
 
