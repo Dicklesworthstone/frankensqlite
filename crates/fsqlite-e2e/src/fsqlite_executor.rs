@@ -3914,8 +3914,15 @@ mod tests {
             "{snapshot:?}"
         );
         assert_eq!(snapshot.prepared_insert_fast_lane_hits, 1, "{snapshot:?}");
+        // The measured window binds the pager publication once, at the
+        // explicit BEGIN. Since 06751f418 (bd-w4pr1.7) the explicit COMMIT,
+        // alone in its window, advances the memdb mirror to its own commit,
+        // so the statement after it (PRAGMA fsqlite.conflict_stats) no longer
+        // reloads the mirror from the pager, which was a second bind. Setup's
+        // two binds (the open's reload and the CREATE TABLE's autocommit
+        // begin) must not leak in either.
         assert_eq!(
-            snapshot.pager_publication_refreshes, 2,
+            snapshot.pager_publication_refreshes, 1,
             "setup SQL should not leak into measured connection counters: {snapshot:?}"
         );
     }
