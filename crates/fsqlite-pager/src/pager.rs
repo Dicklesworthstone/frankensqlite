@@ -6684,6 +6684,35 @@ fn has_wal_backend(wal_backend: &SharedWalBackend) -> Result<bool> {
     Ok(guard.is_some())
 }
 
+/// Observer of an in-place WAL `VACUUM`'s publication window (bd-k3fi9); see
+/// [`set_whole_image_publish_observer`].
+pub type WholeImagePublishObserver = Arc<dyn Fn(&Path) + Send + Sync>;
+
+static WHOLE_IMAGE_PUBLISH_OBSERVER: Mutex<Option<WholeImagePublishObserver>> = Mutex::new(None);
+
+/// bd-k3fi9: install (`Some`) or clear (`None`) the process-wide observer of
+/// an in-place WAL `VACUUM`'s publication window. Diagnostics and tests only.
+/// It runs on the `VACUUM`'s thread, with the database path, after the rebuilt
+/// image is staged in its transaction and the source re-verified there, and
+/// before the commit takes the WAL append gate. A peer that commits or resets
+/// the WAL in that window is caught only by the whole-image check at the gate.
+#[doc(hidden)]
+pub fn set_whole_image_publish_observer(observer: Option<WholeImagePublishObserver>) {
+    *WHOLE_IMAGE_PUBLISH_OBSERVER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = observer;
+}
+
+fn notify_whole_image_publish_window(db_path: &Path) {
+    let observer = WHOLE_IMAGE_PUBLISH_OBSERVER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(observer) = observer {
+        observer(db_path);
+    }
+}
+
 static GROUP_COMMIT_QUEUES: OnceLock<Mutex<HashMap<PathBuf, GroupCommitQueueRef>>> =
     OnceLock::new();
 static GROUP_COMMIT_IDENTITY_QUEUES: OnceLock<Mutex<IdentityWeakRegistry<GroupCommitQueue>>> =
@@ -9288,10 +9317,12 @@ struct OwnFlushPublication {
     certified_db_size: u32,
     /// The flush's certificate, when it is known to authorize its interval.
     seed_certificate: Option<ParallelWalCommitCertificate>,
-    /// bd-126l1: when this flush wrote frame 0 into a WAL that was empty in
-    /// the pager's view before the flush (e.g. first commit on a headerless
-    /// WAL), the real WAL generation that header established.
-    first_append_generation: Option<WalGenerationIdentity>,
+    /// bd-126l1 / bd-k3fi9: when this flush appended the first frames of a WAL
+    /// whose header its own preflight wrote, under the append gate, to the
+    /// header-less WAL its transactions read, and nothing was published in
+    /// between (bd-70qrk): that read's generation, and the real generation
+    /// the header established.
+    own_first_append: Option<(WalGenerationIdentity, WalGenerationIdentity)>,
 }
 
 /// Carry a pager's refresh signature past a flush that published exactly one
@@ -9317,18 +9348,20 @@ async fn carry_refresh_state_past_own_flush<F: VfsFile>(
     inner_arc: &Arc<Mutex<PagerInner<F>>>,
     flush: OwnFlushPublication,
 ) {
-    // bd-126l1: if this flush established the first real WAL header on an
-    // empty/headerless WAL (zero frames in the pager's prior view and
-    // frames_written_start == 0), advance the pager and shared ledger's
-    // generation from the headerless placeholder to the new header's real
-    // generation so a subsequent drop->reopen recognizes the same WAL
-    // generation rather than mistaking the headerless-to-header bind for an
-    // external checkpoint.
-    if let Some(new_generation) = flush.first_append_generation
+    // bd-126l1: if this flush established the first real WAL header on a
+    // header-less WAL, advance the pager and shared ledger's generation from
+    // the header-less placeholder to the new header's real generation, so a
+    // subsequent drop->reopen recognizes the same WAL generation rather than
+    // mistaking the header-less-to-header bind for an external checkpoint.
+    // bd-k3fi9: only from the generation the flush's transactions read, and
+    // only on the bd-70qrk proof that no peer published in between: a peer's
+    // restart in that window would make a page parked in the ledger live, and
+    // carrying the ledger across it could free that page (bd-9inpb).
+    if let Some((read_generation, new_generation)) = flush.own_first_append
         && let Ok(mut inner) = inner_arc.lock()
     {
         let previous = inner.committed_wal_generation;
-        if previous != Some(new_generation) {
+        if previous == Some(read_generation) && previous != Some(new_generation) {
             inner.committed_wal_generation = Some(new_generation);
             if let Some(shared) = inner.disowned_page_ledger_generation.as_ref() {
                 let mut current = shared
@@ -21619,6 +21652,7 @@ where
                 txn.whole_image_replace = true;
                 txn.whole_image_reserved_per_page = Some(candidate.header.reserved_per_page);
 
+                notify_whole_image_publish_window(&self.db_path);
                 TransactionHandle::commit(&mut txn, cx).await
             }
             .await;
@@ -31197,6 +31231,8 @@ where
                 let mut wal_sync_us: u64 = 0;
                 let mut frames_written_start: u64 = 0;
                 let mut frames_written_end: u64 = 0;
+                let mut own_first_append: Option<(WalGenerationIdentity, WalGenerationIdentity)> =
+                    None;
                 let mut fsync_seq: u64 = 0;
                 let mut retry_attempt = 0_u32;
                 // bd-reality-check-1022-llk6g.5.7: while this flush waits for
@@ -31349,11 +31385,23 @@ where
                                         .ok_or_else(|| FrankenError::BusySnapshot {
                                             conflicting_pages: "1".to_owned(),
                                         })?;
-                                    if current_snapshot.generation != expected_snapshot.generation
-                                        || current_snapshot.last_commit_frame
-                                            != expected_snapshot.last_commit_frame
-                                        || current_snapshot.commit_count
-                                            != expected_snapshot.commit_count
+                                    let unchanged = current_snapshot.generation
+                                        == expected_snapshot.generation
+                                        && current_snapshot.last_commit_frame
+                                            == expected_snapshot.last_commit_frame
+                                        && current_snapshot.commit_count
+                                            == expected_snapshot.commit_count;
+                                    // bd-k3fi9: on a header-less WAL the
+                                    // preflight above wrote the header this
+                                    // first append needs, which moves the
+                                    // generation (bd-yxqs9). That change alone
+                                    // is still an unchanged WAL (bd-70qrk);
+                                    // any peer publication in between is not.
+                                    if !unchanged
+                                        && !wal.generation_changed_only_by_own_first_append_header(
+                                            expected_snapshot,
+                                            &current_snapshot,
+                                        )
                                     {
                                         tracing::warn!(
                                             target: "fsqlite.pager.commit",
@@ -32013,6 +32061,27 @@ where
                                 frames_written_start = u64::try_from(wal.frame_count())
                                     .unwrap_or(u64::MAX)
                                     .saturating_add(1);
+                                // bd-k3fi9: this flush appends the first frames
+                                // of a WAL whose header the preflight above
+                                // wrote to the header-less WAL a batch read,
+                                // with nothing published since (bd-70qrk).
+                                own_first_append = if wal.frame_count() == 0 {
+                                    wal.published_snapshot().and_then(|current| {
+                                        batches
+                                            .iter()
+                                            .filter_map(|batch| batch.conflict_snapshot)
+                                            .find(|snapshot| {
+                                                snapshot.generation != current.generation
+                                                    && wal
+                                                        .generation_changed_only_by_own_first_append_header(
+                                                            *snapshot, &current,
+                                                        )
+                                            })
+                                            .map(|snapshot| (snapshot.generation, current.generation))
+                                    })
+                                } else {
+                                    None
+                                };
                                 frames_written_end = frames_written_start
                                     .checked_add(
                                         u64::try_from(frame_count)
@@ -32222,11 +32291,6 @@ where
                                 // while the gate still excludes every other
                                 // publisher.
                                 let published_header = wal.native_header_under_append_gate();
-                                let published_generation = if frames_written_start == 0 {
-                                    wal.published_snapshot().map(|snapshot| snapshot.generation)
-                                } else {
-                                    None
-                                };
                                 drop(append_gate);
                                 drop(wal_guard);
                                 // The refresh signature, if it still described the
@@ -32267,8 +32331,8 @@ where
                                         seed_certificate: (certificate_is_in_sidecar
                                             && appended_frames_are_digested)
                                             .then_some(certificate),
-                                        first_append_generation: wal_empty_before_flush
-                                            .then_some(published_generation)
+                                        own_first_append: wal_empty_before_flush
+                                            .then_some(own_first_append)
                                             .flatten(),
                                     },
                                 )

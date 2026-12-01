@@ -8034,6 +8034,15 @@ where
         })
     }
 
+    fn generation_changed_only_by_own_first_append_header(
+        &self,
+        snapshot: TransactionConflictSnapshot,
+        latest: &WalPublicationSnapshot,
+    ) -> bool {
+        self.inner
+            .generation_changed_only_by_own_first_append_header(snapshot, latest)
+    }
+
     fn committed_txn_count<'a>(&'a mut self, cx: &'a Cx) -> WalFuture<'a, u64> {
         Box::pin(async move {
             self.ensure_current_wal_path(cx).await?;

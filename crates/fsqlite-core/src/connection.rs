@@ -353184,9 +353184,22 @@ mod ledger_sweep_tests {
         }
     }
 
+    /// What stock does to the database between its creation and Q1.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BeforeQ1 {
+        Nothing,
+        /// Stock VACUUMs, runs `wal_checkpoint(TRUNCATE)` and closes: its last
+        /// close removes `-wal`, which the reopen then creates.
+        StockTruncateThenClose,
+        /// bd-k3fi9: the same, but stock stays attached across the reopen, so
+        /// the reopen binds the zero-byte `-wal` stock left: Q1's grower then
+        /// writes the first real header of a header-less WAL.
+        StockTruncateStaysAttached,
+    }
+
     async fn drive_q1_rollback_and_drop(
         db: &Path,
-        truncate_before_q1: bool,
+        before_q1: BeforeQ1,
     ) -> (u32, BTreeSet<u32>, u32) {
         let db_str = db.to_string_lossy().into_owned();
         let conn = Connection::open(db_str.clone()).await.expect("open db");
@@ -353203,16 +353216,41 @@ mod ledger_sweep_tests {
             .expect("insert");
         }
         conn.execute("COMMIT").await.expect("commit");
-        let conn = if truncate_before_q1 {
+        let conn = if before_q1 == BeforeQ1::Nothing {
+            conn
+        } else {
             conn.close().await.expect("close before truncate");
             let stock = rusqlite::Connection::open(db).expect("stock vacuum");
             stock.execute("VACUUM", []).expect("vacuum");
             stock
                 .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
                 .expect("truncate checkpoint");
-            drop(stock);
-            Connection::open(db_str).await.expect("reopen after truncate")
-        } else {
+            let attached = if before_q1 == BeforeQ1::StockTruncateStaysAttached {
+                Some(stock)
+            } else {
+                drop(stock);
+                None
+            };
+            let conn = Connection::open(db_str).await.expect("reopen after truncate");
+            if let Some(stock) = attached {
+                let mut wal = db.as_os_str().to_owned();
+                wal.push("-wal");
+                let wal_len = std::fs::metadata(Path::new(&wal)).map(|m| m.len());
+                assert!(
+                    matches!(wal_len, Ok(len) if len < 32),
+                    "bd-k3fi9 precondition: the reopen beside stock binds a header-less WAL; \
+                     -wal length {wal_len:?}"
+                );
+                // Stock is not the last connection, so its close leaves the
+                // zero-byte `-wal` in place.
+                drop(stock);
+                let wal_len = std::fs::metadata(Path::new(&wal)).map(|m| m.len());
+                assert!(
+                    matches!(wal_len, Ok(len) if len < 32),
+                    "bd-k3fi9 precondition: stock's close beside the reopened connection keeps \
+                     the header-less WAL; -wal length {wal_len:?}"
+                );
+            }
             conn
         };
 
@@ -353290,7 +353328,8 @@ mod ledger_sweep_tests {
         asupersync::test_utils::run_test(|| async {
             let dir = tempfile::tempdir().expect("temp dir");
             let db = dir.path().join("bd_126l1_sweep.db");
-            let (base_page_count, held, grown_page) = drive_q1_rollback_and_drop(&db, false).await;
+            let (base_page_count, held, grown_page) =
+                drive_q1_rollback_and_drop(&db, BeforeQ1::Nothing).await;
 
             // Control: stock 3.54.1 read-only sees every held page as never used.
             let before = stock_view(&db);
@@ -353338,9 +353377,28 @@ mod ledger_sweep_tests {
     #[test]
     fn reopen_sweep_reclaims_disowned_holes_after_headerless_first_wal_commit() {
         asupersync::test_utils::run_test(|| async {
+            reopen_sweep_after_stock_truncate(BeforeQ1::StockTruncateThenClose).await;
+        });
+    }
+
+    /// bd-k3fi9: the same with a genuinely header-less WAL. Stock stays
+    /// attached across the reopen, so its close cannot remove the zero-byte
+    /// `-wal` its TRUNCATE checkpoint left, and Q1's grower writes that WAL's
+    /// first header. Without it the reopen above creates the WAL with a header
+    /// and never reaches the header-less premise.
+    #[test]
+    fn reopen_sweep_reclaims_disowned_holes_after_a_genuinely_headerless_first_wal_commit() {
+        asupersync::test_utils::run_test(|| async {
+            reopen_sweep_after_stock_truncate(BeforeQ1::StockTruncateStaysAttached).await;
+        });
+    }
+
+    async fn reopen_sweep_after_stock_truncate(before_q1: BeforeQ1) {
+        {
             let dir = tempfile::tempdir().expect("temp dir");
             let db = dir.path().join("bd_126l1_headerless.db");
-            let (base_page_count, held, grown_page) = drive_q1_rollback_and_drop(&db, true).await;
+            let (base_page_count, held, grown_page) =
+                drive_q1_rollback_and_drop(&db, before_q1).await;
 
             let before = stock_view(&db);
             assert!(
@@ -353372,7 +353430,7 @@ mod ledger_sweep_tests {
                 after.never_used.contains(&grown_page),
                 "bd-126l1 headerless double-grant guard: committed page {grown_page} must not be freed: after={after:?}"
             );
-        });
+        }
     }
 
     /// bd-126l1 / bd-9inpb cross-generation safety: if an external writer
@@ -353385,7 +353443,8 @@ mod ledger_sweep_tests {
         asupersync::test_utils::run_test(|| async {
             let dir = tempfile::tempdir().expect("temp dir");
             let db = dir.path().join("bd_126l1_cross_gen.db");
-            let (_base, held, _grown_page) = drive_q1_rollback_and_drop(&db, false).await;
+            let (_base, held, _grown_page) =
+                drive_q1_rollback_and_drop(&db, BeforeQ1::Nothing).await;
             let max_held = *held.iter().max().expect("non-empty held");
 
             // External stock SQLite rewrites the database and truncates the WAL,

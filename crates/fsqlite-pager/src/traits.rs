@@ -983,6 +983,23 @@ pub trait WalBackend: Send + Sync {
         Box::pin(async { Ok(Vec::new()) })
     }
 
+    /// bd-k3fi9: whether `latest` differs from `snapshot` only by the header
+    /// this handle itself wrote, under the held append gate, to the
+    /// header-less WAL `snapshot` read (bd-70qrk).
+    ///
+    /// A header-less WAL has no salts, so every observation of one is a new
+    /// generation (bd-yxqs9), and the first append's own header always moves
+    /// the generation. A caller that requires an unchanged WAL (the
+    /// whole-image check of an in-place WAL `VACUUM`) accepts exactly this
+    /// change. Backends that never write a header-less WAL's header say no.
+    fn generation_changed_only_by_own_first_append_header(
+        &self,
+        _snapshot: TransactionConflictSnapshot,
+        _latest: &WalPublicationSnapshot,
+    ) -> bool {
+        false
+    }
+
     /// Count committed transactions visible in the current WAL snapshot.
     ///
     /// This lets the pager derive a connection-local visible commit sequence
