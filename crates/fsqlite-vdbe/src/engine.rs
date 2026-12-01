@@ -6543,6 +6543,17 @@ impl CursorBackend {
         }
     }
 
+    /// [`Self::last`] without the SSI read witness on the rightmost leaf
+    /// ([`BtCursor::last_without_read_witness`], bd-t17i4).
+    async fn last_without_read_witness(&mut self, cx: &Cx) -> Result<bool> {
+        match self {
+            Self::Mem(c) => c.last_without_read_witness(cx).await,
+            Self::Temp(c) => c.last_without_read_witness(cx).await,
+            Self::Txn(c) => c.last_without_read_witness(cx).await,
+            Self::TimeTravel(c) => c.last_without_read_witness(cx).await,
+        }
+    }
+
     async fn next(&mut self, cx: &Cx) -> Result<bool> {
         match self {
             Self::Mem(c) => c.next(cx).await,
@@ -14301,6 +14312,22 @@ impl VdbeEngine {
         }
     }
 
+    /// [`Self::storage_cursor_visible_max_rowid`] for the explicit-rowid
+    /// floor bump, which reads the table's last row only to raise the shared
+    /// allocator floor (a max) after its own row landed somewhere else. That
+    /// read is bookkeeping, so it records no SSI read witness (bd-t17i4): as
+    /// a witness it made every such INSERT read the rightmost leaf, so a
+    /// concurrent writer appending there plus any write of the table's root
+    /// (a leaf split under it) turned two disjoint inserts into a pivot abort
+    /// with no conflicting page.
+    async fn storage_cursor_visible_max_rowid_for_floor(sc: &mut StorageCursor) -> Result<i64> {
+        if sc.cursor.last_without_read_witness(&sc.cx).await? {
+            sc.cursor.rowid(&sc.cx).await
+        } else {
+            Ok(0)
+        }
+    }
+
     fn concurrent_rowid_key(schema_epoch: SchemaEpoch, root_page: i32) -> Result<AllocatorKey> {
         let root_page_u32 = u32::try_from(root_page).map_err(|_| {
             FrankenError::internal(format!(
@@ -14495,7 +14522,7 @@ impl VdbeEngine {
         let table_max = if sc.last_successful_insert_rowid == Some(rowid) {
             rowid
         } else {
-            Self::storage_cursor_visible_max_rowid(sc).await?
+            Self::storage_cursor_visible_max_rowid_for_floor(sc).await?
         };
         Self::raise_concurrent_storage_rowid_floor(
             allocator,

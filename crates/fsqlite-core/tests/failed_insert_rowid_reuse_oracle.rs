@@ -1045,3 +1045,153 @@ fn explicit_rowid_runs_raise_every_row_and_rewind_whole_beside_a_concurrent_peer
     let check = stock_query(&stock, "PRAGMA integrity_check");
     assert_eq!(check, "PRAGMA integrity_check => ok [\"t:ok\"]");
 }
+
+/// Two connections on a WAL file whose table `u` holds 200 rows with even
+/// rowids 2..=400 and 240-byte pads (about 13 leaves under the root, page 2),
+/// beside an empty table `w`.
+async fn open_padded_pair(path: &str) -> (Connection, Connection) {
+    let a = Connection::open(path).await.expect("open a");
+    a.execute_batch(
+        "PRAGMA journal_mode=WAL;\
+         CREATE TABLE u(id INTEGER PRIMARY KEY, pad TEXT NOT NULL);\
+         CREATE TABLE w(x);",
+    )
+    .await
+    .expect("schema");
+    let pad = "p".repeat(240);
+    a.execute("BEGIN").await.expect("seed begin");
+    for i in 1..=200_i64 {
+        a.execute(&format!("INSERT INTO u VALUES ({}, '{pad}')", i * 2))
+            .await
+            .expect("seed insert");
+    }
+    a.execute("COMMIT").await.expect("seed commit");
+    let b = Connection::open(path).await.expect("open b");
+    a.execute("PRAGMA busy_timeout=2000").await.expect("a busy");
+    b.execute("PRAGMA busy_timeout=2000").await.expect("b busy");
+    (a, b)
+}
+
+/// bd-t17i4: two concurrent writers on disjoint leaves both commit, in either
+/// order. A appends past the table's last row (rightmost leaf, which has
+/// room). B's explicit rowids land on the leftmost leaf, and three 1000-byte
+/// rows cannot fit there: the leaf splits and its parent, the root, is
+/// written. B's explicit-rowid floor bump reads the table's last row, on A's
+/// leaf. That read used to record an SSI read witness, so B read what A wrote
+/// while A's cell read sits under the root B wrote: whichever committed first
+/// was refused as a pivot, BusySnapshot with no conflicting page.
+#[test]
+fn explicit_rowid_split_under_the_root_beside_a_peer_append_commits_both() {
+    for b_commits_first in [true, false] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("split_beside_append.db");
+        let path_str = path.to_str().expect("utf-8 path").to_owned();
+
+        asupersync::test_utils::run_test(|| async move {
+            let (a, b) = open_padded_pair(&path_str).await;
+            a.execute("BEGIN CONCURRENT").await.expect("a begin");
+            b.execute("BEGIN CONCURRENT").await.expect("b begin");
+            a.query("INSERT INTO u VALUES (90001, 'a') RETURNING id")
+                .await
+                .expect("a appends past the last row");
+            let big = "b".repeat(1000);
+            b.query(&format!(
+                "INSERT INTO u VALUES (1, '{big}'), (3, '{big}'), (5, '{big}') RETURNING id"
+            ))
+            .await
+            .expect("b splits the leftmost leaf");
+            let order = if b_commits_first {
+                [("b", &b), ("a", &a)]
+            } else {
+                [("a", &a), ("b", &b)]
+            };
+            for (name, conn) in order {
+                if let Err(error) = conn.execute("COMMIT").await {
+                    panic!(
+                        "{name} commit (b_commits_first={b_commits_first}): disjoint writers must \
+                         both commit, got {error:?}"
+                    );
+                }
+            }
+            a.close().await.expect("close a");
+            b.close().await.expect("close b");
+        });
+
+        let stock = rusqlite::Connection::open(&path).expect("stock open");
+        assert_eq!(
+            stock_query(&stock, "SELECT count(*), min(id), max(id) FROM u"),
+            "SELECT count(*), min(id), max(id) FROM u => ok [\"i:204|i:1|i:90001\"]",
+            "b_commits_first={b_commits_first}"
+        );
+        assert_eq!(
+            stock_query(&stock, "PRAGMA integrity_check"),
+            "PRAGMA integrity_check => ok [\"t:ok\"]"
+        );
+    }
+}
+
+/// bd-t17i4 negatives: a statement's OWN read of the rows a peer appends to
+/// keeps its SSI witness, so a real write skew is still refused. A reads the
+/// right end of `u` (`read_sql`) and writes `w`; B reads `w` and appends to
+/// `u`. Each read what the other wrote, so serial order is impossible and B,
+/// committing first with an edge each way, must be refused; A then commits.
+/// A fix that dropped every last-row witness (`max`) or every range witness,
+/// or stopped refusing pivots, lets both commit.
+async fn write_skew_through_the_right_end_is_refused(path: &str, read_sql: &str) {
+    let (a, b) = open_padded_pair(path).await;
+    a.execute("BEGIN CONCURRENT").await.expect("a begin");
+    b.execute("BEGIN CONCURRENT").await.expect("b begin");
+    let seen = a.query(read_sql).await.expect("a reads the right end of u");
+    assert!(!seen.is_empty(), "{read_sql}: a must read rows");
+    a.execute("INSERT INTO w VALUES (1)")
+        .await
+        .expect("a writes w");
+    let w_rows = b.query("SELECT x FROM w").await.expect("b reads w");
+    assert!(w_rows.is_empty(), "b's snapshot must not see a's row");
+    b.query("INSERT INTO u VALUES (90001, 'b') RETURNING id")
+        .await
+        .expect("b appends past the last row");
+    match b.execute("COMMIT").await {
+        Err(fsqlite_error::FrankenError::BusySnapshot { .. }) => {}
+        other => panic!("{read_sql}: b closes a write skew and must be refused, got {other:?}"),
+    }
+    a.execute("COMMIT")
+        .await
+        .expect("a commits once b is refused");
+    let count: i64 = match a
+        .query_row("SELECT count(*) FROM u")
+        .await
+        .expect("count")
+        .get(0)
+    {
+        Some(SqliteValue::Integer(n)) => *n,
+        other => panic!("unexpected count: {other:?}"),
+    };
+    assert_eq!(
+        count, 200,
+        "{read_sql}: b's refused row must not be visible"
+    );
+    a.close().await.expect("close a");
+    b.close().await.expect("close b");
+}
+
+#[test]
+fn a_range_read_of_a_peer_appended_leaf_still_refuses_write_skew() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("skew_range.db");
+    let path_str = path.to_str().expect("utf-8 path").to_owned();
+    asupersync::test_utils::run_test(|| async move {
+        write_skew_through_the_right_end_is_refused(&path_str, "SELECT id FROM u WHERE id > 380")
+            .await;
+    });
+}
+
+#[test]
+fn a_max_rowid_read_of_a_peer_appended_leaf_still_refuses_write_skew() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("skew_max.db");
+    let path_str = path.to_str().expect("utf-8 path").to_owned();
+    asupersync::test_utils::run_test(|| async move {
+        write_skew_through_the_right_end_is_refused(&path_str, "SELECT max(id) FROM u").await;
+    });
+}

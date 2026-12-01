@@ -4963,6 +4963,23 @@ impl<P: PageReader> BtCursor<P> {
         }
     }
 
+    /// `last()` without its SSI read witness on the rightmost leaf, for a
+    /// caller whose read of the last row is bookkeeping rather than a read of
+    /// the statement: the concurrent rowid allocator's floor, which only ever
+    /// takes the larger of what it holds and the row found here (bd-t17i4).
+    /// The leaf is still read through this transaction's snapshot; only the
+    /// rw-antidependency evidence is not recorded, as insert positioning
+    /// (`move_to_rightmost_leaf(.., false)`) and page-1 freelist reads
+    /// (`record_metadata_read`) already do. A statement's own read of the
+    /// last row (`SELECT max(rowid)`, a reverse scan) goes through `last()`
+    /// and keeps its witness.
+    pub async fn last_without_read_witness(&mut self, cx: &Cx) -> Result<bool> {
+        observe_cursor_cancellation(cx)?;
+        self.stack.clear();
+        self.at_eof = true;
+        self.move_to_rightmost_leaf(cx, self.root_page, false).await
+    }
+
     /// Move the cursor to the last entry in the subtree rooted at `page_no`.
     ///
     /// Fully iterative (frankensqlite#96), the mirror image of
