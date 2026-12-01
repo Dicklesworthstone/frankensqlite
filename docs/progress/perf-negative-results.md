@@ -94,6 +94,78 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-01 - WIN (landed as 1597e797d; inside its prediction band, past its gain kill line: rowid_lookups_200k -127.7M Ir (-6.0%), x4.625 -> x4.346 stock 3.54.1; join_100k -677 Ir per extra read; tb_join_200k +0.078% (its +-0.05% prediction missed, under the +0.1% line); count_star +0.137% passed the allocator-split line; time cells VOID (judge A/A fails; bd-j0jc0/bd-gvews)), with two REJECTED variants: a page-cache miss the pinned WAL index lacks is read through the database file's positional reader, without the file's asupersync lock (bd-ci4kt, serial read lane rounds 20-21, lever C2c; C2 v1 and C2b rejected)
+
+- Target: the remaining asupersync 0.7.0 cost on the page-miss path after lever C1 (df53ed717): the database file's
+  RwLock taken for every outside-WAL miss (acquire, guard drop, native-cx probe; about 340 Ir a miss in r20's
+  profile of rowid_lookups_200k).
+- Ledger preflight: 2026-11-29 WIN C1 (the pinned-index skip this builds on); 2026-11-14 lever 2 and 2026-11-12
+  "one pinned lookup per miss" (the WAL side); 2026-11-15 bd-05xlf P1 (the copy, not the lock). No entry covers the
+  database-file lock on the miss path.
+- Touched: `crates/fsqlite-pager/src/pager.rs` (SnapshotDbFileReader, PositionalDbReader, PagerInner's
+  positional_db_reader field and method, read_page_copy_outside_wal's reader argument, get_nonresident_page's
+  index-miss flag, SimplePager::set_mmap_size reset, the C1 unit test's C2 assertions),
+  `crates/fsqlite-pager/src/page_cache.rs` (PageFileRead, read_page's source), `crates/fsqlite-pager/src/snapshot_reader.rs`
+  (pread_full pub(crate)).
+- Change (C2c): PagerInner keeps the database file's positional reader (the VFS file handle's own shared
+  descriptor) once the first pinned-index miss of any transaction takes it under a try of the file's read lock; not
+  for a VFS that offers none, an encrypted database or a file with mmap on; set_mmap_size makes it undecided again.
+  A miss the transaction's pinned index lacks, on a page the shared cache also lacks, is read into the cache through
+  it (Cx checkpoint before, a pread loop, the tail zeroed, a checkpoint after a published cancel), without the lock.
+  A shared-cache hit is still copied out by get_copy first.
+- REJECTED variant C2 v1 (the reader in a 16-byte per-transaction OnceCell, the get_copy probe skipped): rowid
+  -153.0M, per extra read -753.2, but w_insert_1000_autocommit +0.308% Ir (+553k: +510k inside glibc malloc with
+  identical malloc/free counts; only 2 of its 1,000 transactions took a reader): the larger transaction struct
+  shifted the allocator's bins. Retry: never grow SimpleTransaction for a per-pager fact.
+- REJECTED variant C2b (per pager, get_copy skipped): rowid -151.5M, per extra read -772.7, w_insert -0.367%, but
+  tb_join_200k +0.108%: its 62,521 outside-WAL misses that HIT the shared cache went through read_page_copy's
+  callback path (+63.9M) instead of get_copy's (-85.9M). Retry: only a probe path at least as cheap as get_copy on a
+  hit.
+- Prediction (posted before each build; C2c's on 3ab5317cb): rowid_lookups_200k -125M to -140M; per extra read -640 to
+  -760; scans -3M to -8M; tb_join_200k within +-0.05%; writes within +0.2%. Kill: rowid gain under 30M; a read row
+  worse than +0.1%; a write row worse than +0.2% (allocator-split line where it applies); preads changed; a keeper
+  red; an answer unlike stock's.
+- Result (C2c): arms in one rch job on hz3 (P = origin/main 293b97e18 582f35e2db5e6eb6, C = P + C2c 3f19b98688abe628),
+  callgrind on single ELFs on thinkstation1, io_uring refused, stock sqlite3 3.54.1 (8056229856cf74fe) live
+  (rl21/irc2c.out, rl21/permiss_c2c.out; statement Ir = row minus the arm's own SELECT 1). Every answer equal to
+  stock's; pread counts identical on every read row and on join_100k.
+  - rowid_lookups_200k 2,123,658,558 -> 1,995,965,398 (-127.7M, -6.01%), x4.625 -> x4.346. Inside the band.
+  - join_100k per extra read 5,717.0 -> 5,039.8 (-677.2), stock 348.6. Inside the band.
+  - Scan and aggregate rows -0.11% to -0.44%; join_1M_to_pk_1000 -0.16%; writes -0.03% to -0.44%.
+  - tb_join_200k +8,990,054 (+0.078%; +7.54M of it inside glibc malloc, non-allocator +0.013%): under the +0.1%
+    line, outside the +-0.05% predicted. Recorded as a miss.
+  - count_star +3,860 (+0.137%) on its 2.82M: all inside glibc malloc (+4,286; non-allocator -426), so the
+    allocator-split line decides it: (1) non-allocator -0.015%; (2) dhat on the row (count_star minus SELECT 1), four
+    interleaved rounds on one database copy: 140,154 bytes in 526 blocks in both arms every round; (3) +4,286
+    against a maximum of +5,560 over 10 nulls on the parent ELF (trig10/shim/allocshim4.so, 4 transient 4096-byte
+    blocks at ordinals 1-31; nulls -724..+5,560; rl21/nulls_table.txt). It passes. On one database copy the
+    statement differed by -31, -7,057, +2,027 and +2,778 Ir in four interleaved rounds (rl21/c2c_cs_rep.out).
+  - Time: VOID (judge A/A fails; bd-j0jc0/bd-gvews). No judge was run.
+- Gate (rch, scripts/ci4kt/c2_gate.sh; logs perf-grab/.rch/c2bgate1, c2cgate2r, c2cgate3, perf-grland/.rch/c2cg2,
+  c2cg3, c2uring):
+  - On the landed code (0f34d9979, rebased on 7bf72dc13; hz3): the C1/C2 pager unit tests 6/6 (UnixVfs: reader
+    taken on the first index miss, not at BEGIN, a WAL page still from the WAL, set_mmap_size makes it undecided and
+    with mmap on the next miss reads through the VFS; MemoryVfs: none offered); mutant m1 (index ignored) red; pager
+    lib 1,176/0 (13 ignored); core lib 4,252/0 (4 ignored); core keepers 24 targets 119/0 (3 ignored): the C1
+    keeper (writer, reader, PASSIVE checkpoint inside the reader's snapshot, stock live), WAL / snapshot / cache /
+    checkpoint / mmap / parallel-scan oracles. Clippy -D warnings on fsqlite-pager stops on main's two
+    clippy::range_plus_one in snapshot_reader.rs tests (96f1fd15b, lines 718 and 747; not this change).
+  - On the pre-rebase C2c (1851cffe1 / 41542286d): clippy -D warnings clean on fsqlite-pager and fsqlite-core (all
+    targets); e2e MVCC / WAL / checkpoint suites 19 targets 151/0 (twice); core keepers 118/0; mutant m1 turns the C1
+    keeper red.
+  - One core lib red seen once on ovh-a on 1851cffe1 and not since:
+    test_default_open_inside_consumer_runtime_engages_io_uring_data_path ("before: r=1 w=0, after: r=1 w=0"). Not
+    this change's path: its cold database is created by C SQLite in rollback-journal mode and fsqlite keeps it there
+    (`PRAGMA journal_mode` answers delete), so no pinned WAL index exists and the reader is never taken. A same-job
+    rerun (parent x2, C2c x2) passed all four with the ring unavailable at that time (the test then returns early).
+  - rustfmt: fsqlite-pager is an ignored crate. ubs: pager.rs is in .ubsignore; page_cache.rs and snapshot_reader.rs
+    0 critical.
+  - Removed asserts: none.
+  - Landed after a conflict-free rebase onto 3ff0d8aa1; no commit after 7bf72dc13 touches fsqlite-pager or
+    fsqlite-vfs.
+- Retry / next on bd-ci4kt: the per-miss cost still left on rowid_lookups_200k (x4.35): the cache's miss read
+  (flight bookkeeping, eviction, the 4 KiB copy-out and its Vec; r20's profile), not the lock.
+
 ## 2026-12-01 - HARNESS (measurement, not a lever): realdb-e2e's two executors time the same work; stock's window held 20-30 ms of worker opens, PRAGMAs and a closing WAL checkpoint (bd-jlznj)
 
 - Target: realdb-e2e's timed window, both arms (`crates/fsqlite-e2e/src/sqlite_executor.rs` `run_oplog_sqlite`,
