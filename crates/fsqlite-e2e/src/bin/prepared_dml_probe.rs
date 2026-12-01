@@ -17,13 +17,88 @@
 //! 100,000-row table, which the first run on a new file creates. They print
 //! the sum of what the lookups returned.
 //!
-//! usage: `prepared-dml-probe DB_PATH N [autocommit|txn|select-rowid|select-index]`
+//! The `gap`, `append` and `interleaved` modes measure inserts by explicit
+//! rowid (bd-o7leh): N executions of one prepared
+//! `INSERT INTO g(id, v) VALUES (?1, ?2)` in one explicit transaction, over a
+//! 100,000-row table holding ids 1..=50,000 and 51,001..=101,000, which the
+//! first run on a new file creates (run it with N = 0 to build a template).
+//! `gap` inserts 50,001, 50,002, ... in order, below the table's maximum;
+//! `append` inserts 101,001, 101,002, ... above it; `interleaved` inserts the
+//! gap's keys out of order (blocks of eight in a stride-7 block order, each
+//! block in the order 7, 0, 6, 1, 5, 2, 4, 3). The gap holds 1,000 keys. They
+//! print `max(id)`, which costs the same at every N.
+//!
+//! usage: `prepared-dml-probe DB_PATH N [autocommit|txn|select-rowid|select-index|gap|append|interleaved]`
 //! (default autocommit)
 
 use fsqlite::blocking::Connection;
 
 /// Rows of the lookup modes' table, as in `blocking_vs_rusqlite_bench`.
 const LOOKUP_ROWS: i64 = 100_000;
+
+/// The gap modes' table holds ids 1..=`GAP_LOW_END` and
+/// `GAP_HIGH_START`..=`GAP_TABLE_END`.
+const GAP_LOW_END: i64 = 50_000;
+const GAP_HIGH_START: i64 = 51_001;
+const GAP_TABLE_END: i64 = 101_000;
+/// Keys free below the gap table's maximum.
+const GAP_KEYS: i64 = GAP_HIGH_START - GAP_LOW_END - 1;
+const GAP_PAD: &str = "abcdefghijklmnopqrstuvwxyzabcdef";
+/// The value every measured gap-mode insert binds.
+const GAP_ROW: &str = "g-abcdefghijklmnopqrstuvwxyzabcdef-0123456789";
+
+#[derive(Clone, Copy)]
+enum GapOrder {
+    Gap,
+    Append,
+    Interleaved,
+}
+
+/// The `i`-th key a gap mode inserts.
+fn gap_key(order: GapOrder, i: i64) -> i64 {
+    match order {
+        GapOrder::Gap => GAP_LOW_END + 1 + i,
+        GapOrder::Append => GAP_TABLE_END + 1 + i,
+        GapOrder::Interleaved => {
+            const WITHIN: [i64; 8] = [7, 0, 6, 1, 5, 2, 4, 3];
+            let block = (i / 8 * 7) % (GAP_KEYS / 8);
+            GAP_LOW_END + 1 + block * 8 + WITHIN[usize::try_from(i % 8).unwrap_or(0)]
+        }
+    }
+}
+
+/// Run `count` prepared inserts of the gap modes in one transaction, creating
+/// the table first on a new file.
+fn run_gap_inserts(
+    conn: &Connection,
+    count: i64,
+    order: GapOrder,
+) -> fsqlite::blocking::Result<i64> {
+    let loaded: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE name = 'g'",
+        [],
+        |row| row.get(0),
+    )?;
+    if loaded == 0 {
+        conn.execute_batch("CREATE TABLE g(id INTEGER PRIMARY KEY, v TEXT); BEGIN;")?;
+        {
+            let mut insert = conn.prepare("INSERT INTO g(id, v) VALUES (?1, ?2)")?;
+            for id in (1..=GAP_LOW_END).chain(GAP_HIGH_START..=GAP_TABLE_END) {
+                insert.execute((id, format!("v-{id}-{GAP_PAD}")))?;
+            }
+        }
+        conn.execute_batch("COMMIT")?;
+    }
+    conn.execute_batch("BEGIN")?;
+    {
+        let mut insert = conn.prepare("INSERT INTO g(id, v) VALUES (?1, ?2)")?;
+        for i in 0..count {
+            insert.execute((gap_key(order, i), GAP_ROW))?;
+        }
+    }
+    conn.execute_batch("COMMIT")?;
+    conn.query_row("SELECT max(id) FROM g", [], |row| row.get(0))
+}
 
 /// Run `count` prepared lookups by rowid (`by_index == false`) or by the
 /// indexed column `a`, with the bench's key sequence for its round 0.
@@ -71,7 +146,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let path = args
         .next()
-        .ok_or("usage: prepared-dml-probe DB_PATH N [autocommit|txn|select-rowid|select-index]")?;
+        .ok_or("usage: prepared-dml-probe DB_PATH N [autocommit|txn|select-rowid|select-index|gap|append|interleaved]")?;
     let count: i64 = args.next().ok_or("missing N")?.parse()?;
     let mode = args.next();
     let lookup = match mode.as_deref() {
@@ -83,6 +158,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let conn = Connection::open(&path)?;
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
         println!("{}", run_lookups(&conn, count, by_index)?);
+        return Ok(());
+    }
+    let gap_order = match mode.as_deref() {
+        Some("gap") => Some(GapOrder::Gap),
+        Some("append") => Some(GapOrder::Append),
+        Some("interleaved") => Some(GapOrder::Interleaved),
+        _ => None,
+    };
+    if let Some(order) = gap_order {
+        if !matches!(order, GapOrder::Append) && count > GAP_KEYS {
+            return Err(format!("the gap holds {GAP_KEYS} keys; N = {count}").into());
+        }
+        let conn = Connection::open(&path)?;
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        println!("{}", run_gap_inserts(&conn, count, order)?);
         return Ok(());
     }
     let in_transaction = match mode.as_deref() {

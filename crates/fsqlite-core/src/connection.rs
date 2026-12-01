@@ -96,8 +96,9 @@ use fsqlite_btree::cursor::{
 };
 use fsqlite_btree::{
     BtreeCopyProfileSnapshot, BtreeCursorOps, BtreeLeafReuseSnapshot, PageReader, PageWriter,
-    QuotientFilter, TableAppendHint, btree_copy_profile_snapshot, btree_leaf_reuse_snapshot,
-    quotient_filter_hash_rowid, reset_btree_copy_profile, reset_btree_leaf_reuse_profile,
+    QuotientFilter, TableAppendHint, TableLeafGapHint, btree_copy_profile_snapshot,
+    btree_leaf_reuse_snapshot, quotient_filter_hash_rowid, reset_btree_copy_profile,
+    reset_btree_leaf_reuse_profile,
 };
 #[cfg(not(test))]
 use fsqlite_btree::{set_btree_copy_profile_enabled, set_btree_metrics_enabled};
@@ -15931,6 +15932,18 @@ struct PreparedDirectInsertAppendHint {
     cached_leaf: Option<TableAppendHint>,
 }
 
+/// bd-o7leh: the leaf the last prepared direct insert below its table's
+/// maximum key landed on in place, so the next one tries that leaf before
+/// probing the right edge and seeking from the root. Kept, cleared and
+/// dropped exactly as the append hint is (see
+/// `clear_prepared_direct_insert_append_hint`), and only inside an explicit
+/// transaction; the two hints are never kept together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PreparedDirectInsertGapHint {
+    root_page: i32,
+    leaf: TableLeafGapHint,
+}
+
 /// bd-6i9c5: the direct insert lane's automatic rowid once `max(rowid)` is
 /// 9223372036854775807, as stock's `OP_NewRowid` picks it: the first of up to
 /// 100 random rowids the table does not hold, else SQLITE_FULL. (The lane
@@ -16589,6 +16602,9 @@ pub struct Connection {
     /// and only when the last successful insert remained on a concrete leaf
     /// page. Any other write path clears the hint.
     prepared_direct_insert_append_hint: RefCell<Option<PreparedDirectInsertAppendHint>>,
+    /// bd-o7leh: the leaf hint for prepared direct INSERTs below a table's
+    /// maximum key; cleared wherever the append hint is.
+    prepared_direct_insert_gap_hint: Cell<Option<PreparedDirectInsertGapHint>>,
     /// Schema registry: table metadata used by the code generator.
     schema: TxnRestorableCell<Vec<TableSchema>>,
     /// HashMap side-index for O(1) schema name lookup.
@@ -19173,6 +19189,7 @@ impl Connection {
             pending_direct_delete_leaf_runs: RefCell::new(Vec::new()),
             pending_direct_delete_leaf_run_active: Cell::new(false),
             prepared_direct_insert_append_hint: RefCell::new(None),
+            prepared_direct_insert_gap_hint: Cell::new(None),
             schema: TxnRestorableCell::new(Vec::new()),
             schema_by_name: RefCell::new(HashMap::new()),
             temp_table_names: TxnRestorableCell::new(HashSet::new()),
@@ -19901,6 +19918,7 @@ impl Connection {
             pending_direct_delete_leaf_runs: RefCell::new(Vec::new()),
             pending_direct_delete_leaf_run_active: Cell::new(false),
             prepared_direct_insert_append_hint: RefCell::new(None),
+            prepared_direct_insert_gap_hint: Cell::new(None),
             schema: TxnRestorableCell::new(Vec::new()),
             schema_by_name: RefCell::new(HashMap::new()),
             temp_table_names: TxnRestorableCell::new(HashSet::new()),
@@ -41931,6 +41949,14 @@ impl Connection {
         cursor_setup_start: Option<Instant>,
         cursor: &mut fsqlite_btree::BtCursor<P>,
     ) -> Result<Option<i64>> {
+        // bd-o7leh: the leaf the previous insert below this table's maximum
+        // key landed on. Taking it empties the slot; only a row that lands in
+        // place below the maximum puts a hint back (at the end).
+        let gap_hint = self
+            .prepared_direct_insert_gap_hint
+            .take()
+            .filter(|hint| hint.root_page == direct.root_page)
+            .map(|hint| hint.leaf);
         let (rowid, append_fast_path_candidate, use_prepared_append_hint) =
             if let Some(rowid) = explicit_rowid {
                 let use_prepared_append_hint = prepared_append_hint
@@ -41940,6 +41966,10 @@ impl Connection {
                     (rowid, true, true)
                 } else if let Some(next_rowid_hint) = memdb_next_rowid_hint {
                     (rowid, rowid >= next_rowid_hint, false)
+                } else if gap_hint.is_some_and(|hint| hint.covers(rowid)) {
+                    // bd-o7leh: below a key the table holds, so not an append;
+                    // no walk to the right edge to learn that.
+                    (rowid, false, false)
                 } else if cursor.last(execution_cx).await? {
                     let last_rowid = cursor.rowid(execution_cx).await?;
                     (rowid, rowid > last_rowid, false)
@@ -42067,6 +42097,7 @@ impl Connection {
         } else {
             let mut append_fast_leaf_page = None;
             let mut append_cached_leaf = None;
+            let mut landed_gap_hint = None;
             let insert_result = if use_prepared_append_hint {
                 let append_hint = prepared_append_hint.as_mut().ok_or_else(|| {
                     FrankenError::internal("prepared direct insert lost owned append hint state")
@@ -42125,7 +42156,10 @@ impl Connection {
                     .table_append_after_last_position(execution_cx, rowid, record_bytes)
                     .await
             } else {
-                cursor.table_insert(execution_cx, rowid, record_bytes).await
+                cursor
+                    .table_insert_with_leaf_gap_hint(execution_cx, gap_hint, rowid, record_bytes)
+                    .await
+                    .map(|landed| landed_gap_hint = landed)
             };
             let mut record_append_hint = false;
             let mut append_leaf_page = None;
@@ -42221,6 +42255,17 @@ impl Connection {
                 self.clear_prepared_direct_insert_append_hint_after_path_miss(
                     prepared_append_hint.as_ref(),
                 );
+                // bd-o7leh: the row went in place on a leaf with a key after
+                // it; the next insert below the maximum tries that leaf first.
+                if let Some(leaf) = landed_gap_hint
+                    && self.in_transaction.get()
+                {
+                    self.prepared_direct_insert_gap_hint
+                        .set(Some(PreparedDirectInsertGapHint {
+                            root_page: direct.root_page,
+                            leaf,
+                        }));
+                }
             }
         }
         record_hot_path_duration(
@@ -76363,6 +76408,10 @@ impl Connection {
 
     fn clear_prepared_direct_insert_append_hint(&self) {
         self.prepared_direct_insert_append_hint.borrow_mut().take();
+        // bd-o7leh: every event that drops the append hint (another statement,
+        // COMMIT, ROLLBACK, a savepoint, a statement rollback, an insert that
+        // took another path) drops the gap hint too.
+        self.prepared_direct_insert_gap_hint.set(None);
     }
 
     fn clear_prepared_direct_insert_append_hint_after_path_miss(
@@ -77696,6 +77745,10 @@ impl Connection {
         if pragma_schema == Some("temp") {
             return Ok(Vec::new());
         }
+        // Statement dispatch keeps the direct-insert hints across a PRAGMA, but
+        // this one can move b-tree pages to other page numbers mid-transaction,
+        // so a hinted leaf page may no longer be that leaf (bd-o7leh).
+        self.clear_prepared_direct_insert_append_hint();
         let max_pages: u32 = match pragma.value.as_ref() {
             None => 0,
             Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) => {

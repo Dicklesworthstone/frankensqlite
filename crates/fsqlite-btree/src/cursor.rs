@@ -2141,6 +2141,36 @@ impl From<&RightmostLeafCacheEntry> for TableAppendHint {
     }
 }
 
+/// The leaf a table insert below the right edge landed on, and the first and
+/// last keys that leaf held then (bd-o7leh).
+///
+/// A caller that inserts its next row by a fresh cursor hands this back to
+/// [`BtCursor::table_insert_with_leaf_gap_hint`], which tries that leaf
+/// before seeking from the root. The hint is only a guess about where to
+/// look: the leaf is read again and must hold a key below and a key above
+/// the new rowid. A caller keeps a hint only while the leaf is still a page
+/// of the same table (the transaction made no other change to the table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableLeafGapHint {
+    leaf_page: PageNumber,
+    first_rowid: i64,
+    last_rowid: i64,
+}
+
+impl TableLeafGapHint {
+    #[must_use]
+    pub const fn leaf_page(&self) -> PageNumber {
+        self.leaf_page
+    }
+
+    /// `rowid` lies strictly between the leaf's first and last keys as the
+    /// hint recorded them, so the hinted leaf is worth reading.
+    #[must_use]
+    pub const fn covers(&self, rowid: i64) -> bool {
+        self.first_rowid < rowid && rowid < self.last_rowid
+    }
+}
+
 /// Opaque same-leaf payload patch run for direct table UPDATEs.
 ///
 /// This owns one decoded leaf image so a higher layer can apply several
@@ -13392,6 +13422,181 @@ impl<P: PageWriter> BtCursor<P> {
         result
     }
 
+    /// Table insert for a rowid that is not an append, trying first the leaf
+    /// a previous such insert landed on (bd-o7leh).
+    ///
+    /// With a `hint` that covers `rowid`, the hinted leaf is read on its own,
+    /// with no descent from the root, and takes the row in place when it
+    /// holds a key below and a key above `rowid` (every key between two keys
+    /// of one leaf belongs on that leaf) and the cell fits there with no
+    /// overflow chain and no balance. Otherwise this is the seek and insert
+    /// of [`BtreeCursorOps::table_insert`]. Returns the hint for the leaf the
+    /// row went into when it went in place with a key after it on that leaf;
+    /// `None` after an append, a balance or an overflow payload. A rowid the
+    /// table holds fails with `PrimaryKeyViolation` and changes nothing.
+    #[doc(hidden)]
+    pub async fn table_insert_with_leaf_gap_hint(
+        &mut self,
+        cx: &Cx,
+        hint: Option<TableLeafGapHint>,
+        rowid: i64,
+        data: &[u8],
+    ) -> Result<Option<TableLeafGapHint>> {
+        let result = self
+            .with_btree_op(cx, BtreeOpType::Insert, async |cursor| {
+                // A row going in below the right edge can rebalance it, so
+                // drop any cached right-edge image first (as `table_insert`
+                // does for a rowid at or below the cached one).
+                cursor.clear_rightmost_leaf_cache();
+                if let Some(hint) = hint.filter(|hint| hint.covers(rowid))
+                    && let Some(next) = cursor
+                        .try_table_insert_on_gap_hinted_leaf(cx, hint.leaf_page, rowid, data)
+                        .await?
+                {
+                    return Ok(Some(next));
+                }
+                let seek = cursor.table_seek_for_insert(cx, rowid).await?;
+                if seek.is_found() {
+                    return Err(FrankenError::PrimaryKeyViolation {
+                        columns: String::new(),
+                    });
+                }
+                if cursor.at_eof {
+                    cursor
+                        .table_insert_from_current_position(cx, rowid, data)
+                        .await?;
+                    cursor
+                        .refresh_rightmost_leaf_cache_after_insert(cx, rowid)
+                        .await?;
+                    return Ok(None);
+                }
+                if let Some(next) = cursor
+                    .try_table_insert_in_place_at_current_position(cx, rowid, data)
+                    .await?
+                {
+                    return Ok(Some(next));
+                }
+                cursor
+                    .table_insert_from_current_position(cx, rowid, data)
+                    .await?;
+                Ok(None)
+            })
+            .await;
+        if result.is_ok() {
+            self.bump_row_image_epoch();
+        }
+        result
+    }
+
+    /// bd-o7leh: `rowid` into `leaf_page`, read on its own, when that page is
+    /// a table leaf holding a key below and a key above `rowid` and the cell
+    /// fits there in place. `Ok(None)` changes nothing and leaves the stack
+    /// empty for a seek from the root: the page is not such a leaf, `rowid`
+    /// is outside its keys or already on it, or the cell does not fit.
+    async fn try_table_insert_on_gap_hinted_leaf(
+        &mut self,
+        cx: &Cx,
+        leaf_page: PageNumber,
+        rowid: i64,
+        data: &[u8],
+    ) -> Result<Option<TableLeafGapHint>> {
+        observe_cursor_cancellation(cx)?;
+        self.stack.clear();
+        self.at_eof = true;
+        let Ok(mut entry) = self.load_page(cx, leaf_page).await else {
+            return Ok(None);
+        };
+        if entry.header.page_type != cell::BtreePageType::LeafTable {
+            return Ok(None);
+        }
+        // Strictly inside the leaf's keys: a rowid above its last key or below
+        // its first can belong on a neighbour leaf.
+        let idx = match Self::search_integer_key_table_leaf(cx, &entry, rowid) {
+            Ok(BinarySearchResult::NotFound(idx)) if idx > 0 && idx < entry.header.cell_count => {
+                idx
+            }
+            _ => return Ok(None),
+        };
+        entry.cell_idx = idx;
+        self.stack.push(entry);
+        self.at_eof = false;
+        let placed = self
+            .try_table_insert_in_place_at_current_position(cx, rowid, data)
+            .await?;
+        if placed.is_some() {
+            // The witness the root seek records for an insert's landing.
+            self.record_point_witness(
+                cx,
+                WitnessKey::Cell {
+                    btree_root: self.root_page,
+                    leaf_page,
+                    tag: Self::cell_tag_from_rowid(rowid),
+                },
+            );
+        } else {
+            self.stack.clear();
+            self.at_eof = true;
+        }
+        Ok(placed)
+    }
+
+    /// bd-o7leh: the row into the leaf on top of the stack, before the cell
+    /// at the cursor's position, when its cell fits there with no overflow
+    /// chain and no balance; then the hint for that leaf, when the leaf holds
+    /// a key after the row. `Ok(None)` changes nothing.
+    async fn try_table_insert_in_place_at_current_position(
+        &mut self,
+        cx: &Cx,
+        rowid: i64,
+        data: &[u8],
+    ) -> Result<Option<TableLeafGapHint>> {
+        let Ok(payload_size) = u32::try_from(data.len()) else {
+            return Ok(None);
+        };
+        let local_size = cell::local_payload_size(
+            payload_size,
+            self.usable_size,
+            cell::BtreePageType::LeafTable,
+        ) as usize;
+        if local_size < data.len() || self.at_eof {
+            return Ok(None);
+        }
+        let Some(insert_idx) = self
+            .stack
+            .last()
+            .filter(|top| top.header.page_type == cell::BtreePageType::LeafTable)
+            .map(|top| top.cell_idx)
+        else {
+            return Ok(None);
+        };
+        let mut cell_data = std::mem::take(&mut self.cell_buf);
+        if let Err(error) = self
+            .encode_table_leaf_cell_into(cx, rowid, data, &mut cell_data)
+            .await
+        {
+            self.cell_buf = cell_data;
+            return Err(error);
+        }
+        let inserted = self.try_insert_on_leaf(cx, insert_idx, &cell_data).await;
+        self.cell_buf = cell_data;
+        if !inserted? {
+            return Ok(None);
+        }
+        self.last_insert_rowid = Some(rowid);
+        let Some(top) = self.stack.last() else {
+            return Ok(None);
+        };
+        let count = top.header.cell_count;
+        if count < 2 || top.cell_idx + 1 >= count {
+            return Ok(None);
+        }
+        Ok(Some(TableLeafGapHint {
+            leaf_page: top.page_no,
+            first_rowid: Self::table_leaf_rowid_at(top, 0)?,
+            last_rowid: Self::table_leaf_rowid_at(top, count - 1)?,
+        }))
+    }
+
     /// Specialized append fast path for external callers that already know the
     /// last successful rowid associated with `hinted_leaf_page`.
     ///
@@ -24623,6 +24828,125 @@ mod tests {
                 }
             }
             assert!(!cursor.next(&cx).await.unwrap());
+        });
+    }
+
+    #[test]
+    fn test_table_insert_with_leaf_gap_hint_takes_the_hinted_leaf_only_between_its_keys() {
+        run_async(async {
+            const SMALL_USABLE: u32 = 512;
+
+            let cx = Cx::new();
+            let root = pn(2);
+            let store = MemPageStore::with_empty_table(root, SMALL_USABLE);
+            let payload = vec![b'G'; 40];
+            let mut cursor = BtCursor::new(SeekProbeStore::new(store), root, SMALL_USABLE, true);
+            // Rows 10, 20, ..., 600: full leaves under an interior root.
+            for rowid in (1..=60_i64).map(|i| i * 10) {
+                cursor.table_insert(&cx, rowid, &payload).await.unwrap();
+            }
+            let mut expected: Vec<i64> = (1..=60_i64).map(|i| i * 10).collect();
+
+            // Below the max, every call starts from a fresh position (as the
+            // direct insert lane's new cursor per row does). The first rows
+            // split the full leaf; then a row goes in place and returns a hint.
+            let mut hint = None;
+            let mut next_rowid = 301;
+            while hint.is_none_or(|hint: TableLeafGapHint| !hint.covers(next_rowid)) {
+                assert!(next_rowid < 306, "a row below the max lands in place");
+                cursor.stack.clear();
+                cursor.at_eof = true;
+                hint = cursor
+                    .table_insert_with_leaf_gap_hint(&cx, hint, next_rowid, &payload)
+                    .await
+                    .unwrap();
+                expected.push(next_rowid);
+                next_rowid += 1;
+            }
+            let hint = hint.expect("hint");
+
+            // A covered key is served by the hinted leaf alone.
+            cursor.stack.clear();
+            cursor.at_eof = true;
+            cursor.pager.clear_reads();
+            let next = cursor
+                .table_insert_with_leaf_gap_hint(&cx, Some(hint), next_rowid, &payload)
+                .await
+                .unwrap()
+                .expect("the hinted leaf takes a key between its keys");
+            assert_eq!(cursor.pager.read_pages(), vec![hint.leaf_page()]);
+            assert_eq!(next.leaf_page(), hint.leaf_page());
+            expected.push(next_rowid);
+
+            // Negative case: a hint forged to cover everything must not put a
+            // key outside the hinted leaf's keys on that leaf.
+            let forged = TableLeafGapHint {
+                leaf_page: hint.leaf_page(),
+                first_rowid: i64::MIN,
+                last_rowid: i64::MAX,
+            };
+            for rowid in [15, 595, 299, 311] {
+                cursor.stack.clear();
+                cursor.at_eof = true;
+                cursor
+                    .table_insert_with_leaf_gap_hint(&cx, Some(forged), rowid, &payload)
+                    .await
+                    .unwrap();
+                expected.push(rowid);
+            }
+
+            // A duplicate inside the hinted leaf's keys fails and changes nothing.
+            cursor.stack.clear();
+            cursor.at_eof = true;
+            assert!(matches!(
+                cursor
+                    .table_insert_with_leaf_gap_hint(&cx, Some(next), next_rowid, &payload)
+                    .await,
+                Err(FrankenError::PrimaryKeyViolation { .. })
+            ));
+
+            // A hint naming a non-leaf page, and an overflow payload, take the seek.
+            cursor.stack.clear();
+            cursor.at_eof = true;
+            let root_hint = TableLeafGapHint {
+                leaf_page: root,
+                first_rowid: i64::MIN,
+                last_rowid: i64::MAX,
+            };
+            cursor
+                .table_insert_with_leaf_gap_hint(&cx, Some(root_hint), 425, &payload)
+                .await
+                .unwrap();
+            expected.push(425);
+            cursor.stack.clear();
+            cursor.at_eof = true;
+            assert_eq!(
+                cursor
+                    .table_insert_with_leaf_gap_hint(&cx, Some(forged), 426, &[b'O'; 2000])
+                    .await
+                    .unwrap(),
+                None,
+                "an overflow payload is not inserted in place"
+            );
+            expected.push(426);
+
+            // Every row is where a seek finds it, in key order.
+            expected.sort_unstable();
+            let mut seen = Vec::new();
+            assert!(cursor.first(&cx).await.unwrap());
+            loop {
+                seen.push(cursor.rowid(&cx).await.unwrap());
+                if !cursor.next(&cx).await.unwrap() {
+                    break;
+                }
+            }
+            assert_eq!(seen, expected);
+            for rowid in expected {
+                assert!(
+                    cursor.table_move_to(&cx, rowid).await.unwrap().is_found(),
+                    "a seek finds {rowid}"
+                );
+            }
         });
     }
 

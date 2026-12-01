@@ -42,7 +42,7 @@ pub use cracking::{
 };
 pub use cursor::{
     BtCursor, CursorPositionStamp, IndexRecordOrder, MemPageStore, PageReader, PageWriter,
-    TableAppendHint, TeardownTask, TransactionPageIo,
+    TableAppendHint, TableLeafGapHint, TeardownTask, TransactionPageIo,
 };
 pub use instrumentation::{
     BtreeCopyProfileSnapshot, BtreeLeafReuseSnapshot, BtreeMetricsSnapshot, BtreeOpType,
