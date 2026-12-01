@@ -63037,7 +63037,10 @@ impl Connection {
                 }
                 // bd-u01ku + bd-x9br8: VALUES rows, then the upserts, then RETURNING
                 // (a SELECT source's calls and names are resolved with the SELECT above).
-                self.validate_insert_dml_expr_semantics(insert)
+                self.validate_insert_dml_expr_semantics(insert)?;
+                // bd-mqsc4: an aggregate or window call in a VALUES term or a
+                // DO UPDATE value or WHERE.
+                self.reject_dml_aggregate_misuse(statement)
             }
             Statement::CreateTable(create) => {
                 if let CreateTableBody::AsSelect(select) = &create.body {
@@ -63091,6 +63094,8 @@ impl Connection {
                 }
                 // bd-u01ku + bd-x9br8: SET values, then WHERE, ORDER BY/LIMIT, then RETURNING.
                 self.validate_update_dml_expr_semantics(update)?;
+                // bd-mqsc4: an aggregate or window call in a SET value or WHERE.
+                self.reject_dml_aggregate_misuse(statement)?;
                 // bd-wlo29 L10: a forced partial INDEXED BY on the UPDATE target
                 // must be covered by the statement WHERE, exactly like a SELECT
                 // source. The schema borrow above is scoped so this can re-borrow.
@@ -63124,6 +63129,8 @@ impl Connection {
                 // truncates. Gate the parent check on FK enforcement.
                 // bd-u01ku + bd-x9br8: WHERE, ORDER BY/LIMIT, then RETURNING.
                 self.validate_delete_dml_expr_semantics(delete)?;
+                // bd-mqsc4: an aggregate or window call in the WHERE.
+                self.reject_dml_aggregate_misuse(statement)?;
                 let uses_truncate_opt = delete.where_clause.is_none()
                     && delete.returning.is_empty()
                     && !(self.fk_enforcement_enabled()
@@ -90428,6 +90435,13 @@ impl Connection {
                     let mut select = select_of_result_exprs(values, Some(from.clone()));
                     select.with.clone_from(&update.with);
                     self.validate_trigger_select_names_with_span(&select)?;
+                    // bd-mqsc4: the value's names resolved as a query's
+                    // result column, where an aggregate may stand; in a SET
+                    // value it may not (unless a FROM makes the UPDATE an
+                    // aggregate query, as stock compiles it).
+                    if update.from.is_none() {
+                        dml_value_aggregate_misuse(&assignment.value)?;
+                    }
                     if let Some(columns) = &columns {
                         for name in Self::assignment_target_column_names(std::slice::from_ref(
                             assignment,
@@ -90510,10 +90524,25 @@ impl Connection {
         let supplied = match &insert.source {
             InsertSource::Values(rows) => {
                 for row in rows {
-                    let mut select =
-                        select_of_result_exprs(row.clone(), Some(compile_check_empty_source()));
+                    // bd-mqsc4: a one-row VALUES resolves term by term, so a
+                    // term holding an aggregate or window call refuses the
+                    // statement once the terms up to it resolve. (A multi-row
+                    // VALUES is a compound to stock and keeps its checks.)
+                    let misused = if rows.len() == 1 {
+                        row.iter().position(|term| dml_misused_aggregate_call(term).is_some())
+                    } else {
+                        None
+                    };
+                    let checked = misused.map_or(row.as_slice(), |term| &row[..=term]);
+                    let mut select = select_of_result_exprs(
+                        checked.to_vec(),
+                        Some(compile_check_empty_source()),
+                    );
                     select.with.clone_from(&insert.with);
                     self.validate_trigger_select_names_with_span(&select)?;
+                    if let Some(term) = misused {
+                        dml_value_aggregate_misuse(&row[term])?;
+                    }
                 }
                 let width = rows.first().map(Vec::len);
                 width.filter(|width| rows.iter().all(|row| row.len() == *width))
@@ -90616,6 +90645,8 @@ impl Connection {
                         let mut select = select_of_result_exprs(values, Some(target_from.clone()));
                         select.with.clone_from(&insert.with);
                         validate_upsert_select(&select)?;
+                        // bd-mqsc4: no aggregate or window call in a DO UPDATE value.
+                        dml_value_aggregate_misuse(&assignment.value)?;
                         if let Some((columns, _)) = &target {
                             for name in Self::assignment_target_column_names(
                                 std::slice::from_ref(assignment),
@@ -90640,6 +90671,8 @@ impl Connection {
                         );
                         select.with.clone_from(&insert.with);
                         validate_upsert_select(&select)?;
+                        // bd-mqsc4: nor in its WHERE.
+                        dml_value_aggregate_misuse(where_expr)?;
                     }
                 }
             }
@@ -149689,6 +149722,197 @@ impl Connection {
         })
     }
 
+    /// bd-mqsc4: stock refuses an aggregate or window call that stands outside
+    /// any subquery in an UPDATE's SET value or WHERE, a DELETE's WHERE, a
+    /// one-row INSERT ... VALUES term, or an upsert's DO UPDATE SET value or
+    /// WHERE: "misuse of aggregate function NAME()" (or "window function"),
+    /// for the last such call of the first expression holding one, walked
+    /// top-down ([`dml_misused_aggregate_call`]). Stock resolves those
+    /// expressions in that order and stops at the first that fails, and a
+    /// name it cannot resolve there wins over a misuse. So the expressions up
+    /// to the offending one must resolve here (an INSERT's column list too);
+    /// otherwise the statement keeps the error its other checks give it. It
+    /// runs after the other prepare checks, so a statement one of them refuses
+    /// keeps that error. An UPDATE with a FROM is left alone (stock compiles
+    /// its SET values as an aggregate query's result columns), and so is a
+    /// multi-row VALUES (stock compiles that as a compound of its own shape).
+    ///
+    /// Every INSERT, UPDATE and DELETE comes here, so this part only scans;
+    /// the rest is [`Self::reject_dml_aggregate_misuse_found`], out of line.
+    fn reject_dml_aggregate_misuse(&self, statement: &Statement) -> Result<()> {
+        let holds = |expr: &Expr| {
+            !matches!(
+                expr,
+                Expr::Literal(..) | Expr::Column(..) | Expr::Placeholder(..)
+            ) && dml_misused_aggregate_call(expr).is_some()
+        };
+        let holds_misuse = match statement {
+            Statement::Update(update) if update.from.is_none() => {
+                update.assignments.iter().any(|a| holds(&a.value))
+                    || update.where_clause.as_ref().is_some_and(holds)
+            }
+            Statement::Delete(delete) => delete.where_clause.as_ref().is_some_and(holds),
+            Statement::Insert(insert) => {
+                matches!(&insert.source, InsertSource::Values(rows)
+                    if rows.len() == 1 && rows[0].iter().any(holds))
+                    || insert.upsert.iter().any(|upsert| {
+                        matches!(&upsert.action, fsqlite_ast::UpsertAction::Update {
+                            assignments,
+                            where_clause,
+                        } if assignments.iter().any(|a| holds(&a.value))
+                            || where_clause.as_deref().is_some_and(holds))
+                    })
+            }
+            _ => false,
+        };
+        if holds_misuse {
+            self.reject_dml_aggregate_misuse_found(statement)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The part of [`Self::reject_dml_aggregate_misuse`] that runs only for a
+    /// statement holding a misused call.
+    #[inline(never)]
+    fn reject_dml_aggregate_misuse_found(&self, statement: &Statement) -> Result<()> {
+        // (expression, whether `excluded.*` names resolve in it).
+        let mut positions: SmallVec<[(&Expr, bool); 8]> = SmallVec::new();
+        match statement {
+            Statement::Update(update) if update.from.is_none() => {
+                positions.extend(update.assignments.iter().map(|a| (&a.value, false)));
+                positions.extend(update.where_clause.iter().map(|w| (w, false)));
+            }
+            Statement::Delete(delete) => {
+                positions.extend(delete.where_clause.iter().map(|w| (w, false)));
+            }
+            Statement::Insert(insert) => {
+                let InsertSource::Values(rows) = &insert.source else {
+                    return Ok(());
+                };
+                let [row] = rows.as_slice() else {
+                    return Ok(());
+                };
+                positions.extend(row.iter().map(|term| (term, false)));
+                for upsert in &insert.upsert {
+                    if let fsqlite_ast::UpsertAction::Update {
+                        assignments,
+                        where_clause,
+                    } = &upsert.action
+                    {
+                        positions.extend(assignments.iter().map(|a| (&a.value, true)));
+                        positions.extend(where_clause.iter().map(|w| (w.as_ref(), true)));
+                    }
+                }
+            }
+            _ => return Ok(()),
+        }
+        let Some((offending, (name, window))) =
+            positions.iter().enumerate().find_map(|(index, (expr, _))| {
+                if matches!(
+                    expr,
+                    Expr::Literal(..) | Expr::Column(..) | Expr::Placeholder(..)
+                ) {
+                    return None;
+                }
+                dml_misused_aggregate_call(expr).map(|call| (index, call))
+            })
+        else {
+            return Ok(());
+        };
+        let (target, with, columns) = match statement {
+            Statement::Update(update) => {
+                (dml_target_source(&update.table), update.with.as_ref(), None)
+            }
+            Statement::Delete(delete) => {
+                (dml_target_source(&delete.table), delete.with.as_ref(), None)
+            }
+            Statement::Insert(insert) => (
+                TableOrSubquery::Table {
+                    name: insert.table.clone(),
+                    alias: insert.alias.clone(),
+                    index_hint: None,
+                    time_travel: None,
+                },
+                insert.with.as_ref(),
+                Some(&insert.columns),
+            ),
+            _ => return Ok(()),
+        };
+        // Everything below runs only for a statement stock refuses or one
+        // whose names do not resolve: the error offset a speculative check
+        // records is put back as it was.
+        let saved_offset = take_error_byte_offset();
+        let restore_offset = || match saved_offset {
+            Some(offset) => set_error_byte_offset(offset),
+            None => clear_error_byte_offset(),
+        };
+        let TableOrSubquery::Table {
+            name: target_name, ..
+        } = &target
+        else {
+            restore_offset();
+            return Ok(());
+        };
+        let Some((target_columns, _)) = self.dml_target_column_info(target_name) else {
+            restore_offset();
+            return Ok(());
+        };
+        // An INSERT's column list is checked before its VALUES.
+        if columns.is_some_and(|columns| {
+            columns.iter().any(|column| {
+                !target_columns
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(column))
+                    && !is_rowid_alias(column)
+            })
+        }) || with_defines_relation(with, target_name)
+        {
+            restore_offset();
+            return Ok(());
+        }
+        let excluded_source =
+            matches!(statement, Statement::Insert(_)).then(|| TableOrSubquery::Table {
+                name: target_name.clone(),
+                alias: Some("excluded".to_owned()),
+                index_hint: None,
+                time_travel: None,
+            });
+        let resolved: Result<()> = self.with_fallback_function_registry(|| {
+            let mut resolver = SelectColumnReferenceResolver::new(self);
+            if let Some(with) = with {
+                resolver.cte_scopes.push(&with.ctes);
+            }
+            let excluded_scope = match &excluded_source {
+                Some(source) => Some(resolver.build_dml_target_scope(1, source)?),
+                None => None,
+            };
+            let target_scope = resolver.build_dml_target_scope(2, &target)?;
+            // A VALUES term names no column.
+            let values_scope = SelectColumnReferenceScope::new_dml_scope(0);
+            for (expr, upsert) in &positions[..=offending] {
+                resolver.outer_scopes.clear();
+                let scope = if *upsert {
+                    if let Some(excluded) = &excluded_scope {
+                        resolver.outer_scopes.push(excluded.clone());
+                    }
+                    &target_scope
+                } else if matches!(statement, Statement::Insert(_)) {
+                    &values_scope
+                } else {
+                    &target_scope
+                };
+                resolver.validate_expr(expr, scope, SelectOutputAliasUse::None)?;
+            }
+            Ok(())
+        });
+        restore_offset();
+        if resolved.is_err() {
+            return Ok(());
+        }
+        Err(dml_aggregate_misuse_error(&name, window))
+    }
+
     /// bd-k66zh: an UPDATE or DELETE is no aggregate, so an aggregate call that
     /// a subquery of its SET values or WHERE holds for it (a call that reads
     /// only columns of the target or of UPDATE FROM) is stock's "misuse of
@@ -173387,6 +173611,137 @@ fn returning_aggregate_window_misuse(statement: &Statement) -> Option<FrankenErr
         }
     }
     None
+}
+
+/// bd-mqsc4: the aggregate or window call stock's "misuse of ... function
+/// NAME()" names for a DML value or filter expression that holds one outside
+/// any subquery: `(name as written, is_window)`. Stock resolves the expression
+/// top-down (a call before its arguments, operands left to right) and keeps
+/// the last misuse it records, so `sum(count(*))` and `count(*) + sum(w)`
+/// name the inner and the right call. A two-argument min() or max() is the
+/// scalar.
+fn dml_misused_aggregate_call(expr: &Expr) -> Option<(String, bool)> {
+    fn walk(expr: &Expr, last: &mut Option<(String, bool)>) {
+        match expr {
+            Expr::FunctionCall {
+                name,
+                args,
+                filter,
+                over,
+                ..
+            } => {
+                if over.is_some() {
+                    *last = Some((name.clone(), true));
+                } else if AGG_NAMES.iter().any(|agg| agg.eq_ignore_ascii_case(name))
+                    && !is_scalar_max_min(name, args)
+                {
+                    // `is_agg_fn` without its lowercased copy: this walk runs
+                    // on every DML statement's values.
+                    *last = Some((name.clone(), false));
+                }
+                if let FunctionArgs::List(items) = args {
+                    for item in items {
+                        walk(item, last);
+                    }
+                }
+                if let Some(filter) = filter.as_deref() {
+                    walk(filter, last);
+                }
+            }
+            Expr::BinaryOp { left, right, .. }
+            | Expr::JsonAccess {
+                expr: left,
+                path: right,
+                ..
+            } => {
+                walk(left, last);
+                walk(right, last);
+            }
+            Expr::UnaryOp { expr: inner, .. }
+            | Expr::IsNull { expr: inner, .. }
+            | Expr::Cast { expr: inner, .. }
+            | Expr::Collate { expr: inner, .. } => walk(inner, last),
+            Expr::Between {
+                expr: inner,
+                low,
+                high,
+                ..
+            } => {
+                walk(inner, last);
+                walk(low, last);
+                walk(high, last);
+            }
+            Expr::In {
+                expr: inner, set, ..
+            } => {
+                walk(inner, last);
+                if let InSet::List(items) = set {
+                    for item in items {
+                        walk(item, last);
+                    }
+                }
+            }
+            // Stock codes `x LIKE p` as the call like(p, x).
+            Expr::Like {
+                expr: inner,
+                pattern,
+                escape,
+                ..
+            } => {
+                walk(pattern, last);
+                walk(inner, last);
+                if let Some(escape) = escape.as_deref() {
+                    walk(escape, last);
+                }
+            }
+            Expr::Case {
+                operand,
+                whens,
+                else_expr,
+                ..
+            } => {
+                if let Some(operand) = operand.as_deref() {
+                    walk(operand, last);
+                }
+                for (when_expr, then_expr) in whens {
+                    walk(when_expr, last);
+                    walk(then_expr, last);
+                }
+                if let Some(else_expr) = else_expr.as_deref() {
+                    walk(else_expr, last);
+                }
+            }
+            Expr::RowValue(items, _) => {
+                for item in items {
+                    walk(item, last);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut last = None;
+    walk(expr, &mut last);
+    last
+}
+
+/// bd-mqsc4: stock's error for the call [`dml_misused_aggregate_call`] names.
+fn dml_aggregate_misuse_error(name: &str, window: bool) -> FrankenError {
+    FrankenError::FunctionError(format!(
+        "misuse of {} function {name}()",
+        if window { "window" } else { "aggregate" }
+    ))
+}
+
+/// bd-mqsc4: a trigger body's DML value or filter expression, its names
+/// already resolved, refuses its statement when it holds an aggregate or
+/// window call outside any subquery.
+fn dml_value_aggregate_misuse(
+    expr: &Expr,
+) -> std::result::Result<(), (FrankenError, Option<Span>)> {
+    match dml_misused_aggregate_call(expr) {
+        Some((name, window)) => Err((dml_aggregate_misuse_error(&name, window), None)),
+        None => Ok(()),
+    }
 }
 
 fn statement_writes_under_query_only(statement: &Statement) -> bool {
