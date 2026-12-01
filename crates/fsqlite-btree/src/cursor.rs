@@ -6760,7 +6760,12 @@ impl<P: PageReader> BtCursor<P> {
                 .cell_idx = next_child_idx;
             let resume_stack = self.stack.clone();
             self.issue_prefetch_hint(cx, child);
-            let found = self.move_to_leftmost_leaf(cx, child, false).await?;
+            // bd-v9e8q: the leaf entered past an index separator is read by the
+            // scan like any other, so it gets the caller's range witness; with
+            // none, an insert into it had no rw-antidependency with the scan.
+            let found = self
+                .move_to_leftmost_leaf(cx, child, record_leaf_witness)
+                .await?;
             if found {
                 return Ok(true);
             }
@@ -7241,7 +7246,9 @@ impl<P: PageReader> BtCursor<P> {
         // descent into this child subtree finds nothing.
         let resume_stack = self.stack.clone();
         self.issue_prefetch_hint(cx, child);
-        let found = self.move_to_rightmost_leaf(cx, child, false).await?;
+        // bd-v9e8q: witness the leaf a reverse step enters past an index
+        // separator, as the leaf-recovery descent above does.
+        let found = self.move_to_rightmost_leaf(cx, child, true).await?;
         if found {
             return Ok(true);
         }
@@ -19545,6 +19552,55 @@ mod tests {
                     b"a".to_vec(),
                 ]
             );
+        });
+    }
+
+    /// bd-v9e8q: an index scan steps from a leaf to the parent's separator and
+    /// then into the next subtree. Each leaf it reads that way must get a Page
+    /// read witness, in both directions: a concurrent insert into such a leaf
+    /// writes only that leaf, so without the witness the scan has no
+    /// rw-antidependency with it.
+    #[test]
+    fn test_index_scan_witnesses_every_leaf_it_steps_into() {
+        run_async(async {
+            let mut store = MemPageStore::new(USABLE);
+            store.pages.insert(
+                2,
+                build_interior_index(&[(pn(3), b"b"), (pn(4), b"d")], pn(5)),
+            );
+            store.pages.insert(3, build_leaf_index(&[b"a"]));
+            store.pages.insert(4, build_leaf_index(&[b"c"]));
+            store.pages.insert(5, build_leaf_index(&[b"e", b"f"]));
+            let cx = Cx::new();
+            let leaves = [pn(3), pn(4), pn(5)];
+
+            let forward = WitnessProbeStore::new(store.clone());
+            let forward_state = forward.state();
+            let mut cursor = BtCursor::new(forward, pn(2), USABLE, false);
+            assert!(cursor.first(&cx).await.unwrap());
+            while cursor.next(&cx).await.unwrap() {}
+            let recorded = forward_state.borrow().read_witnesses.clone();
+            for leaf in leaves {
+                assert!(
+                    recorded.contains(&WitnessKey::Page(leaf)),
+                    "a forward scan must witness leaf {}: {recorded:?}",
+                    leaf.get()
+                );
+            }
+
+            let backward = WitnessProbeStore::new(store);
+            let backward_state = backward.state();
+            let mut cursor = BtCursor::new(backward, pn(2), USABLE, false);
+            assert!(cursor.last(&cx).await.unwrap());
+            while cursor.prev(&cx).await.unwrap() {}
+            let recorded = backward_state.borrow().read_witnesses.clone();
+            for leaf in leaves {
+                assert!(
+                    recorded.contains(&WitnessKey::Page(leaf)),
+                    "a reverse scan must witness leaf {}: {recorded:?}",
+                    leaf.get()
+                );
+            }
         });
     }
 

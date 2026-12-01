@@ -4055,6 +4055,16 @@ pub fn prepare_concurrent_commit_with_ssi(
         });
     }
 
+    // bd-v9e8q: the end of this transaction's interval for the concurrency
+    // tests below. It has not committed, so every peer that is active now or
+    // has committed began before its commit. `planned_commit_seq` is the
+    // connection's pager-visible frontier, which is this transaction's own
+    // snapshot + 1 while it holds that snapshot; as the end it dropped every
+    // peer that began after a commit that followed this snapshot, and an rw
+    // edge with such a peer surfaced only at finalize, after the physical
+    // commit, too late to abort. Finalize keeps the real commit sequence.
+    let interval_end = CommitSeq::new(u64::MAX);
+
     if sorted_read_keys.is_empty() {
         let views = registry
             .iter_active()
@@ -4064,13 +4074,9 @@ pub fn prepare_concurrent_commit_with_ssi(
             })
             .collect::<Vec<_>>();
         let active_reader_candidates =
-            active_incoming_candidates(&views, txn, planned_commit_seq, &write_key_summary);
-        let committed_reader_candidates = registry.committed_reader_candidates(
-            txn,
-            begin_seq,
-            planned_commit_seq,
-            &write_key_summary,
-        );
+            active_incoming_candidates(&views, txn, interval_end, &write_key_summary);
+        let committed_reader_candidates =
+            registry.committed_reader_candidates(txn, begin_seq, interval_end, &write_key_summary);
         if active_reader_candidates.is_empty() && committed_reader_candidates.is_empty() {
             return Ok(PreparedConcurrentCommit {
                 session_id,
@@ -4096,7 +4102,7 @@ pub fn prepare_concurrent_commit_with_ssi(
         let incoming_edges = discover_incoming_edges(
             txn,
             begin_seq,
-            planned_commit_seq,
+            interval_end,
             &sorted_write_keys,
             &active_reader_candidates,
             &committed_reader_candidates,
@@ -4173,17 +4179,13 @@ pub fn prepare_concurrent_commit_with_ssi(
         })
         .collect::<Vec<_>>();
     let active_reader_candidates =
-        active_incoming_candidates(&views, txn, planned_commit_seq, &write_key_summary);
+        active_incoming_candidates(&views, txn, interval_end, &write_key_summary);
     let active_writer_candidates =
-        active_outgoing_candidates(&views, txn, planned_commit_seq, &read_key_summary);
-    let committed_reader_candidates = registry.committed_reader_candidates(
-        txn,
-        begin_seq,
-        planned_commit_seq,
-        &write_key_summary,
-    );
+        active_outgoing_candidates(&views, txn, interval_end, &read_key_summary);
+    let committed_reader_candidates =
+        registry.committed_reader_candidates(txn, begin_seq, interval_end, &write_key_summary);
     let committed_writer_candidates =
-        registry.committed_writer_candidates(txn, begin_seq, planned_commit_seq, &read_key_summary);
+        registry.committed_writer_candidates(txn, begin_seq, interval_end, &read_key_summary);
     if active_reader_candidates.is_empty()
         && active_writer_candidates.is_empty()
         && committed_reader_candidates.is_empty()
@@ -4213,7 +4215,7 @@ pub fn prepare_concurrent_commit_with_ssi(
     let incoming_edges = discover_incoming_edges(
         txn,
         begin_seq,
-        planned_commit_seq,
+        interval_end,
         &sorted_write_keys,
         &active_reader_candidates,
         &committed_reader_candidates,
@@ -4221,7 +4223,7 @@ pub fn prepare_concurrent_commit_with_ssi(
     let outgoing_edges = discover_outgoing_edges(
         txn,
         begin_seq,
-        planned_commit_seq,
+        interval_end,
         &sorted_read_keys,
         &active_writer_candidates,
         &committed_writer_candidates,
