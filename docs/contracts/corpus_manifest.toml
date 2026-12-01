@@ -44,7 +44,7 @@ path = "crates/fsqlite-harness/conformance"
 kind = "fixture_json"
 hash_algorithm = "sha256-tree-v1"
 include_extensions = ["json"]
-content_hash = "b3de155d7ca91de47c9131093aa4151ac52992fa866996da0c1ac94c70f48709"
+content_hash = "83462e0026d04ea60ed0375f655e41a34b8bd8e18805273e5510d5edab454dae"
 min_files = 8
 
 [coverage_accounting]
