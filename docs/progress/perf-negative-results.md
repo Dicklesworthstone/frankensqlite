@@ -94,6 +94,56 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-01 - WIN (landed as 863fde5e1; inside its prediction band, past its gain kill line: trig_src_20000 -97.56M Ir (-5.01%), x7.42 -> x7.05 stock 3.54.1; time cells VOID (judge A/A fails; bd-j0jc0/bd-gvews), not needed for the verdict): an INSERT ... VALUES row whose terms are all in-range ?NNN placeholders takes its trigger and foreign-key NEW snapshot straight from its parameters (bd-fpr5g, trig lane round 14, lever N1)
+
+- Target: every row an INSERT ... SELECT with triggers replays runs the template `INSERT INTO t VALUES (?1, ...,
+  ?n)`, and `collect_insert_trigger_rows` snapshotted its NEW row by cloning the template's expressions,
+  renumbering them, evaluating each `?k` through the boxed async evaluator (which answers `params[k-1].clone()`),
+  formatting a context string and cloning every column name into the target layout: 7.0k Ir a row, 140.0M of
+  trig_src_20000's 1,947.7M (callgrind on main a36747f96).
+- Change (`crates/fsqlite-core/src/connection.rs`):
+  - a VALUES row whose every term is `?NNN` with 1 <= NNN <= min(params, MAX_VARIABLE_NUMBER)
+    (`values_row_param_slots`) takes its source values from the parameters: borrowed when the terms are ?1..?n
+    in order, cloned slot by slot otherwise. Each number is still registered in the statement's
+    BindParamState, so a later row's anonymous `?` numbers as before. Any other row keeps the clone,
+    canonicalize and evaluate path. For an admitted row that path cannot fail and gives the same values.
+  - `map_insert_source_row_to_table_row` takes its context as `fmt::Arguments`, formatted only in its internal
+    error.
+  - `InsertTargetLayout` keeps the column count instead of cloned column names (its readers used the length).
+- Keepers: `bd_fpr5g_trigger_body_cache_under_cte::trigger_new_rows_from_parameters_match_stock` (stock
+  3.54.1, :memory: and a file: BEFORE/AFTER NEW of every column, from replays of every storage class, affinity
+  both ways, permuted and partial column lists, NULL and explicit INTEGER PRIMARY KEY, a hidden-rowid target,
+  a replayed multi-row VALUES, prepared INSERTs with parameters in order, permuted, repeated, beside an
+  expression and a literal, and a foreign-key child INSERT with permuted parameters) and the lib test
+  `connection::trigger_new_row_snapshot_tests::values_rows_take_sqlites_parameter_numbering` (an anonymous `?`
+  after `?2` is ?3, across rows). Mutants: a2 (slot NNN mod n) and b (rows borrowed positionally) turn the
+  keeper red, c (registration dropped) the lib test. A first mutant a (slot NNN, admitted only below n) was
+  never admitted, so its red was void; a2 replaced it.
+- Found on the way, not this lever's: main stores parameter 1 for the anonymous `?` of
+  `INSERT INTO t(a, n, id) VALUES (?2, ?, ?1)` where stock binds ?3 (its NEW is right). That step was taken out
+  of the keeper (coord/FINDING_insert_values_anonymous_after_numbered_placeholder_from_trig_r14.md).
+- Prediction (bead, before any code): the four 20k trigger rows -85M to -115M each, trig_src_9999 -42M to
+  -58M, the 8 non-trigger rows within +-0.1%.
+- Kill lines: trig_src_20000 gaining under 50M; any other row above +0.2% Ir (allocator split where
+  malloc-internal); any answer that differs from stock.
+- Result (arms t14aa, vmi1227854, one job at a36747f96: L b228f354f94a7469, W d2b331d70698d83b; callgrind, 2
+  reps, minimum; stock 3.54.1 live; every answer equal):
+  - trig_src_20000 1,946.97M -> 1,849.41M (-97.56M, x7.42 -> x7.05); trig_cte_20000 -100.65M (x8.44 -> x8.00);
+    trig_values_20000 -99.32M (x1.81 -> x1.72); trig_srcw_20000 -99.08M (x7.12 -> x6.78); trig_src_9999
+    -50.84M (x7.22 -> x6.83).
+  - the 8 non-trigger rows: largest +0.026% (ctl_select_20000); none needed the allocator split.
+  - Time: VOID (judge A/A fails; bd-j0jc0/bd-gvews). No judge was run.
+- Gate: pieces t14kc, t14lb, t14mb (hz2) and t14na (vmi1227854). The keeper file 15/0 on main and on N1; the 35
+  fsqlite-core trigger binaries and 22 foreign-key / INSERT ... SELECT binaries green on N1; the lib test 1/0 on
+  main; fsqlite-core lib 4253/0 (4 ignored); 8 fsqlite-e2e trigger binaries 44/0; clippy -D warnings
+  fsqlite-core --all-targets clean. rustfmt: ignored crate. ubs on the keeper: 0 critical.
+- Evidence: scratchpad trig14/ir_n1.json, ir_n1.out, cg_n1/, cg_prof/; frankensqlite-trig12g/.rch/t14kc,
+  t14l*, t14m*; frankensqlite-trig1ab/.rch/t14aa/arms.out, t14n*; bd-fpr5g comments of round 14.
+- Retry: none for this lever. Left on trig_src_20000 (x7.05): the spare-cursor swaps
+  (`swap_spare_storage_cursor_into_slot`, 125M: six moves of a ~3 KB StorageCursor per swap), the body
+  UPDATE's memdb refresh (47M), the WHEN guard (49M), the trigger frame and body binding (54M), and the body
+  statements' own programs (about 790M).
+
 ## 2026-11-29 - WIN (landed as c0a6f3f0d; admitted under the time-void policy (owner, 2026-11-28); originally REJECTED in ff82c2f0c on a time LOSE at Ir 1.0000; exact instruction counts, inside its prediction band, past its gain kill line: -1,823 Ir per FULL autocommit INSERT, x8.29 -> x8.21 stock 3.54.1): the WAL-index header copy is stored as one locked run of word stores instead of 12 separately locked stores (bd-fuwx0, commit-path lane rounds 1 and 4, lever L2 = a piece of option O-C3)
 
 - Target, change and soundness: as in the 2026-11-26 REJECTED entry for this lever below (ShmRegion::
