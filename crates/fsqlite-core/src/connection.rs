@@ -58902,6 +58902,13 @@ impl Connection {
             }
             _ => return Ok(None),
         };
+        // bd-316w9: number the placeholders in text order, before an explicit
+        // column list reorders the terms into table order: numbered after it,
+        // `INSERT INTO t(n, a) VALUES (?, ?)` bound `a` to parameter 1.
+        let mut bind_state = BindParamState::default();
+        for expr in &mut row_values {
+            canonicalize_expr_placeholders(expr, &mut bind_state)?;
+        }
 
         let table_name = resolved_insert.table.name.as_str();
         // The direct-simple lane opens `root_page` against the main pager.
@@ -58973,11 +58980,6 @@ impl Connection {
                 }
             }
             row_values = reordered;
-        }
-
-        let mut bind_state = BindParamState::default();
-        for expr in &mut row_values {
-            canonicalize_expr_placeholders(expr, &mut bind_state)?;
         }
 
         if !row_values
@@ -127550,13 +127552,10 @@ impl Connection {
         // before its result columns, and the builder numbers a named or
         // anonymous placeholder where it is first emitted. Number them in text
         // order first, as stock does: a prepared statement reaches here
-        // without the dispatcher's numbering.
-        let numbers_select_placeholders = matches!(
-            &insert.source,
-            fsqlite_ast::InsertSource::Select(select)
-                if !matches!(select.body.select, SelectCore::Values(_))
-        );
-        let insert = if numbers_select_placeholders {
+        // without the dispatcher's numbering. bd-316w9: so does a VALUES row,
+        // whose `?` the builder numbered from 1 whatever `?NNN` came before it
+        // (`VALUES (?2, ?, ?1)` stored parameter 1 for the `?`).
+        let insert = if insert_has_unnumbered_placeholder(&insert) {
             Cow::Owned(canonicalize_insert_placeholders(&insert)?)
         } else {
             insert
@@ -192555,6 +192554,133 @@ fn insert_is_plain(insert: &InsertStatement) -> bool {
             InsertSource::DefaultValues => true,
             InsertSource::Select(_) => false,
         }
+}
+
+/// bd-316w9: whether `expr` holds a placeholder the code generator would
+/// number itself, an anonymous `?` or a named one, or (conservatively) a
+/// subquery or window that might hold one.
+fn expr_has_unnumbered_placeholder(expr: &Expr) -> bool {
+    match expr {
+        Expr::Placeholder(PlaceholderType::Numbered(_), _)
+        | Expr::BoundOuterValue { .. }
+        | Expr::Literal(_, _)
+        | Expr::Column(_, _)
+        | Expr::Raise { .. } => false,
+        Expr::Placeholder(_, _) | Expr::Subquery(_, _) | Expr::Exists { .. } => true,
+        Expr::BinaryOp { left, right, .. } => {
+            expr_has_unnumbered_placeholder(left) || expr_has_unnumbered_placeholder(right)
+        }
+        Expr::UnaryOp { expr, .. }
+        | Expr::IsNull { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Collate { expr, .. } => expr_has_unnumbered_placeholder(expr),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_has_unnumbered_placeholder(expr)
+                || expr_has_unnumbered_placeholder(low)
+                || expr_has_unnumbered_placeholder(high)
+        }
+        Expr::In { expr, set, .. } => {
+            expr_has_unnumbered_placeholder(expr)
+                || match set {
+                    InSet::List(values) => values.iter().any(expr_has_unnumbered_placeholder),
+                    InSet::Subquery(_) => true,
+                    InSet::Table(_) => false,
+                }
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            expr_has_unnumbered_placeholder(expr)
+                || expr_has_unnumbered_placeholder(pattern)
+                || escape
+                    .as_deref()
+                    .is_some_and(expr_has_unnumbered_placeholder)
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(expr_has_unnumbered_placeholder)
+                || whens.iter().any(|(when, then)| {
+                    expr_has_unnumbered_placeholder(when) || expr_has_unnumbered_placeholder(then)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(expr_has_unnumbered_placeholder)
+        }
+        Expr::FunctionCall {
+            args,
+            order_by,
+            filter,
+            over,
+            ..
+        } => {
+            over.is_some()
+                || matches!(args, FunctionArgs::List(list) if list.iter().any(expr_has_unnumbered_placeholder))
+                || order_by
+                    .iter()
+                    .any(|term| expr_has_unnumbered_placeholder(&term.expr))
+                || filter
+                    .as_deref()
+                    .is_some_and(expr_has_unnumbered_placeholder)
+        }
+        Expr::JsonAccess { expr, path, .. } => {
+            expr_has_unnumbered_placeholder(expr) || expr_has_unnumbered_placeholder(path)
+        }
+        Expr::RowValue(values, _) => values.iter().any(expr_has_unnumbered_placeholder),
+    }
+}
+
+/// bd-316w9: whether an INSERT's VALUES rows, upsert clauses or RETURNING list
+/// hold a placeholder the code generator would number itself (a `WITH` clause
+/// or a SELECT source is counted as holding one). It numbers an anonymous or
+/// named placeholder in emission order from 1, ignoring `?NNN` and giving a
+/// repeated name a new number, where stock numbers an anonymous `?` one past
+/// the largest number used before it in the text and a name once:
+/// `VALUES (?2, ?, ?1)` bound `?` to parameter 1 instead of 3.
+fn insert_has_unnumbered_placeholder(insert: &InsertStatement) -> bool {
+    let rows_have = match &insert.source {
+        InsertSource::Values(rows) => rows.iter().flatten().any(expr_has_unnumbered_placeholder),
+        InsertSource::Select(select) => match &select.body.select {
+            SelectCore::Values(rows) => {
+                !select.body.compounds.is_empty()
+                    || rows.iter().flatten().any(expr_has_unnumbered_placeholder)
+            }
+            SelectCore::Select { .. } => true,
+        },
+        InsertSource::DefaultValues => false,
+    };
+    insert.with.is_some()
+        || rows_have
+        || insert.upsert.iter().any(|upsert| {
+            upsert
+                .target
+                .as_ref()
+                .and_then(|target| target.where_clause.as_ref())
+                .is_some_and(expr_has_unnumbered_placeholder)
+                || matches!(
+                    &upsert.action,
+                    fsqlite_ast::UpsertAction::Update {
+                        assignments,
+                        where_clause,
+                    } if assignments
+                        .iter()
+                        .any(|assignment| expr_has_unnumbered_placeholder(&assignment.value))
+                        || where_clause.as_deref().is_some_and(expr_has_unnumbered_placeholder)
+                )
+        })
+        || insert.returning.iter().any(|column| {
+            matches!(column, ResultColumn::Expr { expr, .. } if expr_has_unnumbered_placeholder(expr))
+        })
 }
 
 /// Whether `canonicalize_update_placeholders` returns `update` as it is:
