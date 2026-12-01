@@ -94,6 +94,68 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-01 - WIN (landed as 1219a3b24; inside its prediction band, past its gain kill line: a prepared INSERT below a table's max key -8,346 Ir a row (-17.5%), x8.44 -> x6.96 stock 3.54.1; interleaved keys -7,671; append and point-SELECT controls -0.08% / +0.011%; tb_join_200k +0.191% in the sweep passed the allocator-split line; time cells VOID (judge A/A fails; bd-j0jc0/bd-gvews)): the prepared direct-insert lane tries the leaf its previous insert below the right edge landed on before probing the right edge and seeking from the root (bd-o7leh, serial read lane round 22)
+
+- Target: prepared single-row INSERTs by explicit rowid below a table's maximum key (bulk loads into the middle of a
+  key range; the losing concurrent writer's retry below the winner's rows, bd-emim5 item 3, da3faad1f). Per row on
+  origin/main b3f37229d (prepared-dml-probe `gap`, callgrind): `cursor.last()` 4,463 Ir only to learn the rowid is not
+  an append, then `table_insert`'s seek from the root 7,083 (2.93 page loads with a cell-pointer decode of each
+  dirtied page) before the insert itself (5,518, balances amortized). Gap rows cost +16,765 Ir over appends against
+  stock's +1,931.
+- Ledger preflight: 2026-12-01 MEASURED (da3faad1f, this bead's origin; retry condition met by the bead).
+  2026-05-07 "Direct DML fixed-width UPDATE leaf hint" (a connection-level leaf hint for prepared UPDATEs) was
+  rejected on noisy time rows; its retry note covers UPDATE. No entry covered skipping the right-edge probe or the
+  root seek for inserts below the max.
+- Touched: `crates/fsqlite-btree/src/cursor.rs` (`TableLeafGapHint`; `BtCursor::table_insert_with_leaf_gap_hint`,
+  `try_table_insert_on_gap_hinted_leaf`, `try_table_insert_in_place_at_current_position`; unit test
+  `test_table_insert_with_leaf_gap_hint_takes_the_hinted_leaf_only_between_its_keys`), `crates/fsqlite-btree/src/lib.rs`
+  (export), `crates/fsqlite-core/src/connection.rs` (`PreparedDirectInsertGapHint`, the connection field, the direct
+  insert lane's rowid decision and insert call, the clear in `clear_prepared_direct_insert_append_hint` and at PRAGMA
+  incremental_vacuum), `crates/fsqlite-e2e/src/bin/prepared_dml_probe.rs` (`gap`, `append`, `interleaved` modes),
+  keeper `crates/fsqlite-core/tests/bd_o7leh_gap_insert_hint_oracle.rs`.
+- Change: the hint is a leaf and the first and last keys it held. With a hint covering the rowid (strictly between
+  those keys), the hinted leaf alone is read; it takes the row in place when it is a table leaf with a key below and
+  a key above the rowid (every key between two keys of one leaf belongs on that leaf) and the cell fits with no
+  overflow chain and no balance; otherwise the root seek and the general insert. The insert returns the hint for the
+  leaf the row went into in place. The connection keeps it beside the append hint, only inside an explicit
+  transaction, and drops it wherever the append hint is dropped (another statement, COMMIT, ROLLBACK, a savepoint, a
+  statement rollback, an insert down another path) and at PRAGMA incremental_vacuum, which can move pages
+  mid-transaction while statement dispatch keeps the hints across PRAGMAs (that clear also covers the append hint).
+  A covered rowid skips the right-edge walk. The VDBE Insert opcode (INSERT ... SELECT, SQL-text INSERTs) is not
+  touched; its gap rows pay a concurrent rowid-floor walk and a root seek per row (coord
+  FINDING_serial_r22_vdbe_gap_insert.md, +15-17k Ir a row over appends).
+- Prediction (posted on the bead before the build, 9b9141de6): gap -7,500 to -9,500 Ir a row; interleaved -4,000 to
+  -8,500; append and select-rowid unchanged. Kill: gap gain under 3,000; the two controls worse than +0.1%; a CLI read
+  row worse than +0.1%, a write row worse than +0.2% (allocator-split line with dhat where it applies); stock's
+  integrity_check not ok on any file, an answer unlike stock's, a keeper red.
+- Result: arms in one rch job on ovh-a (P = b3f37229d + probe modes: probe 15820a7d2d4211e7, CLI 72e85686604423d6;
+  C = P + the lever: probe c2a32648a08298ff, CLI 4a5ea37ac4587acd), callgrind on thinkstation1, io_uring refused, stock
+  SQLite 3.54.1 live (scratchpad rl22/o7ab.out, rl22/o7cli.out, rl22/tbj.out).
+  - Per row (N=1000 - N=200) / 800: gap 47,705 -> 39,359 (-8,346, -17.5%; stock 5,652); interleaved 46,510 -> 38,839
+    (-7,671; stock 5,339); append 30,977 -> 30,951 (-0.08%; stock 3,721); select-rowid 26,480 -> 26,483 per lookup
+    (+0.011%). About 21.7k of every fsqlite probe row is memcpy that callgrind counts per byte (rep movsb under
+    valgrind; the blocking facade's future moves, the 2026-11-15 P1 measurement trap), so x-stock overstates the
+    native gap.
+  - CLI sweep (17 read rows, 3 write rows): read rows within +0.1% except tb_join_200k +0.191% (+11.55M, +10.96M of
+    it inside glibc malloc); writes w_insert_1000_autocommit +0.108%, w_update_point_1000 -0.272%. Read syscalls equal
+    on every row; answers equal.
+  - tb_join_200k, allocator-split line on one database copy: the row is bimodal on its own (P 6,079.1M-6,090.7M, C
+    6,078.9M-6,094.7M over three runs each); mean C - P -2.44M (non-allocator -0.0016%); dhat identical (2,800,757,581
+    bytes in 1,273,666 blocks); the sweep's +10.96M allocator delta under the maximum of 10 nulls on P (+21.58M).
+  - Files the probe left: stock's count / sum / max equal across arms, stock's integrity_check ok on every one.
+- Keepers: the btree unit test (13/13 with its family) green; mutant m1 (no covers and no bounds check: the hinted leaf
+  takes any rowid) turns it red at the scan-order assertion. fsqlite-core keeper bd_o7leh_gap_insert_hint_oracle
+  (fsqlite against rusqlite / stock 3.54.1, BEGIN and BEGIN IMMEDIATE): green on the parent and with the lever; m1
+  turns it red (statement outcomes unlike stock's: keys put on the wrong leaf let duplicates in; stock reading our
+  file counts 7,056 rows against its own 6,920). Its first version used `generate_series` in a stock-side digest,
+  which the SQLite library rusqlite bundles lacks; fixed to a recursive CTE before the lever's keeper runs counted.
+  Gate (rch, ovh-a, perf-grland; the change applied inside each job): clippy -D warnings fsqlite-btree and
+  fsqlite-core all targets and the probe bin clean; fsqlite-btree lib 600/0 (12 ignored); fsqlite-core lib 4,253/0
+  (4 ignored); 26 core insert / rowid / conflict / FK keeper targets 76/0; 12 fsqlite-e2e MVCC and concurrent-writer
+  targets 92/0 (1 ignored). Removed asserts: none.
+- Retry condition: none for this lane. The VDBE Insert opcode's gap rows (the FINDING above) are a separate lever:
+  keep the visible max the concurrent floor bump read and the stack the insert left.
+
 ## 2026-12-01 - WIN (landed as 1597e797d; inside its prediction band, past its gain kill line: rowid_lookups_200k -127.7M Ir (-6.0%), x4.625 -> x4.346 stock 3.54.1; join_100k -677 Ir per extra read; tb_join_200k +0.078% (its +-0.05% prediction missed, under the +0.1% line); count_star +0.137% passed the allocator-split line; time cells VOID (judge A/A fails; bd-j0jc0/bd-gvews)), with two REJECTED variants: a page-cache miss the pinned WAL index lacks is read through the database file's positional reader, without the file's asupersync lock (bd-ci4kt, serial read lane rounds 20-21, lever C2c; C2 v1 and C2b rejected)
 
 - Target: the remaining asupersync 0.7.0 cost on the page-miss path after lever C1 (df53ed717): the database file's
