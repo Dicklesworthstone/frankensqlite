@@ -4978,6 +4978,113 @@ mod tests {
         aggregate_scenario!(ours, indexed_minmax_scans_all: true);
     }
 
+    /// bd-lgwjd regression from b8e558996: a grouped expression over a NOCASE
+    /// column takes the built-in min()/max() extremes under NOCASE (that commit
+    /// asked the function registry first, whose built-in compares BINARY), while
+    /// an application aggregate registered as max() still replaces the built-in.
+    macro_rules! collated_grouped_minmax_scenario {
+        ($m:ident, $conn:expr) => {{
+            use $m::functions::{Aggregate, Context, FunctionFlags};
+
+            /// The longest text, first on ties: not what any collation's max is.
+            struct Longest;
+
+            impl Aggregate<Option<String>, Option<String>> for Longest {
+                fn init(&self, _ctx: &mut Context<'_>) -> $m::Result<Option<String>> {
+                    Ok(None)
+                }
+
+                fn step(&self, ctx: &mut Context<'_>, acc: &mut Option<String>) -> $m::Result<()> {
+                    if let Some(value) = ctx.get::<Option<String>>(0)?
+                        && acc.as_ref().is_none_or(|best| value.len() > best.len())
+                    {
+                        *acc = Some(value);
+                    }
+                    Ok(())
+                }
+
+                fn finalize(
+                    &self,
+                    _ctx: &mut Context<'_>,
+                    acc: Option<Option<String>>,
+                ) -> $m::Result<Option<String>> {
+                    Ok(acc.flatten())
+                }
+            }
+
+            fn texts(conn: &$m::Connection, sql: &str) -> Vec<String> {
+                let mut stmt = conn.prepare(sql).unwrap();
+                stmt.query_map([], |row| row.get::<_, Option<String>>(0))
+                    .unwrap()
+                    .map(|value| value.unwrap().unwrap_or_else(|| "NULL".to_owned()))
+                    .collect()
+            }
+
+            let conn: $m::Connection = $conn;
+            conn.execute_batch(
+                "CREATE TABLE prod(name TEXT COLLATE NOCASE, g INTEGER);
+                 INSERT INTO prod VALUES ('q1', 1), ('Z1', 1), ('a3', 1), ('bb22', 2), ('B1', 2);",
+            )
+            .unwrap();
+            let queries = [
+                "SELECT max(name)||min(name) FROM prod GROUP BY 1=1",
+                "SELECT max(name)||'|'||min(name) FROM prod GROUP BY g ORDER BY g",
+                "SELECT min(name)||max(name) FROM prod WHERE g = 1 GROUP BY g",
+            ];
+            let mut trace = Vec::new();
+            for sql in queries {
+                trace.push(format!("built-in {sql}: {:?}", texts(&conn, sql)));
+            }
+            conn.create_aggregate_function(
+                "max",
+                1,
+                FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+                Longest,
+            )
+            .unwrap();
+            for sql in queries {
+                trace.push(format!("application max {sql}: {:?}", texts(&conn, sql)));
+            }
+            trace
+        }};
+    }
+
+    #[test]
+    fn grouped_minmax_over_a_nocase_column_matches_rusqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let expected =
+            collated_grouped_minmax_scenario!(stock, stock::Connection::open_in_memory().unwrap());
+        // The stock answers this keeper exists for, over all five rows: NOCASE
+        // extremes from the built-in (BINARY would give q1B1), and the
+        // application's max() once it is registered (the longest text, bb22).
+        assert_eq!(
+            expected[0],
+            "built-in SELECT max(name)||min(name) FROM prod GROUP BY 1=1: [\"Z1a3\"]"
+        );
+        assert_eq!(
+            expected[3],
+            "application max SELECT max(name)||min(name) FROM prod GROUP BY 1=1: [\"bb22a3\"]"
+        );
+        assert_eq!(
+            collated_grouped_minmax_scenario!(
+                stock,
+                stock::Connection::open(temp_path(&dir, "collated-minmax-stock.db")).unwrap()
+            ),
+            expected
+        );
+        assert_eq!(
+            collated_grouped_minmax_scenario!(ours, ours::Connection::open_in_memory().unwrap()),
+            expected
+        );
+        assert_eq!(
+            collated_grouped_minmax_scenario!(
+                ours,
+                ours::Connection::open(temp_path(&dir, "collated-minmax-fsqlite.db")).unwrap()
+            ),
+            expected
+        );
+    }
+
     // Exercise the same mutable xValue accumulator and xInverse callbacks
     // through both public APIs. xFinal deliberately produces another value
     // so an aggregate call routed through xValue is observable.

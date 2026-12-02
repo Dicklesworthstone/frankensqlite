@@ -160286,11 +160286,25 @@ fn eval_group_agg_join_expr(
                         col_map,
                         &collation_registry,
                     );
-                    if let Some(result) = invoke_current_registered_aggregate(
-                        &func,
-                        &aggregate_args,
-                        i32::try_from(exprs.len()).unwrap_or(i32::MAX),
-                    ) {
+                    let num_args = i32::try_from(exprs.len()).unwrap_or(i32::MAX);
+                    // The built-in min()/max() of a collated argument takes the
+                    // collated branch below. Only an application aggregate that
+                    // overrides min/max runs ahead of it: the registry also
+                    // holds the built-in, which compares BINARY, and asking it
+                    // first returned `max(name)||min(name)` over
+                    // `name TEXT COLLATE NOCASE` under BINARY (bd-lgwjd).
+                    let collated_builtin_extremum = (func == "min" || func == "max")
+                        && (distinct_collation.is_some()
+                            || !collation_registry.uses_builtin_implementation("BINARY"))
+                        && !with_current_sync_custom_aggregate_keys(|keys| {
+                            keys.is_some_and(|keys| {
+                                custom_aggregate_overrides_builtin(keys, &func, num_args)
+                            })
+                        });
+                    if !collated_builtin_extremum
+                        && let Some(result) =
+                            invoke_current_registered_aggregate(&func, &aggregate_args, num_args)
+                    {
                         return result;
                     }
                     // bd-89z48 / bd-9vtbh: a nested min()/max() whose argument
@@ -160308,10 +160322,7 @@ fn eval_group_agg_join_expr(
                     // self-inconsistent hybrid. Compute the collated extremum
                     // here with the same strict-comparison tie-break as the row
                     // site (first occurrence wins ties).
-                    if (distinct_collation.is_some()
-                        || !collation_registry.uses_builtin_implementation("BINARY"))
-                        && (func == "min" || func == "max")
-                    {
+                    if collated_builtin_extremum {
                         let is_max = func == "max";
                         let extremum = aggregate_args
                             .iter()
