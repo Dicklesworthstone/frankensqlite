@@ -6815,6 +6815,7 @@ fn commit_growth_leaves_unwritten_pages(
 /// fsynced first, so a power loss never keeps that commit without the
 /// marker. Best-effort: a failure is logged and retried by the next such
 /// commit, and it leaves the pre-marker behavior, never a failed commit.
+#[cfg(feature = "native")]
 fn publish_hole_marker_once(queue: &GroupCommitQueue) {
     let Some(path) = queue.hole_marker_path.get() else {
         return;
@@ -6845,6 +6846,14 @@ fn publish_hole_marker_once(queue: &GroupCommitQueue) {
         ),
     }
 }
+
+/// bd-ioq6x without a host filesystem (`native` off, e.g. the wasm build):
+/// there is no marker file to publish. A non-native pager never sets
+/// `hole_marker_path` (see the open path), so this is never reached; it keeps
+/// the commit path compiling, and holes stay until VACUUM, as before
+/// bd-ioq6x.
+#[cfg(not(feature = "native"))]
+const fn publish_hole_marker_once(_queue: &GroupCommitQueue) {}
 static NEXT_GROUP_COMMIT_QUEUE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_GROUP_COMMIT_FINALIZATION_ATTEMPT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -24785,8 +24794,10 @@ where
         if finish_namespace_bootstrap {
             pager.finish_namespace_bootstrap()?;
         }
-        if !pager.vfs.is_memory() {
-            // bd-ioq6x: file-backed commits may publish the hole marker.
+        if !pager.vfs.is_memory() && cfg!(feature = "native") {
+            // bd-ioq6x: file-backed commits may publish the hole marker. The
+            // marker is a host-filesystem sidecar, so only a `native` build
+            // publishes one.
             let _ = pager
                 .group_commit_queue
                 .hole_marker_path
