@@ -136,11 +136,21 @@ async fn eqp(conn: &Connection, sql: &str) -> Vec<String> {
 /// The index-range scan (`codegen_select_index_range_scan`) always dereferences the
 /// index entry's rowid via `IdxRowid` on a rowid table (for covering reads and table
 /// lookups alike), while a full table scan (`codegen_select_full_scan`) never emits it.
-/// So `IdxRowid` presence is the clean signal that the seek engaged rather than scanned —
-/// robust across both a SeekGE-anchored range and a one-sided upper bound (which Rewinds
-/// the *index* cursor, not the table).
+/// So `IdxRowid` presence is the signal that the range engaged — robust across both a
+/// SeekGE-anchored range and a one-sided upper bound (which Rewinds the *index* cursor,
+/// not the table). It is not proof of a seek: since 410d63a80 (bd-1bs3h) an unordered
+/// full scan may walk a strictly narrower covering index end to end, `IdxRowid` included.
 fn uses_index(ops: &[String]) -> bool {
     ops.iter().any(|o| o == "IdxRowid")
+}
+
+/// Whether the program positions an index cursor with a range seek. Every declined
+/// shape below has a lower bound, which a range walk could only start with a seek, so
+/// "no seek" is the precise check that it kept a full scan, of the table or of a
+/// covering index.
+fn takes_range_seek(ops: &[String]) -> bool {
+    ops.iter()
+        .any(|o| matches!(o.as_str(), "SeekGE" | "SeekGT" | "SeekLE" | "SeekLT"))
 }
 
 #[test]
@@ -265,18 +275,21 @@ fn index_range_seek_emits_seek_for_numeric_literals() {
             );
         }
 
-        // Declined shapes keep the correct full scan (no unhinted index walk): NOT INDEXED
-        // and a text literal on a numeric column.
-        for sql in [
-            "SELECT id FROM t NOT INDEXED WHERE k BETWEEN 2 AND 5",
-            "SELECT id FROM t WHERE k > '3'",
-        ] {
-            let ops = opcodes(&f, sql).await;
-            assert!(
-                !uses_index(&ops),
-                "declined range must NOT seek (keeps the full scan) for `{sql}`; ops = {ops:?}"
-            );
-        }
+        // Declined shapes keep a correct full scan. NOT INDEXED reads no index at all; a text
+        // literal on a numeric column takes no range seek (since bd-1bs3h its full scan may
+        // walk the narrower covering index end to end).
+        let sql = "SELECT id FROM t NOT INDEXED WHERE k BETWEEN 2 AND 5";
+        let ops = opcodes(&f, sql).await;
+        assert!(
+            !uses_index(&ops),
+            "NOT INDEXED must read no index (keeps the table scan) for `{sql}`; ops = {ops:?}"
+        );
+        let sql = "SELECT id FROM t WHERE k > '3'";
+        let ops = opcodes(&f, sql).await;
+        assert!(
+            !takes_range_seek(&ops),
+            "declined range must NOT seek (keeps a full scan) for `{sql}`; ops = {ops:?}"
+        );
 
         // INDEXED BY idx_t_w must not be silently replaced by the idx_t_k range heuristic.
         // Honoring it walks idx_t_w end to end (Rewind/Next, with IdxRowid table lookups, so
@@ -486,20 +499,21 @@ fn index_range_seek_text_binary_matches_sqlite() {
         }
 
         // Opcode gate: BINARY text-literal ranges seek (IdxRowid); NOCASE and numeric-on-text scan.
+        let ops = opcodes(&f, "SELECT id FROM t WHERE w > 'Cherry'").await;
         assert!(
-            uses_index(&opcodes(&f, "SELECT id FROM t WHERE w > 'Cherry'").await),
-            "BINARY text range must seek"
+            uses_index(&ops) && takes_range_seek(&ops),
+            "BINARY text range must seek; ops = {ops:?}"
         );
         assert!(
             uses_index(&opcodes(&f, "SELECT id FROM t WHERE w BETWEEN 'B' AND 'd'").await),
             "BINARY text BETWEEN must seek"
         );
         assert!(
-            !uses_index(&opcodes(&f, "SELECT id FROM t WHERE wc > 'cherry'").await),
+            !takes_range_seek(&opcodes(&f, "SELECT id FROM t WHERE wc > 'cherry'").await),
             "NOCASE text range must NOT seek (collation != BINARY)"
         );
         assert!(
-            !uses_index(&opcodes(&f, "SELECT id FROM t WHERE w > 5").await),
+            !takes_range_seek(&opcodes(&f, "SELECT id FROM t WHERE w > 5").await),
             "numeric literal on a text column must NOT seek"
         );
 
@@ -554,7 +568,7 @@ fn index_range_seek_text_binary_matches_sqlite() {
             "text placeholder must carry an Affinity coercion; ops = {ph_ops:?}"
         );
         assert!(
-            !uses_index(&opcodes(&f, "SELECT id FROM t WHERE wc > ?1").await),
+            !takes_range_seek(&opcodes(&f, "SELECT id FROM t WHERE wc > ?1").await),
             "NOCASE text placeholder must NOT seek"
         );
     });
