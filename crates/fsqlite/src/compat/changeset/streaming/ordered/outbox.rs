@@ -726,12 +726,13 @@ mod tests {
         asupersync::test_utils::run_test(|| async {
             let cx = Cx::new();
             let mut source = Connection::open(":memory:").await.unwrap();
-            source.execute(
-                "CREATE TABLE t(chars INT AS (length(v)) STORED CHECK(chars <= 3), \
+            source
+                .execute(
+                    "CREATE TABLE t(chars INT AS (length(v)) STORED CHECK(chars <= 3), \
                  id INTEGER PRIMARY KEY, v TEXT)",
-            )
-            .await
-            .unwrap();
+                )
+                .await
+                .unwrap();
             let start = initialize(&mut source, &cx, baseline()).await.unwrap();
             let rejected = wire(&[(1, "ok"), (2, "too long")]);
             let result = record_with_generated_columns(
@@ -745,7 +746,10 @@ mod tests {
             .await;
             assert!(result.is_err());
             assert_eq!(count(&source, "t").await, 0);
-            assert_eq!(state(&mut source, &cx, baseline().stream_id).await.unwrap(), start);
+            assert_eq!(
+                state(&mut source, &cx, baseline().stream_id).await.unwrap(),
+                start
+            );
 
             let accepted = wire(&[(2, "two")]);
             let committed = record_with_generated_columns(
@@ -758,7 +762,10 @@ mod tests {
             )
             .await
             .unwrap();
-            let row = source.query_row("SELECT chars FROM t WHERE id=2").await.unwrap();
+            let row = source
+                .query_row("SELECT chars FROM t WHERE id=2")
+                .await
+                .unwrap();
             assert_eq!(row.get(0), Some(&SqliteValue::Integer(3)));
             let pending = next_pending(&mut source, &cx, baseline().stream_id, 1 << 20)
                 .await

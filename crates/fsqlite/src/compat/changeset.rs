@@ -1025,8 +1025,16 @@ pub mod streaming {
         V: FnOnce(&R) -> Result<(), String>,
         F: FnMut(SqlChangesetConflict<'_>) -> ConflictAction,
     {
-        apply_verified_with_options(conn, cx, input, limits.into(), expected_bytes, verify, handler)
-            .await
+        apply_verified_with_options(
+            conn,
+            cx,
+            input,
+            limits.into(),
+            expected_bytes,
+            verify,
+            handler,
+        )
+        .await
     }
 
     /// Apply an exact-length verified stream using the receiver's schema policy.

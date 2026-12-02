@@ -100,7 +100,14 @@ pub fn split_subtrees(
                 });
             }
             cells_above += u64::from(header.cell_count);
-            push_children(page, page_no, &header, reader.db_size(), &mut next, &mut seen)?;
+            push_children(
+                page,
+                page_no,
+                &header,
+                reader.db_size(),
+                &mut next,
+                &mut seen,
+            )?;
         }
         frontier = next;
         depth += 1;
@@ -892,10 +899,7 @@ mod tests {
     fn snapshot_split_and_walk_refuse_self_multi_page_and_branching_cycles() {
         let fixtures = [
             vec![interior_fixture(&[2], &[])],
-            vec![
-                interior_fixture(&[3], &[]),
-                interior_fixture(&[2], &[]),
-            ],
+            vec![interior_fixture(&[3], &[]), interior_fixture(&[2], &[])],
             vec![
                 interior_fixture(&[3, 4], &[1]),
                 interior_fixture(&[2, 5], &[1]),
@@ -916,10 +920,7 @@ mod tests {
     #[test]
     fn snapshot_child_edges_refuse_duplicates_header_page_and_out_of_range_pages() {
         for children in [[3, 3], [1, 3], [4, 3]] {
-            let reader = snapshot_fixture(&[
-                interior_fixture(&children, &[1]),
-                leaf_fixture(2),
-            ]);
+            let reader = snapshot_fixture(&[interior_fixture(&children, &[1]), leaf_fixture(2)]);
             assert_corrupt_walk(&reader);
             assert!(matches!(
                 split_with_deadline(reader, 2),
@@ -957,7 +958,11 @@ mod tests {
         let root = PageNumber::new(2).unwrap();
         let split = split_subtrees(&reader, root, 512, 3).unwrap();
         assert_eq!(
-            split.subtrees.iter().map(|page| page.get()).collect::<Vec<_>>(),
+            split
+                .subtrees
+                .iter()
+                .map(|page| page.get())
+                .collect::<Vec<_>>(),
             vec![5, 6, 7, 8, 9]
         );
         assert_eq!(split.cells_above, 4);
@@ -1007,7 +1012,11 @@ mod tests {
 
     #[test]
     fn snapshot_single_child_chains_progress_and_obey_the_cursor_depth_limit() {
-        for levels in [1, usize::from(BTREE_MAX_DEPTH), usize::from(BTREE_MAX_DEPTH) + 1] {
+        for levels in [
+            1,
+            usize::from(BTREE_MAX_DEPTH),
+            usize::from(BTREE_MAX_DEPTH) + 1,
+        ] {
             let mut pages = Vec::new();
             for level in 0..levels - 1 {
                 pages.push(interior_fixture(&[u32::try_from(level + 3).unwrap()], &[]));
@@ -1024,7 +1033,10 @@ mod tests {
             }
             let expected_leaf = u32::try_from(levels + 1).unwrap();
             let split = split_subtrees(&reader, PageNumber::new(2).unwrap(), 512, 2).unwrap();
-            assert_eq!(split.subtrees, vec![PageNumber::new(expected_leaf).unwrap()]);
+            assert_eq!(
+                split.subtrees,
+                vec![PageNumber::new(expected_leaf).unwrap()]
+            );
             let mut leaves = Vec::new();
             assert_eq!(
                 walk_subtree(

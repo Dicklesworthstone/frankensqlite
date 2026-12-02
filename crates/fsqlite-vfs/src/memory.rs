@@ -2885,7 +2885,10 @@ mod tests {
         assert_eq!(&bytes, b"hi\0\0\0\0\0");
         let before = vfs.usage_snapshot().unwrap();
         assert_eq!(before.file_bytes, 7);
-        assert!(matches!(file.truncate(&cx, 9), Err(FrankenError::OutOfMemory)));
+        assert!(matches!(
+            file.truncate(&cx, 9),
+            Err(FrankenError::OutOfMemory)
+        ));
         assert_eq!(vfs.usage_snapshot().unwrap(), before);
         assert_eq!(file.file_size(&cx).unwrap(), 7);
     }

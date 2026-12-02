@@ -1317,9 +1317,7 @@ fn try_lexical_json_extract_multi(input: &str, paths: &[&str]) -> Result<Option<
         let span = extract_strict_json_span(source, path.as_slice());
         let selected = match span {
             StrictScanSpan::Missing => "null".to_owned(),
-            StrictScanSpan::Found(span) => {
-                minify_json_text(&source[span.start..span.end])
-            }
+            StrictScanSpan::Found(span) => minify_json_text(&source[span.start..span.end]),
             // Some valid JSON5 identifiers cannot be translated into a
             // strict token stream; let the existing value resolver handle it.
             StrictScanSpan::NotStrictJson => return Ok(None),
@@ -3830,7 +3828,11 @@ fn json5_has_reserved_unquoted_key(input: &str) -> bool {
                 return true;
             }
         } else {
-            pos += input[pos..].chars().next().expect("in-bounds char").len_utf8();
+            pos += input[pos..]
+                .chars()
+                .next()
+                .expect("in-bounds char")
+                .len_utf8();
         }
     }
     false
@@ -14479,9 +14481,7 @@ mod multi_path_lexical_parity_tests {
         let result = json_extract(input, &["$.items", "$.x", "$.items[1]"]).unwrap();
         assert_eq!(
             result,
-            SqliteValue::Text(SmallText::new(
-                r#"[[1E+2,"a\\u0062"],-0,"a\\u0062"]"#
-            ))
+            SqliteValue::Text(SmallText::new(r#"[[1E+2,"a\\u0062"],-0,"a\\u0062"]"#))
         );
     }
 
@@ -14498,8 +14498,8 @@ mod json5_reserved_key_parity_tests {
     #[test]
     fn sqlite_rejects_bare_value_tokens_in_json5_key_position() {
         for key in [
-            "true", "false", "null", "nan", "NaN", "NAN", "inf",
-            "Infinity", "infinity", "QNaN", "SNaN",
+            "true", "false", "null", "nan", "NaN", "NAN", "inf", "Infinity", "infinity", "QNaN",
+            "SNaN",
         ] {
             let input = format!("{{{key}:1}}");
             assert!(json(&input).is_err(), "json accepted {key}");

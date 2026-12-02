@@ -2600,7 +2600,10 @@ impl<F: VfsFile> WalFile<F> {
         }
 
         let offset = self.frame_offset(frame_index);
-        let bytes_read = self.file.read_fully(cx, &mut buf[..frame_size], offset).await?;
+        let bytes_read = self
+            .file
+            .read_fully(cx, &mut buf[..frame_size], offset)
+            .await?;
         if bytes_read < frame_size {
             return Err(FrankenError::WalCorrupt {
                 detail: format!(
@@ -2729,7 +2732,10 @@ impl<F: VfsFile> WalFile<F> {
             // A run's last frame needs only its header.
             let wanted = (frames - 1) * frame_size + WAL_FRAME_HEADER_SIZE;
             let bytes = &mut buf[..wanted];
-            let bytes_read = self.file.read_fully(cx, bytes, self.frame_offset(frame)).await?;
+            let bytes_read = self
+                .file
+                .read_fully(cx, bytes, self.frame_offset(frame))
+                .await?;
             if bytes_read < wanted {
                 return Err(FrankenError::WalCorrupt {
                     detail: format!(
@@ -4275,14 +4281,9 @@ mod tests {
                 for byte_in_frame in [0, 4, 8, 12, 16, 20, WAL_FRAME_HEADER_SIZE + 42] {
                     let cx = test_cx();
                     let vfs = MemoryVfs::new();
-                    let mut writer = WalFile::create(
-                        &cx,
-                        open_wal_file(&vfs, &cx),
-                        PAGE_SIZE,
-                        0,
-                        test_salts(),
-                    )
-                    .expect("create WAL");
+                    let mut writer =
+                        WalFile::create(&cx, open_wal_file(&vfs, &cx), PAGE_SIZE, 0, test_salts())
+                            .expect("create WAL");
                     for page_number in 1..=3_u8 {
                         writer
                             .append_frame(
@@ -4302,12 +4303,18 @@ mod tests {
                         expected_page
                     );
 
-                    let offset = reader.frame_offset(frame_index)
-                        + u64::try_from(byte_in_frame).unwrap();
+                    let offset =
+                        reader.frame_offset(frame_index) + u64::try_from(byte_in_frame).unwrap();
                     let mut byte = [0_u8; 1];
-                    writer.file().read(&cx, &mut byte, offset).expect("read byte");
+                    writer
+                        .file()
+                        .read(&cx, &mut byte, offset)
+                        .expect("read byte");
                     byte[0] ^= 0x80;
-                    writer.file().write(&cx, &byte, offset).expect("damage frame");
+                    writer
+                        .file()
+                        .write(&cx, &byte, offset)
+                        .expect("damage frame");
                     reader.refresh(&cx).expect("same-size refresh");
                     assert_eq!(reader.frame_count(), 3);
 
@@ -4329,7 +4336,10 @@ mod tests {
                         .expect("raw header remains readable");
                     let unaffected = if frame_index == 0 { 2 } else { 0 };
                     assert_eq!(
-                        reader.read_frame(&cx, unaffected).expect("unaffected frame").1,
+                        reader
+                            .read_frame(&cx, unaffected)
+                            .expect("unaffected frame")
+                            .1,
                         sample_page(u8::try_from(unaffected + 1).unwrap())
                     );
                 }
@@ -4342,14 +4352,9 @@ mod tests {
         for cap in [0, 1] {
             let cx = test_cx();
             let vfs = MemoryVfs::new();
-            let mut wal = WalFile::create(
-                &cx,
-                open_wal_file(&vfs, &cx),
-                PAGE_SIZE,
-                0,
-                test_salts(),
-            )
-            .expect("create WAL");
+            let mut wal =
+                WalFile::create(&cx, open_wal_file(&vfs, &cx), PAGE_SIZE, 0, test_salts())
+                    .expect("create WAL");
             for page_number in 1..=3_u8 {
                 wal.append_frame(
                     &cx,
@@ -4360,7 +4365,10 @@ mod tests {
                 .expect("append committed frame");
             }
             wal.set_recorded_frame_header_cap(cap);
-            assert_eq!(wal.read_frame(&cx, 2).expect("valid frame").1, sample_page(3));
+            assert_eq!(
+                wal.read_frame(&cx, 2).expect("valid frame").1,
+                sample_page(3)
+            );
             // Salts are not covered by a frame's payload checksum. Its
             // predecessor's checksum is usable only in the admitted generation.
             let foreign_salt = (test_salts().salt1 ^ 1).to_be_bytes();
@@ -4378,16 +4386,12 @@ mod tests {
     fn test_read_frame_uses_admitted_predecessor_checksum() {
         let cx = test_cx();
         let vfs = MemoryVfs::new();
-        let mut wal = WalFile::create(
-            &cx,
-            open_wal_file(&vfs, &cx),
-            PAGE_SIZE,
-            0,
-            test_salts(),
-        )
-        .expect("create WAL");
-        wal.append_frame(&cx, 1, &sample_page(1), 1).expect("first frame");
-        wal.append_frame(&cx, 2, &sample_page(2), 2).expect("second frame");
+        let mut wal = WalFile::create(&cx, open_wal_file(&vfs, &cx), PAGE_SIZE, 0, test_salts())
+            .expect("create WAL");
+        wal.append_frame(&cx, 1, &sample_page(1), 1)
+            .expect("first frame");
+        wal.append_frame(&cx, 2, &sample_page(2), 2)
+            .expect("second frame");
         let original = wal.read_frame_header(&cx, 0).expect("admitted predecessor");
         let checksum_offset = wal.frame_offset(0) + 16;
         let damaged = (original.checksum.s1 ^ 1).to_be_bytes();
@@ -4397,7 +4401,10 @@ mod tests {
 
         // The cached predecessor is an admitted checksum anchor, so reading an
         // undamaged later frame neither rereads nor replays the damaged prefix.
-        assert_eq!(wal.read_frame(&cx, 1).expect("cached seed").1, sample_page(2));
+        assert_eq!(
+            wal.read_frame(&cx, 1).expect("cached seed").1,
+            sample_page(2)
+        );
         assert!(matches!(
             wal.read_frame(&cx, 0).wait(),
             Err(FrankenError::WalCorrupt { .. })
@@ -4410,7 +4417,10 @@ mod tests {
         wal.file()
             .write(&cx, &original.checksum.s1.to_be_bytes(), checksum_offset)
             .expect("restore predecessor");
-        assert_eq!(wal.read_frame(&cx, 1).expect("restored seed").1, sample_page(2));
+        assert_eq!(
+            wal.read_frame(&cx, 1).expect("restored seed").1,
+            sample_page(2)
+        );
     }
 
     #[test]
@@ -4431,17 +4441,25 @@ mod tests {
                 .expect("write big-endian WAL header");
             let mut wal = WalFile::open(&cx, file).expect("open big-endian WAL");
             wal.set_recorded_frame_header_cap(cap);
-            wal.append_frame(&cx, 1, &sample_page(1), 0).expect("first frame");
-            wal.append_frame(&cx, 2, &sample_page(2), 2).expect("commit frame");
+            wal.append_frame(&cx, 1, &sample_page(1), 0)
+                .expect("first frame");
+            wal.append_frame(&cx, 2, &sample_page(2), 2)
+                .expect("commit frame");
             assert!(wal.big_endian_checksum());
-            assert_eq!(wal.read_frame(&cx, 0).expect("header seed").1, sample_page(1));
+            assert_eq!(
+                wal.read_frame(&cx, 0).expect("header seed").1,
+                sample_page(1)
+            );
             let frame_size = wal.frame_size();
             let mut bytes = vec![0xA5; frame_size + 16];
             let frame_header = wal
                 .read_frame_into(&cx, 1, &mut bytes)
                 .expect("predecessor seed");
             assert_eq!(frame_header.page_number, 2);
-            assert_eq!(&bytes[WAL_FRAME_HEADER_SIZE..frame_size], sample_page(2).as_slice());
+            assert_eq!(
+                &bytes[WAL_FRAME_HEADER_SIZE..frame_size],
+                sample_page(2).as_slice()
+            );
             assert_eq!(&bytes[frame_size..], &[0xA5; 16]);
         }
     }

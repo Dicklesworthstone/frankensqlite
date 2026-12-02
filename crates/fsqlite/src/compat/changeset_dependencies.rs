@@ -339,7 +339,10 @@ where
             .iter()
             .filter(|table| !table.rows.is_empty())
         {
-            plans.push((table, TablePlan::load(conn, table, generated_columns).await?));
+            plans.push((
+                table,
+                TablePlan::load(conn, table, generated_columns).await?,
+            ));
         }
         let mut report = SqlChangesetApplyReport::default();
         let mut attempts_left = options.retry_limits.max_retry_attempts;

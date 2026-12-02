@@ -2093,9 +2093,13 @@ mod tests {
         let mut state = WindowSumFunc.initial_state();
         WindowSumFunc.step(&mut state, &[int(i64::MIN)]).unwrap();
         WindowSumFunc.step(&mut state, &[float(0.0)]).unwrap();
-        WindowSumFunc.step(&mut state, &[int(9_007_199_254_740_993)]).unwrap();
+        WindowSumFunc
+            .step(&mut state, &[int(9_007_199_254_740_993)])
+            .unwrap();
         WindowSumFunc.inverse(&mut state, &[int(i64::MIN)]).unwrap();
-        WindowSumFunc.step(&mut state, &[int(-9_007_199_254_740_992)]).unwrap();
+        WindowSumFunc
+            .step(&mut state, &[int(-9_007_199_254_740_992)])
+            .unwrap();
         assert_eq!(WindowSumFunc.value(&state).unwrap(), float(1.0));
         assert_eq!(WindowTotalFunc.value(&state).unwrap(), float(1.0));
         assert_eq!(WindowAvgFunc.value(&state).unwrap(), float(1.0 / 3.0));

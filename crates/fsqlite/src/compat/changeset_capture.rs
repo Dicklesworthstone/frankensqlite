@@ -326,8 +326,13 @@ impl<'a> ChangesetCapture<'a> {
         }
         for table in &self.options.tables {
             checkpoint(self.cx)?;
-            let plan = read_plan(&self.transaction, table, self.plans.len(), generated_columns)
-                .await?;
+            let plan = read_plan(
+                &self.transaction,
+                table,
+                self.plans.len(),
+                generated_columns,
+            )
+            .await?;
             self.plans.push(plan);
         }
         self.transaction.execute(&format!(
@@ -633,7 +638,9 @@ async fn read_plan(
             continue;
         }
         if hidden != 0 {
-            return Err(CaptureError::Schema("unsupported hidden or generated column"));
+            return Err(CaptureError::Schema(
+                "unsupported hidden or generated column",
+            ));
         }
         let writable = names.len();
         let name = text(row, 1)?;
