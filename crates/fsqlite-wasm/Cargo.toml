@@ -1,6 +1,6 @@
 [package]
 name = "fsqlite-wasm"
-version = "0.5.1"
+version = "0.6.0"
 description = "WebAssembly bindings for FrankenSQLite"
 edition.workspace = true
 license-file.workspace = true

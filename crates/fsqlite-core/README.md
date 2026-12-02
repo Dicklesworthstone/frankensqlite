@@ -73,14 +73,13 @@ add these dependencies to the application's `Cargo.toml`:
 
 ```toml
 [dependencies]
-fsqlite-core = "0.5.1"
-fsqlite-types = "0.5.1"
-asupersync = { version = "0.6.2", default-features = false }
+fsqlite-core = "0.6.0"
+fsqlite-types = "0.6.0"
+asupersync = { version = "0.7.0", default-features = false }
 ```
 
-These dependencies describe the **published `0.5.1` release**. Git/path
-consumers of main from `2fd94f0f7` onward need **asupersync 0.7.0** instead;
-main's unchanged package marker does not update the registry release. Keep
+These dependencies describe the **published `0.6.0` release**, which uses
+**asupersync 0.7.0** (the `0.5.1` release used asupersync 0.6.2). Keep
 `fsqlite-core`, `fsqlite-types`, the rest of the engine, and the caller's runtime
 on a coherent set of sources. Matching the asupersync version string is not
 enough if one edge uses a path/Git package and another uses the registry. See
