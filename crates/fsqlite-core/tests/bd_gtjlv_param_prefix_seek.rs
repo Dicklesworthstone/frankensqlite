@@ -91,12 +91,15 @@ fn cases() -> Vec<(&'static str, Vec<SqliteValue>, usize, usize)> {
         // A leading bind the column would convert takes the run-time
         // fallback (same program; the rows must still match).
         (ak, vec![text("1"), text("k21")], 2, 2),
-        // NOCASE stays out of the prefix.
+        // A NOCASE key term compared under NOCASE (the column's own collation)
+        // joins the prefix, as in stock 3.54.1: `SEARCH m USING INDEX m_ak
+        // (a=? AND k=?)`, SeekGE and IdxGT over 2 fields. (Pinned at 1 before
+        // the probe learned key collations.)
         (
             "SELECT id, v FROM m WHERE a = ?1 AND k = ?2 AND v > 0",
             vec![int(1), text("k1")],
-            1,
-            1,
+            2,
+            2,
         ),
         // On m the planner picks m_ak, whose second term this WHERE does not
         // pin, so the leading term probes alone.
@@ -140,15 +143,16 @@ fn cases() -> Vec<(&'static str, Vec<SqliteValue>, usize, usize)> {
             4,
             4,
         ),
-        // A leading literal the column converts is not exact and has no run-
-        // time check, so an empty narrowed block is not authoritative: the
-        // scan keeps ending at the leading term's block (no new full-scan
-        // fallback where it used to finish that block).
+        // A leading literal the column converts takes the column's affinity
+        // before the seek (an Affinity op), so the probe is exact and the scan
+        // ends with the whole prefix, as in stock 3.54.1 (Affinity C, SeekGE
+        // and IdxGT over 2). (The block end was pinned at 1 before the probe
+        // coerced it.)
         (
             "SELECT id, v FROM n WHERE a = '1' AND k = 'k21' AND v > 0",
             vec![],
             2,
-            1,
+            2,
         ),
         // A literal prefix keeps its probe and now ends with it too.
         (

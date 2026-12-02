@@ -61,10 +61,13 @@ const QUERIES: &[(&str, usize)] = &[
     ("SELECT id, v FROM p WHERE a = 1 AND 'k21' = k AND v > 0", 2),
     ("SELECT id, v FROM n WHERE a = 1 AND k = 'k21' AND v > 0", 2),
     ("SELECT id, v FROM n WHERE a = 1 AND k = '7' AND v IS NOT NULL", 2),
-    // An integer literal against TEXT `k` converts: the leading term alone.
-    ("SELECT id, v FROM n WHERE a = 1 AND k = 7 AND v IS NOT NULL", 1),
-    // NOCASE and typeless second terms stay out of the prefix.
-    ("SELECT id, v FROM m WHERE a = 1 AND k = 'k1' AND v > 0", 1),
+    // An integer literal against TEXT `k` takes k's TEXT affinity before the seek (an
+    // Affinity op), so both terms probe, as in stock 3.54.1 (Affinity B, SeekGE over 2).
+    ("SELECT id, v FROM n WHERE a = 1 AND k = 7 AND v IS NOT NULL", 2),
+    // A NOCASE key term compared under NOCASE (the column's own collation) joins
+    // the prefix, as in stock 3.54.1 (`SEARCH m USING INDEX m_ak (a=? AND k=?)`,
+    // SeekGE over 2 fields). Typeless second terms stay out of the prefix.
+    ("SELECT id, v FROM m WHERE a = 1 AND k = 'k1' AND v > 0", 2),
     ("SELECT id, v FROM m WHERE a = 1 AND x = 7 AND v > 0", 1),
     ("SELECT id, v FROM m WHERE a = 1 AND x = '7' AND v > 0", 1),
 ];
