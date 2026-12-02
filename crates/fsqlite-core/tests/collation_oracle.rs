@@ -276,6 +276,14 @@ fn builtin_name_overrides_govern_unique_writes() {
                                 format!("UPDATE OR REPLACE t SET k='{first}' WHERE v=3"),
                                 "DELETE FROM t WHERE v=3".to_owned(),
                                 format!("INSERT OR IGNORE INTO t(k,v) VALUES ('{second}',4)"),
+                                format!(
+                                    "INSERT INTO t(k,v) VALUES ('{first}',5) \
+                                     ON CONFLICT(k) DO UPDATE SET v=excluded.v"
+                                ),
+                                format!(
+                                    "INSERT INTO t(k,v) VALUES ('{second}',6) \
+                                     ON CONFLICT(k) DO UPDATE SET v=excluded.v"
+                                ),
                             ] {
                                 let actual = f.execute(&sql).await.unwrap();
                                 let expected = r.execute(&sql, []).unwrap();
@@ -341,6 +349,114 @@ fn builtin_name_overrides_govern_unique_index_creation() {
                     }
                 }
                 f.close().await.unwrap();
+            }
+        }
+    });
+}
+
+/// A named component must not make implicit BINARY components use the
+/// application comparator during a composite UNIQUE conflict scan.
+#[test]
+fn builtin_binary_override_preserves_implicit_composite_keys() {
+    asupersync::test_utils::run_test(|| async {
+        for file_backed in [false, true] {
+            for storage in ["", "TEMP "] {
+                for key_columns in ["a,b", "b,a"] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("composite_collations.db");
+                    let f = Connection::open(if file_backed {
+                        path.to_str().unwrap()
+                    } else {
+                        ":memory:"
+                    })
+                    .await
+                    .unwrap();
+                    let r = rusqlite::Connection::open_in_memory().unwrap();
+                    override_builtin(&f, &r, "BINARY");
+                    let ddl = format!(
+                        "CREATE {storage}TABLE t(\
+                         a TEXT, b TEXT COLLATE BINARY, v INTEGER, UNIQUE({key_columns}))"
+                    );
+                    f.execute(&ddl).await.unwrap();
+                    r.execute_batch(&ddl).unwrap();
+                    for sql in [
+                        "INSERT INTO t VALUES ('key','x',1)".to_owned(),
+                        "INSERT INTO t VALUES ('KEY','X',2)".to_owned(),
+                        "INSERT OR IGNORE INTO t VALUES ('key','X',3)".to_owned(),
+                        format!(
+                            "INSERT INTO t VALUES ('KEY','x',4) \
+                             ON CONFLICT({key_columns}) DO UPDATE SET v=excluded.v"
+                        ),
+                        "UPDATE OR IGNORE t SET a='key' WHERE v=4".to_owned(),
+                        "INSERT OR REPLACE INTO t VALUES ('key','X',5)".to_owned(),
+                    ] {
+                        assert_eq!(
+                            f.execute(&sql).await.unwrap(),
+                            r.execute(&sql, []).unwrap(),
+                            "file={file_backed}; {ddl}; {sql}"
+                        );
+                        assert_eq!(
+                            fq(&f, "SELECT a,b,v FROM t ORDER BY v").await,
+                            rq(&r, "SELECT a,b,v FROM t ORDER BY v"),
+                            "file={file_backed}; {ddl}; {sql}"
+                        );
+                    }
+                    f.close().await.unwrap();
+                }
+            }
+        }
+    });
+}
+
+/// A multirow INSERT retains the rightmost index hint between records. A
+/// BINARY override can put the next raw-byte-increasing key before that hint.
+#[test]
+fn builtin_binary_override_keeps_nonunique_index_order_and_seeks() {
+    asupersync::test_utils::run_test(|| async {
+        for file_backed in [false, true] {
+            for storage in ["", "TEMP "] {
+                for direction in ["ASC", "DESC"] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("ordered_collations.db");
+                    let f = Connection::open(if file_backed {
+                        path.to_str().unwrap()
+                    } else {
+                        ":memory:"
+                    })
+                    .await
+                    .unwrap();
+                    let r = rusqlite::Connection::open_in_memory().unwrap();
+                    override_builtin(&f, &r, "BINARY");
+                    let values = if direction == "ASC" {
+                        "('A',1),('B',2),('a',3),('b',4),('z',5)"
+                    } else {
+                        "('z',1),('b',2),('a',3),('B',4),('A',5)"
+                    };
+                    let setup = format!(
+                        "CREATE {storage}TABLE t(k TEXT COLLATE BINARY, v INTEGER); \
+                         CREATE INDEX t_k ON t(k {direction}); \
+                         INSERT INTO t VALUES {values}"
+                    );
+                    f.execute_batch(&setup).await.unwrap();
+                    r.execute_batch(&setup).unwrap();
+                    for sql in [
+                        "SELECT k,v FROM t ORDER BY v",
+                        "SELECT k,v FROM t INDEXED BY t_k ORDER BY k COLLATE BINARY, rowid",
+                        "SELECT k,v FROM t INDEXED BY t_k \
+                         ORDER BY k COLLATE BINARY DESC, rowid DESC",
+                        "SELECT k,v FROM t INDEXED BY t_k WHERE k='b' ORDER BY v",
+                        "SELECT k,v FROM t INDEXED BY t_k WHERE k='A' ORDER BY v",
+                        "SELECT k,v FROM t INDEXED BY t_k WHERE k>='a' AND k<'C' ORDER BY v",
+                        "PRAGMA integrity_check",
+                    ] {
+                        assert_eq!(
+                            fq(&f, sql).await,
+                            rq(&r, sql),
+                            "file={file_backed}; {setup}; {sql}"
+                        );
+                    }
+                    f.close().await.unwrap();
+                }
             }
         }
     });

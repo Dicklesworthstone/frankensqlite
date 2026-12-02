@@ -972,7 +972,11 @@ impl UniqueConstraintState {
     ) -> Option<&BTreeMap<Vec<u8>, BTreeSet<i64>>> {
         self.index.as_ref().filter(|_| {
             self.collations.iter().all(|collation| {
-                registry.uses_builtin_implementation(collation.as_deref().unwrap_or("BINARY"))
+                // An absent collation is SQLite's fixed bytewise default,
+                // not a lookup of the possibly overridden name BINARY.
+                collation
+                    .as_deref()
+                    .is_none_or(|name| registry.uses_builtin_implementation(name))
             })
         })
     }
@@ -1920,19 +1924,11 @@ impl MemTable {
             if existing_value.is_null() || new_value.is_null() {
                 return false;
             }
-            // The implicit collation is BINARY, which applications may also
-            // replace. Use the registry-aware comparator for that default.
-            let collation = collations
-                .get(position)
-                .and_then(|c| c.as_deref())
-                .unwrap_or("BINARY");
-            if cmp_values_collated(
-                existing_value,
-                new_value,
-                Some(collation),
-                registry,
-                encoding,
-            ) != Ordering::Equal
+            // Preserve implicit bytewise keys even when another component of
+            // this UNIQUE constraint needs an application collation.
+            let collation = collations.get(position).and_then(|c| c.as_deref());
+            if cmp_values_collated(existing_value, new_value, collation, registry, encoding)
+                != Ordering::Equal
             {
                 return false;
             }
@@ -17065,9 +17061,9 @@ impl VdbeEngine {
                     }
                     let key_val = self.clone_reg_materialized(op.p3);
                     let index_desc_flags = self.index_desc_flags_for_cursor(cursor_id);
-                    let mut index_collations = self.index_collations_for_cursor(cursor_id);
-                    // A built-in name is not proof of built-in semantics:
-                    // callers may override BINARY itself (hfdt-gbou9l review).
+                    let index_collations = self.index_collations_for_cursor(cursor_id);
+                    // Named built-ins can be overridden. An absent collation
+                    // still denotes SQLite's fixed bytewise index comparator.
                     let builtins_overridden = self.builtin_collations_overridden();
 
                     // NULL short-circuit: NULL != NULL for UNIQUE purposes.
@@ -17084,24 +17080,13 @@ impl VdbeEngine {
                                 pc = op.p2 as usize;
                                 continue;
                             }
-                            if builtins_overridden {
-                                index_collations.resize_with(
-                                    index_collations.len().max(cursor.target_vals_buf.len()),
-                                    || None,
-                                );
-                                for collation in &mut index_collations {
-                                    // The collated helper treats None as raw bytes.
-                                    // Make implicit BINARY use the registry too.
-                                    if collation.is_none() {
-                                        *collation = Some("BINARY".to_owned());
-                                    }
-                                }
-                            }
-                            builtins_overridden || cursor.target_vals_buf.iter().enumerate().any(|(idx, _)| {
+                            cursor.target_vals_buf.iter().enumerate().any(|(idx, _)| {
                                 index_collations
                                     .get(idx)
                                     .and_then(|collation| collation.as_deref())
-                                    .is_some_and(|name| !name.eq_ignore_ascii_case("BINARY"))
+                                    .is_some_and(|name| {
+                                        builtins_overridden || !name.eq_ignore_ascii_case("BINARY")
+                                    })
                             })
                         } else {
                             false
@@ -18143,12 +18128,21 @@ impl VdbeEngine {
 
                     let index_desc_flags = self.index_desc_flags_for_cursor(cursor_id);
                     let index_collations = self.index_collations_for_cursor(cursor_id);
+                    // Raw-prefix equality and rightmost append are valid only
+                    // for the built-in bytewise comparator. Avoid consulting
+                    // the registry at all for implicit bytewise index keys.
+                    let named_binary_requires_registry = index_collations.iter().any(|collation| {
+                        collation
+                            .as_deref()
+                            .is_some_and(|name| name.eq_ignore_ascii_case("BINARY"))
+                    }) && self.builtin_collations_overridden();
                     let uses_collated_unique_probe = is_unique
                         && n_idx_cols > 0
                         && index_collations.iter().take(n_idx_cols).any(|collation| {
-                            collation
-                                .as_deref()
-                                .is_some_and(|name| !name.eq_ignore_ascii_case("BINARY"))
+                            collation.as_deref().is_some_and(|name| {
+                                named_binary_requires_registry
+                                    || !name.eq_ignore_ascii_case("BINARY")
+                            })
                         });
                     let collated_unique_registry = uses_collated_unique_probe.then(|| {
                         self.collation_registry
@@ -18511,11 +18505,12 @@ impl VdbeEngine {
                                 // last right-edge key appends from the cursor's position
                                 // instead of seeking from the root. Same physical-order
                                 // guard as the UNIQUE path.
-                                let binary_key_order = index_collations.iter().all(|collation| {
-                                    collation
-                                        .as_deref()
-                                        .is_none_or(|name| name.eq_ignore_ascii_case("BINARY"))
-                                });
+                                let binary_key_order = !named_binary_requires_registry
+                                    && index_collations.iter().all(|collation| {
+                                        collation
+                                            .as_deref()
+                                            .is_none_or(|name| name.eq_ignore_ascii_case("BINARY"))
+                                    });
                                 let fast_append_key = match (
                                     sc.last_rightmost_unique_index_prefix.take(),
                                     sc.last_rightmost_unique_index_position.take(),
