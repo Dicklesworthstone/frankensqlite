@@ -56341,9 +56341,23 @@ impl Connection {
             let primary_source = &table_sources[0];
             let primary_width = primary_source.scan_width();
             // Loop C: covering-index scan (bd-1bs3h) — scan only referenced raw
-            // columns so VDBE picks the exact covering index in stock order,
-            // then evaluate WHERE and projection expressions per row.
-            if self.select_uses_covering_full_scan(&bound_select)
+            // columns so VDBE picks the access path stock picks for the same
+            // column set, then evaluate projection expressions per row. The
+            // WHERE goes into the raw scan, because it chooses that path: a
+            // rowid or index range walks rowid or key order, not the covering
+            // index's full order (R12: `WHERE id < 9` assigned rowids in index
+            // order). Only a pure WHERE can be pushed without changing which
+            // errors are raised; any other WHERE declines to the materializing
+            // path, which runs the whole SELECT through VDBE.
+            let covering_scan = self.select_uses_covering_full_scan(&bound_select);
+            if covering_scan
+                && where_clause
+                    .as_deref()
+                    .is_some_and(|where_expr| !expr_is_pure_index_where(where_expr))
+            {
+                return Ok(false);
+            }
+            if covering_scan
                 && let Some((slot_indices, raw_select)) = build_covering_raw_column_select(
                     primary_source,
                     name,
@@ -56369,7 +56383,8 @@ impl Connection {
                             raw_row[slot] = val;
                         }
                     }
-                    if evaluate_and_emit(&raw_row, true).await?.is_break() {
+                    // The raw scan already applied the (pure) WHERE.
+                    if evaluate_and_emit(&raw_row, false).await?.is_break() {
                         break;
                     }
                 }
@@ -56469,6 +56484,23 @@ impl Connection {
                     }
                 }
                 return Ok(true);
+            }
+
+            // Loop D scans this table in rowid order. Stock walks a secondary
+            // index instead for an INDEXED BY hint, and may for a WHERE that
+            // names an index's leading column (`c > -abs(100)` with an index
+            // on c) or on a table with an expression or partial index. Those
+            // shapes decline to the materializing path, which runs the whole
+            // SELECT through VDBE (R12).
+            if matches!(index_hint, Some(fsqlite_ast::IndexHint::IndexedBy(_)))
+                || where_clause.as_deref().is_some_and(|where_expr| {
+                    self.local_join_binding_table(name)
+                        .is_none_or(|(table, _)| {
+                            table_where_may_use_secondary_index(&table, where_expr)
+                        })
+                })
+            {
+                return Ok(false);
             }
         }
 
@@ -197614,8 +197646,10 @@ fn table_where_may_use_secondary_index(table: &TableSchema, where_expr: &Expr) -
 }
 
 /// bd-qdve2: build a raw-column `SELECT` over only the columns referenced by a
-/// covering-index full scan so VDBE walks the exact covering index in stock
-/// order (bd-1bs3h) without evaluating user `WHERE` or projection expressions.
+/// covering-index scan, with `where_clause` (which the caller has checked is
+/// pure) as its WHERE, so VDBE chooses stock's access path for that column set
+/// and WHERE (bd-1bs3h; a rowid or index range when the WHERE allows one, R12)
+/// without evaluating user projection expressions.
 #[allow(clippy::too_many_arguments)]
 fn build_covering_raw_column_select(
     source: &JoinTableSource,
@@ -197711,7 +197745,7 @@ fn build_covering_raw_column_select(
                     },
                     joins: Vec::new(),
                 }),
-                where_clause: None,
+                where_clause: where_clause.cloned().map(Box::new),
                 group_by: Vec::new(),
                 having: None,
                 windows: Vec::new(),

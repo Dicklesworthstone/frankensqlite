@@ -733,6 +733,106 @@ fn bd_1bs3h_covering_full_scan_and_insert_select_matches_stock() {
     });
 }
 
+/// R12 (v0.6.0 release blocker): INSERT ... SELECT gives the target its rowids
+/// in the order stock's plan for the SELECT returns the rows. A WHERE that a
+/// rowid range or an index range serves walks rowid or key order, not the
+/// covering index's full order, and INDEXED BY walks the named index.
+/// d55907393 (bd-qdve2) streamed these through a covering full scan with the
+/// WHERE dropped, or through a rowid-order scan, so the target listed its rows
+/// in another order than stock. Each source fills an empty target; the target
+/// is compared in rowid order with rusqlite's bundled SQLite, in memory and in
+/// a file. The controls are a full covering-index scan (index order) and
+/// sources with no usable index (rowid order).
+#[test]
+fn r12_insert_select_assigns_rowids_in_stock_plan_order() {
+    asupersync::test_utils::run_test(|| async {
+        const SETUP: &[&str] = &[
+            // No INTEGER PRIMARY KEY: `a` has its autoindex, and t1_ba covers
+            // every read of `a` and `b`.
+            "CREATE TABLE t1(a INT PRIMARY KEY, b TEXT, c INT)",
+            "CREATE INDEX t1_ba ON t1(b, a)",
+            "INSERT INTO t1 VALUES (1,'z',10),(2,'a',20),(3,'m',30),(4,'b',40),(5,'k',50),(6,'c',60)",
+            // The red real-affinity oracle's shape (an INTEGER PRIMARY KEY range).
+            "CREATE TABLE r(id INTEGER PRIMARY KEY, c REAL, t TEXT)",
+            "CREATE INDEX r_c ON r(c)",
+            "INSERT INTO r VALUES (1,291.0,'a'),(2,1.5,'b'),(3,7,'c'),(4,-3.0,'d'),(5,0.0,'e')",
+        ];
+        const SOURCES: &[&str] = &[
+            // Control: a full covering-index scan, in t1_ba order.
+            "SELECT a, b, NULL FROM t1",
+            // Covered, with a rowid range: rowid order.
+            "SELECT a, b, NULL FROM t1 WHERE rowid < 9",
+            "SELECT a, upper(b), NULL FROM t1 WHERE rowid > abs(-1)",
+            // Covered, with a range on `a` (its autoindex) or on `b` (t1_ba).
+            "SELECT a, b, NULL FROM t1 WHERE a > 1",
+            "SELECT a, b, NULL FROM t1 WHERE b > 'b'",
+            // Not covered: an index range with a computed bound, and INDEXED BY.
+            "SELECT * FROM t1 WHERE b >= lower('B')",
+            "SELECT * FROM t1 INDEXED BY t1_ba WHERE b > lower('A')",
+            // Control: not covered and no usable index, in rowid order.
+            "SELECT * FROM t1",
+            "SELECT * FROM t1 WHERE c > 15",
+            // INTEGER PRIMARY KEY ranges over a covering index on a REAL column.
+            "SELECT id, c / 2, typeof(c) FROM r WHERE id < 9",
+            "SELECT id, c / 2, typeof(c) FROM r WHERE id BETWEEN 2 AND 4",
+            "SELECT id, c / 2, typeof(c) FROM r WHERE id > 1 LIMIT 3",
+            "SELECT id, c, typeof(c) FROM r WHERE id < abs(-9)",
+            // An index range on c, covered and not.
+            "SELECT id, c / 2, typeof(c) FROM r WHERE c > -100",
+            "SELECT id, c, t FROM r WHERE c > -abs(100)",
+        ];
+
+        let mut diffs = Vec::new();
+        for file_backed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (f, r) = if file_backed {
+                (
+                    Connection::open(dir.path().join("f_r12.db").to_str().unwrap())
+                        .await
+                        .unwrap(),
+                    rusqlite::Connection::open(dir.path().join("r_r12.db")).unwrap(),
+                )
+            } else {
+                (
+                    Connection::open(":memory:").await.unwrap(),
+                    rusqlite::Connection::open_in_memory().unwrap(),
+                )
+            };
+            let label = if file_backed { "file" } else { "memory" };
+            for sql in SETUP {
+                f.execute(sql).await.unwrap();
+                r.execute_batch(sql).unwrap();
+            }
+            for (i, source) in SOURCES.iter().enumerate() {
+                let create = format!("CREATE TABLE d{i}(x, y, z)");
+                f.execute(&create).await.unwrap();
+                r.execute_batch(&create).unwrap();
+                let dml = format!("INSERT INTO d{i} {source}");
+                let fr = f.execute(&dml).await.map_err(|e| e.to_string());
+                let rr = r.execute(&dml, []).map_err(stock_err);
+                if fr != rr {
+                    diffs.push(format!("[{label}] `{dml}` frank={fr:?} stock={rr:?}"));
+                }
+                let check = format!("SELECT rowid, * FROM d{i} ORDER BY rowid");
+                let fc = fq(&f, &check).await;
+                let rc = rq(&r, &check);
+                if fc != rc {
+                    diffs.push(format!(
+                        "[{label}] `{dml}` then `{check}`\n  frank={fc:?}\n  stock={rc:?}"
+                    ));
+                }
+            }
+            f.close().await.unwrap();
+        }
+        assert!(
+            diffs.is_empty(),
+            "R12 {} divergence(s) from rusqlite:\n{}",
+            diffs.len(),
+            diffs.join("\n")
+        );
+    });
+}
+
 /// bd-qdve2 MUST: per-row streaming error ordering and `last_insert_rowid()`
 /// across base-table (plain & indexed), table-valued-function
 /// (`generate_series` & `json_each`), and join (`INNER`, `LEFT`, `CROSS`,
