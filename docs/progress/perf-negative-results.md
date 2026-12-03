@@ -38495,3 +38495,67 @@ bead) — likely the interior descent must propagate the UpperBound bias, or the
 - Remaining gap vs stock (`1.30x-2.74x` Ir on covering partial scans): CLI startup + schema parse overhead dominates small 5x point batches, and B-tree index scan + CLI formatting overhead accounts for the ~30-48% gap on 3.8k-10k row scans.
 
 
+## 2026-12-03 - WIN (bd-4ixqn, bd-w4pr1.7 lever L2 salvage): compiled-program cache survives explicit write COMMIT with packed 40-byte CompiledCacheEntry (-18.5k Ir/txn / -6.92% on one-row write; ro_txn -0.04% callgrind / +0.05% perf; autocommit -0.06% callgrind / -0.20% perf)
+
+- Target: every explicit write transaction (`BEGIN; INSERT/UPDATE/DELETE; COMMIT;`, including `txn_1000x10_rows`) that re-runs a
+  statement it compiled in an earlier transaction. On parent `47a1c06e1`, `clear_compilation_reuse_caches_after_write_commit`
+  unconditionally cleared `compiled_cache`, forcing recompilation on every transaction even though compiled VDBE programs hold
+  no row image, row count, or commit sequence (and already survived autocommit write commits, peer commits, read-only commits,
+  and ROLLBACK). The 2026-11-18 v1 attempt (ledger line 4928) saved `-14.1k Ir/txn` on one-row writes but was rejected over
+  `+1.03%` (`+1.0k Ir/txn`) on read-only `BEGIN; SELECT; COMMIT;`, hypothesized to be glibc allocator bin sensitivity from
+  `CompiledCacheEntry` growing from 40 B to 56 B.
+- Step 1 attribution (`47a1c06e1` Parent `ovh-a` `j-30097323753227224` sha256 `798b38bfe8483562` vs rebased v1 56 B entry
+  `ovh-a` `j-30097323753227228` sha256 `2b00d7a9db33aa18`, unstripped `release-perf`, `lto=false`, `codegen-units=16`,
+  7 rotated callgrind reps on 150x `ro_txn`): Parent mean `172,143.5` (med `172,142.4`) vs v1 mean `172,095.8` (med `172,112.2`),
+  diff `-47.7 Ir/txn` (`-0.03%`, 95% CI `[-89.7, -5.6]`). Median-run `callgrind_annotate` Self-Ir deltas:
+  `Connection::lookup_compiled_cache` `+13.0 Ir/txn` (`86.6 -> 99.5`, eager loads + checks), glibc allocator (`__libc_malloc2`
+  `-13.3`, `unlink_chunk` `-13.1`, `_int_malloc` `-5.6`) shifted slightly negative on current heap layout, confirming the
+  Nov 18 `+1.0k` was allocator size-class sensitivity rather than algorithmic per-txn overhead.
+- Root-cause salvage v2 (`crates/fsqlite-core/src/connection.rs`):
+  - Packed `plan_statistics_epoch: Option<NonZeroU32>` (4 B) and `concurrent_mode: Option<bool>` (1 B) into the existing 6 B
+    trailing padding of `CompiledCacheEntry`, guarded by `const _: () = assert!(std::mem::size_of::<CompiledCacheEntry>() == 40);`.
+  - Replaced `self.compiled_cache.borrow_mut().clear()` in `clear_compilation_reuse_caches_after_write_commit` with an
+    overflow-safe `checked_add(1)` advance of `compiled_cache_write_commit_epoch: Cell<NonZeroU32>` (clearing on wrap after
+    `2^32 - 1` commits).
+  - Checked `concurrent_mode` and `plan_statistics_epoch` lazily in `lookup_compiled_cache` via `.is_none_or(...)` so plain
+    `SELECT` lookups avoid even the `Cell` loads.
+  - Marked `compile_read_plan_statistics` in `sqlite_stat1_hints`, `btree_join_sample`, and the `:memory:` row-count estimate
+    branch of `join_row_estimates` (saving/restoring across nested `compile_with_cache` scopes), while DDL/ANALYZE/PRAGMA/
+    registry/ATTACH/DETACH/schema-cookie changes continue clearing `compiled_cache` unconditionally.
+- Pre-build prediction & kill lines (posted on `bd-4ixqn` before building v2): `one_row_write` at least `-12k Ir/txn` (predicted
+  `-13k..-18k`); `txn10_write` `-13k..-18k`; `ro_txn` within `+0.3%` (predicted `<= +0.1%`); `autocommit_insert` `<= +0.1%`;
+  `empty_txn` within `+/-0.1%`; zero answer/`integrity_check` divergences. Verdict on exact Ir (time cells VOID).
+- Evidence (Parent `47a1c06e1` `ovh-a` `j-30097323753227224` sha256 `798b38bfe8483562` vs v2 `ovh-a` `j-30097323753227233`
+  sha256 `fe528fb7e0e85871` vs live `/tmp/stock354/sqlite3` 3.54.1 sha256 `e82be4ba9f1c98b4`; WAL DB on `/dev/shm`,
+  `PRAGMA synchronous=NORMAL`, 5/5 exact row-count + `PRAGMA integrity_check == ok` parity):
+  - Native `perf stat -e instructions:u` (per txn, 7 rotated reps):
+    - `one_row_write` (250 txns): Stock `31,939.9` | Parent `267,524.9` (`8.38x`) | v2 `249,016.9` (`7.80x`) | **`-18,508.0` (`-6.92%`)**
+    - `txn10_write` (50x10 txns): Stock `157,193.1` | Parent `789,265.0` (`5.02x`) | v2 `770,373.5` (`4.90x`) | **`-18,891.5` (`-2.39%`)**
+    - `autocommit_insert` (250 txns): Stock `25,826.3` | Parent `203,788.1` (`7.89x`) | v2 `203,389.0` (`7.88x`) | **`-399.1` (`-0.20%`)**
+    - `ro_txn` (500 txns): Stock `27,783.1` | Parent `152,388.2` (`5.48x`) | v2 `152,471.9` (`5.49x`) | `+83.7` (`+0.05%`)
+    - `empty_txn` (500 txns): Stock `10,229.4` | Parent `68,431.6` (`6.69x`) | v2 `68,329.2` (`6.68x`) | **`-102.5` (`-0.15%`)**
+  - Exact `callgrind` Ir/txn (rotated pairs; `ro_txn` x7, `autocommit_insert` x20, writes/empty x5):
+    - `one_row_write` (80 txns x 5): Parent `305,197.6` | v2 `286,944.4` | **`-18,253.2` (`-5.98%`)**, 95% CI `[-18,432.3, -18,074.0]`
+    - `txn10_write` (25 txns x 5): Parent `903,287.8` | v2 `885,664.8` | **`-17,623.0` (`-1.95%`)**, 95% CI `[-17,927.3, -17,318.8]`
+    - `ro_txn` (150 txns x 7): Parent `172,205.6` | v2 `172,142.5` | **`-63.1` (`-0.04%`)**, 95% CI `[-73.4, -52.8]`
+    - `autocommit_insert` (40 txns x 20): Parent `299,499.2` | v2 `299,316.6` | **`-182.6` (`-0.06%`)**, 95% CI `[-299.6, -65.6]`
+    - `empty_txn` (150 txns x 5): Parent `86,411.1` | v2 `86,455.4` | `+44.3` (`+0.05%`), 95% CI `[+39.9, +48.7]`
+- Verification receipts:
+  - Parent-RED on unmodified `47a1c06e1` (`vmi1149989` `j-30097323753227285`): `bd_4ixqn_compiled_cache_write_commit_oracle`
+    2 passed, 2 failed (both explicit-write-COMMIT cache-survival tests failed with `compiled_cache_hits: 0, misses: 1`).
+  - Keepers GREEN on v2: `bd_4ixqn_compiled_cache_write_commit_oracle` 4/4 (`hz2` `j-30097323753227273`, 0.22s, live bundled
+    `rusqlite` 3.54.1); `test_compiled_program_survives_write_commit_and_follows_what_changes_it` + 10 cache unit tests 11/11
+    (`vmi1149989` `j-30097323753227280`, 0.46s); `statement_cache_invalidation` 10/10 + `prepared_hit_rate_proof` 8/8 (`ovh-a`
+    `j-30097323753227241`).
+  - Planted-mutant RED (skip `compiled_cache_write_commit_epoch` bump in `clear_compilation_reuse_caches_after_write_commit`;
+    `vmi1152480` `j-30097323753227284`): 3 passed, 1 failed (`statistics_planned_query_expires_after_write_commit_while_plain_dml_survives`
+    failed with `compiled_cache_hits: 1, misses: 0, statements_total: 1`).
+  - Regression suites: full `fsqlite-core --lib` (`vmi1149989` `j-30097323753227280`: 4,251 passed; only 3 unrelated failures —
+    pre-existing `bd-bv4re` `io_uring` probe + 2 fixed-stack 50-deep recursion tests under `opt-level=0`, 4 ignored); 6
+    `fsqlite-e2e` targets (`vmi1152480` `j-30097323753227276`: 57/57 passed — `bd_4etgf_stmt_cache_schema_race` 5/5,
+    `bd_db300_6_1_1_statement_reuse_distance` 5/5, `bd_db300_6_1_2_first_hit_warmed_hit` 6/6, `bd_misnw_schema_epoch_parity`
+    32/32, `correctness_concurrent_writes` 4/4, `multi_connection_visibility_oracle_e2e` 5/5).
+  - Clippy `-D warnings` (`ovh-a` `j-30097323753227236`, 0 warnings), `rustfmt --edition 2024 --check` clean, `ubs` 0 Critical.
+
+
+

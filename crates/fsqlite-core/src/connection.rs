@@ -15393,6 +15393,12 @@ thread_local! {
 struct CompiledCacheEntry {
     sql: String,
     program: Arc<VdbeProgram>,
+    /// The connection's write-commit epoch at compile time, for a program
+    /// whose plan read row statistics (`sqlite_stat1` rows, a join's b-tree
+    /// sample, or an in-memory row-count estimate). `None` when the compile
+    /// read no row statistics; `Some(epoch)` expires at the next explicit
+    /// write COMMIT of this connection (bd-w4pr1.7 / bd-4ixqn).
+    plan_statistics_epoch: Option<std::num::NonZeroU32>,
     /// The `reverse_unordered_selects` pragma value the program was compiled
     /// under. A cached program encodes the scan direction, so a lookup under a
     /// different setting must miss and recompile (GH #236 / bd-3gk2x).
@@ -15401,7 +15407,16 @@ struct CompiledCacheEntry {
     /// under. A cached DML program either emits or omits CHECK evaluation, so
     /// a lookup under a different setting must miss and recompile (bd-hja9y).
     ignore_check_constraints: bool,
+    /// bd-w4pr1.7 / bd-4ixqn: the concurrent mode a program with a `NewRowid`
+    /// was compiled in. Its p3 carries the mode (the MemDatabase fallback
+    /// allocates by it), so such a program is reused only in the same mode.
+    /// `None` for a program without one.
+    concurrent_mode: Option<bool>,
 }
+// bd-4ixqn: keep `CompiledCacheEntry` packed in its original 40-byte size
+// class (`String` 24B + `Arc` 8B + `Option<NonZeroU32>` 4B + 3x 1B flags +
+// 1B padding) so `Arc<CompiledCacheEntry>` never shifts glibc allocator bins.
+const _: () = assert!(std::mem::size_of::<CompiledCacheEntry>() == 40);
 
 /// How many statement trees of each kind [`RenderedStatements`] keeps.
 const RENDERED_STATEMENTS_PER_KIND: usize = 4;
@@ -17630,6 +17645,13 @@ pub struct Connection {
     /// repeated `execute()`/`execute_with_params()` calls skip compilation.
     /// Invalidated alongside parse_cache when schema_cookie changes.
     compiled_cache: RefCell<LruCache<u64, Arc<CompiledCacheEntry>>>,
+    /// bd-w4pr1.7 / bd-4ixqn: advanced by every explicit write COMMIT; expires
+    /// the compiled programs whose plan read row statistics
+    /// (`CompiledCacheEntry::plan_statistics_epoch`).
+    compiled_cache_write_commit_epoch: Cell<std::num::NonZeroU32>,
+    /// Set while a compile consults `sqlite_stat1` rows, samples a join's
+    /// b-trees, or reads in-memory table row counts (see `compile_with_cache`).
+    compile_read_plan_statistics: Cell<bool>,
     /// Text of the statement trees last dispatched with bound parameters, so
     /// an identical tree is not rendered again to find its compiled program.
     rendered_statements: RefCell<RenderedStatements>,
@@ -19616,6 +19638,8 @@ impl Connection {
             parse_cache: RefCell::new(LruCache::new(default_statement_cache_capacity())),
             parse_cache_cookie: RefCell::new(0),
             compiled_cache: RefCell::new(LruCache::new(default_statement_cache_capacity())),
+            compiled_cache_write_commit_epoch: Cell::new(std::num::NonZeroU32::MIN),
+            compile_read_plan_statistics: Cell::new(false),
             rendered_statements: RefCell::new(RenderedStatements::default()),
             bypass_compiled_cache: Cell::new(false),
             scalar_subquery_row_value_context: Cell::new(false),
@@ -20371,6 +20395,8 @@ impl Connection {
             parse_cache_cookie: RefCell::new(0),
             // Compiled bytecode cache (bd-1dp9.6.7.2.2)
             compiled_cache: RefCell::new(LruCache::new(default_statement_cache_capacity())),
+            compiled_cache_write_commit_epoch: Cell::new(std::num::NonZeroU32::MIN),
+            compile_read_plan_statistics: Cell::new(false),
             rendered_statements: RefCell::new(RenderedStatements::default()),
             bypass_compiled_cache: Cell::new(false),
             scalar_subquery_row_value_context: Cell::new(false),
@@ -45869,8 +45895,25 @@ impl Connection {
     /// size, bind slots). Keeping those avoids turning repeated UPDATE/DELETE
     /// loops back into a parse/compile benchmark while preserving the stale
     /// SELECT fix covered by `test_prepared_cache_clears_on_write_commit...`.
+    ///
+    /// Compiled programs stay (bd-w4pr1.7 / bd-4ixqn): a program holds no row
+    /// image, count or commit sequence, which is why it already survives
+    /// autocommit write commits, peers' commits and ROLLBACK, and the schema,
+    /// registry, materialization and key-pragma changes that do change one
+    /// clear the cache themselves. Only a program whose plan read row
+    /// statistics expires here, through the epoch.
     fn clear_compilation_reuse_caches_after_write_commit(&self) {
-        self.compiled_cache.borrow_mut().clear();
+        match self.compiled_cache_write_commit_epoch.get().checked_add(1) {
+            Some(next) => self.compiled_cache_write_commit_epoch.set(next),
+            None => {
+                // Overflow guard after 2^32 - 1 explicit write commits on one
+                // connection: clear before wrapping to 1 so an ancient entry
+                // can never match epoch 1.
+                self.compiled_cache.borrow_mut().clear();
+                self.compiled_cache_write_commit_epoch
+                    .set(std::num::NonZeroU32::MIN);
+            }
+        }
         self.prune_prepared_cache_after_write_commit();
         self.planner_directive_cache.borrow_mut().clear();
         self.stat1_hints_cache.borrow_mut().take();
@@ -46044,6 +46087,12 @@ impl Connection {
         if entry.sql == sql
             && entry.reverse_unordered_selects == reverse_unordered_selects
             && entry.ignore_check_constraints == ignore_check_constraints
+            && entry
+                .concurrent_mode
+                .is_none_or(|mode| mode == self.is_concurrent_transaction())
+            && entry
+                .plan_statistics_epoch
+                .is_none_or(|epoch| epoch == self.compiled_cache_write_commit_epoch.get())
         {
             Some(Arc::clone(entry))
         } else {
@@ -46106,6 +46155,7 @@ impl Connection {
         key: u64,
         sql: &str,
         program: VdbeProgram,
+        read_plan_statistics: bool,
     ) -> Arc<CompiledCacheEntry> {
         let (reverse_unordered_selects, ignore_check_constraints) = {
             let state = self.pragma_state.borrow();
@@ -46114,12 +46164,21 @@ impl Connection {
                 state.ignore_check_constraints,
             )
         };
+        let concurrent_mode = program
+            .ops()
+            .iter()
+            .any(|op| op.opcode == Opcode::NewRowid)
+            .then(|| self.is_concurrent_transaction());
+        let plan_statistics_epoch =
+            read_plan_statistics.then(|| self.compiled_cache_write_commit_epoch.get());
         let mut cache = self.compiled_cache.borrow_mut();
         let entry = Arc::new(CompiledCacheEntry {
             sql: sql.to_owned(),
             program: Arc::new(program),
             reverse_unordered_selects,
             ignore_check_constraints,
+            concurrent_mode,
+            plan_statistics_epoch,
         });
         cache.put(key, Arc::clone(&entry));
         entry
@@ -46237,10 +46296,17 @@ impl Connection {
         // planner-directive cache is redundant on this path — signal `compile_table_select` to
         // bypass it. (Not set on the `bypass_compiled_cache` path above, where the planner cache is
         // the only reuse.)
+        // bd-w4pr1.7 / bd-4ixqn: note whether this compile's plan reads row
+        // statistics; a nested compile (the sqlite_stat1 query) reports into
+        // its own scope and the outer one keeps what it had seen.
+        let outer_read_plan_statistics = self.compile_read_plan_statistics.replace(false);
         let program = {
             let _fronted = ProgramCacheFrontedGuard::enter();
             compile_fn(self).await
         };
+        let read_plan_statistics = self.compile_read_plan_statistics.get();
+        self.compile_read_plan_statistics
+            .set(outer_read_plan_statistics || read_plan_statistics);
         let program = match program {
             Ok(program) => program,
             Err(error) => {
@@ -46265,7 +46331,7 @@ impl Connection {
             FSQLITE_STATEMENT_FIRST_HIT_TIME_NS.fetch_add(compile_ns, AtomicOrdering::Relaxed);
         }
         self.log_statement_reuse_event("compiled", sql, false, "none", compile_ns, 0, "none");
-        let entry = self.insert_compiled_cache(sql_key, sql, program);
+        let entry = self.insert_compiled_cache(sql_key, sql, program, read_plan_statistics);
         Ok(Arc::clone(&entry.program))
     }
 
@@ -79508,6 +79574,8 @@ impl Connection {
         {
             return Arc::default();
         }
+        // bd-w4pr1.7 / bd-4ixqn: the plan being compiled reads row statistics.
+        self.compile_read_plan_statistics.set(true);
         let visible_seq = *self.memdb_visible_commit_seq.borrow();
         let cacheable = !self.in_transaction.get();
         if cacheable
@@ -79665,6 +79733,8 @@ impl Connection {
                     .ok()
                     .and_then(|db| db.tables.get(&table.root_page).map(|t| t.row_count() as u64));
                 if let Some(rows) = row_count {
+                    // bd-w4pr1.7 / bd-4ixqn: the plan being compiled reads row statistics.
+                    self.compile_read_plan_statistics.set(true);
                     let mut estimates = stat1.as_deref().cloned().unwrap_or_default();
                     estimates.table_rows.insert(key, rows);
                     return Some(Arc::new(estimates));
@@ -79759,6 +79829,8 @@ impl Connection {
         referenced: &HashSet<String>,
         stat1: Option<&Stat1RowEstimates>,
     ) -> Option<JoinBtreeSample> {
+        // bd-w4pr1.7 / bd-4ixqn: the plan being compiled reads row statistics.
+        self.compile_read_plan_statistics.set(true);
         async fn sample_in_txn(
             cx: &Cx,
             txn: &mut TransactionKind,
@@ -96652,12 +96724,12 @@ impl Connection {
             self.clear_pending_memdb_direct_upserts();
         }
         self.reset_transaction_lookaside();
-        // Invalidate prepared-statement / compiled-program / planner-directive
-        // caches whose cached plans were bound to pre-commit B-tree / WAL
-        // visibility state. Without this, a `SELECT ... WHERE pk = ?`
-        // re-issued on the same handle after a write can return zero rows
-        // (or stale/wrong rows) because the cached plan is unaware that the
-        // visible page image has changed.
+        // Invalidate the prepared-statement templates and planner-directive
+        // caches bound to pre-commit B-tree / WAL visibility state. Without
+        // this, a `SELECT ... WHERE pk = ?` re-issued on the same handle after
+        // a write can return zero rows (or stale/wrong rows) because the
+        // cached template is unaware that the visible page image has changed.
+        // Compiled programs carry no such state and stay (see the callee).
         //
         // Guarded on `committed_write`: pure-read commits (transactions that
         // began with BEGIN but only read) don't shift B-tree visibility, so
@@ -298812,6 +298884,269 @@ mod pager_routing_tests {
                 profile.parser.prepared_cache_misses, 0,
                 "direct DML template should not be recompiled after an ordinary write commit: {profile:?}"
             );
+        });
+    }
+
+    /// bd-w4pr1.7 / bd-4ixqn (lever L2): a compiled program survives this
+    /// connection's write COMMIT and still follows everything that changes
+    /// what it must do. The control shows the cache hit when nothing changed;
+    /// each later block fails if the cached program were reused anyway.
+    #[test]
+    fn test_compiled_program_survives_write_commit_and_follows_what_changes_it() {
+        assert_eq!(std::mem::size_of::<CompiledCacheEntry>(), 40);
+
+        struct LeverValue {
+            value: i64,
+        }
+        impl fsqlite_func::ScalarFunction for LeverValue {
+            fn invoke(&self, _args: &[SqliteValue]) -> Result<SqliteValue> {
+                Ok(SqliteValue::Integer(self.value))
+            }
+            fn num_args(&self) -> i32 {
+                0
+            }
+            fn name(&self) -> &str {
+                "lever_value"
+            }
+        }
+        struct LeverCollation {
+            fold_case: bool,
+        }
+        impl fsqlite_func::CollationFunction for LeverCollation {
+            fn name(&self) -> &str {
+                "lever_coll"
+            }
+            fn compare(&self, left: &[u8], right: &[u8]) -> std::cmp::Ordering {
+                if self.fold_case {
+                    left.to_ascii_lowercase().cmp(&right.to_ascii_lowercase())
+                } else {
+                    left.cmp(right)
+                }
+            }
+        }
+
+        asupersync::test_utils::run_test(|| async {
+            let _profile_guard = StatementReuseHotPathProfileGuard::new();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("compiled_survives_commit.db");
+            let path = path.to_str().unwrap();
+            let conn = Connection::open(path).await.unwrap();
+            for sql in [
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);",
+                "CREATE TABLE parent (id INTEGER PRIMARY KEY);",
+                "CREATE TABLE child (id INTEGER PRIMARY KEY, p INTEGER REFERENCES parent(id));",
+                "CREATE TABLE fv (id INTEGER PRIMARY KEY, v INTEGER);",
+                "CREATE TABLE words (id INTEGER PRIMARY KEY, w TEXT);",
+                "INSERT INTO words(w) VALUES ('Apple');",
+            ] {
+                conn.execute(sql).await.unwrap();
+            }
+            let insert = |v: &str| format!("INSERT INTO t(v) VALUES ('{v}');");
+            let text = |v: &str| [SqliteValue::Text(v.into())];
+            let first = |rows: Vec<Row>| rows[0].values()[0].clone();
+            let in_txn = async |sql: &str| -> Result<()> {
+                conn.execute("BEGIN;").await?;
+                match conn.query(sql).await {
+                    Ok(_) => conn.execute("COMMIT;").await.map(|_| ()),
+                    Err(error) => {
+                        conn.execute("ROLLBACK;").await.unwrap();
+                        Err(error)
+                    }
+                }
+            };
+
+            // Control: the second transaction's INSERT reuses the program
+            // compiled in the first, across that transaction's write COMMIT.
+            in_txn(&insert("a")).await.unwrap();
+            reset_hot_path_profile();
+            in_txn(&insert("b")).await.unwrap();
+            let profile = hot_path_profile_snapshot();
+            assert!(
+                profile.parser.compiled_cache_hits >= 1
+                    && profile.parser.compiled_cache_misses == 0,
+                "the INSERT compiled before a write COMMIT is reused after it: {profile:?}"
+            );
+
+            // The INSERT program carries the concurrent mode it was compiled
+            // in (NewRowid's p3): outside a concurrent transaction it is not
+            // reused, inside one it is.
+            let (mode_key, mode_sql) = conn
+                .compiled_cache
+                .borrow()
+                .iter()
+                .find(|(_, entry)| entry.concurrent_mode == Some(true))
+                .map(|(key, entry)| (*key, entry.sql.clone()))
+                .expect("the transaction's INSERT program is cached with its concurrent mode");
+            assert!(
+                conn.lookup_compiled_cache(mode_key, &mode_sql).is_none(),
+                "a NewRowid program compiled in a concurrent transaction is not reused outside one"
+            );
+            conn.execute("BEGIN;").await.unwrap();
+            assert!(conn.lookup_compiled_cache(mode_key, &mode_sql).is_some());
+            conn.execute("COMMIT;").await.unwrap();
+
+            // A program whose compile read row statistics (as
+            // sqlite_stat1_hints and btree_join_sample report) expires at the
+            // next write COMMIT; the INSERT program, which read none, stays.
+            let stats_sql = "SELECT 'plan read statistics'";
+            let stats_key = Connection::sql_hash(stats_sql);
+            conn.compile_with_cache(stats_key, stats_sql, async |inner: &Connection| {
+                inner.compile_read_plan_statistics.set(true);
+                fsqlite_vdbe::ProgramBuilder::new().finish()
+            })
+            .await
+            .unwrap();
+            assert!(conn.lookup_compiled_cache(stats_key, stats_sql).is_some());
+            in_txn(&insert("s")).await.unwrap();
+            assert!(
+                conn.lookup_compiled_cache(stats_key, stats_sql).is_none(),
+                "a statistics-planned program expires at the write COMMIT"
+            );
+            conn.execute("BEGIN;").await.unwrap();
+            assert!(
+                conn.lookup_compiled_cache(mode_key, &mode_sql).is_some(),
+                "the INSERT program survives the same COMMIT"
+            );
+            conn.execute("COMMIT;").await.unwrap();
+
+            // A peer's CREATE UNIQUE INDEX between two transactions.
+            let peer = Connection::open(path).await.unwrap();
+            peer.execute("CREATE UNIQUE INDEX t_v ON t(v);")
+                .await
+                .unwrap();
+            let duplicate = in_txn(&insert("a")).await;
+            assert!(
+                duplicate
+                    .as_ref()
+                    .is_err_and(|error| error.to_string().contains("UNIQUE")),
+                "the peer's unique index is enforced: {duplicate:?}"
+            );
+            in_txn(&insert("c")).await.unwrap();
+            assert_eq!(
+                first(conn.query("PRAGMA integrity_check;").await.unwrap()),
+                SqliteValue::Text("ok".into())
+            );
+            assert_eq!(
+                first(
+                    peer.query("SELECT count(*) FROM t WHERE v = 'c';")
+                        .await
+                        .unwrap()
+                ),
+                SqliteValue::Integer(1)
+            );
+
+            // An autocommit INSERT of the same text between two transactions.
+            conn.query(&insert("d")).await.unwrap();
+            in_txn(&insert("e")).await.unwrap();
+            assert_eq!(
+                first(
+                    conn.query("SELECT count(*) FROM t WHERE v IN ('d', 'e');")
+                        .await
+                        .unwrap()
+                ),
+                SqliteValue::Integer(2)
+            );
+
+            // A TEMP table that shadows the target takes the next INSERT.
+            conn.execute("CREATE TEMP TABLE t (id INTEGER PRIMARY KEY, v TEXT);")
+                .await
+                .unwrap();
+            in_txn(&insert("f")).await.unwrap();
+            assert_eq!(
+                first(conn.query("SELECT count(*) FROM temp.t;").await.unwrap()),
+                SqliteValue::Integer(1)
+            );
+            assert_eq!(
+                first(
+                    conn.query("SELECT count(*) FROM main.t WHERE v = 'f';")
+                        .await
+                        .unwrap()
+                ),
+                SqliteValue::Integer(0)
+            );
+            conn.execute("DROP TABLE temp.t;").await.unwrap();
+
+            // PRAGMA foreign_keys=ON between two transactions.
+            in_txn("INSERT INTO child(p) VALUES (99);").await.unwrap();
+            conn.execute("PRAGMA foreign_keys=ON;").await.unwrap();
+            let orphan = in_txn("INSERT INTO child(p) VALUES (98);").await;
+            assert!(
+                orphan.is_err(),
+                "the foreign key is enforced once the pragma is on: {orphan:?}"
+            );
+            conn.execute("PRAGMA foreign_keys=OFF;").await.unwrap();
+
+            // Replacing a function a cached INSERT calls.
+            let fv_insert = "INSERT INTO fv(v) VALUES (lever_value());";
+            conn.register_deterministic_scalar_function(LeverValue { value: 1 });
+            in_txn(fv_insert).await.unwrap();
+            conn.register_deterministic_scalar_function(LeverValue { value: 2 });
+            in_txn(fv_insert).await.unwrap();
+            let values = conn
+                .query("SELECT v FROM fv ORDER BY id;")
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.values()[0].clone())
+                .collect::<Vec<_>>();
+            assert_eq!(values, [SqliteValue::Integer(1), SqliteValue::Integer(2)]);
+
+            // Replacing a collation between two write transactions.
+            let by_coll = "SELECT count(*) FROM words WHERE w = ?1 COLLATE lever_coll";
+            conn.register_collation_function(LeverCollation { fold_case: true });
+            conn.execute("BEGIN;").await.unwrap();
+            assert_eq!(
+                first(
+                    conn.query_with_params(by_coll, &text("apple"))
+                        .await
+                        .unwrap()
+                ),
+                SqliteValue::Integer(1)
+            );
+            conn.execute("INSERT INTO words(w) VALUES ('Pear');")
+                .await
+                .unwrap();
+            conn.execute("COMMIT;").await.unwrap();
+            conn.register_collation_function(LeverCollation { fold_case: false });
+            conn.execute("BEGIN;").await.unwrap();
+            assert_eq!(
+                first(
+                    conn.query_with_params(by_coll, &text("apple"))
+                        .await
+                        .unwrap()
+                ),
+                SqliteValue::Integer(0),
+                "the replaced collation decides the next comparison"
+            );
+            conn.execute("COMMIT;").await.unwrap();
+
+            // ATTACH / DETACH of a database with a same-named table.
+            let aux_path = dir.path().join("compiled_survives_commit_aux.db");
+            let aux = Connection::open(aux_path.to_str().unwrap()).await.unwrap();
+            aux.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);")
+                .await
+                .unwrap();
+            aux.close().await.unwrap();
+            conn.execute(&format!("ATTACH DATABASE '{}' AS aux;", aux_path.display()))
+                .await
+                .unwrap();
+            in_txn(&insert("g")).await.unwrap();
+            assert_eq!(
+                first(conn.query("SELECT count(*) FROM aux.t;").await.unwrap()),
+                SqliteValue::Integer(0)
+            );
+            conn.execute("DETACH DATABASE aux;").await.unwrap();
+            in_txn(&insert("h")).await.unwrap();
+            assert_eq!(
+                first(
+                    conn.query("SELECT count(*) FROM main.t WHERE v IN ('g', 'h');")
+                        .await
+                        .unwrap()
+                ),
+                SqliteValue::Integer(2)
+            );
+            peer.close().await.unwrap();
+            conn.close().await.unwrap();
         });
     }
 
