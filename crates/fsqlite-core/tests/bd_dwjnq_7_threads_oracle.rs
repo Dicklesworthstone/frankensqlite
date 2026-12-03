@@ -40,6 +40,25 @@ const ROWS: i64 = 60_000;
 const FILTERED_AGG_SQL: &str = "SELECT count(*), sum(a) FROM t WHERE a > 500;";
 const COUNT_SQL: &str = "SELECT count(*) FROM t;";
 
+/// Process-wide serialization gate for tests in this target (bd-c2p7p).
+///
+/// While `LAST_WALK` and `LAST_WALK_TELEMETRY` are thread-local, every test in
+/// this binary contends on the single process-global `HELPERS_IN_USE` budget
+/// (`parallel_helper_budget()` / `parallel_helpers_in_use()`) and asserts exact
+/// grant counts and `parallel_helpers_in_use() == 0`. Running the 6-connection
+/// overload test alongside sibling tests saturates that budget, causing
+/// `SerialReason::BudgetExhausted` (`telemetry == None`) in siblings and
+/// non-zero `parallel_helpers_in_use()` during sibling quiescence checks.
+/// Holding this gate per test isolates sibling tests without weakening any
+/// assertion or reducing intra-test concurrency inside the overload test.
+static HELPER_BUDGET_TEST_GATE: Mutex<()> = Mutex::new(());
+
+fn lock_helper_budget_test_gate() -> std::sync::MutexGuard<'static, ()> {
+    HELPER_BUDGET_TEST_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn fill_sql(rows: i64) -> String {
     format!(
         "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < {rows}) \
@@ -101,6 +120,7 @@ async fn setup_pair(path: &std::path::Path, rows: i64) -> (Connection, rusqlite:
 
 #[test]
 fn pragma_threads_bounds_live_auxiliary_workers_and_identities() {
+    let _gate = lock_helper_budget_test_gate();
     asupersync::test_utils::run_test(|| async {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("threads_live.db");
@@ -273,6 +293,7 @@ fn pragma_threads_bounds_live_auxiliary_workers_and_identities() {
 
 #[test]
 fn pragma_threads_negative_preserves_default_and_unsupported_queries_match_oracle() {
+    let _gate = lock_helper_budget_test_gate();
     asupersync::test_utils::run_test(|| async {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("threads_nested.db");
@@ -325,6 +346,7 @@ fn pragma_threads_negative_preserves_default_and_unsupported_queries_match_oracl
 
 #[test]
 fn parallel_walk_cancellation_drains_children_and_helper_grants() {
+    let _gate = lock_helper_budget_test_gate();
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("cancel_drain.db");
     let stock = rusqlite::Connection::open(&path).unwrap();
@@ -390,6 +412,7 @@ fn parallel_walk_cancellation_drains_children_and_helper_grants() {
 
 #[test]
 fn multi_connection_overload_and_concurrent_writers_remain_invariant() {
+    let _gate = lock_helper_budget_test_gate();
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("overload_and_writers.db");
     let path_str = path.to_str().unwrap().to_owned();
@@ -463,13 +486,23 @@ fn multi_connection_overload_and_concurrent_writers_remain_invariant() {
         parallel_helper_budget()
     );
     assert_eq!(parallel_helpers_in_use(), 0);
+    let mut observed_parallel_run = false;
     for rec in observed_records.lock().unwrap().iter() {
+        if matches!(rec, Some(WalkRecord::Ran { workers, .. }) if *workers >= 2) {
+            observed_parallel_run = true;
+        }
         assert!(
             matches!(
                 rec,
                 Some(WalkRecord::Ran { workers, .. }) if *workers <= 5
             ) || *rec == Some(WalkRecord::Serial(SerialReason::BudgetExhausted)),
             "unexpected record under PRAGMA threads = 4 overload: {rec:?}"
+        );
+    }
+    if parallel_helper_budget() >= 1 {
+        assert!(
+            observed_parallel_run,
+            "expected at least one parallel scan with auxiliary workers under PRAGMA threads = 4"
         );
     }
 
