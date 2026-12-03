@@ -4121,11 +4121,24 @@ impl ShardedPageCache {
         max_buffers: usize,
         initial_pages: u32,
     ) -> Self {
+        // Small databases fit comfortably inside the lock-free `FlatPageSlots`
+        // front-cache (`FLAT_SLOTS_MIN_CAPACITY = 512`), so allocating 128
+        // overflow `Mutex<PageCacheShard>` buckets on every short-lived open
+        // wastes allocation and teardown work while leaving overflow shards
+        // empty. Scale overflow shard count down for small initial page counts
+        // while keeping full sharding for larger databases.
+        let shard_count = if initial_pages <= 64 {
+            16
+        } else if initial_pages <= 256 {
+            32
+        } else {
+            DEFAULT_PAGE_CACHE_SHARDS
+        };
         Self::with_max_buffers_for_initial_pages_and_shards(
             page_size,
             max_buffers,
             initial_pages,
-            DEFAULT_PAGE_CACHE_SHARDS,
+            shard_count,
         )
     }
 

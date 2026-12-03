@@ -18,7 +18,8 @@ use fsqlite_observability::metrics;
 use fsqlite_types::cx::Cx;
 use fsqlite_types::flags::SyncFlags;
 use fsqlite_types::sync_primitives::Instant;
-use fsqlite_vfs::{SyncKind, VfsFile, VfsWriteCompletion};
+use fsqlite_vfs::{FileIdentity, SyncKind, VfsFile, VfsWriteCompletion};
+use std::sync::{Mutex, OnceLock};
 use tracing::{debug, error, warn};
 
 /// Names each observation of a WAL shorter than its header (bd-yxqs9), so no
@@ -53,6 +54,48 @@ const WAL_APPEND_BUFFER_BYTES: usize = 1024 * 1024;
 /// one indivisible frame (page plus header) larger than this budget.
 const WAL_REPLAY_READ_BYTES: usize = 64 * 1024;
 
+// Reuse a per-thread read scratch buffer for `WalFrameReader` so short-lived
+// connections opening a WAL do not allocate, zero-fill (`memset`), and free a
+// 64 KiB buffer on every `Connection::open`. `WalFrameReader` remains `Send`
+// because it owns the `Vec<u8>` outright while alive and returns it on `Drop`.
+std::thread_local! {
+    static WAL_FRAME_READER_SCRATCH: std::cell::RefCell<Vec<u8>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
+}
+
+fn take_wal_frame_reader_buffer(needed: usize) -> Vec<u8> {
+    let mut buf = WAL_FRAME_READER_SCRATCH
+        .try_with(|cell| {
+            cell.try_borrow_mut()
+                .map(|mut guard| std::mem::take(&mut *guard))
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    if buf.len() < needed {
+        buf.resize(needed, 0);
+    } else {
+        buf.truncate(needed);
+    }
+    buf
+}
+
+fn return_wal_frame_reader_buffer(buf: Vec<u8>) {
+    // Keep at most one bounded replay scratch buffer per thread without
+    // clearing its initialized length so subsequent opens do not memset(0)
+    // the 64 KiB buffer before overwriting it via `file.read`.
+    if buf.capacity() == 0 || buf.capacity() > WAL_REPLAY_READ_BYTES * 2 {
+        return;
+    }
+    let _ = WAL_FRAME_READER_SCRATCH.try_with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut()
+            && buf.capacity() > guard.capacity()
+        {
+            *guard = buf;
+        }
+    });
+}
+
 /// Sequential, bounded reads of a previously sampled frame range.
 ///
 /// This only amortizes I/O. Callers still validate every frame's salt and
@@ -67,6 +110,14 @@ struct WalFrameReader {
     buffer: Vec<u8>,
     position: usize,
     available: usize,
+}
+
+impl Drop for WalFrameReader {
+    fn drop(&mut self) {
+        if !self.buffer.is_empty() {
+            return_wal_frame_reader_buffer(std::mem::take(&mut self.buffer));
+        }
+    }
 }
 
 impl WalFrameReader {
@@ -93,7 +144,7 @@ impl WalFrameReader {
         }
         if self.position + self.frame_size > self.available {
             if self.buffer.is_empty() {
-                self.buffer = vec![0; self.frame_size * self.frames_per_read];
+                self.buffer = take_wal_frame_reader_buffer(self.frame_size * self.frames_per_read);
             }
             // A VFS may cap a read without reaching EOF. Consume every complete
             // frame first, then resume at the next frame boundary. Any partial
@@ -331,6 +382,76 @@ impl From<&WalFrameHeader> for RecordedFrameHeader {
             checksum: header.checksum,
         }
     }
+}
+
+/// Maximum prefix length retained per WAL generation in the process-local
+/// verified-prefix header cache (16 bytes * 8192 = 128 KiB per entry).
+const WAL_VERIFIED_PREFIX_CACHE_MAX_FRAMES: usize = 8192;
+/// Maximum distinct `(FileIdentity, WalGenerationIdentity, page_size)` entries
+/// cached process-wide (bounded at <= 2 MiB total).
+const WAL_VERIFIED_PREFIX_CACHE_MAX_ENTRIES: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VerifiedWalPrefixCacheKey {
+    file_identity: FileIdentity,
+    generation: WalGenerationIdentity,
+    page_size: u32,
+}
+
+#[derive(Debug, Clone)]
+struct VerifiedWalPrefixCacheEntry {
+    headers: Vec<RecordedFrameHeader>,
+    last_header: WalFrameHeader,
+    last_commit: Option<(usize, WalFrameHeader)>,
+}
+
+static WAL_VERIFIED_PREFIX_HEADER_CACHE: OnceLock<
+    Mutex<Vec<(VerifiedWalPrefixCacheKey, VerifiedWalPrefixCacheEntry)>>,
+> = OnceLock::new();
+
+fn lookup_verified_wal_prefix_cache(
+    key: VerifiedWalPrefixCacheKey,
+) -> Option<VerifiedWalPrefixCacheEntry> {
+    let cache = WAL_VERIFIED_PREFIX_HEADER_CACHE.get()?;
+    let guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .iter()
+        .rev()
+        .find(|(entry_key, _)| *entry_key == key)
+        .map(|(_, entry)| entry.clone())
+}
+
+fn record_verified_wal_prefix_cache(
+    key: VerifiedWalPrefixCacheKey,
+    headers: &[RecordedFrameHeader],
+    last_header: WalFrameHeader,
+    last_commit: Option<(usize, WalFrameHeader)>,
+) {
+    if headers.is_empty() || headers.len() > WAL_VERIFIED_PREFIX_CACHE_MAX_FRAMES {
+        return;
+    }
+    let cache = WAL_VERIFIED_PREFIX_HEADER_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(pos) = guard.iter().position(|(entry_key, _)| *entry_key == key) {
+        if guard[pos].1.headers.len() >= headers.len() && guard[pos].1.last_header == last_header {
+            return;
+        }
+        guard.remove(pos);
+    } else if guard.len() >= WAL_VERIFIED_PREFIX_CACHE_MAX_ENTRIES {
+        guard.remove(0);
+    }
+    guard.push((
+        key,
+        VerifiedWalPrefixCacheEntry {
+            headers: headers.to_vec(),
+            last_header,
+            last_commit,
+        },
+    ));
 }
 
 /// Default bound on the frame headers one handle remembers: 16 bytes each,
@@ -1250,6 +1371,28 @@ impl<F: VfsFile> WalFile<F> {
     /// running checksum.
     #[allow(clippy::too_many_lines)]
     pub async fn open(cx: &Cx, file: F) -> Result<Self> {
+        Self::open_with_verified_prefix(cx, file, None).await
+    }
+
+    /// Open an existing WAL file, optionally skipping per-frame payload
+    /// checksum recomputation for a prefix `0..prefix_len` already verified
+    /// and published into a live shared `-shm` index by an active peer.
+    ///
+    /// Safety invariant: callers may only pass `verified_prefix` when another
+    /// live peer holds the main-file/SHM attachment, the shared `WalIndexHdr`
+    /// matches the WAL header's page size, checksum endianness, and salts, and
+    /// frame `prefix_len - 1` on disk has already been checked against
+    /// `expected_terminal` (`salts`, `db_size`, `checksum`). Every frame
+    /// header in `0..prefix_len` is still checked for non-zero page number,
+    /// matching salts, and exact terminal match (any discrepancy falls back to
+    /// a full checksum scan from frame 0), and every trailing frame in
+    /// `prefix_len..max_frames` is still verified with full rolling checksums.
+    #[allow(clippy::too_many_lines)]
+    pub async fn open_with_verified_prefix(
+        cx: &Cx,
+        file: F,
+        verified_prefix: Option<(usize, WalFrameHeader)>,
+    ) -> Result<Self> {
         // Read and parse the 32-byte header, tolerating a torn read of an
         // in-progress header rewrite (bd-mlz2t / GH #292). Callers open only a
         // WAL that has a header; there is no page size to bind without one.
@@ -1262,17 +1405,104 @@ impl<F: VfsFile> WalFile<F> {
                 ),
             });
         };
+        let file_size = file.file_size(cx)?;
+        Self::open_from_validated_header(
+            cx,
+            file,
+            header,
+            header_checksum,
+            file_size,
+            verified_prefix,
+        )
+        .await
+    }
+
+    /// Open an existing WAL file from an already-read valid header, returning
+    /// `Ok(None)` when the WAL file is shorter than `WAL_HEADER_SIZE` or its
+    /// header fails validation (matching stock SQLite's `walIndexRecover`
+    /// empty-WAL handling, GH #292). Avoids reading the 32-byte header twice.
+    #[allow(clippy::too_many_lines)]
+    pub async fn open_or_empty_with_verified_prefix(
+        cx: &Cx,
+        file: F,
+        header_and_checksum: (WalHeader, SqliteWalChecksum),
+        file_size: u64,
+        verified_prefix: Option<(usize, WalFrameHeader)>,
+    ) -> Result<Self> {
+        Self::open_from_validated_header(
+            cx,
+            file,
+            header_and_checksum.0,
+            header_and_checksum.1,
+            file_size,
+            verified_prefix,
+        )
+        .await
+    }
+
+    /// Read and validate the 32-byte WAL header in one torn-tolerant pass,
+    /// returning `Ok(None)` if the file is shorter than a header or fails
+    /// magic/page-size/checksum validation (treated as empty per GH #292).
+    /// Read and validate a 32-byte WAL header once under the shared WAL header
+    /// lock (`bd-m4vw5`), returning `Ok(None)` when the sidecar must be treated
+    /// as empty per stock SQLite `walIndexRecover` semantics (short read, bad
+    /// magic, invalid page size, or checksum mismatch after two torn-read
+    /// attempts, GH #292). An unsupported format version on a checksum-valid
+    /// header remains a hard error.
+    pub async fn try_read_valid_header(
+        cx: &Cx,
+        file: &F,
+    ) -> Result<Option<(WalHeader, SqliteWalChecksum)>> {
+        const MAX_ATTEMPTS: usize = 2;
+        for attempt in 1..=MAX_ATTEMPTS {
+            let mut header_buf = [0_u8; WAL_HEADER_SIZE];
+            let header_read = {
+                let _header_lock = file.acquire_wal_header_lock(cx, false).await?;
+                file.read_fully(cx, &mut header_buf, 0).await?
+            };
+            if header_read < WAL_HEADER_SIZE {
+                return Ok(None);
+            }
+            if crate::checksum::wal_header_treated_as_empty(&header_buf) {
+                if attempt == MAX_ATTEMPTS {
+                    return Ok(None);
+                }
+                continue;
+            }
+            let disk_header = WalHeader::from_bytes(&header_buf)?;
+            let disk_header_checksum = read_wal_header_checksum(&header_buf)?;
+            return Ok(Some((disk_header, disk_header_checksum)));
+        }
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn open_from_validated_header(
+        cx: &Cx,
+        file: F,
+        header: WalHeader,
+        header_checksum: SqliteWalChecksum,
+        file_size: u64,
+        verified_prefix: Option<(usize, WalFrameHeader)>,
+    ) -> Result<Self> {
         let page_size = usize::try_from(header.page_size).expect("WAL header page size fits usize");
         let big_endian_checksum = header.big_endian_checksum();
         let frame_size = WAL_FRAME_HEADER_SIZE + page_size;
 
         // Scan frames to determine valid count and running checksum.
-        let file_size = file.file_size(cx)?;
         let data_bytes =
             file_size.saturating_sub(u64::try_from(WAL_HEADER_SIZE).expect("header size fits u64"));
         let frame_size_u64 = u64::try_from(frame_size).unwrap_or(1);
         let max_frames = usize::try_from(data_bytes / frame_size_u64).unwrap_or(usize::MAX);
         let partial_tail_bytes = data_bytes % frame_size_u64;
+
+        let usable_verified_prefix = verified_prefix.filter(|(prefix_len, terminal)| {
+            *prefix_len > 0
+                && *prefix_len <= max_frames
+                && terminal.salts == header.salts
+                && terminal.is_commit()
+                && terminal.page_number != 0
+        });
 
         let mut running_checksum = header_checksum;
         let mut valid_frames = 0_usize;
@@ -1282,9 +1512,106 @@ impl<F: VfsFile> WalFile<F> {
         let mut validated_headers = Vec::new();
         let mut stale_tail = None;
         let mut last_scan_stop = None;
-        let mut frames = WalFrameReader::new(frame_size, 0, max_frames);
 
-        for frame_index in 0..max_frames {
+        // Fast path: when a live peer already published a verified `-shm`
+        // prefix, read frame headers for `0..prefix_len` without recomputing
+        // `sqlite_wal_checksum` over every 4 KiB page payload. When this
+        // process already validated an earlier prefix `0..cached_len` of the
+        // same `(FileIdentity, generation, page_size)` and the on-disk frame
+        // header at `cached_len - 1` still matches byte-for-byte, reuse
+        // `0..cached_len` and read only `cached_len..prefix_len`. Any
+        // structural mismatch immediately abandons the hint and falls through
+        // to the full rolling-checksum scan from frame 0.
+        let file_identity = if usable_verified_prefix.is_some() || max_frames > 0 {
+            file.file_identity().ok().flatten()
+        } else {
+            None
+        };
+        let cache_key = file_identity.map(|identity| VerifiedWalPrefixCacheKey {
+            file_identity: identity,
+            generation: WalGenerationIdentity::from_header(&header),
+            page_size: header.page_size,
+        });
+
+        let mut start_frame = 0_usize;
+        if let Some((prefix_len, expected_terminal)) = usable_verified_prefix {
+            let mut prefix_ok = true;
+            let mut prefix_headers = Vec::new();
+            let mut prefix_last_commit = None;
+            let mut prefix_scan_start = 0_usize;
+
+            if let Some(key) = cache_key
+                && let Some(cached) = lookup_verified_wal_prefix_cache(key)
+            {
+                let cached_len = cached.headers.len();
+                if cached_len > 0 && cached_len <= prefix_len {
+                    let anchor_matches = if cached_len == prefix_len {
+                        cached.last_header == expected_terminal
+                    } else {
+                        let anchor_offset = u64::try_from(WAL_HEADER_SIZE)
+                            .expect("WAL header size fits u64")
+                            .saturating_add(
+                                u64::try_from(cached_len - 1)
+                                    .unwrap_or(u64::MAX)
+                                    .saturating_mul(frame_size_u64),
+                            );
+                        let mut anchor_buf = [0_u8; WAL_FRAME_HEADER_SIZE];
+                        let read_len = file.read_fully(cx, &mut anchor_buf, anchor_offset).await?;
+                        read_len == WAL_FRAME_HEADER_SIZE
+                            && WalFrameHeader::from_bytes(&anchor_buf)
+                                .is_ok_and(|disk_hdr| disk_hdr == cached.last_header)
+                    };
+                    if anchor_matches {
+                        prefix_headers = cached.headers;
+                        prefix_last_commit = cached.last_commit;
+                        prefix_scan_start = cached_len;
+                    }
+                }
+            }
+
+            if prefix_scan_start < prefix_len {
+                let target_cap = prefix_len.min(DEFAULT_RECORDED_FRAME_HEADER_CAP);
+                if prefix_headers.capacity() < target_cap {
+                    prefix_headers.reserve(target_cap.saturating_sub(prefix_headers.len()));
+                }
+                let mut frames = WalFrameReader::new(frame_size, prefix_scan_start, prefix_len);
+                for frame_index in prefix_scan_start..prefix_len {
+                    let Some(frame_buf) = frames.next(cx, &file).await? else {
+                        prefix_ok = false;
+                        break;
+                    };
+                    let frame_header =
+                        WalFrameHeader::from_bytes(&frame_buf[..WAL_FRAME_HEADER_SIZE])?;
+                    if frame_header.page_number == 0 || frame_header.salts != header.salts {
+                        prefix_ok = false;
+                        break;
+                    }
+                    if frame_index + 1 == prefix_len && frame_header != expected_terminal {
+                        prefix_ok = false;
+                        break;
+                    }
+                    if prefix_headers.len() < DEFAULT_RECORDED_FRAME_HEADER_CAP {
+                        prefix_headers.push(RecordedFrameHeader::from(&frame_header));
+                    }
+                    if frame_header.is_commit() {
+                        prefix_last_commit = Some((frame_index, frame_header));
+                    }
+                }
+            }
+            if prefix_ok {
+                running_checksum = expected_terminal.checksum;
+                valid_frames = prefix_len;
+                last_commit_frames = prefix_len;
+                last_commit_checksum = expected_terminal.checksum;
+                last_commit = prefix_last_commit;
+                validated_headers = prefix_headers;
+                start_frame = prefix_len;
+            }
+        }
+
+        let mut frames = WalFrameReader::new(frame_size, start_frame, max_frames);
+
+        for frame_index in start_frame..max_frames {
             let frame_no = frame_index.saturating_add(1);
             let frame_no_u32 = u32::try_from(frame_no).unwrap_or(u32::MAX);
             let Some(frame_buf) = frames.next(cx, &file).await? else {
@@ -1400,6 +1727,16 @@ impl<F: VfsFile> WalFile<F> {
         crate::metrics::GLOBAL_WAL_METRICS
             .set_wal_frames_current(u64::try_from(last_commit_frames).unwrap_or(u64::MAX));
 
+        validated_headers.truncate(last_commit_frames);
+        if let Some(key) = cache_key
+            && last_commit_frames > 0
+            && validated_headers.len() == last_commit_frames
+            && let Some((last_idx, last_hdr)) = last_commit
+            && last_idx + 1 == last_commit_frames
+        {
+            record_verified_wal_prefix_cache(key, &validated_headers, last_hdr, last_commit);
+        }
+
         Ok(Self {
             file,
             page_size,
@@ -1409,10 +1746,7 @@ impl<F: VfsFile> WalFile<F> {
             frame_count: last_commit_frames,
             last_commit,
             frame_scratch: Vec::new(),
-            frame_headers: {
-                validated_headers.truncate(last_commit_frames);
-                validated_headers
-            },
+            frame_headers: validated_headers,
             frame_header_cap: DEFAULT_RECORDED_FRAME_HEADER_CAP,
             last_fsynced_frame_count: last_commit_frames,
             unsynced_after_failed_sync: None,
@@ -9033,5 +9367,71 @@ mod tests {
             "frame may or may not survive recovery depending on MemoryVfs behavior (data written but not fsynced)"
         );
         recovered.close(&cx).expect("close recovered");
+    }
+
+    #[test]
+    fn test_open_with_verified_prefix_uses_and_invalidates_header_cache() {
+        let cx = test_cx();
+        let vfs = MemoryVfs::new();
+        let file = open_wal_file(&vfs, &cx);
+        let mut wal = WalFile::create(&cx, file, PAGE_SIZE, 1, test_salts()).expect("create");
+        let p1 = sample_page(0x11);
+        let p2 = sample_page(0x22);
+        let p3 = sample_page(0x33);
+        wal.append_frame(&cx, 1, &p1, 0).expect("append f0");
+        wal.append_frame(&cx, 2, &p2, 2).expect("append f1 commit");
+        let terminal_2 = wal.read_frame_header(&cx, 1).expect("read terminal f1");
+        wal.close(&cx).expect("close initial");
+
+        // Open 1: populates the verified-prefix header cache with frames 0..2.
+        let f_open1 = open_wal_file(&vfs, &cx);
+        let size1 = f_open1.file_size(&cx).expect("size1");
+        let hdr1 = WalFile::try_read_valid_header(&cx, &f_open1)
+            .expect("read header 1")
+            .expect("valid header 1");
+        let wal1 = WalFile::open_or_empty_with_verified_prefix(
+            &cx,
+            f_open1,
+            hdr1,
+            size1,
+            Some((2, terminal_2)),
+        )
+        .expect("open1");
+        assert_eq!(wal1.frame_count(), 2);
+        assert_eq!(wal1.last_commit_frame_header(), Some((1, terminal_2)));
+        assert_eq!(wal1.read_frame_header(&cx, 0).expect("f0").page_number, 1);
+        wal1.close(&cx).expect("close wal1");
+
+        // Open 2 with the exact same verified prefix hits the cache directly.
+        let f_open2 = open_wal_file(&vfs, &cx);
+        let mut wal2 =
+            WalFile::open_with_verified_prefix(&cx, f_open2, Some((2, terminal_2))).expect("open2");
+        assert_eq!(wal2.frame_count(), 2);
+        assert_eq!(wal2.last_commit_frame_header(), Some((1, terminal_2)));
+
+        // Append frame 2 (commit) and verify incremental tail extension from cached 0..2.
+        wal2.append_frame(&cx, 3, &p3, 3).expect("append f2 commit");
+        let terminal_3 = wal2.read_frame_header(&cx, 2).expect("read terminal f2");
+        wal2.close(&cx).expect("close wal2");
+
+        let f_open3 = open_wal_file(&vfs, &cx);
+        let wal3 =
+            WalFile::open_with_verified_prefix(&cx, f_open3, Some((3, terminal_3))).expect("open3");
+        assert_eq!(wal3.frame_count(), 3);
+        assert_eq!(wal3.last_commit_frame_header(), Some((2, terminal_3)));
+        assert_eq!(wal3.read_frame_header(&cx, 0).expect("f0").page_number, 1);
+        assert_eq!(wal3.read_frame_header(&cx, 1).expect("f1").page_number, 2);
+        assert_eq!(wal3.read_frame_header(&cx, 2).expect("f2").page_number, 3);
+        wal3.close(&cx).expect("close wal3");
+
+        // Mismatched terminal hint must fall back to full checksum scan and still recover cleanly.
+        let mut bad_terminal = terminal_3;
+        bad_terminal.checksum.s1 ^= 0xFFFF_FFFF;
+        let f_open4 = open_wal_file(&vfs, &cx);
+        let wal4 = WalFile::open_with_verified_prefix(&cx, f_open4, Some((3, bad_terminal)))
+            .expect("open4");
+        assert_eq!(wal4.frame_count(), 3);
+        assert_eq!(wal4.last_commit_frame_header(), Some((2, terminal_3)));
+        wal4.close(&cx).expect("close wal4");
     }
 }

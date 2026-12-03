@@ -8093,8 +8093,7 @@ fn shared_file_state_key(db_path: &Path) -> PathBuf {
     })
 }
 
-fn recovery_fence_for_path(db_path: &Path) -> Arc<RecoveryFence> {
-    let key = shared_file_state_key(db_path);
+fn recovery_fence_for_canonical_path(canonical_db_path: &Path) -> Arc<RecoveryFence> {
     let fences = RECOVERY_FENCES.get_or_init(|| Mutex::new(HashMap::new()));
     #[cfg(test)]
     record_commit_fast_path_lock(CommitFastPathLockClass::ProcessGlobalRegistry);
@@ -8103,11 +8102,18 @@ fn recovery_fence_for_path(db_path: &Path) -> Arc<RecoveryFence> {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     Arc::clone(
         fences
-            .entry(key)
+            .entry(canonical_db_path.to_path_buf())
             .or_insert_with(|| Arc::new(RecoveryFence::new())),
     )
 }
 
+#[cfg(test)]
+fn recovery_fence_for_path(db_path: &Path) -> Arc<RecoveryFence> {
+    let key = shared_file_state_key(db_path);
+    recovery_fence_for_canonical_path(&key)
+}
+
+#[cfg(test)]
 fn recovery_fence_for_backend<V: Vfs>(vfs: &V, db_path: &Path) -> Arc<RecoveryFence> {
     if vfs.is_memory() {
         // In-memory databases are connection-local; a fresh fence per open
@@ -8115,6 +8121,17 @@ fn recovery_fence_for_backend<V: Vfs>(vfs: &V, db_path: &Path) -> Arc<RecoveryFe
         Arc::new(RecoveryFence::new())
     } else {
         recovery_fence_for_path(db_path)
+    }
+}
+
+fn recovery_fence_for_canonical_backend<V: Vfs>(
+    vfs: &V,
+    canonical_db_path: &Path,
+) -> Arc<RecoveryFence> {
+    if vfs.is_memory() {
+        Arc::new(RecoveryFence::new())
+    } else {
+        recovery_fence_for_canonical_path(canonical_db_path)
     }
 }
 
@@ -8129,6 +8146,7 @@ fn recovery_fence_for_identity(identity: FileIdentity) -> Arc<RecoveryFence> {
     fences.get_or_insert_with(identity, || Arc::new(RecoveryFence::new()))
 }
 
+#[cfg(test)]
 fn identity_bound_recovery_fence<V: Vfs>(
     vfs: &V,
     db_path: &Path,
@@ -8140,8 +8158,18 @@ fn identity_bound_recovery_fence<V: Vfs>(
     )
 }
 
-fn maintenance_gate_for_path(db_path: &Path) -> Arc<PagerMaintenanceGate> {
-    let key = shared_file_state_key(db_path);
+fn identity_bound_recovery_fence_canonical<V: Vfs>(
+    vfs: &V,
+    canonical_db_path: &Path,
+    file: &V::File,
+) -> Result<Arc<RecoveryFence>> {
+    file.file_identity()?.map_or_else(
+        || Ok(recovery_fence_for_canonical_backend(vfs, canonical_db_path)),
+        |identity| Ok(recovery_fence_for_identity(identity)),
+    )
+}
+
+fn maintenance_gate_for_canonical_path(canonical_db_path: &Path) -> Arc<PagerMaintenanceGate> {
     let gates = MAINTENANCE_GATES.get_or_init(|| Mutex::new(HashMap::new()));
     #[cfg(test)]
     record_commit_fast_path_lock(CommitFastPathLockClass::ProcessGlobalRegistry);
@@ -8150,16 +8178,19 @@ fn maintenance_gate_for_path(db_path: &Path) -> Arc<PagerMaintenanceGate> {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     Arc::clone(
         gates
-            .entry(key)
+            .entry(canonical_db_path.to_path_buf())
             .or_insert_with(|| Arc::new(PagerMaintenanceGate::default())),
     )
 }
 
-fn maintenance_gate_for_backend<V: Vfs>(vfs: &V, db_path: &Path) -> Arc<PagerMaintenanceGate> {
+fn maintenance_gate_for_canonical_backend<V: Vfs>(
+    vfs: &V,
+    canonical_db_path: &Path,
+) -> Arc<PagerMaintenanceGate> {
     if vfs.is_memory() {
         Arc::new(PagerMaintenanceGate::default())
     } else {
-        maintenance_gate_for_path(db_path)
+        maintenance_gate_for_canonical_path(canonical_db_path)
     }
 }
 
@@ -8225,8 +8256,8 @@ fn identity_bound_maintenance_gate<V: Vfs>(
     )
 }
 
-fn group_commit_queue_for_path(db_path: &Path) -> GroupCommitQueueRef {
-    let key = shared_file_state_key(db_path);
+fn group_commit_queue_for_canonical_path(canonical_db_path: &Path) -> GroupCommitQueueRef {
+    let key = canonical_db_path.to_path_buf();
     let queues = GROUP_COMMIT_QUEUES.get_or_init(|| Mutex::new(HashMap::new()));
     #[cfg(test)]
     record_commit_fast_path_lock(CommitFastPathLockClass::ProcessGlobalRegistry);
@@ -8235,16 +8266,19 @@ fn group_commit_queue_for_path(db_path: &Path) -> GroupCommitQueueRef {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let queue = Arc::clone(
         queues
-            .entry(key)
+            .entry(key.clone())
             .or_insert_with(|| Arc::new(GroupCommitQueue::new(GroupCommitConfig::default()))),
     );
     drop(queues);
-    // bd-ioq6x Face-2: re-seed the shared ledger from any pages a prior full
-    // teardown of this path's queue parked in the pending pen, so the on-open
-    // sweep reclaims them. A no-op when the pen has no entry for this path
-    // (the common case) or when this call returned an already-live queue (a
-    // live queue was never torn down, so nothing was parked for it).
-    seed_disowned_ledger_from_pending(&queue, db_path);
+    seed_disowned_ledger_from_pending_with_key(&queue, key);
+    queue.bind_finalization_path(canonical_db_path);
+    queue
+}
+
+#[cfg(test)]
+fn group_commit_queue_for_path(db_path: &Path) -> GroupCommitQueueRef {
+    let key = shared_file_state_key(db_path);
+    let queue = group_commit_queue_for_canonical_path(&key);
     queue.bind_finalization_path(db_path);
     queue
 }
@@ -8256,8 +8290,7 @@ fn group_commit_queue_for_path(db_path: &Path) -> GroupCommitQueueRef {
 /// any remaining disowned pages when the last identity-keyed handle drops.
 /// The drain is atomic under the pending pen's mutex, so if two opens race to
 /// create the queue only one seeds it.
-fn seed_disowned_ledger_from_pending(queue: &GroupCommitQueueRef, db_path: &Path) {
-    let key = shared_file_state_key(db_path);
+fn seed_disowned_ledger_from_pending_with_key(queue: &GroupCommitQueueRef, key: PathBuf) {
     queue
         .disowned_pen_keys
         .lock()
@@ -8361,20 +8394,20 @@ fn clear_pending_disowned_for_path(db_path: &Path) {
     }
 }
 
-fn group_commit_queue_for_backend<V: Vfs>(vfs: &V, db_path: &Path) -> GroupCommitQueueRef {
+fn group_commit_queue_for_canonical_backend<V: Vfs>(
+    vfs: &V,
+    canonical_db_path: &Path,
+) -> GroupCommitQueueRef {
     if vfs.is_memory() {
-        // Private :memory: databases are connection-local, so sharing a
-        // global queue by the synthetic "/:memory:" path would cross-wire
-        // unrelated databases. Use a fresh queue instead.
         Arc::new(GroupCommitQueue::new(GroupCommitConfig::default()))
     } else {
-        group_commit_queue_for_path(db_path)
+        group_commit_queue_for_canonical_path(canonical_db_path)
     }
 }
 
-fn group_commit_queue_for_identity(
+fn group_commit_queue_for_canonical_identity(
     identity: FileIdentity,
-    db_path: &Path,
+    canonical_db_path: &Path,
     bind_path: bool,
 ) -> GroupCommitQueueRef {
     let queues =
@@ -8391,26 +8424,40 @@ fn group_commit_queue_for_identity(
     // bd-ioq6x Face-2: re-seed the shared ledger from the pending pen keyed by
     // this path (see `group_commit_queue_for_path`).
     if bind_path {
-        seed_disowned_ledger_from_pending(&queue, db_path);
+        seed_disowned_ledger_from_pending_with_key(&queue, canonical_db_path.to_path_buf());
     }
     queue.bind_finalization_identity(identity);
+    if bind_path {
+        queue.bind_finalization_path(canonical_db_path);
+    }
+    queue
+}
+
+#[cfg(test)]
+fn group_commit_queue_for_identity(
+    identity: FileIdentity,
+    db_path: &Path,
+    bind_path: bool,
+) -> GroupCommitQueueRef {
+    let key = shared_file_state_key(db_path);
+    let queue = group_commit_queue_for_canonical_identity(identity, &key, bind_path);
     if bind_path {
         queue.bind_finalization_path(db_path);
     }
     queue
 }
 
-fn identity_bound_group_commit_queue<V: Vfs>(
+fn identity_bound_group_commit_queue_canonical<V: Vfs>(
     vfs: &V,
-    db_path: &Path,
+    canonical_db_path: &Path,
     file: &V::File,
 ) -> Result<GroupCommitQueueRef> {
     file.file_identity()?.map_or_else(
-        || Ok(group_commit_queue_for_backend(vfs, db_path)),
+        || Ok(group_commit_queue_for_canonical_backend(vfs, canonical_db_path)),
         |identity| {
-            Ok(group_commit_queue_for_identity(
+            Ok(group_commit_queue_for_canonical_identity(
                 identity,
-                db_path,
+                canonical_db_path,
                 !vfs.is_memory(),
             ))
         },
@@ -18044,6 +18091,14 @@ pub struct SimplePager<V: Vfs> {
     /// Native namespace generation retained for the pager lifetime.
     #[cfg(all(feature = "native", any(unix, windows)))]
     namespace_binding: Option<Arc<DatabaseNamespaceBinding>>,
+    /// Main database file's creation-stable identity (header bytes `76..92`,
+    /// bd-85x9y / GH#364) read at open, handed to the WAL backend so it does
+    /// not open a redundant descriptor of the main DB just to re-read page 1.
+    main_db_file_id: Option<[u8; 16]>,
+    /// Validated WAL opened during stale-main-header bootstrap probe, retained
+    /// for one-shot handoff to `install_wal_backend_with_vfs` so opening a
+    /// stock-seeded WAL database does not scan the entire WAL twice (bd-36jpj).
+    bootstrap_wal_probe: Mutex<Option<(PathBuf, WalFile<V::File>)>>,
     /// Same-path in-process fence for bootstrap, transactions, and exclusive
     /// maintenance publication.
     maintenance_gate: Arc<PagerMaintenanceGate>,
@@ -18456,12 +18511,15 @@ async fn wal_contains_valid_database_page1<F: VfsFile>(
     };
 
     for frame_index in (0..=last_commit_frame).rev() {
-        let Ok((frame_header, page_data)) = wal.read_frame(cx, frame_index).await else {
+        let Ok(frame_header) = wal.read_frame_header(cx, frame_index).await else {
             return false;
         };
         if frame_header.page_number != PageNumber::ONE.get() {
             continue;
         }
+        let Ok((_, page_data)) = wal.read_frame(cx, frame_index).await else {
+            return false;
+        };
         if page_data.len() < DATABASE_HEADER_SIZE {
             return false;
         }
@@ -18474,26 +18532,30 @@ async fn wal_contains_valid_database_page1<F: VfsFile>(
     false
 }
 
-async fn stale_main_header_can_be_recovered_from_live_wal<V: Vfs>(
+/// Probe whether a main database carrying stock's empty-schema bootstrap stub
+/// has a committed, valid page 1 in its sibling `-wal`. Returns the opened
+/// `(wal_path, WalFile)` on success so writable opens can hand it directly to
+/// WAL backend installation instead of opening and scanning `-wal` twice.
+async fn probe_live_wal_for_stale_main_header<V: Vfs>(
     cx: &Cx,
     vfs: &V,
     path: &Path,
     header_bytes: &[u8; DATABASE_HEADER_SIZE],
     allow_readonly_wal_probe: bool,
-) -> Result<bool> {
+) -> Result<Option<(PathBuf, WalFile<V::File>)>> {
     if !main_header_has_empty_schema_stamp(header_bytes) {
-        return Ok(false);
+        return Ok(None);
     }
 
     let Some(expected_page_size) = page_size_from_header_bytes(header_bytes) else {
-        return Ok(false);
+        return Ok(None);
     };
 
     let mut wal_path = path.to_owned().into_os_string();
     wal_path.push("-wal");
     let wal_path = PathBuf::from(wal_path);
     if !vfs.access(cx, &wal_path, AccessFlags::EXISTS)? {
-        return Ok(false);
+        return Ok(None);
     }
 
     // Probe WAL content with a write-capable handle first. On the Unix VFS,
@@ -18512,18 +18574,43 @@ async fn stale_main_header_can_be_recovered_from_live_wal<V: Vfs>(
                 VfsOpenFlags::READONLY | VfsOpenFlags::WAL,
             ) {
                 Ok(opened) => opened,
-                Err(_) => return Ok(false),
+                Err(_) => return Ok(None),
             }
         }
-        Err(_) => return Ok(false),
+        Err(_) => return Ok(None),
     };
     let Ok(mut wal) = WalFile::open(cx, wal_file).await else {
-        return Ok(false);
+        return Ok(None);
     };
-    let wal_contains_valid_page1 =
-        wal_contains_valid_database_page1(cx, &mut wal, expected_page_size).await;
-    let _ = wal.close(cx);
-    Ok(wal_contains_valid_page1)
+    if wal_contains_valid_database_page1(cx, &mut wal, expected_page_size).await {
+        Ok(Some((wal_path, wal)))
+    } else {
+        let _ = wal.close(cx);
+        Ok(None)
+    }
+}
+
+async fn stale_main_header_can_be_recovered_from_live_wal<V: Vfs>(
+    cx: &Cx,
+    vfs: &V,
+    path: &Path,
+    header_bytes: &[u8; DATABASE_HEADER_SIZE],
+    allow_readonly_wal_probe: bool,
+) -> Result<bool> {
+    if let Some((_, wal)) = probe_live_wal_for_stale_main_header(
+        cx,
+        vfs,
+        path,
+        header_bytes,
+        allow_readonly_wal_probe,
+    )
+    .await?
+    {
+        let _ = wal.close(cx);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 /// Generate a fresh creation-stable db-file identity for a brand-new database
@@ -19914,6 +20001,28 @@ where
     #[must_use]
     pub fn db_path(&self) -> &Path {
         &self.db_path
+    }
+
+    /// Return the main database file's creation-stable identity (header bytes
+    /// `76..92`, bd-85x9y / GH#364) captured at open, if known.
+    #[must_use]
+    pub fn main_db_file_id(&self) -> Option<[u8; 16]> {
+        self.main_db_file_id
+    }
+
+    /// Take the validated `WalFile` already opened by `SimplePager::open`
+    /// during a stale-main-header live-WAL probe, if it matches `wal_path`.
+    #[must_use]
+    pub fn take_bootstrap_wal_probe(&self, wal_path: &Path) -> Option<WalFile<V::File>> {
+        let mut guard = self
+            .bootstrap_wal_probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.as_ref().is_some_and(|(path, _)| path == wal_path) {
+            guard.take().map(|(_, wal)| wal)
+        } else {
+            None
+        }
     }
 
     /// Clone the native lifetime binding for components that derive companion
@@ -24266,7 +24375,7 @@ where
         if !vfs.is_memory() {
             settle_process_root_finalizations_for_path(&db_path).await?;
         }
-        let path_maintenance_gate = maintenance_gate_for_backend(&*vfs, &db_path);
+        let path_maintenance_gate = maintenance_gate_for_canonical_backend(&*vfs, &db_path);
         let (path_maintenance_lease, path_orphaned_recovery_claim) =
             path_maintenance_gate.enter_readwrite_open_for_orphan_recovery()?;
         #[cfg(all(feature = "native", any(unix, windows)))]
@@ -24375,8 +24484,9 @@ where
         }
         let maintenance_gate =
             identity_bound_maintenance_gate(&*vfs, &path_maintenance_gate, &db_file)?;
-        let recovery_fence = identity_bound_recovery_fence(&*vfs, &db_path, &db_file)?;
-        let group_commit_queue = identity_bound_group_commit_queue(&*vfs, &db_path, &db_file)?;
+        let recovery_fence = identity_bound_recovery_fence_canonical(&*vfs, &db_path, &db_file)?;
+        let group_commit_queue =
+            identity_bound_group_commit_queue_canonical(&*vfs, &db_path, &db_file)?;
         // A prior caller may have disappeared after physical WAL mutation
         // started. Settle that identity-bound obligation before this opener
         // inspects the main file, journal, WAL, or cached header state.
@@ -24669,7 +24779,7 @@ where
             requested_page_size
         };
 
-        let (header, bootstrapped_from_live_wal_stub) = if defer_locked_header {
+        let (header, bootstrapped_from_live_wal_stub, bootstrap_wal_probe) = if defer_locked_header {
             (
                 DatabaseHeader {
                     page_size,
@@ -24677,6 +24787,7 @@ where
                     ..DatabaseHeader::default()
                 },
                 true,
+                None,
             )
         } else if file_size == 0 {
             // A first writer on an existing empty main file must initialize
@@ -24786,7 +24897,7 @@ where
                 }
             };
             file_size = initialized_size;
-            (header, false)
+            (header, false, None)
         } else {
             if file_size < DATABASE_HEADER_SIZE as u64 {
                 // bd-qgh42 follow-up: a ReservedEmpty open falls back to
@@ -24809,29 +24920,34 @@ where
             let header_bytes = coherent_header_bytes.ok_or_else(|| FrankenError::CannotOpen {
                 path: db_path.clone(),
             })?;
-            let (header, bootstrapped_from_live_wal_stub) =
+            let (header, bootstrapped_from_live_wal_stub, bootstrap_wal_probe) =
                 match DatabaseHeader::from_bytes(&header_bytes) {
-                    Ok(_)
-                        if stale_main_header_can_be_recovered_from_live_wal(
+                    Ok(header) => {
+                        if let Some(probed_wal) = probe_live_wal_for_stale_main_header(
                             cx,
                             &*vfs,
                             &db_path,
                             &header_bytes,
                             false,
                         )
-                        .await? =>
-                    {
-                        // A live SQLite WAL can carry the authoritative page-1
-                        // header while the main file still contains the stale
-                        // bootstrap stub. Accept the file here and let the
-                        // first WAL-backed refresh validate and load the real
-                        // header from page 1 in the committed snapshot.
-                        (
-                            bootstrap_header_from_stale_main_file(&header_bytes, page_size),
-                            true,
-                        )
+                        .await?
+                        {
+                            // A live SQLite WAL can carry the authoritative page-1
+                            // header while the main file still contains the stale
+                            // bootstrap stub. Accept the file here and let the
+                            // first WAL-backed refresh validate and load the real
+                            // header from page 1 in the committed snapshot. Retain
+                            // the validated WAL handle for one-shot handoff to WAL
+                            // backend installation so open does not scan it twice.
+                            (
+                                bootstrap_header_from_stale_main_file(&header_bytes, page_size),
+                                true,
+                                Some(probed_wal),
+                            )
+                        } else {
+                            (header, false, None)
+                        }
                     }
-                    Ok(header) => (header, false),
                     Err(error) => {
                         // bd-qgh42 follow-up: a non-empty file with an incoherent
                         // header reached here via the ReservedEmpty open-existing
@@ -24846,6 +24962,9 @@ where
                     }
                 };
             if header.page_size != page_size {
+                if let Some((_, wal)) = bootstrap_wal_probe {
+                    let _ = wal.close(cx);
+                }
                 return Err(FrankenError::DatabaseCorrupt {
                     detail: format!(
                         "database page size mismatch: header={} requested={}",
@@ -24854,7 +24973,7 @@ where
                     ),
                 });
             }
-            (header, bootstrapped_from_live_wal_stub)
+            (header, bootstrapped_from_live_wal_stub, bootstrap_wal_probe)
         };
 
         let page_size_u64 = page_size.as_usize() as u64;
@@ -24877,7 +24996,12 @@ where
         };
         let initial_journal_mode = Self::journal_mode_from_database_header(&header)?;
         let defer_wal_freelist = initial_journal_mode == JournalMode::Wal;
-        let freelist = if bootstrapped_from_live_wal_stub {
+        let freelist = if bootstrapped_from_live_wal_stub || defer_wal_freelist {
+            // A passive WAL checkpoint may copy page 1 and a trunk in separate
+            // writes while we hold main-file SHARED, so WAL-mode opens always
+            // defer freelist traversal until the first bound WAL snapshot.
+            // Skip acquiring a second main-file SHARED lock just to discard
+            // the result.
             Vec::new()
         } else {
             let expected_header_bytes = header.to_bytes().map_err(|error| {
@@ -24978,12 +25102,15 @@ where
         let pool = cache.pool().clone();
         let rollback_recovery_pending = Arc::clone(&maintenance_gate.rollback_recovery_pending);
         let page_cipher = PageCipherSlot::default();
+        let main_db_file_id = (!defer_locked_header).then_some(header.db_file_id);
         let pager = Self {
             vfs,
             rollback_journal_path: Arc::from(Self::journal_path(&db_path)),
             db_path,
             #[cfg(all(feature = "native", any(unix, windows)))]
             namespace_binding,
+            main_db_file_id,
+            bootstrap_wal_probe: Mutex::new(bootstrap_wal_probe),
             maintenance_gate: Arc::clone(&maintenance_gate),
             recovery_fence,
             maintenance_open_lease: Mutex::new(Some(maintenance_open_lease)),
@@ -25224,7 +25351,7 @@ where
         if !vfs.is_memory() {
             settle_process_root_finalizations_for_path(&db_path).await?;
         }
-        let path_maintenance_gate = maintenance_gate_for_backend(&*vfs, &db_path);
+        let path_maintenance_gate = maintenance_gate_for_canonical_backend(&*vfs, &db_path);
         let path_maintenance_lease = path_maintenance_gate.enter_open()?;
         // bd-j2dtf: an immutable open reads no sidecar and takes no lock,
         // the namespace gate's included.
@@ -25312,8 +25439,9 @@ where
         }
         let maintenance_gate =
             identity_bound_maintenance_gate(&*vfs, &path_maintenance_gate, &db_file)?;
-        let recovery_fence = identity_bound_recovery_fence(&*vfs, &db_path, &db_file)?;
-        let group_commit_queue = identity_bound_group_commit_queue(&*vfs, &db_path, &db_file)?;
+        let recovery_fence = identity_bound_recovery_fence_canonical(&*vfs, &db_path, &db_file)?;
+        let group_commit_queue =
+            identity_bound_group_commit_queue_canonical(&*vfs, &db_path, &db_file)?;
         // Read-only open is still an observer of the physical database
         // generation, so it must not inspect storage while a prior admitted
         // WAL finalization remains unresolved.
@@ -25536,12 +25664,15 @@ where
         let pool = cache.pool().clone();
         let rollback_recovery_pending = Arc::clone(&maintenance_gate.rollback_recovery_pending);
         let page_cipher = PageCipherSlot::default();
+        let main_db_file_id = header.as_ref().map(|header| header.db_file_id);
         let pager = Self {
             vfs,
             rollback_journal_path: Arc::from(Self::journal_path(&db_path)),
             db_path,
             #[cfg(all(feature = "native", any(unix, windows)))]
             namespace_binding,
+            main_db_file_id,
+            bootstrap_wal_probe: Mutex::new(None),
             maintenance_gate: Arc::clone(&maintenance_gate),
             recovery_fence,
             maintenance_open_lease: Mutex::new(Some(maintenance_open_lease)),

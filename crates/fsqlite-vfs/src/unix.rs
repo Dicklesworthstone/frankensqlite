@@ -1916,6 +1916,7 @@ fn foreign_lock_on_range(file: &File, start: u64, len: u64) -> Option<bool> {
 /// descriptor open unless the answer is `Some(false)`.
 #[cfg(target_os = "linux")]
 fn process_holds_classic_lock(file: &File) -> Option<bool> {
+    use std::io::Read as _;
     use std::os::unix::fs::MetadataExt as _;
     let reported = posix_getlk(file, libc::F_WRLCK, 0, 0).ok()?;
     #[allow(clippy::cast_possible_truncation)]
@@ -1928,8 +1929,35 @@ fn process_holds_classic_lock(file: &File) -> Option<bool> {
         return Some(true);
     }
     let inode = file.metadata().ok()?.ino();
-    let table = fs::read_to_string("/proc/locks").ok()?;
-    Some(lock_table_names_classic_lock(&table, pid, inode))
+    // `/proc/locks` reports st_size == 0 (procfs seq_file), so `fs::read_to_string`
+    // grows a Vec from 32 bytes and issues ~9 `read()` syscalls per probe.
+    // Reading into a 16 KiB stack buffer finishes in one `read()` with zero
+    // heap allocations on typical hosts, falling back to a Vec only if full.
+    let mut proc_locks = File::open("/proc/locks").ok()?;
+    let mut stack_buf = [0_u8; 16 * 1024];
+    let mut len = 0_usize;
+    loop {
+        match proc_locks.read(&mut stack_buf[len..]) {
+            Ok(0) => {
+                return Some(lock_table_names_classic_lock_bytes(
+                    &stack_buf[..len],
+                    pid,
+                    inode,
+                ));
+            }
+            Ok(n) => {
+                len += n;
+                if len == stack_buf.len() {
+                    let mut heap_buf = Vec::with_capacity(32 * 1024);
+                    heap_buf.extend_from_slice(&stack_buf);
+                    proc_locks.read_to_end(&mut heap_buf).ok()?;
+                    return Some(lock_table_names_classic_lock_bytes(&heap_buf, pid, inode));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
 }
 
 /// Classic locks have no owner this VFS can tell apart from its own on these
@@ -1941,7 +1969,37 @@ fn process_holds_classic_lock(_file: &File) -> Option<bool> {
     Some(false)
 }
 
-/// Whether the `/proc/locks` text `table` lists a held classic POSIX lock
+/// Format a decimal `u32` into a stack buffer without heap allocation.
+#[cfg(target_os = "linux")]
+fn format_u32_ascii(mut value: u32, buf: &mut [u8; 10]) -> &[u8] {
+    let mut idx = buf.len();
+    loop {
+        idx -= 1;
+        buf[idx] = b'0' + u8::try_from(value % 10).unwrap_or(0);
+        value /= 10;
+        if value == 0 {
+            return &buf[idx..];
+        }
+    }
+}
+
+/// Parse an ASCII decimal `u64` directly from raw bytes.
+#[cfg(target_os = "linux")]
+fn parse_u64_ascii(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut value = 0_u64;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add(u64::from(byte - b'0'))?;
+    }
+    Some(value)
+}
+
+/// Whether the `/proc/locks` byte slice `table` lists a held classic POSIX lock
 /// owned by `pid` on inode `inode`. Lines read
 /// `N: POSIX ADVISORY WRITE <pid> <maj>:<min>:<ino> <start> <end>`; a blocked
 /// request reads `N: -> POSIX ...` and holds nothing. The device is not
@@ -1949,17 +2007,29 @@ fn process_holds_classic_lock(_file: &File) -> Option<bool> {
 /// `st_dev` on btrfs subvolumes, and a false match only keeps a descriptor
 /// open longer.
 #[cfg(target_os = "linux")]
-fn lock_table_names_classic_lock(table: &str, pid: u32, inode: u64) -> bool {
-    table.lines().any(|line| {
-        let mut fields = line.split_whitespace().skip(1);
-        fields.next() == Some("POSIX")
-            && fields.nth(2).and_then(|owner| owner.parse::<u32>().ok()) == Some(pid)
+fn lock_table_names_classic_lock_bytes(table: &[u8], pid: u32, inode: u64) -> bool {
+    let mut pid_buf = [0_u8; 10];
+    let pid_bytes = format_u32_ascii(pid, &mut pid_buf);
+    table.split(|&b| b == b'\n').any(|line| {
+        let mut fields = line
+            .split(u8::is_ascii_whitespace)
+            .filter(|field| !field.is_empty())
+            .skip(1);
+        fields.next() == Some(b"POSIX".as_slice())
+            && fields.nth(2) == Some(pid_bytes)
             && fields
                 .next()
-                .and_then(|identity| identity.rsplit(':').next())
-                .and_then(|number| number.parse::<u64>().ok())
+                .and_then(|identity| identity.rsplit(|&b| b == b':').next())
+                .and_then(parse_u64_ascii)
                 == Some(inode)
     })
+}
+
+/// String wrapper retained for readability and tests.
+#[cfg(all(target_os = "linux", test))]
+#[allow(dead_code)]
+fn lock_table_names_classic_lock(table: &str, pid: u32, inode: u64) -> bool {
+    lock_table_names_classic_lock_bytes(table.as_bytes(), pid, inode)
 }
 
 /// Whether `F_GETLK` on this file's filesystem reports other processes'
@@ -2132,7 +2202,7 @@ pub(crate) fn probe_foreign_wal_participation(path: &Path) -> ForeignWalParticip
 // ---------------------------------------------------------------------------
 
 /// A VFS backed by the real Unix filesystem with POSIX advisory locking.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct UnixVfs;
 
 impl UnixVfs {

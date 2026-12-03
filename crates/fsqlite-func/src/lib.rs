@@ -618,6 +618,11 @@ pub struct DisplacedApplicationFunction {
 /// 6. `None` if neither layer contains a usable same-kind entry.
 #[derive(Default)]
 pub struct FunctionRegistry {
+    /// Optional immutable base registry (typically the process-global built-in
+    /// registry) shared via `Arc`. Connection-local registrations (such as
+    /// `icu_load_collation` and user UDFs) live in this overlay's sparse maps
+    /// so `Connection::open()` never deep-clones the ~200+ built-in entries.
+    base: Option<Arc<Self>>,
     /// Connection-local application registrations. These are deliberately
     /// layered over the built-in maps below: a bounded application variadic
     /// that does not accept a call must leave a compatible built-in visible.
@@ -813,13 +818,31 @@ impl FunctionRegistry {
         Self::default()
     }
 
+    /// Create an empty overlay registry backed by an immutable base registry.
+    ///
+    /// Entries registered on the returned registry shadow matching keys in
+    /// `base` while preserving full SQLite lookup precedence (application
+    /// functions > exact built-ins across overlay and base > variadic
+    /// built-ins across overlay and base). Cloning via [`Self::clone_from_arc`]
+    /// keeps the shared `Arc` base instead of copying its tables.
+    #[must_use]
+    pub fn with_base(base: Arc<Self>) -> Self {
+        Self {
+            base: Some(base),
+            ..Self::default()
+        }
+    }
+
     /// Create a mutable clone of a registry from an `Arc` reference.
     ///
     /// This is used by the UDF registration API to produce a new registry
     /// containing the existing functions plus the newly registered UDF.
+    /// When `arc` wraps a shared immutable base registry, that base `Arc` is
+    /// retained by reference rather than deep-cloned.
     #[must_use]
     pub fn clone_from_arc(arc: &Arc<Self>) -> Self {
         Self {
+            base: arc.base.as_ref().map(Arc::clone),
             application_functions: arc.application_functions.clone(),
             scalars: arc.scalars.clone(),
             scalar_arities: arc.scalar_arities.clone(),
@@ -833,27 +856,51 @@ impl FunctionRegistry {
         }
     }
 
+    fn application_function_exact_precanonical(
+        &self,
+        canonical: &str,
+        num_args: i32,
+    ) -> Option<&ApplicationFunction> {
+        if let Some(overloads) = self.application_functions.get(canonical)
+            && let Some(function) = overloads.get(&num_args)
+            && function.arity().accepts(num_args)
+        {
+            return Some(function);
+        }
+        self.base
+            .as_deref()
+            .and_then(|base| base.application_function_exact_precanonical(canonical, num_args))
+    }
+
+    fn application_function_variadic_precanonical(
+        &self,
+        canonical: &str,
+        num_args: i32,
+    ) -> Option<&ApplicationFunction> {
+        if let Some(overloads) = self.application_functions.get(canonical)
+            && let Some(function) = overloads.get(&-1)
+            && function.arity().accepts(num_args)
+        {
+            return Some(function);
+        }
+        self.base
+            .as_deref()
+            .and_then(|base| base.application_function_variadic_precanonical(canonical, num_args))
+    }
+
     fn application_function_precanonical(
         &self,
         canonical: &str,
         num_args: i32,
     ) -> Option<&ApplicationFunction> {
-        let overloads = self.application_functions.get(canonical)?;
-        if let Some(function) = overloads.get(&num_args)
-            && function.arity().accepts(num_args)
-        {
-            return Some(function);
-        }
-
-        overloads
-            .get(&-1)
-            .filter(|function| function.arity().accepts(num_args))
+        self.application_function_exact_precanonical(canonical, num_args)
+            .or_else(|| self.application_function_variadic_precanonical(canonical, num_args))
     }
 
     fn application_name_has_kind_precanonical(
         &self,
         canonical: &str,
-        matches_kind: impl Fn(ApplicationFunctionKind) -> bool,
+        matches_kind: impl Fn(ApplicationFunctionKind) -> bool + Copy,
     ) -> bool {
         self.application_functions
             .get(canonical)
@@ -862,6 +909,86 @@ impl FunctionRegistry {
                     .values()
                     .any(|function| matches_kind(function.kind()))
             })
+            || self.base.as_deref().is_some_and(|base| {
+                base.application_name_has_kind_precanonical(canonical, matches_kind)
+            })
+    }
+
+    fn lookup_builtin_scalar(
+        &self,
+        key: &FunctionKey,
+    ) -> Option<(&Self, &Arc<dyn ScalarFunction>)> {
+        if let Some(function) = self.scalars.get(key) {
+            return Some((self, function));
+        }
+        self.base
+            .as_deref()
+            .and_then(|base| base.lookup_builtin_scalar(key))
+    }
+
+    fn has_builtin_scalar_name(&self, canonical: &str) -> bool {
+        self.scalars.keys().any(|key| key.name == canonical)
+            || self
+                .base
+                .as_deref()
+                .is_some_and(|base| base.has_builtin_scalar_name(canonical))
+    }
+
+    fn lookup_builtin_aggregate(
+        &self,
+        key: &FunctionKey,
+    ) -> Option<(&Self, &Arc<ErasedAggregateFunction>)> {
+        if let Some(function) = self.aggregates.get(key) {
+            return Some((self, function));
+        }
+        self.base
+            .as_deref()
+            .and_then(|base| base.lookup_builtin_aggregate(key))
+    }
+
+    fn has_builtin_aggregate_name(&self, canonical: &str) -> bool {
+        self.aggregates.keys().any(|key| key.name == canonical)
+            || self
+                .base
+                .as_deref()
+                .is_some_and(|base| base.has_builtin_aggregate_name(canonical))
+    }
+
+    fn lookup_builtin_window(
+        &self,
+        key: &FunctionKey,
+    ) -> Option<(&Self, &Arc<ErasedWindowFunction>)> {
+        if let Some(function) = self.windows.get(key) {
+            return Some((self, function));
+        }
+        self.base
+            .as_deref()
+            .and_then(|base| base.lookup_builtin_window(key))
+    }
+
+    fn has_builtin_window_name(&self, canonical: &str) -> bool {
+        self.windows.keys().any(|key| key.name == canonical)
+            || self
+                .base
+                .as_deref()
+                .is_some_and(|base| base.has_builtin_window_name(canonical))
+    }
+
+    fn collect_aggregate_names_lowercase(&self, out: &mut Vec<String>) {
+        out.extend(self.aggregates.keys().map(|k| k.name.to_ascii_lowercase()));
+        out.extend(
+            self.application_functions
+                .iter()
+                .filter(|(_, overloads)| {
+                    overloads
+                        .values()
+                        .any(|function| function.kind().is_aggregate_callable())
+                })
+                .map(|(name, _)| name.to_ascii_lowercase()),
+        );
+        if let Some(base) = self.base.as_deref() {
+            base.collect_aggregate_names_lowercase(out);
+        }
     }
 
     /// Resolve a compatible application registration across all function kinds.
@@ -894,7 +1021,15 @@ impl FunctionRegistry {
     #[must_use]
     pub fn contains_application_function(&self, name: &str) -> bool {
         let canonical = canonical_name(name);
-        self.application_functions.contains_key(&canonical)
+        self.contains_application_function_precanonical(&canonical)
+    }
+
+    fn contains_application_function_precanonical(&self, canonical: &str) -> bool {
+        self.application_functions.contains_key(canonical)
+            || self
+                .base
+                .as_deref()
+                .is_some_and(|base| base.contains_application_function_precanonical(canonical))
     }
 
     /// Whether any application (user-registered) function overload exists at all.
@@ -908,6 +1043,10 @@ impl FunctionRegistry {
     #[must_use]
     pub fn has_application_functions(&self) -> bool {
         !self.application_functions.is_empty()
+            || self
+                .base
+                .as_deref()
+                .is_some_and(Self::has_application_functions)
     }
 
     fn replace_application_function(
@@ -1324,8 +1463,8 @@ impl FunctionRegistry {
             name: canonical.to_owned(),
             num_args,
         };
-        if let Some(function) = self.scalars.get(&exact) {
-            let Some(arity) = self.scalar_arities.get(&exact).copied() else {
+        if let Some((owner, function)) = self.lookup_builtin_scalar(&exact) {
+            let Some(arity) = owner.scalar_arities.get(&exact).copied() else {
                 debug!(name = %canonical, arity = num_args, kind = "scalar", hit = "missing_arity", "registry lookup");
                 return Some(ResolvedScalarFunction {
                     function: Arc::new(WrongArgCountScalarFunction::new(canonical)),
@@ -1338,17 +1477,17 @@ impl FunctionRegistry {
                 debug!(name = %canonical, arity = num_args, kind = "scalar", hit = "exact", "registry lookup");
                 return Some(ResolvedScalarFunction {
                     function: Arc::clone(function),
-                    schema_safety: self
+                    schema_safety: owner
                         .scalar_schema_safety
                         .get(&exact)
                         .copied()
                         .unwrap_or(ScalarSchemaSafety::Never),
-                    query_constancy: self
+                    query_constancy: owner
                         .scalar_query_constancy
                         .get(&exact)
                         .copied()
                         .unwrap_or(ScalarQueryConstancy::Volatile),
-                    consumes_argument_collation: self
+                    consumes_argument_collation: owner
                         .scalar_argument_collation
                         .get(&exact)
                         .copied()
@@ -1367,8 +1506,8 @@ impl FunctionRegistry {
             name: canonical.to_owned(),
             num_args: -1,
         };
-        if let Some(function) = self.scalars.get(&variadic) {
-            let Some(arity) = self.scalar_arities.get(&variadic).copied() else {
+        if let Some((owner, function)) = self.lookup_builtin_scalar(&variadic) {
+            let Some(arity) = owner.scalar_arities.get(&variadic).copied() else {
                 debug!(name = %canonical, arity = num_args, kind = "scalar", hit = "missing_arity", "registry lookup");
                 return Some(ResolvedScalarFunction {
                     function: Arc::new(WrongArgCountScalarFunction::new(canonical)),
@@ -1381,17 +1520,17 @@ impl FunctionRegistry {
                 debug!(name = %canonical, arity = num_args, kind = "scalar", hit = "variadic", "registry lookup");
                 return Some(ResolvedScalarFunction {
                     function: Arc::clone(function),
-                    schema_safety: self
+                    schema_safety: owner
                         .scalar_schema_safety
                         .get(&variadic)
                         .copied()
                         .unwrap_or(ScalarSchemaSafety::Never),
-                    query_constancy: self
+                    query_constancy: owner
                         .scalar_query_constancy
                         .get(&variadic)
                         .copied()
                         .unwrap_or(ScalarQueryConstancy::Volatile),
-                    consumes_argument_collation: self
+                    consumes_argument_collation: owner
                         .scalar_argument_collation
                         .get(&variadic)
                         .copied()
@@ -1406,7 +1545,7 @@ impl FunctionRegistry {
                 consumes_argument_collation: false,
             });
         }
-        if self.scalars.keys().any(|key| key.name == canonical)
+        if self.has_builtin_scalar_name(canonical)
             || self.application_name_has_kind_precanonical(canonical, |kind| {
                 kind == ApplicationFunctionKind::Scalar
             })
@@ -1469,8 +1608,8 @@ impl FunctionRegistry {
             name: canonical.to_owned(),
             num_args,
         };
-        if let Some(function) = self.aggregates.get(&exact) {
-            let Some(arity) = self.aggregate_arities.get(&exact).copied() else {
+        if let Some((owner, function)) = self.lookup_builtin_aggregate(&exact) {
+            let Some(arity) = owner.aggregate_arities.get(&exact).copied() else {
                 debug!(name = %canonical, arity = num_args, kind = "aggregate", hit = "missing_arity", "registry lookup");
                 return Some(Arc::new(AggregateAdapter::new(
                     WrongArgCountAggregateFunction::new(canonical),
@@ -1489,8 +1628,8 @@ impl FunctionRegistry {
             name: canonical.to_owned(),
             num_args: -1,
         };
-        if let Some(function) = self.aggregates.get(&variadic) {
-            let Some(arity) = self.aggregate_arities.get(&variadic).copied() else {
+        if let Some((owner, function)) = self.lookup_builtin_aggregate(&variadic) {
+            let Some(arity) = owner.aggregate_arities.get(&variadic).copied() else {
                 debug!(name = %canonical, arity = num_args, kind = "aggregate", hit = "missing_arity", "registry lookup");
                 return Some(Arc::new(AggregateAdapter::new(
                     WrongArgCountAggregateFunction::new(canonical),
@@ -1505,7 +1644,7 @@ impl FunctionRegistry {
                 WrongArgCountAggregateFunction::new(canonical),
             )));
         }
-        if self.aggregates.keys().any(|key| key.name == canonical)
+        if self.has_builtin_aggregate_name(canonical)
             || self.application_name_has_kind_precanonical(canonical, |kind| {
                 kind.is_aggregate_callable()
             })
@@ -1547,8 +1686,8 @@ impl FunctionRegistry {
             name: canon.clone(),
             num_args,
         };
-        if let Some(function) = self.windows.get(&exact) {
-            let Some(arity) = self.window_arities.get(&exact).copied() else {
+        if let Some((owner, function)) = self.lookup_builtin_window(&exact) {
+            let Some(arity) = owner.window_arities.get(&exact).copied() else {
                 debug!(name = %canon, arity = num_args, kind = "window", hit = "missing_arity", "registry lookup");
                 return Some(Arc::new(WindowAdapter::new(
                     WrongArgCountWindowFunction::new(&canon),
@@ -1567,8 +1706,8 @@ impl FunctionRegistry {
             name: canon.clone(),
             num_args: -1,
         };
-        if let Some(function) = self.windows.get(&variadic) {
-            let Some(arity) = self.window_arities.get(&variadic).copied() else {
+        if let Some((owner, function)) = self.lookup_builtin_window(&variadic) {
+            let Some(arity) = owner.window_arities.get(&variadic).copied() else {
                 debug!(name = %canon, arity = num_args, kind = "window", hit = "missing_arity", "registry lookup");
                 return Some(Arc::new(WindowAdapter::new(
                     WrongArgCountWindowFunction::new(&canon),
@@ -1583,7 +1722,7 @@ impl FunctionRegistry {
                 WrongArgCountWindowFunction::new(&canon),
             )));
         }
-        if self.windows.keys().any(|key| key.name == canon)
+        if self.has_builtin_window_name(&canon)
             || self.application_name_has_kind_precanonical(&canon, |kind| {
                 kind == ApplicationFunctionKind::Window
             })
@@ -1608,7 +1747,7 @@ impl FunctionRegistry {
     #[must_use]
     pub fn contains_scalar(&self, name: &str) -> bool {
         let canon = canonical_name(name);
-        self.scalars.keys().any(|k| k.name == canon)
+        self.has_builtin_scalar_name(&canon)
             || self.application_name_has_kind_precanonical(&canon, |kind| {
                 kind == ApplicationFunctionKind::Scalar
             })
@@ -1619,7 +1758,7 @@ impl FunctionRegistry {
     #[must_use]
     pub fn contains_aggregate(&self, name: &str) -> bool {
         let canon = canonical_name(name);
-        self.aggregates.keys().any(|k| k.name == canon)
+        self.has_builtin_aggregate_name(&canon)
             || self
                 .application_name_has_kind_precanonical(&canon, |kind| kind.is_aggregate_callable())
     }
@@ -1629,7 +1768,7 @@ impl FunctionRegistry {
     #[must_use]
     pub fn contains_window(&self, name: &str) -> bool {
         let canon = canonical_name(name);
-        self.windows.keys().any(|k| k.name == canon)
+        self.has_builtin_window_name(&canon)
             || self.application_name_has_kind_precanonical(&canon, |kind| {
                 kind == ApplicationFunctionKind::Window
             })
@@ -1651,9 +1790,10 @@ impl FunctionRegistry {
             name: canon.clone(),
             num_args,
         };
-        if self.scalars.contains_key(&exact) {
+        if let Some((owner, _)) = self.lookup_builtin_scalar(&exact) {
             return Some(
-                self.scalar_arities
+                owner
+                    .scalar_arities
                     .get(&exact)
                     .is_some_and(|arity| arity.accepts(num_args)),
             );
@@ -1663,15 +1803,16 @@ impl FunctionRegistry {
             name: canon.clone(),
             num_args: -1,
         };
-        if self.scalars.contains_key(&variadic) {
+        if let Some((owner, _)) = self.lookup_builtin_scalar(&variadic) {
             return Some(
-                self.scalar_arities
+                owner
+                    .scalar_arities
                     .get(&variadic)
                     .is_some_and(|arity| arity.accepts(num_args)),
             );
         }
 
-        (self.scalars.keys().any(|key| key.name == canon)
+        (self.has_builtin_scalar_name(&canon)
             || self.application_name_has_kind_precanonical(&canon, |kind| {
                 kind == ApplicationFunctionKind::Scalar
             }))
@@ -1705,13 +1846,14 @@ impl FunctionRegistry {
             name: canonical.to_owned(),
             num_args,
         };
-        if self.scalars.contains_key(&exact) {
-            let accepts = self
+        if let Some((owner, _)) = self.lookup_builtin_scalar(&exact) {
+            let accepts = owner
                 .scalar_arities
                 .get(&exact)
                 .is_some_and(|arity| arity.accepts(num_args));
             return Some(if accepts {
-                self.scalar_schema_safety
+                owner
+                    .scalar_schema_safety
                     .get(&exact)
                     .copied()
                     .unwrap_or(ScalarSchemaSafety::Never)
@@ -1724,15 +1866,16 @@ impl FunctionRegistry {
             name: canonical.to_owned(),
             num_args: -1,
         };
-        if self.scalars.contains_key(&variadic) {
-            let Some(arity) = self.scalar_arities.get(&variadic).copied() else {
+        if let Some((owner, _)) = self.lookup_builtin_scalar(&variadic) {
+            let Some(arity) = owner.scalar_arities.get(&variadic).copied() else {
                 return Some(ScalarSchemaSafety::Never);
             };
             if !arity.accepts(num_args) {
                 return None;
             }
             return Some(
-                self.scalar_schema_safety
+                owner
+                    .scalar_schema_safety
                     .get(&variadic)
                     .copied()
                     .unwrap_or(ScalarSchemaSafety::Never),
@@ -1781,8 +1924,8 @@ impl FunctionRegistry {
             name: canonical.to_owned(),
             num_args,
         };
-        if self.scalars.contains_key(&exact) {
-            if !self
+        if let Some((owner, _)) = self.lookup_builtin_scalar(&exact) {
+            if !owner
                 .scalar_arities
                 .get(&exact)
                 .is_some_and(|arity| arity.accepts(num_args))
@@ -1790,7 +1933,8 @@ impl FunctionRegistry {
                 return None;
             }
             return Some(
-                self.scalar_argument_collation
+                owner
+                    .scalar_argument_collation
                     .get(&exact)
                     .copied()
                     .unwrap_or(false),
@@ -1801,8 +1945,8 @@ impl FunctionRegistry {
             name: canonical.to_owned(),
             num_args: -1,
         };
-        if self.scalars.contains_key(&variadic) {
-            if !self
+        if let Some((owner, _)) = self.lookup_builtin_scalar(&variadic) {
+            if !owner
                 .scalar_arities
                 .get(&variadic)
                 .is_some_and(|arity| arity.accepts(num_args))
@@ -1810,7 +1954,8 @@ impl FunctionRegistry {
                 return None;
             }
             return Some(
-                self.scalar_argument_collation
+                owner
+                    .scalar_argument_collation
                     .get(&variadic)
                     .copied()
                     .unwrap_or(false),
@@ -1834,9 +1979,10 @@ impl FunctionRegistry {
             name: canon.clone(),
             num_args,
         };
-        if self.aggregates.contains_key(&exact) {
+        if let Some((owner, _)) = self.lookup_builtin_aggregate(&exact) {
             return Some(
-                self.aggregate_arities
+                owner
+                    .aggregate_arities
                     .get(&exact)
                     .is_some_and(|arity| arity.accepts(num_args)),
             );
@@ -1846,15 +1992,16 @@ impl FunctionRegistry {
             name: canon.clone(),
             num_args: -1,
         };
-        if self.aggregates.contains_key(&variadic) {
+        if let Some((owner, _)) = self.lookup_builtin_aggregate(&variadic) {
             return Some(
-                self.aggregate_arities
+                owner
+                    .aggregate_arities
                     .get(&variadic)
                     .is_some_and(|arity| arity.accepts(num_args)),
             );
         }
 
-        (self.aggregates.keys().any(|key| key.name == canon)
+        (self.has_builtin_aggregate_name(&canon)
             || self.application_name_has_kind_precanonical(&canon, |kind| {
                 kind.is_aggregate_callable()
             }))
@@ -1877,9 +2024,10 @@ impl FunctionRegistry {
             name: canon.clone(),
             num_args,
         };
-        if self.windows.contains_key(&exact) {
+        if let Some((owner, _)) = self.lookup_builtin_window(&exact) {
             return Some(
-                self.window_arities
+                owner
+                    .window_arities
                     .get(&exact)
                     .is_some_and(|arity| arity.accepts(num_args)),
             );
@@ -1889,15 +2037,16 @@ impl FunctionRegistry {
             name: canon.clone(),
             num_args: -1,
         };
-        if self.windows.contains_key(&variadic) {
+        if let Some((owner, _)) = self.lookup_builtin_window(&variadic) {
             return Some(
-                self.window_arities
+                owner
+                    .window_arities
                     .get(&variadic)
                     .is_some_and(|arity| arity.accepts(num_args)),
             );
         }
 
-        (self.windows.keys().any(|key| key.name == canon)
+        (self.has_builtin_window_name(&canon)
             || self.application_name_has_kind_precanonical(&canon, |kind| {
                 kind == ApplicationFunctionKind::Window
             }))
@@ -1909,21 +2058,8 @@ impl FunctionRegistry {
     /// Used by the codegen thread-local to recognize custom aggregate UDFs.
     #[must_use]
     pub fn aggregate_names_lowercase(&self) -> Vec<String> {
-        let mut names: Vec<String> = self
-            .aggregates
-            .keys()
-            .map(|k| k.name.to_ascii_lowercase())
-            .chain(
-                self.application_functions
-                    .iter()
-                    .filter(|(_, overloads)| {
-                        overloads
-                            .values()
-                            .any(|function| function.kind().is_aggregate_callable())
-                    })
-                    .map(|(name, _)| name.to_ascii_lowercase()),
-            )
-            .collect();
+        let mut names = Vec::new();
+        self.collect_aggregate_names_lowercase(&mut names);
         names.sort();
         names.dedup();
         names
@@ -3802,5 +3938,129 @@ mod tests {
             "authorizer must NOT be called during step/execution"
         );
         drop(calls_after);
+    }
+
+    #[test]
+    fn overlay_with_base_preserves_lookup_and_clone_semantics() {
+        struct ConstScalar {
+            name: &'static str,
+            arity: i32,
+            value: i64,
+        }
+
+        impl ScalarFunction for ConstScalar {
+            fn invoke(&self, _args: &[SqliteValue]) -> fsqlite_error::Result<SqliteValue> {
+                Ok(SqliteValue::Integer(self.value))
+            }
+
+            fn num_args(&self) -> i32 {
+                self.arity
+            }
+
+            fn name(&self) -> &str {
+                self.name
+            }
+        }
+
+        let mut base = FunctionRegistry::new();
+        register_builtins(&mut base);
+        register_window_builtins(&mut base);
+        base.register_scalar(ConstScalar {
+            name: "overlay_exact_test",
+            arity: 1,
+            value: 10,
+        });
+        let base = Arc::new(base);
+
+        let mut overlay = FunctionRegistry::with_base(Arc::clone(&base));
+        overlay.register_scalar(ConstScalar {
+            name: "overlay_local_only",
+            arity: 2,
+            value: 42,
+        });
+        // Registering a variadic in the overlay must NOT shadow an exact match
+        // in the base registry: SQLite precedence is exact before variadic.
+        overlay.register_scalar(ConstScalar {
+            name: "overlay_exact_test",
+            arity: -1,
+            value: 99,
+        });
+
+        assert!(!overlay.has_application_functions());
+        assert!(overlay.contains_scalar("abs"));
+        assert!(overlay.contains_scalar("overlay_local_only"));
+        assert!(overlay.contains_aggregate("count"));
+        assert!(overlay.contains_window("row_number"));
+        assert!(
+            overlay
+                .aggregate_names_lowercase()
+                .contains(&"sum".to_owned())
+        );
+
+        // Base built-in lookup works with metadata preserved.
+        let abs = overlay.resolve_scalar("abs", 1).expect("abs(1) in base");
+        assert_eq!(
+            abs.function
+                .invoke(&[SqliteValue::Integer(-7)])
+                .expect("abs(-7)"),
+            SqliteValue::Integer(7)
+        );
+        assert_eq!(overlay.scalar_accepts_arg_count("abs", 1), Some(true));
+        assert_eq!(overlay.scalar_accepts_arg_count("abs", 2), Some(false));
+        assert!(overlay.scalar_is_deterministic("abs", 1) == Some(true));
+
+        // Base exact wins over overlay variadic for arity 1; overlay variadic handles arity 3.
+        let exact = overlay
+            .find_scalar("overlay_exact_test", 1)
+            .expect("exact arity 1");
+        assert_eq!(
+            exact.invoke(&[SqliteValue::Integer(0)]).unwrap(),
+            SqliteValue::Integer(10)
+        );
+        let variadic = overlay
+            .find_scalar("overlay_exact_test", 3)
+            .expect("variadic arity 3");
+        assert_eq!(
+            variadic
+                .invoke(&[
+                    SqliteValue::Integer(0),
+                    SqliteValue::Integer(0),
+                    SqliteValue::Integer(0),
+                ])
+                .unwrap(),
+            SqliteValue::Integer(99)
+        );
+
+        // Cloning an overlay retains the shared base Arc and allows application overrides.
+        let overlay_arc = Arc::new(overlay);
+        let mut cloned = FunctionRegistry::clone_from_arc(&overlay_arc);
+        assert!(cloned.base.as_ref().is_some_and(|b| Arc::ptr_eq(b, &base)));
+        cloned.register_application_scalar_captured(
+            "overlay_exact_test",
+            FunctionArity::exact(1),
+            true,
+            false,
+            ConstScalar {
+                name: "overlay_exact_test",
+                arity: 1,
+                value: 777,
+            },
+        );
+        assert!(cloned.has_application_functions());
+        let app = cloned
+            .find_scalar("overlay_exact_test", 1)
+            .expect("app override");
+        assert_eq!(
+            app.invoke(&[SqliteValue::Integer(0)]).unwrap(),
+            SqliteValue::Integer(777)
+        );
+        // Original overlay unaffected.
+        let orig = overlay_arc
+            .find_scalar("overlay_exact_test", 1)
+            .expect("original unaffected");
+        assert_eq!(
+            orig.invoke(&[SqliteValue::Integer(0)]).unwrap(),
+            SqliteValue::Integer(10)
+        );
     }
 }

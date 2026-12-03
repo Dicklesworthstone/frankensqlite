@@ -6061,8 +6061,8 @@ impl PagerBackend {
             }
             #[cfg(all(feature = "native", target_os = "linux"))]
             Self::IoUring(p) => {
-                let vfs = IoUringVfs::new();
-                install_wal_backend_with_vfs(p, vfs, cx, &wal_path).await
+                let vfs = p.vfs_handle();
+                install_wal_backend_with_vfs(p, vfs.as_ref().clone(), cx, &wal_path).await
             }
             #[cfg(all(feature = "native", unix))]
             Self::Unix(p) => {
@@ -6103,10 +6103,10 @@ impl PagerBackend {
             }
             #[cfg(all(feature = "native", target_os = "linux"))]
             Self::IoUring(p) => {
-                let vfs = IoUringVfs::new();
+                let vfs = p.vfs_handle();
                 install_existing_wal_backend_with_vfs(
                     p,
-                    vfs,
+                    vfs.as_ref().clone(),
                     cx,
                     &wal_path,
                     allow_readonly,
@@ -6479,7 +6479,8 @@ where
         #[cfg(all(feature = "native", any(unix, windows)))]
         pager.namespace_binding(),
     )
-    .with_page_cipher(pager.page_cipher_slot());
+    .with_page_cipher(pager.page_cipher_slot())
+    .with_db_file_identity(pager.main_db_file_id());
     #[cfg(all(feature = "native", unix))]
     let adapter = {
         let mut adapter = adapter;
@@ -6585,30 +6586,137 @@ async fn wal_sidecar_treated_as_empty<F: VfsFile>(cx: &Cx, file: &F) -> Result<b
     Ok(true)
 }
 
-async fn open_valid_wal_for_install<V: Vfs>(
+#[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+async fn probe_live_shm_verified_wal_prefix<V>(
+    pager: &Arc<SimplePager<V>>,
+    cx: &Cx,
+    file: &V::File,
+    wal_header: &fsqlite_wal::WalHeader,
+    file_size: u64,
+) -> Option<(usize, fsqlite_wal::WalFrameHeader)>
+where
+    V: Vfs + Send + Sync + 'static,
+    V::File: Send + Sync + 'static,
+{
+    // Only trust a shared `-shm` index when another live connection is
+    // actively attached to the database file (matching stock SQLite's
+    // first-attacher recovery rule: a lone/first opener always runs full
+    // checksum verification from frame 0).
+    if !matches!(pager.main_file_attached_elsewhere(cx).await, Ok(true)) {
+        return None;
+    }
+    let source = pager.wal_index_shm_source().ok()?;
+    let region = source.map_region(cx, 0, false).await.ok()?;
+    let shm_hdr = fsqlite_wal::wal_index::read_shared_wal_index_header(&region)
+        .ok()
+        .flatten()?;
+    if shm_hdr.is_init != 1
+        || shm_hdr.mx_frame == 0
+        || shm_hdr.n_page == 0
+        || shm_hdr.page_size().ok() != Some(wal_header.page_size)
+        || shm_hdr.big_end_cksum != u8::from(wal_header.big_endian_checksum())
+        || shm_hdr.a_salt != [wal_header.salts.salt1, wal_header.salts.salt2]
+    {
+        return None;
+    }
+    let prefix_len = usize::try_from(shm_hdr.mx_frame).ok()?;
+    let frame_size =
+        fsqlite_wal::WAL_FRAME_HEADER_SIZE + usize::try_from(wal_header.page_size).ok()?;
+    let required_bytes = u64::try_from(fsqlite_wal::WAL_HEADER_SIZE)
+        .ok()?
+        .checked_add(u64::try_from(prefix_len).ok()?.checked_mul(u64::try_from(frame_size).ok()?)?)?;
+    if file_size < required_bytes {
+        return None;
+    }
+    let terminal_offset = u64::try_from(fsqlite_wal::WAL_HEADER_SIZE)
+        .ok()?
+        .checked_add(
+            u64::try_from(prefix_len - 1)
+                .ok()?
+                .checked_mul(u64::try_from(frame_size).ok()?)?,
+        )?;
+    let mut term_buf = [0_u8; fsqlite_wal::WAL_FRAME_HEADER_SIZE];
+    let bytes_read = file.read_fully(cx, &mut term_buf, terminal_offset).await.ok()?;
+    if bytes_read < fsqlite_wal::WAL_FRAME_HEADER_SIZE {
+        return None;
+    }
+    let terminal = fsqlite_wal::WalFrameHeader::from_bytes(&term_buf).ok()?;
+    if terminal.page_number == 0
+        || terminal.db_size != shm_hdr.n_page
+        || terminal.salts != wal_header.salts
+        || terminal.checksum.s1 != shm_hdr.a_frame_cksum[0]
+        || terminal.checksum.s2 != shm_hdr.a_frame_cksum[1]
+    {
+        return None;
+    }
+    Some((prefix_len, terminal))
+}
+
+#[cfg(not(all(not(target_arch = "wasm32"), feature = "native")))]
+async fn probe_live_shm_verified_wal_prefix<V>(
+    _pager: &Arc<SimplePager<V>>,
+    _cx: &Cx,
+    _file: &V::File,
+    _wal_header: &fsqlite_wal::WalHeader,
+    _file_size: u64,
+) -> Option<(usize, fsqlite_wal::WalFrameHeader)>
+where
+    V: Vfs + Send + Sync + 'static,
+    V::File: Send + Sync + 'static,
+{
+    None
+}
+
+async fn open_valid_wal_for_install<V>(
+    pager: &Arc<SimplePager<V>>,
     vfs: &V,
     cx: &Cx,
     wal_path: &Path,
-) -> Result<Option<WalFile<V::File>>> {
+    allow_live_shm_prefix: bool,
+) -> Result<Option<WalFile<V::File>>>
+where
+    V: Vfs + Send + Sync + 'static,
+    V::File: Send + Sync + 'static,
+{
     if vfs.access(cx, wal_path, AccessFlags::EXISTS)? {
         let open_flags = VfsOpenFlags::READWRITE | VfsOpenFlags::WAL;
         let (mut file, _) = vfs.open(cx, Some(wal_path), open_flags)?;
-        if file.file_size(cx)? >= u64::try_from(fsqlite_wal::WAL_HEADER_SIZE).unwrap_or(32) {
-            if wal_sidecar_treated_as_empty(cx, &file).await? {
-                // GH #292: stock SQLite (`walIndexRecover`) treats a WAL whose
-                // header fails magic/page-size/checksum validation as EMPTY —
-                // e.g. a torn or garbage sidecar left by a killed process —
-                // and proceeds against the main database. This observation
-                // does not authorize replacement: the initializer repeats it
-                // under whole-image maintenance before creating a generation.
-                tracing::warn!(
-                    wal_path = %wal_path.display(),
-                    "WAL header failed validation; treating WAL as empty per stock SQLite semantics (GH #292)"
-                );
-                let _ = file.close(cx);
-            } else {
-                return WalFile::open(cx, file).await.map(Some);
+        let file_size = file.file_size(cx)?;
+        if file_size >= u64::try_from(fsqlite_wal::WAL_HEADER_SIZE).unwrap_or(32) {
+            if let Some(header_and_checksum) = WalFile::try_read_valid_header(cx, &file).await? {
+                let verified_prefix = if allow_live_shm_prefix && !vfs.is_memory() {
+                    probe_live_shm_verified_wal_prefix(
+                        pager,
+                        cx,
+                        &file,
+                        &header_and_checksum.0,
+                        file_size,
+                    )
+                    .await
+                } else {
+                    None
+                };
+                return WalFile::open_or_empty_with_verified_prefix(
+                    cx,
+                    file,
+                    header_and_checksum,
+                    file_size,
+                    verified_prefix,
+                )
+                .await
+                .map(Some);
             }
+            // GH #292: stock SQLite (`walIndexRecover`) treats a WAL whose
+            // header fails magic/page-size/checksum validation as EMPTY —
+            // e.g. a torn or garbage sidecar left by a killed process —
+            // and proceeds against the main database. This observation
+            // does not authorize replacement: the initializer repeats it
+            // under whole-image maintenance before creating a generation.
+            tracing::warn!(
+                wal_path = %wal_path.display(),
+                "WAL header failed validation; treating WAL as empty per stock SQLite semantics (GH #292)"
+            );
+            let _ = file.close(cx);
         } else {
             let _ = file.close(cx);
         }
@@ -6714,7 +6822,7 @@ where
     if !bound_to(wal) {
         return true;
     }
-    let Ok(Some(rescan)) = open_valid_wal_for_install(vfs, cx, wal_path).await else {
+    let Ok(Some(rescan)) = open_valid_wal_for_install(pager, vfs, cx, wal_path, false).await else {
         return false;
     };
     let (bound, stop) = (bound_to(&rescan), rescan.last_scan_stop());
@@ -6857,7 +6965,11 @@ where
     V: Vfs + Send + Sync + 'static,
     V::File: Send + Sync + 'static,
 {
-    if let Some(wal) = open_valid_wal_for_install(&vfs, cx, wal_path).await? {
+    let opened_wal = match pager.take_bootstrap_wal_probe(wal_path) {
+        Some(wal) => Some(wal),
+        None => open_valid_wal_for_install(pager, &vfs, cx, wal_path, true).await?,
+    };
+    if let Some(wal) = opened_wal {
         if wal_needs_live_fec_repair(&wal, &vfs, pager, wal_path)
             && !wal_scan_stop_is_live_writers_tail(pager, &vfs, cx, wal_path, &wal).await
         {
@@ -6891,7 +7003,7 @@ where
     let wal = pager
         .with_wal_initialization(cx, &mut state, |cx, (vfs, path, page_size, pager)| {
             Box::pin(async move {
-                if let Some(mut wal) = open_valid_wal_for_install(vfs, cx, path).await? {
+                if let Some(mut wal) = open_valid_wal_for_install(pager, vfs, cx, path, false).await? {
                     if let Err(error) =
                         repair_opened_wal_under_maintenance_fence(pager, vfs, cx, path, &mut wal)
                             .await
@@ -7169,7 +7281,9 @@ where
         let repaired_wal = pager
             .with_wal_initialization(cx, &mut state, |cx, (vfs, path, pager)| {
                 Box::pin(async move {
-                    let Some(mut wal) = open_valid_wal_for_install(vfs, cx, path).await? else {
+                    let Some(mut wal) =
+                        open_valid_wal_for_install(pager, vfs, cx, path, false).await?
+                    else {
                         return Ok(None);
                     };
                     if let Err(error) =
@@ -7300,9 +7414,12 @@ fn shared_builtin_function_registry() -> &'static Arc<FunctionRegistry> {
 fn default_function_registry(
     collation_registry: &Arc<Mutex<CollationRegistry>>,
 ) -> Arc<FunctionRegistry> {
-    let mut registry = FunctionRegistry::clone_from_arc(shared_builtin_function_registry());
+    let mut registry =
+        FunctionRegistry::with_base(Arc::clone(shared_builtin_function_registry()));
     // This entry captures the connection-local collation registry, so it
-    // cannot live in the process-global immutable base registry.
+    // cannot live in the process-global immutable base registry. Layering
+    // over the shared base avoids deep-cloning ~200+ built-in entries on
+    // every `Connection::open`.
     fsqlite_ext_icu::register_icu_load_collation(&mut registry, Arc::clone(collation_registry));
     Arc::new(registry)
 }
@@ -19211,7 +19328,7 @@ impl Connection {
         };
         let file_identity = pager.file_identity(&bootstrap_cx).await?;
         let shared_mvcc_state =
-            shared_mvcc_state_for_path(&path, file_identity, Arc::clone(env.runtime()))?;
+            shared_mvcc_state_for_canonical_path(&path, file_identity, Arc::clone(env.runtime()))?;
         let initial_visible_commit_seq = pager.published_snapshot().visible_commit_seq;
         shared_mvcc_state.align_commit_clock_floor(initial_visible_commit_seq);
         let (runtime_region, root_cx) = shared_mvcc_state.register_connection()?;
@@ -19586,11 +19703,16 @@ impl Connection {
             // Bind/recover native WAL state while the exact bootstrap Open
             // lease is still available, before schema loading begins a read.
             #[cfg(all(feature = "native", unix))]
-            if !conn.pager.is_memory() {
+            let refreshed_at_open = if !conn.pager.is_memory() {
                 conn.pager.refresh_published_snapshot(&op_cx).await?;
-            }
+                true
+            } else {
+                false
+            };
+            #[cfg(not(all(feature = "native", unix)))]
+            let refreshed_at_open = false;
             // Explicitly load schema only — never hydrate row data.
-            conn.reload_memdb_from_pager_with_mode(&op_cx, false)
+            conn.reload_memdb_from_pager_at_open(&op_cx, false, refreshed_at_open)
                 .await?;
             conn.bootstrap_cache_size_from_storage()?;
             conn.align_commit_clock_floor(*conn.memdb_visible_commit_seq.borrow());
@@ -19940,7 +20062,7 @@ impl Connection {
             pager.file_identity(&bootstrap_cx).await?
         };
         let shared_mvcc_state =
-            shared_mvcc_state_for_path(&path, file_identity, Arc::clone(env.runtime()))?;
+            shared_mvcc_state_for_canonical_path(&path, file_identity, Arc::clone(env.runtime()))?;
         let initial_visible_commit_seq = pager.published_snapshot().visible_commit_seq;
         shared_mvcc_state.align_commit_clock_floor(initial_visible_commit_seq);
         let (runtime_region, root_cx) = shared_mvcc_state.register_connection()?;
@@ -20364,9 +20486,14 @@ impl Connection {
             conn.apply_current_journal_mode_to_pager().await?;
             conn.apply_current_synchronous_to_pager()?;
             #[cfg(all(feature = "native", unix))]
-            if !conn.pager.is_memory() {
+            let refreshed_at_open = if !conn.pager.is_memory() {
                 conn.pager.refresh_published_snapshot(&op_cx).await?;
-            }
+                true
+            } else {
+                false
+            };
+            #[cfg(not(all(feature = "native", unix)))]
+            let refreshed_at_open = false;
             // bd-ot56g: the fresh `-shm`'s recovery ran above under the claim.
             // A claim that cannot be downgraded would keep every other opener
             // out until this connection closes, so it fails the open instead.
@@ -20380,7 +20507,9 @@ impl Connection {
             // read transaction on the benchmark-critical setup path. Imported
             // memory images pass `storage_was_empty = false` and still hydrate.
             if !pager_is_memory || !storage_was_empty {
-                conn.reload_memdb_from_pager(&op_cx).await?;
+                let hydrate_rows = conn.should_eagerly_hydrate_memdb_rows();
+                conn.reload_memdb_from_pager_at_open(&op_cx, hydrate_rows, refreshed_at_open)
+                    .await?;
             }
             conn.bootstrap_cache_size_from_storage()?;
             conn.align_commit_clock_floor(*conn.memdb_visible_commit_seq.borrow());
@@ -130034,11 +130163,41 @@ impl Connection {
         hydrate_rows && self.retained_autocommit_txn.borrow().is_none()
     }
 
+    async fn reload_memdb_from_pager_at_open(
+        &self,
+        cx: &Cx,
+        hydrate_rows: bool,
+        refreshed_at_open: bool,
+    ) -> Result<Option<DatabaseHeader>> {
+        if hot_path_profile_enabled() {
+            FSQLITE_MEMDB_PAGER_RELOADS.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        // When open bootstrap just ran `pager.refresh_published_snapshot` for
+        // a WAL database, skip the redundant `bind_pager_publication` refresh
+        // immediately before `begin_reload_txn_repairing_empty_page_one` (which
+        // acquires its own transactionally consistent read snapshot).
+        let skip_prebind =
+            refreshed_at_open && !self.pager.is_memory() && self.pager.journal_mode() == JournalMode::Wal;
+        self.reload_memdb_from_pager_with_mode_impl(cx, hydrate_rows, skip_prebind)
+            .await
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn reload_memdb_from_pager_with_mode(
         &self,
         cx: &Cx,
         hydrate_rows: bool,
+    ) -> Result<Option<DatabaseHeader>> {
+        self.reload_memdb_from_pager_with_mode_impl(cx, hydrate_rows, false)
+            .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn reload_memdb_from_pager_with_mode_impl(
+        &self,
+        cx: &Cx,
+        hydrate_rows: bool,
+        skip_prebind: bool,
     ) -> Result<Option<DatabaseHeader>> {
         let hydrate_rows = self.pager_reload_may_hydrate_rows(hydrate_rows);
         let _record_profile_scope = enter_record_profile_scope(RecordProfileScope::CoreConnection);
@@ -130053,7 +130212,11 @@ impl Connection {
         // than the live WAL is stale by definition, so the reload proceeds
         // on the transaction's observed sequence with a receipt instead of
         // erroring.
-        let bound_publication = self.bind_pager_publication(cx, "memdb_reload").await?;
+        let bound_publication = if skip_prebind {
+            None
+        } else {
+            Some(self.bind_pager_publication(cx, "memdb_reload").await?)
+        };
 
         // Open a read transaction to see the committed state.
         let mut txn = self.begin_reload_txn_repairing_empty_page_one(cx).await?;
@@ -130063,7 +130226,9 @@ impl Connection {
                 "pager reload transaction did not expose its bound visibility sequence".to_owned(),
             ));
         };
-        if txn_visible_commit_seq < bound_publication.snapshot.visible_commit_seq {
+        if let Some(bound_publication) = bound_publication
+            && txn_visible_commit_seq < bound_publication.snapshot.visible_commit_seq
+        {
             tracing::warn!(
                 target: "fsqlite.snapshot_publication",
                 bound_seq = bound_publication.snapshot.visible_commit_seq.get(),
@@ -154996,6 +155161,7 @@ fn lock_registry_for_publication(
     guard
 }
 
+#[cfg(test)]
 fn mvcc_state_path_key(path: &str) -> String {
     if path == ":memory:" {
         return path.to_owned();
@@ -155024,21 +155190,21 @@ fn shared_mvcc_coordination_for_file(
     coordination
 }
 
-fn shared_mvcc_state_for_path(
-    path: &str,
+fn shared_mvcc_state_for_canonical_path(
+    canonical_path: &str,
     file_identity: Option<FileIdentity>,
     runtime: Arc<RuntimeContext>,
 ) -> Result<Arc<SharedMvccState>> {
-    if path == ":memory:" {
+    if canonical_path == ":memory:" {
         let coordination = Arc::new(SharedMvccCoordinationState::new());
         return Ok(Arc::new(SharedMvccState::new(
-            SharedMvccKey::new(path.to_owned(), None, &runtime),
+            SharedMvccKey::new(canonical_path.to_owned(), None, &runtime),
             runtime,
             coordination,
         )?));
     }
 
-    let path_key = mvcc_state_path_key(path);
+    let path_key = canonical_path.to_owned();
     let coordination = shared_mvcc_coordination_for_file(&path_key, file_identity);
     let key = SharedMvccKey::new(path_key, file_identity, &runtime);
     let state_map = SHARED_MVCC_STATE_BY_PATH.get_or_init(|| Mutex::new(HashMap::new()));
@@ -155051,6 +155217,20 @@ fn shared_mvcc_state_for_path(
     let state = Arc::new(SharedMvccState::new(key.clone(), runtime, coordination)?);
     map.insert(key, Arc::downgrade(&state));
     Ok(state)
+}
+
+#[cfg(test)]
+fn shared_mvcc_state_for_path(
+    path: &str,
+    file_identity: Option<FileIdentity>,
+    runtime: Arc<RuntimeContext>,
+) -> Result<Arc<SharedMvccState>> {
+    if path == ":memory:" {
+        return shared_mvcc_state_for_canonical_path(path, file_identity, runtime);
+    }
+
+    let path_key = mvcc_state_path_key(path);
+    shared_mvcc_state_for_canonical_path(&path_key, file_identity, runtime)
 }
 
 /// Recursively walk an expression tree and eagerly evaluate subquery

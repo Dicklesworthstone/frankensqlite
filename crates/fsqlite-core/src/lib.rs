@@ -170,9 +170,13 @@ pub const fn conservative_bg_cpu_max(p: usize) -> usize {
 }
 
 /// Return `std::thread::available_parallelism()` with a safe floor of 1.
+///
+/// Cached process-wide: on Linux `available_parallelism()` reads
+/// `/proc/self/cgroup` and walks cgroup `cpu.max` files on every call.
 #[must_use]
 pub fn available_parallelism_or_one() -> usize {
-    std::thread::available_parallelism().map_or(1, NonZeroUsize::get)
+    static CACHED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| std::thread::available_parallelism().map_or(1, NonZeroUsize::get))
 }
 
 /// Chunking plan for SIMD-friendly wide-word loops.

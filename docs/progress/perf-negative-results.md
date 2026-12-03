@@ -38317,3 +38317,66 @@ bead) — likely the interior descent must propagate the UpperBound bias, or the
 - Commit: eccd22c89 (comprehensive_bench, docs, gate retirement) and e4ee78b1a (bd-bk16d, mt-mvcc-bench scratch directories), on main and master 2026-11-29.
 - Retry condition: none for the old stock discipline. v7 comprehensive-bench concurrent rows (any report before this
   commit) compared fsqlite with a handicapped stock arm and are not comparable with v8 rows.
+
+
+## 2026-12-03 - WIN (bd-36jpj): fresh-connection cross-process 4x100 autocommit writers cut user instructions 4.23x (-76.4%), CPU cycles 2.81x (-64.4%), WAL pread64 bytes 79.0%, and tmpfs wall time 1.75x (693 -> 397 ms median) with a live stock-fresh elapsed bound
+
+- Target: `cross_process_fresh_connection_writers_honor_busy_timeout` (`crates/fsqlite-e2e/tests/multiprocess_autocommit_busy_timeout_e2e.rs`),
+  where 4 writer processes each open a fresh connection, set `PRAGMA busy_timeout=5000`, insert 1 row, and close (400 opens +
+  autocommit inserts total). The bead reported 14.3-17.2 s in tmpfs (on debug/older tree) and no elapsed assertion bounding the
+  shape against stock SQLite.
+- Baseline attribution on `hz2` (`4a0770674`, dev `opt-level=1`, `TMPDIR=/dev/shm`, isolated `fsqlite-fresh` 4x100):
+  - `perf record`: `sqlite_wal_checksum` 34.99% CPU (branching on endianness per 8-byte word and calling `read_at` via per-call
+    64 KiB `Vec` allocation), `FunctionRegistry::clone` + `ShardedPageCache` 128-shard construction, `io_uring_setup` (902
+    syscalls / run for 400 opens), `/proc/locks` heap allocations per classic-lock probe, repeated `canonicalize()` (`readlink`
+    8,396 calls), repeated `<db>.fsqlite-migration-state` open+read+JSON parse (402 opens), and redundant full-WAL frame
+    header + payload rescans on every fresh open (`358.45 MB` `pread64`, 5,139 x 61,800 B scans).
+- Touched (13 files, stacked in three profiled cohorts and rebased onto `4a2919b92`):
+  - Cohort 1: `crates/fsqlite-wal/src/checksum.rs` (hoisted endianness loop + direct 8-byte word decode),
+    `crates/fsqlite-wal/src/wal.rs` (thread-local 64 KiB `WalFrameReader` scratch buffer),
+    `crates/fsqlite-vfs/src/uring.rs` (lazy `OnceLock<IoUringBackend>` + `is_disabled_fast()`),
+    `crates/fsqlite-vfs/src/unix.rs` (stack-buffered 16 KiB zero-alloc `/proc/locks` scan),
+    `crates/fsqlite-vfs/src/namespace.rs` (probe `Existing` before `CreatedNow`; skip redundant `sync_data()` on unchanged
+    identity record), `crates/fsqlite-pager/src/page_cache.rs` (scale overflow `shard_count` for small DBs: <=64 -> 16, <=256
+    -> 32, else 128; `FLAT_SLOTS_MIN_CAPACITY = 512` unchanged), `crates/fsqlite-func/src/lib.rs` (read-only `Arc<Self>` base
+    overlay `with_base` instead of cloning 10 `HashMap`s per open), `crates/fsqlite-core/src/lib.rs` (`OnceLock` for
+    `available_parallelism_or_one()`), `crates/fsqlite-core/src/migration.rs` (fail-closed unix stat-stamp cache for
+    `<db>.fsqlite-migration-state`).
+  - Cohort 2: `crates/fsqlite-pager/src/pager.rs` (in-memory `read_frame_header` in `wal_contains_valid_database_page1`,
+    `bootstrap_wal_probe` handoff, `main_db_file_id`, `defer_wal_freelist` avoiding redundant 2nd main-file shared lock on WAL
+    opens, `*_canonical` path helpers eliminating duplicate `canonicalize()` walks), `crates/fsqlite-core/src/wal_adapter.rs`
+    (`with_db_file_identity` avoiding redundant `mp.db` fd), `crates/fsqlite-core/src/connection.rs` (`shared_mvcc_state_for_canonical_path`,
+    skip redundant `bind_pager_publication` after `refresh_published_snapshot`, single WAL header probe).
+  - Cohort 3: `crates/fsqlite-wal/src/wal.rs` + `crates/fsqlite-core/src/connection.rs` (`WalFile::try_read_valid_header` with
+    `bd-m4vw5` shared WAL header lock and 2-attempt torn-read retry + `open_with_verified_prefix` /
+    `open_or_empty_with_verified_prefix` + bounded fail-closed process-local `WAL_VERIFIED_PREFIX_HEADER_CACHE` max 16 entries
+    x 8,192 frames keyed by `(FileIdentity, WalGenerationIdentity, page_size)` and anchored by byte-for-byte on-disk header
+    equality at `cached_len - 1`; recovery/repair callers pass `allow_verified_prefix_cache = false` and still run full rolling
+    checksums from frame 0).
+  - Keeper: `crates/fsqlite-e2e/tests/multiprocess_autocommit_busy_timeout_e2e.rs` adds same-shape `stock-fresh` child arm
+    (fresh `rusqlite` 3.54.1 connection per INSERT) and asserts `frank.elapsed <= stock.elapsed * 3 + Duration::from_secs(1)`.
+- Evidence (`hz2`, dev `opt-level=1` test binary, live bundled `rusqlite` 3.54.1 in the same test invocation):
+  - Isolated `perf stat` on `fsqlite-fresh` 4x100 (`TMPDIR=/dev/shm`):
+    - `stock-fresh`: `447.4M` cycles | `345.9M` Ir | `168.5 ms` task-clock | `26,858` syscalls.
+    - Baseline (`4a0770674`): `10,484.3M` cycles | `9,373.5M` Ir | `3,732.8 ms` task-clock.
+    - Cohort 1: `4,412.9M` cycles | `3,004.0M` Ir | `1,578.3 ms` task-clock.
+    - Cohort 2: `3,947.6M` cycles | `2,294.5M` Ir | `1,405.2 ms` task-clock | `115,838` syscalls | `358.45 MB` `pread64`
+      (`5,139` x 61,800 B scans).
+    - Cohort 3: `3,729.1M` cycles (-64.4%, `2.81x` vs baseline) | `2,214.8M` Ir (-76.4%, `4.23x` vs baseline; `6.40x` vs
+      `stock-fresh`, down from `27.10x`) | `1,282.6 ms` task-clock (-65.6%, `2.91x`) | `75.41 MB` `pread64` (-79.0%; 61,800 B
+      scans `5,139 -> 764`, -85.1%) | `io_uring_setup` `902 -> 13` | `readlink` `8,396 -> 3,342` | `-migration-state` `openat`
+      `402 -> 6`.
+  - 5 interleaved rounds (`TMPDIR=/dev/shm`, loadavg ~8.3): baseline `734, 673, 696, 685, 693 ms` (median `693 ms`) -> Cohort 1
+    median `441 ms` -> Cohort 2 median `433 ms` -> Cohort 3 `400, 417, 397, 378, 390 ms` (median `397 ms`, `1.75x` wall speedup;
+    `stock-fresh` median `44 ms`).
+  - 10 consecutive Cohort 3 rounds (`TMPDIR=/dev/shm`): 10/10 PASS (`369, 363, 379, 397, 396, 436, 385, 415, 619, 503 ms`,
+    median `396.5 ms` vs `stock-fresh` median `47.5 ms`, bar `~1,142 ms`; 400/400 committed, 0 errors, both integrity checks ok).
+  - 3 Cohort 3 rounds on ext4 (`TMPDIR=/data/tmp`): 3/3 PASS (`484, 404, 819 ms`, median `484 ms` vs `stock-fresh` `812, 740,
+    838 ms`, median `812 ms`). Note: not an apples-to-apples fsync comparison because fsqlite WAL defaults to
+    `synchronous=NORMAL` (~65 `fdatasync`s) whereas stock SQLite defaults to `synchronous=FULL` (809 `fdatasync`s).
+- Remaining gap vs `stock-fresh` (`2,214.8M` vs `345.9M` Ir = `6.40x`; `397 ms` vs `44 ms` tmpfs wall): per-open `MemDatabase`
+  bootstrap + pager/connection teardown + WAL/SHM advisory lock handoff on every fresh process open. Note: this is a dev
+  `opt-level=1` test-binary measurement and was not run through the release-perf `judge v2b` scorecard matrix; single-writer
+  steady-state rows are unaffected (only open/WAL-header/checksum paths touched, and checksum speedup strictly helps WAL scans).
+- Retry / follow-up condition: to push `fsqlite-fresh` closer to `stock-fresh` (1-2x Ir in tmpfs), avoid hydrating full
+  `MemDatabase` / pager state on single-statement opens or pool WAL-index reads across opens via mmap `-shm` directly.

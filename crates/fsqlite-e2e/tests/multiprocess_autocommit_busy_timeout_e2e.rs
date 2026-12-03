@@ -767,6 +767,24 @@ fn mp_busy_writer_child() {
                 }
             }
         }
+        // Same CLI shape as `fsqlite-fresh`: open a fresh connection, set
+        // busy_timeout, insert one row, and close per iteration (bd-36jpj).
+        "stock-fresh" => {
+            std::fs::write(ready_path(&dir, worker), b"").expect("ready");
+            assert!(wait_for(&dir.join("go"), Duration::from_secs(120)), "no go");
+            for seq in 0..rows {
+                let outcome = (|| -> rusqlite::Result<()> {
+                    let conn = rusqlite::Connection::open(&db)?;
+                    conn.busy_timeout(Duration::from_millis(busy_timeout_ms))?;
+                    conn.execute(&insert_sql(worker, seq), [])?;
+                    conn.close().map_err(|(_, err)| err)
+                })();
+                match outcome {
+                    Ok(()) => committed += 1,
+                    Err(error) => errors.push(error.to_string()),
+                }
+            }
+        }
         "fsqlite" | "fsqlite-query" => {
             let via_query = backend == "fsqlite-query";
             let (committed, errors) = (&mut committed, &mut errors);
@@ -942,19 +960,27 @@ fn cross_process_autocommit_writers_honor_busy_timeout() {
     }
 }
 
-/// The shape behind the bead's 150/400: one connection per INSERT, as when
-/// each statement is a separate `fsqlite` CLI invocation. Opening a
-/// connection costs more than stock's, so this checks only that every
-/// INSERT commits, not the wall time.
+/// The shape behind `bd-36jpj`: one fresh connection per INSERT across 4
+/// processes x 100 rows, as when each statement is a separate `fsqlite` CLI
+/// invocation. Compares directly against the same-shape `stock-fresh` oracle
+/// (fresh `rusqlite` connection per INSERT) with the same `stock * 3 + 1 s`
+/// elapsed bar used by `cross_process_autocommit_writers_honor_busy_timeout`.
 #[test]
 fn cross_process_fresh_connection_writers_honor_busy_timeout() {
     if std::env::var_os(CHILD_ENV).is_some() {
         return;
     }
     let _one_at_a_time = one_parent_test_at_a_time();
-    stock_oracle("stock", 4, 100);
+    let stock = stock_oracle("stock-fresh", 4, 100);
     let frank = run_shape("fsqlite-fresh", 4, 100, 5000);
     assert_all_committed("4x100 fsqlite-fresh", &frank, 400);
+    let limit = stock.elapsed * 3 + Duration::from_secs(1);
+    assert!(
+        frank.elapsed <= limit,
+        "4x100: fsqlite-fresh took {:?}, more than 3x stock-fresh's {:?} (+1s)",
+        frank.elapsed,
+        stock.elapsed
+    );
 }
 
 /// The error text of a COMMIT refused with BusySnapshot (517) after which the

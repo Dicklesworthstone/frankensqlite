@@ -226,6 +226,102 @@ pub fn read_migration_marker(db_path: &str) -> Option<MigrationMarker> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// Stat stamp proving an on-disk migration marker file has not been replaced
+/// or rewritten since this process last verified it carries
+/// `last_upgrade_version >= CURRENT_MIGRATION_VERSION`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MigrationMarkerStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    modified_secs: u64,
+    modified_nanos: u32,
+}
+
+fn migration_marker_stamp(path: &Path) -> Option<MigrationMarkerStamp> {
+    let meta = host_fs::metadata(path).ok()?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())?;
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt as _;
+        (meta.dev(), meta.ino())
+    };
+    Some(MigrationMarkerStamp {
+        #[cfg(unix)]
+        dev,
+        #[cfg(unix)]
+        ino,
+        len: meta.len(),
+        modified_secs: modified.as_secs(),
+        modified_nanos: modified.subsec_nanos(),
+    })
+}
+
+fn migration_marker_cache() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, MigrationMarkerStamp>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, MigrationMarkerStamp>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn record_verified_migration_marker(marker_path: PathBuf) {
+    if let Some(stamp) = migration_marker_stamp(&marker_path) {
+        let mut guard = migration_marker_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Bound process-wide cache size to prevent unbounded growth in long-running
+        // processes that open many distinct temporary databases.
+        if guard.len() >= 1024 && !guard.contains_key(&marker_path) {
+            guard.clear();
+        }
+        guard.insert(marker_path, stamp);
+    }
+}
+
+/// Fast-path check for `run_first_open_migration`: avoids opening, reading,
+/// and JSON-parsing `<db>.fsqlite-migration-state` on repeated opens of an
+/// already-verified marker while remaining fail-closed if the marker is
+/// deleted, replaced, or modified on disk.
+fn is_migrated_to_current_version(db_path: &str) -> bool {
+    let marker_path = migration_marker_path(db_path);
+    let Some(stamp) = migration_marker_stamp(&marker_path) else {
+        return false;
+    };
+    {
+        let guard = migration_marker_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.get(&marker_path).copied() == Some(stamp) {
+            return true;
+        }
+    }
+    let Some(bytes) = host_fs::read(&marker_path).ok() else {
+        return false;
+    };
+    let Ok(marker) = serde_json::from_slice::<MigrationMarker>(&bytes) else {
+        return false;
+    };
+    if marker.last_upgrade_version >= CURRENT_MIGRATION_VERSION {
+        // Re-stat after reading to avoid caching a stamp that raced a write.
+        if migration_marker_stamp(&marker_path) == Some(stamp) {
+            let mut guard = migration_marker_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.len() >= 1024 && !guard.contains_key(&marker_path) {
+                guard.clear();
+            }
+            guard.insert(marker_path, stamp);
+        }
+        return true;
+    }
+    false
+}
+
 pub use fsqlite_pager::{HOLE_MARKER_SUFFIX, hole_marker_path};
 
 /// bd-ioq6x: whether `db_path` carries a hole marker (see "Hole marker"
@@ -361,9 +457,7 @@ pub(crate) async fn run_first_open_migration(
     }
     // Already migrated to (or beyond) the current version — the common path,
     // checked before any I/O-heavy integrity walk.
-    if let Some(marker) = read_migration_marker(&db_path)
-        && marker.last_upgrade_version >= CURRENT_MIGRATION_VERSION
-    {
+    if is_migrated_to_current_version(&db_path) {
         return MigrationOutcome::AlreadyMigrated;
     }
 
@@ -383,6 +477,7 @@ pub(crate) async fn run_first_open_migration(
                 err,
             );
         }
+        record_verified_migration_marker(migration_marker_path(&db_path));
         return MigrationOutcome::MarkedAtBirth;
     }
 
@@ -450,6 +545,7 @@ pub(crate) async fn run_first_open_migration(
                     err,
                 );
             }
+            record_verified_migration_marker(migration_marker_path(&db_path));
             if repairs_applied.is_empty() {
                 MigrationOutcome::CleanNoRepair
             } else {

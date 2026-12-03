@@ -1638,14 +1638,24 @@ fn open_secure_lock_file(database_path: &Path, path: &Path) -> Result<File> {
             return open_existing_transition_lock_file(database_path, path);
         }
     }
-    let (file, provenance) = match configured_open_options(true).open(path) {
-        Ok(file) => (file, SidecarProvenance::CreatedNow),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (
-            configured_open_options(false)
-                .open(path)
-                .map_err(|_| cannot_open(path))?,
-            SidecarProvenance::Existing { database_path },
-        ),
+    // Try opening an existing sidecar first: steady-state opens hit an already
+    // provisioned namespace, avoiding a failing O_CREAT|O_EXCL syscall per
+    // sidecar on every connection open while preserving exact CreatedNow vs
+    // Existing provenance.
+    let (file, provenance) = match configured_open_options(false).open(path) {
+        Ok(file) => (file, SidecarProvenance::Existing { database_path }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match configured_open_options(true).open(path) {
+                Ok(file) => (file, SidecarProvenance::CreatedNow),
+                Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => (
+                    configured_open_options(false)
+                        .open(path)
+                        .map_err(|_| cannot_open(path))?,
+                    SidecarProvenance::Existing { database_path },
+                ),
+                Err(_) => return Err(cannot_open(path)),
+            }
+        }
         Err(_) => return Err(cannot_open(path)),
     };
     #[cfg(unix)]
@@ -2726,7 +2736,6 @@ fn write_identity_record(
         if state.current_identity != identity {
             return Err(cannot_open(database_path));
         }
-        file.sync_data()?;
         return Ok(());
     }
 
@@ -2748,7 +2757,6 @@ fn replace_quiescent_identity_record(
     if existing_len >= RECORD_BYTES as u64 {
         match read_namespace_record_state(file, database_path, false) {
             Ok(state) if state.current_identity == identity => {
-                file.sync_data()?;
                 return Ok(());
             }
             Ok(_) => {}

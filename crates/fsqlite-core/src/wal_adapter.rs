@@ -4629,6 +4629,17 @@ where
         self
     }
 
+    /// Seed the main database file's creation-stable identity (header bytes
+    /// `76..92`, bd-85x9y / GH#364) already read by `SimplePager::open`,
+    /// avoiding a redundant main-DB open and 4 KiB read during WAL attach.
+    #[must_use]
+    pub fn with_db_file_identity(mut self, identity: Option<[u8; 16]>) -> Self {
+        if let Some(id) = identity {
+            self.db_file_identity = Some(id);
+        }
+        self
+    }
+
     /// Attach the inner adapter to an initialized index on the exact main file.
     ///
     /// The caller owns the external WRITE interval and its reconciliation;

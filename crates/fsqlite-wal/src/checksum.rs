@@ -170,11 +170,20 @@ impl WalChecksumTransform {
         let mut c1 = 0_u32;
         let mut c2 = 0_u32;
         let (chunks, _rest) = data.as_chunks::<8>();
-        for chunk in chunks {
-            let x0 = decode_u32_words(&chunk[..4], big_endian_checksum_words);
-            let x1 = decode_u32_words(&chunk[4..], big_endian_checksum_words);
-            c1 = c1.wrapping_add(x0).wrapping_add(c2);
-            c2 = c2.wrapping_add(x1).wrapping_add(c1);
+        if big_endian_checksum_words {
+            for &[b0, b1, b2, b3, b4, b5, b6, b7] in chunks {
+                let x0 = u32::from_be_bytes([b0, b1, b2, b3]);
+                let x1 = u32::from_be_bytes([b4, b5, b6, b7]);
+                c1 = c1.wrapping_add(x0).wrapping_add(c2);
+                c2 = c2.wrapping_add(x1).wrapping_add(c1);
+            }
+        } else {
+            for &[b0, b1, b2, b3, b4, b5, b6, b7] in chunks {
+                let x0 = u32::from_le_bytes([b0, b1, b2, b3]);
+                let x1 = u32::from_le_bytes([b4, b5, b6, b7]);
+                c1 = c1.wrapping_add(x0).wrapping_add(c2);
+                c2 = c2.wrapping_add(x1).wrapping_add(c1);
+            }
         }
 
         Ok(Self {
@@ -1556,12 +1565,22 @@ pub fn sqlite_wal_checksum(
     let mut s2 = seed_s2;
 
     let (chunks, _rest) = data.as_chunks::<8>();
-    for chunk in chunks {
-        let x0 = decode_u32_words(&chunk[..4], big_endian_checksum_words);
-        let x1 = decode_u32_words(&chunk[4..], big_endian_checksum_words);
+    if big_endian_checksum_words {
+        for &[b0, b1, b2, b3, b4, b5, b6, b7] in chunks {
+            let x0 = u32::from_be_bytes([b0, b1, b2, b3]);
+            let x1 = u32::from_be_bytes([b4, b5, b6, b7]);
 
-        s1 = s1.wrapping_add(x0).wrapping_add(s2);
-        s2 = s2.wrapping_add(x1).wrapping_add(s1);
+            s1 = s1.wrapping_add(x0).wrapping_add(s2);
+            s2 = s2.wrapping_add(x1).wrapping_add(s1);
+        }
+    } else {
+        for &[b0, b1, b2, b3, b4, b5, b6, b7] in chunks {
+            let x0 = u32::from_le_bytes([b0, b1, b2, b3]);
+            let x1 = u32::from_le_bytes([b4, b5, b6, b7]);
+
+            s1 = s1.wrapping_add(x0).wrapping_add(s2);
+            s2 = s2.wrapping_add(x1).wrapping_add(s1);
+        }
     }
 
     Ok(SqliteWalChecksum { s1, s2 })
@@ -1716,16 +1735,6 @@ fn ensure_valid_wal_page_size(page_size: usize, label: &str) -> Result<()> {
         });
     }
     Ok(())
-}
-
-#[inline]
-fn decode_u32_words(bytes: &[u8], big_endian_checksum_words: bool) -> u32 {
-    let raw = bytes[..4].try_into().unwrap();
-    if big_endian_checksum_words {
-        u32::from_be_bytes(raw)
-    } else {
-        u32::from_le_bytes(raw)
-    }
 }
 
 #[inline]

@@ -525,11 +525,31 @@ impl Drop for RequestCancellationGuard {
     }
 }
 
-struct IoUringRuntime {
-    #[cfg(feature = "linux-asupersync-uring")]
+#[cfg(feature = "linux-asupersync-uring")]
+struct IoUringBackend {
     ring: Option<Mutex<IoUring>>,
-    #[cfg(feature = "linux-asupersync-uring")]
     wakeup: Option<EventFd>,
+    /// io-wq worker limits registered on `ring`; `None` when uncapped or unavailable.
+    iowq_max_workers: Option<[u32; 2]>,
+    initial_status: String,
+}
+
+struct IoUringRuntime {
+    /// Lazily initialized kernel `IoUring` + `EventFd` (bd-36jpj).
+    ///
+    /// Short-lived connections (and connections whose reads hit tmpfs/page cache
+    /// via `read_hot_inline` and whose writes stay on the inline WAL path) never
+    /// submit an SQE. Initializing the kernel ring lazily avoids `io_uring_setup`
+    /// + `io_uring_register` + `eventfd2` + `mmap`/`munmap` TLB shootdowns per
+    /// connection while keeping explicit status probes and first ring submissions
+    /// identical to eager init.
+    #[cfg(feature = "linux-asupersync-uring")]
+    backend: OnceLock<IoUringBackend>,
+    /// io-wq worker limits captured at construction time so lazy ring init honors
+    /// the limits active when `IoUringVfs::new()` was called.
+    requested_iowq_max_workers: Option<[u32; 2]>,
+    #[cfg(all(test, feature = "linux-asupersync-uring"))]
+    forced_init_failure: bool,
     #[cfg(feature = "linux-asupersync-uring")]
     queue: Mutex<DriverQueue>,
     #[cfg(feature = "linux-asupersync-uring")]
@@ -567,9 +587,6 @@ struct IoUringRuntime {
     /// whether this runtime's next read breaches it.
     #[cfg(test)]
     latency_policy_suspended: AtomicBool,
-    /// io-wq worker limits registered on `ring`; `None` when uncapped.
-    iowq_max_workers: Option<[u32; 2]>,
-    initial_status: String,
     disabled: AtomicBool,
     disable_reason: OnceLock<&'static str>,
 }
@@ -591,7 +608,9 @@ pub struct IoUringRuntimeStatus {
 impl fmt::Debug for IoUringRuntime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         #[cfg(feature = "linux-asupersync-uring")]
-        let backend_available = self.ring.is_some();
+        let backend = self.backend();
+        #[cfg(feature = "linux-asupersync-uring")]
+        let backend_available = backend.ring.is_some();
 
         f.debug_struct("IoUringRuntime")
             .field("backend", &Self::backend_name())
@@ -599,7 +618,7 @@ impl fmt::Debug for IoUringRuntime {
             .field("disabled", &self.disabled.load(Ordering::Relaxed))
             .field("status", &self.status())
             .field("disable_reason", &self.disable_reason())
-            .field("iowq_max_workers", &self.iowq_max_workers)
+            .field("iowq_max_workers", &backend.iowq_max_workers)
             .finish_non_exhaustive()
     }
 }
@@ -617,6 +636,49 @@ impl IoUringRuntime {
         {
             #[cfg(test)]
             let forced_failure = FORCE_ASUPERSYNC_INIT_FAIL.load(Ordering::Acquire);
+            #[cfg(not(test))]
+            let forced_failure = false;
+
+            let disable_reason = OnceLock::new();
+            if forced_failure {
+                let _ = disable_reason.set(IO_URING_ASUPERSYNC_INIT_FAILED_MSG);
+            }
+            Self {
+                backend: OnceLock::new(),
+                requested_iowq_max_workers: iowq_max_workers,
+                #[cfg(test)]
+                forced_init_failure: forced_failure,
+                queue: Mutex::new(DriverQueue::default()),
+                driver_starts: AtomicU64::new(0),
+                submitted_requests: AtomicU64::new(0),
+                submitted_cancellations: AtomicU64::new(0),
+                #[cfg(test)]
+                first_cancel_queued_at: OnceLock::new(),
+                #[cfg(test)]
+                first_cancel_submitted_at: OnceLock::new(),
+                largest_submission_batch: AtomicU64::new(0),
+                read_buffers: Mutex::new(Vec::new()),
+                #[cfg(test)]
+                driver_wait: IO_URING_DRIVER_WAIT,
+                #[cfg(test)]
+                read_deadline: IO_URING_READ_DEADLINE,
+                #[cfg(test)]
+                hold_cqes: AtomicU8::new(0),
+                #[cfg(test)]
+                held_cqes: Mutex::new(Vec::new()),
+                #[cfg(test)]
+                latency_policy_suspended: AtomicBool::new(false),
+                disabled: AtomicBool::new(forced_failure),
+                disable_reason,
+            }
+        }
+    }
+
+    #[cfg(feature = "linux-asupersync-uring")]
+    fn backend(&self) -> &IoUringBackend {
+        self.backend.get_or_init(|| {
+            #[cfg(test)]
+            let forced_failure = self.forced_init_failure;
             #[cfg(not(test))]
             let forced_failure = false;
 
@@ -641,7 +703,7 @@ impl IoUringRuntime {
                 })
             };
             let ring_result = ring_result.and_then(|ring| {
-                if let Some(limits) = iowq_max_workers {
+                if let Some(limits) = self.requested_iowq_max_workers {
                     let mut max = limits;
                     ring.submitter()
                         .register_iowq_max_workers(&mut max)
@@ -672,40 +734,14 @@ impl IoUringRuntime {
                 ),
             };
             // Limits are reported only where a ring registered them.
-            let iowq_max_workers = iowq_max_workers.filter(|_| ring.is_some());
-            let disable_reason = OnceLock::new();
-            if forced_failure {
-                let _ = disable_reason.set(IO_URING_ASUPERSYNC_INIT_FAILED_MSG);
-            }
-            Self {
+            let iowq_max_workers = self.requested_iowq_max_workers.filter(|_| ring.is_some());
+            IoUringBackend {
                 ring,
                 wakeup,
-                queue: Mutex::new(DriverQueue::default()),
-                driver_starts: AtomicU64::new(0),
-                submitted_requests: AtomicU64::new(0),
-                submitted_cancellations: AtomicU64::new(0),
-                #[cfg(test)]
-                first_cancel_queued_at: OnceLock::new(),
-                #[cfg(test)]
-                first_cancel_submitted_at: OnceLock::new(),
-                largest_submission_batch: AtomicU64::new(0),
-                read_buffers: Mutex::new(Vec::new()),
-                #[cfg(test)]
-                driver_wait: IO_URING_DRIVER_WAIT,
-                #[cfg(test)]
-                read_deadline: IO_URING_READ_DEADLINE,
-                #[cfg(test)]
-                hold_cqes: AtomicU8::new(0),
-                #[cfg(test)]
-                held_cqes: Mutex::new(Vec::new()),
-                #[cfg(test)]
-                latency_policy_suspended: AtomicBool::new(false),
                 iowq_max_workers,
                 initial_status,
-                disabled: AtomicBool::new(forced_failure),
-                disable_reason,
             }
-        }
+        })
     }
 
     const fn backend_name() -> &'static str {
@@ -739,31 +775,42 @@ impl IoUringRuntime {
     fn status(&self) -> String {
         match self.disable_reason() {
             Some(reason) => format!("disabled:{}:{reason}", Self::backend_name()),
-            None => self.initial_status.clone(),
+            None => self.backend().initial_status.clone(),
         }
     }
 
     fn snapshot(&self) -> IoUringRuntimeStatus {
+        let backend = self.backend();
+        let disabled = self.disabled.load(Ordering::Acquire);
+        let disable_reason = self.disable_reason();
+        let status = match disable_reason {
+            Some(reason) => format!("disabled:{}:{reason}", Self::backend_name()),
+            None => backend.initial_status.clone(),
+        };
         IoUringRuntimeStatus {
             backend: Self::backend_name(),
-            available: self.is_available(),
-            disabled: self.disabled.load(Ordering::Acquire),
-            initial_status: self.initial_status.clone(),
-            status: self.status(),
-            disable_reason: self.disable_reason(),
-            iowq_max_workers: self.iowq_max_workers,
+            available: backend.ring.is_some() && !disabled,
+            disabled,
+            initial_status: backend.initial_status.clone(),
+            status,
+            disable_reason,
+            iowq_max_workers: backend.iowq_max_workers,
         }
+    }
+
+    fn is_disabled_fast(&self) -> bool {
+        self.disabled.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
     fn is_disabled(&self) -> bool {
-        self.disabled.load(Ordering::Acquire)
+        self.is_disabled_fast()
     }
 
     fn is_available(&self) -> bool {
         #[cfg(feature = "linux-asupersync-uring")]
         {
-            self.ring.is_some() && !self.disabled.load(Ordering::Acquire)
+            !self.disabled.load(Ordering::Acquire) && self.backend().ring.is_some()
         }
     }
 
@@ -943,7 +990,11 @@ impl IoUringRuntime {
 
     #[cfg(feature = "linux-asupersync-uring")]
     fn wake_driver(&self) {
-        let Some(wakeup) = &self.wakeup else {
+        let Some(wakeup) = self
+            .backend
+            .get()
+            .and_then(|backend| backend.wakeup.as_ref())
+        else {
             return;
         };
         loop {
@@ -963,6 +1014,7 @@ impl IoUringRuntime {
     #[cfg(feature = "linux-asupersync-uring")]
     fn wait_for_driver_work(&self, ring: &IoUring) -> io::Result<()> {
         let wakeup = self
+            .backend()
             .wakeup
             .as_ref()
             .expect("available ring has a wakeup fd");
@@ -1021,7 +1073,7 @@ impl IoUringRuntime {
 
     #[cfg(feature = "linux-asupersync-uring")]
     fn drive_to_quiescence(self: Arc<Self>) {
-        let Some(ring_mutex) = &self.ring else {
+        let Some(ring_mutex) = &self.backend().ring else {
             self.fail_driver(
                 None,
                 &mut HashMap::new(),
@@ -1466,7 +1518,7 @@ impl IoUringRuntime {
 }
 
 /// Linux VFS that prefers `io_uring` for the data path.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct IoUringVfs {
     unix: UnixVfs,
     runtime: Arc<IoUringRuntime>,
@@ -1919,10 +1971,13 @@ impl IoUringFile {
             checkpoint_or_abort(cx)?;
             return Ok(0);
         }
-        // bd-w4pr1.13.18: each Unix fallback below starts with
-        // `UnixFile::read`'s own full checkpoint, so this function takes its
-        // checkpoint only on the path that stays here.
-        if !self.runtime.is_available() {
+        // bd-w4pr1.13.18 / bd-36jpj: check fast disabled flag and attached
+        // native_cx before touching the lazy kernel ring, so sync callers and
+        // hot-cache / tmpfs reads never pay `io_uring_setup` + `munmap` TLB
+        // shootdowns. Each Unix fallback starts with `UnixFile::read`'s own
+        // full checkpoint, so this function takes its checkpoint only on the
+        // path that stays here.
+        if self.runtime.is_disabled_fast() {
             record_io_uring_read_unix_fallback();
             return self.inner.read(cx, buf, offset).await;
         }
@@ -1971,6 +2026,10 @@ impl IoUringFile {
             // since; only a cancellation published meanwhile can be new.
             checkpoint_or_abort_if_cancel_published(cx)?;
             return Ok(total);
+        }
+        if !self.runtime.is_available() {
+            record_io_uring_read_unix_fallback();
+            return self.inner.read(cx, buf, offset).await;
         }
 
         let start = Instant::now();
@@ -3178,7 +3237,7 @@ mod tests {
         let request = runtime.queue.lock().unwrap().pending.pop_front().unwrap();
         let mut inflight = HashMap::from([(id, request)]);
         let (rescue_result, rescue_completions) = {
-            let mut ring = runtime.ring.as_ref().unwrap().lock().unwrap();
+            let mut ring = runtime.backend().ring.as_ref().unwrap().lock().unwrap();
             // A real pending kernel operation without a userspace buffer makes
             // the old-cleanup negative safe: rescue it before any assertion.
             let entry = opcode::PollAdd::new(
@@ -4539,6 +4598,7 @@ mod tests {
             .collect();
         let tid = current_tid();
         let mut ring = runtime
+            .backend()
             .ring
             .as_ref()
             .expect("ring")
