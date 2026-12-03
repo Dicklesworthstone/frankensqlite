@@ -158917,6 +158917,27 @@ fn relax_bound_outer_expr_for_column(
     if !expr_is_pure_bound_outer_const_expr(expr) {
         return None;
     }
+    // Unary `+` is transparent to collation in SQLite (sqlite3ExprCollSeq
+    // walks through TK_UPLUS), so `+u.nc` and `+(+u.nc)` still compare under
+    // u.nc's collation, although they have no affinity. A literal has no
+    // collation: fold such an operand only where the bare bound value's
+    // collation rule picks the same sequence (R8).
+    let mut unwrapped = expr;
+    while let Expr::UnaryOp {
+        op: UnaryOp::Plus,
+        expr: inner,
+        ..
+    } = unwrapped
+    {
+        unwrapped = inner;
+    }
+    if let Expr::BoundOuterValue { collation, .. } = unwrapped
+        && let Some(name) = collation.as_name()
+        && !column_on_left
+        && !name.eq_ignore_ascii_case(col.collation.as_deref().unwrap_or("BINARY"))
+    {
+        return None;
+    }
     // Computed unary/binary arithmetic and concatenation expressions carry no
     // column affinity (`ExprAffinity::None`) and no implicit collation in
     // SQLite — identical to a plain literal. Fold to a non-NULL, finite
