@@ -129118,6 +129118,33 @@ impl Connection {
                             directive_temp_btrees = select_program_temp_btrees(select, &program);
                             true
                         }
+                        (Ok(program), _) => {
+                            // bd-4hs1g: codegen may upgrade a directive to a better
+                            // (e.g. covering partial) index on the same table; report
+                            // the seek the emitted program actually performs instead
+                            // of falling through to generic `SCAN INDEX`.
+                            if let Some(seek) = crate::explain::program_outer_index_seek_facts(
+                                &program,
+                                &directive.table_name,
+                            ) && let Some(detail) = index_seek_eqp_detail(
+                                select,
+                                &seek,
+                                crate::explain::program_index_seek_key_width(
+                                    &program,
+                                    &seek.index_name,
+                                ),
+                                &self.schema.borrow(),
+                            ) {
+                                let mut rows = vec![emit_row(detail)];
+                                push_temp_btree_eqp_rows(
+                                    &mut rows,
+                                    select_program_temp_btrees(select, &program),
+                                    &mut emit_row,
+                                );
+                                return rows;
+                            }
+                            false
+                        }
                         _ => false,
                     }
                 }

@@ -2063,7 +2063,9 @@ fn best_access_path_internal(
             adaptive_hint_applied = true;
         }
 
-        if cost < best.estimated_cost {
+        if cost < best.estimated_cost
+            || (cost == best.estimated_cost && est_rows < best.estimated_rows)
+        {
             best = AccessPath {
                 table: table.name.clone(),
                 kind,

@@ -38435,3 +38435,63 @@ bead) — likely the interior descent must propagate the UpperBound bias, or the
   formatting overhead (~20M Ir across 20,001 rows vs stock's tight C loop); DESC adds ~6.5M Ir over ASC (`59.4M` vs `52.9M`)
   because `Prev` does slightly more cursor work than `Next`.
 
+
+## 2026-12-03 - WIN (bd-4hs1g): use covering partial indexes when WHERE implies predicate (-38.3% to -97.9% Ir vs parent; up to 97.8x -> 2.08x stock 3.54.1; controls <= +0.07%)
+
+- Target: queries whose `WHERE` implies a partial index's predicate (e.g. `CREATE INDEX p_a ON p(a) WHERE c = 3`, queried with
+  `WHERE a = 13 AND c = 3`, `WHERE a IN (...) AND c = 3 [ORDER BY a DESC]`, `WHERE a BETWEEN 10 AND 200 AND c = 3`,
+  `WHERE c = 3`, compound `p_ab(a, b) WHERE c = 3 AND d = 'ok'`, or covering aggregates `count(*), sum(a), sum(c)`), including
+  when the predicate column `c` (or `d`) itself is projected. On parent `bc8164ba3`, codegen rejected partial indexes in direct
+  lookup/IN/range/ORDER BY/covering-full-scan/aggregate paths and lacked constant-pinned column synthesis for `col = <literal>`,
+  forcing a table cursor `OpenRead` + `IdxRowid` + `SeekRowid` (or falling back to full table scans on IN/range/full-partial
+  shapes).
+- Root causes fixed:
+  - `crates/fsqlite-vdbe/src/codegen.rs`:
+    - Added `query_conjunct_matches_partial_predicate_conjunct` (exact structural match plus collation-sound commuted `Eq`
+      restricted to `plain Column == pure literal`, avoiding unsound two-column collation flips like `b = a` vs `a = b`),
+      `index_supports_direct_lookup_for_conjuncts` / `_for_where`, and `where_conjunct_is_discharged_by_partial_index`.
+    - Added `partial_index_constant_pinned_columns` and boxed `CoveringOutputSource::PartialConstant { literal: Box<Expr>, affinity: char }`
+      matching SQLite 3.54.1's constant-propagation soundness invariant (non-IPK, non-virtual-generated, `affinity` in
+      `'B'|'C'|'D'|'E'` — never untyped/BLOB `'A'` — and `BINARY` collation — never `NOCASE`/`RTRIM`/custom), with exact
+      affinity coercion (`partial_literal_matches_exact_affinity` + `emit_partial_pinned_constant`).
+    - Enabled implied partial indexes across equality seeks (also omitting unreachable `full_scan_fallback` table `OpenRead`
+      when `exact_seek == true`), IN/OR-chain seeks (preferring indexes covering the full `WHERE` so `p_ab` beats `p_a`),
+      range scans, `ORDER BY` scans, covering full partial scans, and covering aggregates, discharging implied predicate
+      conjuncts from residual filters and supporting `covering_expr_projection`.
+  - `crates/fsqlite-planner/src/lib.rs`: equal-cost tie-break preferring lower `estimated_rows` so multi-column partial
+    `p_ab(a=? AND b=?)` cleanly beats single-column `p_a(a=?)`.
+  - `crates/fsqlite-core/src/connection.rs`: added `program_outer_index_seek_facts` + `index_seek_eqp_detail` fallback in the
+    `IndexEquality | IndexRange` EQP verification arm so upgraded covering partial indexes render
+    `SEARCH p USING COVERING INDEX p_ab (...)` rather than `SCAN INDEX ...`.
+  - Keeper: `crates/fsqlite-core/tests/bd_4hs1g_partial_index_covering_oracle.rs` (live bundled `rusqlite` 3.54.1 oracle:
+    31 covering positive shapes + 18 negative shapes x `:memory:` & file-backed + parameterized covering shape; asserts exact
+    `EXPLAIN QUERY PLAN`, exact `EXPLAIN` table-cursor `OpenRead` count, and row/`typeof()` equality).
+- Evidence (`perf stat -e instructions:u` on local host against live `/tmp/stock354/sqlite3` 3.54.1 sha256 `e82be4ba9f1c98b4`;
+  both `fsqlite` CLI binaries built on `ovh-a` with `rustc 1.100.0-nightly`, `--profile release-perf`,
+  `CARGO_PROFILE_RELEASE_PERF_LTO=false`, `CARGO_PROFILE_RELEASE_PERF_CODEGEN_UNITS=16` — Parent `bc8164ba3`
+  `j-30097323753227221` sha256 `0095d1c47f0009bc` vs Fix `61c657a7a` `j-30097323753227219` sha256 `84a0e4aa08097744`;
+  50,000-row WAL DB `/dev/shm/bd_4hs1g_bench.db` with 200 B `pad`, 3 interleaved reps median each, 14/14 exact stdout hash
+  equality with stock 3.54.1):
+  - `eq_partial_cov_a_x5`: Stock `2,513,302` | Parent `10,398,581` (`4.14x`) | Fix `5,319,621` (`2.12x`) | **-48.84%**
+  - `eq_partial_cov_a_c_x5`: Stock `2,817,608` | Parent `10,933,456` (`3.88x`) | Fix `5,727,109` (`2.03x`) | **-47.62%**
+  - `eq_partial_cov_expr_x5`: Stock `4,206,659` | Parent `12,110,922` (`2.88x`) | Fix `6,840,153` (`1.63x`) | **-43.52%**
+  - `in_partial_cov_a_c`: Stock `3,916,829` | Parent `186,982,811` (`47.74x`) | Fix `7,009,402` (`1.79x`) | **-96.25%**
+  - `in_partial_cov_desc`: Stock `3,919,448` | Parent `189,901,375` (`48.45x`) | Fix `7,668,237` (`1.96x`) | **-95.96%**
+  - `compound_partial_cov_ab_x5`: Stock `3,675,707` | Parent `12,675,133` (`3.45x`) | Fix `7,822,299` (`2.13x`) | **-38.29%**
+  - `range_partial_cov_between`: Stock `10,451,199` | Parent `120,612,718` (`11.54x`) | Fix `15,486,911` (`1.48x`) | **-87.16%**
+  - `full_partial_scan_cov`: Stock `23,518,357` | Parent `102,708,529` (`4.37x`) | Fix `30,608,391` (`1.30x`) | **-70.20%**
+  - `agg_eq_partial_cov_x5`: Stock `2,069,505` | Parent `10,793,071` (`5.22x`) | Fix `5,666,869` (`2.74x`) | **-47.50%**
+  - `agg_in_partial_cov`: Stock `1,886,755` | Parent `184,525,452` (`97.80x`) | Fix `3,923,350` (`2.08x`) | **-97.87%**
+  - `ctrl_non_covering_pad_x5`: Stock `3,784,141` | Parent `12,066,039` (`3.19x`) | Fix `11,666,364` (`3.08x`) | `-3.31%`
+  - `ctrl_negative_c_eq_4`: Stock `20,007,107` | Parent `77,352,053` (`3.87x`) | Fix `77,402,497` (`3.87x`) | `+0.07%`
+  - `ctrl_full_table_agg`: Stock `26,229,015` | Parent `82,737,350` (`3.15x`) | Fix `82,735,006` (`3.15x`) | `-0.00%`
+  - `ctrl_id_range_agg`: Stock `24,471,886` | Parent `87,730,924` (`3.58x`) | Fix `87,747,490` (`3.59x`) | `+0.02%`
+- Verification receipts:
+  - Parent-RED on `85bfeb79f` (`vmi1152480` `j-30097323753227182`): 0/3 passed (62 covering EQP/table-open failures + 1 negative IN scan fallback).
+  - Post-rebase keepers GREEN on `61c657a7a` (`vmi1153651` `j-30097323753227220`): `bd_4hs1g_partial_index_covering_oracle` 3/3 (0.37s), `bd_kr65j_indexed_by_desc_covering_oracle` 2/2 (0.18s).
+  - Planted-mutant RED (`index_supports_direct_lookup_for_*` ignoring partial predicates + `partial_index_constant_pinned_columns` skipping affinity/collation guards; `vmi1153651` `j-30097323753227214`): 2/3 passed, `partial_index_negative_shapes_keep_table_read_like_stock` FAILED with 39 failures (EQP, table-open, and row divergences on unimplied predicates, `NOCASE`, and `BLOB` affinity).
+  - Regression suites: `fsqlite-planner --lib` (457/457) + `golden_decision_contract_snapshots` (1/1) + `golden_query_plan_snapshots` (1/1) (`vmi1149989` `j-30097323753227195`); `bd_partial_expr_index_correctness_oracle_probe` (8/8) + `indexed_by_partial_predicate_gh173_oracle` (1/1) + `golden_bytecode_snapshots` (10/10) (`vmi1153651` `j-30097323753227206`); `bd_45puh_upsert_partial_unique_oracle` (2/2) + `bd_indexed_by_oracle_probe` (4/4) + `bd_q6sdy_partial_index_rowid_alias_oracle` (5/5) + `gh497_in_list_text_index_seek` (5/5) + `indexed_by_partial_predicate_wlo29_oracle` (11/11) (`vmi1153651` `j-30097323753227209`).
+  - Clippy `-D warnings` (`ovh-a` `j-30097323753227217`, 0 warnings), `rustfmt --edition 2024 --check` clean, `ubs` 0 Critical.
+- Remaining gap vs stock (`1.30x-2.74x` Ir on covering partial scans): CLI startup + schema parse overhead dominates small 5x point batches, and B-tree index scan + CLI formatting overhead accounts for the ~30-48% gap on 3.8k-10k row scans.
+
+

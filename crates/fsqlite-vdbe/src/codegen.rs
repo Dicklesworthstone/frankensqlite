@@ -2914,6 +2914,7 @@ fn directive_index_contract_bypass_reason(
     }
     if directive.covering
         && resolve_covering_output_sources(columns, table, table_alias, idx_schema).is_none()
+        && !columns_covered_by_index_expr(columns, table, table_alias, idx_schema)
     {
         return Some("covering_contract_mismatch");
     }
@@ -3852,8 +3853,8 @@ pub fn codegen_select(
     {
         None
     } else {
-        extract_column_range_target(where_clause.as_deref(), table, table_alias).and_then(
-            |(col_name, range)| {
+        extract_column_range_target(where_clause.as_deref(), table, table_alias)
+            .and_then(|(col_name, range)| {
                 // All-index search: a composite `(col, …)` index declared before `idx_col` shadows it
                 // in `index_for_column`, and filtering that result with `?` would decline even though a
                 // usable single-column index exists — full-scanning `WHERE col <range>` (non-aggregate
@@ -3887,8 +3888,50 @@ pub fn codegen_select(
                     return None;
                 }
                 Some((col_name, idx, range))
-            },
-        )
+            })
+            .or_else(|| {
+                // bd-4hs1g: a single-column ascending partial index whose
+                // predicate is implied by WHERE discharges its predicate
+                // conjuncts, leaving a pure range on its key column.
+                table.indexes.iter().find_map(|idx| {
+                    if idx.where_clause.is_none()
+                        || idx.key_term_count() != 1
+                        || idx.key_term_descending(0)
+                    {
+                        return None;
+                    }
+                    let (col_name, range) = extract_column_range_target_for_index(
+                        where_clause.as_deref(),
+                        table,
+                        table_alias,
+                        idx,
+                    )?;
+                    if !idx
+                        .columns
+                        .first()
+                        .is_some_and(|c| c.eq_ignore_ascii_case(&col_name))
+                    {
+                        return None;
+                    }
+                    if !stmt.order_by.is_empty()
+                        && !range_order_by_is_deterministic(
+                            &col_name,
+                            &stmt.order_by,
+                            table,
+                            table_alias,
+                            idx.is_unique,
+                            false,
+                        )
+                    {
+                        return None;
+                    }
+                    if !index_range_fast_path_is_safe(table, table_alias, schema, &col_name, &range)
+                    {
+                        return None;
+                    }
+                    Some((col_name, idx, range))
+                })
+            })
     };
     // Check for a simple indexed equality probe (only for non-aggregate queries).
     // We probe with [bound_value, i64::MIN] so SeekGE anchors on the first
@@ -4674,7 +4717,8 @@ pub fn codegen_select(
             d.table_name.eq_ignore_ascii_case(&table.name)
                 && matches!(d.access_kind, PlannerSelectAccessKind::FullTableScan)
         })
-        && resolve_covering_output_sources(columns, table, table_alias, idx_schema).is_some()
+        && (resolve_covering_output_sources(columns, table, table_alias, idx_schema).is_some()
+            || columns_covered_by_index_expr(columns, table, table_alias, idx_schema))
     {
         return codegen_select_index_range_scan(
             b,
@@ -6835,8 +6879,9 @@ fn codegen_select_index_equality_scan(
         None
     };
     // bd-y8zgm: a residual that reads only the rowid and the index's key
-    // columns is evaluated from the index entry, so with a covered projection
-    // the fast path never looks the row up.
+    // columns (or columns constant-pinned by its partial predicate, bd-4hs1g)
+    // is evaluated from the index entry, so with a covered projection the fast
+    // path never looks the row up.
     let residual_reads_index_only = residual_filter
         && wr_pk_indices.is_none()
         && where_clause.is_some_and(|where_expr| {
@@ -6848,7 +6893,11 @@ fn codegen_select_index_equality_scan(
         } else {
             resolve_covering_output_sources(columns, table, table_alias, idx_schema)
         };
-    let needs_table_lookup = covering_output.is_none();
+    let covering_expr_projection = covering_output.is_none()
+        && wr_pk_indices.is_none()
+        && (!residual_filter || residual_reads_index_only)
+        && columns_covered_by_index_expr(columns, table, table_alias, idx_schema);
+    let needs_table_lookup = covering_output.is_none() && !covering_expr_projection;
     let fast_path_done_label = if needs_table_lookup {
         done_label
     } else {
@@ -7086,6 +7135,51 @@ fn codegen_select_index_equality_scan(
         );
     }
 
+    // bd-4hs1g: when every WHERE conjunct is already enforced by the exact
+    // equality probe (`target_expr` + `extra_prefix`) or by `idx_schema`'s
+    // partial predicate, skip redundant per-row residual filtering (and skip
+    // `IdxRowid` when neither the output nor rowid bounds need it).
+    let residual_discharged = residual_filter
+        && exact_seek
+        && index_holds_every_candidate
+        && where_clause.is_some_and(|where_expr| {
+            let mut conjuncts = Vec::new();
+            collect_conjunctive_terms(where_expr, &mut conjuncts);
+            conjuncts.iter().all(|term| {
+                if where_conjunct_is_discharged_by_partial_index(
+                    term,
+                    idx_schema,
+                    table,
+                    table_alias,
+                ) {
+                    return true;
+                }
+                if idx_schema.columns.first().is_some_and(|col| {
+                    extract_index_column_equality_expr(term, table, table_alias, col)
+                        .is_some_and(|rhs| std::ptr::eq(rhs, target_expr) || rhs == target_expr)
+                }) {
+                    return true;
+                }
+                extra_prefix.iter().enumerate().any(|(offset, (rhs, _))| {
+                    idx_schema.columns.get(offset + 1).is_some_and(|col| {
+                        extract_index_column_equality_expr(term, table, table_alias, col)
+                            .is_some_and(|e| std::ptr::eq(e, *rhs) || e == *rhs)
+                    })
+                })
+            })
+        });
+    let run_residual_filter = residual_filter && !residual_discharged;
+    let covering_needs_rowid = covering_output
+        .as_ref()
+        .is_some_and(|srcs| srcs.iter().any(|s| matches!(s, CoveringOutputSource::Rowid)))
+        || (covering_expr_projection
+            && !table
+                .indexes
+                .iter()
+                .any(|c| std::ptr::eq(c, idx_schema) || c.name == idx_schema.name));
+    let needs_rowid =
+        needs_table_lookup || rowid_far_bound_reg.is_some() || run_residual_filter || covering_needs_rowid;
+
     let idx_skip_label = b.emit_label();
     b.emit_op(Opcode::Integer, 1, saw_index_match_reg, 0, P4::None, 0);
     let covering_rowid_reg = if let Some(pk_indices) = wr_pk_indices.as_ref() {
@@ -7102,7 +7196,7 @@ fn codegen_select_index_equality_scan(
             idx_skip_label,
         );
         None
-    } else {
+    } else if needs_rowid {
         let rowid_reg = b.alloc_reg();
         b.emit_op(Opcode::IdxRowid, idx_cursor, rowid_reg, 0, P4::None, 0);
         // bd-z3a05: past the far rowid bound no later entry of this value can
@@ -7129,6 +7223,8 @@ fn codegen_select_index_equality_scan(
             );
         }
         Some(rowid_reg)
+    } else {
+        Some(0)
     };
     // bd-nonagg-eq-residual: apply the full WHERE as a per-row residual filter on the fast seek path
     // when the caller has a residual beyond the eq prefix. The seek already pins `col = lit` (so that
@@ -7136,7 +7232,7 @@ fn codegen_select_index_equality_scan(
     // reads only index columns the index entry, bd-y8zgm), so the residual (e.g. `c = 7`) narrows the
     // eq block to the exact matches. The placeholder base is reset exactly as the fallback below
     // does, so a `?` in the residual numbers identically on both runtime paths.
-    if residual_filter && let Some(where_expr) = where_clause {
+    if run_residual_filter && let Some(where_expr) = where_clause {
         b.set_next_anon_placeholder(where_placeholder_base);
         match covering_rowid_reg {
             Some(rowid_reg) if !needs_table_lookup => emit_index_entry_where_filter(
@@ -7174,6 +7270,20 @@ fn codegen_select_index_equality_scan(
             )
         })?;
         emit_covering_output_reads(b, idx_cursor, rowid_reg, covering_output, out_regs);
+    } else if covering_expr_projection {
+        let rowid_reg = covering_rowid_reg.unwrap_or(0);
+        emit_covering_expr_column_reads(
+            b,
+            idx_cursor,
+            rowid_reg,
+            cursor,
+            table,
+            table_alias,
+            schema,
+            idx_schema,
+            columns,
+            out_regs,
+        );
     } else {
         emit_column_reads(b, cursor, columns, table, table_alias, schema, out_regs)?;
     }
@@ -7207,88 +7317,101 @@ fn codegen_select_index_equality_scan(
     b.emit_jump_to_label(Opcode::Goto, 0, 0, fast_path_done_label, P4::None, 0);
 
     b.resolve_label(duplicate_run_done);
-    b.emit_jump_to_label(
-        Opcode::If,
-        saw_index_match_reg,
-        0,
-        fast_path_done_label,
-        P4::None,
-        0,
-    );
-    // Exact seek: 0 matches is authoritative → the empty result, not the O(n) fallback scan.
-    b.emit_jump_to_label(Opcode::Goto, 0, 0, seek_miss_label, P4::None, 0);
+    if !exact_seek {
+        b.emit_jump_to_label(
+            Opcode::If,
+            saw_index_match_reg,
+            0,
+            fast_path_done_label,
+            P4::None,
+            0,
+        );
+        // Exact seek: 0 matches is authoritative → the empty result, not the O(n) fallback scan.
+        b.emit_jump_to_label(Opcode::Goto, 0, 0, seek_miss_label, P4::None, 0);
 
-    b.resolve_label(full_scan_fallback);
-    if !needs_table_lookup {
+        b.resolve_label(full_scan_fallback);
+        if !needs_table_lookup {
+            b.emit_op(
+                Opcode::OpenRead,
+                cursor,
+                table.root_page,
+                0,
+                P4::Table(table.name.clone()),
+                0,
+            );
+        }
+        let loop_start = b.current_addr();
+        // Affinity safety-net scan: mirror the seek's direction so `ORDER BY <rowid> DESC` stays descending
+        // even on this fallback path (it is only reached for non-exact seeks; exact integer seeks resolve a
+        // 0-match authoritatively without it).
+        b.emit_jump_to_label(
+            if descending {
+                Opcode::Last
+            } else {
+                Opcode::Rewind
+            },
+            cursor,
+            0,
+            done_label,
+            P4::None,
+            0,
+        );
+        let skip_label = b.emit_label();
+        if let Some(where_expr) = where_clause {
+            b.set_next_anon_placeholder(where_placeholder_base);
+            emit_where_filter(
+                b,
+                where_expr,
+                cursor,
+                table,
+                table_alias,
+                schema,
+                skip_label,
+            );
+        }
+        if let Some(off_r) = offset_reg {
+            b.emit_jump_to_label(Opcode::IfPos, off_r, 1, skip_label, P4::None, 0);
+        }
+        emit_column_reads(b, cursor, columns, table, table_alias, schema, out_regs)?;
+        b.emit_op(Opcode::ResultRow, out_regs, out_col_count, 0, P4::None, 0);
+        if let Some(lim_r) = limit_reg {
+            b.emit_jump_to_label(Opcode::DecrJumpZero, lim_r, 0, done_label, P4::None, 0);
+        }
+        b.resolve_label(skip_label);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let loop_body = (loop_start + 1) as i32;
         b.emit_op(
-            Opcode::OpenRead,
+            if descending {
+                Opcode::Prev
+            } else {
+                Opcode::Next
+            },
             cursor,
-            table.root_page,
+            loop_body,
             0,
-            P4::Table(table.name.clone()),
+            P4::None,
             0,
         );
-    }
-    let loop_start = b.current_addr();
-    // Affinity safety-net scan: mirror the seek's direction so `ORDER BY <rowid> DESC` stays descending
-    // even on this fallback path (it is only reached for non-exact seeks; exact integer seeks resolve a
-    // 0-match authoritatively without it).
-    b.emit_jump_to_label(
-        if descending {
-            Opcode::Last
-        } else {
-            Opcode::Rewind
-        },
-        cursor,
-        0,
-        done_label,
-        P4::None,
-        0,
-    );
-    let skip_label = b.emit_label();
-    if let Some(where_expr) = where_clause {
-        b.set_next_anon_placeholder(where_placeholder_base);
-        emit_where_filter(
-            b,
-            where_expr,
-            cursor,
-            table,
-            table_alias,
-            schema,
-            skip_label,
-        );
-    }
-    if let Some(off_r) = offset_reg {
-        b.emit_jump_to_label(Opcode::IfPos, off_r, 1, skip_label, P4::None, 0);
-    }
-    emit_column_reads(b, cursor, columns, table, table_alias, schema, out_regs)?;
-    b.emit_op(Opcode::ResultRow, out_regs, out_col_count, 0, P4::None, 0);
-    if let Some(lim_r) = limit_reg {
-        b.emit_jump_to_label(Opcode::DecrJumpZero, lim_r, 0, done_label, P4::None, 0);
-    }
-    b.resolve_label(skip_label);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    let loop_body = (loop_start + 1) as i32;
-    b.emit_op(
-        if descending {
-            Opcode::Prev
-        } else {
-            Opcode::Next
-        },
-        cursor,
-        loop_body,
-        0,
-        P4::None,
-        0,
-    );
 
-    b.resolve_label(done_label);
-    b.emit_op(Opcode::Close, idx_cursor, 0, 0, P4::None, 0);
-    b.emit_op(Opcode::Close, cursor, 0, 0, P4::None, 0);
-    b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
-    if !needs_table_lookup {
-        b.resolve_label(fast_path_done_label);
+        b.resolve_label(done_label);
         b.emit_op(Opcode::Close, idx_cursor, 0, 0, P4::None, 0);
+        b.emit_op(Opcode::Close, cursor, 0, 0, P4::None, 0);
+        b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+        if !needs_table_lookup {
+            b.resolve_label(fast_path_done_label);
+            b.emit_op(Opcode::Close, idx_cursor, 0, 0, P4::None, 0);
+            b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+        }
+    } else {
+        b.resolve_label(full_scan_fallback);
+        b.resolve_label(done_label);
+        if !needs_table_lookup {
+            b.resolve_label(fast_path_done_label);
+        }
+        b.emit_op(Opcode::Close, idx_cursor, 0, 0, P4::None, 0);
+        if needs_table_lookup {
+            b.emit_op(Opcode::Close, cursor, 0, 0, P4::None, 0);
+        }
         b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
     }
     b.resolve_label(end_label);
@@ -7352,17 +7475,25 @@ fn codegen_select_index_in_scan(
     // filter can reset to it and number a `?` in the residual identically across runs.
     let where_placeholder_base = b.current_anon_placeholder();
     // bd-mids0: when the index holds every output and the residual reads only its columns and the
-    // rowid, each entry is answered from the index and the table is never opened.
-    let covering_output = if table.without_rowid
-        || (residual_filter
-            && !where_clause.is_some_and(|where_expr| {
-                expr_reads_only_index_columns(where_expr, table, table_alias, idx_schema, false)
-            })) {
+    // rowid (or partial-pinned columns, bd-4hs1g), each entry is answered from the index and the
+    // table is never opened.
+    let residual_reads_index_only = residual_filter
+        && !table.without_rowid
+        && where_clause.is_some_and(|where_expr| {
+            expr_reads_only_index_columns(where_expr, table, table_alias, idx_schema, false)
+        });
+    let covering_output = if table.without_rowid || (residual_filter && !residual_reads_index_only)
+    {
         None
     } else {
         resolve_covering_output_sources(columns, table, table_alias, idx_schema)
     };
-    if covering_output.is_none() {
+    let covering_expr_projection = covering_output.is_none()
+        && !table.without_rowid
+        && (!residual_filter || residual_reads_index_only)
+        && columns_covered_by_index_expr(columns, table, table_alias, idx_schema);
+    let is_covering = covering_output.is_some() || covering_expr_projection;
+    if !is_covering {
         b.emit_op(
             Opcode::OpenRead,
             cursor,
@@ -7433,9 +7564,24 @@ fn codegen_select_index_in_scan(
         );
 
         let skip_row = b.emit_label();
-        let rowid_reg = b.alloc_reg();
-        b.emit_op(Opcode::IdxRowid, idx_cursor, rowid_reg, 0, P4::None, 0);
-        if let Some(sources) = covering_output.as_ref() {
+        let needs_rowid = !is_covering
+            || residual_filter
+            || covering_output
+                .as_ref()
+                .is_some_and(|srcs| srcs.iter().any(|s| matches!(s, CoveringOutputSource::Rowid)))
+            || (covering_expr_projection
+                && !table
+                    .indexes
+                    .iter()
+                    .any(|c| std::ptr::eq(c, idx_schema) || c.name == idx_schema.name));
+        let rowid_reg = if needs_rowid {
+            let reg = b.alloc_reg();
+            b.emit_op(Opcode::IdxRowid, idx_cursor, reg, 0, P4::None, 0);
+            reg
+        } else {
+            0
+        };
+        if is_covering {
             if residual_filter && let Some(where_expr) = where_clause {
                 b.set_next_anon_placeholder(where_placeholder_base);
                 emit_index_entry_where_filter(
@@ -7451,7 +7597,22 @@ fn codegen_select_index_in_scan(
                     skip_row,
                 );
             }
-            emit_covering_output_reads(b, idx_cursor, rowid_reg, sources, out_regs);
+            if let Some(sources) = covering_output.as_ref() {
+                emit_covering_output_reads(b, idx_cursor, rowid_reg, sources, out_regs);
+            } else {
+                emit_covering_expr_column_reads(
+                    b,
+                    idx_cursor,
+                    rowid_reg,
+                    cursor,
+                    table,
+                    table_alias,
+                    schema,
+                    idx_schema,
+                    columns,
+                    out_regs,
+                );
+            }
         } else {
             b.emit_jump_to_label(Opcode::SeekRowid, cursor, rowid_reg, skip_row, P4::None, 0);
             // bd-nonagg-in-list-residual: narrow the IN run to the exact matches with the full WHERE.
@@ -7469,7 +7630,7 @@ fn codegen_select_index_in_scan(
 
     b.resolve_label(done_label);
     b.emit_op(Opcode::Close, idx_cursor, 0, 0, P4::None, 0);
-    if covering_output.is_none() {
+    if !is_covering {
         b.emit_op(Opcode::Close, cursor, 0, 0, P4::None, 0);
     }
     b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
@@ -7511,17 +7672,20 @@ fn codegen_select_index_in_const_scan(
         collect_conjunctive_terms(where_expr, &mut terms);
     }
     // bd-5i6zm: when the index holds every output and each conjunct the probes leave to the
-    // filter reads only its columns and the rowid, the entry answers the row (as bd-mids0's
-    // one-field IN scan does) and the table is never opened.
-    let covering_output = terms
-        .iter()
-        .all(|term| {
-            std::ptr::eq(*term, target.predicate)
-                || expr_reads_only_index_columns(term, table, table_alias, idx_schema, false)
-        })
+    // filter reads only its columns and the rowid (or partial-pinned columns, bd-4hs1g), the
+    // entry answers the row (as bd-mids0's one-field IN scan does) and the table is never opened.
+    let where_reads_index_only = terms.iter().all(|term| {
+        std::ptr::eq(*term, target.predicate)
+            || expr_reads_only_index_columns(term, table, table_alias, idx_schema, false)
+    });
+    let covering_output = where_reads_index_only
         .then(|| resolve_covering_output_sources(columns, table, table_alias, idx_schema))
         .flatten();
-    if covering_output.is_none() {
+    let covering_expr_projection = covering_output.is_none()
+        && where_reads_index_only
+        && columns_covered_by_index_expr(columns, table, table_alias, idx_schema);
+    let is_covering = covering_output.is_some() || covering_expr_projection;
+    if !is_covering {
         b.emit_op(
             Opcode::OpenRead,
             cursor,
@@ -7541,21 +7705,40 @@ fn codegen_select_index_in_const_scan(
     );
 
     emit_index_const_list_rows(
-        b, idx_cursor, probe_cursor, target, where_placeholder_base,
+        b,
+        idx_cursor,
+        probe_cursor,
+        target,
+        where_placeholder_base,
         |b, skip_row| {
             let rowid_reg = b.alloc_reg();
             b.emit_op(Opcode::IdxRowid, idx_cursor, rowid_reg, 0, P4::None, 0);
-            if covering_output.is_none() {
+            if !is_covering {
                 b.emit_jump_to_label(Opcode::SeekRowid, cursor, rowid_reg, skip_row, P4::None, 0);
             }
             let mut anon_offset = 0;
             for &term in &terms {
                 b.set_next_anon_placeholder(where_placeholder_base + anon_offset);
-                if !std::ptr::eq(term, target.predicate) {
-                    if covering_output.is_some() {
+                if !std::ptr::eq(term, target.predicate)
+                    && !where_conjunct_is_discharged_by_partial_index(
+                        term,
+                        idx_schema,
+                        table,
+                        table_alias,
+                    )
+                {
+                    if is_covering {
                         emit_index_entry_where_filter(
-                            b, term, idx_cursor, rowid_reg, cursor, table, table_alias, schema,
-                            idx_schema, skip_row,
+                            b,
+                            term,
+                            idx_cursor,
+                            rowid_reg,
+                            cursor,
+                            table,
+                            table_alias,
+                            schema,
+                            idx_schema,
+                            skip_row,
                         );
                     } else {
                         emit_where_filter(b, term, cursor, table, table_alias, schema, skip_row);
@@ -7568,6 +7751,19 @@ fn codegen_select_index_in_const_scan(
             );
             if let Some(sources) = covering_output.as_ref() {
                 emit_covering_output_reads(b, idx_cursor, rowid_reg, sources, out_regs);
+            } else if covering_expr_projection {
+                emit_covering_expr_column_reads(
+                    b,
+                    idx_cursor,
+                    rowid_reg,
+                    cursor,
+                    table,
+                    table_alias,
+                    schema,
+                    idx_schema,
+                    columns,
+                    out_regs,
+                );
             } else {
                 emit_column_reads(b, cursor, columns, table, table_alias, schema, out_regs)?;
             }
@@ -7578,7 +7774,7 @@ fn codegen_select_index_in_const_scan(
 
     b.resolve_label(done_label);
     b.emit_op(Opcode::Close, idx_cursor, 0, 0, P4::None, 0);
-    if covering_output.is_none() {
+    if !is_covering {
         b.emit_op(Opcode::Close, cursor, 0, 0, P4::None, 0);
     }
     b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
@@ -8208,7 +8404,29 @@ fn codegen_select_covering_index_full_scan(
         P4::Index(index.name.clone()),
         0,
     );
-    let per_row_where = emit_loop_invariant_where_terms(b, where_clause, done_label);
+    let filtered_where = where_clause.and_then(|where_expr| {
+        if index.where_clause.is_none() {
+            return Some(where_expr.clone());
+        }
+        let mut conjuncts = Vec::new();
+        collect_conjunctive_terms(where_expr, &mut conjuncts);
+        let remaining: Vec<&Expr> = conjuncts
+            .into_iter()
+            .filter(|term| {
+                !where_conjunct_is_discharged_by_partial_index(term, index, table, table_alias)
+            })
+            .collect();
+        remaining.into_iter().cloned().reduce(|acc, term| {
+            let span = acc.span().merge(term.span());
+            Expr::BinaryOp {
+                left: Box::new(acc),
+                op: BinaryOp::And,
+                right: Box::new(term),
+                span,
+            }
+        })
+    });
+    let per_row_where = emit_loop_invariant_where_terms(b, filtered_where.as_ref(), done_label);
 
     let loop_start = b.current_addr();
     b.emit_jump_to_label(
@@ -8281,6 +8499,9 @@ fn codegen_select_covering_index_full_scan(
                             cached_rowid_reg = Some(target_reg);
                         }
                     }
+                    CoveringOutputSource::PartialConstant { literal, affinity } => {
+                        emit_partial_pinned_constant(b, literal, *affinity, target_reg);
+                    }
                 }
             }
         } else {
@@ -8330,6 +8551,9 @@ fn codegen_select_covering_index_full_scan(
                 }
                 CoveringOutputSource::Rowid => {
                     b.emit_op(Opcode::Copy, rowid_reg, target_reg, 0, P4::None, 0);
+                }
+                CoveringOutputSource::PartialConstant { literal, affinity } => {
+                    emit_partial_pinned_constant(b, literal, *affinity, target_reg);
                 }
             }
         }
@@ -8942,7 +9166,10 @@ fn codegen_select_index_range_scan(
     } else {
         resolve_covering_output_sources(columns, table, table_alias, idx_schema)
     };
-    let needs_table_lookup = covering_output.is_none();
+    let covering_expr_projection = covering_output.is_none()
+        && wr_pk_indices.is_none()
+        && columns_covered_by_index_expr(columns, table, table_alias, idx_schema);
+    let needs_table_lookup = covering_output.is_none() && !covering_expr_projection;
 
     if needs_table_lookup {
         b.emit_op(
@@ -9036,8 +9263,22 @@ fn codegen_select_index_range_scan(
         }
         emit_column_reads(b, cursor, columns, table, table_alias, schema, out_regs)?;
     } else {
-        let rowid_reg = b.alloc_reg();
-        b.emit_op(Opcode::IdxRowid, idx_cursor, rowid_reg, 0, P4::None, 0);
+        let needs_rowid = needs_table_lookup
+            || covering_output
+                .as_ref()
+                .is_some_and(|srcs| srcs.iter().any(|s| matches!(s, CoveringOutputSource::Rowid)))
+            || (covering_expr_projection
+                && !table
+                    .indexes
+                    .iter()
+                    .any(|c| std::ptr::eq(c, idx_schema) || c.name == idx_schema.name));
+        let rowid_reg = if needs_rowid {
+            let reg = b.alloc_reg();
+            b.emit_op(Opcode::IdxRowid, idx_cursor, reg, 0, P4::None, 0);
+            reg
+        } else {
+            0
+        };
 
         if needs_table_lookup {
             b.emit_jump_to_label(
@@ -9056,6 +9297,19 @@ fn codegen_select_index_range_scan(
 
         if let Some(covering_output) = &covering_output {
             emit_covering_output_reads(b, idx_cursor, rowid_reg, covering_output, out_regs);
+        } else if covering_expr_projection {
+            emit_covering_expr_column_reads(
+                b,
+                idx_cursor,
+                rowid_reg,
+                cursor,
+                table,
+                table_alias,
+                schema,
+                idx_schema,
+                columns,
+                out_regs,
+            );
         } else {
             emit_column_reads(b, cursor, columns, table, table_alias, schema, out_regs)?;
         }
@@ -11615,6 +11869,9 @@ fn emit_covering_output_reads(
             CoveringOutputSource::Rowid => {
                 b.emit_op(Opcode::Copy, rowid_reg, target_reg, 0, P4::None, 0);
             }
+            CoveringOutputSource::PartialConstant { literal, affinity } => {
+                emit_partial_pinned_constant(b, literal, *affinity, target_reg);
+            }
         }
     }
 }
@@ -11732,6 +11989,9 @@ fn ordered_scan_key_bounds<'e>(
         exact: true,
     };
     for term in conjuncts {
+        if where_conjunct_is_discharged_by_partial_index(term, index, table, table_alias) {
+            continue;
+        }
         match term {
             Expr::BinaryOp {
                 left, op, right, ..
@@ -12706,6 +12966,9 @@ fn emit_single_covering_read(
         CoveringOutputSource::Rowid => {
             b.emit_op(Opcode::Copy, rowid_reg, target_reg, 0, P4::None, 0);
         }
+        CoveringOutputSource::PartialConstant { literal, affinity } => {
+            emit_partial_pinned_constant(b, literal, *affinity, target_reg);
+        }
     }
 }
 
@@ -12775,7 +13038,14 @@ fn codegen_select_index_in_ordered_scan(
                 b.emit_jump_to_label(Opcode::SeekRowid, cursor, rowid_reg, skip_row, P4::None, 0);
             }
             for &term in &terms {
-                if !in_probe_term_enforced_by_seek(term, target, table, table_alias) {
+                if !in_probe_term_enforced_by_seek(term, target, table, table_alias)
+                    && !where_conjunct_is_discharged_by_partial_index(
+                        term,
+                        idx_schema,
+                        table,
+                        table_alias,
+                    )
+                {
                     if covering_output.is_some() {
                         emit_index_entry_where_filter(
                             b, term, idx_cursor, rowid_reg, cursor, table, table_alias, schema,
@@ -22818,9 +23088,10 @@ fn aggregate_seek_is_covering(
             && agg.extra_args.is_empty()
             && (agg.num_args == 0
                 || agg.arg_is_rowid
-                || agg
-                    .arg_col_index
-                    .is_some_and(|c| index_key_position_of(index, table, c).is_some()))
+                || agg.arg_col_index.is_some_and(|c| {
+                    index_key_position_of(index, table, c).is_some()
+                        || partial_index_pinned_column_value(index, table, c).is_some()
+                }))
     })
 }
 
@@ -22858,18 +23129,27 @@ fn emit_aggregate_accumulate_body_covering(
         if agg.arg_is_rowid {
             // The index entry carries the rowid; read it without touching the table.
             b.emit_op(Opcode::IdxRowid, idx_cursor, arg_base, 0, P4::None, 0);
-        } else {
-            let key_pos = agg
-                .arg_col_index
-                .and_then(|c| index_key_position_of(index, table, c))
-                .expect("covering aggregate seek must read one of the index's key columns");
+        } else if let Some(key_pos) = agg
+            .arg_col_index
+            .and_then(|c| index_key_position_of(index, table, c))
+        {
             b.emit_op(Opcode::Column, idx_cursor, key_pos, arg_base, P4::None, 0);
             // REAL columns may use an integer serial type in the index. As
             // when reading the table, restore their SQL-visible REAL type
             // before MIN/MAX, SUM or DISTINCT consumes the value.
-            if agg.arg_col_index.is_some_and(|column| table.columns[column].affinity == 'E') {
+            if agg
+                .arg_col_index
+                .is_some_and(|column| table.columns[column].affinity == 'E')
+            {
                 b.emit_op(Opcode::RealAffinity, arg_base, 0, 0, P4::None, 0);
             }
+        } else if let Some((literal, affinity)) = agg
+            .arg_col_index
+            .and_then(|c| partial_index_pinned_column_value(index, table, c))
+        {
+            emit_partial_pinned_constant(b, &literal, affinity, arg_base);
+        } else {
+            unreachable!("covering aggregate seek must read an indexed or partial-pinned column");
         }
         let num_args = u16::try_from(agg.num_args).unwrap_or_default();
         b.emit_op(
@@ -23167,6 +23447,10 @@ fn populate_index_entry_row_image(
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     if let Some(ipk) = table.columns.iter().position(|column| column.is_ipk) {
         b.emit_op(Opcode::Copy, rowid_reg, image + ipk as i32, 0, P4::None, 0);
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    for (col_idx, literal, affinity) in partial_index_constant_pinned_columns(index, table) {
+        emit_partial_pinned_constant(b, &literal, affinity, image + col_idx as i32);
     }
     image
 }
@@ -25080,11 +25364,18 @@ fn aggregate_index_eq_seek_target<'t, 'e>(
         .filter(|index| {
             index_matches_required(index, required_index)
                 && !index.key_term_descending(0)
-                && index.supports_direct_column_lookup()
+                && index_supports_direct_lookup_for_conjuncts(index, &conjuncts, table, table_alias)
         })
         .filter_map(|index| {
-            let prefix = extract_index_equality_prefix_exprs(index, table, table_alias, where_clause);
-            (!prefix.is_empty() && prefix.len() == conjuncts.len()).then_some((index, prefix))
+            let prefix =
+                extract_index_equality_prefix_exprs(index, table, table_alias, where_clause);
+            let non_partial_count = conjuncts
+                .iter()
+                .filter(|term| {
+                    !where_conjunct_is_discharged_by_partial_index(term, index, table, table_alias)
+                })
+                .count();
+            (!prefix.is_empty() && prefix.len() == non_partial_count).then_some((index, prefix))
         })
         .collect();
     stock_preferred_equality_index(table, candidates, covering)
@@ -25181,6 +25472,7 @@ fn index_equality_prefix_target<'t, 'e>(
 /// `NOT IN`) declines and the aggregate keeps its full scan.
 fn index_integer_in_list_target<'t>(
     where_clause: Option<&Expr>,
+    full_where_clause: Option<&Expr>,
     table: &'t TableSchema,
     table_alias: Option<&str>,
     required_index: Option<&str>,
@@ -25201,39 +25493,27 @@ fn index_integer_in_list_target<'t>(
     {
         return None;
     }
-    // Prefer a single-column ascending index on the column (its `[value, i64::MIN]` probe is exact).
-    // `index_for_column` returns the FIRST index whose LEADING column matches, which may be a
-    // *composite* `(col, …)` index that shadows a usable single-column one listed after it — filtering
-    // that result would then decline even though a single-column index exists. Search all indexes.
-    if let Some(idx) = table.indexes.iter().find(|idx| {
+    let usable = |idx: &&IndexSchema| {
         index_matches_required(idx, required_index)
-            && idx.supports_direct_column_lookup()
-            && idx.key_term_count() == 1
+            && index_supports_direct_lookup_for_where(idx, full_where_clause, table, table_alias)
             && !idx.key_term_descending(0)
             && idx
                 .columns
                 .first()
                 .is_some_and(|c| c.eq_ignore_ascii_case(&col_name))
-    }) {
-        return Some((idx, ints));
+    };
+    let rank = |idx: &IndexSchema| {
+        let covers_where = where_reads_only_index(full_where_clause, table, table_alias, idx);
+        let single_key = idx.key_term_count() == 1;
+        (covers_where, single_key)
+    };
+    let mut best: Option<&'t IndexSchema> = None;
+    for idx in table.indexes.iter().filter(usable) {
+        if best.is_none_or(|prev| rank(idx) > rank(prev)) {
+            best = Some(idx);
+        }
     }
-    // bd-in-list-composite-prefix-probe: fall back to a composite index whose ASCENDING leading column
-    // is the target. The `[value, i64::MIN]` probe is WRONG here — its second field aligns with the
-    // trailing key column, and a NULL trailing column (sorts before `i64::MIN`) would be skipped by
-    // SeekGE. `emit_aggregate_index_value_seek` detects the composite case (`key_term_count() > 1`) and
-    // probes with a 1-field PREFIX `[value]`: SeekGE anchors at the first `a=value` entry regardless of
-    // the trailing column (including NULL), and the Column-0 run stop is unchanged.
-    let idx = table.indexes.iter().find(|idx| {
-        index_matches_required(idx, required_index)
-            && idx.supports_direct_column_lookup()
-            && idx.key_term_count() > 1
-            && !idx.key_term_descending(0)
-            && idx
-                .columns
-                .first()
-                .is_some_and(|c| c.eq_ignore_ascii_case(&col_name))
-    })?;
-    Some((idx, ints))
+    best.map(|idx| (idx, ints))
 }
 
 /// The index and distinct string values a non-aggregate `WHERE <col> IN ('a', 'b', …)` can seek per
@@ -25442,14 +25722,24 @@ fn resolve_in_probe_covering_output_sources(
             ResultColumn::Expr { expr, .. } => match resolve_column_ref(expr, table, table_alias)? {
                 SortKeySource::Column(col_idx) => {
                     let column = table.columns.get(col_idx)?;
-                    if column.affinity.eq_ignore_ascii_case(&'E')
-                        || virtual_generated_column_expr(column, table).is_some()
-                    {
+                    if virtual_generated_column_expr(column, table).is_some() {
                         return None;
                     }
-                    let index_pos = index_column_position(index, &column.name)?;
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                    output.push(CoveringOutputSource::IndexColumn(index_pos as i32));
+                    if !column.affinity.eq_ignore_ascii_case(&'E')
+                        && let Some(index_pos) = index_column_position(index, &column.name)
+                    {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                        output.push(CoveringOutputSource::IndexColumn(index_pos as i32));
+                    } else if let Some((literal, affinity)) =
+                        partial_index_pinned_column_value(index, table, col_idx)
+                    {
+                        output.push(CoveringOutputSource::PartialConstant {
+                            literal: Box::new(literal),
+                            affinity,
+                        });
+                    } else {
+                        return None;
+                    }
                 }
                 SortKeySource::Rowid => output.push(CoveringOutputSource::Rowid),
                 SortKeySource::Expression(_) => return None,
@@ -25480,12 +25770,20 @@ fn resolve_in_probe_covering_sort_keys(
                 let column = table.columns.get(*col_idx)?;
                 if column.is_ipk {
                     resolved.push(Some(CoveringOutputSource::Rowid));
+                } else if virtual_generated_column_expr(column, table).is_some() {
+                    return None;
                 } else if !column.affinity.eq_ignore_ascii_case(&'E')
-                    && virtual_generated_column_expr(column, table).is_none()
+                    && let Some(index_pos) = index_column_position(index, &column.name)
                 {
-                    let index_pos = index_column_position(index, &column.name)?;
                     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
                     resolved.push(Some(CoveringOutputSource::IndexColumn(index_pos as i32)));
+                } else if let Some((literal, affinity)) =
+                    partial_index_pinned_column_value(index, table, *col_idx)
+                {
+                    resolved.push(Some(CoveringOutputSource::PartialConstant {
+                        literal: Box::new(literal),
+                        affinity,
+                    }));
                 } else {
                     return None;
                 }
@@ -25729,7 +26027,14 @@ fn resolve_ordered_in_probe_plan<'t, 'a>(
             {
                 continue;
             }
-            if index.key_term_descending(0) || !index.supports_direct_column_lookup() {
+            if index.key_term_descending(0)
+                || !index_supports_direct_lookup_for_conjuncts(
+                    index,
+                    &conjuncts,
+                    table,
+                    table_alias,
+                )
+            {
                 continue;
             }
             let key_terms = index.key_term_count().min(index.columns.len());
@@ -25843,6 +26148,11 @@ fn resolve_ordered_in_probe_plan<'t, 'a>(
             } else {
                 None
             };
+            for (idx_pos, &c_term) in conjuncts.iter().enumerate() {
+                if where_conjunct_is_discharged_by_partial_index(c_term, index, table, table_alias) {
+                    consumed.push(idx_pos);
+                }
+            }
             consumed.sort_unstable();
             consumed.dedup();
             let has_residual = consumed.len() < conjuncts.len();
@@ -26058,6 +26368,7 @@ const MAX_COMPOSITE_IN_PROBES: usize = 64;
 /// instead of required of the literal).
 fn index_const_in_list_target<'t, 'a>(
     term: &'a Expr,
+    full_where_clause: Option<&Expr>,
     table: &'t TableSchema,
     table_alias: Option<&str>,
     required_index: Option<&str>,
@@ -26069,7 +26380,7 @@ fn index_const_in_list_target<'t, 'a>(
     let (col_name, values, affinity) = const_in_list_members(term, table, table_alias)?;
     let usable = |idx: &&IndexSchema| {
         index_matches_required(idx, required_index)
-            && idx.supports_direct_column_lookup()
+            && index_supports_direct_lookup_for_where(idx, full_where_clause, table, table_alias)
             && !idx.key_term_descending(0)
             && is_binary(idx.key_term_collation(0))
             && idx
@@ -26077,13 +26388,18 @@ fn index_const_in_list_target<'t, 'a>(
                 .first()
                 .is_some_and(|c| c.eq_ignore_ascii_case(&col_name))
     };
-    let idx = table
-        .indexes
-        .iter()
-        .filter(usable)
-        .find(|idx| idx.key_term_count() == 1)
-        .or_else(|| table.indexes.iter().filter(usable).find(|idx| idx.key_term_count() > 1))?;
-    Some((idx, values, affinity))
+    let rank = |idx: &IndexSchema| {
+        let covers_where = where_reads_only_index(full_where_clause, table, table_alias, idx);
+        let single_key = idx.key_term_count() == 1;
+        (covers_where, single_key)
+    };
+    let mut best: Option<&'t IndexSchema> = None;
+    for idx in table.indexes.iter().filter(usable) {
+        if best.is_none_or(|prev| rank(idx) > rank(prev)) {
+            best = Some(idx);
+        }
+    }
+    best.map(|idx| (idx, values, affinity))
 }
 
 /// The column, members and comparison affinity of `<col> IN (<bind-time constants>)`, or of
@@ -26205,7 +26521,12 @@ fn index_const_in_list_composite_target<'t, 'a>(
         for index in &table.indexes {
             if !index_matches_required(index, required_index)
                 || index.key_term_descending(0)
-                || !index.supports_direct_column_lookup()
+                || !index_supports_direct_lookup_for_conjuncts(
+                    index,
+                    &conjuncts,
+                    table,
+                    table_alias,
+                )
             {
                 continue;
             }
@@ -26321,6 +26642,11 @@ fn index_const_in_list_composite_target<'t, 'a>(
             if prefix.len() + 1 + suffix.len() + usize::from(range.is_some()) < 2 {
                 continue;
             }
+            for (idx_pos, &c_term) in conjuncts.iter().enumerate() {
+                if where_conjunct_is_discharged_by_partial_index(c_term, index, table, table_alias) {
+                    consumed.push(idx_pos);
+                }
+            }
             consumed.sort_unstable();
             consumed.dedup();
             let has_residual = consumed.len() < conjuncts.len();
@@ -26371,7 +26697,7 @@ fn index_const_in_list_residual_target<'t, 'a>(
     }
     let where_expr = where_clause?;
     if let Some((index, values, affinity)) =
-        index_const_in_list_target(where_expr, table, table_alias, required_index)
+        index_const_in_list_target(where_expr, where_clause, table, table_alias, required_index)
     {
         return Some(IndexConstInList {
             index,
@@ -26391,16 +26717,25 @@ fn index_const_in_list_residual_target<'t, 'a>(
         return None;
     }
     let mut anon_offset = 0_u32;
-    for term in conjuncts {
+    for &term in &conjuncts {
         if let Some((index, values, affinity)) =
-            index_const_in_list_target(term, table, table_alias, required_index)
+            index_const_in_list_target(term, where_clause, table, table_alias, required_index)
         {
+            let has_residual = conjuncts.iter().any(|&other| {
+                !std::ptr::eq(other, term)
+                    && !where_conjunct_is_discharged_by_partial_index(
+                        other,
+                        index,
+                        table,
+                        table_alias,
+                    )
+            });
             return Some(IndexConstInList {
                 index,
                 values,
                 predicate: term,
                 affinity,
-                has_residual: true,
+                has_residual,
                 anon_offset,
                 prefix: Vec::new(),
                 suffix: Vec::new(),
@@ -26422,7 +26757,7 @@ fn index_integer_in_list_residual_target<'t>(
     required_index: Option<&str>,
 ) -> Option<(&'t IndexSchema, Vec<i64>, bool)> {
     if let Some((idx, ints)) =
-        index_integer_in_list_target(where_clause, table, table_alias, required_index)
+        index_integer_in_list_target(where_clause, where_clause, table, table_alias, required_index)
     {
         return Some((idx, ints, false));
     }
@@ -26432,11 +26767,19 @@ fn index_integer_in_list_residual_target<'t>(
     if conjuncts.len() < 2 {
         return None;
     }
-    for term in &conjuncts {
-        if let Some((idx, ints)) =
-            index_integer_in_list_target(Some(term), table, table_alias, required_index)
-        {
-            return Some((idx, ints, true));
+    for &term in &conjuncts {
+        if let Some((idx, ints)) = index_integer_in_list_target(
+            Some(term),
+            where_clause,
+            table,
+            table_alias,
+            required_index,
+        ) {
+            let has_residual = conjuncts.iter().any(|&other| {
+                !std::ptr::eq(other, term)
+                    && !where_conjunct_is_discharged_by_partial_index(other, idx, table, table_alias)
+            });
+            return Some((idx, ints, has_residual));
         }
     }
     None
@@ -26538,8 +26881,8 @@ fn count_star_index_range_target<'t, 'e>(
     required_index: Option<&str>,
 ) -> Option<(&'t IndexSchema, CountIndexRange<'e>)> {
     if !table.without_rowid
-        && let Some((index, members)) =
-            index_integer_in_list_target(where_clause, table, table_alias, required_index)
+        && let Some((index, members, false)) =
+            index_integer_in_list_residual_target(where_clause, table, table_alias, required_index)
     {
         return Some((index, CountIndexRange::Members(members)));
     }
@@ -27314,6 +27657,43 @@ fn frame_bound_contains_function_call(bound: &fsqlite_ast::FrameBound) -> bool {
 /// replacement also declines a function-bearing predicate: structural equality
 /// cannot prove that the index's population-time function semantics still match
 /// the current registry.
+fn query_conjunct_matches_partial_predicate_conjunct(
+    query_conjunct: &Expr,
+    predicate_conjunct: &Expr,
+    table: &TableSchema,
+    table_alias: Option<&str>,
+) -> bool {
+    if expressions_match_table_locally(query_conjunct, predicate_conjunct, table, table_alias) {
+        return true;
+    }
+    // Commuted equality: `3 = c` matches `c = 3`, ONLY when one side is a plain
+    // column (no explicit COLLATE) and the other is a pure literal. Commuting two
+    // columns (`b = a` vs `a = b`) is unsound in SQLite because binary comparisons
+    // inherit the LEFT operand's collation.
+    if let (
+        Expr::BinaryOp {
+            left: ql,
+            op: BinaryOp::Eq,
+            right: qr,
+            ..
+        },
+        Expr::BinaryOp {
+            left: pl,
+            op: BinaryOp::Eq,
+            right: pr,
+            ..
+        },
+    ) = (query_conjunct, predicate_conjunct)
+        && ((matches!(ql.as_ref(), Expr::Column(..)) && is_partial_pinned_literal(qr))
+            || (is_partial_pinned_literal(ql) && matches!(qr.as_ref(), Expr::Column(..))))
+        && expressions_match_table_locally(ql, pr, table, table_alias)
+        && expressions_match_table_locally(qr, pl, table, table_alias)
+    {
+        return true;
+    }
+    false
+}
+
 fn index_partial_predicate_is_covered_by_query_conjuncts(
     index: &IndexSchema,
     query_conjuncts: &[&Expr],
@@ -27333,15 +27713,305 @@ fn index_partial_predicate_is_covered_by_query_conjuncts(
     collect_conjunctive_terms(&predicate, &mut predicate_conjuncts);
     predicate_conjuncts.iter().all(|predicate_conjunct| {
         query_conjuncts.iter().any(|query_conjunct| {
-            expressions_match_table_locally(query_conjunct, predicate_conjunct, table, table_alias)
-                || query_conjunct_proves_is_not_null(
-                    query_conjunct,
-                    predicate_conjunct,
-                    table,
-                    table_alias,
-                )
+            query_conjunct_matches_partial_predicate_conjunct(
+                query_conjunct,
+                predicate_conjunct,
+                table,
+                table_alias,
+            ) || query_conjunct_proves_is_not_null(
+                query_conjunct,
+                predicate_conjunct,
+                table,
+                table_alias,
+            )
         })
     })
+}
+
+/// Whether `index` is a plain-column index usable for direct lookup/scans under
+/// `query_conjuncts`: either non-partial, or a partial index whose predicate is
+/// implied by `query_conjuncts` (bd-4hs1g).
+fn index_supports_direct_lookup_for_conjuncts(
+    index: &IndexSchema,
+    query_conjuncts: &[&Expr],
+    table: &TableSchema,
+    table_alias: Option<&str>,
+) -> bool {
+    if !index.has_plain_column_key() {
+        return false;
+    }
+    index.where_clause.is_none()
+        || index_partial_predicate_is_covered_by_query_conjuncts(
+            index,
+            query_conjuncts,
+            table,
+            table_alias,
+        )
+}
+
+/// Convenience wrapper over [`index_supports_direct_lookup_for_conjuncts`].
+fn index_supports_direct_lookup_for_where(
+    index: &IndexSchema,
+    where_clause: Option<&Expr>,
+    table: &TableSchema,
+    table_alias: Option<&str>,
+) -> bool {
+    if !index.has_plain_column_key() {
+        return false;
+    }
+    if index.where_clause.is_none() {
+        return true;
+    }
+    let Some(where_expr) = where_clause else {
+        return false;
+    };
+    let mut query_conjuncts = Vec::new();
+    collect_conjunctive_terms(where_expr, &mut query_conjuncts);
+    index_partial_predicate_is_covered_by_query_conjuncts(
+        index,
+        &query_conjuncts,
+        table,
+        table_alias,
+    )
+}
+
+/// Whether a single query WHERE conjunct is already guaranteed true for every
+/// row present in `index` because it structurally matches one of `index`'s
+/// partial-predicate conjuncts (bd-4hs1g).
+///
+/// Only meaningful when `index` has already passed
+/// [`index_partial_predicate_is_covered_by_query_conjuncts`].
+fn where_conjunct_is_discharged_by_partial_index(
+    query_conjunct: &Expr,
+    index: &IndexSchema,
+    table: &TableSchema,
+    table_alias: Option<&str>,
+) -> bool {
+    let Some(predicate_sql) = index.where_clause.as_deref() else {
+        return false;
+    };
+    let Some(predicate) = parse_table_expr(predicate_sql, table) else {
+        return false;
+    };
+    if !use_builtin_scalar_function_semantics() && expr_contains_function_call(&predicate) {
+        return false;
+    }
+    let mut predicate_conjuncts = Vec::new();
+    collect_conjunctive_terms(&predicate, &mut predicate_conjuncts);
+    predicate_conjuncts.iter().any(|predicate_conjunct| {
+        query_conjunct_matches_partial_predicate_conjunct(
+            query_conjunct,
+            predicate_conjunct,
+            table,
+            table_alias,
+        )
+    })
+}
+
+fn is_partial_pinned_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(..) => true,
+        Expr::UnaryOp {
+            op: fsqlite_ast::UnaryOp::Negate | fsqlite_ast::UnaryOp::Plus,
+            expr: inner,
+            ..
+        } => matches!(
+            inner.as_ref(),
+            Expr::Literal(Literal::Integer(_) | Literal::Float(_), _)
+        ),
+        _ => false,
+    }
+}
+
+/// Columns whose exact stored value is constant-pinned by a partial index's
+/// equality predicate `col = <literal>` (bd-4hs1g), matching SQLite's
+/// constant-propagation soundness invariant:
+/// - `col` is a non-IPK, non-virtual-generated table column;
+/// - `col.affinity` is `'B' | 'C' | 'D' | 'E'` (not untyped/BLOB `'A'`, where
+///   `3` and `3.0` both satisfy `col = 3` while preserving distinct storage classes);
+/// - `col.collation` is `BINARY` (not `NOCASE`/`RTRIM`/custom, where distinct
+///   strings such as `'active'` and `'ACTIVE'` both satisfy `col = 'active'`).
+fn partial_index_constant_pinned_columns(
+    index: &IndexSchema,
+    table: &TableSchema,
+) -> Vec<(usize, Expr, char)> {
+    let Some(predicate_sql) = index.where_clause.as_deref() else {
+        return Vec::new();
+    };
+    let Some(predicate) = parse_table_expr(predicate_sql, table) else {
+        return Vec::new();
+    };
+    if !use_builtin_scalar_function_semantics() && expr_contains_function_call(&predicate) {
+        return Vec::new();
+    }
+    let mut conjuncts = Vec::new();
+    collect_conjunctive_terms(&predicate, &mut conjuncts);
+    let mut pinned = Vec::new();
+    for conjunct in conjuncts {
+        let Expr::BinaryOp {
+            left,
+            op: BinaryOp::Eq,
+            right,
+            ..
+        } = conjunct
+        else {
+            continue;
+        };
+        let pair = if is_partial_pinned_literal(right) {
+            Some((left.as_ref(), right.as_ref()))
+        } else if is_partial_pinned_literal(left) {
+            Some((right.as_ref(), left.as_ref()))
+        } else {
+            None
+        };
+        let Some((col_expr, lit_expr)) = pair else {
+            continue;
+        };
+        let Some(SortKeySource::Column(col_idx)) = resolve_column_ref(col_expr, table, None) else {
+            continue;
+        };
+        let Some(col) = table.columns.get(col_idx) else {
+            continue;
+        };
+        if col.is_ipk
+            || virtual_generated_column_expr(col, table).is_some()
+            || !matches!(col.affinity, 'B' | 'C' | 'D' | 'E')
+            || !col
+                .collation
+                .as_deref()
+                .is_none_or(|c| c.eq_ignore_ascii_case("BINARY"))
+        {
+            continue;
+        }
+        if !pinned.iter().any(|(idx, _, _)| *idx == col_idx) {
+            pinned.push((col_idx, lit_expr.clone(), col.affinity));
+        }
+    }
+    pinned
+}
+
+fn partial_index_pinned_column_value(
+    index: &IndexSchema,
+    table: &TableSchema,
+    col_idx: usize,
+) -> Option<(Expr, char)> {
+    index.where_clause.as_ref()?;
+    partial_index_constant_pinned_columns(index, table)
+        .into_iter()
+        .find_map(|(idx, lit, aff)| (idx == col_idx).then_some((lit, aff)))
+}
+
+fn partial_literal_matches_exact_affinity(affinity: char, literal: &Expr) -> bool {
+    let is_int = matches!(literal, Expr::Literal(Literal::Integer(_), _))
+        || matches!(
+            literal,
+            Expr::UnaryOp {
+                op: fsqlite_ast::UnaryOp::Negate | fsqlite_ast::UnaryOp::Plus,
+                expr: inner,
+                ..
+            } if matches!(inner.as_ref(), Expr::Literal(Literal::Integer(_), _))
+        );
+    let is_float = matches!(literal, Expr::Literal(Literal::Float(_), _))
+        || matches!(
+            literal,
+            Expr::UnaryOp {
+                op: fsqlite_ast::UnaryOp::Negate | fsqlite_ast::UnaryOp::Plus,
+                expr: inner,
+                ..
+            } if matches!(inner.as_ref(), Expr::Literal(Literal::Float(_), _))
+        );
+    match affinity {
+        'C' | 'D' => is_int,
+        'E' => is_float,
+        'B' => matches!(literal, Expr::Literal(Literal::String(_), _)),
+        _ => false,
+    }
+}
+
+fn emit_partial_pinned_constant(
+    b: &mut ProgramBuilder,
+    literal: &Expr,
+    affinity: char,
+    target_reg: i32,
+) {
+    emit_expr(b, literal, target_reg, None);
+    if !partial_literal_matches_exact_affinity(affinity, literal) {
+        b.emit_op(
+            Opcode::Affinity,
+            target_reg,
+            1,
+            0,
+            P4::Affinity(affinity.to_string()),
+            0,
+        );
+    }
+}
+
+/// Whether every projected result expression reads only `index`'s key columns,
+/// the rowid, or columns constant-pinned by `index`'s partial predicate
+/// (bd-4hs1g).
+fn columns_covered_by_index_expr(
+    columns: &[ResultColumn],
+    table: &TableSchema,
+    table_alias: Option<&str>,
+    index: &IndexSchema,
+) -> bool {
+    !columns.is_empty()
+        && columns.iter().all(|col| match col {
+            ResultColumn::Expr { expr, .. } => {
+                expr_reads_only_index_columns_mode(expr, table, table_alias, index, false, true)
+            }
+            ResultColumn::Star | ResultColumn::TableStar(_) => false,
+        })
+}
+
+/// Emit result columns directly from a covering index cursor (without opening
+/// the table b-tree), supporting arbitrary expressions over indexed, rowid, and
+/// partial-pinned columns (bd-4hs1g).
+#[allow(clippy::too_many_arguments)]
+fn emit_covering_expr_column_reads(
+    b: &mut ProgramBuilder,
+    idx_cursor: i32,
+    rowid_reg: i32,
+    cursor: i32,
+    table: &TableSchema,
+    table_alias: Option<&str>,
+    schema: &[TableSchema],
+    index: &IndexSchema,
+    columns: &[ResultColumn],
+    out_regs: i32,
+) {
+    let index_ordinal = table
+        .indexes
+        .iter()
+        .position(|candidate| std::ptr::eq(candidate, index) || candidate.name == index.name);
+    let scan = if let Some(ordinal) = index_ordinal {
+        ScanCtx {
+            cursor: idx_cursor,
+            table,
+            table_alias,
+            schema: Some(schema),
+            register_base: Some(RegisterRow::covering_index(ordinal)),
+            secondaries: &[],
+        }
+    } else {
+        let image = populate_index_entry_row_image(b, idx_cursor, rowid_reg, table, index);
+        ScanCtx {
+            cursor,
+            table,
+            table_alias,
+            schema: Some(schema),
+            register_base: Some(RegisterRow::with_rowid(image, rowid_reg)),
+            secondaries: &[],
+        }
+    };
+    let mut reg = out_regs;
+    for col in columns {
+        if let ResultColumn::Expr { expr, .. } = col {
+            emit_expr(b, expr, reg, Some(&scan));
+            reg += 1;
+        }
+    }
 }
 
 /// GH#444: a query conjunct proves a partial-index predicate `x IS NOT NULL`
@@ -44770,6 +45440,10 @@ fn emit_covering_index_table_column_read(
         if col.affinity == 'E' {
             b.emit_op(Opcode::RealAffinity, reg, 0, 0, P4::None, 0);
         }
+    } else if let Some((literal, affinity)) =
+        partial_index_pinned_column_value(index, table, col_idx)
+    {
+        emit_partial_pinned_constant(b, &literal, affinity, reg);
     } else {
         b.emit_op(Opcode::Null, 0, reg, 0, P4::None, 0);
     }
@@ -44865,6 +45539,9 @@ enum CoveringOutputSource {
     IndexColumn(i32),
     /// Read value from the rowid already extracted via `IdxRowid`.
     Rowid,
+    /// Constant value guaranteed by a partial index's equality predicate
+    /// (`col = <literal>`), coerced to the column's declared affinity (bd-4hs1g).
+    PartialConstant { literal: Box<Expr>, affinity: char },
 }
 
 /// Plan for ORDER BY execution that can bypass the sorter.
@@ -46108,9 +46785,19 @@ fn resolve_covering_output_sources(
                 match resolve_column_ref(expr, table, table_alias)? {
                     SortKeySource::Column(col_idx) => {
                         let column_name = &table.columns.get(col_idx)?.name;
-                        let index_pos = index_column_position(index, column_name)?;
-                        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                        output.push(CoveringOutputSource::IndexColumn(index_pos as i32));
+                        if let Some(index_pos) = index_column_position(index, column_name) {
+                            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                            output.push(CoveringOutputSource::IndexColumn(index_pos as i32));
+                        } else if let Some((literal, affinity)) =
+                            partial_index_pinned_column_value(index, table, col_idx)
+                        {
+                            output.push(CoveringOutputSource::PartialConstant {
+                            literal: Box::new(literal),
+                            affinity,
+                        });
+                        } else {
+                            return None;
+                        }
                     }
                     SortKeySource::Rowid => output.push(CoveringOutputSource::Rowid),
                     SortKeySource::Expression(_) => return None,
@@ -46216,18 +46903,19 @@ pub fn covering_full_scan_index<'t>(
         return None;
     }
     let table_width = table_estimated_row_width(table);
-    let mut best: Option<(u64, usize, &'t IndexSchema)> = None;
+    let mut best: Option<(bool, u64, usize, &'t IndexSchema)> = None;
     for (ordinal, index) in table.indexes.iter().enumerate() {
-        if !index.supports_direct_column_lookup()
+        if !index_supports_direct_lookup_for_where(index, where_clause, table, table_alias)
             || index.columns.is_empty()
             || index.columns.len() != index.key_term_count()
         {
             continue;
         }
+        let is_partial = index.where_clause.is_some();
         let Some(index_width) = index_estimated_row_width(index, table) else {
             continue;
         };
-        if index_width >= table_width {
+        if !is_partial && index_width >= table_width {
             continue;
         }
         let outputs_covered = columns.iter().all(|col| match col {
@@ -46245,13 +46933,15 @@ pub fn covering_full_scan_index<'t>(
         if !where_covered {
             continue;
         }
-        if best.is_none_or(|(best_w, best_ord, _)| {
-            index_width < best_w || (index_width == best_w && ordinal > best_ord)
+        if best.is_none_or(|(best_partial, best_w, best_ord, _)| {
+            (is_partial && !best_partial)
+                || (is_partial == best_partial
+                    && (index_width < best_w || (index_width == best_w && ordinal > best_ord)))
         }) {
-            best = Some((index_width, ordinal, index));
+            best = Some((is_partial, index_width, ordinal, index));
         }
     }
-    best.map(|(_, _, index)| index)
+    best.map(|(_, _, _, index)| index)
 }
 
 /// Whether `where_clause` reads `table` only through the rowid or `index`'s
@@ -46298,7 +46988,8 @@ fn aggregate_reads_only_index_columns(
                 || agg.arg_col_index.is_some_and(|c| {
                     table.columns.get(c).is_some_and(|col| {
                         virtual_generated_column_expr(col, table).is_none()
-                            && index_key_position_of(index, table, c).is_some()
+                            && (index_key_position_of(index, table, c).is_some()
+                                || partial_index_pinned_column_value(index, table, c).is_some())
                     })
                 })
         };
@@ -46319,18 +47010,19 @@ fn aggregate_covering_full_scan_index<'t>(
         return None;
     }
     let table_width = table_estimated_row_width(table);
-    let mut best: Option<(u64, usize, &'t IndexSchema)> = None;
+    let mut best: Option<(bool, u64, usize, &'t IndexSchema)> = None;
     for (ordinal, index) in table.indexes.iter().enumerate() {
-        if !index.supports_direct_column_lookup()
+        if !index_supports_direct_lookup_for_where(index, where_clause, table, table_alias)
             || index.columns.is_empty()
             || index.columns.len() != index.key_term_count()
         {
             continue;
         }
+        let is_partial = index.where_clause.is_some();
         let Some(index_width) = index_estimated_row_width(index, table) else {
             continue;
         };
-        if index_width >= table_width {
+        if !is_partial && index_width >= table_width {
             continue;
         }
         if !where_reads_only_index(where_clause, table, table_alias, index)
@@ -46338,13 +47030,15 @@ fn aggregate_covering_full_scan_index<'t>(
         {
             continue;
         }
-        if best.is_none_or(|(best_w, best_ord, _)| {
-            index_width < best_w || (index_width == best_w && ordinal > best_ord)
+        if best.is_none_or(|(best_partial, best_w, best_ord, _)| {
+            (is_partial && !best_partial)
+                || (is_partial == best_partial
+                    && (index_width < best_w || (index_width == best_w && ordinal > best_ord)))
         }) {
-            best = Some((index_width, ordinal, index));
+            best = Some((is_partial, index_width, ordinal, index));
         }
     }
-    best.map(|(_, _, index)| index)
+    best.map(|(_, _, _, index)| index)
 }
 
 /// bd-y8zgm: whether every reference `expr` makes to the scanned `table` reads
@@ -46383,9 +47077,10 @@ fn expr_reads_only_index_columns_mode(
         Expr::Column(_, _) => match resolve_column_ref(expr, table, table_alias) {
             Some(SortKeySource::Rowid) => true,
             Some(SortKeySource::Column(col_idx)) => table.columns.get(col_idx).is_some_and(|column| {
-                (allow_real || !column.affinity.eq_ignore_ascii_case(&'E'))
-                    && virtual_generated_column_expr(column, table).is_none()
-                    && index_column_position(index, &column.name).is_some()
+                virtual_generated_column_expr(column, table).is_none()
+                    && (((allow_real || !column.affinity.eq_ignore_ascii_case(&'E'))
+                        && index_column_position(index, &column.name).is_some())
+                        || partial_index_pinned_column_value(index, table, col_idx).is_some())
             }),
             Some(SortKeySource::Expression(_)) => false,
             // Inside the EXISTS a name that is not `table`'s binds to the
@@ -46631,7 +47326,7 @@ fn resolve_order_by_index_plan(
         {
             continue;
         }
-        if !index.supports_direct_column_lookup() {
+        if !index_supports_direct_lookup_for_where(index, where_clause, table, table_alias) {
             continue;
         }
 
@@ -46745,11 +47440,22 @@ fn resolve_order_by_index_plan(
         let descending = traversal_descending.unwrap_or(false);
 
         let where_covered_by_prefix = !table.without_rowid
-            && equality_prefix_len > 0
             && where_clause.is_some_and(|where_expr| {
                 let mut conjuncts = Vec::new();
                 collect_conjunctive_terms(where_expr, &mut conjuncts);
-                conjuncts.len() == equality_prefix_len
+                let non_partial_count = conjuncts
+                    .iter()
+                    .filter(|term| {
+                        !where_conjunct_is_discharged_by_partial_index(
+                            term,
+                            index,
+                            table,
+                            table_alias,
+                        )
+                    })
+                    .count();
+                (equality_prefix_len > 0 || index.where_clause.is_some())
+                    && non_partial_count == equality_prefix_len
                     && (0..equality_prefix_len).all(|key_pos| {
                         let col_name = &index.columns[key_pos];
                         let expr = prefix_exprs[key_pos];
@@ -48498,6 +49204,35 @@ fn extract_count_indexed_exists_target<'a>(
 enum ColumnRangeSlot {
     Lower,
     Upper,
+}
+
+fn extract_column_range_target_for_index<'a>(
+    where_clause: Option<&'a Expr>,
+    table: &TableSchema,
+    table_alias: Option<&str>,
+    index: &IndexSchema,
+) -> Option<(String, ColumnRangeTarget<'a>)> {
+    let expr = where_clause?;
+    if !index_supports_direct_lookup_for_where(index, Some(expr), table, table_alias) {
+        return None;
+    }
+    let mut conjuncts = Vec::new();
+    collect_conjunctive_terms(expr, &mut conjuncts);
+    let mut column_name = None;
+    let mut target = ColumnRangeTarget::default();
+    for term in conjuncts {
+        if where_conjunct_is_discharged_by_partial_index(term, index, table, table_alias) {
+            continue;
+        }
+        if !collect_column_range_bounds(term, table, table_alias, &mut column_name, &mut target) {
+            return None;
+        }
+    }
+    if target.lower.is_some() || target.upper.is_some() {
+        column_name.map(|col| (col, target))
+    } else {
+        None
+    }
 }
 
 fn extract_column_range_target<'a>(
