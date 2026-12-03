@@ -1906,6 +1906,50 @@ impl MemTable {
         Some(key)
     }
 
+    /// Check whether a row with `rowid` currently exists in this `MemTable`.
+    #[must_use]
+    pub fn has_rowid(&self, rowid: i64) -> bool {
+        self.rows
+            .binary_search_by_key(&rowid, |row| row.rowid)
+            .is_ok()
+    }
+
+    /// Locate the first existing rowid in `self` whose `columns` match
+    /// `candidate_values` under `collations`, preserving implicit bytewise
+    /// semantics (`None`) while consulting `registry` for named collations
+    /// (`Some(name)`).
+    pub fn find_conflicting_rowid_for_columns(
+        &self,
+        cx: &Cx,
+        columns: &[usize],
+        collations: &[Option<String>],
+        candidate_values: &[SqliteValue],
+        registry: &CollationRegistry,
+        encoding: TextEncoding,
+    ) -> Result<Option<i64>> {
+        if columns.is_empty()
+            || columns
+                .iter()
+                .any(|&col_idx| candidate_values.get(col_idx).is_none_or(SqliteValue::is_null))
+        {
+            return Ok(None);
+        }
+        for row in self.rows.iter() {
+            let existing = self.read_row_values(cx, row)?;
+            if Self::unique_constraint_matches_row(
+                &existing,
+                candidate_values,
+                columns,
+                collations,
+                registry,
+                encoding,
+            ) {
+                return Ok(Some(row.rowid));
+            }
+        }
+        Ok(None)
+    }
+
     fn unique_constraint_matches_row(
         existing_values: &[SqliteValue],
         new_values: &[SqliteValue],

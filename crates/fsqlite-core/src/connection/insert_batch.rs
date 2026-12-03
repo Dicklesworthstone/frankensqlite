@@ -1176,6 +1176,15 @@ impl Connection {
             self.log_mem_execution_fallback("insert", "with_clause_materialization")?;
             return Box::pin(self.execute_insert_with_ctes(insert, params)).await;
         }
+        // bd-vtvdt: TEMP tables suppress separate index B-trees in codegen
+        // because `MemTable` enforces uniqueness directly (honoring implicit
+        // bytewise keys vs live named collation overrides). Execute TEMP
+        // UPSERTs row-by-row against the live `MemTable` and real table schema
+        // so `ON CONFLICT(...) DO NOTHING / DO UPDATE` resolves every arbiter
+        // with SQLite's exact collation rules.
+        if !insert.upsert.is_empty() && self.insert_targets_temp_table(&insert.table) {
+            return Box::pin(self.execute_temp_table_upsert(insert, params)).await;
+        }
 
         let table_name = &insert.table.name;
         let insert_event = fsqlite_ast::TriggerEvent::Insert;
@@ -2345,6 +2354,365 @@ impl Connection {
                     affinity: None,
                     span,
                 })
+            }
+        }
+    }
+
+    /// bd-vtvdt: locate a conflicting rowid on a `TEMP` table for one UPSERT
+    /// clause using the live `MemTable` and real `TableSchema` (with its
+    /// `indexes` intact). Implicit (`None`) index collations preserve SQLite's
+    /// fixed bytewise comparator even when `BINARY` is overridden, while named
+    /// collations (`Some(name)`) consult the live `CollationRegistry`.
+    async fn probe_temp_upsert_clause_conflict(
+        &self,
+        cx: &Cx,
+        table: &TableSchema,
+        insert: &fsqlite_ast::InsertStatement,
+        target: Option<&fsqlite_ast::UpsertTarget>,
+        attempted: &[SqliteValue],
+        explicit_rowid: Option<i64>,
+    ) -> Result<Option<i64>> {
+        let encoding = self.db_text_encoding.get();
+        let collation_registry = lock_unpoisoned(self.collation_registry.as_ref()).clone();
+        let probe_index = |index: &fsqlite_vdbe::codegen::IndexSchema| -> Result<Option<Option<i64>>> {
+            if !index.has_plain_column_key() || index.where_clause.is_some() {
+                return Ok(None);
+            }
+            let Some(col_indices) = index
+                .columns
+                .iter()
+                .map(|name| table.column_index(name))
+                .collect::<Option<Vec<usize>>>()
+            else {
+                return Ok(None);
+            };
+            let db = self.db.borrow();
+            let Some(mem_table) = db.get_table(table.root_page) else {
+                return Ok(Some(None));
+            };
+            mem_table
+                .find_conflicting_rowid_for_columns(
+                    cx,
+                    &col_indices,
+                    &index.key_collations,
+                    attempted,
+                    &collation_registry,
+                    encoding,
+                )
+                .map(Some)
+        };
+        let probe_rowid_pk = || -> Option<i64> {
+            let rid = explicit_rowid?;
+            self.db
+                .borrow()
+                .get_table(table.root_page)
+                .is_some_and(|mem_table| mem_table.has_rowid(rid))
+                .then_some(rid)
+        };
+        let probe_without_rowid_pk = || -> Result<Option<i64>> {
+            let pk_cols = without_rowid_pk_indices(table).map_err(codegen_error_to_franken)?;
+            let pk_collations: Vec<Option<String>> = pk_cols
+                .iter()
+                .map(|&col_idx| table.columns[col_idx].collation.clone())
+                .collect();
+            let db = self.db.borrow();
+            let Some(mem_table) = db.get_table(table.root_page) else {
+                return Ok(None);
+            };
+            mem_table.find_conflicting_rowid_for_columns(
+                cx,
+                &pk_cols,
+                &pk_collations,
+                attempted,
+                &collation_registry,
+                encoding,
+            )
+        };
+
+        match target {
+            Some(target)
+                if fsqlite_vdbe::codegen::upsert_target_matches_rowid_primary_key(table, target) =>
+            {
+                Ok(probe_rowid_pk())
+            }
+            Some(target) => {
+                if let Some((_, index)) =
+                    fsqlite_vdbe::codegen::find_upsert_target_index(table, Some(target))
+                {
+                    if let Some(hit) = probe_index(index)? {
+                        return Ok(hit);
+                    }
+                    return match self
+                        .probe_upsert_conflict_row(insert, Some(target), attempted, None)
+                        .await?
+                    {
+                        UpsertConflictProbe::Conflict { rowid, .. } => Ok(rowid),
+                        UpsertConflictProbe::NoConflict | UpsertConflictProbe::Indeterminate => {
+                            Ok(None)
+                        }
+                    };
+                }
+                if fsqlite_vdbe::codegen::upsert_target_matches_without_rowid_primary_key(
+                    table, target,
+                ) {
+                    return probe_without_rowid_pk();
+                }
+                Ok(None)
+            }
+            None => {
+                if table.without_rowid {
+                    if let Some(hit) = probe_without_rowid_pk()? {
+                        return Ok(Some(hit));
+                    }
+                } else if let Some(hit) = probe_rowid_pk() {
+                    return Ok(Some(hit));
+                }
+                for index in table.indexes.iter().filter(|idx| idx.is_unique) {
+                    if let Some(hit) = probe_index(index)? {
+                        if hit.is_some() {
+                            return Ok(hit);
+                        }
+                    } else if let UpsertConflictProbe::Conflict {
+                        rowid: Some(rid), ..
+                    } = self
+                        .probe_upsert_conflict_row(insert, None, attempted, None)
+                        .await?
+                    {
+                        return Ok(Some(rid));
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// bd-vtvdt: execute an `INSERT ... ON CONFLICT` targeting a `TEMP` table
+    /// row-by-row against `MemTable` so declared `UNIQUE` / `PRIMARY KEY`
+    /// arbiters and live collation overrides match SQLite even though codegen
+    /// suppresses separate TEMP index B-trees.
+    #[allow(clippy::too_many_lines)]
+    async fn execute_temp_table_upsert(
+        &self,
+        insert: &fsqlite_ast::InsertStatement,
+        params: Option<&[SqliteValue]>,
+    ) -> Result<Vec<Row>> {
+        self.validate_upsert_conflict_target(insert)?;
+        let table = {
+            let schema = self.schema.borrow();
+            schema
+                .iter()
+                .find(|tbl| tbl.name.eq_ignore_ascii_case(&insert.table.name))
+                .cloned()
+                .ok_or_else(|| FrankenError::NoSuchTable {
+                    name: insert.table.name.clone(),
+                })?
+        };
+        Self::validate_insert_target_columns(&table, &insert.table.name, &insert.columns)?;
+
+        let mut bind_state = BindParamState::default();
+        let mut bound_insert =
+            canonicalize_insert_placeholders_with_state(insert, &mut bind_state)?;
+        let incoming_rows = self.collect_insert_trigger_rows(&bound_insert, params).await?;
+        let unbound_params;
+        let original_params = if let Some(params) = params {
+            params
+        } else {
+            let parameter_slots =
+                usize::try_from(bind_state.next_index.saturating_sub(1)).unwrap_or(0);
+            unbound_params = vec![SqliteValue::Null; parameter_slots];
+            &unbound_params
+        };
+        bind_placeholders_in_insert_statement(
+            &mut bound_insert,
+            &mut BindParamState::default(),
+            original_params,
+        )?;
+
+        let cx = self.op_cx()?;
+        let column_names: Vec<String> = table.columns.iter().map(|col| col.name.clone()).collect();
+        let ipk_idx = table.columns.iter().position(|col| col.is_ipk);
+        let rowid_alias = self.ignore_skip_rowid_alias(&table.name);
+        let non_generated_cols: Vec<(usize, String)> = table
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, col)| col.generated_expr.is_none())
+            .map(|(idx, col)| (idx, col.name.clone()))
+            .collect();
+
+        let previous_total_changes = self.total_changes.get();
+        let previous_last_insert_rowid = self.current_last_insert_rowid();
+        let preserve_on_fail =
+            bound_insert.or_conflict == Some(fsqlite_ast::ConflictAction::Fail);
+        let memdb_stmt_guard = MemDbStatementGuard::enter(&self.db);
+        let mut statement_changes = 0usize;
+        let mut returning_rows = Vec::new();
+
+        let run_result: Result<()> = async {
+            for (mut attempted_values, explicit_rowid) in incoming_rows {
+                for (col_idx, col) in table.columns.iter().enumerate() {
+                    if col.generated_expr.is_none()
+                        && Some(col_idx) != ipk_idx
+                        && let Some(slot) = attempted_values.get_mut(col_idx)
+                    {
+                        let converted =
+                            slot.clone().apply_affinity(affinity_char_to_type(col.affinity));
+                        *slot = converted;
+                    }
+                }
+                let mut handled = false;
+                for clause in &bound_insert.upsert {
+                    let Some(conflict_rowid) = self
+                        .probe_temp_upsert_clause_conflict(
+                            &cx,
+                            &table,
+                            &bound_insert,
+                            clause.target.as_ref(),
+                            &attempted_values,
+                            explicit_rowid,
+                        )
+                        .await?
+                    else {
+                        continue;
+                    };
+                    match &clause.action {
+                        fsqlite_ast::UpsertAction::Nothing => {
+                            handled = true;
+                            break;
+                        }
+                        fsqlite_ast::UpsertAction::Update {
+                            assignments,
+                            where_clause,
+                        } => {
+                            let mut bound_assignments = assignments.clone();
+                            for assignment in &mut bound_assignments {
+                                substitute_excluded_columns_in_expr(
+                                    &mut assignment.value,
+                                    &column_names,
+                                    &attempted_values,
+                                );
+                            }
+                            let mut bound_where =
+                                where_clause.as_deref().cloned();
+                            if let Some(predicate) = bound_where.as_mut() {
+                                substitute_excluded_columns_in_expr(
+                                    predicate,
+                                    &column_names,
+                                    &attempted_values,
+                                );
+                            }
+                            let rowid_filter = Expr::BinaryOp {
+                                left: Box::new(Expr::Column(
+                                    fsqlite_ast::ColumnRef::bare(rowid_alias),
+                                    Span::ZERO,
+                                )),
+                                op: fsqlite_ast::BinaryOp::Eq,
+                                right: Box::new(value_to_literal_expr(SqliteValue::Integer(
+                                    conflict_rowid,
+                                ))),
+                                span: Span::ZERO,
+                            };
+                            let combined_where = Some(match bound_where {
+                                Some(predicate) => Expr::BinaryOp {
+                                    left: Box::new(rowid_filter),
+                                    op: fsqlite_ast::BinaryOp::And,
+                                    right: Box::new(predicate),
+                                    span: Span::ZERO,
+                                },
+                                None => rowid_filter,
+                            });
+                            let row_update = fsqlite_ast::UpdateStatement {
+                                with: None,
+                                or_conflict: bound_insert.or_conflict,
+                                table: fsqlite_ast::QualifiedTableRef {
+                                    name: bound_insert.table.clone(),
+                                    alias: bound_insert.alias.clone(),
+                                    index_hint: None,
+                                    time_travel: None,
+                                },
+                                assignments: bound_assignments,
+                                from: None,
+                                where_clause: combined_where,
+                                returning: bound_insert.returning.clone(),
+                                order_by: Vec::new(),
+                                limit: None,
+                            };
+                            let rows = Box::pin(
+                                self.execute_statement(&Statement::Update(row_update), None),
+                            )
+                            .await?;
+                            statement_changes =
+                                statement_changes.saturating_add(self.last_changes.get());
+                            returning_rows.extend(rows);
+                            handled = true;
+                            break;
+                        }
+                    }
+                }
+                if !handled {
+                    let mut columns: Vec<String> = non_generated_cols
+                        .iter()
+                        .map(|(_, name)| name.clone())
+                        .collect();
+                    let mut values: Vec<Expr> = non_generated_cols
+                        .iter()
+                        .map(|(idx, _)| {
+                            value_to_literal_expr(
+                                attempted_values
+                                    .get(*idx)
+                                    .cloned()
+                                    .unwrap_or(SqliteValue::Null),
+                            )
+                        })
+                        .collect();
+                    if ipk_idx.is_none()
+                        && let Some(rid) = explicit_rowid
+                    {
+                        columns.push(rowid_alias.to_owned());
+                        values.push(value_to_literal_expr(SqliteValue::Integer(rid)));
+                    }
+                    let plain_insert = fsqlite_ast::InsertStatement {
+                        with: None,
+                        or_conflict: bound_insert.or_conflict,
+                        table: bound_insert.table.clone(),
+                        alias: bound_insert.alias.clone(),
+                        columns,
+                        source: fsqlite_ast::InsertSource::Values(vec![values]),
+                        upsert: Vec::new(),
+                        returning: bound_insert.returning.clone(),
+                    };
+                    let rows = Box::pin(
+                        self.execute_statement(&Statement::Insert(plain_insert), None),
+                    )
+                    .await?;
+                    statement_changes =
+                        statement_changes.saturating_add(self.last_changes.get());
+                    returning_rows.extend(rows);
+                }
+            }
+            Ok(())
+        }
+        .await;
+
+        match run_result {
+            Ok(()) => {
+                memdb_stmt_guard.finish(false);
+                self.set_statement_change_count(statement_changes);
+                Ok(returning_rows)
+            }
+            Err(error) => {
+                let preserve_rows = self.statement_failure_keeps_rows(preserve_on_fail, &error);
+                memdb_stmt_guard.finish(!preserve_rows);
+                if preserve_rows {
+                    self.set_statement_change_count(statement_changes);
+                } else {
+                    self.restore_change_tracking_state(
+                        0,
+                        previous_total_changes,
+                        previous_last_insert_rowid,
+                    );
+                }
+                Err(error)
             }
         }
     }

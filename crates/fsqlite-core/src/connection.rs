@@ -59875,13 +59875,29 @@ impl Connection {
         // aggregate or window call is lowered in the dispatcher to a UNION ALL
         // of single-row SELECTs so each row evaluates aggregates/windows rather
         // than scalar codegen's NULL.
+        // bd-vtvdt: TEMP tables suppress index B-trees during codegen because
+        // `MemTable` enforces uniqueness directly; TEMP UPSERTs therefore run
+        // through the dispatcher's `MemTable`-backed conflict path.
         Ok(self.targets_shadowed_main(&insert.table)
             || self.main_target_is_temp_only(&insert.table)
+            || (!insert.upsert.is_empty() && self.insert_targets_temp_table(&insert.table))
             || self.view_index_of(&insert.table.name).is_some()
             || fts5_maintenance_insert_command(insert).is_some()
             || self.upsert_has_uncompiled_correlated_subquery(insert)
             || insert_multi_row_values_has_agg_or_window(insert)
             || self.attached_target_schema(&insert.table)?.is_some())
+    }
+
+    /// Whether an `INSERT` targets a connection-local `TEMP` table (either via
+    /// explicit `temp.` qualification or an unqualified name shadowed by TEMP).
+    fn insert_targets_temp_table(&self, target: &fsqlite_ast::QualifiedName) -> bool {
+        match target.schema.as_deref() {
+            Some(schema) if !schema.eq_ignore_ascii_case("temp") => false,
+            _ => self
+                .temp_table_names
+                .borrow()
+                .contains(&target.name.to_ascii_lowercase()),
+        }
     }
 
     fn prepared_update_requires_deferred_dispatch(
