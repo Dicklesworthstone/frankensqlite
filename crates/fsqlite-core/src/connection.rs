@@ -176069,6 +176069,19 @@ fn index_walk_eqp_detail(
                 format!("SEARCH {displayed} USING {using} {} ({terms})", index.name)
             })
         }
+        IndexWalkKind::BoundedBelow => {
+            let terms = index_seek_eqp_range_key_terms(
+                where_clause,
+                &table.name,
+                alias,
+                index.columns.first()?,
+            )?;
+            // The reverse walk starts at the last entry: an upper bound is the
+            // residual's, so stock names the lower bound only.
+            (terms.ends_with(">?") && !terms.contains('<')).then(|| {
+                format!("SEARCH {displayed} USING {using} {} ({terms})", index.name)
+            })
+        }
         IndexWalkKind::Whole | IndexWalkKind::Count => None,
     }
 }

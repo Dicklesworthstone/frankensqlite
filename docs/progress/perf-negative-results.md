@@ -38380,3 +38380,58 @@ bead) — likely the interior descent must propagate the UpperBound bias, or the
   steady-state rows are unaffected (only open/WAL-header/checksum paths touched, and checksum speedup strictly helps WAL scans).
 - Retry / follow-up condition: to push `fsqlite-fresh` closer to `stock-fresh` (1-2x Ir in tmpfs), avoid hydrating full
   `MemDatabase` / pager state on single-statement opens or pool WAL-index reads across opens via mmap `-shm` directly.
+
+
+## 2026-12-03 - WIN (bd-kr65j): keep INDEXED BY and ORDER BY ASC/DESC range scans covering (-78.3% to -81.0% Ir vs parent; 7.3x-7.7x -> 1.4x-1.7x stock 3.54.1; controls <= +0.06%)
+
+- Target: `SELECT k FROM t [INDEXED BY t_ks] WHERE <range on k> ORDER BY k DESC` (and `ASC`) where the projection and `WHERE`
+  reference only indexed columns (and/or rowid). On parent `fd517dc99`, `resolve_order_by_index_plan` and both
+  `forced_index_full_scan` arms cleared `covering_output` whenever `where_clause.is_some()` and not an equality prefix, causing
+  `ORDER BY ... DESC` (and `INDEXED BY` range scans) to open the table cursor, emit `IdxRowid` + `SeekRowid`, and evaluate the
+  table row on every key (`SEARCH t USING INDEX ...` or `SCAN t2` instead of `SEARCH t USING COVERING INDEX ...`).
+- Root causes fixed:
+  - `crates/fsqlite-vdbe/src/codegen.rs`: added `filter_where_on_index` to `OrderByIndexPlan`; retained `covering_output` in
+    `resolve_order_by_index_plan` and both `forced_index_full_scan` arms whenever `!table.without_rowid` and
+    `expr_reads_only_index_columns(where_expr, table, table_alias, index, false)` holds; tie-broke equal-prefix covering
+    candidates by `(index_estimated_row_width, key_term_count)` so unhinted `ORDER BY` prefers narrower `t3_k(k)` over wider
+    `t3_ks(k, s)` matching stock 3.54.1; added a descending NULL exit (`Column(idx, 0)` + `IsNull -> done`) for no-lower-bound
+    DESC ranges (`k <= c ORDER BY k DESC`); computed `leading_range_discharges_where` (exact seek-safe leading range) to skip
+    redundant per-row residual filtering and `IdxRowid` when the seek + far-bound exit already enforces the entire `WHERE`.
+  - `crates/fsqlite-core/src/explain.rs` & `crates/fsqlite-core/src/connection.rs`: added `IndexWalkKind::BoundedBelow` and
+    `walk_exits_at_lower_bound` (shared `walk_exits_at_bound` helper) so reverse lower-bounded walks (`Last` + `Lt`/`Le`, e.g.,
+    `WHERE k >= 10 ORDER BY k DESC`) render `SEARCH t USING COVERING INDEX idx (k>?)` matching stock 3.54.1.
+  - Keeper: `crates/fsqlite-core/tests/bd_kr65j_indexed_by_desc_covering_oracle.rs` (live bundled `rusqlite` 3.54.1 oracle,
+    40 queries x `:memory:` & file-backed + edge cases with NULLs, inverted/empty ranges, duplicates, cross-type/float bounds,
+    LIMIT/OFFSET, and bound parameters; asserts exact `EXPLAIN QUERY PLAN`, exact `EXPLAIN` table-cursor `OpenRead` count, and
+    row-for-row output parity).
+- Evidence (`perf stat -e instructions:u` on local host against live `/tmp/stock354/sqlite3` 3.54.1 sha256 `e82be4ba9f1c98b4`;
+  both `fsqlite` CLI binaries built on `hz4` with `rustc 1.100.0-nightly`, `--profile release-perf`,
+  `CARGO_PROFILE_RELEASE_PERF_LTO=false`, `CARGO_PROFILE_RELEASE_PERF_CODEGEN_UNITS=16` — Parent `fd517dc99`
+  `j-30097323753227156` sha256 `aa4be0802b5e4888` vs Fix `ac51ba4be` `j-30097323753227149` sha256 `d921a198aaade848`;
+  50,000-row WAL DB `/dev/shm/bd_kr65j_bench.db` with 200 B `pad`, 3 interleaved reps median each, 10/10 exact stdout hash
+  equality with stock 3.54.1):
+  - `desc_indexed_by_t_ks_between`: Stock `37,313,925` | Parent `284,968,201` (`7.64x`) | Fix `59,411,291` (`1.59x`) | **-79.15%**
+  - `asc_indexed_by_t_ks_between`: Stock `37,431,456` | Parent `278,334,248` (`7.44x`) | Fix `52,875,739` (`1.41x`) | **-81.00%**
+  - `desc_unhinted_between`: Stock `37,261,009` | Parent `284,961,376` (`7.65x`) | Fix `58,814,624` (`1.58x`) | **-79.36%**
+  - `desc_indexed_by_t_ks_ge`: Stock `37,434,160` | Parent `274,911,100` (`7.34x`) | Fix `59,708,706` (`1.60x`) | **-78.28%**
+  - `desc_indexed_by_t_ks_le`: Stock `34,159,906` | Parent `263,136,493` (`7.70x`) | Fix `56,698,106` (`1.66x`) | **-78.45%**
+  - `desc_indexed_by_t_k_between`: Stock `37,256,828` | Parent `284,016,803` (`7.62x`) | Fix `58,811,959` (`1.58x`) | **-79.29%**
+  - `ctrl_no_order_by_t_ks_between`: Stock `37,426,108` | Parent `58,433,163` (`1.56x`) | Fix `58,435,941` (`1.56x`) | `+0.00%`
+  - `ctrl_non_covering_desc`: Stock `94,492,547` | Parent `340,562,302` (`3.60x`) | Fix `340,567,084` (`3.60x`) | `+0.00%`
+  - `ctrl_full_table_agg`: Stock `22,057,043` | Parent `79,128,543` (`3.59x`) | Fix `79,126,738` (`3.59x`) | `-0.00%`
+  - `ctrl_rowid_point_lookup`: Stock `1,493,757` | Parent `3,346,048` (`2.24x`) | Fix `3,348,151` (`2.24x`) | `+0.06%`
+- Verification receipts:
+  - Parent-RED on `fd517dc99` (`hz3` `j-30097323753227095`): 0/2 passed (112 EQP & table-cursor-open failures).
+  - Keeper GREEN on Fix (`hz3` `j-30097323753227109`): 2/2 passed (0.12s).
+  - Planted-mutant RED (`&& !descending` on `where_reads_index_only` in `resolve_order_by_index_plan`, compiled on `hz3`
+    `j-30097323753227167`, run directly with `TMPDIR=/dev/shm`): 0/2 passed (76 DESC EQP & table-cursor-open failures; ASC
+    remained green; 0.10s).
+  - Regression suites: `fsqlite-core --lib -- explain` (`hz3` `j-30097323753227164`, 30/30 passed); `fsqlite-vdbe --lib` (`hz3`,
+    1,302/1,302 passed, 1 ignored); `bd_indexed_by_oracle_probe` (4/4), `create_index_sorted_bulk_build_oracle` (5/5),
+    `gh523_order_by_index_then_rowid` (2/2), `index_right_edge_append_oracle` (1/1), `golden_bytecode_snapshots` (10/10)
+    (`hz3` `j-30097323753227115`).
+  - Clippy `-D warnings` (`ovh-a` `j-30097323753227126`), `rustfmt --edition 2024 --check`, and `ubs --diff --no-cargo --only=rust` (0 Critical).
+- Remaining gap vs stock (`1.41x-1.66x` Ir on covering 20k-row scans): per-row B-tree cursor `Prev`/`Next` & CLI output
+  formatting overhead (~20M Ir across 20,001 rows vs stock's tight C loop); DESC adds ~6.5M Ir over ASC (`59.4M` vs `52.9M`)
+  because `Prev` does slightly more cursor work than `Next`.
+

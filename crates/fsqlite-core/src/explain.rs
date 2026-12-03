@@ -916,9 +916,30 @@ fn walk_exits_at_upper_bound(
     cursor: i32,
     reader: impl Fn(&VdbeOp) -> Option<i32>,
 ) -> bool {
-    let exit = ops[rewind_addr].p2;
+    walk_exits_at_bound(ops, rewind_addr, cursor, reader, false)
+}
+
+/// bd-kr65j: reverse mirror of [`walk_exits_at_upper_bound`] for a `Last`+`Prev`
+/// walk that leaves at a lower bound (`Le` or `Lt` jumping to `Last`'s exit).
+fn walk_exits_at_lower_bound(
+    ops: &[VdbeOp],
+    last_addr: usize,
+    cursor: i32,
+    reader: impl Fn(&VdbeOp) -> Option<i32>,
+) -> bool {
+    walk_exits_at_bound(ops, last_addr, cursor, reader, true)
+}
+
+fn walk_exits_at_bound(
+    ops: &[VdbeOp],
+    start_addr: usize,
+    cursor: i32,
+    reader: impl Fn(&VdbeOp) -> Option<i32>,
+    lower_bound: bool,
+) -> bool {
+    let exit = ops[start_addr].p2;
     let mut loaded: Option<i32> = None;
-    for op in &ops[rewind_addr + 1..] {
+    for op in &ops[start_addr + 1..] {
         if op.p1 == cursor
             && let Some(register) = reader(op)
         {
@@ -927,7 +948,12 @@ fn walk_exits_at_upper_bound(
         }
         match op.opcode {
             Opcode::IsNull | Opcode::NotNull => {}
-            Opcode::Ge | Opcode::Gt => return loaded == Some(op.p3) && op.p2 == exit,
+            Opcode::Ge | Opcode::Gt if !lower_bound => {
+                return loaded == Some(op.p3) && op.p2 == exit;
+            }
+            Opcode::Le | Opcode::Lt if lower_bound => {
+                return loaded == Some(op.p3) && op.p2 == exit;
+            }
             _ => return false,
         }
     }
@@ -1003,6 +1029,8 @@ pub enum IndexWalkKind {
     Whole,
     /// From its first entry until the leading key column passes a bound.
     BoundedAbove,
+    /// From its last entry backward until the leading key column passes a lower bound (bd-kr65j).
+    BoundedBelow,
     /// Reads the first or last non-NULL key into a single `min`/`max`.
     Extremum,
     /// Counts its entries (`Count`).
@@ -1175,6 +1203,12 @@ fn program_index_walk_filtered(
         })
     {
         IndexWalkKind::BoundedAbove
+    } else if position == Opcode::Last
+        && walk_exits_at_lower_bound(ops, position_addr, cursor, |op| {
+            (op.opcode == Opcode::Column && op.p2 == 0).then_some(op.p3)
+        })
+    {
+        IndexWalkKind::BoundedBelow
     } else {
         IndexWalkKind::Whole
     };

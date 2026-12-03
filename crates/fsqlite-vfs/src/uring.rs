@@ -539,8 +539,8 @@ struct IoUringRuntime {
     ///
     /// Short-lived connections (and connections whose reads hit tmpfs/page cache
     /// via `read_hot_inline` and whose writes stay on the inline WAL path) never
-    /// submit an SQE. Initializing the kernel ring lazily avoids `io_uring_setup`
-    /// + `io_uring_register` + `eventfd2` + `mmap`/`munmap` TLB shootdowns per
+    /// submit an SQE. Initializing the kernel ring lazily avoids `io_uring_setup`,
+    /// `io_uring_register`, `eventfd2`, and `mmap`/`munmap` TLB shootdowns per
     /// connection while keeping explicit status probes and first ring submissions
     /// identical to eager init.
     #[cfg(feature = "linux-asupersync-uring")]

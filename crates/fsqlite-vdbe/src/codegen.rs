@@ -4991,6 +4991,7 @@ pub fn codegen_select(
             descending: false,
             equality_prefix_len: targets.len(),
             covering_output: None,
+            filter_where_on_index: false,
         };
         return codegen_select_index_ordered_scan(
             b,
@@ -5039,20 +5040,34 @@ pub fn codegen_select(
                             "none",
                             "forced_index_full_scan",
                         );
+                        let where_reads_index_only = !table.without_rowid
+                            && where_clause.as_deref().is_some_and(|where_expr| {
+                                expr_reads_only_index_columns(
+                                    where_expr,
+                                    table,
+                                    table_alias,
+                                    forced_idx,
+                                    false,
+                                )
+                            });
+                        let covering_output = if where_clause.is_none() || where_reads_index_only {
+                            resolve_covering_output_sources(
+                                columns,
+                                table,
+                                table_alias,
+                                forced_idx,
+                            )
+                        } else {
+                            None
+                        };
+                        let filter_where_on_index =
+                            covering_output.is_some() && where_clause.is_some();
                         let plan = OrderByIndexPlan {
                             index: forced_idx.clone(),
                             descending: false,
                             equality_prefix_len: 0,
-                            covering_output: if where_clause.is_none() {
-                                resolve_covering_output_sources(
-                                    columns,
-                                    table,
-                                    table_alias,
-                                    forced_idx,
-                                )
-                            } else {
-                                None
-                            },
+                            covering_output,
+                            filter_where_on_index,
                         };
                         return codegen_select_index_ordered_scan(
                             b,
@@ -6054,20 +6069,22 @@ pub fn codegen_select(
         // every output column is in the index; otherwise the shared emitter reads
         // the rowid and looks the row up in the table. `descending: false` keeps
         // the forward (stored-order) traversal for both ASC and DESC indexes.
+        let where_reads_index_only = !table.without_rowid
+            && where_clause.as_deref().is_some_and(|where_expr| {
+                expr_reads_only_index_columns(where_expr, table, table_alias, forced_idx, false)
+            });
+        let covering_output = if where_clause.is_none() || where_reads_index_only {
+            resolve_covering_output_sources(columns, table, table_alias, forced_idx)
+        } else {
+            None
+        };
+        let filter_where_on_index = covering_output.is_some() && where_clause.is_some();
         let plan = OrderByIndexPlan {
             index: forced_idx.clone(),
             descending: false,
             equality_prefix_len: 0,
-            covering_output: if where_clause.is_none() {
-                resolve_covering_output_sources(
-                    columns,
-                    table,
-                    table_alias,
-                    forced_idx,
-                )
-            } else {
-                None
-            },
+            covering_output,
+            filter_where_on_index,
         };
         codegen_select_index_ordered_scan(
             b,
@@ -12132,6 +12149,13 @@ fn codegen_select_index_ordered_scan(
                 index_plan.descending,
                 done_label,
             );
+        } else if index_plan.descending {
+            // Descending range with no lower bound (`k <= c ORDER BY k DESC`):
+            // NULL keys sort before every non-NULL key and match no bound, so
+            // stop immediately upon reaching NULLs rather than walking them.
+            let key_reg = b.alloc_reg();
+            b.emit_op(Opcode::Column, index_cursor, 0, key_reg, P4::None, 0);
+            b.emit_jump_to_label(Opcode::IsNull, key_reg, 0, done_label, P4::None, 0);
         }
         loop_start
     } else {
@@ -12144,6 +12168,35 @@ fn codegen_select_index_ordered_scan(
         loop_start
     };
     let loops_back_to_start = use_bounded_prefix_scan || leading_key_bounds.is_some();
+    // bd-kr65j: when `leading_key_bounds` consumed every WHERE conjunct on a
+    // seek-safe leading key (no affinity mismatch, NULLs excluded at entry/exit),
+    // the seek + far-bound exit already enforces the entire WHERE, so a covering
+    // scan can skip per-row residual evaluation and match stock's tight loop.
+    let leading_range_discharges_where = leading_key_bounds.is_some_and(|range| {
+        range.exact
+            && index_plan.index.columns.first().is_some_and(|col_name| {
+                [range.lower, range.upper]
+                    .into_iter()
+                    .flatten()
+                    .all(|bound| {
+                        index_range_bound_is_seek_safe(
+                            table,
+                            table_alias,
+                            schema,
+                            col_name,
+                            bound.expr,
+                        )
+                    })
+            })
+    });
+    let needs_index_where_filter =
+        !needs_table_lookup && index_plan.filter_where_on_index && !leading_range_discharges_where;
+    let needs_rowid = needs_table_lookup
+        || needs_index_where_filter
+        || index_plan
+            .covering_output
+            .as_ref()
+            .is_some_and(|cols| cols.iter().any(|src| matches!(src, CoveringOutputSource::Rowid)));
 
     let skip_row = b.emit_label();
     let rowid_reg = b.alloc_reg();
@@ -12169,7 +12222,7 @@ fn codegen_select_index_ordered_scan(
                 skip_row,
             );
         }
-    } else {
+    } else if needs_rowid {
         b.emit_op(Opcode::IdxRowid, index_cursor, rowid_reg, 0, P4::None, 0);
 
         if needs_table_lookup {
@@ -12177,11 +12230,25 @@ fn codegen_select_index_ordered_scan(
         }
     }
 
-    if needs_table_lookup
-        && let Some(where_expr) = where_clause
-    {
-        b.set_next_anon_placeholder(where_placeholder_base);
-        emit_where_filter(b, where_expr, cursor, table, table_alias, schema, skip_row);
+    if let Some(where_expr) = where_clause {
+        if needs_table_lookup {
+            b.set_next_anon_placeholder(where_placeholder_base);
+            emit_where_filter(b, where_expr, cursor, table, table_alias, schema, skip_row);
+        } else if needs_index_where_filter {
+            b.set_next_anon_placeholder(where_placeholder_base);
+            emit_index_entry_where_filter(
+                b,
+                where_expr,
+                index_cursor,
+                rowid_reg,
+                cursor,
+                table,
+                table_alias,
+                schema,
+                &index_plan.index,
+                skip_row,
+            );
+        }
     }
 
     // OFFSET: if offset counter > 0, decrement by 1 and skip this row BEFORE
@@ -44808,6 +44875,10 @@ struct OrderByIndexPlan {
     /// When present, all output columns can be read from index payload/rowid
     /// and no table row lookup is required.
     covering_output: Option<Vec<CoveringOutputSource>>,
+    /// When `covering_output` is `Some(_)` and `where_clause` is not already
+    /// fully discharged by `equality_prefix_len`, filter rows against the
+    /// index entry without opening the table cursor (bd-kr65j).
+    filter_where_on_index: bool,
 }
 
 /// Resolve an ORDER BY expression to a `SortKeySource`.
@@ -46708,25 +46779,52 @@ fn resolve_order_by_index_plan(
                             })
                     })
             });
-        let covering_output = if where_clause.is_none() || where_covered_by_prefix {
-            resolve_covering_output_sources(columns, table, table_alias, index)
-        } else {
-            None
-        };
+        // bd-kr65j: a WHERE clause that reads only the rowid and this index's
+        // key columns can be enforced against the index entry (or discharged
+        // by exact leading-key bounds), so ORDER BY ASC/DESC scans stay
+        // covering without opening the table cursor.
+        let where_reads_index_only = !table.without_rowid
+            && where_clause.is_some_and(|where_expr| {
+                expr_reads_only_index_columns(where_expr, table, table_alias, index, false)
+            });
+        let covering_output =
+            if where_clause.is_none() || where_covered_by_prefix || where_reads_index_only {
+                resolve_covering_output_sources(columns, table, table_alias, index)
+            } else {
+                None
+            };
+        let filter_where_on_index =
+            covering_output.is_some() && where_clause.is_some() && !where_covered_by_prefix;
 
         let candidate = OrderByIndexPlan {
             index: index.clone(),
             descending,
             equality_prefix_len,
             covering_output,
+            filter_where_on_index,
         };
         let should_replace = match best_plan.as_ref() {
             None => true,
             Some(existing) => {
-                candidate.equality_prefix_len > existing.equality_prefix_len
-                    || (candidate.equality_prefix_len == existing.equality_prefix_len
-                        && candidate.covering_output.is_some()
-                        && existing.covering_output.is_none())
+                if candidate.equality_prefix_len != existing.equality_prefix_len {
+                    candidate.equality_prefix_len > existing.equality_prefix_len
+                } else {
+                    match (
+                        candidate.covering_output.is_some(),
+                        existing.covering_output.is_some(),
+                    ) {
+                        (true, false) => true,
+                        (true, true) => {
+                            let cand_width = index_estimated_row_width(&candidate.index, table)
+                                .unwrap_or(u64::MAX);
+                            let exist_width = index_estimated_row_width(&existing.index, table)
+                                .unwrap_or(u64::MAX);
+                            (cand_width, candidate.index.key_term_count())
+                                < (exist_width, existing.index.key_term_count())
+                        }
+                        _ => false,
+                    }
+                }
             }
         };
         if should_replace {
