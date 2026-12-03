@@ -51327,78 +51327,112 @@ impl Connection {
 
     /// bd-8gd1n: a subquery in a top-level core's WHERE or HAVING (or in a
     /// simple SELECT's ORDER BY) sees that core's result aliases, as stock
-    /// resolves names outward through the enclosing SELECTs: in `SELECT p AS
-    /// x FROM s WHERE EXISTS (SELECT 1 FROM u WHERE u.b = x)` the inner `x` is
-    /// `s.p`. Substitutes each such alias there (see [`OuterAliasScope`]) so
-    /// codegen and the fallback executors read the outer column. A core whose
-    /// subqueries this cannot see every name of is left as written. Returns
+    /// bd-8gd1n / bd-biw6g: stock's `lookupName` resolves names outward through
+    /// enclosing SELECTs: in `SELECT p AS x FROM s WHERE EXISTS (SELECT 1 FROM
+    /// u WHERE u.b = x)` the inner `x` is `s.p`. Substitutes each such alias
+    /// across top-level and nested SELECTs (including derived tables, CTEs, and
+    /// same-label inner sources via capture-proof alpha-renaming — see
+    /// [`OuterAliasScope`]) so codegen and the fallback executors read the outer
+    /// column. Any scope whose sources are opaque stays untouched. Returns
     /// whether `select` changed.
     fn rewrite_outer_alias_references(&self, select: &mut SelectStatement) -> bool {
         let schema = self.schema.borrow();
-        let ctes: Vec<String> = select.with.as_ref().map_or_else(Vec::new, |with| {
-            with.ctes.iter().map(|cte| cte.name.clone()).collect()
-        });
-        let simple = select.body.compounds.is_empty();
-        let mut changed = false;
-        for index in 0..=select.body.compounds.len() {
-            let core = if index == 0 {
-                &select.body.select
-            } else {
-                &select.body.compounds[index - 1].1
-            };
-            let Some(outer) = OuterAliasScope::for_core(core, &ctes, &schema) else {
-                continue;
-            };
-            let core = if index == 0 {
-                &mut select.body.select
-            } else {
-                &mut select.body.compounds[index - 1].1
-            };
-            let SelectCore::Select {
-                where_clause,
-                having,
-                ..
-            } = core
-            else {
-                continue;
-            };
-            let mut levels = Vec::new();
-            let mut new_where = where_clause.clone();
-            let mut new_having = having.clone();
-            let mut new_order_by = (simple && index == 0).then(|| select.order_by.clone());
-            let mut core_changed = Some(false);
-            let order_exprs = new_order_by
-                .iter_mut()
-                .flatten()
-                .map(|term| &mut term.expr);
-            for expr in new_where
-                .as_deref_mut()
-                .into_iter()
-                .chain(new_having.as_deref_mut())
-                .chain(order_exprs)
+        let lookup = OuterReferenceLookup {
+            row: &[],
+            col_map: &[],
+            using_skip: None,
+            replacement_exprs: None,
+            column_collations: None,
+            column_affinities: None,
+            declared_blob_columns: None,
+            schema: &schema,
+            connection: Some(self),
+            probe_unqualified_external_ref: false,
+        };
+        let mut used_labels = HashSet::new();
+        collect_used_labels_in_select(select, &mut used_labels);
+        let mut fresh_counter = 0usize;
+        let mut state = OuterAliasRewriteState {
+            lookup: &lookup,
+            used_labels: &mut used_labels,
+            fresh_counter: &mut fresh_counter,
+        };
+        rewrite_outer_alias_references_in_select(select, &CteScopes::new(), &[], &mut state)
+    }
+
+    /// bd-biw6g: expand non-aggregate, non-window SELECT result aliases in a
+    /// join/correlated-fallback `WHERE` clause outside subqueries (`SELECT p AS
+    /// x FROM s WHERE x IN (...)`), respecting SQLite's rule that FROM columns
+    /// and hidden rowid/FTS5 names take precedence over result aliases.
+    fn expand_join_where_result_aliases(
+        &self,
+        where_expr: &Expr,
+        columns: &[ResultColumn],
+        col_map: &[(String, String, bool)],
+        table_sources: &[JoinTableSource],
+        fts5_rank_table_names: &[&str],
+    ) -> Option<Expr> {
+        let has_alias = columns
+            .iter()
+            .any(|column| matches!(column, ResultColumn::Expr { alias: Some(_), .. }));
+        if !has_alias {
+            return None;
+        }
+        let mut mentions_alias = false;
+        for_each_column_ref_in_expr(where_expr, &mut |column| {
+            if column.table.is_none()
+                && column.schema.is_none()
+                && result_alias_expr(columns, &column.column).is_some()
             {
-                core_changed = core_changed.and_then(|done| {
-                    substitute_outer_aliases_in_expr(
-                        expr,
-                        false,
-                        &outer,
-                        &ctes,
-                        &schema,
-                        &mut levels,
-                    )
-                    .map(|changed| done | changed)
-                });
+                mentions_alias = true;
             }
-            if core_changed == Some(true) {
-                *where_clause = new_where;
-                *having = new_having;
-                if let Some(order_by) = new_order_by {
-                    select.order_by = order_by;
-                }
-                changed = true;
+        });
+        if !mentions_alias {
+            return None;
+        }
+        let mut from_columns: HashSet<String> = col_map
+            .iter()
+            .map(|(_, col, _)| col.to_ascii_lowercase())
+            .collect();
+        if table_sources
+            .iter()
+            .any(|src| src.hidden_rowid_projection.is_some())
+        {
+            from_columns.extend(["rowid", "oid", "_rowid_"].map(str::to_owned));
+        }
+        if !fts5_rank_table_names.is_empty() {
+            from_columns.insert("rank".to_owned());
+            for name in fts5_rank_table_names {
+                from_columns.insert(name.to_ascii_lowercase());
             }
         }
-        changed
+        let mut expanded = where_expr.clone();
+        let mut substituted = false;
+        walk_expr_mut(
+            &mut expanded,
+            UNPLACED_AGGREGATE_WALK_SITE,
+            false,
+            &mut |node, _| {
+                if let Expr::Column(column, _) = node
+                    && column.table.is_none()
+                    && column.schema.is_none()
+                {
+                    let lower = column.column.to_ascii_lowercase();
+                    if !from_columns.contains(&lower)
+                        && let Some(aliased) = result_alias_expr(columns, &column.column)
+                        && !expr_contains_agg(aliased)
+                        && !self.expr_contains_aggregate_with_registry(aliased)
+                        && !expr_has_window_function(aliased)
+                    {
+                        *node = aliased.clone();
+                        substituted = true;
+                        return false;
+                    }
+                }
+                true
+            },
+        );
+        substituted.then_some(expanded)
     }
 
     /// bd-5caej / bd-rzsg2: apply [`Self::grouped_core_rewrite`] to every
@@ -124926,11 +124960,23 @@ impl Connection {
                 }
             }
         }
+        let expanded_where_storage = where_clause.as_deref().and_then(|expr| {
+            self.expand_join_where_result_aliases(
+                expr,
+                columns,
+                &col_map,
+                &table_sources,
+                &fts5_rank_table_names,
+            )
+        });
+        let resolved_where_clause: Option<&Expr> = expanded_where_storage
+            .as_ref()
+            .or(where_clause.as_deref());
         validate_join_select_column_references(
             columns,
             &from.joins,
             &all_sources,
-            where_clause.as_deref(),
+            resolved_where_clause,
             &col_map,
             using_skip,
             &fts5_rank_table_names,
@@ -124945,7 +124991,7 @@ impl Connection {
             {
                 live_vtab_scan_plans.push(Some(self.plan_live_vtab_scan(
                     src,
-                    where_clause.as_deref(),
+                    resolved_where_clause,
                     &col_map,
                 )?));
             } else {
@@ -124959,7 +125005,7 @@ impl Connection {
         let effective_where_clause = live_vtab_where_override
             .as_ref()
             .map(Option::as_ref)
-            .unwrap_or(where_clause.as_deref());
+            .unwrap_or(resolved_where_clause);
         // bd-pulz6: `rank MATCH '<rankfn>'` / `rank = '<rankfn>'` is a per-query
         // ranking DIRECTIVE (its bm25 weights feed the FTS5 aux context built
         // below), not a row filter. `rank` is a computed column, so the term
@@ -148082,14 +148128,37 @@ fn flatten_from_subquery_select(
         .any(|column| matches!(column, ResultColumn::Expr { expr, .. } if !matches!(expr, Expr::Column(..))));
     let strict =
         always_strict || outer_has_expressions || inner_has_expressions || inner_is_table_function;
-    if strict
-        && (outer_where.as_deref().is_some_and(expr_has_any_subquery)
+    let has_outer_subquery = outer_where.as_deref().is_some_and(expr_has_any_subquery)
+        || select
+            .order_by
+            .iter()
+            .any(|term| expr_has_any_subquery(&term.expr));
+    if has_outer_subquery {
+        let has_correlated_outer_subquery = |expr: &Expr| {
+            expr_contains_subquery_match(expr, &mut |sub| {
+                let inner = match sub {
+                    SubqueryExprRef::Scalar(s)
+                    | SubqueryExprRef::Exists(s)
+                    | SubqueryExprRef::In(s) => s,
+                };
+                is_correlated_subquery_in_connection(inner, conn)
+            })
+        };
+        // `flatten_expr_tree` does not rewrite column references inside
+        // subqueries, so flattening an outer derived table when WHERE or
+        // ORDER BY holds a correlated subquery would orphan references to the
+        // derived table's alias or projected column names.
+        if strict
+            || outer_where
+                .as_deref()
+                .is_some_and(has_correlated_outer_subquery)
             || select
                 .order_by
                 .iter()
-                .any(|term| expr_has_any_subquery(&term.expr)))
-    {
-        return None;
+                .any(|term| has_correlated_outer_subquery(&term.expr))
+        {
+            return None;
+        }
     }
 
     let mut projection_map = build_flatten_projection_map(inner_columns)?;
@@ -180961,36 +181030,84 @@ fn substituted_result_alias<'c>(
     })
 }
 
-/// bd-8gd1n: the result aliases of one SELECT core that a subquery in its
-/// WHERE or HAVING (or in the ORDER BY of a simple SELECT) reads, as stock's
-/// lookupName finds them: walking the name contexts outward, each scope's
-/// FROM columns come before its result aliases, so a name the subquery's own
-/// scopes and this core's FROM columns do not have reads this core's alias.
+/// bd-8gd1n / bd-biw6g: shared state across one top-down outer-alias rewrite.
+struct OuterAliasRewriteState<'a> {
+    lookup: &'a OuterReferenceLookup<'a>,
+    used_labels: &'a mut HashSet<String>,
+    fresh_counter: &'a mut usize,
+}
+
+impl OuterAliasRewriteState<'_> {
+    fn mint_fresh_label(&mut self) -> String {
+        loop {
+            let n = *self.fresh_counter;
+            *self.fresh_counter += 1;
+            let candidate = format!("__fsq_oa_{n}");
+            if self.used_labels.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
+    }
+}
+
+/// One leaf FROM source of an enclosing SELECT core (table, CTE, view, derived
+/// table, or table-valued function) with its complete column-name inventory.
+struct OuterFromSource {
+    /// Lowercase current label (`None` only for an unaliased derived table,
+    /// which receives a fresh alias when a substituted outer alias reads it).
+    label: Option<String>,
+    /// Whether the FROM item already had an explicit `AS alias`.
+    has_explicit_alias: bool,
+    /// Whether this leaf is a named `TableOrSubquery::Table` (as opposed to a
+    /// derived table or TVF).
+    is_table: bool,
+    /// Optional explicit schema qualifier on `TableOrSubquery::Table` (lowercased).
+    table_schema: Option<String>,
+    /// Lowercase column names exposed in scope (`SourceNames::Scope`).
+    column_names: HashSet<String>,
+}
+
+enum OuterColOrigin {
+    LocalSource(usize),
+    AncestorLabel(String),
+}
+
+struct OuterAliasReplacement {
+    expr: Expr,
+    local_sources_used: Vec<usize>,
+    ancestor_labels_used: Vec<String>,
+}
+
+/// bd-8gd1n / bd-biw6g: the result aliases of one SELECT core that a subquery
+/// in its WHERE, HAVING, GROUP BY, TVF arguments, or (for a simple SELECT)
+/// ORDER BY reads, as stock's `lookupName` finds them: walking name contexts
+/// outward, each scope's FROM columns come before its result aliases.
 struct OuterAliasScope {
-    /// Lowercase alias, and the aliased expression with every column spelled
-    /// `label.column` (`None` when the first result column so aliased is an
-    /// aggregate, a window call, holds a subquery or reads a column these
-    /// sources do not have: that name is left for the executors).
-    aliases: Vec<(String, Option<Expr>)>,
-    /// The labels of this core's FROM sources.
-    labels: Vec<String>,
-    /// The lowercase names this core's FROM columns answer to.
+    /// Lowercase alias and its resolvable expression (`None` when the first
+    /// result column so aliased is an aggregate, window call, holds a subquery,
+    /// or references an unresolvable/ambiguous column).
+    aliases: Vec<(String, Option<OuterAliasReplacement>)>,
+    /// Leaf FROM sources of this core in deterministic pre-order.
+    sources: Vec<OuterFromSource>,
+    /// Union of lowercase column names across all `sources`.
     column_names: HashSet<String>,
 }
 
 impl OuterAliasScope {
-    /// The core's aliases, when its FROM sources are all tables this
-    /// connection knows ([`having_push_sources`]) and an alias can be
-    /// substituted; `None` otherwise.
-    fn for_core(core: &SelectCore, ctes: &[String], schema: &[TableSchema]) -> Option<Self> {
+    fn for_core(
+        core: &SelectCore,
+        lookup: &OuterReferenceLookup<'_>,
+        cte_scopes: &CteScopes,
+        enclosing_labels: &[String],
+    ) -> Option<Self> {
         let SelectCore::Select { columns, from, .. } = core else {
             return None;
         };
-        let sources = match from {
-            Some(from) => having_push_sources(from, ctes, schema)?,
-            None => Vec::new(),
-        };
-        let mut aliases: Vec<(String, Option<Expr>)> = Vec::new();
+        let mut sources = Vec::new();
+        if let Some(from) = from {
+            collect_outer_from_sources(from, lookup, cte_scopes, &mut sources)?;
+        }
+        let mut aliases: Vec<(String, Option<OuterAliasReplacement>)> = Vec::new();
         for column in columns {
             let ResultColumn::Expr {
                 expr,
@@ -181003,41 +181120,220 @@ impl OuterAliasScope {
             if aliases.iter().any(|(known, _)| *known == name) {
                 continue;
             }
-            let mut subqueries = Vec::new();
-            collect_direct_subqueries(expr, &mut subqueries);
-            let replacement = (subqueries.is_empty()
-                && !expr_contains_agg(expr)
+            let has_agg = expr_contains_agg(expr)
+                || lookup
+                    .connection
+                    .is_some_and(|conn| conn.expr_contains_aggregate_with_registry(expr));
+            let replacement = if !expr_has_any_subquery(expr)
+                && !has_agg
                 && !expr_has_window_function(expr)
-                && having_push_columns_resolve(expr, &sources))
-            .then(|| qualify_source_columns(expr, &sources));
+            {
+                build_outer_alias_replacement(expr, &sources, enclosing_labels)
+            } else {
+                None
+            };
             aliases.push((name, replacement));
         }
-        if aliases.iter().all(|(_, replacement)| replacement.is_none()) {
+        if aliases
+            .iter()
+            .all(|(_, replacement)| replacement.is_none())
+        {
             return None;
         }
         let mut column_names = HashSet::new();
         for source in &sources {
-            insert_source_column_names(&mut column_names, source.table);
+            column_names.extend(source.column_names.iter().cloned());
         }
         Some(Self {
             aliases,
-            labels: sources.iter().map(|source| source.label.to_owned()).collect(),
+            sources,
             column_names,
         })
     }
 
-    fn replacement(&self, name: &str) -> Option<&Expr> {
+    fn replacement(&self, name: &str) -> Option<&OuterAliasReplacement> {
         self.aliases
             .iter()
             .find(|(alias, _)| alias == name)
             .and_then(|(_, replacement)| replacement.as_ref())
     }
+
+    fn can_alpha_rename(&self, source_index: usize) -> bool {
+        let Some(label) = self.sources[source_index].label.as_deref() else {
+            return true;
+        };
+        !self.sources.iter().enumerate().any(|(idx, source)| {
+            idx != source_index
+                && source
+                    .label
+                    .as_deref()
+                    .is_some_and(|other| other.eq_ignore_ascii_case(label))
+        })
+    }
 }
 
-/// bd-8gd1n: `expr`, whose columns all resolve among `sources` outside its
-/// subqueries, with each column reference spelled `label.column`, so that it
-/// reads the same source from inside a subquery.
-fn qualify_source_columns(expr: &Expr, sources: &[HavingPushSource<'_>]) -> Expr {
+fn collect_outer_from_sources(
+    from: &FromClause,
+    lookup: &OuterReferenceLookup<'_>,
+    cte_scopes: &CteScopes,
+    out: &mut Vec<OuterFromSource>,
+) -> Option<()> {
+    collect_outer_table_or_subquery(&from.source, lookup, cte_scopes, out)?;
+    for join in &from.joins {
+        collect_outer_table_or_subquery(&join.table, lookup, cte_scopes, out)?;
+    }
+    Some(())
+}
+
+fn collect_outer_table_or_subquery(
+    item: &TableOrSubquery,
+    lookup: &OuterReferenceLookup<'_>,
+    cte_scopes: &CteScopes,
+    out: &mut Vec<OuterFromSource>,
+) -> Option<()> {
+    if let TableOrSubquery::ParenJoin(inner) = item {
+        return collect_outer_from_sources(inner, lookup, cte_scopes, out);
+    }
+    let mut column_names = HashSet::new();
+    collect_known_source_columns(item, lookup, cte_scopes, SourceNames::Scope, &mut column_names)?;
+    let (label, has_explicit_alias, is_table, table_schema) = match item {
+        TableOrSubquery::Table { name, alias, .. } => (
+            Some(alias.as_deref().unwrap_or(&name.name).to_ascii_lowercase()),
+            alias.is_some(),
+            true,
+            name.schema.as_deref().map(str::to_ascii_lowercase),
+        ),
+        TableOrSubquery::Subquery { alias, .. } => (
+            alias.as_deref().map(str::to_ascii_lowercase),
+            alias.is_some(),
+            false,
+            None,
+        ),
+        TableOrSubquery::TableFunction { name, alias, .. } => (
+            Some(alias.as_deref().unwrap_or(name).to_ascii_lowercase()),
+            alias.is_some(),
+            false,
+            None,
+        ),
+        TableOrSubquery::ParenJoin(_) => unreachable!(),
+    };
+    out.push(OuterFromSource {
+        label,
+        has_explicit_alias,
+        is_table,
+        table_schema,
+        column_names,
+    });
+    Some(())
+}
+
+fn resolve_outer_alias_column(
+    column: &ColumnRef,
+    sources: &[OuterFromSource],
+    enclosing_labels: &[String],
+) -> Option<OuterColOrigin> {
+    let col_lower = column.column.to_ascii_lowercase();
+    if let Some(req_schema) = column.schema.as_deref() {
+        let req_table = column.table.as_deref()?;
+        let mut matched = None;
+        for (idx, source) in sources.iter().enumerate() {
+            if !source.is_table || source.has_explicit_alias {
+                continue;
+            }
+            let label_matches = source
+                .label
+                .as_deref()
+                .is_some_and(|label| label.eq_ignore_ascii_case(req_table));
+            let schema_matches = source.table_schema.as_deref().map_or_else(
+                || req_schema.eq_ignore_ascii_case("main"),
+                |schema| schema.eq_ignore_ascii_case(req_schema),
+            );
+            if label_matches
+                && schema_matches
+                && source.column_names.contains(&col_lower)
+                && matched.replace(idx).is_some()
+            {
+                return None;
+            }
+        }
+        return matched.map(OuterColOrigin::LocalSource);
+    }
+
+    let mut matched = None;
+    for (idx, source) in sources.iter().enumerate() {
+        if let Some(req_table) = column.table.as_deref()
+            && !source
+                .label
+                .as_deref()
+                .is_some_and(|label| label.eq_ignore_ascii_case(req_table))
+        {
+            continue;
+        }
+        if source.column_names.contains(&col_lower) && matched.replace(idx).is_some() {
+            return None;
+        }
+    }
+    if let Some(idx) = matched {
+        return Some(OuterColOrigin::LocalSource(idx));
+    }
+
+    if let Some(req_table) = column.table.as_deref()
+        && enclosing_labels
+            .iter()
+            .any(|label| label.eq_ignore_ascii_case(req_table))
+        && !sources.iter().any(|source| {
+            source
+                .label
+                .as_deref()
+                .is_some_and(|label| label.eq_ignore_ascii_case(req_table))
+        })
+    {
+        return Some(OuterColOrigin::AncestorLabel(
+            req_table.to_ascii_lowercase(),
+        ));
+    }
+    None
+}
+
+fn build_outer_alias_replacement(
+    expr: &Expr,
+    sources: &[OuterFromSource],
+    enclosing_labels: &[String],
+) -> Option<OuterAliasReplacement> {
+    let mut resolves = true;
+    let mut local_sources_used = Vec::new();
+    let mut ancestor_labels_used = Vec::new();
+    for_each_column_ref_in_expr(expr, &mut |column| {
+        if !resolves {
+            return;
+        }
+        match resolve_outer_alias_column(column, sources, enclosing_labels) {
+            Some(OuterColOrigin::LocalSource(idx)) => {
+                if !local_sources_used.contains(&idx) {
+                    local_sources_used.push(idx);
+                }
+            }
+            Some(OuterColOrigin::AncestorLabel(label)) => {
+                if !ancestor_labels_used.contains(&label) {
+                    ancestor_labels_used.push(label);
+                }
+            }
+            None => resolves = false,
+        }
+    });
+    resolves.then(|| OuterAliasReplacement {
+        expr: expr.clone(),
+        local_sources_used,
+        ancestor_labels_used,
+    })
+}
+
+fn qualify_outer_alias_replacement(
+    expr: &Expr,
+    sources: &[OuterFromSource],
+    effective_labels: &[String],
+    enclosing_labels: &[String],
+) -> Expr {
     let mut qualified = expr.clone();
     walk_expr_mut(
         &mut qualified,
@@ -181045,9 +181341,11 @@ fn qualify_source_columns(expr: &Expr, sources: &[HavingPushSource<'_>]) -> Expr
         false,
         &mut |node, _| {
             if let Expr::Column(column, _) = node
-                && let Some((source, _)) = resolve_having_push_column(column, sources)
+                && let Some(OuterColOrigin::LocalSource(idx)) =
+                    resolve_outer_alias_column(column, sources, enclosing_labels)
             {
-                column.table = Some(Arc::from(sources[source].label));
+                column.schema = None;
+                column.table = Some(Arc::from(effective_labels[idx].as_str()));
             }
             true
         },
@@ -181055,185 +181353,1625 @@ fn qualify_source_columns(expr: &Expr, sources: &[HavingPushSource<'_>]) -> Expr
     qualified
 }
 
-/// bd-8gd1n: the lowercase names a table's columns answer to, its rowid
-/// aliases included.
-fn insert_source_column_names(names: &mut HashSet<String>, table: &TableSchema) {
-    names.extend(table.columns.iter().map(|info| info.name.to_ascii_lowercase()));
-    if !table.without_rowid {
-        names.extend(["rowid", "oid", "_rowid_"].map(str::to_owned));
+struct QualifiedOuterAlias {
+    expr: Expr,
+    ancestor_labels: Vec<String>,
+}
+
+type QualifiedOuterAliasEntry = (String, Option<QualifiedOuterAlias>);
+
+struct OuterAliasSubPlan {
+    will_substitute: bool,
+    needs_fresh_alias: Vec<bool>,
+}
+
+struct OuterQualifierRename {
+    old_label: String,
+    fresh_label: String,
+    has_explicit_alias: bool,
+    table_schema: Option<String>,
+}
+
+impl OuterQualifierRename {
+    fn matches_column(&self, column: &ColumnRef) -> bool {
+        let Some(table) = column.table.as_deref() else {
+            return false;
+        };
+        if !table.eq_ignore_ascii_case(&self.old_label) {
+            return false;
+        }
+        match column.schema.as_deref() {
+            None => true,
+            Some(schema) if !self.has_explicit_alias => self.table_schema.as_deref().map_or_else(
+                || schema.eq_ignore_ascii_case("main"),
+                |expected| expected.eq_ignore_ascii_case(schema),
+            ),
+            Some(_) => false,
+        }
+    }
+
+    fn matches_table_star(&self, qualifier: &QualifiedName) -> bool {
+        if !qualifier.name.eq_ignore_ascii_case(&self.old_label) {
+            return false;
+        }
+        match qualifier.schema.as_deref() {
+            None => true,
+            Some(schema) if !self.has_explicit_alias => self.table_schema.as_deref().map_or_else(
+                || schema.eq_ignore_ascii_case("main"),
+                |expected| expected.eq_ignore_ascii_case(schema),
+            ),
+            Some(_) => false,
+        }
     }
 }
 
-/// bd-8gd1n: substitute `outer`'s aliases inside `select`, a subquery of the
-/// core they belong to. `levels` holds, for each scope between that core and
-/// this point, the lowercase names its FROM columns and result aliases answer
-/// to (every alias counts, wherever it would be visible: a name one of them
-/// has is never substituted). `None`, with nothing changed that counts, when a
-/// scope has a WITH clause, a source whose columns this rewrite cannot see,
-/// or a source labelled like one the replacements read.
-fn substitute_outer_aliases_in_select(
+fn rewrite_outer_alias_references_in_select(
     select: &mut SelectStatement,
-    outer: &OuterAliasScope,
-    ctes: &[String],
-    schema: &[TableSchema],
-    levels: &mut Vec<HashSet<String>>,
-) -> Option<bool> {
-    if select.with.is_some() {
-        return None;
-    }
+    outer_ctes: &CteScopes,
+    enclosing_labels: &[String],
+    state: &mut OuterAliasRewriteState<'_>,
+) -> bool {
+    let visible_ctes = select.with.as_ref().map_or_else(
+        || outer_ctes.clone(),
+        |with| cte_scopes_with(with, state.lookup, outer_ctes),
+    );
     let simple = select.body.compounds.is_empty();
     let mut changed = false;
-    for core in std::iter::once(&mut select.body.select)
-        .chain(select.body.compounds.iter_mut().map(|(_, core)| core))
-    {
-        let mut names = HashSet::new();
-        if let SelectCore::Select { columns, from, .. } = core {
-            if let Some(from) = from {
-                for source in having_push_sources(from, ctes, schema)? {
-                    if outer
-                        .labels
-                        .iter()
-                        .any(|label| label.eq_ignore_ascii_case(source.label))
-                    {
-                        return None;
-                    }
-                    insert_source_column_names(&mut names, source.table);
-                }
-            }
-            for column in columns.iter() {
-                if let ResultColumn::Expr {
-                    alias: Some(alias), ..
-                } = column
-                {
-                    names.insert(alias.to_ascii_lowercase());
-                }
-            }
-        }
-        levels.push(names);
-        let mut core_changed = Some(false);
-        for expr in select_core_exprs_mut(core) {
-            core_changed = core_changed.and_then(|done| {
-                substitute_outer_aliases_in_expr(expr, true, outer, ctes, schema, levels)
-                    .map(|changed| done | changed)
-            });
-        }
-        // A simple SELECT's ORDER BY reads its core's scope.
-        if simple {
-            for term in &mut select.order_by {
-                core_changed = core_changed.and_then(|done| {
-                    substitute_outer_aliases_in_expr(
-                        &mut term.expr,
-                        true,
-                        outer,
-                        ctes,
-                        schema,
-                        levels,
-                    )
-                    .map(|changed| done | changed)
-                });
-            }
-        }
-        levels.pop();
-        changed |= core_changed?;
+
+    for index in 0..=select.body.compounds.len() {
+        changed |= rewrite_outer_alias_references_in_core(
+            select,
+            index,
+            simple,
+            &visible_ctes,
+            enclosing_labels,
+            state,
+        );
     }
-    Some(changed)
+
+    // Recurse top-down into CTEs, derived tables, and expression subqueries so
+    // nested SELECTs also substitute their own result aliases after any outer
+    // aliases and alpha-renames have already been applied.
+    if let Some(with) = &mut select.with {
+        for cte in &mut with.ctes {
+            changed |= rewrite_outer_alias_references_in_select(
+                &mut cte.query,
+                &visible_ctes,
+                enclosing_labels,
+                state,
+            );
+        }
+    }
+
+    let mut primary_child_labels = enclosing_labels.to_vec();
+    for index in 0..=select.body.compounds.len() {
+        let core = if index == 0 {
+            &mut select.body.select
+        } else {
+            &mut select.body.compounds[index - 1].1
+        };
+        let mut child_labels = enclosing_labels.to_vec();
+        if let SelectCore::Select {
+            from: Some(from), ..
+        } = core
+        {
+            collect_immediate_from_labels(from, &mut child_labels);
+            changed |= rewrite_outer_alias_references_in_from_derived_tables(
+                from,
+                &visible_ctes,
+                enclosing_labels,
+                state,
+            );
+        }
+        if index == 0 {
+            primary_child_labels.clone_from(&child_labels);
+        }
+        changed |= rewrite_outer_alias_references_in_core_child_exprs(
+            core,
+            &visible_ctes,
+            &child_labels,
+            state,
+        );
+    }
+
+    let order_labels = if simple {
+        primary_child_labels.as_slice()
+    } else {
+        enclosing_labels
+    };
+    for term in &mut select.order_by {
+        changed |= rewrite_outer_alias_references_in_expr_children(
+            &mut term.expr,
+            &visible_ctes,
+            order_labels,
+            state,
+        );
+    }
+    if let Some(limit) = &mut select.limit {
+        changed |= rewrite_outer_alias_references_in_expr_children(
+            &mut limit.limit,
+            &visible_ctes,
+            &[],
+            state,
+        );
+        if let Some(offset) = &mut limit.offset {
+            changed |= rewrite_outer_alias_references_in_expr_children(
+                offset,
+                &visible_ctes,
+                &[],
+                state,
+            );
+        }
+    }
+    changed
 }
 
-/// bd-8gd1n: [`substitute_outer_aliases_in_select`] for one expression: with
-/// `inside_subquery`, an unqualified name no scope in `levels` and no FROM
-/// column of `outer`'s core has, but an alias of that core does, is replaced
-/// by the aliased expression; without it (an expression of that core itself)
-/// only its subqueries are rewritten.
-fn substitute_outer_aliases_in_expr(
-    expr: &mut Expr,
-    inside_subquery: bool,
-    outer: &OuterAliasScope,
-    ctes: &[String],
-    schema: &[TableSchema],
-    levels: &mut Vec<HashSet<String>>,
-) -> Option<bool> {
+fn rewrite_outer_alias_references_in_core(
+    select: &mut SelectStatement,
+    index: usize,
+    simple: bool,
+    visible_ctes: &CteScopes,
+    enclosing_labels: &[String],
+    state: &mut OuterAliasRewriteState<'_>,
+) -> bool {
+    let core_ref = if index == 0 {
+        &select.body.select
+    } else {
+        &select.body.compounds[index - 1].1
+    };
+    let Some(outer) = OuterAliasScope::for_core(core_ref, state.lookup, visible_ctes, enclosing_labels)
+    else {
+        return false;
+    };
+    let mut plan = OuterAliasSubPlan {
+        will_substitute: false,
+        needs_fresh_alias: vec![false; outer.sources.len()],
+    };
+    plan_outer_alias_for_core(
+        core_ref,
+        (simple && index == 0).then_some(select.order_by.as_slice()),
+        &outer,
+        state.lookup,
+        visible_ctes,
+        &mut plan,
+    );
+    if !plan.will_substitute {
+        return false;
+    }
+    for (source_idx, &needs_fresh) in plan.needs_fresh_alias.iter().enumerate() {
+        if needs_fresh && !outer.can_alpha_rename(source_idx) {
+            return false;
+        }
+    }
+
+    let mut effective_labels = Vec::with_capacity(outer.sources.len());
+    let mut source_new_aliases: Vec<Option<String>> = vec![None; outer.sources.len()];
+    let mut qualifier_renames = Vec::new();
+    for (source_idx, source) in outer.sources.iter().enumerate() {
+        if plan.needs_fresh_alias[source_idx] {
+            let fresh = state.mint_fresh_label();
+            source_new_aliases[source_idx] = Some(fresh.clone());
+            if let Some(old_label) = &source.label {
+                qualifier_renames.push(OuterQualifierRename {
+                    old_label: old_label.clone(),
+                    fresh_label: fresh.clone(),
+                    has_explicit_alias: source.has_explicit_alias,
+                    table_schema: source.table_schema.clone(),
+                });
+            }
+            effective_labels.push(fresh);
+        } else {
+            effective_labels.push(source.label.clone().unwrap_or_default());
+        }
+    }
+
+    let qualified_replacements: Vec<QualifiedOuterAliasEntry> = outer
+        .aliases
+        .iter()
+        .map(|(name, rep)| {
+            let qualified = rep.as_ref().map(|item| QualifiedOuterAlias {
+                expr: qualify_outer_alias_replacement(
+                    &item.expr,
+                    &outer.sources,
+                    &effective_labels,
+                    enclosing_labels,
+                ),
+                ancestor_labels: item.ancestor_labels_used.clone(),
+            });
+            (name.clone(), qualified)
+        })
+        .collect();
+
+    let core = if index == 0 {
+        &mut select.body.select
+    } else {
+        &mut select.body.compounds[index - 1].1
+    };
+    apply_core_alpha_renames(core, &source_new_aliases, &qualifier_renames);
+    if simple && index == 0 && !qualifier_renames.is_empty() {
+        for term in &mut select.order_by {
+            rename_outer_qualifier_in_expr(&mut term.expr, &qualifier_renames);
+        }
+    }
+
+    let core = if index == 0 {
+        &mut select.body.select
+    } else {
+        &mut select.body.compounds[index - 1].1
+    };
+    let mut changed = apply_core_outer_alias_substitutions(
+        core,
+        &outer.column_names,
+        &qualified_replacements,
+        state.lookup,
+        visible_ctes,
+    );
+    if simple && index == 0 {
+        for term in &mut select.order_by {
+            changed |= apply_outer_aliases_in_outer_expr(
+                &mut term.expr,
+                &outer.column_names,
+                &qualified_replacements,
+                state.lookup,
+                visible_ctes,
+            );
+        }
+    }
+    changed
+}
+
+fn apply_core_alpha_renames(
+    core: &mut SelectCore,
+    source_new_aliases: &[Option<String>],
+    qualifier_renames: &[OuterQualifierRename],
+) {
+    let SelectCore::Select {
+        columns,
+        from,
+        where_clause,
+        group_by,
+        having,
+        windows,
+        ..
+    } = core
+    else {
+        return;
+    };
+    if let Some(from) = from
+        && source_new_aliases.iter().any(Option::is_some)
+    {
+        let mut next_idx = 0usize;
+        assign_outer_from_source_aliases(from, source_new_aliases, &mut next_idx);
+    }
+    if qualifier_renames.is_empty() {
+        return;
+    }
+    for column in columns.iter_mut() {
+        match column {
+            ResultColumn::Expr { expr, .. } => {
+                rename_outer_qualifier_in_expr(expr, qualifier_renames);
+            }
+            ResultColumn::TableStar(qualifier) => {
+                if let Some(rename) = qualifier_renames
+                    .iter()
+                    .find(|rename| rename.matches_table_star(qualifier))
+                {
+                    qualifier.schema = None;
+                    qualifier.name.clone_from(&rename.fresh_label);
+                }
+            }
+            ResultColumn::Star => {}
+        }
+    }
+    if let Some(from) = from {
+        rename_outer_qualifier_in_from_clause_exprs(from, qualifier_renames);
+    }
+    if let Some(expr) = where_clause.as_deref_mut() {
+        rename_outer_qualifier_in_expr(expr, qualifier_renames);
+    }
+    for expr in group_by.iter_mut() {
+        rename_outer_qualifier_in_expr(expr, qualifier_renames);
+    }
+    if let Some(expr) = having.as_deref_mut() {
+        rename_outer_qualifier_in_expr(expr, qualifier_renames);
+    }
+    for window in windows.iter_mut() {
+        rename_outer_qualifier_in_window_spec(&mut window.spec, qualifier_renames);
+    }
+}
+
+fn apply_core_outer_alias_substitutions(
+    core: &mut SelectCore,
+    outer_column_names: &HashSet<String>,
+    replacements: &[QualifiedOuterAliasEntry],
+    lookup: &OuterReferenceLookup<'_>,
+    visible_ctes: &CteScopes,
+) -> bool {
+    let SelectCore::Select {
+        from,
+        where_clause,
+        group_by,
+        having,
+        ..
+    } = core
+    else {
+        return false;
+    };
     let mut changed = false;
-    let mut refused = false;
+    if let Some(expr) = where_clause.as_deref_mut() {
+        changed |= apply_outer_aliases_in_outer_expr(
+            expr,
+            outer_column_names,
+            replacements,
+            lookup,
+            visible_ctes,
+        );
+    }
+    if let Some(expr) = having.as_deref_mut() {
+        changed |= apply_outer_aliases_in_outer_expr(
+            expr,
+            outer_column_names,
+            replacements,
+            lookup,
+            visible_ctes,
+        );
+    }
+    for expr in group_by.iter_mut() {
+        changed |= apply_outer_aliases_in_outer_expr(
+            expr,
+            outer_column_names,
+            replacements,
+            lookup,
+            visible_ctes,
+        );
+    }
+    if let Some(from) = from {
+        changed |= apply_outer_aliases_in_from_tvf_args(
+            from,
+            outer_column_names,
+            replacements,
+            lookup,
+            visible_ctes,
+        );
+    }
+    changed
+}
+
+fn plan_outer_alias_for_core(
+    core: &SelectCore,
+    order_by: Option<&[OrderingTerm]>,
+    outer: &OuterAliasScope,
+    lookup: &OuterReferenceLookup<'_>,
+    cte_scopes: &CteScopes,
+    plan: &mut OuterAliasSubPlan,
+) {
+    let SelectCore::Select {
+        from,
+        where_clause,
+        group_by,
+        having,
+        ..
+    } = core
+    else {
+        return;
+    };
+    if let Some(expr) = where_clause.as_deref() {
+        plan_outer_alias_in_outer_expr(expr, outer, lookup, cte_scopes, plan);
+    }
+    if let Some(expr) = having.as_deref() {
+        plan_outer_alias_in_outer_expr(expr, outer, lookup, cte_scopes, plan);
+    }
+    for expr in group_by {
+        plan_outer_alias_in_outer_expr(expr, outer, lookup, cte_scopes, plan);
+    }
+    if let Some(from) = from {
+        plan_outer_alias_in_from_tvf_args(from, outer, lookup, cte_scopes, plan);
+    }
+    if let Some(order_by) = order_by {
+        for term in order_by {
+            plan_outer_alias_in_outer_expr(&term.expr, outer, lookup, cte_scopes, plan);
+        }
+    }
+}
+
+fn plan_outer_alias_in_from_tvf_args(
+    from: &FromClause,
+    outer: &OuterAliasScope,
+    lookup: &OuterReferenceLookup<'_>,
+    cte_scopes: &CteScopes,
+    plan: &mut OuterAliasSubPlan,
+) {
+    for item in std::iter::once(&from.source).chain(from.joins.iter().map(|join| &join.table)) {
+        match item {
+            TableOrSubquery::TableFunction { args, .. } => {
+                for arg in args {
+                    plan_outer_alias_in_outer_expr(arg, outer, lookup, cte_scopes, plan);
+                }
+            }
+            TableOrSubquery::ParenJoin(inner) => {
+                plan_outer_alias_in_from_tvf_args(inner, outer, lookup, cte_scopes, plan);
+            }
+            TableOrSubquery::Table { .. } | TableOrSubquery::Subquery { .. } => {}
+        }
+    }
+}
+
+struct OuterAliasPlanCtx<'a> {
+    outer: &'a OuterAliasScope,
+    lookup: &'a OuterReferenceLookup<'a>,
+    subquery_labels: &'a HashSet<String>,
+}
+
+fn plan_outer_alias_in_outer_expr(
+    expr: &Expr,
+    outer: &OuterAliasScope,
+    lookup: &OuterReferenceLookup<'_>,
+    cte_scopes: &CteScopes,
+    plan: &mut OuterAliasSubPlan,
+) {
+    let mut direct_subqueries = Vec::new();
+    collect_direct_subqueries(expr, &mut direct_subqueries);
+    for subquery in direct_subqueries {
+        let mut subquery_labels = HashSet::new();
+        collect_all_from_labels_in_select(subquery, &mut subquery_labels);
+        let ctx = OuterAliasPlanCtx {
+            outer,
+            lookup,
+            subquery_labels: &subquery_labels,
+        };
+        let mut levels = Vec::new();
+        plan_outer_alias_in_subquery(subquery, &ctx, cte_scopes, &mut levels, plan);
+    }
+}
+
+fn plan_outer_alias_in_subquery(
+    select: &SelectStatement,
+    ctx: &OuterAliasPlanCtx<'_>,
+    outer_ctes: &CteScopes,
+    levels: &mut Vec<HashSet<String>>,
+    plan: &mut OuterAliasSubPlan,
+) {
+    let inner_ctes = select.with.as_ref().map_or_else(
+        || outer_ctes.clone(),
+        |with| cte_scopes_with(with, ctx.lookup, outer_ctes),
+    );
+    if let Some(with) = &select.with {
+        for cte in &with.ctes {
+            plan_outer_alias_in_subquery(&cte.query, ctx, &inner_ctes, levels, plan);
+        }
+    }
+    let simple = select.body.compounds.is_empty();
+    for (index, core) in std::iter::once(&select.body.select)
+        .chain(select.body.compounds.iter().map(|(_, core)| core))
+        .enumerate()
+    {
+        let order_by = (simple && index == 0).then_some(select.order_by.as_slice());
+        plan_outer_alias_in_subquery_core(core, order_by, ctx, &inner_ctes, levels, plan);
+    }
+}
+
+fn plan_outer_alias_in_subquery_core(
+    core: &SelectCore,
+    order_by: Option<&[OrderingTerm]>,
+    ctx: &OuterAliasPlanCtx<'_>,
+    inner_ctes: &CteScopes,
+    levels: &mut Vec<HashSet<String>>,
+    plan: &mut OuterAliasSubPlan,
+) {
+    let SelectCore::Select {
+        columns,
+        from,
+        where_clause,
+        group_by,
+        having,
+        windows,
+        ..
+    } = core
+    else {
+        if let SelectCore::Values(rows) = core {
+            for expr in rows.iter().flatten() {
+                plan_outer_alias_in_subquery_expr(expr, ctx, inner_ctes, levels, plan);
+            }
+        }
+        return;
+    };
+    if let Some(from) = from {
+        plan_outer_alias_in_from_derived_tables(from, ctx, inner_ctes, levels, plan);
+    }
+    let Some(mut names) = collect_core_from_column_names(from.as_ref(), ctx.lookup, inner_ctes)
+    else {
+        // Opaque FROM source: cannot know what this core shadows.
+        return;
+    };
+    // SQLite resolves the result list and JOIN ON before adding this core's
+    // result aliases to the name context.
+    levels.push(names.clone());
+    for column in columns {
+        if let ResultColumn::Expr { expr, .. } = column {
+            plan_outer_alias_in_subquery_expr(expr, ctx, inner_ctes, levels, plan);
+        }
+    }
+    if let Some(from) = from {
+        for_each_from_on_expr(from, &mut |on_expr| {
+            plan_outer_alias_in_subquery_expr(on_expr, ctx, inner_ctes, levels, plan);
+        });
+    }
+    levels.pop();
+
+    for column in columns {
+        if let ResultColumn::Expr {
+            alias: Some(alias), ..
+        } = column
+        {
+            names.insert(alias.to_ascii_lowercase());
+        }
+    }
+    levels.push(names);
+    for expr in where_clause
+        .as_deref()
+        .into_iter()
+        .chain(group_by.iter())
+        .chain(having.as_deref())
+    {
+        plan_outer_alias_in_subquery_expr(expr, ctx, inner_ctes, levels, plan);
+    }
+    if let Some(from) = from {
+        for_each_from_tvf_arg_expr(from, &mut |arg| {
+            plan_outer_alias_in_subquery_expr(arg, ctx, inner_ctes, levels, plan);
+        });
+    }
+    for window in windows {
+        for_each_window_spec_expr(&window.spec, &mut |expr| {
+            plan_outer_alias_in_subquery_expr(expr, ctx, inner_ctes, levels, plan);
+        });
+    }
+    if let Some(order_by) = order_by {
+        for term in order_by {
+            plan_outer_alias_in_subquery_expr(&term.expr, ctx, inner_ctes, levels, plan);
+        }
+    }
+    levels.pop();
+}
+
+fn plan_outer_alias_in_from_derived_tables(
+    from: &FromClause,
+    ctx: &OuterAliasPlanCtx<'_>,
+    cte_scopes: &CteScopes,
+    levels: &mut Vec<HashSet<String>>,
+    plan: &mut OuterAliasSubPlan,
+) {
+    for item in std::iter::once(&from.source).chain(from.joins.iter().map(|join| &join.table)) {
+        match item {
+            TableOrSubquery::Subquery { query, .. } => {
+                plan_outer_alias_in_subquery(query, ctx, cte_scopes, levels, plan);
+            }
+            TableOrSubquery::ParenJoin(inner) => {
+                plan_outer_alias_in_from_derived_tables(inner, ctx, cte_scopes, levels, plan);
+            }
+            TableOrSubquery::Table { .. } | TableOrSubquery::TableFunction { .. } => {}
+        }
+    }
+}
+
+fn plan_outer_alias_in_subquery_expr(
+    expr: &Expr,
+    ctx: &OuterAliasPlanCtx<'_>,
+    cte_scopes: &CteScopes,
+    levels: &mut Vec<HashSet<String>>,
+    plan: &mut OuterAliasSubPlan,
+) {
+    for_each_column_ref_in_expr(expr, &mut |column| {
+        if column.table.is_none() && column.schema.is_none() {
+            let name = column.column.to_ascii_lowercase();
+            if !levels.iter().any(|names| names.contains(&name))
+                && !ctx.outer.column_names.contains(&name)
+                && let Some(rep) = ctx.outer.replacement(&name)
+                && !rep
+                    .ancestor_labels_used
+                    .iter()
+                    .any(|label| ctx.subquery_labels.contains(label))
+            {
+                plan.will_substitute = true;
+                for &source_idx in &rep.local_sources_used {
+                    let needs_fresh = ctx.outer.sources[source_idx]
+                        .label
+                        .as_deref()
+                        .is_none_or(|label| ctx.subquery_labels.contains(label));
+                    if needs_fresh {
+                        plan.needs_fresh_alias[source_idx] = true;
+                    }
+                }
+            }
+        }
+    });
+    let mut subqueries = Vec::new();
+    collect_direct_subqueries(expr, &mut subqueries);
+    for subquery in subqueries {
+        plan_outer_alias_in_subquery(subquery, ctx, cte_scopes, levels, plan);
+    }
+}
+
+struct OuterAliasApplyCtx<'a> {
+    outer_column_names: &'a HashSet<String>,
+    replacements: &'a [QualifiedOuterAliasEntry],
+    lookup: &'a OuterReferenceLookup<'a>,
+    subquery_labels: &'a HashSet<String>,
+}
+
+fn apply_outer_aliases_in_outer_expr(
+    expr: &mut Expr,
+    outer_column_names: &HashSet<String>,
+    replacements: &[QualifiedOuterAliasEntry],
+    lookup: &OuterReferenceLookup<'_>,
+    cte_scopes: &CteScopes,
+) -> bool {
+    let mut changed = false;
     walk_expr_mut(
         expr,
         UNPLACED_AGGREGATE_WALK_SITE,
         false,
-        &mut |node, _| {
-            if refused {
-                return false;
+        &mut |node, _| match node {
+            Expr::Exists { subquery, .. } | Expr::Subquery(subquery, _) => {
+                let mut subquery_labels = HashSet::new();
+                collect_all_from_labels_in_select(subquery, &mut subquery_labels);
+                let ctx = OuterAliasApplyCtx {
+                    outer_column_names,
+                    replacements,
+                    lookup,
+                    subquery_labels: &subquery_labels,
+                };
+                let mut levels = Vec::new();
+                changed |= apply_outer_aliases_in_subquery(subquery, &ctx, cte_scopes, &mut levels);
+                false
             }
-            match node {
-                Expr::Column(column, _) => {
-                    if inside_subquery && column.table.is_none() && column.schema.is_none() {
-                        let name = column.column.to_ascii_lowercase();
-                        if !levels.iter().any(|names| names.contains(&name))
-                            && !outer.column_names.contains(&name)
-                            && let Some(replacement) = outer.replacement(&name)
-                        {
-                            *node = replacement.clone();
-                            changed = true;
-                        }
-                    }
-                    false
-                }
-                Expr::Exists { subquery, .. } | Expr::Subquery(subquery, _) => {
-                    match substitute_outer_aliases_in_select(subquery, outer, ctes, schema, levels)
-                    {
-                        Some(inner_changed) => changed |= inner_changed,
-                        None => refused = true,
-                    }
-                    false
-                }
-                Expr::In {
-                    set: InSet::Subquery(subquery),
-                    ..
-                } => {
-                    match substitute_outer_aliases_in_select(subquery, outer, ctes, schema, levels)
-                    {
-                        Some(inner_changed) => changed |= inner_changed,
-                        None => refused = true,
-                    }
-                    // The walk goes on into the IN operand.
-                    !refused
-                }
-                _ => true,
+            Expr::In {
+                set: InSet::Subquery(subquery),
+                ..
+            } => {
+                let mut subquery_labels = HashSet::new();
+                collect_all_from_labels_in_select(subquery, &mut subquery_labels);
+                let ctx = OuterAliasApplyCtx {
+                    outer_column_names,
+                    replacements,
+                    lookup,
+                    subquery_labels: &subquery_labels,
+                };
+                let mut levels = Vec::new();
+                changed |= apply_outer_aliases_in_subquery(subquery, &ctx, cte_scopes, &mut levels);
+                // Keep walking the IN LHS expression.
+                true
             }
+            _ => true,
         },
     );
-    (!refused).then_some(changed)
+    changed
 }
 
-/// bd-8gd1n: whether a top-level core of `select` (its own or a compound
-/// arm's) has a result alias and a subquery in its WHERE or HAVING, or a
-/// simple `select` has one in its ORDER BY: only such a statement can read an
-/// enclosing alias from a subquery. Looks only at the result list and the
-/// expressions' own nodes, so a statement without one pays almost nothing.
-fn select_may_read_outer_alias_in_subquery(select: &SelectStatement) -> bool {
-    let has_subquery = |expr: &Expr| {
-        let mut subqueries = Vec::new();
-        collect_direct_subqueries(expr, &mut subqueries);
-        !subqueries.is_empty()
+fn apply_outer_aliases_in_from_tvf_args(
+    from: &mut FromClause,
+    outer_column_names: &HashSet<String>,
+    replacements: &[QualifiedOuterAliasEntry],
+    lookup: &OuterReferenceLookup<'_>,
+    cte_scopes: &CteScopes,
+) -> bool {
+    let mut changed = false;
+    for item in
+        std::iter::once(&mut from.source).chain(from.joins.iter_mut().map(|join| &mut join.table))
+    {
+        match item {
+            TableOrSubquery::TableFunction { args, .. } => {
+                for arg in args {
+                    changed |= apply_outer_aliases_in_outer_expr(
+                        arg,
+                        outer_column_names,
+                        replacements,
+                        lookup,
+                        cte_scopes,
+                    );
+                }
+            }
+            TableOrSubquery::ParenJoin(inner) => {
+                changed |= apply_outer_aliases_in_from_tvf_args(
+                    inner,
+                    outer_column_names,
+                    replacements,
+                    lookup,
+                    cte_scopes,
+                );
+            }
+            TableOrSubquery::Table { .. } | TableOrSubquery::Subquery { .. } => {}
+        }
+    }
+    changed
+}
+
+fn apply_outer_aliases_in_subquery(
+    select: &mut SelectStatement,
+    ctx: &OuterAliasApplyCtx<'_>,
+    outer_ctes: &CteScopes,
+    levels: &mut Vec<HashSet<String>>,
+) -> bool {
+    let inner_ctes = select.with.as_ref().map_or_else(
+        || outer_ctes.clone(),
+        |with| cte_scopes_with(with, ctx.lookup, outer_ctes),
+    );
+    let mut changed = false;
+    if let Some(with) = &mut select.with {
+        for cte in &mut with.ctes {
+            changed |= apply_outer_aliases_in_subquery(&mut cte.query, ctx, &inner_ctes, levels);
+        }
+    }
+    let simple = select.body.compounds.is_empty();
+    let compounds_len = select.body.compounds.len();
+    for index in 0..=compounds_len {
+        let core = if index == 0 {
+            &mut select.body.select
+        } else {
+            &mut select.body.compounds[index - 1].1
+        };
+        let order_by = (simple && index == 0).then_some(select.order_by.as_mut_slice());
+        changed |= apply_outer_aliases_in_subquery_core(core, order_by, ctx, &inner_ctes, levels);
+    }
+    changed
+}
+
+fn apply_outer_aliases_in_subquery_core(
+    core: &mut SelectCore,
+    order_by: Option<&mut [OrderingTerm]>,
+    ctx: &OuterAliasApplyCtx<'_>,
+    inner_ctes: &CteScopes,
+    levels: &mut Vec<HashSet<String>>,
+) -> bool {
+    let mut changed = false;
+    let SelectCore::Select {
+        columns,
+        from,
+        where_clause,
+        group_by,
+        having,
+        windows,
+        ..
+    } = core
+    else {
+        if let SelectCore::Values(rows) = core {
+            for expr in rows.iter_mut().flatten() {
+                changed |= apply_outer_aliases_in_subquery_expr(expr, ctx, inner_ctes, levels);
+            }
+        }
+        return changed;
     };
-    std::iter::once(&select.body.select)
-        .chain(select.body.compounds.iter().map(|(_, core)| core))
-        .any(|core| {
-            let SelectCore::Select {
-                columns,
-                where_clause,
-                having,
+    if let Some(from) = from {
+        changed |= apply_outer_aliases_in_from_derived_tables(from, ctx, inner_ctes, levels);
+    }
+    let Some(mut names) = collect_core_from_column_names(from.as_ref(), ctx.lookup, inner_ctes)
+    else {
+        return changed;
+    };
+    // Result list and JOIN ON do not see this core's result aliases.
+    levels.push(names.clone());
+    for column in columns.iter_mut() {
+        if let ResultColumn::Expr { expr, .. } = column {
+            changed |= apply_outer_aliases_in_subquery_expr(expr, ctx, inner_ctes, levels);
+        }
+    }
+    if let Some(from) = from {
+        for_each_from_on_expr_mut(from, &mut |on_expr| {
+            changed |= apply_outer_aliases_in_subquery_expr(on_expr, ctx, inner_ctes, levels);
+        });
+    }
+    levels.pop();
+
+    for column in columns.iter() {
+        if let ResultColumn::Expr {
+            alias: Some(alias), ..
+        } = column
+        {
+            names.insert(alias.to_ascii_lowercase());
+        }
+    }
+    levels.push(names);
+    for expr in where_clause
+        .as_deref_mut()
+        .into_iter()
+        .chain(group_by.iter_mut())
+        .chain(having.as_deref_mut())
+    {
+        changed |= apply_outer_aliases_in_subquery_expr(expr, ctx, inner_ctes, levels);
+    }
+    if let Some(from) = from {
+        for_each_from_tvf_arg_expr_mut(from, &mut |arg| {
+            changed |= apply_outer_aliases_in_subquery_expr(arg, ctx, inner_ctes, levels);
+        });
+    }
+    for window in windows.iter_mut() {
+        for_each_window_spec_expr_mut(&mut window.spec, &mut |expr| {
+            changed |= apply_outer_aliases_in_subquery_expr(expr, ctx, inner_ctes, levels);
+        });
+    }
+    if let Some(order_by) = order_by {
+        for term in order_by {
+            changed |= apply_outer_aliases_in_subquery_expr(&mut term.expr, ctx, inner_ctes, levels);
+        }
+    }
+    levels.pop();
+    changed
+}
+
+fn apply_outer_aliases_in_from_derived_tables(
+    from: &mut FromClause,
+    ctx: &OuterAliasApplyCtx<'_>,
+    cte_scopes: &CteScopes,
+    levels: &mut Vec<HashSet<String>>,
+) -> bool {
+    let mut changed = false;
+    for item in
+        std::iter::once(&mut from.source).chain(from.joins.iter_mut().map(|join| &mut join.table))
+    {
+        match item {
+            TableOrSubquery::Subquery { query, .. } => {
+                changed |= apply_outer_aliases_in_subquery(query, ctx, cte_scopes, levels);
+            }
+            TableOrSubquery::ParenJoin(inner) => {
+                changed |=
+                    apply_outer_aliases_in_from_derived_tables(inner, ctx, cte_scopes, levels);
+            }
+            TableOrSubquery::Table { .. } | TableOrSubquery::TableFunction { .. } => {}
+        }
+    }
+    changed
+}
+
+fn apply_outer_aliases_in_subquery_expr(
+    expr: &mut Expr,
+    ctx: &OuterAliasApplyCtx<'_>,
+    cte_scopes: &CteScopes,
+    levels: &mut Vec<HashSet<String>>,
+) -> bool {
+    let mut changed = false;
+    walk_expr_mut(
+        expr,
+        UNPLACED_AGGREGATE_WALK_SITE,
+        false,
+        &mut |node, _| match node {
+            Expr::Column(column, _) => {
+                if column.table.is_none() && column.schema.is_none() {
+                    let name = column.column.to_ascii_lowercase();
+                    if !levels.iter().any(|names| names.contains(&name))
+                        && !ctx.outer_column_names.contains(&name)
+                        && let Some(qualified) = ctx
+                            .replacements
+                            .iter()
+                            .find(|(alias, _)| *alias == name)
+                            .and_then(|(_, rep)| rep.as_ref())
+                        && !qualified
+                            .ancestor_labels
+                            .iter()
+                            .any(|label| ctx.subquery_labels.contains(label))
+                    {
+                        *node = qualified.expr.clone();
+                        changed = true;
+                    }
+                }
+                false
+            }
+            Expr::Exists { subquery, .. } | Expr::Subquery(subquery, _) => {
+                changed |= apply_outer_aliases_in_subquery(subquery, ctx, cte_scopes, levels);
+                false
+            }
+            Expr::In {
+                set: InSet::Subquery(subquery),
                 ..
-            } = core
-            else {
-                return false;
-            };
-            columns
+            } => {
+                changed |= apply_outer_aliases_in_subquery(subquery, ctx, cte_scopes, levels);
+                // Keep walking the IN LHS expression.
+                true
+            }
+            _ => true,
+        },
+    );
+    changed
+}
+
+fn collect_core_from_column_names(
+    from: Option<&FromClause>,
+    lookup: &OuterReferenceLookup<'_>,
+    cte_scopes: &CteScopes,
+) -> Option<HashSet<String>> {
+    let mut names = HashSet::new();
+    let Some(from) = from else {
+        return Some(names);
+    };
+    collect_known_source_columns(
+        &from.source,
+        lookup,
+        cte_scopes,
+        SourceNames::Scope,
+        &mut names,
+    )?;
+    for join in &from.joins {
+        collect_known_source_columns(
+            &join.table,
+            lookup,
+            cte_scopes,
+            SourceNames::Scope,
+            &mut names,
+        )?;
+    }
+    Some(names)
+}
+
+fn assign_outer_from_source_aliases(
+    from: &mut FromClause,
+    new_aliases: &[Option<String>],
+    next_index: &mut usize,
+) {
+    for item in
+        std::iter::once(&mut from.source).chain(from.joins.iter_mut().map(|join| &mut join.table))
+    {
+        match item {
+            TableOrSubquery::ParenJoin(inner) => {
+                assign_outer_from_source_aliases(inner, new_aliases, next_index);
+            }
+            TableOrSubquery::Table { alias, .. }
+            | TableOrSubquery::Subquery { alias, .. }
+            | TableOrSubquery::TableFunction { alias, .. } => {
+                if let Some(Some(fresh)) = new_aliases.get(*next_index) {
+                    *alias = Some(fresh.clone());
+                }
+                *next_index += 1;
+            }
+        }
+    }
+}
+
+fn rename_outer_qualifier_in_select(
+    select: &mut SelectStatement,
+    renames: &[OuterQualifierRename],
+) {
+    if renames.is_empty() {
+        return;
+    }
+    if let Some(with) = &mut select.with {
+        for cte in &mut with.ctes {
+            rename_outer_qualifier_in_select(&mut cte.query, renames);
+        }
+    }
+    let simple = select.body.compounds.is_empty();
+    for (index, core) in std::iter::once(&mut select.body.select)
+        .chain(select.body.compounds.iter_mut().map(|(_, core)| core))
+        .enumerate()
+    {
+        match core {
+            SelectCore::Values(rows) => {
+                for expr in rows.iter_mut().flatten() {
+                    rename_outer_qualifier_in_expr(expr, renames);
+                }
+            }
+            SelectCore::Select {
+                columns,
+                from,
+                where_clause,
+                group_by,
+                having,
+                windows,
+                ..
+            } => {
+                // Derived tables in FROM execute in the enclosing scope before
+                // this core's FROM labels shadow any outer qualifiers.
+                if let Some(from) = from {
+                    rename_outer_qualifier_in_from_derived_tables(from, renames);
+                }
+                let mut local_labels = Vec::new();
+                if let Some(from) = from {
+                    collect_immediate_from_labels(from, &mut local_labels);
+                }
+                let active: Vec<OuterQualifierRename> = renames
+                    .iter()
+                    .filter(|rename| {
+                        !local_labels
+                            .iter()
+                            .any(|label| label.eq_ignore_ascii_case(&rename.old_label))
+                    })
+                    .map(|rename| OuterQualifierRename {
+                        old_label: rename.old_label.clone(),
+                        fresh_label: rename.fresh_label.clone(),
+                        has_explicit_alias: rename.has_explicit_alias,
+                        table_schema: rename.table_schema.clone(),
+                    })
+                    .collect();
+                if active.is_empty() {
+                    continue;
+                }
+                for column in columns.iter_mut() {
+                    if let ResultColumn::Expr { expr, .. } = column {
+                        rename_outer_qualifier_in_expr(expr, &active);
+                    }
+                }
+                if let Some(from) = from {
+                    rename_outer_qualifier_in_from_clause_exprs(from, &active);
+                }
+                if let Some(expr) = where_clause.as_deref_mut() {
+                    rename_outer_qualifier_in_expr(expr, &active);
+                }
+                for expr in group_by.iter_mut() {
+                    rename_outer_qualifier_in_expr(expr, &active);
+                }
+                if let Some(expr) = having.as_deref_mut() {
+                    rename_outer_qualifier_in_expr(expr, &active);
+                }
+                for window in windows.iter_mut() {
+                    rename_outer_qualifier_in_window_spec(&mut window.spec, &active);
+                }
+                if simple && index == 0 {
+                    for term in &mut select.order_by {
+                        rename_outer_qualifier_in_expr(&mut term.expr, &active);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn rename_outer_qualifier_in_from_derived_tables(
+    from: &mut FromClause,
+    renames: &[OuterQualifierRename],
+) {
+    for item in
+        std::iter::once(&mut from.source).chain(from.joins.iter_mut().map(|join| &mut join.table))
+    {
+        match item {
+            TableOrSubquery::Subquery { query, .. } => {
+                rename_outer_qualifier_in_select(query, renames);
+            }
+            TableOrSubquery::ParenJoin(inner) => {
+                rename_outer_qualifier_in_from_derived_tables(inner, renames);
+            }
+            TableOrSubquery::Table { .. } | TableOrSubquery::TableFunction { .. } => {}
+        }
+    }
+}
+
+fn rename_outer_qualifier_in_from_clause_exprs(
+    from: &mut FromClause,
+    renames: &[OuterQualifierRename],
+) {
+    for_each_from_on_expr_mut(from, &mut |expr| {
+        rename_outer_qualifier_in_expr(expr, renames);
+    });
+    for_each_from_tvf_arg_expr_mut(from, &mut |expr| {
+        rename_outer_qualifier_in_expr(expr, renames);
+    });
+}
+
+fn rename_outer_qualifier_in_window_spec(
+    spec: &mut WindowSpec,
+    renames: &[OuterQualifierRename],
+) {
+    for_each_window_spec_expr_mut(spec, &mut |expr| {
+        rename_outer_qualifier_in_expr(expr, renames);
+    });
+}
+
+fn rename_outer_qualifier_in_expr(expr: &mut Expr, renames: &[OuterQualifierRename]) {
+    walk_expr_mut(
+        expr,
+        UNPLACED_AGGREGATE_WALK_SITE,
+        false,
+        &mut |node, _| match node {
+            Expr::Column(column, _) => {
+                if let Some(rename) = renames.iter().find(|rename| rename.matches_column(column)) {
+                    column.schema = None;
+                    column.table = Some(Arc::from(rename.fresh_label.as_str()));
+                }
+                false
+            }
+            Expr::Exists { subquery, .. } | Expr::Subquery(subquery, _) => {
+                rename_outer_qualifier_in_select(subquery, renames);
+                false
+            }
+            Expr::In {
+                set: InSet::Subquery(subquery),
+                ..
+            } => {
+                rename_outer_qualifier_in_select(subquery, renames);
+                // Keep walking the IN LHS expression.
+                true
+            }
+            _ => true,
+        },
+    );
+}
+
+fn rewrite_outer_alias_references_in_from_derived_tables(
+    from: &mut FromClause,
+    visible_ctes: &CteScopes,
+    enclosing_labels: &[String],
+    state: &mut OuterAliasRewriteState<'_>,
+) -> bool {
+    let mut changed = false;
+    for item in
+        std::iter::once(&mut from.source).chain(from.joins.iter_mut().map(|join| &mut join.table))
+    {
+        match item {
+            TableOrSubquery::Subquery { query, .. } => {
+                changed |= rewrite_outer_alias_references_in_select(
+                    query,
+                    visible_ctes,
+                    enclosing_labels,
+                    state,
+                );
+            }
+            TableOrSubquery::ParenJoin(inner) => {
+                changed |= rewrite_outer_alias_references_in_from_derived_tables(
+                    inner,
+                    visible_ctes,
+                    enclosing_labels,
+                    state,
+                );
+            }
+            TableOrSubquery::Table { .. } | TableOrSubquery::TableFunction { .. } => {}
+        }
+    }
+    changed
+}
+
+fn rewrite_outer_alias_references_in_core_child_exprs(
+    core: &mut SelectCore,
+    visible_ctes: &CteScopes,
+    child_labels: &[String],
+    state: &mut OuterAliasRewriteState<'_>,
+) -> bool {
+    let mut changed = false;
+    for expr in select_core_exprs_mut(core) {
+        changed |= rewrite_outer_alias_references_in_expr_children(
+            expr,
+            visible_ctes,
+            child_labels,
+            state,
+        );
+    }
+    if let SelectCore::Select { from, windows, .. } = core {
+        if let Some(from) = from {
+            for_each_from_tvf_arg_expr_mut(from, &mut |arg| {
+                changed |= rewrite_outer_alias_references_in_expr_children(
+                    arg,
+                    visible_ctes,
+                    child_labels,
+                    state,
+                );
+            });
+        }
+        for window in windows.iter_mut() {
+            for_each_window_spec_expr_mut(&mut window.spec, &mut |expr| {
+                changed |= rewrite_outer_alias_references_in_expr_children(
+                    expr,
+                    visible_ctes,
+                    child_labels,
+                    state,
+                );
+            });
+        }
+    }
+    changed
+}
+
+fn rewrite_outer_alias_references_in_expr_children(
+    expr: &mut Expr,
+    visible_ctes: &CteScopes,
+    child_labels: &[String],
+    state: &mut OuterAliasRewriteState<'_>,
+) -> bool {
+    let mut changed = false;
+    walk_expr_mut(
+        expr,
+        UNPLACED_AGGREGATE_WALK_SITE,
+        false,
+        &mut |node, _| match node {
+            Expr::Exists { subquery, .. } | Expr::Subquery(subquery, _) => {
+                changed |= rewrite_outer_alias_references_in_select(
+                    subquery,
+                    visible_ctes,
+                    child_labels,
+                    state,
+                );
+                false
+            }
+            Expr::In {
+                set: InSet::Subquery(subquery),
+                ..
+            } => {
+                changed |= rewrite_outer_alias_references_in_select(
+                    subquery,
+                    visible_ctes,
+                    child_labels,
+                    state,
+                );
+                true
+            }
+            _ => true,
+        },
+    );
+    changed
+}
+
+fn collect_immediate_from_labels(from: &FromClause, out: &mut Vec<String>) {
+    for item in std::iter::once(&from.source).chain(from.joins.iter().map(|join| &join.table)) {
+        match item {
+            TableOrSubquery::Table { name, alias, .. } => {
+                out.push(alias.as_deref().unwrap_or(&name.name).to_ascii_lowercase());
+            }
+            TableOrSubquery::Subquery { alias: Some(alias), .. } => {
+                out.push(alias.to_ascii_lowercase());
+            }
+            TableOrSubquery::TableFunction { name, alias, .. } => {
+                out.push(alias.as_deref().unwrap_or(name).to_ascii_lowercase());
+            }
+            TableOrSubquery::ParenJoin(inner) => collect_immediate_from_labels(inner, out),
+            TableOrSubquery::Subquery { alias: None, .. } => {}
+        }
+    }
+}
+
+fn collect_all_from_labels_in_select(select: &SelectStatement, out: &mut HashSet<String>) {
+    if let Some(with) = &select.with {
+        for cte in &with.ctes {
+            collect_all_from_labels_in_select(&cte.query, out);
+        }
+    }
+    for core in std::iter::once(&select.body.select)
+        .chain(select.body.compounds.iter().map(|(_, core)| core))
+    {
+        if let SelectCore::Select {
+            from: Some(from),
+            windows,
+            ..
+        } = core
+        {
+            collect_all_from_labels_in_from(from, out);
+            for window in windows {
+                for_each_window_spec_expr(&window.spec, &mut |expr| {
+                    collect_all_from_labels_in_expr(expr, out);
+                });
+            }
+        }
+        for_each_select_core_expr(core, &mut |expr| {
+            collect_all_from_labels_in_expr(expr, out);
+        });
+    }
+    for term in &select.order_by {
+        collect_all_from_labels_in_expr(&term.expr, out);
+    }
+}
+
+fn collect_all_from_labels_in_from(from: &FromClause, out: &mut HashSet<String>) {
+    for item in std::iter::once(&from.source).chain(from.joins.iter().map(|join| &join.table)) {
+        match item {
+            TableOrSubquery::Table { name, alias, .. } => {
+                out.insert(alias.as_deref().unwrap_or(&name.name).to_ascii_lowercase());
+            }
+            TableOrSubquery::Subquery { query, alias } => {
+                if let Some(alias) = alias {
+                    out.insert(alias.to_ascii_lowercase());
+                }
+                collect_all_from_labels_in_select(query, out);
+            }
+            TableOrSubquery::TableFunction { name, args, alias, .. } => {
+                out.insert(alias.as_deref().unwrap_or(name).to_ascii_lowercase());
+                for arg in args {
+                    collect_all_from_labels_in_expr(arg, out);
+                }
+            }
+            TableOrSubquery::ParenJoin(inner) => collect_all_from_labels_in_from(inner, out),
+        }
+    }
+}
+
+fn collect_all_from_labels_in_expr(expr: &Expr, out: &mut HashSet<String>) {
+    let mut subqueries = Vec::new();
+    collect_direct_subqueries(expr, &mut subqueries);
+    for subquery in subqueries {
+        collect_all_from_labels_in_select(subquery, out);
+    }
+}
+
+fn collect_used_labels_in_select(select: &SelectStatement, out: &mut HashSet<String>) {
+    if let Some(with) = &select.with {
+        for cte in &with.ctes {
+            out.insert(cte.name.to_ascii_lowercase());
+            collect_used_labels_in_select(&cte.query, out);
+        }
+    }
+    for core in std::iter::once(&select.body.select)
+        .chain(select.body.compounds.iter().map(|(_, core)| core))
+    {
+        if let SelectCore::Select {
+            columns,
+            from,
+            windows,
+            ..
+        } = core
+        {
+            for column in columns {
+                if let ResultColumn::TableStar(qualifier) = column {
+                    out.insert(qualifier.name.to_ascii_lowercase());
+                }
+            }
+            if let Some(from) = from {
+                collect_used_labels_in_from(from, out);
+            }
+            for window in windows {
+                for_each_window_spec_expr(&window.spec, &mut |expr| {
+                    collect_used_labels_in_expr(expr, out);
+                });
+            }
+        }
+        for_each_select_core_expr(core, &mut |expr| {
+            collect_used_labels_in_expr(expr, out);
+        });
+    }
+    for term in &select.order_by {
+        collect_used_labels_in_expr(&term.expr, out);
+    }
+    if let Some(limit) = &select.limit {
+        collect_used_labels_in_expr(&limit.limit, out);
+        if let Some(offset) = &limit.offset {
+            collect_used_labels_in_expr(offset, out);
+        }
+    }
+}
+
+fn collect_used_labels_in_from(from: &FromClause, out: &mut HashSet<String>) {
+    for item in std::iter::once(&from.source).chain(from.joins.iter().map(|join| &join.table)) {
+        match item {
+            TableOrSubquery::Table { name, alias, .. } => {
+                out.insert(name.name.to_ascii_lowercase());
+                if let Some(alias) = alias {
+                    out.insert(alias.to_ascii_lowercase());
+                }
+            }
+            TableOrSubquery::Subquery { query, alias } => {
+                if let Some(alias) = alias {
+                    out.insert(alias.to_ascii_lowercase());
+                }
+                collect_used_labels_in_select(query, out);
+            }
+            TableOrSubquery::TableFunction { name, args, alias, .. } => {
+                out.insert(name.to_ascii_lowercase());
+                if let Some(alias) = alias {
+                    out.insert(alias.to_ascii_lowercase());
+                }
+                for arg in args {
+                    collect_used_labels_in_expr(arg, out);
+                }
+            }
+            TableOrSubquery::ParenJoin(inner) => collect_used_labels_in_from(inner, out),
+        }
+    }
+}
+
+fn collect_used_labels_in_expr(expr: &Expr, out: &mut HashSet<String>) {
+    for_each_column_ref_in_expr(expr, &mut |column| {
+        if let Some(table) = &column.table {
+            out.insert(table.to_ascii_lowercase());
+        }
+    });
+    let mut subqueries = Vec::new();
+    collect_direct_subqueries(expr, &mut subqueries);
+    for subquery in subqueries {
+        collect_used_labels_in_select(subquery, out);
+    }
+}
+
+fn for_each_from_on_expr<'a>(from: &'a FromClause, visit: &mut dyn FnMut(&'a Expr)) {
+    if let TableOrSubquery::ParenJoin(inner) = &from.source {
+        for_each_from_on_expr(inner, visit);
+    }
+    for join in &from.joins {
+        if let TableOrSubquery::ParenJoin(inner) = &join.table {
+            for_each_from_on_expr(inner, visit);
+        }
+        if let Some(JoinConstraint::On(expr)) = &join.constraint {
+            visit(expr);
+        }
+    }
+}
+
+fn for_each_from_on_expr_mut(from: &mut FromClause, visit: &mut dyn FnMut(&mut Expr)) {
+    if let TableOrSubquery::ParenJoin(inner) = &mut from.source {
+        for_each_from_on_expr_mut(inner, visit);
+    }
+    for join in &mut from.joins {
+        if let TableOrSubquery::ParenJoin(inner) = &mut join.table {
+            for_each_from_on_expr_mut(inner, visit);
+        }
+        if let Some(JoinConstraint::On(expr)) = &mut join.constraint {
+            visit(expr);
+        }
+    }
+}
+
+fn for_each_from_tvf_arg_expr<'a>(from: &'a FromClause, visit: &mut dyn FnMut(&'a Expr)) {
+    for item in std::iter::once(&from.source).chain(from.joins.iter().map(|join| &join.table)) {
+        match item {
+            TableOrSubquery::TableFunction { args, .. } => {
+                for arg in args {
+                    visit(arg);
+                }
+            }
+            TableOrSubquery::ParenJoin(inner) => for_each_from_tvf_arg_expr(inner, visit),
+            TableOrSubquery::Table { .. } | TableOrSubquery::Subquery { .. } => {}
+        }
+    }
+}
+
+fn for_each_from_tvf_arg_expr_mut(from: &mut FromClause, visit: &mut dyn FnMut(&mut Expr)) {
+    for item in
+        std::iter::once(&mut from.source).chain(from.joins.iter_mut().map(|join| &mut join.table))
+    {
+        match item {
+            TableOrSubquery::TableFunction { args, .. } => {
+                for arg in args {
+                    visit(arg);
+                }
+            }
+            TableOrSubquery::ParenJoin(inner) => for_each_from_tvf_arg_expr_mut(inner, visit),
+            TableOrSubquery::Table { .. } | TableOrSubquery::Subquery { .. } => {}
+        }
+    }
+}
+
+fn for_each_window_spec_expr<'a>(spec: &'a WindowSpec, visit: &mut dyn FnMut(&'a Expr)) {
+    for expr in &spec.partition_by {
+        visit(expr);
+    }
+    for term in &spec.order_by {
+        visit(&term.expr);
+    }
+    if let Some(frame) = &spec.frame {
+        for bound in std::iter::once(&frame.start).chain(frame.end.as_ref()) {
+            if let FrameBound::Preceding(expr) | FrameBound::Following(expr) = bound {
+                visit(expr);
+            }
+        }
+    }
+}
+
+fn for_each_window_spec_expr_mut(spec: &mut WindowSpec, visit: &mut dyn FnMut(&mut Expr)) {
+    for expr in &mut spec.partition_by {
+        visit(expr);
+    }
+    for term in &mut spec.order_by {
+        visit(&mut term.expr);
+    }
+    if let Some(frame) = &mut spec.frame {
+        for bound in std::iter::once(&mut frame.start).chain(frame.end.as_mut()) {
+            if let FrameBound::Preceding(expr) | FrameBound::Following(expr) = bound {
+                visit(expr);
+            }
+        }
+    }
+}
+
+/// bd-8gd1n / bd-biw6g: whether any SELECT core inside `select` (top-level,
+/// compound arm, CTE, derived table, or nested subquery) has a result alias and
+/// a subquery in its WHERE, HAVING, GROUP BY, TVF arguments, or (for a simple
+/// SELECT) ORDER BY. Fast read-only walk so statements without one skip the
+/// rewrite pass cleanly.
+fn select_may_read_outer_alias_in_subquery(select: &SelectStatement) -> bool {
+    if let Some(with) = &select.with
+        && with
+            .ctes
+            .iter()
+            .any(|cte| select_may_read_outer_alias_in_subquery(&cte.query))
+    {
+        return true;
+    }
+    let simple = select.body.compounds.is_empty();
+    for (index, core) in std::iter::once(&select.body.select)
+        .chain(select.body.compounds.iter().map(|(_, core)| core))
+        .enumerate()
+    {
+        if let SelectCore::Select {
+            columns,
+            from,
+            where_clause,
+            group_by,
+            having,
+            windows,
+            ..
+        } = core
+        {
+            let has_alias = columns
                 .iter()
-                .any(|column| matches!(column, ResultColumn::Expr { alias: Some(_), .. }))
-                && (where_clause.as_deref().is_some_and(has_subquery)
-                    || having.as_deref().is_some_and(has_subquery)
-                    || (select.body.compounds.is_empty()
-                        && select.order_by.iter().any(|term| has_subquery(&term.expr))))
+                .any(|column| matches!(column, ResultColumn::Expr { alias: Some(_), .. }));
+            if has_alias {
+                let mut tvf_has_subquery = false;
+                if let Some(from) = from {
+                    for_each_from_tvf_arg_expr(from, &mut |arg| {
+                        tvf_has_subquery |= expr_has_any_subquery(arg);
+                    });
+                }
+                if where_clause.as_deref().is_some_and(expr_has_any_subquery)
+                    || having.as_deref().is_some_and(expr_has_any_subquery)
+                    || group_by.iter().any(expr_has_any_subquery)
+                    || tvf_has_subquery
+                    || (simple
+                        && index == 0
+                        && select
+                            .order_by
+                            .iter()
+                            .any(|term| expr_has_any_subquery(&term.expr)))
+                {
+                    return true;
+                }
+            }
+            if from
+                .as_ref()
+                .is_some_and(from_derived_table_may_read_outer_alias)
+            {
+                return true;
+            }
+            let mut nested_window_match = false;
+            for window in windows {
+                for_each_window_spec_expr(&window.spec, &mut |expr| {
+                    nested_window_match |= expr_subquery_may_read_outer_alias(expr);
+                });
+            }
+            if nested_window_match {
+                return true;
+            }
+        }
+        let mut nested_expr_match = false;
+        for_each_select_core_expr(core, &mut |expr| {
+            nested_expr_match |= expr_subquery_may_read_outer_alias(expr);
+        });
+        if nested_expr_match {
+            return true;
+        }
+    }
+    if select
+        .order_by
+        .iter()
+        .any(|term| expr_subquery_may_read_outer_alias(&term.expr))
+    {
+        return true;
+    }
+    if let Some(limit) = &select.limit
+        && (expr_subquery_may_read_outer_alias(&limit.limit)
+            || limit
+                .offset
+                .as_ref()
+                .is_some_and(expr_subquery_may_read_outer_alias))
+    {
+        return true;
+    }
+    false
+}
+
+fn from_derived_table_may_read_outer_alias(from: &FromClause) -> bool {
+    std::iter::once(&from.source)
+        .chain(from.joins.iter().map(|join| &join.table))
+        .any(|item| match item {
+            TableOrSubquery::Subquery { query, .. } => {
+                select_may_read_outer_alias_in_subquery(query)
+            }
+            TableOrSubquery::TableFunction { args, .. } => {
+                args.iter().any(expr_subquery_may_read_outer_alias)
+            }
+            TableOrSubquery::ParenJoin(inner) => from_derived_table_may_read_outer_alias(inner),
+            TableOrSubquery::Table { .. } => false,
         })
+}
+
+fn expr_subquery_may_read_outer_alias(expr: &Expr) -> bool {
+    if !expr_has_any_subquery(expr) {
+        return false;
+    }
+    let mut subqueries = Vec::new();
+    collect_direct_subqueries(expr, &mut subqueries);
+    subqueries
+        .into_iter()
+        .any(select_may_read_outer_alias_in_subquery)
 }
 
 /// The top-level AND terms of `expr`, left to right (stock's havingToWhere
