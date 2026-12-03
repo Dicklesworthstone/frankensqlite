@@ -49748,12 +49748,19 @@ impl Connection {
                 // keeps the old lane.
                 let computes_new_images =
                     has_before_update || has_after_update || self.fk_cascade_propagation_enabled();
+                let update_from_present = effective_update.from.is_some();
                 let set_needs_select_path = Self::update_set_pairs(&effective_update)
                     .is_ok_and(|set_pairs| {
                         set_pairs.iter().any(|(_, value)| {
                             dml_expr_has_uncompiled_correlated_subquery(value, self)
                                 || (computes_new_images
                                     && expr_has_correlated_subquery_deep(value, self))
+                                // bd-mqsc4: UPDATE ... FROM with an aggregate or window
+                                // function in SET is compiled by stock as an aggregate/window
+                                // SELECT over the join; route it through the SELECT-backed
+                                // UPDATE ... FROM materializer instead of the scalar codegen
+                                // (which evaluates aggregate/window SET calls to NULL).
+                                || (update_from_present && expr_holds_dml_agg_or_window(value))
                         })
                     });
                 // RETURNING subqueries observe each mutation and its FK actions,
@@ -59863,11 +59870,16 @@ impl Connection {
         // refusal) in the dispatcher; table bytecode finds no such table.
         // bd-jxurb: so does an upsert whose DO UPDATE subqueries the
         // dispatcher binds for each conflicting row.
+        // bd-mqsc4: an accepted multi-row INSERT ... VALUES holding an
+        // aggregate or window call is lowered in the dispatcher to a UNION ALL
+        // of single-row SELECTs so each row evaluates aggregates/windows rather
+        // than scalar codegen's NULL.
         Ok(self.targets_shadowed_main(&insert.table)
             || self.main_target_is_temp_only(&insert.table)
             || self.view_index_of(&insert.table.name).is_some()
             || fts5_maintenance_insert_command(insert).is_some()
             || self.upsert_has_uncompiled_correlated_subquery(insert)
+            || insert_multi_row_values_has_agg_or_window(insert)
             || self.attached_target_schema(&insert.table)?.is_some())
     }
 
@@ -59897,6 +59909,11 @@ impl Connection {
         update.with.is_none()
             && update.order_by.is_empty()
             && update.limit.is_none()
+            && !(update.from.is_some()
+                && update
+                    .assignments
+                    .iter()
+                    .any(|assignment| expr_holds_dml_agg_or_window(&assignment.value)))
             && !update
                 .assignments
                 .iter()
@@ -66748,6 +66765,16 @@ impl Connection {
             .await?
         {
             let values = row.values().to_vec();
+            // bd-mqsc4: an aggregate UPDATE ... FROM over an empty join emits
+            // one synthetic row whose target locator is NULL (SQLite's
+            // SRT_Upfrom `OP_IsNull, regResult, iBreak`). Skip it so an empty
+            // join updates zero rows and fires zero triggers.
+            if values[..locator_columns.len()]
+                .iter()
+                .any(|value| matches!(value, SqliteValue::Null))
+            {
+                continue;
+            }
             match position_by_locator.entry(values[..locator_columns.len()].to_vec()) {
                 std::collections::btree_map::Entry::Occupied(slot) => rows[*slot.get()] = values,
                 std::collections::btree_map::Entry::Vacant(slot) => {
@@ -90955,6 +90982,10 @@ impl Connection {
                     if let Some(term) = misused {
                         dml_value_aggregate_misuse(&row[term])?;
                     }
+                }
+                if rows.len() > 1 {
+                    self.validate_multi_row_values_aggregate_misuse(insert, rows, true)
+                        .map_err(|err| (err, None))?;
                 }
                 let width = rows.first().map(Vec::len);
                 width.filter(|width| rows.iter().all(|row| row.len() == *width))
@@ -150199,27 +150230,30 @@ impl Connection {
     /// Every INSERT, UPDATE and DELETE comes here, so this part only scans;
     /// the rest is [`Self::reject_dml_aggregate_misuse_found`], out of line.
     fn reject_dml_aggregate_misuse(&self, statement: &Statement) -> Result<()> {
-        let holds = |expr: &Expr| {
-            !matches!(
-                expr,
-                Expr::Literal(..) | Expr::Column(..) | Expr::Placeholder(..)
-            ) && dml_misused_aggregate_call(expr).is_some()
-        };
         let holds_misuse = match statement {
-            Statement::Update(update) if update.from.is_none() => {
-                update.assignments.iter().any(|a| holds(&a.value))
-                    || update.where_clause.as_ref().is_some_and(holds)
+            Statement::Update(update) => {
+                update
+                    .assignments
+                    .iter()
+                    .any(|a| expr_holds_dml_agg_or_window(&a.value))
+                    || update
+                        .where_clause
+                        .as_ref()
+                        .is_some_and(expr_holds_dml_agg_or_window)
             }
-            Statement::Delete(delete) => delete.where_clause.as_ref().is_some_and(holds),
+            Statement::Delete(delete) => delete
+                .where_clause
+                .as_ref()
+                .is_some_and(expr_holds_dml_agg_or_window),
             Statement::Insert(insert) => {
                 matches!(&insert.source, InsertSource::Values(rows)
-                    if rows.len() == 1 && rows[0].iter().any(holds))
+                    if rows.iter().any(|row| row.iter().any(expr_holds_dml_agg_or_window)))
                     || insert.upsert.iter().any(|upsert| {
                         matches!(&upsert.action, fsqlite_ast::UpsertAction::Update {
                             assignments,
                             where_clause,
-                        } if assignments.iter().any(|a| holds(&a.value))
-                            || where_clause.as_deref().is_some_and(holds))
+                        } if assignments.iter().any(|a| expr_holds_dml_agg_or_window(&a.value))
+                            || where_clause.as_deref().is_some_and(expr_holds_dml_agg_or_window))
                     })
             }
             _ => false,
@@ -150231,6 +150265,171 @@ impl Connection {
         }
     }
 
+    /// bd-mqsc4: validate an `UPDATE ... FROM` that holds an aggregate or
+    /// window call in its `SET` values or `WHERE` clause against stock's
+    /// synthesized `SELECT <SET values> FROM <target> CROSS JOIN <from> WHERE
+    /// <where>` rules (nested aggregates, aggregate/window in `WHERE`, and
+    /// target-column / expression name-resolution precedence).
+    #[inline(never)]
+    fn validate_update_from_aggregate_window_semantics(
+        &self,
+        update: &fsqlite_ast::UpdateStatement,
+    ) -> Result<()> {
+        if with_defines_relation(update.with.as_ref(), &update.table.name) {
+            return Ok(());
+        }
+        let Some((target_columns, _)) = self.dml_target_column_info(&update.table.name) else {
+            return Ok(());
+        };
+        for name in Self::assignment_target_column_names(&update.assignments) {
+            if !target_columns
+                .iter()
+                .any(|column| column.eq_ignore_ascii_case(&name))
+                && !is_rowid_alias(&name)
+            {
+                return Err(FrankenError::FunctionError(format!(
+                    "no such column: {name}"
+                )));
+            }
+        }
+        let mut projections = Vec::with_capacity(update.assignments.len());
+        for assignment in &update.assignments {
+            match (&assignment.target, &assignment.value) {
+                (fsqlite_ast::AssignmentTarget::ColumnList(_), Expr::RowValue(values, _)) => {
+                    for value in values {
+                        projections.push(ResultColumn::Expr {
+                            expr: value.clone(),
+                            alias: None,
+                        });
+                    }
+                }
+                (fsqlite_ast::AssignmentTarget::ColumnList(_), Expr::Subquery(query, span)) => {
+                    projections.push(ResultColumn::Expr {
+                        expr: Expr::Exists {
+                            subquery: query.clone(),
+                            not: false,
+                            span: *span,
+                        },
+                        alias: None,
+                    });
+                }
+                _ => {
+                    projections.push(ResultColumn::Expr {
+                        expr: assignment.value.clone(),
+                        alias: None,
+                    });
+                }
+            }
+        }
+        let select =
+            Self::build_update_from_target_select(update, projections, update.where_clause.as_ref());
+        self.validate_select_column_references(&select)?;
+        SelectStructureResolver::new(self)
+            .validate_select_without_relation_preflight(&select, true)?;
+        validate_aggregate_window_misuse(&select)
+    }
+
+    /// bd-mqsc4: validate a multi-row `INSERT ... VALUES` clause that holds an
+    /// aggregate or window call, matching SQLite 3.54.1's `sqlite3MultiValues`
+    /// and `multiSelectValues` rules (co-routine vs `SF_MultiValue` compound,
+    /// window fallback, nested-aggregate rejection, and name-resolution order).
+    #[inline(never)]
+    fn validate_multi_row_values_aggregate_misuse(
+        &self,
+        insert: &fsqlite_ast::InsertStatement,
+        rows: &[Vec<Expr>],
+        in_trigger: bool,
+    ) -> Result<()> {
+        if rows.len() <= 1
+            || !rows
+                .iter()
+                .any(|row| row.iter().any(expr_holds_dml_agg_or_window))
+        {
+            return Ok(());
+        }
+        if with_defines_relation(insert.with.as_ref(), &insert.table) {
+            return Ok(());
+        }
+        if let Some((target_columns, _)) = self.dml_target_column_info(&insert.table) {
+            if insert.columns.iter().any(|column| {
+                !target_columns
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(column))
+                    && !is_rowid_alias(column)
+            }) {
+                return Ok(());
+            }
+        } else if self.view_index_of(&insert.table.name).is_none() {
+            return Ok(());
+        }
+        if rows.iter().any(|row| row.len() != rows[0].len()) {
+            return Ok(());
+        }
+        if !in_trigger {
+            let saved_offset = take_error_byte_offset();
+            let restore_offset = || match saved_offset {
+                Some(offset) => set_error_byte_offset(offset),
+                None => clear_error_byte_offset(),
+            };
+            let resolved: Result<()> = self.with_fallback_function_registry(|| {
+                let mut resolver = SelectColumnReferenceResolver::new(self);
+                if let Some(with) = &insert.with {
+                    resolver.cte_scopes.push(&with.ctes);
+                }
+                let values_scope = SelectColumnReferenceScope::new_dml_scope(0);
+                for row in rows {
+                    for expr in row {
+                        resolver.outer_scopes.clear();
+                        resolver.validate_expr(expr, &values_scope, SelectOutputAliasUse::None)?;
+                    }
+                }
+                Ok(())
+            });
+            restore_offset();
+            if let Err(err) = resolved {
+                return Err(err);
+            }
+        }
+        // Nested aggregates (`sum(count(*))`) fail during expression resolution
+        // in stock SQLite regardless of whether the compound keeps SF_MultiValue.
+        for row in rows {
+            for expr in row {
+                if expr_has_nested_aggregate(expr) {
+                    return Err(nested_aggregate_misuse_error(expr));
+                }
+            }
+        }
+        // `multiSelectValues` returns -1 if any VALUES row contains a window
+        // function, falling back to ordinary UNION ALL where each row runs as
+        // its own one-row SELECT.
+        if rows
+            .iter()
+            .any(|row| row.iter().any(expr_has_window_function))
+        {
+            return Ok(());
+        }
+        let keeps_sf_multi_value = self.with_fallback_function_registry(|| {
+            let registry = self.func_registry.borrow();
+            multi_row_values_keeps_sf_multi_value(
+                rows,
+                insert.with.is_some(),
+                in_trigger,
+                registry.as_ref(),
+            )
+        });
+        if keeps_sf_multi_value
+            && let Some(name) = rows
+                .iter()
+                .flat_map(|row| row.iter())
+                .find_map(first_dml_aggregate_call)
+        {
+            return Err(FrankenError::FunctionError(format!(
+                "misuse of aggregate: {name}()"
+            )));
+        }
+        Ok(())
+    }
+
     /// The part of [`Self::reject_dml_aggregate_misuse`] that runs only for a
     /// statement holding a misused call.
     #[inline(never)]
@@ -150238,7 +150437,10 @@ impl Connection {
         // (expression, whether `excluded.*` names resolve in it).
         let mut positions: SmallVec<[(&Expr, bool); 8]> = SmallVec::new();
         match statement {
-            Statement::Update(update) if update.from.is_none() => {
+            Statement::Update(update) if update.from.is_some() => {
+                return self.validate_update_from_aggregate_window_semantics(update);
+            }
+            Statement::Update(update) => {
                 positions.extend(update.assignments.iter().map(|a| (&a.value, false)));
                 positions.extend(update.where_clause.iter().map(|w| (w, false)));
             }
@@ -150246,13 +150448,15 @@ impl Connection {
                 positions.extend(delete.where_clause.iter().map(|w| (w, false)));
             }
             Statement::Insert(insert) => {
-                let InsertSource::Values(rows) = &insert.source else {
-                    return Ok(());
-                };
-                let [row] = rows.as_slice() else {
-                    return Ok(());
-                };
-                positions.extend(row.iter().map(|term| (term, false)));
+                match &insert.source {
+                    InsertSource::Values(rows) if rows.len() == 1 => {
+                        positions.extend(rows[0].iter().map(|term| (term, false)));
+                    }
+                    InsertSource::Values(rows) if rows.len() > 1 => {
+                        self.validate_multi_row_values_aggregate_misuse(insert, rows, false)?;
+                    }
+                    _ => {}
+                }
                 for upsert in &insert.upsert {
                     if let fsqlite_ast::UpsertAction::Update {
                         assignments,
@@ -174248,6 +174452,293 @@ fn dml_value_aggregate_misuse(
         Some((name, window)) => Err((dml_aggregate_misuse_error(&name, window), None)),
         None => Ok(()),
     }
+}
+
+/// bd-mqsc4: fast scan for whether a DML expression holds an aggregate or
+/// window call outside any subquery (skipping literals, column refs, and
+/// placeholders in O(1) so hot-path DML pays near-zero cost).
+fn expr_holds_dml_agg_or_window(expr: &Expr) -> bool {
+    !matches!(
+        expr,
+        Expr::Literal(..) | Expr::Column(..) | Expr::Placeholder(..)
+    ) && dml_misused_aggregate_call(expr).is_some()
+}
+
+/// bd-mqsc4: whether an `INSERT` has a multi-row `VALUES` clause containing
+/// any aggregate or window call outside subqueries.
+fn insert_multi_row_values_has_agg_or_window(insert: &fsqlite_ast::InsertStatement) -> bool {
+    matches!(
+        &insert.source,
+        InsertSource::Values(rows)
+            if rows.len() > 1
+                && rows
+                    .iter()
+                    .any(|row| row.iter().any(expr_holds_dml_agg_or_window))
+    )
+}
+
+/// bd-mqsc4: lower an accepted multi-row `VALUES` list (`rows.len() > 1`) into
+/// `SELECT row_0 UNION ALL SELECT row_1 ...` so each arm evaluates its own
+/// aggregates and window functions identically to SQLite's compound fallback.
+fn lower_multi_row_values_to_union_all_select(rows: &[Vec<Expr>]) -> SelectStatement {
+    let mut iter = rows.iter();
+    let first_row = iter.next().cloned().unwrap_or_default();
+    let mut select = select_of_result_exprs(first_row, None);
+    for row in iter {
+        select.body.compounds.push((
+            CompoundOp::UnionAll,
+            SelectCore::Select {
+                distinct: fsqlite_ast::Distinctness::All,
+                columns: row
+                    .iter()
+                    .cloned()
+                    .map(|expr| ResultColumn::Expr { expr, alias: None })
+                    .collect(),
+                from: None,
+                where_clause: None,
+                group_by: Vec::new(),
+                having: None,
+                windows: Vec::new(),
+            },
+        ));
+    }
+    select
+}
+
+/// bd-mqsc4: first aggregate call (excluding window calls and scalar 2-arg
+/// min/max) encountered in left-to-right expression order outside subqueries,
+/// matching the name reported by `sqlite3ExprCodeTarget` under `SF_MultiValue`.
+fn first_dml_aggregate_call(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::FunctionCall {
+            name,
+            args,
+            filter,
+            over,
+            ..
+        } => {
+            if over.is_none()
+                && AGG_NAMES.iter().any(|agg| agg.eq_ignore_ascii_case(name))
+                && !is_scalar_max_min(name, args)
+            {
+                return Some(name.clone());
+            }
+            if let FunctionArgs::List(items) = args
+                && let Some(found) = items.iter().find_map(first_dml_aggregate_call)
+            {
+                return Some(found);
+            }
+            filter.as_deref().and_then(first_dml_aggregate_call)
+        }
+        Expr::BinaryOp { left, right, .. }
+        | Expr::JsonAccess {
+            expr: left,
+            path: right,
+            ..
+        } => first_dml_aggregate_call(left).or_else(|| first_dml_aggregate_call(right)),
+        Expr::UnaryOp { expr: inner, .. }
+        | Expr::IsNull { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. }
+        | Expr::Collate { expr: inner, .. } => first_dml_aggregate_call(inner),
+        Expr::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => first_dml_aggregate_call(inner)
+            .or_else(|| first_dml_aggregate_call(low))
+            .or_else(|| first_dml_aggregate_call(high)),
+        Expr::In {
+            expr: inner, set, ..
+        } => first_dml_aggregate_call(inner).or_else(|| match set {
+            InSet::List(items) => items.iter().find_map(first_dml_aggregate_call),
+            InSet::Subquery(_) | InSet::Table(_) => None,
+        }),
+        Expr::Like {
+            expr: inner,
+            pattern,
+            escape,
+            ..
+        } => first_dml_aggregate_call(pattern)
+            .or_else(|| first_dml_aggregate_call(inner))
+            .or_else(|| escape.as_deref().and_then(first_dml_aggregate_call)),
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => operand
+            .as_deref()
+            .and_then(first_dml_aggregate_call)
+            .or_else(|| {
+                whens.iter().find_map(|(when_expr, then_expr)| {
+                    first_dml_aggregate_call(when_expr)
+                        .or_else(|| first_dml_aggregate_call(then_expr))
+                })
+            })
+            .or_else(|| else_expr.as_deref().and_then(first_dml_aggregate_call)),
+        Expr::RowValue(items, _) => items.iter().find_map(first_dml_aggregate_call),
+        _ => None,
+    }
+}
+
+/// bd-mqsc4: whether `expr` is constant under SQLite's `sqlite3ExprListIsConstant`
+/// (`no_is = true` corresponds to `bNoIs = 1` / `eCode = 6`).
+fn values_expr_is_sqlite_constant(
+    expr: &Expr,
+    no_is: bool,
+    registry: &FunctionRegistry,
+) -> bool {
+    match expr {
+        Expr::Literal(..) | Expr::Placeholder(..) => true,
+        Expr::Column(..) | Expr::Subquery(..) | Expr::Exists { .. } | Expr::Raise { .. } => false,
+        Expr::FunctionCall {
+            name,
+            args,
+            filter,
+            over,
+            ..
+        } => {
+            if over.is_some() || filter.is_some() {
+                return false;
+            }
+            let FunctionArgs::List(items) = args else {
+                return false;
+            };
+            if AGG_NAMES.iter().any(|agg| agg.eq_ignore_ascii_case(name))
+                && !is_scalar_max_min(name, args)
+            {
+                return false;
+            }
+            if !items
+                .iter()
+                .all(|item| values_expr_is_sqlite_constant(item, no_is, registry))
+            {
+                return false;
+            }
+            let arity = aggregate_args_len_for_lookup(args);
+            registry.scalar_is_deterministic(name, arity) == Some(true)
+        }
+        Expr::BinaryOp {
+            op, left, right, ..
+        } => {
+            if no_is && matches!(op, BinaryOp::Is | BinaryOp::IsNot) {
+                return false;
+            }
+            values_expr_is_sqlite_constant(left, no_is, registry)
+                && values_expr_is_sqlite_constant(right, no_is, registry)
+        }
+        Expr::JsonAccess {
+            expr: left,
+            path: right,
+            ..
+        } => {
+            values_expr_is_sqlite_constant(left, no_is, registry)
+                && values_expr_is_sqlite_constant(right, no_is, registry)
+        }
+        Expr::UnaryOp { expr: inner, .. }
+        | Expr::IsNull { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. }
+        | Expr::Collate { expr: inner, .. } => {
+            values_expr_is_sqlite_constant(inner, no_is, registry)
+        }
+        Expr::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => {
+            values_expr_is_sqlite_constant(inner, no_is, registry)
+                && values_expr_is_sqlite_constant(low, no_is, registry)
+                && values_expr_is_sqlite_constant(high, no_is, registry)
+        }
+        Expr::In {
+            expr: inner, set, ..
+        } => {
+            values_expr_is_sqlite_constant(inner, no_is, registry)
+                && matches!(
+                    set,
+                    InSet::List(items)
+                        if items
+                            .iter()
+                            .all(|item| values_expr_is_sqlite_constant(item, no_is, registry))
+                )
+        }
+        Expr::Like {
+            expr: inner,
+            pattern,
+            escape,
+            ..
+        } => {
+            values_expr_is_sqlite_constant(inner, no_is, registry)
+                && values_expr_is_sqlite_constant(pattern, no_is, registry)
+                && escape
+                    .as_deref()
+                    .is_none_or(|e| values_expr_is_sqlite_constant(e, no_is, registry))
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            operand
+                .as_deref()
+                .is_none_or(|e| values_expr_is_sqlite_constant(e, no_is, registry))
+                && whens.iter().all(|(when_expr, then_expr)| {
+                    values_expr_is_sqlite_constant(when_expr, no_is, registry)
+                        && values_expr_is_sqlite_constant(then_expr, no_is, registry)
+                })
+                && else_expr
+                    .as_deref()
+                    .is_none_or(|e| values_expr_is_sqlite_constant(e, no_is, registry))
+        }
+        Expr::RowValue(items, _) => items
+            .iter()
+            .all(|item| values_expr_is_sqlite_constant(item, no_is, registry)),
+        Expr::BoundOuterValue { .. } => false,
+    }
+}
+
+/// bd-mqsc4: simulate SQLite 3.54.1's `sqlite3MultiValues` co-routine vs
+/// `SF_MultiValue` compound flag state machine for `rows` (`rows.len() > 1`).
+fn multi_row_values_keeps_sf_multi_value(
+    rows: &[Vec<Expr>],
+    has_with: bool,
+    in_trigger: bool,
+    registry: &FunctionRegistry,
+) -> bool {
+    let row_is_const = |row: &[Expr], no_is: bool| -> bool {
+        row.iter()
+            .all(|expr| values_expr_is_sqlite_constant(expr, no_is, registry))
+    };
+    let row_is_const_no_affinity = |row: &[Expr]| -> bool {
+        row_is_const(row, false) && !row.iter().any(values_expr_has_affinity)
+    };
+    let mut in_coroutine = false;
+    let mut has_prior = false;
+    let mut sf_multi_value = false;
+    let mut left_row_idx = 0usize;
+    for (idx, row) in rows.iter().enumerate().skip(1) {
+        let blocked = has_with
+            || in_trigger
+            || !row_is_const(row, true)
+            || (!in_coroutine && !row_is_const_no_affinity(&rows[left_row_idx]));
+        if blocked {
+            if in_coroutine {
+                in_coroutine = false;
+                sf_multi_value = false;
+            } else if !has_prior {
+                sf_multi_value = true;
+            }
+            has_prior = true;
+            left_row_idx = idx;
+        } else {
+            in_coroutine = true;
+            sf_multi_value = false;
+        }
+    }
+    sf_multi_value
 }
 
 fn statement_writes_under_query_only(statement: &Statement) -> bool {

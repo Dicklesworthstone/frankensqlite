@@ -71,7 +71,7 @@ fn stock_outcome(conn: &rusqlite::Connection, sql: &str) -> String {
 /// prepared SELECT is queried, a prepared DML statement executed). DDL
 /// probes always run directly.
 async fn fsqlite_outcome(conn: &Connection, sql: &str, prepared: bool) -> String {
-    let preparable = ["SELECT", "INSERT", "UPDATE", "DELETE"]
+    let preparable = ["SELECT", "INSERT", "UPDATE", "DELETE", "WITH"]
         .iter()
         .any(|keyword| sql.starts_with(keyword));
     let result = if prepared && preparable {
@@ -358,6 +358,272 @@ const SCENARIOS: &[Scenario] = &[
             (FIRE, NO_ROWS),
             ("SELECT count(*) FROM t", "rows=[[\"1\"]]"),
             (CHECK, "rows=[[\"1\", \"0\", \"0\"], [\"2\", \"7\", \"5\"]]"),
+        ],
+    },
+    Scenario {
+        name: "UPDATE FROM with aggregates and windows in SET",
+        setup: &[
+            "CREATE TABLE src(i INTEGER PRIMARY KEY, w, v)",
+            "INSERT INTO src VALUES (1, 0, 0), (2, 5, 5), (3, 9, 9)",
+            "CREATE TABLE t(n)",
+            "CREATE TABLE wr(k TEXT PRIMARY KEY, w INT) WITHOUT ROWID",
+            "INSERT INTO wr VALUES ('a', 1), ('b', 2)",
+        ],
+        probes: &[
+            // Stock runs UPDATE ... FROM with an aggregate in SET as an aggregate
+            // query with no GROUP BY: 1 output row, bare columns from the first
+            // join row (or the lone min/max row), updating that 1 target row.
+            ("UPDATE src SET w = count(*) FROM (SELECT 1 AS x)", NO_ROWS),
+            (
+                CHECK,
+                "rows=[[\"1\", \"3\", \"0\"], [\"2\", \"5\", \"5\"], [\"3\", \"9\", \"9\"]]",
+            ),
+            (
+                "UPDATE src SET v = count(*) + src.i FROM (SELECT 1 UNION ALL SELECT 2)",
+                NO_ROWS,
+            ),
+            (
+                CHECK,
+                "rows=[[\"1\", \"3\", \"7\"], [\"2\", \"5\", \"5\"], [\"3\", \"9\", \"9\"]]",
+            ),
+            (
+                "UPDATE src SET w = total(f.x), v = f.x \
+                 FROM (SELECT 3 AS x UNION ALL SELECT 4) AS f WHERE src.i > 1",
+                NO_ROWS,
+            ),
+            (
+                CHECK,
+                "rows=[[\"1\", \"3\", \"7\"], [\"2\", \"14.0\", \"3\"], [\"3\", \"9\", \"9\"]]",
+            ),
+            (
+                "UPDATE src SET w = min(f.x) \
+                 FROM (SELECT 5 AS x UNION ALL SELECT 4) AS f WHERE src.i >= 2",
+                NO_ROWS,
+            ),
+            (
+                CHECK,
+                "rows=[[\"1\", \"3\", \"7\"], [\"2\", \"4\", \"3\"], [\"3\", \"9\", \"9\"]]",
+            ),
+            // Lone max() selects bare target rowid from the row achieving max(src.v) (row 3).
+            (
+                "UPDATE src SET w = max(src.v) + 100 FROM (SELECT 1 AS x)",
+                NO_ROWS,
+            ),
+            (
+                CHECK,
+                "rows=[[\"1\", \"3\", \"7\"], [\"2\", \"4\", \"3\"], [\"3\", \"109\", \"9\"]]",
+            ),
+            // Empty join with an aggregate produces a NULL target locator and updates nothing.
+            (
+                "UPDATE src SET w = count(*) FROM (SELECT 1 AS x) WHERE src.i > 100",
+                NO_ROWS,
+            ),
+            (
+                CHECK,
+                "rows=[[\"1\", \"3\", \"7\"], [\"2\", \"4\", \"3\"], [\"3\", \"109\", \"9\"]]",
+            ),
+            // Window functions in UPDATE ... FROM SET update every joined target row.
+            (
+                "UPDATE src SET w = count(*) OVER () FROM (SELECT 1)",
+                NO_ROWS,
+            ),
+            (
+                CHECK,
+                "rows=[[\"1\", \"3\", \"7\"], [\"2\", \"3\", \"3\"], [\"3\", \"3\", \"9\"]]",
+            ),
+            (
+                "UPDATE src SET v = row_number() OVER (ORDER BY src.i DESC) FROM (SELECT 1)",
+                NO_ROWS,
+            ),
+            (
+                CHECK,
+                "rows=[[\"1\", \"3\", \"3\"], [\"2\", \"3\", \"2\"], [\"3\", \"3\", \"1\"]]",
+            ),
+            // Row-value SET with aggregates in UPDATE ... FROM.
+            (
+                "UPDATE src SET (w, v) = (count(*), sum(f.x)) \
+                 FROM (SELECT 10 AS x UNION ALL SELECT 20) AS f WHERE src.i >= 2",
+                NO_ROWS,
+            ),
+            (
+                CHECK,
+                "rows=[[\"1\", \"3\", \"3\"], [\"2\", \"4\", \"60\"], [\"3\", \"3\", \"1\"]]",
+            ),
+            // WITHOUT ROWID target: aggregate updates 1 row; empty join updates nothing.
+            ("UPDATE wr SET w = count(*) + 10 FROM (SELECT 1 AS x)", NO_ROWS),
+            (
+                "UPDATE wr SET w = count(*) FROM (SELECT 1 AS x) WHERE wr.k = 'zzz'",
+                NO_ROWS,
+            ),
+            (
+                "SELECT k, w FROM wr ORDER BY k",
+                "rows=[[\"'a'\", \"12\"], [\"'b'\", \"2\"]]",
+            ),
+            // Triggers fire once for the matched aggregate row and zero times on an empty join.
+            (
+                "CREATE TRIGGER tr_upd AFTER UPDATE ON src BEGIN \
+                 INSERT INTO t VALUES (NEW.i * 100 + NEW.w); END",
+                NO_ROWS,
+            ),
+            ("UPDATE src SET w = count(*) FROM (SELECT 1 AS x)", NO_ROWS),
+            (
+                "UPDATE src SET w = count(*) FROM (SELECT 1 AS x) WHERE 0",
+                NO_ROWS,
+            ),
+            ("SELECT n FROM t ORDER BY rowid", "rows=[[\"103\"]]"),
+        ],
+    },
+    Scenario {
+        name: "UPDATE FROM misuse in WHERE, nested aggregates, and trigger bodies",
+        setup: SETUP,
+        probes: &[
+            (
+                "UPDATE src SET w = 1 FROM (SELECT 1 AS x) WHERE count(*) > 0",
+                COUNT,
+            ),
+            (
+                "UPDATE src SET w = count(*) FROM (SELECT 1 AS x) WHERE count(*) > 0",
+                "error: misuse of aggregate: count()",
+            ),
+            (
+                "UPDATE src SET w = 1 FROM (SELECT 1 AS x) WHERE sum(w) OVER () > 0",
+                "error: misuse of window function sum()",
+            ),
+            (
+                "UPDATE src SET w = sum(count(*)) FROM (SELECT 1 AS x)",
+                COUNT,
+            ),
+            (
+                "UPDATE src SET w = nosuch FROM (SELECT 1 AS x) WHERE count(*) > 0",
+                "error: no such column: nosuch",
+            ),
+            (
+                "UPDATE src SET nosuch_target = count(*) FROM (SELECT 1 AS x)",
+                "error: no such column: nosuch_target",
+            ),
+            (
+                "UPDATE src SET w = 1 FROM (SELECT 1 AS x) WHERE nosuch AND count(*) > 0",
+                "error: no such column: nosuch",
+            ),
+            (
+                "CREATE TRIGGER tr AFTER INSERT ON t BEGIN \
+                 UPDATE src SET w = 1 FROM (SELECT 1 AS x) WHERE count(*) > 0; END",
+                NO_ROWS,
+            ),
+            (FIRE, COUNT),
+            (DROP, NO_ROWS),
+            (
+                "CREATE TRIGGER tr AFTER INSERT ON t BEGIN \
+                 UPDATE src SET w = count(*) FROM (SELECT 1 AS x); END",
+                NO_ROWS,
+            ),
+            (FIRE, NO_ROWS),
+            (DROP, NO_ROWS),
+            ("SELECT count(*) FROM t", "rows=[[\"1\"]]"),
+            (CHECK, "rows=[[\"1\", \"2\", \"0\"], [\"2\", \"5\", \"5\"]]"),
+        ],
+    },
+    Scenario {
+        name: "multi-row INSERT VALUES aggregates and windows",
+        setup: SETUP,
+        probes: &[
+            // 2 rows with an aggregate in either row keeps SF_MultiValue -> error.
+            (
+                "INSERT INTO src VALUES (10, sum(5), 1), (11, 1, 1)",
+                "error: misuse of aggregate: sum()",
+            ),
+            (
+                "INSERT INTO src VALUES (10, 1, 1), (11, count(*), 1)",
+                "error: misuse of aggregate: count()",
+            ),
+            // 3 rows: row 1 aggregate + constant rows 2..3 starts coroutine -> accepted.
+            (
+                "INSERT INTO src VALUES (10, sum(5), 1), (11, 1, 1), (12, 2, 2)",
+                NO_ROWS,
+            ),
+            // 3 rows: row 2 aggregate blocks coroutine on both (1,2) and (2,3) -> error.
+            (
+                "INSERT INTO src VALUES (20, 1, 1), (21, sum(5), 1), (22, 2, 2)",
+                "error: misuse of aggregate: sum()",
+            ),
+            // 3 rows: constant rows 1..2 starts coroutine, row 3 aggregate -> accepted.
+            (
+                "INSERT INTO src VALUES (20, 1, 1), (21, 2, 2), (22, count(*), 3)",
+                NO_ROWS,
+            ),
+            // 4 rows: count(*) in row 3 or row 4 -> accepted (=1).
+            (
+                "INSERT INTO src VALUES (30, 1, 1), (31, 2, 2), (32, count(*), 3), (33, 4, 4)",
+                NO_ROWS,
+            ),
+            (
+                "INSERT INTO src VALUES (40, 1, 1), (41, 2, 2), (42, 3, 3), (43, count(*), 4)",
+                NO_ROWS,
+            ),
+            // Non-deterministic random() in row 1 or 2 prevents coroutine -> row 3 errors.
+            (
+                "INSERT INTO src VALUES (50, random(), 1), (51, 2, 2), (52, sum(5), 3)",
+                "error: misuse of aggregate: sum()",
+            ),
+            (
+                "INSERT INTO src VALUES (50, 1, 1), (51, random(), 2), (52, sum(5), 3)",
+                "error: misuse of aggregate: sum()",
+            ),
+            // Affinity (CAST) in row 1 prevents coroutine on (1,2) -> row 3 errors.
+            (
+                "INSERT INTO src VALUES (50, CAST(1 AS INT), 1), (51, 2, 2), (52, sum(5), 3)",
+                "error: misuse of aggregate: sum()",
+            ),
+            // WITH clause disables the VALUES co-routine -> row 3 errors.
+            (
+                "WITH c AS (SELECT 1) INSERT INTO src VALUES (50, 1, 1), (51, 2, 2), (52, count(*), 3)",
+                "error: misuse of aggregate: count()",
+            ),
+            // Window functions disable multiSelectValues -> accepted in any row (even paired with aggregate).
+            (
+                "INSERT INTO src VALUES (60, count(*) OVER (), 1), (61, 2, 2)",
+                NO_ROWS,
+            ),
+            (
+                "INSERT INTO src VALUES (70, sum(5), 1), (71, count(*) OVER (), 2)",
+                NO_ROWS,
+            ),
+            // Name resolution errors still win over multi-row VALUES aggregate misuse.
+            (
+                "INSERT INTO src VALUES (80, nosuch, 1), (81, count(*), 2)",
+                "error: no such column: nosuch",
+            ),
+            // Nested aggregate in an accepted multi-row VALUES still fails at prepare.
+            (
+                "INSERT INTO src VALUES (80, 1, 1), (81, 2, 2), (82, sum(count(*)), 3)",
+                COUNT,
+            ),
+            (
+                "SELECT i, w, v FROM src WHERE i >= 10 ORDER BY i",
+                "rows=[[\"10\", \"5\", \"1\"], [\"11\", \"1\", \"1\"], [\"12\", \"2\", \"2\"], \
+                 [\"20\", \"1\", \"1\"], [\"21\", \"2\", \"2\"], [\"22\", \"1\", \"3\"], \
+                 [\"30\", \"1\", \"1\"], [\"31\", \"2\", \"2\"], [\"32\", \"1\", \"3\"], [\"33\", \"4\", \"4\"], \
+                 [\"40\", \"1\", \"1\"], [\"41\", \"2\", \"2\"], [\"42\", \"3\", \"3\"], [\"43\", \"1\", \"4\"], \
+                 [\"60\", \"1\", \"1\"], [\"61\", \"2\", \"2\"], \
+                 [\"70\", \"5\", \"1\"], [\"71\", \"1\", \"2\"]]",
+            ),
+            // Trigger body multi-row VALUES: SQLite re-parses triggers with
+            // db->init.busy == 1, disabling the co-routine for both 2-row and
+            // 3-row VALUES with aggregates.
+            (
+                "CREATE TRIGGER tr AFTER INSERT ON t BEGIN \
+                 INSERT INTO src VALUES (90, 1, 1), (91, count(*), 2); END",
+                NO_ROWS,
+            ),
+            (FIRE, "error: misuse of aggregate: count()"),
+            (DROP, NO_ROWS),
+            (
+                "CREATE TRIGGER tr AFTER INSERT ON t BEGIN \
+                 INSERT INTO src VALUES (90, 1, 1), (91, 2, 2), (92, count(*), 3); END",
+                NO_ROWS,
+            ),
+            (FIRE, "error: misuse of aggregate: count()"),
+            (DROP, NO_ROWS),
         ],
     },
 ];

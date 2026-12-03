@@ -1147,6 +1147,31 @@ impl Connection {
                 return Ok(Vec::new());
             }
         }
+        // bd-mqsc4: an accepted multi-row `INSERT ... VALUES` holding an
+        // aggregate or window call is evaluated as `SELECT row_0 UNION ALL
+        // SELECT row_1 ...` (SQLite's compound fallback) so each row runs
+        // aggregate/window evaluation instead of scalar VALUES codegen.
+        if let fsqlite_ast::InsertSource::Values(rows) = &insert.source
+            && rows.len() > 1
+            && rows
+                .iter()
+                .any(|row| row.iter().any(expr_holds_dml_agg_or_window))
+        {
+            let mut lowered = insert.clone();
+            lowered.source = fsqlite_ast::InsertSource::Select(Box::new(
+                lower_multi_row_values_to_union_all_select(rows),
+            ));
+            let lowered_stmt = Statement::Insert(lowered.clone());
+            return Box::pin(self.execute_insert_dispatch(
+                cx,
+                &lowered_stmt,
+                &lowered,
+                params,
+                None,
+                replay_identity,
+            ))
+            .await;
+        }
         if insert.with.is_some() {
             self.log_mem_execution_fallback("insert", "with_clause_materialization")?;
             return Box::pin(self.execute_insert_with_ctes(insert, params)).await;
