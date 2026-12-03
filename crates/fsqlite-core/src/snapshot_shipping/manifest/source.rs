@@ -447,6 +447,7 @@ mod capture {
     /// Native read-only transfer source returned by Connection capture.
     pub type CapturedSnapshotSender = SnapshotFileSender<NativeFile>;
 
+    #[allow(clippy::trivially_copy_pass_by_ref)] // WindowsVfs is non-Copy
     fn require_standalone(vfs: &NativeVfs, cx: &Cx, path: &Path) -> Result<()> {
         for suffix in ["-wal", "-shm", "-journal"] {
             let mut sidecar = path.as_os_str().to_os_string();

@@ -6641,6 +6641,7 @@ where
         return None;
     }
     let terminal = fsqlite_wal::WalFrameHeader::from_bytes(&term_buf).ok()?;
+    #[allow(clippy::suspicious_operation_groupings)]
     if terminal.page_number == 0
         || terminal.db_size != shm_hdr.n_page
         || terminal.salts != wal_header.salts

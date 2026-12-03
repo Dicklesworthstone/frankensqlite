@@ -18,6 +18,7 @@ use super::{
 };
 use crate::connection::Connection;
 
+#[allow(clippy::trivially_copy_pass_by_ref)] // WindowsVfs is non-Copy
 fn require_private_namespace(vfs: &NativeVfs, cx: &Cx, path: &Path) -> Result<()> {
     // Never join a live or previously admitted database, including an absent
     // main file whose namespace sidecars still belong to another generation.

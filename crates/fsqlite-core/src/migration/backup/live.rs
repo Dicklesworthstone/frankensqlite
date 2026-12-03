@@ -179,6 +179,7 @@ fn require_regular(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)] // WindowsVfs is non-Copy
 fn revalidate(
     vfs: &NativeVfs,
     cx: &Cx,
