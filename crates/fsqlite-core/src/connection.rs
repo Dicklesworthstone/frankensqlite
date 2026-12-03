@@ -31202,7 +31202,7 @@ impl Connection {
             || has_fallback_from_source(select)
             || has_table_function_source(select)
             || select_contains_match_operator(select)
-            || select_contains_rewritable_subquery(select)
+            || select_contains_rewritable_subquery_outside_having(select)
             || select_has_correlated_join_subquery(select)
             // bd-xplxa: single min/max + bare columns must source bare columns
             // from the extremum row, which the storage substrate does not track.
@@ -31259,9 +31259,15 @@ impl Connection {
                 return false;
             };
             if having.as_deref().is_some_and(|predicate| {
-                !fsqlite_vdbe::codegen::grouped_having_is_supported(
-                    predicate, columns, group_by, table_schema, table_alias.as_deref(),
-                )
+                !self.having_subqueries_use_storage_tables_only(predicate, &schema)
+                    || !fsqlite_vdbe::codegen::grouped_having_is_supported_with_schema(
+                        predicate,
+                        columns,
+                        group_by,
+                        table_schema,
+                        table_alias.as_deref(),
+                        &schema,
+                    )
             }) || group_by.iter().any(|expr| {
                 expr_effective_collation_for_table(expr, table_schema)
                     .is_some_and(|coll| !coll.eq_ignore_ascii_case("BINARY"))
@@ -31291,12 +31297,101 @@ impl Connection {
             return false;
         }
 
-        columns.iter().any(|column| {
+        let has_outer_aggregate = columns.iter().any(|column| {
             matches!(
                 column,
                 ResultColumn::Expr { expr, .. } if expr_has_aggregate(expr)
             )
-        }) || having.as_deref().is_some_and(expr_has_aggregate)
+        }) || having.as_deref().is_some_and(expr_has_aggregate);
+        if has_outer_aggregate {
+            return true;
+        }
+        // bd-93im7: also allow aggregate-free GROUP BY shapes whose projected
+        // columns are direct GROUP BY keys (or `*`) so `SELECT x FROM e GROUP
+        // BY x HAVING (SELECT ...)` compiles cleanly on the storage substrate
+        // in both `:memory:` and file-backed strict parity-cert mode.
+        if group_by
+            .iter()
+            .any(|term| matches!(term, Expr::Literal(Literal::Integer(_), _)))
+        {
+            return false;
+        }
+        columns.iter().all(|column| match column {
+            ResultColumn::Star | ResultColumn::TableStar(_) => true,
+            ResultColumn::Expr { expr, .. } => group_by.iter().any(|key| {
+                key == expr
+                    || matches!(
+                        (expr, key),
+                        (Expr::Column(left, _), Expr::Column(right, _))
+                            if left.column.eq_ignore_ascii_case(&right.column)
+                                && match (&left.table, &right.table) {
+                                    (Some(l), Some(r)) => l.eq_ignore_ascii_case(r),
+                                    (Some(q), None) | (None, Some(q)) => {
+                                        q.eq_ignore_ascii_case(&table_name.name)
+                                            || table_alias
+                                                .as_deref()
+                                                .is_some_and(|a| q.eq_ignore_ascii_case(a))
+                                    }
+                                    (None, None) => true,
+                                }
+                    )
+            }),
+        })
+    }
+
+    /// Verify every subquery inside `having` reads only main storage tables.
+    ///
+    /// Rejects views, `sqlite_schema`, TEMP tables, live vtabs, memdb-only
+    /// roots, and custom aggregates so the storage-substrate VDBE program never
+    /// requires an attached `MemDatabase` (bd-93im7).
+    fn having_subqueries_use_storage_tables_only(
+        &self,
+        having: &Expr,
+        schema: &[TableSchema],
+    ) -> bool {
+        if !expr_has_any_subquery(having) {
+            return true;
+        }
+        let temp_names = self.temp_table_names.borrow();
+        let mut all_storage_only = true;
+        let _ = expr_contains_subquery_match(having, &mut |sub_ref| {
+            let sub = match sub_ref {
+                SubqueryExprRef::Scalar(s) | SubqueryExprRef::Exists(s) => s,
+                SubqueryExprRef::In(_) => {
+                    all_storage_only = false;
+                    return true;
+                }
+            };
+            if subquery_references_view(sub, self)
+                || subquery_references_sqlite_schema(sub, self)
+                || self.has_primary_live_vtab_source(sub)
+                || self.has_custom_implicit_aggregation_with_registry(sub)
+            {
+                all_storage_only = false;
+                return true;
+            }
+            if let SelectCore::Select {
+                from: Some(from), ..
+            } = &sub.body.select
+            {
+                let TableOrSubquery::Table { name, .. } = &from.source else {
+                    all_storage_only = false;
+                    return true;
+                };
+                if name.schema.is_some()
+                    || temp_names.contains(&name.name.to_ascii_lowercase())
+                    || !schema
+                        .iter()
+                        .find(|t| t.name.eq_ignore_ascii_case(&name.name))
+                        .is_some_and(|t| t.root_page > 0 && !self.is_memdb_only_root_page(t.root_page))
+                {
+                    all_storage_only = false;
+                    return true;
+                }
+            }
+            false
+        });
+        all_storage_only
     }
 
     fn select_order_by_matches_group_by_prefix(
@@ -127635,6 +127730,21 @@ impl Connection {
                                 self.materialize_in_subquery_rows(inner, &donor_subquery, rows)?;
                             InSet::List(literals)
                         }
+                        InSet::Table(name) => {
+                            let sub_clone = in_table_name_to_select_statement(name);
+                            let donor_subquery = sub_clone.clone();
+                            self.validate_select_column_references(&donor_subquery)?;
+                            self.validate_in_subquery_column_count(inner, &donor_subquery)?;
+                            let _cache_guard =
+                                BoolCellRestoreGuard::new(&self.bypass_compiled_cache, true);
+                            let rows = self
+                                .execute_statement(&Statement::Select(sub_clone), None)
+                                .await?;
+                            runtime_empty_subquery = rows.is_empty();
+                            let literals =
+                                self.materialize_in_subquery_rows(inner, &donor_subquery, rows)?;
+                            InSet::List(literals)
+                        }
                         InSet::List(exprs) => {
                             let mut inlined_items = Vec::with_capacity(exprs.len());
                             for item in exprs {
@@ -127652,7 +127762,6 @@ impl Connection {
                             }
                             InSet::List(inlined_items)
                         }
-                        other => other.clone(),
                     };
                     let new_inner = self
                         .inline_in_comparison_operand(
@@ -127977,19 +128086,10 @@ impl Connection {
         })
     }
 
-    /// Resolve EXISTS / scalar Subquery nodes inside a HAVING expression by
-    /// substituting outer column references from the group's representative
-    /// row and executing each subquery eagerly.  Returns a rewritten
-    /// expression with those nodes replaced by literal values.
-    async fn resolve_having_subqueries(
-        &self,
-        expr: &Expr,
-        row: &[SqliteValue],
-        col_map: &[(String, String, bool)],
-    ) -> Result<Expr> {
-        self.inline_subqueries_in_expr(expr, row, col_map).await
-    }
-
+    /// Resolve EXISTS / scalar / IN Subquery nodes inside a HAVING expression
+    /// by substituting outer column references from the group's representative
+    /// row and executing each subquery lazily. Returns a rewritten expression
+    /// with those nodes replaced by literal values.
     async fn resolve_having_subqueries_with_using(
         &self,
         expr: &Expr,
@@ -127999,6 +128099,184 @@ impl Connection {
     ) -> Result<Expr> {
         self.inline_subqueries_in_expr_with_using(expr, row, col_map, using_skip)
             .await
+    }
+
+    /// Evaluate a HAVING predicate that contains subqueries with short-circuit
+    /// semantics on `AND`, `OR`, `CASE`, and `iif`/`if` (bd-93im7).
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn eval_having_predicate_with_subqueries<'a>(
+        &'a self,
+        having: &'a Expr,
+        values: &'a [SqliteValue],
+        columns: &'a [ResultColumn],
+        rows: &'a GroupRows<'a>,
+        representative_row: &'a [SqliteValue],
+        col_map: &'a [(String, String, bool)],
+        using_skip: Option<&'a HashSet<usize>>,
+    ) -> Pin<Box<dyn Future<Output = Result<bool>> + 'a>> {
+        Box::pin(async move {
+            if !expr_has_any_subquery(having) {
+                return self.evaluate_having_predicate_with_registry(
+                    having, values, columns, rows, col_map,
+                );
+            }
+            match having {
+                Expr::BinaryOp {
+                    left,
+                    op: BinaryOp::And,
+                    right,
+                    ..
+                } => {
+                    if !self
+                        .eval_having_predicate_with_subqueries(
+                            left,
+                            values,
+                            columns,
+                            rows,
+                            representative_row,
+                            col_map,
+                            using_skip,
+                        )
+                        .await?
+                    {
+                        return Ok(false);
+                    }
+                    self.eval_having_predicate_with_subqueries(
+                        right,
+                        values,
+                        columns,
+                        rows,
+                        representative_row,
+                        col_map,
+                        using_skip,
+                    )
+                    .await
+                }
+                Expr::BinaryOp {
+                    left,
+                    op: BinaryOp::Or,
+                    right,
+                    ..
+                } => {
+                    if self
+                        .eval_having_predicate_with_subqueries(
+                            left,
+                            values,
+                            columns,
+                            rows,
+                            representative_row,
+                            col_map,
+                            using_skip,
+                        )
+                        .await?
+                    {
+                        return Ok(true);
+                    }
+                    self.eval_having_predicate_with_subqueries(
+                        right,
+                        values,
+                        columns,
+                        rows,
+                        representative_row,
+                        col_map,
+                        using_skip,
+                    )
+                    .await
+                }
+                Expr::Case {
+                    operand: None,
+                    whens,
+                    else_expr,
+                    ..
+                } => {
+                    for (when_expr, then_expr) in whens {
+                        if self
+                            .eval_having_predicate_with_subqueries(
+                                when_expr,
+                                values,
+                                columns,
+                                rows,
+                                representative_row,
+                                col_map,
+                                using_skip,
+                            )
+                            .await?
+                        {
+                            return self
+                                .eval_having_predicate_with_subqueries(
+                                    then_expr,
+                                    values,
+                                    columns,
+                                    rows,
+                                    representative_row,
+                                    col_map,
+                                    using_skip,
+                                )
+                                .await;
+                        }
+                    }
+                    if let Some(else_expr) = else_expr {
+                        self.eval_having_predicate_with_subqueries(
+                            else_expr,
+                            values,
+                            columns,
+                            rows,
+                            representative_row,
+                            col_map,
+                            using_skip,
+                        )
+                        .await
+                    } else {
+                        Ok(false)
+                    }
+                }
+                Expr::FunctionCall {
+                    name,
+                    args: FunctionArgs::List(arg_exprs),
+                    filter: None,
+                    over: None,
+                    ..
+                } if (name.eq_ignore_ascii_case("iif") || name.eq_ignore_ascii_case("if"))
+                    && arg_exprs.len() == 3 =>
+                {
+                    let cond = self
+                        .eval_having_predicate_with_subqueries(
+                            &arg_exprs[0],
+                            values,
+                            columns,
+                            rows,
+                            representative_row,
+                            col_map,
+                            using_skip,
+                        )
+                        .await?;
+                    let branch = if cond { &arg_exprs[1] } else { &arg_exprs[2] };
+                    self.eval_having_predicate_with_subqueries(
+                        branch,
+                        values,
+                        columns,
+                        rows,
+                        representative_row,
+                        col_map,
+                        using_skip,
+                    )
+                    .await
+                }
+                _ => {
+                    let resolved = self
+                        .resolve_having_subqueries_with_using(
+                            having,
+                            representative_row,
+                            col_map,
+                            using_skip,
+                        )
+                        .await?;
+                    self.evaluate_having_predicate_with_registry(
+                        &resolved, values, columns, rows, col_map,
+                    )
+                }
+            }
+        })
     }
 
     /// Whether one group of [`Self::execute_group_by_select`] passes `having`.
@@ -128013,27 +128291,26 @@ impl Connection {
         representative_row: &[SqliteValue],
         col_map: &[(String, String, bool)],
     ) -> Result<bool> {
-        let resolved_having;
-        let effective_having = if expr_has_any_subquery(having) {
-            resolved_having = self
-                .resolve_having_subqueries(having, representative_row, col_map)
-                .await?;
-            &resolved_having
-        } else {
-            having
-        };
-        self.evaluate_having_predicate_with_registry(
-            effective_having,
-            values,
-            columns,
-            rows,
-            col_map,
-        )
+        if expr_has_any_subquery(having) {
+            return self
+                .eval_having_predicate_with_subqueries(
+                    having,
+                    values,
+                    columns,
+                    rows,
+                    representative_row,
+                    col_map,
+                    None,
+                )
+                .await;
+        }
+        self.evaluate_having_predicate_with_registry(having, values, columns, rows, col_map)
     }
 
     /// As [`Self::group_by_having_passes`], for
     /// [`Self::execute_group_by_join_select`]: an owned subquery aggregate in
     /// HAVING is bound over the group first.
+    #[allow(clippy::too_many_arguments)]
     async fn join_group_by_having_passes(
         &self,
         having: &Expr,
@@ -128061,27 +128338,20 @@ impl Connection {
                 .await?;
             &owned_having
         };
-        let resolved_having;
-        let effective_having = if expr_has_any_subquery(having) {
-            resolved_having = self
-                .resolve_having_subqueries_with_using(
+        if expr_has_any_subquery(having) {
+            return self
+                .eval_having_predicate_with_subqueries(
                     having,
+                    values,
+                    columns,
+                    rows,
                     representative_row,
                     col_map,
                     using_skip,
                 )
-                .await?;
-            &resolved_having
-        } else {
-            having
-        };
-        self.evaluate_having_predicate_with_registry(
-            effective_having,
-            values,
-            columns,
-            rows,
-            col_map,
-        )
+                .await;
+        }
+        self.evaluate_having_predicate_with_registry(having, values, columns, rows, col_map)
     }
 
     /// Compile an INSERT through the VDBE codegen. `params` are the parameters
@@ -147210,7 +147480,16 @@ async fn rewrite_in_select_core(
             // which mis-gated bd-x25ka(a)). Fold like a table WHERE. A FROM-less
             // HAVING has no scan, so it stays strictly left-to-right.
             fold_never_true_and_in_filter(hv, from.is_some());
-            rewrite_in_expr(hv, conn, rewrite_in, params).await?;
+            // bd-93im7: when GROUP BY is present, the grouping may yield zero
+            // groups (empty table, WHERE FALSE/NULL, or a parameter-filtered
+            // empty scan), and even with groups present HAVING short-circuits
+            // (`AND`/`OR`/`CASE`). Never eagerly execute uncorrelated HAVING
+            // subqueries here: prepare-time validation already ran, and both
+            // the compiled VDBE GROUP BY path and the grouped evaluators run
+            // HAVING subqueries lazily per group.
+            if group_by.is_empty() {
+                rewrite_in_expr(hv, conn, rewrite_in, params).await?;
+            }
         }
         for window in windows.iter_mut() {
             rewrite_in_window_spec(&mut window.spec, conn, rewrite_in, params).await?;
@@ -149294,6 +149573,26 @@ fn select_contains_rewritable_subquery(select: &SelectStatement) -> bool {
             .is_some_and(limit_clause_contains_rewritable_subquery)
 }
 
+/// Same as [`select_contains_rewritable_subquery`], except `HAVING` on the
+/// primary `SelectCore` is checked separately by the GROUP BY storage
+/// substrate's HAVING validator (`bd-93im7`).
+fn select_contains_rewritable_subquery_outside_having(select: &SelectStatement) -> bool {
+    select_core_contains_rewritable_subquery_inner(&select.body.select, false)
+        || select
+            .body
+            .compounds
+            .iter()
+            .any(|(_, core)| select_core_contains_rewritable_subquery(core))
+        || select
+            .order_by
+            .iter()
+            .any(|term| expr_contains_rewritable_subquery(&term.expr))
+        || select
+            .limit
+            .as_ref()
+            .is_some_and(limit_clause_contains_rewritable_subquery)
+}
+
 fn insert_contains_rewritable_subquery(insert: &fsqlite_ast::InsertStatement) -> bool {
     let source_has_subquery = match &insert.source {
         fsqlite_ast::InsertSource::Values(rows) => {
@@ -149410,6 +149709,10 @@ fn limit_clause_contains_rewritable_subquery(limit: &LimitClause) -> bool {
 }
 
 fn select_core_contains_rewritable_subquery(core: &SelectCore) -> bool {
+    select_core_contains_rewritable_subquery_inner(core, true)
+}
+
+fn select_core_contains_rewritable_subquery_inner(core: &SelectCore, check_having: bool) -> bool {
     match core {
         SelectCore::Select {
             columns,
@@ -149427,9 +149730,10 @@ fn select_core_contains_rewritable_subquery(core: &SelectCore) -> bool {
                 .as_ref()
                 .is_some_and(|expr| expr_contains_rewritable_subquery(expr))
                 || group_by.iter().any(expr_contains_rewritable_subquery)
-                || having
-                    .as_ref()
-                    .is_some_and(|expr| expr_contains_rewritable_subquery(expr))
+                || (check_having
+                    && having
+                        .as_ref()
+                        .is_some_and(|expr| expr_contains_rewritable_subquery(expr)))
                 || windows.iter().any(window_contains_rewritable_subquery)
                 // bd-lryih P9: scan JOIN-ON (and FROM subqueries) so a select
                 // whose only rewritable subquery sits in an ON clause still
@@ -249930,16 +250234,28 @@ mod tests {
                 ("SELECT grp, count(*) c FROM hav1 GROUP BY grp HAVING c + 0 > 1", true),
                 ("SELECT max(id) FROM hav1 GROUP BY grp HAVING count(*) > 1", true),
                 ("SELECT grp FROM hav1 GROUP BY grp HAVING count(*) > 1", true),
-                // Negative controls: subqueries and bare non-grouped columns in
-                // HAVING stay off the storage substrate.
+                // bd-93im7: uncorrelated storage-only scalar/EXISTS HAVING
+                // subqueries now compile lazily on the storage substrate.
                 (
                     "SELECT grp, count(*) FROM hav1 GROUP BY grp HAVING sum(val) > (SELECT avg(val) FROM hav1)",
+                    true,
+                ),
+                // Negative controls: correlated subqueries and bare non-grouped
+                // columns in HAVING stay off the storage substrate.
+                (
+                    "SELECT grp, count(*) FROM hav1 GROUP BY grp HAVING EXISTS (SELECT 1 FROM hav1 h2 WHERE h2.grp = hav1.grp)",
                     false,
                 ),
                 ("SELECT grp, count(*) FROM hav1 GROUP BY grp HAVING val > 10", false),
             ] {
                 assert_eq!(eligible(sql), substrate, "substrate eligibility of `{sql}`");
             }
+            check(
+                &conn,
+                &oracle,
+                "SELECT grp, count(*) FROM hav1 GROUP BY grp HAVING sum(val) > (SELECT avg(val) FROM hav1) ORDER BY grp",
+            )
+            .await;
             let havings = [
                 "count(*) > 1",
                 "count(*) * 2 > 3",

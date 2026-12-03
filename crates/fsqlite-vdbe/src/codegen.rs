@@ -3796,10 +3796,13 @@ pub fn codegen_select(
             }
         };
 
-    // Check for aggregate columns FIRST, before rowid/index seek optimizations.
-    // Most aggregates still require a full scan + AggStep/AggFinal path. Plain
-    // COUNT(*) is handled separately below so it can keep a specialized fast path.
-    let is_aggregate = has_aggregate_columns(columns);
+    // Check for aggregate or grouped queries FIRST, before rowid/index seek
+    // optimizations. Most aggregates and all GROUP BY queries route through the
+    // grouped/aggregate emitters below (aggregate-free GROUP BY and HAVING-only
+    // aggregates must not be hijacked by non-grouped scan/seek fast paths).
+    let is_aggregate = has_aggregate_columns(columns)
+        || !group_by.is_empty()
+        || having.as_deref().is_some_and(is_aggregate_expr);
     let forced_index_hint = matches!(from_index_hint, Some(fsqlite_ast::IndexHint::IndexedBy(_)));
     // Check for rowid-equality WHERE clause (only for non-aggregate queries).
     let rowid_target = if is_aggregate || forced_index_hint {
@@ -5679,10 +5682,8 @@ pub fn codegen_select(
             false,
             None,
         )
-    } else if (has_aggregate_columns(columns) || having.as_deref().is_some_and(is_aggregate_expr))
-        && !group_by.is_empty()
-    {
-        // --- Aggregate query WITH GROUP BY ---
+    } else if !group_by.is_empty() {
+        // --- Grouped query WITH GROUP BY (with or without aggregates) ---
         codegen_select_group_by_aggregate(
             b,
             cursor,
@@ -34446,8 +34447,26 @@ fn codegen_select_group_by_aggregate(
         agg_exprs: &agg_exprs,
         scan: &scan_ctx,
     };
+    // bd-93im7: when HAVING contains a subquery, emit it once as a Gosub
+    // subroutine shared by both group-boundary emission sites (`new_group` and
+    // `final_group`) so uncorrelated subqueries open one cursor and run at most
+    // once via `Opcode::Once`, never when 0 groups exist. Non-subquery HAVING
+    // keeps its inline emission untouched.
+    let having_subroutine = having
+        .filter(|expr| expr_contains_nested_subquery(expr))
+        .map(|_| (b.alloc_reg(), b.alloc_reg(), b.emit_label()));
     let having_skip_label = b.emit_label();
-    if let Some(having_expr) = having {
+    if let Some((having_ret_reg, having_pass_reg, having_sub_label)) = having_subroutine {
+        b.emit_jump_to_label(Opcode::Gosub, having_ret_reg, 0, having_sub_label, P4::None, 0);
+        b.emit_jump_to_label(
+            Opcode::IfNot,
+            having_pass_reg,
+            1,
+            having_skip_label,
+            P4::None,
+            0,
+        );
+    } else if let Some(having_expr) = having {
         emit_having_filter(b, having_expr, &having_env, having_skip_label);
     }
     // OFFSET: if offset counter > 0, skip this group's output.
@@ -34690,7 +34709,10 @@ fn codegen_select_group_by_aggregate(
     }
     // HAVING filter for the final group.
     let final_skip = b.emit_label();
-    if let Some(having_expr) = having {
+    if let Some((having_ret_reg, having_pass_reg, having_sub_label)) = having_subroutine {
+        b.emit_jump_to_label(Opcode::Gosub, having_ret_reg, 0, having_sub_label, P4::None, 0);
+        b.emit_jump_to_label(Opcode::IfNot, having_pass_reg, 1, final_skip, P4::None, 0);
+    } else if let Some(having_expr) = having {
         b.set_next_anon_placeholder(having_placeholder_base);
         emit_having_filter(b, having_expr, &having_env, final_skip);
     }
@@ -34700,6 +34722,23 @@ fn codegen_select_group_by_aggregate(
     }
     b.emit_op(Opcode::ResultRow, out_regs, out_col_count, 0, P4::None, 0);
     b.resolve_label(final_skip);
+
+    // Shared HAVING subroutine for subquery-bearing HAVING clauses (bd-93im7).
+    // Emitted before `done_label` / `Halt` so the program still ends with
+    // `Opcode::Halt` (required by the VDBE dispatch loop invariant).
+    if let Some((having_ret_reg, having_pass_reg, having_sub_label)) = having_subroutine {
+        b.emit_jump_to_label(Opcode::Goto, 0, 0, done_label, P4::None, 0);
+        b.resolve_label(having_sub_label);
+        let sub_fail = b.emit_label();
+        b.emit_op(Opcode::Integer, 0, having_pass_reg, 0, P4::None, 0);
+        if let Some(having_expr) = having {
+            b.set_next_anon_placeholder(having_placeholder_base);
+            emit_having_filter(b, having_expr, &having_env, sub_fail);
+        }
+        b.emit_op(Opcode::Integer, 1, having_pass_reg, 0, P4::None, 0);
+        b.resolve_label(sub_fail);
+        b.emit_op(Opcode::Return, having_ret_reg, 0, 0, P4::None, 0);
+    }
 
     // Done: Close sorter + Halt. A LIMIT that ends a streamed walk leaves its
     // cursors to Halt. Closing the sorter's cursor also drops a hash-group
@@ -44428,9 +44467,11 @@ fn agg_call_has_nested_aggregate(args: &FunctionArgs, filter: Option<&Expr>) -> 
 /// Whether the GROUP BY storage-substrate bytecode can evaluate `having`.
 ///
 /// Supports finalized group keys, aggregate accumulators (including HAVING-only
-/// aggregates), and arbitrary scalar expressions over them. Both direct and
-/// prepared dispatch consult this check before choosing the substrate over the
-/// connection-level grouped evaluator.
+/// aggregates), arbitrary scalar expressions over them, and (when `schema` is
+/// supplied via [`grouped_having_is_supported_with_schema`]) uncorrelated scalar
+/// and EXISTS subqueries that VDBE codegen compiles over storage cursors. Both
+/// direct and prepared dispatch consult this check before choosing the
+/// substrate over the connection-level grouped evaluator.
 #[must_use]
 pub fn grouped_having_is_supported(
     having: &Expr,
@@ -44439,11 +44480,275 @@ pub fn grouped_having_is_supported(
     table: &TableSchema,
     table_alias: Option<&str>,
 ) -> bool {
+    grouped_having_is_supported_with_schema(having, columns, group_by, table, table_alias, &[])
+}
+
+/// Schema-aware variant of [`grouped_having_is_supported`].
+///
+/// Also admits uncorrelated scalar and `EXISTS` subqueries in `HAVING` whose
+/// inner tables resolve in `schema` and compile cleanly to storage-only VDBE
+/// bytecode (bd-93im7).
+#[must_use]
+pub fn grouped_having_is_supported_with_schema(
+    having: &Expr,
+    columns: &[ResultColumn],
+    group_by: &[Expr],
+    table: &TableSchema,
+    table_alias: Option<&str>,
+    schema: &[TableSchema],
+) -> bool {
     let mut resolved = rewrite_having_select_aliases(having, columns, table);
     if fsqlite_ast::row_value::check_and_lower_row_values_in_expr(&mut resolved).is_err() {
         return false;
     }
-    having_expr_is_supported(&resolved, group_by, table, table_alias)
+    having_expr_is_supported(&resolved, group_by, table, table_alias, schema)
+}
+
+fn having_expr_has_unsupported_vdbe_node(expr: &Expr) -> bool {
+    match expr {
+        Expr::Raise { .. }
+        | Expr::RowValue(..)
+        | Expr::Subquery(..)
+        | Expr::Exists { .. } => true,
+        Expr::Like { op, expr, pattern, escape, .. } => {
+            *op == fsqlite_ast::LikeOp::Match
+                || having_expr_has_unsupported_vdbe_node(expr)
+                || having_expr_has_unsupported_vdbe_node(pattern)
+                || escape
+                    .as_deref()
+                    .is_some_and(having_expr_has_unsupported_vdbe_node)
+        }
+        Expr::BinaryOp { left, right, .. }
+        | Expr::JsonAccess {
+            expr: left,
+            path: right,
+            ..
+        } => {
+            having_expr_has_unsupported_vdbe_node(left)
+                || having_expr_has_unsupported_vdbe_node(right)
+        }
+        Expr::UnaryOp { expr: inner, .. }
+        | Expr::Collate { expr: inner, .. }
+        | Expr::Cast { expr: inner, .. }
+        | Expr::IsNull { expr: inner, .. } => having_expr_has_unsupported_vdbe_node(inner),
+        Expr::Between {
+            expr: inner,
+            low,
+            high,
+            ..
+        } => {
+            having_expr_has_unsupported_vdbe_node(inner)
+                || having_expr_has_unsupported_vdbe_node(low)
+                || having_expr_has_unsupported_vdbe_node(high)
+        }
+        Expr::In {
+            expr: inner, set, ..
+        } => {
+            having_expr_has_unsupported_vdbe_node(inner)
+                || match set {
+                    InSet::List(items) => items.iter().any(having_expr_has_unsupported_vdbe_node),
+                    InSet::Subquery(_) | InSet::Table(_) => true,
+                }
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            operand
+                .as_deref()
+                .is_some_and(having_expr_has_unsupported_vdbe_node)
+                || whens.iter().any(|(w, t)| {
+                    having_expr_has_unsupported_vdbe_node(w)
+                        || having_expr_has_unsupported_vdbe_node(t)
+                })
+                || else_expr
+                    .as_deref()
+                    .is_some_and(having_expr_has_unsupported_vdbe_node)
+        }
+        Expr::FunctionCall {
+            args,
+            order_by,
+            filter,
+            over,
+            ..
+        } => {
+            over.is_some()
+                || !order_by.is_empty()
+                || filter
+                    .as_deref()
+                    .is_some_and(having_expr_has_unsupported_vdbe_node)
+                || match args {
+                    FunctionArgs::Star => false,
+                    FunctionArgs::List(items) => {
+                        items.iter().any(having_expr_has_unsupported_vdbe_node)
+                    }
+                }
+        }
+        Expr::Literal(..)
+        | Expr::Column(..)
+        | Expr::Placeholder(..)
+        | Expr::BoundOuterValue { .. } => false,
+    }
+}
+
+fn having_scalar_subquery_is_vdbe_supported(
+    sub: &SelectStatement,
+    schema: &[TableSchema],
+) -> bool {
+    if schema.is_empty()
+        || sub.with.is_some()
+        || !sub.body.compounds.is_empty()
+        || !sub.order_by.is_empty()
+        || sub.limit.is_some()
+    {
+        return false;
+    }
+    let SelectCore::Select {
+        distinct,
+        columns,
+        from,
+        where_clause,
+        group_by,
+        having,
+        windows,
+    } = &sub.body.select
+    else {
+        return false;
+    };
+    if *distinct != Distinctness::All
+        || !group_by.is_empty()
+        || having.is_some()
+        || !windows.is_empty()
+    {
+        return false;
+    }
+    let [ResultColumn::Expr { expr, .. }] = columns.as_slice() else {
+        return false;
+    };
+    if expr_contains_nested_subquery(expr)
+        || expr_contains_non_numbered_placeholder(expr)
+        || expr_has_window(expr)
+        || having_expr_has_unsupported_vdbe_node(expr)
+        || where_clause.as_deref().is_some_and(|w| {
+            expr_contains_nested_subquery(w)
+                || expr_contains_non_numbered_placeholder(w)
+                || is_aggregate_expr(w)
+                || expr_has_window(w)
+                || having_expr_has_unsupported_vdbe_node(w)
+        })
+    {
+        return false;
+    }
+    let Some(from_clause) = from.as_ref() else {
+        // No-FROM scalar subquery (e.g. `(SELECT json('{bad'))`, `(SELECT 1)`).
+        return where_clause.is_none()
+            && !is_aggregate_expr(expr)
+            && validate_expr_columns_with(expr, &|_| {
+                Err(CodegenError::Unsupported(
+                    "column reference in no-FROM HAVING subquery".to_owned(),
+                ))
+            })
+            .is_ok();
+    };
+    if !from_clause.joins.is_empty() {
+        return false;
+    }
+    let fsqlite_ast::TableOrSubquery::Table {
+        name,
+        alias,
+        index_hint: None,
+        time_travel: None,
+    } = &from_clause.source
+    else {
+        return false;
+    };
+    if name.schema.is_some() {
+        return false;
+    }
+    let Ok(inner_table) = find_table(schema, &name.name) else {
+        return false;
+    };
+    let inner_alias = alias.as_deref();
+    if validate_single_table_expr_columns(expr, inner_table, inner_alias).is_err()
+        || where_clause.as_deref().is_some_and(|w| {
+            validate_single_table_expr_columns(w, inner_table, inner_alias).is_err()
+        })
+    {
+        return false;
+    }
+    if is_aggregate_expr(expr) {
+        let Ok(agg_cols) = parse_aggregate_columns(columns, inner_table, inner_alias) else {
+            return false;
+        };
+        if agg_cols.is_empty() {
+            return false;
+        }
+        return agg_cols
+            .iter()
+            .all(|agg| agg.filter.is_none() && agg.bare_expr.is_none());
+    }
+    true
+}
+
+fn having_exists_subquery_is_vdbe_supported(
+    sub: &SelectStatement,
+    schema: &[TableSchema],
+) -> bool {
+    if schema.is_empty()
+        || sub.with.is_some()
+        || !sub.body.compounds.is_empty()
+        || !sub.order_by.is_empty()
+        || sub.limit.is_some()
+    {
+        return false;
+    }
+    let SelectCore::Select {
+        columns,
+        from: Some(from_clause),
+        where_clause,
+        group_by,
+        having,
+        windows,
+        ..
+    } = &sub.body.select
+    else {
+        return false;
+    };
+    if !group_by.is_empty()
+        || having.is_some()
+        || !windows.is_empty()
+        || has_aggregate_columns(columns)
+        || has_window_columns(columns)
+        || !from_clause.joins.is_empty()
+    {
+        return false;
+    }
+    let fsqlite_ast::TableOrSubquery::Table {
+        name,
+        alias,
+        index_hint: None,
+        time_travel: None,
+    } = &from_clause.source
+    else {
+        return false;
+    };
+    if name.schema.is_some() {
+        return false;
+    }
+    let Ok(inner_table) = find_table(schema, &name.name) else {
+        return false;
+    };
+    let inner_alias = alias.as_deref();
+    where_clause.as_deref().is_none_or(|w| {
+        !expr_contains_nested_subquery(w)
+            && !expr_contains_non_numbered_placeholder(w)
+            && !is_aggregate_expr(w)
+            && !expr_has_window(w)
+            && !having_expr_has_unsupported_vdbe_node(w)
+            && validate_single_table_expr_columns(w, inner_table, inner_alias).is_ok()
+    })
 }
 
 fn having_expr_is_supported(
@@ -44451,6 +44756,7 @@ fn having_expr_is_supported(
     group_by: &[Expr],
     table: &TableSchema,
     table_alias: Option<&str>,
+    schema: &[TableSchema],
 ) -> bool {
     // A sub-expression that matches a GROUP BY key directly (column, rowid, or
     // expression key) reads its finalized value from `prev_key_base`, whether
@@ -44462,7 +44768,8 @@ fn having_expr_is_supported(
         return true;
     }
 
-    let supported = |operand: &Expr| having_expr_is_supported(operand, group_by, table, table_alias);
+    let supported =
+        |operand: &Expr| having_expr_is_supported(operand, group_by, table, table_alias, schema);
     match expr {
         Expr::Literal(..) | Expr::BoundOuterValue { .. } => true,
         Expr::Placeholder(..) => !expr_contains_non_numbered_placeholder(expr),
@@ -44555,9 +44862,11 @@ fn having_expr_is_supported(
                 && else_expr.as_deref().is_none_or(supported)
         }
         Expr::RowValue(items, _) => items.iter().all(supported),
-        // Bare non-grouped columns, unknown columns, subqueries, and RAISE stay
-        // on the semantic evaluator / validator.
-        Expr::Column(..) | Expr::Exists { .. } | Expr::Subquery(..) | Expr::Raise { .. } => false,
+        Expr::Subquery(sub, _) => having_scalar_subquery_is_vdbe_supported(sub, schema),
+        Expr::Exists { subquery, .. } => having_exists_subquery_is_vdbe_supported(subquery, schema),
+        // Bare non-grouped columns, unknown columns, and RAISE stay on the
+        // semantic evaluator / validator.
+        Expr::Column(..) | Expr::Raise { .. } => false,
     }
 }
 
@@ -44952,11 +45261,59 @@ fn lower_having_expr(
     }
 }
 
+/// Short-circuiting condition jump for a lowered `HAVING` predicate.
+///
+/// Mirrors SQLite's `sqlite3ExprIfFalse` on `AND`/`OR` so a dead branch
+/// containing an erroring subquery (e.g. `count(*) > 5 AND (SELECT ...)` or
+/// `count(*) = 1 OR (SELECT ...)`) is never evaluated (bd-93im7). Leaf
+/// predicates keep the exact `emit_expr` + `IfNot` sequence.
+fn emit_having_condition_jump(
+    b: &mut ProgramBuilder,
+    expr: &Expr,
+    ctx: &ScanCtx<'_>,
+    skip_label: crate::Label,
+) {
+    match expr {
+        Expr::BinaryOp {
+            left,
+            op: fsqlite_ast::BinaryOp::And,
+            right,
+            ..
+        } => {
+            emit_having_condition_jump(b, left, ctx, skip_label);
+            emit_having_condition_jump(b, right, ctx, skip_label);
+        }
+        Expr::BinaryOp {
+            left,
+            op: fsqlite_ast::BinaryOp::Or,
+            right,
+            ..
+        } => {
+            let left_skip = b.emit_label();
+            let pass_label = b.emit_label();
+            emit_having_condition_jump(b, left, ctx, left_skip);
+            b.emit_jump_to_label(Opcode::Goto, 0, 0, pass_label, P4::None, 0);
+            b.resolve_label(left_skip);
+            emit_having_condition_jump(b, right, ctx, skip_label);
+            b.resolve_label(pass_label);
+        }
+        _ => {
+            let result_reg = b.alloc_temp();
+            emit_expr(b, expr, result_reg, Some(ctx));
+            // If result is falsy (0 or NULL), skip this group's ResultRow.
+            // p3=1: NULL HAVING → jump (skip row), matching SQLite semantics.
+            b.emit_jump_to_label(Opcode::IfNot, result_reg, 1, skip_label, P4::None, 0);
+            b.free_temp(result_reg);
+        }
+    }
+}
+
 /// Emit a HAVING filter for GROUP BY and single-group aggregate queries.
 ///
 /// Lowers aggregate calls, GROUP BY keys, and captured bare columns onto a
 /// synthetic register-backed row and evaluates the full expression via
-/// `emit_expr`, preserving SQLite comparison affinity and collation rules.
+/// `emit_having_condition_jump` / `emit_expr`, preserving SQLite comparison
+/// affinity, collation, and `AND`/`OR` short-circuit rules.
 /// Jumps to `skip_label` when the predicate evaluates to false or NULL.
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 fn emit_having_filter(
@@ -44967,7 +45324,6 @@ fn emit_having_filter(
 ) {
     let mut slots = HavingSlotBuilder::new();
     let lowered = lower_having_expr(having_expr, env, &mut slots);
-    let result_reg = b.alloc_temp();
 
     if slots.source_regs.is_empty() {
         let empty_table = TableSchema {
@@ -44991,7 +45347,7 @@ fn emit_having_filter(
             register_base: Some(RegisterRow::columns(0)),
             secondaries: &[],
         };
-        emit_expr(b, &lowered, result_reg, Some(&empty_ctx));
+        emit_having_condition_jump(b, &lowered, &empty_ctx, skip_label);
     } else {
         // When the referenced aggregate/key registers are already contiguous
         // (including every single-slot HAVING predicate such as `HAVING sum(x) > 10`
@@ -45032,13 +45388,8 @@ fn emit_having_filter(
             register_base: Some(RegisterRow::columns(slot_base)),
             secondaries: &[],
         };
-        emit_expr(b, &lowered, result_reg, Some(&having_ctx));
+        emit_having_condition_jump(b, &lowered, &having_ctx, skip_label);
     }
-
-    // If result is falsy (0 or NULL), skip this group's ResultRow.
-    // p3=1: NULL HAVING → jump (skip row), matching SQLite semantics.
-    b.emit_jump_to_label(Opcode::IfNot, result_reg, 1, skip_label, P4::None, 0);
-    b.free_temp(result_reg);
 }
 
 /// Whether a WHERE term has one value for the whole statement: it reads no
@@ -54619,8 +54970,31 @@ fn emit_scalar_subquery_result_value(
 ///
 /// Evaluates the subquery and places the first result value into `reg`.
 /// If the subquery returns no rows, `reg` is set to NULL.
-#[allow(clippy::too_many_lines)]
 fn emit_scalar_subquery(
+    b: &mut ProgramBuilder,
+    subquery: &SelectStatement,
+    reg: i32,
+    outer_ctx: &ScanCtx<'_>,
+    schema: &[TableSchema],
+) {
+    // bd-93im7: uncorrelated scalar subqueries evaluated inside `emit_having_filter`
+    // (`outer_ctx.table.name.is_empty()`) run lazily via `Opcode::Once`: never on an
+    // empty grouping or a short-circuited HAVING branch, and at most once across all
+    // groups, matching SQLite's OP_Once.
+    if outer_ctx.table.name.is_empty() {
+        let cached_reg = b.alloc_reg();
+        let cache_hit = b.emit_label();
+        b.emit_jump_to_label(Opcode::Once, 0, 0, cache_hit, P4::None, 0);
+        emit_scalar_subquery_uncached(b, subquery, cached_reg, outer_ctx, schema);
+        b.resolve_label(cache_hit);
+        b.emit_op(Opcode::Copy, cached_reg, reg, 0, P4::None, 0);
+        return;
+    }
+    emit_scalar_subquery_uncached(b, subquery, reg, outer_ctx, schema);
+}
+
+#[allow(clippy::too_many_lines)]
+fn emit_scalar_subquery_uncached(
     b: &mut ProgramBuilder,
     subquery: &SelectStatement,
     reg: i32,
@@ -55353,13 +55727,19 @@ fn emit_scalar_aggregate_subquery(
         .collect();
     let output_entry = agg_cols.last();
 
-    // Allocate one accumulator per real aggregate.
+    // Allocate one accumulator per real aggregate and initialize them to NULL
+    // BEFORE scanning rows (initializing inside the per-row callback wiped the
+    // accumulator on every row, retaining only the last row's value).
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     let accum_base = if real_aggs.len() > 1 {
         b.alloc_regs(real_aggs.len() as i32)
     } else {
         accum_reg
     };
+    for i in 0..real_aggs.len() {
+        #[allow(clippy::cast_possible_wrap)]
+        b.emit_op(Opcode::Null, 0, accum_base + i as i32, 0, P4::None, 0);
+    }
 
     let finalize_label = b.emit_label();
     emit_scalar_subquery_rows(
@@ -55370,12 +55750,6 @@ fn emit_scalar_aggregate_subquery(
         false,
         finalize_label,
         &mut |b, _next| {
-            // Initialize all accumulators to NULL.
-            for i in 0..real_aggs.len() {
-                #[allow(clippy::cast_possible_wrap)]
-                b.emit_op(Opcode::Null, 0, accum_base + i as i32, 0, P4::None, 0);
-            }
-
             // AggStep for each real aggregate in the loop body.
             for (i, agg) in real_aggs.iter().enumerate() {
                 let total_args = agg.num_args.max(1);
@@ -55412,7 +55786,7 @@ fn emit_scalar_aggregate_subquery(
                         distinct_flag,
                         arg_base,
                         accum_base + i as i32,
-                        P4::FuncName(agg.name.clone()),
+                        agg_func_p4(&agg.name, agg.collation.as_ref()),
                         num_args,
                     );
                 }
