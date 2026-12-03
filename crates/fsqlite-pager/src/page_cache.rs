@@ -4029,8 +4029,8 @@ pub struct ShardedPageCache {
     overflow_clean_probe_cursor: AtomicUsize,
     /// Shared page buffer pool (lock-free allocation).
     pool: PageBufPool,
-    /// Configured page size.
-    page_size: PageSize,
+    /// Configured page size in bytes (`PageSize::get()`).
+    page_size: AtomicU32,
     /// Live residency target, initially unbounded until explicitly configured.
     /// Transaction staging and idle pool allocations retain their independent
     /// hard allocation ceiling.
@@ -4208,7 +4208,7 @@ impl ShardedPageCache {
             overflow_clean_probe_cursor: AtomicUsize::new(0),
             cache_page_budget: AtomicUsize::new(usize::MAX),
             pool,
-            page_size,
+            page_size: AtomicU32::new(page_size.get()),
             fast_array: None,
             use_fast_path: AtomicBool::new(false),
             eviction_policy_enabled: AtomicBool::new(false),
@@ -4762,7 +4762,7 @@ impl ShardedPageCache {
             exact: self.peak_is_exact.load(Ordering::Relaxed)
                 && self.use_fast_path.load(Ordering::Relaxed),
             pool_capacity: self.pool.capacity(),
-            page_size_bytes: self.page_size.as_usize(),
+            page_size_bytes: self.page_size().as_usize(),
         }
     }
 
@@ -4984,15 +4984,16 @@ impl ShardedPageCache {
 
                     self.flat_slots.misses.fetch_add(1, Ordering::Relaxed);
                     tracing::debug!(page = page_no.get(), "page-cache read dispatch");
+                    let page_size = self.page_size();
                     let mut buf = self.pool.acquire()?;
-                    let offset = page_offset(page_no, self.page_size);
+                    let offset = page_offset(page_no, page_size);
                     let bytes_read = file.read_page_bytes(cx, buf.as_mut_slice(), offset).await?;
-                    if bytes_read < self.page_size.as_usize() {
+                    if bytes_read < page_size.as_usize() {
                         return Err(FrankenError::DatabaseCorrupt {
                             detail: format!(
                                 "short read fetching page {page}: got {bytes_read} of {page_size}",
                                 page = page_no.get(),
-                                page_size = self.page_size.as_usize()
+                                page_size = page_size.as_usize()
                             ),
                         });
                     }
@@ -5032,7 +5033,7 @@ impl ShardedPageCache {
                 "page {page_no} not in cache"
             )));
         };
-        let offset = page_offset(page_no, self.page_size);
+        let offset = page_offset(page_no, self.page_size());
         file.write(cx, snapshot.page.as_bytes(), offset).await?;
         self.mark_page_clean_if_snapshot(page_no, &snapshot);
         self.record_eviction_access(page_no);
@@ -5862,7 +5863,16 @@ impl ShardedPageCache {
     /// Get the configured page size.
     #[must_use]
     pub fn page_size(&self) -> PageSize {
-        self.page_size
+        PageSize::new(self.page_size.load(Ordering::Acquire)).unwrap_or(PageSize::DEFAULT)
+    }
+
+    /// Clear all resident pages and switch the cache and its buffer pool to
+    /// `new_page_size` (caller must hold exclusive pager maintenance with no
+    /// active transactions).
+    pub fn reconfigure_page_size(&self, new_page_size: PageSize) {
+        self.clear();
+        self.pool.reconfigure_page_size(new_page_size);
+        self.page_size.store(new_page_size.get(), Ordering::Release);
     }
 
     /// Get shard distribution statistics (for testing/debugging).
@@ -6027,7 +6037,7 @@ impl std::fmt::Debug for ShardedPageCache {
         let fast_path = self.use_fast_path.load(Ordering::Relaxed);
         f.debug_struct("ShardedPageCache")
             .field("shard_count", &self.shards.len())
-            .field("page_size", &self.page_size)
+            .field("page_size", &self.page_size())
             .field("fast_path_enabled", &fast_path)
             .field("flat_slots", &self.flat_slots)
             .field("cached_pages", &metrics.cached_pages)

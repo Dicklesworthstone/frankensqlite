@@ -209,8 +209,8 @@ use fsqlite_pager::{
 use fsqlite_pager::{
     ActivePageCipher, CheckpointMode, JournalMode, PageCacheMetricsSnapshot, PageCachePageSnapshot,
     PageCipherSlot, PagerCommitProfileSnapshot, PagerCommitState, PagerPublishedSnapshot,
-    RollbackCleanup, SimplePager, TransactionKind, WalCommitSyncPolicy,
-    page_buffer_pool_metrics_snapshot, pager_commit_profile_snapshot,
+    ReconfigureEmptyPageSizeOutcome, RollbackCleanup, SimplePager, TransactionKind,
+    WalCommitSyncPolicy, page_buffer_pool_metrics_snapshot, pager_commit_profile_snapshot,
     reset_page_buffer_pool_metrics, reset_pager_commit_profile,
 };
 use fsqlite_parser::lexer::Lexer;
@@ -4763,6 +4763,35 @@ impl PagerBackend {
         }
     }
 
+    async fn inspect_database_image_with_page_size(
+        &self,
+        cx: &Cx,
+        path: &Path,
+        expected_page_size: Option<PageSize>,
+    ) -> Result<DatabaseImageReceipt> {
+        match self {
+            Self::Memory(p) => {
+                p.inspect_database_image_with_page_size(cx, path, expected_page_size)
+                    .await
+            }
+            #[cfg(all(feature = "native", target_os = "linux"))]
+            Self::IoUring(p) => {
+                p.inspect_database_image_with_page_size(cx, path, expected_page_size)
+                    .await
+            }
+            #[cfg(all(feature = "native", unix))]
+            Self::Unix(p) => {
+                p.inspect_database_image_with_page_size(cx, path, expected_page_size)
+                    .await
+            }
+            #[cfg(all(feature = "native", target_os = "windows"))]
+            Self::Windows(p) => {
+                p.inspect_database_image_with_page_size(cx, path, expected_page_size)
+                    .await
+            }
+        }
+    }
+
     async fn inspect_self_contained_database_image(
         &self,
         cx: &Cx,
@@ -5205,6 +5234,50 @@ impl PagerBackend {
             Self::Unix(p) => p.page_size(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.page_size(),
+        }
+    }
+
+    /// Reconfigure an untouched empty database to `new_page_size` in place,
+    /// reinstalling its WAL backend if one was active (bd-4kzzp).
+    async fn reconfigure_empty_database_page_size(
+        &self,
+        cx: &Cx,
+        new_page_size: PageSize,
+        db_path: &str,
+    ) -> Result<bool> {
+        let outcome = match self {
+            Self::Memory(p) => {
+                p.reconfigure_empty_database_page_size(cx, new_page_size)
+                    .await?
+            }
+            #[cfg(all(feature = "native", target_os = "linux"))]
+            Self::IoUring(p) => {
+                p.reconfigure_empty_database_page_size(cx, new_page_size)
+                    .await?
+            }
+            #[cfg(all(feature = "native", unix))]
+            Self::Unix(p) => {
+                p.reconfigure_empty_database_page_size(cx, new_page_size)
+                    .await?
+            }
+            #[cfg(all(feature = "native", target_os = "windows"))]
+            Self::Windows(p) => {
+                p.reconfigure_empty_database_page_size(cx, new_page_size)
+                    .await?
+            }
+        };
+        match outcome {
+            ReconfigureEmptyPageSizeOutcome::Unchanged => Ok(false),
+            ReconfigureEmptyPageSizeOutcome::Updated { reinstall_wal } => {
+                if reinstall_wal {
+                    self.install_wal_backend(cx, db_path).await?;
+                    #[cfg(all(feature = "native", unix))]
+                    if !self.is_memory() {
+                        self.refresh_published_snapshot(cx).await?;
+                    }
+                }
+                Ok(true)
+            }
         }
     }
 
@@ -16886,6 +16959,14 @@ pub struct Connection {
     /// Pending `PRAGMA auto_vacuum` mode transition (`NONE <-> FULL/INCREMENTAL`)
     /// requested on a non-empty database; takes effect on the next `VACUUM`.
     pending_auto_vacuum: Cell<Option<fsqlite_types::AutoVacuumMode>>,
+    /// Whether this connection opened a newly-empty database that has not yet
+    /// been materialized by user SQL (`PRAGMA journal_mode = WAL`, DDL, DML, or
+    /// header writes), so `PRAGMA page_size = N` may resize it in place (bd-4kzzp).
+    empty_db_page_size_mutable: Cell<bool>,
+    /// Deferred `PRAGMA page_size = N` requested on a non-empty rollback-mode
+    /// database; takes effect on the next `VACUUM` while read-back continues to
+    /// report the live pager page size (bd-4kzzp).
+    pending_page_size: Cell<Option<PageSize>>,
     /// Suppresses automatic `auto_vacuum = FULL` commit-time compaction while
     /// multi-step DDL (such as `DROP TABLE` teardown and root compaction) is in progress.
     suppress_auto_vacuum_commit: Cell<bool>,
@@ -19275,6 +19356,8 @@ impl Connection {
             vectorized_makerecord_enabled: Cell::new(true),
             pragma_state: RefCell::new(fsqlite_vdbe::pragma::ConnectionPragmaState::default()),
             pending_auto_vacuum: Cell::new(None),
+            empty_db_page_size_mutable: Cell::new(false),
+            pending_page_size: Cell::new(None),
             suppress_auto_vacuum_commit: Cell::new(false),
             differential_registry: DifferentialRegistry::default(),
             rowid_alias_columns: TxnRestorableCell::new(HashMap::new()),
@@ -20005,6 +20088,8 @@ impl Connection {
             vectorized_makerecord_enabled: Cell::new(true),
             pragma_state: RefCell::new(fsqlite_vdbe::pragma::ConnectionPragmaState::default()),
             pending_auto_vacuum: Cell::new(None),
+            empty_db_page_size_mutable: Cell::new(false),
+            pending_page_size: Cell::new(None),
             suppress_auto_vacuum_commit: Cell::new(false),
             differential_registry: DifferentialRegistry::default(),
             rowid_alias_columns: TxnRestorableCell::new(HashMap::new()),
@@ -20273,6 +20358,8 @@ impl Connection {
             conn.bootstrap_journal_mode_from_storage(storage_was_empty)
                 .await?;
             conn.bootstrap_pragma_state_from_storage();
+            conn.empty_db_page_size_mutable
+                .set(storage_was_empty && !conn.pager.is_readonly());
             conn.apply_cache_size_to_pager(conn.pragma_state.borrow().cache_size)?;
             conn.apply_current_journal_mode_to_pager().await?;
             conn.apply_current_synchronous_to_pager()?;
@@ -77761,6 +77848,7 @@ impl Connection {
                 .is_none_or(|h| h.page_count <= 1 && h.schema_cookie == 0);
 
         if is_empty_db {
+            self.empty_db_page_size_mutable.set(false);
             self.pragma_state.borrow_mut().auto_vacuum = target.as_pragma_int();
             self.pending_auto_vacuum.set(None);
             if !self.pager.is_readonly() {
@@ -77832,6 +77920,107 @@ impl Connection {
             self.pragma_state.borrow_mut().auto_vacuum = current_mode.as_pragma_int();
         }
 
+        Ok(Vec::new())
+    }
+
+    /// Execute `PRAGMA page_size` / `PRAGMA page_size = N` (bd-4kzzp).
+    ///
+    /// Matches SQLite's order semantics across every permutation of
+    /// `PRAGMA page_size = N`, `PRAGMA journal_mode = WAL`, and the first
+    /// `CREATE TABLE`:
+    /// - Getter always reports the live pager page size (never a stale shadow).
+    /// - Setter on a newly opened empty database that has not yet been
+    ///   materialized by user SQL resizes page 1, the page cache, the buffer
+    ///   pool, and any empty WAL/SHM sidecar in place.
+    /// - Setter after the database has been materialized (explicit
+    ///   `PRAGMA journal_mode = WAL`, first `CREATE TABLE`, or header/data
+    ///   writes) keeps read-back equal to the live pager page size; in
+    ///   rollback journal modes the requested size is remembered for the next
+    ///   `VACUUM`, whereas in WAL mode it is ignored as in stock SQLite.
+    async fn execute_pragma_page_size(
+        &self,
+        pragma: &fsqlite_ast::PragmaStatement,
+        pragma_schema: Option<&str>,
+        result_columns: &[&str],
+    ) -> Result<Vec<Row>> {
+        if pragma_schema == Some("temp") {
+            let mut state = self.pragma_state.borrow().clone();
+            let output = fsqlite_vdbe::pragma::apply_connection_pragma(&mut state, pragma)?;
+            if pragma.value.is_some() || result_columns.is_empty() {
+                return Ok(Vec::new());
+            }
+            return match output {
+                fsqlite_vdbe::pragma::PragmaOutput::Int(value) => Ok(vec![Row {
+                    values: vec![SqliteValue::Integer(value)],
+                }]),
+                _ => Ok(vec![Row {
+                    values: vec![SqliteValue::Integer(i64::from(PageSize::DEFAULT.get()))],
+                }]),
+            };
+        }
+
+        if pragma.value.is_none() {
+            let actual = self.pager.page_size().get();
+            self.pragma_state.borrow_mut().page_size = actual;
+            return Ok(vec![Row {
+                values: vec![SqliteValue::Integer(i64::from(actual))],
+            }]);
+        }
+
+        // Validate the requested power-of-two page size in 512..=65536 against
+        // a scratch copy so invalid values fail without mutating live state.
+        let mut validated_state = self.pragma_state.borrow().clone();
+        let _ = fsqlite_vdbe::pragma::apply_connection_pragma(&mut validated_state, pragma)?;
+        let requested_page_size = page_size_from_pragma_state(validated_state.page_size)?;
+
+        let can_try_in_place = self.empty_db_page_size_mutable.get()
+            && !self.pager.is_readonly()
+            && !self.pragma_state.borrow().query_only
+            && self.active_txn.borrow().is_none()
+            && self.schema.borrow().is_empty()
+            && self.schema_cookie() == 0;
+
+        if can_try_in_place {
+            let cx = self.op_cx()?;
+            // Drop purely internal idle caches so `active_transactions == 0`
+            // inside the pager before resizing the empty database.
+            self.flush_retained_autocommit_txn(&cx).await?;
+            self.invalidate_cached_read_snapshot(&cx).await;
+            self.invalidate_cached_write_txn(&cx).await;
+            let _ = self.cached_vdbe_engine.borrow_mut().take();
+
+            let applied = self
+                .pager
+                .reconfigure_empty_database_page_size(&cx, requested_page_size, &self.path)
+                .await?;
+            if applied {
+                self.pragma_state.borrow_mut().page_size = requested_page_size.get();
+                self.pending_page_size.set(None);
+                #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+                {
+                    *self.wal_fec_pipeline.borrow_mut() = None;
+                    if !self.pager.is_memory() && self.pager.journal_mode() == JournalMode::Wal {
+                        self.ensure_wal_fec_pipeline(&cx).await?;
+                    }
+                }
+                *self.memdb_visible_commit_seq.borrow_mut() =
+                    self.pager.published_snapshot().visible_commit_seq;
+                self.memdb_image_epoch.set(self.pager.page_image_epoch());
+                self.clear_compilation_reuse_caches();
+                return Ok(Vec::new());
+            }
+            self.empty_db_page_size_mutable.set(false);
+        }
+
+        let live_page_size = self.pager.page_size();
+        self.pragma_state.borrow_mut().page_size = live_page_size.get();
+        if self.pager.journal_mode() != JournalMode::Wal {
+            if requested_page_size == live_page_size {
+                self.pending_page_size.set(None);
+            } else {
+                self.pending_page_size.set(Some(requested_page_size));
+            }
+        }
         Ok(Vec::new())
     }
 
@@ -85119,6 +85308,7 @@ impl Connection {
                 "VACUUM committed successfully, but the live connection could not be rebound and has been poisoned: {detail}"
             )));
         }
+        self.pragma_state.borrow_mut().page_size = self.pager.page_size().get();
         Ok(())
     }
 
@@ -85342,6 +85532,16 @@ impl Connection {
             None
         };
 
+        let expected_rebuild_page_size = if !publish_through_wal
+            && self.pager.journal_mode() != JournalMode::Wal
+        {
+            self.pending_page_size
+                .get()
+                .unwrap_or(source_header.page_size)
+        } else {
+            source_header.page_size
+        };
+
         let persistence_result: Result<Option<(Vec<u8>, DatabaseHeader)>> = {
             let schema = self.schema.borrow().clone();
             let db = self.db.borrow().clone();
@@ -85367,6 +85567,7 @@ impl Connection {
                 .map(|()| None)
             } else if let Some(rebuild_target) = rebuild_target.as_ref() {
                 let mut rebuilt_header = source_header.clone();
+                rebuilt_header.page_size = expected_rebuild_page_size;
                 if let Some(pending_av) = self.pending_auto_vacuum.get() {
                     rebuilt_header.largest_root_page = u32::from(pending_av.uses_pointer_map());
                     rebuilt_header.incremental_vacuum =
@@ -85393,6 +85594,7 @@ impl Connection {
                 // the live MemoryVfs pager backing image so `page_count` and
                 // `freelist_count` shrink identically to stock SQLite.
                 let mut rebuilt_header = source_header.clone();
+                rebuilt_header.page_size = expected_rebuild_page_size;
                 if let Some(pending_av) = self.pending_auto_vacuum.get() {
                     rebuilt_header.largest_root_page = u32::from(pending_av.uses_pointer_map());
                     rebuilt_header.incremental_vacuum =
@@ -85435,6 +85637,7 @@ impl Connection {
             self.rebind_after_committed_vacuum(&cx, restore_hydrated_rows)
                 .await?;
             self.pending_auto_vacuum.set(None);
+            self.pending_page_size.set(None);
             return Ok(());
         }
 
@@ -85533,7 +85736,11 @@ impl Connection {
             })?;
             let persisted_candidate = self
                 .pager
-                .inspect_database_image(&cx, rebuild_target.path())
+                .inspect_database_image_with_page_size(
+                    &cx,
+                    rebuild_target.path(),
+                    Some(expected_rebuild_page_size),
+                )
                 .await?;
             #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
             if persisted_candidate.identity() != rebuild_target.identity() {
@@ -85562,7 +85769,11 @@ impl Connection {
             self.validate_vacuum_rebuild(rebuild_target).await?;
             let candidate_receipt = self
                 .pager
-                .inspect_database_image(&cx, rebuild_target.path())
+                .inspect_database_image_with_page_size(
+                    &cx,
+                    rebuild_target.path(),
+                    Some(expected_rebuild_page_size),
+                )
                 .await?;
             if candidate_receipt != restored_candidate {
                 return Err(FrankenError::DatabaseCorrupt {
@@ -85625,6 +85836,7 @@ impl Connection {
             self.rebind_after_committed_vacuum(&cx, restore_hydrated_rows)
                 .await?;
             self.pending_auto_vacuum.set(None);
+            self.pending_page_size.set(None);
             if publish_through_wal {
                 // Best-effort non-blocking PASSIVE checkpoint: when no active
                 // reader pins an older WAL snapshot (solo connection or idle
@@ -100790,6 +101002,11 @@ impl Connection {
                 .execute_pragma_auto_vacuum(pragma, pragma_schema.as_deref(), result_columns)
                 .await;
         }
+        if pragma_name == "page_size" {
+            return self
+                .execute_pragma_page_size(pragma, pragma_schema.as_deref(), result_columns)
+                .await;
+        }
         if pragma_name == "incremental_vacuum" {
             return self
                 .execute_pragma_incremental_vacuum(pragma, pragma_schema.as_deref())
@@ -101041,11 +101258,17 @@ impl Connection {
             if let fsqlite_vdbe::pragma::PragmaOutput::Text(ref mut mode) = pragma_out {
                 self.normalize_private_memory_journal_mode_output(mode);
             }
-            if let fsqlite_vdbe::pragma::PragmaOutput::Text(ref mode) = pragma_out
-                && let Err(err) = self.apply_journal_mode_to_pager(mode).await
-            {
-                self.pragma_state.borrow_mut().journal_mode = prior_journal_mode;
-                return Err(err);
+            if let fsqlite_vdbe::pragma::PragmaOutput::Text(ref mode) = pragma_out {
+                if let Err(err) = self.apply_journal_mode_to_pager(mode).await {
+                    self.pragma_state.borrow_mut().journal_mode = prior_journal_mode;
+                    return Err(err);
+                }
+                // In stock SQLite, `PRAGMA journal_mode = WAL` materializes page 1
+                // with format bytes (2, 2), locking the database's page size so
+                // any subsequent `PRAGMA page_size = N` is ignored (bd-4kzzp).
+                if mode.eq_ignore_ascii_case("wal") {
+                    self.empty_db_page_size_mutable.set(false);
+                }
             }
         }
         if let Some(prior_synchronous) = maybe_prior_synchronous
@@ -101060,6 +101283,7 @@ impl Connection {
         if let Some(pragma_value) = pragma.value.as_ref() {
             match pragma_name.as_str() {
                 "user_version" => {
+                    self.empty_db_page_size_mutable.set(false);
                     let user_version = self.pragma_state.borrow().user_version;
                     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                     {
@@ -101074,6 +101298,7 @@ impl Connection {
                     }
                 }
                 "application_id" => {
+                    self.empty_db_page_size_mutable.set(false);
                     let application_id = self.pragma_state.borrow().application_id;
                     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                     {
@@ -101088,6 +101313,7 @@ impl Connection {
                     }
                 }
                 "schema_version" => {
+                    self.empty_db_page_size_mutable.set(false);
                     let raw = parse_pragma_nonnegative_usize(pragma_value, "schema_version")?;
                     let cookie = u32::try_from(raw).map_err(|_| FrankenError::OutOfRange {
                         what: "schema_version".to_owned(),

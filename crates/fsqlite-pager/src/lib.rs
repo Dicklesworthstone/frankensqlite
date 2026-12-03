@@ -129,8 +129,9 @@ pub use page_cache::{
 pub use pager::{
     ConnectionPagerOpenMode, HOLE_MARKER_SUFFIX, PAGER_METADATA_PUBLICATION_CONTRACTS, PagerCommitProfileSnapshot,
     PagerMetadataPublicationClass, PagerMetadataPublicationContract, PagerPublishedSnapshot,
-    ParallelWalPublicationIntent, RollbackCleanup, SimplePager, SimplePagerCheckpointWriter,
-    SimpleTransaction, WalCommitSyncPolicy, WalIndexReaderLease, WalIndexShmSource, hole_marker_path, pager_commit_profile_enabled,
+    ParallelWalPublicationIntent, ReconfigureEmptyPageSizeOutcome, RollbackCleanup, SimplePager,
+    SimplePagerCheckpointWriter, SimpleTransaction, WalCommitSyncPolicy, WalIndexReaderLease,
+    WalIndexShmSource, hole_marker_path, pager_commit_profile_enabled,
     pager_commit_profile_snapshot, relocated_growth_batches_total, remove_group_commit_queue,
     reset_pager_commit_profile,
     reset_staged_page_overwrite_steals_total, set_pager_commit_profile_enabled,

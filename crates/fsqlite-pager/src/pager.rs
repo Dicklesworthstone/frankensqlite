@@ -18019,6 +18019,19 @@ fn release_single_writer_baton<F: VfsFile>(inner: &mut PagerInner<F>) -> bool {
     was_active
 }
 
+/// Outcome of attempting to reconfigure an untouched empty database's page size
+/// in place for `PRAGMA page_size = N` (bd-4kzzp).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconfigureEmptyPageSizeOutcome {
+    /// The database was already materialized (non-empty or read-only/encrypted)
+    /// and could not be resized in place.
+    Unchanged,
+    /// The empty database now uses the requested page size. When `reinstall_wal`
+    /// is `true`, the previous empty WAL/SHM pair was retired and the caller
+    /// must re-install a WAL backend sized to the new page size.
+    Updated { reinstall_wal: bool },
+}
+
 /// A concrete single-writer pager backed by a VFS file.
 pub struct SimplePager<V: Vfs> {
     /// VFS used to open journal/WAL companion files.
@@ -20442,10 +20455,20 @@ where
         cx: &Cx,
         image_path: &Path,
     ) -> Result<DatabaseImageReceipt> {
+        self.inspect_database_image_with_page_size(cx, image_path, Some(self.page_size()))
+            .await
+    }
+
+    pub async fn inspect_database_image_with_page_size(
+        &self,
+        cx: &Cx,
+        image_path: &Path,
+        expected_page_size: Option<PageSize>,
+    ) -> Result<DatabaseImageReceipt> {
         let full_path = self.vfs.full_pathname(cx, image_path)?;
         let flags = VfsOpenFlags::READONLY | VfsOpenFlags::MAIN_DB;
         let (mut file, _) = self.vfs.open(cx, Some(&full_path), flags)?;
-        let result = database_image_receipt_for_open_file(cx, &file, Some(self.page_size())).await;
+        let result = database_image_receipt_for_open_file(cx, &file, expected_page_size).await;
         let close_result = file.close(cx);
         let receipt = result?;
         close_result?;
@@ -20883,7 +20906,7 @@ where
             let current_candidate = database_image_receipt_for_open_file(
                 cx,
                 &*candidate_file,
-                Some(inner.page_size),
+                Some(candidate.header.page_size),
             )
             .await?;
             if current_candidate != *candidate {
@@ -20898,6 +20921,17 @@ where
             } else {
                 1
             };
+            if inner.journal_mode == JournalMode::Wal
+                && candidate.header.page_size != inner.page_size
+            {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: format!(
+                        "WAL VACUUM candidate page size {} does not match live page size {}",
+                        candidate.header.page_size.get(),
+                        inner.page_size.get()
+                    ),
+                });
+            }
             if candidate.header.write_version != expected_format_version
                 || candidate.header.read_version != expected_format_version
             {
@@ -21089,13 +21123,17 @@ where
                 // Once the main image starts changing, inherited cancellation
                 // must not strand a half-published image. The outer mask stays
                 // live through this closure and any synchronous replay below.
-                let mut candidate_page = vec![0_u8; page_size_usize];
+                let candidate_page_size = candidate.header.page_size;
+                let candidate_page_size_bytes = u64::from(candidate_page_size.get());
+                let candidate_page_size_usize = candidate_page_size.as_usize();
+                let candidate_lock_byte_page = crate::journal::lock_byte_page(candidate_page_size);
+                let mut candidate_page = vec![0_u8; candidate_page_size_usize];
                 for raw_page_no in 1..=new_page_count {
-                    if raw_page_no == lock_byte_page {
+                    if raw_page_no == candidate_lock_byte_page {
                         continue;
                     }
                     let offset = u64::from(raw_page_no - 1)
-                        .checked_mul(page_size_bytes)
+                        .checked_mul(candidate_page_size_bytes)
                         .ok_or_else(|| FrankenError::OutOfRange {
                             what: "VACUUM candidate page offset".to_owned(),
                             value: raw_page_no.to_string(),
@@ -21103,10 +21141,10 @@ where
                     let bytes_read = candidate_file
                         .read_fully(&cleanup_cx, &mut candidate_page, offset)
                         .await?;
-                    if bytes_read != page_size_usize {
+                    if bytes_read != candidate_page_size_usize {
                         return Err(FrankenError::DatabaseCorrupt {
                             detail: format!(
-                                "short candidate read while publishing VACUUM page {raw_page_no}: got {bytes_read} of {page_size_usize}"
+                                "short candidate read while publishing VACUUM page {raw_page_no}: got {bytes_read} of {candidate_page_size_usize}"
                             ),
                         });
                     }
@@ -21122,7 +21160,7 @@ where
                 let published_receipt = database_image_receipt_for_open_file(
                     &cleanup_cx,
                     &*db_file,
-                    Some(inner.page_size),
+                    Some(candidate_page_size),
                 )
                 .await?;
                 if published_receipt.identity != source.identity
@@ -21140,7 +21178,7 @@ where
                     &cleanup_cx,
                     &*db_file,
                     &inner.page_cipher,
-                    page_size,
+                    candidate_page_size,
                     candidate.header.reserved_per_page,
                     new_page_count,
                     candidate.header.freelist_trunk,
@@ -21332,8 +21370,9 @@ where
             };
 
             let next_commit_seq = inner.commit_seq.next();
-            pager.cache.clear();
+            pager.cache.reconfigure_page_size(candidate.header.page_size);
             inner.page_size = candidate.header.page_size;
+            inner.positional_db_reader = PositionalDbReader::Undecided;
             inner.reserved_per_page = candidate.header.reserved_per_page;
             inner.pointer_map = PointerMapState::from_header(
                 candidate.header.largest_root_page,
@@ -21836,8 +21875,9 @@ where
             .lock()
             .map_err(|_| FrankenError::internal("SimplePager lock poisoned"))?;
         let next_commit_seq = inner.commit_seq.next();
-        self.cache.clear();
+        self.cache.reconfigure_page_size(header.page_size);
         inner.page_size = header.page_size;
+        inner.positional_db_reader = PositionalDbReader::Undecided;
         inner.reserved_per_page = header.reserved_per_page;
         inner.pointer_map =
             PointerMapState::from_header(header.largest_root_page, header.incremental_vacuum);
@@ -22580,6 +22620,244 @@ where
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.page_size
+    }
+
+    /// Reconfigure an untouched empty database to `new_page_size` in place
+    /// (bd-4kzzp).
+    ///
+    /// Returns [`ReconfigureEmptyPageSizeOutcome::Unchanged`] whenever the
+    /// database is read-only, encrypted, has active transactions, already has
+    /// committed WAL frames, or has any non-empty schema/header state on disk.
+    /// Otherwise rewrites page 1 at `new_page_size`, truncates the main file,
+    /// resizes the page cache and buffer pool, and retires any empty WAL/SHM
+    /// sidecars so the caller can re-install a WAL backend sized to
+    /// `new_page_size`.
+    #[allow(clippy::await_holding_lock, clippy::too_many_lines)]
+    pub async fn reconfigure_empty_database_page_size(
+        &self,
+        cx: &Cx,
+        new_page_size: PageSize,
+    ) -> Result<ReconfigureEmptyPageSizeOutcome> {
+        settle_pending_group_commit_finalization(&self.group_commit_queue).await?;
+        if self.maintenance_gate.rollback_recovery_pending() {
+            return Err(FrankenError::BusyRecovery);
+        }
+        if self.page_cipher.is_enabled() {
+            return Ok(ReconfigureEmptyPageSizeOutcome::Unchanged);
+        }
+        let _maintenance_lease = self.maintenance_gate.enter_exclusive_maintenance()?;
+        self.validate_namespace_binding()?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| FrankenError::internal("SimplePager lock poisoned"))?;
+        if inner.access_mode.is_readonly()
+            || inner.checkpoint_active
+            || inner.active_transactions > 0
+            || inner.writer_active
+            || inner.db_size > 1
+        {
+            return Ok(ReconfigureEmptyPageSizeOutcome::Unchanged);
+        }
+
+        let has_wal = has_wal_backend(&self.wal_backend)?;
+        let was_wal = inner.journal_mode == JournalMode::Wal;
+        let mut external_lock = BeginExternalLockState::new(
+            &self.group_commit_queue,
+            Arc::clone(&inner.db_file),
+            cx,
+        );
+        external_lock
+            .acquire_maintenance(cx, was_wal || has_wal)
+            .await?;
+
+        let update_result: Result<ReconfigureEmptyPageSizeOutcome> = async {
+            let wal_handle = has_wal
+                .then(|| wal_backend_handle(&self.wal_backend))
+                .transpose()?;
+            let mut retiring_backend = if let Some(wal) = &wal_handle {
+                let mut backend =
+                    async_rwlock_write(wal, cx, "reconfigure empty page_size WAL check").await?;
+                if backend.validate_empty_wal_for_retirement(cx).await.is_err() {
+                    return Ok(ReconfigureEmptyPageSizeOutcome::Unchanged);
+                }
+                Some(backend)
+            } else {
+                None
+            };
+
+            let old_page_size = inner.page_size;
+            let file_size = {
+                let file = shared_db_file_read(&inner.db_file, cx).await?;
+                file.file_size(cx)?
+            };
+            let existing_header = if file_size >= DATABASE_HEADER_SIZE as u64 {
+                let mut page1 = vec![0_u8; old_page_size.as_usize()];
+                let file = shared_db_file_read(&inner.db_file, cx).await?;
+                let bytes_read =
+                    cipher_read_page(cx, &*file, &inner.page_cipher, 1, &mut page1).await?;
+                if bytes_read < DATABASE_HEADER_SIZE + 5 {
+                    return Ok(ReconfigureEmptyPageSizeOutcome::Unchanged);
+                }
+                let mut hdr_bytes = [0_u8; DATABASE_HEADER_SIZE];
+                hdr_bytes.copy_from_slice(&page1[..DATABASE_HEADER_SIZE]);
+                let Ok(header) = DatabaseHeader::from_bytes(&hdr_bytes) else {
+                    return Ok(ReconfigureEmptyPageSizeOutcome::Unchanged);
+                };
+                let cell_count = u16::from_be_bytes([
+                    page1[DATABASE_HEADER_SIZE + 3],
+                    page1[DATABASE_HEADER_SIZE + 4],
+                ]);
+                if header.page_count > 1
+                    || header.schema_cookie != 0
+                    || header.change_counter != 0
+                    || header.user_version != 0
+                    || header.application_id != 0
+                    || header.largest_root_page != 0
+                    || header.incremental_vacuum != 0
+                    || cell_count != 0
+                {
+                    return Ok(ReconfigureEmptyPageSizeOutcome::Unchanged);
+                }
+                Some(header)
+            } else if file_size == 0 {
+                None
+            } else {
+                return Ok(ReconfigureEmptyPageSizeOutcome::Unchanged);
+            };
+
+            if old_page_size == new_page_size
+                && existing_header
+                    .as_ref()
+                    .is_none_or(|header| header.page_size == new_page_size)
+                && file_size == u64::from(new_page_size.get())
+            {
+                return Ok(ReconfigureEmptyPageSizeOutcome::Updated {
+                    reinstall_wal: false,
+                });
+            }
+
+            cx.checkpoint().map_err(|_| FrankenError::Abort)?;
+            let transition_cx = cleanup_child_cx(cx);
+            let _transition_mask = transition_cx.masked();
+            let tcx = &transition_cx;
+
+            if let Some(backend) = retiring_backend.as_mut() {
+                backend.retire_empty_wal(tcx).await?;
+            }
+            drop(retiring_backend);
+            if has_wal {
+                drop(
+                    self.wal_backend
+                        .write()
+                        .map_err(|_| FrankenError::internal("SharedWalBackend lock poisoned"))?
+                        .take(),
+                );
+            }
+            drop(wal_handle);
+
+            let version_byte: u8 = if was_wal { 2 } else { 1 };
+            let mut new_header = existing_header.unwrap_or_else(|| DatabaseHeader {
+                page_size: new_page_size,
+                page_count: 1,
+                sqlite_version: FRANKENSQLITE_SQLITE_VERSION_NUMBER,
+                db_file_id: generate_db_file_id(),
+                ..DatabaseHeader::default()
+            });
+            new_header.page_size = new_page_size;
+            new_header.page_count = 1;
+            new_header.write_version = version_byte;
+            new_header.read_version = version_byte;
+            let encoded_hdr = new_header.to_bytes().map_err(|err| {
+                FrankenError::internal(format!(
+                    "failed to encode resized empty database header: {err}"
+                ))
+            })?;
+            let new_len = new_page_size.as_usize();
+            let mut new_page1 = vec![0_u8; new_len];
+            new_page1[..DATABASE_HEADER_SIZE].copy_from_slice(&encoded_hdr);
+            let usable = new_page_size.usable(new_header.reserved_per_page);
+            BTreePageHeader::write_empty_leaf_table(&mut new_page1, DATABASE_HEADER_SIZE, usable);
+            {
+                let mut db_file = shared_db_file_write(&inner.db_file, tcx).await?;
+                cipher_write_page(tcx, &*db_file, &inner.page_cipher, 1, &new_page1).await?;
+                db_file.truncate(tcx, u64::from(new_page_size.get()))?;
+                db_file.sync(tcx, SyncFlags::FULL)?;
+            }
+
+            self.cache.reconfigure_page_size(new_page_size);
+            inner.page_size = new_page_size;
+            inner.reserved_per_page = new_header.reserved_per_page;
+            inner.positional_db_reader = PositionalDbReader::Undecided;
+            inner.db_size = 1;
+            inner.next_page = 2;
+            inner.freelist.clear();
+            inner.durable_freelist_view.clear();
+            inner.freelist_repair_pending = false;
+            inner.freelist_repair_dropped = 0;
+            inner.commit_seq = inner.commit_seq.next();
+            inner.committed_db_file_size_bytes = u64::from(new_page_size.get());
+            inner.committed_db_change_counter = u64::from(new_header.change_counter);
+            inner.committed_wal_generation = None;
+            inner.wal_refresh_signature = None;
+            inner.durable_db_size_floor = None;
+            inner.committed_wal_visible_commit_count = 0;
+            self.published.publish_replaced_image(
+                tcx,
+                PublishedPagerUpdate {
+                    visible_commit_seq: inner.commit_seq,
+                    db_size: inner.db_size,
+                    journal_mode: inner.journal_mode,
+                    freelist_count: 0,
+                    checkpoint_active: inner.checkpoint_active,
+                },
+            );
+            self.publish_committed_snapshot_from_inner(&inner);
+            Ok(ReconfigureEmptyPageSizeOutcome::Updated {
+                reinstall_wal: was_wal || has_wal,
+            })
+        }
+        .await;
+
+        let restore_result = external_lock.restore().await;
+        let outcome = match (update_result, restore_result) {
+            (Ok(outcome), Ok(())) => outcome,
+            (Err(err), Ok(())) | (Ok(_), Err(err)) => return Err(err),
+            (Err(update_err), Err(restore_err)) => {
+                return Err(FrankenError::internal(format!(
+                    "reconfigure empty page_size failed: update={update_err}; restore={restore_err}"
+                )));
+            }
+        };
+
+        if matches!(
+            outcome,
+            ReconfigureEmptyPageSizeOutcome::Updated {
+                reinstall_wal: true
+            }
+        ) {
+            let cleanup_cx = cleanup_child_cx(cx);
+            let _cleanup_mask = cleanup_cx.masked();
+            let mut wal_path = self.db_path.clone().into_os_string();
+            wal_path.push("-wal");
+            let wal_path = PathBuf::from(wal_path);
+            let mut db_file = shared_db_file_write(&inner.db_file, &cleanup_cx).await?;
+            let locked_exclusive = db_file.lock(&cleanup_cx, LockLevel::Shared).is_ok()
+                && db_file.lock(&cleanup_cx, LockLevel::Exclusive).is_ok();
+            if locked_exclusive {
+                if db_file.shm_unmap(&cleanup_cx, true).is_err() {
+                    let _ = db_file.shm_unmap(&cleanup_cx, false);
+                }
+                let _ = self.vfs.delete(&cleanup_cx, &wal_path, false);
+                let _ = db_file.unlock(&cleanup_cx, LockLevel::None);
+            } else {
+                let _ = db_file.unlock(&cleanup_cx, LockLevel::None);
+                let _ = db_file.shm_unmap(&cleanup_cx, false);
+            }
+        }
+
+        drop(inner);
+        Ok(outcome)
     }
 
     /// Reserved bytes per page of the committed image this pager last bound.
@@ -25698,6 +25976,7 @@ where
                 .lock()
                 .map_err(|_| FrankenError::internal("SimplePager lock poisoned"))?;
             inner.page_size = header.page_size;
+            inner.positional_db_reader = PositionalDbReader::Undecided;
             inner.reserved_per_page = header.reserved_per_page;
             inner.pointer_map =
                 PointerMapState::from_header(header.largest_root_page, header.incremental_vacuum);
@@ -25713,7 +25992,7 @@ where
             inner.wal_refresh_signature = None;
             inner.freelist_repair_pending = dropped > 0;
             inner.freelist_repair_dropped = dropped;
-            self.cache.clear();
+            self.cache.reconfigure_page_size(header.page_size);
             self.published.publish_replaced_image(
                 cx,
                 PublishedPagerUpdate {
@@ -25957,7 +26236,7 @@ where
             *guard = None;
         }
         self.page_cipher.set(new_cipher);
-        self.cache.clear();
+        self.cache.reconfigure_page_size(new_header.page_size);
 
         let new_journal_mode = Self::journal_mode_from_database_header(new_header)?;
         let page_size_u64 = new_header.page_size.as_usize() as u64;
@@ -25974,6 +26253,7 @@ where
                 .lock()
                 .map_err(|_| FrankenError::internal("SimplePager lock poisoned"))?;
             inner.page_size = new_header.page_size;
+            inner.positional_db_reader = PositionalDbReader::Undecided;
             inner.reserved_per_page = new_header.reserved_per_page;
             inner.pointer_map = PointerMapState::from_header(
                 new_header.largest_root_page,

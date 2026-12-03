@@ -142,7 +142,7 @@ impl Drop for PageBuf {
         if let Some(backing) = self.backing.take()
             && let Some(ref pool) = self.pool
         {
-            pool.return_buf(backing, self.offset);
+            pool.return_buf(backing, self.offset, self.page_size);
         }
     }
 }
@@ -210,7 +210,7 @@ fn allocate_aligned(page_size: usize) -> (Vec<u8>, usize) {
 // ---------------------------------------------------------------------------
 
 struct PageBufPoolInner {
-    page_size: usize,
+    page_size: AtomicUsize,
     free: Mutex<IdlePageBufs>,
     max_buffers: usize,
     total_buffers: AtomicUsize,
@@ -264,10 +264,13 @@ fn recycle_global_page_buf(page_size: usize, backing: Vec<u8>, offset: usize) {
 
 impl PageBufPoolInner {
     /// Retain only a bounded idle working set after a large transaction.
-    fn return_buf(&self, backing: Vec<u8>, offset: usize) {
+    fn return_buf(&self, backing: Vec<u8>, offset: usize, buf_page_size: usize) {
         let mut free = self.free.lock();
+        let current_page_size = self.page_size.load(Ordering::Acquire);
         let bytes = backing.capacity();
-        if bytes <= PAGE_BUF_POOL_MAX_IDLE_BYTES - free.retained_bytes {
+        if buf_page_size == current_page_size
+            && bytes <= PAGE_BUF_POOL_MAX_IDLE_BYTES - free.retained_bytes
+        {
             free.buffers.push((backing, offset));
             free.retained_bytes += bytes;
             return;
@@ -284,10 +287,11 @@ impl PageBufPoolInner {
 
 impl Drop for PageBufPoolInner {
     fn drop(&mut self) {
+        let page_size = self.page_size.load(Ordering::Acquire);
         let mut free = self.free.lock();
         while let Some((backing, offset)) = free.buffers.pop() {
             free.retained_bytes -= backing.capacity();
-            recycle_global_page_buf(self.page_size, backing, offset);
+            recycle_global_page_buf(page_size, backing, offset);
         }
     }
 }
@@ -346,7 +350,7 @@ impl PageBufPool {
         let free_list_capacity = max_buffers.min(PAGE_BUF_POOL_FREE_LIST_INITIAL_CAPACITY);
         Self {
             inner: Arc::new(PageBufPoolInner {
-                page_size: page_size.as_usize(),
+                page_size: AtomicUsize::new(page_size.as_usize()),
                 free: Mutex::new(IdlePageBufs {
                     buffers: Vec::with_capacity(free_list_capacity),
                     retained_bytes: 0,
@@ -359,6 +363,27 @@ impl PageBufPool {
         }
     }
 
+    /// Reconfigure the pool's page size after the owning cache has been cleared
+    /// and no transactions are active (bd-4kzzp / VACUUM page-size changes).
+    ///
+    /// Drains all idle buffers of the previous page size under the free-list
+    /// lock so subsequent [`acquire`](Self::acquire) calls never observe a
+    /// buffer sized for the old page size.
+    pub fn reconfigure_page_size(&self, new_page_size: PageSize) {
+        let new_size = new_page_size.as_usize();
+        let mut free = self.inner.free.lock();
+        let old_size = self.inner.page_size.swap(new_size, Ordering::AcqRel);
+        if old_size == new_size {
+            return;
+        }
+        while let Some((backing, offset)) = free.buffers.pop() {
+            free.retained_bytes -= backing.capacity();
+            let previous = self.inner.total_buffers.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(previous > 0, "idle buffer must own an allocated slot");
+            recycle_global_page_buf(old_size, backing, offset);
+        }
+    }
+
     /// Acquire a page-aligned buffer from the pool.
     ///
     /// Returns a recycled buffer if one is available, or allocates a new one
@@ -366,15 +391,14 @@ impl PageBufPool {
     /// Freshly allocated buffers are zero-filled; recycled buffers retain
     /// their previous contents (callers should overwrite via I/O).
     pub fn acquire(&self) -> Result<PageBuf> {
-        let page_size = self.inner.page_size;
-
-        let recycled = {
+        let (page_size, recycled) = {
             let mut free = self.inner.free.lock();
+            let page_size = self.inner.page_size.load(Ordering::Acquire);
             let recycled = free.buffers.pop();
             if let Some((backing, _)) = &recycled {
                 free.retained_bytes -= backing.capacity();
             }
-            recycled
+            (page_size, recycled)
         };
 
         if let Some((backing, offset)) = recycled {
@@ -419,7 +443,7 @@ impl PageBufPool {
     #[inline]
     #[must_use]
     pub fn page_size(&self) -> usize {
-        self.inner.page_size
+        self.inner.page_size.load(Ordering::Acquire)
     }
 
     /// Number of idle buffers currently available in the pool.
@@ -468,7 +492,7 @@ impl PageBufPool {
 impl fmt::Debug for PageBufPool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PageBufPool")
-            .field("page_size", &self.inner.page_size)
+            .field("page_size", &self.page_size())
             .field("capacity", &self.inner.max_buffers)
             .field("available", &self.available())
             .finish()
@@ -1062,5 +1086,46 @@ mod tests {
         let before = page_buffer_pool_metrics_snapshot();
         assert_eq!(before.page_buffer_pool_hits, 0);
         assert_eq!(before.page_buffer_pool_misses, 0);
+    }
+
+    #[test]
+    fn test_reconfigure_page_size_drains_idle_and_drops_stale_buffers() {
+        let pool = PageBufPool::new(PageSize::DEFAULT, 4);
+        let idle = pool.acquire().unwrap();
+        let in_flight = pool.acquire().unwrap();
+        assert_eq!(idle.len(), 4096);
+        assert_eq!(in_flight.len(), 4096);
+        drop(idle);
+        assert_eq!(pool.available(), 1);
+        assert_eq!(pool.total_buffers(), 2);
+
+        // Shrink 4096 -> 1024: idle 4096-byte buffer is drained out of the free list.
+        pool.reconfigure_page_size(PageSize::new(1024).unwrap());
+        assert_eq!(pool.page_size(), 1024);
+        assert_eq!(pool.available(), 0);
+        assert_eq!(pool.total_buffers(), 1);
+
+        let small = pool.acquire().unwrap();
+        assert_eq!(small.len(), 1024);
+        assert_eq!(pool.total_buffers(), 2);
+
+        // Dropping the stale 4096-byte buffer must free it rather than poison the 1024-byte free list.
+        drop(in_flight);
+        assert_eq!(pool.available(), 0);
+        assert_eq!(pool.total_buffers(), 1);
+
+        // Returning the 1024-byte buffer recycles it normally.
+        drop(small);
+        assert_eq!(pool.available(), 1);
+        assert_eq!(pool.total_buffers(), 1);
+
+        // Grow 1024 -> 65536: idle 1024-byte buffer is drained and new buffers are 65536 bytes.
+        pool.reconfigure_page_size(PageSize::new(65_536).unwrap());
+        assert_eq!(pool.page_size(), 65_536);
+        assert_eq!(pool.available(), 0);
+        assert_eq!(pool.total_buffers(), 0);
+        let max_buf = pool.acquire().unwrap();
+        assert_eq!(max_buf.len(), 65_536);
+        assert_eq!(max_buf.as_ptr() as usize % 65_536, 0);
     }
 }
