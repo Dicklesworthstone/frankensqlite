@@ -94,6 +94,70 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-03 - WIN (LANDED; gb_a_sum_c -67.518% Ir, x1.587 -> x0.515 stock, RSS 138.2 -> 43.3 MiB; group_by_1000_groups -52.250% Ir, x0.909 -> x0.434 stock; gb_a_mod_10 -49.503% Ir, x0.970 -> x0.490 stock; gb_id_mod_100000 +0.152% Ir; gb_id -0.318% Ir; all 5 controls -0.065%..+0.024% Ir; stock 3.54.1 live; time cells VOID): two-region hash GROUP BY with stop-and-rescan fallback and zero hot-lane arms (bd-3uj63, bd-w4pr1.13.8, lever H1 v5.1)
+
+- Target: non-streaming `GROUP BY` over a table scan on the 1M-row file-backed scorecard database
+  (`/dev/shm/bd_3uj63_scorecard.db`, `t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c INTEGER)`),
+  where `gb_a_sum_c` sorted 1M rows (4,941.7M Ir, x1.587 stock 3.54.1, 138.2 MiB RSS) even when the
+  table had only 1,000 groups.
+- Ledger preflight: 2026-11-15 REJECTED (four versions of H1, `bd-w4pr1.13.8`), whose retry
+  condition required (1) a fallback costing nothing per row (hash and sorted plans as two program
+  regions with one jump) and (2) other-rows lines set from a do-nothing A/A arm. Reconciled with
+  base landings since 2026-11-15: `bd-36aed` v2 (first-seen key spelling; hash path declines when
+  `key_spelling_tracked`), `GR` (`31ac790f3`, `GROUP BY id` streams sorterlessly; hash path declines
+  when `streams_groups`), `bd-vbqub` (`ORDER BY ... DESC` native in VDBE; hash path declines when
+  `effective_order_by` has any `SortDirection::Desc`), `SM1` (`f96d616e9`) and `8a2d48414`, plus
+  respecting `self.temp_store_runtime.budget_bytes()` (matching `SorterCursor` so `PRAGMA cache_size`
+  and heap limits bound `HashGroupTable`).
+- Touched (8 files): `crates/fsqlite-types/src/opcode.rs` (`HashAggOpen=202`, `HashAggStep=203`,
+  `HashAggSort=204`, `HashAggNext=205`), `crates/fsqlite-func/src/aggregate.rs` (`step_is_pure`),
+  `crates/fsqlite-func/src/agg_builtins.rs` (pure-step built-in overrides + unit test),
+  `crates/fsqlite-vdbe/src/lib.rs` (register spans + jump verification),
+  `crates/fsqlite-vdbe/src/engine.rs` (`HashGroupTable`, `HashAggregate`, `ColdVdbeState::hash_groups`,
+  main-loop-only dispatch with zero arms added to `try_execute_hot_opcode_sync`, `#[inline(always)]`
+  on `step_aggregate_context`, and releasing `self.cold_state = None` when `HashAggStep` stops with
+  no other cold state), `crates/fsqlite-vdbe/src/codegen.rs` (`admits_hash_grouping`, two-region
+  hash/sorted plan, 3 unit tests),
+  `crates/fsqlite-core/tests/bd_w4pr1_13_1_sync_lane_boundary_oracle.rs` (strict file-backed oracle
+  keeper), and `crates/fsqlite-core/tests/bd_group_by_depth_oracle_probe.rs` (streaming check asserts
+  `sorter_inserts == 0 && hash_agg_steps == 0`).
+- Iteration 1 (v5, rejected on its +0.300% many-group kill line; `ovh-a` `release-perf`, `P`
+  `7c4f3ab2641f9afc` vs `AA` `6252c640ec9c1d13` vs `L` `a9f3d772c6fb1712`, `bd_3uj63_full.json`):
+  `gb_a_sum_c` dropped `-67.5%` (`0.515x`), but `gb_id` moved `+0.318%` (`+11.0M Ir`) and
+  `gb_id_mod_100000` moved `+0.352%` (`+12.7M Ir`). Callgrind differential attribution (`diff_cg_3uj63.py`)
+  identified two exact causes: (a) `step_aggregate_context` was no longer inlined after a second
+  caller was added (`+11.0M Ir` on `gb_id`, `+1.1M Ir` on `gb_id_mod_100000`), and (b) leaving
+  `self.cold_state = Some(...)` populated after `HashAggStep` stopped caused every subsequent Pass-1
+  register write to dereference `cold_state.has_subtypes` (`+6.62M Ir` across ~5M writes on
+  `gb_id_mod_100000`).
+- Final measurement (v5.1; all arms built on `ovh-a`, `release-perf` `lto=false codegen-units=16`,
+  `P` unmodified `b08c8a789` `7c4f3ab2641f9afc`, `AA2` `02526ebbdc9b3c8f`, `L2` `859b083b71fc682c`;
+  live stock SQLite 3.54.1 `e82be4ba9f1c98b4`; 5 rotated interleaved reps via `perf stat -e instructions:u`;
+  PRAGMA parity verified `synchronous=1, secure_delete=0, journal_mode=wal, cache_size=-2000,
+  page_size=4096, temp_store=0, wal_autocheckpoint=1000`; 11/11 stdout sha256 match stock; time cells
+  VOID; pre-registered AA2 band posted on `bd-3uj63` before reading `L2`; artifact
+  `bd_3uj63_v51_full.json`):
+  - `gb_a_sum_c`: stock `3,114.0M`, `P 4,941.7M (1.587x)`, `AA2 +0.001%`, **`L2 1,605.2M (-67.518%, 0.515x stock)`**, peak RSS **`138.2 -> 43.3 MiB`** (stock `23.2 MiB`).
+  - `gb_a_sum_c_direct`: stock `3,117.2M`, `P 4,942.8M (1.586x)`, `AA2 +0.001%`, **`L2 1,606.0M (-67.508%, 0.515x stock)`**, peak RSS **`134.3 -> 42.2 MiB`**.
+  - `group_by_1000_groups`: stock `2,745.3M`, `P 2,494.4M (0.909x)`, `AA2 -0.027%`, **`L2 1,191.1M (-52.250%, 0.434x stock)`**, RSS `39.4 -> 41.9 MiB`.
+  - `gb_a_mod_10`: stock `2,696.8M`, `P 2,616.7M (0.970x)`, `AA2 +0.069%`, **`L2 1,321.4M (-49.503%, 0.490x stock)`**, RSS `41.9 -> 42.8 MiB`.
+  - `gb_id_mod_100000`: stock `2,460.4M`, `P 3,595.6M (1.461x)`, `AA2 -0.026%`, **`L2 3,601.1M (+0.152%, 1.464x stock)`** (inside `+0.300%` kill line), RSS `145.9 -> 145.1 MiB`.
+  - `gb_id`: stock `1,325.9M`, `P 3,457.1M (2.607x)`, `AA2 -0.318%`, **`L2 3,446.1M (-0.318%, 2.599x stock)`** (11.0M faster than `P`).
+  - Controls (`L2 vs P` / `AA2 vs P`): `scan_filter_agg` `+0.000%` / `+0.001%`, `order_by_text_limit10`
+    `-0.065%` / `-0.066%`, `count_star` `+0.024%` / `+0.007%`, `window_row_number` `+0.000%` / `-0.000%`,
+    `window_sum_over` `+0.007%` / `+0.007%`.
+- Verification: keepers GREEN (`hash_grouped_aggregates_match_sqlite_on_a_strict_file_database`
+  1/1, 3 VDBE H1 unit tests 3/3, `bd_group_by_depth_oracle_probe` 9/9); Mutant-RED verified (inverting
+  `HashGroupTable::sort_groups` comparator failed the strict file-backed oracle on 15/20 queries);
+  strict `cargo clippy --locked --no-deps ... -- -D warnings` 0 warnings; `rustfmt --edition 2024 --check`
+  clean; `ubs --no-cargo --only=rust` 0 criticals; `golden_bytecode_snapshots` 10/10; 18 `fsqlite-core`
+  suites 18/18; 10 `fsqlite-e2e` suites 65/65; `fsqlite --lib` 770/770 + 18 `fsqlite` agg/groupby/minmax/sorter
+  integration targets green.
+- Follow-up / retry scope: `HAVING`, `ORDER BY ... DESC` group keys, and spilled/partitioned hash
+  aggregation for high-cardinality keys (`gb_id_mod_100000`, currently 1.464x stock because the 2 MiB
+  default cache budget holds ~11k groups and falls back to the sorter) remain future levers under
+  `bd-w4pr1.13.8`, not part of this patch.
+
 ## 2026-12-01 - REJECTED on its regression kill lines (not landed; join_100k -567 Ir per extra page read, -11.2%, just under its -600..-700 band and past its 300 gain line; rowid_lookups_200k -1.62% against -5.5..-7.5% predicted; join_no_index_5k_x_5k +0.883%, tb_join_200k +0.250%, w_insert_1000_autocommit +0.429%, each with its non-allocator Ir over its line; stock 3.54.1 live): a dropped page image gives its buffer back to a per-thread pool that the page cache's copies take from, instead of a malloc and a free per page fetch (bd-w37wf, lever C3, serial read lane round 23)
 
 - Target: the page-image copies of a page fetch on file-backed reads larger than the cache. Per extra page read on

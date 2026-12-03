@@ -11078,6 +11078,492 @@ struct AggregateContext {
     min_max_custom_collation: Option<Arc<dyn CollationFunction>>,
 }
 
+/// The memory a [`HashGroupTable`] may estimate for its groups before it
+/// stops (~100 MiB, matching the default temp-store sorter threshold).
+const HASH_GROUP_MEMORY_LIMIT: usize = 100 * 1024 * 1024;
+
+/// What one aggregate's state on the heap counts for in a
+/// [`HashGroupTable`]'s estimate.
+const HASH_GROUP_STATE_ESTIMATE: usize = 64;
+
+/// The rows a [`HashGroupTable`] takes before it first checks that its groups
+/// repeat, and checks again at every doubling after: a table whose groups
+/// then average fewer than two rows stops.
+const HASH_GROUP_FIRST_CHECK: usize = 4096;
+
+#[cfg(test)]
+thread_local! {
+    /// A test's [`HASH_GROUP_MEMORY_LIMIT`], to make tables stop early.
+    static HASH_GROUP_MEMORY_LIMIT_OVERRIDE: Cell<Option<usize>> = const { Cell::new(None) };
+    /// A test's [`HASH_GROUP_FIRST_CHECK`].
+    static HASH_GROUP_FIRST_CHECK_OVERRIDE: Cell<Option<usize>> = const { Cell::new(None) };
+    /// Rows hash-group tables stepped, and tables that stopped, on this thread.
+    static HASH_GROUP_TEST_COUNTS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+/// Test hooks of the hash-group tables (bd-w4pr1.13.8).
+#[cfg(test)]
+pub(crate) mod hash_group_test_hooks {
+    /// Stop this thread's tables past `limit` estimated bytes (`None`: the
+    /// default limit).
+    pub fn set_memory_limit(limit: Option<usize>) {
+        super::HASH_GROUP_MEMORY_LIMIT_OVERRIDE.with(|cell| cell.set(limit));
+    }
+
+    /// Check this thread's tables first at `rows` (`None`: the default).
+    pub fn set_first_check(rows: Option<usize>) {
+        super::HASH_GROUP_FIRST_CHECK_OVERRIDE.with(|cell| cell.set(rows));
+    }
+
+    /// The rows tables stepped and the tables that stopped on this thread
+    /// since the last call.
+    pub fn take_counts() -> (u64, u64) {
+        super::HASH_GROUP_TEST_COUNTS.with(|cell| cell.replace((0, 0)))
+    }
+
+    pub(super) fn count_stepped_row() {
+        super::HASH_GROUP_TEST_COUNTS.with(|cell| {
+            let (stepped, stopped) = cell.get();
+            cell.set((stepped + 1, stopped));
+        });
+    }
+
+    pub(super) fn count_stop() {
+        super::HASH_GROUP_TEST_COUNTS.with(|cell| {
+            let (stepped, stopped) = cell.get();
+            cell.set((stepped, stopped + 1));
+        });
+    }
+}
+
+fn hash_group_first_check() -> usize {
+    #[cfg(test)]
+    if let Some(rows) = HASH_GROUP_FIRST_CHECK_OVERRIDE.with(Cell::get) {
+        return rows;
+    }
+    HASH_GROUP_FIRST_CHECK
+}
+
+fn hash_group_memory_limit(temp_store: &TempStoreRuntime) -> usize {
+    #[cfg(test)]
+    if let Some(limit) = HASH_GROUP_MEMORY_LIMIT_OVERRIDE.with(Cell::get) {
+        return limit;
+    }
+    let limit = if temp_store.is_file_backed() {
+        temp_store.budget_bytes().max(1)
+    } else {
+        HASH_GROUP_MEMORY_LIMIT
+    };
+    temp_store
+        .hard_heap_limit_bytes()
+        .map_or(limit, |hard| limit.min(hard))
+}
+
+/// A REAL that holds an integer the sorter's comparator finds equal to it
+/// (1.0, -0.0), as that integer. The comparison is exact on purpose: only an
+/// integral REAL in the INTEGER range equals an INTEGER.
+#[inline]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::float_cmp
+)]
+fn real_as_exact_integer(value: f64) -> Option<i64> {
+    if (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&value) {
+        let integer = value as i64;
+        (integer as f64 == value).then_some(integer)
+    } else {
+        None
+    }
+}
+
+/// The hash of an INTEGER group key for [`HashGroupTable`].
+#[inline(always)]
+fn hash_group_integer_hash(seed: u64, integer: i64) -> u64 {
+    sorter_run_hash_mix(seed ^ 1, u64::from_ne_bytes(integer.to_ne_bytes()))
+}
+
+/// The hash of a group key for [`HashGroupTable`]. Keys the sorter's
+/// comparator finds equal hash alike: a REAL that holds an integer hashes as
+/// that integer, TEXT and BLOB by their bytes.
+#[inline]
+fn hash_group_key_hash(
+    seed: u64,
+    hasher: &hashbrown::DefaultHashBuilder,
+    values: &[SqliteValue],
+) -> u64 {
+    use std::hash::BuildHasher;
+    if let [SqliteValue::Integer(n)] = values {
+        return hash_group_integer_hash(seed, *n);
+    }
+    let mut state = seed;
+    for value in values {
+        state = match value {
+            SqliteValue::Null => sorter_run_hash_mix(state, 0x6E75_6C6C),
+            SqliteValue::Integer(n) => {
+                sorter_run_hash_mix(state ^ 1, u64::from_ne_bytes(n.to_ne_bytes()))
+            }
+            SqliteValue::Float(real) => match real_as_exact_integer(*real) {
+                Some(n) => sorter_run_hash_mix(state ^ 1, u64::from_ne_bytes(n.to_ne_bytes())),
+                None => sorter_run_hash_mix(state ^ 4, real.to_bits()),
+            },
+            SqliteValue::Text(text) => {
+                sorter_run_hash_mix(state ^ 2, hasher.hash_one(text.as_bytes_direct()))
+            }
+            SqliteValue::Blob(bytes) => sorter_run_hash_mix(state ^ 3, hasher.hash_one(&**bytes)),
+        };
+    }
+    state
+}
+
+/// Whether two group keys are equal as the sorter's comparator (and the
+/// `Ne ... NULLEQ` that splits a sorted plan's groups) finds them with no
+/// collation: NULL with NULL, numbers by value across INTEGER and REAL,
+/// TEXT and BLOB by bytes.
+#[inline]
+fn hash_group_keys_equal(lhs: &[SqliteValue], rhs: &[SqliteValue]) -> bool {
+    lhs.len() == rhs.len()
+        && lhs.iter().zip(rhs).all(|pair| match pair {
+            (SqliteValue::Text(lhs), SqliteValue::Text(rhs)) => {
+                lhs.as_bytes_direct() == rhs.as_bytes_direct()
+            }
+            (lhs, rhs) => lhs.cmp(rhs) == Ordering::Equal,
+        })
+}
+
+/// The estimated bytes of one group of a [`HashGroupTable`].
+fn hash_group_bytes(keys: &[SqliteValue], aggregate_count: usize) -> usize {
+    let mut size = std::mem::size_of_val(keys)
+        + aggregate_count
+            * (std::mem::size_of::<Option<AggregateContext>>() + HASH_GROUP_STATE_ESTIMATE)
+        + 2 * std::mem::size_of::<HashGroupEntry>();
+    for value in keys {
+        match value {
+            SqliteValue::Text(text) => size += text.len(),
+            SqliteValue::Blob(bytes) => size += bytes.len(),
+            _ => {}
+        }
+    }
+    size
+}
+
+/// One aggregate of a [`HashGroupTable`], which each group steps in place.
+struct HashAggregate {
+    func: Arc<ErasedAggregateFunction>,
+    /// The name the program calls it by, for the step's min()/max() routes.
+    name: String,
+    collation: Option<String>,
+    /// Resolved custom (or overridden built-in) collation when `distinct` or
+    /// `is_min_max` applies, cached once in `HashAggOpen`.
+    custom_collation: Option<Arc<dyn CollationFunction>>,
+    is_min_max: bool,
+    arg_reg: i32,
+    arg_count: usize,
+    distinct: bool,
+    /// A bare call of the function on its arguments, as an `AggStep` that
+    /// resolves plain makes it ([`ResolvedAggregate::plain_step`]), with the
+    /// function's typed step when it has one.
+    plain: bool,
+    typed_step: Option<TypedAggregateStep>,
+}
+
+/// An entry of a [`HashGroupTable`]'s index: the key's hash, its group, and,
+/// when the group's key is one INTEGER, that integer, which a probe of an
+/// INTEGER key compares without reading the table's keys.
+#[derive(Clone, Copy)]
+struct HashGroupEntry {
+    hash: u64,
+    integer_key: i64,
+    group: u32,
+    has_integer_key: bool,
+}
+
+/// The groups of a GROUP BY that aggregates through a hash table
+/// (bd-w4pr1.13.8, lever H1): the table `HashAggOpen` opens.
+///
+/// `HashAggStep` finds a row's group by its key values and steps each
+/// aggregate's context of that group in place, in the order the rows are
+/// scanned, as the sorted plan steps them (its sort is stable). A group keeps
+/// its first row's key values, which is how stock prints a key with no
+/// min()/max() beside it (bd-36aed). `HashAggSort` orders the groups as the
+/// sorter orders their keys, and the output loop finalizes them one at a
+/// time.
+///
+/// At [`HASH_GROUP_FIRST_CHECK`] rows and every doubling after, a table whose
+/// groups average fewer than two rows stops, and so does one past its memory
+/// estimate: it drops its groups and the program scans the table again
+/// through the sorted plan. `HashAggOpen` opens a table only for a program
+/// whose functions are all deterministic built-ins, so that second scan reads
+/// what the first read and calls nothing that could tell the difference.
+struct HashGroupTable {
+    aggregates: Vec<HashAggregate>,
+    key_count: usize,
+    /// The accumulator registers whose slots the output's `AggFinal`s read.
+    accum_base: i32,
+    rows_taken: usize,
+    next_check: usize,
+    seed: u64,
+    hasher: hashbrown::DefaultHashBuilder,
+    index: hashbrown::HashTable<HashGroupEntry>,
+    group_count: usize,
+    /// `key_count` values per group, in group order.
+    keys: Vec<SqliteValue>,
+    /// `aggregates.len()` contexts per group, in group order; a group's are
+    /// moved out for its output.
+    contexts: Vec<Option<AggregateContext>>,
+    memory_used: usize,
+    memory_limit: usize,
+    /// The groups in output order after `HashAggSort`, and the one output.
+    order: Vec<u32>,
+    position: usize,
+}
+
+impl HashGroupTable {
+    fn new(
+        aggregates: Vec<HashAggregate>,
+        key_count: usize,
+        accum_base: i32,
+        temp_store: &TempStoreRuntime,
+    ) -> Self {
+        use std::hash::BuildHasher;
+        let hasher = hashbrown::DefaultHashBuilder::default();
+        let seed = hasher.hash_one(HASH_GROUP_MEMORY_LIMIT);
+        Self {
+            aggregates,
+            key_count: key_count.max(1),
+            accum_base,
+            rows_taken: 0,
+            next_check: hash_group_first_check(),
+            seed,
+            hasher,
+            index: hashbrown::HashTable::new(),
+            group_count: 0,
+            keys: Vec::new(),
+            contexts: Vec::new(),
+            memory_used: 0,
+            memory_limit: hash_group_memory_limit(temp_store),
+            order: Vec::new(),
+            position: 0,
+        }
+    }
+
+    /// The check at `rows_taken == next_check`: whether the groups still
+    /// average two rows or more.
+    #[inline(never)]
+    fn groups_repeat(&mut self) -> bool {
+        self.next_check = self.next_check.saturating_mul(2).max(1);
+        self.group_count.saturating_mul(2) <= self.rows_taken
+    }
+
+    /// The group of `keys`, created when new; `None` when a new group would
+    /// take the table past its memory limit.
+    #[inline]
+    fn group_for(&mut self, keys: &[SqliteValue]) -> Option<u32> {
+        let integer_key = match keys {
+            [SqliteValue::Integer(n)] => Some(*n),
+            _ => None,
+        };
+        let hash = match integer_key {
+            Some(n) => hash_group_integer_hash(self.seed, n),
+            None => hash_group_key_hash(self.seed, &self.hasher, keys),
+        };
+        let key_count = self.key_count;
+        let held_keys = &self.keys;
+        let found = self.index.find(hash, |entry| {
+            entry.hash == hash
+                && match (entry.has_integer_key, integer_key) {
+                    (true, Some(n)) => entry.integer_key == n,
+                    _ => {
+                        let at = entry.group as usize * key_count;
+                        hash_group_keys_equal(&held_keys[at..at + key_count], keys)
+                    }
+                }
+        });
+        if let Some(entry) = found {
+            self.rows_taken += 1;
+            return Some(entry.group);
+        }
+        self.admit(hash, keys, integer_key)
+    }
+
+    /// A new group for `keys`, or `None` when it would take the table past
+    /// its memory limit.
+    #[inline(never)]
+    fn admit(&mut self, hash: u64, keys: &[SqliteValue], integer_key: Option<i64>) -> Option<u32> {
+        let bytes = hash_group_bytes(keys, self.aggregates.len());
+        let group = u32::try_from(self.group_count).ok();
+        let group =
+            group.filter(|_| self.memory_used.saturating_add(bytes) <= self.memory_limit)?;
+        self.memory_used += bytes;
+        self.group_count += 1;
+        self.rows_taken += 1;
+        self.keys.extend_from_slice(keys);
+        for aggregate in &self.aggregates {
+            let distinct_seen = if aggregate.distinct {
+                Some(match &aggregate.custom_collation {
+                    Some(collation) => DistinctSeen::Collated {
+                        collation: Arc::clone(collation),
+                        seen: BTreeSet::new(),
+                    },
+                    None => DistinctSeen::Hashed(std::collections::HashSet::new()),
+                })
+            } else {
+                None
+            };
+            let min_max_custom_collation = if aggregate.is_min_max {
+                aggregate.custom_collation.clone()
+            } else {
+                None
+            };
+            self.contexts.push(Some(AggregateContext {
+                func: Arc::clone(&aggregate.func),
+                state: aggregate.func.initial_state(),
+                distinct_seen,
+                min_max_custom_collation,
+            }));
+        }
+        let entry = HashGroupEntry {
+            hash,
+            integer_key: integer_key.unwrap_or_default(),
+            group,
+            has_integer_key: integer_key.is_some(),
+        };
+        self.index
+            .insert_unique(hash, entry, |entry: &HashGroupEntry| entry.hash);
+        Some(group)
+    }
+
+    /// Step each aggregate of `group` on its argument registers in place.
+    #[inline]
+    #[allow(clippy::cast_sign_loss)]
+    fn step_group(
+        &mut self,
+        group: u32,
+        registers: &[SqliteValue],
+        collation_registry: &Arc<Mutex<CollationRegistry>>,
+        execution_cx: &Cx,
+        text_encoding: TextEncoding,
+    ) -> Result<()> {
+        let count = self.aggregates.len();
+        let at = group as usize * count;
+        for (aggregate, context) in self
+            .aggregates
+            .iter()
+            .zip(&mut self.contexts[at..at + count])
+        {
+            let Some(context) = context.as_mut() else {
+                return Err(FrankenError::internal(
+                    "HashAggStep stepped a group already output",
+                ));
+            };
+            let first = aggregate.arg_reg.max(0) as usize;
+            let Some(args) = registers.get(first..first.saturating_add(aggregate.arg_count)) else {
+                return Err(FrankenError::internal(
+                    "HashAggStep argument registers outside the register file",
+                ));
+            };
+            if aggregate.plain {
+                let typed = aggregate
+                    .typed_step
+                    .is_some_and(|typed| typed.step(&mut *context.state, args));
+                if !typed {
+                    context.func.step_with_arg_subtypes(
+                        &mut context.state,
+                        args,
+                        &NO_ARG_SUBTYPES[..aggregate.arg_count],
+                    )?;
+                }
+            } else {
+                VdbeEngine::step_aggregate_context(
+                    context,
+                    &AggStepCall {
+                        accum_reg: self.accum_base,
+                        is_distinct: aggregate.distinct,
+                        func: &aggregate.func,
+                        func_name: &aggregate.name,
+                        agg_collation: aggregate.collation.as_deref(),
+                        collation_registry,
+                        execution_cx,
+                        args,
+                        arg_subtypes: &NO_ARG_SUBTYPES[..aggregate.arg_count],
+                        text_encoding,
+                        track_minmax_skip: false,
+                    },
+                    aggregate.is_min_max,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Move the contexts of `group` into the slots of the accumulator
+    /// registers from `accum_base`, where the output's `AggFinal`s find them.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    fn move_contexts(&mut self, group: u32, slots: &mut CursorSlots<AggregateContext>) {
+        let count = self.aggregates.len();
+        let at = group as usize * count;
+        for (offset, context) in self.contexts[at..at + count].iter_mut().enumerate() {
+            let slot = self.accum_base + offset as i32;
+            match context.take() {
+                Some(context) => {
+                    slots.insert(slot, context);
+                }
+                None => {
+                    slots.remove(&slot);
+                }
+            }
+        }
+    }
+
+    /// The keys of `group`, moved out: each group is output once.
+    fn take_keys(&mut self, group: u32) -> smallvec::SmallVec<[SqliteValue; 4]> {
+        let at = group as usize * self.key_count;
+        self.keys[at..at + self.key_count]
+            .iter_mut()
+            .map(|key| std::mem::replace(key, SqliteValue::Null))
+            .collect()
+    }
+
+    /// Order the groups as a sorter of their keys (every key ascending, no
+    /// collation, the database's text encoding) orders them.
+    #[allow(clippy::cast_possible_truncation)]
+    fn sort_groups(&mut self, collation_registry: &CollationRegistry, encoding: TextEncoding) {
+        let key_count = self.key_count;
+        let keys = &self.keys;
+        let mut order: Vec<u32> = (0..self.group_count as u32).collect();
+        if key_count == 1
+            && keys
+                .iter()
+                .all(|key| matches!(key, SqliteValue::Integer(_)))
+        {
+            let integer = |group: u32| match keys[group as usize] {
+                SqliteValue::Integer(n) => n,
+                _ => 0,
+            };
+            order.sort_unstable_by_key(|&group| integer(group));
+        } else {
+            let orders = vec![SortKeyOrder::Asc; key_count];
+            let key_of = |group: u32| {
+                let at = group as usize * key_count;
+                &keys[at..at + key_count]
+            };
+            order.sort_by(|&lhs, &rhs| {
+                compare_sorter_rows(
+                    key_of(lhs),
+                    key_of(rhs),
+                    key_count,
+                    &orders,
+                    &[],
+                    collation_registry,
+                    encoding,
+                )
+            });
+        }
+        self.order = order;
+        self.position = 0;
+    }
+}
+
 /// The aggregate function resolved for the `AggStep` or `AggFinal` at one
 /// opcode address.
 struct ResolvedAggregate {
@@ -11245,6 +11731,9 @@ struct WindowContext {
 struct ColdVdbeState {
     /// Aggregate accumulators, in a slot per accumulator register.
     aggregates: CursorSlots<AggregateContext>,
+    /// Hash-group tables of hash-aggregated GROUP BYs, by the cursor number
+    /// of the sorter each one stands beside (bd-w4pr1.13.8).
+    hash_groups: CursorSlots<HashGroupTable>,
     /// Deleted-row state for UPDATE's delete+insert rewrite. When the
     /// replacement row later conflicts, we must restore the original row.
     pending_update_restore: Option<PendingUpdateRestore>,
@@ -11302,6 +11791,7 @@ impl ColdVdbeState {
     fn new() -> Self {
         Self {
             aggregates: CursorSlots::new(),
+            hash_groups: CursorSlots::new(),
             pending_update_restore: None,
             deferred_update_delete: None,
             pending_insert_rollback: None,
@@ -14982,6 +15472,7 @@ impl VdbeEngine {
             // connection still needs its write-rollback bookkeeping.
             if let Some(cold_state) = self.cold_state_mut() {
                 cold_state.aggregates.clear();
+                cold_state.hash_groups.clear();
                 cold_state.window_contexts.clear();
             }
         }
@@ -16370,6 +16861,7 @@ impl VdbeEngine {
                     self.sorters.remove(&op.p1);
                     if let Some(cold_state) = self.cold_state_mut() {
                         cold_state.vtab_cursors.remove(&op.p1);
+                        cold_state.hash_groups.remove(&op.p1);
                     }
                     self.pending_next_after_delete.remove(op.p1);
                     pc += 1;
@@ -19696,6 +20188,22 @@ impl VdbeEngine {
                     pc += 1;
                 }
 
+                // Hash aggregation (bd-w4pr1.13.8, lever H1). None of these
+                // runs on the synchronous lane: HashAggStep, once per row,
+                // leaves it once, and the lane's match stays as it was.
+                Opcode::HashAggOpen => {
+                    self.execute_hash_agg_open(ops, op, &mut pc)?;
+                }
+                Opcode::HashAggStep => {
+                    self.execute_hash_agg_step(op, &mut pc)?;
+                }
+                Opcode::HashAggSort => {
+                    self.execute_hash_agg_sort(op, &mut pc)?;
+                }
+                Opcode::HashAggNext => {
+                    self.execute_hash_agg_next(op, &mut pc)?;
+                }
+
                 Opcode::AggFinal => {
                     let func_name = match &op.p4 {
                         P4::FuncName(name) | P4::FuncNameCollated(name, _) => name.as_str(),
@@ -21440,6 +21948,285 @@ impl VdbeEngine {
         };
         if skipped && let Some(skip_reg) = minmax_skip_reg {
             self.set_reg(skip_reg, SqliteValue::Integer(1));
+        }
+        Ok(())
+    }
+
+    /// `HashAggOpen` (bd-w4pr1.13.8, lever H1): open hash-group table `p1`
+    /// for the aggregates `p4` lists and jump to `p2`, its hash scan; fall
+    /// through to the sorted plan when the table cannot aggregate this
+    /// statement: an aggregate that does not resolve to a function whose step
+    /// is pure (steps run during the scan instead of after the sort), or a
+    /// function in the program that is not a deterministic built-in, which
+    /// the sorted scan after a stop would call again.
+    #[allow(clippy::cast_sign_loss)]
+    fn execute_hash_agg_open(&mut self, ops: &[VdbeOp], op: &VdbeOp, pc: &mut usize) -> Result<()> {
+        let P4::Str(spec) = &op.p4 else {
+            return Err(FrankenError::internal(
+                "HashAggOpen opcode missing its aggregate list",
+            ));
+        };
+        let aggregates = self
+            .resolve_hash_aggregates(spec)?
+            .filter(|_| self.program_functions_are_deterministic(ops));
+        match aggregates {
+            Some(aggregates) => {
+                let table = HashGroupTable::new(
+                    aggregates,
+                    usize::from(op.p5),
+                    op.p3,
+                    &self.temp_store_runtime,
+                );
+                let cold_state = self.ensure_cold_state_for(StatementColdState::AGGREGATES);
+                cold_state.hash_groups.insert(op.p1, table);
+                *pc = op.p2 as usize;
+            }
+            None => *pc += 1,
+        }
+        Ok(())
+    }
+
+    /// The aggregates of a `HashAggOpen` list, each
+    /// `NAME/ARGC/ARGUMENT_REGISTER/DISTINCT[/COLLATION]`, or `None` when one
+    /// does not resolve to a function whose step is pure or when `BINARY`
+    /// collation has been overridden.
+    fn resolve_hash_aggregates(&self, spec: &str) -> Result<Option<Vec<HashAggregate>>> {
+        let Some(registry) = self.func_registry.as_ref() else {
+            return Ok(None);
+        };
+        let collation_registry = self
+            .collation_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !collation_registry.uses_builtin_implementation("BINARY") {
+            return Ok(None);
+        }
+        let malformed = || FrankenError::internal("HashAggOpen aggregate list is malformed");
+        let mut aggregates = Vec::new();
+        for entry in spec.split(',').filter(|entry| !entry.is_empty()) {
+            let mut fields = entry.split('/');
+            let name = fields.next().ok_or_else(malformed)?;
+            let arg_count: i32 = fields
+                .next()
+                .and_then(|field| field.parse().ok())
+                .ok_or_else(malformed)?;
+            let arg_reg: i32 = fields
+                .next()
+                .and_then(|field| field.parse().ok())
+                .ok_or_else(malformed)?;
+            let distinct = fields.next().ok_or_else(malformed)? == "1";
+            let collation = fields.next().map(str::to_owned);
+            let Some(func) = registry.find_aggregate(name, arg_count) else {
+                return Ok(None);
+            };
+            if !func.step_is_pure() {
+                return Ok(None);
+            }
+            let arg_count = usize::try_from(arg_count).map_err(|_| malformed())?;
+            let is_min_max = (name.eq_ignore_ascii_case("min")
+                || name.eq_ignore_ascii_case("max"))
+                && arg_count > 0
+                && func.is_builtin_min_max();
+            let custom_collation = if distinct || is_min_max {
+                let effective = collation.as_deref().unwrap_or("BINARY");
+                if collation_registry.uses_builtin_implementation(effective) {
+                    None
+                } else {
+                    collation_registry.find(effective)
+                }
+            } else {
+                None
+            };
+            let plain = !distinct
+                && collation.is_none()
+                && !is_min_max
+                && !name.eq_ignore_ascii_case("min")
+                && !name.eq_ignore_ascii_case("max")
+                && arg_count <= NO_ARG_SUBTYPES.len();
+            let typed_step = if plain { func.typed_step() } else { None };
+            aggregates.push(HashAggregate {
+                func,
+                name: name.to_owned(),
+                collation,
+                custom_collation,
+                is_min_max,
+                arg_reg,
+                arg_count,
+                distinct,
+                plain,
+                typed_step,
+            });
+        }
+        Ok(Some(aggregates))
+    }
+
+    /// Whether every function `ops` calls is a deterministic built-in, and no
+    /// virtual table is read: a hash-group table that stops leaves the rows to
+    /// a second scan, which must see what the first saw, and an application
+    /// function may count its calls whatever it declares.
+    fn program_functions_are_deterministic(&self, ops: &[VdbeOp]) -> bool {
+        let Some(registry) = self.func_registry.as_ref() else {
+            return false;
+        };
+        ops.iter().all(|op| match op.opcode {
+            Opcode::Function | Opcode::PureFunc => {
+                let (P4::FuncName(name) | P4::FuncNameCollated(name, _)) = &op.p4 else {
+                    return false;
+                };
+                let arg_count = i32::from(op.p5);
+                !registry.contains_application_function(name)
+                    && registry
+                        .resolve_scalar_precanonical(name, arg_count)
+                        .or_else(|| registry.resolve_scalar(name, arg_count))
+                        .is_some_and(|resolved| resolved.function().is_deterministic())
+            }
+            Opcode::VOpen | Opcode::VFilter | Opcode::VColumn | Opcode::VNext => false,
+            _ => true,
+        })
+    }
+
+    /// `HashAggStep`: step the aggregates of table `p1`'s group of the key
+    /// registers from `p3` on this row, or, when the table stops, drop it and
+    /// jump to `p2`, the sorted plan's scan, which reads the table again.
+    /// Kept out of line: it runs once per row, off the synchronous lane.
+    #[inline(never)]
+    #[allow(clippy::cast_sign_loss)]
+    fn execute_hash_agg_step(&mut self, op: &VdbeOp, pc: &mut usize) -> Result<()> {
+        // The key and argument registers were written this row by the scan's
+        // `Column`s and expressions, so no `MakeRecord` result is held outside
+        // them and they are read in place.
+        let first_key = op.p3.max(0) as usize;
+        let key_count = usize::from(op.p5);
+        let text_encoding = self.text_encoding;
+        let Some(cold_state) = self.cold_state.as_deref_mut() else {
+            return Err(FrankenError::internal("HashAggStep before HashAggOpen"));
+        };
+        let Some(table) = cold_state.hash_groups.get_mut(&op.p1) else {
+            return Err(FrankenError::internal("HashAggStep before HashAggOpen"));
+        };
+        let group = if table.rows_taken == table.next_check && !table.groups_repeat() {
+            None
+        } else {
+            let Some(keys) = self
+                .registers
+                .get(first_key..first_key.saturating_add(key_count))
+            else {
+                return Err(FrankenError::internal(
+                    "HashAggStep key registers outside the register file",
+                ));
+            };
+            table.group_for(keys)
+        };
+        let Some(group) = group else {
+            cold_state.hash_groups.remove(&op.p1);
+            // If HashAggOpen was the sole subsystem that materialized
+            // `cold_state`, release it before jumping back to the sorted
+            // scan so Pass 1's register writes keep taking the fast
+            // `cold_state.is_none()` subtype check.
+            if self.statement_cold_state == StatementColdState::AGGREGATES
+                && cold_state.aggregates.is_empty()
+                && cold_state.hash_groups.is_empty()
+                && !cold_state.has_subtypes
+                && cold_state.vtab_lane_error.is_none()
+            {
+                self.cold_state = None;
+                self.statement_cold_state.clear();
+            }
+            #[cfg(test)]
+            hash_group_test_hooks::count_stop();
+            *pc = op.p2 as usize;
+            return Ok(());
+        };
+        table.step_group(
+            group,
+            &self.registers,
+            &self.collation_registry,
+            &self.execution_cx,
+            text_encoding,
+        )?;
+        #[cfg(test)]
+        hash_group_test_hooks::count_stepped_row();
+        *pc += 1;
+        Ok(())
+    }
+
+    /// `HashAggSort`: order the groups of table `p1` and make the first
+    /// current, or jump to `p2` when the table holds no group.
+    #[allow(clippy::cast_sign_loss)]
+    fn execute_hash_agg_sort(&mut self, op: &VdbeOp, pc: &mut usize) -> Result<()> {
+        let collation_registry = Arc::clone(&self.collation_registry);
+        let text_encoding = self.text_encoding;
+        let Some(table) = self
+            .cold_state
+            .as_deref_mut()
+            .and_then(|cold_state| cold_state.hash_groups.get_mut(&op.p1))
+        else {
+            return Err(FrankenError::internal("HashAggSort before HashAggOpen"));
+        };
+        if table.group_count == 0 {
+            *pc = op.p2 as usize;
+            return Ok(());
+        }
+        {
+            let registry = collation_registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            table.sort_groups(&registry, text_encoding);
+        }
+        self.load_hash_group(op)?;
+        *pc += 1;
+        Ok(())
+    }
+
+    /// `HashAggNext`: make the next group of table `p1` current and jump to
+    /// `p2`, or fall through after the last.
+    #[allow(clippy::cast_sign_loss)]
+    fn execute_hash_agg_next(&mut self, op: &VdbeOp, pc: &mut usize) -> Result<()> {
+        let more = self
+            .cold_state
+            .as_deref_mut()
+            .and_then(|cold_state| cold_state.hash_groups.get_mut(&op.p1))
+            .is_some_and(|table| {
+                table.position += 1;
+                table.position < table.order.len()
+            });
+        if more {
+            self.load_hash_group(op)?;
+            *pc = op.p2 as usize;
+        } else {
+            *pc += 1;
+        }
+        Ok(())
+    }
+
+    /// The group at table `op.p1`'s output position: its contexts into the
+    /// accumulator slots, its keys into the registers from `op.p3`.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    fn load_hash_group(&mut self, op: &VdbeOp) -> Result<()> {
+        let keys = {
+            let Some(cold_state) = self.cold_state.as_deref_mut() else {
+                return Err(FrankenError::internal(
+                    "hash-group output before HashAggOpen",
+                ));
+            };
+            let ColdVdbeState {
+                hash_groups,
+                aggregates,
+                ..
+            } = cold_state;
+            let Some(table) = hash_groups.get_mut(&op.p1) else {
+                return Err(FrankenError::internal(
+                    "hash-group output before HashAggOpen",
+                ));
+            };
+            let Some(&group) = table.order.get(table.position) else {
+                return Err(FrankenError::internal("hash-group output past its groups"));
+            };
+            table.move_contexts(group, aggregates);
+            table.take_keys(group)
+        };
+        for (offset, key) in keys.into_iter().enumerate() {
+            self.set_reg(op.p3 + offset as i32, key);
         }
         Ok(())
     }
@@ -23857,6 +24644,20 @@ impl VdbeEngine {
             ));
         }
 
+        Self::step_aggregate_context(ctx, &step, is_min_max)
+    }
+
+    /// Step `ctx` as [`Self::agg_step_with_args`] steps the context it finds,
+    /// with its DISTINCT test and its min()/max() routes: the step a
+    /// hash-grouped GROUP BY runs on a group's context in place
+    /// (bd-w4pr1.13.8).
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn step_aggregate_context(
+        ctx: &mut AggregateContext,
+        step: &AggStepCall<'_>,
+        is_min_max: bool,
+    ) -> Result<bool> {
         // DISTINCT removes duplicate argument values, including repeated
         // NULLs. Whether to ignore the first NULL belongs to the aggregate:
         // count/sum ignore it, while application functions and JSON may not.

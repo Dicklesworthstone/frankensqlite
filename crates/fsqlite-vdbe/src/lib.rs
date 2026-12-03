@@ -376,6 +376,16 @@ pub(crate) fn opcode_register_spans(op: &VdbeOp) -> OpcodeRegisterSpans {
             let (write_start, write_len) = register_range(op.p3, 1);
             (read_start, read_len, write_start, write_len)
         }
+        // bd-w4pr1.13.8: a hash-grouped row's keys are read from P3, and a
+        // group's keys are written there for its output.
+        Opcode::HashAggStep => {
+            let (read_start, read_len) = register_range(op.p3, i32::from(op.p5));
+            (read_start, read_len, -1, 0)
+        }
+        Opcode::HashAggSort | Opcode::HashAggNext => {
+            let (write_start, write_len) = register_range(op.p3, i32::from(op.p5));
+            (-1, 0, write_start, write_len)
+        }
         _ => (
             OpcodeRegisterSpans::NONE.read_start,
             OpcodeRegisterSpans::NONE.read_len,
@@ -1495,7 +1505,11 @@ impl VdbeProgram {
                 | Opcode::Filter
                 | Opcode::VFilter
                 | Opcode::VNext
-                | Opcode::IdxBulkLoad => verify_jump_target_operand(
+                | Opcode::IdxBulkLoad
+                | Opcode::HashAggOpen
+                | Opcode::HashAggStep
+                | Opcode::HashAggSort
+                | Opcode::HashAggNext => verify_jump_target_operand(
                     pc,
                     op.opcode,
                     "p2",

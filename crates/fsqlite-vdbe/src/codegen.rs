@@ -14157,6 +14157,29 @@ fn expr_collation_for_agg(
     None
 }
 
+/// Whether a GROUP BY aggregate may step during the scan through a hash-group
+/// table (bd-w4pr1.13.8, lever H1): a built-in whose step cannot fail or reach
+/// outside its state, on its one argument, with no FILTER and nothing wrapped
+/// around it. `HashAggOpen` checks the functions the program resolves too, so
+/// an application function registered under one of these names keeps the
+/// sorted plan.
+fn admits_hash_grouping(agg: &AggColumn) -> bool {
+    matches!(
+        agg.name.as_str(),
+        "COUNT" | "SUM" | "TOTAL" | "AVG" | "MIN" | "MAX"
+    ) && agg.num_args <= 1
+        && agg.extra_args.is_empty()
+        && agg.filter.is_none()
+        && agg.wrapper_expr.is_none()
+        && !agg.hidden
+        && agg.multi_agg_indices.is_empty()
+        && agg.bare_expr.is_none()
+        && agg
+            .collation
+            .as_deref()
+            .is_none_or(|name| !name.contains('/') && !name.contains(','))
+}
+
 /// Build the P4 payload for an AggStep opcode, including collation if present.
 fn agg_func_p4(name: &str, collation: Option<&String>) -> P4 {
     if let Some(coll) = collation {
@@ -33712,6 +33735,81 @@ fn codegen_select_group_by_aggregate(
     let group_row = b.emit_label();
     let group_row_return = if streams_groups { input_return } else { None };
 
+    // bd-w4pr1.13.8 lever H1: a GROUP BY over a plain table scan aggregates
+    // each row into its group through a hash table and sorts the groups, not
+    // the rows. `HashAggOpen` jumps to that hash scan, emitted after the
+    // sorted plan's scan, when its table opens; otherwise it falls through to
+    // the sorted plan below, unchanged. A table that stops (too many groups, or
+    // its memory) leaves the hash scan with one jump to the sorted plan's
+    // Rewind, so the sorted plan pays nothing per row for the fallback.
+    // Aggregates step during the scan instead of after the sort, so only those
+    // whose step cannot fail or reach outside its state qualify, which
+    // `HashAggOpen` checks again on the functions the program runs. No HAVING,
+    // bare column, FILTER, DESC order or collated key; and no min()/max()
+    // beside a key whose spellings can differ (bd-36aed's tracking is the
+    // sorted plan's).
+    let hash_groups = !streams_groups
+        && input_index.is_none()
+        && having.is_none()
+        && num_nongrouped == 0
+        && !agg_columns.is_empty()
+        && agg_columns.iter().all(admits_hash_grouping)
+        && !key_spelling_tracked
+        && !effective_order_by
+            .iter()
+            .any(|term| matches!(term.direction, Some(SortDirection::Desc)))
+        && group_by_keys.iter().all(|key| {
+            match key {
+                GroupByKey::Column(column) => table.columns[*column].collation.as_deref(),
+                GroupByKey::Expression(expr) => extract_collation(expr),
+            }
+            .is_none_or(|name| name.eq_ignore_ascii_case("BINARY"))
+        });
+    // The hash scan's registers: the row values (the sorted plan reads the
+    // same ones), the accumulators and the keys of the group being output.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let hash_registers = hash_groups.then(|| {
+        (
+            b.alloc_regs(total_sorter_cols as i32),
+            b.alloc_regs(num_aggs as i32),
+            b.alloc_regs(num_group_keys as i32),
+        )
+    });
+    let hash_scan = b.emit_label();
+    if let Some((row_base, hash_accum_base, _)) = hash_registers {
+        let aggregates = agg_columns
+            .iter()
+            .zip(&agg_sorter_col)
+            .map(|(agg, slot)| {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                let arg_reg = match slot {
+                    Some(slot) if agg.num_args > 0 => row_base + *slot as i32,
+                    _ => 0,
+                };
+                let collation = agg
+                    .collation
+                    .as_ref()
+                    .map_or_else(String::new, |name| format!("/{name}"));
+                format!(
+                    "{}/{}/{arg_reg}/{}{collation}",
+                    agg.name,
+                    agg.num_args,
+                    u8::from(agg.distinct)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        b.emit_jump_to_label(
+            Opcode::HashAggOpen,
+            sorter_cursor,
+            hash_accum_base,
+            hash_scan,
+            P4::Str(aggregates),
+            u16::try_from(num_group_keys)
+                .map_err(|_| CodegenError::Unsupported("too many GROUP BY keys".to_owned()))?,
+        );
+    }
+
     // === Pass 1: Feed qualifying rows into the sorter, or to the groups ===
     let scan_start = b.current_addr();
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -33770,9 +33868,11 @@ fn codegen_select_group_by_aggregate(
 
     // Read group-key values + agg-arg columns into consecutive registers.
     // For column-based keys, use Opcode::Column; for expression-based keys,
-    // evaluate the expression via emit_expr.
+    // evaluate the expression via emit_expr. A hash-grouped program's hash
+    // scan emits the same reads into the same registers.
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    let sorter_base = b.alloc_regs(total_sorter_cols as i32);
+    let sorter_base =
+        hash_registers.map_or_else(|| b.alloc_regs(total_sorter_cols as i32), |regs| regs.0);
     let scan_ctx = ScanCtx {
         cursor,
         table,
@@ -33781,7 +33881,7 @@ fn codegen_select_group_by_aggregate(
         register_base: None,
         secondaries: &[],
     };
-    {
+    let emit_row_values = |b: &mut ProgramBuilder, sorter_base: i32| {
         let mut reg = sorter_base;
         for key in &group_by_keys {
             match key {
@@ -33875,7 +33975,8 @@ fn codegen_select_group_by_aggregate(
                 reg += 1;
             }
         }
-    }
+    };
+    emit_row_values(b, sorter_base);
 
     if streams_groups {
         // The row's values in `sorter_base` go straight to its group.
@@ -34083,6 +34184,110 @@ fn codegen_select_group_by_aggregate(
     // hands the statement to the in-memory evaluator (lever GR v2 measured
     // that: +3,642M instructions on GROUP BY id).
     b.resolve_label(scan_done);
+
+    // === The hash scan (bd-w4pr1.13.8, lever H1) ===
+    //
+    // It sits after the sorted plan's scan, which steps over it, and before
+    // the table cursor's Close, as a read of a closed cursor would need the
+    // MemDatabase. Its row reads the WHERE and the row values exactly as pass
+    // 1 does, into the same registers with the same parameter numbers, and
+    // `HashAggStep` steps the row's group; a stop jumps to the sorted plan's
+    // Rewind, which reads the table again. The groups then come out in the
+    // sorter's key order through the output each group of pass 2 gets.
+    if let Some((row_base, hash_accum_base, hash_key_base)) = hash_registers {
+        #[allow(clippy::cast_possible_truncation)]
+        let key_count = num_group_keys as u16;
+        let after_hash_scan = b.emit_label();
+        b.emit_jump_to_label(Opcode::Goto, 0, 0, after_hash_scan, P4::None, 0);
+        b.resolve_label(hash_scan);
+        let after_placeholder = b.current_anon_placeholder();
+        b.set_next_anon_placeholder(where_placeholder_base);
+        let hash_scan_done = b.emit_label();
+        b.emit_jump_to_label(Opcode::Rewind, cursor, 0, hash_scan_done, P4::None, 0);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let hash_row = b.current_addr() as i32;
+        let hash_skip_row = b.emit_label();
+        if let Some(where_expr) = where_clause {
+            emit_where_filter(
+                b,
+                where_expr,
+                cursor,
+                table,
+                table_alias,
+                schema,
+                hash_skip_row,
+            );
+        }
+        emit_row_values(b, row_base);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        b.emit_op(
+            Opcode::HashAggStep,
+            sorter_cursor,
+            scan_start as i32,
+            row_base,
+            P4::None,
+            key_count,
+        );
+        b.resolve_label(hash_skip_row);
+        b.emit_op(Opcode::Next, cursor, hash_row, 0, P4::None, 0);
+        b.resolve_label(hash_scan_done);
+        b.set_next_anon_placeholder(after_placeholder);
+
+        b.emit_jump_to_label(
+            Opcode::HashAggSort,
+            sorter_cursor,
+            hash_key_base,
+            done_label,
+            P4::None,
+            key_count,
+        );
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let hash_group = b.current_addr() as i32;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        for (i, agg) in agg_columns.iter().enumerate() {
+            b.emit_op(
+                Opcode::AggFinal,
+                hash_accum_base + i as i32,
+                agg.num_args,
+                0,
+                P4::FuncName(agg.name.clone()),
+                0,
+            );
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        for (i, out_col) in output_cols.iter().take(out_col_count as usize).enumerate() {
+            let source = match out_col {
+                GroupByOutputCol::GroupKey { sorter_col, .. } => hash_key_base + *sorter_col as i32,
+                GroupByOutputCol::Aggregate { agg_index } => hash_accum_base + *agg_index as i32,
+                GroupByOutputCol::NonGroupedColumn { .. } => {
+                    return Err(CodegenError::Unsupported(
+                        "internal: a hash-grouped output has no bare column".to_owned(),
+                    ));
+                }
+            };
+            b.emit_op(Opcode::Copy, source, out_regs + i as i32, 0, P4::None, 0);
+        }
+        let hash_skip_group = b.emit_label();
+        if let Some(off_r) = offset_reg {
+            b.emit_jump_to_label(Opcode::IfPos, off_r, 1, hash_skip_group, P4::None, 0);
+        }
+        b.emit_op(Opcode::ResultRow, out_regs, out_col_count, 0, P4::None, 0);
+        if let Some(lim_r) = limit_reg {
+            b.emit_jump_to_label(Opcode::DecrJumpZero, lim_r, 0, done_label, P4::None, 0);
+        }
+        b.resolve_label(hash_skip_group);
+        b.emit_op(
+            Opcode::HashAggNext,
+            sorter_cursor,
+            hash_group,
+            hash_key_base,
+            P4::None,
+            key_count,
+        );
+        b.emit_jump_to_label(Opcode::Goto, 0, 0, done_label, P4::None, 0);
+        b.resolve_label(after_hash_scan);
+    }
+
     if covering_index.is_none() && (indexed_input || !streams_groups) {
         b.emit_op(Opcode::Close, cursor, 0, 0, P4::None, 0);
     }
@@ -34497,7 +34702,8 @@ fn codegen_select_group_by_aggregate(
     b.resolve_label(final_skip);
 
     // Done: Close sorter + Halt. A LIMIT that ends a streamed walk leaves its
-    // cursors to Halt.
+    // cursors to Halt. Closing the sorter's cursor also drops a hash-group
+    // table, which takes the sorter's number.
     b.resolve_label(done_label);
     if !streams_groups {
         b.emit_op(Opcode::Close, sorter_cursor, 0, 0, P4::None, 0);
@@ -57973,6 +58179,337 @@ mod tests {
             .into_iter()
             .map(|row| row.into_vec())
             .collect()
+    }
+
+    /// `g(id INTEGER PRIMARY KEY, k, v)` for the hash-grouping tests
+    /// (bd-w4pr1.13.8, lever H1).
+    fn hash_group_schema() -> Vec<TableSchema> {
+        vec![TableSchema {
+            name: "g".to_owned(),
+            root_page: 2,
+            columns: vec![
+                ColumnInfo::basic("id", 'D', true),
+                ColumnInfo::basic("k", 'A', false),
+                ColumnInfo::basic("v", 'A', false),
+            ],
+            indexes: vec![],
+            strict: false,
+            without_rowid: false,
+            without_rowid_pk_conflict: None,
+            without_rowid_pk_terms: Vec::new(),
+            primary_key_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
+            check_constraints: Vec::new(),
+        }]
+    }
+
+    /// The key of row `id` of `g`: every class, 3 also spelled 3.0 and 0 also
+    /// spelled -0.0 within one group, and NULL.
+    fn hash_group_key(id: i64) -> SqliteValue {
+        match id % 11 {
+            0 => SqliteValue::Null,
+            1 => SqliteValue::Float(3.0),
+            2 => SqliteValue::Text(format!("t{}", id % 4).into()),
+            3 => SqliteValue::Blob(Arc::from(vec![u8::try_from(id % 3).unwrap_or(0)])),
+            4 if id % 2 == 0 => SqliteValue::Float(-0.0),
+            4 => SqliteValue::Integer(0),
+            5 => SqliteValue::Float(2.5),
+            _ => SqliteValue::Integer(id % 7),
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn seed_hash_group_db() -> MemDatabase {
+        let mut db = MemDatabase::new();
+        db.create_table_at(2, 3);
+        let table = db.get_table_mut(2).expect("group table should exist");
+        for id in 1..=900_i64 {
+            let v = match id % 5 {
+                0 => SqliteValue::Null,
+                1 => SqliteValue::Float(id as f64 * 0.25),
+                2 => SqliteValue::Text(id.to_string().into()),
+                _ => SqliteValue::Integer(id),
+            };
+            table.insert_row(id, vec![SqliteValue::Integer(id), hash_group_key(id), v]);
+        }
+        db
+    }
+
+    /// Rows with each value's storage class spelled out: `SqliteValue`'s
+    /// equality finds 3 = 3.0 and 0 = -0.0, which a spelling check must not.
+    fn spelled_rows(rows: &[Vec<SqliteValue>]) -> Vec<String> {
+        rows.iter().map(|row| format!("{row:?}")).collect()
+    }
+
+    /// Run `stmt` over `db` with this thread's hash-group tables limited to
+    /// `memory` estimated bytes and checking first at `first_check` rows
+    /// (`None`: the defaults); the rows, spelled, and the rows tables stepped
+    /// and the tables that stopped.
+    fn run_hash_grouped(
+        stmt: &SelectStatement,
+        schema: &[TableSchema],
+        db: MemDatabase,
+        memory: Option<usize>,
+        first_check: Option<usize>,
+    ) -> (Vec<String>, (u64, u64)) {
+        use crate::engine::hash_group_test_hooks;
+        hash_group_test_hooks::set_memory_limit(memory);
+        hash_group_test_hooks::set_first_check(first_check);
+        hash_group_test_hooks::take_counts();
+        let rows = execute_codegen_select_with_storage_cursor(stmt, schema, db);
+        hash_group_test_hooks::set_memory_limit(None);
+        hash_group_test_hooks::set_first_check(None);
+        (spelled_rows(&rows), hash_group_test_hooks::take_counts())
+    }
+
+    /// bd-w4pr1.13.8 lever H1: a GROUP BY over a table scan aggregates through
+    /// a hash-group table. The same statement with the table stopped at its
+    /// first row (memory 0) and after some groups (it drops them, and the
+    /// sorted plan reads the table again) gives the same rows, spelling
+    /// included: a group whose key is 3 and 3.0, or 0 and -0.0, prints its
+    /// first row's spelling (bd-36aed). A table that never stops never runs
+    /// the sorted plan. (A min() or max() beside this untyped key keeps the
+    /// sorted plan, which tracks the row it picks: bd-36aed.)
+    #[test]
+    #[allow(clippy::float_cmp, clippy::cast_precision_loss)]
+    fn test_hash_grouped_aggregate_matches_the_sorted_plan_at_every_memory_limit() {
+        let schema = hash_group_schema();
+        let queries = [
+            "SELECT k, count(*), sum(v), total(v), avg(v), count(v) FROM g GROUP BY k",
+            "SELECT k, count(DISTINCT v), sum(DISTINCT id), count(id) FROM g GROUP BY k \
+             ORDER BY k",
+            "SELECT id % 3, k, count(*), sum(id) FROM g GROUP BY id % 3, k LIMIT 7 OFFSET 3",
+            "SELECT k, sum(id), count(*) FROM g WHERE id > 450 GROUP BY k",
+            "SELECT id % 50, count(*), sum(v) FROM g GROUP BY id % 50",
+            "SELECT k, count(*) FROM g WHERE id < 0 GROUP BY k",
+        ];
+        for sql in queries {
+            let stmt = select_sql(sql);
+            let mut builder = ProgramBuilder::new();
+            codegen_select(&mut builder, &stmt, &schema, &CodegenContext::default())
+                .expect("GROUP BY should codegen");
+            let program = builder.finish().expect("program should build");
+            assert!(
+                opcode_sequence(&program).contains(&Opcode::HashAggStep),
+                "{sql}: the statement must hash-group for this test to mean anything"
+            );
+            let empty = sql.contains("id < 0");
+            let (hashed, (stepped, stopped)) =
+                run_hash_grouped(&stmt, &schema, seed_hash_group_db(), None, None);
+            assert!(
+                (stepped > 0 || empty) && stopped == 0,
+                "{sql}: the table steps every row ({stepped} stepped, {stopped} stopped)"
+            );
+            let (sorted, counts) =
+                run_hash_grouped(&stmt, &schema, seed_hash_group_db(), Some(0), None);
+            assert_eq!(
+                counts,
+                (0, u64::from(!empty)),
+                "{sql}: a table with no memory stops at its first row"
+            );
+            let (dropped, (stepped_before, stopped)) =
+                run_hash_grouped(&stmt, &schema, seed_hash_group_db(), Some(1024), None);
+            assert!(
+                empty || (stepped_before < stepped && stopped == 1),
+                "{sql}: a table past its memory part way drops its groups \
+                 ({stepped_before} of {stepped} rows stepped, {stopped} stopped)"
+            );
+            assert_eq!(hashed, sorted, "{sql}: hash-grouped against sorted");
+            assert_eq!(dropped, sorted, "{sql}: stopped part way against sorted");
+        }
+
+        // The rows themselves: 900 rows in 16 groups, the groups of 3 and 0
+        // spelled as their first rows spell them (3.0 at id 1, -0.0 at id 4).
+        let rows = execute_codegen_select_with_storage_cursor(
+            &select_sql("SELECT k, count(*) FROM g GROUP BY k"),
+            &schema,
+            seed_hash_group_db(),
+        );
+        let total: i64 = rows
+            .iter()
+            .map(|row| match row[1] {
+                SqliteValue::Integer(count) => count,
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(total, 900);
+        let first = |target: f64| {
+            (1..=900_i64)
+                .map(hash_group_key)
+                .find(|key| match key {
+                    SqliteValue::Integer(n) => *n as f64 == target,
+                    SqliteValue::Float(f) => *f == target,
+                    _ => false,
+                })
+                .expect("the key occurs")
+        };
+        let spelled = spelled_rows(&rows);
+        for target in [3.0, 0.0] {
+            let key = format!("{:?}", first(target));
+            assert!(
+                spelled
+                    .iter()
+                    .any(|row| row.starts_with(&format!("[{key},"))),
+                "the group of {target} prints {key}: {spelled:?}"
+            );
+        }
+        // NULL, 0 / -0.0, 1, 2, 2.5, 3 / 3.0, 4, 5, 6, four TEXT keys, three
+        // BLOB keys, in the sorter's order: NULL first, numbers, TEXT, BLOB.
+        assert_eq!(rows.len(), 1 + 8 + 4 + 3, "{spelled:?}");
+        assert!(spelled[0].starts_with("[Null,"), "{spelled:?}");
+    }
+
+    /// A table whose groups average fewer than two rows at its first check
+    /// (4,096 rows) stops there, and the sorted plan reads the table again; a
+    /// table whose groups repeat steps every row. Both give the sorted plan's
+    /// rows. So does a table whose groups repeat at the first check and stop
+    /// repeating by a later one, and one stopped by its memory after its first
+    /// check.
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn test_hash_grouping_stops_where_its_groups_stop_repeating() {
+        let seed = |key: &dyn Fn(i64) -> SqliteValue| {
+            let mut db = MemDatabase::new();
+            db.create_table_at(2, 3);
+            let table = db.get_table_mut(2).expect("group table should exist");
+            for id in 1..=6_000_i64 {
+                let v = if id % 7 == 0 {
+                    SqliteValue::Null
+                } else {
+                    SqliteValue::Float(id as f64 * 0.1)
+                };
+                table.insert_row(id, vec![SqliteValue::Integer(id), key(id), v]);
+            }
+            db
+        };
+        let schema = hash_group_schema();
+        let sql = "SELECT k, count(*), sum(v), avg(v), count(DISTINCT v), total(id) \
+                   FROM g GROUP BY k";
+        let stmt = select_sql(sql);
+        // 4,500 keys over 6,000 rows: at 4,096 rows every row began a group.
+        let unique = |id: i64| SqliteValue::Integer(id % 4_500);
+        let (hashed, counts) = run_hash_grouped(&stmt, &schema, seed(&unique), None, None);
+        assert_eq!(counts, (4_096, 1), "the table stops at its first check");
+        let (sorted, counts) = run_hash_grouped(&stmt, &schema, seed(&unique), Some(0), None);
+        assert_eq!(counts, (0, 1));
+        assert_eq!(hashed, sorted);
+        assert_eq!(hashed.len(), 4_500);
+        // 30 keys spelled INTEGER and REAL: the groups repeat; every row steps.
+        let repeating = |id: i64| {
+            if id % 2 == 0 {
+                SqliteValue::Integer(id % 30)
+            } else {
+                SqliteValue::Float((id % 30) as f64)
+            }
+        };
+        let (hashed, counts) = run_hash_grouped(&stmt, &schema, seed(&repeating), None, None);
+        assert_eq!(
+            counts,
+            (6_000, 0),
+            "a table whose groups repeat keeps hashing"
+        );
+        let (sorted, _) = run_hash_grouped(&stmt, &schema, seed(&repeating), Some(0), None);
+        assert_eq!(hashed, sorted);
+        // A new group every ten rows, spelled INTEGER and REAL, under a memory
+        // budget some groups in, after a first check at 64 rows.
+        let tens = |id: i64| {
+            if id % 2 == 0 {
+                SqliteValue::Integer(id / 10)
+            } else {
+                SqliteValue::Float((id / 10) as f64)
+            }
+        };
+        let (sorted, _) = run_hash_grouped(&stmt, &schema, seed(&tens), Some(0), None);
+        let (stopped_late, (stepped, stopped)) =
+            run_hash_grouped(&stmt, &schema, seed(&tens), Some(30 * 400), Some(64));
+        assert!(
+            stepped > 64 && stepped < 6_000 && stopped == 1,
+            "the table stops on its memory after its first check ({stepped} stepped)"
+        );
+        assert_eq!(stopped_late, sorted);
+        // Ten keys for the first 2,000 rows, then a new key every row: the
+        // check at 4,096 rows finds 2,106 groups and stops the table.
+        let drifting = |id: i64| SqliteValue::Integer(if id <= 2_000 { id % 10 } else { id });
+        let (hashed, counts) = run_hash_grouped(&stmt, &schema, seed(&drifting), None, None);
+        assert_eq!(
+            counts,
+            (4_096, 1),
+            "the table stops where its keys stop repeating"
+        );
+        let (sorted, _) = run_hash_grouped(&stmt, &schema, seed(&drifting), Some(0), None);
+        assert_eq!(hashed, sorted);
+    }
+
+    /// An application aggregate under a built-in's name may fail or have
+    /// effects when it steps, so its GROUP BY keeps the sorted plan; so does a
+    /// statement that calls a function that is not deterministic, which a
+    /// second scan would call again.
+    #[test]
+    fn test_hash_grouping_declines_an_application_sum_and_random() {
+        use crate::engine::hash_group_test_hooks;
+        struct ApplicationSum;
+        impl fsqlite_func::AggregateFunction for ApplicationSum {
+            type State = i64;
+            fn initial_state(&self) -> i64 {
+                0
+            }
+            fn step(&self, state: &mut i64, _args: &[SqliteValue]) -> fsqlite_error::Result<()> {
+                *state += 100;
+                Ok(())
+            }
+            fn finalize(&self, state: i64) -> fsqlite_error::Result<SqliteValue> {
+                Ok(SqliteValue::Integer(state))
+            }
+            fn num_args(&self) -> i32 {
+                1
+            }
+            fn name(&self) -> &str {
+                "sum"
+            }
+        }
+        let mut registry = FunctionRegistry::new();
+        register_builtins(&mut registry);
+        registry.register_aggregate(ApplicationSum);
+        hash_group_test_hooks::take_counts();
+        let rows = execute_codegen_select_with_registry(
+            &select_sql("SELECT id % 2, sum(v), count(*) FROM g GROUP BY id % 2"),
+            &hash_group_schema(),
+            seed_hash_group_db(),
+            registry,
+        );
+        assert_eq!(hash_group_test_hooks::take_counts(), (0, 0));
+        assert_eq!(
+            spelled_rows(&rows),
+            spelled_rows(&[
+                vec![
+                    SqliteValue::Integer(0),
+                    SqliteValue::Integer(45_000),
+                    SqliteValue::Integer(450),
+                ],
+                vec![
+                    SqliteValue::Integer(1),
+                    SqliteValue::Integer(45_000),
+                    SqliteValue::Integer(450),
+                ],
+            ])
+        );
+
+        let schema = hash_group_schema();
+        let random = select_sql(
+            "SELECT id % 5, count(*), sum(id) FROM g WHERE random() IS NOT NULL GROUP BY id % 5",
+        );
+        let (declined, counts) =
+            run_hash_grouped(&random, &schema, seed_hash_group_db(), None, None);
+        assert_eq!(counts, (0, 0), "random() keeps the sorted plan");
+        let (hashed, counts) = run_hash_grouped(
+            &select_sql("SELECT id % 5, count(*), sum(id) FROM g GROUP BY id % 5"),
+            &schema,
+            seed_hash_group_db(),
+            None,
+            None,
+        );
+        assert_eq!(counts, (900, 0));
+        assert_eq!(declined, hashed);
     }
 
     fn test_schema_with_nocase_text_column() -> Vec<TableSchema> {

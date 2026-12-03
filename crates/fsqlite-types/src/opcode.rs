@@ -638,14 +638,48 @@ pub enum Opcode {
     /// the work is per leaf rather than per entry (bd-2fb53). The cursor is
     /// left on the first entry not counted.
     IdxCountBefore = 201,
+
+    // === Hash aggregation (bd-w4pr1.13.8, lever H1) ===
+    //
+    // A GROUP BY over a table scan aggregates each row into its group through
+    // a hash table and sorts the groups, not the rows. The program holds two
+    // scans of the table: the sorted plan's, and the hash scan, which leaves
+    // for the sorted plan's with one jump when its table stops.
+    /// Open hash-group table P1 and jump to P2, the hash scan; fall through
+    /// to the sorted plan when the table cannot aggregate the statement: an
+    /// aggregate whose step is not pure, or a function in the program that is
+    /// not a deterministic built-in, which a second scan would call again.
+    ///
+    /// P3 = the first of the accumulator registers the output's `AggFinal`s
+    /// name, P5 = the number of key registers, P4 = `Str` of the aggregates in
+    /// accumulator order, comma-separated, each
+    /// `NAME/ARGC/ARGUMENT_REGISTER/DISTINCT[/COLLATION]`.
+    HashAggOpen = 202,
+
+    /// Step the aggregates of table P1's group of the key registers P3..
+    /// (P5 of them) on this row's argument registers, creating the group
+    /// when new. When the table stops (its memory, or groups averaging under
+    /// two rows at a check) it drops its groups and jumps to P2, the sorted
+    /// plan's scan, which reads the table again from its first row.
+    HashAggStep = 203,
+
+    /// Order the groups of table P1 as the sorter orders their keys and make
+    /// the first current: its keys in registers P3.. (P5 of them), its
+    /// accumulators in the slots of the accumulator registers. Jump to P2
+    /// when the table holds no group.
+    HashAggSort = 204,
+
+    /// Make the next group of table P1 current as `HashAggSort` does and jump
+    /// to P2; fall through after the last group.
+    HashAggNext = 205,
 }
 
 impl Opcode {
     /// Exclusive upper bound on valid opcode discriminants.
     ///
-    /// Discriminants run `1..=201` (there is no zero opcode), so valid bytes
+    /// Discriminants run `1..=205` (there is no zero opcode), so valid bytes
     /// are exactly `1..COUNT` and the number of opcodes defined is `COUNT - 1`.
-    pub const COUNT: usize = 202;
+    pub const COUNT: usize = 206;
 
     /// Get the opcode name as a static string slice.
     #[allow(clippy::too_many_lines)]
@@ -852,6 +886,10 @@ impl Opcode {
             Self::IfConflictSkip => "IfConflictSkip",
             Self::IdxBulkLoad => "IdxBulkLoad",
             Self::IdxCountBefore => "IdxCountBefore",
+            Self::HashAggOpen => "HashAggOpen",
+            Self::HashAggStep => "HashAggStep",
+            Self::HashAggSort => "HashAggSort",
+            Self::HashAggNext => "HashAggNext",
         }
     }
 
@@ -1068,6 +1106,10 @@ impl Opcode {
             199 => Some(Self::IfConflictSkip),
             200 => Some(Self::IdxBulkLoad),
             201 => Some(Self::IdxCountBefore),
+            202 => Some(Self::HashAggOpen),
+            203 => Some(Self::HashAggStep),
+            204 => Some(Self::HashAggSort),
+            205 => Some(Self::HashAggNext),
             _ => None,
         }
     }
@@ -1134,6 +1176,10 @@ impl Opcode {
                 | Self::Init
                 | Self::IfConflictSkip
                 | Self::IdxBulkLoad
+                | Self::HashAggOpen
+                | Self::HashAggStep
+                | Self::HashAggSort
+                | Self::HashAggNext
         )
     }
 }
@@ -1678,8 +1724,8 @@ mod tests {
     fn opcode_count() {
         // COUNT is the exclusive upper bound on discriminants (1..COUNT), so the
         // number of opcodes actually defined is COUNT - 1.
-        assert_eq!(Opcode::COUNT, 202);
-        assert_eq!(Opcode::COUNT - 1, 201);
+        assert_eq!(Opcode::COUNT, 206);
+        assert_eq!(Opcode::COUNT - 1, 205);
     }
 
     #[test]
@@ -1707,7 +1753,9 @@ mod tests {
         assert_eq!(Opcode::from_byte(199), Some(Opcode::IfConflictSkip));
         assert_eq!(Opcode::from_byte(200), Some(Opcode::IdxBulkLoad));
         assert_eq!(Opcode::from_byte(201), Some(Opcode::IdxCountBefore));
-        assert_eq!(Opcode::from_byte(202), None);
+        assert_eq!(Opcode::from_byte(202), Some(Opcode::HashAggOpen));
+        assert_eq!(Opcode::from_byte(205), Some(Opcode::HashAggNext));
+        assert_eq!(Opcode::from_byte(206), None);
         assert_eq!(Opcode::from_byte(255), None);
     }
 
@@ -1753,6 +1801,11 @@ mod tests {
         assert!(Opcode::Next.is_jump());
         assert!(Opcode::Rewind.is_jump());
         assert!(Opcode::Init.is_jump());
+        // Each names in P2 the sorted plan's scan or its own loop's top.
+        assert!(Opcode::HashAggOpen.is_jump());
+        assert!(Opcode::HashAggStep.is_jump());
+        assert!(Opcode::HashAggSort.is_jump());
+        assert!(Opcode::HashAggNext.is_jump());
 
         assert!(!Opcode::Integer.is_jump());
         assert!(!Opcode::Add.is_jump());

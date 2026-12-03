@@ -931,11 +931,21 @@ fn grouping_on_the_rowid_alias_streams_in_rowid_order_without_a_sorter() {
                 .filter(|entry| entry.opcode == "SorterInsert")
                 .map(|entry| entry.total)
                 .sum();
-            if streams && sorter_inserts != 0 {
-                failures.push(format!("{sql}: must stream, {sorter_inserts} SorterInsert"));
+            let hash_agg_steps: u64 = metrics
+                .opcode_execution_totals
+                .iter()
+                .filter(|entry| entry.opcode == "HashAggStep")
+                .map(|entry| entry.total)
+                .sum();
+            if streams && (sorter_inserts != 0 || hash_agg_steps != 0) {
+                failures.push(format!(
+                    "{sql}: must stream, {sorter_inserts} SorterInsert, {hash_agg_steps} HashAggStep"
+                ));
             }
-            if !streams && sorter_inserts == 0 {
-                failures.push(format!("{sql}: must keep its sorter, 0 SorterInsert"));
+            if !streams && sorter_inserts == 0 && hash_agg_steps == 0 {
+                failures.push(format!(
+                    "{sql}: must keep its sorter or hash-group table, 0 SorterInsert, 0 HashAggStep"
+                ));
             }
         }
         f.close().await.unwrap();

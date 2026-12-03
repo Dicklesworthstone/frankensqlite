@@ -152,6 +152,10 @@ impl AggregateFunction for AvgFunc {
         Ok(())
     }
 
+    fn step_is_pure(&self) -> bool {
+        true
+    }
+
     fn finalize(&self, state: Self::State) -> Result<SqliteValue> {
         if state.count == 0 {
             Ok(SqliteValue::Null)
@@ -192,6 +196,10 @@ impl AggregateFunction for CountStarFunc {
         Some(TypedAggregateStep::CountStar)
     }
 
+    fn step_is_pure(&self) -> bool {
+        true
+    }
+
     fn finalize(&self, state: Self::State) -> Result<SqliteValue> {
         Ok(SqliteValue::Integer(state))
     }
@@ -224,6 +232,10 @@ impl AggregateFunction for CountFunc {
 
     fn typed_step(&self) -> Option<TypedAggregateStep> {
         Some(TypedAggregateStep::Count)
+    }
+
+    fn step_is_pure(&self) -> bool {
+        true
     }
 
     fn finalize(&self, state: Self::State) -> Result<SqliteValue> {
@@ -347,6 +359,10 @@ impl AggregateFunction for AggMaxFunc {
         Ok(())
     }
 
+    fn step_is_pure(&self) -> bool {
+        true
+    }
+
     fn finalize(&self, state: Self::State) -> Result<SqliteValue> {
         Ok(state.unwrap_or(SqliteValue::Null))
     }
@@ -391,6 +407,10 @@ impl AggregateFunction for AggMinFunc {
             }
         }
         Ok(())
+    }
+
+    fn step_is_pure(&self) -> bool {
+        true
     }
 
     fn finalize(&self, state: Self::State) -> Result<SqliteValue> {
@@ -551,6 +571,12 @@ impl AggregateFunction for SumFunc {
         Some(TypedAggregateStep::Sum)
     }
 
+    /// The step only accumulates; an all-integer overflow is reported by
+    /// `finalize`.
+    fn step_is_pure(&self) -> bool {
+        true
+    }
+
     fn finalize(&self, state: Self::State) -> Result<SqliteValue> {
         state.sum_result()
     }
@@ -588,6 +614,10 @@ impl AggregateFunction for TotalFunc {
     fn step(&self, state: &mut Self::State, args: &[SqliteValue]) -> Result<()> {
         state.sum.add_value(&args[0]);
         Ok(())
+    }
+
+    fn step_is_pure(&self) -> bool {
+        true
     }
 
     fn finalize(&self, state: Self::State) -> Result<SqliteValue> {
@@ -1240,6 +1270,64 @@ mod tests {
         assert_eq!(count.downcast_ref::<i64>(), Some(&5));
         assert!(TypedAggregateStep::Count.step(&mut *count, &[int(0)]));
         assert_eq!(count.downcast_ref::<i64>(), Some(&6));
+    }
+
+    /// bd-w4pr1.13.8: a hash-grouped GROUP BY steps during the scan, so only
+    /// the built-ins whose step can neither fail nor reach outside its state
+    /// may report a pure step; everything else, a registered `sum` included,
+    /// keeps the sorted plan.
+    #[test]
+    fn test_only_the_built_in_infallible_aggregates_report_a_pure_step() {
+        struct ApplicationSum;
+        impl AggregateFunction for ApplicationSum {
+            type State = i64;
+            fn initial_state(&self) -> i64 {
+                0
+            }
+            fn step(&self, _state: &mut i64, _args: &[SqliteValue]) -> Result<()> {
+                Err(FrankenError::IntegerOverflow)
+            }
+            fn finalize(&self, state: i64) -> Result<SqliteValue> {
+                Ok(SqliteValue::Integer(state))
+            }
+            fn num_args(&self) -> i32 {
+                1
+            }
+            fn name(&self) -> &str {
+                "sum"
+            }
+        }
+
+        let mut registry = FunctionRegistry::new();
+        register_aggregate_builtins(&mut registry);
+        for (name, args) in [
+            ("count", 0),
+            ("count", 1),
+            ("sum", 1),
+            ("total", 1),
+            ("avg", 1),
+            ("min", 1),
+            ("max", 1),
+        ] {
+            let func = registry
+                .find_aggregate(name, args)
+                .unwrap_or_else(|| panic!("built-in {name}/{args}"));
+            assert!(func.step_is_pure(), "{name}/{args} steps purely");
+        }
+        for (name, args) in [
+            ("group_concat", 1),
+            ("group_concat", 2),
+            ("string_agg", 2),
+            ("median", 1),
+        ] {
+            let func = registry
+                .find_aggregate(name, args)
+                .unwrap_or_else(|| panic!("built-in {name}/{args}"));
+            assert!(!func.step_is_pure(), "{name}/{args} keeps the sorted plan");
+        }
+        assert!(!ApplicationSum.step_is_pure());
+        assert!(!crate::AggregateAdapter::new(ApplicationSum).step_is_pure());
+        assert!(crate::AggregateAdapter::new(SumFunc).step_is_pure());
     }
 
     // ── avg ───────────────────────────────────────────────────────────

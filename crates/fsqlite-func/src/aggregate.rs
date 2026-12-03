@@ -82,6 +82,19 @@ pub trait AggregateFunction: Send + Sync {
         None
     }
 
+    /// Whether [`step`](Self::step) never fails and changes nothing outside
+    /// its state, so that a caller may run it earlier, later or not at all
+    /// relative to other work of the statement without anyone seeing a
+    /// difference beyond the final result. A GROUP BY that aggregates through
+    /// a hash table steps during the scan instead of after the sort, and
+    /// takes that plan only when every aggregate reports this. Only the
+    /// built-in `count(*)`, `count(X)`, `sum`, `total`, `avg`, `min` and `max`
+    /// do; any other implementation, one registered under a built-in's name
+    /// included, keeps the default `false`.
+    fn step_is_pure(&self) -> bool {
+        false
+    }
+
     /// Whether the engine may use the built-in MIN/MAX accumulator operations.
     ///
     /// Opting in requires the built-in comparison semantics and an accumulator
@@ -183,6 +196,10 @@ where
 
     fn typed_step(&self) -> Option<TypedAggregateStep> {
         self.inner.typed_step()
+    }
+
+    fn step_is_pure(&self) -> bool {
+        self.inner.step_is_pure()
     }
 
     fn is_builtin_min_max(&self) -> bool {

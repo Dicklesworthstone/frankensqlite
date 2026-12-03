@@ -778,3 +778,171 @@ fn sorter_runs_match_sqlite_on_a_strict_file_database() {
         );
     });
 }
+
+/// bd-w4pr1.13.8 lever H1: a GROUP BY over a table scan aggregates each row
+/// into its group through a hash table and sorts the groups. 30,000 rows of
+/// `h`, by the case each column drives:
+/// - `k` (23 groups, scattered over the table), `id % 10000` (10,000 groups:
+///   the table stops at its first check and the sorted plan reads the table
+///   again), `d` (ten keys for 3,000 rows, then a new key every row: a later
+///   check stops it), expression keys and two-column keys; no ORDER BY, so the
+///   output order is the sorter's, which a hash table's order would break;
+/// - `t` TEXT, `b` BLOB, `r` REAL with NULLs and 0.0, `x` mixing NULL,
+///   INTEGER 0-3, TEXT '1' (a group apart from 1), REAL 2.5, a BLOB and TEXT;
+///   `m` spells its keys 3 and 3.0, and 0 and -0.0, in one group each, whose
+///   first row is a REAL: the group prints that spelling (bd-36aed);
+/// - `r` summed and averaged in insertion order (a REAL sum depends on it);
+/// - `big` overflows an INTEGER sum in group 5 only: the whole statement fails
+///   as stock's does, and a LIMIT that stops before group 5 returns its rows
+///   without the error (a table that finalized every group at once, or failed
+///   while stepping, would not);
+/// - DISTINCT, LIMIT / OFFSET, a WHERE, an empty input, min / max of NOCASE and
+///   RTRIM columns.
+///
+/// On the strict file database every statement of the first list runs the
+/// program, and the first is checked to hash-group. The second list holds the
+/// shapes that keep the sorted plan or another route (NOCASE and RTRIM keys,
+/// FILTER, HAVING, group_concat, derived tables, a DESC order, random() in the
+/// WHERE), compared with strict off.
+const HASH_GROUP_SETUP: &str = "
+    CREATE TABLE h(id INTEGER PRIMARY KEY, k INTEGER, r REAL, t TEXT, b BLOB, x, big INTEGER,
+                   s TEXT COLLATE NOCASE, rt TEXT COLLATE RTRIM, m, d INTEGER);
+    WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < 30000)
+    INSERT INTO h SELECT i,
+      (i * 7919) % 23,
+      CASE WHEN i % 17 = 0 THEN NULL ELSE (i % 13) * 0.5 END,
+      'w' || (i % 29),
+      CAST('b' || (i % 5) AS BLOB),
+      CASE i % 6 WHEN 0 THEN NULL WHEN 1 THEN i % 4 WHEN 2 THEN '1' WHEN 3 THEN 2.5
+                 WHEN 4 THEN CAST('z' AS BLOB) ELSE 'x' || (i % 3) END,
+      CASE WHEN (i * 7919) % 23 = 5 THEN 4611686018427387904 ELSE i END,
+      CASE i % 3 WHEN 0 THEN 'Ab' || (i % 4) WHEN 1 THEN 'ab' || (i % 4)
+                 ELSE 'AB' || (i % 4) END,
+      'r' || (i % 4) || substr('   ', 1, i % 3),
+      CASE i % 8 WHEN 1 THEN 3.0 WHEN 2 THEN -0.0 WHEN 5 THEN 3 WHEN 6 THEN 0 ELSE i % 5 END,
+      CASE WHEN i <= 3000 THEN i % 10 ELSE i END
+    FROM seq;";
+
+const HASH_GROUP_QUERIES: [&str; 20] = [
+    "SELECT k, count(*), sum(r), avg(r), total(r), min(r), max(r), count(r) FROM h GROUP BY k",
+    "SELECT k % 7, count(*), sum(id) FROM h GROUP BY k % 7",
+    "SELECT t, count(*), min(id), max(id) FROM h GROUP BY t",
+    "SELECT b, count(*), sum(k) FROM h GROUP BY b",
+    "SELECT x, count(*), sum(id), min(r) FROM h GROUP BY x",
+    "SELECT r, count(*), sum(k) FROM h GROUP BY r",
+    "SELECT k, t, count(*), sum(r) FROM h GROUP BY k, t",
+    "SELECT x, k % 3, count(*) FROM h GROUP BY x, k % 3",
+    "SELECT k, count(DISTINCT t), count(DISTINCT r), count(x) FROM h GROUP BY k",
+    "SELECT k, sum(r), max(t) FROM h WHERE id % 3 = 0 GROUP BY k",
+    "SELECT k, count(*) FROM h GROUP BY k LIMIT 5 OFFSET 3",
+    "SELECT k, count(*) FROM h WHERE id < 0 GROUP BY k",
+    "SELECT id % 10000, count(*), sum(r), min(t) FROM h GROUP BY id % 10000",
+    "SELECT k, avg(id), total(id) FROM h GROUP BY k ORDER BY k",
+    "SELECT min(t), max(t), k FROM h GROUP BY k",
+    "SELECT k, sum(big) FROM h GROUP BY k LIMIT 2",
+    "SELECT k, max(s), min(s), max(rt), min(rt) FROM h GROUP BY k",
+    "SELECT m, count(*), sum(id), total(r) FROM h GROUP BY m",
+    "SELECT d, count(*), sum(k) FROM h GROUP BY d LIMIT 20 OFFSET 5",
+    "SELECT count(*), sum(k) FROM h GROUP BY d",
+];
+
+const HASH_GROUP_OTHER_ROUTE_QUERIES: [&str; 9] = [
+    "SELECT s, count(*) FROM h GROUP BY s",
+    "SELECT rt, count(*), sum(k) FROM h GROUP BY rt",
+    "SELECT k, count(*) FILTER (WHERE id % 2 = 0), sum(r) FROM h GROUP BY k",
+    "SELECT k, count(*) FROM h GROUP BY k HAVING count(*) > 1300",
+    "SELECT k, group_concat(id) FROM h WHERE id < 300 GROUP BY k",
+    "SELECT count(*), sum(s2) FROM (SELECT k, sum(r) s2 FROM h GROUP BY k)",
+    "SELECT count(*), sum(n) FROM (SELECT id % 10000 g, count(*) n FROM h GROUP BY id % 10000)",
+    "SELECT k, sum(r) FROM h GROUP BY k ORDER BY k DESC",
+    "SELECT k % 5, count(*) FROM h WHERE random() IS NOT NULL GROUP BY k % 5",
+];
+
+#[test]
+fn hash_grouped_aggregates_match_sqlite_on_a_strict_file_database() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("hash_groups.db");
+        let frank = Connection::open(path.to_str().expect("utf-8 path"))
+            .await
+            .expect("open");
+        let stock = rusqlite::Connection::open_in_memory().expect("stock open");
+        frank
+            .execute_batch(HASH_GROUP_SETUP)
+            .await
+            .expect("frank setup");
+        stock.execute_batch(HASH_GROUP_SETUP).expect("stock setup");
+        let mut failures = Vec::new();
+        compare(
+            "[file] hash setup",
+            &frank,
+            &stock,
+            &["SELECT count(*), sum(k), total(r), count(x), sum(length(s)), sum(length(rt)) FROM h"],
+            &mut failures,
+        )
+        .await;
+        frank
+            .execute("PRAGMA fsqlite.parity_cert_strict = ON;")
+            .await
+            .expect("strict");
+        let program = frank_rows(&frank, &format!("EXPLAIN {}", HASH_GROUP_QUERIES[0])).await;
+        assert!(
+            program
+                .iter()
+                .any(|row| row.iter().any(|value| value.contains("HashAggStep"))),
+            "the first statement must hash-group for these rows to mean anything: {program:?}"
+        );
+        compare(
+            "[strict file] hash groups",
+            &frank,
+            &stock,
+            &HASH_GROUP_QUERIES,
+            &mut failures,
+        )
+        .await;
+        // An INTEGER sum that overflows in one group fails the statement.
+        let overflow = "SELECT k, sum(big) FROM h GROUP BY k";
+        let frank_overflow = frank_rows(&frank, overflow).await;
+        let stock_overflow = stock
+            .prepare(overflow)
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| row.get::<_, rusqlite::types::Value>(1))?
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .map_err(|error| error.to_string());
+        let frank_error = frank_overflow
+            .first()
+            .and_then(|row| row.first())
+            .filter(|cell| cell.starts_with("<ERR"))
+            .cloned();
+        match (&frank_error, &stock_overflow) {
+            (Some(frank_error), Err(stock_error))
+                if frank_error.contains("integer overflow")
+                    && stock_error.contains("integer overflow") => {}
+            _ => failures.push(format!(
+                "`{overflow}`: frank {frank_overflow:?}, stock {stock_overflow:?}; both must fail \
+                 with integer overflow"
+            )),
+        }
+        frank
+            .execute("PRAGMA fsqlite.parity_cert_strict = OFF;")
+            .await
+            .expect("strict off");
+        compare(
+            "[file] hash groups, other routes",
+            &frank,
+            &stock,
+            &HASH_GROUP_OTHER_ROUTE_QUERIES,
+            &mut failures,
+        )
+        .await;
+        frank.close().await.expect("close");
+        assert!(
+            failures.is_empty(),
+            "{} queries differ from SQLite:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    });
+}
