@@ -209836,17 +209836,43 @@ mod tests {
         assert_eq!(rows.len(), 1);
     }
 
-    /// bd-q8501 engagement receipt: on Linux with the uring feature, a DEFAULT
-    /// `Connection::open` inside a consumer-built multithreaded runtime must
-    /// reach the io_uring backend for real page I/O. Uses the same
-    /// introspection idiom as bd-fo6xw (io_uring latency counters behind
-    /// `PRAGMA fsqlite.io_uring_stats`). Counters are process-global, so the
-    /// workload runs under the core test serializer and the assertion is
-    /// gated on the ring actually being available on this kernel.
+    /// bd-q8501 / bd-bv4re engagement receipt: on Linux with the uring feature,
+    /// a DEFAULT `Connection::open` inside a consumer-built multithreaded
+    /// runtime must reach the real kernel `io_uring` backend for page I/O.
+    ///
+    /// Uses `force_ring_reads_for_test` under the core test serializer so
+    /// newly opened `IoUringFile` handles bypass `read_hot_inline`
+    /// deterministically rather than relying on `POSIX_FADV_DONTNEED` page-cache
+    /// eviction (which races with per-CPU folio batches and host filesystems
+    /// such as tmpfs). Also verifies two negative controls under the same
+    /// forced-ring guard: `:memory:` and a file-backed default open outside any
+    /// consumer runtime (`attached_native_cx().is_none()`) record zero ring
+    /// samples, with the non-ring file open taking the Unix read fallback.
     #[cfg(all(target_os = "linux", feature = "linux-asupersync-uring"))]
     #[test]
     fn test_default_open_inside_consumer_runtime_engages_io_uring_data_path() {
         use asupersync::runtime::RuntimeBuilder;
+        use std::task::{Context, Poll, Waker};
+        use std::time::{Duration, Instant};
+
+        fn poll_to_completion<F: std::future::Future>(future: F) -> F::Output {
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            let mut future = std::pin::pin!(future);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                match future.as_mut().poll(&mut cx) {
+                    Poll::Ready(output) => return output,
+                    Poll::Pending => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "future did not complete outside a runtime"
+                        );
+                        std::thread::yield_now();
+                    }
+                }
+            }
+        }
 
         fn pragma_value_map(rows: &[Row]) -> HashMap<String, String> {
             rows.iter()
@@ -209868,16 +209894,23 @@ mod tests {
         }
 
         let _serial = super::fsqlite_core_test_serializer();
+        // Held inside `_serial` so the guard drops before the serializer unlocks.
+        let _force_ring = fsqlite_vfs::uring::force_ring_reads_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir
+            .path()
+            .join("uring-engagement.db")
+            .to_string_lossy()
+            .into_owned();
+        let cold_path = dir.path().join("uring-engagement-cold.db");
+        let cold_db = cold_path.to_string_lossy().into_owned();
+
         let runtime = RuntimeBuilder::new()
             .worker_threads(2)
             .build()
             .expect("consumer runtime build");
 
-        runtime.block_on(async {
-            let dir = tempfile::tempdir().unwrap();
-            let db_path = dir.path().join("uring-engagement.db");
-            let db_path = db_path.to_string_lossy().into_owned();
-
+        let ring_available = runtime.block_on(async {
             let conn = Connection::open(&db_path).await.expect("default open");
             assert!(
                 conn.root_cx.attached_native_cx().is_some(),
@@ -209893,10 +209926,10 @@ mod tests {
             if status.get("available").map(String::as_str) != Some("1") {
                 // Ring unavailable/disabled on this kernel: fallback engagement
                 // is covered elsewhere; nothing further to prove here.
-                return;
+                conn.close().await.expect("close default open");
+                return false;
             }
 
-            let before = fsqlite_observability::io_uring_latency_snapshot();
             conn.execute("CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT);")
                 .await
                 .expect("create table");
@@ -209910,17 +209943,12 @@ mod tests {
             let _ = conn.query("PRAGMA wal_checkpoint(TRUNCATE);").await;
             let rows = conn.query("SELECT count(*) FROM t;").await.expect("scan");
             assert_eq!(rows.len(), 1);
+            conn.close().await.expect("close default open");
 
-            // bd-36hu8: since bd-2sf0f option A every write takes the Unix
-            // pwrite path, and a read of cached pages is served inline
-            // (`read_hot_inline`), so the workload above need not reach the
-            // ring at all. Its samples came from the per-commit -wal-cert
-            // read that ends at the end of the file, which bd-36hu8 serves
-            // inline as well. So the receipt also reads a database whose
-            // pages are not in the page cache: written and closed by C
-            // SQLite, evicted with POSIX_FADV_DONTNEED, then read through a
-            // default open, which must send those reads to the ring.
-            let cold_path = dir.path().join("uring-engagement-cold.db");
+            // Seed a multi-page database via C SQLite, then read it through a
+            // default `Connection::open` inside the consumer runtime while
+            // `_force_ring` forces newly opened `IoUringFile` handles onto the
+            // real kernel ring path regardless of page-cache state.
             {
                 let seed = rusqlite::Connection::open(&cold_path).expect("seed open");
                 seed.execute_batch(
@@ -209930,39 +209958,96 @@ mod tests {
                 )
                 .expect("seed rows");
             }
-            {
-                let cold_file = std::fs::File::open(&cold_path).expect("cold file");
-                cold_file.sync_all().expect("cold file sync");
-                nix::fcntl::posix_fadvise(
-                    cold_file,
-                    0,
-                    0,
-                    nix::fcntl::PosixFadviseAdvice::POSIX_FADV_DONTNEED,
-                )
-                .expect("evict the cold database from the page cache");
-            }
-            let cold_db = cold_path.to_string_lossy().into_owned();
+
+            let before = fsqlite_observability::io_uring_latency_snapshot();
             let cold = Connection::open(&cold_db)
                 .await
-                .expect("default open of the cold database");
+                .expect("default open of seeded database");
+            assert!(
+                cold.root_cx.attached_native_cx().is_some(),
+                "default open of seeded database inside consumer runtime must attach native_cx"
+            );
             let cold_rows = cold
                 .query("SELECT sum(length(b)) FROM c;")
                 .await
-                .expect("cold scan");
+                .expect("ring scan");
             assert_eq!(cold_rows[0].values()[0], SqliteValue::Integer(1_000_000));
+            cold.close().await.expect("close seeded database");
             let after = fsqlite_observability::io_uring_latency_snapshot();
 
             assert!(
-                after.read_samples_total + after.write_samples_total
-                    > before.read_samples_total + before.write_samples_total,
-                "io_uring data path must record samples for a default open \
+                after.read_samples_total > before.read_samples_total,
+                "io_uring data path must record read samples for a default open \
                  inside a consumer runtime (before: r={} w={}, after: r={} w={})",
                 before.read_samples_total,
                 before.write_samples_total,
                 after.read_samples_total,
                 after.write_samples_total,
             );
+
+            // Negative control 1: `:memory:` open inside the same consumer
+            // runtime and forced-ring guard records zero ring samples.
+            let before_mem = fsqlite_observability::io_uring_latency_snapshot();
+            let mem = Connection::open(":memory:").await.expect("memory open");
+            mem.execute("CREATE TABLE m(a INTEGER PRIMARY KEY);")
+                .await
+                .expect("memory create");
+            mem.execute("INSERT INTO m VALUES (1), (2), (3);")
+                .await
+                .expect("memory insert");
+            let mem_rows = mem.query("SELECT sum(a) FROM m;").await.expect("memory scan");
+            assert_eq!(mem_rows[0].values()[0], SqliteValue::Integer(6));
+            mem.close().await.expect("memory close");
+            let after_mem = fsqlite_observability::io_uring_latency_snapshot();
+            assert_eq!(
+                (after_mem.read_samples_total, after_mem.write_samples_total),
+                (before_mem.read_samples_total, before_mem.write_samples_total),
+                ":memory: connection must never record io_uring samples"
+            );
+
+            true
         });
+
+        if !ring_available {
+            return;
+        }
+
+        // Negative control 2: a file-backed default open OUTSIDE any consumer
+        // runtime has no attached `native_cx`, so even under `_force_ring` it
+        // must record zero ring samples and take the Unix read fallback.
+        let before_non_ring = fsqlite_observability::io_uring_latency_snapshot();
+        let no_ring = poll_to_completion(Connection::open(&cold_db)).expect("non-ring open");
+        assert!(
+            no_ring.root_cx.attached_native_cx().is_none(),
+            "default open outside consumer runtime must not attach native_cx"
+        );
+        let non_ring_rows =
+            poll_to_completion(no_ring.query("SELECT sum(length(b)) FROM c;"))
+                .expect("non-ring scan");
+        assert_eq!(
+            non_ring_rows[0].values()[0],
+            SqliteValue::Integer(1_000_000)
+        );
+        poll_to_completion(no_ring.close()).expect("non-ring close");
+        let after_non_ring = fsqlite_observability::io_uring_latency_snapshot();
+        assert_eq!(
+            (
+                after_non_ring.read_samples_total,
+                after_non_ring.write_samples_total,
+            ),
+            (
+                before_non_ring.read_samples_total,
+                before_non_ring.write_samples_total,
+            ),
+            "non-ring default open outside consumer runtime must record zero io_uring samples"
+        );
+        assert!(
+            after_non_ring.read_unix_fallbacks_total > before_non_ring.read_unix_fallbacks_total,
+            "non-ring file-backed open must take the Unix read fallback \
+             (before={}, after={})",
+            before_non_ring.read_unix_fallbacks_total,
+            after_non_ring.read_unix_fallbacks_total,
+        );
     }
 
     #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]

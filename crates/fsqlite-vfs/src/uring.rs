@@ -16,7 +16,7 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -89,10 +89,42 @@ static FORCE_ASUPERSYNC_INIT_FAIL: AtomicBool = AtomicBool::new(false);
 static FORCE_ASUPERSYNC_READ_FAIL: AtomicBool = AtomicBool::new(false);
 #[cfg(all(test, feature = "linux-asupersync-uring"))]
 static FORCE_ASUPERSYNC_READ_ABORT: AtomicBool = AtomicBool::new(false);
-/// Route every read through the shared ring, hot or not: the tests of the
-/// ring's read path set it (see `io_uring_test_guard`).
-#[cfg(all(test, feature = "linux-asupersync-uring"))]
-static FORCE_RING_READS: AtomicBool = AtomicBool::new(false);
+/// Active reference count forcing newly opened `IoUringFile` instances to route
+/// every read through the shared ring rather than `read_hot_inline`
+/// (`bd-w4pr1.13.19`, `bd-bv4re`). Checked only on a file's initial
+/// `HOT_READS_UNPROBED` probe, so steady-state production reads pay zero cost.
+#[cfg(feature = "linux-asupersync-uring")]
+static FORCE_RING_READS_DEPTH: AtomicUsize = AtomicUsize::new(0);
+
+/// Scoped RAII guard forcing newly opened [`IoUringFile`] instances to route
+/// reads through the shared `io_uring` ring regardless of kernel page-cache
+/// residency (`bd-bv4re`).
+#[cfg(feature = "linux-asupersync-uring")]
+#[doc(hidden)]
+pub struct ForceRingReadsGuard {
+    _private: (),
+}
+
+#[cfg(feature = "linux-asupersync-uring")]
+impl Drop for ForceRingReadsGuard {
+    fn drop(&mut self) {
+        FORCE_RING_READS_DEPTH.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Force newly opened [`IoUringFile`] instances in this process to route reads
+/// through the shared `io_uring` ring until the returned guard is dropped.
+///
+/// Intended for serialized engagement tests that must prove the real kernel
+/// `io_uring` read path without depending on `POSIX_FADV_DONTNEED` page-cache
+/// eviction timing or host filesystem type (`bd-bv4re`).
+#[cfg(feature = "linux-asupersync-uring")]
+#[doc(hidden)]
+#[must_use]
+pub fn force_ring_reads_for_test() -> ForceRingReadsGuard {
+    FORCE_RING_READS_DEPTH.fetch_add(1, Ordering::AcqRel);
+    ForceRingReadsGuard { _private: () }
+}
 
 /// How a file's hot reads are routed (bd-w4pr1.13.19). A read whose bytes
 /// the kernel already holds is done on the calling thread, as the Unix VFS
@@ -2140,13 +2172,11 @@ impl IoUringFile {
     /// as the ring path leaves it. `None` when the shared ring must read it
     /// (not cached, partly cached, or the filesystem cannot tell).
     fn read_hot_inline(&self, file: &File, buf: &mut [u8], offset: u64) -> Result<Option<usize>> {
-        #[cfg(test)]
-        if FORCE_RING_READS.load(Ordering::Acquire) {
-            return Ok(None);
-        }
         let mut route = self.hot_reads.load(Ordering::Relaxed);
         if route == HOT_READS_UNPROBED {
-            route = if file_is_memory_backed(file) {
+            route = if FORCE_RING_READS_DEPTH.load(Ordering::Acquire) > 0 {
+                HOT_READS_RING_ONLY
+            } else if file_is_memory_backed(file) {
                 HOT_READS_MEMORY_BACKED
             } else {
                 HOT_READS_NOWAIT
@@ -2384,18 +2414,16 @@ mod tests {
     }
 
     /// Serializes this module's tests. They prove the shared ring's read path,
-    /// so while one holds the guard every read goes through the ring, as all
-    /// reads did before hot reads were routed inline (bd-w4pr1.13.19); the
-    /// tests of that routing clear `FORCE_RING_READS` under the guard.
+    /// so while one holds the guard every newly opened file routes its reads
+    /// through the ring, as all reads did before hot reads were routed inline
+    /// (bd-w4pr1.13.19); tests of inline hot-read routing clear
+    /// `force_ring_reads` under the guard before opening their file.
     struct IoUringTestGuard {
+        // Declared before `_lock` so the depth counter decrements before the
+        // mutex releases.
+        #[cfg(feature = "linux-asupersync-uring")]
+        force_ring_reads: Option<ForceRingReadsGuard>,
         _lock: StdMutexGuard<'static, ()>,
-    }
-
-    impl Drop for IoUringTestGuard {
-        fn drop(&mut self) {
-            #[cfg(feature = "linux-asupersync-uring")]
-            FORCE_RING_READS.store(false, Ordering::Release);
-        }
     }
 
     fn io_uring_test_guard() -> IoUringTestGuard {
@@ -2403,8 +2431,12 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         #[cfg(feature = "linux-asupersync-uring")]
-        FORCE_RING_READS.store(true, Ordering::Release);
-        IoUringTestGuard { _lock: lock }
+        let force_ring_reads = Some(force_ring_reads_for_test());
+        IoUringTestGuard {
+            #[cfg(feature = "linux-asupersync-uring")]
+            force_ring_reads,
+            _lock: lock,
+        }
     }
 
     /// bd-2sf0f: a file opened with `VfsOpenFlags::WAL` (the WAL and its
@@ -2987,8 +3019,8 @@ mod tests {
     #[test]
     fn test_hot_reads_route_inline_and_ring_only_files_keep_the_ring() {
         const PAGE: usize = 4096;
-        let _guard = io_uring_test_guard();
-        FORCE_RING_READS.store(false, Ordering::Release);
+        let mut guard = io_uring_test_guard();
+        guard.force_ring_reads = None;
         // No latency-window reset: the window is process-global, and the ring
         // tests that run after this one rely on the samples earlier tests left
         // in it (an empty window lets one slow sample disable a runtime).
@@ -3549,7 +3581,7 @@ mod tests {
         let vfs = IoUringVfs::new();
         assert!(vfs.is_available(), "requires io_uring: {}", vfs.status());
         // Every read takes the ring, cached or not.
-        let _ring_reads = ScopedAtomicFlag::enable(&FORCE_RING_READS);
+        let _ring_reads = force_ring_reads_for_test();
         reset_io_uring_latency_metrics();
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("policy.db");
