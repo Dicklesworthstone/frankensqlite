@@ -33735,12 +33735,21 @@ impl Connection {
         )
     }
 
+    /// Bring the mirror to the opened concurrent transaction's visibility and
+    /// bind the MVCC snapshot to it. With `mirror_reload_deferred` (a
+    /// concurrent explicit `BEGIN` or autocommit statement that skipped the
+    /// separate read transaction, see
+    /// `concurrent_begin_reloads_mirror_in_its_own_txn`) this reload stands in
+    /// for `reload_memdb_from_pager_with_mode`: it takes the same dirty-mirror
+    /// schema-only path and publishes the committed schema cookie as that
+    /// reload does.
     async fn refresh_concurrent_begin_from_open_txn(
         &self,
         cx: &Cx,
         txn: &mut TransactionKind,
         snapshot: &mut Snapshot,
         hydrate_rows: bool,
+        mirror_reload_deferred: bool,
     ) -> Result<()> {
         let Some(bound_visible_commit_seq) = txn.published_visible_commit_seq_hint() else {
             return Ok(());
@@ -33771,22 +33780,49 @@ impl Connection {
                 txn,
                 bound_visible_commit_seq,
                 hydrate_rows,
-                false,
+                mirror_reload_deferred,
             )
             .await?;
+            if mirror_reload_deferred {
+                self.publish_committed_schema_cookie(self.schema_cookie());
+            }
         }
 
         // The pager transaction's bound visibility is the only safe upper
         // bound for its MVCC snapshot. The process-wide commit index may have
         // advanced after this pager transaction opened; claiming those newer
         // commits here would let stale page images evade FCW validation.
-        if snapshot.high != bound_visible_commit_seq {
-            *snapshot = Snapshot::new(
-                bound_visible_commit_seq,
-                SchemaEpoch::new((*self.schema_cookie.borrow()).into()),
-            );
+        // The schema epoch follows the schema this transaction runs with: a
+        // reload above may have adopted a peer's DDL after the snapshot was
+        // taken from the publication.
+        let schema_epoch = SchemaEpoch::new((*self.schema_cookie.borrow()).into());
+        if snapshot.high != bound_visible_commit_seq || snapshot.schema_epoch != schema_epoch {
+            *snapshot = Snapshot::new(bound_visible_commit_seq, schema_epoch);
         }
         Ok(())
+    }
+
+    /// bd-eidzn / bd-w4pr1.7 lever F: whether a concurrent explicit `BEGIN` or
+    /// concurrent autocommit statement brings a stale mirror up to date from
+    /// its own pager transaction (`refresh_concurrent_begin_from_open_txn`)
+    /// instead of first beginning a separate read transaction for it, at the
+    /// statement boundary or in the prebound publication refresh. A separate
+    /// read transaction costs a full pager begin and drop on every `BEGIN` or
+    /// autocommit statement after a peer's commit. Rows are not hydrated on
+    /// this path, so the opened transaction's reload is the same schema-only
+    /// reload (running before statement compilation/dispatch for autocommit).
+    /// The cases whose reload carries more (a forced full schema rebuild, a
+    /// live-vtab preservation receipt, deferred mirror upserts, or a parked
+    /// retained autocommit batch) keep the separate reload.
+    fn concurrent_begin_reloads_mirror_in_its_own_txn(&self) -> bool {
+        !self.pager.is_memory()
+            && !self.in_transaction.get()
+            && self.active_txn.borrow().is_none()
+            && self.retained_autocommit_txn.borrow().is_none()
+            && !self.should_hydrate_memdb_rows_for_explicit_begin()
+            && !self.force_full_schema_reload_once.get()
+            && self.pending_memdb_direct_upserts.borrow().is_empty()
+            && self.pending_local_live_vtab_preservation.borrow().is_none()
     }
 
     /// Ensure the in-memory execution image matches the latest committed pager state.
@@ -48383,8 +48419,20 @@ impl Connection {
             // direct writes (the insert's own uniqueness/rowid checks read
             // the txn b-tree) but skip the mirror reload — the mirror stays
             // stale and is rebuilt once at the next actual read boundary.
-            if matches!(statement, Statement::Insert(ins)
-                if insert_source_is_memdb_read_free(&ins.source))
+            //
+            // bd-eidzn / bd-w4pr1.7 lever F: a concurrent BEGIN reloads a
+            // stale mirror from the transaction it opens, so its boundary
+            // begins no separate read transaction for it either.
+            let begin_reloads_in_own_txn = matches!(statement, Statement::Begin(begin)
+                if match begin.mode {
+                    Some(fsqlite_ast::TransactionMode::Concurrent) => true,
+                    Some(_) => false,
+                    None => *self.concurrent_mode_default.borrow(),
+                })
+                && self.concurrent_begin_reloads_mirror_in_its_own_txn();
+            if begin_reloads_in_own_txn
+                || matches!(statement, Statement::Insert(ins)
+                    if insert_source_is_memdb_read_free(&ins.source))
             {
                 self.flush_pending_direct_write_runs(&op_cx).await?;
             } else {
@@ -75536,6 +75584,16 @@ impl Connection {
             return Ok(true);
         }
 
+        // bd-eidzn / bd-w4pr1.7: on a concurrent autocommit begin without a
+        // caller-supplied prebound publication, bind only (reusing an
+        // epoch-stable cached publication when valid) and let the opened
+        // autocommit transaction reload a stale mirror inside
+        // `refresh_concurrent_begin_from_open_txn` below, before statement
+        // compilation/dispatch sees the schema.
+        let mirror_reload_deferred = is_concurrent
+            && prebound_publication.is_none()
+            && self.concurrent_begin_reloads_mirror_in_its_own_txn();
+        let mut autocommit_publication_to_cache: Option<BoundPagerPublication> = None;
         let mut concurrent_snapshot = if is_concurrent {
             // bd-db300.8.2 / H2: forced single-writer mode does not need the
             // pre-BEGIN publication bind. The opened pager txn already exposes
@@ -75547,6 +75605,24 @@ impl Connection {
             }
             let publication = if let Some(publication) = prebound_publication {
                 publication
+            } else if mirror_reload_deferred {
+                if let Some(publication) = self.cached_autocommit_publication("autocommit_begin") {
+                    publication
+                } else {
+                    match self.bind_pager_publication(cx, "autocommit_begin").await {
+                        Ok(publication) => {
+                            autocommit_publication_to_cache = Some(publication);
+                            publication
+                        }
+                        Err(error) => {
+                            record_hot_path_duration(
+                                &FSQLITE_BEGIN_SETUP_TIME_NS,
+                                begin_setup_start,
+                            );
+                            return Err(error);
+                        }
+                    }
+                }
             } else {
                 match self
                     .refresh_memdb_if_stale_with_publication(cx, "autocommit_begin")
@@ -75584,12 +75660,19 @@ impl Connection {
                     &mut txn,
                     snapshot,
                     self.should_eagerly_hydrate_memdb_rows(),
+                    mirror_reload_deferred,
                 )
                 .await
         {
             let _ = txn.rollback(cx).await;
             record_hot_path_duration(&FSQLITE_BEGIN_SETUP_TIME_NS, begin_setup_start);
             return Err(error);
+        }
+        if let Some(publication) = autocommit_publication_to_cache
+            && txn.published_visible_commit_seq_hint()
+                == Some(publication.snapshot.visible_commit_seq)
+        {
+            self.remember_autocommit_publication("autocommit_begin", publication);
         }
         if !is_concurrent
             && !self.skip_statement_memdb_refresh.get()
@@ -95533,23 +95616,29 @@ impl Connection {
         // Sample before any snapshot binds (see the autocommit begin).
         self.concurrent_begin_write_generation
             .set(self.concurrent_write_generation.load(AtomicOrdering::Acquire));
+        // bd-eidzn / bd-w4pr1.7 lever F: bind only, and let the opened
+        // transaction reload a stale mirror
+        // (`refresh_concurrent_begin_from_open_txn` below).
+        let mirror_reload_deferred =
+            is_concurrent && self.concurrent_begin_reloads_mirror_in_its_own_txn();
         let prebound_publication = if is_concurrent {
-            Some(
-                match self
-                    .refresh_memdb_if_stale_with_publication_and_mode(
-                        &cx,
-                        "explicit_begin",
-                        MemdbRowHydrationMode::Explicit(hydrate_rows_at_begin),
-                    )
-                    .await
-                {
-                    Ok(publication) => publication,
-                    Err(error) => {
-                        record_hot_path_duration(&FSQLITE_BEGIN_SETUP_TIME_NS, begin_setup_start);
-                        return Err(error);
-                    }
-                },
-            )
+            let publication = if mirror_reload_deferred {
+                self.bind_pager_publication(&cx, "explicit_begin").await
+            } else {
+                self.refresh_memdb_if_stale_with_publication_and_mode(
+                    &cx,
+                    "explicit_begin",
+                    MemdbRowHydrationMode::Explicit(hydrate_rows_at_begin),
+                )
+                .await
+            };
+            Some(match publication {
+                Ok(publication) => publication,
+                Err(error) => {
+                    record_hot_path_duration(&FSQLITE_BEGIN_SETUP_TIME_NS, begin_setup_start);
+                    return Err(error);
+                }
+            })
         } else {
             // bd-db300.8.2.2 / H2.2: explicit serialized BEGIN can reuse the
             // opened pager transaction's committed visibility hint just like
@@ -95582,6 +95671,7 @@ impl Connection {
                     &mut txn,
                     snapshot,
                     hydrate_rows_at_begin,
+                    mirror_reload_deferred,
                 )
                 .await
         {
@@ -98055,6 +98145,7 @@ impl Connection {
                         &mut txn,
                         snapshot,
                         self.should_eagerly_hydrate_memdb_rows(),
+                        false,
                     )
                     .await
             {
@@ -257144,7 +257235,13 @@ mod tests {
                 SchemaEpoch::new((*conn_b.schema_cookie.borrow()).into()),
             );
             conn_b
-                .refresh_concurrent_begin_from_open_txn(&cx, &mut txn, &mut stale_snapshot, true)
+                .refresh_concurrent_begin_from_open_txn(
+                    &cx,
+                    &mut txn,
+                    &mut stale_snapshot,
+                    true,
+                    false,
+                )
                 .await
                 .unwrap();
 
@@ -257199,7 +257296,7 @@ mod tests {
             );
 
             let error = conn
-                .refresh_concurrent_begin_from_open_txn(&cx, &mut txn, &mut snapshot, true)
+                .refresh_concurrent_begin_from_open_txn(&cx, &mut txn, &mut snapshot, true, false)
                 .await
                 .expect_err("a pager image older than the execution image must never be mixed");
             assert!(
@@ -285300,6 +285397,267 @@ mod pager_routing_tests {
             );
             assert_eq!(count_and_sum(&conn, "u").await, (1, 7));
             assert_eq!(count_and_sum(&peer, "t").await, (7, 1066));
+        });
+    }
+
+    /// bd-eidzn / bd-w4pr1.7 lever F: a concurrent `BEGIN` or concurrent
+    /// autocommit statement after a peer's commit brings the mirror up to date
+    /// from the transaction it opens, with no separate read transaction first.
+    /// The transaction must see the peer's rows. After a peer's `CREATE TABLE`
+    /// it must see the new table, and its MVCC snapshot must carry the new
+    /// schema epoch: commit validation compares that epoch with the committed
+    /// schema cookie, so an epoch taken before the reload fails the `COMMIT` as
+    /// a stale schema snapshot.
+    #[test]
+    fn test_concurrent_begin_after_peer_commit_reloads_mirror_in_its_own_txn() {
+        async fn count_and_sum(conn: &Connection, table: &str) -> (i64, i64) {
+            let rows = conn
+                .query(&format!("SELECT count(*), coalesce(sum(v), 0) FROM {table};"))
+                .await
+                .unwrap();
+            match rows[0].values() {
+                [SqliteValue::Integer(count), SqliteValue::Integer(sum)] => (*count, *sum),
+                other => panic!("expected two integers, got {other:?}"),
+            }
+        }
+        asupersync::test_utils::run_test(|| async {
+            let _profile_guard = StatementReuseHotPathProfileGuard::new();
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("begin_own_txn_reload.db");
+            let path_str = db_path.to_str().unwrap();
+            let conn = Connection::open(path_str).await.unwrap();
+            let peer = Connection::open(path_str).await.unwrap();
+            conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);")
+                .await
+                .unwrap();
+            conn.execute("BEGIN;").await.unwrap();
+            conn.execute("INSERT INTO t(v) VALUES (1);").await.unwrap();
+            conn.execute("COMMIT;").await.unwrap();
+            let bound_after_begin = |c: &Connection| {
+                c.active_txn
+                    .borrow()
+                    .as_ref()
+                    .and_then(|txn| txn.published_visible_commit_seq_hint())
+            };
+
+            // A peer's row lands between two of the connection's explicit
+            // transactions.
+            peer.execute("INSERT INTO t(v) VALUES (10);").await.unwrap();
+            assert!(
+                conn.concurrent_begin_reloads_mirror_in_its_own_txn(),
+                "an idle file-backed connection's BEGIN must take the in-transaction reload"
+            );
+            reset_hot_path_profile();
+            conn.execute("BEGIN;").await.unwrap();
+            let begin_profile = hot_path_profile_snapshot();
+            assert_eq!(
+                begin_profile.memdb_pager_reloads, 0,
+                "explicit BEGIN after peer commit must not open a separate pager reload txn: {begin_profile:?}"
+            );
+            assert_eq!(
+                bound_after_begin(&conn),
+                Some(*conn.memdb_visible_commit_seq.borrow()),
+                "the BEGIN's own transaction must bring the mirror to its visibility"
+            );
+            assert_eq!(count_and_sum(&conn, "t").await, (2, 11));
+            conn.execute("INSERT INTO t(v) VALUES (100);").await.unwrap();
+            conn.execute("COMMIT;").await.unwrap();
+
+            // A peer's CREATE TABLE between explicit transactions: the next
+            // transaction sees the table, runs under the new schema epoch and
+            // commits.
+            peer.execute("CREATE TABLE u (id INTEGER PRIMARY KEY, v INTEGER);")
+                .await
+                .unwrap();
+            peer.execute("INSERT INTO u(v) VALUES (5);").await.unwrap();
+            reset_hot_path_profile();
+            conn.execute("BEGIN;").await.unwrap();
+            let ddl_begin_profile = hot_path_profile_snapshot();
+            assert_eq!(
+                ddl_begin_profile.memdb_pager_reloads, 0,
+                "explicit BEGIN after peer DDL must reload inside its own txn: {ddl_begin_profile:?}"
+            );
+            assert_eq!(
+                bound_after_begin(&conn),
+                Some(*conn.memdb_visible_commit_seq.borrow()),
+                "the BEGIN's own transaction must adopt the peer's schema"
+            );
+            conn.execute("INSERT INTO u(v) VALUES (7);").await.unwrap();
+            assert_eq!(count_and_sum(&conn, "u").await, (2, 12));
+            conn.execute("COMMIT;")
+                .await
+                .expect("a transaction that adopted the peer's schema at BEGIN must commit");
+            assert_eq!(count_and_sum(&peer, "u").await, (2, 12));
+            assert_eq!(count_and_sum(&peer, "t").await, (3, 111));
+
+            // Autocommit-statement boundary after a peer's row commit AND
+            // CREATE TABLE: `ensure_autocommit_txn_mode_with_cx` must adopt
+            // the peer's visibility and schema inside the autocommit txn
+            // before statement compilation/dispatch, with no separate pager
+            // reload txn.
+            peer.execute("CREATE TABLE w (id INTEGER PRIMARY KEY, v INTEGER);")
+                .await
+                .unwrap();
+            peer.execute("INSERT INTO w(v) VALUES (20);").await.unwrap();
+            assert!(
+                conn.concurrent_begin_reloads_mirror_in_its_own_txn(),
+                "an idle file-backed connection's autocommit write must take the in-transaction reload"
+            );
+            reset_hot_path_profile();
+            conn.execute("INSERT INTO w(v) VALUES (22);")
+                .await
+                .expect("autocommit INSERT must adopt peer's CREATE TABLE inside its own txn");
+            let ac_profile = hot_path_profile_snapshot();
+            assert_eq!(
+                ac_profile.memdb_pager_reloads, 0,
+                "autocommit INSERT after peer DDL must not open a separate pager reload txn: {ac_profile:?}"
+            );
+            assert_eq!(count_and_sum(&conn, "w").await, (2, 42));
+            assert_eq!(count_and_sum(&peer, "w").await, (2, 42));
+        });
+    }
+
+    /// bd-eidzn stock-SQLite differential oracle keeper: Writer A commits rows,
+    /// DDL (`CREATE TABLE`), header metadata (`PRAGMA user_version`), and
+    /// `AUTOINCREMENT` rows on a file-backed WAL database; Writer B's next
+    /// `BEGIN CONCURRENT` and autocommit statements must observe identical
+    /// answers to live stock SQLite (`rusqlite`).
+    #[test]
+    fn test_bd_eidzn_concurrent_begin_and_autocommit_peer_commit_stock_oracle() {
+        async fn fsqlite_pairs(conn: &Connection, sql: &str) -> Vec<(i64, i64)> {
+            conn.query(sql)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| match row.values() {
+                    [SqliteValue::Integer(a), SqliteValue::Integer(b)] => (*a, *b),
+                    other => panic!("expected (int, int), got {other:?}"),
+                })
+                .collect()
+        }
+        fn stock_pairs(conn: &rusqlite::Connection, sql: &str) -> Vec<(i64, i64)> {
+            let mut stmt = conn.prepare(sql).unwrap();
+            stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+                .unwrap()
+                .map(std::result::Result::unwrap)
+                .collect()
+        }
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let fs_path = dir.path().join("eidzn_oracle_fsqlite.db");
+            let st_path = dir.path().join("eidzn_oracle_stock.db");
+            let fs_str = fs_path.to_str().unwrap();
+
+            let fs_a = Connection::open(fs_str).await.unwrap();
+            let fs_b = Connection::open(fs_str).await.unwrap();
+            let st_a = rusqlite::Connection::open(&st_path).unwrap();
+            let st_b = rusqlite::Connection::open(&st_path).unwrap();
+
+            for sql in [
+                "PRAGMA journal_mode=WAL;",
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);",
+                "CREATE TABLE seq_t (id INTEGER PRIMARY KEY AUTOINCREMENT, v INTEGER);",
+            ] {
+                fs_a.execute(sql).await.unwrap();
+                st_a.execute_batch(sql).unwrap();
+            }
+
+            // Warm B on both engines so B holds a pre-peer cached mirror/schema.
+            fs_b.execute("BEGIN CONCURRENT;").await.unwrap();
+            fs_b.execute("INSERT INTO t(v) VALUES (1);").await.unwrap();
+            fs_b.execute("COMMIT;").await.unwrap();
+            st_b.execute_batch("BEGIN; INSERT INTO t(v) VALUES (1); COMMIT;")
+                .unwrap();
+
+            // 1. Writer A commits rows; Writer B's next BEGIN CONCURRENT reads A's rows.
+            fs_a.execute("INSERT INTO t(v) VALUES (10), (20);")
+                .await
+                .unwrap();
+            st_a.execute_batch("INSERT INTO t(v) VALUES (10), (20);")
+                .unwrap();
+
+            assert!(fs_b.concurrent_begin_reloads_mirror_in_its_own_txn());
+            fs_b.execute("BEGIN CONCURRENT;").await.unwrap();
+            let fs_t1 = fsqlite_pairs(&fs_b, "SELECT id, v FROM t ORDER BY id;").await;
+            fs_b.execute("INSERT INTO t(v) VALUES (30);").await.unwrap();
+            fs_b.execute("COMMIT;").await.unwrap();
+
+            st_b.execute_batch("BEGIN;").unwrap();
+            let st_t1 = stock_pairs(&st_b, "SELECT id, v FROM t ORDER BY id;");
+            st_b.execute_batch("INSERT INTO t(v) VALUES (30); COMMIT;")
+                .unwrap();
+            assert_eq!(fs_t1, st_t1, "BEGIN CONCURRENT must read peer's rows identically to stock");
+
+            // 2. Writer A commits DDL + user_version + AUTOINCREMENT rows;
+            //    Writer B's next BEGIN CONCURRENT must adopt schema, header, and sequence.
+            for sql in [
+                "PRAGMA user_version = 77;",
+                "CREATE TABLE u (id INTEGER PRIMARY KEY, v INTEGER);",
+                "INSERT INTO u(v) VALUES (5), (6);",
+                "INSERT INTO seq_t(v) VALUES (100), (200);",
+                "DELETE FROM seq_t WHERE v = 200;",
+            ] {
+                fs_a.execute(sql).await.unwrap();
+                st_a.execute_batch(sql).unwrap();
+            }
+
+            fs_b.execute("BEGIN CONCURRENT;").await.unwrap();
+            let fs_uv = match fs_b.query("PRAGMA user_version;").await.unwrap()[0].values() {
+                [SqliteValue::Integer(uv)] => *uv,
+                other => panic!("unexpected user_version: {other:?}"),
+            };
+            let fs_u1 = fsqlite_pairs(&fs_b, "SELECT id, v FROM u ORDER BY id;").await;
+            fs_b.execute("INSERT INTO u(v) VALUES (7);").await.unwrap();
+            fs_b.execute("INSERT INTO seq_t(v) VALUES (300);")
+                .await
+                .unwrap();
+            let fs_seq1 = fsqlite_pairs(&fs_b, "SELECT id, v FROM seq_t ORDER BY id;").await;
+            fs_b.execute("COMMIT;").await.unwrap();
+
+            st_b.execute_batch("BEGIN;").unwrap();
+            let st_uv: i64 = st_b
+                .query_row("PRAGMA user_version;", [], |row| row.get(0))
+                .unwrap();
+            let st_u1 = stock_pairs(&st_b, "SELECT id, v FROM u ORDER BY id;");
+            st_b.execute_batch(
+                "INSERT INTO u(v) VALUES (7); INSERT INTO seq_t(v) VALUES (300);",
+            )
+            .unwrap();
+            let st_seq1 = stock_pairs(&st_b, "SELECT id, v FROM seq_t ORDER BY id;");
+            st_b.execute_batch("COMMIT;").unwrap();
+
+            assert_eq!(fs_uv, st_uv, "user_version after peer commit must match stock");
+            assert_eq!(fs_u1, st_u1, "peer-created table rows at BEGIN CONCURRENT must match stock");
+            assert_eq!(fs_seq1, st_seq1, "AUTOINCREMENT sequence after peer commit must match stock");
+
+            // 3. Writer A commits more rows + new table w; Writer B's next
+            //    autocommit INSERTs adopt peer's schema & sequence in-txn.
+            for sql in [
+                "CREATE TABLE w (id INTEGER PRIMARY KEY, v INTEGER);",
+                "INSERT INTO w(v) VALUES (11);",
+                "INSERT INTO seq_t(v) VALUES (400);",
+                "DELETE FROM seq_t WHERE v = 400;",
+            ] {
+                fs_a.execute(sql).await.unwrap();
+                st_a.execute_batch(sql).unwrap();
+            }
+
+            fs_b.execute("INSERT INTO w(v) VALUES (22);").await.unwrap();
+            fs_b.execute("INSERT INTO seq_t(v) VALUES (500);")
+                .await
+                .unwrap();
+            let fs_w = fsqlite_pairs(&fs_b, "SELECT id, v FROM w ORDER BY id;").await;
+            let fs_seq2 = fsqlite_pairs(&fs_b, "SELECT id, v FROM seq_t ORDER BY id;").await;
+
+            st_b.execute_batch(
+                "INSERT INTO w(v) VALUES (22); INSERT INTO seq_t(v) VALUES (500);",
+            )
+            .unwrap();
+            let st_w = stock_pairs(&st_b, "SELECT id, v FROM w ORDER BY id;");
+            let st_seq2 = stock_pairs(&st_b, "SELECT id, v FROM seq_t ORDER BY id;");
+
+            assert_eq!(fs_w, st_w, "autocommit INSERT into peer-created table must match stock");
+            assert_eq!(fs_seq2, st_seq2, "autocommit AUTOINCREMENT after peer commit must match stock");
         });
     }
 

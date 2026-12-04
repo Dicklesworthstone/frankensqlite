@@ -38912,4 +38912,62 @@ bead) — likely the interior descent must propagate the UpperBound bias, or the
   - Clippy `-D warnings` (`ovh-a` `j-30097323753227236`, 0 warnings), `rustfmt --edition 2024 --check` clean, `ubs` 0 Critical.
 
 
+## 2026-12-04 - WIN (bd-eidzn, bd-w4pr1.7 lever F + autocommit-boundary salvage): concurrent BEGIN and concurrent autocommit statements reload a stale memdb mirror inside their own pager transaction (-5.5%..-9.4% Ir/txn across 4..32 writers explicit; -2.85% autocommit_sep 8x500; -3.26% min / -0.52% med multiproc_8x500; -3.8%..-6.1% mt-mvcc-bench 4w/8w; 1w flat within +/-0.03%)
+
+- Target: multi-writer explicit transactions (`BEGIN; INSERT; COMMIT;` at 4..64 writers) and multi-writer autocommit statements
+  (`multiproc_8x500` and `autocommit_sep 8x500`) on file-backed WAL databases where a peer commits between a connection's
+  transactions. Previously rejected on 2026-11-14 (ledger line 9291) because callgrind serialized the 4 writers, inflating the
+  predicted gain band (`-25k..-40k`) and kill line (`12k` pooled min) at 8 writers, and because the autocommit-statement boundary
+  (`ensure_autocommit_txn_mode_with_cx`) was unmeasured.
+- Files touched: `crates/fsqlite-core/src/connection.rs`.
+  - Added `concurrent_begin_reloads_mirror_in_its_own_txn(&self) -> bool` (file-backed, no active/explicit/retained txn, no eager
+    row hydration, no forced full schema reload, no pending direct upserts, no pending live-vtab preservation).
+  - Updated `refresh_concurrent_begin_from_open_txn` with `mirror_reload_deferred: bool`: passes it as
+    `allow_dirty_schema_only_fast_path` to `reload_memdb_from_txn_with_mode`, calls `publish_committed_schema_cookie` on reload,
+    and re-keys `snapshot` when either `snapshot.high` or `snapshot.schema_epoch` changed.
+  - Updated `plan_statement_execution` to skip `refresh_memdb_from_active_txn_if_dirty` (still flushing direct write runs) for
+    concurrent `Statement::Begin` when `concurrent_begin_reloads_mirror_in_its_own_txn()` is true.
+  - Updated `execute_begin` to bind-only (`bind_pager_publication`) and defer reload into `refresh_concurrent_begin_from_open_txn`.
+  - Updated `ensure_autocommit_txn_mode_with_cx` (when `is_concurrent && prebound_publication.is_none() &&
+    concurrent_begin_reloads_mirror_in_its_own_txn()`) to reuse `cached_autocommit_publication("autocommit_begin")` or bind-only,
+    defer reload into `refresh_concurrent_begin_from_open_txn` (running before statement compilation/dispatch), and cache the bound
+    publication via `remember_autocommit_publication` when the opened txn matches its bound sequence.
+- Step 1 native attribution on `P = b00c96f32` (`fsqlite_eidzn_P` sha256 `a15195abf9427e16`, `mt_mvcc_bench_eidzn_P` sha256
+  `c69e7fdbf27e0591`, diagnostic counter CLI `fsqlite_eidzn_P_prof` sha256 `8aa41a75e1f15704`, live `/tmp/stock354/sqlite3`
+  3.54.1 sha256 `e82be4ba9f1c98b4`; time cells VOID):
+  - Strictly alternating `.print`-synced 2-process ping-pong (100% peer commit by construction):
+    - Explicit `BEGIN` `reload_memdb_from_pager_with_prebound_publication_and_mode`: `38,086 Ir/reload` (`19,066` begin +
+      `12,696` drop + `5,303` `reload_memdb_from_txn_with_mode` + `1,021` glue) -> `32,783 Ir` net saveable/reload.
+    - Autocommit `INSERT` `reload_memdb_from_pager_with_prebound_publication_and_mode`: `38,366 Ir/reload` (`19,052` begin +
+      `12,613` drop + `5,704` `reload_memdb_from_txn_with_mode` + `997` glue) -> `32,662 Ir` net saveable/reload.
+  - Native post-open separate-read-txn reload shares (`fsqlite_eidzn_P_prof`, 3 reps median):
+    - Explicit `BEGIN`: `1w` `0.00%`, `4w` `39.25%` (`34.33%` boundary + `4.92%` prebound), `8w` `48.62%` (`41.29%` + `7.33%`),
+      `16w` `69.94%` (`57.28%` + `12.66%`), `32w` `86.23%` (`69.67%` + `16.56%`), `64w` `95.72%` (`76.58%` + `19.14%`).
+    - Autocommit `autocommit_begin` prebound reload share: `1w` `0.00%`, `multiproc_8x500` `12.12%` (plus `11.05%` inside
+      `recover_connection_state_after_failed_commit` on BUSY_SNAPSHOT retries, out of scope for `bd-eidzn`, noted for `bd-1qmz4`),
+      `autocommit_shared 16x250` `30.48%`, `autocommit_sep 8x500` `24.65%`.
+- Counterbalanced 12-rep A/B (`P` `vmi1152480` `j-30097323753227588` sha256 `a15195abf9427e16` / `c69e7fdbf27e0591` vs `v2`
+  `vmi1152480` `j-30097323753227605` sha256 `7f7a602240ee460c` / `2b722cb463332e19` vs live `/tmp/stock354/sqlite3` 3.54.1;
+  hardware `perf stat -e instructions:u`; time cells VOID; 0 error lines and 0 rows lost across all runs):
+  - Multi-process explicit `BEGIN; INSERT; COMMIT;` (separate tables):
+    - `1w x 300`: P `239,114` / `239,152` -> v2 `239,111` / `239,160` (`-0.001%` min / `+0.003%` med; stock `33.9k`)
+    - `4w x 300`: P `275,087` / `285,342` -> v2 `262,654` / `269,392` (**`-12,434` / `-4.52%` min**, **`-15,950` / `-5.59%` med**; stock `34.0k`)
+    - `8w x 300`: P `303,372` / `317,906` -> v2 `298,246` / `300,374` (`-5,126` / `-1.69%` min, **`-17,532` / `-5.52%` med**, max `-25,359` / `-7.55%`; v2 12-rep max `310.7k` < P 12-rep med `317.9k`; stock `34.7k`; note: 12-rep `min` sat at `-5.13k` vs our pre-registered `8k` min-statistic floor due to 2 low-overlap `303k` reps in P, while median `-17.5k` and every other row cleared its line by 2x-3x)
+    - `16w x 200`: P `363,351` / `385,544` -> v2 `340,150` / `349,354` (**`-23,201` / `-6.39%` min**, **`-36,190` / `-9.39%` med**; stock `38.3k`)
+    - `32w x 150`: P `481,305` / `490,728` -> v2 `435,515` / `449,538` (**`-45,790` / `-9.51%` min**, **`-41,191` / `-8.39%` med**; stock `44.6k`)
+  - Multi-process autocommit:
+    - `1x500`: P `199,377` / `199,500` -> v2 `199,444` / `199,485` (`+0.034%` min / `-0.008%` med; stock `24.0k`)
+    - `8x500_sep`: P `254,724` / `261,165` -> v2 `243,665` / `253,727` (**`-11,060` / `-4.34%` min**, **`-7,438` / `-2.85%` med**; stock `24.7k`)
+    - `multiproc_8x500` (`8x500_shared`): P `256,036` / `271,065` -> v2 `247,698` / `269,654` (**`-8,338` / `-3.26%` min**, **`-1,411` / `-0.52%` med**; earlier 6-rep run `-5,669` / `-2.23%` min, `-9,756` / `-3.62%` med; stock `24.5k`)
+  - In-process multi-thread `mt-mvcc-bench --one-row-per-transaction --separate-tables --synchronous=normal` (12 reps, live `rusqlite` 3.54.1):
+    - `1w x 200`: `+0.002%` min / `+0.002%` med (`751.0M` Ir)
+    - `4w x 200`: **`-3.30%` min / `-3.78%` med** (`1,082.4M -> 1,041.6M` Ir, `-51.1k Ir/txn`)
+    - `8w x 200`: **`-5.72%` min / `-6.15%` med** (`1,535.8M -> 1,441.3M` Ir, `-59.0k Ir/txn`)
+- Verification receipts:
+  - Keepers GREEN (`hz3` `j-30097323753227603`, 10/10 in 0.41s): `test_concurrent_begin_after_peer_commit_reloads_mirror_in_its_own_txn` (explicit + autocommit, asserting `memdb_pager_reloads == 0`), `test_bd_eidzn_concurrent_begin_and_autocommit_peer_commit_stock_oracle` (live `rusqlite` 3.54.1 differential oracle covering rows, `CREATE TABLE`, `PRAGMA user_version`, and `AUTOINCREMENT`), Lever E, stale-detection, and publication-reuse tests.
+  - Planted-mutant RED (skipping the deferred reload in `refresh_concurrent_begin_from_open_txn` when `mirror_reload_deferred` is true; `hz3` `j-30097323753227616`): 0/2 passed, both keepers failed (`CommitSeq(3) != CommitSeq(0)` and `FunctionError("no such table: t")`).
+  - Full Step 5 gate: `clippy --no-deps -p fsqlite-core --lib --tests -- -D warnings -A clippy::too_long_first_doc_paragraph` (`vmi1227854` `j-30097323753227606`, 0 warnings); `fsqlite-core --lib` (`hz3` `j-30097323753227608`, 4,259 passed, only pre-existing `394d901ae` `test_vacuum_into_without_rowid_unresolvable_pk_collation_is_refused` failed); 12 `fsqlite-e2e` concurrent & multi-process targets (`hz3` `j-30097323753227609`, 91/91 passed, 0 failed); `fsqlite-core` cross-process checkpoint battery (`hz3` `j-30097323753227614`, `bd_s6kfi_passive_checkpoint_concurrent_writer_oracle` 3/3 + `bulk_import_upsert_text_pk_phantom_pk` 15/15); `rustfmt --edition 2024 --check` clean; `concurrent_mode_default: RefCell::new(true)` intact.
+
+
+
 
