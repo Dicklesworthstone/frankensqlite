@@ -269924,6 +269924,13 @@ mod autocommit_txn_tests {
             self.inner.preflight_native_append(cx)
         }
 
+        fn native_shared_header_invalid_under_append_gate<'a>(
+            &'a mut self,
+            cx: &'a Cx,
+        ) -> fsqlite_pager::traits::WalFuture<'a, bool> {
+            self.inner.native_shared_header_invalid_under_append_gate(cx)
+        }
+
         fn native_reader_required(&self) -> bool {
             self.inner.native_reader_required()
         }
@@ -270235,6 +270242,13 @@ mod autocommit_txn_tests {
 
         fn preflight_native_append<'a>(&'a mut self, cx: &'a Cx) -> fsqlite_pager::traits::WalFuture<'a, ()> {
             self.inner.preflight_native_append(cx)
+        }
+
+        fn native_shared_header_invalid_under_append_gate<'a>(
+            &'a mut self,
+            cx: &'a Cx,
+        ) -> fsqlite_pager::traits::WalFuture<'a, bool> {
+            self.inner.native_shared_header_invalid_under_append_gate(cx)
         }
 
         fn native_reader_required(&self) -> bool {

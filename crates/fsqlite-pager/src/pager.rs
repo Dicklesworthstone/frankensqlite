@@ -14374,8 +14374,19 @@ enum CommitReadClaimState {
     Held,
     /// Given up while waiting for WAL WRITE.
     Released(ReleasedCommitReadClaim),
+    /// Given up while attempting commit-time WAL-index recovery over a torn
+    /// `-shm` header (`bd-qgdzb`).
+    ReleasedForRecovery(ReleasedCommitReadClaim),
     /// Taken again at the published tail, under WAL WRITE.
     Readmitted,
+}
+
+/// Caller-owned process fences needed to rebuild a torn `-shm` header during a
+/// single-batch commit (`bd-qgdzb`).
+struct CommitTornShmRecoveryContext<'a> {
+    recovery_fence: &'a Arc<RecoveryFence>,
+    maintenance_lease: &'a mut PagerMaintenanceLease,
+    retain_external_snapshot: bool,
 }
 
 /// bd-reality-check-1022-llk6g.5.7, steps 0-3: give the committing
@@ -14762,6 +14773,267 @@ async fn abandon_released_commit_read_claim<F: VfsFile + 'static>(
     }
     if let Ok(mut inner) = inner_arc.lock() {
         inner.wal_reader_join = WalReaderJoin::Open;
+    }
+}
+
+/// Retire the committing transaction's own native read claim so commit-time
+/// WAL-index recovery can acquire full recovery fences (`bd-qgdzb`).
+///
+/// Unlike [`release_commit_read_claim_for_write_wait`], this does not scan
+/// `-shm` for conflicts up front because the shared header is already torn;
+/// conflicts are checked against the batch's original `conflict_snapshot`
+/// under `WAL_WRITE_LOCK` once the index is rebuilt.
+async fn release_commit_read_claim_for_recovery<F: VfsFile + 'static>(
+    cx: &Cx,
+    wal_backend: &SharedWalBackend,
+    inner_arc: &Arc<Mutex<PagerInner<F>>>,
+    db_file: &SharedDbFile<F>,
+    batches: &[TransactionFrameBatch],
+) -> Result<Option<ReleasedCommitReadClaim>> {
+    let [batch] = batches else {
+        return Ok(None);
+    };
+    let Some(snapshot) = batch.conflict_snapshot else {
+        return Ok(None);
+    };
+    let original = {
+        let inner = inner_arc
+            .lock()
+            .map_err(|_| FrankenError::internal("SimpleTransaction lock poisoned"))?;
+        if inner.active_transactions != 1
+            || inner.wal_reader_join != WalReaderJoin::Open
+            || inner.journal_mode != JournalMode::Wal
+            || inner.access_mode.is_readonly()
+            || inner.checkpoint_active
+            || !Arc::ptr_eq(&inner.db_file, db_file)
+        {
+            return Ok(None);
+        }
+        match &inner.wal_reader {
+            Some(WalReaderWindow::Native(reader))
+                if reader.claim.is_some() && reader.backend_pin.is_some() =>
+            {
+                match reader.validated.clone() {
+                    Some(binding) => binding,
+                    None => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        }
+    };
+    let backend = wal_backend_handle(wal_backend)?;
+    let (horizon, horizon_generation) = {
+        let mut wal_guard =
+            async_rwlock_write(&backend, cx, "commit recovery read claim release").await?;
+        let wal = wal_guard.as_mut();
+        let (horizon_frame, horizon_generation) = wal.published_snapshot().map_or(
+            (snapshot.last_commit_frame, snapshot.generation),
+            |published| (published.last_commit_frame, published.generation),
+        );
+        let horizon = horizon_frame.map_or(0, |index| {
+            u64::try_from(index).map_or(u64::MAX, |index| index + 1)
+        });
+        let _ = wal.capture_certificate_sidecar_horizon(cx).await;
+        (horizon, horizon_generation)
+    };
+    let window = {
+        let mut inner = inner_arc
+            .lock()
+            .map_err(|_| FrankenError::internal("SimpleTransaction lock poisoned"))?;
+        if inner.active_transactions != 1 || inner.wal_reader_join != WalReaderJoin::Open {
+            None
+        } else {
+            inner.wal_reader_join = WalReaderJoin::BarredWhileCommitWaits;
+            Some(inner.wal_reader.take())
+        }
+    };
+    let Some(window) = window else {
+        discard_commit_certificate_capture(&backend, cx).await;
+        return Ok(None);
+    };
+    let put_back = |window: Option<WalReaderWindow>| -> Result<()> {
+        let mut inner = inner_arc
+            .lock()
+            .map_err(|_| FrankenError::internal("SimpleTransaction lock poisoned"))?;
+        inner.wal_reader = window;
+        inner.wal_reader_join = WalReaderJoin::Open;
+        Ok(())
+    };
+    let mut reader = match window {
+        Some(WalReaderWindow::Native(reader))
+            if reader
+                .validated
+                .as_ref()
+                .is_some_and(|binding| binding.token().matches(original.token())) =>
+        {
+            reader
+        }
+        other => {
+            put_back(other)?;
+            discard_commit_certificate_capture(&backend, cx).await;
+            return Ok(None);
+        }
+    };
+    let cleanup_cx = cleanup_child_cx(cx);
+    let _cleanup_mask = cleanup_cx.masked();
+    if reader.retire_backend(&cleanup_cx).await.is_err() {
+        put_back(Some(WalReaderWindow::Native(reader)))?;
+        discard_commit_certificate_capture(&backend, cx).await;
+        return Ok(None);
+    }
+    let restored = match shared_db_file_write(db_file, &cleanup_cx).await {
+        Ok(mut file) => reader.restore_claim(&mut *file, &cleanup_cx),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = restored {
+        put_back(Some(WalReaderWindow::Native(reader)))?;
+        discard_commit_certificate_capture(&backend, cx).await;
+        return Err(error);
+    }
+    Ok(Some(ReleasedCommitReadClaim {
+        original,
+        generation: snapshot.generation,
+        horizon,
+        horizon_generation,
+    }))
+}
+
+/// Rebuild a torn `-shm` header at `COMMIT` when no live peer blocks WAL recovery (`bd-qgdzb`).
+///
+/// Returns `Ok(true)` if the shared index was rebuilt under full recovery
+/// fences (`WAL_WRITE`, `WAL_CKPT`, `WAL_RECOVER`, `WAL_READ(0..5)`). Returns
+/// `Ok(false)` without mutating `-shm` when another transaction or peer process
+/// holds a conflicting fence so the caller preserves `BusyRecovery`.
+#[allow(clippy::too_many_arguments)]
+async fn try_recover_torn_shm_header_at_commit<F: VfsFile + 'static>(
+    cx: &Cx,
+    wal_backend: &SharedWalBackend,
+    inner_arc: &Arc<Mutex<PagerInner<F>>>,
+    db_file: &SharedDbFile<F>,
+    queue: &GroupCommitQueueRef,
+    batches: &[TransactionFrameBatch],
+    read_claim: &mut CommitReadClaimState,
+    recovery_ctx: &mut CommitTornShmRecoveryContext<'_>,
+) -> Result<bool> {
+    if !recovery_ctx.maintenance_lease.is_sole_transaction() {
+        return Ok(false);
+    }
+    if matches!(read_claim, CommitReadClaimState::Held) {
+        let Some(released) = release_commit_read_claim_for_recovery(
+            cx,
+            wal_backend,
+            inner_arc,
+            db_file,
+            batches,
+        )
+        .await?
+        else {
+            return Ok(false);
+        };
+        *read_claim = CommitReadClaimState::ReleasedForRecovery(released);
+    }
+    let (had_reserved_lock, expected_recovery_owner) = {
+        let inner = inner_arc
+            .lock()
+            .map_err(|_| FrankenError::internal("SimpleTransaction lock poisoned"))?;
+        if inner.active_transactions != 1
+            || inner.journal_mode != JournalMode::Wal
+            || inner.access_mode.is_readonly()
+            || inner.checkpoint_active
+            || !Arc::ptr_eq(&inner.db_file, db_file)
+        {
+            return Ok(false);
+        }
+        (inner.writer_active, inner.rollback_journal_recovery_owner)
+    };
+
+    let physical_lock_window =
+        GroupCommitPhysicalLockWindow::acquire(queue, shared_db_file_key(db_file), cx).await?;
+    let cleanup_cx = cleanup_child_cx(cx);
+    if recovery_ctx.retain_external_snapshot {
+        shared_db_file_write(db_file, &cleanup_cx)
+            .await?
+            .restore_external_shared_snapshot_attempt(&cleanup_cx)?;
+    }
+
+    let recovery_outcome: Result<bool> = async {
+        let recovery_guard = match recovery_ctx.recovery_fence.acquire_for_recovery() {
+            Ok(guard) => guard,
+            Err(FrankenError::Busy | FrankenError::BusyRecovery) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let prior_kind = match recovery_ctx
+            .maintenance_lease
+            .upgrade_to_exclusive(expected_recovery_owner)
+        {
+            Ok(kind) => kind,
+            Err(FrankenError::Busy | FrankenError::BusyRecovery) => {
+                drop(recovery_guard);
+                return Ok(false);
+            }
+            Err(error) => {
+                drop(recovery_guard);
+                return Err(error);
+            }
+        };
+        let mut recovery_lock = BeginExternalLockState::new(queue, Arc::clone(db_file), cx);
+        let acquisition = recovery_lock.acquire_wal_recovery(cx).await;
+        let recovery_result = match acquisition {
+            Ok(()) => {
+                let backend = wal_backend_handle(wal_backend)?;
+                let mut wal =
+                    async_rwlock_write(&backend, cx, "commit torn-shm WAL recovery").await?;
+                wal.recover_native_read_state(
+                    cx,
+                    traits::WalNativeRecoveryReason::SharedHeaderInvalid,
+                )
+                .await
+                .map(|()| true)
+            }
+            Err(FrankenError::Busy | FrankenError::BusyRecovery) => Ok(false),
+            Err(error) => Err(error),
+        };
+        let restore_result = recovery_lock.restore().await;
+        let _cleanup_mask = cleanup_cx.masked();
+        let downgrade_result = recovery_ctx
+            .maintenance_lease
+            .downgrade_from_exclusive(prior_kind);
+        drop(recovery_guard);
+        match (recovery_result, restore_result, downgrade_result) {
+            (Ok(rebuilt), Ok(()), Ok(())) => Ok(rebuilt),
+            (Err(error), Ok(()), Ok(()))
+            | (Ok(_), Err(error), Ok(()))
+            | (Ok(_), Ok(()), Err(error)) => Err(error),
+            (recovery, restore, downgrade) => Err(FrankenError::internal(format!(
+                "commit-time WAL index recovery cleanup failed: recovery={recovery:?}; restore={restore:?}; downgrade={downgrade:?}"
+            ))),
+        }
+    }
+    .await;
+
+    let reacquire_result: Result<()> = if recovery_ctx.retain_external_snapshot {
+        let _cleanup_mask = cleanup_cx.masked();
+        let mut file = shared_db_file_write(db_file, &cleanup_cx).await?;
+        file.lock_external_shared_snapshot(&cleanup_cx)?;
+        if had_reserved_lock {
+            match file.lock(&cleanup_cx, LockLevel::Reserved) {
+                Ok(()) => Ok(()),
+                Err(FrankenError::Busy) => Err(FrankenError::BusyRecovery),
+                Err(error) => Err(error),
+            }
+        } else {
+            Ok(())
+        }
+    } else {
+        Ok(())
+    };
+    drop(physical_lock_window);
+    match (recovery_outcome, reacquire_result) {
+        (Ok(rebuilt), Ok(())) => Ok(rebuilt),
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+        (Err(rec_err), Err(reacq_err)) => Err(FrankenError::internal(format!(
+            "commit-time WAL index recovery failed and could not restore snapshot lock: recovery={rec_err}; reacquire={reacq_err}"
+        ))),
     }
 }
 
@@ -30634,6 +30906,7 @@ where
             None,
             true,
             0,
+            None,
         )
         .await
     }
@@ -30699,6 +30972,9 @@ where
         // file (this one included) an epoch it flushes may wait to gather;
         // 0 when the commit does not sync.
         durable_join_target: usize,
+        // bd-qgdzb: caller fences for rebuilding a torn `-shm` header at COMMIT
+        // when no live peer blocks WAL recovery.
+        mut torn_shm_recovery: Option<CommitTornShmRecoveryContext<'_>>,
     ) -> Result<()> {
         let operation_cx = pager_busy_wait_cx(cx, inner_arc)?;
         let cx = &operation_cx;
@@ -31745,6 +32021,7 @@ where
                 // WAL WRITE, the read claim of a transaction committing alone
                 // may be given up (see `release_commit_read_claim_for_write_wait`).
                 let mut read_claim = CommitReadClaimState::Held;
+                let mut recovered_torn_shm_once = false;
                 let own_single_batch =
                     batches.len() == 1 && batches[0].context.batch_id == waiter_id;
                 loop {
@@ -31796,6 +32073,9 @@ where
                     // bd-reality-check-1022-llk6g.5.7: set once this attempt
                     // holds the external WAL append lock.
                     let mut write_acquired = false;
+                    // bd-qgdzb: set when an invalid/torn shared `-shm` header
+                    // was observed while holding `WAL_WRITE_LOCK`.
+                    let mut torn_shm_header_under_write = false;
                     flush_result = async {
                         let t_excl_start = phase_timing.then(Instant::now);
                         // Arm cleanup before acquiring either native WRITE or
@@ -31839,17 +32119,58 @@ where
                             // bd-reality-check-1022-llk6g.5.7: a claim given
                             // up for the wait is taken again at the tail
                             // before anything reads the WAL for this append.
-                            if let CommitReadClaimState::Released(released) = &read_claim {
-                                readmit_commit_read_claim(
-                                    cx,
-                                    wal_backend,
-                                    inner_arc,
-                                    &db_file,
-                                    queue,
-                                    released,
-                                )
-                                .await?;
-                                read_claim = CommitReadClaimState::Readmitted;
+                            match &read_claim {
+                                CommitReadClaimState::Released(released) => {
+                                    readmit_commit_read_claim(
+                                        cx,
+                                        wal_backend,
+                                        inner_arc,
+                                        &db_file,
+                                        queue,
+                                        released,
+                                    )
+                                    .await?;
+                                    read_claim = CommitReadClaimState::Readmitted;
+                                }
+                                CommitReadClaimState::ReleasedForRecovery(released) => {
+                                    // bd-qgdzb: while a peer blocks recovery and
+                                    // `-shm` remains torn, keep returning
+                                    // `BusyRecovery` instead of turning the
+                                    // refusal into `BusySnapshot` inside
+                                    // `readmit_commit_read_claim`.
+                                    let source =
+                                        commit_read_claim_source(inner_arc, &db_file, queue)?;
+                                    let header_valid = match source.map_region(cx, 0, false).await {
+                                        Ok(region_zero) => {
+                                            fsqlite_wal::wal_index::read_shared_wal_index_header(
+                                                &region_zero,
+                                            )?
+                                            .is_some()
+                                        }
+                                        Err(FrankenError::CannotOpen { .. }) => false,
+                                        Err(FrankenError::Io(error))
+                                            if error.kind() == std::io::ErrorKind::NotFound =>
+                                        {
+                                            false
+                                        }
+                                        Err(error) => return Err(error),
+                                    };
+                                    if !header_valid {
+                                        torn_shm_header_under_write = true;
+                                        return Err(FrankenError::BusyRecovery);
+                                    }
+                                    readmit_commit_read_claim(
+                                        cx,
+                                        wal_backend,
+                                        inner_arc,
+                                        &db_file,
+                                        queue,
+                                        released,
+                                    )
+                                    .await?;
+                                    read_claim = CommitReadClaimState::Readmitted;
+                                }
+                                CommitReadClaimState::Held | CommitReadClaimState::Readmitted => {}
                             }
                             let backend = wal_backend_handle(wal_backend)?;
                             #[cfg(test)]
@@ -31868,7 +32189,17 @@ where
                                 // refreshes, so compute the interval only
                                 // after every operation that can advance the
                                 // backend's view of the durable tail.
-                                wal.preflight_native_append(cx).await?;
+                                if let Err(error) = wal.preflight_native_append(cx).await {
+                                    if matches!(error, FrankenError::BusyRecovery)
+                                        && wal
+                                            .native_shared_header_invalid_under_append_gate(cx)
+                                            .await
+                                            .unwrap_or(false)
+                                    {
+                                        torn_shm_header_under_write = true;
+                                    }
+                                    return Err(error);
+                                }
                                 let group_whole_image_replace =
                                     batches.len() == 1 && batches[0].whole_image_replace;
                                 let group_explicit_shrink = batches.len() == 1
@@ -32914,6 +33245,45 @@ where
                                 });
                                 break;
                             }
+                            // bd-qgdzb: under WAL_WRITE_LOCK, preflight saw an
+                            // invalid/torn `-shm` header with no pending
+                            // publication. Try a sole-owner index rebuild under
+                            // full WAL recovery locks; if a live peer holds a
+                            // recovery-blocking lock, recovery returns Ok(false)
+                            // without modifying `-shm` and BusyRecovery stays.
+                            if torn_shm_header_under_write
+                                && !recovered_torn_shm_once
+                                && own_single_batch
+                                && matches!(
+                                    read_claim,
+                                    CommitReadClaimState::Held
+                                        | CommitReadClaimState::ReleasedForRecovery(_)
+                                )
+                                && let Some(recovery_ctx) = torn_shm_recovery.as_mut()
+                            {
+                                match try_recover_torn_shm_header_at_commit(
+                                    cx,
+                                    wal_backend,
+                                    inner_arc,
+                                    &db_file,
+                                    queue,
+                                    &batches,
+                                    &mut read_claim,
+                                    recovery_ctx,
+                                )
+                                .await
+                                {
+                                    Ok(true) => {
+                                        recovered_torn_shm_once = true;
+                                        continue;
+                                    }
+                                    Ok(false) => {}
+                                    Err(error) => {
+                                        flush_result = Err(error);
+                                        break;
+                                    }
+                                }
+                            }
                             // Every physical retry spends the same admission
                             // budget as the first native lock wait. A stale
                             // snapshot cannot improve without a new logical
@@ -33003,39 +33373,96 @@ where
                 // transaction open, so its snapshot is protected again first;
                 // any other outcome ends the transaction, which has no claim
                 // left for its exit to release.
-                if let CommitReadClaimState::Released(released) = &read_claim {
-                    if matches!(
-                        flush_result,
-                        Err(FrankenError::Busy | FrankenError::BusyRecovery)
-                    ) {
-                        let db_file = {
-                            let inner = inner_arc.lock().map_err(|_| {
-                                FrankenError::internal("SimpleTransaction lock poisoned")
-                            })?;
-                            Arc::clone(&inner.db_file)
-                        };
-                        match repin_commit_read_claim(
-                            cx,
-                            wal_backend,
-                            inner_arc,
-                            &db_file,
-                            queue,
-                            released,
-                        )
-                        .await
-                        {
-                            Ok(true) => read_claim = CommitReadClaimState::Held,
-                            Ok(false) => {
-                                flush_result = Err(FrankenError::BusySnapshot {
-                                    conflicting_pages: COMMIT_READ_CLAIM_LOST_DETAIL.to_owned(),
-                                });
+                match &read_claim {
+                    CommitReadClaimState::Released(released) => {
+                        if matches!(
+                            flush_result,
+                            Err(FrankenError::Busy | FrankenError::BusyRecovery)
+                        ) {
+                            let db_file = {
+                                let inner = inner_arc.lock().map_err(|_| {
+                                    FrankenError::internal("SimpleTransaction lock poisoned")
+                                })?;
+                                Arc::clone(&inner.db_file)
+                            };
+                            match repin_commit_read_claim(
+                                cx,
+                                wal_backend,
+                                inner_arc,
+                                &db_file,
+                                queue,
+                                released,
+                            )
+                            .await
+                            {
+                                Ok(true) => read_claim = CommitReadClaimState::Held,
+                                Ok(false) => {
+                                    flush_result = Err(FrankenError::BusySnapshot {
+                                        conflicting_pages: COMMIT_READ_CLAIM_LOST_DETAIL.to_owned(),
+                                    });
+                                }
+                                Err(error) => flush_result = Err(error),
                             }
-                            Err(error) => flush_result = Err(error),
+                        }
+                        if !matches!(read_claim, CommitReadClaimState::Held) {
+                            abandon_released_commit_read_claim(cx, wal_backend, inner_arc).await;
                         }
                     }
-                    if !matches!(read_claim, CommitReadClaimState::Held) {
-                        abandon_released_commit_read_claim(cx, wal_backend, inner_arc).await;
+                    CommitReadClaimState::ReleasedForRecovery(released) => {
+                        // bd-qgdzb / bd-3yi6t: BusyRecovery always ends the
+                        // transaction, so never overwrite it with BusySnapshot
+                        // via repin while `-shm` is still torn. Plain Busy keeps
+                        // the transaction open, so try to repin the original
+                        // snapshot first.
+                        if matches!(flush_result, Err(FrankenError::Busy)) {
+                            let db_file = {
+                                let inner = inner_arc.lock().map_err(|_| {
+                                    FrankenError::internal("SimpleTransaction lock poisoned")
+                                })?;
+                                Arc::clone(&inner.db_file)
+                            };
+                            match repin_commit_read_claim(
+                                cx,
+                                wal_backend,
+                                inner_arc,
+                                &db_file,
+                                queue,
+                                released,
+                            )
+                            .await
+                            {
+                                Ok(true) => read_claim = CommitReadClaimState::Held,
+                                Ok(false) => {
+                                    let source =
+                                        commit_read_claim_source(inner_arc, &db_file, queue)?;
+                                    let still_torn = match source.map_region(cx, 0, false).await {
+                                        Ok(region_zero) => {
+                                            fsqlite_wal::wal_index::read_shared_wal_index_header(
+                                                &region_zero,
+                                            )
+                                            .ok()
+                                            .flatten()
+                                            .is_none()
+                                        }
+                                        Err(_) => true,
+                                    };
+                                    flush_result = if still_torn {
+                                        Err(FrankenError::BusyRecovery)
+                                    } else {
+                                        Err(FrankenError::BusySnapshot {
+                                            conflicting_pages: COMMIT_READ_CLAIM_LOST_DETAIL
+                                                .to_owned(),
+                                        })
+                                    };
+                                }
+                                Err(error) => flush_result = Err(error),
+                            }
+                        }
+                        if !matches!(read_claim, CommitReadClaimState::Held) {
+                            abandon_released_commit_read_claim(cx, wal_backend, inner_arc).await;
+                        }
                     }
+                    CommitReadClaimState::Held | CommitReadClaimState::Readmitted => {}
                 }
 
                 if flush_result.is_err()
@@ -35678,6 +36105,17 @@ where
                     .collect();
                 eof_allocated_pages.sort_unstable();
                 eof_allocated_pages.dedup();
+                let peers_may_arrive = self.group_commit_peers_may_arrive();
+                let durable_join_target = self.group_commit_durable_join_target(wal_sync_policy);
+                let truncated_db_size = self.truncated_db_size();
+                let retain_external_snapshot = !self.vfs.is_memory();
+                let torn_shm_recovery = self.maintenance_lease.as_mut().map(|maintenance_lease| {
+                    CommitTornShmRecoveryContext {
+                        recovery_fence: &self.recovery_fence,
+                        maintenance_lease,
+                        retain_external_snapshot,
+                    }
+                });
                 let t_wal_commit_start = pager_commit_profile_start(pager_commit_profile_active);
                 let result = Self::commit_wal_group_commit_with_snapshot(
                     cx,
@@ -35694,7 +36132,7 @@ where
                     &cross_process_conflict_page_baselines,
                     route_watch_pages,
                     !self.txn_read_cache_incomplete.get(),
-                    self.truncated_db_size(),
+                    truncated_db_size,
                     self.whole_image_replace,
                     eof_allocated_pages,
                     published_durable_freelist.take(),
@@ -35725,8 +36163,9 @@ where
                     &self.group_commit_queue,
                     &mut wal_publication_authorization,
                     wal_attempt.as_ref(),
-                    self.group_commit_peers_may_arrive(),
-                    self.group_commit_durable_join_target(wal_sync_policy),
+                    peers_may_arrive,
+                    durable_join_target,
+                    torn_shm_recovery,
                 )
                 .await;
                 record_pager_commit_duration(&PAGER_COMMIT_WAL_TIME_NS, t_wal_commit_start);
@@ -36694,6 +37133,19 @@ where
                         .collect();
                     eof_allocated_pages.sort_unstable();
                     eof_allocated_pages.dedup();
+                    let peers_may_arrive = self.group_commit_peers_may_arrive();
+                    let durable_join_target =
+                        self.group_commit_durable_join_target(wal_sync_policy);
+                    let truncated_db_size = self.truncated_db_size();
+                    let retain_external_snapshot = !self.vfs.is_memory();
+                    let torn_shm_recovery =
+                        self.maintenance_lease.as_mut().map(|maintenance_lease| {
+                            CommitTornShmRecoveryContext {
+                                recovery_fence: &self.recovery_fence,
+                                maintenance_lease,
+                                retain_external_snapshot,
+                            }
+                        });
                     let result = Self::commit_wal_group_commit_with_snapshot(
                         cx,
                         &self.wal_backend,
@@ -36709,7 +37161,7 @@ where
                         &cross_process_conflict_page_baselines,
                         route_watch_pages,
                         !self.txn_read_cache_incomplete.get(),
-                        self.truncated_db_size(),
+                        truncated_db_size,
                         false,
                         eof_allocated_pages,
                         published_durable_freelist.take(),
@@ -36740,8 +37192,9 @@ where
                         &self.group_commit_queue,
                         &mut wal_publication_authorization,
                         wal_attempt.as_ref(),
-                        self.group_commit_peers_may_arrive(),
-                        self.group_commit_durable_join_target(wal_sync_policy),
+                        peers_may_arrive,
+                        durable_join_target,
+                        torn_shm_recovery,
                     )
                     .await;
                     inner = match inner_arc

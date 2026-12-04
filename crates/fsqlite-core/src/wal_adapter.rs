@@ -2729,6 +2729,29 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
         })
     }
 
+    fn native_shared_header_invalid_under_append_gate<'a>(
+        &'a mut self,
+        cx: &'a Cx,
+    ) -> WalFuture<'a, bool> {
+        Box::pin(async move {
+            if self.has_pending_publication() || self.native_recovery_requested.is_some() {
+                return Ok(false);
+            }
+            let Some(source) = self.wal_index_shm_source.clone() else {
+                return Ok(false);
+            };
+            let region = match source.map_region(cx, 0, false).await {
+                Ok(region) => region,
+                Err(FrankenError::CannotOpen { .. }) => return Ok(true),
+                Err(FrankenError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(true);
+                }
+                Err(error) => return Err(error),
+            };
+            Ok(read_shared_wal_index_header(&region)?.is_none())
+        })
+    }
+
     fn native_reader_required(&self) -> bool {
         self.wal_index_shm_source.is_some()
     }
@@ -7431,6 +7454,18 @@ where
                 self.inner.append_baseline_proven_under_gate = true;
             }
             Ok(())
+        })
+    }
+
+    fn native_shared_header_invalid_under_append_gate<'a>(
+        &'a mut self,
+        cx: &'a Cx,
+    ) -> WalFuture<'a, bool> {
+        Box::pin(async move {
+            if self.append_gate_proof.is_none() {
+                return Ok(false);
+            }
+            self.inner.native_shared_header_invalid_under_append_gate(cx).await
         })
     }
 

@@ -392,6 +392,18 @@ pub trait WalBackend: Send + Sync {
         })
     }
 
+    /// Report whether the native shared WAL-index header is invalid under the append gate.
+    ///
+    /// Used by commit-time recovery (`bd-qgdzb`) to distinguish a torn `-shm`
+    /// header left by a dead writer from pending-publication or unpublished-tail
+    /// refusals while `WAL_WRITE_LOCK` is held.
+    fn native_shared_header_invalid_under_append_gate<'a>(
+        &'a mut self,
+        _cx: &'a Cx,
+    ) -> WalFuture<'a, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
     /// Whether ordinary pager reads require explicit native reader admission.
     fn native_reader_required(&self) -> bool {
         false
