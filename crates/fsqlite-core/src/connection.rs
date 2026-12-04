@@ -77844,96 +77844,93 @@ impl Connection {
         // `failed_commit_rollback`: Some(rollback succeeded) when a transaction
         // with pending writes was rolled back instead of committed.
         let (txn_result, committed_write, failed_commit_rollback) = if ok {
-            let concurrent_plan = if commit_registry_guard.is_some()
-                || registry_validation_error.is_some()
-            {
-                let planned = match (commit_registry_guard.as_mut(), registry_validation_error.take())
-                {
-                    (_, Some(error)) => Err(error),
-                    (None, None) => Ok(None),
+            let mut concurrent_plan: Option<PreparedConcurrentCommit> = None;
+            if commit_registry_guard.is_some() || registry_validation_error.is_some() {
+                let plan_error = match (
+                    commit_registry_guard.as_mut(),
+                    registry_validation_error.take(),
+                ) {
+                    (_, Some(error)) => Some(error),
+                    (None, None) => None,
                     (Some(registry), None) => {
                         if is_concurrent_txn {
-                            self.plan_concurrent_commit_with_registry(
+                            match self.plan_concurrent_commit_with_registry(
                                 registry,
                                 &pending_conflict_pages,
                                 &freed_pending_pages,
                                 schema_change_boundary,
-                            )
-                            .and_then(|plan| {
-                                if let Some(plan) = plan.as_ref() {
-                                    publication_lease =
-                                        Some(Self::mark_concurrent_commit_publication_pending(
-                                            registry, plan,
-                                        )?);
-                                }
-                                Ok(plan)
-                            })
+                                &mut concurrent_plan,
+                            ) {
+                                Ok(plan_ref) => match Self::mark_concurrent_commit_publication_pending(
+                                    registry, plan_ref,
+                                ) {
+                                    Ok(lease) => {
+                                        publication_lease = Some(lease);
+                                        None
+                                    }
+                                    Err(error) => Some(error),
+                                },
+                                Err(error) => Some(error),
+                            }
                         } else if self.concurrent_write_generation.load(AtomicOrdering::Acquire)
                             != self.concurrent_begin_write_generation.get()
                         {
-                            Err(FrankenError::BusySnapshot {
+                            Some(FrankenError::BusySnapshot {
                                 conflicting_pages: String::new(),
                             })
                         } else {
-                            Ok(None)
+                            None
                         }
                     }
                 };
-                match planned {
-                    Ok(plan) => {
-                        // End of the under-lock validate/reserve phase.
-                        if let Some(registry) = commit_registry_guard.as_mut() {
-                            registry.mark_validate_done();
-                        }
-                        // bd-i0tn6 S3: a validated concurrent commit that does
-                        // not change the schema writes without the guard and
-                        // re-acquires it to publish (see the explicit COMMIT
-                        // path in `execute_commit_with_cx`).
-                        if plan.is_some()
-                            && is_concurrent_txn
-                            && !schema_change_boundary
-                            && !self.pager.is_memory()
-                            && let Some(registry) = commit_registry_guard.take()
-                        {
-                            unlocked_write = Some(registry.release_after_validation());
-                        }
-                        plan
-                    }
-                    Err(e) => {
-                        drop(commit_registry_guard.take());
-                        self.abort_current_concurrent_session();
-                        self.txn_metrics_note_rollback();
-                        let rollback_result = txn.rollback(cx).await;
-                        let rollback_succeeded = rollback_result.is_ok();
-                        let vtab_rollback_result = self.live_vtab_rollback_all(cx);
-                        let registry_rollback_result = self.restore_live_vtab_registry_to(cx, 0);
-                        self.concurrent_txn.set(false);
-                        self.end_concurrent_rowid_session();
-                        self.txn_metrics_mark_finished();
-                        self.clear_prepared_direct_insert_append_hint();
-                        self.recover_connection_state_after_failed_commit(
-                            cx,
-                            txn_has_pending_writes,
-                            rollback_succeeded,
-                        )
-                        .await?;
-                        vtab_rollback_result?;
-                        registry_rollback_result?;
-                        // bd-hjkbr.1: Record pre-txn time on concurrent-plan-failure
-                        // path so the wall-time ledger stays closed.
-                        record_hot_path_duration(
-                            &FSQLITE_COMMIT_PRE_TXN_TIME_NS,
-                            commit_pre_txn_start,
-                        );
-                        return Err(match rollback_result {
-                            Ok(()) => e,
-                            Err(rollback_error) => rollback_error,
-                        });
-                    }
+                if let Some(e) = plan_error {
+                    drop(commit_registry_guard.take());
+                    self.abort_current_concurrent_session();
+                    self.txn_metrics_note_rollback();
+                    let rollback_result = txn.rollback(cx).await;
+                    let rollback_succeeded = rollback_result.is_ok();
+                    let vtab_rollback_result = self.live_vtab_rollback_all(cx);
+                    let registry_rollback_result = self.restore_live_vtab_registry_to(cx, 0);
+                    self.concurrent_txn.set(false);
+                    self.end_concurrent_rowid_session();
+                    self.txn_metrics_mark_finished();
+                    self.clear_prepared_direct_insert_append_hint();
+                    self.recover_connection_state_after_failed_commit(
+                        cx,
+                        txn_has_pending_writes,
+                        rollback_succeeded,
+                    )
+                    .await?;
+                    vtab_rollback_result?;
+                    registry_rollback_result?;
+                    // bd-hjkbr.1: Record pre-txn time on concurrent-plan-failure
+                    // path so the wall-time ledger stays closed.
+                    record_hot_path_duration(
+                        &FSQLITE_COMMIT_PRE_TXN_TIME_NS,
+                        commit_pre_txn_start,
+                    );
+                    return Err(match rollback_result {
+                        Ok(()) => e,
+                        Err(rollback_error) => rollback_error,
+                    });
                 }
-            } else {
-                None
-            };
+                // End of the under-lock validate/reserve phase.
+                if let Some(registry) = commit_registry_guard.as_mut() {
+                    registry.mark_validate_done();
+                }
+                // bd-i0tn6 S3: a validated concurrent commit that does
+                // not change the schema writes without the guard and
+                // re-acquires it to publish (see the explicit COMMIT
+                // path in `execute_commit_with_cx`).
+                if concurrent_plan.is_some()
+                    && is_concurrent_txn
+                    && !schema_change_boundary
+                    && !self.pager.is_memory()
+                    && let Some(registry) = commit_registry_guard.take()
+                {
+                    unlocked_write = Some(registry.release_after_validation());
+                }
+            }
             record_hot_path_duration(&FSQLITE_COMMIT_PRE_TXN_TIME_NS, commit_pre_txn_start);
             // Retained autocommit batching parks the write transaction
             // UNCOMMITTED so the next autocommit write can reuse it directly.
@@ -78208,7 +78205,7 @@ impl Connection {
                             let committed_seq = self.current_memory_autocommit_commit_seq(&txn);
                             *self.memdb_visible_commit_seq.borrow_mut() = committed_seq;
                             self.sync_memory_autocommit_commit_seq(committed_seq);
-                        } else if let Some(plan) = concurrent_plan {
+                        } else if let Some(plan) = concurrent_plan.as_ref() {
                             let committed_seq = if self.pager.is_memory() {
                                 self.advance_commit_clock()
                             } else {
@@ -96094,13 +96091,14 @@ impl Connection {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn plan_concurrent_commit_with_registry(
+    fn plan_concurrent_commit_with_registry<'a>(
         &self,
         registry: &mut ConcurrentRegistry,
         pending_conflict_pages: &[PageNumber],
         freed_pending_pages: &[PageNumber],
         schema_change_boundary: bool,
-    ) -> Result<Option<PreparedConcurrentCommit>> {
+        out_plan: &'a mut Option<PreparedConcurrentCommit>,
+    ) -> Result<&'a PreparedConcurrentCommit> {
         // MVCC concurrent-writer commit path (bd-14zc / 5E.1):
         // Validate FCW/SSI preconditions first, but delay commit-side
         // publication until pager commit succeeds.
@@ -96111,7 +96109,6 @@ impl Connection {
             ));
         };
 
-        let mut abort_card: Option<SsiDecisionCardDraft> = None;
         let planned_commit_seq = self.planned_concurrent_commit_seq();
         record_hot_path_count(&FSQLITE_CONCURRENT_COMMIT_PLAN_ATTEMPTS, 1);
         record_hot_path_count(
@@ -96209,18 +96206,11 @@ impl Connection {
         let audit_hash = session_id ^ planned_commit_seq.get();
         let gate_skipped_ssi =
             begin_time_serializable && self.should_skip_ssi_validation(audit_hash);
+        let record_ssi_outcome = !gate_skipped_ssi && begin_time_serializable;
         // A replay attempt's handle is already quiet from its BEGIN
         // (bd-7dxmt, bd-29qkj): its preparation publishes no conflict events.
 
-        let prepare_outcome = if gate_skipped_ssi || !begin_time_serializable {
-            prepare_concurrent_commit_fcw_only(
-                registry,
-                &self.concurrent_commit_index,
-                &self.concurrent_lock_table,
-                session_id,
-                planned_commit_seq,
-            )
-        } else {
+        let prepare_outcome = if record_ssi_outcome {
             prepare_concurrent_commit_with_ssi(
                 registry,
                 &self.concurrent_commit_index,
@@ -96228,239 +96218,251 @@ impl Connection {
                 session_id,
                 planned_commit_seq,
             )
+        } else {
+            prepare_concurrent_commit_fcw_only(
+                registry,
+                &self.concurrent_commit_index,
+                &self.concurrent_lock_table,
+                session_id,
+                planned_commit_seq,
+            )
         };
-        let validate_result: std::result::Result<PreparedConcurrentCommit, (MvccError, FcwResult)> =
-            match prepare_outcome {
-                Ok(plan) => Ok(plan),
-                Err((err, fcw_result)) => {
-                    let snapshot = match registry.get(session_id) {
-                        Some(handle) if handle.is_active() => {
-                            let snapshot = Self::capture_ssi_snapshot(&handle);
-                            drop(handle);
-                            snapshot
-                        }
-                        Some(handle) => {
-                            // Handle was already marked aborted by
-                            // prepare_concurrent_commit_with_ssi — capture
-                            // whatever evidence we can before giving up.
-                            let snapshot = Self::capture_ssi_snapshot(&handle);
-                            drop(handle);
-                            snapshot
-                        }
-                        None => {
-                            let error = FrankenError::Internal(
-                                "MVCC session missing during commit planning".to_owned(),
-                            );
-                            record_concurrent_commit_plan_error(self, &error);
-                            return Err(error);
-                        }
-                    };
-                    let active_conflicts =
-                        Self::collect_active_conflict_evidence(registry, session_id, &snapshot);
-                    let (decision_type, rationale, conflict_pages) = match &fcw_result {
-                        FcwResult::Conflict {
-                            conflicting_pages,
-                            conflicting_commit_seq,
-                        } => (
-                            SsiDecisionType::AbortCycle,
-                            format!(
-                                "fcw_conflict_conflicting_commit_seq={}",
-                                conflicting_commit_seq.get()
-                            ),
-                            Self::merge_conflict_pages(
-                                conflicting_pages.clone(),
-                                active_conflicts.conflict_pages.clone(),
-                                &snapshot.write_pages,
-                            ),
-                        ),
-                        FcwResult::Clean if snapshot.has_in_rw && snapshot.has_out_rw => (
-                            SsiDecisionType::AbortWriteSkew,
-                            "dangerous_structure_in_and_out_rw".to_owned(),
-                            Self::merge_conflict_pages(
-                                Vec::new(),
-                                active_conflicts.conflict_pages.clone(),
-                                &snapshot.write_pages,
-                            ),
-                        ),
-                        FcwResult::Clean if snapshot.marked_for_abort => (
-                            SsiDecisionType::AbortCycle,
-                            "marked_for_abort_by_pivot_rule".to_owned(),
-                            Self::merge_conflict_pages(
-                                Vec::new(),
-                                active_conflicts.conflict_pages.clone(),
-                                &snapshot.write_pages,
-                            ),
-                        ),
-                        FcwResult::Clean => (
-                            SsiDecisionType::AbortCycle,
-                            "ssi_validation_abort".to_owned(),
-                            Self::merge_conflict_pages(
-                                Vec::new(),
-                                active_conflicts.conflict_pages.clone(),
-                                &snapshot.write_pages,
-                            ),
-                        ),
-                        FcwResult::Abort { reason } => match reason {
-                            fsqlite_mvcc::ssi_validation::SsiAbortReason::Pivot => (
-                                SsiDecisionType::AbortWriteSkew,
-                                "pivot_abort_dangerous_structure".to_owned(),
-                                Self::merge_conflict_pages(
-                                    Vec::new(),
-                                    active_conflicts.conflict_pages.clone(),
-                                    &snapshot.write_pages,
-                                ),
-                            ),
-                            fsqlite_mvcc::ssi_validation::SsiAbortReason::MarkedForAbort => (
-                                SsiDecisionType::AbortCycle,
-                                "marked_for_abort_by_pivot_rule".to_owned(),
-                                Self::merge_conflict_pages(
-                                    Vec::new(),
-                                    active_conflicts.conflict_pages.clone(),
-                                    &snapshot.write_pages,
-                                ),
-                            ),
-                            fsqlite_mvcc::ssi_validation::SsiAbortReason::CommittedPivot => (
-                                SsiDecisionType::AbortCycle,
-                                "committed_pivot_abort".to_owned(),
-                                Self::merge_conflict_pages(
-                                    Vec::new(),
-                                    active_conflicts.conflict_pages.clone(),
-                                    &snapshot.write_pages,
-                                ),
-                            ),
-                        },
-                    };
-
-                    let primary_conflict_page = conflict_pages.first().map_or(0, |page| page.get());
-                    tracing::warn!(
-                        txn_id = snapshot.txn.id.get(),
-                        commit_seq = planned_commit_seq.get(),
-                        snapshot_high = snapshot.snapshot_seq.get(),
-                        page_id = primary_conflict_page,
-                        visibility_decision = "commit_abort",
-                        conflict_reason = rationale.as_str(),
-                        "mvcc commit visibility conflict"
-                    );
-
-                    let diagnostic_reason = match &fcw_result {
-                        FcwResult::Conflict { .. } => "fcw_conflict",
-                        FcwResult::Abort { reason } => match reason {
-                            fsqlite_mvcc::ssi_validation::SsiAbortReason::Pivot => "ssi_pivot",
-                            fsqlite_mvcc::ssi_validation::SsiAbortReason::MarkedForAbort => "ssi_marked_for_abort",
-                            fsqlite_mvcc::ssi_validation::SsiAbortReason::CommittedPivot => "ssi_committed_pivot",
-                        },
-                        FcwResult::Clean => "ssi_validation_abort",
-                    };
-                    self.record_commit_execution(
-                        snapshot.txn,
-                        session_id,
-                        snapshot.snapshot_seq,
-                        "validation_rejected",
-                        diagnostic_reason,
-                        None,
-                    );
-                    abort_card = Some(Self::build_ssi_decision_draft(
-                        &snapshot,
-                        decision_type,
-                        active_conflicts.conflicting_txns,
-                        conflict_pages,
-                        rationale,
-                    ));
-                    Err((err, fcw_result))
-                }
-            };
-
-        if let Some(card) = abort_card {
-            self.commit_evidence(txn_replay::CommitEvidence::SsiCard(card));
-        }
+        let plan = match prepare_outcome {
+            Ok(plan) => out_plan.insert(plan),
+            Err(prepare_err) => {
+                return Err(self.handle_concurrent_commit_prepare_error(
+                    registry,
+                    session_id,
+                    planned_commit_seq,
+                    record_ssi_outcome,
+                    prepare_err,
+                ));
+            }
+        };
 
         // Feed the real outcome back to the e-process ONLY when full SSI
         // validation actually ran. Gate skips, BEGIN-time FCW-only policy,
         // and rejections before edge discovery provide no SSI observation.
         // Feeding synthesized outcomes is explicitly forbidden by the gate.
-        if !gate_skipped_ssi && begin_time_serializable {
-            let observed_pivot = match &validate_result {
-                Ok(plan) => Some(plan.has_in_rw() && plan.has_out_rw()),
-                Err((
-                    _,
-                    FcwResult::Abort {
-                        reason: fsqlite_mvcc::ssi_validation::SsiAbortReason::Pivot
-                            | fsqlite_mvcc::ssi_validation::SsiAbortReason::CommittedPivot,
-                    },
-                )) => Some(true),
-                // FCW conflicts, invalid handles, and propagated abort marks
-                // return before this transaction discovers any SSI edges.
-                Err(_) => None,
-            };
-            if let Some(pivot_detected) = observed_pivot {
-                self.commit_evidence(txn_replay::CommitEvidence::SsiOutcome(pivot_detected));
-            }
+        if record_ssi_outcome {
+            self.commit_evidence(txn_replay::CommitEvidence::SsiOutcome(
+                plan.has_in_rw() && plan.has_out_rw(),
+            ));
         }
 
-        match validate_result {
-            Ok(plan) => {
-                record_concurrent_commit_plan_success(&plan);
-                self.record_commit_execution(
-                    plan.txn_token(),
-                    plan.session_id(),
-                    plan.begin_seq(),
-                    "validation_allowed",
-                    if gate_skipped_ssi || !begin_time_serializable {
-                        "fcw_clean"
-                    } else {
-                        "ssi_clean"
-                    },
-                    None,
-                );
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    let first_page = plan
-                        .write_set_pages()
-                        .first()
-                        .map(|page| page.get())
-                        .unwrap_or(0);
-                    tracing::debug!(
-                        txn_id = plan.txn_token().id.get(),
-                        commit_seq = plan.planned_commit_seq().get(),
-                        snapshot_high = plan.begin_seq().get(),
-                        page_id = first_page,
-                        visibility_decision = "commit_plan_clean",
-                        conflict_reason = "none",
-                        "mvcc commit plan prepared"
-                    );
-                }
-                Ok(Some(plan))
-            }
-            Err((err, fcw_result)) => {
-                let error = Self::map_mvcc_commit_error(err, fcw_result);
-                record_concurrent_commit_plan_error(self, &error);
-                if let Some(shared_handle) = registry.remove(session_id) {
-                    {
-                        let mut handle = shared_handle.lock();
-                        concurrent_abort(&mut handle, &self.concurrent_lock_table);
-                    }
-                    self.clear_cached_concurrent_handle();
-                    registry.recycle_handle(shared_handle);
-                }
-                self.end_concurrent_rowid_session();
-                self.clear_memory_concurrent_synced_write_roots();
-                Err(error)
-            }
+        record_concurrent_commit_plan_success(plan);
+        self.record_commit_execution(
+            plan.txn_token(),
+            plan.session_id(),
+            plan.begin_seq(),
+            "validation_allowed",
+            if record_ssi_outcome {
+                "ssi_clean"
+            } else {
+                "fcw_clean"
+            },
+            None,
+        );
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let first_page = plan
+                .write_set_pages()
+                .first()
+                .copied()
+                .map_or(0, PageNumber::get);
+            tracing::debug!(
+                txn_id = plan.txn_token().id.get(),
+                commit_seq = plan.planned_commit_seq().get(),
+                snapshot_high = plan.begin_seq().get(),
+                page_id = first_page,
+                visibility_decision = "commit_plan_clean",
+                conflict_reason = "none",
+                "mvcc commit plan prepared"
+            );
         }
+        Ok(plan)
     }
 
-    #[allow(clippy::needless_pass_by_value)]
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_lines)]
+    fn handle_concurrent_commit_prepare_error(
+        &self,
+        registry: &mut ConcurrentRegistry,
+        session_id: u64,
+        planned_commit_seq: CommitSeq,
+        record_ssi_outcome: bool,
+        (err, fcw_result): (MvccError, FcwResult),
+    ) -> FrankenError {
+        let Some(handle) = registry.get(session_id) else {
+            let error = FrankenError::Internal(
+                "MVCC session missing during commit planning".to_owned(),
+            );
+            record_concurrent_commit_plan_error(self, &error);
+            return error;
+        };
+        // Capture evidence whether the handle is still active or was already
+        // marked aborted by `prepare_concurrent_commit_with_ssi`.
+        let snapshot = Self::capture_ssi_snapshot(&handle);
+        drop(handle);
+
+        let active_conflicts =
+            Self::collect_active_conflict_evidence(registry, session_id, &snapshot);
+        let (decision_type, rationale, conflict_pages) = match &fcw_result {
+            FcwResult::Conflict {
+                conflicting_pages,
+                conflicting_commit_seq,
+            } => (
+                SsiDecisionType::AbortCycle,
+                format!(
+                    "fcw_conflict_conflicting_commit_seq={}",
+                    conflicting_commit_seq.get()
+                ),
+                Self::merge_conflict_pages(
+                    conflicting_pages.clone(),
+                    active_conflicts.conflict_pages.clone(),
+                    &snapshot.write_pages,
+                ),
+            ),
+            FcwResult::Clean if snapshot.has_in_rw && snapshot.has_out_rw => (
+                SsiDecisionType::AbortWriteSkew,
+                "dangerous_structure_in_and_out_rw".to_owned(),
+                Self::merge_conflict_pages(
+                    Vec::new(),
+                    active_conflicts.conflict_pages.clone(),
+                    &snapshot.write_pages,
+                ),
+            ),
+            FcwResult::Clean if snapshot.marked_for_abort => (
+                SsiDecisionType::AbortCycle,
+                "marked_for_abort_by_pivot_rule".to_owned(),
+                Self::merge_conflict_pages(
+                    Vec::new(),
+                    active_conflicts.conflict_pages.clone(),
+                    &snapshot.write_pages,
+                ),
+            ),
+            FcwResult::Clean => (
+                SsiDecisionType::AbortCycle,
+                "ssi_validation_abort".to_owned(),
+                Self::merge_conflict_pages(
+                    Vec::new(),
+                    active_conflicts.conflict_pages.clone(),
+                    &snapshot.write_pages,
+                ),
+            ),
+            FcwResult::Abort { reason } => match reason {
+                fsqlite_mvcc::ssi_validation::SsiAbortReason::Pivot => (
+                    SsiDecisionType::AbortWriteSkew,
+                    "pivot_abort_dangerous_structure".to_owned(),
+                    Self::merge_conflict_pages(
+                        Vec::new(),
+                        active_conflicts.conflict_pages.clone(),
+                        &snapshot.write_pages,
+                    ),
+                ),
+                fsqlite_mvcc::ssi_validation::SsiAbortReason::MarkedForAbort => (
+                    SsiDecisionType::AbortCycle,
+                    "marked_for_abort_by_pivot_rule".to_owned(),
+                    Self::merge_conflict_pages(
+                        Vec::new(),
+                        active_conflicts.conflict_pages.clone(),
+                        &snapshot.write_pages,
+                    ),
+                ),
+                fsqlite_mvcc::ssi_validation::SsiAbortReason::CommittedPivot => (
+                    SsiDecisionType::AbortCycle,
+                    "committed_pivot_abort".to_owned(),
+                    Self::merge_conflict_pages(
+                        Vec::new(),
+                        active_conflicts.conflict_pages.clone(),
+                        &snapshot.write_pages,
+                    ),
+                ),
+            },
+        };
+
+        let primary_conflict_page = conflict_pages.first().map_or(0, |page| page.get());
+        tracing::warn!(
+            txn_id = snapshot.txn.id.get(),
+            commit_seq = planned_commit_seq.get(),
+            snapshot_high = snapshot.snapshot_seq.get(),
+            page_id = primary_conflict_page,
+            visibility_decision = "commit_abort",
+            conflict_reason = rationale.as_str(),
+            "mvcc commit visibility conflict"
+        );
+
+        let diagnostic_reason = match &fcw_result {
+            FcwResult::Conflict { .. } => "fcw_conflict",
+            FcwResult::Abort { reason } => match reason {
+                fsqlite_mvcc::ssi_validation::SsiAbortReason::Pivot => "ssi_pivot",
+                fsqlite_mvcc::ssi_validation::SsiAbortReason::MarkedForAbort => {
+                    "ssi_marked_for_abort"
+                }
+                fsqlite_mvcc::ssi_validation::SsiAbortReason::CommittedPivot => {
+                    "ssi_committed_pivot"
+                }
+            },
+            FcwResult::Clean => "ssi_validation_abort",
+        };
+        self.record_commit_execution(
+            snapshot.txn,
+            session_id,
+            snapshot.snapshot_seq,
+            "validation_rejected",
+            diagnostic_reason,
+            None,
+        );
+        let abort_card = Self::build_ssi_decision_draft(
+            &snapshot,
+            decision_type,
+            active_conflicts.conflicting_txns,
+            conflict_pages,
+            rationale,
+        );
+        self.commit_evidence(txn_replay::CommitEvidence::SsiCard(abort_card));
+
+        // FCW conflicts, invalid handles, and propagated abort marks return
+        // before this transaction discovers any SSI edges.
+        if record_ssi_outcome
+            && matches!(
+                &fcw_result,
+                FcwResult::Abort {
+                    reason: fsqlite_mvcc::ssi_validation::SsiAbortReason::Pivot
+                        | fsqlite_mvcc::ssi_validation::SsiAbortReason::CommittedPivot,
+                }
+            )
+        {
+            self.commit_evidence(txn_replay::CommitEvidence::SsiOutcome(true));
+        }
+
+        let error = Self::map_mvcc_commit_error(err, fcw_result);
+        record_concurrent_commit_plan_error(self, &error);
+        if let Some(shared_handle) = registry.remove(session_id) {
+            {
+                let mut handle = shared_handle.lock();
+                concurrent_abort(&mut handle, &self.concurrent_lock_table);
+            }
+            self.clear_cached_concurrent_handle();
+            registry.recycle_handle(shared_handle);
+        }
+        self.end_concurrent_rowid_session();
+        self.clear_memory_concurrent_synced_write_roots();
+        error
+    }
+
     fn finalize_concurrent_commit_with_registry(
         &self,
         registry: &mut ConcurrentRegistry,
-        plan: PreparedConcurrentCommit,
+        plan: &PreparedConcurrentCommit,
         committed_seq: CommitSeq,
     ) -> Option<SsiDecisionCardDraft> {
         if tracing::enabled!(tracing::Level::INFO) {
             let first_page = plan
                 .write_set_pages()
                 .first()
-                .map(|page| page.get())
-                .unwrap_or(0);
+                .copied()
+                .map_or(0, PageNumber::get);
             tracing::info!(
                 txn_id = plan.txn_token().id.get(),
                 commit_seq = committed_seq.get(),
@@ -96476,13 +96478,13 @@ impl Connection {
         // guard either sees this bump or was ordered entirely before it.
         self.concurrent_write_generation
             .fetch_add(1, AtomicOrdering::AcqRel);
-        let should_record_commit_evidence = Self::should_record_ssi_commit_evidence(&plan);
+        let should_record_commit_evidence = Self::should_record_ssi_commit_evidence(plan);
         let session_id = plan.session_id();
         finalize_prepared_concurrent_commit_with_ssi(
             registry,
             &self.concurrent_commit_index,
             &self.concurrent_lock_table,
-            &plan,
+            plan,
             committed_seq,
         );
         self.record_commit_execution(
@@ -96498,7 +96500,7 @@ impl Connection {
         self.end_concurrent_rowid_session();
         self.clear_memory_concurrent_synced_write_roots();
         should_record_commit_evidence
-            .then(|| Self::build_ssi_commit_decision_draft(&plan, committed_seq))
+            .then(|| Self::build_ssi_commit_decision_draft(plan, committed_seq))
     }
 
     fn finalize_read_only_concurrent_commit(&self) {
@@ -96882,26 +96884,24 @@ impl Connection {
             // dropped right before publication or on any exit that does not
             // publish (failed physical write, Busy retry, dropped future).
             let mut publication_lease: Option<PublicationPendingLease> = None;
-            let mut concurrent_commit_plan = if let Some(registry) = commit_registry_guard
+            let mut concurrent_commit_plan: Option<PreparedConcurrentCommit> = None;
+            if let Some(registry) = commit_registry_guard
                 .as_mut()
                 .filter(|_| is_concurrent_txn)
             {
-                let plan = self.plan_concurrent_commit_with_registry(
+                let plan_ref = self.plan_concurrent_commit_with_registry(
                     registry,
                     &pending_conflict_pages,
                     &freed_pending_pages,
                     schema_cookie_to_publish.is_some(),
+                    &mut concurrent_commit_plan,
                 )?;
-                if let Some(plan) = plan.as_ref() {
-                    publication_lease =
-                        Some(Self::mark_concurrent_commit_publication_pending(registry, plan)?);
-                }
+                publication_lease = Some(Self::mark_concurrent_commit_publication_pending(
+                    registry, plan_ref,
+                )?);
                 // End of the under-lock validate/reserve phase.
                 registry.mark_validate_done();
-                plan
-            } else {
-                None
-            };
+            }
             // bd-i0tn6 S3: a validated concurrent commit that does not change
             // the schema runs its physical write without the registry guard
             // and re-acquires it only to publish. Its page locks (held until
@@ -97007,19 +97007,18 @@ impl Connection {
                                 )
                                 .await?;
                             if is_concurrent_txn {
-                                concurrent_commit_plan = self.plan_concurrent_commit_with_registry(
+                                let plan_ref = self.plan_concurrent_commit_with_registry(
                                     &mut registry,
                                     &pending_conflict_pages,
                                     &freed_pending_pages,
                                     schema_cookie_to_publish.is_some(),
+                                    &mut concurrent_commit_plan,
                                 )?;
-                                if let Some(plan) = concurrent_commit_plan.as_ref() {
-                                    publication_lease =
-                                        Some(Self::mark_concurrent_commit_publication_pending(
-                                            &mut registry,
-                                            plan,
-                                        )?);
-                                }
+                                publication_lease =
+                                    Some(Self::mark_concurrent_commit_publication_pending(
+                                        &mut registry,
+                                        plan_ref,
+                                    )?);
                             } else if serialized_schema_change
                                 && self.concurrent_write_generation.load(AtomicOrdering::Acquire)
                                     != self.concurrent_begin_write_generation.get()
@@ -97182,7 +97181,7 @@ impl Connection {
 
             if matches!(&commit_outcome, PhysicalCommitOutcome::Durable { .. }) {
                 let commit_finalize_seq_start = hot_path_profile_enabled().then(Instant::now);
-                if let Some(plan) = concurrent_commit_plan {
+                if let Some(plan) = concurrent_commit_plan.as_ref() {
                     // Bug A (#70): file-backed CONCURRENT writes land in the
                     // pager's write_set rather than being mirrored into this
                     // connection's MemDatabase. Calling advance_commit_clock

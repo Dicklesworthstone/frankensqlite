@@ -823,6 +823,49 @@ impl ConcurrentHandle {
         pages
     }
 
+    /// Collect sorted `(write_set_pages, distinct_held_lock_pages)` in one pass
+    /// over `page_states` (bd-oidt7).
+    ///
+    /// When every tracked write-conflict page is also a held lock and no extra
+    /// locks are held (the common case), `distinct_held_lock_pages` is `None`,
+    /// letting [`PreparedConcurrentCommit::held_lock_pages`] borrow
+    /// `write_set_pages` with zero second allocation and zero second sort.
+    #[must_use]
+    fn collect_commit_page_sets(&self) -> (PreparedPageSet, Option<Vec<PageNumber>>) {
+        let mut write_set_pages = PreparedPageSet::new();
+        let mut distinct_held_lock_pages: Option<Vec<PageNumber>> = None;
+
+        for (&page, state) in &self.page_states {
+            let tracks_write = state.tracks_write_conflict();
+            let held_lock = state.held_lock;
+            if tracks_write {
+                if let Some(held) = distinct_held_lock_pages.as_mut() {
+                    if held_lock {
+                        held.push(page);
+                    }
+                } else if !held_lock {
+                    let mut held = Vec::with_capacity(write_set_pages.len());
+                    held.extend_from_slice(&write_set_pages);
+                    distinct_held_lock_pages = Some(held);
+                }
+                write_set_pages.push(page);
+            } else if held_lock {
+                let held = distinct_held_lock_pages.get_or_insert_with(|| {
+                    let mut v = Vec::with_capacity(write_set_pages.len() + 1);
+                    v.extend_from_slice(&write_set_pages);
+                    v
+                });
+                held.push(page);
+            }
+        }
+
+        write_set_pages.sort_unstable();
+        if let Some(held) = distinct_held_lock_pages.as_mut() {
+            held.sort_unstable();
+        }
+        (write_set_pages, distinct_held_lock_pages)
+    }
+
     #[must_use]
     pub fn holds_page_lock(&self, page: PageNumber) -> bool {
         self.page_states
@@ -2610,6 +2653,21 @@ pub enum SsiResult {
     Abort { reason: SsiAbortReason },
 }
 
+/// Inline page-set buffer for [`PreparedConcurrentCommit`] (bd-oidt7).
+///
+/// Inline capacity 4 matches `size_of::<Vec<PageNumber>>()` (24 bytes), so
+/// `PreparedConcurrentCommit` does not grow when moved through the commit
+/// pipeline while single-row and small multi-page transactions avoid heap
+/// allocation and spill transparently above 4 pages.
+const PREPARED_PAGE_SET_INLINE_CAP: usize = 4;
+type PreparedPageSet = smallvec::SmallVec<[PageNumber; PREPARED_PAGE_SET_INLINE_CAP]>;
+
+const _: () =
+    assert!(std::mem::size_of::<PreparedPageSet>() == std::mem::size_of::<Vec<PageNumber>>());
+const _: () = assert!(
+    std::mem::size_of::<Option<Vec<PageNumber>>>() == std::mem::size_of::<Vec<PageNumber>>()
+);
+
 /// Prepared concurrent commit plan produced by SSI validation.
 ///
 /// This captures the pre-commit validation result without publishing commit
@@ -2629,8 +2687,9 @@ pub struct PreparedConcurrentCommit {
     read_key_summary: WitnessKeySummary,
     write_keys: Vec<WitnessKey>,
     write_key_summary: WitnessKeySummary,
-    write_set_pages: Vec<PageNumber>,
-    held_lock_pages: Vec<PageNumber>,
+    write_set_pages: PreparedPageSet,
+    /// `None` when the held-lock set equals `write_set_pages` (the common case).
+    distinct_held_lock_pages: Option<Vec<PageNumber>>,
     has_in_rw: bool,
     has_out_rw: bool,
     incoming_edges: Vec<DiscoveredEdge>,
@@ -2696,14 +2755,18 @@ impl PreparedConcurrentCommit {
         self.read_key_summary.pages.clone()
     }
 
+    #[inline]
     #[must_use]
     pub fn write_set_pages(&self) -> &[PageNumber] {
         &self.write_set_pages
     }
 
+    #[inline]
     #[must_use]
     pub fn held_lock_pages(&self) -> &[PageNumber] {
-        &self.held_lock_pages
+        self.distinct_held_lock_pages
+            .as_deref()
+            .unwrap_or(&self.write_set_pages)
     }
 
     #[must_use]
@@ -4020,28 +4083,30 @@ pub fn prepare_concurrent_commit_with_ssi(
         let view = if !matches!(fcw_result, FcwResult::Clean) {
             Err(fcw_result)
         } else {
+            let (write_set_pages, distinct_held_lock_pages) = handle.collect_commit_page_sets();
             Ok((
                 handle.token(),
                 handle.begin_seq(),
-                handle.write_set_pages().into_vec(),
-                handle.held_lock_pages(),
+                write_set_pages,
+                distinct_held_lock_pages,
                 handle.is_marked_for_abort(),
             ))
         };
         (handle.txn_token().id, view, quiet)
     };
-    let (txn, begin_seq, write_set_pages, held_lock_pages, marked_for_abort) = match commit_view {
-        Ok(view) => view,
-        Err(fcw_result) => {
-            if let Some(mut handle) = registry.get_mut(session_id) {
-                release_tracked_page_locks(lock_table, &handle, txn_id);
-                handle.mark_aborted();
-            } else {
-                lock_table.release_all(txn_id);
+    let (txn, begin_seq, write_set_pages, distinct_held_lock_pages, marked_for_abort) =
+        match commit_view {
+            Ok(view) => view,
+            Err(fcw_result) => {
+                if let Some(mut handle) = registry.get_mut(session_id) {
+                    release_tracked_page_locks(lock_table, &handle, txn_id);
+                    handle.mark_aborted();
+                } else {
+                    lock_table.release_all(txn_id);
+                }
+                return Err((MvccError::BusySnapshot, fcw_result));
             }
-            return Err((MvccError::BusySnapshot, fcw_result));
-        }
-    };
+        };
 
     if marked_for_abort {
         // The rejection is real, but this early exit did not discover edges.
@@ -4090,7 +4155,7 @@ pub fn prepare_concurrent_commit_with_ssi(
                 write_keys: sorted_write_keys,
                 write_key_summary,
                 write_set_pages,
-                held_lock_pages,
+                distinct_held_lock_pages,
                 has_in_rw: false,
                 has_out_rw: false,
                 incoming_edges: Vec::new(),
@@ -4110,7 +4175,7 @@ pub fn prepare_concurrent_commit_with_ssi(
             write_keys: Vec::new(),
             write_key_summary: WitnessKeySummary::default(),
             write_set_pages,
-            held_lock_pages,
+            distinct_held_lock_pages,
             has_in_rw: false,
             has_out_rw: false,
             incoming_edges: Vec::new(),
@@ -4146,7 +4211,7 @@ pub fn prepare_concurrent_commit_with_ssi(
             write_keys: sorted_write_keys,
             write_key_summary,
             write_set_pages,
-            held_lock_pages,
+            distinct_held_lock_pages,
             has_in_rw: false,
             has_out_rw: false,
             incoming_edges: Vec::new(),
@@ -4190,7 +4255,7 @@ pub fn prepare_concurrent_commit_with_ssi(
                 write_keys: sorted_write_keys,
                 write_key_summary,
                 write_set_pages,
-                held_lock_pages,
+                distinct_held_lock_pages,
                 has_in_rw: false,
                 has_out_rw: false,
                 incoming_edges: Vec::new(),
@@ -4262,7 +4327,7 @@ pub fn prepare_concurrent_commit_with_ssi(
             write_keys: sorted_write_keys,
             write_key_summary,
             write_set_pages,
-            held_lock_pages,
+            distinct_held_lock_pages,
             has_in_rw: !incoming_edges.is_empty(),
             has_out_rw: false,
             incoming_edges,
@@ -4304,7 +4369,7 @@ pub fn prepare_concurrent_commit_with_ssi(
             write_keys: sorted_write_keys,
             write_key_summary,
             write_set_pages,
-            held_lock_pages,
+            distinct_held_lock_pages,
             has_in_rw: false,
             has_out_rw: false,
             incoming_edges: Vec::new(),
@@ -4402,7 +4467,7 @@ pub fn prepare_concurrent_commit_with_ssi(
         write_keys: sorted_write_keys,
         write_key_summary,
         write_set_pages,
-        held_lock_pages,
+        distinct_held_lock_pages,
         has_in_rw,
         has_out_rw,
         incoming_edges,
@@ -4468,28 +4533,30 @@ pub fn prepare_concurrent_commit_fcw_only(
         let view = if !matches!(fcw_result, FcwResult::Clean) {
             Err(fcw_result)
         } else {
+            let (write_set_pages, distinct_held_lock_pages) = handle.collect_commit_page_sets();
             Ok((
                 handle.token(),
                 handle.begin_seq(),
-                handle.write_set_pages().into_vec(),
-                handle.held_lock_pages(),
+                write_set_pages,
+                distinct_held_lock_pages,
                 handle.is_marked_for_abort(),
             ))
         };
         (handle.txn_token().id, view, quiet)
     };
-    let (txn, begin_seq, write_set_pages, held_lock_pages, marked_for_abort) = match commit_view {
-        Ok(view) => view,
-        Err(fcw_result) => {
-            if let Some(mut handle) = registry.get_mut(session_id) {
-                release_tracked_page_locks(lock_table, &handle, txn_id);
-                handle.mark_aborted();
-            } else {
-                lock_table.release_all(txn_id);
+    let (txn, begin_seq, write_set_pages, distinct_held_lock_pages, marked_for_abort) =
+        match commit_view {
+            Ok(view) => view,
+            Err(fcw_result) => {
+                if let Some(mut handle) = registry.get_mut(session_id) {
+                    release_tracked_page_locks(lock_table, &handle, txn_id);
+                    handle.mark_aborted();
+                } else {
+                    lock_table.release_all(txn_id);
+                }
+                return Err((MvccError::BusySnapshot, fcw_result));
             }
-            return Err((MvccError::BusySnapshot, fcw_result));
-        }
-    };
+        };
 
     if marked_for_abort {
         // FCW-only preparation still honors an existing abort mark. No SSI
@@ -4542,7 +4609,7 @@ pub fn prepare_concurrent_commit_fcw_only(
         write_keys: sorted_write_keys,
         write_key_summary,
         write_set_pages,
-        held_lock_pages,
+        distinct_held_lock_pages,
         has_in_rw: false,
         has_out_rw: false,
         incoming_edges: Vec::new(),
@@ -4579,7 +4646,7 @@ pub fn finalize_prepared_concurrent_commit_with_ssi(
         && registry.can_use_uncontended_finalize_fast_path(prepared.session_id, prepared.begin_seq)
     {
         commit_index.batch_update(&prepared.write_set_pages, committed_seq);
-        lock_table.release_set(prepared.held_lock_pages.iter().copied(), txn_id);
+        lock_table.release_set(prepared.held_lock_pages().iter().copied(), txn_id);
         finalize_prepared_session_state(registry, prepared.session_id, false, false, "uncontended");
         registry.prune_committed_conflict_history();
         return;
@@ -4622,7 +4689,7 @@ pub fn finalize_prepared_concurrent_commit_with_ssi(
         && write_keys.is_empty()
     {
         commit_index.batch_update(&prepared.write_set_pages, committed_seq);
-        lock_table.release_set(prepared.held_lock_pages.iter().copied(), txn_id);
+        lock_table.release_set(prepared.held_lock_pages().iter().copied(), txn_id);
         if let Some(mut handle) = registry.get_mut(prepared.session_id)
             && handle.is_active()
         {
@@ -4660,7 +4727,7 @@ pub fn finalize_prepared_concurrent_commit_with_ssi(
         );
         if active_reader_candidates.is_empty() && committed_reader_candidates.is_empty() {
             commit_index.batch_update(&prepared.write_set_pages, committed_seq);
-            lock_table.release_set(prepared.held_lock_pages.iter().copied(), txn_id);
+            lock_table.release_set(prepared.held_lock_pages().iter().copied(), txn_id);
             if let Some(mut handle) = registry.get_mut(prepared.session_id)
                 && handle.is_active()
             {
@@ -4724,7 +4791,7 @@ pub fn finalize_prepared_concurrent_commit_with_ssi(
         && committed_writer_candidates.is_empty()
     {
         commit_index.batch_update(&prepared.write_set_pages, committed_seq);
-        lock_table.release_set(prepared.held_lock_pages.iter().copied(), txn_id);
+        lock_table.release_set(prepared.held_lock_pages().iter().copied(), txn_id);
         if let Some(mut handle) = registry.get_mut(prepared.session_id)
             && handle.is_active()
         {
@@ -4862,7 +4929,7 @@ pub fn finalize_prepared_concurrent_commit_with_ssi(
     }
 
     commit_index.batch_update(&prepared.write_set_pages, committed_seq);
-    lock_table.release_set(prepared.held_lock_pages.iter().copied(), txn_id);
+    lock_table.release_set(prepared.held_lock_pages().iter().copied(), txn_id);
     finalize_prepared_session_state(
         registry,
         prepared.session_id,
@@ -9176,6 +9243,139 @@ mod tests {
 
         assert_eq!(prepared.write_set_pages(), &[test_page(5)]);
         assert_eq!(prepared.held_lock_pages(), &[test_page(5), extra_lock_page]);
+    }
+
+    #[test]
+    fn test_bd_oidt7_prepared_commit_page_sets_spill_past_inline_capacity_and_release_all_locks() {
+        // Case A: 24 written+locked pages (> inline cap 4, > 16) share one
+        // spilled SmallVec (distinct_held_lock_pages stays None) and publish +
+        // release every single page identically to the Vec path.
+        let lock_table = InProcessPageLockTable::new();
+        let commit_index = CommitIndex::new();
+        let mut registry = ConcurrentRegistry::new();
+
+        let session_a = registry.begin_concurrent(test_snapshot(10)).unwrap();
+        let pages_a: Vec<PageNumber> = (1..=24).rev().map(test_page).collect();
+        let mut expected_a = pages_a.clone();
+        expected_a.sort_unstable();
+        {
+            let mut handle = registry.get_mut(session_a).unwrap();
+            for &page in &pages_a {
+                concurrent_write_page(&mut handle, &lock_table, page, test_data()).unwrap();
+            }
+        }
+
+        let prepared_a = prepare_concurrent_commit_with_ssi(
+            &mut registry,
+            &commit_index,
+            &lock_table,
+            session_a,
+            CommitSeq::new(11),
+        )
+        .expect("spilled same-set prepare should succeed");
+        assert!(
+            prepared_a.write_set_pages.spilled(),
+            "24 pages must exercise SmallVec heap spill past inline cap {}",
+            super::PREPARED_PAGE_SET_INLINE_CAP
+        );
+        assert!(
+            prepared_a.distinct_held_lock_pages.is_none(),
+            "identical write and lock sets must share write_set_pages without a second buffer"
+        );
+        assert_eq!(prepared_a.write_set_pages(), expected_a.as_slice());
+        assert_eq!(prepared_a.held_lock_pages(), expected_a.as_slice());
+
+        finalize_prepared_concurrent_commit_with_ssi(
+            &mut registry,
+            &commit_index,
+            &lock_table,
+            &prepared_a,
+            CommitSeq::new(11),
+        );
+        let peer_txn = TxnId::new(9001).unwrap();
+        for &page in &expected_a {
+            assert_eq!(
+                commit_index.latest(page),
+                Some(CommitSeq::new(11)),
+                "commit_index must record spilled page {page:?}"
+            );
+            lock_table
+                .try_acquire(page, peer_txn)
+                .expect("every spilled page lock must be released by finalize");
+        }
+        lock_table.release_all(peer_txn);
+
+        // Case B: distinct write-set and held-lock-set both past inline
+        // capacity (10 locked writes + 2 unlocked conflict-only writes = 12
+        // write-set pages; 10 locked writes + 6 lock-only pages = 16 held locks).
+        let session_b = registry.begin_concurrent(test_snapshot(11)).unwrap();
+        let txn_b = TxnId::new(session_b).unwrap();
+        let locked_writes: Vec<PageNumber> = (100..110).map(test_page).collect();
+        let unlocked_writes: Vec<PageNumber> = vec![test_page(200), test_page(201)];
+        let extra_locks: Vec<PageNumber> = (300..306).map(test_page).collect();
+        {
+            let mut handle = registry.get_mut(session_b).unwrap();
+            for &page in &locked_writes {
+                concurrent_write_page(&mut handle, &lock_table, page, test_data()).unwrap();
+            }
+            for &page in &unlocked_writes {
+                let state = handle.ensure_page_state(page);
+                state.has_staged_write = true;
+                state.held_lock = false;
+            }
+            for &page in &extra_locks {
+                lock_table.try_acquire(page, txn_b).unwrap();
+                handle.ensure_page_state(page).held_lock = true;
+            }
+        }
+
+        let mut expected_writes_b = locked_writes.clone();
+        expected_writes_b.extend_from_slice(&unlocked_writes);
+        expected_writes_b.sort_unstable();
+        let mut expected_locks_b = locked_writes;
+        expected_locks_b.extend_from_slice(&extra_locks);
+        expected_locks_b.sort_unstable();
+
+        let prepared_b = prepare_concurrent_commit_with_ssi(
+            &mut registry,
+            &commit_index,
+            &lock_table,
+            session_b,
+            CommitSeq::new(12),
+        )
+        .expect("spilled distinct-set prepare should succeed");
+        assert!(prepared_b.write_set_pages.spilled());
+        assert!(prepared_b.distinct_held_lock_pages.is_some());
+        assert_eq!(prepared_b.write_set_pages(), expected_writes_b.as_slice());
+        assert_eq!(prepared_b.held_lock_pages(), expected_locks_b.as_slice());
+
+        finalize_prepared_concurrent_commit_with_ssi(
+            &mut registry,
+            &commit_index,
+            &lock_table,
+            &prepared_b,
+            CommitSeq::new(12),
+        );
+        for &page in &expected_writes_b {
+            assert_eq!(
+                commit_index.latest(page),
+                Some(CommitSeq::new(12)),
+                "commit_index must record distinct spilled write page {page:?}"
+            );
+        }
+        for &page in &extra_locks {
+            assert_eq!(
+                commit_index.latest(page),
+                None,
+                "lock-only page {page:?} must not enter commit_index"
+            );
+        }
+        for &page in &expected_locks_b {
+            lock_table
+                .try_acquire(page, peer_txn)
+                .expect("every distinct spilled lock must be released by finalize");
+        }
+        lock_table.release_all(peer_txn);
     }
 
     #[test]

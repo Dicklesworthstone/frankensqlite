@@ -94,6 +94,84 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-04 - WIN (LANDED; 1w callgrind -2,066.07 Ir/txn [-0.76%], execute_commit -1,731.39 Ir/txn [-1.49%], plan+finalize -792.34 Ir/txn [-25.4%], __memcpy -57.97 Ir/txn BELOW P; all 8 uncontended 1/2/4/8w one-row & bulk-1000 rows improved; live SQLite 3.54.1; time/wps cells VOID): inline SmallVec<[PageNumber; 4]> + shared held-lock page set + in-place commit planning in PreparedConcurrentCommit (bd-oidt7)
+
+- Target: concurrent-writer MVCC commit preparation & finalization (`mt-mvcc-bench` 1/2/4/8 writers,
+  separate-table & shared-table one-row-per-transaction and bulk-1000 rows/txn), salvaging `bd-oidt7`
+  Rank 6 of 74 from local ledger line 17591 (2026-05-08, discarded over a 2-writer wall-time regression).
+- Step 1 attribution (`1e757e0a0` Parent `P` `vmi1152480` `j-30097323753227544` sha256
+  `2c8727a5cf4b878aed533d93d17cdf35fe30260f407b8819eaf3d1a70fcdf8ed` vs `L1` two
+  `SmallVec<[PageNumber; 16]>` fields `vmi1152480` `j-30097323753227553` sha256
+  `4287e68e1638ced9a0f4eb5a3a10d6812fc5c4bebc85c37e40366b77d3eeeb12`; unstripped `release-perf`,
+  `lto=false`, `codegen-units=16`, live bundled `rusqlite` SQLite 3.54.1):
+  - Exact 1w `callgrind` (`N=2000` minus `N=500` / 1500): `run_fsqlite_one_row_transactions_inner`
+    `270,726.80 -> 269,999.63` (`-727.17 Ir/txn`), `malloc+free` `-804.43 Ir/txn`, `prepare_ssi`
+    `-135.14 Ir/txn`, `finalize_with_registry` `-336.71 Ir/txn`, **BUT `__memcpy` increased
+    `+314.74 Ir/txn`** (`plan_concurrent_commit_with_registry` `__memcpy_avx_unaligned_erms` jumped
+    `4,002x = 120,060 Ir` -> `6,003x = 462,231 Ir`) because two `SmallVec<[PageNumber; 16]>` fields
+    grew `PreparedConcurrentCommit` by `+96 B` (`400 B -> 496 B`) and `SmallVec`'s union inhibited
+    LLVM SROA across repeated by-value moves.
+- Iterative salvage with honest pre-registered kill-line enforcement (`__memcpy <= +100 Ir/txn` vs `P`):
+  - `v2` (`vmi1152480` `j-30097323753227558`, sha256 `e523b1ff7b2fadc948d651e1b61250a5e687215304ba9a9c7ce795b1f836105f`):
+    `PreparedPageSet = SmallVec<[PageNumber; 4]>` (24 B == `Vec<PageNumber>`, compile-time asserted),
+    `distinct_held_lock_pages: Option<Vec<PageNumber>>` (24 B via `NonNull` niche, compile-time asserted,
+    `+0 B` total struct growth), single-pass `ConcurrentHandle::collect_commit_page_sets()`. Hit
+    `-1,315.3 Ir/txn` in 1w callgrind, **but tripped the `+100 Ir/txn` `__memcpy` kill line**
+    (`+208.6 Ir/txn` whole-process; `plan_concurrent_commit_with_registry` `6,003x = 390,195 Ir`,
+    `+135.0 Ir/txn`) because `plan_concurrent_commit_with_registry` moved `PreparedConcurrentCommit`
+    through redundant `prepare_outcome -> validate_result -> Ok(Some(plan))` hops plus by-value
+    `finalize_concurrent_commit_with_registry`.
+  - `v3` (`vmi1152480` `j-30097323753227571`, sha256 `1d925f18e36bad9d7d3c762250469cb1efd691bfeea9a1a26cc2c83ded993013`):
+    collapsed `validate_result`, extracted `#[cold] #[inline(never)] handle_concurrent_commit_prepare_error`,
+    and switched `finalize_concurrent_commit_with_registry` to `plan: &PreparedConcurrentCommit`.
+    Improved all 1/2/4/8w rows, **but still tripped the `+100 Ir/txn` `__memcpy` kill line**
+    (`+133.7 Ir/txn` whole-process; `objdump` proved 100.9% was still 3x `0x148`-byte copies in
+    `plan_concurrent_commit_with_registry`: `match prepare_outcome`, materializing `&plan` for
+    non-inlined cross-crate `write_set_pages()`/`held_lock_pages()`, and `sret` return).
+  - `v4` (LANDED, `vmi1152480` `j-30097323753227578`, sha256 `45f1b82e24af25f5898fd093899a7450d37b0d9d97deeeedea93cc766c425a6a`):
+    marked `PreparedConcurrentCommit::{write_set_pages, held_lock_pages}` `#[inline]` and changed
+    `plan_concurrent_commit_with_registry` to populate `out_plan: &'a mut Option<PreparedConcurrentCommit>`
+    in place and return `Result<&'a PreparedConcurrentCommit>`. `plan_concurrent_commit_with_registry`
+    shrank from 1,670 to 937 instructions and dropped from `6,003x` to `2,001x` (`130,077 Ir`) `__memcpy`
+    calls (single copy straight into `*out_plan`), with zero caller `Option::insert` copy and zero
+    finalize copy (also moving `PreparedConcurrentCommit::drop` outside the `concurrent_registry` mutex).
+- Files touched: `crates/fsqlite-mvcc/src/begin_concurrent.rs`, `crates/fsqlite-core/src/connection.rs`.
+- Evidence (`P` sha256 `2c8727a5cf4b878a` vs `v4` sha256 `45f1b82e24af25f5`, both built on `vmi1152480`
+  same flags; live bundled `rusqlite` SQLite 3.54.1 in every run; time/wps cells VOID; artifacts
+  `scratch/bd_oidt7_step1_attr.json`, `scratch/bd_oidt7_step3_ab.json`, `scratch/bd_oidt7_v3_ab.json`,
+  `scratch/bd_oidt7_v4_ab.json`):
+  - Exact 1w `callgrind` (`N=2000` minus `N=500` / 1500):
+    - `run_fsqlite_one_row_transactions_inner`: `270,808.85 -> 268,742.78` (**`-2,066.07 Ir/txn`, `-0.76%`**)
+    - `execute_commit`: `116,083.77 -> 114,352.38` (**`-1,731.39 Ir/txn`, `-1.49%`**)
+    - `plan + finalize`: `3,123.43 -> 2,331.09` (**`-792.34 Ir/txn`, `-25.4%`**; `prepare_ssi` `700.67 -> 427.39`, `-39.0%`)
+    - `malloc + free` incl: `27,175.21 -> 25,613.78` (**`-1,561.43 Ir/txn`, `-5.75%`**)
+    - `__memcpy` (`N=2000 - N=500`): `78,236.57 -> 78,178.60` (**`-57.97 Ir/txn` below `P`**; N=2000 whole-process `160,714,334 -> 160,066,902`, `-647,432 Ir`)
+  - Counterbalanced 5-rep `perf stat -e instructions:u` (median Ir/txn, live SQLite 3.54.1, 0 failed writes across all 110 runs):
+    - `one_row_sep_1w`: `881,539.1 -> 880,021.3` (**`-0.172%`**, ret=0, fail=0)
+    - `one_row_sep_2w`: `740,833.7 -> 740,268.3` (**`-0.076%`**, ret=0, fail=0)
+    - `one_row_sep_4w`: `636,363.3 -> 634,089.1` (**`-0.357%`**, ret=0, fail=0)
+    - `one_row_sep_8w`: `596,896.7 -> 596,825.1` (**`-0.012%`**, ret=24, fail=0)
+    - `one_row_shr_2w`: `744,678.6 -> 735,869.1` (**`-1.183%`**, ret=203, fail=0)
+    - `one_row_shr_4w`: `669,978.0 -> 673,197.1` (`+0.480%`, ret=1211 contention spread, fail=0)
+    - `one_row_shr_8w`: `667,452.5 -> 665,798.7` (**`-0.248%`**, ret=5107, fail=0)
+    - `bulk1000_sep_1w/2w/4w/8w`: **`-0.016%`, `-0.001%`, `-0.010%`, `-0.027%`** (ret=0, fail=0)
+- Verification receipts:
+  - Keepers GREEN on `v4` (`vmi1149989` `j-30097323753227586`, 4/4): `test_concurrent_commit_updates_commit_index_for_conflict_only_pages`,
+    `test_concurrent_commit_updates_commit_index_for_freed_pages`,
+    `test_prepare_captures_held_lock_pages_separately_from_write_set`, and
+    `test_bd_oidt7_prepared_commit_page_sets_spill_past_inline_capacity_and_release_all_locks` (24-page same-set spill + 12-write/16-lock distinct-set spill).
+  - Planted truncation-at-inline-capacity mutant (`write_set_pages.truncate(PREPARED_PAGE_SET_INLINE_CAP)`):
+    RED (`vmi1149989` `j-30097323753227585`: failed at `begin_concurrent.rs:9286:9`, 4 pages vs expected 24).
+  - Gate on `v4`: `fsqlite-mvcc --lib` 1,693/1,693 (`vmi1149989` `j-30097323753227584`); 8 `fsqlite-e2e`
+    concurrent targets 62/62 (`hz3` `j-30097323753227580`); `clippy -D warnings` 0 warnings on
+    `fsqlite-mvcc --all-targets` (`vmi1227854` `j-30097323753227579`) and `fsqlite-core --lib`
+    (`vmi1227854` `j-30097323753227581`, `-A clippy::too_long_first_doc_paragraph` for pre-existing
+    `compat_persist.rs:1236`); `rustfmt --edition 2024 --check` clean; `ubs` 0 Critical;
+    `concurrent_mode_default: RefCell::new(true)` unchanged.
+- Retry/follow-up condition: only revisit `PreparedConcurrentCommit` layout if a future profile shows
+  the remaining single `0x190`-byte copy in `plan_concurrent_commit_with_registry` (`65 Ir/txn`) or
+  `>4`-page spills in multi-index writes exceeding 1% of commit Ir.
+
 ## 2026-12-04 - WIN (LANDED; text-statement Ir -23.37% on txn_point_select [2.94x -> 2.25x stock], -14.10% auto_point_select, -9.33% txn_insert, -8.55% txn_update, -6.05% txn_1000x10_rows; all 8 1M-row scorecard rows flat within +0.035% Ir [gb_a_sum_c +0.001%]; all 4 prepared-dml-probe rows flat [-0.256%..+0.082% Ir]; live SQLite 3.54.1; time/cycles cells VOID): cache validated statement identity per connection (bd-5h410, bd-5310l)
 
 - Target: text-SQL execution hot path (`txn_point_select`, `auto_point_select`, `txn_insert`,
