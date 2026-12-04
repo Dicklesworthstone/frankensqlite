@@ -8474,7 +8474,8 @@ fn codegen_select_covering_index_full_scan(
             for (offset, source) in sources.iter().enumerate() {
                 let target_reg = out_regs + offset as i32;
                 match source {
-                    CoveringOutputSource::IndexColumn(index_col) => {
+                    CoveringOutputSource::IndexColumn(index_col)
+                    | CoveringOutputSource::RealIndexColumn(index_col) => {
                         b.emit_op(
                             Opcode::Column,
                             idx_cursor,
@@ -8483,11 +8484,12 @@ fn codegen_select_covering_index_full_scan(
                             P4::None,
                             0,
                         );
-                        if index
-                            .columns
-                            .get(*index_col as usize)
-                            .and_then(|name| table.column_index(name))
-                            .is_some_and(|col_idx| table.columns[col_idx].affinity == 'E')
+                        if matches!(source, CoveringOutputSource::RealIndexColumn(_))
+                            || index
+                                .columns
+                                .get(*index_col as usize)
+                                .and_then(|name| table.column_index(name))
+                                .is_some_and(|col_idx| table.columns[col_idx].affinity == 'E')
                         {
                             b.emit_op(Opcode::RealAffinity, target_reg, 0, 0, P4::None, 0);
                         }
@@ -8532,7 +8534,8 @@ fn codegen_select_covering_index_full_scan(
         for (offset, source) in sources.iter().enumerate() {
             let target_reg = out_regs + offset as i32;
             match source {
-                CoveringOutputSource::IndexColumn(index_col) => {
+                CoveringOutputSource::IndexColumn(index_col)
+                | CoveringOutputSource::RealIndexColumn(index_col) => {
                     b.emit_op(
                         Opcode::Column,
                         idx_cursor,
@@ -8541,11 +8544,12 @@ fn codegen_select_covering_index_full_scan(
                         P4::None,
                         0,
                     );
-                    if index
-                        .columns
-                        .get(*index_col as usize)
-                        .and_then(|name| table.column_index(name))
-                        .is_some_and(|col_idx| table.columns[col_idx].affinity == 'E')
+                    if matches!(source, CoveringOutputSource::RealIndexColumn(_))
+                        || index
+                            .columns
+                            .get(*index_col as usize)
+                            .and_then(|name| table.column_index(name))
+                            .is_some_and(|col_idx| table.columns[col_idx].affinity == 'E')
                     {
                         b.emit_op(Opcode::RealAffinity, target_reg, 0, 0, P4::None, 0);
                     }
@@ -11867,6 +11871,17 @@ fn emit_covering_output_reads(
                     0,
                 );
             }
+            CoveringOutputSource::RealIndexColumn(index_col) => {
+                b.emit_op(
+                    Opcode::Column,
+                    index_cursor,
+                    *index_col,
+                    target_reg,
+                    P4::None,
+                    0,
+                );
+                b.emit_op(Opcode::RealAffinity, target_reg, 0, 0, P4::None, 0);
+            }
             CoveringOutputSource::Rowid => {
                 b.emit_op(Opcode::Copy, rowid_reg, target_reg, 0, P4::None, 0);
             }
@@ -12963,6 +12978,17 @@ fn emit_single_covering_read(
                 P4::None,
                 0,
             );
+        }
+        CoveringOutputSource::RealIndexColumn(index_col) => {
+            b.emit_op(
+                Opcode::Column,
+                index_cursor,
+                *index_col,
+                target_reg,
+                P4::None,
+                0,
+            );
+            b.emit_op(Opcode::RealAffinity, target_reg, 0, 0, P4::None, 0);
         }
         CoveringOutputSource::Rowid => {
             b.emit_op(Opcode::Copy, rowid_reg, target_reg, 0, P4::None, 0);
@@ -25359,6 +25385,30 @@ fn stock_preferred_equality_index<'t, 'e>(
         }
     }
     best.map(|(_, candidate)| candidate)
+}
+
+/// Choose the secondary index stock SQLite 3.54.1 picks for a single-table
+/// plain equality SELECT without `sqlite_stat1` stats (bd-j7m37).
+///
+/// Ranks every non-descending-lead index whose equality prefix pins the entire
+/// `WHERE` clause with [`stock_preferred_equality_index`], returning the chosen
+/// index, its leading equality probe expression, and whether it covers the
+/// projection.
+#[must_use]
+pub fn stock_select_equality_index<'t, 'e>(
+    columns: &[ResultColumn],
+    where_clause: Option<&'e Expr>,
+    table: &'t TableSchema,
+    table_alias: Option<&str>,
+) -> Option<(&'t IndexSchema, &'e Expr, bool)> {
+    let is_covering = |index: &IndexSchema| {
+        resolve_covering_output_sources(columns, table, table_alias, index).is_some()
+            || columns_covered_by_index_expr(columns, table, table_alias, index)
+    };
+    let (index, prefix) =
+        aggregate_index_eq_seek_target(where_clause, table, table_alias, None, is_covering)?;
+    let lead_target = *prefix.first()?;
+    Some((index, lead_target, is_covering(index)))
 }
 
 fn aggregate_index_eq_seek_target<'t, 'e>(
@@ -46094,6 +46144,9 @@ fn emit_resolved_column(
 enum CoveringOutputSource {
     /// Read value from index key column at this position.
     IndexColumn(i32),
+    /// Read value from a `REAL`-affinity index key column and restore
+    /// `RealAffinity` (matching SQLite's `OP_RealAffinity` on covering reads).
+    RealIndexColumn(i32),
     /// Read value from the rowid already extracted via `IdxRowid`.
     Rowid,
     /// Constant value guaranteed by a partial index's equality predicate
@@ -47335,32 +47388,64 @@ fn resolve_covering_output_sources(
     index: &IndexSchema,
 ) -> Option<Vec<CoveringOutputSource>> {
     let mut output = Vec::with_capacity(columns.len());
+    let push_table_column = |output: &mut Vec<CoveringOutputSource>, col_idx: usize| -> Option<()> {
+        let column = table.columns.get(col_idx)?;
+        if virtual_generated_column_expr(column, table).is_some() {
+            return None;
+        }
+        if column.is_ipk {
+            output.push(CoveringOutputSource::Rowid);
+        } else if let Some(index_pos) = index_column_position(index, &column.name) {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let pos = index_pos as i32;
+            if column.affinity.eq_ignore_ascii_case(&'E') {
+                output.push(CoveringOutputSource::RealIndexColumn(pos));
+            } else {
+                output.push(CoveringOutputSource::IndexColumn(pos));
+            }
+        } else if let Some((literal, affinity)) =
+            partial_index_pinned_column_value(index, table, col_idx)
+        {
+            output.push(CoveringOutputSource::PartialConstant {
+                literal: Box::new(literal),
+                affinity,
+            });
+        } else {
+            return None;
+        }
+        Some(())
+    };
 
     for col in columns {
         match col {
             ResultColumn::Expr { expr, .. } => {
                 match resolve_column_ref(expr, table, table_alias)? {
-                    SortKeySource::Column(col_idx) => {
-                        let column_name = &table.columns.get(col_idx)?.name;
-                        if let Some(index_pos) = index_column_position(index, column_name) {
-                            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                            output.push(CoveringOutputSource::IndexColumn(index_pos as i32));
-                        } else if let Some((literal, affinity)) =
-                            partial_index_pinned_column_value(index, table, col_idx)
-                        {
-                            output.push(CoveringOutputSource::PartialConstant {
-                            literal: Box::new(literal),
-                            affinity,
-                        });
-                        } else {
-                            return None;
-                        }
-                    }
+                    SortKeySource::Column(col_idx) => push_table_column(&mut output, col_idx)?,
                     SortKeySource::Rowid => output.push(CoveringOutputSource::Rowid),
                     SortKeySource::Expression(_) => return None,
                 }
             }
-            ResultColumn::Star | ResultColumn::TableStar(_) => return None,
+            ResultColumn::Star => {
+                if table.without_rowid {
+                    return None;
+                }
+                for col_idx in 0..table.columns.len() {
+                    push_table_column(&mut output, col_idx)?;
+                }
+            }
+            ResultColumn::TableStar(qualifier) => {
+                if table.without_rowid
+                    || qualifier.schema.is_some()
+                    || (!qualifier.name.eq_ignore_ascii_case(&table.name)
+                        && !table_alias
+                            .is_some_and(|alias| qualifier.name.eq_ignore_ascii_case(alias)))
+                {
+                    return None;
+                }
+                for col_idx in 0..table.columns.len() {
+                    push_table_column(&mut output, col_idx)?;
+                }
+            }
         }
     }
 

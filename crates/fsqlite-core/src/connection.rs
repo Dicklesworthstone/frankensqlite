@@ -105622,12 +105622,12 @@ impl Connection {
 
         let (
             access_kind,
-            index_name,
-            index_key_label,
+            mut index_name,
+            mut index_key_label,
             index_key_is_expression,
-            index_equality_target,
+            mut index_equality_target,
             index_range_target,
-            covering,
+            mut covering,
         ) = match effective_access_kind {
             PlannerAccessPathKind::FullTableScan => (
                 PlannerSelectAccessKind::FullTableScan,
@@ -105769,6 +105769,36 @@ impl Connection {
                 )
             }
         };
+
+        // bd-j7m37: without `sqlite_stat1` stats or an explicit index hint,
+        // `fsqlite-planner` charges `CoveringIndexScan` a full index walk while
+        // charging `IndexScanEquality` a single lookup, so among multiple
+        // indexes led by the probed equality column it picks the first
+        // non-covering index — the reverse of stock SQLite 3.54.1. Apply
+        // stock's equality ranking (covering over non-covering, LogEst loop
+        // cost, newest on tie, fully-pinned UNIQUE shortcut) so EQP, covering
+        // scans, and unordered row order match stock 3.54.1.
+        if stats_source == PlannerStatsSource::Heuristic
+            && planner_indexes
+                .iter()
+                .all(|idx| idx.rows_per_key.is_empty())
+            && index_hint.is_none()
+            && !table.without_rowid
+            && access_kind == PlannerSelectAccessKind::IndexEquality
+            && !index_key_is_expression
+            && let Some((stock_index, stock_target, stock_covering)) =
+                fsqlite_vdbe::codegen::stock_select_equality_index(
+                    columns,
+                    where_clause.as_deref(),
+                    table,
+                    table_alias,
+                )
+        {
+            index_name = Some(stock_index.name.clone());
+            index_key_label = stock_index.columns.first().cloned();
+            index_equality_target = Some(stock_target.clone());
+            covering = stock_covering;
+        }
 
         let plan_fingerprint = format!(
             "{PLANNER_SURFACE}|{}|{}|{}|{}|{}",
