@@ -48357,6 +48357,14 @@ impl Connection {
         &self,
         statement: &Statement,
     ) -> Result<StatementExecutionPlan> {
+        self.plan_statement_execution_inner(statement, false).await
+    }
+
+    async fn plan_statement_execution_inner(
+        &self,
+        statement: &Statement,
+        skip_active_txn_memdb_reload: bool,
+    ) -> Result<StatementExecutionPlan> {
         // 5B.5 + 5B.2 (bd-1yi8): autocommit wrapping — ensure a pager
         // transaction is active for data/DDL operations outside an
         // explicit BEGIN.  Writes use Immediate mode; reads use Deferred.
@@ -48438,20 +48446,24 @@ impl Connection {
             // bd-eidzn / bd-w4pr1.7 lever F: a concurrent BEGIN reloads a
             // stale mirror from the transaction it opens, so its boundary
             // begins no separate read transaction for it either.
-            let begin_reloads_in_own_txn = matches!(statement, Statement::Begin(begin)
-                if match begin.mode {
-                    Some(fsqlite_ast::TransactionMode::Concurrent) => true,
-                    Some(_) => false,
-                    None => *self.concurrent_mode_default.borrow(),
-                })
-                && self.concurrent_begin_reloads_mirror_in_its_own_txn();
-            if begin_reloads_in_own_txn
-                || matches!(statement, Statement::Insert(ins)
-                    if insert_source_is_memdb_read_free(&ins.source))
-            {
+            if skip_active_txn_memdb_reload {
                 self.flush_pending_direct_write_runs(&op_cx).await?;
             } else {
-                self.refresh_memdb_from_active_txn_if_dirty(&op_cx).await?;
+                let begin_reloads_in_own_txn = matches!(statement, Statement::Begin(begin)
+                    if match begin.mode {
+                        Some(fsqlite_ast::TransactionMode::Concurrent) => true,
+                        Some(_) => false,
+                        None => *self.concurrent_mode_default.borrow(),
+                    })
+                    && self.concurrent_begin_reloads_mirror_in_its_own_txn();
+                if begin_reloads_in_own_txn
+                    || matches!(statement, Statement::Insert(ins)
+                        if insert_source_is_memdb_read_free(&ins.source))
+                {
+                    self.flush_pending_direct_write_runs(&op_cx).await?;
+                } else {
+                    self.refresh_memdb_from_active_txn_if_dirty(&op_cx).await?;
+                }
             }
         }
         if !self.skip_statement_memdb_refresh.get() && !is_txn_control && !is_write {
@@ -92459,6 +92471,14 @@ impl Connection {
             && allowed
         {
             if self.trigger_body_kernel_is_current(&kernel) {
+                if self.fallback_statement_id.get().is_some()
+                    || (!self.fallback_capture_enabled.get() && !self.commit_capture_enabled.get())
+                {
+                    return lean_future(|| {
+                        self.execute_trigger_body_kernel_inline(&kernel, statement, params)
+                    })
+                    .await;
+                }
                 return self
                     .execute_trigger_body_kernel(&kernel, statement, params)
                     .await;

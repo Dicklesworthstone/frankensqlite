@@ -40,11 +40,22 @@ pub(super) struct CompiledInsertReplayOutcome {
 /// the statement and it succeeded. It stays usable while the replay identity
 /// is unchanged and the cache still holds that same entry, which is exactly
 /// when the ordinary dispatcher would run it too.
+#[derive(Clone, Copy)]
+struct TriggerBodyDirectInsert {
+    runtime_requirements: TableExecutionRuntimeRequirements,
+    is_autoincrement_target: bool,
+}
+
 pub(super) struct TriggerBodyKernel {
     program: Arc<VdbeProgram>,
     sql_key: u64,
     sql_text: Rc<str>,
     identity: InsertReplayIdentity,
+    /// bd-fpr5g lever 2: cached runtime metadata for an admitted one-row
+    /// `INSERT ... VALUES` body statement whose program runs directly through
+    /// `execute_table_program_with_cx` without re-running `execute_insert_dispatch`'s
+    /// per-row trigger/FK/vtab/upsert/returning checks.
+    direct_insert: Option<TriggerBodyDirectInsert>,
 }
 
 #[cfg(test)]
@@ -52,6 +63,14 @@ thread_local! {
     /// Trigger body statements this thread ran through a kernel, for the lib
     /// tests that prove the kernel path is the one taken.
     static TRIGGER_BODY_KERNEL_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Trigger body INSERTs that took the direct VDBE kernel path (bd-fpr5g lever 2).
+    static TRIGGER_BODY_KERNEL_DIRECT_INSERT_RUNS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+    /// Trigger body UPDATE/DELETE kernel runs that skipped the redundant
+    /// active-txn MemDatabase reload because storage cursors read the active txn
+    /// directly (bd-fpr5g lever 2).
+    static TRIGGER_BODY_KERNEL_SKIPPED_MEMDB_RELOADS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
     /// Rows this thread replayed through a compiled INSERT row program
     /// (`execute_compiled_insert_replay_row` with its identity unchanged), for
     /// the lib tests of which streams take it (bd-fpr5g lever 5).
@@ -563,11 +582,41 @@ impl Connection {
         let Some(entry) = self.lookup_compiled_cache(sql_key, &sql_text) else {
             return TriggerBodyKernelSlot::Pending;
         };
+        let direct_insert = match statement {
+            Statement::Insert(insert) => {
+                let single_plain_row = matches!(
+                    &insert.source,
+                    InsertSource::Values(rows)
+                        if rows.len() == 1
+                            && !rows[0].iter().any(expr_holds_dml_agg_or_window)
+                );
+                if single_plain_row
+                    && !fts5_insert_uses_command_column(insert)
+                    && self
+                        .insert_program_vtab_instances(insert, &entry.program)
+                        .is_ok_and(|instances| instances.is_empty())
+                    && let Ok(runtime_requirements) = self.insert_runtime_requirements(insert)
+                {
+                    let is_autoincrement_target = self.is_autoincrement_target(
+                        &insert.table.name,
+                        insert.table.schema.as_deref(),
+                    );
+                    Some(TriggerBodyDirectInsert {
+                        runtime_requirements,
+                        is_autoincrement_target,
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
         TriggerBodyKernelSlot::Ready(Rc::new(TriggerBodyKernel {
             program: Arc::clone(&entry.program),
             sql_key,
             sql_text: Rc::from(&*sql_text),
             identity: self.insert_replay_identity(),
+            direct_insert,
         }))
     }
 
@@ -619,101 +668,165 @@ impl Connection {
         statement: &'a Statement,
         params: Option<&'a [SqliteValue]>,
     ) -> FallbackStatementFuture<'a, Result<()>> {
-        self.with_fallback_statement(Box::pin(async move {
-            #[cfg(test)]
-            TRIGGER_BODY_KERNEL_RUNS.with(|runs| runs.set(runs.get() + 1));
-            self.background_status()?;
-            self.txn_replay_note_statement(statement);
-            self.retained_flush_dropped_pending_writes.set(false);
-            let _record_profile_scope =
-                enter_record_profile_scope(RecordProfileScope::CoreConnection);
-            self.clear_table_program_error_state();
-            self.forget_constraint_failure_action_at_top_level();
-            self.sync_change_tracking_context();
-            let _statement_exec_depth_guard = self.enter_statement_exec();
-            let _dml_conflict_clause_guard = DmlConflictClauseGuard::new(
-                &self.dml_conflict_clause,
-                statement_dml_conflict_clause(statement),
-            );
-            let StatementExecutionPlan {
-                op_cx,
-                capture_time_travel_snapshot,
-                schema_change_boundary,
-                was_auto,
-                ..
-            } = self.plan_statement_execution(statement).await?;
-            let previous_changes = self.last_changes.get();
-            let previous_total_changes = self.total_changes.get();
-            let previous_trigger_step_changes = self.trigger_step_changes.get();
-            let previous_last_insert_rowid = self.current_last_insert_rowid();
-            self.txn_metrics_note_write();
-            let preserve_prior_changes =
-                statement_preserves_prior_changes_on_constraint(statement);
-            let rollback_on_constraint_violation =
-                statement_rolls_back_transaction_on_constraint(statement);
-            let result = if self.should_use_statement_savepoint(was_auto) {
-                let purpose = match statement {
-                    Statement::Insert(_) => "insert",
-                    Statement::Update(_) => "update",
-                    _ => "delete",
-                };
-                self.with_internal_statement_savepoint_and_cx(
-                    &op_cx,
-                    purpose,
-                    preserve_prior_changes,
-                    false,
-                    async || {
-                        self.run_trigger_body_kernel_program(&op_cx, kernel, statement, params)
-                            .await
-                            .map_err(|error| Self::qualify_missing_target_table(error, statement))
-                    },
-                )
-                .await
-            } else {
-                self.run_trigger_body_kernel_program(&op_cx, kernel, statement, params)
-                    .await
-                    .map_err(|error| Self::qualify_missing_target_table(error, statement))
+        self.with_fallback_statement(Box::pin(
+            self.execute_trigger_body_kernel_inline(kernel, statement, params),
+        ))
+    }
+
+    async fn plan_trigger_body_kernel_execution(
+        &self,
+        kernel: &TriggerBodyKernel,
+        statement: &Statement,
+    ) -> Result<(Cx, bool, bool, bool)> {
+        // bd-fpr5g lever 2: an admitted trigger body kernel executes purely
+        // against storage cursors on the active transaction (no TEMP tables,
+        // views, subqueries, or vtabs). When MemDatabase fallback is rejected
+        // and the program does not require an attached MemDatabase, flushing
+        // pending direct write runs suffices and avoids a redundant per-firing
+        // `reload_memdb_from_txn_with_mode` on body UPDATE/DELETE statements.
+        let skip_active_txn_memdb_reload = *self.reject_mem_fallback.borrow()
+            && self.active_txn.borrow().is_some()
+            && self.pending_memdb_direct_upserts.borrow().is_empty()
+            && !kernel.program.requires_attached_memdb();
+        #[cfg(test)]
+        if skip_active_txn_memdb_reload
+            && !self.skip_statement_memdb_refresh.get()
+            && self.memdb_requires_active_txn_reload.get()
+            && matches!(statement, Statement::Update(_) | Statement::Delete(_))
+        {
+            TRIGGER_BODY_KERNEL_SKIPPED_MEMDB_RELOADS.with(|runs| runs.set(runs.get() + 1));
+        }
+        if skip_active_txn_memdb_reload
+            && self.retained_autocommit_txn.borrow().is_none()
+            && !self.memdb_rows_owed.get()
+        {
+            if Self::statement_may_invalidate_fk_parent_cache(statement) {
+                self.clear_fk_parent_validation_cache();
+            }
+            if self.pragma_state.borrow().query_only {
+                return Err(FrankenError::ReadOnly);
+            }
+            let op_cx = self.op_cx_after_background_status();
+            if !self.skip_statement_memdb_refresh.get()
+                && self.memdb_requires_active_txn_reload.get()
+                && (self.has_pending_direct_write_runs() || hot_path_profile_enabled())
+            {
+                Box::pin(self.flush_pending_direct_write_runs(&op_cx)).await?;
+            }
+            return Ok((op_cx, false, false, false));
+        }
+        let StatementExecutionPlan {
+            op_cx,
+            capture_time_travel_snapshot,
+            schema_change_boundary,
+            was_auto,
+            ..
+        } = Box::pin(self.plan_statement_execution_inner(statement, skip_active_txn_memdb_reload))
+            .await?;
+        Ok((
+            op_cx,
+            capture_time_travel_snapshot,
+            schema_change_boundary,
+            was_auto,
+        ))
+    }
+
+    pub(super) async fn execute_trigger_body_kernel_inline(
+        &self,
+        kernel: &TriggerBodyKernel,
+        statement: &Statement,
+        params: Option<&[SqliteValue]>,
+    ) -> Result<()> {
+        #[cfg(test)]
+        TRIGGER_BODY_KERNEL_RUNS.with(|runs| runs.set(runs.get() + 1));
+        self.background_status()?;
+        self.txn_replay_note_statement(statement);
+        self.retained_flush_dropped_pending_writes.set(false);
+        let _record_profile_scope =
+            enter_record_profile_scope(RecordProfileScope::CoreConnection);
+        self.clear_table_program_error_state();
+        self.forget_constraint_failure_action_at_top_level();
+        self.sync_change_tracking_context();
+        let _statement_exec_depth_guard = self.enter_statement_exec();
+        let _dml_conflict_clause_guard = DmlConflictClauseGuard::new(
+            &self.dml_conflict_clause,
+            statement_dml_conflict_clause(statement),
+        );
+        let (op_cx, capture_time_travel_snapshot, schema_change_boundary, was_auto) =
+            self.plan_trigger_body_kernel_execution(kernel, statement).await?;
+        let previous_changes = self.last_changes.get();
+        let previous_total_changes = self.total_changes.get();
+        let previous_trigger_step_changes = self.trigger_step_changes.get();
+        let previous_last_insert_rowid = self.current_last_insert_rowid();
+        self.txn_metrics_note_write();
+        let preserve_prior_changes =
+            statement_preserves_prior_changes_on_constraint(statement);
+        let rollback_on_constraint_violation =
+            statement_rolls_back_transaction_on_constraint(statement);
+        let result = if self.should_use_statement_savepoint(was_auto) {
+            let purpose = match statement {
+                Statement::Insert(_) => "insert",
+                Statement::Update(_) => "update",
+                _ => "delete",
             };
-            let mut preserved_constraint_failure_rows = false;
-            let result = match result {
-                Ok(()) => Ok(()),
-                Err(error) => {
-                    preserved_constraint_failure_rows = self.restore_failed_statement_tracking(
-                        preserve_prior_changes,
-                        &error,
-                        previous_changes,
-                        previous_total_changes,
-                        previous_trigger_step_changes,
-                        previous_last_insert_rowid,
-                    );
-                    match self
-                        .maybe_rollback_transaction_for_conflict_action(
-                            rollback_on_constraint_violation,
-                            was_auto,
-                            &error,
-                        )
-                        .await
-                    {
-                        Ok(()) => Err(error),
-                        Err(rollback_error) => Err(rollback_error),
-                    }
-                }
-            };
-            let commit_autocommit_on_error = was_auto
-                && (preserved_constraint_failure_rows
-                    || matches!(result.as_ref(), Err(FrankenError::RaiseFail(_))));
-            let ok = result.is_ok() || commit_autocommit_on_error;
-            self.resolve_autocommit_txn_with_dirty_table_and_capture_and_cx(
-                was_auto,
-                ok,
-                Self::extract_written_table_name(statement),
-                capture_time_travel_snapshot,
-                schema_change_boundary,
+            Box::pin(self.with_internal_statement_savepoint_and_cx(
                 &op_cx,
+                purpose,
+                preserve_prior_changes,
+                false,
+                async || {
+                    self.run_trigger_body_kernel_program(&op_cx, kernel, statement, params)
+                        .await
+                        .map_err(|error| Self::qualify_missing_target_table(error, statement))
+                },
+            ))
+            .await
+        } else {
+            self.run_trigger_body_kernel_program(&op_cx, kernel, statement, params)
+                .await
+                .map_err(|error| Self::qualify_missing_target_table(error, statement))
+        };
+        let mut preserved_constraint_failure_rows = false;
+        let result = match result {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                preserved_constraint_failure_rows = self.restore_failed_statement_tracking(
+                    preserve_prior_changes,
+                    &error,
+                    previous_changes,
+                    previous_total_changes,
+                    previous_trigger_step_changes,
+                    previous_last_insert_rowid,
+                );
+                match Box::pin(self.maybe_rollback_transaction_for_conflict_action(
+                    rollback_on_constraint_violation,
+                    was_auto,
+                    &error,
+                ))
+                .await
+                {
+                    Ok(()) => Err(error),
+                    Err(rollback_error) => Err(rollback_error),
+                }
+            }
+        };
+        if was_auto {
+            let commit_autocommit_on_error = preserved_constraint_failure_rows
+                || matches!(result.as_ref(), Err(FrankenError::RaiseFail(_)));
+            let ok = result.is_ok() || commit_autocommit_on_error;
+            Box::pin(
+                self.resolve_autocommit_txn_with_dirty_table_and_capture_and_cx(
+                    was_auto,
+                    ok,
+                    Self::extract_written_table_name(statement),
+                    capture_time_travel_snapshot,
+                    schema_change_boundary,
+                    &op_cx,
+                ),
             )
             .await?;
-            result
-        }))
+        }
+        result
     }
 
     /// The dispatch of a kernel's statement: the gates
@@ -734,25 +847,64 @@ impl Connection {
         self.clear_prepared_direct_insert_append_hint();
         match statement {
             Statement::Insert(insert) => {
-                lean_future(|| {
-                    self.execute_insert_dispatch(
+                if let Some(direct) = kernel.direct_insert {
+                    #[cfg(test)]
+                    TRIGGER_BODY_KERNEL_DIRECT_INSERT_RUNS.with(|runs| runs.set(runs.get() + 1));
+                    // Admitted kernels require `!foreign_keys` (in
+                    // `trigger_body_kernel_allowed`) and zero triggers on the
+                    // target table (pinned by `kernel.identity`), so replace
+                    // victim callbacks cannot exist.
+                    debug_assert!(!self.table_has_replace_victim_callbacks(&insert.table.name));
+                    let (_, mut affected, mut last_insert_rowid) = lean_future(|| {
+                        self.execute_table_program_with_cx(
+                            &kernel.program,
+                            params,
+                            true,
+                            direct.runtime_requirements,
+                            cx,
+                            true,
+                            Vec::new(),
+                            None,
+                            false,
+                        )
+                    })
+                    .await?;
+                    if !self.last_replace_victims.borrow().is_empty()
+                        || self.pending_staged_replace_write.borrow().is_some()
+                    {
+                        let (staged_changes, staged_rowid) =
+                            Box::pin(self.enforce_fk_on_replace_victims(&insert.table)).await?;
+                        affected += staged_changes;
+                        if let Some(rid) = staged_rowid {
+                            last_insert_rowid = Some(rid);
+                        }
+                    }
+                    if direct.is_autoincrement_target {
+                        Box::pin(self.refresh_autoincrement_sequence_after_insert(
+                            &insert.table.name,
+                            insert.table.schema.as_deref(),
+                            affected,
+                            last_insert_rowid,
+                        ))
+                        .await?;
+                    }
+                    self.record_statement_changes(affected);
+                } else {
+                    Box::pin(self.execute_insert_dispatch(
                         cx,
                         statement,
                         insert,
                         params,
                         Some(&kernel.program),
                         Some(kernel.identity),
-                    )
-                })
-                .await?;
+                    ))
+                    .await?;
+                }
             }
             Statement::Update(_) | Statement::Delete(_) => {
-                let stage_replace_write = match statement {
-                    Statement::Update(update) => {
-                        self.table_has_replace_victim_callbacks(&update.table.name.name)
-                    }
-                    _ => false,
-                };
+                if let Statement::Update(update) = statement {
+                    debug_assert!(!self.table_has_replace_victim_callbacks(&update.table.name.name));
+                }
                 let (_, mut affected, _) = lean_future(|| {
                     self.execute_table_program_with_cx(
                         &kernel.program,
@@ -763,13 +915,17 @@ impl Connection {
                         true,
                         Vec::new(),
                         None,
-                        stage_replace_write,
+                        false,
                     )
                 })
                 .await?;
-                if let Statement::Update(update) = statement {
-                    // UPDATE OR REPLACE may delete another row: the arm's
-                    // victim pass (a no-op without victims).
+                if let Statement::Update(update) = statement
+                    && (!self.last_replace_victims.borrow().is_empty()
+                        || self.pending_staged_replace_write.borrow().is_some())
+                {
+                    // UPDATE OR REPLACE may delete another row: run the victim
+                    // pass only when the program actually left victims or a
+                    // staged write.
                     let (staged_changes, _) =
                         boxed_future(|| self.enforce_fk_on_replace_victims(&update.table.name))
                             .await?;
@@ -2942,6 +3098,115 @@ mod trigger_body_kernel_runs {
                         + 1000 * i64::try_from(range.len()).unwrap()
                 ]
             );
+        });
+    }
+
+    #[test]
+    fn bd_fpr5g_lever2_direct_body_insert_and_skipped_memdb_reload_preserve_semantics() {
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("lever2.db");
+            for path in [":memory:".to_owned(), file.to_string_lossy().into_owned()] {
+                let conn = Connection::open(&path).await.unwrap();
+                for sql in [
+                    "CREATE TABLE src(id INTEGER PRIMARY KEY, n INTEGER)",
+                    "CREATE TABLE lg(id INTEGER PRIMARY KEY AUTOINCREMENT, k INTEGER UNIQUE, tag TEXT)",
+                    "CREATE TABLE u(k TEXT PRIMARY KEY, c INTEGER)",
+                    "INSERT INTO u VALUES ('even', 0), ('odd', 0)",
+                    "CREATE TRIGGER ti AFTER INSERT ON src WHEN NEW.n % 7 <> 3 BEGIN \
+                       INSERT OR IGNORE INTO lg(k, tag) VALUES (NEW.id % 11, CASE WHEN NEW.n > 10 THEN 'hi' ELSE 'lo' END); \
+                       UPDATE u SET c = c + 1 WHERE k = CASE WHEN NEW.n % 2 = 0 THEN 'even' ELSE 'odd' END; \
+                     END",
+                ] {
+                    conn.execute(sql).await.unwrap();
+                }
+
+                let before_direct =
+                    TRIGGER_BODY_KERNEL_DIRECT_INSERT_RUNS.with(std::cell::Cell::get);
+                let before_skipped =
+                    TRIGGER_BODY_KERNEL_SKIPPED_MEMDB_RELOADS.with(std::cell::Cell::get);
+
+                conn.execute(
+                    "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 40) \
+                     INSERT INTO src SELECT i, i FROM s",
+                )
+                .await
+                .unwrap();
+
+                let direct_delta =
+                    TRIGGER_BODY_KERNEL_DIRECT_INSERT_RUNS.with(std::cell::Cell::get)
+                        - before_direct;
+                let skipped_delta =
+                    TRIGGER_BODY_KERNEL_SKIPPED_MEMDB_RELOADS.with(std::cell::Cell::get)
+                        - before_skipped;
+                let fired: Vec<i64> = (1..=40).filter(|n| n % 7 != 3).collect();
+                let fired_count = u64::try_from(fired.len()).unwrap();
+                assert_eq!(
+                    direct_delta,
+                    fired_count - 1,
+                    "{path}: every body INSERT after capture must take the direct kernel path"
+                );
+                assert_eq!(
+                    skipped_delta,
+                    fired_count - 1,
+                    "{path}: every body UPDATE after capture must skip redundant active-txn memdb reload"
+                );
+
+                // Post-trigger SELECTs (including count(*) and LIKE which consult
+                // MemDatabase fast paths when hydrated) must see all rows written
+                // while active-txn memdb reloads were skipped.
+                let distinct_keys = {
+                    let mut seen = std::collections::BTreeSet::new();
+                    for &n in &fired {
+                        seen.insert(n % 11);
+                    }
+                    i64::try_from(seen.len()).unwrap()
+                };
+                assert_eq!(ints(&conn, "SELECT count(*) FROM lg").await, vec![distinct_keys]);
+                assert_eq!(
+                    ints(&conn, "SELECT count(*) FROM lg WHERE tag LIKE 'h%'").await,
+                    vec![
+                        i64::try_from(
+                            (1..=40)
+                                .filter(|n| n % 7 != 3)
+                                .fold(std::collections::BTreeMap::new(), |mut m, n| {
+                                    m.entry(n % 11).or_insert(n > 10);
+                                    m
+                                })
+                                .values()
+                                .filter(|&&hi| hi)
+                                .count()
+                        )
+                        .unwrap()
+                    ]
+                );
+                // AUTOINCREMENT sqlite_sequence advances on every attempted
+                // INSERT OR IGNORE firing (34 fired rows -> seq=34, max(id)=18),
+                // matching live stock SQLite 3.54.1.
+                assert_eq!(
+                    ints(&conn, "SELECT seq FROM sqlite_sequence WHERE name = 'lg'").await,
+                    vec![i64::try_from(fired.len()).unwrap()],
+                    "{path}: AUTOINCREMENT sqlite_sequence must match stock on direct body INSERT OR IGNORE"
+                );
+                assert_eq!(
+                    ints(&conn, "SELECT max(id) FROM lg").await,
+                    vec![18],
+                    "{path}: AUTOINCREMENT max(id) must match stock"
+                );
+                assert_eq!(
+                    ints(&conn, "SELECT c FROM u ORDER BY k").await,
+                    vec![
+                        i64::try_from(fired.iter().filter(|&&n| n % 2 == 0).count()).unwrap(),
+                        i64::try_from(fired.iter().filter(|&&n| n % 2 == 1).count()).unwrap(),
+                    ]
+                );
+                let integrity = conn.query("PRAGMA integrity_check").await.unwrap();
+                assert_eq!(
+                    integrity[0].values(),
+                    &[SqliteValue::Text("ok".into())],
+                    "{path}: integrity_check"
+                );
+            }
         });
     }
 }
