@@ -67,6 +67,21 @@ success** — one line, revert, next lever, no retraction narrative.
 
 ---
 
+## NO GIT WORKTREES, NO BRANCHES (owner decision, 2026-12-03)
+
+**Never create or use a git worktree for this project, for any reason.** In December 2026 the main checkout had
+357 registered worktrees, with useful work stranded in them and no way to tell which was canonical. The owner had
+every useful change in them harmonized into `main` and the worktrees removed.
+
+- All work lands on `main` (local and remote), mirrored to `master`. Do not create feature, release or lane
+  branches, locally or on origin.
+- Do not run `git worktree add`. If a separate checkout is genuinely needed (for example a second tree for a
+  parallel rch build), use a plain `git clone` with a detached HEAD, push its commits straight to `main`, and leave
+  nothing unique in it when you finish.
+- Never leave finished or useful work only in a side checkout. Land it on `main` or record it in a bead.
+
+---
+
 ## Standing Swarm Authorization (NO PERMISSION-ASKING)
 
 **Swarm lanes have standing authorization to work autonomously.** Claim the next ready bead from `br ready` and proceed without asking; never end a turn waiting for a "go". If your intended next action is already unblocked and reversible, do it. Ask only for: Rule 1 deletions, destructive commands, quiet-host/fleet infra, or genuine design forks with no findings-driven answer. Ending a turn with "shall I proceed?" on ordinary bead work is a defect, not politeness.
