@@ -5565,6 +5565,10 @@ impl PageReader for SharedTxnPageIo {
     fn tracks_dirty_pages(&self) -> bool {
         true
     }
+
+    fn write_epoch(&self) -> Option<u64> {
+        self.txn.borrow().write_epoch()
+    }
 }
 
 impl PageWriter for SharedTxnPageIo {
@@ -6870,6 +6874,28 @@ impl CursorBackend {
         }
     }
 
+    fn pager_write_epoch(&self) -> Option<u64> {
+        match self {
+            Self::Mem(c) => c.pager_write_epoch(),
+            Self::Temp(c) => c.pager_write_epoch(),
+            Self::Txn(c) => c.pager_write_epoch(),
+            Self::TimeTravel(c) => c.pager_write_epoch(),
+        }
+    }
+
+    fn try_table_seek_for_insert_in_retained_leaf(
+        &mut self,
+        cx: &Cx,
+        rowid: i64,
+    ) -> Result<Option<SeekResult>> {
+        match self {
+            Self::Mem(c) => c.try_table_seek_for_insert_in_retained_leaf(cx, rowid),
+            Self::Temp(c) => c.try_table_seek_for_insert_in_retained_leaf(cx, rowid),
+            Self::Txn(c) => c.try_table_seek_for_insert_in_retained_leaf(cx, rowid),
+            Self::TimeTravel(_) => Ok(None),
+        }
+    }
+
     async fn table_move_to(&mut self, cx: &Cx, rowid: i64) -> Result<SeekResult> {
         match self {
             Self::Mem(c) => c.table_move_to(cx, rowid).await,
@@ -8143,6 +8169,16 @@ impl RecordColumns for RecordColumnTable {
             None
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CachedGapVisibleMax {
+    root_page: i32,
+    armed_for_current_insert: bool,
+    session_id: u64,
+    schema_epoch: SchemaEpoch,
+    visible_max: i64,
+    write_epoch: u64,
 }
 
 #[derive(Debug)]
@@ -10642,6 +10678,7 @@ pub struct VdbeEngine {
     /// a root while its cursor is kept here. Spares go wherever retained
     /// cursors go (a reset that keeps none, `take_transaction`), so they are
     /// exactly as current as a retained cursor left in its slot.
+    /// Parked spares retained across statements (`bd-fpr5g`).
     spare_storage_cursors: Vec<StorageCursor>,
     /// bd-a3g0m: set once this execution opens a writable storage cursor, so
     /// no read cursor is parked from then on.
@@ -11814,6 +11851,12 @@ struct ColdVdbeState {
     /// report as it always has (bd-w4pr1.13.21, lever S). The lane hands that
     /// opcode back at once, so the arm runs next and takes it.
     vtab_lane_error: Option<FrankenError>,
+    /// Transaction-scoped single-entry cache of `(root_page, session_id,
+    /// schema_epoch, visible_max_rowid, pager_write_epoch)` for non-append
+    /// explicit-rowid floor bumps (`bd-eb4on`). Stored in `ColdVdbeState` so
+    /// neither `VdbeEngine` nor `StorageCursor` grows and reads/appends pay
+    /// zero drop or move overhead.
+    cached_gap_visible_max: Option<CachedGapVisibleMax>,
 }
 
 impl ColdVdbeState {
@@ -11837,6 +11880,7 @@ impl ColdVdbeState {
             has_subtypes: false,
             bloom_filters: HashMap::new(),
             vtab_lane_error: None,
+            cached_gap_visible_max: None,
         }
     }
 }
@@ -12368,11 +12412,44 @@ impl VdbeEngine {
         }
     }
 
-    fn clear_statement_cold_state(&mut self) {
-        if self.statement_cold_state.is_empty() && self.cold_state.is_none() {
+    #[inline]
+    fn clear_cached_gap_visible_max_in(cold_state: &mut Option<Box<ColdVdbeState>>) {
+        if let Some(cold) = cold_state.as_deref_mut() {
+            cold.cached_gap_visible_max = None;
+        }
+    }
+
+    #[inline]
+    fn clear_statement_cold_state(&mut self, retain_cursors: bool) {
+        if self.statement_cold_state.is_empty() && (retain_cursors || self.cold_state.is_none()) {
             return;
         }
-        self.cold_state = None;
+        self.clear_statement_cold_state_slow(retain_cursors);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_statement_cold_state_slow(&mut self, retain_cursors: bool) {
+        if self.statement_cold_state.is_empty() {
+            self.cold_state = None;
+            return;
+        }
+        let preserved_gap_max = if retain_cursors {
+            self.cold_state
+                .as_ref()
+                .and_then(|cold| cold.cached_gap_visible_max)
+        } else {
+            None
+        };
+        if let Some(mut gap_max) = preserved_gap_max {
+            gap_max.armed_for_current_insert = false;
+            if let Some(cold) = self.cold_state.as_deref_mut() {
+                *cold = ColdVdbeState::new();
+                cold.cached_gap_visible_max = Some(gap_max);
+            }
+        } else {
+            self.cold_state = None;
+        }
         self.statement_cold_state.clear();
     }
 
@@ -12439,7 +12516,7 @@ impl VdbeEngine {
         self.scalar_function_cache.clear();
         self.aggregate_function_cache.clear();
         // Keep the existing collation_registry Arc — don't allocate a new one.
-        self.clear_statement_cold_state();
+        self.clear_statement_cold_state(retain_cursors);
         if !preserve_runtime_setup {
             self.schema_cookie = 0;
         }
@@ -13399,6 +13476,7 @@ impl VdbeEngine {
                         tsc.cursor.delete(&tsc.cx).await?;
                     }
                     tsc.cursor.table_insert(&tsc.cx, rowid, &payload).await?;
+                    Self::clear_cached_gap_visible_max_in(&mut self.cold_state);
                     invalidate_storage_cursor_row_cache_with_reason(
                         tsc,
                         self.collect_vdbe_metrics,
@@ -13417,6 +13495,7 @@ impl VdbeEngine {
                             autoinc_max,
                             tsc,
                             rowid,
+                            &mut self.cold_state,
                         )
                         .await?;
                     }
@@ -14494,6 +14573,7 @@ impl VdbeEngine {
         if tsc.last_successful_insert_rowid == Some(rollback.rowid) {
             tsc.last_successful_insert_rowid = None;
         }
+        Self::clear_cached_gap_visible_max_in(&mut self.cold_state);
         let rollback_root_page = tsc.root_page;
         let rollback_cursor_id = rollback.cursor_id;
         let rollback_rowid = rollback.rowid;
@@ -15106,7 +15186,22 @@ impl VdbeEngine {
         autoinc_max: i64,
         sc: &mut StorageCursor,
         rowid: i64,
+        cold_state: &mut Option<Box<ColdVdbeState>>,
     ) -> Result<()> {
+        if Self::try_raise_concurrent_storage_rowid_floor_with_cached_max(
+            allocator,
+            schema_epoch,
+            session_id,
+            statement,
+            root_page,
+            mode,
+            autoinc_max,
+            sc,
+            rowid,
+            cold_state,
+        )? {
+            return Ok(());
+        }
         // A row this cursor just proved it inserted as the rightmost is the
         // table's largest: walking to the last row would return `rowid`
         // itself. That walk was a quarter of a bulk INSERT ... SELECT (a
@@ -15116,6 +15211,7 @@ impl VdbeEngine {
         } else {
             Self::storage_cursor_visible_max_rowid_for_floor(sc).await?
         };
+        let post_epoch = sc.cursor.pager_write_epoch();
         Self::raise_concurrent_storage_rowid_floor(
             allocator,
             schema_epoch,
@@ -15127,14 +15223,56 @@ impl VdbeEngine {
             sc,
             table_max,
             rowid,
-        )
+        )?;
+        if sc.last_successful_insert_rowid != Some(rowid)
+            && sc.append_hint_scope == (session_id, schema_epoch)
+            && let Some(write_epoch) = post_epoch
+        {
+            cold_state
+                .get_or_insert_with(|| Box::new(ColdVdbeState::new()))
+                .cached_gap_visible_max = Some(CachedGapVisibleMax {
+                root_page,
+                armed_for_current_insert: false,
+                session_id,
+                schema_epoch,
+                visible_max: table_max.max(rowid),
+                write_epoch,
+            });
+        }
+        Ok(())
+    }
+
+    /// Out-of-line non-append insert pre-check + retained-leaf seek (bd-eb4on).
+    ///
+    /// Kept out of `execute_program_body` so the hot append/point-SELECT async
+    /// future frame does not grow. Validates any cached gap visible-max against
+    /// the current pager write epoch before `table_insert` mutates the page,
+    /// arming it for the paired post-insert floor bump if and only if no other
+    /// write intervened.
+    #[inline(never)]
+    fn try_seek_for_non_append_insert(
+        sc: &mut StorageCursor,
+        rowid: i64,
+        cold_state: &mut Option<Box<ColdVdbeState>>,
+    ) -> Result<Option<SeekResult>> {
+        if let Some(cold) = cold_state.as_deref_mut()
+            && let Some(entry) = cold.cached_gap_visible_max.as_mut()
+        {
+            if sc.cursor.pager_write_epoch() == Some(entry.write_epoch) {
+                entry.armed_for_current_insert = true;
+            } else {
+                cold.cached_gap_visible_max = None;
+            }
+        }
+        sc.cursor
+            .try_table_seek_for_insert_in_retained_leaf(&sc.cx, rowid)
     }
 
     /// [`Self::bump_concurrent_storage_rowid_floor`] for a row `sc` just
     /// inserted as the table's rightmost (`last_successful_insert_rowid`),
     /// whose largest rowid is then `rowid` itself: no walk, so no future
     /// (bd-w4pr1.13; round 11's lever FB). `Ok(false)` leaves every other row
-    /// to the async bump.
+    /// to `bump_concurrent_storage_rowid_floor`.
     #[allow(clippy::too_many_arguments)]
     fn try_raise_concurrent_storage_rowid_floor_after_append(
         allocator: &ConcurrentRowIdAllocator,
@@ -15163,6 +15301,58 @@ impl VdbeEngine {
             rowid,
         )?;
         Ok(true)
+    }
+
+    /// Synchronous non-append floor bump (bd-eb4on): reuses `cached_gap_visible_max`
+    /// when `try_seek_for_non_append_insert` armed it against the pre-insert pager
+    /// write epoch under `(root_page, session_id, schema_epoch)`. Keeps `sc.cursor`
+    /// positioned on the gap leaf instead of walking to the right edge.
+    #[allow(clippy::too_many_arguments)]
+    fn try_raise_concurrent_storage_rowid_floor_with_cached_max(
+        allocator: &ConcurrentRowIdAllocator,
+        schema_epoch: SchemaEpoch,
+        session_id: u64,
+        statement: u64,
+        root_page: i32,
+        mode: RowIdMode,
+        autoinc_max: i64,
+        sc: &mut StorageCursor,
+        rowid: i64,
+        cold_state: &mut Option<Box<ColdVdbeState>>,
+    ) -> Result<bool> {
+        let Some(cold) = cold_state.as_deref_mut() else {
+            return Ok(false);
+        };
+        if let Some(entry) = cold.cached_gap_visible_max.as_mut()
+            && std::mem::take(&mut entry.armed_for_current_insert)
+            && entry.root_page == root_page
+            && entry.session_id == session_id
+            && entry.schema_epoch == schema_epoch
+            && sc.append_hint_scope == (session_id, schema_epoch)
+        {
+            let new_max = entry.visible_max.max(rowid);
+            Self::raise_concurrent_storage_rowid_floor(
+                allocator,
+                schema_epoch,
+                session_id,
+                statement,
+                root_page,
+                mode,
+                autoinc_max,
+                sc,
+                new_max,
+                rowid,
+            )?;
+            if let Some(post_epoch) = sc.cursor.pager_write_epoch() {
+                entry.visible_max = new_max;
+                entry.write_epoch = post_epoch;
+            } else {
+                cold.cached_gap_visible_max = None;
+            }
+            return Ok(true);
+        }
+        cold.cached_gap_visible_max = None;
+        Ok(false)
     }
 
     /// Raise the shared rowid floor past `rowid`, which this session just
@@ -15209,6 +15399,7 @@ impl VdbeEngine {
         // Drop all storage cursors first to release Rc references.
         self.storage_cursors.clear();
         self.spare_storage_cursors.clear();
+        Self::clear_cached_gap_visible_max_in(&mut self.cold_state);
         self.parked_read_cursor_ids.clear();
         match self.txn_page_io.take() {
             Some(txn_page_io) => Ok(Some(txn_page_io.into_inner()?)),
@@ -15550,7 +15741,7 @@ impl VdbeEngine {
         self.make_record_lookaside
             .prepare_for_statement(estimated_make_record_capacity);
         if !self.statement_state_clean {
-            self.clear_statement_cold_state();
+            self.clear_statement_cold_state(self.retain_storage_cursors_on_close);
             self.results.clear();
             self.last_compare_result = None;
             self.changes = 0;
@@ -18023,13 +18214,28 @@ impl VdbeEngine {
                                 } else {
                                     FSQLITE_VDBE_INSERT_SEEK_COUNT
                                         .fetch_add(1, AtomicOrdering::Relaxed);
-                                    let seek_result =
-                                        lean_future(|| sc.cursor.table_move_to(&sc.cx, rowid)).await?;
+                                    let seek_result = if let Some(hit) =
+                                        Self::try_seek_for_non_append_insert(
+                                            sc,
+                                            rowid,
+                                            &mut self.cold_state,
+                                        )?
+                                    {
+                                        hit
+                                    } else {
+                                        lean_future(|| sc.cursor.table_move_to(&sc.cx, rowid))
+                                            .await?
+                                    };
                                     insert_seek_result = Some(seek_result);
                                     seek_result.is_found()
                                 };
 
                                 if exists {
+                                    if let Some(cold) = self.cold_state.as_deref_mut()
+                                        && let Some(entry) = cold.cached_gap_visible_max.as_mut()
+                                    {
+                                        entry.armed_for_current_insert = false;
+                                    }
                                     if sc.last_successful_insert_rowid.take().is_some() {
                                         FSQLITE_VDBE_INSERT_APPEND_HINT_CLEAR_COUNT
                                             .fetch_add(1, AtomicOrdering::Relaxed);
@@ -18059,6 +18265,7 @@ impl VdbeEngine {
                                                 )
                                             })?;
                                         lean_future(|| sc2.cursor.table_insert(&sc2.cx, rowid, blob)).await?;
+                                        Self::clear_cached_gap_visible_max_in(&mut self.cold_state);
                                         invalidate_storage_cursor_row_cache_with_reason(
                                             sc2,
                                             self.collect_vdbe_metrics,
@@ -18078,6 +18285,7 @@ impl VdbeEngine {
                                                     autoinc_max,
                                                     sc2,
                                                     rowid,
+                                                    &mut self.cold_state,
                                                 )
                                             })
                                             .await?;
@@ -18213,6 +18421,7 @@ impl VdbeEngine {
                                                     autoinc_max,
                                                     sc,
                                                     rowid,
+                                                    &mut self.cold_state,
                                                 )
                                             })
                                             .await?;
@@ -18521,6 +18730,7 @@ impl VdbeEngine {
                                 deferred_rowid = Some(current_rowid);
                             } else {
                                 lean_future(|| sc.cursor.delete(&sc.cx)).await?;
+                                Self::clear_cached_gap_visible_max_in(&mut self.cold_state);
                                 invalidate_storage_cursor_row_cache_with_reason(
                                     sc,
                                     self.collect_vdbe_metrics,
@@ -22186,6 +22396,7 @@ impl VdbeEngine {
                 && cold_state.hash_groups.is_empty()
                 && !cold_state.has_subtypes
                 && cold_state.vtab_lane_error.is_none()
+                && cold_state.cached_gap_visible_max.is_none()
             {
                 self.cold_state = None;
                 self.statement_cold_state.clear();
@@ -23086,6 +23297,7 @@ impl VdbeEngine {
             collect_vdbe_metrics,
             DecodeCacheInvalidationReason::WriteMutation,
         );
+        Self::clear_cached_gap_visible_max_in(&mut self.cold_state);
         // The rest of the main arm after a storage delete, for a plain DELETE:
         // no update restore, no deferred rewrite.
         self.sync_storage_table_delete_into_memdb_mirror(cursor_id, rowid);

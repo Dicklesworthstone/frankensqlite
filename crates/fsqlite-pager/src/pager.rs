@@ -27404,6 +27404,12 @@ struct SavepointJournal {
     pages: PagePageSet,
     freed_pages_captured: bool,
     freelist_captured: bool,
+    /// Monotonic counter incremented on every transaction-local page mutation,
+    /// allocation, free, savepoint rollback, rollback, or retained-commit reset
+    /// (bd-eb4on). Stored in `SavepointJournal`'s existing trailing alignment
+    /// padding so `size_of::<SimpleTransaction<V>>()` stays unchanged (bd-emim5).
+    /// Not cleared by `SavepointJournal::clear`.
+    write_epoch: u32,
 }
 
 impl SavepointJournal {
@@ -28035,6 +28041,12 @@ where
     V: Vfs,
     V::File: 'static,
 {
+    #[inline]
+    fn bump_write_epoch(&mut self) {
+        self.savepoint_journal.write_epoch =
+            self.savepoint_journal.write_epoch.wrapping_add(1);
+    }
+
     #[cfg(all(feature = "native", any(unix, windows)))]
     fn validate_namespace_binding(&self) -> Result<()> {
         if let Some(binding) = &self.namespace_binding {
@@ -28318,6 +28330,7 @@ where
         self.page_lease.clear();
         self.savepoint_quarantined_allocations.clear();
         self.writes_observed = false;
+        self.bump_write_epoch();
 
         let mut inner = self
             .inner
@@ -28522,6 +28535,7 @@ where
         self.retained_memory_overlay_dirty_pages.clear();
         self.reset_current_write_set_accounting();
         self.writes_observed = false;
+        self.bump_write_epoch();
         {
             let mut inner = self
                 .inner
@@ -30041,6 +30055,7 @@ where
         self.reclaimed_abandoned_reservations.clear();
         self.reset_current_write_set_accounting();
         self.writes_observed = false;
+        self.bump_write_epoch();
         self.original_db_size = update.db_size;
         self.published_visible_commit_seq
             .set(update.visible_commit_seq);
@@ -34317,6 +34332,7 @@ where
         self.clear_savepoints();
         self.rolled_back_pages.clear();
         self.writes_observed = false;
+        self.bump_write_epoch();
         self.scratch_arena.reset();
 
         attempt.finish_terminal(release)?;
@@ -34852,6 +34868,7 @@ where
                 && existing.try_overwrite_bytes_in_place(data)
             {
                 self.writes_observed = true;
+                self.bump_write_epoch();
                 self.remove_freed_page_if_present(page_no);
                 STAGED_PAGE_OVERWRITE_STEALS_TOTAL.fetch_add(1, AtomicOrdering::Relaxed);
                 return Ok(());
@@ -34862,6 +34879,7 @@ where
             // Mutate transaction bookkeeping only after fallible staging succeeds;
             // a capacity error must leave the prior free/write state untouched.
             self.writes_observed = true;
+            self.bump_write_epoch();
             self.remove_freed_page_if_present(page_no);
             insert_staged_page(
                 &mut self.write_set,
@@ -34895,6 +34913,7 @@ where
                 && existing.try_overwrite_page_data_in_place(&data)
             {
                 self.writes_observed = true;
+                self.bump_write_epoch();
                 self.remove_freed_page_if_present(page_no);
                 STAGED_PAGE_OVERWRITE_STEALS_TOTAL.fetch_add(1, AtomicOrdering::Relaxed);
                 return Ok(());
@@ -34911,6 +34930,7 @@ where
                 "transaction_write_page_data",
             )?;
             self.writes_observed = true;
+            self.bump_write_epoch();
             self.remove_freed_page_if_present(page_no);
             if let Some(existing) = self.write_set.get_mut(&page_no) {
                 *existing = staged;
@@ -34942,6 +34962,7 @@ where
         match staged.try_into_unpublished_owned_page_data() {
             Ok(data) => {
                 remove_page_sorted(&mut self.write_pages_sorted, page_no);
+                self.bump_write_epoch();
                 Some(data)
             }
             Err(staged) => {
@@ -34970,7 +34991,12 @@ where
             return false;
         };
         f(data);
+        self.bump_write_epoch();
         true
+    }
+
+    fn write_epoch(&self) -> Option<u64> {
+        Some(u64::from(self.savepoint_journal.write_epoch))
     }
 
     fn restore_staged_page_data<'a>(
@@ -34991,6 +35017,7 @@ where
             // #70 ghost-commit guard: mark only after fallible staging succeeds.
             self.journal_page_before_mutation(page_no);
             self.writes_observed = true;
+            self.bump_write_epoch();
             insert_staged_page(
                 &mut self.write_set,
                 &mut self.write_pages_sorted,
@@ -35347,6 +35374,7 @@ where
             self.freed_pages.push(page_no);
             self.freed_pages_index.insert(page_no);
             self.note_freed_page_bound(page_no);
+            self.bump_write_epoch();
             if !self.secure_delete_mode.scrubs_freed_pages()
                 && self.write_set.remove(&page_no).is_some()
             {
@@ -37442,6 +37470,7 @@ where
                 self.vacuum_override_freelist = None;
                 self.vacuum_relocated_conflict_pages.clear();
                 self.writes_observed = false;
+                self.bump_write_epoch();
                 if !metadata_only_single_connection_fast_path {
                     self.txn_read_cache.borrow_mut().clear();
                 }
@@ -37816,6 +37845,7 @@ where
             // explicitly discarded, so a subsequent commit entry with an empty
             // write_set must not trip the defensive assertion.
             self.writes_observed = false;
+            self.bump_write_epoch();
             let restored_from_journal = self.recover_pending_rollback_journal(&cleanup_cx).await?;
             let inner_arc = Arc::clone(&self.inner);
             let mut inner = inner_arc
@@ -38055,6 +38085,7 @@ where
         self.write_set_current_pages
             .store(self.accounted_write_pages.len(), AtomicOrdering::Relaxed);
         self.writes_observed = writes_observed;
+        self.bump_write_epoch();
 
         // Discard savepoints created after the named one, but keep
         // the named savepoint itself (it can be rolled back to again).
@@ -38331,6 +38362,7 @@ where
         self.vacuum_relocated_conflict_pages
             .extend(relocated_src_pages.iter().copied());
         self.writes_observed = true;
+        self.bump_write_epoch();
         self.cursor_cache_reuse_disabled = true;
         Ok(())
     }

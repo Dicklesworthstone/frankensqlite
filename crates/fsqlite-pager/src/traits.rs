@@ -1571,6 +1571,14 @@ pub trait TransactionHandle: sealed::Sealed + Send {
         false
     }
 
+    /// Monotonic counter incremented on every transaction-local page mutation
+    /// (`write_page*`, `try_mutate_staged_page_data`, `try_take_staged_page_data`,
+    /// `allocate_page`, `free_page`, savepoint rollback, rollback, commit reset).
+    /// Returns `None` when the handle does not track mutation epochs.
+    fn write_epoch(&self) -> Option<u64> {
+        None
+    }
+
     /// Restore a page image previously taken with `try_take_staged_page_data`.
     ///
     /// The default implementation routes through `write_page_data`, which is
@@ -2818,6 +2826,10 @@ impl TransactionHandle for TransactionKind {
         f: &mut dyn FnMut(&mut PageData),
     ) -> bool {
         dispatch_transaction_kind!(self, txn => txn.try_mutate_staged_page_data(page_no, f))
+    }
+
+    fn write_epoch(&self) -> Option<u64> {
+        dispatch_transaction_kind!(self, txn => txn.write_epoch())
     }
 
     fn allocate_page<'a>(

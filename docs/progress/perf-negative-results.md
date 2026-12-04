@@ -38971,3 +38971,40 @@ bead) — likely the interior descent must propagate the UpperBound bias, or the
 
 
 
+## 2026-12-04 — `bd-eb4on`: VDBE `Insert` gap-insert retained leaf, single-divider parent split, and cached max-rowid floor (**KEPT**)
+
+- Target workload: 1,000 inserts below the max key (`50,001..51,000` into a 100k-row `INTEGER PRIMARY KEY` table with rows `1..50,000` and `51,001..101,000`) through the VDBE `Insert` opcode (`INSERT ... SELECT` and SQL-text `INSERT ... VALUES`), measured as `gap - append` `Ir/row` against live `/tmp/stock354/sqlite3` `3.54.1` (`sha256=e82be4ba9f1c98b4...`), with controls on `insert_select_append`, `sql_text_append`, `sql_text_interleaved`, and `point_select_1000`.
+- Baseline (`189b1190a`, `hz4` `j-30097323753227602`, `sha256=1cb48514de63b0a4...`, `release-perf`, `lto=false`, `codegen-units=16`, `strip=false`, `debug="line-tables-only"`, `FSQLITE_IO_URING=0`) attribution on `insert_select_gap` (`+20.8k Ir/row` over append, 15.0x stock):
+  1. `balance_for_insert_inner` (`8.27M Ir`, 28 calls): once root page 2 reached `free=13 < 15`, `parent_has_room_for_table_leaf_split` bailed 22 consecutive times into 3-sibling `balance_nonroot` (`331k Ir` each, `7.29M Ir`) without splitting the parent.
+  2. `table_move_to` (`7.15M Ir`, 1,000 descents): `finish_btree_op_postlude` cleared the cursor seek cache on every `Insert`, forcing full root descent and marking the staged leaf published on every `load_page`.
+  3. `bump_concurrent_storage_rowid_floor` (`3.32M Ir`, 1,000 `last()` walks): every non-append explicit-rowid insert walked to the rightmost leaf, paying `3.3k Ir/row` and evicting the cursor off the gap leaf.
+  4. `try_insert_on_leaf` (`2.79M Ir`): published staged leaf images forced a 4KB `Arc::make_mut` clone and full cell-pointer array rewrite on every insert.
+- Iterations & negative/intermediate observations:
+  - `L1` (`hz4` `j-30097323753227615`): cut `insert_select_gap` by only `-10k Ir/row` because `finish_btree_op_postlude` called `clear_seek_cache()` on every `Insert`, wiping `retained_insert_leaf_epoch` and causing `load_page` to mark `StagedPage::published = Some`.
+  - `L2` (`hz4` `j-30097323753227620`, `sha256=e76b4acb...`): decoupling `CachedLeafImage::RetainedInsert` from `clear_seek_cache()` unlocked the full `-18.6k Ir/row` (`992/1000` retained-leaf hits, `0` `balance_nonroot`, `1` right-edge floor walk, in-place staged leaf mutation via `try_mutate_staged_page_data` + `copy_within`).
+  - `L3` (`hz4` `j-30097323753227623`, `sha256=a2dd2330...`): packed `CachedLeafImage` into 16 bytes (0 B added to `BtCursor`) and moved `CachedGapVisibleMax` off `StorageCursor`, still showing `+0.204%` (`+75 Ir/row`) on `sql_text_append` vs `baseline_189b1190a` in `callgrind`.
+  - `L4` (`hz4` `j-30097323753227625`, `sha256=cb009b8d...`) + equal-path-length baseline check (`cand_P0` 7-char tag vs `baseline_189b1190a` 18-char tag on identical binary `1cb48514...`): proved `+69.5 Ir/row` on `sql_text_append` and `+24.2 Ir/row` on `point_select_1000` were an 11-byte DB path-length glibc `realloc`/`malloc` layout shift, while packing `write_epoch: u32` into `SavepointJournal`'s existing trailing padding (0 B added to `SimpleTransaction`), moving `CachedGapVisibleMax` into `ColdVdbeState` (0 B added to `VdbeEngine`), and removing `pre_insert_write_epoch` and the extra `Result` branch from `Opcode::Insert` eliminated `+5k` in `execute_program_body::{closure#69}` and cut `point_select_1000` memcpy delta in half.
+  - `L5` (**FINAL KEPT**, `hz3` `j-30097323753227626`, `sha256=4b43a7a950eb62f9...`): added `#[inline]` fast-path / `#[cold] #[inline(never)]` slow-path split on `clear_statement_cold_state` and replaced `saturating_add(1)` with `wrapping_add(1)` in `bump_write_epoch()`.
+- Final evidence (equal 7-char tag paths `cand_P0` `189b1190a` `sha256=1cb48514...` vs `cand_L5` `sha256=4b43a7a9...` vs live `/tmp/stock354/sqlite3` `3.54.1` `sha256=e82be4ba...`; exact table digests, `point_select_1000` output, and stock `PRAGMA integrity_check = ok` verified on every shape):
+  - `callgrind` (`Ir/row = (work - SELECT 1) / 1000`):
+    - `insert_select_gap`: Stock `4,021.0` | P `27,915.6` | L5 **`9,385.4`** (**`-18,530.2` / `-66.4%`**, 2.97x)
+    - `insert_select_append`: Stock `2,633.1` | P `7,078.9` | L5 **`7,081.3`** (`+2.4` / **`+0.034%`**, gate `<= +0.1%`)
+    - **`INSERT ... SELECT` gap − append**: Stock **`+1,387.9`** | P `+20,836.6` (15.0x) | L5 **`+2,304.1`** (**1.66x stock**, `-88.9%`, gate `<= 3x = +4,164`)
+    - `sql_text_gap`: Stock `14,963.2` | P `56,720.4` | L5 **`38,835.7`** (**`-17,884.7` / `-31.5%`**)
+    - `sql_text_append`: Stock `13,611.0` | P `36,764.4` | L5 **`36,786.3`** (`+21.9` / **`+0.060%`**, gate `<= +0.1%`)
+    - **`SQL-text` gap − append**: Stock **`+1,352.3`** | P `+19,956.0` (14.8x) | L5 **`+2,049.4`** (**1.52x stock**, `-89.7%`, gate `<= 3x = +4,057`)
+    - `sql_text_interleaved`: Stock `14,699.1` | P `54,864.3` | L5 **`43,502.8`** (**`-11,361.5` / `-20.7%`**)
+    - `point_select_1000`: Stock `18,480.9` | P `48,849.3` | L5 **`48,861.1`** (`+11.8` / **`+0.024%`**, gate `<= +0.1%`)
+  - Hardware `perf stat -e instructions:u` (`Ir/row = (work - SELECT 1) / 1000`):
+    - `insert_select_gap`: Stock `3,927.1` | P `26,738.6` | L5 **`8,654.9`** (**`-18,083.7` / `-67.6%`**, 3.09x)
+    - `insert_select_append`: Stock `2,548.4` | P `6,491.7` | L5 **`6,493.2`** (`+1.5` / **`+0.023%`**, gate `<= +0.1%`)
+    - **`INSERT ... SELECT` gap − append**: Stock **`+1,378.8`** | P `+20,246.9` (14.7x) | L5 **`+2,161.7`** (**1.57x stock**, `-89.3%`)
+    - `sql_text_gap`: Stock `14,753.8` | P `55,681.1` | L5 **`38,179.3`** (**`-17,501.8` / `-31.4%`**)
+    - `sql_text_append`: Stock `13,410.0` | P `36,198.6` | L5 **`36,229.5`** (`+30.9` / **`+0.085%`**, gate `<= +0.1%`)
+    - **`SQL-text` gap − append**: Stock **`+1,343.8`** | P `+19,482.5` (14.5x) | L5 **`+1,949.8`** (**1.45x stock**, `-90.0%`)
+    - `sql_text_interleaved`: Stock `14,503.0` | P `53,771.8` | L5 **`42,964.6`** (**`-10,807.2` / `-20.1%`**)
+    - `point_select_1000`: Stock `18,364.5` | P `45,383.1` | L5 **`45,397.0`** (`+13.9` / **`+0.031%`**, gate `<= +0.1%`)
+- Verification receipts:
+  - Planted-mutant RED (`vmi1152480` `j-30097323753227637`, exit 101): removing the `[first_rowid, last_rowid]` bounds proof in `BtCursor::try_table_seek_for_insert_in_retained_leaf` caused `bd_eb4on_vdbe_gap_inserts_match_stock_and_integrity_check` to fail on cross-leaf `INSERT OR REPLACE` (`rowid 6501 appeared while revalidating a prechecked-absent insert`, 2 passed / 1 failed).
+  - Keepers & regressions GREEN: `bd_eb4on_vdbe_gap_insert_oracle` 3/3 (1.85s, live bundled `rusqlite` `3.54.1`) + `bd_o7leh_gap_insert_hint_oracle` 1/1 (0.55s) (`vmi1227854` `j-30097323753227644`); `bd_9ag5r_update_in_place_oracle` 8/8 (35.26s, `hz4` `j-30097323753227641`); `fsqlite-btree --lib` 602/602 passed, 0 failed (`hz3` `j-30097323753227645`).
+  - Lints & format: `clippy --locked -p fsqlite-pager -p fsqlite-btree -p fsqlite-vdbe --lib --tests --no-deps -- -D warnings` 0 warnings (`hz3` `j-30097323753227647`); `rustfmt --edition 2024 --check` clean on all 6 files; `ubs` 0 new Critical findings.

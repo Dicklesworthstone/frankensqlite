@@ -1258,6 +1258,7 @@ async fn write_or_claim_sibling_page<W: PageWriter>(
         .await
 }
 
+#[cfg(test)]
 async fn parent_has_room_for_table_leaf_split<R: crate::cursor::PageReader>(
     cx: &Cx,
     reader: &R,
@@ -1572,6 +1573,7 @@ async fn prepare_leaf_table_local_split<W: PageWriter>(
     }))
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn balance_table_leaf_local_split<W: PageWriter>(
     cx: &Cx,
@@ -1588,7 +1590,71 @@ pub(crate) async fn balance_table_leaf_local_split<W: PageWriter>(
     if !parent_has_room_for_table_leaf_split(cx, writer, parent_page_no, usable_size).await? {
         return Ok(None);
     }
+    balance_table_leaf_local_split_inner(
+        cx,
+        writer,
+        parent_page_no,
+        child_idx,
+        leaf_page_no,
+        overflow_cell,
+        overflow_insert_idx,
+        usable_size,
+        page_size,
+        parent_is_root,
+    )
+    .await
+}
 
+/// Like `balance_table_leaf_local_split`, but when the interior parent page
+/// is already full (e.g. packed by bulk append), lets `apply_child_replacement`
+/// split the parent once instead of falling back to 3-sibling `balance_nonroot`
+/// repacks (bd-eb4on).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn balance_table_leaf_local_split_or_split_parent<W: PageWriter>(
+    cx: &Cx,
+    writer: &mut W,
+    parent_page_no: PageNumber,
+    child_idx: usize,
+    leaf_page_no: PageNumber,
+    overflow_cell: &[u8],
+    overflow_insert_idx: usize,
+    usable_size: u32,
+    page_size: u32,
+    parent_is_root: bool,
+) -> Result<Option<BalanceResult>> {
+    let parent_page = writer.read_page_data(cx, parent_page_no).await?;
+    let parent_header = parse_page_header(parent_page.as_bytes(), parent_page_no)?;
+    if parent_header.page_type != BtreePageType::InteriorTable {
+        return Ok(None);
+    }
+    balance_table_leaf_local_split_inner(
+        cx,
+        writer,
+        parent_page_no,
+        child_idx,
+        leaf_page_no,
+        overflow_cell,
+        overflow_insert_idx,
+        usable_size,
+        page_size,
+        parent_is_root,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn balance_table_leaf_local_split_inner<W: PageWriter>(
+    cx: &Cx,
+    writer: &mut W,
+    parent_page_no: PageNumber,
+    child_idx: usize,
+    leaf_page_no: PageNumber,
+    overflow_cell: &[u8],
+    overflow_insert_idx: usize,
+    usable_size: u32,
+    page_size: u32,
+    parent_is_root: bool,
+) -> Result<Option<BalanceResult>> {
     let Some(prepared) = prepare_leaf_table_local_split(
         cx,
         writer,
@@ -2640,6 +2706,100 @@ pub(crate) async fn apply_child_replacement<W: PageWriter>(
     let page_data = writer.read_page_data(cx, parent_page_no).await?;
     let offset = header_offset_for_page(parent_page_no);
     let header = parse_page_header(page_data.as_bytes(), parent_page_no)?;
+
+    // bd-eb4on: inserting one InteriorTable divider after a 1->2 leaf split
+    // into a parent with contiguous free space patches the single adjacent
+    // child pointer and inserts the new cell/pointer directly instead of
+    // parsing all ~450 interior cells and rebuilding the 4KB page from scratch.
+    if header.page_type == BtreePageType::InteriorTable
+        && old_sibling_count == 1
+        && new_dividers.len() == 1
+        && new_pgnos.len() == 2
+        && header.first_freeblock == 0
+        && let Some(existing_right_child) = header.right_child
+    {
+        let old_cell_count = usize::from(header.cell_count);
+        let div_data = &new_dividers[0].1;
+        let alloc_len = div_data.len().max(MIN_CELL_ALLOCATION);
+        let ptr_array_start = offset + usize::from(header.page_type.header_size());
+        let new_ptr_array_end =
+            ptr_array_start + (old_cell_count + 1) * usize::from(CELL_POINTER_SIZE);
+        let content_offset = header.content_offset(usable_size);
+        if first_child <= old_cell_count
+            && let Some(new_content_offset) = content_offset.checked_sub(alloc_len)
+            && new_ptr_array_end <= new_content_offset
+            && let Ok(new_cell_offset) = u16::try_from(new_content_offset)
+            && let Ok(new_cell_count) = u16::try_from(old_cell_count + 1)
+            && let Ok(new_content_offset_u32) = u32::try_from(new_content_offset)
+        {
+            let touches_rightmost = first_child == old_cell_count;
+            let patch_ptr = if touches_rightmost {
+                None
+            } else {
+                let slot_off = ptr_array_start + first_child * 2;
+                let ptr = usize::from(u16::from_be_bytes([
+                    page_data.as_bytes()[slot_off],
+                    page_data.as_bytes()[slot_off + 1],
+                ]));
+                (ptr + 4 <= usable_size as usize).then_some(ptr)
+            };
+            if touches_rightmost || patch_ptr.is_some() {
+                let new_right_sibling = new_pgnos[1];
+                let mut new_header = header;
+                new_header.cell_count = new_cell_count;
+                new_header.cell_content_offset = new_content_offset_u32;
+                new_header.right_child = Some(if touches_rightmost {
+                    new_right_sibling
+                } else {
+                    existing_right_child
+                });
+                let ins_off = ptr_array_start + first_child * 2;
+                let old_ptr_end = ptr_array_start + old_cell_count * 2;
+                let shown_token = page_data.image_token();
+                let mut shown = Some(page_data);
+                let mut mutated_in_place = false;
+                let apply_to_bytes = |page_bytes: &mut [u8]| {
+                    if let Some(ptr) = patch_ptr {
+                        page_bytes[ptr..ptr + 4]
+                            .copy_from_slice(&new_right_sibling.get().to_be_bytes());
+                    }
+                    page_bytes[new_content_offset..new_content_offset + div_data.len()]
+                        .copy_from_slice(div_data);
+                    if alloc_len > div_data.len() {
+                        page_bytes
+                            [new_content_offset + div_data.len()..new_content_offset + alloc_len]
+                            .fill(0);
+                    }
+                    if first_child < old_cell_count {
+                        page_bytes.copy_within(ins_off..old_ptr_end, ins_off + 2);
+                    }
+                    page_bytes[ins_off..ins_off + 2]
+                        .copy_from_slice(&new_cell_offset.to_be_bytes());
+                    new_header.write(page_bytes, offset);
+                };
+                let mut mutate_staged = |staged: &mut PageData| {
+                    if mutated_in_place || staged.image_token() != shown_token {
+                        return;
+                    }
+                    drop(shown.take());
+                    apply_to_bytes(staged.as_bytes_mut());
+                    mutated_in_place = true;
+                };
+                writer.try_mutate_staged_page_data(parent_page_no, &mut mutate_staged);
+                if !mutated_in_place {
+                    let mut owned = shown.ok_or_else(|| {
+                        FrankenError::internal(
+                            "apply_child_replacement lost page_data after staged mutation miss",
+                        )
+                    })?;
+                    apply_to_bytes(owned.as_bytes_mut());
+                    writer.write_page_data(cx, parent_page_no, owned).await?;
+                }
+                return Ok(BalanceResult::Done);
+            }
+        }
+    }
+
     let ptrs = read_cell_pointers(page_data.as_bytes(), &header, offset)?;
     let total_children = header.cell_count as usize + 1;
     let touches_rightmost = first_child + old_sibling_count == total_children;
