@@ -6265,6 +6265,24 @@ impl PagerBackend {
         }
     }
 
+    /// Run a non-blocking WAL reset/truncate only when zero unbackfilled frames
+    /// remain (`SimplePager::checkpoint_reset_if_backfilled`, bd-s6kfi).
+    async fn checkpoint_reset_if_backfilled(
+        &self,
+        cx: &Cx,
+        mode: fsqlite_pager::CheckpointMode,
+    ) -> Result<Option<fsqlite_pager::CheckpointResult>> {
+        match self {
+            Self::Memory(p) => p.checkpoint_reset_if_backfilled(cx, mode).await,
+            #[cfg(all(feature = "native", target_os = "linux"))]
+            Self::IoUring(p) => p.checkpoint_reset_if_backfilled(cx, mode).await,
+            #[cfg(all(feature = "native", unix))]
+            Self::Unix(p) => p.checkpoint_reset_if_backfilled(cx, mode).await,
+            #[cfg(all(feature = "native", target_os = "windows"))]
+            Self::Windows(p) => p.checkpoint_reset_if_backfilled(cx, mode).await,
+        }
+    }
+
     /// Whether a connection of another lock owner is attached to the database
     /// file (`VfsFile::main_file_attached_elsewhere`).
     async fn main_file_attached_elsewhere(&self, cx: &Cx) -> Result<bool> {
@@ -75118,19 +75136,6 @@ impl Connection {
             return;
         }
 
-        // bd-2rsuf / bd-yoa57: enforce `PRAGMA journal_size_limit`. If the WAL
-        // is already larger than the configured byte cap, promote this
-        // checkpoint to `Truncate` so the WAL is reclaimed rather than left
-        // grown past the limit. A negative limit means "no limit". This mirrors
-        // SQLite, which applies journal_size_limit when a checkpoint would
-        // otherwise leave the WAL/journal file large. The estimate is
-        // WAL_HEADER + frames * (page_size + WAL_FRAME_HEADER).
-        let mode = if journal_size_limit_exceeded {
-            CheckpointMode::Truncate
-        } else {
-            self.checkpoint_schedule_override_mode()
-                .unwrap_or_else(|| Self::checkpoint_pick_auto_mode(&snapshot))
-        };
         let cx = match self.op_cx() {
             // Like stock's PASSIVE autocheckpoint, this pass runs on the commit
             // path and must never wait on readers or writers: a busy or pinned
@@ -75144,23 +75149,42 @@ impl Connection {
                 return;
             }
         };
+        // bd-2rsuf / bd-yoa57: enforce `PRAGMA journal_size_limit`. If the WAL
+        // is already larger than the configured byte cap, promote this
+        // checkpoint to `Truncate` so the WAL is reclaimed rather than left
+        // grown past the limit. A negative limit means "no limit". This mirrors
+        // SQLite, which applies journal_size_limit when a checkpoint would
+        // otherwise leave the WAL/journal file large. The estimate is
+        // WAL_HEADER + frames * (page_size + WAL_FRAME_HEADER).
+        //
+        // bd-s6kfi (stock SQLite parity): when another process is attached to
+        // this database file and neither `journal_size_limit` nor an explicit
+        // diagnostic schedule override requests a reset/truncate, stay in
+        // `PASSIVE` mode (`WAL_CKPT_LOCK` only, never `RESERVED` +
+        // `WAL_WRITE_LOCK`) so peer writers keep committing unimpeded even if
+        // checkpoint `fsync` stalls under heavy filesystem load. When a reset
+        // mode IS requested, backfill first under `PASSIVE` and run the
+        // writer-excluding reset only if zero unbackfilled frames remain.
+        let peer_attached = matches!(self.pager.main_file_attached_elsewhere(&cx).await, Ok(true));
+        let override_mode = self.checkpoint_schedule_override_mode();
+        let mode = if journal_size_limit_exceeded {
+            CheckpointMode::Truncate
+        } else if let Some(override_mode) = override_mode {
+            override_mode
+        } else if peer_attached {
+            CheckpointMode::Passive
+        } else {
+            Self::checkpoint_pick_auto_mode(&snapshot)
+        };
         let checkpoint_metrics_before = fsqlite_wal::GLOBAL_WAL_METRICS.snapshot();
         #[cfg(feature = "bench-internals")]
         if let Some(record) = autocheckpoint_record.as_mut() {
             record.start_pager();
         }
-        let result = match self.pager.checkpoint(&cx, mode).await {
-            Ok(result) => {
-                #[cfg(feature = "bench-internals")]
-                if let Some(record) = autocheckpoint_record.as_mut() {
-                    record.returned_from_pager(if result.completed {
-                        AutocheckpointPagerOutcome::Complete
-                    } else {
-                        AutocheckpointPagerOutcome::Partial
-                    });
-                }
-                result
-            }
+        // Step 1: backfill frames under `PASSIVE` (`WAL_CKPT_LOCK` only) so
+        // frame copying and DB `fsync`s never hold `RESERVED` + `WAL_WRITE_LOCK`.
+        let mut result = match self.pager.checkpoint(&cx, CheckpointMode::Passive).await {
+            Ok(result) => result,
             Err(FrankenError::Busy) => {
                 #[cfg(feature = "bench-internals")]
                 if let Some(record) = autocheckpoint_record.as_mut() {
@@ -75202,6 +75226,47 @@ impl Connection {
                 return;
             }
         };
+        // Step 2: when a reset/truncate mode was chosen and Step 1 backfilled
+        // every frame, attempt a non-blocking reset-only pass (exits
+        // immediately without copying if a peer writer or reader arrived).
+        if result.completed
+            && !result.wal_was_reset
+            && matches!(mode, CheckpointMode::Restart | CheckpointMode::Truncate)
+        {
+            match self.pager.checkpoint_reset_if_backfilled(&cx, mode).await {
+                Ok(Some(reset_result)) => {
+                    result.total_frames = reset_result.total_frames;
+                    result.frames_backfilled = result
+                        .frames_backfilled
+                        .max(reset_result.frames_backfilled);
+                    result.completed = reset_result.completed;
+                    result.wal_was_reset = reset_result.wal_was_reset;
+                    result.requested_mode = mode;
+                    result.effective_mode = reset_result.effective_mode;
+                }
+                Ok(None) | Err(FrankenError::Busy) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        trace_id = next_trace_id(),
+                        run_id = "auto-checkpoint",
+                        scenario_id = "checkpoint_schedule",
+                        wal_frames_estimate = snapshot.wal_frames_estimate,
+                        adaptive_target,
+                        mode = ?mode,
+                        %error,
+                        "auto-checkpoint reset follow-up deferred after passive backfill"
+                    );
+                }
+            }
+        }
+        #[cfg(feature = "bench-internals")]
+        if let Some(record) = autocheckpoint_record.as_mut() {
+            record.returned_from_pager(if result.completed {
+                AutocheckpointPagerOutcome::Complete
+            } else {
+                AutocheckpointPagerOutcome::Partial
+            });
+        }
         let checkpoint_metrics_after = fsqlite_wal::GLOBAL_WAL_METRICS.snapshot();
         let checkpoint_duration_us = checkpoint_metrics_after
             .checkpoint_duration_us_total
@@ -269918,6 +269983,21 @@ mod autocommit_txn_tests {
             Box::pin(async move { self.inner.begin_transaction(cx).await })
         }
 
+        fn begin_passive_checkpoint_snapshot<'a>(
+            &'a mut self,
+            cx: &'a Cx,
+        ) -> fsqlite_pager::traits::WalFuture<'a, u32> {
+            Box::pin(async move { self.inner.begin_passive_checkpoint_snapshot(cx).await })
+        }
+
+        fn passive_checkpoint_total_frames(&self) -> Option<u32> {
+            self.inner.passive_checkpoint_total_frames()
+        }
+
+        fn pinned_backfilled_frame_count(&self) -> usize {
+            self.inner.pinned_backfilled_frame_count()
+        }
+
         fn append_frame<'a>(
             &'a mut self,
             _cx: &'a Cx,
@@ -270214,6 +270294,21 @@ mod autocommit_txn_tests {
             cx: &'a Cx,
         ) -> fsqlite_pager::traits::WalFuture<'a, ()> {
             Box::pin(async move { self.inner.begin_transaction(cx).await })
+        }
+
+        fn begin_passive_checkpoint_snapshot<'a>(
+            &'a mut self,
+            cx: &'a Cx,
+        ) -> fsqlite_pager::traits::WalFuture<'a, u32> {
+            Box::pin(async move { self.inner.begin_passive_checkpoint_snapshot(cx).await })
+        }
+
+        fn passive_checkpoint_total_frames(&self) -> Option<u32> {
+            self.inner.passive_checkpoint_total_frames()
+        }
+
+        fn pinned_backfilled_frame_count(&self) -> usize {
+            self.inner.pinned_backfilled_frame_count()
         }
 
         fn published_snapshot(&self) -> Option<fsqlite_pager::traits::WalPublicationSnapshot> {

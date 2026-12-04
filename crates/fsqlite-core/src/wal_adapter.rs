@@ -33,10 +33,10 @@ use fsqlite_wal::checkpoint_executor::CheckpointTargetFuture;
 use fsqlite_wal::checksum::{SqliteWalChecksum, WAL_FRAME_HEADER_SIZE, WalChecksumTransform};
 use fsqlite_wal::wal::WalAppendFrameRef;
 use fsqlite_wal::wal_index::{
-    SharedWalIndexResetPlan, WalIndexHdr, publish_shared_wal_index_backfill,
-    read_shared_wal_index_backfill,
-    SharedWalIndexAppendPlan, WalIndexFrameLocation, read_shared_wal_index_header,
-    validate_shared_wal_index_wal_binding,
+    SharedWalIndexAppendPlan, SharedWalIndexResetPlan, WalIndexFrameLocation, WalIndexHdr,
+    publish_shared_wal_index_backfill, publish_shared_wal_index_backfill_same_generation,
+    read_shared_wal_index_backfill, read_shared_wal_index_backfill_same_generation,
+    read_shared_wal_index_header, validate_shared_wal_index_wal_binding,
 };
 use fsqlite_wal::{
     CheckpointMode as WalCheckpointMode, CheckpointState, CheckpointTarget,
@@ -45,7 +45,7 @@ use fsqlite_wal::{
     TransactionConflictPageBaseline, TransactionConflictSnapshot, WAL_HEADER_SIZE, WalFile,
     WalGenerationIdentity, WalHeader, WalSalts, durable_certificate_record_version_is_honored,
     durable_certificate_record_version_is_legacy, execute_checkpoint,
-    read_wal_header_torn_tolerant,
+    execute_passive_checkpoint_concurrent, read_wal_header_torn_tolerant,
 };
 use tracing::debug;
 #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
@@ -399,6 +399,10 @@ pub struct WalBackendAdapter<F: VfsFile> {
     /// Physical append outcome not yet accepted by its caller or reconciler.
     pending_append_attempt: Option<PendingWalAppendAttempt>,
     pending_checkpoint_reset: Option<PendingCheckpointReset<F>>,
+    /// Exact native checkpoint view pinned by [`WalBackend::begin_passive_checkpoint_snapshot`]
+    /// so `PASSIVE` checkpointing copies and stamps the exact `mx_frame` prefix
+    /// whose commit sequence the pager refreshed (bd-s6kfi).
+    passive_checkpoint_view: Option<NativeCheckpointView<F>>,
     /// Mapping capability for this pager's exact native main-file attachment.
     wal_index_shm_source: Option<Arc<WalIndexShmSource<F>>>,
     /// bd-j2dtf item 2: a read-only connection over a `-shm` it may not write
@@ -667,6 +671,7 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             pending_publication_generation: None,
             pending_append_attempt: None,
             pending_checkpoint_reset: None,
+            passive_checkpoint_view: None,
             wal_index_shm_source: None,
             private_index: false,
             native_publication: None,
@@ -717,6 +722,7 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             pending_publication_generation: None,
             pending_append_attempt: None,
             pending_checkpoint_reset: None,
+            passive_checkpoint_view: None,
             wal_index_shm_source: None,
             private_index: false,
             native_publication: None,
@@ -913,6 +919,7 @@ impl<F: VfsFile> WalBackendAdapter<F> {
     fn invalidate_publication(&mut self) {
         self.read_snapshot = None;
         self.pinned_backfilled_frames = 0;
+        self.passive_checkpoint_view = None;
         self.discard_pending_publication();
         self.published_snapshot = WalPublishedSnapshot::empty(
             self.published_snapshot.publication_seq,
@@ -1910,15 +1917,44 @@ impl<F: VfsFile> WalBackendAdapter<F> {
     /// Validate the native publication before maintenance reads or DB backfill.
     /// A newer physical commit is not silently checkpointed under an older SHM header.
     async fn native_checkpoint_view(&mut self, cx: &Cx) -> Result<Option<NativeCheckpointView<F>>> {
-        if self.has_pending_publication() || self.native_read_binding.is_some()
+        self.native_checkpoint_view_with_mode(cx, false).await
+    }
+
+    /// Validate the native publication before checkpointing. When
+    /// `allow_concurrent_appends` is `true` (`CheckpointMode::Passive`,
+    /// bd-s6kfi), the caller holds `WAL_CKPT_LOCK` without `WAL_WRITE_LOCK`, so
+    /// concurrent writers may append additional committed frames to the same
+    /// WAL generation past `header.mx_frame`; this validates the pinned prefix
+    /// `header.mx_frame <= self.wal.frame_count()` and reads `nBackfill` via
+    /// [`read_shared_wal_index_backfill_same_generation`].
+    async fn native_checkpoint_view_with_mode(
+        &mut self,
+        cx: &Cx,
+        allow_concurrent_appends: bool,
+    ) -> Result<Option<NativeCheckpointView<F>>> {
+        if self.has_pending_publication()
+            || self.native_read_binding.is_some()
             || self.native_recovery_requested.is_some()
         {
             return Err(FrankenError::BusyRecovery);
         }
-        let Some(source) = self.wal_index_shm_source.clone() else { return Ok(None); };
+        let Some(source) = self.wal_index_shm_source.clone() else {
+            return Ok(None);
+        };
         let region = source.map_region(cx, 0, false).await?;
-        let header = read_shared_wal_index_header(&region)?.ok_or(FrankenError::BusyRecovery)?;
+        let mut header = read_shared_wal_index_header(&region)?.ok_or(FrankenError::BusyRecovery)?;
         self.wal.refresh(cx).await?;
+        // During PASSIVE checkpointing without WAL_WRITE_LOCK, a writer may
+        // commit the very first frame of a fresh WAL between reading an
+        // unindexed empty header and `wal.refresh`. Re-read once before
+        // treating it as a generation mismatch.
+        if allow_concurrent_appends
+            && header.is_unindexed_empty()
+            && self.wal.frame_count() != 0
+            && let Some(refreshed) = read_shared_wal_index_header(&region)?
+        {
+            header = refreshed;
+        }
         // An index still describing a retired WAL generation (for example
         // after leaving and re-entering WAL mode, which creates a new
         // generation with fresh salts) is stale, not corrupt: request the
@@ -1938,14 +1974,28 @@ impl<F: VfsFile> WalBackendAdapter<F> {
                 || header.a_salt != [wal_header.salts.salt1, wal_header.salts.salt2]
         };
         if generation_mismatch {
+            if allow_concurrent_appends && header.is_unindexed_empty() {
+                return Err(FrankenError::Busy);
+            }
             self.native_recovery_requested = Some(WalNativeRecoveryReason::WalGenerationMismatch);
             return Err(FrankenError::BusyRecovery);
         }
-        if usize::try_from(header.mx_frame).ok() != Some(self.wal.frame_count()) {
+        let Ok(header_mx_frame) = usize::try_from(header.mx_frame) else {
+            return Err(FrankenError::BusyRecovery);
+        };
+        let frame_count_ok = if allow_concurrent_appends {
+            header_mx_frame <= self.wal.frame_count()
+        } else {
+            header_mx_frame == self.wal.frame_count()
+        };
+        if !frame_count_ok {
             return Err(FrankenError::BusyRecovery);
         }
-        let terminal = if header.mx_frame == 0 { None } else {
-            let index = usize::try_from(header.mx_frame - 1).map_err(|_| FrankenError::DatabaseFull)?;
+        let terminal = if header.mx_frame == 0 {
+            None
+        } else {
+            let index =
+                usize::try_from(header.mx_frame - 1).map_err(|_| FrankenError::DatabaseFull)?;
             Some((header.mx_frame, self.wal.read_frame_header(cx, index).await?))
         };
         if self.wal.is_headerless() {
@@ -1953,8 +2003,17 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         } else {
             validate_shared_wal_index_wal_binding(&header, self.wal.header(), terminal)?;
         }
-        let backfilled_frames = read_shared_wal_index_backfill(&region, &header)?;
-        Ok(Some(NativeCheckpointView { source, region, header, backfilled_frames }))
+        let backfilled_frames = if allow_concurrent_appends {
+            read_shared_wal_index_backfill_same_generation(&region, &header)?
+        } else {
+            read_shared_wal_index_backfill(&region, &header)?
+        };
+        Ok(Some(NativeCheckpointView {
+            source,
+            region,
+            header,
+            backfilled_frames,
+        }))
     }
 
     /// Whether the shared WAL index publishes this adapter's WAL, frame for
@@ -2614,6 +2673,7 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
 
     fn reconcile_checkpoint_reset<'a>(&'a mut self, cx: &'a Cx) -> WalFuture<'a, ()> {
         Box::pin(async move {
+            self.passive_checkpoint_view = None;
             let Some(reset) = self.pending_checkpoint_reset.as_mut() else { return Ok(()); };
             if self.wal.header() != &reset.old_header && self.wal.header() != &reset.target_header {
                 return Err(FrankenError::BusyRecovery);
@@ -2648,6 +2708,7 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
 
     fn preflight_native_append<'a>(&'a mut self, cx: &'a Cx) -> WalFuture<'a, ()> {
         Box::pin(async move {
+            self.passive_checkpoint_view = None;
             if self.wal_index_shm_source.is_none() {
                 return self.refresh_published_snapshot(cx).await.map(|_| ());
             }
@@ -2686,6 +2747,7 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
         binding: WalNativeReadBinding,
     ) -> WalFuture<'a, WalNativeReadOutcome> {
         Box::pin(async move {
+            self.passive_checkpoint_view = None;
             if self.has_pending_publication() || self.native_read_binding.is_some() {
                 return Err(FrankenError::BusyRecovery);
             }
@@ -2846,6 +2908,7 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
 
     fn begin_transaction<'a>(&'a mut self, cx: &'a Cx) -> WalFuture<'a, ()> {
         Box::pin(async move {
+            self.passive_checkpoint_view = None;
             if self.native_read_binding.is_some() || self.native_recovery_requested.is_some() {
                 return Err(FrankenError::BusyRecovery);
             }
@@ -2876,6 +2939,57 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
             self.refresh_before_append = true;
             Ok(())
         })
+    }
+
+    fn begin_passive_checkpoint_snapshot<'a>(&'a mut self, cx: &'a Cx) -> WalFuture<'a, u32> {
+        Box::pin(async move {
+            self.passive_checkpoint_view = None;
+            if self.native_read_binding.is_some() || self.native_recovery_requested.is_some() {
+                return Err(FrankenError::BusyRecovery);
+            }
+            if self.pending_checkpoint_reset.is_some() {
+                return Err(FrankenError::BusyRecovery);
+            }
+            if self.has_pending_publication() {
+                return Err(FrankenError::Busy);
+            }
+            if self.native_reader_required() {
+                let view = self
+                    .native_checkpoint_view_with_mode(cx, true)
+                    .await?
+                    .ok_or(FrankenError::BusyRecovery)?;
+                let mx_frame = view.header.mx_frame;
+                let horizon = usize::try_from(mx_frame)
+                    .map_err(|_| FrankenError::DatabaseFull)?
+                    .checked_sub(1);
+                self.publish_visible_snapshot(cx, horizon, "begin_passive_checkpoint")
+                    .await?;
+                self.read_snapshot = Some(self.published_snapshot.clone());
+                self.pinned_backfilled_frames =
+                    usize::try_from(view.backfilled_frames).unwrap_or(usize::MAX);
+                self.refresh_before_append = true;
+                self.passive_checkpoint_view = Some(view);
+                Ok(mx_frame)
+            } else {
+                self.wal.refresh(cx).await?;
+                self.publish_latest_committed_snapshot(cx, "begin_passive_checkpoint")
+                    .await?;
+                self.read_snapshot = Some(self.published_snapshot.clone());
+                self.pinned_backfilled_frames = self.backfilled_frame_count();
+                self.refresh_before_append = true;
+                Ok(u32::try_from(self.wal.frame_count()).unwrap_or(u32::MAX))
+            }
+        })
+    }
+
+    fn passive_checkpoint_total_frames(&self) -> Option<u32> {
+        self.passive_checkpoint_view
+            .as_ref()
+            .map(|view| view.header.mx_frame)
+    }
+
+    fn pinned_backfilled_frame_count(&self) -> usize {
+        self.pinned_backfilled_frames
     }
 
     fn published_snapshot(&self) -> Option<WalPublicationSnapshot> {
@@ -3891,6 +4005,22 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
         Box::pin(async move {
             let prefix = usize::try_from(frame_prefix).unwrap_or(usize::MAX);
             let generation = self.wal.generation_identity();
+            // When a checkpoint or transaction has pinned a read snapshot for
+            // this generation (notably `begin_passive_checkpoint_snapshot`,
+            // where concurrent writers may have appended beyond the pinned
+            // `mx_frame`), count only commits within that pinned snapshot so
+            // page-1 change-counter stamping stays exact (bd-s6kfi).
+            if let Some(snapshot) = &self.read_snapshot
+                && snapshot.generation == generation
+            {
+                let in_prefix = snapshot
+                    .commit_frames
+                    .partition_point(|&frame_index| frame_index < prefix);
+                return Ok(u64::try_from(
+                    snapshot.commit_frames.len().saturating_sub(in_prefix),
+                )
+                .unwrap_or(u64::MAX));
+            }
             let last_commit_frame = self.wal.last_commit_frame(cx)?;
             if self.published_snapshot.generation == generation
                 && self.published_snapshot.last_commit_frame == last_commit_frame
@@ -4015,12 +4145,42 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             {
                 self.checkpoint_retired_salts = None;
             }
+            let allow_concurrent_appends = mode == CheckpointMode::Passive;
+            let pinned_native = if allow_concurrent_appends {
+                self.passive_checkpoint_view.take()
+            } else {
+                self.passive_checkpoint_view = None;
+                None
+            };
             // Native maintenance must match the shared generation and entire
             // committed prefix before any page write or physical reset.
-            let native = self.native_checkpoint_view(cx).await?;
-            if native.is_none() { self.wal.refresh(cx).await?; }
+            // PASSIVE checkpoints hold WAL_CKPT_LOCK without WAL_WRITE_LOCK and
+            // backfill only up to the pinned `header.mx_frame` (bd-s6kfi).
+            let native = if let Some(view) = pinned_native {
+                Some(view)
+            } else {
+                self.native_checkpoint_view_with_mode(cx, allow_concurrent_appends)
+                    .await?
+            };
+            if native.is_none() {
+                self.wal.refresh(cx).await?;
+            }
             self.refresh_before_append = true;
             let total_frames = u32::try_from(self.wal.frame_count()).unwrap_or(u32::MAX);
+            let passive_horizon_limit = if allow_concurrent_appends {
+                native
+                    .as_ref()
+                    .map(|view| view.header.mx_frame)
+                    .filter(|&mx| mx < total_frames)
+            } else {
+                None
+            };
+            let effective_oldest_reader_frame = match (oldest_reader_frame, passive_horizon_limit) {
+                (Some(reader), Some(limit)) => Some(reader.min(limit)),
+                (Some(reader), None) => Some(reader),
+                (None, Some(limit)) => Some(limit),
+                (None, None) => None,
+            };
 
             // GH#402: resume from this adapter's durable backfill watermark
             // when it belongs to the CURRENT WAL generation (a reset — ours or
@@ -4042,7 +4202,7 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             let state = CheckpointState {
                 total_frames,
                 backfilled_frames: effective_backfilled,
-                oldest_reader_frame,
+                oldest_reader_frame: effective_oldest_reader_frame,
             };
 
             // Wrap the CheckpointPageWriter in a CheckpointTargetAdapter.
@@ -4054,13 +4214,16 @@ impl<F: VfsFile> WalBackendAdapter<F> {
                 pending: &mut self.pending_checkpoint_reset,
                 previous_header: *self.wal.header(),
                 native,
+                allow_concurrent_appends,
                 reset_fence,
             };
 
             // Execute the checkpoint.
-            let result =
-                execute_checkpoint(cx, &mut self.wal, to_wal_mode(mode), state, &mut target)
-                    .await;
+            let result = if allow_concurrent_appends {
+                execute_passive_checkpoint_concurrent(cx, &mut self.wal, state, &mut target).await
+            } else {
+                execute_checkpoint(cx, &mut self.wal, to_wal_mode(mode), state, &mut target).await
+            };
             drop(target);
             let result = result?;
             if result.wal_was_reset { self.finish_checkpoint_reset()?; }
@@ -7492,6 +7655,21 @@ where
         })
     }
 
+    fn begin_passive_checkpoint_snapshot<'a>(&'a mut self, cx: &'a Cx) -> WalFuture<'a, u32> {
+        Box::pin(async move {
+            self.ensure_current_wal_path(cx).await?;
+            self.inner.begin_passive_checkpoint_snapshot(cx).await
+        })
+    }
+
+    fn passive_checkpoint_total_frames(&self) -> Option<u32> {
+        self.inner.passive_checkpoint_total_frames()
+    }
+
+    fn pinned_backfilled_frame_count(&self) -> usize {
+        self.inner.pinned_backfilled_frame_count()
+    }
+
     fn published_snapshot(&self) -> Option<WalPublicationSnapshot> {
         Some(self.inner.published_snapshot())
     }
@@ -8183,10 +8361,22 @@ where
                 || self.inner.native_recovery_requested.is_some()
             { return Err(FrankenError::BusyRecovery); }
             self.ensure_current_wal_path(cx).await?;
-            if self.inner.native_reader_required() { self.inner.native_checkpoint_view(cx).await?; }
-            let checkpoint_handoff = self
-                .latest_authorized_durable_certificate_record(cx, None)
-                .await?;
+            let allow_concurrent_appends = mode == CheckpointMode::Passive;
+            if self.inner.native_reader_required()
+                && (!allow_concurrent_appends || self.inner.passive_checkpoint_view.is_none())
+            {
+                self.inner
+                    .native_checkpoint_view_with_mode(cx, allow_concurrent_appends)
+                    .await?;
+            }
+            // PASSIVE checkpoints never reset the WAL generation, so skip the
+            // reset-handoff certificate lookup entirely (bd-s6kfi).
+            let checkpoint_handoff = if allow_concurrent_appends {
+                None
+            } else {
+                self.latest_authorized_durable_certificate_record(cx, None)
+                    .await?
+            };
             // Fence the certificate clock before the checkpoint is allowed to
             // reset the WAL generation, and only then: the fence is persisted
             // on the reset path, once the reader gate is held (bd-1qmz4). A
@@ -8406,6 +8596,7 @@ struct CheckpointResetTarget<'a, 'f, F: VfsFile> {
     pending: &'a mut Option<PendingCheckpointReset<F>>,
     previous_header: WalHeader,
     native: Option<NativeCheckpointView<F>>,
+    allow_concurrent_appends: bool,
     /// Persisted by [`CheckpointTarget::prepare_wal_reset`] before it arms
     /// the reset, and only there.
     reset_fence: Option<&'f mut (dyn CheckpointResetFence + 'f)>,
@@ -8441,7 +8632,15 @@ impl<F: VfsFile> CheckpointTarget for CheckpointResetTarget<'_, '_, F> {
         Box::pin(async move {
             if header != &self.previous_header { return Err(FrankenError::BusyRecovery); }
             if let Some(native) = &self.native {
-                publish_shared_wal_index_backfill(&native.region, &native.header, frames)?;
+                if self.allow_concurrent_appends {
+                    publish_shared_wal_index_backfill_same_generation(
+                        &native.region,
+                        &native.header,
+                        frames,
+                    )?;
+                } else {
+                    publish_shared_wal_index_backfill(&native.region, &native.header, frames)?;
+                }
             }
             Ok(())
         })

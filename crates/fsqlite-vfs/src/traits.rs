@@ -1600,6 +1600,20 @@ pub trait VfsFile: Send + Sync {
         self.lock_external_maintenance(cx, true)
     }
 
+    /// Acquire a checkpointer-only fence for a `PASSIVE` WAL checkpoint.
+    ///
+    /// Matches SQLite's `SQLITE_CHECKPOINT_PASSIVE`: acquires `WAL_CKPT_LOCK`
+    /// (plus main-file `SHARED`) without `WAL_WRITE_LOCK` or main-file
+    /// `RESERVED`, allowing concurrent writers in other processes to keep
+    /// appending to the WAL while backfill and `fsync` run. Peer checkpointers,
+    /// WAL reset, and recovery all take `WAL_CKPT_LOCK` and remain excluded.
+    /// The conservative default delegates to [`Self::lock_external_wal_checkpoint`].
+    /// Restore every attempt through [`Self::restore_external_maintenance_attempt`],
+    /// including failures.
+    fn lock_external_wal_passive_checkpoint(&mut self, cx: &Cx) -> Result<()> {
+        self.lock_external_wal_checkpoint(cx)
+    }
+
     /// Acquire the exclusive surfaces needed to rebuild a WAL index.
     ///
     /// Establish the checkpoint WRITE/CKPT and main-file appender fence,

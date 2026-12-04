@@ -4760,6 +4760,18 @@ impl<F: VfsFile + 'static> BeginExternalLockState<F> {
             .lock_external_wal_checkpoint(cx)
     }
 
+    async fn acquire_wal_passive_checkpoint(&mut self, cx: &Cx) -> Result<()> {
+        debug_assert!(
+            self.restore_target.is_none(),
+            "passive checkpoint acquisition requires no previously armed external lock"
+        );
+        self.restore_target = Some(PendingExternalUnlockTarget::ExternalMaintenance);
+        self.restore_scope = Some(ProcessRootFinalizationScope::IdentityWide);
+        shared_db_file_write(&self.db_file, cx)
+            .await?
+            .lock_external_wal_passive_checkpoint(cx)
+    }
+
     async fn acquire_wal_recovery(&mut self, cx: &Cx) -> Result<()> {
         if self.restore_target.is_some()
             || self.native_reader.is_some()
@@ -9974,6 +9986,11 @@ struct VisibleCommitProbe {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CommittedStateRefreshMode {
     Normal,
+    /// Refreshing for a `PASSIVE` WAL checkpoint while holding `WAL_CKPT_LOCK`
+    /// without `WAL_WRITE_LOCK` (bd-s6kfi): pins the shared `mx_frame` prefix
+    /// via `begin_passive_checkpoint_snapshot` instead of requiring strict
+    /// equality with `wal.frame_count()`.
+    PassiveCheckpoint,
     /// A hot rollback journal has already restored the durable bytes. Cached
     /// candidate metadata is never authoritative in this mode: bypass the
     /// identity fast path and allow the database extent to shrink exactly.
@@ -11643,11 +11660,23 @@ impl<F: VfsFile> PagerInner<F> {
     /// This is intentionally cheaper than a full committed-state refresh: it
     /// avoids page-1 materialization and freelist reconstruction unless the
     /// visible state actually changed.
+    #[cfg(test)]
     async fn probe_visible_commit_seq(
         &self,
         cx: &Cx,
         wal_backend: &SharedWalBackend,
         native_reader_prepared: bool,
+    ) -> Result<VisibleCommitProbe> {
+        self.probe_visible_commit_seq_with_mode(cx, wal_backend, native_reader_prepared, false)
+            .await
+    }
+
+    async fn probe_visible_commit_seq_with_mode(
+        &self,
+        cx: &Cx,
+        wal_backend: &SharedWalBackend,
+        native_reader_prepared: bool,
+        passive_checkpoint: bool,
     ) -> Result<VisibleCommitProbe> {
         let file_size = shared_db_file_read(&self.db_file, cx)
             .await?
@@ -11671,6 +11700,9 @@ impl<F: VfsFile> PagerInner<F> {
                 Box::pin(async move {
                     let native_binding = if native_reader_prepared && wal.native_reader_required() {
                         Some(wal.native_read_binding().ok_or(FrankenError::BusyRecovery)?)
+                    } else if passive_checkpoint {
+                        let _ = wal.begin_passive_checkpoint_snapshot(cx).await?;
+                        None
                     } else {
                         wal.begin_transaction(cx).await?;
                         None
@@ -11986,7 +12018,14 @@ impl<F: VfsFile> PagerInner<F> {
         native_reader_prepared: bool,
     ) -> Result<CommittedStateRefresh> {
         let image_replaced = self.image_replaced_by_peer();
-        let probe = self.probe_visible_commit_seq(cx, wal_backend, native_reader_prepared).await?;
+        let probe = self
+            .probe_visible_commit_seq_with_mode(
+                cx,
+                wal_backend,
+                native_reader_prepared,
+                mode == CommittedStateRefreshMode::PassiveCheckpoint,
+            )
+            .await?;
         self.disk_header_requests_wal = probe.disk_header_requests_wal;
         // GH#399: a WAL generation change — a peer process's RESTART/TRUNCATE
         // checkpoint, or a stock SQLite close that deleted the WAL — invalidates
@@ -12016,7 +12055,10 @@ impl<F: VfsFile> PagerInner<F> {
         // bd-iay3d: an own commit that jumped `commit_seq` past peer commits
         // left the rest of the committed state behind them; only a full
         // refresh brings it up to date.
-        if mode == CommittedStateRefreshMode::Normal
+        if matches!(
+            mode,
+            CommittedStateRefreshMode::Normal | CommittedStateRefreshMode::PassiveCheckpoint
+        )
             && probe.visible_commit_seq == self.commit_seq
             && probe.file_size == self.committed_db_file_size_bytes
             && !probe.durable_identity_changed
@@ -23084,6 +23126,11 @@ where
     /// database file by this pager's WAL backend (GH#402; `nBackfill`
     /// equivalent). Same read-lock discipline as [`Self::wal_frame_count`]:
     /// this is a plain advisory probe for autocheckpoint scheduling.
+    ///
+    /// For native WAL-index backends, also consults the shared `-shm`
+    /// `nBackfill` watermark for the same WAL generation so peer processes
+    /// observe another process's `PASSIVE` backfill progress without triggering
+    /// redundant autocheckpoint passes on already-backfilled frames (bd-s6kfi).
     pub async fn wal_backfilled_frame_count(&self, cx: &Cx) -> usize {
         if self
             .group_commit_queue
@@ -23091,11 +23138,48 @@ where
         {
             return 0;
         }
-        with_wal_backend_read(&self.wal_backend, cx, |wal, _| {
-            Box::pin(async move { Ok(wal.backfilled_frame_count()) })
-        })
-        .await
-        .unwrap_or(0)
+        let Ok((local_backfilled, native_required, frame_count, current_salts)) =
+            with_wal_backend_read(&self.wal_backend, cx, |wal, _| {
+                Box::pin(async move {
+                    let salts = wal.published_snapshot().map(|s| s.generation.salts);
+                    Ok((
+                        wal.backfilled_frame_count(),
+                        wal.native_reader_required(),
+                        wal.frame_count(),
+                        salts,
+                    ))
+                })
+            })
+            .await
+        else {
+            return 0;
+        };
+        if !native_required || frame_count <= local_backfilled {
+            return local_backfilled;
+        }
+        let Some(salts) = current_salts else {
+            return local_backfilled;
+        };
+        let Ok(source) = self.wal_index_shm_source() else {
+            return local_backfilled;
+        };
+        let Ok(region) = source.map_region(cx, 0, false).await else {
+            return local_backfilled;
+        };
+        let Ok(Some(header)) = fsqlite_wal::wal_index::read_shared_wal_index_header(&region) else {
+            return local_backfilled;
+        };
+        if header.is_unindexed_empty() || header.a_salt != [salts.salt1, salts.salt2] {
+            return local_backfilled;
+        }
+        match fsqlite_wal::wal_index::read_shared_wal_index_backfill_same_generation(
+            &region, &header,
+        ) {
+            Ok(shared_backfilled) => {
+                local_backfilled.max(usize::try_from(shared_backfilled).unwrap_or(usize::MAX))
+            }
+            Err(_) => local_backfilled,
+        }
     }
 
     /// Compute the journal path from the database path.
@@ -39184,11 +39268,40 @@ where
         cx: &Cx,
         mode: traits::CheckpointMode,
     ) -> Result<traits::CheckpointResult> {
+        self.checkpoint_inner(cx, mode, false)
+            .await
+            .map(|result| result.expect("unconditional checkpoint always returns a result"))
+    }
+
+    /// Non-blocking WAL reset/truncate follow-up for two-step autocheckpoint
+    /// (bd-s6kfi): acquires the writer-excluding checkpoint fence with a zero
+    /// busy budget and proceeds ONLY when zero unbackfilled frames remain and
+    /// no peer reader clamps the horizon. Returns `Ok(None)` immediately if a
+    /// peer writer appended new frames or a peer reader pins the WAL, so
+    /// autocheckpoint never copies pages or runs backfill `fsync`s while
+    /// holding `RESERVED` + `WAL_WRITE_LOCK`.
+    #[allow(clippy::await_holding_lock)]
+    pub async fn checkpoint_reset_if_backfilled(
+        &self,
+        cx: &Cx,
+        mode: traits::CheckpointMode,
+    ) -> Result<Option<traits::CheckpointResult>> {
+        self.checkpoint_inner(cx, mode, true).await
+    }
+
+    #[allow(clippy::await_holding_lock, clippy::too_many_lines)]
+    async fn checkpoint_inner(
+        &self,
+        cx: &Cx,
+        mode: traits::CheckpointMode,
+        reset_only_if_backfilled: bool,
+    ) -> Result<Option<traits::CheckpointResult>> {
         let mut operation_cx = pager_busy_wait_cx(cx, &self.inner)?;
-        if mode == traits::CheckpointMode::Passive {
-            // PASSIVE checkpointing must not wait for a writer even when the
-            // connection has a long busy timeout. Keep the shared clock so
-            // nested recovery cannot silently rearm the enclosing operation.
+        if mode == traits::CheckpointMode::Passive || reset_only_if_backfilled {
+            // PASSIVE checkpointing (and non-blocking reset-only follow-up)
+            // must not wait for a writer even when the connection has a long
+            // busy timeout. Keep the shared clock so nested recovery cannot
+            // silently rearm the enclosing operation.
             let budget = operation_cx
                 .busy_wait_budget()
                 .expect("pager admission installs a busy budget")
@@ -39247,6 +39360,7 @@ where
         let maintenance_lease = self.maintenance_gate.enter_exclusive_maintenance()?;
         self.validate_namespace_binding()?;
         let cleanup_cx = cleanup_child_cx(cx);
+        let is_passive = mode == traits::CheckpointMode::Passive;
         let checkpoint_gate_state;
         // Reserve exclusive checkpoint ownership while marking checkpoint active.
         // `begin()` and deferred writer upgrades are blocked while this flag is
@@ -39300,10 +39414,10 @@ where
 
             let wal = wal_backend_handle(&self.wal_backend)?;
 
-            // Exclude appenders while taking a stable WAL view. Unix keeps
-            // idle foreign WAL attachments admitted; the reader horizon and
-            // backfill/reset gates below protect their live snapshots. Full
-            // image replacement retains its stronger maintenance fence.
+            // Stock SQLite parity (bd-s6kfi): PASSIVE acquires only SHARED +
+            // WAL_CKPT_LOCK so concurrent writers in other processes keep
+            // appending during backfill/fsync. FULL/RESTART/TRUNCATE acquire
+            // RESERVED + WAL_WRITE_LOCK + WAL_CKPT_LOCK to exclude appenders.
             let mut external_lock = BeginExternalLockState::new(
                 &self.group_commit_queue,
                 Arc::clone(&inner.db_file),
@@ -39313,17 +39427,32 @@ where
                 backend: Arc::clone(&wal),
                 _maintenance_lease: maintenance_lease,
             });
-            external_lock.acquire_wal_checkpoint(cx).await?;
+            if is_passive {
+                external_lock.acquire_wal_passive_checkpoint(cx).await?;
+            } else {
+                external_lock.acquire_wal_checkpoint(cx).await?;
+            }
 
             // GH #384: a pager that has been idle while a peer committed can
             // still carry its old local commit sequence here. Refresh only
-            // after the maintenance fence excludes new publishers, so the
-            // checkpoint writer stamps page 1 with the exact WAL horizon it
-            // is about to backfill and reset. Refreshing before this fence
-            // would leave a commit-sized race window.
+            // after the checkpoint fence is held, so the checkpoint writer
+            // stamps page 1 with the exact WAL horizon it is about to backfill
+            // (and reset for non-PASSIVE modes).
             let commit_seq_before_refresh = inner.commit_seq;
+            let refresh_mode = if is_passive {
+                CommittedStateRefreshMode::PassiveCheckpoint
+            } else {
+                CommittedStateRefreshMode::Normal
+            };
             let refresh = match inner
-                .refresh_committed_state(cx, &self.cache, &self.wal_backend, self.refresh_publication(), false)
+                .refresh_committed_state_with_mode(
+                    cx,
+                    &self.cache,
+                    &self.wal_backend,
+                    self.refresh_publication(),
+                    refresh_mode,
+                    false,
+                )
                 .await
             {
                 Ok(refresh) => refresh,
@@ -39375,6 +39504,7 @@ where
             published: &'a PublishedPagerState,
             cleanup_cx: Cx,
             external_lock: Option<BeginExternalLockState<F>>,
+            crosses_generation_boundary: bool,
         }
 
         impl<F: VfsFile + 'static> Drop for CheckpointGuard<'_, F> {
@@ -39397,7 +39527,11 @@ where
                 // the WAL-generation boundary in the shared ledger instead of
                 // discarding them (the residual "page N is never used" leak);
                 // in-range entries are still dropped (generation-scoped).
-                preserve_above_extent_at_generation_boundary(&mut inner);
+                // PASSIVE never resets the WAL generation and skips the
+                // writer-exclusive disowned reclaim, so preserve the pool.
+                if self.crosses_generation_boundary {
+                    preserve_above_extent_at_generation_boundary(&mut inner);
+                }
                 self.published.publish_metadata_only(
                     &self.cleanup_cx,
                     PublishedPagerUpdate {
@@ -39416,6 +39550,7 @@ where
             published: self.published.as_ref(),
             cleanup_cx,
             external_lock: Some(external_lock),
+            crosses_generation_boundary: !is_passive,
         };
 
         // Create a checkpoint writer that writes directly to the database file.
@@ -39430,41 +39565,12 @@ where
         let effective_mode = mode;
 
         // bd-ioq6x / GH#346: reconcile the abandonment pool into the freelist
-        // BEFORE the checkpoint truncates/resets the WAL. The CheckpointGuard's
-        // drop clears `abandoned_eof_reservations` unconditionally, orphaning
-        // any still-unreconciled entry that a later grow brings within
-        // `[2..=db_size]` ("page N is never used"). Mirror the commit-time fold
-        // (~L22632): under this checkpoint's exclusive maintenance fence
-        // (active_transactions == 0) and the WAL backend WRITE lock (stable
-        // appended tail), an entry `<= db_size` that carries NO committed WAL
-        // frame is a provable hole and is promoted into `inner.freelist` — a
-        // confirmed-free assertion that outlives the WAL-generation boundary
-        // (unlike the pool's frame-scoped membership, which is why the guard
-        // must clear the remainder). The next commit's
-        // serialize_freelist_to_write_set publishes it durably. An entry WITH a
-        // frame is a committed peer's live page (two-growers loser's stale
-        // number) and is left for the guard to drop; above-db_size entries are
-        // reissuable via next_page and are also left for the guard. Lock order
-        // is inner -> WAL, matching the commit-fold, and the WAL guard is
-        // released before the checkpoint re-acquires it. This never touches the
-        // durable page-1 directly (unlike the reverted zeroed-page content-fold
-        // fe99bf9b9) — it rides the existing pool + commit-fold machinery only.
-        // bd-ioq6x Face-2: adopt the in-range pages disowned by dropped
-        // connections and reconcile the provable frameless holes into the
-        // freelist through the shared reclaim path (identical
-        // no-committed-frame guard) BEFORE this checkpoint reconciles the pool.
-        // Under the exclusive maintenance fence (active_transactions == 0) and
-        // the WAL backend WRITE lock, an entry `<= db_size` with NO committed
-        // frame is a provable hole promoted into `inner.freelist`; the next
-        // commit's serialize_freelist_to_write_set publishes it durably. The
-        // CheckpointGuard::drop -> preserve_above_extent_at_generation_boundary
-        // then keeps any above-extent remainder in the shared ledger across the
-        // WAL-generation boundary (rather than discarding it, the residual
-        // Face-2 leak). The helper acquires PagerInner only before and after WAL
-        // I/O, never across an await. This never touches durable page-1 directly
-        // (unlike the reverted zeroed-page content-fold fe99bf9b9) — it rides
-        // the existing pool + commit-fold machinery only.
-        let _ = self.reclaim_disowned_in_range(&wal, cx, true).await?;
+        // BEFORE the checkpoint truncates/resets the WAL. Requires the WAL
+        // writer fence (`WAL_WRITE_LOCK`, stable appended tail), so skip on
+        // PASSIVE checkpoints which intentionally leave writers unblocked.
+        if !is_passive {
+            let _ = self.reclaim_disowned_in_range(&wal, cx, true).await?;
+        }
 
         // GH#399: the in-process maintenance lease proves no transaction of
         // THIS process pins the WAL, but readers in other processes publish
@@ -39476,7 +39582,27 @@ where
         // gated again inside the executor, under the exclusive reader-slot
         // fence, because a peer may register after this sample.
         let mut wal = async_rwlock_write(&wal, cx, "WAL backend").await?;
-        let total_frames = u32::try_from(wal.frame_count()).unwrap_or(u32::MAX);
+        let total_frames = if is_passive {
+            wal.passive_checkpoint_total_frames()
+                .unwrap_or_else(|| u32::try_from(wal.frame_count()).unwrap_or(u32::MAX))
+        } else {
+            u32::try_from(wal.frame_count()).unwrap_or(u32::MAX)
+        };
+        if reset_only_if_backfilled {
+            let already_backfilled = wal.pinned_backfilled_frame_count();
+            if already_backfilled < usize::try_from(total_frames).unwrap_or(usize::MAX) {
+                drop(wal);
+                guard.crosses_generation_boundary = false;
+                guard
+                    .external_lock
+                    .as_mut()
+                    .expect("checkpoint guard must own its external maintenance attempt")
+                    .restore()
+                    .await?;
+                drop(guard);
+                return Ok(None);
+            }
+        }
         let (oldest_reader_frame, backfill_gate_held) = {
             let mut db_file = shared_db_file_write(&db_file, cx).await?;
             let backfill_gate_held = db_file.wal_checkpoint_backfill_gate_acquire(cx)?;
@@ -39487,6 +39613,18 @@ where
             };
             ((horizon < total_frames).then_some(horizon), backfill_gate_held)
         };
+        if reset_only_if_backfilled && (!backfill_gate_held || oldest_reader_frame.is_some()) {
+            drop(wal);
+            guard.crosses_generation_boundary = false;
+            guard
+                .external_lock
+                .as_mut()
+                .expect("checkpoint guard must own its external maintenance attempt")
+                .restore()
+                .await?;
+            drop(guard);
+            return Ok(None);
+        }
         tracing::debug!(
             target: "fsqlite::wal::checkpoint_coordination",
             trace_id = cx.trace_id(),
@@ -39593,7 +39731,7 @@ where
             .restore()
             .await?;
         drop(guard);
-        Ok(result)
+        Ok(Some(result))
     }
 }
 

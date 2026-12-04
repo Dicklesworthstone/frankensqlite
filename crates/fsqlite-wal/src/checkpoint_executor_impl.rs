@@ -237,7 +237,7 @@ struct CheckpointPageExpectation {
 /// # Errors
 ///
 /// Propagates any I/O error from `WalFile`, `CheckpointTarget`, or VFS.
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 pub async fn execute_checkpoint<F: VfsFile>(
     cx: &Cx,
     wal: &mut WalFile<F>,
@@ -245,12 +245,28 @@ pub async fn execute_checkpoint<F: VfsFile>(
     state: CheckpointState,
     target: &mut impl CheckpointTarget,
 ) -> Result<CheckpointExecutionResult> {
+    execute_checkpoint_with_options(cx, wal, mode, state, target, false).await
+}
+
+#[allow(clippy::too_many_lines)]
+pub(super) async fn execute_checkpoint_with_options<F: VfsFile>(
+    cx: &Cx,
+    wal: &mut WalFile<F>,
+    mode: CheckpointMode,
+    state: CheckpointState,
+    target: &mut impl CheckpointTarget,
+    suppress_completion: bool,
+) -> Result<CheckpointExecutionResult> {
     let checkpoint_start = fsqlite_types::sync_primitives::Instant::now();
 
     // Validate the caller's window before copying, publishing, or resetting.
     validation::validate_checkpoint_state(wal, state)?;
 
-    let plan = plan_checkpoint(mode, state);
+    let mut plan = plan_checkpoint(mode, state);
+    if suppress_completion {
+        plan.progress = crate::checkpoint::CheckpointProgress::Partial;
+        plan.post_action = CheckpointPostAction::None;
+    }
     let normalized = state.normalized();
 
     // A no-copy pass can still publish a backfill receipt or replace the WAL.

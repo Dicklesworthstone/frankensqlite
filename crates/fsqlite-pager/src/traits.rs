@@ -522,6 +522,35 @@ pub trait WalBackend: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Pin a coherent WAL snapshot for a `PASSIVE` checkpoint without holding
+    /// `WAL_WRITE_LOCK` (bd-s6kfi).
+    ///
+    /// Unlike [`Self::begin_transaction`], concurrent writers may advance the
+    /// WAL past the validated shared header `mx_frame`. Returns the pinned
+    /// `mx_frame` horizon so the pager can clamp reader-horizon probing and
+    /// page-1 change-counter stamping to the exact prefix this pass copies.
+    fn begin_passive_checkpoint_snapshot<'a>(&'a mut self, cx: &'a Cx) -> WalFuture<'a, u32> {
+        Box::pin(async move {
+            self.begin_transaction(cx).await?;
+            Ok(u32::try_from(self.frame_count()).unwrap_or(u32::MAX))
+        })
+    }
+
+    /// The `mx_frame` horizon pinned by the most recent
+    /// [`Self::begin_passive_checkpoint_snapshot`], if any.
+    #[must_use]
+    fn passive_checkpoint_total_frames(&self) -> Option<u32> {
+        None
+    }
+
+    /// Number of WAL frames already backfilled at the moment the current
+    /// snapshot was pinned (`nBackfill` from `-shm` for native backends, or
+    /// the local generation watermark otherwise).
+    #[must_use]
+    fn pinned_backfilled_frame_count(&self) -> usize {
+        self.backfilled_frame_count()
+    }
+
     /// Capture the currently published WAL visibility summary for this handle.
     ///
     /// Backends that do not maintain a commit-published visibility plane may

@@ -37,17 +37,67 @@ pub async fn execute_checkpoint<F: VfsFile>(
     state: CheckpointState,
     target: &mut impl CheckpointTarget,
 ) -> Result<CheckpointExecutionResult> {
-    if admission::validate_source(cx, wal, mode, state).await? {
-        // There is no physical generation to publish or reset. In particular,
-        // TRUNCATE on an already zero-byte WAL must not create a new header.
-        let mut plan = plan_checkpoint(mode, state);
-        plan.post_action = CheckpointPostAction::None;
-        return Ok(CheckpointExecutionResult {
-            plan,
-            frames_backfilled: 0,
-            db_size_pages: None,
-            wal_was_reset: false,
-        });
+    match admission::validate_source(cx, wal, mode, state, false).await? {
+        admission::AdmissionOutcome::EmptyHeaderless => {
+            // There is no physical generation to publish or reset. In particular,
+            // TRUNCATE on an already zero-byte WAL must not create a new header.
+            let mut plan = plan_checkpoint(mode, state);
+            plan.post_action = CheckpointPostAction::None;
+            Ok(CheckpointExecutionResult {
+                plan,
+                frames_backfilled: 0,
+                db_size_pages: None,
+                wal_was_reset: false,
+            })
+        }
+        admission::AdmissionOutcome::Proceed { .. } => {
+            implementation::execute_checkpoint_with_options(cx, wal, mode, state, target, false)
+                .await
+        }
     }
-    implementation::execute_checkpoint(cx, wal, mode, state, target).await
+}
+
+/// Execute a `PASSIVE` WAL checkpoint while concurrent writers may append.
+///
+/// Runs under `WAL_CKPT_LOCK` without `WAL_WRITE_LOCK` (`bd-s6kfi`). Validates
+/// the WAL header, length, terminal frame, and planned commit boundaries
+/// identically to [`execute_checkpoint`]. If a same-generation committed
+/// suffix already exists beyond `wal.frame_count()`, backfills the validated
+/// prefix, skips database truncation, and marks the plan partial instead of
+/// aborting with `CheckpointFailed`.
+///
+/// # Errors
+/// Returns source corruption, stale-plan, cancellation, or I/O errors when
+/// header, length, terminal frame, frontier, or target verification fails.
+pub async fn execute_passive_checkpoint_concurrent<F: VfsFile>(
+    cx: &Cx,
+    wal: &mut WalFile<F>,
+    state: CheckpointState,
+    target: &mut impl CheckpointTarget,
+) -> Result<CheckpointExecutionResult> {
+    match admission::validate_source(cx, wal, CheckpointMode::Passive, state, true).await? {
+        admission::AdmissionOutcome::EmptyHeaderless => {
+            let mut plan = plan_checkpoint(CheckpointMode::Passive, state);
+            plan.post_action = CheckpointPostAction::None;
+            Ok(CheckpointExecutionResult {
+                plan,
+                frames_backfilled: 0,
+                db_size_pages: None,
+                wal_was_reset: false,
+            })
+        }
+        admission::AdmissionOutcome::Proceed {
+            newer_committed_suffix,
+        } => {
+            implementation::execute_checkpoint_with_options(
+                cx,
+                wal,
+                CheckpointMode::Passive,
+                state,
+                target,
+                newer_committed_suffix,
+            )
+            .await
+        }
+    }
 }

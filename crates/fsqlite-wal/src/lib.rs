@@ -60,7 +60,10 @@ pub use checkpoint::{
     CheckpointMode, CheckpointPlan, CheckpointPostAction, CheckpointProgress, CheckpointState,
     plan_checkpoint,
 };
-pub use checkpoint_executor::{CheckpointExecutionResult, CheckpointTarget, execute_checkpoint};
+pub use checkpoint_executor::{
+    CheckpointExecutionResult, CheckpointTarget, execute_checkpoint,
+    execute_passive_checkpoint_concurrent,
+};
 pub use checksum::{
     BTREE_PAGE_TYPE_FLAGS, CRASH_MODEL_SECTOR_SIZES, ChecksumFailureKind, CrashModelContract,
     HashTier, IntegrityCheckIssue, IntegrityCheckLevel, IntegrityCheckReport,

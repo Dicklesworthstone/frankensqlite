@@ -505,6 +505,16 @@ impl<F: VfsFile> VfsFile for TracingFile<F> {
         )
     }
 
+    fn lock_external_wal_passive_checkpoint(&mut self, cx: &Cx) -> Result<()> {
+        GLOBAL_VFS_METRICS.lock_ops.fetch_add(1, Ordering::Relaxed);
+        vfs_trace_lock!(
+            "lock_external_wal_passive_checkpoint",
+            &*self.path,
+            LockLevel::Shared,
+            self.inner.lock_external_wal_passive_checkpoint(cx)
+        )
+    }
+
     fn lock_external_wal_recovery(&mut self, cx: &Cx) -> Result<()> {
         GLOBAL_VFS_METRICS.lock_ops.fetch_add(1, Ordering::Relaxed);
         vfs_trace_lock!(

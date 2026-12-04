@@ -417,24 +417,63 @@ pub fn read_shared_wal_index_backfill(
     region: &ShmRegion,
     expected_header: &WalIndexHdr,
 ) -> Result<u32> {
-    read_shared_wal_index_backfill_state(region, expected_header).map(|(backfill, _)| backfill)
+    read_shared_wal_index_backfill_state(region, expected_header, false)
+        .map(|(backfill, _)| backfill)
+}
+
+/// Read the durable backfill watermark while concurrent writers may advance
+/// `mx_frame` within the same WAL generation (`SQLITE_CHECKPOINT_PASSIVE`).
+///
+/// The caller retains `WAL_CKPT_LOCK`, so no other checkpointer or WAL reset
+/// can mutate `nBackfill` or rotate salts. Any generation change, torn header,
+/// backward `mx_frame`, or impossible attempted/completed interval still fails
+/// closed with [`FrankenError::BusyRecovery`].
+pub fn read_shared_wal_index_backfill_same_generation(
+    region: &ShmRegion,
+    expected_header: &WalIndexHdr,
+) -> Result<u32> {
+    read_shared_wal_index_backfill_state(region, expected_header, true)
+        .map(|(backfill, _)| backfill)
+}
+
+fn wal_index_header_same_generation(expected: &WalIndexHdr, live: &WalIndexHdr) -> bool {
+    if expected == live {
+        return true;
+    }
+    !expected.is_unindexed_empty()
+        && !live.is_unindexed_empty()
+        && expected.page_size().ok() == live.page_size().ok()
+        && expected.big_end_cksum == live.big_end_cksum
+        && expected.a_salt == live.a_salt
+        && live.mx_frame >= expected.mx_frame
 }
 
 fn read_shared_wal_index_backfill_state(
     region: &ShmRegion,
     expected_header: &WalIndexHdr,
+    allow_concurrent_appends: bool,
 ) -> Result<(u32, u32)> {
     validate_shared_segment(region)?;
     expected_header.validate()?;
-    if read_shared_wal_index_header(region)? != Some(*expected_header) {
+    let header_matches = |live: &WalIndexHdr| {
+        if allow_concurrent_appends {
+            wal_index_header_same_generation(expected_header, live)
+        } else {
+            live == expected_header
+        }
+    };
+    let live_before = read_shared_wal_index_header(region)?.ok_or(FrankenError::BusyRecovery)?;
+    if !header_matches(&live_before) {
         return Err(FrankenError::BusyRecovery);
     }
     let backfill = region.atomic_load_u32_ne(96, Ordering::Acquire)?;
     let attempted = region.atomic_load_u32_ne(128, Ordering::Acquire)?;
     fence(Ordering::SeqCst);
-    if read_shared_wal_index_header(region)? != Some(*expected_header)
+    let live_after = read_shared_wal_index_header(region)?.ok_or(FrankenError::BusyRecovery)?;
+    if !header_matches(&live_after)
+        || live_after.mx_frame < live_before.mx_frame
         || backfill > attempted
-        || attempted > expected_header.mx_frame
+        || attempted > live_after.mx_frame
     {
         return Err(FrankenError::BusyRecovery);
     }
@@ -452,7 +491,48 @@ pub fn publish_shared_wal_index_backfill(
     expected_header: &WalIndexHdr,
     cumulative: u32,
 ) -> Result<()> {
-    let (backfill, attempted) = read_shared_wal_index_backfill_state(region, expected_header)?;
+    publish_shared_wal_index_backfill_inner(region, expected_header, cumulative, false)
+}
+
+/// Publish cumulative backfill for a `PASSIVE` checkpoint where the caller
+/// retains `WAL_CKPT_LOCK` (not `WAL_WRITE_LOCK`) and concurrent writers may
+/// have appended additional frames to the same WAL generation.
+///
+/// The published watermark is still bounded by `expected_header.mx_frame` (the
+/// exact snapshot this checkpoint validated and synced), and any generation
+/// change or invalid watermark interval fails closed with `BusyRecovery`.
+pub fn publish_shared_wal_index_backfill_same_generation(
+    region: &ShmRegion,
+    expected_header: &WalIndexHdr,
+    cumulative: u32,
+) -> Result<()> {
+    publish_shared_wal_index_backfill_inner(region, expected_header, cumulative, true)
+}
+
+fn publish_shared_wal_index_backfill_inner(
+    region: &ShmRegion,
+    expected_header: &WalIndexHdr,
+    cumulative: u32,
+    allow_concurrent_appends: bool,
+) -> Result<()> {
+    if allow_concurrent_appends && expected_header.mx_frame == 0 && cumulative == 0 {
+        validate_shared_segment(region)?;
+        expected_header.validate()?;
+        let live = read_shared_wal_index_header(region)?.ok_or(FrankenError::BusyRecovery)?;
+        let backfill = region.atomic_load_u32_ne(96, Ordering::Acquire)?;
+        let attempted = region.atomic_load_u32_ne(128, Ordering::Acquire)?;
+        fence(Ordering::SeqCst);
+        let live_after = read_shared_wal_index_header(region)?.ok_or(FrankenError::BusyRecovery)?;
+        if live_after.mx_frame < live.mx_frame
+            || backfill > attempted
+            || attempted > live_after.mx_frame
+        {
+            return Err(FrankenError::BusyRecovery);
+        }
+        return Ok(());
+    }
+    let (backfill, attempted) =
+        read_shared_wal_index_backfill_state(region, expected_header, allow_concurrent_appends)?;
     if cumulative < backfill || cumulative > expected_header.mx_frame {
         return Err(FrankenError::BusyRecovery);
     }
@@ -1934,6 +2014,77 @@ mod tests {
                 maximum
             );
         }
+    }
+
+    #[test]
+    fn test_shared_backfill_same_generation_admits_concurrent_appends_and_rejects_resets() {
+        let region = ShmRegion::new(WAL_SHM_SEGMENT_BYTES);
+        let mut expected = shared_header_fixture(4096, 0);
+        expected.mx_frame = 20;
+        expected.i_change = 4;
+        expected.update_checksum().unwrap();
+        publish_shared_wal_index_header(&region, &expected).unwrap();
+        region
+            .atomic_store_u32_ne(96, 5, Ordering::Release)
+            .unwrap();
+        region
+            .atomic_store_u32_ne(128, 8, Ordering::Release)
+            .unwrap();
+
+        // A concurrent writer appends frames in the same WAL generation while
+        // the PASSIVE checkpointer is syncing its validated prefix [5..20].
+        let mut live = expected;
+        live.mx_frame = 35;
+        live.i_change = 9;
+        live.a_frame_cksum = [0x1111_2222, 0x3333_4444];
+        live.update_checksum().unwrap();
+        publish_shared_wal_index_header(&region, &live).unwrap();
+
+        // Strict backfill still rejects the moved header; same-generation
+        // passive backfill reads and publishes up to expected.mx_frame (20).
+        assert!(read_shared_wal_index_backfill(&region, &expected).is_err());
+        assert_eq!(
+            read_shared_wal_index_backfill_same_generation(&region, &expected).unwrap(),
+            5
+        );
+        publish_shared_wal_index_backfill_same_generation(&region, &expected, 20).unwrap();
+        assert_eq!(
+            read_shared_wal_index_backfill_same_generation(&region, &expected).unwrap(),
+            20
+        );
+        assert_eq!(read_shared_wal_index_backfill(&region, &live).unwrap(), 20);
+        assert_eq!(
+            read_shared_wal_index_header(&region).unwrap(),
+            Some(live),
+            "passive backfill publication must never clobber the writer's newer header"
+        );
+
+        // Cannot publish past expected.mx_frame even though live.mx_frame is 35.
+        assert!(publish_shared_wal_index_backfill_same_generation(&region, &expected, 21).is_err());
+
+        // A WAL generation change (different salts) must still fail closed.
+        let mut rotated = live;
+        rotated.a_salt[0] = rotated.a_salt[0].wrapping_add(1);
+        rotated.update_checksum().unwrap();
+        publish_shared_wal_index_header(&region, &rotated).unwrap();
+        assert!(read_shared_wal_index_backfill_same_generation(&region, &expected).is_err());
+        assert!(publish_shared_wal_index_backfill_same_generation(&region, &expected, 20).is_err());
+
+        // An empty passive checkpoint (mx_frame == 0, cumulative == 0) tolerates
+        // a concurrent writer initializing a fresh generation without touching
+        // the watermarks.
+        let mut empty = shared_header_fixture(0, 0);
+        empty.mx_frame = 0;
+        empty.n_page = 0;
+        empty.a_frame_cksum = [0, 0];
+        empty.a_salt = [0, 0];
+        empty.update_checksum().unwrap();
+        assert!(empty.is_unindexed_empty());
+        publish_shared_wal_index_backfill_same_generation(&region, &empty, 0).unwrap();
+        assert_eq!(
+            region.atomic_load_u32_ne(96, Ordering::Acquire).unwrap(),
+            20
+        );
     }
 
     fn shared_checkpoint_reset_fixture() -> (ShmRegion, WalIndexHdr, WalIndexHdr) {

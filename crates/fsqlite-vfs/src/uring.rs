@@ -1853,6 +1853,10 @@ impl VfsFile for IoUringFile {
         self.inner.lock_external_wal_checkpoint(cx)
     }
 
+    fn lock_external_wal_passive_checkpoint(&mut self, cx: &Cx) -> Result<()> {
+        self.inner.lock_external_wal_passive_checkpoint(cx)
+    }
+
     fn lock_external_wal_recovery(&mut self, cx: &Cx) -> Result<()> {
         self.inner.lock_external_wal_recovery(cx)
     }

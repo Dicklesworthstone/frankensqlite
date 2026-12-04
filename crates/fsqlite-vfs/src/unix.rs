@@ -3462,6 +3462,28 @@ impl UnixFile {
         main_level: LockLevel,
         recovery_mode: bool,
     ) -> Result<()> {
+        let wal_slots: &[u32] = if wal_mode {
+            &[WAL_WRITE_LOCK, WAL_CKPT_LOCK]
+        } else {
+            &[]
+        };
+        self.acquire_external_maintenance_fence_with_slots(
+            cx,
+            wal_mode,
+            main_level,
+            wal_slots,
+            recovery_mode,
+        )
+    }
+
+    fn acquire_external_maintenance_fence_with_slots(
+        &mut self,
+        cx: &Cx,
+        wal_mode: bool,
+        main_level: LockLevel,
+        wal_slots: &[u32],
+        recovery_mode: bool,
+    ) -> Result<()> {
         checkpoint_or_abort(cx)?;
         if self.external_append_attempt.is_some() {
             return Err(FrankenError::internal(
@@ -3503,7 +3525,7 @@ impl UnixFile {
         self.lock(cx, main_level)?;
         checkpoint_or_abort(cx)?;
         if wal_mode {
-            for slot in [WAL_WRITE_LOCK, WAL_CKPT_LOCK] {
+            for &slot in wal_slots {
                 if self.acquire_external_wal_slot(cx, slot)?
                     && let Some(attempt) = self.external_maintenance_attempt.as_mut()
                 {
@@ -5706,6 +5728,24 @@ impl VfsFile for UnixFile {
         // allowing foreign idle WAL-lifetime SHARED claims. The caller must
         // still acquire the backfill/reset reader gates before page writes.
         self.acquire_external_maintenance_fence(cx, true, LockLevel::Reserved, false)
+    }
+
+    fn lock_external_wal_passive_checkpoint(&mut self, cx: &Cx) -> Result<()> {
+        if self.takes_no_locks() {
+            return Err(FrankenError::ReadOnly);
+        }
+        // Stock SQLite parity (`SQLITE_CHECKPOINT_PASSIVE`, bd-s6kfi): hold
+        // only main-file SHARED and WAL_CKPT_LOCK — never RESERVED or
+        // WAL_WRITE_LOCK — so concurrent writers continue appending to the WAL
+        // while backfill and fsync run. Peer checkpointers, WAL reset, and
+        // recovery still take WAL_CKPT_LOCK and remain mutually excluded.
+        self.acquire_external_maintenance_fence_with_slots(
+            cx,
+            true,
+            LockLevel::Shared,
+            &[WAL_CKPT_LOCK],
+            false,
+        )
     }
 
     fn lock_external_wal_recovery(&mut self, cx: &Cx) -> Result<()> {
@@ -8655,6 +8695,65 @@ mod tests {
         assert!(child.wait().unwrap().success());
         appender.close(&cx).unwrap();
         checkpointer.close(&cx).unwrap();
+    }
+
+    #[test]
+    fn test_passive_checkpoint_fence_allows_concurrent_wal_append_and_excludes_checkpointers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("passive-ckpt-fence.db");
+        let vfs = UnixVfs::new();
+        let cx = Cx::new();
+
+        let (mut ckpt, _) = vfs.open(&cx, Some(&path), open_flags_create()).unwrap();
+        let (mut writer, _) = vfs.open(&cx, Some(&path), open_flags_create()).unwrap();
+        let (mut peer_ckpt, _) = vfs.open(&cx, Some(&path), open_flags_create()).unwrap();
+
+        // Map SHM once so the -shm file exists before locking.
+        let _ = ckpt.shm_map(&cx, 0, SHM_SEGMENT_SIZE, true).unwrap();
+
+        let mut traced_ckpt =
+            crate::metrics::TracingFile::new(ckpt, path.to_string_lossy().into_owned());
+        traced_ckpt
+            .lock_external_wal_passive_checkpoint(&cx)
+            .expect("passive checkpoint acquires SHARED + WAL_CKPT_LOCK");
+
+        // Concurrent WAL appender (RESERVED + WAL_WRITE_LOCK) must succeed
+        // immediately while PASSIVE checkpoint holds WAL_CKPT_LOCK.
+        writer
+            .lock_external_wal_append(&cx)
+            .expect("concurrent writer must not block on PASSIVE checkpoint");
+        writer.restore_external_wal_append_attempt(&cx).unwrap();
+
+        // Peer checkpointers and recovery all require WAL_CKPT_LOCK and must
+        // fail closed with Busy.
+        assert!(matches!(
+            peer_ckpt.lock_external_wal_passive_checkpoint(&cx),
+            Err(FrankenError::Busy)
+        ));
+        peer_ckpt.restore_external_maintenance_attempt(&cx).unwrap();
+        assert!(matches!(
+            peer_ckpt.lock_external_wal_checkpoint(&cx),
+            Err(FrankenError::Busy)
+        ));
+        peer_ckpt.restore_external_maintenance_attempt(&cx).unwrap();
+        assert!(matches!(
+            peer_ckpt.lock_external_wal_recovery(&cx),
+            Err(FrankenError::Busy)
+        ));
+        peer_ckpt.restore_external_maintenance_attempt(&cx).unwrap();
+
+        // Restoring the passive checkpoint releases WAL_CKPT_LOCK cleanly.
+        traced_ckpt
+            .restore_external_maintenance_attempt(&cx)
+            .unwrap();
+        peer_ckpt
+            .lock_external_wal_checkpoint(&cx)
+            .expect("peer checkpoint succeeds once passive checkpoint restores");
+        peer_ckpt.restore_external_maintenance_attempt(&cx).unwrap();
+
+        peer_ckpt.close(&cx).unwrap();
+        writer.close(&cx).unwrap();
+        traced_ckpt.close(&cx).unwrap();
     }
 
     fn check_wal_fence_waiter_order(operation: &str, test_name: &str, cancel_after_wait: bool) {

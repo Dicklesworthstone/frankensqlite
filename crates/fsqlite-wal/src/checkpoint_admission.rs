@@ -30,15 +30,33 @@ fn corrupt(detail: impl Into<String>) -> FrankenError {
     }
 }
 
-/// `true` means an accepted, still physically empty headerless WAL. No target
-/// callbacks are allowed in that case. This never refreshes or mutates the
-/// supplied handle: its backfill receipt belongs to the original snapshot.
+/// Result of read-only physical WAL source admission before checkpointing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AdmissionOutcome {
+    /// Accepted, still physically empty headerless WAL; no target callbacks allowed.
+    EmptyHeaderless,
+    /// Validated physical snapshot ready for execution. `newer_committed_suffix`
+    /// is only ever `true` when `allow_concurrent_appends` is enabled
+    /// (`execute_passive_checkpoint_concurrent`, bd-s6kfi).
+    Proceed { newer_committed_suffix: bool },
+}
+
+/// Validate the physical WAL snapshot before checkpoint execution.
+///
+/// This never refreshes or mutates the supplied handle: its backfill receipt
+/// belongs to the original snapshot. When `allow_concurrent_appends` is `true`
+/// (`CheckpointMode::Passive` under `WAL_CKPT_LOCK` without `WAL_WRITE_LOCK`),
+/// a same-generation committed suffix beyond `wal.frame_count()` is reported as
+/// `newer_committed_suffix = true` rather than rejected, while header/salt
+/// changes, truncations, corrupt frames, and non-commit frontiers still fail
+/// closed identically.
 pub(super) async fn validate_source<F: VfsFile>(
     cx: &Cx,
     wal: &WalFile<F>,
     mode: CheckpointMode,
     state: CheckpointState,
-) -> Result<bool> {
+    allow_concurrent_appends: bool,
+) -> Result<AdmissionOutcome> {
     let count = wal.frame_count();
     let total = u32::try_from(count)
         .map_err(|_| stale("WAL frame count exceeds the checkpoint counter domain"))?;
@@ -58,7 +76,7 @@ pub(super) async fn validate_source<F: VfsFile>(
     let file_size = wal.file().file_size(cx)?;
     if wal.is_headerless() {
         if count == 0 && file_size == 0 {
-            return Ok(true);
+            return Ok(AdmissionOutcome::EmptyHeaderless);
         }
         // A short nonempty file is not an empty WAL, and a newly installed
         // header is not this handle's accepted generation. The owner must
@@ -90,6 +108,7 @@ pub(super) async fn validate_source<F: VfsFile>(
         .map_err(|_| FrankenError::DatabaseFull)?;
     let end = count.checked_add(extra).ok_or(FrankenError::DatabaseFull)?;
     let mut previous = wal.running_checksum();
+    let mut newer_committed_suffix = false;
     for index in count..end {
         cx.checkpoint().map_err(|_| FrankenError::Interrupt)?;
         let read = wal
@@ -97,6 +116,10 @@ pub(super) async fn validate_source<F: VfsFile>(
             .read(cx, &mut frame, wal.frame_offset(index))
             .await?;
         if read != frame_size {
+            if allow_concurrent_appends {
+                // A concurrent writer may still be extending the file.
+                break;
+            }
             return Err(corrupt("WAL changed during checkpoint suffix validation"));
         }
         let header = WalFrameHeader::from_bytes(&frame[..WAL_FRAME_HEADER_SIZE])?;
@@ -113,6 +136,10 @@ pub(super) async fn validate_source<F: VfsFile>(
             break;
         }
         if header.is_commit() {
+            if allow_concurrent_appends {
+                newer_committed_suffix = true;
+                break;
+            }
             return Err(stale(format!(
                 "checkpoint WAL has a newer committed frame at {}; refresh and replan",
                 index + 1
@@ -123,7 +150,9 @@ pub(super) async fn validate_source<F: VfsFile>(
     // A partial frame, invalid chain, or valid noncommitting suffix is not a
     // newer committed snapshot. Recovery likewise stops at the last commit.
     // The caller's append gate is still required, including while resetting.
-    Ok(false)
+    Ok(AdmissionOutcome::Proceed {
+        newer_committed_suffix,
+    })
 }
 
 async fn validate_header<F: VfsFile>(cx: &Cx, wal: &WalFile<F>) -> Result<SqliteWalChecksum> {
