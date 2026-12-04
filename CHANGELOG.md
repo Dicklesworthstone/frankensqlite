@@ -23,7 +23,7 @@ Scope window: [v0.3.7](https://github.com/Dicklesworthstone/frankensqlite/releas
 
 | Version | Kind | Date | Summary |
 |---------|------|------|---------|
-| [v0.6.0](https://github.com/Dicklesworthstone/frankensqlite/releases/tag/v0.6.0) | Release | 2026-12-02 | Uniform release of all 26 public crates and signed `fsqlite` CLI binaries on asupersync 0.7.0. Correctness first: a serializability (write-skew) hole in `BEGIN CONCURRENT` present in v0.5.1 is fixed (bd-v9e8q), along with wrong-data fixes (mixed `?NNN`/`?`/named INSERT parameters, UPDATE/DELETE skipping rows, aggregate misuse in DML writing NULL), lost-row and spurious-corruption fixes beside stock writers, orphaned pages under churn, and header-less WAL VACUUM. Disjoint writers growing one file no longer retry; failed COMMIT ends a transaction as stock's does. Performance work on reads, joins, triggers and the commit path (instructions vs stock 3.54.1 live); concurrent writers still lose to a correctly configured stock in every 2/4/8-writer default cell |
+| [v0.6.0](https://github.com/Dicklesworthstone/frankensqlite/releases/tag/v0.6.0) | Release | 2026-12-04 | Uniform release of all 26 public crates and signed `fsqlite` CLI binaries (Linux, Windows; macOS added later) on asupersync 0.7.0. Correctness first: a serializability (write-skew) hole in `BEGIN CONCURRENT` present in v0.5.1 is fixed (bd-v9e8q), along with wrong-data fixes (mixed `?NNN`/`?`/named INSERT parameters, UPDATE/DELETE skipping rows, aggregate misuse in DML writing NULL), lost-row and spurious-corruption fixes beside stock writers, orphaned pages under churn, and header-less WAL VACUUM. Disjoint writers growing one file no longer retry; failed COMMIT ends a transaction as stock's does. Performance work on reads, joins, triggers and the commit path (instructions vs stock 3.54.1 live); concurrent writers still lose to a correctly configured stock in every 2/4/8-writer default cell |
 | [v0.5.1](https://github.com/Dicklesworthstone/frankensqlite/releases/tag/v0.5.1) | Release | 2026-11-21 | Uniform release of all 26 public crates and signed `fsqlite` CLI binaries on asupersync 0.6.2 (first GitHub binary release of the 0.5 line since v0.4.13): compatibility page-level encryption with `PRAGMA key`/`PRAGMA rekey` and O(1) KEK re-wrap, automatic live WAL-FEC self-healing recovery on `Connection::open`, live `PRAGMA threads` auxiliary parallel scan admission, `PRAGMA secure_delete` (`ON`/`FAST`) storage scrubbing, `immutable=1` passive read-only opens and unwritable `-shm` read-only parity (GH#535), WAL commit certificate v5 (XXH3-128) and zero-filled / false-EOF certificate suffix recovery (GH#537), killed-writer `-shm` OFD lock release and unpublished WAL tail recovery (GH#534), WAL `pwrite` hang prevention, performance wins (`BtCursor` 8-leaf seek cache, in-place grouped aggregates, C API `block_on`, single-cursor column reads), SQL/datetime/FTS5/CTE/trigger parity fixes, and dependency refresh (`nix` 0.32, zero `tokio` in `Cargo.lock`) |
 | [0.5.0](https://crates.io/crates/fsqlite/0.5.0) | crates.io only | 2026-11-12 | Uniform crates.io release of all 26 public crates on asupersync 0.6 (**breaking**: `Cx` appears in public APIs, table rows are stored in stock's layout without VIRTUAL generated columns, `FrankenError::PrimaryKeyViolation` carries the conflict's columns, and `FrankenError` has a new `RowidViolation` variant). Known issues: bd-r5mmz (a `WITH ... INSERT ... ON CONFLICT DO UPDATE SET` that reads its CTE, with triggers, can return wrong rows), bd-xz5f4 (a seek on a `REAL` index column can return wrong rows past 2^53), bd-aoukl (secondary indexes of a `WITHOUT ROWID` table with a `DESC` primary-key term fail stock's `integrity_check`) and bd-1ucvb (slow WITH ... INSERT trigger replay). No GitHub Release |
 | [v0.4.13](https://github.com/Dicklesworthstone/frankensqlite/releases/tag/v0.4.13) | Release | 2026-11-01 | Uniform release of all 26 public crates, with **data-integrity fixes**: an unparenthesized column `DEFAULT` swallowed a following NOT NULL or COLLATE, also on stock-created schemas; an FTS5 external-content `rebuild` after a content-table rename erased the index, and such a table lost its postings on its first write after a reopen (GH#211); concurrent writers could commit duplicate implicit rowids (bd-ujp0h, bd-2ym3z); triggers fired by a cascade skipped FK checks, and an FK action skipped by `RAISE(IGNORE)` left orphan rows (bd-vcvn0); R-tree tables were not written in stock's file format; a WITHOUT ROWID UPDATE or any upsert `DO UPDATE` read SET values the same SET had already assigned (bd-bymr0); UPDATE and DELETE with a correlated subquery over a join, view, derived table or OFFSET changed the wrong rows or stored wrong values (bd-h7hox), and such subqueries in RETURNING returned wrong values (bd-hga35, partly fixed). Plus GH#509, GH#511, GH#512, GH#448, GH#521, GH#523, GH#526 (measured), GH#528 and GH#529 fixes, `random()`/`randomblob()` seeded per process instead of repeating one sequence (bd-w2sd6), seeks for correlated subqueries, simple views, join `LIMIT`, constant-expression keys and bare-column aggregates (one tied `min()` shape now differs from stock, bd-5kdea), `INSERT ... SELECT` that no longer loads a whole table or `generate_series` source (GH#491 still open), `json_each` over NULL input and table-valued functions listed before the table they read, stock's JSON error texts, `json_array_insert` and the jsonb_ aggregates, the JSON aggregates as window functions and with `->` arguments, contended checkpoints that failed with BusyRecovery, read-only opens of a header-less WAL without `-shm` (GH#515) and of unwritable files, WAL resets by the autocheckpoint (GH#385), join memory bounds (GH#527), candidate fixes for GH#510, GH#519 and GH#506 (macOS) that were not run when committed and for GH#524 and GH#525 that were not fully built or run, large-commit memory bounds (GH#518), stable-Rust build work (GH#522; releases through v0.4.12 still need nightly), the source-incompatible `MigrationOutcome::Incomplete`, geopoly return types and `JSON_TABLE_COLUMN_NAMES`, and ordered batch replication in the TypeScript SDK. Many commits record no compile or test run, and most from 2026-10-28 on record runs on macOS arm64 only; the release gate is under Qualification. The GH#530 streaming of table-function Cartesian aggregates was backed out before release, and GH#530 stays open |
@@ -64,11 +64,12 @@ Scope window: [v0.3.7](https://github.com/Dicklesworthstone/frankensqlite/releas
 
 ---
 
-## [0.6.0] -- 2026-12-02
+## [0.6.0] -- 2026-12-04
 
 Compare: <https://github.com/Dicklesworthstone/frankensqlite/compare/v0.5.1...v0.6.0>
 
-Uniform crates.io publication of all 26 public crates and signed `fsqlite` CLI binaries, on `asupersync 0.7.0`. The
+Uniform crates.io publication of all 26 public crates and signed `fsqlite` CLI binaries for Linux (amd64, arm64) and
+Windows (amd64), on `asupersync 0.7.0`; the macOS archives are added to the release later. The
 [GitHub release](https://github.com/Dicklesworthstone/frankensqlite/releases/tag/v0.6.0) lists every fix, measured
 performance row and known issue with its bead and commit; this entry is the summary.
 
@@ -83,8 +84,8 @@ performance row and known issue with its bead and commit; this entry is the summ
   spurious `DatabaseCorrupt` at open during a peer's checkpoint (bd-k8yl4); orphaned pages under churn (GH#346,
   bd-ioq6x, bd-126l1); cross-process end-of-file page aliasing (llk6g.5.3).
 - **Wrong data and wrong results**: prepared INSERT with mixed `?NNN` / `?` / named parameters (bd-316w9);
-  UPDATE/DELETE skipping matching rows (GH#541); aggregate or window calls in DML writing NULL instead of failing at
-  prepare (bd-mqsc4, partly); upsert with a correlated subquery (bd-jxurb); compound `WITH ... INSERT` (bd-wiffk);
+  UPDATE/DELETE skipping matching rows (GH#541); aggregate or window calls in DML, including `UPDATE ... FROM` and
+  multi-row `VALUES` (bd-mqsc4); upsert with a correlated subquery (bd-jxurb); compound `WITH ... INSERT` (bd-wiffk);
   CTE name capture (bd-mm6ec); `NOT EXISTS` precedence (bd-pnrr8); NULL keys for column names with spaces (bd-0t3y0);
   UTF-16 `CAST(text AS BLOB)` (bd-tl1ww); rows stock never evaluates under LIMIT / OFFSET / HAVING; `INSERT ... SELECT`
   into a table with triggers (bd-rcirs); REPLACE, UPSERT and foreign-key action ordering; JSON parity with 3.54.1.
@@ -125,8 +126,10 @@ recommends; earlier published wins used a misconfigured stock arm (bd-hu85x, bd-
 
 ### Known issues
 
-- `UPDATE ... FROM` with an aggregate or window function in SET writes wrong values (bd-mqsc4); UPSERT `ON CONFLICT`
-  is refused on a UNIQUE column whose built-in collation name the application has overridden (bd-vtvdt).
+- When an application overrides the built-in BINARY collation, a point lookup through a WITHOUT ROWID table's
+  composite UNIQUE key can return no row (found before `54bf24aa4`, not re-checked on the tag).
+- `PRAGMA secure_delete = ON` in WAL mode leaves a deleted overflow chain's bytes after a TRUNCATE checkpoint; freed
+  pages are not reused in some shapes, so the file grows; time-travel queries under a TEMP shadow return no rows.
 - Cross-process writers can fail with `BUSY` where stock waits (llk6g.5, bd-ze4zu, bd-s6kfi); SSI over-approximates
   conflicts on root-page writes (bd-5893y).
 - `cargo audit`: RUSTSEC-2026-0620 (curve25519-dalek 4.1.3, AVX-512 backend) is linked through asupersync 0.7.0's
