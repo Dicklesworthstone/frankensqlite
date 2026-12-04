@@ -2511,40 +2511,42 @@ impl TransactionHandle for MemoryMockTransaction {
 
 /// Transaction dispatcher used by upper layers.
 ///
-/// Compatibility transactions
-/// stay inline and statically dispatched; native ECS handles use a private
+/// Compatibility transactions are boxed so `TransactionKind` and
+/// `Option<TransactionKind>` stay compact (`<= 24` bytes) when moved across
+/// VDBE execution and `SharedTxnPageIo` drain/refill boundaries, while still
+/// dispatching statically without a vtable; native ECS handles use a private
 /// type-erased adapter that preserves their original owner and snapshot.
-#[cfg_attr(
-    target_arch = "wasm32",
-    expect(
-        clippy::large_enum_variant,
-        reason = "platform file-backed variants are absent on wasm, making the intentional inline memory transaction an apparent size outlier"
-    )
-)]
 pub enum TransactionKind {
     /// In-memory pager transaction (`:memory:` databases).
-    Memory(SimpleTransaction<MemoryVfs>),
+    Memory(Box<SimpleTransaction<MemoryVfs>>),
     /// Linux io_uring pager transaction.
     #[cfg(all(feature = "native", target_os = "linux"))]
-    IoUring(SimpleTransaction<IoUringVfs>),
+    IoUring(Box<SimpleTransaction<IoUringVfs>>),
     /// Unix filesystem pager transaction.
     #[cfg(all(feature = "native", unix))]
-    Unix(SimpleTransaction<UnixVfs>),
+    Unix(Box<SimpleTransaction<UnixVfs>>),
     /// Windows filesystem pager transaction.
     #[cfg(all(feature = "native", target_os = "windows"))]
-    Windows(SimpleTransaction<WindowsVfs>),
+    Windows(Box<SimpleTransaction<WindowsVfs>>),
     /// Native ECS transaction, never a compatibility WAL or memory mock.
     Native(crate::native::dispatch::NativeTransactionDispatch),
     /// Generic mock transaction used by cross-crate tests.
-    Mock(MockTransaction),
+    Mock(Box<MockTransaction>),
     /// In-memory mock transaction used by cross-crate tests.
-    MemoryMock(MemoryMockTransaction),
+    MemoryMock(Box<MemoryMockTransaction>),
     /// bd-perf: Sentinel used by SharedTxnPageIo::drain() when the real
     /// transaction is extracted while retaining cursor Rc references.
     /// Any page read/write through this variant panics — it should only
     /// exist transiently between drain and the next refill.
     Drained,
 }
+
+// bd-fpr5g lever 3: keep TransactionKind and Option<TransactionKind> compact
+// so moving the active transaction across execute_table_program /
+// SharedTxnPageIo::refill / drain_transaction copies <= 24 bytes instead of
+// ~1.5 KiB per VDBE program invocation.
+const _: () = assert!(std::mem::size_of::<TransactionKind>() <= 24);
+const _: () = assert!(std::mem::size_of::<Option<TransactionKind>>() <= 24);
 
 impl std::fmt::Debug for TransactionKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2711,40 +2713,40 @@ macro_rules! dispatch_transaction_kind {
 
 impl From<SimpleTransaction<MemoryVfs>> for TransactionKind {
     fn from(txn: SimpleTransaction<MemoryVfs>) -> Self {
-        Self::Memory(txn)
+        Self::Memory(Box::new(txn))
     }
 }
 
 #[cfg(all(feature = "native", target_os = "linux"))]
 impl From<SimpleTransaction<IoUringVfs>> for TransactionKind {
     fn from(txn: SimpleTransaction<IoUringVfs>) -> Self {
-        Self::IoUring(txn)
+        Self::IoUring(Box::new(txn))
     }
 }
 
 #[cfg(all(feature = "native", unix))]
 impl From<SimpleTransaction<UnixVfs>> for TransactionKind {
     fn from(txn: SimpleTransaction<UnixVfs>) -> Self {
-        Self::Unix(txn)
+        Self::Unix(Box::new(txn))
     }
 }
 
 #[cfg(all(feature = "native", target_os = "windows"))]
 impl From<SimpleTransaction<WindowsVfs>> for TransactionKind {
     fn from(txn: SimpleTransaction<WindowsVfs>) -> Self {
-        Self::Windows(txn)
+        Self::Windows(Box::new(txn))
     }
 }
 
 impl From<MockTransaction> for TransactionKind {
     fn from(txn: MockTransaction) -> Self {
-        Self::Mock(txn)
+        Self::Mock(Box::new(txn))
     }
 }
 
 impl From<MemoryMockTransaction> for TransactionKind {
     fn from(txn: MemoryMockTransaction) -> Self {
-        Self::MemoryMock(txn)
+        Self::MemoryMock(Box::new(txn))
     }
 }
 
@@ -3685,6 +3687,61 @@ mod tests {
         let kind = TransactionKind::Drained;
         let dbg = format!("{kind:?}");
         assert!(dbg.contains("Drained"));
+    }
+
+    #[test]
+    fn transaction_kind_stays_compact_and_preserves_boxed_identity_across_moves() {
+        assert!(
+            std::mem::size_of::<TransactionKind>() <= 24,
+            "TransactionKind grew to {} bytes",
+            std::mem::size_of::<TransactionKind>()
+        );
+        assert!(
+            std::mem::size_of::<Option<TransactionKind>>() <= 24,
+            "Option<TransactionKind> grew to {} bytes",
+            std::mem::size_of::<Option<TransactionKind>>()
+        );
+
+        asupersync::test_utils::run_test(|| async {
+            let cx = Cx::new();
+            let txn = MemoryMockMvccPager
+                .begin(&cx, TransactionMode::Concurrent)
+                .await
+                .unwrap();
+            let kind = TransactionKind::from(txn);
+            let initial_ptr = match &kind {
+                TransactionKind::MemoryMock(boxed) => {
+                    std::ptr::from_ref::<MemoryMockTransaction>(boxed)
+                }
+                other => panic!("expected MemoryMock variant, got {other:?}"),
+            };
+
+            // Simulate the Connection -> SharedTxnPageIo::refill -> drain ->
+            // Connection round-trip: moving TransactionKind must only transfer
+            // the Box pointer without relocating the inner transaction state.
+            let holder = std::cell::RefCell::new(TransactionKind::Drained);
+            let prev = holder.replace(kind);
+            assert!(matches!(prev, TransactionKind::Drained));
+            let mut active = holder.replace(TransactionKind::Drained);
+            let page_no = PageNumber::new(2).unwrap();
+            let payload = vec![0x5Au8; PageSize::DEFAULT.as_usize()];
+            active.write_page(&cx, page_no, &payload).await.unwrap();
+            let read_back = active.get_page(&cx, page_no).await.unwrap();
+            assert_eq!(read_back.as_bytes(), payload.as_slice());
+            let prev2 = holder.replace(active);
+            assert!(matches!(prev2, TransactionKind::Drained));
+            let extracted = holder.replace(TransactionKind::Drained);
+            let final_ptr = match &extracted {
+                TransactionKind::MemoryMock(boxed) => {
+                    std::ptr::from_ref::<MemoryMockTransaction>(boxed)
+                }
+                other => panic!("expected MemoryMock variant after drain, got {other:?}"),
+            };
+            assert_eq!(
+                initial_ptr, final_ptr,
+                "boxed TransactionKind must keep heap identity across refill/drain moves"
+            );
+        });
     }
 
     #[test]
