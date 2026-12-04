@@ -405,14 +405,16 @@ impl Connection {
             // The stream owns the statement savepoint and final-image FK scope.
             // The shared kernel keeps BEFORE -> write -> FK -> AFTER ordering,
             // IGNORE row skips, implicit REPLACE victims, and sequence updates.
-            let result = Box::pin(self.execute_insert_dispatch(
-                &plan.cx,
-                &plan.statement,
-                insert,
-                Some(values),
-                Some(&plan.program),
-                Some(plan.identity),
-            ))
+            let result = lean_future(|| {
+                self.execute_insert_dispatch(
+                    &plan.cx,
+                    &plan.statement,
+                    insert,
+                    Some(values),
+                    Some(&plan.program),
+                    Some(plan.identity),
+                )
+            })
             .await;
             match result {
                 Ok(returning_rows) => Ok(CompiledInsertReplayOutcome {
@@ -1691,14 +1693,16 @@ impl Connection {
                 // the explicit rowid when the statement supplies one, and
                 // as -1 when the rowid will be auto-assigned (it is not yet
                 // known). Match that. (GH #205)
-                if Box::pin(self.fire_before_triggers(
-                    &insert.table,
-                    &insert_event,
-                    None,
-                    Some(new_values),
-                    None,
-                    Some(explicit_rowid.unwrap_or(-1)),
-                ))
+                if lean_future(|| {
+                    self.fire_before_triggers(
+                        &insert.table,
+                        &insert_event,
+                        None,
+                        Some(new_values),
+                        None,
+                        Some(explicit_rowid.unwrap_or(-1)),
+                    )
+                })
                 .await?
                 {
                     skip = true;
@@ -1746,14 +1750,16 @@ impl Connection {
                     }
                 }
                 for (row, rowid) in live_insert_rows.iter().zip(inserted_rowids.iter()) {
-                    if let Err(error) = Box::pin(self.fire_after_triggers(
-                        &insert.table,
-                        &insert_event,
-                        None,
-                        Some(&row.values),
-                        None,
-                        Some(*rowid),
-                    ))
+                    if let Err(error) = lean_future(|| {
+                        self.fire_after_triggers(
+                            &insert.table,
+                            &insert_event,
+                            None,
+                            Some(&row.values),
+                            None,
+                            Some(*rowid),
+                        )
+                    })
                     .await
                     {
                         self.record_after_trigger_error_state(
@@ -1856,14 +1862,16 @@ impl Connection {
                     &self.dml_conflict_clause,
                     Some(fsqlite_ast::ConflictAction::Abort),
                 );
-                Box::pin(self.fire_before_triggers(
-                    &insert.table,
-                    &update_event,
-                    Some(old_row),
-                    Some(new_row),
-                    *rowid,
-                    *rowid,
-                ))
+                lean_future(|| {
+                    self.fire_before_triggers(
+                        &insert.table,
+                        &update_event,
+                        Some(old_row),
+                        Some(new_row),
+                        *rowid,
+                        *rowid,
+                    )
+                })
                 .await?
             } else {
                 false
@@ -2081,8 +2089,15 @@ impl Connection {
             if affected == 0 {
                 trigger_new_rows.clear();
             } else {
-                let tbl_key = table_name.to_ascii_lowercase();
-                if let Some(&ipk_idx) = self.rowid_alias_columns.borrow().get(&tbl_key) {
+                let ipk_idx = {
+                    let rowid_aliases = self.rowid_alias_columns.borrow();
+                    if table_name.bytes().any(|b| b.is_ascii_uppercase()) {
+                        rowid_aliases.get(&table_name.to_ascii_lowercase()).copied()
+                    } else {
+                        rowid_aliases.get(table_name).copied()
+                    }
+                };
+                if let Some(ipk_idx) = ipk_idx {
                     let last_rowid = self.current_last_insert_rowid();
                     let count = trigger_new_rows.len();
                     for (i, new_row) in trigger_new_rows.iter_mut().enumerate() {
@@ -2109,14 +2124,16 @@ impl Connection {
         if has_after_insert && !upsert_conflicted {
             let after_insert_rowid = self.current_last_insert_rowid();
             for new_values in &trigger_new_rows {
-                if let Err(error) = Box::pin(self.fire_after_triggers(
-                    &insert.table,
-                    &insert_event,
-                    None,
-                    Some(new_values),
-                    None,
-                    Some(after_insert_rowid),
-                ))
+                if let Err(error) = lean_future(|| {
+                    self.fire_after_triggers(
+                        &insert.table,
+                        &insert_event,
+                        None,
+                        Some(new_values),
+                        None,
+                        Some(after_insert_rowid),
+                    )
+                })
                 .await
                 {
                     self.record_after_trigger_error_state(affected, last_insert_rowid);
@@ -2136,14 +2153,16 @@ impl Connection {
                 &self.dml_conflict_clause,
                 Some(fsqlite_ast::ConflictAction::Abort),
             );
-            if let Err(error) = Box::pin(self.fire_after_triggers(
-                &insert.table,
-                &update_event,
-                Some(old_row),
-                Some(new_row),
-                *rowid,
-                *rowid,
-            ))
+            if let Err(error) = lean_future(|| {
+                self.fire_after_triggers(
+                    &insert.table,
+                    &update_event,
+                    Some(old_row),
+                    Some(new_row),
+                    *rowid,
+                    *rowid,
+                )
+            })
             .await
             {
                 self.record_after_trigger_error_state(affected, None);

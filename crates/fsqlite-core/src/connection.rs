@@ -12772,8 +12772,11 @@ fn trigger_step_target_is_qualified(step: &Statement) -> bool {
     }
 }
 
+/// bd-fpr5g lever 4: schema-derived static metadata shared across all firings
+/// of a trigger target table at one catalog/schema epoch, avoiding per-row
+/// `Vec<String>` / `String` allocations and enabling `Rc::ptr_eq` shape checks.
 #[derive(Debug, Clone)]
-struct TriggerFrame {
+struct TriggerFrameSchema {
     table_name: String,
     column_names: Vec<String>,
     /// bd-90jrv: each column's declared collation, parallel to
@@ -12782,8 +12785,59 @@ struct TriggerFrame {
     /// with it as a column's (not an explicit) collation.
     column_collations: Vec<Option<String>>,
     rowid_alias_col_idx: Option<usize>,
-    old_row: Option<Vec<SqliteValue>>,
-    new_row: Option<Vec<SqliteValue>>,
+    /// Direct-insert affinity per column (`None` for `STRICT ANY`, which
+    /// preserves the exact input storage class in BEFORE triggers).
+    new_row_affinities: Vec<Option<TypeAffinity>>,
+    has_generated_columns: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CachedTriggerFrameSchema {
+    target_schema: Option<String>,
+    target_name: String,
+    schema: Rc<TriggerFrameSchema>,
+}
+
+/// bd-fpr5g lever 4: boxed per-connection cache of static `TriggerFrameSchema`
+/// descriptors keyed by `(schema_generation, schema.version,
+/// temp_table_names.version, shadowed_main_tables.version)`. Stored as
+/// `Option<Box<Self>>` on `Connection` so non-trigger workloads pay only 8 bytes
+/// inline and zero allocation.
+#[derive(Debug, Default)]
+struct TriggerFrameSchemaCache {
+    epoch: (u64, u64, u64, u64),
+    entries: Vec<CachedTriggerFrameSchema>,
+}
+
+/// bd-fpr5g lever 4: pre-resolved OLD/NEW value slot for a bound trigger
+/// parameter, avoiding per-firing case-insensitive column-name scans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TriggerValueSlot {
+    OldCol(usize),
+    NewCol(usize),
+    NewOrOldCol(usize),
+    OldRowid,
+    NewRowid,
+    NewOrOldRowid,
+}
+
+#[inline]
+fn value_matches_column_affinity(value: &SqliteValue, affinity: Option<TypeAffinity>) -> bool {
+    match (value, affinity) {
+        (_, None | Some(TypeAffinity::Blob))
+        | (SqliteValue::Null | SqliteValue::Blob(_), _)
+        | (SqliteValue::Text(_), Some(TypeAffinity::Text))
+        | (SqliteValue::Integer(_), Some(TypeAffinity::Integer | TypeAffinity::Numeric)) => true,
+        (SqliteValue::Float(f), Some(TypeAffinity::Real)) => f.to_bits() != (-0.0_f64).to_bits(),
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TriggerFrame<'a> {
+    schema: Rc<TriggerFrameSchema>,
+    old_row: Option<Cow<'a, [SqliteValue]>>,
+    new_row: Option<Cow<'a, [SqliteValue]>>,
     /// Actual rowid of the OLD/NEW row, used to resolve the `rowid`/`oid`/
     /// `_rowid_` aliases on tables that have no INTEGER PRIMARY KEY column to
     /// carry the rowid (rowid_alias_col_idx is None). `None` when the rowid was
@@ -12792,9 +12846,25 @@ struct TriggerFrame {
     new_rowid: Option<i64>,
 }
 
-impl TriggerFrame {
+impl TriggerFrame<'_> {
+    #[inline]
+    fn table_name(&self) -> &str {
+        &self.schema.table_name
+    }
+
+    #[inline]
+    fn column_names(&self) -> &[String] {
+        &self.schema.column_names
+    }
+
+    #[inline]
+    fn column_collations(&self) -> &[Option<String>] {
+        &self.schema.column_collations
+    }
+
     fn column_index(&self, column_name: &str) -> Option<usize> {
-        self.column_names
+        self.schema
+            .column_names
             .iter()
             .position(|name| name.eq_ignore_ascii_case(column_name))
     }
@@ -12815,7 +12885,7 @@ impl TriggerFrame {
             Some(prefix) => {
                 prefix.eq_ignore_ascii_case("old")
                     || prefix.eq_ignore_ascii_case("new")
-                    || prefix.eq_ignore_ascii_case(&self.table_name)
+                    || prefix.eq_ignore_ascii_case(&self.schema.table_name)
             }
             // Bare column references (no table prefix) resolve to NEW/OLD
             // in trigger SELECT bodies (e.g. SELECT RAISE(...) WHERE val > 10).
@@ -12826,55 +12896,94 @@ impl TriggerFrame {
         }
     }
 
-    fn lookup_value(&self, table_prefix: Option<&str>, column_name: &str) -> Option<SqliteValue> {
+    fn resolve_slot(
+        &self,
+        table_prefix: Option<&str>,
+        column_name: &str,
+    ) -> Option<TriggerValueSlot> {
         let Some(column_index) = self
             .column_index(column_name)
             .or_else(|| self.hidden_rowid_column_index(column_name))
         else {
-            // No real column and no INTEGER PRIMARY KEY column to alias the
-            // rowid. If the name is a rowid alias, resolve it from the captured
-            // rowid so NEW.rowid / OLD.rowid / oid / _rowid_ work on tables
-            // without an explicit IPK. (GH #216)
             if is_rowid_alias(column_name) {
-                let rowid = match table_prefix {
-                    Some(prefix) if prefix.eq_ignore_ascii_case("old") => self.old_rowid,
-                    Some(prefix) if prefix.eq_ignore_ascii_case("new") => self.new_rowid,
-                    _ => self.new_rowid.or(self.old_rowid),
-                };
-                return rowid.map(SqliteValue::Integer);
+                return Some(match table_prefix {
+                    Some(prefix) if prefix.eq_ignore_ascii_case("old") => {
+                        TriggerValueSlot::OldRowid
+                    }
+                    Some(prefix) if prefix.eq_ignore_ascii_case("new") => {
+                        TriggerValueSlot::NewRowid
+                    }
+                    _ => TriggerValueSlot::NewOrOldRowid,
+                });
             }
             return None;
         };
         match table_prefix {
             Some(prefix) if prefix.eq_ignore_ascii_case("old") => {
-                Self::lookup_from_row(self.old_row.as_deref(), column_index)
+                Some(TriggerValueSlot::OldCol(column_index))
             }
             Some(prefix) if prefix.eq_ignore_ascii_case("new") => {
-                Self::lookup_from_row(self.new_row.as_deref(), column_index)
+                Some(TriggerValueSlot::NewCol(column_index))
             }
-            Some(prefix) if prefix.eq_ignore_ascii_case(&self.table_name) => self
-                .new_row
-                .as_ref()
-                .and_then(|row| row.get(column_index).cloned())
-                .or_else(|| Self::lookup_from_row(self.old_row.as_deref(), column_index)),
+            Some(prefix) if prefix.eq_ignore_ascii_case(&self.schema.table_name) => {
+                Some(TriggerValueSlot::NewOrOldCol(column_index))
+            }
             Some(_) => None,
-            None => self
-                .new_row
-                .as_ref()
-                .and_then(|row| row.get(column_index).cloned())
-                .or_else(|| Self::lookup_from_row(self.old_row.as_deref(), column_index)),
+            None => Some(TriggerValueSlot::NewOrOldCol(column_index)),
         }
     }
 
-    fn lookup_from_row(row: Option<&[SqliteValue]>, column_index: usize) -> Option<SqliteValue> {
-        row.and_then(|values| values.get(column_index).cloned())
+    #[inline]
+    fn lookup_slot_ref(&self, slot: TriggerValueSlot) -> Option<Cow<'_, SqliteValue>> {
+        match slot {
+            TriggerValueSlot::OldCol(column_index) => self
+                .old_row
+                .as_deref()
+                .and_then(|values| values.get(column_index))
+                .map(Cow::Borrowed),
+            TriggerValueSlot::NewCol(column_index) => self
+                .new_row
+                .as_deref()
+                .and_then(|values| values.get(column_index))
+                .map(Cow::Borrowed),
+            TriggerValueSlot::NewOrOldCol(column_index) => self
+                .new_row
+                .as_deref()
+                .and_then(|values| values.get(column_index))
+                .or_else(|| {
+                    self.old_row
+                        .as_deref()
+                        .and_then(|values| values.get(column_index))
+                })
+                .map(Cow::Borrowed),
+            TriggerValueSlot::OldRowid => {
+                self.old_rowid.map(|id| Cow::Owned(SqliteValue::Integer(id)))
+            }
+            TriggerValueSlot::NewRowid => {
+                self.new_rowid.map(|id| Cow::Owned(SqliteValue::Integer(id)))
+            }
+            TriggerValueSlot::NewOrOldRowid => self
+                .new_rowid
+                .or(self.old_rowid)
+                .map(|id| Cow::Owned(SqliteValue::Integer(id))),
+        }
+    }
+
+    #[inline]
+    fn lookup_slot(&self, slot: TriggerValueSlot) -> Option<SqliteValue> {
+        self.lookup_slot_ref(slot).map(Cow::into_owned)
+    }
+
+    fn lookup_value(&self, table_prefix: Option<&str>, column_name: &str) -> Option<SqliteValue> {
+        self.lookup_slot(self.resolve_slot(table_prefix, column_name)?)
     }
 
     /// bd-90jrv: the non-BINARY collation a reference to `column_name` (a
     /// real column, not a rowid alias) carries in a trigger.
     fn declared_collation(&self, column_name: &str) -> Option<&str> {
         let index = self.column_index(column_name)?;
-        self.column_collations
+        self.schema
+            .column_collations
             .get(index)?
             .as_deref()
             .filter(|collation| !collation.eq_ignore_ascii_case("BINARY"))
@@ -12888,8 +12997,9 @@ impl TriggerFrame {
     fn names_rowid(&self, column_name: &str) -> bool {
         // Every bound reference asks, so the column list is scanned only for
         // a rowid alias name, to learn whether a real column shadows it.
-        let names_ipk = self.rowid_alias_col_idx.is_some_and(|index| {
-            self.column_names
+        let names_ipk = self.schema.rowid_alias_col_idx.is_some_and(|index| {
+            self.schema
+                .column_names
                 .get(index)
                 .is_some_and(|name| name.eq_ignore_ascii_case(column_name))
         });
@@ -12899,14 +13009,14 @@ impl TriggerFrame {
     fn hidden_rowid_column_index(&self, column_name: &str) -> Option<usize> {
         self.column_index(column_name)
             .is_none()
-            .then_some(self.rowid_alias_col_idx)
+            .then_some(self.schema.rowid_alias_col_idx)
             .flatten()
             .filter(|_| is_rowid_alias(column_name))
     }
 }
 
 struct ActiveTrigger {
-    name: String,
+    name: fsqlite_types::SmallText,
     temporary: bool,
 }
 
@@ -13067,14 +13177,14 @@ fn trigger_event_matches(
 async fn trigger_when_matches(
     connection: &Connection,
     trigger: &Arc<TriggerDef>,
-    frame: Option<&TriggerFrame>,
+    frame: Option<&TriggerFrame<'_>>,
     pin_main_relations: bool,
 ) -> Result<bool> {
     let Some(expr) = trigger.when_clause.as_ref() else {
         return Ok(true);
     };
     // bd-fpr5g W2: a guard the synchronous twin evaluates is bound once per
-    // binding shape; a firing writes only its own values into that tree.
+    // binding shape; a firing reads its own values straight from the frame.
     if let Some(active_frame) = frame
         && let Some(truth) = trigger_when_template_truth(
             connection,
@@ -13086,6 +13196,21 @@ async fn trigger_when_matches(
     {
         return truth;
     }
+    trigger_when_matches_slow(connection, trigger, expr, frame, pin_main_relations).await
+}
+
+/// Cold path for [`trigger_when_matches`] when no compiled synchronous WHEN
+/// template answered: handles subqueries, EXISTS, UDFs, DQS-quoted spans, and
+/// non-sync expressions. Boxed at hot call sites (`fire_before_triggers`,
+/// `fire_after_triggers`) so its future state does not inflate the trigger
+/// firing state machine.
+async fn trigger_when_matches_slow(
+    connection: &Connection,
+    trigger: &Arc<TriggerDef>,
+    expr: &Expr,
+    frame: Option<&TriggerFrame<'_>>,
+    pin_main_relations: bool,
+) -> Result<bool> {
     let mut bound_expr = expr.clone();
     // bd-s7gqh: a WHEN clause is not a statement, so it does not pass the
     // statement rewrite stage; check and expand its row values here.
@@ -13162,25 +13287,33 @@ fn trigger_when_is_sync_evaluable(expr: &Expr) -> bool {
     }
 }
 
-/// bd-fpr5g W2: `trigger`'s WHEN guard `when` for `frame`'s row, through the
-/// guard's template for the frame's binding shape (bound on the shape's first
-/// firing). `None` when the template does not answer: a guard the twin does
-/// not evaluate, a value that does not resolve, or the twin declining a leaf.
+#[cfg(test)]
+thread_local! {
+    static TRIGGER_FRAME_SCHEMA_CACHE_HITS: Cell<u64> = const { Cell::new(0) };
+    static TRIGGER_WHEN_DIRECT_PARAM_EVALS: Cell<u64> = const { Cell::new(0) };
+    static TRIGGER_BODY_SLOT_LOOKUPS: Cell<u64> = const { Cell::new(0) };
+    static VALIDATE_DML_TRIGGER_RELATIONS_FAST_SKIPS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// bd-fpr5g W2 / lever 4: `trigger`'s WHEN guard `when` for `frame`'s row,
+/// through the guard's template for the frame's binding shape (bound on the
+/// shape's first firing). Evaluates `guard.parameters` directly against the
+/// row's pre-resolved `TriggerValueSlot` values without mutating an AST copy.
+/// `None` when the template does not answer: a guard the twin does not
+/// evaluate, a value that does not resolve, or the twin declining a leaf.
 /// The caller then binds and evaluates the guard for this row alone.
 fn trigger_when_template_truth(
     connection: &Connection,
     trigger: &Arc<TriggerDef>,
     when: &Expr,
-    frame: &TriggerFrame,
+    frame: &TriggerFrame<'_>,
     pin_main_relations: bool,
 ) -> Option<Result<bool>> {
     let dqs_enabled = connection.dqs_enabled.get();
     let schema_generation = connection.schema_generation();
-    let cached = connection
-        .trigger_when_templates
-        .borrow()
-        .iter()
-        .find(|template| {
+    {
+        let templates = connection.trigger_when_templates.borrow();
+        if let Some(template) = templates.iter().find(|template| {
             template.shape.fits(
                 trigger,
                 pin_main_relations,
@@ -13188,109 +13321,38 @@ fn trigger_when_template_truth(
                 schema_generation,
                 frame,
             )
-        })
-        .cloned();
-    let template = cached.unwrap_or_else(|| {
-        let shape = TriggerBindingShape::new(
-            trigger,
-            pin_main_relations,
-            dqs_enabled,
-            schema_generation,
-            frame,
-        );
-        let template = Rc::new(TriggerWhenTemplate::bind(shape, when, frame));
-        let mut templates = connection.trigger_when_templates.borrow_mut();
-        templates.retain(|kept| kept.shape.schema_generation == schema_generation);
-        if templates.len() >= TRIGGER_BODY_TEMPLATE_LIMIT {
-            templates.clear();
+        }) {
+            let guard = template.guard.as_ref()?;
+            #[cfg(test)]
+            TRIGGER_WHEN_DIRECT_PARAM_EVALS.with(|count| count.set(count.get() + 1));
+            return guard
+                .compiled
+                .eval_truthiness(Some(frame), &[], true)
+                .map(|truth| Ok(truth == CompiledTruth::True));
         }
-        templates.push(Rc::clone(&template));
-        template
-    });
+    }
+    let shape = TriggerBindingShape::new(
+        trigger,
+        pin_main_relations,
+        dqs_enabled,
+        schema_generation,
+        frame,
+    );
+    let template = Rc::new(TriggerWhenTemplate::bind(shape, when, frame));
+    let mut templates = connection.trigger_when_templates.borrow_mut();
+    templates.retain(|kept| kept.shape.schema_generation == schema_generation);
+    if templates.len() >= TRIGGER_BODY_TEMPLATE_LIMIT {
+        templates.clear();
+    }
+    templates.push(Rc::clone(&template));
+    drop(templates);
     let guard = template.guard.as_ref()?;
-    let values = guard
-        .keys
-        .iter()
-        .map(|(prefix, column)| frame.lookup_value(prefix.as_deref(), column))
-        .collect::<Option<SmallVec<[SqliteValue; 4]>>>()?;
-    let mut bound = guard.bound.try_borrow_mut().ok()?;
-    if !refill_trigger_when_values(&mut bound, &guard.parameters, &values) {
-        return None;
-    }
-    let row: [SqliteValue; 0] = [];
-    let col_map: [(String, String, bool); 0] = [];
-    connection
-        .try_eval_expr_truthiness_sync(&bound, true, &row, &col_map)
-        .map(|truth| truth.map(|truth| truth.unwrap_or(false)))
-}
-
-/// bd-fpr5g W2: writes `values` into `bound` wherever `parameters`, the same
-/// guard bound with a `?N` parameter for each OLD/NEW reference, has `?N`:
-/// the literal the binder writes for the N-th value. Every other node is
-/// left as bound. `false` when the two trees differ anywhere else, which one
-/// guard bound twice for one binding shape never does.
-fn refill_trigger_when_values(bound: &mut Expr, parameters: &Expr, values: &[SqliteValue]) -> bool {
-    match (bound, parameters) {
-        (bound, Expr::Placeholder(PlaceholderType::Numbered(number), _)) => {
-            let Some(value) = usize::try_from(*number)
-                .ok()
-                .and_then(|number| number.checked_sub(1))
-                .and_then(|index| values.get(index))
-            else {
-                return false;
-            };
-            *bound = value_to_literal_expr(value.clone());
-            true
-        }
-        (Expr::Literal(..), Expr::Literal(..)) => true,
-        (
-            Expr::BinaryOp { left, right, .. },
-            Expr::BinaryOp {
-                left: parameter_left,
-                right: parameter_right,
-                ..
-            },
-        ) => {
-            refill_trigger_when_values(left, parameter_left, values)
-                && refill_trigger_when_values(right, parameter_right, values)
-        }
-        (Expr::UnaryOp { expr: inner, .. }, Expr::UnaryOp { expr: parameter, .. })
-        | (Expr::Cast { expr: inner, .. }, Expr::Cast { expr: parameter, .. })
-        | (Expr::Collate { expr: inner, .. }, Expr::Collate { expr: parameter, .. })
-        | (Expr::IsNull { expr: inner, .. }, Expr::IsNull { expr: parameter, .. }) => {
-            refill_trigger_when_values(inner, parameter, values)
-        }
-        (
-            Expr::Case {
-                operand: None,
-                whens,
-                else_expr,
-                ..
-            },
-            Expr::Case {
-                operand: None,
-                whens: parameter_whens,
-                else_expr: parameter_else,
-                ..
-            },
-        ) => {
-            whens.len() == parameter_whens.len()
-                && whens.iter_mut().zip(parameter_whens).all(
-                    |((when_expr, then_expr), (parameter_when, parameter_then))| {
-                        refill_trigger_when_values(when_expr, parameter_when, values)
-                            && refill_trigger_when_values(then_expr, parameter_then, values)
-                    },
-                )
-                && match (else_expr, parameter_else) {
-                    (Some(else_expr), Some(parameter_else)) => {
-                        refill_trigger_when_values(else_expr, parameter_else, values)
-                    }
-                    (None, None) => true,
-                    _ => false,
-                }
-        }
-        _ => false,
-    }
+    #[cfg(test)]
+    TRIGGER_WHEN_DIRECT_PARAM_EVALS.with(|count| count.set(count.get() + 1));
+    guard
+        .compiled
+        .eval_truthiness(Some(frame), &[], true)
+        .map(|truth| Ok(truth == CompiledTruth::True))
 }
 
 /// For `UPDATE OF col1, col2` triggers, ensure at least one listed column
@@ -17804,6 +17866,10 @@ pub struct Connection {
     /// bd-fpr5g W2: trigger WHEN guards bound once for every firing row of
     /// the same frame shape (`trigger_when_template_truth`).
     trigger_when_templates: RefCell<Vec<Rc<TriggerWhenTemplate>>>,
+    /// bd-fpr5g lever 4: boxed per-connection cache of static `TriggerFrameSchema`
+    /// descriptors keyed by `(schema_generation, schema.version,
+    /// temp_table_names.version, shadowed_main_tables.version)`.
+    trigger_frame_schemas: RefCell<Option<Box<TriggerFrameSchemaCache>>>,
     /// bd-w78tx: the triggers whose relations
     /// `Connection::validate_dml_trigger_relations` found, for one schema
     /// generation.
@@ -19779,6 +19845,7 @@ impl Connection {
             prepared_cache: RefCell::new(LruCache::new(default_statement_cache_capacity())),
             trigger_body_templates: RefCell::new(Vec::new()),
             trigger_when_templates: RefCell::new(Vec::new()),
+            trigger_frame_schemas: RefCell::new(None),
             trigger_relation_checks: RefCell::new(TriggerRelationChecks::default()),
             statement_reuse_trace: RefCell::new(StatementReuseTraceState::default()),
             planner_directive_cache: RefCell::new(
@@ -20544,6 +20611,7 @@ impl Connection {
             prepared_cache: RefCell::new(LruCache::new(default_statement_cache_capacity())),
             trigger_body_templates: RefCell::new(Vec::new()),
             trigger_when_templates: RefCell::new(Vec::new()),
+            trigger_frame_schemas: RefCell::new(None),
             trigger_relation_checks: RefCell::new(TriggerRelationChecks::default()),
             statement_reuse_trace: RefCell::new(StatementReuseTraceState::default()),
             planner_directive_cache: RefCell::new(
@@ -46454,6 +46522,9 @@ impl Connection {
     pub fn clear_compilation_reuse_caches(&self) {
         self.compiled_cache.borrow_mut().clear();
         self.prepared_cache.borrow_mut().clear();
+        if let Some(cache) = self.trigger_frame_schemas.borrow_mut().as_mut() {
+            cache.entries.clear();
+        }
         self.planner_directive_cache.borrow_mut().clear();
         self.stat1_hints_cache.borrow_mut().take();
         self.storage_count_cache.borrow_mut().clear();
@@ -88051,18 +88122,41 @@ impl Connection {
     // BEFORE/AFTER Trigger Firing (Phase 5G.2/5G.3 - bd-iqam, bd-khol)
     // ═══════════════════════════════════════════════════════════════════════════
 
-    /// `new_loaded`, when given, marks the base columns whose NEW value is
-    /// visible to generated columns (see [`Self::before_update_new_loaded_columns`]).
-    fn make_trigger_frame(
+    #[inline]
+    fn trigger_frame_schema_epoch(&self) -> (u64, u64, u64, u64) {
+        (
+            self.schema_generation(),
+            self.schema.version(),
+            self.temp_table_names.version(),
+            self.shadowed_main_tables.version(),
+        )
+    }
+
+    fn cached_trigger_frame_schema(
         &self,
         target: &QualifiedName,
-        old_values: Option<&[SqliteValue]>,
-        new_values: Option<&[SqliteValue]>,
-        old_rowid: Option<i64>,
-        new_rowid: Option<i64>,
-        new_loaded: Option<&[bool]>,
-    ) -> Result<TriggerFrame> {
-        let stored = self.local_dml_target_table(&target.name, target.schema.as_deref())
+    ) -> Result<Rc<TriggerFrameSchema>> {
+        let epoch = self.trigger_frame_schema_epoch();
+        {
+            let cache_slot = self.trigger_frame_schemas.borrow();
+            if let Some(cache) = cache_slot.as_deref()
+                && cache.epoch == epoch
+                && let Some(entry) = cache.entries.iter().find(|entry| {
+                    entry.target_name.eq_ignore_ascii_case(&target.name)
+                        && match (entry.target_schema.as_deref(), target.schema.as_deref()) {
+                            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                            (None, None) => true,
+                            _ => false,
+                        }
+                })
+            {
+                #[cfg(test)]
+                TRIGGER_FRAME_SCHEMA_CACHE_HITS.with(|hits| hits.set(hits.get() + 1));
+                return Ok(Rc::clone(&entry.schema));
+            }
+        }
+        let stored = self
+            .local_dml_target_table(&target.name, target.schema.as_deref())
             .ok_or_else(|| FrankenError::NoSuchTable {
                 name: target.name.clone(),
             })?;
@@ -88089,87 +88183,168 @@ impl Connection {
             Vec::new()
         };
         let rowid_alias_col_idx = table_schema.columns.iter().position(|column| column.is_ipk);
-        // bd-oh34i: stock applies each column's affinity to the NEW record
-        // before any BEFORE or AFTER trigger reads it (sqlite3TableAffinity),
-        // so `INSERT ... VALUES('1')` into an INTEGER column shows NEW.k as the
-        // integer 1 in trigger bodies and WHEN clauses. OLD rows come from
-        // storage and already carry their stored classes.
-        let mut new_row: Option<Vec<SqliteValue>> = new_values.map(|values| {
-            values
-                .iter()
-                .enumerate()
-                .map(|(index, value)| match table_schema.columns.get(index) {
-                    Some(column) if column.strict_type != Some(StrictColumnType::Any) => value
-                        .clone()
-                        .apply_affinity(Self::type_affinity_for_direct_insert(column.affinity)),
-                    // STRICT ANY preserves the exact input storage class,
-                    // including numeric-looking text in BEFORE triggers.
-                    _ => value.clone(),
-                })
-                .collect()
-        });
-        // bd-u7sv8: the NEW image is assembled from the statement's values
-        // (an INSERT's row, or the OLD row with the SET applied), so its
-        // generated columns are NULL or still hold the OLD values. Stock
-        // computes them from the new base columns before any trigger reads
-        // NEW, VIRTUAL and STORED alike — in BEFORE UPDATE from only the
-        // base columns it loaded (`new_loaded`), the others reading NULL.
-        if let Some(row) = new_row.as_mut() {
-            // BEFORE INSERT supplies -1 for an automatic rowid. The trigger's
-            // INTEGER PRIMARY KEY slot also serves its unshadowed rowid aliases
-            // and must carry that value before evaluating generated columns.
-            if old_values.is_none()
-                && let (Some(rowid), Some(index)) = (new_rowid, rowid_alias_col_idx)
-                && let Some(alias) = row.get_mut(index)
-                && alias.is_null()
-            {
-                *alias = SqliteValue::Integer(rowid);
-            }
-            let rowid = new_rowid.unwrap_or(-1);
-            match new_loaded {
-                None => Self::fill_generated_columns(
-                    table_schema,
-                    rowid,
-                    rowid_alias_col_idx,
-                    row,
-                    true,
-                )?,
-                Some(loaded) => {
-                    let mut partial: Vec<SqliteValue> = row
-                        .iter()
-                        .zip(loaded)
-                        .map(|(value, &loaded)| {
-                            if loaded {
-                                value.clone()
-                            } else {
-                                SqliteValue::Null
-                            }
-                        })
-                        .collect();
-                    Self::fill_generated_columns(
-                        table_schema,
-                        rowid,
-                        rowid_alias_col_idx,
-                        &mut partial,
-                        true,
-                    )?;
-                    for (index, column) in table_schema.columns.iter().enumerate() {
-                        if column.generated_expr.is_some()
-                            && let (Some(slot), Some(computed)) =
-                                (row.get_mut(index), partial.get(index))
-                        {
-                            slot.clone_from(computed);
-                        }
-                    }
-                }
-            }
-        }
-        Ok(TriggerFrame {
+        let new_row_affinities = table_schema
+            .columns
+            .iter()
+            .map(|column| {
+                (column.strict_type != Some(StrictColumnType::Any))
+                    .then(|| Self::type_affinity_for_direct_insert(column.affinity))
+            })
+            .collect();
+        let has_generated_columns = table_schema
+            .columns
+            .iter()
+            .any(|column| column.generated_expr.is_some());
+        let schema = Rc::new(TriggerFrameSchema {
             table_name: table_schema.name.clone(),
             column_names,
             column_collations,
             rowid_alias_col_idx,
-            old_row: old_values.map(ToOwned::to_owned),
+            new_row_affinities,
+            has_generated_columns,
+        });
+        drop(stored);
+        let mut cache_slot = self.trigger_frame_schemas.borrow_mut();
+        let cache = cache_slot.get_or_insert_with(|| {
+            Box::new(TriggerFrameSchemaCache {
+                epoch,
+                entries: Vec::with_capacity(4),
+            })
+        });
+        if cache.epoch != epoch {
+            cache.epoch = epoch;
+            cache.entries.clear();
+        } else if cache.entries.len() >= 16 {
+            cache.entries.clear();
+        }
+        cache.entries.push(CachedTriggerFrameSchema {
+            target_schema: target.schema.clone(),
+            target_name: target.name.clone(),
+            schema: Rc::clone(&schema),
+        });
+        Ok(schema)
+    }
+
+    /// `new_loaded`, when given, marks the base columns whose NEW value is
+    /// visible to generated columns (see [`Self::before_update_new_loaded_columns`]).
+    fn make_trigger_frame<'a>(
+        &self,
+        target: &QualifiedName,
+        old_values: Option<&'a [SqliteValue]>,
+        new_values: Option<&'a [SqliteValue]>,
+        old_rowid: Option<i64>,
+        new_rowid: Option<i64>,
+        new_loaded: Option<&[bool]>,
+    ) -> Result<TriggerFrame<'a>> {
+        let schema = self.cached_trigger_frame_schema(target)?;
+        let rowid_alias_col_idx = schema.rowid_alias_col_idx;
+        // bd-oh34i / bd-fpr5g lever 4: stock applies each column's affinity to
+        // the NEW record before any BEFORE or AFTER trigger reads it
+        // (sqlite3TableAffinity), so `INSERT ... VALUES('1')` into an INTEGER
+        // column shows NEW.k as the integer 1 in trigger bodies and WHEN
+        // clauses. When every value already satisfies its column affinity,
+        // no IPK backfill is needed, and the table has no generated columns,
+        // borrow `new_values` directly with zero allocations or clones.
+        let new_row: Option<Cow<'a, [SqliteValue]>> = match new_values {
+            None => None,
+            Some(values) => {
+                let needs_ipk_backfill = old_values.is_none()
+                    && new_rowid.is_some()
+                    && rowid_alias_col_idx
+                        .and_then(|index| values.get(index))
+                        .is_some_and(SqliteValue::is_null);
+                let all_affinities_match = !schema.has_generated_columns
+                    && !needs_ipk_backfill
+                    && values.iter().enumerate().all(|(index, value)| {
+                        value_matches_column_affinity(
+                            value,
+                            schema.new_row_affinities.get(index).copied().flatten(),
+                        )
+                    });
+                if all_affinities_match {
+                    Some(Cow::Borrowed(values))
+                } else {
+                    let mut row = Vec::with_capacity(values.len());
+                    for (index, value) in values.iter().enumerate() {
+                        let affinity = schema.new_row_affinities.get(index).copied().flatten();
+                        let coerced = if value_matches_column_affinity(value, affinity) {
+                            value.clone()
+                        } else if let Some(affinity) = affinity {
+                            value.clone().apply_affinity(affinity)
+                        } else {
+                            value.clone()
+                        };
+                        row.push(coerced);
+                    }
+                    // BEFORE INSERT supplies -1 for an automatic rowid. The trigger's
+                    // INTEGER PRIMARY KEY slot also serves its unshadowed rowid aliases
+                    // and must carry that value before evaluating generated columns.
+                    if old_values.is_none()
+                        && let (Some(rowid), Some(index)) = (new_rowid, rowid_alias_col_idx)
+                        && let Some(alias) = row.get_mut(index)
+                        && alias.is_null()
+                    {
+                        *alias = SqliteValue::Integer(rowid);
+                    }
+                    // bd-u7sv8: the NEW image is assembled from the statement's values
+                    // (an INSERT's row, or the OLD row with the SET applied), so its
+                    // generated columns are NULL or still hold the OLD values. Stock
+                    // computes them from the new base columns before any trigger reads
+                    // NEW, VIRTUAL and STORED alike — in BEFORE UPDATE from only the
+                    // base columns it loaded (`new_loaded`), the others reading NULL.
+                    if schema.has_generated_columns {
+                        let stored = self
+                            .local_dml_target_table(&target.name, target.schema.as_deref())
+                            .ok_or_else(|| FrankenError::NoSuchTable {
+                                name: target.name.clone(),
+                            })?;
+                        let table_schema = &*stored;
+                        let rowid = new_rowid.unwrap_or(-1);
+                        match new_loaded {
+                            None => Self::fill_generated_columns(
+                                table_schema,
+                                rowid,
+                                rowid_alias_col_idx,
+                                &mut row,
+                                true,
+                            )?,
+                            Some(loaded) => {
+                                let mut partial: Vec<SqliteValue> = row
+                                    .iter()
+                                    .zip(loaded)
+                                    .map(|(value, &loaded)| {
+                                        if loaded {
+                                            value.clone()
+                                        } else {
+                                            SqliteValue::Null
+                                        }
+                                    })
+                                    .collect();
+                                Self::fill_generated_columns(
+                                    table_schema,
+                                    rowid,
+                                    rowid_alias_col_idx,
+                                    &mut partial,
+                                    true,
+                                )?;
+                                for (index, column) in table_schema.columns.iter().enumerate() {
+                                    if column.generated_expr.is_some()
+                                        && let (Some(slot), Some(computed)) =
+                                            (row.get_mut(index), partial.get(index))
+                                    {
+                                        slot.clone_from(computed);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(Cow::Owned(row))
+                }
+            }
+        };
+        Ok(TriggerFrame {
+            schema,
+            old_row: old_values.map(Cow::Borrowed),
             new_row,
             old_rowid,
             new_rowid,
@@ -88270,7 +88445,7 @@ impl Connection {
         #[cfg(test)]
         record_trigger_stack_probe(trigger_probe_site::FRAME_PUSH);
         self.trigger_frame_stack.borrow_mut().push(ActiveTrigger {
-            name: trigger_name.to_owned(),
+            name: fsqlite_types::SmallText::new(trigger_name),
             temporary,
         });
         TriggerFrameGuard {
@@ -91123,8 +91298,17 @@ impl Connection {
     }
 
     fn visible_trigger_target_schema(&self, name: &str) -> &'static str {
-        if self.temp_table_names.borrow().contains(&name.to_ascii_lowercase())
-            || self.view_index_for_scope(name, PragmaSchemaScope::Temp).is_some() {
+        let is_temp_table = {
+            let temp = self.temp_table_names.borrow();
+            !temp.is_empty()
+                && (temp.contains(name)
+                    || (name.bytes().any(|b| b.is_ascii_uppercase())
+                        && temp.contains(&name.to_ascii_lowercase())))
+        };
+        if is_temp_table
+            || (!self.views.borrow().is_empty()
+                && self.view_index_for_scope(name, PragmaSchemaScope::Temp).is_some())
+        {
             "temp"
         } else {
             "main"
@@ -91185,11 +91369,10 @@ impl Connection {
             Statement::Delete(delete) => &delete.table.name,
             _ => return Ok(()),
         };
-        let target_has_triggers = self
-            .triggers
-            .borrow()
-            .iter()
-            .any(|trigger| self.trigger_matches_target(trigger, &target.name, target.schema.as_deref()));
+        let target_schema = target
+            .schema
+            .as_deref()
+            .unwrap_or_else(|| self.visible_trigger_target_schema(&target.name));
         // A DELETE, UPDATE, or DO UPDATE upsert of a parent takes foreign-key actions.
         let takes_fk_actions = match statement {
             Statement::Update(_) | Statement::Delete(_) => true,
@@ -91200,8 +91383,64 @@ impl Connection {
             _ => false,
         } && self.fk_cascade_propagation_enabled()
             && self.table_is_foreign_key_parent(&target.name);
-        if !target_has_triggers && !takes_fk_actions {
-            return Ok(());
+        // bd-fpr5g lever 4: single pass over `self.triggers` using the
+        // pre-resolved `target_schema`. For a plain non-upsert, non-REPLACE
+        // INSERT with no FK actions, every trigger it could fire is a
+        // BEFORE/INSTEAD OF/AFTER INSERT trigger on `target`; when every
+        // matching trigger is persistent and already validated in
+        // `trigger_relation_checks` for the current `schema_generation`,
+        // `validate_firing_trigger_programs` is a pure no-op.
+        let plain_insert = !takes_fk_actions
+            && matches!(
+                statement,
+                Statement::Insert(insert)
+                    if insert.upsert.is_empty()
+                        && insert.or_conflict != Some(fsqlite_ast::ConflictAction::Replace)
+            );
+        {
+            let triggers = self.triggers.borrow();
+            let mut target_has_triggers = false;
+            if plain_insert {
+                let schema_generation = self.schema_generation();
+                let checks = self.trigger_relation_checks.borrow();
+                let checks_current = checks.schema_generation == schema_generation;
+                let mut all_validated = checks_current;
+                for trigger in triggers.iter() {
+                    if trigger.table_name.eq_ignore_ascii_case(&target.name)
+                        && trigger.bound_table_schema.eq_ignore_ascii_case(target_schema)
+                    {
+                        target_has_triggers = true;
+                        if all_validated
+                            && matches!(trigger.event, fsqlite_ast::TriggerEvent::Insert)
+                            && (trigger.temporary
+                                || !checks.validated.contains(&Arc::as_ptr(trigger).addr()))
+                        {
+                            all_validated = false;
+                        }
+                    }
+                }
+                if !target_has_triggers {
+                    return Ok(());
+                }
+                if all_validated {
+                    #[cfg(test)]
+                    VALIDATE_DML_TRIGGER_RELATIONS_FAST_SKIPS
+                        .with(|skips| skips.set(skips.get() + 1));
+                    return Ok(());
+                }
+            } else {
+                for trigger in triggers.iter() {
+                    if trigger.table_name.eq_ignore_ascii_case(&target.name)
+                        && trigger.bound_table_schema.eq_ignore_ascii_case(target_schema)
+                    {
+                        target_has_triggers = true;
+                        break;
+                    }
+                }
+                if !target_has_triggers && !takes_fk_actions {
+                    return Ok(());
+                }
+            }
         }
         let recursive_triggers = self.pragma_state.borrow().recursive_triggers;
         let Some(firing) = DmlTriggerFiring::of(statement, recursive_triggers) else {
@@ -91229,7 +91468,8 @@ impl Connection {
     ) -> Result<()> {
         use fsqlite_ast::{TriggerEvent, TriggerTiming};
         let delete = TriggerEvent::Delete;
-        let mut before_groups = vec![(TriggerTiming::Before, &firing.event)];
+        let mut before_groups = SmallVec::<[(TriggerTiming, &TriggerEvent); 4]>::new();
+        before_groups.push((TriggerTiming::Before, &firing.event));
         for update in &firing.upsert_updates {
             before_groups.push((TriggerTiming::Before, update));
             before_groups.push((TriggerTiming::After, update));
@@ -91272,9 +91512,9 @@ impl Connection {
         &self,
         firing: &DmlTriggerFiring,
         groups: &[(fsqlite_ast::TriggerTiming, &fsqlite_ast::TriggerEvent)],
-    ) -> Vec<Arc<TriggerDef>> {
+    ) -> SmallVec<[Arc<TriggerDef>; 4]> {
         let triggers = self.triggers.borrow();
-        let mut ordered: Vec<Arc<TriggerDef>> = Vec::new();
+        let mut ordered = SmallVec::<[Arc<TriggerDef>; 4]>::new();
         for (timing, event) in groups {
             for trigger in triggers.iter().rev() {
                 if self.trigger_matches_target(trigger, &firing.table, firing.schema.as_deref())
@@ -91675,7 +91915,7 @@ impl Connection {
     /// bd-nf30k: a frame for binding `trigger`'s WHEN and body as firing
     /// binds them, its NEW and OLD rows (those the event has) all NULL.
     /// `None` when the trigger's table or view is gone.
-    fn trigger_compile_frame(&self, trigger: &TriggerDef) -> Option<TriggerFrame> {
+    fn trigger_compile_frame(&self, trigger: &TriggerDef) -> Option<TriggerFrame<'static>> {
         use fsqlite_ast::TriggerEvent;
         let (column_names, rowid_alias_col_idx, has_rowid) =
             if trigger.timing == fsqlite_ast::TriggerTiming::InsteadOf {
@@ -91696,12 +91936,16 @@ impl Connection {
         let has_old = matches!(trigger.event, TriggerEvent::Update(_) | TriggerEvent::Delete);
         let has_new = matches!(trigger.event, TriggerEvent::Update(_) | TriggerEvent::Insert);
         Some(TriggerFrame {
-            table_name: trigger.table_name.clone(),
-            column_names,
-            column_collations: Vec::new(),
-            rowid_alias_col_idx,
-            old_row: has_old.then(|| vec![SqliteValue::Null; width]),
-            new_row: has_new.then(|| vec![SqliteValue::Null; width]),
+            schema: Rc::new(TriggerFrameSchema {
+                table_name: trigger.table_name.clone(),
+                column_names,
+                column_collations: Vec::new(),
+                rowid_alias_col_idx,
+                new_row_affinities: Vec::new(),
+                has_generated_columns: false,
+            }),
+            old_row: has_old.then(|| Cow::Owned(vec![SqliteValue::Null; width])),
+            new_row: has_new.then(|| Cow::Owned(vec![SqliteValue::Null; width])),
             old_rowid: (has_old && has_rowid).then_some(0),
             new_rowid: (has_new && has_rowid).then_some(0),
         })
@@ -92279,9 +92523,10 @@ impl Connection {
         trigger: &Arc<TriggerDef>,
         index: usize,
         stmt: &Statement,
-        frame: &TriggerFrame,
+        frame: &TriggerFrame<'_>,
         pin_main_relations: bool,
-    ) -> (BoundTriggerStatement, Vec<SqliteValue>) {
+        out_params: &mut SmallVec<[SqliteValue; 4]>,
+    ) -> BoundTriggerStatement {
         let conflict = self.dml_conflict_clause.get();
         let dqs_enabled = self.dqs_enabled.get();
         if matches!(
@@ -92307,8 +92552,8 @@ impl Connection {
                 .cloned();
             match cached {
                 Some(template) => {
-                    if let Some(params) = template.params(frame) {
-                        return (BoundTriggerStatement::Template(template), params);
+                    if template.params_into(frame, out_params) {
+                        return BoundTriggerStatement::Template(template);
                     }
                 }
                 None if !statement_contains_rewritable_subquery(stmt) => {
@@ -92321,45 +92566,54 @@ impl Connection {
                     });
                     apply_trigger_conflict_override(&mut statement, conflict);
                     self.resolve_trigger_statement_dqs(trigger, index, &mut statement);
-                    // bd-fpr5g W3: a view target is materialized (or reaches
-                    // its INSTEAD OF triggers) through its own query, so its
-                    // statements keep running their program.
-                    let where_guards = match &statement {
-                        Statement::Update(update)
-                            if self.table_binding_resolves_to_view(&update.table.name) =>
-                        {
-                            Vec::new()
+                    let slots: Option<SmallVec<[TriggerValueSlot; 4]>> = keys
+                        .iter()
+                        .map(|(prefix, column)| frame.resolve_slot(prefix.as_deref(), column))
+                        .collect();
+                    out_params.clear();
+                    out_params.extend(params);
+                    if let Some(slots) = slots {
+                        // bd-fpr5g W3: a view target is materialized (or reaches
+                        // its INSTEAD OF triggers) through its own query, so its
+                        // statements keep running their program.
+                        let where_guards = match &statement {
+                            Statement::Update(update)
+                                if self.table_binding_resolves_to_view(&update.table.name) =>
+                            {
+                                Vec::new()
+                            }
+                            Statement::Delete(delete)
+                                if self.table_binding_resolves_to_view(&delete.table.name) =>
+                            {
+                                Vec::new()
+                            }
+                            _ => trigger_body_where_guards(&statement, out_params.len()),
+                        };
+                        let template = Rc::new(TriggerBodyTemplate {
+                            shape: TriggerBindingShape::new(
+                                trigger,
+                                pin_main_relations,
+                                dqs_enabled,
+                                schema_generation,
+                                frame,
+                            ),
+                            index,
+                            conflict,
+                            statement,
+                            slots,
+                            kernel: RefCell::new(insert_batch::TriggerBodyKernelSlot::Pending),
+                            where_guards,
+                            where_guards_armed: Cell::new(false),
+                        });
+                        let mut templates = self.trigger_body_templates.borrow_mut();
+                        templates.retain(|kept| kept.shape.schema_generation == schema_generation);
+                        if templates.len() >= TRIGGER_BODY_TEMPLATE_LIMIT {
+                            templates.clear();
                         }
-                        Statement::Delete(delete)
-                            if self.table_binding_resolves_to_view(&delete.table.name) =>
-                        {
-                            Vec::new()
-                        }
-                        _ => trigger_body_where_guards(&statement, &params),
-                    };
-                    let template = Rc::new(TriggerBodyTemplate {
-                        shape: TriggerBindingShape::new(
-                            trigger,
-                            pin_main_relations,
-                            dqs_enabled,
-                            schema_generation,
-                            frame,
-                        ),
-                        index,
-                        conflict,
-                        statement,
-                        keys,
-                        kernel: RefCell::new(insert_batch::TriggerBodyKernelSlot::Pending),
-                        where_guards,
-                        where_guards_armed: Cell::new(false),
-                    });
-                    let mut templates = self.trigger_body_templates.borrow_mut();
-                    templates.retain(|kept| kept.shape.schema_generation == schema_generation);
-                    if templates.len() >= TRIGGER_BODY_TEMPLATE_LIMIT {
-                        templates.clear();
+                        templates.push(Rc::clone(&template));
+                        return BoundTriggerStatement::Template(template);
                     }
-                    templates.push(Rc::clone(&template));
-                    return (BoundTriggerStatement::Template(template), params);
+                    return BoundTriggerStatement::Owned(Box::new(statement));
                 }
                 None => {}
             }
@@ -92367,7 +92621,9 @@ impl Connection {
         let (mut statement, params) = bind_trigger_body_statement(stmt, frame, pin_main_relations);
         apply_trigger_conflict_override(&mut statement, conflict);
         self.resolve_trigger_statement_dqs(trigger, index, &mut statement);
-        (BoundTriggerStatement::Owned(Box::new(statement)), params)
+        out_params.clear();
+        out_params.extend(params);
+        BoundTriggerStatement::Owned(Box::new(statement))
     }
 
     /// Run one trigger body statement bound by
@@ -92474,7 +92730,7 @@ impl Connection {
         // must still be raised on every firing.
         if let Some(template) = template
             && template.where_guards_armed.get()
-            && template.where_rules_out_every_row(self, params)
+            && template.where_rules_out_every_row(params)
         {
             self.set_statement_change_count(0);
             return Ok(TriggerStatementOutcome::Continue);
@@ -92602,12 +92858,17 @@ impl Connection {
         // `self.triggers` is kept in creation order (append on CREATE;
         // sqlite_master reload scans by rowid = creation order), so reversing
         // at the firing site is stable across reopen (bd-5vr3b).
+        let target_schema = target
+            .schema
+            .as_deref()
+            .unwrap_or_else(|| self.visible_trigger_target_schema(&target.name));
         let triggers = self.triggers.borrow();
-        let matching: Vec<_> = triggers
+        let matching: SmallVec<[Arc<TriggerDef>; 2]> = triggers
             .iter()
             .rev()
             .filter(|t| {
-                self.trigger_matches_target(t, &target.name, target.schema.as_deref())
+                t.table_name.eq_ignore_ascii_case(&target.name)
+                    && t.bound_table_schema.eq_ignore_ascii_case(target_schema)
                     && t.timing == fsqlite_ast::TriggerTiming::Before
                     && trigger_event_matches(&t.event, event)
             })
@@ -92634,6 +92895,7 @@ impl Connection {
             new_rowid,
             new_loaded.as_deref(),
         )?;
+        let mut bound_params = SmallVec::<[SqliteValue; 4]>::new();
         for trigger in matching {
             if self.trigger_recursion_suppressed(&trigger) {
                 continue;
@@ -92647,27 +92909,41 @@ impl Connection {
             let _frame_guard = self.push_trigger_frame(&trigger.name, trigger.temporary);
             // Evaluate the bound WHEN predicate against the current OLD/NEW frame.
             let pin_main_relations = self.trigger_pins_main_relations(&trigger);
-            if !trigger_when_matches(
-                self,
-                &trigger,
-                Some(&base_frame),
-                pin_main_relations,
-            )
-            .await?
-            {
-                continue;
+            if let Some(when_expr) = trigger.when_clause.as_ref() {
+                let matched = if let Some(truth) = trigger_when_template_truth(
+                    self,
+                    &trigger,
+                    when_expr,
+                    &base_frame,
+                    pin_main_relations,
+                ) {
+                    truth?
+                } else {
+                    Box::pin(trigger_when_matches_slow(
+                        self,
+                        &trigger,
+                        when_expr,
+                        Some(&base_frame),
+                        pin_main_relations,
+                    ))
+                    .await?
+                };
+                if !matched {
+                    continue;
+                }
             }
 
             // Execute each statement in the trigger body, in one change-tracking
             // frame (see TriggerChangeTrackingRestoreGuard).
             let _change_tracking_guard = TriggerChangeTrackingRestoreGuard::new(self);
             for (index, stmt) in trigger.body.iter().enumerate() {
-                let (bound_stmt, bound_params) = self.bound_trigger_body_statement(
+                let bound_stmt = self.bound_trigger_body_statement(
                     &trigger,
                     index,
                     stmt,
                     &base_frame,
                     pin_main_relations,
+                    &mut bound_params,
                 );
                 match self
                     .execute_bound_trigger_statement(
@@ -92703,12 +92979,17 @@ impl Connection {
         // Reverse-creation (LIFO, newest first) order to match C SQLite — see
         // fire_before_triggers (bd-5vr3b). Stable across reopen because
         // `self.triggers` is always in creation order.
+        let target_schema = target
+            .schema
+            .as_deref()
+            .unwrap_or_else(|| self.visible_trigger_target_schema(&target.name));
         let triggers = self.triggers.borrow();
-        let matching: Vec<_> = triggers
+        let matching: SmallVec<[Arc<TriggerDef>; 2]> = triggers
             .iter()
             .rev()
             .filter(|t| {
-                self.trigger_matches_target(t, &target.name, target.schema.as_deref())
+                t.table_name.eq_ignore_ascii_case(&target.name)
+                    && t.bound_table_schema.eq_ignore_ascii_case(target_schema)
                     && t.timing == fsqlite_ast::TriggerTiming::After
                     && trigger_event_matches(&t.event, event)
             })
@@ -92723,6 +93004,7 @@ impl Connection {
         let _materialized_scope = MaterializedBindingsVisibilityGuard::for_trigger_scope(self);
         let base_frame =
             self.make_trigger_frame(target, old_values, new_values, old_rowid, new_rowid, None)?;
+        let mut bound_params = SmallVec::<[SqliteValue; 4]>::new();
         for trigger in matching {
             if self.trigger_recursion_suppressed(&trigger) {
                 continue;
@@ -92730,27 +93012,41 @@ impl Connection {
             self.ensure_trigger_admission_available()?;
             let _frame_guard = self.push_trigger_frame(&trigger.name, trigger.temporary);
             let pin_main_relations = self.trigger_pins_main_relations(&trigger);
-            if !trigger_when_matches(
-                self,
-                &trigger,
-                Some(&base_frame),
-                pin_main_relations,
-            )
-            .await?
-            {
-                continue;
+            if let Some(when_expr) = trigger.when_clause.as_ref() {
+                let matched = if let Some(truth) = trigger_when_template_truth(
+                    self,
+                    &trigger,
+                    when_expr,
+                    &base_frame,
+                    pin_main_relations,
+                ) {
+                    truth?
+                } else {
+                    Box::pin(trigger_when_matches_slow(
+                        self,
+                        &trigger,
+                        when_expr,
+                        Some(&base_frame),
+                        pin_main_relations,
+                    ))
+                    .await?
+                };
+                if !matched {
+                    continue;
+                }
             }
 
             // Execute each statement in the trigger body, in one change-tracking
             // frame (see TriggerChangeTrackingRestoreGuard).
             let _change_tracking_guard = TriggerChangeTrackingRestoreGuard::new(self);
             for (index, stmt) in trigger.body.iter().enumerate() {
-                let (bound_stmt, bound_params) = self.bound_trigger_body_statement(
+                let bound_stmt = self.bound_trigger_body_statement(
                     &trigger,
                     index,
                     stmt,
                     &base_frame,
                     pin_main_relations,
+                    &mut bound_params,
                 );
                 match self
                     .execute_bound_trigger_statement(
@@ -93231,12 +93527,17 @@ impl Connection {
         // Reverse-creation (LIFO, newest first) order to match C SQLite — see
         // fire_before_triggers (bd-5vr3b). Stable across reopen because
         // `self.triggers` is always in creation order.
+        let target_schema = target
+            .schema
+            .as_deref()
+            .unwrap_or_else(|| self.visible_trigger_target_schema(&target.name));
         let triggers = self.triggers.borrow();
-        let matching: Vec<_> = triggers
+        let matching: SmallVec<[Arc<TriggerDef>; 2]> = triggers
             .iter()
             .rev()
             .filter(|trigger| {
-                self.trigger_matches_target(trigger, &target.name, target.schema.as_deref())
+                trigger.table_name.eq_ignore_ascii_case(&target.name)
+                    && trigger.bound_table_schema.eq_ignore_ascii_case(target_schema)
                     && trigger.timing == fsqlite_ast::TriggerTiming::InsteadOf
                     && trigger_event_matches(&trigger.event, event)
             })
@@ -93263,16 +93564,21 @@ impl Connection {
             })
             .unwrap_or_default();
         let base_frame = TriggerFrame {
-            table_name: view_name.to_owned(),
-            column_names: column_names.to_vec(),
-            column_collations,
-            rowid_alias_col_idx: None,
-            old_row: old_values.map(<[SqliteValue]>::to_vec),
-            new_row: new_values.map(<[SqliteValue]>::to_vec),
+            schema: Rc::new(TriggerFrameSchema {
+                table_name: view_name.to_owned(),
+                column_names: column_names.to_vec(),
+                column_collations,
+                rowid_alias_col_idx: None,
+                new_row_affinities: Vec::new(),
+                has_generated_columns: false,
+            }),
+            old_row: old_values.map(Cow::Borrowed),
+            new_row: new_values.map(Cow::Borrowed),
             // Views have no rowid; INSTEAD OF triggers never resolve NEW/OLD.rowid.
             old_rowid: None,
             new_rowid: None,
         };
+        let mut bound_params = SmallVec::<[SqliteValue; 4]>::new();
         for trigger in matching {
             if self.trigger_recursion_suppressed(&trigger) {
                 continue;
@@ -93294,12 +93600,13 @@ impl Connection {
             // TriggerChangeTrackingRestoreGuard).
             let _change_tracking_guard = TriggerChangeTrackingRestoreGuard::new(self);
             for (index, stmt) in trigger.body.iter().enumerate() {
-                let (bound_stmt, bound_params) = self.bound_trigger_body_statement(
+                let bound_stmt = self.bound_trigger_body_statement(
                     &trigger,
                     index,
                     stmt,
                     &base_frame,
                     pin_main_relations,
+                    &mut bound_params,
                 );
                 match self
                     .execute_bound_trigger_statement(
@@ -197382,7 +197689,7 @@ fn sqlite_value_to_literal(value: &SqliteValue) -> Literal {
 }
 
 #[allow(clippy::too_many_lines)]
-fn bind_trigger_columns_in_statement(statement: &mut Statement, frame: &TriggerFrame) {
+fn bind_trigger_columns_in_statement(statement: &mut Statement, frame: &TriggerFrame<'_>) {
     match statement {
         Statement::Select(select) => {
             bind_trigger_columns_in_select_statement(select, frame);
@@ -197434,7 +197741,7 @@ fn bind_trigger_columns_in_statement(statement: &mut Statement, frame: &TriggerF
                 }
             }
             let trigger_table_name_shadowed = update.from.as_ref().is_some_and(|from_clause| {
-                from_clause_has_visible_source_named(from_clause, &frame.table_name)
+                from_clause_has_visible_source_named(from_clause, frame.table_name())
             });
             // In DML trigger bodies, bare column references in SET values
             // and WHERE clauses refer to the DML's target table columns,
@@ -197504,7 +197811,7 @@ fn bind_trigger_columns_in_statement(statement: &mut Statement, frame: &TriggerF
 /// would leave untouched (real subquery columns, expressions, etc.).
 fn trigger_result_column_implied_name(
     expr: &Expr,
-    frame: &TriggerFrame,
+    frame: &TriggerFrame<'_>,
     prefix_only: bool,
     trigger_table_name_shadowed: bool,
 ) -> Option<String> {
@@ -197522,7 +197829,7 @@ fn trigger_result_column_implied_name(
         }
     }
     if trigger_table_name_shadowed
-        && table_prefix.is_some_and(|prefix| prefix.eq_ignore_ascii_case(&frame.table_name))
+        && table_prefix.is_some_and(|prefix| prefix.eq_ignore_ascii_case(frame.table_name()))
     {
         return None;
     }
@@ -197535,7 +197842,7 @@ fn trigger_result_column_implied_name(
 
 fn bind_trigger_columns_in_result_columns(
     columns: &mut Vec<ResultColumn>,
-    frame: &TriggerFrame,
+    frame: &TriggerFrame<'_>,
     prefix_only: bool,
     trigger_table_name_shadowed: bool,
 ) {
@@ -197590,7 +197897,7 @@ fn bind_trigger_columns_in_result_columns(
 
 fn expand_trigger_pseudo_table_star(
     name: &QualifiedName,
-    frame: &TriggerFrame,
+    frame: &TriggerFrame<'_>,
     allow_trigger_table_shorthand: bool,
 ) -> Option<Vec<ResultColumn>> {
     if name.schema.is_some() {
@@ -197599,12 +197906,12 @@ fn expand_trigger_pseudo_table_star(
     let prefix = name.name.as_str();
     let is_pseudo_prefix = prefix.eq_ignore_ascii_case("old")
         || prefix.eq_ignore_ascii_case("new")
-        || (allow_trigger_table_shorthand && prefix.eq_ignore_ascii_case(&frame.table_name));
+        || (allow_trigger_table_shorthand && prefix.eq_ignore_ascii_case(frame.table_name()));
     if !is_pseudo_prefix {
         return None;
     }
     frame
-        .column_names
+        .column_names()
         .iter()
         .map(|column_name| {
             frame
@@ -197666,7 +197973,7 @@ fn table_or_subquery_exposes_source_name(source: &TableOrSubquery, source_name: 
     }
 }
 
-fn bind_trigger_columns_in_select_statement(select: &mut SelectStatement, frame: &TriggerFrame) {
+fn bind_trigger_columns_in_select_statement(select: &mut SelectStatement, frame: &TriggerFrame<'_>) {
     if let Some(with_clause) = &mut select.with {
         for cte in &mut with_clause.ctes {
             bind_trigger_columns_in_select_statement(&mut cte.query, frame);
@@ -197674,7 +197981,7 @@ fn bind_trigger_columns_in_select_statement(select: &mut SelectStatement, frame:
     }
 
     let trigger_table_name_shadowed =
-        select_statement_has_visible_source_named(select, &frame.table_name);
+        select_statement_has_visible_source_named(select, frame.table_name());
     // bd-f5s4w: the ORDER BY and LIMIT of a SELECT with a FROM clause resolve
     // bare names against its own sources and result columns, exactly as its
     // WHERE does (`bind_trigger_columns_in_select_core`): only explicit
@@ -197725,7 +198032,7 @@ fn bind_trigger_columns_in_select_statement(select: &mut SelectStatement, frame:
     }
 }
 
-fn bind_trigger_columns_in_select_core(core: &mut SelectCore, frame: &TriggerFrame) {
+fn bind_trigger_columns_in_select_core(core: &mut SelectCore, frame: &TriggerFrame<'_>) {
     match core {
         SelectCore::Select {
             columns,
@@ -197737,7 +198044,7 @@ fn bind_trigger_columns_in_select_core(core: &mut SelectCore, frame: &TriggerFra
             ..
         } => {
             let trigger_table_name_shadowed = from.as_ref().is_some_and(|from_clause| {
-                from_clause_has_visible_source_named(from_clause, &frame.table_name)
+                from_clause_has_visible_source_named(from_clause, frame.table_name())
             });
             // A nested SELECT with its own FROM clause introduces a new naming
             // scope: unqualified column references (e.g. `WHERE id = 1` in
@@ -197805,7 +198112,7 @@ fn bind_trigger_columns_in_select_core(core: &mut SelectCore, frame: &TriggerFra
 
 fn bind_trigger_columns_in_from_clause(
     from: &mut fsqlite_ast::FromClause,
-    frame: &TriggerFrame,
+    frame: &TriggerFrame<'_>,
     trigger_table_name_shadowed: bool,
 ) {
     bind_trigger_columns_in_table_or_subquery(&mut from.source, frame, trigger_table_name_shadowed);
@@ -197823,7 +198130,7 @@ fn bind_trigger_columns_in_from_clause(
 
 fn bind_trigger_columns_in_table_or_subquery(
     source: &mut TableOrSubquery,
-    frame: &TriggerFrame,
+    frame: &TriggerFrame<'_>,
     trigger_table_name_shadowed: bool,
 ) {
     match source {
@@ -197844,7 +198151,7 @@ fn bind_trigger_columns_in_table_or_subquery(
 
 fn bind_trigger_columns_in_window_spec(
     spec: &mut fsqlite_ast::WindowSpec,
-    frame: &TriggerFrame,
+    frame: &TriggerFrame<'_>,
     trigger_table_name_shadowed: bool,
 ) {
     for expr in &mut spec.partition_by {
@@ -197872,7 +198179,7 @@ fn bind_trigger_columns_in_window_spec(
 
 fn bind_trigger_columns_in_frame_bound(
     bound: &mut fsqlite_ast::FrameBound,
-    frame: &TriggerFrame,
+    frame: &TriggerFrame<'_>,
     trigger_table_name_shadowed: bool,
 ) {
     match bound {
@@ -198015,7 +198322,7 @@ fn trigger_bound_param(
 /// them as nested statements with the parameters bound. Subqueries nested
 /// deeper in an expression are materialized through helpers that execute
 /// without parameters, so they keep literals.
-fn bind_trigger_when_expr(expr: &mut Expr, frame: &TriggerFrame) -> Vec<SqliteValue> {
+fn bind_trigger_when_expr(expr: &mut Expr, frame: &TriggerFrame<'_>) -> Vec<SqliteValue> {
     collect_trigger_bound_params(false, || bind_trigger_when_skeleton(expr, frame))
 }
 
@@ -198037,7 +198344,7 @@ fn bind_trigger_when_expr(expr: &mut Expr, frame: &TriggerFrame) -> Vec<SqliteVa
 /// non-TEMP trigger while a TEMP table shadows a main one, bd-f5s4w).
 fn bind_trigger_body_statement(
     statement: &Statement,
-    frame: &TriggerFrame,
+    frame: &TriggerFrame<'_>,
     pin_main_relations: bool,
 ) -> (Statement, Vec<SqliteValue>) {
     let mut bound = statement.clone();
@@ -198381,10 +198688,7 @@ struct TriggerBindingShape {
     pin_main_relations: bool,
     dqs_enabled: bool,
     schema_generation: u64,
-    table_name: String,
-    column_count: usize,
-    column_collations: Vec<Option<String>>,
-    rowid_alias_col_idx: Option<usize>,
+    frame_schema: Rc<TriggerFrameSchema>,
     rows: [bool; 4],
 }
 
@@ -198394,23 +198698,20 @@ impl TriggerBindingShape {
         pin_main_relations: bool,
         dqs_enabled: bool,
         schema_generation: u64,
-        frame: &TriggerFrame,
+        frame: &TriggerFrame<'_>,
     ) -> Self {
         Self {
             trigger: Arc::clone(trigger),
             pin_main_relations,
             dqs_enabled,
             schema_generation,
-            table_name: frame.table_name.clone(),
-            column_count: frame.column_names.len(),
-            column_collations: frame.column_collations.clone(),
-            rowid_alias_col_idx: frame.rowid_alias_col_idx,
+            frame_schema: Rc::clone(&frame.schema),
             rows: Self::frame_rows(frame),
         }
     }
 
     /// Which of OLD, NEW and their rowids `frame` has.
-    fn frame_rows(frame: &TriggerFrame) -> [bool; 4] {
+    fn frame_rows(frame: &TriggerFrame<'_>) -> [bool; 4] {
         [
             frame.old_row.is_some(),
             frame.new_row.is_some(),
@@ -198425,30 +198726,516 @@ impl TriggerBindingShape {
         pin_main_relations: bool,
         dqs_enabled: bool,
         schema_generation: u64,
-        frame: &TriggerFrame,
+        frame: &TriggerFrame<'_>,
     ) -> bool {
-        Arc::ptr_eq(&self.trigger, trigger)
+        if !(Arc::ptr_eq(&self.trigger, trigger)
             && self.pin_main_relations == pin_main_relations
             && self.dqs_enabled == dqs_enabled
             && self.schema_generation == schema_generation
-            && self.rows == Self::frame_rows(frame)
-            && self.column_count == frame.column_names.len()
-            && self.rowid_alias_col_idx == frame.rowid_alias_col_idx
-            && self.table_name == frame.table_name
-            && self.column_collations == frame.column_collations
+            && self.rows == Self::frame_rows(frame))
+        {
+            return false;
+        }
+        if Rc::ptr_eq(&self.frame_schema, &frame.schema) {
+            return true;
+        }
+        self.frame_schema.column_names.len() == frame.schema.column_names.len()
+            && self.frame_schema.rowid_alias_col_idx == frame.schema.rowid_alias_col_idx
+            && self.frame_schema.table_name == frame.schema.table_name
+            && self.frame_schema.column_collations == frame.schema.column_collations
     }
 }
 
-/// bd-fpr5g lever 3a: a parameter-bound trigger body statement, bound once
-/// for every firing row whose binding shape fits (see
-/// [`TriggerBindingShape`]).
+/// bd-fpr5g lever 4: pre-compiled synchronous expression tree for trigger
+/// `WHEN` clauses (`TriggerWhenTwinGuard`) and constant-over-OLD/NEW body
+/// `WHERE` conjuncts (`TriggerBodyWhereGuard`).
+///
+/// Mirrors [`Connection::try_eval_expr_truthiness_sync`] and
+/// [`Connection::try_eval_expr_with_subqueries_sync`] over the
+/// exact sync-evaluable AST subset (literals, numbered `?N` placeholders,
+/// unary/binary ops, `CAST`, `COLLATE`, `IS [NOT] NULL`, `IS [NOT] TRUE/FALSE`,
+/// `AND`/`OR` with `bd-0ivvf` absorbing-constant folds, and searched `CASE`),
+/// pre-parsing literals, pre-resolving comparison affinities/collations, and
+/// reading values by reference straight from `TriggerFrame` or `params` with
+/// zero per-firing AST traversal or `SqliteValue` cloning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompiledTruth {
+    True,
+    False,
+    Null,
+}
+
+impl CompiledTruth {
+    #[inline]
+    const fn from_bool(value: bool) -> Self {
+        if value { Self::True } else { Self::False }
+    }
+
+    #[inline]
+    const fn from_opt_bool(value: Option<bool>) -> Self {
+        match value {
+            Some(true) => Self::True,
+            Some(false) => Self::False,
+            None => Self::Null,
+        }
+    }
+
+    #[inline]
+    const fn negate(self) -> Self {
+        match self {
+            Self::True => Self::False,
+            Self::False => Self::True,
+            Self::Null => Self::Null,
+        }
+    }
+}
+
+enum CompiledWhenExpr {
+    Literal(SqliteValue),
+    Slot(TriggerValueSlot),
+    Param(usize),
+    UnaryOp {
+        op: UnaryOp,
+        expr: Box<Self>,
+    },
+    Cast {
+        expr: Box<Self>,
+        type_name: String,
+    },
+    IsNull {
+        expr: Box<Self>,
+        not: bool,
+    },
+    TruthTest {
+        expr: Box<Self>,
+        expected: bool,
+        op: BinaryOp,
+    },
+    Compare {
+        left: Box<Self>,
+        op: BinaryOp,
+        right: Box<Self>,
+        affinity: Option<TypeAffinity>,
+        collation: Option<String>,
+    },
+    Arith {
+        left: Box<Self>,
+        op: BinaryOp,
+        right: Box<Self>,
+    },
+    LogicChain {
+        is_and: bool,
+        absorbing_result: Option<bool>,
+        operands: Vec<Self>,
+    },
+    Case {
+        whens: Vec<(Self, Self)>,
+        else_expr: Option<Box<Self>>,
+    },
+}
+
+impl CompiledWhenExpr {
+    fn compile(
+        expr: &Expr,
+        slots: Option<&[TriggerValueSlot]>,
+        param_count: usize,
+    ) -> Option<Self> {
+        match expr {
+            Expr::Literal(lit, _) => Some(Self::Literal(literal_to_join_value(lit))),
+            Expr::Placeholder(PlaceholderType::Numbered(number), _) => {
+                let index = usize::try_from(*number).ok()?.checked_sub(1)?;
+                if let Some(slots) = slots {
+                    Some(Self::Slot(*slots.get(index)?))
+                } else {
+                    (index < param_count).then_some(Self::Param(index))
+                }
+            }
+            Expr::Collate { expr: inner, .. } => Self::compile(inner, slots, param_count),
+            Expr::Cast {
+                expr: inner,
+                type_name,
+                ..
+            } => Some(Self::Cast {
+                expr: Box::new(Self::compile(inner, slots, param_count)?),
+                type_name: type_name.name.clone(),
+            }),
+            Expr::IsNull {
+                expr: inner, not, ..
+            } => Some(Self::IsNull {
+                expr: Box::new(Self::compile(inner, slots, param_count)?),
+                not: *not,
+            }),
+            Expr::UnaryOp {
+                op, expr: inner, ..
+            } => Some(Self::UnaryOp {
+                op: *op,
+                expr: Box::new(Self::compile(inner, slots, param_count)?),
+            }),
+            Expr::BinaryOp {
+                left, op, right, ..
+            } => {
+                if let Some(expected) = op.truth_test(right) {
+                    return Some(Self::TruthTest {
+                        expr: Box::new(Self::compile(left, slots, param_count)?),
+                        expected,
+                        op: *op,
+                    });
+                }
+                if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                    let mut chain = SmallVec::<[&Expr; 4]>::new();
+                    collect_same_binary_op_operands_small(expr, *op, &mut chain);
+                    let is_and = matches!(op, BinaryOp::And);
+                    let absorbing_result = chain
+                        .iter()
+                        .any(|operand| expr_is_constant_absorbing_for(operand, is_and))
+                        .then_some(!is_and);
+                    let mut operands = Vec::with_capacity(chain.len());
+                    for operand in chain {
+                        operands.push(Self::compile(operand, slots, param_count)?);
+                    }
+                    return Some(Self::LogicChain {
+                        is_and,
+                        absorbing_result,
+                        operands,
+                    });
+                }
+                let compiled_left = Box::new(Self::compile(left, slots, param_count)?);
+                let compiled_right = Box::new(Self::compile(right, slots, param_count)?);
+                if matches!(
+                    op,
+                    BinaryOp::Eq
+                        | BinaryOp::Ne
+                        | BinaryOp::Gt
+                        | BinaryOp::Lt
+                        | BinaryOp::Ge
+                        | BinaryOp::Le
+                        | BinaryOp::Is
+                        | BinaryOp::IsNot
+                ) {
+                    let affinity = TypeAffinity::comparison_affinity(
+                        resolve_operand_affinity(left, &[]),
+                        resolve_operand_affinity(right, &[]),
+                    );
+                    let collation = join_comparison_collation(left, right, &[]);
+                    Some(Self::Compare {
+                        left: compiled_left,
+                        op: *op,
+                        right: compiled_right,
+                        affinity,
+                        collation,
+                    })
+                } else {
+                    Some(Self::Arith {
+                        left: compiled_left,
+                        op: *op,
+                        right: compiled_right,
+                    })
+                }
+            }
+            Expr::Case {
+                operand: None,
+                whens,
+                else_expr,
+                ..
+            } => {
+                let mut compiled_whens = Vec::with_capacity(whens.len());
+                for (when_expr, then_expr) in whens {
+                    compiled_whens.push((
+                        Self::compile(when_expr, slots, param_count)?,
+                        Self::compile(then_expr, slots, param_count)?,
+                    ));
+                }
+                let compiled_else = match else_expr.as_deref() {
+                    Some(el) => Some(Box::new(Self::compile(el, slots, param_count)?)),
+                    None => None,
+                };
+                Some(Self::Case {
+                    whens: compiled_whens,
+                    else_expr: compiled_else,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn compare_values(
+        left: &SqliteValue,
+        right: &SqliteValue,
+        affinity: Option<TypeAffinity>,
+        collation: Option<&str>,
+    ) -> std::cmp::Ordering {
+        if let (SqliteValue::Integer(a), SqliteValue::Integer(b)) = (left, right)
+            && affinity != Some(TypeAffinity::Text)
+        {
+            return a.cmp(b);
+        }
+        with_current_join_eval_collation_context(|context| {
+            let registry = context.map_or(&*ROW_VALUE_BUILTIN_COLLATIONS, |ctx| &ctx.registry);
+            cmp_values_with_affinity(left, right, affinity, collation, registry)
+        })
+    }
+
+    #[inline]
+    fn eval_compare_truth(
+        left: &SqliteValue,
+        op: BinaryOp,
+        right: &SqliteValue,
+        affinity: Option<TypeAffinity>,
+        collation: Option<&str>,
+    ) -> Option<bool> {
+        match op {
+            BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Gt
+            | BinaryOp::Lt
+            | BinaryOp::Ge
+            | BinaryOp::Le => {
+                if left.is_null() || right.is_null() {
+                    return None;
+                }
+                let cmp = Self::compare_values(left, right, affinity, collation);
+                Some(match op {
+                    BinaryOp::Eq => cmp == std::cmp::Ordering::Equal,
+                    BinaryOp::Ne => cmp != std::cmp::Ordering::Equal,
+                    BinaryOp::Gt => cmp == std::cmp::Ordering::Greater,
+                    BinaryOp::Lt => cmp == std::cmp::Ordering::Less,
+                    BinaryOp::Ge => cmp != std::cmp::Ordering::Less,
+                    BinaryOp::Le => cmp != std::cmp::Ordering::Greater,
+                    _ => unreachable!("outer match filters to comparison ops only"),
+                })
+            }
+            BinaryOp::Is | BinaryOp::IsNot => {
+                let equal = match (left.is_null(), right.is_null()) {
+                    (true, true) => true,
+                    (true, false) | (false, true) => false,
+                    (false, false) => {
+                        Self::compare_values(left, right, affinity, collation)
+                            == std::cmp::Ordering::Equal
+                    }
+                };
+                Some(if op == BinaryOp::IsNot { !equal } else { equal })
+            }
+            _ => unreachable!("Compare only holds comparison operators"),
+        }
+    }
+
+    fn eval_truthiness(
+        &self,
+        frame: Option<&TriggerFrame<'_>>,
+        params: &[SqliteValue],
+        seeking_true: bool,
+    ) -> Option<CompiledTruth> {
+        match self {
+            Self::LogicChain {
+                is_and,
+                absorbing_result,
+                operands,
+            } => {
+                if let Some(absorbed) = *absorbing_result {
+                    return Some(CompiledTruth::from_bool(absorbed));
+                }
+                let mut saw_null = false;
+                for operand in operands {
+                    match operand.eval_truthiness(frame, params, seeking_true)? {
+                        CompiledTruth::Null => {
+                            if *is_and == seeking_true {
+                                return Some(CompiledTruth::Null);
+                            }
+                            saw_null = true;
+                        }
+                        CompiledTruth::False => {
+                            if *is_and {
+                                return Some(CompiledTruth::False);
+                            }
+                        }
+                        CompiledTruth::True => {
+                            if !*is_and {
+                                return Some(CompiledTruth::True);
+                            }
+                        }
+                    }
+                }
+                Some(if saw_null {
+                    CompiledTruth::Null
+                } else {
+                    CompiledTruth::from_bool(*is_and)
+                })
+            }
+            Self::UnaryOp {
+                op: UnaryOp::Not,
+                expr: inner,
+            } => Some(
+                inner
+                    .eval_truthiness(frame, params, !seeking_true)?
+                    .negate(),
+            ),
+            Self::Compare {
+                left,
+                op,
+                right,
+                affinity,
+                collation,
+            } => {
+                let lv = left.eval_value(frame, params)?;
+                let rv = right.eval_value(frame, params)?;
+                Some(CompiledTruth::from_opt_bool(Self::eval_compare_truth(
+                    lv.as_ref(),
+                    *op,
+                    rv.as_ref(),
+                    *affinity,
+                    collation.as_deref(),
+                )))
+            }
+            Self::IsNull { expr: inner, not } => {
+                let val = inner.eval_value(frame, params)?;
+                Some(CompiledTruth::from_bool(if *not {
+                    !val.is_null()
+                } else {
+                    val.is_null()
+                }))
+            }
+            _ => {
+                let value = self.eval_value(frame, params)?;
+                Some(if value.is_null() {
+                    CompiledTruth::Null
+                } else {
+                    CompiledTruth::from_bool(is_sqlite_truthy(value.as_ref()))
+                })
+            }
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn eval_value<'a>(
+        &'a self,
+        frame: Option<&'a TriggerFrame<'_>>,
+        params: &'a [SqliteValue],
+    ) -> Option<Cow<'a, SqliteValue>> {
+        match self {
+            Self::Literal(value) => Some(Cow::Borrowed(value)),
+            Self::Slot(slot) => frame?.lookup_slot_ref(*slot),
+            Self::Param(index) => params.get(*index).map(Cow::Borrowed),
+            Self::LogicChain { .. } => None,
+            Self::Cast {
+                expr: inner,
+                type_name,
+            } => {
+                let val = inner.eval_value(frame, params)?;
+                if type_name.eq_ignore_ascii_case("INTEGER")
+                    && matches!(val.as_ref(), SqliteValue::Integer(_) | SqliteValue::Null)
+                {
+                    return Some(val);
+                }
+                Some(Cow::Owned(apply_cast(val.into_owned(), type_name)))
+            }
+            Self::IsNull { expr: inner, not } => {
+                let val = inner.eval_value(frame, params)?;
+                let result = if *not { !val.is_null() } else { val.is_null() };
+                Some(Cow::Owned(SqliteValue::Integer(i64::from(result))))
+            }
+            Self::TruthTest {
+                expr: inner,
+                expected,
+                op,
+            } => {
+                let val = inner.eval_value(frame, params)?;
+                Some(Cow::Owned(sqlite_truth_test_result(
+                    val.as_ref(),
+                    *expected,
+                    *op,
+                )))
+            }
+            Self::UnaryOp { op, expr: inner } => {
+                let val = inner.eval_value(frame, params)?;
+                let out = match op {
+                    UnaryOp::Negate => match val.as_ref() {
+                        SqliteValue::Integer(n) => n
+                            .checked_neg()
+                            .map_or_else(|| SqliteValue::Float(-(*n as f64)), SqliteValue::Integer),
+                        SqliteValue::Float(f) => SqliteValue::Float(-f),
+                        _ => SqliteValue::Null,
+                    },
+                    UnaryOp::Plus => return Some(val),
+                    UnaryOp::Not => {
+                        if val.is_null() {
+                            SqliteValue::Null
+                        } else {
+                            SqliteValue::Integer(i64::from(!is_sqlite_truthy(val.as_ref())))
+                        }
+                    }
+                    UnaryOp::BitNot => {
+                        if val.is_null() {
+                            SqliteValue::Null
+                        } else {
+                            SqliteValue::Integer(!val.to_integer())
+                        }
+                    }
+                };
+                Some(Cow::Owned(out))
+            }
+            Self::Compare {
+                left,
+                op,
+                right,
+                affinity,
+                collation,
+            } => {
+                let lv = left.eval_value(frame, params)?;
+                let rv = right.eval_value(frame, params)?;
+                let out = match Self::eval_compare_truth(
+                    lv.as_ref(),
+                    *op,
+                    rv.as_ref(),
+                    *affinity,
+                    collation.as_deref(),
+                ) {
+                    Some(b) => SqliteValue::Integer(i64::from(b)),
+                    None => SqliteValue::Null,
+                };
+                Some(Cow::Owned(out))
+            }
+            Self::Arith { left, op, right } => {
+                let lv = left.eval_value(frame, params)?;
+                let rv = right.eval_value(frame, params)?;
+                if let (SqliteValue::Integer(a), SqliteValue::Integer(b)) =
+                    (lv.as_ref(), rv.as_ref())
+                    && matches!(op, BinaryOp::Modulo)
+                {
+                    let out = if *b == 0 {
+                        SqliteValue::Null
+                    } else {
+                        SqliteValue::Integer(a.checked_rem(*b).unwrap_or(0))
+                    };
+                    return Some(Cow::Owned(out));
+                }
+                Some(Cow::Owned(eval_binary_op(lv.as_ref(), *op, rv.as_ref())))
+            }
+            Self::Case { whens, else_expr } => {
+                for (when_expr, then_expr) in whens {
+                    if when_expr.eval_truthiness(frame, params, true)? == CompiledTruth::True {
+                        return then_expr.eval_value(frame, params);
+                    }
+                }
+                match else_expr {
+                    Some(el) => el.eval_value(frame, params),
+                    None => Some(Cow::Owned(SqliteValue::Null)),
+                }
+            }
+        }
+    }
+}
+
+/// bd-fpr5g lever 3a / lever 4: a parameter-bound trigger body statement,
+/// bound once for every firing row whose binding shape fits (see
+/// [`TriggerBindingShape`]), with pre-resolved `TriggerValueSlot` indices.
 struct TriggerBodyTemplate {
     shape: TriggerBindingShape,
     index: usize,
     conflict: Option<fsqlite_ast::ConflictAction>,
     /// The bound statement, with the firing statement's conflict override.
     statement: Statement,
-    keys: Vec<(Option<String>, String)>,
+    slots: SmallVec<[TriggerValueSlot; 4]>,
     /// bd-fpr5g lever 3b: the statement's compiled program, once captured.
     kernel: RefCell<insert_batch::TriggerBodyKernelSlot>,
     /// bd-fpr5g W3: the statement's WHERE conjuncts over OLD / NEW alone
@@ -198459,22 +199246,18 @@ struct TriggerBodyTemplate {
     where_guards_armed: Cell<bool>,
 }
 
-/// bd-fpr5g W3: an AND conjunct of a body UPDATE's or DELETE's WHERE that
-/// reads only OLD / NEW values (the template's `?N` parameters) and literals,
-/// through operators the synchronous twin evaluates: as bound (`parameters`),
-/// and with one firing's values written over its `?N` leaves (`bound`, the
-/// tree the twin evaluates; `refill_trigger_when_values`).
+/// bd-fpr5g W3 / lever 4: an AND conjunct of a body UPDATE's or DELETE's WHERE
+/// that reads only OLD / NEW values (the template's `?N` parameters) and
+/// literals, pre-compiled into [`CompiledWhenExpr`].
 struct TriggerBodyWhereGuard {
-    parameters: Expr,
-    bound: RefCell<Expr>,
+    compiled: CompiledWhenExpr,
 }
 
-/// bd-fpr5g W3: the WHERE conjuncts of the bound body statement `statement`
-/// that the synchronous twin can decide from a firing's parameter values
-/// alone (`params` are the first firing's, used to check that). Only a plain
-/// UPDATE or DELETE has them: no WITH, FROM, ORDER BY or LIMIT. A conjunct
-/// with a column, a function, a subquery or any other node the twin does not
-/// evaluate is left to the statement's program.
+/// bd-fpr5g W3 / lever 4: the WHERE conjuncts of the bound body statement
+/// `statement` that the synchronous twin can decide from a firing's parameter
+/// values alone. Only a plain UPDATE or DELETE has them: no WITH, FROM,
+/// ORDER BY or LIMIT. A conjunct with a column, a function, a subquery or any
+/// other node the twin does not evaluate is left to the statement's program.
 ///
 /// Stock codes every constant WHERE term ahead of the loop, in WHERE order,
 /// and leaves at the first FALSE or NULL one. A constant term that can raise
@@ -198486,7 +199269,7 @@ struct TriggerBodyWhereGuard {
 /// stock reaches no row once a guard is FALSE or NULL.
 fn trigger_body_where_guards(
     statement: &Statement,
-    params: &[SqliteValue],
+    param_count: usize,
 ) -> Vec<TriggerBodyWhereGuard> {
     let where_clause = match statement {
         Statement::Update(update)
@@ -198511,14 +199294,8 @@ fn trigger_body_where_guards(
     collect_same_binary_op_operands_small(where_clause, BinaryOp::And, &mut conjuncts);
     let mut guards = Vec::new();
     for conjunct in conjuncts {
-        let mut bound = conjunct.clone();
-        if refill_trigger_when_values(&mut bound, conjunct, params)
-            && trigger_when_is_sync_evaluable(&bound)
-        {
-            guards.push(TriggerBodyWhereGuard {
-                parameters: conjunct.clone(),
-                bound: RefCell::new(bound),
-            });
+        if let Some(compiled) = CompiledWhenExpr::compile(conjunct, None, param_count) {
+            guards.push(TriggerBodyWhereGuard { compiled });
         } else if !trigger_body_where_term_cannot_raise(conjunct) {
             break;
         }
@@ -198558,31 +199335,19 @@ fn trigger_body_where_term_cannot_raise(expr: &Expr) -> bool {
 }
 
 impl TriggerBodyTemplate {
-    /// bd-fpr5g W3: whether one of the statement's WHERE conjuncts over OLD /
-    /// NEW alone is FALSE or NULL for this firing's `params`, every guard
-    /// before it being TRUE. The WHERE then holds for no row, so the statement
-    /// changes no row and fires no row trigger (stock codes such a term once,
-    /// ahead of the statement's loop, in WHERE order). `false` as soon as a
-    /// guard does not refill, the twin declines it or it raises an error:
-    /// the statement's program then runs and decides.
-    fn where_rules_out_every_row(
-        &self,
-        connection: &Connection,
-        params: &[SqliteValue],
-    ) -> bool {
-        let row: [SqliteValue; 0] = [];
-        let col_map: [(String, String, bool); 0] = [];
+    /// bd-fpr5g W3 / lever 4: whether one of the statement's WHERE conjuncts
+    /// over OLD / NEW alone is FALSE or NULL for this firing's `params`, every
+    /// guard before it being TRUE. The WHERE then holds for no row, so the
+    /// statement changes no row and fires no row trigger (stock codes such a
+    /// term once, ahead of the statement's loop, in WHERE order). `false` as
+    /// soon as the twin declines a guard: the statement's program then runs
+    /// and decides.
+    fn where_rules_out_every_row(&self, params: &[SqliteValue]) -> bool {
         for guard in &self.where_guards {
-            let Ok(mut bound) = guard.bound.try_borrow_mut() else {
-                return false;
-            };
-            if !refill_trigger_when_values(&mut bound, &guard.parameters, params) {
-                return false;
-            }
-            match connection.try_eval_expr_truthiness_sync(&bound, true, &row, &col_map) {
-                Some(Ok(Some(true))) => {}
-                Some(Ok(Some(false) | None)) => return true,
-                Some(Err(_)) | None => return false,
+            match guard.compiled.eval_truthiness(None, params, true) {
+                Some(CompiledTruth::True) => {}
+                Some(CompiledTruth::False | CompiledTruth::Null) => return true,
+                None => return false,
             }
         }
         false
@@ -198597,7 +199362,7 @@ impl TriggerBodyTemplate {
         conflict: Option<fsqlite_ast::ConflictAction>,
         dqs_enabled: bool,
         schema_generation: u64,
-        frame: &TriggerFrame,
+        frame: &TriggerFrame<'_>,
     ) -> bool {
         self.index == index
             && self.conflict == conflict
@@ -198610,13 +199375,26 @@ impl TriggerBodyTemplate {
             )
     }
 
-    /// This row's parameter values, or `None` when a reference the template
-    /// binds does not resolve in `frame`.
-    fn params(&self, frame: &TriggerFrame) -> Option<Vec<SqliteValue>> {
-        self.keys
-            .iter()
-            .map(|(prefix, column)| frame.lookup_value(prefix.as_deref(), column))
-            .collect()
+    /// Populate `out` with this row's parameter values via pre-resolved slots,
+    /// returning `false` when a reference the template binds does not resolve
+    /// in `frame`.
+    fn params_into(
+        &self,
+        frame: &TriggerFrame<'_>,
+        out: &mut SmallVec<[SqliteValue; 4]>,
+    ) -> bool {
+        #[cfg(test)]
+        TRIGGER_BODY_SLOT_LOOKUPS.with(|count| count.set(count.get() + 1));
+        out.clear();
+        out.reserve(self.slots.len());
+        for &slot in &self.slots {
+            let Some(value) = frame.lookup_slot(slot) else {
+                out.clear();
+                return false;
+            };
+            out.push(value);
+        }
+        true
     }
 }
 
@@ -198633,15 +199411,10 @@ struct TriggerWhenTemplate {
     guard: Option<TriggerWhenTwinGuard>,
 }
 
-/// A WHEN guard bound for the synchronous twin, twice: with a `?N` parameter
-/// for each OLD/NEW reference (`parameters`, whose references `keys` names in
-/// order), and with values (`bound`, the tree the twin evaluates). The two
-/// trees differ only where `parameters` has `?N`; each firing writes its own
-/// values there (`refill_trigger_when_values`), as the binder would.
+/// A WHEN guard pre-compiled once for the synchronous twin into a
+/// [`CompiledWhenExpr`] reading OLD/NEW slots directly from `TriggerFrame`.
 struct TriggerWhenTwinGuard {
-    parameters: Expr,
-    keys: Vec<(Option<String>, String)>,
-    bound: RefCell<Expr>,
+    compiled: CompiledWhenExpr,
 }
 
 impl TriggerWhenTemplate {
@@ -198649,7 +199422,7 @@ impl TriggerWhenTemplate {
     /// only where `trigger_when_matches` would take the twin for every row of
     /// this shape: its bound tree has no subquery parameters and passes
     /// `trigger_when_is_sync_evaluable`, and no DQS rewrite applies to it.
-    fn bind(shape: TriggerBindingShape, when: &Expr, frame: &TriggerFrame) -> Self {
+    fn bind(shape: TriggerBindingShape, when: &Expr, frame: &TriggerFrame<'_>) -> Self {
         let guard = Self::bind_twin_guard(&shape, when, frame);
         Self { shape, guard }
     }
@@ -198657,7 +199430,7 @@ impl TriggerWhenTemplate {
     fn bind_twin_guard(
         shape: &TriggerBindingShape,
         when: &Expr,
-        frame: &TriggerFrame,
+        frame: &TriggerFrame<'_>,
     ) -> Option<TriggerWhenTwinGuard> {
         // `Connection::resolve_trigger_when_dqs` rewrites names against the
         // schema; such a guard keeps the per-row path.
@@ -198679,11 +199452,12 @@ impl TriggerWhenTemplate {
         let (keys, _) = collect_trigger_bound_params_with_keys(true, || {
             bind_trigger_when_skeleton(&mut parameters, frame);
         });
-        Some(TriggerWhenTwinGuard {
-            parameters,
-            keys,
-            bound: RefCell::new(bound),
-        })
+        let slots: SmallVec<[TriggerValueSlot; 4]> = keys
+            .iter()
+            .map(|(prefix, column)| frame.resolve_slot(prefix.as_deref(), column))
+            .collect::<Option<_>>()?;
+        let compiled = CompiledWhenExpr::compile(&parameters, Some(&slots), slots.len())?;
+        Some(TriggerWhenTwinGuard { compiled })
     }
 }
 
@@ -198712,7 +199486,7 @@ impl BoundTriggerStatement {
 
 /// Walk the AND / OR / NOT skeleton of a WHEN clause: EXISTS leaves bind with
 /// parameters, everything else through the ordinary literal binder.
-fn bind_trigger_when_skeleton(expr: &mut Expr, frame: &TriggerFrame) {
+fn bind_trigger_when_skeleton(expr: &mut Expr, frame: &TriggerFrame<'_>) {
     // bd-90jrv: the comparison leaf below binds each operand on its own.
     wrap_trigger_operand_collations(expr, frame, false, false);
     match expr {
@@ -198768,7 +199542,7 @@ fn bind_trigger_when_skeleton(expr: &mut Expr, frame: &TriggerFrame) {
 }
 
 #[allow(clippy::too_many_lines)]
-fn bind_trigger_columns_in_expr(expr: &mut Expr, frame: &TriggerFrame) {
+fn bind_trigger_columns_in_expr(expr: &mut Expr, frame: &TriggerFrame<'_>) {
     bind_trigger_columns_in_expr_inner(expr, frame, false, false);
 }
 
@@ -198781,7 +199555,7 @@ fn bind_trigger_columns_in_expr(expr: &mut Expr, frame: &TriggerFrame) {
 /// `id` in `WHERE id = NEW.id` must refer to the scan row's column — not be
 /// replaced with the trigger pseudo-column value (which would turn the
 /// predicate into `WHERE 1 = 1`).
-fn bind_trigger_prefixed_only_in_expr(expr: &mut Expr, frame: &TriggerFrame) {
+fn bind_trigger_prefixed_only_in_expr(expr: &mut Expr, frame: &TriggerFrame<'_>) {
     bind_trigger_columns_in_expr_inner(expr, frame, true, false);
 }
 
@@ -198798,7 +199572,7 @@ fn trigger_column_collation(column: &ColumnInfo) -> Option<&str> {
 /// `table_prefix` with its OLD/NEW value.
 fn trigger_binder_may_bind_prefix(
     table_prefix: Option<&str>,
-    frame: &TriggerFrame,
+    frame: &TriggerFrame<'_>,
     prefix_only: bool,
     trigger_table_name_shadowed: bool,
 ) -> bool {
@@ -198814,7 +199588,7 @@ fn trigger_binder_may_bind_prefix(
         return false;
     }
     !(trigger_table_name_shadowed
-        && table_prefix.is_some_and(|prefix| prefix.eq_ignore_ascii_case(&frame.table_name)))
+        && table_prefix.is_some_and(|prefix| prefix.eq_ignore_ascii_case(frame.table_name())))
 }
 
 /// bd-90jrv: the non-BINARY collation of the OLD/NEW column `operand` names,
@@ -198822,7 +199596,7 @@ fn trigger_binder_may_bind_prefix(
 /// through both), when the binder will replace that reference with a value.
 fn trigger_pseudo_column_collation(
     operand: &Expr,
-    frame: &TriggerFrame,
+    frame: &TriggerFrame<'_>,
     prefix_only: bool,
     trigger_table_name_shadowed: bool,
 ) -> Option<String> {
@@ -198853,7 +199627,7 @@ fn trigger_pseudo_column_collation(
 /// resolve to column -1 there and carry none.
 fn trigger_pseudo_column_is_binary(
     operand: &Expr,
-    frame: &TriggerFrame,
+    frame: &TriggerFrame<'_>,
     prefix_only: bool,
     trigger_table_name_shadowed: bool,
 ) -> bool {
@@ -198914,7 +199688,7 @@ fn may_carry_declared_collation(expr: &Expr) -> bool {
 /// before planning so the column's index still serves the probe.
 fn wrap_trigger_operand_collations(
     expr: &mut Expr,
-    frame: &TriggerFrame,
+    frame: &TriggerFrame<'_>,
     prefix_only: bool,
     trigger_table_name_shadowed: bool,
 ) {
@@ -198922,7 +199696,7 @@ fn wrap_trigger_operand_collations(
     // wrapper can apply, and only against an opposite operand that may carry
     // a collation. Each arm tests that first, a match on the operand's kind,
     // so a body bound per row pays the walks below only where it can matter.
-    let all_binary = frame.column_collations.is_empty();
+    let all_binary = frame.column_collations().is_empty();
     let collation_of = |operand: &Expr| {
         if all_binary {
             return None;
@@ -199115,13 +199889,13 @@ fn wrap_trigger_operand_collations(
 /// bd-90jrv: wrap each result column of `core` that is a bound OLD/NEW
 /// reference to a non-BINARY column in that collation, which a compound
 /// SELECT takes for its ORDER BY and its set comparisons.
-fn wrap_trigger_result_column_collations(core: &mut SelectCore, frame: &TriggerFrame) {
+fn wrap_trigger_result_column_collations(core: &mut SelectCore, frame: &TriggerFrame<'_>) {
     let SelectCore::Select { columns, from, .. } = core else {
         return;
     };
     let prefix_only = from.is_some();
     let trigger_table_name_shadowed = from.as_ref().is_some_and(|from_clause| {
-        from_clause_has_visible_source_named(from_clause, &frame.table_name)
+        from_clause_has_visible_source_named(from_clause, frame.table_name())
     });
     for column in columns {
         if let ResultColumn::Expr { expr, .. } = column
@@ -199150,7 +199924,7 @@ fn wrap_in_trigger_collation(operand: &mut Expr, collation: String) {
 #[allow(clippy::too_many_lines)]
 fn bind_trigger_columns_in_expr_inner(
     expr: &mut Expr,
-    frame: &TriggerFrame,
+    frame: &TriggerFrame<'_>,
     prefix_only: bool,
     trigger_table_name_shadowed: bool,
 ) {
@@ -205168,6 +205942,18 @@ fn join_operand_expr_affinity(
     }
 }
 
+#[inline]
+fn expr_may_donate_comparison_affinity(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Cast { .. }
+            | Expr::Collate { .. }
+            | Expr::Column(..)
+            | Expr::BoundOuterValue { .. }
+            | Expr::Subquery(..)
+    )
+}
+
 fn compare_join_expr_values(
     left_expr: &Expr,
     left_value: &SqliteValue,
@@ -205175,6 +205961,17 @@ fn compare_join_expr_values(
     right_value: &SqliteValue,
     col_map: &[(String, String, bool)],
 ) -> std::cmp::Ordering {
+    // bd-fpr5g lever 4: two Integer values can only be coerced away from
+    // integer order when an operand donates TEXT affinity (Cast/Collate/
+    // Column/BoundOuterValue/Subquery), and collation never applies to
+    // integers. Skip AST collation/affinity walks and TLS borrows when
+    // neither expression can donate affinity.
+    if let (SqliteValue::Integer(a), SqliteValue::Integer(b)) = (left_value, right_value)
+        && !expr_may_donate_comparison_affinity(left_expr)
+        && !expr_may_donate_comparison_affinity(right_expr)
+    {
+        return a.cmp(b);
+    }
     let collation = join_comparison_collation(left_expr, right_expr, col_map);
     with_current_join_eval_collation_context(|context| {
         context.map_or_else(
@@ -235177,6 +235974,192 @@ mod tests {
     }
 
     #[test]
+    fn test_bd_fpr5g_lever4_trigger_frame_cache_when_eval_slots_and_validation_invalidation() {
+        asupersync::test_utils::run_test(|| async {
+            let conn = Connection::open(":memory:").await.unwrap();
+            conn.execute(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, v INTEGER, name TEXT COLLATE NOCASE);",
+            )
+            .await
+            .unwrap();
+            conn.execute("CREATE TABLE lg(id INTEGER, k INTEGER, v INTEGER, name TEXT);")
+                .await
+                .unwrap();
+            conn.execute("CREATE TABLE u(k INTEGER PRIMARY KEY, c INTEGER);")
+                .await
+                .unwrap();
+            conn.execute("INSERT INTO u VALUES (0, 0), (1, 0), (2, 0);")
+                .await
+                .unwrap();
+            conn.execute("CREATE TABLE src(id INTEGER PRIMARY KEY, k INTEGER, v INTEGER, name TEXT);")
+                .await
+                .unwrap();
+            conn.execute(
+                "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 30) \
+                 INSERT INTO src SELECT i, i % 3, i, CASE WHEN i % 2 = 0 THEN 'alpha' ELSE 'beta' END FROM s;",
+            )
+            .await
+            .unwrap();
+            // Exercises direct WHEN evaluation (int modulo + NOCASE collation + rowid INTEGER affinity),
+            // pre-resolved body TriggerValueSlot lookups, and TriggerBodyWhereGuard (`NEW.v > 10`).
+            conn.execute(
+                "CREATE TRIGGER tr_main AFTER INSERT ON t \
+                 WHEN NEW.v % 7 <> 3 AND (NEW.name = 'ALPHA' OR NEW.id = '15') \
+                 BEGIN \
+                   INSERT INTO lg VALUES (NEW.id, NEW.k, NEW.v, NEW.name); \
+                   UPDATE u SET c = c + 1 WHERE k = NEW.k AND NEW.v > 10; \
+                 END;",
+            )
+            .await
+            .unwrap();
+            // Three-valued logic guard: `NOT (NULL AND NEW.v = 0)` is:
+            // - `NOT (NULL AND FALSE) = NOT FALSE = TRUE` when `NEW.v != 0` (fires for 1..=30)
+            // - `NOT (NULL AND TRUE) = NOT NULL = NULL` when `NEW.v = 0` (does NOT fire for 100)
+            conn.execute("CREATE TABLE tvl(id INTEGER);").await.unwrap();
+            conn.execute(
+                "CREATE TRIGGER tr_tvl AFTER INSERT ON t \
+                 WHEN NOT (NULL AND NEW.v = 0) \
+                 BEGIN INSERT INTO tvl VALUES (NEW.id); END;",
+            )
+            .await
+            .unwrap();
+
+            let hits_before = super::TRIGGER_FRAME_SCHEMA_CACHE_HITS.with(std::cell::Cell::get);
+            let when_before = super::TRIGGER_WHEN_DIRECT_PARAM_EVALS.with(std::cell::Cell::get);
+            let slots_before = super::TRIGGER_BODY_SLOT_LOOKUPS.with(std::cell::Cell::get);
+            let skips_before =
+                super::VALIDATE_DML_TRIGGER_RELATIONS_FAST_SKIPS.with(std::cell::Cell::get);
+
+            conn.execute("INSERT INTO t SELECT id, k, v, name FROM src;")
+                .await
+                .unwrap();
+            // Insert one row with v = 0 to exercise `NOT (NULL AND TRUE) -> NULL` (must NOT fire).
+            conn.execute("INSERT INTO t VALUES (100, 0, 0, 'gamma');")
+                .await
+                .unwrap();
+
+            assert!(
+                super::TRIGGER_FRAME_SCHEMA_CACHE_HITS.with(std::cell::Cell::get) > hits_before,
+                "repeated trigger firings must reuse cached TriggerFrameSchema"
+            );
+            assert!(
+                super::TRIGGER_WHEN_DIRECT_PARAM_EVALS.with(std::cell::Cell::get) > when_before,
+                "WHEN template must evaluate CompiledWhenExpr directly"
+            );
+            assert!(
+                super::TRIGGER_BODY_SLOT_LOOKUPS.with(std::cell::Cell::get) > slots_before,
+                "TriggerBodyTemplate must resolve params via pre-indexed TriggerValueSlot"
+            );
+            assert!(
+                super::VALIDATE_DML_TRIGGER_RELATIONS_FAST_SKIPS.with(std::cell::Cell::get)
+                    > skips_before,
+                "repeated plain INSERTs on validated persistent triggers must take the zero-alloc fast skip"
+            );
+
+            // Verify exact NOCASE + rowid affinity + modulo results:
+            // Fired for i in 1..=30 where i % 7 != 3 AND (i % 2 == 0 OR i == 15).
+            let expected_lg: Vec<i64> = (1..=30)
+                .filter(|&i| i % 7 != 3 && (i % 2 == 0 || i == 15))
+                .collect();
+            let got_lg: Vec<i64> = conn
+                .query("SELECT id FROM lg ORDER BY id;")
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| match &row_values(r)[0] {
+                    SqliteValue::Integer(n) => *n,
+                    other => panic!("unexpected lg.id: {other:?}"),
+                })
+                .collect();
+            assert_eq!(got_lg, expected_lg, "NOCASE + rowid affinity WHEN mismatch");
+
+            // Verify TriggerBodyWhereGuard (`NEW.v > 10`) updated `u` accurately.
+            let expected_u: Vec<i64> = (0..3)
+                .map(|k| {
+                    i64::try_from(
+                        expected_lg
+                            .iter()
+                            .filter(|&&i| i % 3 == k && i > 10)
+                            .count(),
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let got_u: Vec<i64> = conn
+                .query("SELECT c FROM u ORDER BY k;")
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| match &row_values(r)[0] {
+                    SqliteValue::Integer(n) => *n,
+                    other => panic!("unexpected u.c: {other:?}"),
+                })
+                .collect();
+            assert_eq!(got_u, expected_u, "TriggerBodyWhereGuard UPDATE mismatch");
+
+            // Verify three-valued logic guard fired for 1..=30 (v != 0) and NOT for id=100 (v=0).
+            let expected_tvl: Vec<i64> = (1..=30).collect();
+            let got_tvl: Vec<i64> = conn
+                .query("SELECT id FROM tvl ORDER BY id;")
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| match &row_values(r)[0] {
+                    SqliteValue::Integer(n) => *n,
+                    other => panic!("unexpected tvl.id: {other:?}"),
+                })
+                .collect();
+            assert_eq!(got_tvl, expected_tvl, "three-valued logic WHEN guard mismatch");
+
+            // Schema invalidation: ALTER TABLE adds a column; subsequent trigger
+            // firing and TEMP table shadowing must never observe stale TriggerFrameSchema.
+            conn.execute("ALTER TABLE t ADD COLUMN extra TEXT DEFAULT 'ok';")
+                .await
+                .unwrap();
+            conn.execute("CREATE TEMP TABLE t(id INTEGER PRIMARY KEY, tag TEXT);")
+                .await
+                .unwrap();
+            conn.execute("CREATE TEMP TABLE tlg(tag TEXT);")
+                .await
+                .unwrap();
+            conn.execute(
+                "CREATE TEMP TRIGGER tr_temp AFTER INSERT ON temp.t \
+                 WHEN NEW.tag = 'hit' \
+                 BEGIN INSERT INTO tlg VALUES (NEW.tag); END;",
+            )
+            .await
+            .unwrap();
+            conn.execute("INSERT INTO t VALUES (1, 'hit'), (2, 'miss');")
+                .await
+                .unwrap();
+            let tlg_rows = conn.query("SELECT tag FROM tlg;").await.unwrap();
+            assert_eq!(tlg_rows.len(), 1, "TEMP shadowing table must use its own schema");
+            conn.execute("INSERT INTO main.t(id, k, v, name) VALUES (200, 1, 20, 'alpha');")
+                .await
+                .unwrap();
+            let main_hit = conn
+                .query("SELECT count(*) FROM lg WHERE id = 200;")
+                .await
+                .unwrap();
+            assert_eq!(row_values(&main_hit[0]), &[SqliteValue::Integer(1)]);
+
+            // Validation fast-skip invalidation (bd-w78tx): dropping a table named
+            // by the persistent trigger must invalidate the fast skip so the very
+            // next INSERT fails cleanly before modifying `main.t`.
+            conn.execute("DROP TABLE temp.t;").await.unwrap();
+            conn.execute("DROP TABLE lg;").await.unwrap();
+            let err = conn
+                .execute("INSERT INTO t(id, k, v, name) VALUES (201, 1, 3, 'beta');")
+                .await
+                .expect_err("dropping trigger target table must refuse subsequent INSERT");
+            assert!(
+                err.to_string().to_ascii_lowercase().contains("no such table"),
+                "unexpected error after dropping trigger target table: {err}"
+            );
+        });
+    }
+
+    #[test]
     fn test_same_event_trigger_firing_order_lifo_bd_5vr3b() {
         asupersync::test_utils::run_test(|| async {
             // C SQLite fires multiple same-event triggers in reverse-creation
@@ -235556,15 +236539,19 @@ mod tests {
         )
         .unwrap();
         let frame = super::TriggerFrame {
-            table_name: "t".to_owned(),
-            column_names: vec!["id".to_owned(), "name".to_owned()],
-            column_collations: Vec::new(),
-            rowid_alias_col_idx: None,
+            schema: std::rc::Rc::new(super::TriggerFrameSchema {
+                table_name: "t".to_owned(),
+                column_names: vec!["id".to_owned(), "name".to_owned()],
+                column_collations: Vec::new(),
+                rowid_alias_col_idx: None,
+                new_row_affinities: Vec::new(),
+                has_generated_columns: false,
+            }),
             old_row: None,
-            new_row: Some(vec![
+            new_row: Some(std::borrow::Cow::Owned(vec![
                 SqliteValue::Integer(1),
                 SqliteValue::Text("outer".into()),
-            ]),
+            ])),
             old_rowid: None,
             new_rowid: None,
         };
