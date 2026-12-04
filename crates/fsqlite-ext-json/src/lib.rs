@@ -1272,10 +1272,6 @@ pub fn json_type(input: &str, path: Option<&str>) -> Result<Option<&'static str>
     json_type_value(&root, path)
 }
 
-/// Extract JSON value(s) by path, following SQLite single vs multi-path behavior.
-///
-/// - One path: return SQL-native value (text unwrapped, number typed, JSON null -> SQL NULL)
-/// - Multiple paths: return JSON array text of extracted values (missing paths become `null`)
 /// Preserve the original JSON token spellings when extracting multiple paths.
 ///
 /// SQLite constructs the result array from the selected source tokens. Parsing
@@ -1331,6 +1327,10 @@ fn try_lexical_json_extract_multi(input: &str, paths: &[&str]) -> Result<Option<
     Ok(Some(output))
 }
 
+/// Extract JSON value(s) by path, following SQLite single vs multi-path behavior.
+///
+/// - One path: return SQL-native value (text unwrapped, number typed, JSON null -> SQL NULL)
+/// - Multiple paths: return JSON array text of extracted values (missing paths become `null`)
 pub fn json_extract(input: &str, paths: &[&str]) -> Result<SqliteValue> {
     if paths.len() > 1
         && let Some(encoded) = try_lexical_json_extract_multi(input, paths)?
@@ -7807,6 +7807,22 @@ impl JsonExtractFunc {
             && let Some(result) = try_strict_json_extract_single(text, path)?
         {
             return Ok(result);
+        }
+        // Several paths over TEXT input: stock builds the result array from the
+        // selected source tokens, so a string keeps the spelling of its
+        // escapes (a `t` written as a unicode escape stays escaped) instead of
+        // being decoded and re-encoded through the value tree (GH#482). When
+        // a path argument is not plain text, fall through so the value path
+        // reports errors in stock's order (malformed JSON before a bad path).
+        if args.len() > 2
+            && let SqliteValue::Text(text) = &args[0]
+            && let Ok(paths) = collect_path_args(self.name(), args, 1)
+            && let Some(encoded) = try_lexical_json_extract_multi(text, &paths)?
+        {
+            return Ok((
+                SqliteValue::Text(SmallText::from_string(encoded)),
+                Some(JSON_SUBTYPE),
+            ));
         }
         let input = json_arg_value(self.name(), args, 0)?;
         if args.len() == 2 {
@@ -14488,6 +14504,79 @@ mod multi_path_lexical_parity_tests {
     #[test]
     fn json_extract_bad_path_still_uses_full_resolver() {
         assert!(json_extract(r#"{"a":1}"#, &["$.a", "$["]).is_err());
+    }
+
+    /// GH#482: the registered SQL function, not only the library helper,
+    /// builds the multi-path array from the selected source tokens. Compared
+    /// byte-for-byte against live stock SQLite.
+    #[test]
+    fn sql_json_extract_multi_path_matches_stock_token_spelling() {
+        let stock = rusqlite::Connection::open_in_memory().unwrap();
+        // `~` stands for one backslash, so each escape below reaches both
+        // engines exactly as spelled (for example `~u0074` is the six-byte
+        // JSON escape for `t`, not the letter itself).
+        let cases: &[(&str, &[&str])] = &[
+            // The issue's case: JSON5 object, standard escape inside a string.
+            (
+                r#"{a:"Infinity",b:"-Infinity",c:"NaN",d:"Infini~u0074y"}"#,
+                &["$.a", "$.b", "$.c", "$.d"],
+            ),
+            // Strict JSON: escapes, number spelling and nested containers.
+            (
+                r#"{"a":"x~u0074~/y","b":1E+2,"c":[1.50,"~u00e9"]}"#,
+                &["$.a", "$.b", "$.c"],
+            ),
+            // JSON5-only spellings that stock rewrites into JSON.
+            (
+                "{a:'it~'s',b:0x1F,d:.5,e:Infinity,f:NaN,g:'~x41'}",
+                &["$.a", "$.b", "$.d", "$.e", "$.f", "$.g"],
+            ),
+            // Missing paths and nested objects with escaped members.
+            (
+                r#"{a:{"k":"~u0041"},b:null}"#,
+                &["$.a", "$.missing", "$.b", "$.a.k"],
+            ),
+        ];
+        for (input, paths) in cases {
+            let input = &input.replace('~', "\x5c");
+            assert!(input.contains('\x5c'), "{input:?}");
+            let mut args = vec![text_value(input)];
+            args.extend(paths.iter().copied().map(text_value));
+            let placeholders = (1..=args.len())
+                .map(|index| format!("?{index}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut texts = vec![input.clone()];
+            texts.extend(paths.iter().map(|path| (*path).to_owned()));
+            let expected: String = stock
+                .query_row(
+                    &format!("SELECT json_extract({placeholders})"),
+                    rusqlite::params_from_iter(texts),
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let (actual, subtype) = JsonExtractFunc.extract(&args).unwrap();
+            assert_eq!(
+                actual,
+                SqliteValue::Text(SmallText::new(&expected)),
+                "json_extract({input:?}, {paths:?})"
+            );
+            assert_eq!(subtype, Some(JSON_SUBTYPE), "{input:?}");
+        }
+        // Malformed input is still an error with several paths, as in stock.
+        let malformed = [text_value("{a:1"), text_value("$.a"), text_value("$.b")];
+        assert!(JsonExtractFunc.invoke(&malformed).is_err());
+        assert!(
+            stock
+                .query_row("SELECT json_extract('{a:1','$.a','$.b')", [], |row| {
+                    row.get::<_, String>(0)
+                })
+                .is_err()
+        );
+    }
+
+    fn text_value(value: &str) -> SqliteValue {
+        SqliteValue::Text(SmallText::new(value))
     }
 }
 
