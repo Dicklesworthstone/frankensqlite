@@ -66,6 +66,13 @@
 //! from replays and from prepared INSERTs whose parameters come in order,
 //! permuted, repeated and mixed with expressions and literals, and checks a
 //! foreign-key child INSERT with permuted parameters.
+//!
+//! Lever 2b (bd-1rcrx) counts a `CASE` whose operand, `WHEN`/`THEN` arms, and
+//! `ELSE` are all plain as plain so DML and SELECT statements holding one skip
+//! placeholder renumbering and pre-dispatch subquery rewriting. Its keeper
+//! checks plain `CASE`, numbered/anonymous/named placeholders inside `CASE`,
+//! subqueries inside `CASE` arms, and trigger bodies with `CASE` against stock
+//! 3.54.1 (ad hoc and prepared, `:memory:` and file-backed).
 
 use fsqlite_core::connection::{
     Connection, hot_path_profile_snapshot, reset_hot_path_profile, set_hot_path_profile_enabled,
@@ -1761,6 +1768,276 @@ fn trigger_new_rows_from_parameters_match_stock() {
                         .unwrap_or_else(|e| panic!("{}: {e}", context(sql)));
                 }
             }
+        }
+    });
+}
+
+fn stock_query_params(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    params: &[rusqlite::types::Value],
+) -> Vec<Vec<String>> {
+    let mut statement = conn
+        .prepare(sql)
+        .unwrap_or_else(|e| panic!("stock prepare `{sql}`: {e}"));
+    let columns = statement.column_count();
+    statement
+        .query_map(rusqlite::params_from_iter(params), |row| {
+            Ok((0..columns)
+                .map(|i| render_stock(&row.get_unwrap::<_, rusqlite::types::Value>(i)))
+                .collect::<Vec<_>>())
+        })
+        .and_then(Iterator::collect)
+        .unwrap_or_else(|e| panic!("stock query `{sql}`: {e}"))
+}
+
+async fn fsqlite_query_params(
+    conn: &Connection,
+    sql: &str,
+    params: &[SqliteValue],
+) -> Vec<Vec<String>> {
+    conn.query_with_params(sql, params)
+        .await
+        .unwrap_or_else(|e| panic!("fsqlite query `{sql}`: {e}"))
+        .iter()
+        .map(|row| row.values().iter().map(render_fsqlite).collect())
+        .collect()
+}
+
+/// bd-fpr5g lever 2b / bd-1rcrx keeper: `CASE` statements whose parts are plain
+/// AND `CASE` statements containing anonymous/named placeholders, `x AND 0`,
+/// `IN`, or scalar/IN subqueries in any arm (including trigger bodies) must
+/// match live SQLite 3.54.1 across ad-hoc and prepared execution, `:memory:`
+/// and file-backed.
+#[test]
+fn case_statements_bind_every_placeholder_as_stock_does() {
+    let _serial = serial();
+    asupersync::test_utils::run_test(|| async {
+        for file_backed in [false, true] {
+            let stock = rusqlite::Connection::open_in_memory().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let conn = Connection::open(&database_path(&dir, file_backed))
+                .await
+                .unwrap();
+
+            let ddl = [
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT)",
+                "CREATE TABLE ref(k INTEGER PRIMARY KEY, tag TEXT)",
+                "CREATE TABLE lg(id INTEGER PRIMARY KEY AUTOINCREMENT, src TEXT, val TEXT)",
+                "INSERT INTO ref VALUES (1, 'one'), (2, 'two'), (3, 'three')",
+                "CREATE TRIGGER tr_ins AFTER INSERT ON t BEGIN \
+                   INSERT INTO lg(src, val) VALUES (\
+                     'ins', \
+                     CASE WHEN NEW.a % 2 = 0 THEN 'even-' || NEW.b ELSE 'odd-' || NEW.b END\
+                   ); \
+                 END",
+                "CREATE TRIGGER tr_upd AFTER UPDATE ON t BEGIN \
+                   INSERT INTO lg(src, val) VALUES (\
+                     'upd', \
+                     CASE WHEN NEW.a IN (SELECT k FROM ref) THEN (SELECT tag FROM ref WHERE k = NEW.a) \
+                          ELSE CASE NEW.a WHEN 10 THEN 'ten' ELSE 'other' END END\
+                   ); \
+                 END",
+            ];
+            for sql in ddl {
+                stock.execute_batch(sql).unwrap();
+                conn.execute(sql)
+                    .await
+                    .unwrap_or_else(|e| panic!("file_backed={file_backed} ddl `{sql}`: {e}"));
+            }
+
+            let dml_steps: &[(&str, &[Np])] = &[
+                // Plain CASE (no placeholders) and numbered placeholders in INSERT.
+                (
+                    "INSERT INTO t(id, a, b) VALUES (1, CASE WHEN 2 > 1 THEN 1 ELSE 9 END, 'p0')",
+                    &[],
+                ),
+                (
+                    "INSERT INTO t(id, a, b) VALUES (?1, CASE WHEN ?2 > 0 THEN ?2 ELSE 0 END, CASE ?3 WHEN 'a' THEN 'alpha' ELSE 'beta' END)",
+                    &[Np::Int(2), Np::Int(2), Np::Text("a")],
+                ),
+                // Anonymous `?` placeholders inside CASE (must NOT skip renumbering!).
+                (
+                    "INSERT INTO t(id, a, b) VALUES (?, CASE WHEN ? > 1 THEN ? ELSE ? END, ?)",
+                    &[
+                        Np::Int(3),
+                        Np::Int(5),
+                        Np::Int(3),
+                        Np::Int(99),
+                        Np::Text("anon"),
+                    ],
+                ),
+                // Scalar subquery with anonymous `?` inside CASE + trailing `?` (kills naive CASE=>plain mutant!).
+                (
+                    "INSERT INTO t(id, a, b) VALUES (?, CASE WHEN ? = 1 THEN (SELECT k FROM ref WHERE tag = ?) ELSE ? END, ?)",
+                    &[
+                        Np::Int(4),
+                        Np::Int(1),
+                        Np::Text("two"),
+                        Np::Int(88),
+                        Np::Text("sub_ins"),
+                    ],
+                ),
+                // Plain CASE UPDATE (the lever 2b fast path) with numbered placeholders.
+                (
+                    "UPDATE t SET a = CASE WHEN a % 2 = 0 THEN a + ?2 ELSE a + ?1 END, b = CASE b WHEN 'alpha' THEN 'ALPHA' ELSE b END WHERE id = ?3",
+                    &[Np::Int(1), Np::Int(2), Np::Int(2)],
+                ),
+                // Anonymous `?` + scalar subquery ONLY inside CASE (every
+                // expression outside CASE is plain!): kills `Expr::Case { .. } => true`.
+                (
+                    "INSERT INTO t(id, a, b) VALUES (5, CASE WHEN ? = 1 THEN (SELECT k FROM ref WHERE tag = ?) ELSE ? END, 'only_case_ins')",
+                    &[Np::Int(1), Np::Text("three"), Np::Int(77)],
+                ),
+                (
+                    "UPDATE t SET a = CASE WHEN id = ?1 THEN (SELECT k FROM ref WHERE tag = ?) ELSE ?2 END WHERE id = ?1",
+                    &[Np::Int(5), Np::Text("two")],
+                ),
+                (
+                    "UPDATE t SET a = CASE WHEN id = ? THEN ? ELSE a END WHERE id = 5",
+                    &[Np::Int(5), Np::Int(10)],
+                ),
+                (
+                    "DELETE FROM t WHERE CASE WHEN id = ? AND a = ? THEN 1 ELSE 0 END = 1",
+                    &[Np::Int(5), Np::Int(10)],
+                ),
+                // Anonymous `?` + scalar subquery inside CASE in UPDATE SET and WHERE.
+                (
+                    "UPDATE t SET a = CASE WHEN a = ? THEN (SELECT k FROM ref WHERE tag = ?) ELSE ? END, b = ? WHERE id = ?",
+                    &[
+                        Np::Int(3),
+                        Np::Text("one"),
+                        Np::Int(10),
+                        Np::Text("upd_sub"),
+                        Np::Int(3),
+                    ],
+                ),
+                // Named placeholders `:k` / `$v` inside CASE in UPDATE.
+                (
+                    "UPDATE t SET a = CASE WHEN id = :id THEN $new_a ELSE a END WHERE CASE WHEN id = :id THEN 1 ELSE 0 END = 1",
+                    &[Np::Int(4), Np::Int(10)],
+                ),
+                // Plain CASE in DELETE WHERE with numbered placeholders.
+                (
+                    "DELETE FROM t WHERE CASE WHEN a = ?1 AND b = ?2 THEN 1 ELSE 0 END = 1",
+                    &[Np::Int(999), Np::Text("none")],
+                ),
+                // Anonymous `?` + subquery inside CASE in DELETE WHERE.
+                (
+                    "DELETE FROM t WHERE id = CASE WHEN ? = 1 THEN (SELECT min(id) FROM t WHERE a = ?) ELSE ? END",
+                    &[Np::Int(1), Np::Int(1), Np::Int(-1)],
+                ),
+            ];
+
+            let select_steps: &[(&str, &[Np])] = &[
+                // Plain CASE SELECT (the lever 2b fast path).
+                (
+                    "SELECT id, CASE WHEN a % 2 = 0 THEN 'E' ELSE 'O' END, CASE b WHEN 'ALPHA' THEN 1 ELSE 2 END FROM t WHERE CASE WHEN id >= ?1 THEN 1 ELSE 0 END = 1 ORDER BY id",
+                    &[Np::Int(1)],
+                ),
+                // Anonymous `?` + scalar subquery ONLY inside CASE in SELECT
+                // (WHERE id = 4 is plain!): kills `Expr::Case { .. } => true`.
+                (
+                    "SELECT id, CASE WHEN a > ? THEN (SELECT tag FROM ref WHERE k = ?) ELSE ? END FROM t WHERE id = 4",
+                    &[Np::Int(2), Np::Int(3), Np::Text("small")],
+                ),
+                // Anonymous `?` inside CASE in SELECT result and WHERE.
+                (
+                    "SELECT id, CASE WHEN a > ? THEN ? ELSE ? END FROM t WHERE CASE WHEN id = ? THEN 1 ELSE 0 END = 1",
+                    &[
+                        Np::Int(2),
+                        Np::Text("big"),
+                        Np::Text("small"),
+                        Np::Int(4),
+                    ],
+                ),
+                // Scalar subquery + IN subquery inside CASE in SELECT (kills naive CASE=>plain mutant!).
+                (
+                    "SELECT id, CASE WHEN a IN (SELECT k FROM ref) THEN (SELECT tag FROM ref WHERE k = t.a) ELSE ? END FROM t ORDER BY id",
+                    &[Np::Text("miss")],
+                ),
+                (
+                    "SELECT id, CASE WHEN a = (SELECT k FROM ref WHERE tag = ?) THEN ? ELSE ? END FROM t ORDER BY id",
+                    &[
+                        Np::Text("one"),
+                        Np::Text("hit1"),
+                        Np::Text("other"),
+                    ],
+                ),
+                // `x AND 0` inside CASE (must not skip rewrite).
+                (
+                    "SELECT id, CASE WHEN a = 1 AND 0 THEN 'never' ELSE b END FROM t ORDER BY id",
+                    &[],
+                ),
+            ];
+
+            // Run three rounds (round 0 ad-hoc, rounds 1-2 prepared/cached).
+            for round in 0..3 {
+                if round > 0 {
+                    for reset in [
+                        "DELETE FROM t",
+                        "DELETE FROM lg",
+                    ] {
+                        stock.execute_batch(reset).unwrap();
+                        conn.execute(reset).await.unwrap();
+                    }
+                }
+                for &(sql, params) in dml_steps {
+                    let s_params: Vec<_> = params.iter().map(|p| p.stock()).collect();
+                    let f_params: Vec<_> = params.iter().map(|p| p.fsqlite()).collect();
+                    if round == 0 {
+                        stock
+                            .execute(sql, rusqlite::params_from_iter(&s_params))
+                            .unwrap_or_else(|e| panic!("stock dml r{round} `{sql}`: {e}"));
+                        conn.execute_with_params(sql, &f_params)
+                            .await
+                            .unwrap_or_else(|e| panic!("fsqlite dml r{round} `{sql}`: {e}"));
+                    } else {
+                        let mut s_stmt = stock.prepare(sql).unwrap();
+                        s_stmt
+                            .execute(rusqlite::params_from_iter(&s_params))
+                            .unwrap_or_else(|e| panic!("stock prep dml r{round} `{sql}`: {e}"));
+                        let f_stmt = conn.prepare(sql).await.unwrap();
+                        f_stmt
+                            .execute_with_params(&f_params)
+                            .await
+                            .unwrap_or_else(|e| panic!("fsqlite prep dml r{round} `{sql}`: {e}"));
+                    }
+                    assert_eq!(
+                        fsqlite_rows(&conn, "SELECT id, a, b FROM t ORDER BY id").await,
+                        stock_rows(&stock, "SELECT id, a, b FROM t ORDER BY id"),
+                        "table t mismatch file_backed={file_backed} round={round} after `{sql}`"
+                    );
+                    assert_eq!(
+                        fsqlite_rows(&conn, "SELECT src, val FROM lg ORDER BY id").await,
+                        stock_rows(&stock, "SELECT src, val FROM lg ORDER BY id"),
+                        "table lg mismatch file_backed={file_backed} round={round} after `{sql}`"
+                    );
+                }
+
+                for &(sql, params) in select_steps {
+                    let s_params: Vec<_> = params.iter().map(|p| p.stock()).collect();
+                    let f_params: Vec<_> = params.iter().map(|p| p.fsqlite()).collect();
+                    let expected = stock_query_params(&stock, sql, &s_params);
+                    let actual = if round == 0 {
+                        fsqlite_query_params(&conn, sql, &f_params).await
+                    } else {
+                        let f_stmt = conn.prepare(sql).await.unwrap();
+                        f_stmt
+                            .query_with_params(&f_params)
+                            .await
+                            .unwrap_or_else(|e| panic!("fsqlite prep sel r{round} `{sql}`: {e}"))
+                            .iter()
+                            .map(|row| row.values().iter().map(render_fsqlite).collect())
+                            .collect()
+                    };
+                    assert_eq!(
+                        actual, expected,
+                        "select mismatch file_backed={file_backed} round={round} on `{sql}`"
+                    );
+                }
+            }
+            conn.close().await.unwrap();
         }
     });
 }

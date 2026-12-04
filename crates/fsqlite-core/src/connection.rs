@@ -15770,6 +15770,10 @@ mod plain_statement_tests {
                 "a COLLATE NOCASE",
                 "abs(a)",
                 "coalesce(a, b, ?2)",
+                // bd-fpr5g lever 2b / bd-1rcrx: a CASE of plain parts.
+                "CASE WHEN a THEN 1 ELSE 2 END",
+                "CASE a WHEN 1 THEN ?1 WHEN ?2 THEN b END",
+                "CASE WHEN a > 0 AND b < 5 THEN abs(a) ELSE CASE b WHEN 3 THEN 'x' END END",
             ];
             let filters = [
                 "id = ?1",
@@ -15783,6 +15787,7 @@ mod plain_statement_tests {
                 "a LIKE ?1 ESCAPE '!'",
                 "a > 0 AND (b < 5 OR b > 9)",
                 "length(a) = ?2 AND id = ?1",
+                "CASE WHEN a THEN b ELSE ?1 END = 1",
             ];
             let mut sources = vec![
                 "SELECT * FROM t".to_owned(),
@@ -15847,6 +15852,12 @@ mod plain_statement_tests {
                 "SELECT a FROM t WHERE id = (SELECT 1)",
                 "SELECT a FROM t WHERE EXISTS (SELECT 1)",
                 "SELECT (SELECT 2) FROM t",
+                // bd-fpr5g lever 2b / bd-1rcrx: a CASE is plain only when every part is.
+                "SELECT CASE WHEN a = ? THEN 1 END FROM t",
+                "SELECT CASE b WHEN ? THEN 1 ELSE 2 END FROM t",
+                "SELECT CASE WHEN b = 1 AND 0 THEN 1 END FROM t",
+                "UPDATE t SET a = CASE WHEN b = :k THEN 1 ELSE 2 END",
+                "DELETE FROM t WHERE CASE a WHEN 1 THEN ? END",
             ] {
                 let statement = parsed(sql);
                 assert!(!is_plain(&statement), "{sql}");
@@ -15864,7 +15875,11 @@ mod plain_statement_tests {
                 "SELECT a FROM t UNION SELECT b FROM t",
                 "SELECT sum(a) OVER () FROM t",
                 "SELECT count(*) FILTER (WHERE a > 0) FROM t",
-                "SELECT CASE WHEN a THEN 1 ELSE 2 END FROM t",
+                // (A CASE of plain parts is plain since bd-fpr5g lever 2b / bd-1rcrx;
+                // the test above holds that the rewrites leave it unchanged.)
+                "SELECT CASE WHEN a IN (1, 2) THEN 1 END FROM t",
+                "SELECT CASE WHEN a THEN (b, a) = (1, 2) END FROM t",
+                "SELECT a FROM t WHERE CASE WHEN a THEN 1 ELSE (SELECT 0) END",
                 "SELECT (a, b) = (1, 2) FROM t",
                 "INSERT INTO t(a) SELECT a FROM t",
                 "INSERT INTO t(a) VALUES (1) ON CONFLICT DO NOTHING",
@@ -196282,10 +196297,13 @@ fn placeholder_to_index(
 /// nor the pre-dispatch subquery rewrite (`rewrite_in_expr`) can change `expr`.
 ///
 /// Yes only for an expression built from literals, columns, `?NNN` placeholders
-/// in range, operators, `IS NULL`, `CAST`, `COLLATE`, `BETWEEN`, `LIKE` and
-/// function calls without `ORDER BY`, `FILTER` or `OVER`. An `AND` with a
-/// literal operand is refused because the rewrite folds `x AND 0`. Everything
-/// not listed (`IN`, `EXISTS`, subqueries, `CASE`, row values, anonymous and
+/// in range, operators, `IS NULL`, `CAST`, `COLLATE`, `BETWEEN`, `LIKE`, `CASE`
+/// and function calls without `ORDER BY`, `FILTER` or `OVER`. An `AND` with a
+/// literal operand is refused because the rewrite folds `x AND 0`. Both
+/// rewrites only descend into a `CASE` (its operand, each WHEN and THEN, its
+/// ELSE, in that order, which is the text order the renumbering follows), so a
+/// `CASE` is plain when all its parts are (bd-fpr5g lever 2b / bd-1rcrx).
+/// Everything not listed (`IN`, `EXISTS`, subqueries, row values, anonymous and
 /// named placeholders, and any expression kind added later) is refused too, so
 /// an unrecognized shape always takes both rewrites.
 fn expr_is_plain(expr: &Expr) -> bool {
@@ -196321,6 +196339,18 @@ fn expr_is_plain(expr: &Expr) -> bool {
             expr_is_plain(inner)
                 && expr_is_plain(pattern)
                 && escape.as_deref().is_none_or(expr_is_plain)
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            operand.as_deref().is_none_or(expr_is_plain)
+                && whens
+                    .iter()
+                    .all(|(when, then)| expr_is_plain(when) && expr_is_plain(then))
+                && else_expr.as_deref().is_none_or(expr_is_plain)
         }
         Expr::FunctionCall {
             args,
