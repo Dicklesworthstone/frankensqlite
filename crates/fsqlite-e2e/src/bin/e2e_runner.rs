@@ -482,20 +482,22 @@ fn run_correctness_logical_comparison(_config: &RunnerConfig) -> TestResult {
         Err(e) => return error_result("correctness_logical_comparison", "correctness", start, &e),
     };
 
-    // Create two identical databases independently.
+    // Create two identical databases independently, plus a control that
+    // differs in one value.
     let db_a = tmp.path().join("a.db");
     let db_b = tmp.path().join("b.db");
+    let db_c = tmp.path().join("c.db");
 
-    for db_path in [&db_a, &db_b] {
+    for (db_path, last) in [(&db_a, "gamma"), (&db_b, "gamma"), (&db_c, "delta")] {
         match rusqlite::Connection::open(db_path) {
             Ok(conn) => {
-                if let Err(e) = conn.execute_batch(
+                if let Err(e) = conn.execute_batch(&format!(
                     "CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT);
                      INSERT INTO items VALUES (1, 'alpha');
                      INSERT INTO items VALUES (2, 'beta');
-                     INSERT INTO items VALUES (3, 'gamma');
-                     PRAGMA wal_checkpoint(TRUNCATE);",
-                ) {
+                     INSERT INTO items VALUES (3, '{last}');
+                     PRAGMA wal_checkpoint(TRUNCATE);"
+                )) {
                     return error_result(
                         "correctness_logical_comparison",
                         "correctness",
@@ -511,25 +513,51 @@ fn run_correctness_logical_comparison(_config: &RunnerConfig) -> TestResult {
         }
     }
 
-    // Compare using the three-tier comparison.
-    match fsqlite_e2e::canonicalize::canonicalize_and_compare(&db_a, &db_b) {
-        Ok(result) => {
-            assertions.push(TestAssertion {
-                name: "tier_comparison".to_owned(),
-                passed: result.logical_match,
+    // The layered comparison reports the strongest layer that matched and
+    // stops there: identical files return at the raw layer with
+    // `logical_match` false because the logical layer never ran. Read the
+    // verdict from the evidence for the reported layer.
+    for (name, other, expect_match) in [
+        ("tier_comparison", &db_b, true),
+        ("tier_comparison_detects_difference", &db_c, false),
+    ] {
+        let assertion = match fsqlite_e2e::canonicalize::canonicalize_and_compare(&db_a, other) {
+            Ok(result) => TestAssertion {
+                name: name.to_owned(),
+                passed: layered_verdict(&result) == expect_match,
                 detail: format!(
-                    "tier={:?}, logical_match={}",
-                    result.tier, result.logical_match
+                    "tier={:?}, raw_match={:?}, canonical_match={}, logical_match={}",
+                    result.tier, result.raw_match, result.canonical_match, result.logical_match
                 ),
-            });
-        }
-        Err(e) => {
-            assertions.push(TestAssertion {
-                name: "tier_comparison".to_owned(),
+            },
+            Err(e) => TestAssertion {
+                name: name.to_owned(),
                 passed: false,
                 detail: format!("comparison failed: {e}"),
-            });
-        }
+            },
+        };
+        assertions.push(assertion);
+    }
+
+    // Independent logical evidence: the row-level layer on its own, which
+    // never stops at a raw or canonical match.
+    for (name, other, expect_match) in [
+        ("logical_comparison", &db_b, true),
+        ("logical_comparison_detects_difference", &db_c, false),
+    ] {
+        let assertion = match fsqlite_e2e::canonicalize::compare_logical(&db_a, other) {
+            Ok(result) => TestAssertion {
+                name: name.to_owned(),
+                passed: result.logical_match == expect_match,
+                detail: result.detail,
+            },
+            Err(e) => TestAssertion {
+                name: name.to_owned(),
+                passed: false,
+                detail: format!("logical comparison failed: {e}"),
+            },
+        };
+        assertions.push(assertion);
     }
 
     let all_passed = assertions.iter().all(|a| a.passed);
@@ -540,6 +568,18 @@ fn run_correctness_logical_comparison(_config: &RunnerConfig) -> TestResult {
         duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
         assertions,
         log_file: None,
+    }
+}
+
+/// Whether a layered comparison established equality at the layer it reports.
+/// Data completeness alone (counts and spot checks) is not equality.
+fn layered_verdict(result: &fsqlite_e2e::canonicalize::TieredComparisonResult) -> bool {
+    use fsqlite_e2e::canonicalize::ComparisonTier;
+    match result.tier {
+        ComparisonTier::RawIdentical => result.raw_match == Some(true),
+        ComparisonTier::CanonicalMatch => result.canonical_match,
+        ComparisonTier::LogicalMatch => result.logical_match,
+        ComparisonTier::DataComplete => false,
     }
 }
 

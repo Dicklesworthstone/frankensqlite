@@ -516,6 +516,22 @@ fn fetch_all_rows_sorted(
     Ok(rows)
 }
 
+/// Compare two on-disk databases with the type-preserving logical layer alone.
+///
+/// [`canonicalize_and_compare`] stops at the first layer that matches, so for
+/// identical files it reports [`ComparisonTier::RawIdentical`] and leaves
+/// `logical_match` false without running this layer. Use this function when a
+/// caller needs row-level evidence independent of file-level equality: the
+/// schema and every row of every application table (plus `sqlite_sequence`)
+/// are compared, and `logical_match` is the outcome.
+///
+/// # Errors
+///
+/// Returns `E2eError` when either database cannot be opened or read.
+pub fn compare_logical(db_a: &Path, db_b: &Path) -> E2eResult<TieredComparisonResult> {
+    try_tier2(db_a, db_b)
+}
+
 /// Logical layer: type-preserving row comparison across all tables.
 fn try_tier2(db_a: &Path, db_b: &Path) -> E2eResult<TieredComparisonResult> {
     let conn_a = open_readonly(db_a)?;
