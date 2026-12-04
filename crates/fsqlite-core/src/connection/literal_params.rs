@@ -14,10 +14,15 @@
 //!
 //! * `INSERT INTO t [(c, ...)] VALUES (v, ...)` (one row)
 //! * `SELECT * | c, ... FROM t WHERE k = int`
+//! * `SELECT agg, ... FROM t WHERE k = int [AND k = int ...]`
 //! * `UPDATE t SET c = v | c2 | c2 +/- num [, ...] WHERE k = int`
 //! * `DELETE FROM t WHERE k = int`
 //!
-//! where `v` is an optionally signed decimal integer or `digits.digits`
+//! where `agg` is `count(*)`, or `count`, `sum`, `total`, `avg`, `min` or
+//! `max` of one column (a list mixing bare columns and aggregates stays text,
+//! since which row a bare column beside an aggregate reports depends on the
+//! plan; bd-dyt2n / bd-w4pr1.13.18), and `v` is an optionally signed decimal
+//! integer or `digits.digits`
 //! float, a string, or `NULL` (which stays in the text). Anything else is not
 //! parameterized and takes the ordinary text path: hex, exponents and blobs,
 //! an integer too large for `i64` (SQLite reads it as REAL, and
@@ -35,7 +40,9 @@
 //! current schema (the target must be an ordinary table, and `k` its rowid
 //! alias, so the plan is a rowid seek whatever the value, or, for a SELECT,
 //! another column of a rowid table no partial index could serve by reading the
-//! literal; bd-05xlf). A byte offset an
+//! literal, bd-05xlf; an aggregate SELECT must also pin either the rowid alias
+//! alone or an exact ascending INTEGER-affinity prefix of one plain-column
+//! index, bd-dyt2n / bd-w4pr1.13.18). A byte offset an
 //! error records in the rewritten text is moved back to the text the caller
 //! wrote with [`ParameterizedLiteralStatement::original_offset`].
 
@@ -46,11 +53,17 @@ use fsqlite_types::value::SqliteValue;
 /// literal text.
 const MAX_LITERAL_PARAMETERS: usize = 256;
 
+/// Aggregates a recognized SELECT may apply to one column (`count` also to
+/// `*`). None takes a literal, and each is the built-in aggregate in a SELECT
+/// with no GROUP BY, whichever value the key literals carry.
+const RESULT_AGGREGATES: [&str; 6] = ["count", "sum", "total", "avg", "min", "max"];
+
 /// Which recognized statement shape a [`ParameterizedLiteralStatement`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LiteralStatementKind {
     Insert,
     Select,
+    AggregateSelect,
     Update,
     Delete,
 }
@@ -68,6 +81,10 @@ pub(super) struct ParameterizedLiteralStatement {
     /// The target table, as written.
     pub(super) table: String,
     /// The column compared with the key literal in `WHERE` (not for INSERT).
+    /// For [`LiteralStatementKind::AggregateSelect`] with `AND`-joined keys,
+    /// the ASCII key column names are joined with `','` in text order so this
+    /// struct keeps its exact size and drop glue on one-key statements
+    /// (bd-dyt2n / bd-w4pr1.13.18).
     pub(super) key_column: Option<String>,
     /// Where each parameter sits, in text order.
     slots: Vec<Slot>,
@@ -122,7 +139,29 @@ pub(super) fn parameterize_literal_statement(sql: &str) -> Option<ParameterizedL
     let (kind, table, key_column) = if verb.eq_ignore_ascii_case("insert") {
         (LiteralStatementKind::Insert, scan.insert()?, None)
     } else if verb.eq_ignore_ascii_case("select") {
-        let (table, key) = scan.select()?;
+        if scan.peek()? == b'*' {
+            scan.pos += 1;
+        } else {
+            let first = scan.identifier()?;
+            let next = scan.peek()?;
+            if next == b'(' {
+                return scan.finish_aggregate_select(first);
+            }
+            if next == b',' {
+                scan.pos += 1;
+                loop {
+                    scan.identifier()?;
+                    if scan.peek()? == b',' {
+                        scan.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        scan.keyword("from")?;
+        let table = scan.identifier()?;
+        let key = scan.key_filter()?;
         (LiteralStatementKind::Select, table, Some(key))
     } else if verb.eq_ignore_ascii_case("update") {
         let (table, key) = scan.update()?;
@@ -200,11 +239,21 @@ impl<'a> Scan<'a> {
         self.sql.get(start..end)
     }
 
+    #[allow(
+        clippy::inline_always,
+        reason = "keep 1-line keyword check inlined in parameterize_literal_statement hot path despite cold aggregate callers (bd-dyt2n)"
+    )]
+    #[inline(always)]
     fn keyword(&mut self, keyword: &str) -> Option<()> {
         self.word()?.eq_ignore_ascii_case(keyword).then_some(())
     }
 
     /// A word the lexer reads as a plain identifier, not as a keyword.
+    #[allow(
+        clippy::inline_always,
+        reason = "keep 2-line identifier check inlined in parameterize_literal_statement hot path despite cold aggregate callers (bd-dyt2n)"
+    )]
+    #[inline(always)]
     fn identifier(&mut self) -> Option<&'a str> {
         let word = self.word()?;
         TokenKind::lookup_keyword(word).is_none().then_some(word)
@@ -361,6 +410,96 @@ impl<'a> Scan<'a> {
         Some(key)
     }
 
+    /// Cold helper for `AND k = int` terms on aggregate-only SELECTs.
+    #[cold]
+    fn key_term(&mut self) -> Option<&'a str> {
+        let key = self.identifier()?;
+        self.equals()?;
+        self.skip_whitespace();
+        let (start, end, value) = self.signed_number()?;
+        if !matches!(value, SqliteValue::Integer(_)) {
+            return None;
+        }
+        self.slot(start, end, value)?;
+        Some(key)
+    }
+
+    /// Cold helper for one aggregate item `agg(* | col)` once `name` is read
+    /// and the next byte is `(` (bd-dyt2n).
+    #[cold]
+    #[inline(never)]
+    fn aggregate_args(&mut self, name: &'a str) -> Option<()> {
+        if !RESULT_AGGREGATES
+            .iter()
+            .any(|aggregate| name.eq_ignore_ascii_case(aggregate))
+        {
+            return None;
+        }
+        self.punctuation(b'(')?;
+        if self.peek()? == b'*' {
+            if !name.eq_ignore_ascii_case("count") {
+                return None;
+            }
+            self.pos += 1;
+        } else {
+            self.identifier()?;
+        }
+        self.punctuation(b')')
+    }
+
+    /// Finish scanning an aggregate-only SELECT:
+    /// `SELECT agg, ... FROM t WHERE k = int [AND k = int ...]`.
+    ///
+    /// Kept cold and out-of-line so one-key column/star SELECTs stay on the
+    /// exact `key_filter` fast path with zero added allocations or moves
+    /// (bd-dyt2n / bd-w4pr1.13.18).
+    #[cold]
+    #[inline(never)]
+    fn finish_aggregate_select(mut self, first: &'a str) -> Option<ParameterizedLiteralStatement> {
+        self.aggregate_args(first)?;
+        while self.peek()? == b',' {
+            self.pos += 1;
+            let name = self.identifier()?;
+            // A bare column beside an aggregate reports a row the plan
+            // chooses, so any non-aggregate result item refuses the statement.
+            if self.peek() != Some(b'(') {
+                return None;
+            }
+            self.aggregate_args(name)?;
+        }
+        self.keyword("from")?;
+        let table = self.identifier()?;
+        let first_key = self.key_filter()?;
+        let mut keys = first_key.to_owned();
+        // Further terms are `AND k = int`; any other word after a term
+        // (OR, ORDER, LIMIT, GROUP, ...) refuses the statement.
+        while self
+            .peek()
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        {
+            self.keyword("and")?;
+            let next_key = self.key_term()?;
+            keys.push(',');
+            keys.push_str(next_key);
+        }
+        // Inline the finish tail so `Scan::finish` keeps a single hot call site.
+        if self.peek() == Some(b';') {
+            self.pos += 1;
+        }
+        if self.peek().is_some() || self.params.is_empty() {
+            return None;
+        }
+        self.out.push_str(self.sql.get(self.copied_to..)?);
+        Some(ParameterizedLiteralStatement {
+            kind: LiteralStatementKind::AggregateSelect,
+            sql: self.out,
+            params: self.params,
+            table: table.to_owned(),
+            key_column: Some(keys),
+            slots: self.slots,
+        })
+    }
+
     fn insert(&mut self) -> Option<&'a str> {
         self.keyword("into")?;
         let table = self.identifier()?;
@@ -390,25 +529,6 @@ impl<'a> Scan<'a> {
         }
         self.punctuation(b')')?;
         Some(table)
-    }
-
-    fn select(&mut self) -> Option<(&'a str, &'a str)> {
-        if self.peek()? == b'*' {
-            self.pos += 1;
-        } else {
-            loop {
-                self.identifier()?;
-                if self.peek()? == b',' {
-                    self.pos += 1;
-                } else {
-                    break;
-                }
-            }
-        }
-        self.keyword("from")?;
-        let table = self.identifier()?;
-        let key = self.key_filter()?;
-        Some((table, key))
     }
 
     fn update(&mut self) -> Option<(&'a str, &'a str)> {
@@ -454,6 +574,7 @@ impl<'a> Scan<'a> {
 
     /// Accept the end of the statement and complete the rewritten text. A
     /// statement with no parameter to replace is left to the text path.
+    #[inline]
     fn finish(&mut self) -> Option<()> {
         if self.peek() == Some(b';') {
             self.pos += 1;
@@ -476,7 +597,7 @@ mod lexer_reference {
     use fsqlite_parser::{Token, TokenKind};
     use fsqlite_types::value::SqliteValue;
 
-    use super::MAX_LITERAL_PARAMETERS;
+    use super::{MAX_LITERAL_PARAMETERS, RESULT_AGGREGATES};
 
     /// What the reference makes of a statement it recognizes.
     #[derive(Debug, PartialEq)]
@@ -485,6 +606,7 @@ mod lexer_reference {
         pub(super) params: Vec<SqliteValue>,
         pub(super) table: String,
         pub(super) key_column: Option<String>,
+        pub(super) is_aggregate: bool,
     }
 
     pub(super) fn parameterize(sql: &str) -> Option<Recognized> {
@@ -492,19 +614,19 @@ mod lexer_reference {
             return None;
         }
         let mut matcher = Matcher::new(sql);
-        let (table, key_column) = match matcher.current.kind {
-            TokenKind::KwInsert => (matcher.insert()?, None),
+        let (table, key_column, is_aggregate) = match matcher.current.kind {
+            TokenKind::KwInsert => (matcher.insert()?, None, false),
             TokenKind::KwSelect => {
-                let (table, key) = matcher.select()?;
-                (table, Some(key))
+                let (table, key, agg) = matcher.select()?;
+                (table, Some(key), agg)
             }
             TokenKind::KwUpdate => {
                 let (table, key) = matcher.update()?;
-                (table, Some(key))
+                (table, Some(key), false)
             }
             TokenKind::KwDelete => {
                 let (table, key) = matcher.delete()?;
-                (table, Some(key))
+                (table, Some(key), false)
             }
             _ => return None,
         };
@@ -514,6 +636,7 @@ mod lexer_reference {
             params,
             table,
             key_column,
+            is_aggregate,
         })
     }
 
@@ -629,8 +752,7 @@ mod lexer_reference {
             }
         }
 
-        fn key_filter(&mut self) -> Option<String> {
-            self.eat(|kind| matches!(kind, TokenKind::KwWhere))?;
+        fn key_term(&mut self) -> Option<String> {
             let key = self.identifier()?;
             self.eat(|kind| matches!(kind, TokenKind::Eq))?;
             let (start, end, value) = self.signed_number()?;
@@ -639,6 +761,35 @@ mod lexer_reference {
             }
             self.slot(start, end, value)?;
             Some(key)
+        }
+
+        fn key_filter(&mut self) -> Option<String> {
+            self.eat(|kind| matches!(kind, TokenKind::KwWhere))?;
+            self.key_term()
+        }
+
+        fn result_column(&mut self) -> Option<bool> {
+            let name = self.identifier()?;
+            if !matches!(self.current.kind, TokenKind::LeftParen) {
+                return Some(false);
+            }
+            if !RESULT_AGGREGATES
+                .iter()
+                .any(|aggregate| name.eq_ignore_ascii_case(aggregate))
+            {
+                return None;
+            }
+            self.advance();
+            if matches!(self.current.kind, TokenKind::Star) {
+                if !name.eq_ignore_ascii_case("count") {
+                    return None;
+                }
+                self.advance();
+            } else {
+                self.identifier()?;
+            }
+            self.eat(|kind| matches!(kind, TokenKind::RightParen))?;
+            Some(true)
         }
 
         fn insert(&mut self) -> Option<String> {
@@ -671,24 +822,31 @@ mod lexer_reference {
             Some(table)
         }
 
-        fn select(&mut self) -> Option<(String, String)> {
+        fn select(&mut self) -> Option<(String, String, bool)> {
             self.eat(|kind| matches!(kind, TokenKind::KwSelect))?;
+            let mut is_aggregate = false;
             if matches!(self.current.kind, TokenKind::Star) {
                 self.advance();
             } else {
-                loop {
-                    self.identifier()?;
-                    if matches!(self.current.kind, TokenKind::Comma) {
-                        self.advance();
-                    } else {
-                        break;
+                is_aggregate = self.result_column()?;
+                while matches!(self.current.kind, TokenKind::Comma) {
+                    self.advance();
+                    if self.result_column()? != is_aggregate {
+                        return None;
                     }
                 }
             }
             self.eat(|kind| matches!(kind, TokenKind::KwFrom))?;
             let table = self.identifier()?;
-            let key = self.key_filter()?;
-            Some((table, key))
+            let mut keys = self.key_filter()?;
+            if is_aggregate {
+                while matches!(self.current.kind, TokenKind::KwAnd) {
+                    self.advance();
+                    keys.push(',');
+                    keys.push_str(&self.key_term()?);
+                }
+            }
+            Some((table, keys, is_aggregate))
         }
 
         fn update(&mut self) -> Option<(String, String)> {
@@ -804,6 +962,60 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_selects_with_anded_keys_parameterize_every_key() {
+        let select = parameterize_literal_statement(
+            "SELECT count(*), sum(val) FROM s WHERE g = 919 AND h = -31;",
+        )
+        .expect("recognized");
+        assert_eq!(select.kind, LiteralStatementKind::AggregateSelect);
+        assert_eq!(select.table, "s");
+        assert_eq!(
+            select.sql,
+            "SELECT count(*), sum(val) FROM s WHERE g = ?1 AND h = ?2;"
+        );
+        assert_eq!(
+            select.params,
+            vec![SqliteValue::Integer(919), SqliteValue::Integer(-31)]
+        );
+        assert_eq!(select.key_column.as_deref(), Some("g,h"));
+
+        let (sql, params) = rewritten(
+            "select COUNT ( * ) , Total(v),avg(v), min(v), MAX(v), count(v) from t \
+             where a=1 and b = 2 AND id =+3",
+        )
+        .expect("recognized");
+        assert_eq!(
+            sql,
+            "select COUNT ( * ) , Total(v),avg(v), min(v), MAX(v), count(v) from t \
+             where a=?1 and b = ?2 AND id =?3"
+        );
+        assert_eq!(
+            params,
+            vec![
+                SqliteValue::Integer(1),
+                SqliteValue::Integer(2),
+                SqliteValue::Integer(3),
+            ]
+        );
+
+        let single = parameterize_literal_statement("SELECT count(*) FROM t WHERE id = 1")
+            .expect("recognized");
+        assert_eq!(single.kind, LiteralStatementKind::AggregateSelect);
+        assert_eq!(single.key_column.as_deref(), Some("id"));
+
+        // Repeated keys are kept in text order so admission can refuse them.
+        let repeated =
+            parameterize_literal_statement("SELECT count(*) FROM t WHERE a = 1 AND a = 2")
+                .expect("recognized");
+        assert_eq!(repeated.kind, LiteralStatementKind::AggregateSelect);
+        assert_eq!(repeated.key_column.as_deref(), Some("a,a"));
+        assert_eq!(
+            repeated.sql,
+            "SELECT count(*) FROM t WHERE a = ?1 AND a = ?2"
+        );
+    }
+
+    #[test]
     fn key_lookups_parameterize_the_integer_key_only() {
         let select =
             parameterize_literal_statement("SELECT a, b FROM t WHERE id = 42").expect("recognized");
@@ -908,13 +1120,39 @@ mod tests {
         "SELECT 1 FROM t WHERE id = 1",
         "SELECT a AS b FROM t WHERE id = 1",
         "SELECT a + 1 FROM t WHERE id = 1",
-        "SELECT count(*) FROM t WHERE id = 1",
         "SELECT DISTINCT a FROM t WHERE id = 1",
         "SELECT a FROM t WHERE id = 1 ORDER BY 1",
         "SELECT a FROM t WHERE id = 1 LIMIT 1",
         "SELECT a FROM t, u WHERE id = 1",
+        // Non-aggregate multi-key SELECT stays on the text path so one-key
+        // column SELECTs keep their exact zero-overhead key_filter fast path.
         "SELECT a FROM t WHERE id = 1 AND a = 2",
+        "SELECT * FROM t WHERE a = 1 AND b = 2",
         "SELECT a FROM t WHERE id > 1",
+        // Functions other than plain aggregates of one column, bare columns
+        // beside aggregates, and non-AND clauses (bd-dyt2n / bd-w4pr1.13.18).
+        "SELECT abs(a) FROM t WHERE id = 1",
+        "SELECT sum(*) FROM t WHERE id = 1",
+        "SELECT count() FROM t WHERE id = 1",
+        "SELECT count(DISTINCT a) FROM t WHERE id = 1",
+        "SELECT max(a, b) FROM t WHERE id = 1",
+        "SELECT sum(a + 1) FROM t WHERE id = 1",
+        "SELECT sum(a) AS s FROM t WHERE id = 1",
+        "SELECT a, count(*) FROM t WHERE id = 1",
+        "SELECT a, b, count(*) FROM t WHERE id = 1",
+        "SELECT count(*), a FROM t WHERE a = 1 AND b = 2",
+        "SELECT id, b, c, count(*) FROM t WHERE a = 5 AND n = 2",
+        "SELECT *, count(*) FROM t WHERE id = 1",
+        "SELECT count(*) FROM t WHERE a = 1 OR b = 2",
+        "SELECT count(*) FROM t WHERE a = 1 AND b = 'x'",
+        "SELECT count(*) FROM t WHERE a = 1 AND b = 2.5",
+        "SELECT count(*) FROM t WHERE a = 1 AND b = NULL",
+        "SELECT count(*) FROM t WHERE a = 1 AND b > 2",
+        "SELECT count(*) FROM t WHERE a = 1 AND",
+        "SELECT count(*) FROM t WHERE a = 1 AND b = 2 ORDER BY a",
+        "SELECT count(*) FROM t WHERE a = 1 AND b = 2 GROUP BY a",
+        "SELECT count(*) FROM t WHERE a = 1 AND (b = 2)",
+        "SELECT count(*) FROM t WHERE a = 1 AND NOT b = 2",
         "SELECT a FROM t WHERE id == 1",
         "SELECT a FROM t WHERE 1 = id",
         // A key that is not a plain integer.
@@ -1020,13 +1258,15 @@ mod tests {
                 &scanned.sql,
                 &scanned.params,
                 &scanned.table,
-                &scanned.key_column
+                &scanned.key_column,
+                scanned.kind == LiteralStatementKind::AggregateSelect
             ),
             (
                 &reference.sql,
                 &reference.params,
                 &reference.table,
-                &reference.key_column
+                &reference.key_column,
+                reference.is_aggregate
             ),
             "the scan and the lexer disagree on: {sql}"
         );
@@ -1128,9 +1368,30 @@ mod tests {
             "select a from t where rowid =",
             "DELETE FROM t WHERE id = ",
             "UPDATE t SET a = 'x' WHERE id = ",
+            "SELECT count(*), sum(v) FROM t WHERE a = 1 AND id = ",
+            "select min(a) , MAX( b ),c from t where a=2 and b =",
+            "select min(a) , MAX( b ),count(c) from t where a=2 and b =",
+            "SELECT a, b FROM t WHERE a = 1 AND b = ",
+            "SELECT count ( * ) FROM t WHERE g = -5 AND h = 0 AND k = ",
+            "SELECT total(x), avg(y), count(z) FROM t WHERE id = ",
+            "SELECT sum(*) FROM t WHERE id = ",
+            "SELECT count(*) FROM t WHERE a = 1 OR b = ",
         ] {
             for key in keys {
                 let sql = format!("{head}{key}");
+                compared += 1;
+                if let Some(scanned) = parameterize_literal_statement(&sql) {
+                    accepted += 1;
+                    assert_agrees_with_the_lexer(&sql, &scanned);
+                }
+            }
+        }
+        // A key literal between two AND terms (bd-dyt2n / bd-w4pr1.13.18).
+        for key in keys {
+            for sql in [
+                format!("SELECT count(*), sum(val) FROM s WHERE g = {key} AND h = 7"),
+                format!("SELECT count(*) FROM t WHERE a = 1 AND b = {key} AND c = 3;"),
+            ] {
                 compared += 1;
                 if let Some(scanned) = parameterize_literal_statement(&sql) {
                     accepted += 1;

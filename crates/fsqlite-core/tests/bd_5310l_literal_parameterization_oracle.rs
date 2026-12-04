@@ -221,9 +221,23 @@ async fn distinct_key_select_parses(
     let statements: Vec<String> = (first..first + 60)
         .map(|n| format!("SELECT {columns} FROM {table} WHERE {key} = {n}"))
         .collect();
+    distinct_statement_parses(recognized, text, stock, table, &statements).await
+}
+
+/// [`distinct_key_select_parses`] for statements written out by the caller:
+/// each runs once on the parameterized arm with the hot-path profile reset
+/// first, then every answer is compared with the text form and with stock.
+/// Returns the parameterized arm's parse-cache misses.
+async fn distinct_statement_parses(
+    recognized: &Connection,
+    text: &Connection,
+    stock: &rusqlite::Connection,
+    table: &str,
+    statements: &[String],
+) -> u64 {
     reset_hot_path_profile();
     let mut answers = Vec::with_capacity(statements.len());
-    for sql in &statements {
+    for sql in statements {
         answers.push(run(recognized, sql).await);
     }
     let misses = hot_path_profile_snapshot().parser.parse_cache_misses;
@@ -722,5 +736,515 @@ fn literal_statements_run_identically_parameterized_as_text_and_on_stock() {
             after_drop <= 4,
             "dropping it admits the shape again, got {after_drop}"
         );
+
+        // --- aggregates over one key (bd-dyt2n / bd-w4pr1.13.18, lever L5 v4) --
+        // Every column affinity on `sk` (INTEGER, TEXT, REAL, NUMERIC, BLOB,
+        // untyped, NOCASE, unindexed, virtual generated): INTEGER-affinity
+        // indexed `i` runs parameterized; every non-INTEGER affinity (`t`, `r`,
+        // `n`, `b`, `x`, `c`) and unindexed (`u`, `g`) stays text so the bound
+        // plan never diverges from the literal plan (on `t` TEXT, bound takes
+        // `IdxCountBefore` while literal takes stepped count + fallback). Every
+        // query must answer identically to text and stock.
+        let mut aggregate_by_key = Vec::new();
+        for column in ["i", "t", "r", "n", "b", "x", "c", "u", "g"] {
+            for key in ["13", "-7", "0", "26", "424242"] {
+                aggregate_by_key.push(format!("SELECT count(*) FROM sk WHERE {column} = {key}"));
+                aggregate_by_key.push(format!(
+                    "SELECT count(*), min({column}), max({column}), sum({column}) FROM sk \
+                     WHERE {column} = {key}"
+                ));
+                aggregate_by_key.push(format!(
+                    "SELECT total(r), avg(r), count(t), max(id) FROM sk WHERE {column} = {key}"
+                ));
+            }
+        }
+        compare(
+            &recognized,
+            &text,
+            &stock,
+            "sk",
+            &aggregate_by_key,
+            "SELECT count(*) FROM sk",
+            StockCheck::Exact,
+        )
+        .await;
+
+        // --- aggregates over ANDed integer keys (bd-dyt2n / bd-w4pr1.13.18) ----
+        // Composite ascending INTEGER index (`mk_gh`), descending composite
+        // index (`mk_desc`), TEXT index (`mk_t`), mixed-affinity composite
+        // index (`mk_gn`), partial-index table (`pk3`), WITHOUT ROWID (`wr3`),
+        // and non-monotone bare-column aggregate table (`d4t`).
+        let multi = "CREATE TABLE mk(id INTEGER PRIMARY KEY, g INTEGER, h INTEGER, val REAL, \
+                t TEXT, n NUMERIC, u); \
+            CREATE INDEX mk_gh ON mk(g, h); \
+            CREATE INDEX mk_t ON mk(t); \
+            CREATE INDEX mk_gn ON mk(g, n); \
+            CREATE TABLE mkd(id INTEGER PRIMARY KEY, g INTEGER, h INTEGER, val REAL); \
+            CREATE INDEX mkd_gh_desc ON mkd(g ASC, h DESC); \
+            CREATE TABLE pk3(id INTEGER PRIMARY KEY, g INTEGER, h INTEGER, val REAL); \
+            CREATE INDEX pk3_gh ON pk3(g, h); CREATE INDEX pk3_v ON pk3(val) WHERE val > 0; \
+            CREATE TABLE wr3(k INTEGER PRIMARY KEY, g INTEGER, h INTEGER, val REAL) WITHOUT ROWID; \
+            CREATE INDEX wr3_gh ON wr3(g, h); \
+            CREATE TABLE d4t(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c TEXT, n INTEGER); \
+            CREATE INDEX d4t_ab ON d4t(a, b); \
+            CREATE INDEX d4t_b ON d4t(b); \
+            CREATE INDEX d4t_c ON d4t(c)";
+        let mut multi_rows = String::new();
+        for i in 0..96_i64 {
+            let g = i % 6 - 2;
+            let h = (i / 6) % 4;
+            let val = if i % 7 == 0 {
+                "NULL".to_owned()
+            } else {
+                format!("{}.5", i - 40)
+            };
+            let t = match i % 5 {
+                0 => "'13'".to_owned(),
+                1 => "NULL".to_owned(),
+                2 => "13".to_owned(),
+                _ => format!("'x{i}'"),
+            };
+            let n = if i % 3 == 0 {
+                "'13'".to_owned()
+            } else {
+                i.to_string()
+            };
+            let u = if i % 4 == 0 {
+                "NULL".to_owned()
+            } else {
+                (i * 3).to_string()
+            };
+            multi_rows.push_str(&format!(
+                "INSERT INTO mk(g, h, val, t, n, u) VALUES ({g}, {h}, {val}, {t}, {n}, {u}); \
+                 INSERT INTO mkd(g, h, val) VALUES ({g}, {h}, {val}); \
+                 INSERT INTO pk3(g, h, val) VALUES ({g}, {h}, {val}); \
+                 INSERT INTO wr3(k, g, h, val) VALUES ({i}, {g}, {h}, {val}); "
+            ));
+        }
+        for i in 1..=200_i64 {
+            let a = i % 11;
+            let b = if i % 29 == 0 {
+                "NULL".to_owned()
+            } else {
+                ((i * 7) % 17).to_string()
+            };
+            let c = format!("'v{}'", (i * 5) % 23);
+            let n = i % 5;
+            multi_rows.push_str(&format!(
+                "INSERT INTO d4t(id, a, b, c, n) VALUES ({i}, {a}, {b}, {c}, {n}); "
+            ));
+        }
+        for conn in [&recognized, &text] {
+            conn.execute_batch(multi).await.expect("ddl");
+            conn.execute_batch(&multi_rows).await.expect("rows");
+        }
+        stock.execute_batch(multi).expect("stock ddl");
+        stock.execute_batch(&multi_rows).expect("stock rows");
+
+        let mut by_keys = Vec::new();
+        for g in ["-2", "-1", "0", "+3", "99"] {
+            for h in ["0", "1", "-0", "3"] {
+                by_keys.push(format!(
+                    "SELECT count(*), sum(val) FROM mk WHERE g = {g} AND h = {h}"
+                ));
+                by_keys.push(format!(
+                    "SELECT count(val), total(val), avg(val), min(val), max(val) FROM mk \
+                     WHERE g = {g} AND h = {h}"
+                ));
+                // Out-of-order AND list over ascending INTEGER prefix (g, h).
+                by_keys.push(format!(
+                    "SELECT min(t), max(t), count(t), sum(n), max(u) FROM mk WHERE h = {h} AND g = {g}"
+                ));
+                // Bare column beside aggregate in either order (refused by recognizer).
+                by_keys.push(format!(
+                    "SELECT g, count(*) FROM mk WHERE g = {g} AND h = {h}"
+                ));
+                by_keys.push(format!(
+                    "SELECT count(*), id FROM mk WHERE g = {g} AND h = {h}"
+                ));
+                by_keys.push(format!(
+                    "SELECT id, val, t FROM mk WHERE g = {g} AND h = {h}"
+                ));
+                by_keys.push(format!("SELECT count(*) FROM mk WHERE g = {g} AND h = {h}"));
+                by_keys.push(format!(
+                    "SELECT max(h), min(h) FROM mk WHERE g = {g} AND id = {h}"
+                ));
+                by_keys.push(format!(
+                    "SELECT count(*), sum(val) FROM mk WHERE g = {g} AND u = {h}"
+                ));
+                by_keys.push(format!(
+                    "SELECT id, h, val, count(*) FROM mk WHERE g = {g} AND n = {h}"
+                ));
+            }
+            by_keys.push(format!(
+                "SELECT max(h), min(h), count(*) FROM mk WHERE g = {g}"
+            ));
+        }
+        by_keys.extend([
+            "SELECT count(*), sum(val) FROM mk WHERE g = 1 AND h = 2 AND id = 45".to_owned(),
+            "SELECT count(*), sum(val) FROM mk WHERE g = 1 AND h = 2 AND id = 46".to_owned(),
+            "SELECT count(*) FROM mk WHERE g = 1 AND g = 1".to_owned(),
+            "SELECT count(*) FROM mk WHERE g = 1 AND g = 2".to_owned(),
+            "SELECT count(*), sum(val) FROM mk WHERE t = 13 AND g = 0".to_owned(),
+            "SELECT count(*), sum(u) FROM mk WHERE n = 13 AND h = 1".to_owned(),
+            "SELECT count(*), max(val) FROM mk WHERE u = 9 AND id = 3".to_owned(),
+            "SELECT count(*) FROM mk WHERE g = 1 AND h = NULL".to_owned(),
+            "SELECT count(*) FROM mk WHERE g = NULL AND h = 1".to_owned(),
+            "SELECT * FROM mk WHERE g = 2 AND h = 3".to_owned(),
+            "SELECT count(*), sum(val) FROM mk WHERE id = 5".to_owned(),
+            "SELECT count(*) FROM mk WHERE id = 5".to_owned(),
+        ]);
+        compare(
+            &recognized,
+            &text,
+            &stock,
+            "mk",
+            &by_keys,
+            "SELECT count(*) FROM mk",
+            StockCheck::Exact,
+        )
+        .await;
+
+        // Bare columns beside aggregates on non-monotone `d4t` (bd-d4rbi shapes,
+        // including bare columns before and after aggregates, over index prefix
+        // and with leftover keys): must match stock and text identically.
+        let bare_agg_queries = [
+            "SELECT id, b, c, count(*) FROM d4t WHERE a = 5 AND n = 2",
+            "SELECT count(*), id, b, c FROM d4t WHERE a = 5 AND n = 2",
+            "SELECT id, count(*) FROM d4t WHERE a = 5",
+            "SELECT count(*), id FROM d4t WHERE a = 5",
+            "SELECT b, count(*) FROM d4t WHERE a = 5",
+            "SELECT count(*), c FROM d4t WHERE a = 5",
+            "SELECT id, min(c) FROM d4t WHERE a = 5",
+            "SELECT min(c), id FROM d4t WHERE a = 5",
+            "SELECT id, max(c) FROM d4t WHERE a = 5",
+            "SELECT max(c), id FROM d4t WHERE a = 5",
+            "SELECT id, count(*) FROM d4t WHERE a = 5 AND b = 3",
+            "SELECT count(*), c FROM d4t WHERE a = 5 AND b = 3",
+            "SELECT id, min(b) FROM d4t WHERE a = 5",
+            "SELECT min(b), id FROM d4t WHERE a = 5",
+        ]
+        .map(str::to_owned);
+        compare(
+            &recognized,
+            &text,
+            &stock,
+            "d4t",
+            &bare_agg_queries,
+            "SELECT count(*) FROM d4t",
+            StockCheck::Exact,
+        )
+        .await;
+
+        // Engagement: 60 distinct key pairs of one admitted shape parse a
+        // handful of times; OR, string key, partial index, WITHOUT ROWID,
+        // DESC index key, non-INTEGER affinity keys, and bare columns beside
+        // aggregates keep the text path.
+        let shape = |columns: &str, table: &str, filter: &dyn Fn(i64) -> String| -> Vec<String> {
+            (0..60)
+                .map(|n| format!("SELECT {columns} FROM {table} WHERE {}", filter(n)))
+                .collect()
+        };
+        set_hot_path_profile_enabled(true);
+        let anded = distinct_statement_parses(
+            &recognized,
+            &text,
+            &stock,
+            "mk",
+            &shape("count(*), sum(val)", "mk", &|n| {
+                format!("g = 1 AND h = {n}")
+            }),
+        )
+        .await;
+        let one_key_int_count = distinct_statement_parses(
+            &recognized,
+            &text,
+            &stock,
+            "sk",
+            &shape("count(*)", "sk", &|n| format!("i = {n}")),
+        )
+        .await;
+        let one_key_text_count = distinct_statement_parses(
+            &recognized,
+            &text,
+            &stock,
+            "sk",
+            &shape("count(*)", "sk", &|n| format!("t = {n}")),
+        )
+        .await;
+        let ored = distinct_statement_parses(
+            &recognized,
+            &text,
+            &stock,
+            "mk",
+            &shape("count(*), sum(val)", "mk", &|n| format!("g = 1 OR h = {n}")),
+        )
+        .await;
+        let string_key = distinct_statement_parses(
+            &recognized,
+            &text,
+            &stock,
+            "mk",
+            &shape("count(*), sum(val)", "mk", &|n| {
+                format!("g = 1 AND t = 'x{n}'")
+            }),
+        )
+        .await;
+        let partial_index = distinct_statement_parses(
+            &recognized,
+            &text,
+            &stock,
+            "pk3",
+            &shape("count(*), sum(val)", "pk3", &|n| {
+                format!("g = 1 AND h = {n}")
+            }),
+        )
+        .await;
+        let without_rowid_pair = distinct_statement_parses(
+            &recognized,
+            &text,
+            &stock,
+            "wr3",
+            &shape("count(*), sum(val)", "wr3", &|n| {
+                format!("g = 1 AND h = {n}")
+            }),
+        )
+        .await;
+        let desc_prefix = distinct_statement_parses(
+            &recognized,
+            &text,
+            &stock,
+            "mkd",
+            &shape("count(*), sum(val)", "mkd", &|n| {
+                format!("g = 1 AND h = {n}")
+            }),
+        )
+        .await;
+        set_hot_path_profile_enabled(false);
+        assert!(
+            anded <= 4,
+            "60 aggregate SELECTs over two ANDed INTEGER keys parse a handful of times, got {anded}"
+        );
+        assert!(
+            one_key_int_count <= 4,
+            "60 count(*) SELECTs over one INTEGER index key parse a handful of times, got {one_key_int_count}"
+        );
+        assert!(
+            one_key_text_count >= 60,
+            "a TEXT-affinity aggregate key keeps the text path, got {one_key_text_count}"
+        );
+        assert!(ored >= 60, "an OR keeps the text path, got {ored}");
+        assert!(
+            string_key >= 60,
+            "a string key keeps the text path, got {string_key}"
+        );
+        assert!(
+            partial_index >= 60,
+            "a table with a partial index keeps the text path, got {partial_index}"
+        );
+        assert!(
+            without_rowid_pair >= 60,
+            "a WITHOUT ROWID table keeps the text path, got {without_rowid_pair}"
+        );
+        assert!(
+            desc_prefix >= 60,
+            "a DESC key in the index prefix keeps the text path, got {desc_prefix}"
+        );
+
+        // --- EXPLAIN-equality keeper for every admitted shape (bd-dyt2n) -------
+        // Every shape the connection admits MUST compile, bound, to the same
+        // access path as its literal form. Every refused shape MUST stay on the
+        // text path (8 distinct statements parse at least 8 times); if a mutant
+        // unexpectedly admits a refused shape, we assert its EXPLAIN access
+        // path FIRST so the EXPLAIN-equality invariant itself fires red.
+        let admitted: [(&str, &[&str]); 8] = [
+            (
+                "SELECT count(*), sum(val) FROM mk WHERE g = {} AND h = {}",
+                &["1", "2"],
+            ),
+            (
+                "SELECT count(val), total(val), avg(val), min(val), max(val) FROM mk \
+                 WHERE g = {} AND h = {}",
+                &["-1", "3"],
+            ),
+            (
+                "SELECT min(t), max(t), count(t), sum(n), max(u) FROM mk WHERE h = {} AND g = {}",
+                &["0", "2"],
+            ),
+            (
+                "SELECT count(*) FROM mk WHERE g = {} AND h = {}",
+                &["1", "2"],
+            ),
+            (
+                "SELECT max(h), min(h), count(*) FROM mk WHERE g = {}",
+                &["1"],
+            ),
+            ("SELECT count(*), sum(val) FROM mk WHERE id = {}", &["5"]),
+            ("SELECT count(*) FROM mk WHERE id = {}", &["5"]),
+            ("SELECT count(*) FROM sk WHERE i = {}", &["13"]),
+        ];
+        let kept_as_text: [(&str, &[&str]); 12] = [
+            // Non-INTEGER affinity keys (TEXT, TEXT NOCASE, NUMERIC, REAL, BLOB,
+            // mixed INTEGER+NUMERIC composite): refused so bound EXPLAIN cannot
+            // diverge from literal EXPLAIN.
+            ("SELECT count(*) FROM sk WHERE t = {}", &["13"]),
+            (
+                "SELECT count(*), min(c), max(c), sum(c) FROM sk WHERE c = {}",
+                &["13"],
+            ),
+            (
+                "SELECT total(r), avg(r), count(t), max(id) FROM sk WHERE n = {}",
+                &["13"],
+            ),
+            ("SELECT count(*) FROM sk WHERE r = {}", &["13"]),
+            ("SELECT count(*) FROM sk WHERE b = {}", &["13"]),
+            (
+                "SELECT count(*), sum(val) FROM mk WHERE g = {} AND n = {}",
+                &["1", "13"],
+            ),
+            // Bare column beside aggregate (in either order) and leftover keys.
+            (
+                "SELECT count(*), sum(val) FROM mk WHERE g = {} AND u = {}",
+                &["1", "3"],
+            ),
+            (
+                "SELECT id, h, val, count(*) FROM mk WHERE g = {} AND n = {}",
+                &["1", "3"],
+            ),
+            (
+                "SELECT g, count(*) FROM mk WHERE g = {} AND h = {}",
+                &["1", "2"],
+            ),
+            (
+                "SELECT count(*), g FROM mk WHERE g = {} AND h = {}",
+                &["1", "2"],
+            ),
+            (
+                "SELECT max(h), min(h) FROM mk WHERE g = {} AND id = {}",
+                &["1", "2"],
+            ),
+            (
+                "SELECT count(*) FROM mk WHERE g = {} AND g = {}",
+                &["1", "1"],
+            ),
+        ];
+        set_hot_path_profile_enabled(true);
+        for (admit, shapes) in [(true, &admitted[..]), (false, &kept_as_text[..])] {
+            for (template, keys) in shapes {
+                let (literal, bound, params) = literal_and_bound(template, keys);
+                let literal_path = access_path(&recognized, &literal, &[]).await;
+                let bound_path = access_path(&recognized, &bound, &params).await;
+                assert!(
+                    literal_path.iter().any(|step| step.starts_with("OpenRead")),
+                    "the access path reads the program: {literal_path:?}"
+                );
+                let table = template
+                    .split(" FROM ")
+                    .nth(1)
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .expect("FROM names the table");
+                let statements: Vec<String> = (1000..1008)
+                    .map(|n: i64| fill(template, keys.iter().map(|_| n.to_string())))
+                    .collect();
+                let parses =
+                    distinct_statement_parses(&recognized, &text, &stock, table, &statements).await;
+                if admit || parses < 8 {
+                    assert_eq!(
+                        literal_path, bound_path,
+                        "the bound form of an admitted shape must take its literal plan: {template}"
+                    );
+                }
+                if admit {
+                    assert!(
+                        parses <= 2,
+                        "admitted, so 8 statements parse at most twice, got {parses}: {template}"
+                    );
+                } else {
+                    assert!(
+                        parses >= 8,
+                        "kept as text, so each statement parses, got {parses}: {template}"
+                    );
+                }
+            }
+        }
+        set_hot_path_profile_enabled(false);
+        // Negative control: prove `access_path` catches real literal-vs-bound
+        // plan drift (`WHERE g = 1 AND id = 2` takes `SeekRowid` on literal
+        // text vs `SeekGE` on `mk_gh` when bound).
+        let (template, keys) = kept_as_text[10];
+        let (literal, bound, params) = literal_and_bound(template, keys);
+        assert_ne!(
+            access_path(&recognized, &literal, &[]).await,
+            access_path(&recognized, &bound, &params).await,
+            "the EXPLAIN comparison sees the plan a literal steers: {template}"
+        );
     });
+}
+
+/// `template` with its `{}` slots filled by `keys` as literals, and by `?1`,
+/// `?2`, ... with `keys` as the integers to bind.
+fn literal_and_bound(template: &str, keys: &[&str]) -> (String, String, Vec<SqliteValue>) {
+    let literal = fill(template, keys.iter().map(|key| (*key).to_owned()));
+    let bound = fill(
+        template,
+        (1..=keys.len()).map(|position| format!("?{position}")),
+    );
+    let params = keys
+        .iter()
+        .map(|key| SqliteValue::Integer(key.parse().expect("integer key")))
+        .collect();
+    (literal, bound, params)
+}
+
+/// `template` with each `{}` replaced by the next of `keys`.
+fn fill(template: &str, keys: impl IntoIterator<Item = String>) -> String {
+    let mut out = String::new();
+    let mut rest = template;
+    for key in keys {
+        let (head, tail) = rest.split_once("{}").expect("a slot for every key");
+        out.push_str(head);
+        out.push_str(&key);
+        rest = tail;
+    }
+    assert!(!rest.contains("{}"), "a key for every slot: {template}");
+    out.push_str(rest);
+    out
+}
+
+/// The access path of `sql`'s program (bd-dyt2n / bd-w4pr1.13.18): in program
+/// order, each opcode that opens, positions or reads a cursor or steps an
+/// aggregate, with the operand naming what it touches (the cursor and its
+/// b-tree, the column, the aggregate function). Registers, jump targets, how
+/// a key reaches its register (`Integer` for a literal, `Variable` for a
+/// bound key) and the guard a bound key's type passes are left out, so the
+/// literal and bound forms of one plan compare equal and two plans do not.
+async fn access_path(conn: &Connection, sql: &str, params: &[SqliteValue]) -> Vec<String> {
+    let explain = format!("EXPLAIN {sql}");
+    let program = conn
+        .query_with_params(&explain, params)
+        .await
+        .unwrap_or_else(|error| panic!("{explain}: {error}"));
+    program
+        .iter()
+        .filter_map(|row| {
+            let values = row.values();
+            let opcode = values.get(1)?.as_text()?;
+            let operand = |position: usize| values.get(position).map(text_of).unwrap_or_default();
+            let step = match opcode {
+                "OpenRead" | "OpenWrite" | "Column" => {
+                    format!("{opcode} {} {}", operand(2), operand(3))
+                }
+                "AggStep" | "AggFinal" => format!("{opcode} {}", operand(5)),
+                "ResultRow" => opcode.to_owned(),
+                "Rewind" | "Last" | "Next" | "Prev" | "NotExists" | "Rowid" => {
+                    format!("{opcode} {}", operand(2))
+                }
+                _ if opcode.starts_with("Seek") || opcode.starts_with("Idx") => {
+                    format!("{opcode} {}", operand(2))
+                }
+                _ => return None,
+            };
+            Some(step)
+        })
+        .collect()
 }

@@ -36550,6 +36550,14 @@ impl Connection {
     /// The comparison is the same too: an integer literal and an integer bound
     /// to `?1` both have no affinity, so the column's affinity and collation
     /// apply to either alike. UPDATE and DELETE keep the rowid-alias rule.
+    /// An aggregate SELECT must also leave codegen no choice a literal could
+    /// steer (bd-dyt2n / bd-w4pr1.13.18). One-key column/star SELECTs stay on
+    /// the fast path above untouched. An aggregate-only SELECT (bare columns
+    /// beside aggregates are refused by the recognizer) is admitted only on an
+    /// ordinary rowid table with no partial indexes when its one key is the
+    /// rowid alias or its distinct non-IPK keys all have INTEGER affinity and
+    /// form an exact ascending plain-column prefix of one index whose key
+    /// collations match the columns' collations.
     fn literal_statement_may_run_parameterized(
         &self,
         statement: &literal_params::ParameterizedLiteralStatement,
@@ -36574,6 +36582,9 @@ impl Connection {
         let Some(key) = statement.key_column.as_deref() else {
             return true;
         };
+        if statement.kind == literal_params::LiteralStatementKind::AggregateSelect {
+            return Self::aggregate_select_may_run_parameterized(table_schema, key);
+        }
         let Some(key_column) = table_schema
             .columns
             .iter()
@@ -36588,6 +36599,80 @@ impl Connection {
                     .indexes
                     .iter()
                     .all(|index| index.where_clause.is_none()))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn aggregate_select_may_run_parameterized(
+        table_schema: &fsqlite_vdbe::codegen::TableSchema,
+        keys_csv: &str,
+    ) -> bool {
+        if table_schema.without_rowid
+            || !table_schema
+                .indexes
+                .iter()
+                .all(|index| index.where_clause.is_none())
+        {
+            return false;
+        }
+        let column_of = |name: &str| {
+            table_schema
+                .columns
+                .iter()
+                .find(|column| column.name.eq_ignore_ascii_case(name))
+        };
+        let index_matches_prefix = |keys: &[&str]| {
+            let key_count = keys.len();
+            table_schema.indexes.iter().any(|index| {
+                let Some(prefix) = index.columns.get(..key_count) else {
+                    return false;
+                };
+                index.supports_direct_column_lookup()
+                    && (0..key_count).all(|pos| !index.key_term_descending(pos))
+                    && prefix.iter().enumerate().all(|(pos, column_name)| {
+                        keys.iter().any(|name| name.eq_ignore_ascii_case(column_name))
+                            && column_of(column_name).is_some_and(|col| {
+                                index
+                                    .key_term_collation(pos)
+                                    .unwrap_or("BINARY")
+                                    .eq_ignore_ascii_case(
+                                        col.collation.as_deref().unwrap_or("BINARY"),
+                                    )
+                            })
+                    })
+                    && keys
+                        .iter()
+                        .all(|name| prefix.iter().any(|column| column.eq_ignore_ascii_case(name)))
+            })
+        };
+        if !keys_csv.contains(',') {
+            let Some(key_column) = column_of(keys_csv) else {
+                return false;
+            };
+            if key_column.is_ipk {
+                return true;
+            }
+            if !matches!(key_column.affinity, 'D' | 'd') {
+                return false;
+            }
+            return index_matches_prefix(&[keys_csv]);
+        }
+        let keys: Vec<&str> = keys_csv.split(',').collect();
+        for (position, name) in keys.iter().enumerate() {
+            if keys[..position]
+                .iter()
+                .any(|earlier| earlier.eq_ignore_ascii_case(name))
+            {
+                return false;
+            }
+            let Some(column) = column_of(name) else {
+                return false;
+            };
+            if column.is_ipk || !matches!(column.affinity, 'D' | 'd') {
+                return false;
+            }
+        }
+        index_matches_prefix(&keys)
     }
 
     /// Prepare and execute SQL as a query with bound SQL parameters.
