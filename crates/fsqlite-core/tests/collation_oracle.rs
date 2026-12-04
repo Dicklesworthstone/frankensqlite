@@ -41,6 +41,150 @@ fn override_builtin(frank: &Connection, stock: &rusqlite::Connection, name: &'st
         .unwrap();
 }
 
+struct RebuildCollation {
+    name: &'static str,
+}
+
+impl CollationFunction for RebuildCollation {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn compare(&self, left: &[u8], right: &[u8]) -> std::cmp::Ordering {
+        right.cmp(left)
+    }
+}
+
+fn register_rebuild_collation(stock: &rusqlite::Connection, name: &'static str) {
+    stock
+        .create_collation(name, |left, right| right.as_bytes().cmp(left.as_bytes()))
+        .unwrap();
+}
+
+async fn assert_rebuild_collation_rows(
+    frank: &Connection,
+    stock: &rusqlite::Connection,
+    name: &str,
+    phase: &str,
+) {
+    assert_eq!(
+        rq(stock, "PRAGMA integrity_check"),
+        vec![vec!["'ok'".to_owned()]],
+        "stock fixture integrity: {name}, {phase}"
+    );
+    for sql in [
+        "PRAGMA integrity_check".to_owned(),
+        "SELECT id,k,v FROM t INDEXED BY t_k ORDER BY k".to_owned(),
+        "SELECT id,k FROM t INDEXED BY t_k_desc WHERE k >= 'm' ORDER BY k DESC,v"
+            .to_owned(),
+        "SELECT id,k FROM t INDEXED BY t_partial WHERE k < 'm' ORDER BY k".to_owned(),
+        format!(
+            "SELECT id,k || '!' FROM t INDEXED BY t_expr \
+             ORDER BY (k || '!') COLLATE {name}"
+        ),
+        "SELECT k,n,payload FROM wr ORDER BY k DESC,n".to_owned(),
+        "SELECT k,n FROM wr INDEXED BY wr_n WHERE n >= 3 ORDER BY n,k DESC".to_owned(),
+    ] {
+        let expected = rq(stock, &sql);
+        assert!(
+            expected.iter().flatten().all(|value| !value.starts_with("<ERR")),
+            "stock must execute {sql}: {expected:?}"
+        );
+        assert_eq!(
+            fq(frank, &sql).await,
+            expected,
+            "collation={name}, phase={phase}, sql={sql}"
+        );
+    }
+}
+
+/// VACUUM used fresh built-in comparators for both the rebuilt indexes and
+/// their validator, silently publishing a different ordering from the source.
+/// Named application collations were refused altogether. Both forms of VACUUM
+/// must preserve the registered order through secondary, expression, partial,
+/// and WITHOUT ROWID primary/suffix keys, including multi-page trees.
+#[test]
+fn vacuum_preserves_application_collations_and_builtin_overrides() {
+    asupersync::test_utils::run_test(|| async {
+        for name in ["BINARY", "NOCASE", "RTRIM", "APP_REVERSE"] {
+            for file_backed in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let source_path = dir.path().join("source.db");
+                let frank = Connection::open(if file_backed {
+                    source_path.to_str().unwrap()
+                } else {
+                    ":memory:"
+                })
+                .await
+                .unwrap();
+                let stock = rusqlite::Connection::open_in_memory().unwrap();
+                frank.register_collation_function(RebuildCollation { name });
+                register_rebuild_collation(&stock, name);
+                let rows = (0..96)
+                    .map(|id| {
+                        let letter = char::from(b'a' + u8::try_from(id % 26).unwrap());
+                        format!("({id},'{letter}{id:03}abcdefghijklmnopqrst',{})", id % 7)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let setup = format!(
+                    "PRAGMA page_size=512; \
+                     CREATE TABLE t(id INTEGER PRIMARY KEY,k TEXT COLLATE {name},v INTEGER); \
+                     CREATE UNIQUE INDEX t_k ON t(k COLLATE {name}); \
+                     CREATE INDEX t_k_desc ON t(k COLLATE {name} DESC,v); \
+                     CREATE INDEX t_partial ON t(k COLLATE {name}) WHERE k < 'm'; \
+                     CREATE INDEX t_expr ON t((k || '!') COLLATE {name}); \
+                     CREATE TABLE wr(k TEXT COLLATE {name},n INTEGER,payload TEXT, \
+                         PRIMARY KEY(k DESC,n)) WITHOUT ROWID; \
+                     CREATE INDEX wr_n ON wr(n); \
+                     BEGIN; INSERT INTO t VALUES {rows}; \
+                     INSERT INTO wr SELECT k,v,printf('%080d',id) FROM t; COMMIT;"
+                );
+                stock.execute_batch(&setup).unwrap();
+                frank.execute_batch(&setup).await.unwrap();
+                assert_rebuild_collation_rows(&frank, &stock, name, "before VACUUM").await;
+
+                frank.execute("VACUUM").await.unwrap();
+                stock.execute_batch("VACUUM").unwrap();
+                assert_rebuild_collation_rows(&frank, &stock, name, "after VACUUM").await;
+
+                let output = dir.path().join("copy.db");
+                frank
+                    .execute_with_params(
+                        "VACUUM INTO ?1",
+                        &[SqliteValue::Text(output.to_string_lossy().into_owned().into())],
+                    )
+                    .await
+                    .unwrap();
+                let copied_stock = rusqlite::Connection::open_with_flags(
+                    &output,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .unwrap();
+                // The file carries collation names, not their implementations.
+                // Opening it with stock's defaults is intentionally insufficient;
+                // the recipient must install the same application comparators.
+                if name != "APP_REVERSE" {
+                    assert_ne!(
+                        rq(&copied_stock, "PRAGMA integrity_check"),
+                        vec![vec!["'ok'".to_owned()]],
+                        "the fixture must distinguish {name}'s override from its builtin"
+                    );
+                }
+                register_rebuild_collation(&copied_stock, name);
+                assert_rebuild_collation_rows(&frank, &copied_stock, name, "VACUUM INTO").await;
+
+                let reopened = Connection::open(output.to_str().unwrap()).await.unwrap();
+                reopened.register_collation_function(RebuildCollation { name });
+                assert_rebuild_collation_rows(&reopened, &copied_stock, name, "reopened copy")
+                    .await;
+                reopened.close().await.unwrap();
+                frank.close().await.unwrap();
+            }
+        }
+    });
+}
+
 fn tag_f(v: &SqliteValue) -> String {
     match v {
         SqliteValue::Null => "NULL".to_owned(),

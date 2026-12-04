@@ -21081,6 +21081,9 @@ impl Connection {
 
         let rebuild_target =
             crate::vacuum::reserve_temp_rebuild_target(cx, Path::new(&self.path))?;
+        let rebuild_collations = Arc::new(Mutex::new(
+            lock_unpoisoned(self.collation_registry.as_ref()).clone(),
+        ));
         let stage_result = crate::vacuum::persist_compacted_database_with_cipher(
             cx,
             &rebuild_target,
@@ -21090,6 +21093,7 @@ impl Connection {
             &extra_master_entries,
             &ddl,
             new_encryption.as_ref().map(|(_, _, active)| active.clone()),
+            &rebuild_collations,
         )
         .await;
         if let Err(err) = stage_result {
@@ -85629,6 +85633,7 @@ impl Connection {
     async fn validate_vacuum_rebuild(
         &self,
         rebuild_target: &crate::vacuum::VacuumTargetReservation,
+        collation_registry: &Arc<Mutex<CollationRegistry>>,
     ) -> Result<()> {
         let rebuild_path_text =
             rebuild_target
@@ -85664,6 +85669,12 @@ impl Connection {
             ))
         })?;
 
+        // A comparator is part of an index's physical ordering contract. Use
+        // the same frozen registrations as the builder, including overrides of
+        // BINARY/NOCASE/RTRIM, before checking the candidate. A default registry
+        // could bless an incorrectly rebuilt index or reject a correct one.
+        *lock_unpoisoned(validation_conn.collation_registry.as_ref()) =
+            lock_unpoisoned(collation_registry.as_ref()).clone();
         let validation_result = async {
             for pragma in ["quick_check", "integrity_check"] {
                 let rows = validation_conn.query(&format!("PRAGMA {pragma};")).await?;
@@ -85998,6 +86009,12 @@ impl Connection {
             source_header.page_size
         };
 
+        // Freeze comparison semantics once for the entire rebuild, so the
+        // primary keys, secondary indexes, partial predicates and independent
+        // candidate validator all agree even across async I/O boundaries.
+        let rebuild_collations = Arc::new(Mutex::new(
+            lock_unpoisoned(self.collation_registry.as_ref()).clone(),
+        ));
         let persistence_result: Result<Option<(Vec<u8>, DatabaseHeader)>> = {
             let schema = self.schema.borrow().clone();
             let db = self.db.borrow().clone();
@@ -86018,6 +86035,7 @@ impl Connection {
                     &into_header,
                     &extra_master_entries,
                     &ddl,
+                    &rebuild_collations,
                 )
                 .await
                 .map(|()| None)
@@ -86041,6 +86059,7 @@ impl Connection {
                     &rebuilt_header,
                     &extra_master_entries,
                     &ddl,
+                    &rebuild_collations,
                 )
                 .await
                 .map(|()| None)
@@ -86068,6 +86087,7 @@ impl Connection {
                     &extra_master_entries,
                     &ddl,
                     self.pager.page_cipher_slot().get(),
+                    &rebuild_collations,
                 )
                 .await
             }
@@ -86114,7 +86134,8 @@ impl Connection {
                             });
                         }
 
-                        self.validate_vacuum_rebuild(target).await?;
+                        self.validate_vacuum_rebuild(target, &rebuild_collations)
+                            .await?;
                         #[cfg(test)]
                         if let Some(hook) =
                             self.vacuum_after_target_validation_once.borrow_mut().take()
@@ -86222,7 +86243,8 @@ impl Connection {
                     expected_change_counter,
                 )
                 .await?;
-            self.validate_vacuum_rebuild(rebuild_target).await?;
+            self.validate_vacuum_rebuild(rebuild_target, &rebuild_collations)
+                .await?;
             let candidate_receipt = self
                 .pager
                 .inspect_database_image_with_page_size(

@@ -1196,6 +1196,7 @@ pub async fn persist_to_sqlite_with_header_and_master_entries<S: BuildHasher>(
         original_ddl,
         None,
         None,
+        &Arc::new(std::sync::Mutex::new(CollationRegistry::new())),
     )
     .await
 }
@@ -1227,13 +1228,16 @@ pub async fn persist_to_reserved_sqlite_with_header_and_master_entries<S: BuildH
         original_ddl,
         Some(expected_identity),
         None,
+        &Arc::new(std::sync::Mutex::new(CollationRegistry::new())),
     )
     .await
 }
 
 /// Like [`persist_to_reserved_sqlite_with_header_and_master_entries`], but
 /// optionally activates page-level encryption on the staged pager before any
-/// schema or user row pages are written.
+/// schema or user row pages are written. `collation_registry` carries the
+/// source connection's comparators, including replacements of built-in names,
+/// into table/index ordering and partial-index expression evaluation.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
 pub async fn persist_to_reserved_sqlite_with_header_and_master_entries_and_cipher<S: BuildHasher>(
@@ -1246,6 +1250,7 @@ pub async fn persist_to_reserved_sqlite_with_header_and_master_entries_and_ciphe
     extra_master_entries: &[SqliteMasterEntry],
     original_ddl: &HashMap<String, String, S>,
     page_cipher: Option<fsqlite_pager::ActivePageCipher>,
+    collation_registry: &Arc<std::sync::Mutex<CollationRegistry>>,
 ) -> Result<()> {
     persist_to_sqlite_with_header_and_master_entries_impl(
         cx,
@@ -1257,6 +1262,7 @@ pub async fn persist_to_reserved_sqlite_with_header_and_master_entries_and_ciphe
         original_ddl,
         Some(expected_identity),
         page_cipher,
+        collation_registry,
     )
     .await
 }
@@ -1273,6 +1279,7 @@ async fn persist_to_sqlite_with_header_and_master_entries_impl<S: BuildHasher>(
     original_ddl: &HashMap<String, String, S>,
     expected_empty_identity: Option<FileIdentity>,
     page_cipher: Option<fsqlite_pager::ActivePageCipher>,
+    collation_registry: &Arc<std::sync::Mutex<CollationRegistry>>,
 ) -> Result<()> {
     if expected_empty_identity.is_none() && path.exists() {
         // Legacy overwrite callers deliberately replace their own target.
@@ -1307,6 +1314,7 @@ async fn persist_to_sqlite_with_header_and_master_entries_impl<S: BuildHasher>(
         header_template,
         extra_master_entries,
         original_ddl,
+        collation_registry,
     )
     .await?;
     Ok(())
@@ -1325,6 +1333,7 @@ pub async fn persist_to_memory_image_bytes<S: BuildHasher>(
     extra_master_entries: &[SqliteMasterEntry],
     original_ddl: &HashMap<String, String, S>,
     page_cipher: Option<fsqlite_pager::ActivePageCipher>,
+    collation_registry: &Arc<std::sync::Mutex<CollationRegistry>>,
 ) -> Result<(Vec<u8>, DatabaseHeader)> {
     let vfs = fsqlite_vfs::MemoryVfs::new();
     let pager =
@@ -1343,6 +1352,7 @@ pub async fn persist_to_memory_image_bytes<S: BuildHasher>(
         header_template,
         extra_master_entries,
         original_ddl,
+        collation_registry,
     )
     .await?;
     // Read back the authoritative committed page-1 header after `txn.commit()`
@@ -1385,6 +1395,7 @@ async fn persist_into_open_pager<V: fsqlite_vfs::Vfs, S: BuildHasher>(
     header_template: &DatabaseHeader,
     extra_master_entries: &[SqliteMasterEntry],
     original_ddl: &HashMap<String, String, S>,
+    collation_registry: &Arc<std::sync::Mutex<CollationRegistry>>,
 ) -> Result<()>
 where
     V::File: 'static,
@@ -1510,7 +1521,6 @@ where
                 false,
                 pk.desc_flags.clone(),
             );
-            let collation_registry = cursor.collation_registry();
             // Same refusal the secondary-index builder makes below, for the
             // same reason: a collation this builder cannot resolve degrades
             // silently to BINARY and produces a b-tree whose physical order
@@ -1538,7 +1548,7 @@ where
             }
             cursor.set_index_collation_context(
                 pk.collations.clone(),
-                collation_registry,
+                Arc::clone(collation_registry),
                 header_template.text_encoding,
             );
             configure_btree_cursor_page_size(&mut cursor, usable_size, full_page_size);
@@ -1739,19 +1749,10 @@ where
                 // own direction and collation (GH #340, which closed the
                 // WITHOUT ROWID suffix gap GH #304 recorded as unfixed).
                 //
-                // Collations resolve against the cursor's default registry
-                // (BINARY/NOCASE/RTRIM only). A collation registered on the
-                // source connection is still not reachable from this function,
-                // but it no longer falls back silently: an unresolvable *name* is
-                // refused below, before any row is inserted, so a mis-ordered
-                // image is never produced for it.
-                //
-                // What remains unresolved for GH #304 is narrower and is a
-                // name-collision problem rather than a missing-name one: a source
-                // connection that overrides a built-in — registering its own
-                // implementation under BINARY, NOCASE, or RTRIM — still passes
-                // the name check and is then built with the default
-                // implementation. See the guard below for the full statement.
+                // Resolve against the source registry, including application
+                // overrides of built-in names. An unresolved name is still
+                // refused before any row is inserted; neither ordering nor
+                // partial-index admission may silently substitute BINARY.
                 //
                 // Derive arity from the SAME discriminator the key loop below
                 // uses, not from `key_term_count()`: that helper prefers
@@ -1801,33 +1802,12 @@ where
                     true,
                     index_desc_flags,
                 );
-                let collation_registry = idx_cursor.collation_registry();
-                // GH #304: a collation the builder cannot resolve silently
-                // degrades to BINARY inside the cursor comparator, producing an
-                // index whose physical order contradicts the `COLLATE` term in
-                // its own regenerated DDL — exactly the malformed-image class
-                // this issue was filed for, but without the DESC symptom that
-                // made the original report visible. The source connection's
-                // registry is not reachable from this function, so the honest
-                // outcome is refusal rather than a quietly mis-ordered rebuild.
-                // This mirrors the hidden WITHOUT ROWID primary-key slot, which
-                // is likewise refused instead of approximated.
-                //
-                // This is a supported-schema limitation, not a violated internal
-                // invariant, so it is reported as `NotImplemented`: the schema is
-                // legitimate and the caller can act on it (register the collation
-                // on the rebuilding path, or export without that index).
-                //
-                // KNOWN GAP (GH #304, unresolved): this guard keys on the
-                // presence of a *name*, so it cannot see a source connection that
-                // overrides a built-in — registering its own implementation under
-                // `BINARY`, `NOCASE`, or `RTRIM`. `contains()` answers true, the
-                // guard admits the index, and the builder then orders it with the
-                // default implementation instead of the caller's. That is the
-                // same silently-wrong-order defect this guard exists to prevent,
-                // reachable through a name the guard trusts. Closing it needs the
-                // source connection's registry (or a per-collation identity, not
-                // just a name), which is not reachable from this function.
+                // GH #304: use the source connection's registry for both the
+                // cursor and the bulk-load sort. A fresh default registry would
+                // silently rebuild an overridden BINARY/NOCASE/RTRIM index in
+                // the wrong order, and would refuse a registered custom name.
+                // Missing names still fail closed: falling back to BINARY would
+                // contradict the index's persisted declaration.
                 //
                 // Cleanup of the partially written candidate is NOT performed
                 // here — this function never removes its own output on any error
@@ -1857,10 +1837,10 @@ where
                 // GH#347: resolve the key collations for the bulk-load sort
                 // before `index_collations` is moved into the cursor.
                 let sort_collations =
-                    resolve_index_collations(&index_collations, &collation_registry);
+                    resolve_index_collations(&index_collations, collation_registry);
                 idx_cursor.set_index_collation_context(
                     index_collations,
-                    collation_registry,
+                    Arc::clone(collation_registry),
                     header_template.text_encoding,
                 );
                 configure_btree_cursor_page_size(&mut idx_cursor, usable_size, full_page_size);

@@ -1,8 +1,10 @@
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
 use std::{ffi::OsString, fs::File};
 
 use fsqlite_error::{FrankenError, Result};
+use fsqlite_func::collation::CollationRegistry;
 use fsqlite_types::DatabaseHeader;
 use fsqlite_types::cx::Cx;
 use fsqlite_types::value::SqliteValue;
@@ -270,6 +272,7 @@ impl VacuumTargetReservation {
 }
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn persist_compacted_database(
     cx: &Cx,
     target: &VacuumTargetReservation,
@@ -278,6 +281,7 @@ pub(crate) async fn persist_compacted_database(
     header: &DatabaseHeader,
     extra_master_entries: &[SqliteMasterEntry],
     original_ddl: &std::collections::HashMap<String, String>,
+    collation_registry: &Arc<Mutex<CollationRegistry>>,
 ) -> Result<()> {
     persist_compacted_database_with_cipher(
         cx,
@@ -288,6 +292,7 @@ pub(crate) async fn persist_compacted_database(
         extra_master_entries,
         original_ddl,
         None,
+        collation_registry,
     )
     .await
 }
@@ -303,6 +308,7 @@ pub(crate) async fn persist_compacted_database_with_cipher(
     extra_master_entries: &[SqliteMasterEntry],
     original_ddl: &std::collections::HashMap<String, String>,
     page_cipher: Option<fsqlite_pager::ActivePageCipher>,
+    collation_registry: &Arc<Mutex<CollationRegistry>>,
 ) -> Result<()> {
     // INTO publishes a self-contained database, not the source's WAL family.
     // Preserve metadata while making the output's header describe its actual
@@ -322,6 +328,7 @@ pub(crate) async fn persist_compacted_database_with_cipher(
         extra_master_entries,
         original_ddl,
         page_cipher,
+        collation_registry,
     )
     .await
 }
@@ -336,6 +343,7 @@ pub(crate) async fn persist_compacted_memory_database(
     extra_master_entries: &[SqliteMasterEntry],
     original_ddl: &std::collections::HashMap<String, String>,
     page_cipher: Option<fsqlite_pager::ActivePageCipher>,
+    collation_registry: &Arc<Mutex<CollationRegistry>>,
 ) -> Result<Option<(Vec<u8>, DatabaseHeader)>> {
     let mut output_header = header.clone();
     output_header.write_version = 1;
@@ -348,6 +356,7 @@ pub(crate) async fn persist_compacted_memory_database(
         extra_master_entries,
         original_ddl,
         page_cipher,
+        collation_registry,
     )
     .await
     .map(Some)
@@ -363,12 +372,13 @@ pub(crate) async fn persist_compacted_memory_database(
     _extra_master_entries: &[SqliteMasterEntry],
     _original_ddl: &std::collections::HashMap<String, String>,
     _page_cipher: Option<fsqlite_pager::ActivePageCipher>,
+    _collation_registry: &Arc<Mutex<CollationRegistry>>,
 ) -> Result<Option<(Vec<u8>, DatabaseHeader)>> {
     Ok(None)
 }
 
 #[cfg(any(target_arch = "wasm32", not(feature = "native")))]
-#[allow(clippy::unused_async)]
+#[allow(clippy::unused_async, clippy::too_many_arguments)]
 pub(crate) async fn persist_compacted_database(
     _cx: &Cx,
     _target: &VacuumTargetReservation,
@@ -377,6 +387,7 @@ pub(crate) async fn persist_compacted_database(
     _header: &DatabaseHeader,
     _extra_master_entries: &[SqliteMasterEntry],
     _original_ddl: &std::collections::HashMap<String, String>,
+    _collation_registry: &Arc<Mutex<CollationRegistry>>,
 ) -> Result<()> {
     Err(FrankenError::not_implemented(
         "VACUUM requires native file support",
@@ -449,9 +460,10 @@ pub(crate) fn reserve_temp_rebuild_target(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use crate::connection::Connection;
+    use fsqlite_func::collation::CollationRegistry;
     use fsqlite_types::DatabaseHeader;
     use fsqlite_types::cx::Cx;
     use fsqlite_types::value::SqliteValue;
@@ -1179,6 +1191,7 @@ mod tests {
                 &DatabaseHeader::default(),
                 &[],
                 &original_ddl,
+                &Arc::new(Mutex::new(CollationRegistry::new())),
             )
             .await
             .expect_err("an unresolvable index collation must fail the rebuild");
@@ -1272,6 +1285,7 @@ mod tests {
                 &DatabaseHeader::default(),
                 &[],
                 &HashMap::new(),
+                &Arc::new(Mutex::new(CollationRegistry::new())),
             )
             .await
             .expect_err("a replaced reserved output path must fail before mutation");
