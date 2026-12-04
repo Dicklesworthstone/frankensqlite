@@ -89,6 +89,11 @@ performance row and known issue with its bead and commit; this entry is the summ
   CTE name capture (bd-mm6ec); `NOT EXISTS` precedence (bd-pnrr8); NULL keys for column names with spaces (bd-0t3y0);
   UTF-16 `CAST(text AS BLOB)` (bd-tl1ww); rows stock never evaluates under LIMIT / OFFSET / HAVING; `INSERT ... SELECT`
   into a table with triggers (bd-rcirs); REPLACE, UPSERT and foreign-key action ordering; JSON parity with 3.54.1.
+- **Planner and resolver parity**: equality index ranking (bd-j7m37); lazily evaluated uncorrelated HAVING subqueries
+  (bd-93im7); covering `INDEXED BY ... DESC` scans (bd-kr65j); covering partial indexes the WHERE implies (bd-4hs1g);
+  outer result aliases across derived tables and CTEs (bd-biw6g); TEMP-table UPSERTs under an application collation
+  registered over a built-in name (bd-vtvdt); `PRAGMA page_size` set before the first table (bd-4kzzp); dropping a
+  main table no longer drops a TEMP trigger on a same-named TEMP table (bd-gqg6d).
 - **Transactions**: a failed COMMIT ends or keeps the transaction exactly as stock's does (bd-3yi6t); TEMP writes on
   failure and rollback (bd-cmsax, bd-732ft); statement-journal elision (bd-7dris); `ALTER TABLE temp.t RENAME`
   (bd-3dp3w).
@@ -99,7 +104,10 @@ performance row and known issue with its bead and commit; this entry is the summ
 
 ### Changed
 
-- **asupersync 0.6.2 -> 0.7.0** (`2fd94f0f7`); `Cx` appears in public APIs.
+- **asupersync 0.6.2 -> 0.7.0** (`2fd94f0f7`). `Cx` is part of the public API, so callers must move their runtime to
+  asupersync 0.7 as well.
+- **A read-only open of a cleanly closed WAL database creates an empty `-wal` and a 32 KiB `-shm`**, as stock 3.54.1
+  does (bd-cf0be); v0.5.1 created nothing. Use `immutable=1` for an open that writes no file.
 - **WAL-FEC repair symbols are opt-in** (bd-71vt5) with `PRAGMA raptorq_repair_symbols = N`.
 - **The last clean close of a WAL database removes `-wal` and `-shm`** as stock does (bd-rjezr); `-wal-cert` is kept.
 - **io_uring serves reads only**; every write goes through `pwrite` (bd-2sf0f).

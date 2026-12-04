@@ -62,8 +62,8 @@ asupersync = { version = "0.7.0", default-features = false }
 
 These versions describe the **published `fsqlite 0.6.0` release**, which uses
 **asupersync 0.7.0** (the `fsqlite 0.5.1` release used asupersync 0.6.2). Move
-the caller's runtime and every directly used `fsqlite-*` crate
-to the same compatible source set. Public `Cx` types and native runtime state
+the caller's runtime and every directly used `fsqlite-*` crate to the same
+compatible source set. Public `Cx` types and native runtime state
 require one asupersync Cargo package identity, including its source. See the
 [downstream upgrade record](../../UPGRADE_LOG.md#november-28-2026--asupersync-070-downstream-coordination)
 for the release boundary, existing owners, and validation gates.

@@ -70,8 +70,8 @@ success** — one line, revert, next lever, no retraction narrative.
 ## NO GIT WORKTREES, NO BRANCHES (owner decision, 2026-12-03)
 
 **Never create or use a git worktree for this project, for any reason.** In December 2026 the main checkout had
-357 registered worktrees, with useful work stranded in them and no way to tell which was canonical. The owner had
-every useful change in them harmonized into `main` and the worktrees removed.
+357 registered worktrees, with useful work stranded in them and no way to tell which was canonical. The owner
+directed that the useful work in them be harmonized into `main` and the worktrees removed.
 
 - All work lands on `main` (local and remote), mirrored to `master`. Do not create feature, release or lane
   branches, locally or on origin.

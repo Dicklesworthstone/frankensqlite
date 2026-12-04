@@ -1573,8 +1573,8 @@ struct GroupCommitQueue {
     /// `canonicalize()`. Empty for private `:memory:` queues.
     disowned_pen_keys: Mutex<HashSet<PathBuf>>,
     /// bd-ioq6x: the file's hole-marker sidecar (`<db>.fsqlite-holes`, see
-    /// [`hole_marker_path`]). Set by a file-backed (non-memory) pager open;
-    /// unset, no commit ever writes a marker.
+    /// [`hole_marker_path`]). Set by a file-backed (non-memory) pager open in
+    /// a `native` build; unset, no commit ever writes a marker.
     hole_marker_path: OnceLock<PathBuf>,
     /// bd-ioq6x: whether this queue (this process's lifetime of the file)
     /// already published the marker. Once per process per file: the flag
