@@ -131,9 +131,10 @@ struct LeafTableSplitPolicy {
 }
 
 fn no_page_topology_advice(
+    domain: &instrumentation::ConflictTopologyDomain,
     baseline_target_left_basis_points: usize,
 ) -> instrumentation::ConflictTopologySplitAdvice {
-    let policy_mode = instrumentation::conflict_topology_policy_mode();
+    let policy_mode = domain.policy_mode();
     instrumentation::ConflictTopologySplitAdvice {
         policy_id: "btree.conflict_topology_split.v1",
         mitigation_policy_id: "btree.hot_page_deflection.v1",
@@ -179,7 +180,18 @@ fn no_page_topology_advice(
     }
 }
 
+#[cfg(test)]
 fn leaf_table_split_policy_for_page(
+    page_no: Option<PageNumber>,
+    cell_count: usize,
+    overflow_insert_idx: usize,
+) -> LeafTableSplitPolicy {
+    let domain = instrumentation::process_default_conflict_topology_domain();
+    leaf_table_split_policy_for_page_in(domain.as_ref(), page_no, cell_count, overflow_insert_idx)
+}
+
+fn leaf_table_split_policy_for_page_in(
+    domain: &instrumentation::ConflictTopologyDomain,
     page_no: Option<PageNumber>,
     cell_count: usize,
     overflow_insert_idx: usize,
@@ -187,13 +199,9 @@ fn leaf_table_split_policy_for_page(
     if cell_count < 2 {
         let baseline_target = LeafTableSplitHeat::Interior.target_left_basis_points();
         let topology_advice = page_no.map_or_else(
-            || no_page_topology_advice(baseline_target),
+            || no_page_topology_advice(domain, baseline_target),
             |page| {
-                instrumentation::conflict_topology_split_advice(
-                    page,
-                    LeafTableSplitHeat::Interior.as_str(),
-                    baseline_target,
-                )
+                domain.split_advice(page, LeafTableSplitHeat::Interior.as_str(), baseline_target)
             },
         );
         return LeafTableSplitPolicy {
@@ -214,17 +222,15 @@ fn leaf_table_split_policy_for_page(
     };
     let baseline_target = heat.target_left_basis_points();
     let topology_advice = page_no.map_or_else(
-        || no_page_topology_advice(baseline_target),
-        |page| {
-            instrumentation::conflict_topology_split_advice(page, heat.as_str(), baseline_target)
-        },
+        || no_page_topology_advice(domain, baseline_target),
+        |page| domain.split_advice(page, heat.as_str(), baseline_target),
     );
 
     // Adaptive fill-factor control: bias the topology-aware target further
     // toward the contended side in proportion to accumulated conflict heat,
     // within explicit clamps. A no-op (returns the topology target unchanged)
     // unless an operator has enabled it.
-    let target_left_basis_points = instrumentation::adaptive_fill_factor_target(
+    let target_left_basis_points = domain.adaptive_fill_factor_target(
         heat.as_str(),
         topology_advice.effective_target_left_basis_points,
         topology_advice.conflict_heat,
@@ -1448,8 +1454,19 @@ async fn prepare_leaf_table_local_split<W: PageWriter>(
         });
     }
 
-    let split_policy =
-        leaf_table_split_policy_for_page(Some(leaf_page_no), all_cells.len(), insert_idx);
+    let default_domain;
+    let domain = if let Some(domain) = writer.conflict_topology_domain() {
+        domain
+    } else {
+        default_domain = instrumentation::process_default_conflict_topology_domain();
+        default_domain.as_ref()
+    };
+    let split_policy = leaf_table_split_policy_for_page_in(
+        domain,
+        Some(leaf_page_no),
+        all_cells.len(),
+        insert_idx,
+    );
     let Some(split_idx) =
         choose_leaf_table_split_index(&all_cells, leaf_offset, 0, usable_size, split_policy)
     else {
@@ -1470,7 +1487,7 @@ async fn prepare_leaf_table_local_split<W: PageWriter>(
         split_reason = split_policy.topology_advice.split_reason(),
         trigger_reason = split_policy.topology_advice.trigger_reason,
         fill_factor = split_policy.target_left_basis_points as u32,
-        adaptive_fill_factor_active = instrumentation::adaptive_fill_factor_enabled(),
+        adaptive_fill_factor_active = domain.adaptive_fill_factor_enabled(),
         adaptive_policy_id = instrumentation::adaptive_fill_factor_policy_id(),
         page_role = "table_leaf",
         predicted_overlap_delta = split_policy.topology_advice.predicted_overlap_delta,

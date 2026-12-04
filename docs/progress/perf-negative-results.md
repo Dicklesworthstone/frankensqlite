@@ -94,6 +94,60 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-03 - REJECTED DEFAULT (NO GAIN across all 12 concurrent cells; historical 2w +140% was wall-time noise with applied=0; historical 4w -11% did not reproduce; database-owned ConflictTopologyDomain wiring + lock-free has_heat + two-DB isolation keeper LANDED, default kept Baseline; stock SQLite 3.54.1 live; time cells VOID): Enforced conflict-topology split policy default (bd-grdqk, bd-1dp9.6.7.13.2)
+
+- Target: `mt-mvcc-bench` `shared_table` and `separate_tables` at 2, 4, 8, and 16 writers (bulk
+  `rows=300` & `rows=1000`, and `--one-row-per-transaction` `rows=200`), revisiting the 2026-08-03
+  ledger entry ("REJECTED DEFAULT: conflict-topology split policy uses process-global,
+  cross-database state").
+- Ownership finding (FIXED & LANDED): `b15297570` had defined `ConflictTopologyDomain` inside
+  `crates/fsqlite-btree/src/instrumentation.rs`, but `crates/fsqlite-mvcc/src/begin_concurrent.rs`
+  (`validate_first_committer_wins`, `record_prepare_conflict_heat`) and
+  `crates/fsqlite-btree/src/balance.rs` (`leaf_table_split_policy_for_page`) still routed through
+  `PROCESS_DEFAULT_CONFLICT_TOPOLOGY_DOMAIN`. Completed Phase 2 ownership plumbing:
+  `SharedMvccCoordinationState` (file-identity-keyed, lifecycle-bound `Weak`; fresh per `:memory:`)
+  now owns `Arc<ConflictTopologyDomain>`, wired end-to-end into `ConcurrentRegistry`,
+  `SharedTxnPageIo`, `TransactionPageIo`, `VdbeEngine`, and `balance.rs` (`prepare_leaf_table_local_split`),
+  with a lock-free `has_heat: AtomicBool` fast path and per-domain split-advice decision counters.
+- Measurement (two-ELF counterbalanced A/A + A/B on `ovh-a` `release-perf` `lto=false cgu=16`,
+  `P` = Baseline default `0ece9d81d0d86461` (`j-30097323753227345`), `AA` = identical `P`,
+  `L` = Enforced default `0ed2f91f71dcb449` (`j-30097323753227346`); 9 iters x 3 reps,
+  `synchronous=normal`, live rusqlite SQLite 3.54.1 in every invocation, 0 failed rows everywhere,
+  `perf stat -e instructions:u`; time/F/C cells VOID; artifact `bd_grdqk_two_elf_aa_ab.json`):
+  - `shared_bulk_2w` (`rows=300`): Ir `1022.58M -> 1023.00M (+0.04%, AA -0.15%)`, retries `9 -> 9 (AA 9)`,
+    `topo L(heat=9 cons=15 hot=0 app=0 defl=0)`, F/C(VOID) `0.231 -> 0.232`.
+  - `shared_bulk_4w`: Ir `1389.89M -> 1389.07M (-0.06%, AA -0.61%)`, retries `62 -> 59 (AA 59)`,
+    `topo L(heat=64 cons=71 hot=18 app=18 defl=0)`, F/C(VOID) `0.207 -> 0.209`.
+  - `shared_bulk_8w`: Ir `2226.30M -> 2235.54M (+0.41%, AA +1.09%)`, retries `261 -> 271 (AA 275)`,
+    `topo L(heat=329 cons=261 hot=80 app=80 defl=0)`, F/C(VOID) `0.168 -> 0.165`.
+  - `shared_bulk_16w`: Ir `4377.23M -> 4329.15M (-1.10%, AA -1.50%)`, retries `1025 -> 1017 (AA 995)`,
+    `topo L(heat=1418 cons=905 hot=192 app=192 defl=0)`, F/C(VOID) `0.160 -> 0.156`.
+  - `separate_bulk_2w/4w/8w/16w`: Ir `-0.01% / +0.01% / -0.02% / +0.03%` (`AA +0.01%..+0.07%`),
+    retries `0 -> 0`, `topo L(heat=0 cons=0 hot=0 app=0)` (lock-free `has_heat` fast path verified).
+  - `shared_onerow_2w` (`rows=200`): Ir `+0.04% (AA +1.38%)`, retries `118 -> 124 (AA 111)`, `app=0`.
+  - `shared_onerow_4w`: Ir `-0.28% (AA -0.33%)`, retries `596 -> 605 (AA 624)`, `app=27 defl=0`.
+  - `shared_onerow_8w`: Ir `-0.80% (AA +0.15%)`, retries `2599 -> 2606 (AA 2607)`, `app=221 defl=22`.
+  - `shared_onerow_16w`: Ir `-0.12% (AA +0.40%)`, retries `8552 -> 8409 (AA 8538)`, `app=839 defl=38`.
+  - Additional `rows=1000` check (same-ELF, 5 iters x 3 reps, `bd_grdqk_attr_1000rows.json`):
+    `shared_bulk` 2w `+0.25%` (`5->5`, `app=0`), 4w `-1.43%` (`36->34`, `app=8`), 8w `+1.88%`
+    (`148->152`, `app=36`), 16w `+0.40%` (`559->551`, `app=55`); `separate_bulk` `-0.10%..+0.05%`.
+- Attribution & Result:
+  1. The May 2026 `9ef87fdc3` 2-writer "+140%" gain was wall-time noise: at 2 writers, `Enforced`
+     applied **zero times** (`app=0`, `heat=1` per run on the initial root split < threshold `2`).
+  2. The historical 4-writer "-11%" regression did NOT reproduce (`-0.06%` Ir, retries `62 -> 59`).
+  3. Even where `Enforced` fired heavily (`app=18..839`, `defl=22..38`), EVERY cell sat strictly
+     inside the A/A noise band (`-1.50%..+1.38%`) with unchanged retry rates because `mt-mvcc-bench`
+     `shared_table` writers use disjoint 1M key stripes whose residual conflicts are root/interior-parent
+     FCW locks rather than leaf-fill-factor collisions.
+  4. Default remains `Baseline` (`CONFLICT_TOPOLOGY_POLICY_DEFAULT_RAW = 0`); database-owned
+     isolation, lock-free cold fast path, decision counters, and the two-DB isolation keeper
+     (`bd_grdqk_conflict_topology_isolation_keeper`, 3/3 GREEN + Mutant-RED on shared global domain)
+     ARE landed so `FSQLITE_CONFLICT_TOPOLOGY_POLICY=advisory|enforced` is safe and isolated per DB.
+- Retry condition for flipping default to `Enforced`: only with a concurrent-writer workload where
+  leaf-fill-factor collisions dominate (not disjoint-stripe interior-parent conflicts) and a
+  counterbalanced A/A + A/B measurement shows a replicated reduction in retries and exact `Ir`
+  strictly outside the A/A band without regressing `mt-mvcc-bench` `shared_table` or `separate_tables`.
+
 ## 2026-12-03 - WIN (LANDED; gb_a_sum_c -67.518% Ir, x1.587 -> x0.515 stock, RSS 138.2 -> 43.3 MiB; group_by_1000_groups -52.250% Ir, x0.909 -> x0.434 stock; gb_a_mod_10 -49.503% Ir, x0.970 -> x0.490 stock; gb_id_mod_100000 +0.152% Ir; gb_id -0.318% Ir; all 5 controls -0.065%..+0.024% Ir; stock 3.54.1 live; time cells VOID): two-region hash GROUP BY with stop-and-rescan fallback and zero hot-lane arms (bd-3uj63, bd-w4pr1.13.8, lever H1 v5.1)
 
 - Target: non-streaming `GROUP BY` over a table scan on the 1M-row file-backed scorecard database

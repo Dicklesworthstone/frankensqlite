@@ -290,6 +290,21 @@ pub fn process_default_conflict_topology_domain() -> Arc<ConflictTopologyDomain>
     Arc::clone(&PROCESS_DEFAULT_CONFLICT_TOPOLOGY_DOMAIN)
 }
 
+/// Per-domain snapshot of conflict-topology heat updates and split-advice decisions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct ConflictTopologyMetricsSnapshot {
+    /// Number of page-heat entries recorded into this domain.
+    pub heat_updates: u64,
+    /// Total local leaf-split consultations of this domain.
+    pub split_advice_consulted: u64,
+    /// Consultations whose page crossed the topology-hot threshold.
+    pub split_advice_topology_hot: u64,
+    /// Consultations where Enforced mode shifted the split target.
+    pub split_advice_applied: u64,
+    /// Consultations where Enforced mode consumed a bounded deflection credit.
+    pub split_advice_deflection_applied: u64,
+}
+
 /// Database-ownable conflict-topology policy state.
 ///
 /// Holds the heat map, rollout mode, and adaptive fill-factor switch with the
@@ -302,6 +317,12 @@ pub struct ConflictTopologyDomain {
     policy_env_applied: AtomicBool,
     adaptive_fill_enabled: AtomicBool,
     adaptive_fill_env_applied: AtomicBool,
+    has_heat: AtomicBool,
+    heat_updates: AtomicU64,
+    split_advice_consulted: AtomicU64,
+    split_advice_topology_hot: AtomicU64,
+    split_advice_applied: AtomicU64,
+    split_advice_deflection_applied: AtomicU64,
     state: Mutex<ConflictTopologyState>,
 }
 
@@ -312,7 +333,7 @@ impl Default for ConflictTopologyDomain {
 }
 
 impl ConflictTopologyDomain {
-    /// New domain at the Baseline default with no accumulated heat.
+    /// New domain at the default rollout mode with no accumulated heat.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -320,8 +341,38 @@ impl ConflictTopologyDomain {
             policy_env_applied: AtomicBool::new(false),
             adaptive_fill_enabled: AtomicBool::new(false),
             adaptive_fill_env_applied: AtomicBool::new(false),
+            has_heat: AtomicBool::new(false),
+            heat_updates: AtomicU64::new(0),
+            split_advice_consulted: AtomicU64::new(0),
+            split_advice_topology_hot: AtomicU64::new(0),
+            split_advice_applied: AtomicU64::new(0),
+            split_advice_deflection_applied: AtomicU64::new(0),
             state: Mutex::new(ConflictTopologyState::default()),
         }
+    }
+
+    /// Snapshot this domain's heat-update and split-advice counters.
+    #[must_use]
+    pub fn metrics_snapshot(&self) -> ConflictTopologyMetricsSnapshot {
+        ConflictTopologyMetricsSnapshot {
+            heat_updates: self.heat_updates.load(Ordering::Relaxed),
+            split_advice_consulted: self.split_advice_consulted.load(Ordering::Relaxed),
+            split_advice_topology_hot: self.split_advice_topology_hot.load(Ordering::Relaxed),
+            split_advice_applied: self.split_advice_applied.load(Ordering::Relaxed),
+            split_advice_deflection_applied: self
+                .split_advice_deflection_applied
+                .load(Ordering::Relaxed),
+        }
+    }
+
+    /// Reset this domain's heat-update and split-advice counters.
+    pub fn reset_metrics(&self) {
+        self.heat_updates.store(0, Ordering::Relaxed);
+        self.split_advice_consulted.store(0, Ordering::Relaxed);
+        self.split_advice_topology_hot.store(0, Ordering::Relaxed);
+        self.split_advice_applied.store(0, Ordering::Relaxed);
+        self.split_advice_deflection_applied
+            .store(0, Ordering::Relaxed);
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, ConflictTopologyState> {
@@ -398,6 +449,34 @@ impl ConflictTopologyDomain {
     /// Clear accumulated conflict-topology heat.
     pub fn reset_state(&self) {
         *self.lock_state() = ConflictTopologyState::default();
+        self.has_heat.store(false, Ordering::Release);
+    }
+
+    /// Refine a topology-aware split target with this domain's adaptive
+    /// fill-factor control.
+    #[must_use]
+    pub fn adaptive_fill_factor_target(
+        &self,
+        predicted_hot_side: &str,
+        topology_target_left_basis_points: usize,
+        conflict_heat: u64,
+    ) -> usize {
+        if !self.adaptive_fill_factor_enabled() {
+            return topology_target_left_basis_points;
+        }
+        let extra = adaptive_fill_factor_extra_shift_bps(conflict_heat);
+        if extra == 0 {
+            return topology_target_left_basis_points;
+        }
+        match predicted_hot_side {
+            "left_edge" => topology_target_left_basis_points
+                .saturating_sub(extra)
+                .max(ADAPTIVE_FILL_FACTOR_LEFT_FLOOR_BPS),
+            "right_edge" => topology_target_left_basis_points
+                .saturating_add(extra)
+                .min(ADAPTIVE_FILL_FACTOR_RIGHT_CEIL_BPS),
+            _ => topology_target_left_basis_points,
+        }
     }
 }
 
@@ -688,22 +767,11 @@ pub fn adaptive_fill_factor_target(
     topology_target_left_basis_points: usize,
     conflict_heat: u64,
 ) -> usize {
-    if !adaptive_fill_factor_enabled() {
-        return topology_target_left_basis_points;
-    }
-    let extra = adaptive_fill_factor_extra_shift_bps(conflict_heat);
-    if extra == 0 {
-        return topology_target_left_basis_points;
-    }
-    match predicted_hot_side {
-        "left_edge" => topology_target_left_basis_points
-            .saturating_sub(extra)
-            .max(ADAPTIVE_FILL_FACTOR_LEFT_FLOOR_BPS),
-        "right_edge" => topology_target_left_basis_points
-            .saturating_add(extra)
-            .min(ADAPTIVE_FILL_FACTOR_RIGHT_CEIL_BPS),
-        _ => topology_target_left_basis_points,
-    }
+    PROCESS_DEFAULT_CONFLICT_TOPOLOGY_DOMAIN.adaptive_fill_factor_target(
+        predicted_hot_side,
+        topology_target_left_basis_points,
+        conflict_heat,
+    )
 }
 
 /// Clear the process-default domain's accumulated conflict-topology heat.
@@ -773,6 +841,13 @@ impl ConflictTopologyDomain {
             }
             updated += 1;
         }
+        if updated > 0 {
+            self.has_heat.store(true, Ordering::Release);
+            self.heat_updates.fetch_add(
+                u64::try_from(updated).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+        }
         updated
     }
 }
@@ -816,14 +891,18 @@ fn split_advice_in(
     predicted_hot_side: &str,
     baseline_target_left_basis_points: usize,
 ) -> ConflictTopologySplitAdvice {
+    domain
+        .split_advice_consulted
+        .fetch_add(1, Ordering::Relaxed);
     let mode = domain.policy_mode();
-    let mut deflection_credits_before = 0;
-    let mut deflection_credits_after = 0;
-    let mut deflection_applied = false;
-
-    let page_state = if mode == ConflictTopologyPolicyMode::Baseline {
-        ConflictTopologyPageState::default()
-    } else {
+    if mode == ConflictTopologyPolicyMode::Baseline || !domain.has_heat.load(Ordering::Acquire) {
+        return baseline_conflict_topology_split_advice(
+            page,
+            mode,
+            baseline_target_left_basis_points,
+        );
+    }
+    let (page_state, deflection_credits_before, deflection_credits_after, deflection_applied) = {
         let mut state = domain.lock_state();
         let Some(page_state) = state.pages.get_mut(&page) else {
             return baseline_conflict_topology_split_advice(
@@ -835,17 +914,19 @@ fn split_advice_in(
         let deflection_active = page_state.deflection_armed
             && page_state.heat >= HOT_PAGE_DEFLECTION_HEAT_THRESHOLD
             && page_state.max_writer_overlap_estimate >= HOT_PAGE_DEFLECTION_OVERLAP_THRESHOLD;
-        deflection_credits_before = page_state.deflection_credits_remaining;
-        if mode == ConflictTopologyPolicyMode::Enforced
+        let credits_before = page_state.deflection_credits_remaining;
+        let applied_now = if mode == ConflictTopologyPolicyMode::Enforced
             && deflection_active
             && page_state.deflection_credits_remaining > 0
         {
             page_state.deflection_credits_remaining =
                 page_state.deflection_credits_remaining.saturating_sub(1);
-            deflection_applied = true;
-        }
-        deflection_credits_after = page_state.deflection_credits_remaining;
-        *page_state
+            true
+        } else {
+            false
+        };
+        let credits_after = page_state.deflection_credits_remaining;
+        (*page_state, credits_before, credits_after, applied_now)
     };
     let topology_hot = page_state.heat >= CONFLICT_TOPOLOGY_HOT_HEAT_THRESHOLD
         && page_state.max_writer_overlap_estimate >= CONFLICT_TOPOLOGY_HOT_OVERLAP_THRESHOLD;
@@ -871,6 +952,19 @@ fn split_advice_in(
             baseline_target_left_basis_points
         };
     let applied = effective_target_left_basis_points != baseline_target_left_basis_points;
+    if topology_hot {
+        domain
+            .split_advice_topology_hot
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    if applied {
+        domain.split_advice_applied.fetch_add(1, Ordering::Relaxed);
+    }
+    if deflection_applied {
+        domain
+            .split_advice_deflection_applied
+            .fetch_add(1, Ordering::Relaxed);
+    }
     let overlap_estimate = i64::from(page_state.max_writer_overlap_estimate.max(1));
     let predicted_overlap_delta = if deflection_applied {
         overlap_estimate * 2

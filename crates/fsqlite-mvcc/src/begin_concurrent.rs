@@ -1336,12 +1336,23 @@ pub struct ConcurrentRegistry {
     /// dropped lazily by [`Self::retain_pending_publications`], so the scan
     /// is proportional to commits in flight, not to active sessions.
     pending_publication_sessions: Vec<u64>,
+    /// Database-owned conflict-topology split-policy domain shared with this
+    /// database's B-tree writers (bd-1dp9.6.7.13.2 / bd-grdqk).
+    conflict_topology_domain: Arc<fsqlite_btree::ConflictTopologyDomain>,
 }
 
 impl ConcurrentRegistry {
-    /// Create a new, empty registry.
+    /// Create a new, empty registry with its own database-scoped conflict-topology domain.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_conflict_topology_domain(Arc::new(fsqlite_btree::ConflictTopologyDomain::new()))
+    }
+
+    /// Create a new, empty registry bound to a database-owned conflict-topology domain.
+    #[must_use]
+    pub fn with_conflict_topology_domain(
+        conflict_topology_domain: Arc<fsqlite_btree::ConflictTopologyDomain>,
+    ) -> Self {
         Self {
             active: RegistryKeyedMap::default(),
             active_snapshot_highs: RegistryKeyedMap::default(),
@@ -1354,7 +1365,14 @@ impl ConcurrentRegistry {
             owner_allocation_domain: None,
             epoch_counter: 0,
             pending_publication_sessions: Vec::new(),
+            conflict_topology_domain,
         }
+    }
+
+    /// Database-owned conflict-topology domain for this registry.
+    #[must_use]
+    pub fn conflict_topology_domain(&self) -> &Arc<fsqlite_btree::ConflictTopologyDomain> {
+        &self.conflict_topology_domain
     }
 
     /// Number of currently active concurrent writers.
@@ -2401,6 +2419,17 @@ pub fn validate_first_committer_wins(
     handle: &ConcurrentHandle,
     commit_index: &CommitIndex,
 ) -> FcwResult {
+    let default_domain = fsqlite_btree::process_default_conflict_topology_domain();
+    validate_first_committer_wins_in_domain(handle, commit_index, default_domain.as_ref())
+}
+
+/// Validate the write set against the commit index using first-committer-wins,
+/// recording conflict heat into the provided database-owned topology domain.
+pub fn validate_first_committer_wins_in_domain(
+    handle: &ConcurrentHandle,
+    commit_index: &CommitIndex,
+    conflict_topology_domain: &fsqlite_btree::ConflictTopologyDomain,
+) -> FcwResult {
     let snapshot_seq = handle.snapshot.high;
     let mut conflicting_pages = smallvec::SmallVec::<[PageNumber; 8]>::new();
     let mut max_conflicting_seq = CommitSeq::ZERO;
@@ -2424,12 +2453,9 @@ pub fn validate_first_committer_wins(
         );
         FcwResult::Clean
     } else {
-        if fsqlite_btree::conflict_topology_policy_enabled() {
-            let _updated = fsqlite_btree::record_conflict_topology_heat_batch(
-                conflicting_pages.iter().copied(),
-                1,
-                2,
-            );
+        if conflict_topology_domain.policy_enabled() {
+            let _updated =
+                conflict_topology_domain.record_heat_batch(conflicting_pages.iter().copied(), 1, 2);
         }
         tracing::warn!(
             conflicting_page_count = conflicting_pages.len(),
@@ -3689,9 +3715,10 @@ fn record_prepare_conflict_heat(
     incoming_edges: &[DiscoveredEdge],
     outgoing_edges: &[DiscoveredEdge],
     write_set_pages: &[PageNumber],
+    conflict_topology_domain: &fsqlite_btree::ConflictTopologyDomain,
 ) {
     let telemetry_enabled = conflict_heat_telemetry_enabled();
-    let topology_policy_enabled = fsqlite_btree::conflict_topology_policy_enabled();
+    let topology_policy_enabled = conflict_topology_domain.policy_enabled();
     if !telemetry_enabled && !topology_policy_enabled {
         return;
     }
@@ -3732,13 +3759,13 @@ fn record_prepare_conflict_heat(
     let writer_overlap_estimate = u32::try_from(peer_tokens.len()).unwrap_or(u32::MAX);
     let conflict_heat = u64::try_from(edge_count).unwrap_or(u64::MAX);
     if topology_policy_enabled {
-        let updated = fsqlite_btree::record_conflict_topology_heat_batch(
+        let updated = conflict_topology_domain.record_heat_batch(
             edges.iter().filter_map(|edge| edge.overlap_page),
             1,
             writer_overlap_estimate,
         );
         if updated == 0 {
-            let _updated = fsqlite_btree::record_conflict_topology_heat_batch(
+            let _updated = conflict_topology_domain.record_heat_batch(
                 write_set_pages.iter().copied(),
                 conflict_heat.max(1),
                 writer_overlap_estimate,
@@ -3907,7 +3934,11 @@ pub fn prepare_concurrent_commit_with_ssi(
         let quiet = handle.observation_quiet();
 
         // Step 1: First-committer-wins validation.
-        let fcw_result = validate_first_committer_wins(&handle, commit_index);
+        let fcw_result = validate_first_committer_wins_in_domain(
+            &handle,
+            commit_index,
+            registry.conflict_topology_domain().as_ref(),
+        );
         record_prepare_fcw_conflicts(
             &fcw_result,
             commit_index,
@@ -4113,6 +4144,7 @@ pub fn prepare_concurrent_commit_with_ssi(
             &incoming_edges,
             &[],
             &write_set_pages,
+            registry.conflict_topology_domain().as_ref(),
         );
         let dro_t3_decision = evaluate_prepare_t3_dro(
             txn,
@@ -4234,6 +4266,7 @@ pub fn prepare_concurrent_commit_with_ssi(
         &incoming_edges,
         &outgoing_edges,
         &write_set_pages,
+        registry.conflict_topology_domain().as_ref(),
     );
 
     let has_in_rw = !incoming_edges.is_empty();
@@ -4349,7 +4382,11 @@ pub fn prepare_concurrent_commit_fcw_only(
         let quiet = handle.observation_quiet();
 
         // FCW (Step 1) — mandatory for MVCC write-write invariants.
-        let fcw_result = validate_first_committer_wins(&handle, commit_index);
+        let fcw_result = validate_first_committer_wins_in_domain(
+            &handle,
+            commit_index,
+            registry.conflict_topology_domain().as_ref(),
+        );
         record_prepare_fcw_conflicts(
             &fcw_result,
             commit_index,
@@ -8766,6 +8803,9 @@ mod tests {
         let lock_table = InProcessPageLockTable::new();
         let commit_index = CommitIndex::new();
         let mut registry = ConcurrentRegistry::new();
+        registry
+            .conflict_topology_domain()
+            .set_policy_mode(fsqlite_btree::ConflictTopologyPolicyMode::Enforced);
 
         let s1 = registry.begin_concurrent(test_snapshot(10)).unwrap();
         let s2 = registry.begin_concurrent(test_snapshot(10)).unwrap();
@@ -8828,11 +8868,21 @@ mod tests {
         assert_eq!(outgoing_page.conflict_heat, 1);
 
         let split_advice =
-            fsqlite_btree::conflict_topology_split_advice(test_page(20), "right_edge", 6_500);
+            registry
+                .conflict_topology_domain()
+                .split_advice(test_page(20), "right_edge", 6_500);
         assert!(split_advice.topology_hot);
         assert!(split_advice.applied);
         assert_eq!(split_advice.effective_target_left_basis_points, 8_000);
         assert_eq!(split_advice.split_reason(), "mvcc_conflict_heat_hot_page");
+
+        // Database-scoped isolation: heating this registry's domain must leave
+        // the process-default domain cold.
+        let default_advice =
+            fsqlite_btree::conflict_topology_split_advice(test_page(20), "right_edge", 6_500);
+        assert!(!default_advice.topology_hot);
+        assert!(!default_advice.applied);
+        assert_eq!(default_advice.effective_target_left_basis_points, 6_500);
     }
 
     #[test]

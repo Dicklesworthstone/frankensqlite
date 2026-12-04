@@ -5601,6 +5601,18 @@ fn run_fsqlite(
         workload_cpu_started,
         one_row_stage_profile::process_cpu_ns(),
     );
+    let topology_domain = init_conn.conflict_topology_domain();
+    let topo = topology_domain.metrics_snapshot();
+    eprintln!(
+        "conflict_topology threads={threads} separate_tables={separate_tables} \
+         policy_mode={} heat_updates={} consulted={} hot={} applied={} deflected={}",
+        topology_domain.policy_mode().as_str(),
+        topo.heat_updates,
+        topo.split_advice_consulted,
+        topo.split_advice_topology_hot,
+        topo.split_advice_applied,
+        topo.split_advice_deflection_applied,
+    );
     drop(init_conn);
     let workload_elapsed = work
         .workload_finished

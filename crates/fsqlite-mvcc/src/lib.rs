@@ -414,7 +414,7 @@ pub use begin_concurrent::{
     record_registry_commit_lock_wait, record_registry_publication_wait,
     record_registry_publish_reacquire_wait, registry_commit_lock_metrics,
     reset_registry_commit_lock_metrics, validate_first_committer_wins,
-    wait_for_publication_epoch_change,
+    validate_first_committer_wins_in_domain, wait_for_publication_epoch_change,
 };
 pub use bocpd::{BocpdConfig, BocpdMonitor, ConjugateModel, HazardFunction, RegimeStats};
 pub use cache_aligned::{

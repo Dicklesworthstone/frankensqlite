@@ -4076,6 +4076,8 @@ pub struct SharedTxnPageIo {
     /// MVCC concurrent context (bd-kivg / 5E.2). When present, enables
     /// page-level locking for write operations.
     concurrent: Rc<RefCell<Option<ConcurrentContext>>>,
+    /// Database-owned conflict-topology split-policy domain (bd-1dp9.6.7.13.2 / bd-grdqk).
+    conflict_topology_domain: Option<Arc<fsqlite_btree::ConflictTopologyDomain>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4120,21 +4122,30 @@ impl std::fmt::Debug for SharedTxnPageIo {
         f.debug_struct("SharedTxnPageIo")
             .field("rc_count", &Rc::strong_count(&self.txn))
             .field("concurrent", &self.concurrent.borrow().is_some())
+            .field(
+                "conflict_topology_domain",
+                &self.conflict_topology_domain.is_some(),
+            )
             .finish()
     }
 }
 
 impl SharedTxnPageIo {
-    fn from_parts(txn: TransactionKind, concurrent: Option<ConcurrentContext>) -> Self {
+    fn from_parts(
+        txn: TransactionKind,
+        concurrent: Option<ConcurrentContext>,
+        conflict_topology_domain: Option<Arc<fsqlite_btree::ConflictTopologyDomain>>,
+    ) -> Self {
         Self {
             txn: Rc::new(RefCell::new(txn)),
             concurrent: Rc::new(RefCell::new(concurrent)),
+            conflict_topology_domain,
         }
     }
 
     #[cfg(test)]
     fn new(txn: impl Into<TransactionKind>) -> Self {
-        Self::from_parts(txn.into(), None)
+        Self::from_parts(txn.into(), None, None)
     }
 
     /// Create with MVCC concurrent context (bd-kivg / 5E.2).
@@ -4153,7 +4164,18 @@ impl SharedTxnPageIo {
                 commit_index,
                 busy_timeout_ms,
             )),
+            None,
         )
+    }
+
+    /// Attach the database-owned conflict-topology domain for B-tree leaf splits.
+    #[must_use]
+    pub fn with_conflict_topology_domain(
+        mut self,
+        conflict_topology_domain: Arc<fsqlite_btree::ConflictTopologyDomain>,
+    ) -> Self {
+        self.conflict_topology_domain = Some(conflict_topology_domain);
+        self
     }
 
     /// Unwrap back to the owned transaction handle.
@@ -5551,6 +5573,10 @@ impl PageWriter for SharedTxnPageIo {
     // saw the trait's OFF default whatever the transaction was set to.
     fn secure_delete_mode(&self) -> SecureDeleteMode {
         self.txn.borrow().secure_delete_mode()
+    }
+
+    fn conflict_topology_domain(&self) -> Option<&fsqlite_btree::ConflictTopologyDomain> {
+        self.conflict_topology_domain.as_deref()
     }
 
     fn note_freed_page_zeroed(&mut self, page_no: PageNumber) {
@@ -10636,6 +10662,9 @@ pub struct VdbeEngine {
     /// When set, `open_storage_cursor` routes through the real pager/WAL
     /// stack instead of building transient `MemPageStore` snapshots.
     txn_page_io: Option<SharedTxnPageIo>,
+    /// Database-owned conflict-topology domain forwarded into `SharedTxnPageIo`
+    /// so every B-tree split consults only its own database's conflict heat.
+    conflict_topology_domain: Option<Arc<fsqlite_btree::ConflictTopologyDomain>>,
     /// When true, `open_storage_cursor` will reject the MemPageStore fallback
     /// path and return false instead of silently routing through in-memory
     /// storage. Used in parity-certification mode (bd-2ttd8.1) to verify all
@@ -12023,6 +12052,7 @@ impl VdbeEngine {
             storage_cursors_enabled: true,
             retain_storage_cursors_on_close: false,
             txn_page_io: None,
+            conflict_topology_domain: None,
             // bd-zjisk.1: Default to parity-cert mode — reject MemPageStore fallback.
             reject_mem_fallback: true,
             db: None,
@@ -14732,15 +14762,43 @@ impl VdbeEngine {
         }
     }
 
+    /// Attach the database-owned conflict-topology domain for this engine.
+    pub fn set_conflict_topology_domain(
+        &mut self,
+        conflict_topology_domain: Arc<fsqlite_btree::ConflictTopologyDomain>,
+    ) {
+        self.conflict_topology_domain = Some(conflict_topology_domain);
+    }
+
+    /// Whether a database-owned conflict-topology domain has been attached.
+    #[must_use]
+    pub fn has_conflict_topology_domain(&self) -> bool {
+        self.conflict_topology_domain.is_some()
+    }
+
     fn attach_transaction_state(
         &mut self,
         txn: TransactionKind,
         concurrent: Option<ConcurrentContext>,
     ) {
-        if let Some(txn_page_io) = self.txn_page_io.as_ref() {
+        let reuse_existing = self.txn_page_io.as_ref().is_some_and(|existing| {
+            match (
+                existing.conflict_topology_domain.as_ref(),
+                self.conflict_topology_domain.as_ref(),
+            ) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+        });
+        if reuse_existing && let Some(txn_page_io) = self.txn_page_io.as_ref() {
             txn_page_io.refill(txn, concurrent);
         } else {
-            self.txn_page_io = Some(SharedTxnPageIo::from_parts(txn, concurrent));
+            self.txn_page_io = Some(SharedTxnPageIo::from_parts(
+                txn,
+                concurrent,
+                self.conflict_topology_domain.clone(),
+            ));
         }
         self.storage_cursors_enabled = true;
     }

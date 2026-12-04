@@ -11507,6 +11507,7 @@ impl PreparedStatement<'_> {
             params,
             func_registry,
             &self.conn.collation_registry,
+            &self.conn.conflict_topology_domain,
             op_cx,
             db,
             Some(txn),
@@ -11695,6 +11696,7 @@ impl PreparedStatement<'_> {
                 params,
                 func_registry,
                 &self.conn.collation_registry,
+                &self.conn.conflict_topology_domain,
                 op_cx,
                 db,
                 txn,
@@ -11752,6 +11754,7 @@ impl PreparedStatement<'_> {
                 params,
                 func_registry,
                 &self.conn.collation_registry,
+                &self.conn.conflict_topology_domain,
                 op_cx,
                 db,
                 txn,
@@ -11890,6 +11893,7 @@ impl PreparedStatement<'_> {
                 params,
                 func_registry,
                 &self.conn.collation_registry,
+                &self.conn.conflict_topology_domain,
                 op_cx,
                 db,
                 txn,
@@ -11953,6 +11957,7 @@ impl PreparedStatement<'_> {
                 params,
                 func_registry,
                 &self.conn.collation_registry,
+                &self.conn.conflict_topology_domain,
                 op_cx,
                 db,
                 txn,
@@ -17341,6 +17346,9 @@ pub struct Connection {
     concurrent_lock_table: Arc<InProcessPageLockTable>,
     /// Commit index mapping pages to their latest committed sequence.
     concurrent_commit_index: Arc<CommitIndex>,
+    /// Database-owned conflict-topology split-policy domain shared across
+    /// every connection to this database (bd-1dp9.6.7.13.2 / bd-grdqk).
+    conflict_topology_domain: Arc<fsqlite_btree::ConflictTopologyDomain>,
     /// Commit sequences allocated but not yet fully finalized.
     active_commit_seqs: Arc<Mutex<smallvec::SmallVec<[u64; 16]>>>,
     /// Next commit sequence to assign (simple in-process monotonic counter).
@@ -19548,6 +19556,7 @@ impl Connection {
             cached_concurrent_handle: RefCell::new(None),
             concurrent_lock_table: Arc::clone(&shared_mvcc_state.lock_table),
             concurrent_commit_index: Arc::clone(&shared_mvcc_state.commit_index),
+            conflict_topology_domain: Arc::clone(&shared_mvcc_state.conflict_topology_domain),
             active_commit_seqs: Arc::clone(&shared_mvcc_state.active_commit_seqs),
             next_commit_seq: Arc::clone(&shared_mvcc_state.next_commit_seq),
             stable_commit_seq: Arc::clone(&shared_mvcc_state.stable_commit_seq),
@@ -20290,6 +20299,7 @@ impl Connection {
             cached_concurrent_handle: RefCell::new(None),
             concurrent_lock_table: Arc::clone(&shared_mvcc_state.lock_table),
             concurrent_commit_index: Arc::clone(&shared_mvcc_state.commit_index),
+            conflict_topology_domain: Arc::clone(&shared_mvcc_state.conflict_topology_domain),
             active_commit_seqs: Arc::clone(&shared_mvcc_state.active_commit_seqs),
             next_commit_seq: Arc::clone(&shared_mvcc_state.next_commit_seq),
             stable_commit_seq: Arc::clone(&shared_mvcc_state.stable_commit_seq),
@@ -24917,6 +24927,26 @@ impl Connection {
             Self::btree_cursor_sizes_from_header(page_size, reserved_per_page);
         let mut cursor = fsqlite_btree::BtCursor::new(
             TransactionPageIo::new(txn),
+            root_page,
+            usable_size,
+            is_table,
+        );
+        Self::configure_btree_cursor_page_size(&mut cursor, usable_size, full_page_size);
+        cursor
+    }
+
+    fn new_header_btree_cursor_in_domain<'a, T: TransactionHandle + ?Sized>(
+        txn: &'a mut T,
+        conflict_topology_domain: &'a fsqlite_btree::ConflictTopologyDomain,
+        root_page: PageNumber,
+        page_size: PageSize,
+        reserved_per_page: u8,
+        is_table: bool,
+    ) -> fsqlite_btree::BtCursor<TransactionPageIo<'a, T>> {
+        let (usable_size, full_page_size) =
+            Self::btree_cursor_sizes_from_header(page_size, reserved_per_page);
+        let mut cursor = fsqlite_btree::BtCursor::new(
+            TransactionPageIo::with_conflict_topology_domain(txn, conflict_topology_domain),
             root_page,
             usable_size,
             is_table,
@@ -31803,9 +31833,16 @@ impl Connection {
             handle,
             lock_table: Arc::clone(&self.concurrent_lock_table),
             commit_index: Arc::clone(&self.concurrent_commit_index),
+            conflict_topology_domain: Arc::clone(&self.conflict_topology_domain),
             #[allow(clippy::cast_sign_loss)]
             busy_timeout_ms: self.pragma_state.borrow().busy_timeout_ms.max(0) as u64,
         }))
+    }
+
+    /// Database-owned conflict-topology split-policy domain for this connection.
+    #[must_use]
+    pub fn conflict_topology_domain(&self) -> Arc<fsqlite_btree::ConflictTopologyDomain> {
+        Arc::clone(&self.conflict_topology_domain)
     }
 
     fn sync_memory_concurrent_pending_write_pages(&self, root_page: i32) -> Result<()> {
@@ -43180,7 +43217,8 @@ impl Connection {
                 concurrent_ctx.lock_table,
                 concurrent_ctx.commit_index,
                 concurrent_ctx.busy_timeout_ms,
-            );
+            )
+            .with_conflict_topology_domain(concurrent_ctx.conflict_topology_domain);
             let result = {
                 let cursor_setup_start = profile_enabled.then(Instant::now);
                 let (usable_size, page_size) = Self::btree_cursor_sizes_from_header(
@@ -43223,8 +43261,9 @@ impl Connection {
                 FrankenError::internal("prepared direct insert missing active transaction")
             })?;
             let cursor_setup_start = profile_enabled.then(Instant::now);
-            let mut cursor = Self::new_header_btree_cursor(
+            let mut cursor = Self::new_header_btree_cursor_in_domain(
                 txn,
+                self.conflict_topology_domain.as_ref(),
                 root,
                 direct.cursor_page_size,
                 direct.cursor_reserved_per_page,
@@ -43363,7 +43402,8 @@ impl Connection {
                 concurrent_ctx.lock_table,
                 concurrent_ctx.commit_index,
                 concurrent_ctx.busy_timeout_ms,
-            );
+            )
+            .with_conflict_topology_domain(concurrent_ctx.conflict_topology_domain);
             let result = {
                 let (usable_size, page_size) = Self::btree_cursor_sizes_from_header(
                     direct.cursor_page_size,
@@ -43391,8 +43431,9 @@ impl Connection {
             let txn = active_txn.as_mut().ok_or_else(|| {
                 FrankenError::internal("prepared direct update missing active transaction")
             })?;
-            let mut cursor = Self::new_header_btree_cursor(
+            let mut cursor = Self::new_header_btree_cursor_in_domain(
                 txn,
+                self.conflict_topology_domain.as_ref(),
                 root,
                 direct.cursor_page_size,
                 direct.cursor_reserved_per_page,
@@ -43786,7 +43827,8 @@ impl Connection {
                 concurrent_ctx.lock_table,
                 concurrent_ctx.commit_index,
                 concurrent_ctx.busy_timeout_ms,
-            );
+            )
+            .with_conflict_topology_domain(concurrent_ctx.conflict_topology_domain);
             let result = {
                 let (usable_size, page_size) = Self::btree_cursor_sizes_from_header(
                     direct.cursor_page_size,
@@ -43816,8 +43858,9 @@ impl Connection {
             let txn = active_txn.as_mut().ok_or_else(|| {
                 FrankenError::internal("prepared direct delete missing active transaction")
             })?;
-            let mut cursor = Self::new_header_btree_cursor(
+            let mut cursor = Self::new_header_btree_cursor_in_domain(
                 txn,
+                self.conflict_topology_domain.as_ref(),
                 root,
                 direct.cursor_page_size,
                 direct.cursor_reserved_per_page,
@@ -75891,7 +75934,8 @@ impl Connection {
                     concurrent_ctx.lock_table,
                     concurrent_ctx.commit_index,
                     concurrent_ctx.busy_timeout_ms,
-                );
+                )
+                .with_conflict_topology_domain(concurrent_ctx.conflict_topology_domain);
                 let result = {
                     let (usable_size, page_size) = Self::btree_cursor_sizes_from_header(
                         run.cursor_page_size,
@@ -75922,8 +75966,9 @@ impl Connection {
         } else {
             let mut active_txn = self.active_txn.borrow_mut();
             if let Some(txn) = active_txn.as_mut() {
-                let mut cursor = Self::new_header_btree_cursor(
+                let mut cursor = Self::new_header_btree_cursor_in_domain(
                     txn,
+                    self.conflict_topology_domain.as_ref(),
                     root,
                     run.cursor_page_size,
                     run.cursor_reserved_per_page,
@@ -76042,7 +76087,8 @@ impl Connection {
                     concurrent_ctx.lock_table,
                     concurrent_ctx.commit_index,
                     concurrent_ctx.busy_timeout_ms,
-                );
+                )
+                .with_conflict_topology_domain(concurrent_ctx.conflict_topology_domain);
                 let result = {
                     if let Some((root_page, cursor_page_size, cursor_reserved_per_page)) =
                         Self::pending_direct_delete_leaf_runs_common_shape(&runs)
@@ -76152,8 +76198,9 @@ impl Connection {
                         "table",
                     ) {
                         Ok(root) => {
-                            let mut cursor = Self::new_header_btree_cursor(
+                            let mut cursor = Self::new_header_btree_cursor_in_domain(
                                 txn,
+                                self.conflict_topology_domain.as_ref(),
                                 root,
                                 cursor_page_size,
                                 cursor_reserved_per_page,
@@ -76190,8 +76237,9 @@ impl Connection {
                                 break;
                             }
                         };
-                        let mut cursor = Self::new_header_btree_cursor(
+                        let mut cursor = Self::new_header_btree_cursor_in_domain(
                             txn,
+                            self.conflict_topology_domain.as_ref(),
                             root,
                             run.cursor_page_size,
                             run.cursor_reserved_per_page,
@@ -76846,7 +76894,8 @@ impl Connection {
                     concurrent_ctx.lock_table,
                     concurrent_ctx.commit_index,
                     concurrent_ctx.busy_timeout_ms,
-                );
+                )
+                .with_conflict_topology_domain(concurrent_ctx.conflict_topology_domain);
                 let result = {
                     let (usable_size, page_size) = Self::btree_cursor_sizes_from_header(
                         run.cursor_page_size,
@@ -76873,8 +76922,9 @@ impl Connection {
         } else {
             let mut active_txn = self.active_txn.borrow_mut();
             if let Some(txn) = active_txn.as_mut() {
-                let mut cursor = Self::new_header_btree_cursor(
+                let mut cursor = Self::new_header_btree_cursor_in_domain(
                     txn,
+                    self.conflict_topology_domain.as_ref(),
                     root,
                     run.cursor_page_size,
                     run.cursor_reserved_per_page,
@@ -89820,6 +89870,7 @@ impl Connection {
         let cookie = *self.schema_cookie.borrow();
         let concurrent_ctx = self.concurrent_exec_context()?;
         let mut engine = VdbeEngine::new_with_execution_cx(1, &op_cx, page_size);
+        engine.set_conflict_topology_domain(Arc::clone(&self.conflict_topology_domain));
         let _ = engine.apply_reusable_table_execution_state(ReusableTableExecutionState {
             func_registry: Arc::clone(&func_reg),
             collation_registry: Arc::clone(&self.collation_registry),
@@ -129901,6 +129952,7 @@ impl Connection {
             params,
             &func_reg,
             &self.collation_registry,
+            &self.conflict_topology_domain,
             execution_cx,
             &self.db,
             txn,
@@ -154911,6 +154963,7 @@ impl SharedMvccKey {
 /// separate thread-local runtimes silently bypass one another's page locks.
 struct SharedMvccCoordinationState {
     registry: Arc<Mutex<ConcurrentRegistry>>,
+    conflict_topology_domain: Arc<fsqlite_btree::ConflictTopologyDomain>,
     conflict_observer: Arc<MetricsObserver>,
     connection_pool_registry: Arc<SharedConnectionPoolRegistry>,
     lock_table: Arc<InProcessPageLockTable>,
@@ -154970,8 +155023,14 @@ impl SharedMvccCoordinationState {
     fn new() -> Self {
         let conflict_observer = Arc::new(MetricsObserver::new(1024));
         let concurrent_write_generation = Arc::new(AtomicU64::new(0));
+        let conflict_topology_domain = Arc::new(fsqlite_btree::ConflictTopologyDomain::new());
         Self {
-            registry: Arc::new(Mutex::new(ConcurrentRegistry::new())),
+            registry: Arc::new(Mutex::new(
+                ConcurrentRegistry::with_conflict_topology_domain(Arc::clone(
+                    &conflict_topology_domain,
+                )),
+            )),
+            conflict_topology_domain,
             conflict_observer: Arc::clone(&conflict_observer),
             connection_pool_registry: Arc::new(SharedConnectionPoolRegistry::new()),
             lock_table: Arc::new(InProcessPageLockTable::with_observer(
@@ -154999,6 +155058,7 @@ impl SharedMvccCoordinationState {
 
 struct SharedMvccState {
     registry: Arc<Mutex<ConcurrentRegistry>>,
+    conflict_topology_domain: Arc<fsqlite_btree::ConflictTopologyDomain>,
     conflict_observer: Arc<MetricsObserver>,
     connection_pool_registry: Arc<SharedConnectionPoolRegistry>,
     lock_table: Arc<InProcessPageLockTable>,
@@ -155061,6 +155121,7 @@ impl SharedMvccState {
 
         Ok(Self {
             registry: Arc::clone(&coordination.registry),
+            conflict_topology_domain: Arc::clone(&coordination.conflict_topology_domain),
             conflict_observer: Arc::clone(&coordination.conflict_observer),
             connection_pool_registry: Arc::clone(&coordination.connection_pool_registry),
             lock_table: Arc::clone(&coordination.lock_table),
@@ -178362,6 +178423,7 @@ struct ConcurrentPageIoContext {
     handle: SharedConcurrentHandle,
     lock_table: Arc<InProcessPageLockTable>,
     commit_index: Arc<CommitIndex>,
+    conflict_topology_domain: Arc<fsqlite_btree::ConflictTopologyDomain>,
     busy_timeout_ms: u64,
 }
 
@@ -178821,6 +178883,7 @@ async fn execute_table_program_with_db(
     params: Option<&[SqliteValue]>,
     func_registry: &Arc<FunctionRegistry>,
     collation_registry: &Arc<Mutex<CollationRegistry>>,
+    conflict_topology_domain: &Arc<fsqlite_btree::ConflictTopologyDomain>,
     execution_cx: &Cx,
     db: &Rc<RefCell<MemDatabase>>,
     txn: Option<TransactionKind>,
@@ -178901,12 +178964,17 @@ async fn execute_table_program_with_db(
         );
         cached
     } else {
-        Box::new(VdbeEngine::new_with_execution_cx(
+        let mut engine = Box::new(VdbeEngine::new_with_execution_cx(
             program.register_count(),
             execution_cx,
             page_size,
-        ))
+        ));
+        engine.set_conflict_topology_domain(Arc::clone(conflict_topology_domain));
+        engine
     };
+    if !engine.has_conflict_topology_domain() {
+        engine.set_conflict_topology_domain(Arc::clone(conflict_topology_domain));
+    }
     engine.set_retain_storage_cursors_on_close(
         allow_retained_cursor_reuse || stage_write_on_replace_victims,
     );
@@ -179135,6 +179203,7 @@ async fn execute_table_program_exactly_one_row_with_db(
     params: Option<&[SqliteValue]>,
     func_registry: &Arc<FunctionRegistry>,
     collation_registry: &Arc<Mutex<CollationRegistry>>,
+    conflict_topology_domain: &Arc<fsqlite_btree::ConflictTopologyDomain>,
     execution_cx: &Cx,
     db: &Rc<RefCell<MemDatabase>>,
     txn: Option<TransactionKind>,
@@ -179200,12 +179269,17 @@ async fn execute_table_program_exactly_one_row_with_db(
         );
         cached
     } else {
-        Box::new(VdbeEngine::new_with_execution_cx(
+        let mut engine = Box::new(VdbeEngine::new_with_execution_cx(
             program.register_count(),
             execution_cx,
             page_size,
-        ))
+        ));
+        engine.set_conflict_topology_domain(Arc::clone(conflict_topology_domain));
+        engine
     };
+    if !engine.has_conflict_topology_domain() {
+        engine.set_conflict_topology_domain(Arc::clone(conflict_topology_domain));
+    }
     engine.set_temp_store_runtime(temp_store_runtime);
     if let Some(params) = params
         && let Err(e) = validate_bound_parameters(program, params)

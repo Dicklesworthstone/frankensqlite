@@ -385,6 +385,11 @@ pub trait PageWriter: PageReader {
         SecureDeleteMode::Off
     }
 
+    /// Database-owned conflict-topology domain for contention-aware leaf splits.
+    fn conflict_topology_domain(&self) -> Option<&instrumentation::ConflictTopologyDomain> {
+        None
+    }
+
     /// Write raw data to a page.
     fn write_page<'a>(
         &'a mut self,
@@ -574,6 +579,7 @@ pub trait PageWriter: PageReader {
 #[derive(Debug)]
 pub struct TransactionPageIo<'a, T: TransactionHandle + ?Sized> {
     txn: &'a mut T,
+    conflict_topology_domain: Option<&'a instrumentation::ConflictTopologyDomain>,
 }
 
 /// Cold corruption-error builder for `BtCursor::read_cell_pointer_inline`.
@@ -602,7 +608,22 @@ impl<'a, T: TransactionHandle + ?Sized> TransactionPageIo<'a, T> {
     /// Wrap a pager transaction handle for use as a B-tree page I/O backend.
     #[must_use]
     pub fn new(txn: &'a mut T) -> Self {
-        Self { txn }
+        Self {
+            txn,
+            conflict_topology_domain: None,
+        }
+    }
+
+    /// Wrap a pager transaction handle with a database-owned conflict-topology domain.
+    #[must_use]
+    pub fn with_conflict_topology_domain(
+        txn: &'a mut T,
+        conflict_topology_domain: &'a instrumentation::ConflictTopologyDomain,
+    ) -> Self {
+        Self {
+            txn,
+            conflict_topology_domain: Some(conflict_topology_domain),
+        }
     }
 
     /// Access the underlying transaction handle immutably.
@@ -669,6 +690,10 @@ impl<T: TransactionHandle + ?Sized> PageReader for TransactionPageIo<'_, T> {
 impl<T: TransactionHandle + ?Sized> PageWriter for TransactionPageIo<'_, T> {
     fn secure_delete_mode(&self) -> SecureDeleteMode {
         self.txn.secure_delete_mode()
+    }
+
+    fn conflict_topology_domain(&self) -> Option<&instrumentation::ConflictTopologyDomain> {
+        self.conflict_topology_domain
     }
 
     async fn write_page(&mut self, cx: &Cx, page_no: PageNumber, data: &[u8]) -> Result<()> {
