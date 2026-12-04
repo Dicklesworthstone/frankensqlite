@@ -133,24 +133,176 @@ impl<V> CursorSlots<V> {
     pub fn is_empty(&self) -> bool {
         self.slots.iter().all(Option::is_none)
     }
+}
+
+/// Indirect cursor slot table for large cursors (`StorageCursor`, ~3 KiB).
+///
+/// Each slot owns a heap-allocated `Box<Option<V>>`. Moving a retained cursor
+/// between an active slot and `spare_storage_cursors` swaps an 8-byte `Box`
+/// pointer instead of `memcpy`ing the ~3 KiB value (bd-fpr5g), while `clear()`
+/// and `clear_slot()` drop the inner `Option<V>` in place (`**slot = None`) so
+/// non-retained statement reuse (e.g., repeated `SELECT` point lookups) avoids
+/// per-statement `malloc`/`free`.
+#[derive(Debug)]
+struct BoxedCursorSlots<V> {
+    slots: Vec<Box<Option<V>>>,
+}
+
+impl<V> Default for BoxedCursorSlots<V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+impl<V> BoxedCursorSlots<V> {
+    #[inline]
+    fn new() -> Self {
+        Self { slots: Vec::new() }
+    }
+
+    #[inline]
+    fn ensure_slot(&mut self, id: i32) {
+        if id < 0 {
+            return;
+        }
+        let idx = id as usize;
+        if idx >= self.slots.len() {
+            self.slots.resize_with(idx + 1, || Box::new(None));
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, id: &i32) -> Option<&V> {
+        if *id < 0 {
+            return None;
+        }
+        self.slots
+            .get(*id as usize)
+            .and_then(|slot| (**slot).as_ref())
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, id: &i32) -> Option<&mut V> {
+        if *id < 0 {
+            return None;
+        }
+        self.slots
+            .get_mut(*id as usize)
+            .and_then(|slot| (**slot).as_mut())
+    }
+
+    #[inline]
+    pub fn set(&mut self, id: i32, value: V) {
+        if id < 0 {
+            return;
+        }
+        self.ensure_slot(id);
+        *self.slots[id as usize] = Some(value);
+    }
+
+    #[inline]
+    pub fn remove(&mut self, id: &i32) -> Option<V> {
+        if *id < 0 {
+            return None;
+        }
+        let idx = *id as usize;
+        if idx < self.slots.len() {
+            self.slots[idx].take()
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn clear_slot(&mut self, id: &i32) {
+        if *id < 0 {
+            return;
+        }
+        let idx = *id as usize;
+        if idx < self.slots.len() {
+            *self.slots[idx] = None;
+        }
+    }
+
+    #[inline]
+    pub fn swap_box(&mut self, id: i32, boxed: &mut Box<Option<V>>) {
+        if id < 0 {
+            return;
+        }
+        self.ensure_slot(id);
+        std::mem::swap(&mut self.slots[id as usize], boxed);
+    }
+
+    #[inline]
+    pub fn contains_key(&self, id: &i32) -> bool {
+        if *id < 0 {
+            return false;
+        }
+        self.slots
+            .get(*id as usize)
+            .is_some_and(|slot| slot.is_some())
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        for slot in &mut self.slots {
+            **slot = None;
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.slots.iter().all(|slot| slot.is_none())
+    }
 
     pub fn values(&self) -> impl Iterator<Item = &V> {
-        self.slots.iter().filter_map(Option::as_ref)
+        self.slots.iter().filter_map(|slot| (**slot).as_ref())
     }
 
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
-        self.slots.iter_mut().filter_map(Option::as_mut)
+        self.slots.iter_mut().filter_map(|slot| (**slot).as_mut())
     }
 
-    /// Iterate over occupied (key, &value) pairs. Keys are derived from slot indices.
-    /// Used by diagnostic/parity-cert paths, not on the hot path.
     #[allow(clippy::cast_possible_wrap)]
     pub fn iter(&self) -> impl Iterator<Item = (i32, &V)> {
         self.slots
             .iter()
             .enumerate()
-            .filter_map(|(i, slot)| slot.as_ref().map(|v| (i as i32, v)))
+            .filter_map(|(i, slot)| (**slot).as_ref().map(|v| (i as i32, v)))
     }
+
+    #[cfg(test)]
+    fn slot_box_ptr(&self, id: i32) -> Option<*const Option<V>> {
+        if id < 0 {
+            return None;
+        }
+        self.slots
+            .get(id as usize)
+            .map(|slot| std::ptr::from_ref(slot.as_ref()))
+    }
+}
+
+/// Retained storage cursor parked out of its slot on root-page displacement.
+///
+/// Storing `root_page` inline beside the 8-byte `Box<Option<StorageCursor>>`
+/// lets spare lookups scan an inline array without chasing heap pointers, and
+/// lets `swap_spare_storage_cursor_into_slot` swap slots by pointer exchange.
+#[derive(Debug)]
+struct SpareStorageCursor {
+    root_page: i32,
+    slot: Box<Option<StorageCursor>>,
+}
+
+/// Out-of-line pool for displaced retained storage cursors and recycled empty
+/// slot boxes so `VdbeEngine` stays within its inline size budget and
+/// non-trigger workloads incur zero heap allocation.
+#[derive(Debug, Default)]
+struct SpareStorageCursorPool {
+    spares: Vec<SpareStorageCursor>,
+    // Boxes are exchanged by pointer with `BoxedCursorSlots::slots` via `std::mem::swap`.
+    #[allow(clippy::vec_box)]
+    empty_boxes: Vec<Box<Option<StorageCursor>>>,
 }
 use fsqlite_types::sync_primitives::{Duration, Instant};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
@@ -10656,7 +10808,7 @@ pub struct VdbeEngine {
     /// Open sorter cursors keyed by cursor number.
     sorters: CursorSlots<SorterCursor>,
     /// Open storage-backed cursors keyed by cursor number (read and write).
-    storage_cursors: CursorSlots<StorageCursor>,
+    storage_cursors: BoxedCursorSlots<StorageCursor>,
     /// bd-a3g0m: cursor numbers of the read cursors `OP_Close` parked during
     /// this execution. A parked cursor stays in its `storage_cursors` slot
     /// (moving a `StorageCursor` per probe costs more than it saves) for the
@@ -10679,7 +10831,7 @@ pub struct VdbeEngine {
     /// cursors go (a reset that keeps none, `take_transaction`), so they are
     /// exactly as current as a retained cursor left in its slot.
     /// Parked spares retained across statements (`bd-fpr5g`).
-    spare_storage_cursors: Vec<StorageCursor>,
+    spare_storage_cursors: Option<Box<SpareStorageCursorPool>>,
     /// bd-a3g0m: set once this execution opens a writable storage cursor, so
     /// no read cursor is parked from then on.
     writable_storage_cursor_opened: bool,
@@ -12088,9 +12240,9 @@ impl VdbeEngine {
             results: Vec::with_capacity(64),
             cursors: CursorSlots::new(),
             sorters: CursorSlots::new(),
-            storage_cursors: CursorSlots::new(),
+            storage_cursors: BoxedCursorSlots::new(),
             parked_read_cursor_ids: Vec::new(),
-            spare_storage_cursors: Vec::new(),
+            spare_storage_cursors: None,
             writable_storage_cursor_opened: false,
             pending_next_after_delete: CursorIdSet::default(),
             storage_cursors_enabled: true,
@@ -12489,7 +12641,7 @@ impl VdbeEngine {
             self.cursors.clear();
             self.sorters.clear();
             self.storage_cursors.clear();
-            self.spare_storage_cursors.clear();
+            self.clear_spare_storage_cursors();
             self.pending_next_after_delete.clear();
             self.storage_cursors_enabled = true;
             self.txn_page_io = None;
@@ -12846,6 +12998,47 @@ impl VdbeEngine {
                 .is_some_and(|sc| !sc.writable)
     }
 
+    #[inline]
+    fn has_spare_storage_cursors(&self) -> bool {
+        self.spare_storage_cursors
+            .as_deref()
+            .is_some_and(|pool| !pool.spares.is_empty())
+    }
+
+    #[inline]
+    fn spare_storage_cursor_pool_mut(&mut self) -> &mut SpareStorageCursorPool {
+        self.spare_storage_cursors
+            .get_or_insert_with(|| Box::new(SpareStorageCursorPool::default()))
+    }
+
+    #[inline]
+    fn recycle_storage_cursor_box(&mut self, mut slot: Box<Option<StorageCursor>>) {
+        *slot = None;
+        let pool = self.spare_storage_cursor_pool_mut();
+        if pool.empty_boxes.len() < MAX_SPARE_STORAGE_CURSORS {
+            pool.empty_boxes.push(slot);
+        }
+    }
+
+    #[inline]
+    fn take_empty_storage_cursor_box(&mut self) -> Box<Option<StorageCursor>> {
+        self.spare_storage_cursors
+            .as_deref_mut()
+            .and_then(|pool| pool.empty_boxes.pop())
+            .unwrap_or_else(|| Box::new(None))
+    }
+
+    fn clear_spare_storage_cursors(&mut self) {
+        if let Some(pool) = self.spare_storage_cursors.as_deref_mut() {
+            while let Some(mut spare) = pool.spares.pop() {
+                *spare.slot = None;
+                if pool.empty_boxes.len() < MAX_SPARE_STORAGE_CURSORS {
+                    pool.empty_boxes.push(spare.slot);
+                }
+            }
+        }
+    }
+
     /// bd-fpr5g: before `cursor_id` opens on `root_page` (which its slot does
     /// not hold), take the spare on `root_page` out, keep the cursor in the
     /// slot as a spare (only while cursors are retained), and put the spare
@@ -12858,41 +13051,75 @@ impl VdbeEngine {
         root_page: i32,
         has_txn: bool,
     ) {
-        let spare = self
-            .spare_storage_cursors
-            .iter()
-            .position(|spare| spare.root_page == root_page)
-            .map(|at| self.spare_storage_cursors.remove(at));
-        if self.retain_storage_cursors_on_close
-            && let Some(displaced) = self.storage_cursors.remove(&cursor_id)
-        {
-            self.keep_spare_storage_cursor(displaced, has_txn);
-        }
-        let Some(spare) = spare else {
+        if cursor_id < 0 {
             return;
-        };
+        }
+        let mut spare_box = self.spare_storage_cursors.as_deref_mut().and_then(|pool| {
+            pool.spares
+                .iter()
+                .position(|spare| spare.root_page == root_page)
+                .map(|at| pool.spares.remove(at).slot)
+        });
+
         // A spare is never kept while a slot holds its root; should a slot
         // hold one anyway, the spare is dropped rather than made a second
-        // cursor on the root.
-        if self
-            .storage_cursors
-            .values()
-            .any(|held| held.root_page == root_page)
+        // cursor on the root. The caller already checked slot `cursor_id` does
+        // not hold `root_page`, so testing `storage_cursors` here is equivalent
+        // to testing after removing `cursor_id`.
+        if spare_box.is_some()
+            && self
+                .storage_cursors
+                .values()
+                .any(|held| held.root_page == root_page)
+            && let Some(dropped) = spare_box.take()
         {
-            return;
+            self.recycle_storage_cursor_box(dropped);
         }
-        tracing::trace!(
-            cursor_id,
-            page_id = root_page,
-            backend_kind = spare.cursor.kind_str(),
-            "open_storage_cursor: took back a spare retained cursor"
-        );
-        self.storage_cursors.insert(cursor_id, spare);
-        self.cursor_root_pages.insert(cursor_id, root_page);
+
+        let displaced_box = if self.retain_storage_cursors_on_close
+            && self.storage_cursors.contains_key(&cursor_id)
+        {
+            if let Some(mut incoming) = spare_box.take() {
+                if let Some(sc) = (*incoming).as_ref() {
+                    tracing::trace!(
+                        cursor_id,
+                        page_id = root_page,
+                        backend_kind = sc.cursor.kind_str(),
+                        "open_storage_cursor: took back a spare retained cursor"
+                    );
+                }
+                self.storage_cursors.swap_box(cursor_id, &mut incoming);
+                self.cursor_root_pages.insert(cursor_id, root_page);
+                Some(incoming)
+            } else {
+                let mut empty = self.take_empty_storage_cursor_box();
+                self.storage_cursors.swap_box(cursor_id, &mut empty);
+                Some(empty)
+            }
+        } else {
+            if let Some(mut incoming) = spare_box.take() {
+                if let Some(sc) = (*incoming).as_ref() {
+                    tracing::trace!(
+                        cursor_id,
+                        page_id = root_page,
+                        backend_kind = sc.cursor.kind_str(),
+                        "open_storage_cursor: took back a spare retained cursor"
+                    );
+                }
+                self.storage_cursors.swap_box(cursor_id, &mut incoming);
+                self.cursor_root_pages.insert(cursor_id, root_page);
+                self.recycle_storage_cursor_box(incoming);
+            }
+            None
+        };
+
+        if let Some(displaced_box) = displaced_box {
+            self.keep_spare_storage_cursor_box(displaced_box, has_txn);
+        }
     }
 
-    /// bd-fpr5g: keep `displaced`, the retained cursor whose slot a cursor on
-    /// another root is taking, as a spare, unless it could not come back
+    /// bd-fpr5g: keep `displaced_box`, the retained cursor whose slot a cursor
+    /// on another root is taking, as a spare, unless it could not come back
     /// safely: its backend is not the one this execution reuses (the
     /// retained-cursor reuse refuses it), it holds an ephemeral index's
     /// records outside its b-tree, or another slot (or spare) holds its root,
@@ -12900,13 +13127,25 @@ impl VdbeEngine {
     /// rowid goes back to the allocator as `OP_Close` gives it back. The
     /// oldest spare makes room when there are
     /// [`MAX_SPARE_STORAGE_CURSORS`].
-    fn keep_spare_storage_cursor(&mut self, mut displaced: StorageCursor, has_txn: bool) {
+    fn keep_spare_storage_cursor_box(
+        &mut self,
+        mut displaced_box: Box<Option<StorageCursor>>,
+        has_txn: bool,
+    ) {
+        let Some(displaced) = (*displaced_box).as_mut() else {
+            self.recycle_storage_cursor_box(displaced_box);
+            return;
+        };
         let backend_matches = if has_txn {
             displaced.cursor.is_txn()
         } else {
             displaced.cursor.is_mem()
         };
         let root_page = displaced.root_page;
+        let spare_already_holds_root = self
+            .spare_storage_cursors
+            .as_deref()
+            .is_some_and(|pool| pool.spares.iter().any(|spare| spare.root_page == root_page));
         if !backend_matches
             || displaced.staged_build.is_some()
             || displaced.membership_set.is_some()
@@ -12914,24 +13153,30 @@ impl VdbeEngine {
                 .storage_cursors
                 .values()
                 .any(|held| held.root_page == root_page)
-            || self
-                .spare_storage_cursors
-                .iter()
-                .any(|spare| spare.root_page == root_page)
+            || spare_already_holds_root
         {
+            self.recycle_storage_cursor_box(displaced_box);
             return;
         }
         Self::reclaim_unlanded_storage_cursor_rowid_with_allocator(
             self.concurrent_rowid_allocator.as_deref(),
             self.concurrent_rowid_schema_epoch,
             self.concurrent_rowid_session_id,
-            &mut displaced,
+            displaced,
             false,
         );
-        if self.spare_storage_cursors.len() >= MAX_SPARE_STORAGE_CURSORS {
-            self.spare_storage_cursors.remove(0);
+        let pool = self.spare_storage_cursor_pool_mut();
+        if pool.spares.len() >= MAX_SPARE_STORAGE_CURSORS {
+            let mut evicted = pool.spares.remove(0);
+            *evicted.slot = None;
+            if pool.empty_boxes.len() < MAX_SPARE_STORAGE_CURSORS {
+                pool.empty_boxes.push(evicted.slot);
+            }
         }
-        self.spare_storage_cursors.push(displaced);
+        pool.spares.push(SpareStorageCursor {
+            root_page,
+            slot: displaced_box,
+        });
     }
 
     /// bd-a3g0m: drop every read cursor `OP_Close` parked.
@@ -12942,7 +13187,7 @@ impl VdbeEngine {
                 .get(&cursor_id)
                 .is_some_and(|sc| !sc.writable)
             {
-                self.storage_cursors.remove(&cursor_id);
+                self.storage_cursors.clear_slot(&cursor_id);
             }
         }
     }
@@ -15398,7 +15643,7 @@ impl VdbeEngine {
     pub fn take_transaction(&mut self) -> Result<Option<TransactionKind>> {
         // Drop all storage cursors first to release Rc references.
         self.storage_cursors.clear();
-        self.spare_storage_cursors.clear();
+        self.clear_spare_storage_cursors();
         Self::clear_cached_gap_visible_max_in(&mut self.cold_state);
         self.parked_read_cursor_ids.clear();
         match self.txn_page_io.take() {
@@ -15436,7 +15681,7 @@ impl VdbeEngine {
     /// bd-a3g0m: a parked read cursor counts as closed.
     /// bd-fpr5g: a spare cursor holds the transaction like a retained one.
     pub fn storage_cursors_empty(&self) -> bool {
-        if !self.spare_storage_cursors.is_empty() {
+        if self.has_spare_storage_cursors() {
             return false;
         }
         if self.parked_read_cursor_ids.is_empty() {
@@ -16735,7 +16980,7 @@ impl VdbeEngine {
                                 "OpenRead failed: TEMP root page {root_page} is not attached"
                             )));
                         }
-                        self.storage_cursors.remove(&cursor_id);
+                        self.storage_cursors.clear_slot(&cursor_id);
                         self.cursors
                             .insert(cursor_id, MemCursor::new(root_page, false));
                         self.cursor_root_pages.insert(cursor_id, root_page);
@@ -16797,7 +17042,7 @@ impl VdbeEngine {
                                 "OpenWrite failed: TEMP root page {root_page} is not attached"
                             )));
                         }
-                        self.storage_cursors.remove(&cursor_id);
+                        self.storage_cursors.clear_slot(&cursor_id);
                         self.cursors
                             .insert(cursor_id, MemCursor::new(root_page, true));
                         self.cursor_root_pages.insert(cursor_id, root_page);
@@ -16833,7 +17078,7 @@ impl VdbeEngine {
                             table.configure_temp_spill(temp_runtime, text_encoding);
                         }
                         self.ephemeral_roots_by_cursor.insert(cursor_id, root_page);
-                        self.storage_cursors.remove(&cursor_id);
+                        self.storage_cursors.clear_slot(&cursor_id);
                         self.cursors
                             .insert(cursor_id, MemCursor::new(root_page, true));
                     }
@@ -16935,7 +17180,7 @@ impl VdbeEngine {
                         self.cursor_root_pages
                             .insert(cursor_id, root_pgno.get() as i32);
                         self.cursors.remove(&cursor_id);
-                        self.storage_cursors.insert(
+                        self.storage_cursors.set(
                             cursor_id,
                             StorageCursor {
                                 cursor: backend,
@@ -16980,7 +17225,7 @@ impl VdbeEngine {
                 Opcode::OpenPseudo => {
                     let cursor_id = op.p1;
                     self.pending_next_after_delete.remove(cursor_id);
-                    self.storage_cursors.remove(&cursor_id);
+                    self.storage_cursors.clear_slot(&cursor_id);
                     self.cursors.insert(cursor_id, MemCursor::new_pseudo(op.p2));
                     pc += 1;
                 }
@@ -17056,7 +17301,7 @@ impl VdbeEngine {
                     );
                     // A cursor id cannot be both table and sorter cursor.
                     self.cursors.remove(&cursor_id);
-                    self.storage_cursors.remove(&cursor_id);
+                    self.storage_cursors.clear_slot(&cursor_id);
                     pc += 1;
                 }
 
@@ -17098,14 +17343,20 @@ impl VdbeEngine {
                         if !self.parked_read_cursor_ids.contains(&op.p1) {
                             self.parked_read_cursor_ids.push(op.p1);
                         }
-                    } else if let Some(mut sc) = self.storage_cursors.remove(&op.p1) {
-                        Self::reclaim_unlanded_storage_cursor_rowid_with_allocator(
-                            self.concurrent_rowid_allocator.as_deref(),
-                            self.concurrent_rowid_schema_epoch,
-                            self.concurrent_rowid_session_id,
-                            &mut sc,
-                            false,
-                        );
+                    } else if self.storage_cursors.contains_key(&op.p1) {
+                        let allocator = self.concurrent_rowid_allocator.clone();
+                        let schema_epoch = self.concurrent_rowid_schema_epoch;
+                        let session_id = self.concurrent_rowid_session_id;
+                        if let Some(sc) = self.storage_cursors.get_mut(&op.p1) {
+                            Self::reclaim_unlanded_storage_cursor_rowid_with_allocator(
+                                allocator.as_deref(),
+                                schema_epoch,
+                                session_id,
+                                sc,
+                                false,
+                            );
+                        }
+                        self.storage_cursors.clear_slot(&op.p1);
                     }
                     self.sorters.remove(&op.p1);
                     if let Some(cold_state) = self.cold_state_mut() {
@@ -24170,7 +24421,7 @@ impl VdbeEngine {
             self.emit_compiled_result_row(&values, collect_vdbe_metrics, row_handler)?;
         }
 
-        self.storage_cursors.remove(&template.cursor_id);
+        self.storage_cursors.clear_slot(&template.cursor_id);
         Ok(ExecOutcome::Done)
     }
 
@@ -24226,7 +24477,7 @@ impl VdbeEngine {
             }
         }
 
-        self.storage_cursors.remove(&template.cursor_id);
+        self.storage_cursors.clear_slot(&template.cursor_id);
         Ok(ExecOutcome::Done)
     }
 
@@ -24630,7 +24881,7 @@ impl VdbeEngine {
         }
         configure_btree_cursor_page_size(&mut new_cursor, page_layout);
         new_cursor.set_retain_read_witnesses(false);
-        self.storage_cursors.insert(
+        self.storage_cursors.set(
             cursor_id,
             StorageCursor {
                 cursor: CursorBackend::TimeTravel(new_cursor),
@@ -26037,14 +26288,14 @@ impl VdbeEngine {
         {
             self.parked_read_cursor_ids.swap_remove(at);
             if self.cursor_root_pages.get(&cursor_id).copied() != Some(root_page) {
-                self.storage_cursors.remove(&cursor_id);
+                self.storage_cursors.clear_slot(&cursor_id);
             }
         }
         // bd-fpr5g: a retained cursor this slot holds on another root becomes
         // a spare, and the spare on this root, if any, comes back into the
         // slot for the reuse below. (The slot's own cursor decides, not
         // `cursor_root_pages`, which can still name a root for an empty slot.)
-        if (self.retain_storage_cursors_on_close || !self.spare_storage_cursors.is_empty())
+        if (self.retain_storage_cursors_on_close || self.has_spare_storage_cursors())
             && self
                 .storage_cursors
                 .get(&cursor_id)
@@ -26282,7 +26533,7 @@ impl VdbeEngine {
                         .copied();
                     let record_slots = self.record_slots_for_root(root_page);
                     let real_columns = self.real_columns_for_root(root_page);
-                    self.storage_cursors.insert(
+                    self.storage_cursors.set(
                         cursor_id,
                         StorageCursor {
                             cursor: CursorBackend::Txn(cursor),
@@ -26460,7 +26711,7 @@ impl VdbeEngine {
                         .copied();
                     let record_slots = self.record_slots_for_root(root_page);
                     let real_columns = self.real_columns_for_root(root_page);
-                    self.storage_cursors.insert(
+                    self.storage_cursors.set(
                         cursor_id,
                         StorageCursor {
                             cursor: CursorBackend::Txn(cursor),
@@ -26671,7 +26922,7 @@ impl VdbeEngine {
             .first_not_null_non_ipk_col_by_root_page
             .get(&root_page)
             .copied();
-        self.storage_cursors.insert(
+        self.storage_cursors.set(
             cursor_id,
             StorageCursor {
                 cursor: CursorBackend::Mem(cursor),
@@ -42419,11 +42670,10 @@ mod tests {
                 .collect()
         };
         let spare_roots = |engine: &VdbeEngine| -> Vec<i32> {
-            engine
-                .spare_storage_cursors
-                .iter()
-                .map(|spare| spare.root_page)
-                .collect()
+            engine.spare_storage_cursors.as_deref().map_or_else(
+                Vec::new,
+                |pool| pool.spares.iter().map(|spare| spare.root_page).collect(),
+            )
         };
 
         run(&mut engine, &insert(0, r1, &[1, 2, 3]), true);
@@ -42493,6 +42743,115 @@ mod tests {
             .take_transaction()
             .expect("no transaction to give back");
         assert!(spare_roots(&engine).is_empty());
+    }
+
+    /// bd-fpr5g lever 1: displacing a retained storage cursor into
+    /// `spare_storage_cursors` and taking it back must exchange the boxed slot
+    /// pointer in place (preserving the cursor's heap address across swaps
+    /// without copying ~3 KiB `StorageCursor` values), and non-retained
+    /// `reset_for_reuse` must clear slots in place so repeated `SELECT`s reuse
+    /// the slot's existing heap allocation without per-statement `malloc`/`free`.
+    #[test]
+    fn test_bd_fpr5g_spare_storage_cursor_swap_preserves_box_identity_and_recycles_slots() {
+        let mut db = MemDatabase::new();
+        let r1 = db.create_table(1);
+        let r2 = db.create_table(1);
+        let r3 = db.create_table(1);
+
+        let touch = |slot: i32, root: i32, rowid: i32| {
+            let mut b = ProgramBuilder::new();
+            let end = b.emit_label();
+            b.emit_jump_to_label(Opcode::Init, 0, 0, end, P4::None, 0);
+            b.emit_op(Opcode::OpenWrite, slot, root, 0, P4::Int(1), 0);
+            b.emit_op(Opcode::Integer, rowid, 1, 0, P4::None, 0);
+            b.emit_op(Opcode::Integer, 9, 2, 0, P4::None, 0);
+            b.emit_op(Opcode::MakeRecord, 2, 1, 3, P4::None, 0);
+            b.emit_op(Opcode::Insert, slot, 3, 1, P4::None, 0);
+            b.emit_op(Opcode::Close, slot, 0, 0, P4::None, 0);
+            b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+            b.resolve_label(end);
+            b.finish().expect("program should build")
+        };
+
+        let mut engine = VdbeEngine::new(8);
+        engine.enable_storage_cursors(true);
+        engine.set_database(db);
+        engine.set_reject_mem_fallback(false);
+        engine.set_retain_storage_cursors_on_close(true);
+
+        let run = |engine: &mut VdbeEngine, program: &VdbeProgram, retain: bool| {
+            engine.reset_for_reuse_ex(
+                program.register_count(),
+                &Cx::new(),
+                PageSize::DEFAULT,
+                retain,
+            );
+            engine.set_reject_mem_fallback(false);
+            engine.set_retain_storage_cursors_on_close(retain);
+            assert_eq!(
+                run_async(engine.execute(program)).expect("program runs"),
+                ExecOutcome::Done
+            );
+        };
+
+        // Open r1 in slot 0 and record its heap address.
+        run(&mut engine, &touch(0, r1, 1), true);
+        let r1_ptr = std::ptr::from_ref(
+            engine
+                .storage_cursors
+                .get(&0)
+                .expect("r1 cursor should occupy slot 0"),
+        );
+
+        // Rotate r1 -> r2 -> r3 -> r1 -> r2 -> r3 across slot 0 (trigger pattern).
+        run(&mut engine, &touch(0, r2, 10), true);
+        let r2_ptr = std::ptr::from_ref(
+            engine
+                .storage_cursors
+                .get(&0)
+                .expect("r2 cursor should occupy slot 0"),
+        );
+        assert_ne!(r1_ptr, r2_ptr);
+
+        run(&mut engine, &touch(0, r3, 20), true);
+        let r3_ptr = std::ptr::from_ref(
+            engine
+                .storage_cursors
+                .get(&0)
+                .expect("r3 cursor should occupy slot 0"),
+        );
+
+        run(&mut engine, &touch(0, r1, 2), true);
+        assert_eq!(
+            std::ptr::from_ref(engine.storage_cursors.get(&0).expect("r1 back in slot 0")),
+            r1_ptr,
+            "swapping r1 back from spare must move the Box pointer, not copy StorageCursor"
+        );
+        run(&mut engine, &touch(0, r2, 11), true);
+        assert_eq!(
+            std::ptr::from_ref(engine.storage_cursors.get(&0).expect("r2 back in slot 0")),
+            r2_ptr,
+            "swapping r2 back from spare must preserve its heap address"
+        );
+        run(&mut engine, &touch(2, r3, 21), true);
+        assert_eq!(
+            std::ptr::from_ref(engine.storage_cursors.get(&2).expect("r3 into slot 2")),
+            r3_ptr,
+            "swapping r3 into another slot must preserve its heap address"
+        );
+
+        // Non-retained reset clears slots in place without freeing or reallocating the slot box.
+        let slot0_box_before = engine
+            .storage_cursors
+            .slot_box_ptr(0)
+            .expect("slot 0 box should exist");
+        run(&mut engine, &touch(0, r1, 3), false);
+        assert_eq!(
+            engine.storage_cursors.slot_box_ptr(0),
+            Some(slot0_box_before),
+            "non-retained reset + reopen must reuse slot 0's Box in place"
+        );
+        assert!(!engine.has_spare_storage_cursors());
     }
 
     #[test]
