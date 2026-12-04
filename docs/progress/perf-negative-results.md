@@ -94,6 +94,63 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-03 - WIN (LANDED; first-statement insert_us -88.2% at 32w [244.6 -> 28.9 us] and -96.2% at 64w [742.7 -> 28.1 us], writer_blocked_us -12.9%/-13.2%, registry hold flat/improved [14.3 -> 14.4 us at 32w, 18.4 -> 18.0 us at 64w], shared 4-64w flat-to-improved [-1.06%..-0.07% Ir], 1w exact callgrind +0.105% / perf stat -0.00%; stock SQLite 3.54.1 live; time/wps cells VOID): cut two registry-mutex acquisitions per concurrent transaction (bd-0hpxh, bd-i0tn6 lever 1)
+
+- Target: `mt-mvcc-bench --one-row-per-transaction --synchronous=normal` at 1, 4, 8, 16, 32, and 64
+  writers on both separate tables and shared table, revisiting the 2026-11-14 REJECTED entry
+  ("two fewer registry-mutex acquisitions per concurrent transaction") after scaling levers 2
+  (`3e19d31ad`), 3 (`57d3cb3c1`), and 4 v2 (`82a60dd0f`) met its retry condition.
+- Files touched:
+  - `crates/fsqlite-mvcc/src/begin_concurrent.rs` (`ActiveSessionCount` Acquire/Release mirror of
+    `active.len()` updated on `insert`/`remove`, `ConcurrentRegistry::active_session_count()`,
+    `begin_concurrent_with_isolation_and_handle` returning `(session_id, SharedConcurrentHandle)`
+    under the BEGIN lock without a second HashMap lookup, plus unit test
+    `test_active_session_count_tracks_admission_and_removal`)
+  - `crates/fsqlite-mvcc/src/lib.rs` (re-export `ActiveSessionCount`)
+  - `crates/fsqlite-core/src/connection.rs` (`SharedMvccCoordinationState` / `SharedMvccState` /
+    `Connection::concurrent_active_sessions` extracted lock-free once at registry creation;
+    `active_concurrent_txn_count()` and `concurrent_writer_count()` read `ActiveSessionCount::get()`;
+    `register_concurrent_session()` seeds `cached_concurrent_handle` across all 3
+    explicit/autocommit/SAVEPOINT concurrent begin sites; keepers
+    `i0tn6_transaction_statements_and_session_count_skip_the_registry_mutex` and
+    `bd_0hpxh_active_session_count_matches_registry_across_lifecycle`)
+- Build provenance (all 3 arms built on the same `rch` worker `hz2`, `release-perf`,
+  `lto=false codegen-units=16 strip=none`, live `rusqlite` SQLite 3.54.1 in every run; local host
+  Threadripper PRO 5975WX 64 threads; time/commits-per-sec/F-over-C cells reported for provenance
+  and tagged VOID while judge A/A fails):
+  - `P` (`8075be265`, `j-30097323753227368`): ELF SHA-256 `d0aa79ee0c546eac6ffca267cd94cfe0ea7217f222e44d5e217c4f9fbced2867`
+  - `B` (`P` + part (b) lock-free `ActiveSessionCount` only, `j-30097323753227376`): ELF SHA-256 `324c5e750d01a8176f5b3d2066575d5fb5486b2bdd54479f5beca459bb8b8e93`
+  - `L` (`v2 = P + (b) + (a)`, `j-30097323753227390`): ELF SHA-256 `07478622aa85c00193e193c142724d3c6f6e74766f409b7993620f12ce895334`
+- Probe Step 1 attribution (`P vs AA vs B`, `rows=250`, `iters=5`, 3 counterbalanced reps; posted on
+  `bd-0hpxh` before building v2; `scratch/bd_0hpxh_step1_P_vs_B.json`,
+  `scratch/bd_0hpxh_peerview_{P,B}.json`):
+  - Part (b) alone was flat-to-improved across 1-64w (`1w` `perf stat` `Ir -0.01%` vs `AA +0.01%`,
+    `callgrind` `269,983.73 -> 270,486.67 Ir/txn` `+0.186%`; `separate_32w` hold `15.3/16.0/15.9 us`,
+    `val 15.06/15.79/15.68 us`, `pub 14.82/15.35/15.30 us`; `shared_32w` `Ir -0.91%`, `shared_64w`
+    `Ir -0.08%`).
+  - `perf record -e instructions:u` peer-view split at 64w separate showed `HandleView::new` (0.57%)
+    + `prepare` `iter_active` lock+build (0.52%) + `finalize` `active.values` lock+build (0.21%) +
+    `Vec<HandleView>::drop` (0.06%) = ~1.36% of process Ir vs ~0.20% candidate/pending scans (>80%
+    of validate+publish CPU instructions).
+  - Under (b) alone, first-statement wait (`insert_us`) remained 254-289 us at 32w and 727-850 us at
+    64w because the first statement still acquired `concurrent_registry.lock()`.
+- Probe Step 3 verdict (`P vs AA vs L`, `rows=250`, `iters=5`, 3 counterbalanced reps; pre-registered
+  prediction & kill lines posted on `bd-0hpxh` before build; `scratch/bd_0hpxh_step3_P_vs_L.json`,
+  `scratch/bd_0hpxh_cg1w_{P,L}.json`; `0` failed writes in every cell):
+  - Exact 1-writer `callgrind` (`run_fsqlite_one_row_transactions_inner`, `(N=2000-N=500)/1500`):
+    `P = 269,983.73` -> `L = 270,266.52 Ir/txn` (**`+0.105%`**, kill `+0.5%`; `-220.16 Ir/txn` vs
+    `B`); `perf stat separate_1w` **`Ir -0.00%`** (`AA +0.01%`), `hold 2.3 -> 2.2 us`, `cpu 191.0 -> 188.3 us`.
+  - `separate_16w` (`thr_pk=40`): `ins 54.7/54.6 -> 27.1 us (-50.5%)`, `hold 11.2/11.0 -> 10.9 us (-3.0%)`, `wait 30.8/31.3 -> 27.8 us (-9.7%)`, `ret 11/12 -> 7`, `blk 440.0 -> 408.4 us`, `wps(VOID) 12,992 -> 12,379 (0.953x, F/C 0.596 -> 0.629)`.
+  - `separate_32w` (`thr_pk=91`): `ins 244.6/241.1 -> 28.9 us (-88.2%)`, `hold 14.3/14.2 -> 14.4 us (+0.7%)`, `val 14.14 -> 14.28`, `pub 13.82 -> 13.91`, `wait 232.3/224.6 -> 240.4 us (+3.5%)`, `ret 56/78 -> 60`, `blk 1449.1 -> 1262.7 us (-12.9%)`, `wps(VOID) 13,072 -> 14,595 (1.116x vs AA 1.007x; F/C 0.706 -> 0.792)`.
+  - `separate_64w` (`thr_pk=174`): `ins 742.7/758.0 -> 28.1 us (-96.2%)`, `hold 18.4/18.7 -> 18.0 us (-2.2%)`, `val 19.15 -> 18.80`, `pub 16.97 -> 16.59`, `wait 843.0/860.9 -> 980.7 us (+16.3%, kill +20%)`, `ret 175/197 -> 235`, `cpu 648.9 -> 614.3 us (-5.3%)`, `blk 4310.0 -> 3739.7 us (-13.2%)`, `wps(VOID) 11,201 -> 12,470 (1.113x vs AA 1.019x; F/C 0.521 -> 0.577)`. (Total process `perf stat` `Ir` rose `+2.73%`/`+2.32%` at 32w/64w separate from tighter commit-burst `parking_lot` spin + +60 retries while per-txn `writer_on_cpu_us` and `writer_blocked_us` dropped.)
+  - `shared_4w..64w`: every row flat-to-improved (`shared_4w` `Ir -0.77%`, `ret 416->385`, `wps(VOID) 1.058x`; `shared_8w` `Ir -0.73%`, `ret 1719->1717`; `shared_16w` `Ir -0.07%`, `hold 9.5->9.3us`, `wait 16.9->16.0us`, `ins 197.8->188.7us`; `shared_32w` `Ir -0.11%`, `hold 15.9->15.7us`, `ret 17543->17429`; `shared_64w` `Ir -1.06%`, `wait 124.0->121.2us`, `ins 4788->4472us`, `ret 56463->56187`, `blk 8892->8428us`).
+  - The Nov 2026 hold blowup (+27-34%) did not return; all pre-registered kill lines cleared without needing a peer-count gate on (a).
+- Verification receipts:
+  - Keepers GREEN (`vmi1149989`): `fsqlite-mvcc --lib` 1,692/1,692 (`j-30097323753227413`, incl. `test_active_session_count_tracks_admission_and_removal`); `fsqlite-core --lib` keepers 2/2 (`j-30097323753227424`: `i0tn6_transaction_statements_and_session_count_skip_the_registry_mutex`, `bd_0hpxh_active_session_count_matches_registry_across_lifecycle`).
+  - Mutant-RED (omit `publish_active_session_count()` in `ConcurrentRegistry::remove()`): `test_active_session_count_tracks_admission_and_removal` FAILED (`hz4` `j-30097323753227441`) and `bd_0hpxh_active_session_count_matches_registry_across_lifecycle` FAILED (`hz3` `j-30097323753227442`, `left: 2, right: 1`).
+  - Gates: `clippy -D warnings` on `fsqlite-mvcc` & `fsqlite-core` 0 warnings (`vmi1149989` `j-30097323753227433`); 8 `fsqlite-e2e` concurrent targets 66/66 (`hz3` `j-30097323753227438`); full `fsqlite-core --lib` 4,254 passed / 3 pre-existing `opt-level=0` 50-deep native-stack `bd-wymdl.2` failures (`hz3` `j-30097323753227436`); `rustfmt --edition 2024 --check` clean; `ubs` 0 criticals; `concurrent_mode_default: RefCell::new(true)` untouched.
+- Retry / next-lever condition: peer-view construction (`HandleView::new` + per-peer handle lock in `prepare` & `finalize`) remains >80% of validate/publish CPU instructions at 64 writers; any further scaling lever on `bd-i0tn6` should target lock-free/published peer-view snapshots or coalesced publish (`bd-6a8a5`).
+
 ## 2026-12-03 - REJECTED DEFAULT (NO GAIN across all 12 concurrent cells; historical 2w +140% was wall-time noise with applied=0; historical 4w -11% did not reproduce; database-owned ConflictTopologyDomain wiring + lock-free has_heat + two-DB isolation keeper LANDED, default kept Baseline; stock SQLite 3.54.1 live; time cells VOID): Enforced conflict-topology split policy default (bd-grdqk, bd-1dp9.6.7.13.2)
 
 - Target: `mt-mvcc-bench` `shared_table` and `separate_tables` at 2, 4, 8, and 16 writers (bulk

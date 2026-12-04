@@ -305,7 +305,8 @@ use fsqlite_wal::{WalFile, WalSalts};
 #[cfg(feature = "diagnostic-pragmas")]
 use fsqlite_mvcc::SsiReadSetSummary;
 use fsqlite_mvcc::{
-    CommitIndex, ConcurrentHandle, ConcurrentRegistry, ConcurrentRowIdAllocator,
+    ActiveSessionCount, CommitIndex, ConcurrentHandle, ConcurrentRegistry,
+    ConcurrentRowIdAllocator,
     ConcurrentSavepoint, FcwResult, FlatCombiningMetrics, GcScheduler, GcTickResult, GcTodo,
     InProcessPageLockTable, MvccError, PreparedConcurrentCommit, PublicationPendingLease,
     RowidAllocSavepointMark, SharedConcurrentHandle, SsiDecisionCard, SsiDecisionCardDraft,
@@ -17307,6 +17308,9 @@ pub struct Connection {
     /// Registry of active concurrent-writer sessions.
     /// Wrapped in Rc for sharing with VdbeEngine during execution (bd-kivg).
     concurrent_registry: Arc<Mutex<ConcurrentRegistry>>,
+    /// bd-i0tn6 / bd-0hpxh: the registry's active-session count, read without
+    /// its mutex by the post-commit auto-checkpoint gate and writer-count queries.
+    concurrent_active_sessions: ActiveSessionCount,
     /// Keeps the per-database shared MVCC bundle alive while this connection
     /// is open, so same-path connections reuse the same state entry.
     _shared_mvcc_state: Arc<SharedMvccState>,
@@ -19544,6 +19548,7 @@ impl Connection {
             trace_registration: RefCell::new(None),
             ssi_evidence_ledger: SsiEvidenceLedger::new(4096),
             concurrent_registry: Arc::clone(&shared_mvcc_state.registry),
+            concurrent_active_sessions: shared_mvcc_state.active_session_count.clone(),
             _shared_mvcc_state: Arc::clone(&shared_mvcc_state),
             #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
             _ambient_io_runtime_handle: ambient_io_runtime_handle,
@@ -20287,6 +20292,7 @@ impl Connection {
             ssi_evidence_ledger: SsiEvidenceLedger::new(4096),
             // MVCC concurrent-writer state (bd-14zc / 5E.1, bd-kivg / 5E.2)
             concurrent_registry: Arc::clone(&shared_mvcc_state.registry),
+            concurrent_active_sessions: shared_mvcc_state.active_session_count.clone(),
             _shared_mvcc_state: Arc::clone(&shared_mvcc_state),
             #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
             _ambient_io_runtime_handle: ambient_io_runtime_handle,
@@ -31805,6 +31811,21 @@ impl Connection {
                 )
             })?;
         Ok(Some((session_id, handle)))
+    }
+
+    /// Register a new concurrent session and seed the per-transaction handle
+    /// cache (bd-ifgl7) under the same registry guard (bd-i0tn6 / bd-0hpxh),
+    /// so the transaction's first statement does not queue for the registry
+    /// again just to look up its own handle.
+    fn register_concurrent_session(
+        &self,
+        snapshot: Snapshot,
+        serializable: bool,
+    ) -> std::result::Result<u64, MvccError> {
+        let (session_id, handle) = lock_unpoisoned(&self.concurrent_registry)
+            .begin_concurrent_with_isolation_and_handle(snapshot, serializable)?;
+        *self.cached_concurrent_handle.borrow_mut() = Some((session_id, handle));
+        Ok(session_id)
     }
 
     /// The registry's handle for `session_id`, through the per-transaction
@@ -74121,8 +74142,11 @@ impl Connection {
             .schedule_override_mode
     }
 
+    /// Active concurrent sessions on this database, read without the registry
+    /// mutex (bd-i0tn6 / bd-0hpxh): every commit's auto-checkpoint gate asks,
+    /// and a locked read queued behind every peer's BEGIN and commit.
     fn active_concurrent_txn_count(&self) -> u64 {
-        u64::try_from(lock_unpoisoned(&self.concurrent_registry).active_count()).unwrap_or(u64::MAX)
+        u64::try_from(self.concurrent_active_sessions.get()).unwrap_or(u64::MAX)
     }
 
     fn wal_checkpoint_blocked_by_active_concurrent_txns(&self) -> bool {
@@ -75193,8 +75217,7 @@ impl Connection {
             // later `PRAGMA fsqlite.serializable` cannot retroactively change
             // how this transaction validates at commit.
             let serializable = self.pragma_state.borrow().serializable;
-            let begin_result = lock_unpoisoned(&self.concurrent_registry)
-                .begin_concurrent_with_isolation(snapshot, serializable);
+            let begin_result = self.register_concurrent_session(snapshot, serializable);
             match begin_result {
                 Ok(session_id) => Some(session_id),
                 Err(error) => {
@@ -75213,7 +75236,11 @@ impl Connection {
         *self.active_txn.borrow_mut() = Some(txn);
         self.note_autocommit_txn_started();
         self.clear_memory_concurrent_synced_write_roots();
-        self.clear_cached_concurrent_handle();
+        if concurrent_session.is_none() {
+            // A registered session has just seeded the cache with its own
+            // handle (bd-i0tn6 / bd-0hpxh); anything else in it is stale.
+            self.clear_cached_concurrent_handle();
+        }
         *self.concurrent_session_id.borrow_mut() = concurrent_session;
         // bd-gh-147: a recycled session id must begin with no stale rowid
         // reservation tracking left over from a prior transaction.
@@ -95164,8 +95191,8 @@ impl Connection {
         let concurrent_session = if let Some(snapshot) = concurrent_snapshot {
             // GH#390: BEGIN-time snapshot of `PRAGMA fsqlite.serializable`.
             let serializable = self.pragma_state.borrow().serializable;
-            let session_id = lock_unpoisoned(&self.concurrent_registry)
-                .begin_concurrent_with_isolation(snapshot, serializable)
+            let session_id = self
+                .register_concurrent_session(snapshot, serializable)
                 .map_err(|e| match e {
                     MvccError::Busy => FrankenError::Busy,
                     _ => FrankenError::Internal(format!("MVCC begin failed: {e}")),
@@ -95184,6 +95211,9 @@ impl Connection {
         };
 
         *self.active_txn.borrow_mut() = Some(txn);
+        if concurrent_session.is_none() {
+            self.clear_cached_concurrent_handle();
+        }
         *self.concurrent_session_id.borrow_mut() = concurrent_session;
         // bd-gwoit: remember the shared rowid allocator at BEGIN so an aborted
         // transaction can give back the rowids it reserved.
@@ -97587,8 +97617,8 @@ impl Connection {
             let concurrent_session = if let Some(snapshot) = concurrent_snapshot {
                 // GH#390: BEGIN-time snapshot of `PRAGMA fsqlite.serializable`.
                 let serializable = self.pragma_state.borrow().serializable;
-                let session_id = lock_unpoisoned(&self.concurrent_registry)
-                    .begin_concurrent_with_isolation(snapshot, serializable)
+                let session_id = self
+                    .register_concurrent_session(snapshot, serializable)
                     .map_err(|error| match error {
                         MvccError::Busy => FrankenError::Busy,
                         _ => FrankenError::Internal(format!("MVCC begin failed: {error}")),
@@ -97607,7 +97637,11 @@ impl Connection {
 
             *self.active_txn.borrow_mut() = Some(txn);
             self.clear_memory_concurrent_synced_write_roots();
-            self.clear_cached_concurrent_handle();
+            if concurrent_session.is_none() {
+                // A registered session has just seeded the cache with its own
+                // handle (bd-i0tn6 / bd-0hpxh); anything else in it is stale.
+                self.clear_cached_concurrent_handle();
+            }
             *self.concurrent_session_id.borrow_mut() = concurrent_session;
             // bd-gwoit: as at BEGIN, so a full ROLLBACK of this implicit
             // transaction gives back the rowids it reserved.
@@ -105219,10 +105253,10 @@ impl Connection {
     }
 
     /// Returns the number of active concurrent writers across all connections
-    /// sharing this registry (bd-14zc / 5E.1).
+    /// sharing this registry (bd-14zc / 5E.1, lock-free via bd-i0tn6 / bd-0hpxh).
     #[must_use]
     pub fn concurrent_writer_count(&self) -> usize {
-        lock_unpoisoned(&self.concurrent_registry).active_count()
+        self.concurrent_active_sessions.get()
     }
 
     /// Returns a snapshot of retained SSI decision cards.
@@ -155015,6 +155049,7 @@ impl SharedMvccKey {
 /// separate thread-local runtimes silently bypass one another's page locks.
 struct SharedMvccCoordinationState {
     registry: Arc<Mutex<ConcurrentRegistry>>,
+    active_session_count: ActiveSessionCount,
     conflict_topology_domain: Arc<fsqlite_btree::ConflictTopologyDomain>,
     conflict_observer: Arc<MetricsObserver>,
     connection_pool_registry: Arc<SharedConnectionPoolRegistry>,
@@ -155076,12 +155111,13 @@ impl SharedMvccCoordinationState {
         let conflict_observer = Arc::new(MetricsObserver::new(1024));
         let concurrent_write_generation = Arc::new(AtomicU64::new(0));
         let conflict_topology_domain = Arc::new(fsqlite_btree::ConflictTopologyDomain::new());
+        let registry = ConcurrentRegistry::with_conflict_topology_domain(Arc::clone(
+            &conflict_topology_domain,
+        ));
+        let active_session_count = registry.active_session_count();
         Self {
-            registry: Arc::new(Mutex::new(
-                ConcurrentRegistry::with_conflict_topology_domain(Arc::clone(
-                    &conflict_topology_domain,
-                )),
-            )),
+            registry: Arc::new(Mutex::new(registry)),
+            active_session_count,
             conflict_topology_domain,
             conflict_observer: Arc::clone(&conflict_observer),
             connection_pool_registry: Arc::new(SharedConnectionPoolRegistry::new()),
@@ -155110,6 +155146,7 @@ impl SharedMvccCoordinationState {
 
 struct SharedMvccState {
     registry: Arc<Mutex<ConcurrentRegistry>>,
+    active_session_count: ActiveSessionCount,
     conflict_topology_domain: Arc<fsqlite_btree::ConflictTopologyDomain>,
     conflict_observer: Arc<MetricsObserver>,
     connection_pool_registry: Arc<SharedConnectionPoolRegistry>,
@@ -155173,6 +155210,7 @@ impl SharedMvccState {
 
         Ok(Self {
             registry: Arc::clone(&coordination.registry),
+            active_session_count: coordination.active_session_count.clone(),
             conflict_topology_domain: Arc::clone(&coordination.conflict_topology_domain),
             conflict_observer: Arc::clone(&coordination.conflict_observer),
             connection_pool_registry: Arc::clone(&coordination.connection_pool_registry),
@@ -355506,6 +355544,150 @@ mod pager_routing_tests {
             .query_row("PRAGMA integrity_check;", [], |row| row.get(0))
             .unwrap();
         assert_eq!(integrity, "ok");
+    }
+
+    /// bd-i0tn6 / bd-0hpxh: BEGIN registers the session and seeds the
+    /// transaction's handle cache under one registry guard, and the
+    /// auto-checkpoint gate counts active sessions without the guard, so
+    /// neither a statement inside the transaction nor the count queues for the
+    /// registry mutex. With another thread holding that mutex, both must finish
+    /// before it lets go. A build that looks the handle up at the first
+    /// statement, or counts under the lock, waits for the release and fails
+    /// the in-window checks.
+    #[cfg(unix)]
+    #[test]
+    fn i0tn6_transaction_statements_and_session_count_skip_the_registry_mutex() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        i0tn6_block_on(async {
+            let _serial = super::fsqlite_core_test_serializer();
+            let dir = tempfile::tempdir().unwrap();
+            let db = i0tn6_two_table_db(&dir, "i0tn6_registry_skip.db", 0).await;
+            let conn = Connection::open(&db).await.unwrap();
+            assert_eq!(conn.active_concurrent_txn_count(), 0);
+            conn.execute("BEGIN;").await.unwrap();
+            let session_id = (*conn.concurrent_session_id.borrow())
+                .expect("BEGIN is promoted to a concurrent session");
+            {
+                let cached = conn.cached_concurrent_handle.borrow();
+                let (cached_id, cached_handle) =
+                    cached.as_ref().expect("BEGIN seeds the handle cache");
+                assert_eq!(*cached_id, session_id);
+                let registered = lock_unpoisoned(&conn.concurrent_registry)
+                    .handle(session_id)
+                    .expect("the session is registered");
+                assert!(
+                    Arc::ptr_eq(cached_handle, &registered),
+                    "the cached handle must be the registry's handle for the session"
+                );
+            }
+
+            let registry = Arc::clone(&conn.concurrent_registry);
+            let released = Arc::new(AtomicBool::new(false));
+            let (held_tx, held_rx) = std::sync::mpsc::channel();
+            let holder = {
+                let released = Arc::clone(&released);
+                std::thread::spawn(move || {
+                    let guard = lock_unpoisoned(&registry);
+                    held_tx.send(()).unwrap();
+                    std::thread::sleep(Duration::from_secs(2));
+                    released.store(true, Ordering::SeqCst);
+                    drop(guard);
+                })
+            };
+            held_rx.recv().unwrap();
+            let count_in_window = conn.active_concurrent_txn_count();
+            let count_finished_while_held = !released.load(Ordering::SeqCst);
+            conn.execute("UPDATE a SET v = v + 1 WHERE id = 1;")
+                .await
+                .unwrap();
+            let statement_finished_while_held = !released.load(Ordering::SeqCst);
+            holder.join().unwrap();
+            assert_eq!(
+                count_in_window, 1,
+                "the open transaction is the one active session"
+            );
+            assert!(
+                count_finished_while_held,
+                "counting active sessions must not queue for the registry mutex"
+            );
+            assert!(
+                statement_finished_while_held,
+                "a statement inside the transaction must not queue for the registry mutex"
+            );
+
+            conn.execute("COMMIT;").await.unwrap();
+            assert_eq!(conn.active_concurrent_txn_count(), 0);
+            conn.close().await.unwrap();
+            i0tn6_assert_final_state(&db, 1, 0).await;
+        });
+    }
+
+    /// bd-0hpxh keeper: the lock-free active-session count must exactly match
+    /// `ConcurrentRegistry::active_count()` across BEGIN, COMMIT, ROLLBACK, and
+    /// an unawaited dropped `Connection` holding an active concurrent session.
+    /// A mutant that omits decrementing on ROLLBACK fails the post-ROLLBACK
+    /// equality check.
+    #[cfg(unix)]
+    #[test]
+    fn bd_0hpxh_active_session_count_matches_registry_across_lifecycle() {
+        i0tn6_block_on(async {
+            let _serial = super::fsqlite_core_test_serializer();
+            let dir = tempfile::tempdir().unwrap();
+            let db = i0tn6_two_table_db(&dir, "bd_0hpxh_session_lifecycle.db", 0).await;
+            let observer = Connection::open(&db).await.unwrap();
+            let c1 = Connection::open(&db).await.unwrap();
+            let c2 = Connection::open(&db).await.unwrap();
+
+            let assert_counts = |conn: &Connection, expected: usize, phase: &str| {
+                let locked = lock_unpoisoned(&conn.concurrent_registry).active_count();
+                let lockfree_u64 = conn.active_concurrent_txn_count();
+                let lockfree_usize = conn.concurrent_writer_count();
+                assert_eq!(locked, expected, "{phase}: registry.active_count()");
+                assert_eq!(
+                    lockfree_u64,
+                    u64::try_from(expected).unwrap(),
+                    "{phase}: active_concurrent_txn_count() must match registry"
+                );
+                assert_eq!(
+                    lockfree_usize, expected,
+                    "{phase}: concurrent_writer_count() must match registry"
+                );
+            };
+
+            assert_counts(&observer, 0, "initial");
+
+            c1.execute("BEGIN;").await.unwrap();
+            assert_counts(&observer, 1, "after c1 BEGIN");
+
+            c2.execute("BEGIN;").await.unwrap();
+            assert_counts(&observer, 2, "after c2 BEGIN");
+
+            c1.execute("UPDATE a SET v = v + 1 WHERE id = 1;")
+                .await
+                .unwrap();
+            c1.execute("COMMIT;").await.unwrap();
+            assert_counts(&observer, 1, "after c1 COMMIT");
+
+            c1.execute("BEGIN;").await.unwrap();
+            c1.execute("UPDATE a SET v = v + 10 WHERE id = 1;")
+                .await
+                .unwrap();
+            assert_counts(&observer, 2, "after c1 second BEGIN + UPDATE");
+
+            c1.execute("ROLLBACK;").await.unwrap();
+            assert_counts(&observer, 1, "after c1 ROLLBACK");
+
+            // Drop c2 without explicit ROLLBACK/COMMIT/close while holding its
+            // concurrent session: Drop::drop must abort & remove the session
+            // and decrement the lock-free counter back to 0.
+            drop(c2);
+            assert_counts(&observer, 0, "after dropping active c2");
+
+            c1.close().await.unwrap();
+            observer.close().await.unwrap();
+            i0tn6_assert_final_state(&db, 1, 0).await;
+        });
     }
 
     /// bd-i0tn6 S3: the registry guard no longer covers a concurrent commit's

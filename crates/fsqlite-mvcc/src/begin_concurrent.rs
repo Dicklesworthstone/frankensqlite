@@ -1301,6 +1301,27 @@ enum OwnerAllocationDomain {
 /// in iteration order, which the randomly seeded std hasher left arbitrary too.
 type RegistryKeyedMap<V> = HashMap<u64, V, foldhash::fast::FixedState>;
 
+/// bd-i0tn6: the registry's active-session count, readable without the
+/// registry mutex.
+///
+/// The registry stores `active.len()` here on every admission and removal,
+/// under its own lock, so a load returns the exact count as of the most
+/// recent completed admission or removal. That is what a locked
+/// [`ConcurrentRegistry::active_count`] read returns too, the moment its
+/// guard drops; callers that only need the count (the auto-checkpoint gate
+/// after every commit) read it here instead of queueing for the mutex every
+/// writer's BEGIN and commit go through.
+#[derive(Debug, Clone)]
+pub struct ActiveSessionCount(Arc<std::sync::atomic::AtomicUsize>);
+
+impl ActiveSessionCount {
+    /// Active concurrent sessions as of the latest admission or removal.
+    #[must_use]
+    pub fn get(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 /// Registry tracking all active concurrent writers for a database.
 ///
 /// Enforces the soft limit on concurrent writers and provides the shared
@@ -1309,6 +1330,8 @@ type RegistryKeyedMap<V> = HashMap<u64, V, foldhash::fast::FixedState>;
 pub struct ConcurrentRegistry {
     /// Active concurrent handles, keyed by an opaque session id.
     active: RegistryKeyedMap<SharedConcurrentHandle>,
+    /// `active.len()`, published on every change for lock-free readers.
+    active_session_count: ActiveSessionCount,
     /// Cached `snapshot.high` per registered session so GC-horizon queries do
     /// not need to lock and scan every handle.
     active_snapshot_highs: RegistryKeyedMap<CommitSeq>,
@@ -1355,6 +1378,9 @@ impl ConcurrentRegistry {
     ) -> Self {
         Self {
             active: RegistryKeyedMap::default(),
+            active_session_count: ActiveSessionCount(Arc::new(
+                std::sync::atomic::AtomicUsize::new(0),
+            )),
             active_snapshot_highs: RegistryKeyedMap::default(),
             gc_horizon_counts: BTreeMap::new(),
             committed_readers: CommittedHistory::new(),
@@ -1381,6 +1407,19 @@ impl ConcurrentRegistry {
         self.active.len()
     }
 
+    /// A lock-free reader of [`Self::active_count`] (bd-i0tn6), shared with
+    /// this registry: it follows every later admission and removal.
+    #[must_use]
+    pub fn active_session_count(&self) -> ActiveSessionCount {
+        self.active_session_count.clone()
+    }
+
+    fn publish_active_session_count(&self) {
+        self.active_session_count
+            .0
+            .store(self.active.len(), std::sync::atomic::Ordering::Release);
+    }
+
     /// Begin a new concurrent transaction under full SSI validation.
     ///
     /// Establishes a read snapshot and registers a new concurrent handle.
@@ -1405,6 +1444,19 @@ impl ConcurrentRegistry {
         snapshot: Snapshot,
         serializable: bool,
     ) -> Result<u64, MvccError> {
+        self.begin_concurrent_with_isolation_and_handle(snapshot, serializable)
+            .map(|(session_id, _)| session_id)
+    }
+
+    /// Begin a new concurrent transaction carrying the BEGIN-time isolation
+    /// policy and return both its `session_id` and shared handle under the
+    /// same registry guard (bd-i0tn6 / bd-0hpxh), so the caller can seed its
+    /// per-transaction handle cache without a second lookup or mutex lock.
+    pub fn begin_concurrent_with_isolation_and_handle(
+        &mut self,
+        snapshot: Snapshot,
+        serializable: bool,
+    ) -> Result<(u64, SharedConcurrentHandle), MvccError> {
         if self.active.len() >= MAX_CONCURRENT_WRITERS {
             return Err(MvccError::Busy);
         }
@@ -1418,14 +1470,14 @@ impl ConcurrentRegistry {
             .ok_or(MvccError::TxnIdExhausted)?;
         // Owner ids are never reused, so epoch wrap cannot repeat a token.
         let epoch = self.epoch_counter.wrapping_add(1);
-        let session_id = self.register_concurrent_token(
+        let registered = self.register_concurrent_token_with_handle(
             snapshot,
             serializable,
             TxnToken::new(txn_id, TxnEpoch::new(epoch)),
             OwnerAllocationDomain::Local,
         )?;
         self.epoch_counter = epoch;
-        Ok(session_id)
+        Ok(registered)
     }
 
     /// Register a transaction using an already allocated owner token.
@@ -1467,6 +1519,22 @@ impl ConcurrentRegistry {
         txn_token: TxnToken,
         allocation_domain: OwnerAllocationDomain,
     ) -> Result<u64, MvccError> {
+        self.register_concurrent_token_with_handle(
+            snapshot,
+            serializable,
+            txn_token,
+            allocation_domain,
+        )
+        .map(|(session_id, _)| session_id)
+    }
+
+    fn register_concurrent_token_with_handle(
+        &mut self,
+        snapshot: Snapshot,
+        serializable: bool,
+        txn_token: TxnToken,
+        allocation_domain: OwnerAllocationDomain,
+    ) -> Result<(u64, SharedConcurrentHandle), MvccError> {
         if self.active.len() >= MAX_CONCURRENT_WRITERS {
             return Err(MvccError::Busy);
         }
@@ -1500,10 +1568,12 @@ impl ConcurrentRegistry {
                 serializable,
             )))
         };
+        let returned_handle = Arc::clone(&handle);
         self.next_session_id = next_session_id;
         self.last_owner_id = owner_id;
         self.owner_allocation_domain = Some(allocation_domain);
         let newly_registered = self.active.insert(session_id, handle).is_none();
+        self.publish_active_session_count();
         self.active_snapshot_highs.insert(session_id, snapshot.high);
         self.increment_gc_horizon_count(snapshot.high);
         if newly_registered && !fsqlite_observability::metrics::metrics_disabled() {
@@ -1511,7 +1581,7 @@ impl ConcurrentRegistry {
                 .active_writers
                 .inc();
         }
-        Ok(session_id)
+        Ok((session_id, returned_handle))
     }
 
     /// Returns an iterator over all active handles (for SSI validation).
@@ -1572,6 +1642,7 @@ impl ConcurrentRegistry {
     /// Remove a session (after commit or abort).
     pub fn remove(&mut self, session_id: u64) -> Option<SharedConcurrentHandle> {
         let handle = self.active.remove(&session_id)?;
+        self.publish_active_session_count();
         if !fsqlite_observability::metrics::metrics_disabled() {
             fsqlite_observability::metrics::global()
                 .active_writers
@@ -7362,6 +7433,43 @@ mod tests {
         let removed = registry.remove(s1);
         assert!(removed.is_some());
         assert_eq!(registry.active_count(), 0);
+    }
+
+    /// bd-i0tn6: the lock-free active-session count follows every admission
+    /// and removal through a reader taken before the first one. A reader that
+    /// copied the count when it was created, or a mirror that only counts
+    /// admissions, fails the later assertions.
+    #[test]
+    fn test_active_session_count_tracks_admission_and_removal() {
+        let mut registry = ConcurrentRegistry::new();
+        let reader = registry.active_session_count();
+        assert_eq!(reader.get(), 0);
+
+        let s1 = registry
+            .begin_concurrent(test_snapshot(10))
+            .expect("session 1");
+        let s2 = registry
+            .begin_concurrent_with_isolation(test_snapshot(11), false)
+            .expect("session 2");
+        assert_eq!(reader.get(), 2);
+        assert_eq!(reader.get(), registry.active_count());
+
+        assert!(registry.remove_and_recycle(s1));
+        assert_eq!(reader.get(), 1);
+
+        // Removing an unknown or already-removed session changes nothing.
+        assert!(registry.remove(s1).is_none());
+        assert_eq!(reader.get(), 1);
+
+        // A recycled handle re-admitted through begin counts again.
+        let s3 = registry
+            .begin_concurrent(test_snapshot(12))
+            .expect("session 3");
+        assert_eq!(reader.get(), 2);
+        assert!(registry.remove(s2).is_some());
+        assert!(registry.remove(s3).is_some());
+        assert_eq!(reader.get(), 0);
+        assert_eq!(registry.active_session_count().get(), 0);
     }
 
     #[test]
