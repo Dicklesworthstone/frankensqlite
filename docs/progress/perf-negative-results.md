@@ -94,6 +94,107 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-04 - WIN (LANDED; text-statement Ir -23.37% on txn_point_select [2.94x -> 2.25x stock], -14.10% auto_point_select, -9.33% txn_insert, -8.55% txn_update, -6.05% txn_1000x10_rows; all 8 1M-row scorecard rows flat within +0.035% Ir [gb_a_sum_c +0.001%]; all 4 prepared-dml-probe rows flat [-0.256%..+0.082% Ir]; live SQLite 3.54.1; time/cycles cells VOID): cache validated statement identity per connection (bd-5h410, bd-5310l)
+
+- Target: text-SQL execution hot path (`txn_point_select`, `auto_point_select`, `txn_insert`,
+  `txn_update`, `txn_1000x10_rows`) plus full 8-row 1M-row scorecard (`gb_a_sum_c`,
+  `group_by_1000_groups`, `scan_filter_agg`, `rowid_lookups_200k`, `join_1M_to_pk_1000`,
+  `order_by_text_limit10`, `window_row_number`, `count_star`) and 4-row `prepared-dml-probe`
+  (`autocommit`, `txn`, `select-rowid`, `select-index`), salvaging `bd-5310l` Rank 9 of 74 from
+  `60386fa04` (`09_bd-5310l-stmt-cache/lever.patch`) where Nov 23 discarded it solely for a +4.7%
+  noisy cycles spike on `gb_a_sum_c` despite exact-Ir neutrality.
+- Files touched:
+  - `crates/fsqlite-core/src/connection.rs`:
+    - Monotonic `TxnRestorableCell::version()` incremented on every `borrow_mut()`, `replace()`,
+      and `restore_before_txn()`, aggregated across all 9 catalog cells in `catalog_version()`.
+    - Per-connection 64-entry LRU `validated_statement_cache` keyed by `(Arc<Statement> pointer,
+      ValidatedStatementGuard { catalog_version, function_registry_generation, fk_enforcement })`,
+      keeping weak-equivalent strong `Arc<Statement>` handle ownership (`entry.source`) so pointer
+      reuse cannot alias a freed tree.
+    - Scoped eligibility (`validated_statement_eligible`): top-level `SELECT`/`INSERT`/`UPDATE`/
+      `DELETE` at `statement_exec_depth == 0`, not inside scalar subquery row-value context, zero
+      `ATTACH`ed schemas, no custom vtab module registered (`install_module` split from
+      `register_module` so built-in `fsqlite_cache_pages` does not disable caching globally while
+      still witnessing callbacks via `live_vtab_callbacks`), no live or dropped vtab instances.
+    - `TopLevelStatementGuard` (`enter_top_level_statement`) wired into `query_multi`, `execute`,
+      and `query_literal_statement_parameterized`; `execute_statement_once_after_background_status`
+      skips AST rewrites and semantic validators on a verified guard hit and inserts only when all
+      rewrites left the `Arc<Statement>` pointer unchanged, `live_vtab_callbacks` did not move, and
+      `validated_statement_guard()` stayed unchanged.
+    - Pre-existing rollback correctness fix uncovered by the oracle: `SchemaSnapshot::catalog_version`
+      (on `Copied` savepoint/DDL snapshots only; zero overhead on `Unchanged` DML snapshots) and
+      `invalidate_compilation_state_after_schema_rollback` in `restore_snapshot_state` clear
+      `parse_cache`, `clear_compilation_reuse_caches()`, and `table_execution_metadata_cache` and
+      advance `schema_generation` and `local_ddl_epoch` monotonically whenever a savepoint or
+      transaction rollback reverts main or `TEMP` DDL (previously restoring `schema_cookie` caused
+      `reload_memdb_from_txn_with_mode` to take its `PERF-B2` cookie-match fast path and reuse a
+      stale `compiled_cache` program referencing a dropped `TEMP` root page).
+    - Unit keeper `test_catalog_version_moves_on_every_change_and_rollback_but_not_on_reads_or_dml`.
+  - `crates/fsqlite-core/tests/bd_5310l_validated_statement_cache_oracle.rs`: live bundled
+    `rusqlite` SQLite 3.54.1 + uncached-reference dual oracle covering every guard input (`catalog`
+    incl. partial index redefinition, `SAVEPOINT`/`ROLLBACK TO` DDL & `TEMP` shadowing, views,
+    literal parameterization; `PRAGMA foreign_keys`; non-guard pragmas; `ATTACH`/`DETACH`; FTS5
+    virtual tables; UDF scalar-to-aggregate replacement; ICU collations; `fsqlite_cache_pages()`)
+    plus single-input miss isolation test `each_guard_input_alone_turns_the_next_run_into_a_miss`.
+- Build provenance (`release-perf`, `lto=false codegen-units=16 strip=none`; live `/tmp/stock354/sqlite3`
+  SQLite 3.54.1 sha256 `e82be4ba9f1c98b4`; local host Threadripper PRO 5975WX 64 threads; time and
+  cycles cells tagged VOID while judge A/A fails; verdict on exact `perf stat -e instructions:u`
+  and `callgrind`; artifact `scratch/bd_5h410_ab.json` from `scratch/bench_bd_5h410.py`):
+  - `cli_P` (`59706b973`, `vmi1152480` `j-30097323753227453`): sha256 `3243613925f55f715158cd0764430510f263d7cc69c05a3c46e090281a8e7324`
+  - `cli_L` (`59706b973` + lever, `vmi1152480` `j-30097323753227470`): sha256 `96011735cdf170d8b1a182ad393777267f7f35de59e67f4c92b0736cd328acf6`
+  - `probe_P` (`hz3` `j-30097323753227465`): sha256 `e49259487f4e9caebace04a1bbcda9a4def9589ca598ebd97d123449c8bb01d3`
+  - `probe_L` (`hz4`): sha256 `d69269256937b2407ac841a2393e89dd737c9fe769e189225e462be2597424c7`
+  - Note: the `restore_snapshot_state` rollback fix added after benchmarking runs exclusively on
+    savepoint/transaction rollback (`SnapshotSchemaState::InCells`/`Copied`) and adds 0 instructions
+    to every non-rollback workload row below.
+- Result (100% PRAGMA & stdout answer parity vs live stock SQLite 3.54.1 across all 17 rows):
+  - Text-statement rows (`N=2000` minus `N=1000` per exec; `txn_1000x10_rows` total):
+    - `txn_point_select`: `51,897.9 -> 39,769.0 Ir/exec` (**`-23.37% Ir`**, `2.94x -> 2.25x` stock; VOID cyc `-30.54%`)
+    - `auto_point_select`: `86,058.6 -> 73,926.4 Ir/exec` (**`-14.10% Ir`**, `4.40x -> 3.78x` stock; VOID cyc `-27.25%`)
+    - `txn_insert`: `41,515.3 -> 37,643.7 Ir/exec` (**`-9.33% Ir`**, `2.50x -> 2.27x` stock; VOID cyc `-23.23%`)
+    - `txn_update`: `52,789.6 -> 48,273.7 Ir/exec` (**`-8.55% Ir`**, `3.10x -> 2.83x` stock; VOID cyc `-15.28%`)
+    - `txn_1000x10_rows`: `621.58M -> 583.96M Ir` (**`-6.05% Ir`**, `3.41x -> 3.20x` stock; VOID cyc `-5.32%`)
+  - 1M-row Scorecard rows (all 8 flat within `+0.035% Ir`, zero >3.5% VOID-cycle shifts):
+    - `gb_a_sum_c`: `1,605.37M -> 1,605.39M Ir` (`+0.001% Ir`, `0.516x` stock; VOID cyc `+1.29%`)
+    - `group_by_1000_groups`: `-0.003% Ir` (`0.434x` stock; VOID cyc `-0.93%`)
+    - `scan_filter_agg`: `+0.000% Ir` (`1.093x` stock; VOID cyc `-0.75%`)
+    - `rowid_lookups_200k`: `-0.625% Ir` (`4.783x -> 4.753x` stock; VOID cyc `-1.37%`)
+    - `join_1M_to_pk_1000`: `+0.013% Ir` (`2.354x` stock; VOID cyc `+3.17%`)
+    - `order_by_text_limit10`: `+0.001% Ir` (`1.976x` stock; VOID cyc `+1.39%`)
+    - `window_row_number`: `-0.004% Ir` (`0.480x` stock; VOID cyc `+1.05%`)
+    - `count_star`: `+0.035% Ir` (`1.441x -> 1.442x` stock; VOID cyc `+1.29%`)
+  - Prepared-statement probe (`prepared-dml-probe`, kill line `<= +0.1% Ir`):
+    - `autocommit`: `-0.256% Ir`; `txn`: `+0.082% Ir`; `select-rowid`: `+0.006% Ir`;
+    - `select-index`: 7-rep interleaved `perf stat` `69,284.93 -> 69,273.45` (`-0.017% Ir`) and
+      exact `callgrind` `173,199.0 -> 173,139.6 Ir/exec` (`-0.034%`, 0.0 diff across all `fsqlite`
+      functions).
+- Prediction & kill lines (posted on `bd-5h410` before building Arm L): every target met (`txn_point_select`
+  `-23.37%` vs `<= -20%`, `auto_point_select` `-14.10%` vs `<= -10%`, `txn_insert` `-9.33%` vs `<= -7%`,
+  `txn_update` `-8.55%` vs `<= -6%`, `txn_1000x10_rows` `-6.05%` vs `<= -4%`, all 8 scorecard rows
+  within `+0.035% Ir` vs `+0.1%`, all 4 prepared rows within `+0.082% Ir` vs `+0.1%`).
+- Keepers, 6-mutant proof, and gates:
+  - Keepers GREEN: `bd_5310l_validated_statement_cache_oracle` 2/2 (`hz3` `j-30097323753227482`,
+    `hz4` `j-30097323753227497` 0.79s); `test_catalog_version_moves_on_every_change_and_rollback_but_not_on_reads_or_dml`
+    (in `hz3` `j-30097323753227492`).
+  - 6/6 planted mutants RED on a single build (`vmi1149989`; `none` 2/2 PASS `j-30097323753227515`):
+    `m1` `catalog_version=0` (`j-30097323753227518`), `m2` `function_registry_generation=0`
+    (`j-30097323753227519`), `m3` `fk_enforcement=false` (`j-30097323753227520`, caught live
+    stock divergence on `DELETE FROM p INDEXED BY p_part`), `m4` bypass ATTACH guard
+    (`j-30097323753227521`), `m5` bypass vtab guard (`j-30097323753227522`), `m6` bypass
+    `live_vtab_callbacks` witness (`j-30097323753227523`).
+  - Gates: `clippy --no-deps -p fsqlite-core --lib --test bd_5310l_validated_statement_cache_oracle -p fsqlite --all-targets -- -D warnings -A clippy::too_long_first_doc_paragraph`
+    0 warnings (`vmi1152480` `j-30097323753227495`; `-A` solely for pre-existing `394d901ae` doc
+    comment in untouched `compat_persist.rs:1236`); G1 integration targets (`bd_4ixqn`, `bd_5310l_literal_parameterization`,
+    `bd_732ft`, `statement_cache_invalidation`) 16/16 (`hz3` `j-30097323753227484`); full `fsqlite-core --lib`
+    4,256/4,258 (`hz3` `j-30097323753227492`; only 2 unrelated failures: pre-existing parallel global
+    `io_uring` counter race `574 vs 573`, and `test_vacuum_into_without_rowid_unresolvable_pk_collation_is_refused`
+    predating `394d901ae`); G2 `fsqlite --lib` 770/770 (`hz3` `j-30097323753227536`); G3 6 `fsqlite-e2e`
+    cache/concurrency targets 57/57 (`hz3` `j-30097323753227525`); `rustfmt --edition 2024 --check`
+    clean; `ubs --no-cargo --only=rust` 0 Critical; `concurrent_mode_default: RefCell::new(true)` intact.
+- Retry condition: none for validated-statement caching on single-DB connections without custom/live
+  virtual tables. Extending coverage to `ATTACH`ed connections requires folding attached catalog
+  versions into `ValidatedStatementGuard` with an oracle covering cross-DB DDL and `DETACH`.
+
 ## 2026-12-03 - WIN (LANDED; first-statement insert_us -88.2% at 32w [244.6 -> 28.9 us] and -96.2% at 64w [742.7 -> 28.1 us], writer_blocked_us -12.9%/-13.2%, registry hold flat/improved [14.3 -> 14.4 us at 32w, 18.4 -> 18.0 us at 64w], shared 4-64w flat-to-improved [-1.06%..-0.07% Ir], 1w exact callgrind +0.105% / perf stat -0.00%; stock SQLite 3.54.1 live; time/wps cells VOID): cut two registry-mutex acquisitions per concurrent transaction (bd-0hpxh, bd-i0tn6 lever 1)
 
 - Target: `mt-mvcc-bench --one-row-per-transaction --synchronous=normal` at 1, 4, 8, 16, 32, and 64

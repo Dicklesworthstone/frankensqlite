@@ -14661,7 +14661,9 @@ fn select_indexed_numeric_probe_spec_for_column(
 /// transaction). Instead BEGIN arms each cell, and the first mutable access
 /// while armed keeps a copy of the value as it was. ROLLBACK writes the kept
 /// copies back; the end of the transaction drops them. Every mutation goes
-/// through [`Self::borrow_mut`] or [`Self::replace`], so none escapes the copy.
+/// through [`Self::borrow_mut`], [`Self::replace`] or
+/// [`Self::restore_before_txn`], so none escapes the copy, and each of them
+/// advances [`Self::version`].
 #[derive(Debug)]
 struct TxnRestorableCell<T: Clone> {
     value: RefCell<T>,
@@ -14669,6 +14671,12 @@ struct TxnRestorableCell<T: Clone> {
     armed: Cell<bool>,
     /// The value as BEGIN saw it, kept at the first change after BEGIN.
     before_txn: RefCell<Option<T>>,
+    /// Advanced by every mutable access and by every restore; never goes
+    /// back. Equal versions mean nothing could have changed the value, which
+    /// the schema cookie cannot promise: a rollback of DDL puts the old cookie
+    /// back, and the next DDL can reuse a cookie over different content
+    /// (bd-5310l / bd-5h410, the validated-statement cache).
+    version: Cell<u64>,
 }
 
 impl<T: Clone> TxnRestorableCell<T> {
@@ -14677,6 +14685,7 @@ impl<T: Clone> TxnRestorableCell<T> {
             value: RefCell::new(value),
             armed: Cell::new(false),
             before_txn: RefCell::new(None),
+            version: Cell::new(0),
         }
     }
 
@@ -14690,12 +14699,23 @@ impl<T: Clone> TxnRestorableCell<T> {
 
     fn borrow_mut(&self) -> std::cell::RefMut<'_, T> {
         self.keep_value_before_first_change();
+        self.note_change();
         self.value.borrow_mut()
     }
 
     fn replace(&self, value: T) -> T {
         self.keep_value_before_first_change();
+        self.note_change();
         self.value.replace(value)
+    }
+
+    /// How many times the value may have changed (see `version`).
+    fn version(&self) -> u64 {
+        self.version.get()
+    }
+
+    fn note_change(&self) {
+        self.version.set(self.version.get().wrapping_add(1));
     }
 
     fn keep_value_before_first_change(&self) {
@@ -14721,6 +14741,7 @@ impl<T: Clone> TxnRestorableCell<T> {
         let Some(before) = before.as_ref() else {
             return false;
         };
+        self.note_change();
         self.value.borrow_mut().clone_from(before);
         true
     }
@@ -14790,6 +14811,7 @@ struct SchemaSnapshot {
     autoincrement_tables: HashSet<String>,
     original_ddl_sql: HashMap<String, String>,
     next_master_rowid: i64,
+    catalog_version: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -15426,6 +15448,45 @@ const _: () = assert!(std::mem::size_of::<CompiledCacheEntry>() == 40);
 
 /// How many statement trees of each kind [`RenderedStatements`] keeps.
 const RENDERED_STATEMENTS_PER_KIND: usize = 4;
+
+/// bd-5310l / bd-5h410: everything a top-level statement's pre-dispatch work
+/// reads that can change while its parsed tree stays the same (see
+/// [`Connection::validated_statement_guard`] for why these and no others).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ValidatedStatementGuard {
+    catalog_version: u64,
+    function_registry_generation: u64,
+    fk_enforcement: bool,
+}
+
+/// bd-5310l / bd-5h410: a top-level statement whose pre-dispatch rewrites all
+/// returned it unchanged and whose relation and semantic validation passed
+/// under `guard`. The entry holds the parse cache's `Arc`, so the address it
+/// is keyed by cannot be reused for another tree while the entry lives.
+struct ValidatedStatementEntry {
+    statement: Arc<Statement>,
+    guard: ValidatedStatementGuard,
+}
+
+/// Puts back the previous top-level statement (normally none) when a text
+/// entry point's statement finishes or its future is dropped (bd-5310l).
+struct TopLevelStatementGuard<'a> {
+    slot: &'a RefCell<Option<Arc<Statement>>>,
+    previous: Option<Arc<Statement>>,
+}
+
+impl Drop for TopLevelStatementGuard<'_> {
+    fn drop(&mut self) {
+        *self.slot.borrow_mut() = self.previous.take();
+    }
+}
+
+fn validated_statement_cache_capacity() -> NonZeroUsize {
+    match NonZeroUsize::new(64) {
+        Some(capacity) => capacity,
+        None => NonZeroUsize::MIN,
+    }
+}
 
 /// One statement tree and the canonical text it renders to.
 struct RenderedStatement<T> {
@@ -17603,6 +17664,9 @@ pub struct Connection {
     /// Registered virtual-table module factories, keyed by module name
     /// (uppercased).  Used by `CREATE VIRTUAL TABLE ... USING module(args)`.
     vtab_modules: RefCell<HashMap<String, Arc<dyn VtabModuleFactory>>>,
+    /// bd-5310l: set once `register_module` has run on this connection, whose
+    /// modules then are no longer only the built-in ones.
+    custom_vtab_module_registered: Cell<bool>,
     /// Instantiated virtual-table instances, keyed by table name (uppercased).
     /// Each entry is created by `execute_create_virtual_table` and registered
     /// with the VDBE engine before program execution.
@@ -17644,6 +17708,10 @@ pub struct Connection {
     /// transaction mutation during this phase instead of observing partially
     /// published lifecycle state or panicking on a nested `RefCell` borrow.
     live_vtab_callback_depth: Cell<u32>,
+    /// bd-5310l: how many virtual-table callbacks this connection has entered
+    /// (never goes back). A statement whose validation entered one, the
+    /// engine's own modules' included, is not recorded as validated.
+    live_vtab_callbacks: Cell<u64>,
     // ── Parse cache (br-legjy.7.3) ──────────────────────────────────────────
     /// LRU-bounded cache of parsed SQL ASTs keyed by SQL text hash.
     /// Avoids re-parsing the same SQL string on repeated query/execute calls.
@@ -17657,6 +17725,16 @@ pub struct Connection {
     /// repeated `execute()`/`execute_with_params()` calls skip compilation.
     /// Invalidated alongside parse_cache when schema_cookie changes.
     compiled_cache: RefCell<LruCache<u64, Arc<CompiledCacheEntry>>>,
+    /// bd-5310l / bd-5h410: top-level statements known to pass pre-dispatch
+    /// validation unchanged, keyed by the address of their parse-cache `Arc`;
+    /// each entry holds that `Arc` and the guard it passed under.
+    validated_statements: RefCell<LruCache<usize, ValidatedStatementEntry>>,
+    /// bd-5310l: the parse-cache `Arc` of the statement a text entry point is
+    /// running (set by `enter_top_level_statement` for exactly that call).
+    top_level_statement: RefCell<Option<Arc<Statement>>>,
+    /// bd-5310l: validated-statement cache lookups that hit / missed.
+    validated_statement_hits: Cell<u64>,
+    validated_statement_misses: Cell<u64>,
     /// bd-w4pr1.7 / bd-4ixqn: advanced by every explicit write COMMIT; expires
     /// the compiled programs whose plan read row statistics
     /// (`CompiledCacheEntry::plan_statistics_epoch`).
@@ -19638,6 +19716,7 @@ impl Connection {
             commit_execution_capture: RefCell::new(CommitExecutionCapture::default()),
             commit_capture_enabled: Cell::new(true),
             vtab_modules: RefCell::new(default_vtab_module_registry()),
+            custom_vtab_module_registered: Cell::new(false),
             vtab_instances: RefCell::new(HashMap::new()),
             dropped_vtab_instances: RefCell::new(HashMap::new()),
             live_vtab_transactions: RefCell::new(HashMap::new()),
@@ -19649,9 +19728,14 @@ impl Connection {
             #[cfg(test)]
             fail_live_vtab_drop_after_stage_once: Cell::new(false),
             live_vtab_callback_depth: Cell::new(0),
+            live_vtab_callbacks: Cell::new(0),
             parse_cache: RefCell::new(LruCache::new(default_statement_cache_capacity())),
             parse_cache_cookie: RefCell::new(0),
             compiled_cache: RefCell::new(LruCache::new(default_statement_cache_capacity())),
+            validated_statements: RefCell::new(LruCache::new(validated_statement_cache_capacity())),
+            top_level_statement: RefCell::new(None),
+            validated_statement_hits: Cell::new(0),
+            validated_statement_misses: Cell::new(0),
             compiled_cache_write_commit_epoch: Cell::new(std::num::NonZeroU32::MIN),
             compile_read_plan_statistics: Cell::new(false),
             rendered_statements: RefCell::new(RenderedStatements::default()),
@@ -20395,6 +20479,7 @@ impl Connection {
             commit_capture_enabled: Cell::new(true),
             // Virtual table module registry (bd-196x4)
             vtab_modules: RefCell::new(default_vtab_module_registry()),
+            custom_vtab_module_registered: Cell::new(false),
             vtab_instances: RefCell::new(HashMap::new()),
             dropped_vtab_instances: RefCell::new(HashMap::new()),
             live_vtab_transactions: RefCell::new(HashMap::new()),
@@ -20406,11 +20491,16 @@ impl Connection {
             #[cfg(test)]
             fail_live_vtab_drop_after_stage_once: Cell::new(false),
             live_vtab_callback_depth: Cell::new(0),
+            live_vtab_callbacks: Cell::new(0),
             // Parse cache (br-legjy.7.3)
             parse_cache: RefCell::new(LruCache::new(default_statement_cache_capacity())),
             parse_cache_cookie: RefCell::new(0),
             // Compiled bytecode cache (bd-1dp9.6.7.2.2)
             compiled_cache: RefCell::new(LruCache::new(default_statement_cache_capacity())),
+            validated_statements: RefCell::new(LruCache::new(validated_statement_cache_capacity())),
+            top_level_statement: RefCell::new(None),
+            validated_statement_hits: Cell::new(0),
+            validated_statement_misses: Cell::new(0),
             compiled_cache_write_commit_epoch: Cell::new(std::num::NonZeroU32::MIN),
             compile_read_plan_statistics: Cell::new(false),
             rendered_statements: RefCell::new(RenderedStatements::default()),
@@ -26483,6 +26573,8 @@ impl Connection {
             )));
         }
         self.live_vtab_callback_depth.set(1);
+        self.live_vtab_callbacks
+            .set(self.live_vtab_callbacks.get().wrapping_add(1));
         Ok(LiveVtabCallbackGuard {
             depth: &self.live_vtab_callback_depth,
         })
@@ -35002,6 +35094,15 @@ impl Connection {
     /// prepared statements are invalidated so cached table-function metadata
     /// cannot outlive a module replacement.
     pub fn register_module(&self, name: &str, factory: Box<dyn VtabModuleFactory>) {
+        // bd-5310l: an application module can run its own code while a
+        // statement is validated, so validated statements are no longer cached.
+        self.custom_vtab_module_registered.set(true);
+        self.install_module(name, factory);
+    }
+
+    /// Publish `factory` under `name`: `register_module` for the application,
+    /// and directly for the engine's own modules, whose code is the engine's.
+    fn install_module(&self, name: &str, factory: Box<dyn VtabModuleFactory>) {
         let displaced_factory = {
             let mut modules = self.vtab_modules.borrow_mut();
             modules.insert(name.to_ascii_uppercase(), Arc::from(factory))
@@ -35052,7 +35153,7 @@ impl Connection {
         let factory = CachePagesVtabFactory {
             pager: self.pager.clone(),
         };
-        self.register_module("FSQLITE_CACHE_PAGES", Box::new(factory));
+        self.install_module("FSQLITE_CACHE_PAGES", Box::new(factory));
     }
 
     /// Register a custom geometry callback on a live SQL-created R-tree table.
@@ -36256,10 +36357,13 @@ impl Connection {
             let _parse_guard = parse_span.as_ref().map(tracing::Span::enter);
             self.cached_parse_multi(sql)?
         };
+        // A lone statement's tree is the parse cache's own; a batch is parsed
+        // afresh on every call.
+        let from_parse_cache = statements.len() == 1;
         let mut rows = Vec::new();
         for (statement, source) in statements_with_verbatim_sources(sql, statements) {
             rows = self
-                .execute_top_level_statement(statement.as_ref(), source)
+                .execute_top_level_statement(&statement, source, from_parse_cache)
                 .await?;
             self.note_connection_statement_execution_count(1);
         }
@@ -36272,12 +36376,20 @@ impl Connection {
     /// after, so text of a statement that failed before consuming it can never
     /// be stored for a later one. Other statements leave the slots alone, so
     /// the reads a DDL handler runs internally cannot clear its text.
+    ///
+    /// `from_parse_cache`: `statement` is the parse cache's tree for the text,
+    /// which the validated-statement cache may then key by (bd-5310l).
     async fn execute_top_level_statement(
         &self,
-        statement: &Statement,
+        statement: &Arc<Statement>,
         source: Option<&str>,
+        from_parse_cache: bool,
     ) -> Result<Vec<Row>> {
+        let statement_arc = statement;
+        let statement: &Statement = statement.as_ref();
         if !statement_keeps_verbatim_source(statement) {
+            let _top_level =
+                from_parse_cache.then(|| self.enter_top_level_statement(statement_arc));
             return self
                 .execute_statement_after_background_status(statement, None)
                 .await;
@@ -36327,13 +36439,15 @@ impl Connection {
         let [statement] = statements.as_slice() else {
             return Ok(None);
         };
-        match self
+        let top_level = self.enter_top_level_statement(statement);
+        let outcome = self
             .execute_statement_after_background_status(
                 statement.as_ref(),
                 Some(&parameterized.params),
             )
-            .await
-        {
+            .await;
+        drop(top_level);
+        match outcome {
             Ok(rows) => {
                 self.note_connection_statement_execution_count(1);
                 Ok(Some(rows))
@@ -36883,13 +36997,14 @@ impl Connection {
         // handlers normalize the consumed copy immediately before persisting it
         // to sqlite_master, which still must begin at the first CREATE token.
         let mut last_count = 0;
+        let from_parse_cache = statements.len() == 1;
         for (statement, source) in statements_with_verbatim_sources(sql, statements) {
             let is_dml = matches!(
                 statement.as_ref(),
                 Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_)
             );
             let rows = self
-                .execute_top_level_statement(statement.as_ref(), source)
+                .execute_top_level_statement(&statement, source, from_parse_cache)
                 .await?;
             self.note_connection_statement_execution_count(1);
             last_count = if is_dml {
@@ -45740,6 +45855,171 @@ impl Connection {
             .is_some_and(|entry| entry.sql == sql)
     }
 
+    // ── Validated-statement cache (bd-5310l / bd-5h410) ────────────────────
+    //
+    // Parse and compile are already served by the text-keyed parse and
+    // compiled-program caches; what a repeated statement still paid was its
+    // pre-dispatch work in `execute_statement_once_after_background_status`:
+    // rewrites (bare pragma table functions, placeholder numbering,
+    // `schema.table.column` binding, the VALUES freeze) and the relation and
+    // semantic validation. For a statement whose rewrites all returned it
+    // unchanged and whose validation passed, the cache records the guard below;
+    // a later run of the same parsed tree under an equal guard passes the same
+    // `&Statement` on without redoing that work.
+
+    /// Mark `statement` (the parse cache's `Arc` for the text being run) as
+    /// the statement of a text entry point, for exactly this call.
+    fn enter_top_level_statement(&self, statement: &Arc<Statement>) -> TopLevelStatementGuard<'_> {
+        TopLevelStatementGuard {
+            slot: &self.top_level_statement,
+            previous: self.top_level_statement.replace(Some(Arc::clone(statement))),
+        }
+    }
+
+    /// The validated-statement cache serves only a SELECT, INSERT, UPDATE or
+    /// DELETE that a text entry point runs from the parse cache, at statement
+    /// depth 0, outside a scalar-subquery row-value context, on a connection
+    /// with no attached database and no virtual-table state of its own.
+    ///
+    /// The last two keep every input the pre-dispatch work reads inside this
+    /// connection's guard: an attached database's catalog belongs to another
+    /// `Connection`, and a virtual-table module registered by the application
+    /// or a live instance can run user callbacks during validation
+    /// (`table_function_result_column_names` -> `xColumnInfo`) and answers
+    /// `has_live_vtab_instance` from state no guard counts. Beyond these, a
+    /// statement whose validation entered any virtual-table callback (a table
+    /// function of a built-in or engine module, such as `fsqlite_cache_pages()`)
+    /// is not recorded, so no hit ever skips a callback.
+    fn validated_statement_eligible(&self, statement: &Statement) -> bool {
+        matches!(
+            statement,
+            Statement::Select(_)
+                | Statement::Insert(_)
+                | Statement::Update(_)
+                | Statement::Delete(_)
+        ) && self
+            .top_level_statement
+            .borrow()
+            .as_ref()
+            .is_some_and(|source| std::ptr::eq(Arc::as_ptr(source), statement))
+            && self.statement_exec_depth.get() == 0
+            && !self.scalar_subquery_row_value_context.get()
+            && self
+                .attached_schemas
+                .try_borrow()
+                .is_ok_and(|registry| registry.count() == 0)
+            && !self.custom_vtab_module_registered.get()
+            && self
+                .vtab_instances
+                .try_borrow()
+                .is_ok_and(|instances| instances.is_empty())
+            && self
+                .dropped_vtab_instances
+                .try_borrow()
+                .is_ok_and(|instances| instances.is_empty())
+    }
+
+    /// The state the pre-dispatch work reads that can change while the parsed
+    /// tree does not. Found by a transitive scan of every `Connection` field
+    /// the rewrites and validators can reach (bd-5310l, 2026-11-23: 47 fields)
+    /// and a reading of each:
+    /// - the catalog (tables, indexes, views, triggers, TEMP objects, stored
+    ///   DDL), through the versions of its `TxnRestorableCell`s, which only go
+    ///   up; the schema cookie is not enough, as a rollback of DDL restores an
+    ///   old cookie that later DDL can reuse over different content;
+    /// - the function registry (scalar, aggregate and window functions,
+    ///   collations registered by the application, LIKE / GLOB overrides),
+    ///   whose generation every registration advances;
+    /// - `PRAGMA foreign_keys` as `fk_enforcement_enabled` sees it, the only
+    ///   pragma a validator reads (the DELETE truncate check).
+    ///
+    /// The rest is fixed by `validated_statement_eligible` (statement depth,
+    /// attached databases, virtual tables) or cannot turn a pass into a
+    /// failure: collations loaded by SQL (`icu_load_collation`) only add
+    /// names, and validation only asks whether a name exists.
+    fn validated_statement_guard(&self) -> ValidatedStatementGuard {
+        ValidatedStatementGuard {
+            catalog_version: self.catalog_version(),
+            function_registry_generation: self.function_registry_generation.get(),
+            fk_enforcement: self.fk_enforcement_enabled(),
+        }
+    }
+
+    /// The sum of the catalog cells' versions. Each only goes up, so an equal
+    /// sum means none of them changed.
+    fn catalog_version(&self) -> u64 {
+        [
+            self.schema.version(),
+            self.temp_table_names.version(),
+            self.temp_table_sql.version(),
+            self.shadowed_main_tables.version(),
+            self.views.version(),
+            self.triggers.version(),
+            self.rowid_alias_columns.version(),
+            self.original_ddl_sql.version(),
+            self.autoincrement_tables.version(),
+        ]
+        .into_iter()
+        .fold(0_u64, u64::wrapping_add)
+    }
+
+    /// Whether the cache holds `statement` under `guard`. An entry held under
+    /// another guard is dropped: the guard is the only thing that keeps an
+    /// entry from being used, and nothing else clears the cache, so a schema
+    /// or registry change cannot hide a missing guard input. The entry's own
+    /// `Arc` must be `statement`: its address is only a key while the entry
+    /// keeps that allocation alive.
+    fn lookup_validated_statement(
+        &self,
+        statement: &Statement,
+        guard: ValidatedStatementGuard,
+    ) -> bool {
+        let key = std::ptr::from_ref(statement).addr();
+        let mut cache = self.validated_statements.borrow_mut();
+        let Some(entry) = cache.get(&key) else {
+            return false;
+        };
+        if std::ptr::eq(Arc::as_ptr(&entry.statement), statement) && entry.guard == guard {
+            return true;
+        }
+        cache.pop(&key);
+        false
+    }
+
+    fn forget_validated_statement(&self, statement: &Statement) {
+        self.validated_statements
+            .borrow_mut()
+            .pop(&std::ptr::from_ref(statement).addr());
+    }
+
+    fn insert_validated_statement(&self, statement: &Statement, guard: ValidatedStatementGuard) {
+        let Some(source) = self.top_level_statement.borrow().as_ref().map(Arc::clone) else {
+            return;
+        };
+        if !std::ptr::eq(Arc::as_ptr(&source), statement) {
+            return;
+        }
+        let key = std::ptr::from_ref(statement).addr();
+        self.validated_statements.borrow_mut().put(
+            key,
+            ValidatedStatementEntry {
+                statement: source,
+                guard,
+            },
+        );
+    }
+
+    /// Hits and misses of the validated-statement cache on this connection
+    /// (bd-5310l keepers).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn validated_statement_cache_counts(&self) -> (u64, u64) {
+        (
+            self.validated_statement_hits.get(),
+            self.validated_statement_misses.get(),
+        )
+    }
+
     fn insert_parse_cache(
         &self,
         key: u64,
@@ -47676,48 +47956,89 @@ impl Connection {
         if let Some(error) = take_pre_flush_dispatch_error_once() {
             return Err(error);
         }
-        // bd-xl98m (GH #207/#213): route the parenless eponymous no-arg pragma
-        // TVF form (`SELECT * FROM pragma_compile_options`) into the equivalent
-        // call form BEFORE relation validation, so the whole downstream
-        // pipeline (relation/semantics validation and dispatch) serves it
-        // through the already-working table-function path instead of raising
-        // NoSuchTable. Non-pragma statements are returned borrowed unchanged,
-        // so this only pays a cheap FROM-source scan on the common path.
-        let rewritten_statement = self.rewrite_statement_bare_pragma_table_functions(statement);
-        let statement: &Statement = rewritten_statement.as_ref();
-        // bd-l6-view-insert-subquery-numbering-2qtn7: globally number a DML
-        // statement's `?` placeholders (recursing into subqueries) BEFORE the
-        // pre-dispatch non-correlated-subquery fold runs. Otherwise a `(SELECT ?)`
-        // in a VALUES row / SET value / WHERE is folded to a literal by
-        // re-numbering its `?` from 1 (binding param#1), and the enclosing
-        // counter never counts the subquery's slot — diverging from stock's
-        // global `?` numbering (this silently mis-bound UPDATE ... WHERE to
-        // param#1, updating zero rows, and gave DELETE ... RETURNING the wrong
-        // param). The per-DML dispatch arms also canonicalize, but that runs
-        // AFTER the fold; doing it here — idempotent for already-`Numbered`
-        // placeholders — is what makes it precede the fold. A plain
-        // statement has nothing to number and is used as it is.
+        // bd-5310l / bd-5h410: a top-level statement the validated-statement
+        // cache holds under the current guard had every rewrite below return it
+        // unchanged and passed validation; those are functions of the tree and
+        // of the guarded state, so it skips them and runs as itself. The guard
+        // is read before the schema refresh, as the rewrites would read it, and
+        // again after, as binding and validation would.
+        let source = statement;
+        let guard_at_entry = self
+            .validated_statement_eligible(source)
+            .then(|| self.validated_statement_guard());
+        let vtab_callbacks_at_entry = self.live_vtab_callbacks.get();
+        let cached =
+            guard_at_entry.filter(|guard| self.lookup_validated_statement(source, *guard));
+        let rewritten_statement;
         let dml_canonical_statement;
-        let statement: &Statement = match statement {
-            Statement::Insert(insert) if !insert_is_plain(insert) => {
-                dml_canonical_statement =
-                    Statement::Insert(canonicalize_insert_placeholders(insert)?);
-                &dml_canonical_statement
+        let statement: &Statement = if cached.is_some() {
+            source
+        } else {
+            // bd-xl98m (GH #207/#213): route the parenless eponymous no-arg
+            // pragma TVF form (`SELECT * FROM pragma_compile_options`) into the
+            // equivalent call form BEFORE relation validation, so the whole
+            // downstream pipeline (relation/semantics validation and dispatch)
+            // serves it through the already-working table-function path
+            // instead of raising NoSuchTable. Non-pragma statements are
+            // returned borrowed unchanged, so this only pays a cheap
+            // FROM-source scan on the common path.
+            rewritten_statement = self.rewrite_statement_bare_pragma_table_functions(statement);
+            let statement: &Statement = rewritten_statement.as_ref();
+            // bd-l6-view-insert-subquery-numbering-2qtn7: globally number a DML
+            // statement's `?` placeholders (recursing into subqueries) BEFORE
+            // the pre-dispatch non-correlated-subquery fold runs. Otherwise a
+            // `(SELECT ?)` in a VALUES row / SET value / WHERE is folded to a
+            // literal by re-numbering its `?` from 1 (binding param#1), and the
+            // enclosing counter never counts the subquery's slot — diverging
+            // from stock's global `?` numbering (this silently mis-bound
+            // UPDATE ... WHERE to param#1, updating zero rows, and gave DELETE
+            // ... RETURNING the wrong param). The per-DML dispatch arms also
+            // canonicalize, but that runs AFTER the fold; doing it here —
+            // idempotent for already-`Numbered` placeholders — is what makes it
+            // precede the fold. A plain statement has nothing to number and is
+            // used as it is.
+            match statement {
+                Statement::Insert(insert) if !insert_is_plain(insert) => {
+                    dml_canonical_statement =
+                        Statement::Insert(canonicalize_insert_placeholders(insert)?);
+                    &dml_canonical_statement
+                }
+                Statement::Update(update) if !update_is_plain(update) => {
+                    dml_canonical_statement =
+                        Statement::Update(canonicalize_update_placeholders(update)?);
+                    &dml_canonical_statement
+                }
+                Statement::Delete(delete) if !delete_is_plain(delete) => {
+                    dml_canonical_statement =
+                        Statement::Delete(canonicalize_delete_placeholders(delete)?);
+                    &dml_canonical_statement
+                }
+                _ => statement,
             }
-            Statement::Update(update) if !update_is_plain(update) => {
-                dml_canonical_statement =
-                    Statement::Update(canonicalize_update_placeholders(update)?);
-                &dml_canonical_statement
-            }
-            Statement::Delete(delete) if !delete_is_plain(delete) => {
-                dml_canonical_statement =
-                    Statement::Delete(canonicalize_delete_placeholders(delete)?);
-                &dml_canonical_statement
-            }
-            _ => statement,
         };
         self.refresh_select_schema_before_relation_validation(statement)
             .await?;
+        // A refresh that moved the guard leaves `statement` as the rewrites
+        // would have left it (they ran under the cached guard) and goes on to
+        // bind and validate against the refreshed state, as uncached.
+        if guard_at_entry.is_some() {
+            let hit = cached.is_some_and(|guard| self.validated_statement_guard() == guard);
+            let counter = if hit {
+                &self.validated_statement_hits
+            } else {
+                &self.validated_statement_misses
+            };
+            counter.set(counter.get().wrapping_add(1));
+            if hit {
+                return lean_future(|| {
+                    self.execute_statement_impl_body(source, params, None, true)
+                })
+                .await;
+            }
+            if cached.is_some() {
+                self.forget_validated_statement(source);
+            }
+        }
         // bd-at0bx: bind `schema.table.column` references to the FROM item
         // of that database (SQLite's `lookupName` with a `zDb`) before any
         // validator or executor sees them; they match by table name only.
@@ -47763,6 +48084,18 @@ impl Connection {
             });
             if self.function_registry_generation() == snapshot_generation {
                 semantics_result?;
+                // bd-5310l / bd-5h410: every rewrite returned the statement
+                // itself, nothing the guard counts moved while they and
+                // validation ran, and validation entered no virtual-table
+                // callback (a hit would skip it; the engine's own modules count
+                // too).
+                if let Some(guard) = guard_at_entry
+                    && std::ptr::eq(statement_snapshot.as_ref(), source)
+                    && self.live_vtab_callbacks.get() == vtab_callbacks_at_entry
+                    && self.validated_statement_guard() == guard
+                {
+                    self.insert_validated_statement(source, guard);
+                }
                 return lean_future(|| {
                     self.execute_statement_impl_body(
                         statement_snapshot.as_ref(),
@@ -94877,6 +95210,7 @@ impl Connection {
                 autoincrement_tables: self.autoincrement_tables.borrow().clone(),
                 original_ddl_sql: self.original_ddl_sql.borrow().clone(),
                 next_master_rowid: *self.next_master_rowid.borrow(),
+                catalog_version: self.catalog_version(),
             }))
         } else {
             SnapshotSchemaState::Unchanged
@@ -94960,6 +95294,32 @@ impl Connection {
         self.refresh_memdb_from_active_txn_if_dirty(cx).await
     }
 
+    /// Drop connection-local compilation caches and advance the local schema
+    /// epochs monotonically when a rollback reverts main or TEMP DDL.
+    ///
+    /// Restoring `schema_cookie` to the snapshot's pre-DDL cookie causes a
+    /// subsequent `reload_memdb_from_txn_with_mode` to take its `PERF-B2`
+    /// cookie-match fast path without clearing `compiled_cache`, and TEMP DDL
+    /// never bumps `schema_cookie` at all. Programs compiled inside the
+    /// rolled-back scope (for example, referencing a dropped TEMP root page)
+    /// would otherwise survive and fail or return stale results. Advancing
+    /// `schema_generation` and `local_ddl_epoch` monotonically also prevents
+    /// ABA collisions with prepared statements created inside the rolled-back
+    /// scope.
+    fn invalidate_compilation_state_after_schema_rollback(&self, snap_schema_generation: u64) {
+        self.schema_generation.set(
+            self.schema_generation
+                .get()
+                .max(snap_schema_generation)
+                .wrapping_add(1),
+        );
+        self.local_ddl_epoch
+            .set(self.local_ddl_epoch.get().wrapping_add(1));
+        self.parse_cache.borrow_mut().clear();
+        self.clear_compilation_reuse_caches();
+        self.table_execution_metadata_cache.borrow_mut().take();
+    }
+
     /// Restore the MemDatabase and connection-local schema state in a snapshot.
     ///
     /// Full transaction rollback uses this before reloading persistent pager
@@ -94982,14 +95342,26 @@ impl Connection {
                 // Every cell the transaction changed kept its BEGIN-time
                 // value at the first change; the others still hold it.
                 let schema_restored = self.schema.restore_before_txn();
-                self.temp_table_names.restore_before_txn();
-                self.temp_table_sql.restore_before_txn();
-                self.shadowed_main_tables.restore_before_txn();
+                let temp_table_names_restored = self.temp_table_names.restore_before_txn();
+                let temp_table_sql_restored = self.temp_table_sql.restore_before_txn();
+                let shadowed_main_tables_restored = self.shadowed_main_tables.restore_before_txn();
                 let views_restored = self.views.restore_before_txn();
                 let triggers_restored = self.triggers.restore_before_txn();
-                self.rowid_alias_columns.restore_before_txn();
-                self.autoincrement_tables.restore_before_txn();
-                self.original_ddl_sql.restore_before_txn();
+                let rowid_alias_restored = self.rowid_alias_columns.restore_before_txn();
+                let autoincrement_restored = self.autoincrement_tables.restore_before_txn();
+                let original_ddl_restored = self.original_ddl_sql.restore_before_txn();
+                let catalog_restored = schema_restored
+                    || temp_table_names_restored
+                    || temp_table_sql_restored
+                    || shadowed_main_tables_restored
+                    || views_restored
+                    || triggers_restored
+                    || rowid_alias_restored
+                    || autoincrement_restored
+                    || original_ddl_restored;
+                let schema_changed = catalog_restored
+                    || *self.schema_cookie.borrow() != snap.schema_cookie
+                    || self.schema_generation.get() != snap.schema_generation;
                 if schema_restored || views_restored || triggers_restored {
                     self.rebuild_schema_indices();
                 }
@@ -94997,10 +95369,17 @@ impl Connection {
                 self.pragma_state.borrow_mut().temp_default_cache_size = *temp_default_cache_size;
                 *self.next_master_rowid.borrow_mut() = *next_master_rowid;
                 *self.schema_cookie.borrow_mut() = snap.schema_cookie;
-                self.schema_generation.set(snap.schema_generation);
+                if schema_changed {
+                    self.invalidate_compilation_state_after_schema_rollback(snap.schema_generation);
+                } else {
+                    self.schema_generation.set(snap.schema_generation);
+                }
                 return;
             }
         };
+        let schema_changed = self.catalog_version() != state.catalog_version
+            || *self.schema_cookie.borrow() != snap.schema_cookie
+            || self.schema_generation.get() != snap.schema_generation;
         // bd-e6zfc: rebuild the case-insensitive side indices from the snapshot
         // (positions match the about-to-be-cloned Vecs) and publish each data
         // Vec paired with its index, so `schema_by_name`/`views_by_name`/
@@ -95032,7 +95411,11 @@ impl Connection {
         (*self.original_ddl_sql.borrow_mut()).clone_from(&state.original_ddl_sql);
         *self.next_master_rowid.borrow_mut() = state.next_master_rowid;
         *self.schema_cookie.borrow_mut() = snap.schema_cookie;
-        self.schema_generation.set(snap.schema_generation);
+        if schema_changed {
+            self.invalidate_compilation_state_after_schema_rollback(snap.schema_generation);
+        } else {
+            self.schema_generation.set(snap.schema_generation);
+        }
     }
 
     /// Handle BEGIN [DEFERRED|IMMEDIATE|EXCLUSIVE|CONCURRENT].
@@ -270690,6 +271073,77 @@ mod autocommit_txn_tests {
             assert!(after_peer.contains("peer_t"), "{after_peer}");
             assert!(!after_peer.contains("gone_again"), "{after_peer}");
             peer.close().await.unwrap();
+            conn.close().await.unwrap();
+        });
+    }
+
+    /// bd-5310l: a catalog cell's version moves at every mutable access and at
+    /// every restore, never on a read, and never goes back. The negative case
+    /// is the one the schema cookie gets wrong: a rolled-back CREATE puts the
+    /// cookie back where it was, and the version must not follow it.
+    #[test]
+    fn test_catalog_version_moves_on_every_change_and_rollback_but_not_on_reads_or_dml() {
+        let cell = TxnRestorableCell::new(vec![1_u8]);
+        assert_eq!(cell.version(), 0);
+        drop(cell.borrow());
+        drop(cell.try_borrow());
+        assert_eq!(cell.version(), 0, "reads leave the version alone");
+        cell.borrow_mut().push(2);
+        assert_eq!(cell.version(), 1);
+        drop(cell.replace(vec![3]));
+        assert_eq!(cell.version(), 2);
+        cell.arm();
+        cell.borrow_mut().push(4);
+        assert_eq!(cell.version(), 3);
+        assert!(cell.restore_before_txn());
+        assert_eq!(*cell.borrow(), vec![3]);
+        assert_eq!(cell.version(), 4, "a restore is a change too");
+        cell.end_txn();
+        assert!(!cell.restore_before_txn(), "nothing kept, nothing restored");
+        assert_eq!(cell.version(), 4);
+
+        asupersync::test_utils::run_test(|| async {
+            let conn = Connection::open(":memory:").await.unwrap();
+            conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);")
+                .await
+                .unwrap();
+            let at_start = conn.catalog_version();
+            for sql in [
+                "BEGIN;",
+                "INSERT INTO t VALUES (1, 'a');",
+                "UPDATE t SET v = 'b' WHERE id = 1;",
+                "SELECT v FROM t WHERE id = 1;",
+                "DELETE FROM t WHERE id = 1;",
+                "COMMIT;",
+            ] {
+                conn.execute(sql).await.unwrap();
+            }
+            assert_eq!(
+                conn.catalog_version(),
+                at_start,
+                "DML and reads change no catalog cell"
+            );
+            let cookie = conn.schema_cookie();
+            conn.execute("BEGIN;").await.unwrap();
+            conn.execute("CREATE TABLE u (x);").await.unwrap();
+            let inside = conn.catalog_version();
+            assert!(inside > at_start);
+            conn.execute("ROLLBACK;").await.unwrap();
+            assert_eq!(
+                conn.schema_cookie(),
+                cookie,
+                "precondition: the cookie came back"
+            );
+            assert!(
+                conn.catalog_version() > inside,
+                "the version did not come back with it"
+            );
+            let before_temp = conn.catalog_version();
+            conn.execute("CREATE TEMP TABLE tt (y);").await.unwrap();
+            assert!(
+                conn.catalog_version() > before_temp,
+                "TEMP DDL is catalog DDL"
+            );
             conn.close().await.unwrap();
         });
     }
