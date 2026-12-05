@@ -1571,6 +1571,12 @@ pub trait TransactionHandle: sealed::Sealed + Send {
         false
     }
 
+    /// Return the image token of an unpublished staged page currently held in
+    /// the transaction's write set without publishing or cloning its bytes.
+    fn staged_page_image_token(&self, _page_no: PageNumber) -> Option<u64> {
+        None
+    }
+
     /// Monotonic counter incremented on every transaction-local page mutation
     /// (`write_page*`, `try_mutate_staged_page_data`, `try_take_staged_page_data`,
     /// `allocate_page`, `free_page`, savepoint rollback, rollback, commit reset).
@@ -2828,6 +2834,10 @@ impl TransactionHandle for TransactionKind {
         f: &mut dyn FnMut(&mut PageData),
     ) -> bool {
         dispatch_transaction_kind!(self, txn => txn.try_mutate_staged_page_data(page_no, f))
+    }
+
+    fn staged_page_image_token(&self, page_no: PageNumber) -> Option<u64> {
+        dispatch_transaction_kind!(self, txn => txn.staged_page_image_token(page_no))
     }
 
     fn write_epoch(&self) -> Option<u64> {

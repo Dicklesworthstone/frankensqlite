@@ -15,6 +15,106 @@ pub(super) struct InsertReplayIdentity {
     text_encoding: TextEncoding,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SyncAfterTriggersCacheKey {
+    identity: InsertReplayIdentity,
+    triggers_version: u64,
+    dqs_enabled: bool,
+    dml_conflict_clause: Option<fsqlite_ast::ConflictAction>,
+    compiled_cache_mutation_epoch: u64,
+    reverse_unordered_selects: bool,
+    ignore_check_constraints: bool,
+    is_concurrent_transaction: bool,
+    write_commit_epoch: std::num::NonZeroU32,
+}
+
+struct SyncAfterTriggerBodyEntry {
+    template: Rc<TriggerBodyTemplate>,
+    kernel: Rc<TriggerBodyKernel>,
+    is_insert: bool,
+    or_conflict: Option<fsqlite_ast::ConflictAction>,
+}
+
+struct SyncAfterTriggerEntry {
+    when_template: Option<Rc<TriggerWhenTemplate>>,
+    bodies: SmallVec<[SyncAfterTriggerBodyEntry; 4]>,
+}
+
+struct SyncAfterTriggersCache {
+    key: SyncAfterTriggersCacheKey,
+    entries: SmallVec<[SyncAfterTriggerEntry; 2]>,
+}
+
+/// Captured continuation state when [`Connection::try_execute_compiled_insert_replay_row_sync`]
+/// yields mid-row (e.g., B-tree leaf split, overflow write, REPLACE victim pass,
+/// or a constraint rollback action that needs async execution; bd-fpr5g lever 8).
+pub(super) enum SyncInsertReplayYield {
+    OuterInsert {
+        engine: Box<VdbeEngine>,
+        resume_state: Option<SyncResumeState>,
+        previous_changes: usize,
+        previous_total: usize,
+        previous_trigger_steps: usize,
+        previous_rowid: i64,
+    },
+    OuterReplaceVictims {
+        affected: usize,
+        last_insert_rowid: Option<i64>,
+        previous_changes: usize,
+        previous_total: usize,
+        previous_trigger_steps: usize,
+        previous_rowid: i64,
+    },
+    TriggerBody {
+        engine: Box<VdbeEngine>,
+        resume_state: Option<SyncResumeState>,
+        outer_affected: usize,
+        outer_last_insert_rowid: Option<i64>,
+        after_insert_rowid: i64,
+        patched_values: Option<Vec<SqliteValue>>,
+        trigger_idx: usize,
+        body_idx: usize,
+        body_template: Rc<TriggerBodyTemplate>,
+        body_kernel: Rc<TriggerBodyKernel>,
+        body_is_insert: bool,
+        body_or_conflict: Option<fsqlite_ast::ConflictAction>,
+        bound_params: Vec<SqliteValue>,
+        trigger_saved_changes: usize,
+        trigger_saved_last_insert_rowid: i64,
+        body_prev_total_changes: usize,
+        body_prev_trigger_step_changes: usize,
+        previous_changes: usize,
+        previous_total: usize,
+        previous_trigger_steps: usize,
+        previous_rowid: i64,
+    },
+    TriggerFromIndex {
+        outer_affected: usize,
+        outer_last_insert_rowid: Option<i64>,
+        after_insert_rowid: i64,
+        patched_values: Option<Vec<SqliteValue>>,
+        trigger_idx: usize,
+        body_idx: usize,
+        trigger_saved_state: Option<(usize, i64)>,
+        previous_changes: usize,
+        previous_total: usize,
+        previous_trigger_steps: usize,
+        previous_rowid: i64,
+    },
+    RollbackConstraintError {
+        error: FrankenError,
+    },
+}
+
+/// Outcome of attempting to replay one `INSERT ... SELECT` row and all of its
+/// admitted `AFTER INSERT` trigger bodies purely synchronously on a single
+/// attached `(VdbeEngine, active_txn)` session (bd-fpr5g lever 8).
+pub(super) enum SyncInsertReplayAttempt {
+    Finished(Result<CompiledInsertReplayOutcome>),
+    RunAsyncFull,
+    ResumeAsync(Box<SyncInsertReplayYield>),
+}
+
 /// bd-fpr5g lever 6 v2: pre-resolved runtime metadata and cached LIFO AFTER
 /// INSERT triggers for a `CompiledInsertReplay` targeting an AFTER-INSERT-only,
 /// non-RETURNING, non-FK, non-AUTOINCREMENT, non-generated-column main table
@@ -28,6 +128,7 @@ struct CompiledInsertReplayDirectPlan {
     trigger_frame_schema_epoch: (u64, u64, u64, u64),
     trigger_frame_schema: Rc<TriggerFrameSchema>,
     after_triggers: SmallVec<[Arc<TriggerDef>; 2]>,
+    sync_trigger_cache: RefCell<Option<Rc<SyncAfterTriggersCache>>>,
 }
 
 pub(super) struct CompiledInsertReplay {
@@ -445,7 +546,1295 @@ impl Connection {
             trigger_frame_schema_epoch: self.trigger_frame_schema_epoch(),
             trigger_frame_schema,
             after_triggers,
+            sync_trigger_cache: RefCell::new(None),
         }))
+    }
+
+    fn resolve_sync_after_triggers_cache(
+        &self,
+        plan: &CompiledInsertReplay,
+        insert: &fsqlite_ast::InsertStatement,
+        direct: &CompiledInsertReplayDirectPlan,
+    ) -> Option<Rc<SyncAfterTriggersCache>> {
+        if direct.after_triggers.is_empty() {
+            return None;
+        }
+        let (reverse_unordered_selects, ignore_check_constraints) = {
+            let state = self.pragma_state.borrow();
+            (
+                state.reverse_unordered_selects,
+                state.ignore_check_constraints,
+            )
+        };
+        let key = SyncAfterTriggersCacheKey {
+            identity: plan.identity,
+            triggers_version: direct.triggers_version,
+            dqs_enabled: self.dqs_enabled.get(),
+            dml_conflict_clause: insert.or_conflict,
+            compiled_cache_mutation_epoch: self.compiled_cache_mutation_epoch.get(),
+            reverse_unordered_selects,
+            ignore_check_constraints,
+            is_concurrent_transaction: self.is_concurrent_transaction(),
+            write_commit_epoch: self.compiled_cache_write_commit_epoch.get(),
+        };
+        if let Some(cached) = direct.sync_trigger_cache.borrow().as_ref()
+            && cached.key == key
+        {
+            return Some(Rc::clone(cached));
+        }
+
+        let expected_rows = [false, true, false, true];
+        let mut entries = SmallVec::<[SyncAfterTriggerEntry; 2]>::with_capacity(
+            direct.after_triggers.len(),
+        );
+        for trigger in &direct.after_triggers {
+            let pin_main_relations = self.trigger_pins_main_relations(trigger);
+            let when_template = if trigger.when_clause.is_some() {
+                let templates = self.trigger_when_templates.borrow();
+                let found = templates.iter().find(|template| {
+                    Arc::ptr_eq(&template.shape.trigger, trigger)
+                        && template.shape.pin_main_relations == pin_main_relations
+                        && template.shape.dqs_enabled == key.dqs_enabled
+                        && template.shape.schema_generation == key.identity.schema_generation
+                        && template.shape.rows == expected_rows
+                        && Rc::ptr_eq(&template.shape.frame_schema, &direct.trigger_frame_schema)
+                        && template.guard.is_some()
+                })?;
+                Some(Rc::clone(found))
+            } else {
+                None
+            };
+            let mut bodies =
+                SmallVec::<[SyncAfterTriggerBodyEntry; 4]>::with_capacity(trigger.body.len());
+            for (index, stmt) in trigger.body.iter().enumerate() {
+                if !matches!(
+                    stmt,
+                    Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_)
+                ) {
+                    return None;
+                }
+                let template = {
+                    let templates = self.trigger_body_templates.borrow();
+                    let found = templates.iter().find(|template| {
+                        template.index == index
+                            && template.conflict == insert.or_conflict
+                            && Arc::ptr_eq(&template.shape.trigger, trigger)
+                            && template.shape.pin_main_relations == pin_main_relations
+                            && template.shape.dqs_enabled == key.dqs_enabled
+                            && template.shape.schema_generation == key.identity.schema_generation
+                            && template.shape.rows == expected_rows
+                            && Rc::ptr_eq(
+                                &template.shape.frame_schema,
+                                &direct.trigger_frame_schema,
+                            )
+                    })?;
+                    Rc::clone(found)
+                };
+                if trigger_statement_raise_directive(&template.statement).is_some()
+                    || statement_is_raise_select(&template.statement)
+                {
+                    return None;
+                }
+                let kernel = match &*template.kernel.borrow() {
+                    TriggerBodyKernelSlot::Ready(kernel) => Rc::clone(kernel),
+                    TriggerBodyKernelSlot::Pending | TriggerBodyKernelSlot::Refused => {
+                        return None;
+                    }
+                };
+                if !self.trigger_body_kernel_is_current(&kernel)
+                    || kernel.program.requires_attached_memdb()
+                {
+                    return None;
+                }
+                let is_insert = matches!(&template.statement, Statement::Insert(_));
+                if is_insert {
+                    let direct_ins = kernel.direct_insert?;
+                    if direct_ins.is_autoincrement_target {
+                        return None;
+                    }
+                } else if !matches!(
+                    &template.statement,
+                    Statement::Update(_) | Statement::Delete(_)
+                ) {
+                    return None;
+                }
+                let or_conflict = statement_dml_conflict_clause(&template.statement);
+                bodies.push(SyncAfterTriggerBodyEntry {
+                    template,
+                    kernel,
+                    is_insert,
+                    or_conflict,
+                });
+            }
+            entries.push(SyncAfterTriggerEntry {
+                when_template,
+                bodies,
+            });
+        }
+        let cache = Rc::new(SyncAfterTriggersCache { key, entries });
+        *direct.sync_trigger_cache.borrow_mut() = Some(Rc::clone(&cache));
+        Some(cache)
+    }
+
+    /// Execute one compiled `INSERT ... SELECT` row and all of its admitted
+    /// `AFTER INSERT` trigger bodies purely synchronously on a single attached
+    /// `(VdbeEngine, active_txn)` session without `Box::pin`, async futures,
+    /// or per-body `attach_transaction` / `drain_transaction` churn
+    /// (bd-fpr5g lever 8).
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn try_execute_compiled_insert_replay_row_sync(
+        &self,
+        plan: &CompiledInsertReplay,
+        values: &[SqliteValue],
+    ) -> SyncInsertReplayAttempt {
+        if self.insert_replay_identity() != plan.identity {
+            return SyncInsertReplayAttempt::RunAsyncFull;
+        }
+        let Statement::Insert(insert) = &plan.statement else {
+            return SyncInsertReplayAttempt::RunAsyncFull;
+        };
+        let Some(direct) = plan.direct_after_insert.as_ref() else {
+            return SyncInsertReplayAttempt::RunAsyncFull;
+        };
+        if values.len() != direct.table_column_count
+            || self.fk_enforcement_enabled()
+            || self.triggers.version() != direct.triggers_version
+            || self.trigger_frame_schema_epoch() != direct.trigger_frame_schema_epoch
+            || !*self.reject_mem_fallback.borrow()
+            || plan.program.requires_attached_memdb()
+            || self.active_txn.borrow().is_none()
+            || self.retained_autocommit_txn.borrow().is_some()
+            || self.memdb_rows_owed.get()
+            || !self.pending_memdb_direct_upserts.borrow().is_empty()
+            || self.has_pending_direct_write_runs()
+            || hot_path_profile_enabled()
+            || self.internal_statement_savepoint_depth.get() == 0
+            || tracing::enabled!(target: "fsqlite.execution", tracing::Level::DEBUG)
+            || tracing::enabled!(target: "fsqlite.trace_export", tracing::Level::DEBUG)
+            || self.pragma_state.borrow().query_only
+            || self.pager.is_readonly()
+            || self.guard_mutation_encoding_supported(&plan.statement).is_err()
+            || self.background_status().is_err()
+        {
+            return SyncInsertReplayAttempt::RunAsyncFull;
+        }
+        let Ok(page_size) = page_size_from_pragma_state(self.pragma_state.borrow().page_size)
+        else {
+            return SyncInsertReplayAttempt::RunAsyncFull;
+        };
+        let Ok(concurrent_session_id) = self.ensure_cached_concurrent_session_id() else {
+            return SyncInsertReplayAttempt::RunAsyncFull;
+        };
+        if validate_bound_parameters(&plan.program, values).is_err() {
+            return SyncInsertReplayAttempt::RunAsyncFull;
+        }
+        let cached_triggers = if direct.after_triggers.is_empty() {
+            None
+        } else {
+            if !self.trigger_body_kernel_allowed() {
+                return SyncInsertReplayAttempt::RunAsyncFull;
+            }
+            let Some(cache) = self.resolve_sync_after_triggers_cache(plan, insert, direct) else {
+                return SyncInsertReplayAttempt::RunAsyncFull;
+            };
+            Some(cache)
+        };
+
+        #[cfg(test)]
+        {
+            COMPILED_INSERT_REPLAY_ROWS.with(|rows| rows.set(rows.get() + 1));
+            COMPILED_INSERT_REPLAY_DIRECT_ROWS.with(|rows| rows.set(rows.get() + 1));
+        }
+        self.clear_table_program_error_state();
+        self.forget_constraint_failure_action_at_top_level();
+        self.sync_change_tracking_context();
+        let _depth = self.enter_statement_exec();
+        let _conflict = DmlConflictClauseGuard::new(&self.dml_conflict_clause, insert.or_conflict);
+        if Self::statement_may_invalidate_fk_parent_cache(&plan.statement) {
+            self.clear_fk_parent_validation_cache();
+        }
+        self.clear_prepared_direct_insert_append_hint();
+        let previous_changes = self.last_changes.get();
+        let previous_total = self.total_changes.get();
+        let previous_trigger_steps = self.trigger_step_changes.get();
+        let previous_rowid = self.current_last_insert_rowid();
+
+        self.last_replace_victims.borrow_mut().clear();
+        *self.pending_staged_replace_write.borrow_mut() = None;
+        let txn = self.active_txn.borrow_mut().take();
+        let cookie = *self.schema_cookie.borrow();
+        let prepared = self.prepare_table_program_engine(
+            &plan.program,
+            Some(values),
+            None,
+            &plan.cx,
+            txn,
+            cookie,
+            concurrent_session_id,
+            direct.runtime_requirements,
+            None,
+            true,
+            page_size,
+            false,
+            None,
+            true,
+            false,
+            Vec::new(),
+            Some(self.statement_parallel_workers()),
+            false,
+        );
+        let mut engine = match prepared {
+            PreparedTableProgramEngine::Ready { engine, .. } => engine,
+            PreparedTableProgramEngine::ValidationFailed { error, txn, engine } => {
+                let err = self
+                    .apply_table_program_cx_outcome(Err(error), txn, Some(engine), true, true)
+                    .expect_err("validation failed must produce error");
+                self.restore_failed_statement_tracking(
+                    statement_preserves_prior_changes_on_constraint(&plan.statement),
+                    &err,
+                    previous_changes,
+                    previous_total,
+                    previous_trigger_steps,
+                    previous_rowid,
+                );
+                return SyncInsertReplayAttempt::ResumeAsync(Box::new(
+                    SyncInsertReplayYield::RollbackConstraintError { error: err },
+                ));
+            }
+        };
+
+        let elide_stmt_journal = self.statement_elides_stmt_journal.get();
+        let outer_exec =
+            engine.try_execute_with_borrowed_bindings_sync(&plan.program, Some(values), None);
+        let (outer_affected, outer_last_insert_rowid) = match outer_exec {
+            Ok(SyncExecuteAttempt::Finished(ExecOutcome::Done)) => {
+                if engine.has_replace_victims_or_staged_write() {
+                    let ((result, txn_back), engine_back) = finish_table_program_outcome(
+                        engine,
+                        &plan.program,
+                        &self.db,
+                        false,
+                        false,
+                        elide_stmt_journal,
+                        Ok(ExecOutcome::Done),
+                    );
+                    match self.apply_table_program_cx_outcome(
+                        result,
+                        txn_back,
+                        engine_back,
+                        true,
+                        true,
+                    ) {
+                        Ok((_, affected, last_insert_rowid)) => {
+                            return SyncInsertReplayAttempt::ResumeAsync(Box::new(
+                                SyncInsertReplayYield::OuterReplaceVictims {
+                                    affected,
+                                    last_insert_rowid,
+                                    previous_changes,
+                                    previous_total,
+                                    previous_trigger_steps,
+                                    previous_rowid,
+                                },
+                            ));
+                        }
+                        Err(err) => {
+                            self.restore_failed_statement_tracking(
+                                statement_preserves_prior_changes_on_constraint(&plan.statement),
+                                &err,
+                                previous_changes,
+                                previous_total,
+                                previous_trigger_steps,
+                                previous_rowid,
+                            );
+                            return SyncInsertReplayAttempt::ResumeAsync(Box::new(
+                                SyncInsertReplayYield::RollbackConstraintError { error: err },
+                            ));
+                        }
+                    }
+                }
+                let affected = engine.changes();
+                let last_insert_rowid = engine.last_insert_rowid();
+                let memdb_safe = engine.storage_cursor_memdb_count_shortcuts_safe();
+                self.clear_table_program_error_state();
+                if let Some(rid) = last_insert_rowid {
+                    self.set_last_insert_rowid_without_sync(rid);
+                }
+                self.memdb_storage_count_shortcuts_safe.set(memdb_safe);
+                if !memdb_safe {
+                    self.memdb_rows_loaded.set(false);
+                    self.memdb_requires_active_txn_reload.set(true);
+                }
+                (affected, last_insert_rowid)
+            }
+            Ok(SyncExecuteAttempt::YieldToAsync(resume_state)) => {
+                return SyncInsertReplayAttempt::ResumeAsync(Box::new(
+                    SyncInsertReplayYield::OuterInsert {
+                        engine,
+                        resume_state,
+                        previous_changes,
+                        previous_total,
+                        previous_trigger_steps,
+                        previous_rowid,
+                    },
+                ));
+            }
+            Ok(SyncExecuteAttempt::Finished(outcome)) => {
+                let ((result, txn_back), engine_back) = finish_table_program_outcome(
+                    engine,
+                    &plan.program,
+                    &self.db,
+                    false,
+                    false,
+                    elide_stmt_journal,
+                    Ok(outcome),
+                );
+                let err = self
+                    .apply_table_program_cx_outcome(result, txn_back, engine_back, true, true)
+                    .expect_err("non-Done outcome must be error");
+                self.restore_failed_statement_tracking(
+                    statement_preserves_prior_changes_on_constraint(&plan.statement),
+                    &err,
+                    previous_changes,
+                    previous_total,
+                    previous_trigger_steps,
+                    previous_rowid,
+                );
+                return SyncInsertReplayAttempt::ResumeAsync(Box::new(
+                    SyncInsertReplayYield::RollbackConstraintError { error: err },
+                ));
+            }
+            Err(err) => {
+                let ((result, txn_back), engine_back) = finish_table_program_outcome(
+                    engine,
+                    &plan.program,
+                    &self.db,
+                    false,
+                    false,
+                    elide_stmt_journal,
+                    Err(err),
+                );
+                let err = self
+                    .apply_table_program_cx_outcome(result, txn_back, engine_back, true, true)
+                    .expect_err("Err outcome must produce error");
+                self.restore_failed_statement_tracking(
+                    statement_preserves_prior_changes_on_constraint(&plan.statement),
+                    &err,
+                    previous_changes,
+                    previous_total,
+                    previous_trigger_steps,
+                    previous_rowid,
+                );
+                return SyncInsertReplayAttempt::ResumeAsync(Box::new(
+                    SyncInsertReplayYield::RollbackConstraintError { error: err },
+                ));
+            }
+        };
+
+        let park_engine_and_txn = |mut engine: Box<VdbeEngine>| -> Result<()> {
+            let memdb_safe = engine.storage_cursor_memdb_count_shortcuts_safe();
+            let has_retained_cursors = !engine.storage_cursors_empty() && engine.has_txn_page_io();
+            let txn_back = if has_retained_cursors {
+                engine.drain_transaction()
+            } else {
+                engine.take_transaction()?
+            };
+            *self.cached_vdbe_engine.borrow_mut() = Some(engine);
+            if let Some(txn) = txn_back {
+                *self.active_txn.borrow_mut() = Some(txn);
+            }
+            self.memdb_storage_count_shortcuts_safe.set(memdb_safe);
+            if !memdb_safe {
+                self.memdb_rows_loaded.set(false);
+                self.memdb_requires_active_txn_reload.set(true);
+            }
+            Ok(())
+        };
+
+        if outer_affected > 0
+            && let Some(cached_triggers) = cached_triggers
+        {
+            #[cfg(test)]
+            record_trigger_stack_probe(trigger_probe_site::FIRE_TRIGGERS);
+            let after_insert_rowid = self.current_last_insert_rowid();
+            let patched_values = if let Some(ipk_idx) = direct.rowid_alias_col_idx
+                && !matches!(values.get(ipk_idx), Some(SqliteValue::Integer(id)) if *id == after_insert_rowid)
+            {
+                let mut patched = SmallVec::<[SqliteValue; 8]>::with_capacity(values.len());
+                patched.extend(values.iter().cloned());
+                if ipk_idx < patched.len() {
+                    patched[ipk_idx] = SqliteValue::Integer(after_insert_rowid);
+                }
+                Some(patched)
+            } else {
+                None
+            };
+            let new_values_slice = patched_values.as_deref().unwrap_or(values);
+            let _materialized_scope = MaterializedBindingsVisibilityGuard::for_trigger_scope(self);
+            let base_frame = match self.make_trigger_frame_with_schema(
+                &insert.table,
+                Rc::clone(&direct.trigger_frame_schema),
+                None,
+                Some(new_values_slice),
+                None,
+                Some(after_insert_rowid),
+                None,
+            ) {
+                Ok(frame) => frame,
+                Err(err) => {
+                    let _ = park_engine_and_txn(engine);
+                    self.record_after_trigger_error_state(outer_affected, outer_last_insert_rowid);
+                    self.restore_failed_statement_tracking(
+                        statement_preserves_prior_changes_on_constraint(&plan.statement),
+                        &err,
+                        previous_changes,
+                        previous_total,
+                        previous_trigger_steps,
+                        previous_rowid,
+                    );
+                    return SyncInsertReplayAttempt::ResumeAsync(Box::new(
+                        SyncInsertReplayYield::RollbackConstraintError { error: err },
+                    ));
+                }
+            };
+            let mut bound_params = SmallVec::<[SqliteValue; 4]>::new();
+
+            for (trigger_idx, cached_trig) in cached_triggers.entries.iter().enumerate() {
+                let trigger = &direct.after_triggers[trigger_idx];
+                if self.trigger_recursion_suppressed(trigger) {
+                    continue;
+                }
+                if let Err(err) = self.ensure_trigger_admission_available() {
+                    let _ = park_engine_and_txn(engine);
+                    self.record_after_trigger_error_state(outer_affected, outer_last_insert_rowid);
+                    self.restore_failed_statement_tracking(
+                        statement_preserves_prior_changes_on_constraint(&plan.statement),
+                        &err,
+                        previous_changes,
+                        previous_total,
+                        previous_trigger_steps,
+                        previous_rowid,
+                    );
+                    return SyncInsertReplayAttempt::ResumeAsync(Box::new(
+                        SyncInsertReplayYield::RollbackConstraintError { error: err },
+                    ));
+                }
+                let _frame_guard = self.push_trigger_frame(&trigger.name, trigger.temporary);
+                if let Some(when_template) = cached_trig.when_template.as_ref() {
+                    let Some(guard) = when_template.guard.as_ref() else {
+                        let _ = park_engine_and_txn(engine);
+                        return SyncInsertReplayAttempt::ResumeAsync(Box::new(
+                            SyncInsertReplayYield::TriggerFromIndex {
+                                outer_affected,
+                                outer_last_insert_rowid,
+                                after_insert_rowid,
+                                patched_values: patched_values.map(SmallVec::into_vec),
+                                trigger_idx,
+                                body_idx: 0,
+                                trigger_saved_state: None,
+                                previous_changes,
+                                previous_total,
+                                previous_trigger_steps,
+                                previous_rowid,
+                            },
+                        ));
+                    };
+                    #[cfg(test)]
+                    TRIGGER_WHEN_DIRECT_PARAM_EVALS.with(|count| count.set(count.get() + 1));
+                    match guard.compiled.eval_truthiness(Some(&base_frame), &[], true) {
+                        Some(CompiledTruth::True) => {}
+                        Some(CompiledTruth::False | CompiledTruth::Null) => continue,
+                        None => {
+                            let _ = park_engine_and_txn(engine);
+                            return SyncInsertReplayAttempt::ResumeAsync(Box::new(
+                                SyncInsertReplayYield::TriggerFromIndex {
+                                    outer_affected,
+                                    outer_last_insert_rowid,
+                                    after_insert_rowid,
+                                    patched_values: patched_values.map(SmallVec::into_vec),
+                                    trigger_idx,
+                                    body_idx: 0,
+                                    trigger_saved_state: None,
+                                    previous_changes,
+                                    previous_total,
+                                    previous_trigger_steps,
+                                    previous_rowid,
+                                },
+                            ));
+                        }
+                    }
+                }
+
+                let change_tracking_guard = TriggerChangeTrackingRestoreGuard::new(self);
+                for (body_idx, cached_body) in cached_trig.bodies.iter().enumerate() {
+                    if !cached_body
+                        .template
+                        .params_into(&base_frame, &mut bound_params)
+                    {
+                        let saved = change_tracking_guard.disarm();
+                        let _ = park_engine_and_txn(engine);
+                        return SyncInsertReplayAttempt::ResumeAsync(Box::new(
+                            SyncInsertReplayYield::TriggerFromIndex {
+                                outer_affected,
+                                outer_last_insert_rowid,
+                                after_insert_rowid,
+                                patched_values: patched_values.map(SmallVec::into_vec),
+                                trigger_idx,
+                                body_idx,
+                                trigger_saved_state: Some(saved),
+                                previous_changes,
+                                previous_total,
+                                previous_trigger_steps,
+                                previous_rowid,
+                            },
+                        ));
+                    }
+                    if cached_body.template.where_guards_armed.get()
+                        && cached_body
+                            .template
+                            .where_rules_out_every_row(&bound_params)
+                    {
+                        self.set_statement_change_count(0);
+                        continue;
+                    }
+                    #[cfg(test)]
+                    {
+                        record_trigger_stack_probe(trigger_probe_site::TRIGGER_REENTRY);
+                        TRIGGER_BODY_KERNEL_RUNS.with(|runs| runs.set(runs.get() + 1));
+                        if cached_body.is_insert {
+                            TRIGGER_BODY_KERNEL_DIRECT_INSERT_RUNS
+                                .with(|runs| runs.set(runs.get() + 1));
+                        } else if !self.skip_statement_memdb_refresh.get()
+                            && self.memdb_requires_active_txn_reload.get()
+                        {
+                            TRIGGER_BODY_KERNEL_SKIPPED_MEMDB_RELOADS
+                                .with(|runs| runs.set(runs.get() + 1));
+                        }
+                    }
+                    let body_prev_total_changes = self.total_changes.get();
+                    let body_prev_trigger_step_changes = self.trigger_step_changes.get();
+                    self.txn_replay_note_statement(&cached_body.template.statement);
+                    self.retained_flush_dropped_pending_writes.set(false);
+                    self.txn_metrics_note_write();
+                    let body_params = (!bound_params.is_empty()).then_some(bound_params.as_slice());
+                    if let Some(params_slice) = body_params
+                        && validate_bound_parameters(&cached_body.kernel.program, params_slice)
+                            .is_err()
+                    {
+                        let saved = change_tracking_guard.disarm();
+                        let _ = park_engine_and_txn(engine);
+                        return SyncInsertReplayAttempt::ResumeAsync(Box::new(
+                            SyncInsertReplayYield::TriggerFromIndex {
+                                outer_affected,
+                                outer_last_insert_rowid,
+                                after_insert_rowid,
+                                patched_values: patched_values.map(SmallVec::into_vec),
+                                trigger_idx,
+                                body_idx,
+                                trigger_saved_state: Some(saved),
+                                previous_changes,
+                                previous_total,
+                                previous_trigger_steps,
+                                previous_rowid,
+                            },
+                        ));
+                    }
+                    engine.reset_for_reuse_same_txn_sync(
+                        cached_body.kernel.program.register_count(),
+                    );
+                    match engine.try_execute_with_borrowed_bindings_sync(
+                        &cached_body.kernel.program,
+                        body_params,
+                        None,
+                    ) {
+                        Ok(SyncExecuteAttempt::Finished(ExecOutcome::Done))
+                            if !engine.has_replace_victims_or_staged_write() =>
+                        {
+                            let body_changes = engine.changes();
+                            if cached_body.is_insert
+                                && let Some(rid) = engine.last_insert_rowid()
+                            {
+                                self.set_last_insert_rowid_without_sync(rid);
+                            }
+                            self.record_statement_changes(body_changes);
+                            let step_total_delta = self
+                                .total_changes
+                                .get()
+                                .saturating_sub(body_prev_total_changes);
+                            self.trigger_step_changes.set(
+                                body_prev_trigger_step_changes.saturating_add(step_total_delta),
+                            );
+                            cached_body.template.where_guards_armed.set(true);
+                        }
+                        Ok(SyncExecuteAttempt::YieldToAsync(resume_state)) => {
+                            let (trigger_saved_changes, trigger_saved_last_insert_rowid) =
+                                change_tracking_guard.disarm();
+                            return SyncInsertReplayAttempt::ResumeAsync(Box::new(
+                                SyncInsertReplayYield::TriggerBody {
+                                    engine,
+                                    resume_state,
+                                    outer_affected,
+                                    outer_last_insert_rowid,
+                                    after_insert_rowid,
+                                    patched_values: patched_values.map(SmallVec::into_vec),
+                                    trigger_idx,
+                                    body_idx,
+                                    body_template: Rc::clone(&cached_body.template),
+                                    body_kernel: Rc::clone(&cached_body.kernel),
+                                    body_is_insert: cached_body.is_insert,
+                                    body_or_conflict: cached_body.or_conflict,
+                                    bound_params: bound_params.into_vec(),
+                                    trigger_saved_changes,
+                                    trigger_saved_last_insert_rowid,
+                                    body_prev_total_changes,
+                                    body_prev_trigger_step_changes,
+                                    previous_changes,
+                                    previous_total,
+                                    previous_trigger_steps,
+                                    previous_rowid,
+                                },
+                            ));
+                        }
+                        Ok(SyncExecuteAttempt::Finished(ExecOutcome::Done)) => {
+                            // Rare: REPLACE victims recorded by a trigger body.
+                            let (trigger_saved_changes, trigger_saved_last_insert_rowid) =
+                                change_tracking_guard.disarm();
+                            let ((result, txn_back), engine_back) = finish_table_program_outcome(
+                                engine,
+                                &cached_body.kernel.program,
+                                &self.db,
+                                false,
+                                false,
+                                elide_stmt_journal,
+                                Ok(ExecOutcome::Done),
+                            );
+                            let _ = self.apply_table_program_cx_outcome(
+                                result,
+                                txn_back,
+                                engine_back,
+                                cached_body.is_insert,
+                                true,
+                            );
+                            return SyncInsertReplayAttempt::ResumeAsync(Box::new(
+                                SyncInsertReplayYield::TriggerFromIndex {
+                                    outer_affected,
+                                    outer_last_insert_rowid,
+                                    after_insert_rowid,
+                                    patched_values: patched_values.map(SmallVec::into_vec),
+                                    trigger_idx,
+                                    body_idx,
+                                    trigger_saved_state: Some((
+                                        trigger_saved_changes,
+                                        trigger_saved_last_insert_rowid,
+                                    )),
+                                    previous_changes,
+                                    previous_total,
+                                    previous_trigger_steps,
+                                    previous_rowid,
+                                },
+                            ));
+                        }
+                        Ok(SyncExecuteAttempt::Finished(outcome)) => {
+                            let ((result, txn_back), engine_back) = finish_table_program_outcome(
+                                engine,
+                                &cached_body.kernel.program,
+                                &self.db,
+                                false,
+                                false,
+                                elide_stmt_journal,
+                                Ok(outcome),
+                            );
+                            let err = self
+                                .apply_table_program_cx_outcome(
+                                    result,
+                                    txn_back,
+                                    engine_back,
+                                    cached_body.is_insert,
+                                    true,
+                                )
+                                .expect_err("non-Done outcome must produce error");
+                            let err = Self::qualify_missing_target_table(
+                                err,
+                                &cached_body.template.statement,
+                            );
+                            let err = trigger_body_missing_table_error(
+                                err,
+                                trigger,
+                                &trigger.body[body_idx],
+                            );
+                            drop(change_tracking_guard);
+                            self.record_after_trigger_error_state(
+                                outer_affected,
+                                outer_last_insert_rowid,
+                            );
+                            self.restore_failed_statement_tracking(
+                                statement_preserves_prior_changes_on_constraint(&plan.statement),
+                                &err,
+                                previous_changes,
+                                previous_total,
+                                previous_trigger_steps,
+                                previous_rowid,
+                            );
+                            return SyncInsertReplayAttempt::ResumeAsync(Box::new(
+                                SyncInsertReplayYield::RollbackConstraintError { error: err },
+                            ));
+                        }
+                        Err(err) => {
+                            let ((result, txn_back), engine_back) = finish_table_program_outcome(
+                                engine,
+                                &cached_body.kernel.program,
+                                &self.db,
+                                false,
+                                false,
+                                elide_stmt_journal,
+                                Err(err),
+                            );
+                            let err = self
+                                .apply_table_program_cx_outcome(
+                                    result,
+                                    txn_back,
+                                    engine_back,
+                                    cached_body.is_insert,
+                                    true,
+                                )
+                                .expect_err("Err outcome must produce error");
+                            let err = Self::qualify_missing_target_table(
+                                err,
+                                &cached_body.template.statement,
+                            );
+                            let err = trigger_body_missing_table_error(
+                                err,
+                                trigger,
+                                &trigger.body[body_idx],
+                            );
+                            drop(change_tracking_guard);
+                            self.record_after_trigger_error_state(
+                                outer_affected,
+                                outer_last_insert_rowid,
+                            );
+                            self.restore_failed_statement_tracking(
+                                statement_preserves_prior_changes_on_constraint(&plan.statement),
+                                &err,
+                                previous_changes,
+                                previous_total,
+                                previous_trigger_steps,
+                                previous_rowid,
+                            );
+                            return SyncInsertReplayAttempt::ResumeAsync(Box::new(
+                                SyncInsertReplayYield::RollbackConstraintError { error: err },
+                            ));
+                        }
+                    }
+                }
+                drop(change_tracking_guard);
+            }
+        }
+
+        if let Err(err) = park_engine_and_txn(engine) {
+            self.restore_failed_statement_tracking(
+                statement_preserves_prior_changes_on_constraint(&plan.statement),
+                &err,
+                previous_changes,
+                previous_total,
+                previous_trigger_steps,
+                previous_rowid,
+            );
+            return SyncInsertReplayAttempt::Finished(Err(err));
+        }
+        self.record_statement_changes(outer_affected);
+        SyncInsertReplayAttempt::Finished(Ok(CompiledInsertReplayOutcome {
+            changes: self.last_changes.get(),
+            returning_rows: Vec::new(),
+        }))
+    }
+
+    /// Cold async continuation when [`Self::try_execute_compiled_insert_replay_row_sync`]
+    /// yields mid-row (e.g., B-tree leaf split, overflow page, or constraint
+    /// rollback; bd-fpr5g lever 8).
+    #[cold]
+    #[allow(clippy::too_many_lines)]
+    pub(super) async fn finish_compiled_insert_replay_row_from_yield(
+        &self,
+        plan: &CompiledInsertReplay,
+        values: &[SqliteValue],
+        yielded: SyncInsertReplayYield,
+    ) -> Result<CompiledInsertReplayOutcome> {
+        let Statement::Insert(insert) = &plan.statement else {
+            return Err(FrankenError::internal(
+                "compiled INSERT row lost its statement",
+            ));
+        };
+        let Some(direct) = plan.direct_after_insert.as_ref() else {
+            return Err(FrankenError::internal(
+                "compiled INSERT row yield lost its direct plan",
+            ));
+        };
+        let _depth = self.enter_statement_exec();
+        let _conflict = DmlConflictClauseGuard::new(&self.dml_conflict_clause, insert.or_conflict);
+        let elide_stmt_journal = self.statement_elides_stmt_journal.get();
+
+        match yielded {
+            SyncInsertReplayYield::RollbackConstraintError { error } => {
+                self.maybe_rollback_transaction_for_conflict_action(
+                    statement_rolls_back_transaction_on_constraint(&plan.statement),
+                    false,
+                    &error,
+                )
+                .await?;
+                Err(error)
+            }
+            SyncInsertReplayYield::OuterInsert {
+                engine,
+                resume_state,
+                previous_changes,
+                previous_total,
+                previous_trigger_steps,
+                previous_rowid,
+            } => {
+                let ((result, txn_back), engine_back) = Box::pin(finish_table_program_with_db_async(
+                    engine,
+                    false,
+                    &plan.program,
+                    Some(values),
+                    &self.db,
+                    false,
+                    None,
+                    false,
+                    elide_stmt_journal,
+                    resume_state,
+                ))
+                .await;
+                let res = self.apply_table_program_cx_outcome(
+                    result,
+                    txn_back,
+                    engine_back,
+                    true,
+                    true,
+                );
+                let (_, mut affected, mut last_insert_rowid) = match res {
+                    Ok(ok) => ok,
+                    Err(error) => {
+                        self.restore_failed_statement_tracking(
+                            statement_preserves_prior_changes_on_constraint(&plan.statement),
+                            &error,
+                            previous_changes,
+                            previous_total,
+                            previous_trigger_steps,
+                            previous_rowid,
+                        );
+                        self.maybe_rollback_transaction_for_conflict_action(
+                            statement_rolls_back_transaction_on_constraint(&plan.statement),
+                            false,
+                            &error,
+                        )
+                        .await?;
+                        return Err(error);
+                    }
+                };
+                if !self.last_replace_victims.borrow().is_empty()
+                    || self.pending_staged_replace_write.borrow().is_some()
+                {
+                    let (staged_changes, staged_rowid) =
+                        Box::pin(self.enforce_fk_on_replace_victims(&insert.table)).await?;
+                    affected += staged_changes;
+                    if let Some(rid) = staged_rowid {
+                        last_insert_rowid = Some(rid);
+                    }
+                }
+                if affected > 0 {
+                    let after_insert_rowid = self.current_last_insert_rowid();
+                    let trigger_result = if let Some(ipk_idx) = direct.rowid_alias_col_idx
+                        && !matches!(values.get(ipk_idx), Some(SqliteValue::Integer(id)) if *id == after_insert_rowid)
+                    {
+                        let mut patched = SmallVec::<[SqliteValue; 8]>::with_capacity(values.len());
+                        patched.extend(values.iter().cloned());
+                        if ipk_idx < patched.len() {
+                            patched[ipk_idx] = SqliteValue::Integer(after_insert_rowid);
+                        }
+                        Box::pin(self.fire_after_triggers_with_cached_plan(
+                            &insert.table,
+                            &direct.trigger_frame_schema,
+                            &direct.after_triggers,
+                            &patched,
+                            after_insert_rowid,
+                        ))
+                        .await
+                    } else {
+                        Box::pin(self.fire_after_triggers_with_cached_plan(
+                            &insert.table,
+                            &direct.trigger_frame_schema,
+                            &direct.after_triggers,
+                            values,
+                            after_insert_rowid,
+                        ))
+                        .await
+                    };
+                    if let Err(error) = trigger_result {
+                        self.record_after_trigger_error_state(affected, last_insert_rowid);
+                        self.restore_failed_statement_tracking(
+                            statement_preserves_prior_changes_on_constraint(&plan.statement),
+                            &error,
+                            previous_changes,
+                            previous_total,
+                            previous_trigger_steps,
+                            previous_rowid,
+                        );
+                        self.maybe_rollback_transaction_for_conflict_action(
+                            statement_rolls_back_transaction_on_constraint(&plan.statement),
+                            false,
+                            &error,
+                        )
+                        .await?;
+                        return Err(error);
+                    }
+                }
+                self.record_statement_changes(affected);
+                Ok(CompiledInsertReplayOutcome {
+                    changes: self.last_changes.get(),
+                    returning_rows: Vec::new(),
+                })
+            }
+            SyncInsertReplayYield::OuterReplaceVictims {
+                mut affected,
+                mut last_insert_rowid,
+                previous_changes,
+                previous_total,
+                previous_trigger_steps,
+                previous_rowid,
+            } => {
+                let (staged_changes, staged_rowid) =
+                    Box::pin(self.enforce_fk_on_replace_victims(&insert.table)).await?;
+                affected += staged_changes;
+                if let Some(rid) = staged_rowid {
+                    last_insert_rowid = Some(rid);
+                }
+                if affected > 0 {
+                    let after_insert_rowid = self.current_last_insert_rowid();
+                    let trigger_result = if let Some(ipk_idx) = direct.rowid_alias_col_idx
+                        && !matches!(values.get(ipk_idx), Some(SqliteValue::Integer(id)) if *id == after_insert_rowid)
+                    {
+                        let mut patched = SmallVec::<[SqliteValue; 8]>::with_capacity(values.len());
+                        patched.extend(values.iter().cloned());
+                        if ipk_idx < patched.len() {
+                            patched[ipk_idx] = SqliteValue::Integer(after_insert_rowid);
+                        }
+                        Box::pin(self.fire_after_triggers_with_cached_plan(
+                            &insert.table,
+                            &direct.trigger_frame_schema,
+                            &direct.after_triggers,
+                            &patched,
+                            after_insert_rowid,
+                        ))
+                        .await
+                    } else {
+                        Box::pin(self.fire_after_triggers_with_cached_plan(
+                            &insert.table,
+                            &direct.trigger_frame_schema,
+                            &direct.after_triggers,
+                            values,
+                            after_insert_rowid,
+                        ))
+                        .await
+                    };
+                    if let Err(error) = trigger_result {
+                        self.record_after_trigger_error_state(affected, last_insert_rowid);
+                        self.restore_failed_statement_tracking(
+                            statement_preserves_prior_changes_on_constraint(&plan.statement),
+                            &error,
+                            previous_changes,
+                            previous_total,
+                            previous_trigger_steps,
+                            previous_rowid,
+                        );
+                        self.maybe_rollback_transaction_for_conflict_action(
+                            statement_rolls_back_transaction_on_constraint(&plan.statement),
+                            false,
+                            &error,
+                        )
+                        .await?;
+                        return Err(error);
+                    }
+                }
+                self.record_statement_changes(affected);
+                Ok(CompiledInsertReplayOutcome {
+                    changes: self.last_changes.get(),
+                    returning_rows: Vec::new(),
+                })
+            }
+            SyncInsertReplayYield::TriggerBody {
+                engine,
+                resume_state,
+                outer_affected,
+                outer_last_insert_rowid,
+                after_insert_rowid,
+                patched_values,
+                trigger_idx,
+                body_idx,
+                body_template,
+                body_kernel,
+                body_is_insert,
+                body_or_conflict,
+                bound_params,
+                trigger_saved_changes,
+                trigger_saved_last_insert_rowid,
+                body_prev_total_changes,
+                body_prev_trigger_step_changes,
+                previous_changes,
+                previous_total,
+                previous_trigger_steps,
+                previous_rowid,
+            } => {
+                let trigger_result: Result<()> = async {
+                    let new_values_slice = patched_values.as_deref().unwrap_or(values);
+                    let _materialized_scope =
+                        MaterializedBindingsVisibilityGuard::for_trigger_scope(self);
+                    let base_frame = self.make_trigger_frame_with_schema(
+                        &insert.table,
+                        Rc::clone(&direct.trigger_frame_schema),
+                        None,
+                        Some(new_values_slice),
+                        None,
+                        Some(after_insert_rowid),
+                        None,
+                    )?;
+                    let trigger = &direct.after_triggers[trigger_idx];
+                    {
+                        let _frame_guard =
+                            self.push_trigger_frame(&trigger.name, trigger.temporary);
+                        let _change_tracking_guard = TriggerChangeTrackingRestoreGuard::from_saved(
+                            self,
+                            trigger_saved_changes,
+                            trigger_saved_last_insert_rowid,
+                        );
+                        {
+                            let _body_depth = self.enter_statement_exec();
+                            let _body_conflict = DmlConflictClauseGuard::new(
+                                &self.dml_conflict_clause,
+                                body_or_conflict,
+                            );
+                            let body_params =
+                                (!bound_params.is_empty()).then_some(bound_params.as_slice());
+                            let ((result, txn_back), engine_back) =
+                                Box::pin(finish_table_program_with_db_async(
+                                    engine,
+                                    false,
+                                    &body_kernel.program,
+                                    body_params,
+                                    &self.db,
+                                    false,
+                                    None,
+                                    false,
+                                    elide_stmt_journal,
+                                    resume_state,
+                                ))
+                                .await;
+                            let res = self.apply_table_program_cx_outcome(
+                                result,
+                                txn_back,
+                                engine_back,
+                                body_is_insert,
+                                true,
+                            );
+                            let (_, mut body_affected, _) = match res {
+                                Ok(ok) => ok,
+                                Err(err) => {
+                                    let err = Self::qualify_missing_target_table(
+                                        err,
+                                        &body_template.statement,
+                                    );
+                                    return Err(trigger_body_missing_table_error(
+                                        err,
+                                        trigger,
+                                        &trigger.body[body_idx],
+                                    ));
+                                }
+                            };
+                            if !self.last_replace_victims.borrow().is_empty()
+                                || self.pending_staged_replace_write.borrow().is_some()
+                            {
+                                let victim_table = match &body_template.statement {
+                                    Statement::Insert(ins) => Some(&ins.table),
+                                    Statement::Update(upd) => Some(&upd.table.name),
+                                    _ => None,
+                                };
+                                if let Some(table_name) = victim_table {
+                                    let (staged_changes, _) =
+                                        Box::pin(self.enforce_fk_on_replace_victims(table_name))
+                                            .await?;
+                                    body_affected += staged_changes;
+                                }
+                            }
+                            self.record_statement_changes(body_affected);
+                            let step_total_delta = self
+                                .total_changes
+                                .get()
+                                .saturating_sub(body_prev_total_changes);
+                            self.trigger_step_changes.set(
+                                body_prev_trigger_step_changes.saturating_add(step_total_delta),
+                            );
+                            body_template.where_guards_armed.set(true);
+                        }
+                        let pin_main_relations = self.trigger_pins_main_relations(trigger);
+                        let mut rest_params = SmallVec::<[SqliteValue; 4]>::new();
+                        for (idx, stmt) in trigger.body.iter().enumerate().skip(body_idx + 1) {
+                            let bound_stmt = self.bound_trigger_body_statement(
+                                trigger,
+                                idx,
+                                stmt,
+                                &base_frame,
+                                pin_main_relations,
+                                &mut rest_params,
+                            );
+                            match Box::pin(self.execute_bound_trigger_statement(
+                                bound_stmt.statement(),
+                                bound_stmt.template(),
+                                &rest_params,
+                            ))
+                            .await
+                            .map_err(|error| trigger_body_missing_table_error(error, trigger, stmt))?
+                            {
+                                TriggerStatementOutcome::Continue => {}
+                                TriggerStatementOutcome::SkipDml => return Ok(()),
+                            }
+                        }
+                    }
+                    if trigger_idx + 1 < direct.after_triggers.len() {
+                        Box::pin(self.run_after_trigger_list(
+                            &direct.after_triggers[trigger_idx + 1..],
+                            &base_frame,
+                        ))
+                        .await?;
+                    }
+                    Ok(())
+                }
+                .await;
+                if let Err(error) = trigger_result {
+                    self.record_after_trigger_error_state(outer_affected, outer_last_insert_rowid);
+                    self.restore_failed_statement_tracking(
+                        statement_preserves_prior_changes_on_constraint(&plan.statement),
+                        &error,
+                        previous_changes,
+                        previous_total,
+                        previous_trigger_steps,
+                        previous_rowid,
+                    );
+                    self.maybe_rollback_transaction_for_conflict_action(
+                        statement_rolls_back_transaction_on_constraint(&plan.statement),
+                        false,
+                        &error,
+                    )
+                    .await?;
+                    return Err(error);
+                }
+                self.record_statement_changes(outer_affected);
+                Ok(CompiledInsertReplayOutcome {
+                    changes: self.last_changes.get(),
+                    returning_rows: Vec::new(),
+                })
+            }
+            SyncInsertReplayYield::TriggerFromIndex {
+                outer_affected,
+                outer_last_insert_rowid,
+                after_insert_rowid,
+                patched_values,
+                trigger_idx,
+                body_idx,
+                trigger_saved_state,
+                previous_changes,
+                previous_total,
+                previous_trigger_steps,
+                previous_rowid,
+            } => {
+                let trigger_result: Result<()> = async {
+                    let new_values_slice = patched_values.as_deref().unwrap_or(values);
+                    let _materialized_scope =
+                        MaterializedBindingsVisibilityGuard::for_trigger_scope(self);
+                    let base_frame = self.make_trigger_frame_with_schema(
+                        &insert.table,
+                        Rc::clone(&direct.trigger_frame_schema),
+                        None,
+                        Some(new_values_slice),
+                        None,
+                        Some(after_insert_rowid),
+                        None,
+                    )?;
+                    if let Some((saved_changes, saved_rowid)) = trigger_saved_state {
+                        let trigger = &direct.after_triggers[trigger_idx];
+                        {
+                            let _frame_guard =
+                                self.push_trigger_frame(&trigger.name, trigger.temporary);
+                            let _change_tracking_guard =
+                                TriggerChangeTrackingRestoreGuard::from_saved(
+                                    self,
+                                    saved_changes,
+                                    saved_rowid,
+                                );
+                            let pin_main_relations = self.trigger_pins_main_relations(trigger);
+                            let mut rest_params = SmallVec::<[SqliteValue; 4]>::new();
+                            for (idx, stmt) in trigger.body.iter().enumerate().skip(body_idx) {
+                                let bound_stmt = self.bound_trigger_body_statement(
+                                    trigger,
+                                    idx,
+                                    stmt,
+                                    &base_frame,
+                                    pin_main_relations,
+                                    &mut rest_params,
+                                );
+                                match Box::pin(self.execute_bound_trigger_statement(
+                                    bound_stmt.statement(),
+                                    bound_stmt.template(),
+                                    &rest_params,
+                                ))
+                                .await
+                                .map_err(|error| {
+                                    trigger_body_missing_table_error(error, trigger, stmt)
+                                })? {
+                                    TriggerStatementOutcome::Continue => {}
+                                    TriggerStatementOutcome::SkipDml => return Ok(()),
+                                }
+                            }
+                        }
+                        if trigger_idx + 1 < direct.after_triggers.len() {
+                            Box::pin(self.run_after_trigger_list(
+                                &direct.after_triggers[trigger_idx + 1..],
+                                &base_frame,
+                            ))
+                            .await?;
+                        }
+                    } else {
+                        Box::pin(self.run_after_trigger_list(
+                            &direct.after_triggers[trigger_idx..],
+                            &base_frame,
+                        ))
+                        .await?;
+                    }
+                    Ok(())
+                }
+                .await;
+                if let Err(error) = trigger_result {
+                    self.record_after_trigger_error_state(outer_affected, outer_last_insert_rowid);
+                    self.restore_failed_statement_tracking(
+                        statement_preserves_prior_changes_on_constraint(&plan.statement),
+                        &error,
+                        previous_changes,
+                        previous_total,
+                        previous_trigger_steps,
+                        previous_rowid,
+                    );
+                    self.maybe_rollback_transaction_for_conflict_action(
+                        statement_rolls_back_transaction_on_constraint(&plan.statement),
+                        false,
+                        &error,
+                    )
+                    .await?;
+                    return Err(error);
+                }
+                self.record_statement_changes(outer_affected);
+                Ok(CompiledInsertReplayOutcome {
+                    changes: self.last_changes.get(),
+                    returning_rows: Vec::new(),
+                })
+            }
+        }
     }
 
     pub(super) fn execute_compiled_insert_replay_row<'a>(
@@ -577,20 +1966,16 @@ impl Connection {
     ) -> Result<Vec<Row>> {
         #[cfg(test)]
         COMPILED_INSERT_REPLAY_DIRECT_ROWS.with(|rows| rows.set(rows.get() + 1));
-        let (_, mut affected, mut last_insert_rowid) = lean_future(|| {
-            self.execute_table_program_with_cx(
+        let (mut affected, mut last_insert_rowid) = self
+            .execute_table_program_dml_sync_or_async(
                 &plan.program,
                 Some(values),
                 true,
                 direct.runtime_requirements,
                 &plan.cx,
                 true,
-                Vec::new(),
-                None,
-                false,
             )
-        })
-        .await?;
+            .await?;
         if !self.last_replace_victims.borrow().is_empty()
             || self.pending_staged_replace_write.borrow().is_some()
         {
@@ -1084,20 +2469,16 @@ impl Connection {
                     // target table (pinned by `kernel.identity`), so replace
                     // victim callbacks cannot exist.
                     debug_assert!(!self.table_has_replace_victim_callbacks(&insert.table.name));
-                    let (_, mut affected, mut last_insert_rowid) = lean_future(|| {
-                        self.execute_table_program_with_cx(
+                    let (mut affected, mut last_insert_rowid) = self
+                        .execute_table_program_dml_sync_or_async(
                             &kernel.program,
                             params,
                             true,
                             direct.runtime_requirements,
                             cx,
                             true,
-                            Vec::new(),
-                            None,
-                            false,
                         )
-                    })
-                    .await?;
+                        .await?;
                     if !self.last_replace_victims.borrow().is_empty()
                         || self.pending_staged_replace_write.borrow().is_some()
                     {
@@ -1134,20 +2515,16 @@ impl Connection {
                 if let Statement::Update(update) = statement {
                     debug_assert!(!self.table_has_replace_victim_callbacks(&update.table.name.name));
                 }
-                let (_, mut affected, _) = lean_future(|| {
-                    self.execute_table_program_with_cx(
+                let (mut affected, _) = self
+                    .execute_table_program_dml_sync_or_async(
                         &kernel.program,
                         params,
                         false,
                         TableExecutionRuntimeRequirements::read_path(),
                         cx,
                         true,
-                        Vec::new(),
-                        None,
-                        false,
                     )
-                })
-                .await?;
+                    .await?;
                 if let Statement::Update(update) = statement
                     && (!self.last_replace_victims.borrow().is_empty()
                         || self.pending_staged_replace_write.borrow().is_some())

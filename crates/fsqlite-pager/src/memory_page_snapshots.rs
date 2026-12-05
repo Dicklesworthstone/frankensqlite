@@ -372,6 +372,18 @@ impl TransactionHandle for MemorySnapshotTransaction<'_> {
         self.inner.get_page(cx, page).await
     }
 
+    fn get_resident_page(&self, cx: &Cx, page: PageNumber) -> Option<Result<PageData>> {
+        if let Err(err) = self.ensure_editable() {
+            return Some(Err(err));
+        }
+        self.inner.get_resident_page(cx, page)
+    }
+
+    async fn get_nonresident_page<'a>(&'a self, cx: &'a Cx, page: PageNumber) -> Result<PageData> {
+        self.ensure_editable()?;
+        self.inner.get_nonresident_page(cx, page).await
+    }
+
     fn prefetch_page_hint(&self, cx: &Cx, page: PageNumber) {
         if self.ensure_editable().is_ok() {
             self.inner.prefetch_page_hint(cx, page);
@@ -416,6 +428,11 @@ impl TransactionHandle for MemorySnapshotTransaction<'_> {
     ) -> bool {
         self.ensure_editable().is_ok()
             && self.inner.try_mutate_staged_page_data(page, mutate)
+    }
+
+    fn staged_page_image_token(&self, page: PageNumber) -> Option<u64> {
+        self.ensure_editable().ok()?;
+        self.inner.staged_page_image_token(page)
     }
 
     async fn restore_staged_page_data<'a>(

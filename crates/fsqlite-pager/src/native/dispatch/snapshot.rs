@@ -295,6 +295,9 @@ impl ErasedNativeTransaction for NativeSnapshotTransaction {
     fn try_mutate_staged_page_data(&mut self, page: PageNumber, f: &mut dyn FnMut(&mut PageData)) -> bool {
         TransactionHandle::try_mutate_staged_page_data(self, page, f)
     }
+    fn staged_page_image_token(&self, page: PageNumber) -> Option<u64> {
+        TransactionHandle::staged_page_image_token(self, page)
+    }
     fn pager_commit_state(&self) -> PagerCommitState { TransactionHandle::pager_commit_state(self) }
     fn is_writer(&self) -> bool { TransactionHandle::is_writer(self) }
     fn has_pending_writes(&self) -> bool { TransactionHandle::has_pending_writes(self) }

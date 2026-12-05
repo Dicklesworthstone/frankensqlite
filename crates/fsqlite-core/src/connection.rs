@@ -270,7 +270,7 @@ use fsqlite_vdbe::engine::set_vdbe_metrics_enabled;
 use fsqlite_vdbe::engine::{
     ConstraintFailureAction, ExactResultRowOutcome, ExecOutcome, MemDatabase, MemDbVersionToken,
     MemRowValues, MemTable, ReplaceVictim, ReusableTableExecutionStateRef, SharedTxnPageIo,
-    StagedReplaceWrite, VdbeEngine,
+    StagedReplaceWrite, SyncExecuteAttempt, SyncResumeState, VdbeEngine,
     VdbeMetricsSnapshot, reset_vdbe_metrics, vdbe_metrics_snapshot,
 };
 #[cfg(feature = "diagnostic-pragmas")]
@@ -18668,6 +18668,7 @@ struct TriggerChangeTrackingRestoreGuard<'a> {
     conn: &'a Connection,
     last_changes: usize,
     last_insert_rowid: i64,
+    active: bool,
 }
 
 impl<'a> TriggerChangeTrackingRestoreGuard<'a> {
@@ -18676,12 +18677,30 @@ impl<'a> TriggerChangeTrackingRestoreGuard<'a> {
             conn,
             last_changes: conn.last_changes.get(),
             last_insert_rowid: conn.last_insert_rowid.get(),
+            active: true,
         }
+    }
+
+    fn from_saved(conn: &'a Connection, last_changes: usize, last_insert_rowid: i64) -> Self {
+        Self {
+            conn,
+            last_changes,
+            last_insert_rowid,
+            active: true,
+        }
+    }
+
+    fn disarm(mut self) -> (usize, i64) {
+        self.active = false;
+        (self.last_changes, self.last_insert_rowid)
     }
 }
 
 impl Drop for TriggerChangeTrackingRestoreGuard<'_> {
     fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
         self.conn.last_changes.set(self.last_changes);
         self.conn.last_insert_rowid.set(self.last_insert_rowid);
         self.conn.sync_change_tracking_context();
@@ -21327,6 +21346,7 @@ impl Connection {
         self.storage_count_cache.borrow_mut().clear();
         self.prepared_indexed_equality_cache.borrow_mut().clear();
         let _ = self.table_execution_metadata_cache.borrow_mut().take();
+        self.discard_cached_vdbe_engine();
         *self.wal_fec_pipeline.borrow_mut() = None;
 
         if was_wal {
@@ -54345,11 +54365,25 @@ impl InsertSelectReplayEmitter<'_> {
                 || (!self.connection.fallback_capture_enabled.get()
                     && !self.connection.commit_capture_enabled.get())
             {
-                lean_future(|| {
-                    self.connection
-                        .execute_compiled_insert_replay_row_inline(plan, row_values)
-                })
-                .await
+                match self
+                    .connection
+                    .try_execute_compiled_insert_replay_row_sync(plan, row_values)
+                {
+                    insert_batch::SyncInsertReplayAttempt::Finished(outcome) => outcome,
+                    insert_batch::SyncInsertReplayAttempt::RunAsyncFull => {
+                        lean_future(|| {
+                            self.connection
+                                .execute_compiled_insert_replay_row_inline(plan, row_values)
+                        })
+                        .await
+                    }
+                    insert_batch::SyncInsertReplayAttempt::ResumeAsync(yielded) => {
+                        Box::pin(self.connection.finish_compiled_insert_replay_row_from_yield(
+                            plan, row_values, *yielded,
+                        ))
+                        .await
+                    }
+                }
             } else {
                 self.connection
                     .execute_compiled_insert_replay_row(plan, row_values)
@@ -77171,11 +77205,11 @@ impl Connection {
             return Ok(());
         }
         let flush_start = profile_flush.then(Instant::now);
-        let result = async {
+        let result = Box::pin(async {
             self.flush_pending_direct_update_leaf_patch_run(cx).await?;
             self.flush_pending_direct_delete_leaf_run(cx).await?;
             self.flush_pending_direct_insert_page_run(cx).await
-        }
+        })
         .await;
         record_hot_path_duration(&FSQLITE_DIRECT_WRITE_FLUSH_TIME_NS, flush_start);
         result
@@ -81926,6 +81960,24 @@ impl Connection {
             return;
         }
 
+        if runtime_requirements.autoincrement_root_page.is_none()
+            && version_store.is_none()
+            && engine.try_apply_reusable_table_execution_scalars_fast(
+                self.schema_generation(),
+                func_registry,
+                &self.collation_registry,
+                schema_cookie,
+                reject_mem_fallback,
+                memdb_rows_loaded,
+                storage_cursor_memdb_count_shortcuts_safe,
+                collect_result_rows,
+                max_collected_result_rows,
+                text_encoding,
+            )
+        {
+            return;
+        }
+
         self.ensure_table_execution_metadata_cached();
         let metadata_guard = self.table_execution_metadata_cache.borrow();
         let metadata = metadata_guard.as_ref().expect(
@@ -81947,11 +81999,6 @@ impl Connection {
                             map
                         })
                 });
-        let column_defaults_by_root_page = if runtime_requirements.needs_column_defaults {
-            &metadata.column_defaults_by_root_page
-        } else {
-            empty_column_defaults_arc_ref()
-        };
         let _ = engine.apply_reusable_table_execution_state_ref(ReusableTableExecutionStateRef {
             func_registry,
             collation_registry: &self.collation_registry,
@@ -81962,7 +82009,7 @@ impl Connection {
             first_not_null_non_ipk_col_by_root_page: &metadata
                 .first_not_null_non_ipk_col_by_root_page,
             ipk_label_by_root_page: &metadata.ipk_label_by_root_page,
-            column_defaults_by_root_page,
+            column_defaults_by_root_page: &metadata.column_defaults_by_root_page,
             index_desc_flags_by_root_page: &metadata.index_desc_flags_by_root_page,
             index_collations_by_root_page: &metadata.index_collations_by_root_page,
             record_slots_by_root_page: &metadata.record_slots_by_root_page,
@@ -81975,6 +82022,9 @@ impl Connection {
             max_collected_result_rows,
             text_encoding,
         });
+        if autoincrement_seq_map.is_none() && version_store.is_none() {
+            engine.set_applied_metadata_schema_generation(metadata.schema_generation);
+        }
     }
 
     /// Synchronously prepare a cached or fresh `VdbeEngine` for a table program
@@ -131604,6 +131654,226 @@ impl Connection {
         }
     }
 
+    /// Apply post-execution `execute_table_program_with_cx` connection state
+    /// updates from a completed `(TableProgramExecOutcome, Option<Box<VdbeEngine>>)`
+    /// (shared by both synchronous and resumed execution, bd-fpr5g lever 8).
+    fn apply_table_program_cx_outcome(
+        &self,
+        result: std::result::Result<(Vec<Row>, usize, Option<i64>), TableProgramExecError>,
+        txn_back: Option<TransactionKind>,
+        mut engine_back: Option<Box<VdbeEngine>>,
+        track_last_insert_rowid: bool,
+        invalidate_memdb_count_shortcuts_on_success: bool,
+    ) -> Result<(Vec<Row>, usize, Option<i64>)> {
+        let memdb_count_shortcuts_safe_after_exec = engine_back
+            .as_ref()
+            .is_some_and(|engine| engine.storage_cursor_memdb_count_shortcuts_safe());
+        let replace_victims = engine_back
+            .as_deref_mut()
+            .map(VdbeEngine::take_replace_victims)
+            .unwrap_or_default();
+        let staged_replace_write = engine_back
+            .as_deref_mut()
+            .and_then(VdbeEngine::take_staged_replace_write);
+        *self.cached_vdbe_engine.borrow_mut() = engine_back;
+        if let Some(txn) = txn_back {
+            *self.active_txn.borrow_mut() = Some(txn);
+        }
+        match result {
+            Ok((rows, changes, last_insert_rowid)) => {
+                *self.last_replace_victims.borrow_mut() = replace_victims;
+                *self.pending_staged_replace_write.borrow_mut() = staged_replace_write;
+                self.clear_table_program_error_state();
+                if track_last_insert_rowid && let Some(last_insert_rowid) = last_insert_rowid {
+                    self.set_last_insert_rowid_without_sync(last_insert_rowid);
+                }
+                if invalidate_memdb_count_shortcuts_on_success {
+                    self.memdb_storage_count_shortcuts_safe
+                        .set(memdb_count_shortcuts_safe_after_exec);
+                    if !memdb_count_shortcuts_safe_after_exec {
+                        self.memdb_rows_loaded.set(false);
+                        self.memdb_requires_active_txn_reload.set(true);
+                    }
+                }
+                Ok((
+                    rows,
+                    changes,
+                    if track_last_insert_rowid {
+                        last_insert_rowid
+                    } else {
+                        None
+                    },
+                ))
+            }
+            Err(exec_error) => {
+                if invalidate_memdb_count_shortcuts_on_success {
+                    self.memdb_storage_count_shortcuts_safe.set(false);
+                }
+                self.record_table_program_error_state(
+                    exec_error.changes,
+                    if track_last_insert_rowid {
+                        exec_error.last_insert_rowid
+                    } else {
+                        None
+                    },
+                );
+                self.record_constraint_failure_action(
+                    &exec_error.error,
+                    exec_error.constraint_failure_action,
+                );
+                Err(exec_error.error)
+            }
+        }
+    }
+
+    /// Run a non-row-returning main-schema DML table program purely
+    /// synchronously without constructing an async future or `Box::pin`
+    /// (bd-fpr5g lever 8). Falls back to `finish_table_program_with_db_async`
+    /// on mid-program yield or to `execute_table_program_with_cx` when
+    /// preconditions require the full async path.
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_table_program_dml_sync_or_async(
+        &self,
+        program: &VdbeProgram,
+        params: Option<&[SqliteValue]>,
+        track_last_insert_rowid: bool,
+        runtime_requirements: TableExecutionRuntimeRequirements,
+        execution_cx: &Cx,
+        invalidate_memdb_count_shortcuts_on_success: bool,
+    ) -> Result<(usize, Option<i64>)> {
+        if !self.has_pending_direct_write_runs()
+            && !hot_path_profile_enabled()
+            && *self.reject_mem_fallback.borrow()
+            && !program.requires_attached_memdb()
+            && !tracing::enabled!(target: "fsqlite.execution", tracing::Level::DEBUG)
+            && !tracing::enabled!(target: "fsqlite.trace_export", tracing::Level::DEBUG)
+        {
+            self.last_replace_victims.borrow_mut().clear();
+            *self.pending_staged_replace_write.borrow_mut() = None;
+            let page_size = page_size_from_pragma_state(self.pragma_state.borrow().page_size)?;
+            let concurrent_session_id = self.ensure_cached_concurrent_session_id()?;
+            let txn = self.active_txn.borrow_mut().take();
+            let cookie = *self.schema_cookie.borrow();
+            let prepared = self.prepare_table_program_engine(
+                program,
+                params,
+                None,
+                execution_cx,
+                txn,
+                cookie,
+                concurrent_session_id,
+                runtime_requirements,
+                None,
+                true,
+                page_size,
+                false,
+                None,
+                invalidate_memdb_count_shortcuts_on_success,
+                false,
+                Vec::new(),
+                Some(self.statement_parallel_workers()),
+                false,
+            );
+            let mut engine = match prepared {
+                PreparedTableProgramEngine::Ready { engine, .. } => engine,
+                PreparedTableProgramEngine::ValidationFailed { error, txn, engine } => {
+                    return self
+                        .apply_table_program_cx_outcome(
+                            Err(error),
+                            txn,
+                            Some(engine),
+                            track_last_insert_rowid,
+                            invalidate_memdb_count_shortcuts_on_success,
+                        )
+                        .map(|(_, changes, rowid)| (changes, rowid));
+                }
+            };
+            let elide_stmt_journal = self.statement_elides_stmt_journal.get();
+            match engine.try_execute_with_borrowed_bindings_sync(program, params, None) {
+                Ok(SyncExecuteAttempt::Finished(outcome)) => {
+                    let ((result, txn_back), engine_back) = finish_table_program_outcome(
+                        engine,
+                        program,
+                        &self.db,
+                        false,
+                        false,
+                        elide_stmt_journal,
+                        Ok(outcome),
+                    );
+                    return self
+                        .apply_table_program_cx_outcome(
+                            result,
+                            txn_back,
+                            engine_back,
+                            track_last_insert_rowid,
+                            invalidate_memdb_count_shortcuts_on_success,
+                        )
+                        .map(|(_, changes, rowid)| (changes, rowid));
+                }
+                Err(err) => {
+                    let ((result, txn_back), engine_back) = finish_table_program_outcome(
+                        engine,
+                        program,
+                        &self.db,
+                        false,
+                        false,
+                        elide_stmt_journal,
+                        Err(err),
+                    );
+                    return self
+                        .apply_table_program_cx_outcome(
+                            result,
+                            txn_back,
+                            engine_back,
+                            track_last_insert_rowid,
+                            invalidate_memdb_count_shortcuts_on_success,
+                        )
+                        .map(|(_, changes, rowid)| (changes, rowid));
+                }
+                Ok(SyncExecuteAttempt::YieldToAsync(resume_state)) => {
+                    let ((result, txn_back), engine_back) =
+                        Box::pin(finish_table_program_with_db_async(
+                            engine,
+                            false,
+                            program,
+                            params,
+                            &self.db,
+                            false,
+                            None,
+                            false,
+                            elide_stmt_journal,
+                            resume_state,
+                        ))
+                        .await;
+                    return self
+                        .apply_table_program_cx_outcome(
+                            result,
+                            txn_back,
+                            engine_back,
+                            track_last_insert_rowid,
+                            invalidate_memdb_count_shortcuts_on_success,
+                        )
+                        .map(|(_, changes, rowid)| (changes, rowid));
+                }
+            }
+        }
+        let (_, changes, rowid) = lean_future(|| {
+            self.execute_table_program_with_cx(
+                program,
+                params,
+                track_last_insert_rowid,
+                runtime_requirements,
+                execution_cx,
+                invalidate_memdb_count_shortcuts_on_success,
+                Vec::new(),
+                None,
+                false,
+            )
+        })
+        .await?;
+        Ok((changes, rowid))
+    }
+
     /// The OFFSET counter `program` left unconsumed in the engine that
     /// [`Self::execute_table_program_with_cx`] parked when it returned
     /// (bd-ct8zm). Read it right after a successful execution of `program`:
@@ -180437,96 +180707,18 @@ fn default_vfs_temp_file_backend(
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
-async fn execute_table_program_with_db(
-    prepared: PreparedTableProgramEngine,
+fn finish_table_program_outcome(
+    mut engine: Box<VdbeEngine>,
     program: &VdbeProgram,
-    params: Option<&[SqliteValue]>,
     db: &Rc<RefCell<MemDatabase>>,
+    attach_memdb: bool,
     collect_rows: bool,
-    mut row_sink: Option<TableRowSink<'_, '_>>,
-    stage_write_on_replace_victims: bool,
     elide_stmt_journal_on_abort: bool,
+    exec_res: Result<ExecOutcome>,
 ) -> (TableProgramExecOutcome, Option<Box<VdbeEngine>>) {
-    let (mut engine, attach_memdb) = match prepared {
-        PreparedTableProgramEngine::Ready {
-            engine,
-            attach_memdb,
-        } => (engine, attach_memdb),
-        PreparedTableProgramEngine::ValidationFailed { error, txn, engine } => {
-            return ((Err(error), txn), Some(engine));
-        }
-    };
-    // bd-5bq6u: statement-scoped atomicity for the MemDatabase (TEMP) lane.
-    //
-    // Main-schema statements are atomic because they run inside the pager's
-    // implicit transaction. TEMP tables are not in the pager -- they live in this
-    // MemDatabase image under sentinel root pages -- so a statement that failed
-    // partway used to leave its earlier row writes permanently applied.
-    // MemDatabase already carries a full undo log; capture the version on entry
-    // so a failed statement can be unwound to exactly what it wrote.
-    db.borrow_mut().begin_statement();
-    let execution_span = tracing::enabled!(target: "fsqlite.execution", tracing::Level::DEBUG)
-        .then(|| {
-            let span = tracing::span!(
-                target: "fsqlite.execution",
-                tracing::Level::DEBUG,
-                "execution",
-                mode = "vdbe"
-            );
-            record_trace_span_created();
-            span
-        });
-    let _execution_guard = execution_span.as_ref().map(tracing::Span::enter);
-
-    if attach_memdb {
-        // Lend the MemDatabase to the engine for the duration of execution.
-        // bd-perf: Reuse a thread-local placeholder to avoid MemDatabase::new()
-        // allocation per execution. The placeholder is never read — it just
-        // satisfies the RefCell while the real DB is in the engine.
-        let placeholder = MEMDB_PLACEHOLDER
-            .with(|p| p.borrow_mut().take())
-            .unwrap_or_else(MemDatabase::new);
-        let db_value = db.replace(placeholder);
-        engine.set_database(db_value);
-    }
-
-    // Always take the DB and txn back, even if execution returns Err.
-    let trace_export_enabled =
-        tracing::enabled!(target: "fsqlite.trace_export", tracing::Level::DEBUG);
-    let export_started = trace_export_enabled.then(fsqlite_types::sync_primitives::Instant::now);
-    let exec_res = if let Some(sink) = row_sink.as_mut() {
-        engine.set_collect_result_rows(false);
-        let mut bridge = |values: &mut Vec<SqliteValue>| sink.accept(values);
-        engine
-            .execute_with_borrowed_bindings_and_row_handler(program, params, &mut bridge)
-            .await
-    } else if let Some(params) = params {
-        engine
-            .execute_with_borrowed_bindings(program, Some(params))
-            .await
-    } else {
-        engine.execute(program).await
-    };
-    if let Some(export_started) = export_started {
-        let export_latency_us =
-            u64::try_from(export_started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        record_trace_export(1, export_latency_us);
-    }
     if exec_res.is_err() || matches!(exec_res, Ok(ExecOutcome::Error { .. })) {
         record_trace_export_error();
     }
-    let exec_res = if stage_write_on_replace_victims
-        && matches!(exec_res, Ok(ExecOutcome::Done))
-        && !engine.replace_victims_is_empty()
-    {
-        match engine.stash_staged_replace_write().await {
-            Ok(()) => exec_res,
-            Err(error) => Err(error),
-        }
-    } else {
-        exec_res
-    };
     let engine_rowid = engine.last_insert_rowid();
 
     if attach_memdb && let Some(db_value) = engine.take_database() {
@@ -180546,6 +180738,9 @@ async fn execute_table_program_with_db(
         match engine.take_transaction() {
             Ok(txn) => txn,
             Err(e) => {
+                if attach_memdb {
+                    db.borrow_mut().end_statement(true);
+                }
                 return (
                     (
                         Err(TableProgramExecError {
@@ -180595,55 +180790,47 @@ async fn execute_table_program_with_db(
         }),
     };
     // bd-5bq6u: unwind this statement's MemDatabase writes when it failed, so a
-    // partially applied TEMP statement does not survive. Not every failure
-    // discards rows: a failure that resolves with FAIL (and RAISE(FAIL)) stops
-    // at the offending row but KEEPS the rows already written. That is the same
-    // rule `with_statement_fk_validation_scope` applies to retained-row
-    // validation.
-    let unwind = result.as_ref().is_err_and(|failure| {
-        !(constraint_failure_keeps_rows(
-            &failure.error,
-            failure.constraint_failure_action,
-            program.preserves_rows_on_constraint(),
-        ) || (elide_stmt_journal_on_abort
-            && error_keeps_rows_when_stmt_journal_elided(&failure.error)))
-    });
-    db.borrow_mut().end_statement(unwind);
+    // partially applied TEMP statement does not survive. When `!attach_memdb`,
+    // the engine never held `db`, so no MemDatabase statement journal is needed.
+    if attach_memdb {
+        let unwind = result.as_ref().is_err_and(|failure| {
+            !(constraint_failure_keeps_rows(
+                &failure.error,
+                failure.constraint_failure_action,
+                program.preserves_rows_on_constraint(),
+            ) || (elide_stmt_journal_on_abort
+                && error_keeps_rows_when_stmt_journal_elided(&failure.error)))
+        });
+        db.borrow_mut().end_statement(unwind);
+    }
     ((result, txn_back), Some(engine))
 }
 
-async fn execute_table_program_exactly_one_row_with_db(
-    prepared: PreparedTableProgramEngine,
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+#[cold]
+async fn finish_table_program_with_db_async(
+    mut engine: Box<VdbeEngine>,
+    attach_memdb: bool,
     program: &VdbeProgram,
     params: Option<&[SqliteValue]>,
     db: &Rc<RefCell<MemDatabase>>,
+    collect_rows: bool,
+    mut row_sink: Option<TableRowSink<'_, '_>>,
+    stage_write_on_replace_victims: bool,
     elide_stmt_journal_on_abort: bool,
-) -> (TableProgramSingleRowExecOutcome, Option<Box<VdbeEngine>>) {
-    let (mut engine, attach_memdb) = match prepared {
-        PreparedTableProgramEngine::Ready {
-            engine,
-            attach_memdb,
-        } => (engine, attach_memdb),
-        PreparedTableProgramEngine::ValidationFailed { error, txn, engine } => {
-            return ((Err(error), txn), Some(engine));
-        }
-    };
-    // bd-5bq6u: statement-scoped atomicity for the MemDatabase (TEMP) lane.
-    //
-    // Main-schema statements are atomic because they run inside the pager's
-    // implicit transaction. TEMP tables are not in the pager -- they live in this
-    // MemDatabase image under sentinel root pages -- so a statement that failed
-    // partway used to leave its earlier row writes permanently applied.
-    // MemDatabase already carries a full undo log; capture the version on entry
-    // so a failed statement can be unwound to exactly what it wrote.
-    db.borrow_mut().begin_statement();
+    resume_state: Option<SyncResumeState>,
+) -> (TableProgramExecOutcome, Option<Box<VdbeEngine>>) {
+    if attach_memdb {
+        // bd-5bq6u: statement-scoped atomicity for the MemDatabase (TEMP) lane.
+        db.borrow_mut().begin_statement();
+    }
     let execution_span = tracing::enabled!(target: "fsqlite.execution", tracing::Level::DEBUG)
         .then(|| {
             let span = tracing::span!(
                 target: "fsqlite.execution",
                 tracing::Level::DEBUG,
                 "execution",
-                mode = "vdbe_query_row"
+                mode = "vdbe"
             );
             record_trace_span_created();
             span
@@ -180651,7 +180838,7 @@ async fn execute_table_program_exactly_one_row_with_db(
     let _execution_guard = execution_span.as_ref().map(tracing::Span::enter);
 
     if attach_memdb {
-        // bd-perf: Reuse thread-local placeholder (same pattern as execute_table_program_with_db).
+        // Lend the MemDatabase to the engine for the duration of execution.
         let placeholder = MEMDB_PLACEHOLDER
             .with(|p| p.borrow_mut().take())
             .unwrap_or_else(MemDatabase::new);
@@ -180662,25 +180849,138 @@ async fn execute_table_program_exactly_one_row_with_db(
     let trace_export_enabled =
         tracing::enabled!(target: "fsqlite.trace_export", tracing::Level::DEBUG);
     let export_started = trace_export_enabled.then(fsqlite_types::sync_primitives::Instant::now);
-    let exec_res = if let Some(params) = params {
+    let exec_res = if let Some(sink) = row_sink.as_mut() {
+        engine.set_collect_result_rows(false);
+        let mut bridge = |values: &mut Vec<SqliteValue>| sink.accept(values);
         engine
-            .execute_with_borrowed_bindings(program, Some(params))
+            .resume_after_sync_attempt(program, params, Some(&mut bridge), resume_state)
             .await
     } else {
-        engine.execute(program).await
+        engine
+            .resume_after_sync_attempt(program, params, None, resume_state)
+            .await
     };
     if let Some(export_started) = export_started {
         let export_latency_us =
             u64::try_from(export_started.elapsed().as_micros()).unwrap_or(u64::MAX);
         record_trace_export(1, export_latency_us);
     }
+    let exec_res = if stage_write_on_replace_victims
+        && matches!(exec_res, Ok(ExecOutcome::Done))
+        && !engine.replace_victims_is_empty()
+    {
+        match engine.stash_staged_replace_write().await {
+            Ok(()) => exec_res,
+            Err(error) => Err(error),
+        }
+    } else {
+        exec_res
+    };
+    finish_table_program_outcome(
+        engine,
+        program,
+        db,
+        attach_memdb,
+        collect_rows,
+        elide_stmt_journal_on_abort,
+        exec_res,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+async fn execute_table_program_with_db(
+    prepared: PreparedTableProgramEngine,
+    program: &VdbeProgram,
+    params: Option<&[SqliteValue]>,
+    db: &Rc<RefCell<MemDatabase>>,
+    collect_rows: bool,
+    mut row_sink: Option<TableRowSink<'_, '_>>,
+    stage_write_on_replace_victims: bool,
+    elide_stmt_journal_on_abort: bool,
+) -> (TableProgramExecOutcome, Option<Box<VdbeEngine>>) {
+    let (mut engine, attach_memdb) = match prepared {
+        PreparedTableProgramEngine::Ready {
+            engine,
+            attach_memdb,
+        } => (engine, attach_memdb),
+        PreparedTableProgramEngine::ValidationFailed { error, txn, engine } => {
+            return ((Err(error), txn), Some(engine));
+        }
+    };
+    // bd-fpr5g lever 8: run resident-page main-schema programs completely
+    // synchronously without constructing or polling the ~11.7 KB async VDBE
+    // future or touching MemDatabase's statement journal. Only fall back to
+    // `Box::pin(finish_table_program_with_db_async)` when an opcode yields to
+    // async I/O, tracing/metrics/JIT are active, or `attach_memdb` is required.
+    let resume_state = if !attach_memdb
+        && !stage_write_on_replace_victims
+        && !tracing::enabled!(target: "fsqlite.execution", tracing::Level::DEBUG)
+        && !tracing::enabled!(target: "fsqlite.trace_export", tracing::Level::DEBUG)
+    {
+        let attempt = if let Some(sink) = row_sink.as_mut() {
+            engine.set_collect_result_rows(false);
+            let mut bridge = |values: &mut Vec<SqliteValue>| sink.accept(values);
+            engine.try_execute_with_borrowed_bindings_sync(program, params, Some(&mut bridge))
+        } else {
+            engine.try_execute_with_borrowed_bindings_sync(program, params, None)
+        };
+        match attempt {
+            Ok(SyncExecuteAttempt::Finished(outcome)) => {
+                return finish_table_program_outcome(
+                    engine,
+                    program,
+                    db,
+                    false,
+                    collect_rows,
+                    elide_stmt_journal_on_abort,
+                    Ok(outcome),
+                );
+            }
+            Err(err) => {
+                return finish_table_program_outcome(
+                    engine,
+                    program,
+                    db,
+                    false,
+                    collect_rows,
+                    elide_stmt_journal_on_abort,
+                    Err(err),
+                );
+            }
+            Ok(SyncExecuteAttempt::YieldToAsync(resume_state)) => resume_state,
+        }
+    } else {
+        None
+    };
+    Box::pin(finish_table_program_with_db_async(
+        engine,
+        attach_memdb,
+        program,
+        params,
+        db,
+        collect_rows,
+        row_sink,
+        stage_write_on_replace_victims,
+        elide_stmt_journal_on_abort,
+        resume_state,
+    ))
+    .await
+}
+
+fn finish_table_program_single_row_outcome(
+    mut engine: Box<VdbeEngine>,
+    program: &VdbeProgram,
+    db: &Rc<RefCell<MemDatabase>>,
+    attach_memdb: bool,
+    elide_stmt_journal_on_abort: bool,
+    exec_res: Result<ExecOutcome>,
+) -> (TableProgramSingleRowExecOutcome, Option<Box<VdbeEngine>>) {
     if exec_res.is_err() || matches!(exec_res, Ok(ExecOutcome::Error { .. })) {
         record_trace_export_error();
     }
     let engine_rowid = engine.last_insert_rowid();
 
     if attach_memdb && let Some(db_value) = engine.take_database() {
-        // bd-perf: Return placeholder to thread-local for reuse.
         let old_placeholder = db.replace(db_value);
         MEMDB_PLACEHOLDER.with(|p| {
             *p.borrow_mut() = Some(old_placeholder);
@@ -180689,6 +180989,9 @@ async fn execute_table_program_exactly_one_row_with_db(
     let txn_back = match engine.take_transaction() {
         Ok(txn) => txn,
         Err(e) => {
+            if attach_memdb {
+                db.borrow_mut().end_statement(true);
+            }
             return (
                 (
                     Err(TableProgramExecError {
@@ -180724,22 +181027,131 @@ async fn execute_table_program_exactly_one_row_with_db(
             constraint_failure_action: engine.constraint_failure_action(),
         }),
     };
-    // bd-5bq6u: unwind this statement's MemDatabase writes when it failed, so a
-    // partially applied TEMP statement does not survive. Not every failure
-    // discards rows: a failure that resolves with FAIL (and RAISE(FAIL)) stops
-    // at the offending row but KEEPS the rows already written. That is the same
-    // rule `with_statement_fk_validation_scope` applies to retained-row
-    // validation.
-    let unwind = result.as_ref().is_err_and(|failure| {
-        !(constraint_failure_keeps_rows(
-            &failure.error,
-            failure.constraint_failure_action,
-            program.preserves_rows_on_constraint(),
-        ) || (elide_stmt_journal_on_abort
-            && error_keeps_rows_when_stmt_journal_elided(&failure.error)))
-    });
-    db.borrow_mut().end_statement(unwind);
+    if attach_memdb {
+        let unwind = result.as_ref().is_err_and(|failure| {
+            !(constraint_failure_keeps_rows(
+                &failure.error,
+                failure.constraint_failure_action,
+                program.preserves_rows_on_constraint(),
+            ) || (elide_stmt_journal_on_abort
+                && error_keeps_rows_when_stmt_journal_elided(&failure.error)))
+        });
+        db.borrow_mut().end_statement(unwind);
+    }
     ((result, txn_back), Some(engine))
+}
+
+#[cold]
+async fn finish_table_program_exactly_one_row_with_db_async(
+    mut engine: Box<VdbeEngine>,
+    attach_memdb: bool,
+    program: &VdbeProgram,
+    params: Option<&[SqliteValue]>,
+    db: &Rc<RefCell<MemDatabase>>,
+    elide_stmt_journal_on_abort: bool,
+    resume_state: Option<SyncResumeState>,
+) -> (TableProgramSingleRowExecOutcome, Option<Box<VdbeEngine>>) {
+    if attach_memdb {
+        db.borrow_mut().begin_statement();
+    }
+    let execution_span = tracing::enabled!(target: "fsqlite.execution", tracing::Level::DEBUG)
+        .then(|| {
+            let span = tracing::span!(
+                target: "fsqlite.execution",
+                tracing::Level::DEBUG,
+                "execution",
+                mode = "vdbe_query_row"
+            );
+            record_trace_span_created();
+            span
+        });
+    let _execution_guard = execution_span.as_ref().map(tracing::Span::enter);
+
+    if attach_memdb {
+        let placeholder = MEMDB_PLACEHOLDER
+            .with(|p| p.borrow_mut().take())
+            .unwrap_or_else(MemDatabase::new);
+        let db_value = db.replace(placeholder);
+        engine.set_database(db_value);
+    }
+
+    let trace_export_enabled =
+        tracing::enabled!(target: "fsqlite.trace_export", tracing::Level::DEBUG);
+    let export_started = trace_export_enabled.then(fsqlite_types::sync_primitives::Instant::now);
+    let exec_res = engine
+        .resume_after_sync_attempt(program, params, None, resume_state)
+        .await;
+    if let Some(export_started) = export_started {
+        let export_latency_us =
+            u64::try_from(export_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        record_trace_export(1, export_latency_us);
+    }
+    finish_table_program_single_row_outcome(
+        engine,
+        program,
+        db,
+        attach_memdb,
+        elide_stmt_journal_on_abort,
+        exec_res,
+    )
+}
+
+async fn execute_table_program_exactly_one_row_with_db(
+    prepared: PreparedTableProgramEngine,
+    program: &VdbeProgram,
+    params: Option<&[SqliteValue]>,
+    db: &Rc<RefCell<MemDatabase>>,
+    elide_stmt_journal_on_abort: bool,
+) -> (TableProgramSingleRowExecOutcome, Option<Box<VdbeEngine>>) {
+    let (mut engine, attach_memdb) = match prepared {
+        PreparedTableProgramEngine::Ready {
+            engine,
+            attach_memdb,
+        } => (engine, attach_memdb),
+        PreparedTableProgramEngine::ValidationFailed { error, txn, engine } => {
+            return ((Err(error), txn), Some(engine));
+        }
+    };
+    let resume_state = if !attach_memdb
+        && !tracing::enabled!(target: "fsqlite.execution", tracing::Level::DEBUG)
+        && !tracing::enabled!(target: "fsqlite.trace_export", tracing::Level::DEBUG)
+    {
+        match engine.try_execute_with_borrowed_bindings_sync(program, params, None) {
+            Ok(SyncExecuteAttempt::Finished(outcome)) => {
+                return finish_table_program_single_row_outcome(
+                    engine,
+                    program,
+                    db,
+                    false,
+                    elide_stmt_journal_on_abort,
+                    Ok(outcome),
+                );
+            }
+            Err(err) => {
+                return finish_table_program_single_row_outcome(
+                    engine,
+                    program,
+                    db,
+                    false,
+                    elide_stmt_journal_on_abort,
+                    Err(err),
+                );
+            }
+            Ok(SyncExecuteAttempt::YieldToAsync(resume_state)) => resume_state,
+        }
+    } else {
+        None
+    };
+    Box::pin(finish_table_program_exactly_one_row_with_db_async(
+        engine,
+        attach_memdb,
+        program,
+        params,
+        db,
+        elide_stmt_journal_on_abort,
+        resume_state,
+    ))
+    .await
 }
 
 fn expression_only_limit_requires_dynamic_evaluation(select: &SelectStatement) -> bool {

@@ -48,6 +48,7 @@ trait ErasedNativeTransaction: Send {
     fn forget_cached_page(&self, page: PageNumber);
     fn try_take_staged_page_data(&mut self, page: PageNumber) -> Option<PageData>;
     fn try_mutate_staged_page_data(&mut self, page: PageNumber, f: &mut dyn FnMut(&mut PageData)) -> bool;
+    fn staged_page_image_token(&self, page: PageNumber) -> Option<u64>;
     fn pager_commit_state(&self) -> PagerCommitState;
     fn is_writer(&self) -> bool;
     fn has_pending_writes(&self) -> bool;
@@ -134,6 +135,9 @@ where
     }
     fn try_mutate_staged_page_data(&mut self, page: PageNumber, f: &mut dyn FnMut(&mut PageData)) -> bool {
         TransactionHandle::try_mutate_staged_page_data(self, page, f)
+    }
+    fn staged_page_image_token(&self, page: PageNumber) -> Option<u64> {
+        TransactionHandle::staged_page_image_token(self, page)
     }
     fn pager_commit_state(&self) -> PagerCommitState { TransactionHandle::pager_commit_state(self) }
     fn is_writer(&self) -> bool { TransactionHandle::is_writer(self) }
@@ -298,6 +302,9 @@ impl TransactionHandle for NativeTransactionDispatch {
     }
     fn try_mutate_staged_page_data(&mut self, page: PageNumber, f: &mut dyn FnMut(&mut PageData)) -> bool {
         self.inner.try_mutate_staged_page_data(page, f)
+    }
+    fn staged_page_image_token(&self, page: PageNumber) -> Option<u64> {
+        self.inner.staged_page_image_token(page)
     }
     fn pager_commit_state(&self) -> PagerCommitState { self.inner.pager_commit_state() }
     fn is_writer(&self) -> bool { self.inner.is_writer() }

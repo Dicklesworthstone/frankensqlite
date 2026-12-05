@@ -5757,6 +5757,13 @@ impl PageReader for SharedTxnPageIo {
         self.txn.borrow().get_resident_page(cx, page_no)
     }
 
+    fn staged_page_image_token(&self, page_no: PageNumber) -> Option<u64> {
+        if self.refuse_page_freed_in_concurrent_transaction(page_no).is_err() {
+            return None;
+        }
+        self.txn.borrow().staged_page_image_token(page_no)
+    }
+
     // The resident answer just made the concurrent-context check; see the
     // bd-h9o9r note on `read_btree_page_data` for the borrow held here.
     #[allow(clippy::await_holding_refcell_ref)]
@@ -6956,6 +6963,49 @@ impl CursorBackend {
             Self::Temp(c) => c.try_delete_table_leaf_cell_in_staged_image(),
             Self::Txn(c) => c.try_delete_table_leaf_cell_in_staged_image(),
             Self::TimeTravel(_) => false,
+        }
+    }
+
+    /// [`Self::first`] without waiting for a single-leaf resident root.
+    #[inline]
+    fn try_first_resident(&mut self, cx: &Cx) -> Result<Option<bool>> {
+        match self {
+            Self::Mem(c) => c.try_first_resident(cx),
+            Self::Temp(c) => c.try_first_resident(cx),
+            Self::Txn(c) => c.try_first_resident(cx),
+            Self::TimeTravel(c) => c.try_first_resident(cx),
+        }
+    }
+
+    /// Rightmost table-leaf append in a staged leaf image without waiting.
+    #[inline]
+    fn try_table_append_in_staged_rightmost_leaf(
+        &mut self,
+        cx: &Cx,
+        rowid: i64,
+        payload: &[u8],
+    ) -> Result<bool> {
+        match self {
+            Self::Mem(c) => c.try_table_append_in_staged_rightmost_leaf(cx, rowid, payload),
+            Self::Temp(c) => c.try_table_append_in_staged_rightmost_leaf(cx, rowid, payload),
+            Self::Txn(c) => c.try_table_append_in_staged_rightmost_leaf(cx, rowid, payload),
+            Self::TimeTravel(_) => Ok(false),
+        }
+    }
+
+    /// In-place same-size or compact-resized leaf overwrite in a staged image without waiting.
+    #[inline]
+    fn try_table_overwrite_current_payload_in_staged_image(
+        &mut self,
+        cx: &Cx,
+        rowid: i64,
+        payload: &[u8],
+    ) -> Result<bool> {
+        match self {
+            Self::Mem(c) => c.try_table_overwrite_current_payload_in_staged_image(cx, rowid, payload),
+            Self::Temp(c) => c.try_table_overwrite_current_payload_in_staged_image(cx, rowid, payload),
+            Self::Txn(c) => c.try_table_overwrite_current_payload_in_staged_image(cx, rowid, payload),
+            Self::TimeTravel(_) => Ok(false),
         }
     }
 
@@ -10534,6 +10584,25 @@ pub enum ExecOutcome {
     Error { code: i32, message: String },
 }
 
+/// Captured interpreter position when [`VdbeEngine::try_execute_with_borrowed_bindings_sync`]
+/// pauses before an opcode that needs the async/full execution path (bd-fpr5g lever 8).
+#[derive(Debug, Clone, Copy)]
+pub struct SyncResumeState {
+    pc: usize,
+    opcode_count: u64,
+}
+
+/// Outcome of attempting to execute a VDBE program purely synchronously without
+/// constructing the async interpreter future (bd-fpr5g lever 8).
+#[derive(Debug)]
+pub enum SyncExecuteAttempt {
+    /// Program completed synchronously (normal `Halt(p1 == 0)` or empty program).
+    Finished(ExecOutcome),
+    /// Program requires the async/full interpreter; pass the captured resume
+    /// state to [`VdbeEngine::resume_after_sync_attempt`].
+    YieldToAsync(Option<SyncResumeState>),
+}
+
 /// bd-nn29x: the conflict algorithm a failed constraint check resolved to.
 ///
 /// It decides what the statement boundary does with the failure (stock
@@ -10713,6 +10782,12 @@ impl MakeRecordStatementLookaside {
 
     fn take_buf(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.buf)
+    }
+
+    #[inline]
+    fn clear_buf_and_disarm(&mut self) {
+        self.sideband_reg = 0;
+        self.buf.clear();
     }
 
     #[cfg(test)]
@@ -10974,6 +11049,9 @@ pub struct VdbeEngine {
     /// Used by `ReadCookie` (p3=1) and `SetCookie` opcodes, and
     /// by `Transaction` for stale-schema detection.
     schema_cookie: u32,
+    /// Cached schema generation from the last full connection metadata bind
+    /// (bd-fpr5g lever 8). `0` means no generation stamp is currently valid.
+    applied_metadata_schema_generation: u64,
     /// Result of the last `Opcode::Compare` operation.
     last_compare_result: Option<Ordering>,
     /// Number of rows modified (inserted, deleted, or updated) during execution.
@@ -12344,6 +12422,7 @@ impl VdbeEngine {
             builtin_collations_overridden_cache: None,
             cold_state: None,
             schema_cookie: 0,
+            applied_metadata_schema_generation: 0,
             last_compare_result: None,
             changes: 0,
             replace_victims: Vec::new(),
@@ -12833,6 +12912,69 @@ impl VdbeEngine {
             self.collect_result_rows = true;
             self.max_collected_result_rows = None;
         }
+        self.statement_state_clean = true;
+        self.transaction_state_clear = false;
+    }
+
+    /// Lightweight per-statement reset for running another storage-cursor DML
+    /// program on the same already-attached `(VdbeEngine, TransactionKind)`
+    /// session inside one statement/trigger chain (bd-fpr5g lever 8).
+    ///
+    /// Preserves `txn_page_io`, `storage_cursors`, `spare_storage_cursors`,
+    /// `concurrent_rowid_allocator`, `execution_cx`, `page_size`, `text_encoding`,
+    /// `schema_cookie`, and all schema/function/collation metadata `Arc`s while
+    /// resetting every per-statement transient field identically to
+    /// `reset_for_reuse_preserving_runtime_setup(..., retain_cursors = true)`.
+    pub fn reset_for_reuse_same_txn_sync(&mut self, register_count: i32) {
+        #[allow(clippy::cast_possible_truncation)]
+        let count = (register_count.max(0) as u32 + 1) as usize;
+        let existing_len = self.registers.len();
+        let reuse_len = existing_len.min(count);
+        for reg in &mut self.registers[..reuse_len] {
+            if !matches!(reg, SqliteValue::Null) {
+                *reg = SqliteValue::Null;
+            }
+        }
+        if existing_len > count {
+            self.registers.truncate(count);
+        } else if existing_len < count {
+            self.registers.resize(count, SqliteValue::Null);
+        }
+        if !self.bindings.is_empty() {
+            self.bindings.clear();
+        }
+        self.collect_vdbe_metrics = false;
+        if !self.results.is_empty() {
+            self.results.clear();
+        }
+        self.drop_parked_read_cursors();
+        self.cleanup_ephemeral_tables();
+        self.writable_storage_cursor_opened = false;
+        self.clear_retained_storage_cursor_statement_state();
+        if !self.sorters.is_empty() {
+            self.sorters.clear();
+        }
+        self.pending_next_after_delete.clear();
+        self.retain_storage_cursors_on_close = true;
+        self.flush_pending_func_calls();
+        self.scalar_function_cache.clear();
+        self.aggregate_function_cache.clear();
+        self.clear_statement_cold_state(true);
+        self.last_compare_result = None;
+        self.changes = 0;
+        if !self.replace_victims.is_empty() {
+            self.replace_victims.clear();
+        }
+        self.stage_write_on_replace_victims = false;
+        self.last_insert_rowid = 0;
+        self.last_insert_rowid_valid = false;
+        if !self.autoinc_alloc_high_water.is_empty() {
+            self.autoinc_alloc_high_water.clear();
+        }
+        self.last_insert_cursor_id = None;
+        self.fk_counter = 0;
+        self.constraint_failure_action = None;
+        self.make_record_lookaside.clear_buf_and_disarm();
         self.statement_state_clean = true;
         self.transaction_state_clear = false;
     }
@@ -13441,6 +13583,7 @@ impl VdbeEngine {
         } = state;
         self.text_encoding = text_encoding;
         self.text_encoding_authoritative = true;
+        self.applied_metadata_schema_generation = 0;
 
         let mut outcome = ReusableTableExecutionStateOutcome::default();
         let mut note_rebind = |changed: bool| {
@@ -13623,6 +13766,58 @@ impl VdbeEngine {
         outcome
     }
 
+    /// Record the schema generation whose full connection metadata was just
+    /// bound to this engine with an empty autoincrement map.
+    #[inline]
+    pub fn set_applied_metadata_schema_generation(&mut self, generation: u64) {
+        self.applied_metadata_schema_generation = generation;
+    }
+
+    /// Steady-state scalar-only table execution state update (bd-fpr5g lever 8).
+    ///
+    /// Returns `true` when the engine already holds the exact metadata maps for
+    /// `schema_generation`, `func_registry`, `collation_registry`, and empty
+    /// autoincrement/version-store state, updating only the per-statement scalar
+    /// flags without repeating 12 `Arc::ptr_eq` checks.
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+    #[inline]
+    pub fn try_apply_reusable_table_execution_scalars_fast(
+        &mut self,
+        schema_generation: u64,
+        func_registry: &Arc<FunctionRegistry>,
+        collation_registry: &Arc<Mutex<CollationRegistry>>,
+        schema_cookie: u32,
+        reject_mem_fallback: bool,
+        memdb_rows_loaded: bool,
+        storage_cursor_memdb_count_shortcuts_safe: bool,
+        collect_result_rows: bool,
+        max_collected_result_rows: Option<usize>,
+        text_encoding: TextEncoding,
+    ) -> bool {
+        if schema_generation == 0
+            || self.applied_metadata_schema_generation != schema_generation
+            || !self.autoincrement_seq_by_root_page.is_empty()
+            || self.version_store.is_some()
+            || !Arc::ptr_eq(&self.collation_registry, collation_registry)
+            || self
+                .func_registry
+                .as_ref()
+                .is_none_or(|current| !Arc::ptr_eq(current, func_registry))
+        {
+            return false;
+        }
+        self.text_encoding = text_encoding;
+        self.text_encoding_authoritative = true;
+        self.schema_cookie = schema_cookie;
+        self.reject_mem_fallback = reject_mem_fallback;
+        self.memdb_rows_loaded = memdb_rows_loaded;
+        self.storage_cursor_memdb_count_shortcuts_safe =
+            storage_cursor_memdb_count_shortcuts_safe;
+        self.collect_result_rows = collect_result_rows;
+        self.max_collected_result_rows = max_collected_result_rows;
+        true
+    }
+
     pub fn apply_reusable_table_execution_state(
         &mut self,
         state: ReusableTableExecutionState,
@@ -13649,6 +13844,7 @@ impl VdbeEngine {
         } = state;
         self.text_encoding = text_encoding;
         self.text_encoding_authoritative = true;
+        self.applied_metadata_schema_generation = 0;
 
         let mut outcome = ReusableTableExecutionStateOutcome::default();
         let mut note_rebind = |changed: bool| {
@@ -13825,6 +14021,17 @@ impl VdbeEngine {
     #[must_use]
     pub fn replace_victims_is_empty(&self) -> bool {
         self.replace_victims.is_empty()
+    }
+
+    /// Whether the most recent execution recorded any REPLACE victims or
+    /// staged a deferred REPLACE write.
+    #[must_use]
+    pub fn has_replace_victims_or_staged_write(&self) -> bool {
+        !self.replace_victims.is_empty()
+            || self
+                .cold_state
+                .as_deref()
+                .is_some_and(|cold| cold.staged_replace_write.is_some())
     }
 
     /// Enable or disable bd-ygcuj staged-write deferral when REPLACE victims
@@ -16520,15 +16727,7 @@ impl VdbeEngine {
         }
     }
 
-    async fn execute_with_borrowed_bindings_internal(
-        &mut self,
-        program: &VdbeProgram,
-        borrowed_bindings: Option<&[SqliteValue]>,
-        row_handler: Option<&mut ResultRowCallback<'_>>,
-    ) -> Result<ExecOutcome> {
-        let outcome = self
-            .execute_program_body(program, borrowed_bindings, row_handler)
-            .await;
+    fn finalize_execution_outcome(&mut self, outcome: Result<ExecOutcome>) -> Result<ExecOutcome> {
         self.flush_pending_func_calls();
         // Bead .33: stock's next `OP_NewRowid` is `max(rowid) + 1`, so a
         // failed statement leaves no gap at a rowid it allocated and never
@@ -16552,12 +16751,28 @@ impl VdbeEngine {
         outcome
     }
 
-    async fn execute_program_body(
+    /// Attempt to run `program` purely synchronously through the hot sync lane
+    /// without constructing or polling the async interpreter future (bd-fpr5g lever 8).
+    ///
+    /// Returns [`SyncExecuteAttempt::Finished`] if the program halted normally,
+    /// or [`SyncExecuteAttempt::YieldToAsync`] if tracing/metrics/JIT are active
+    /// or execution reached an opcode that needs the async/full interpreter.
+    pub fn try_execute_with_borrowed_bindings_sync(
         &mut self,
         program: &VdbeProgram,
         borrowed_bindings: Option<&[SqliteValue]>,
         mut row_handler: Option<&mut ResultRowCallback<'_>>,
-    ) -> Result<ExecOutcome> {
+    ) -> Result<SyncExecuteAttempt> {
+        if self.trace_opcodes
+            || vdbe_metrics_enabled()
+            || vdbe_jit_enabled()
+            || tracing::enabled!(target: "fsqlite_vdbe::statement", tracing::Level::DEBUG)
+            || tracing::enabled!(target: "fsqlite_vdbe", tracing::Level::INFO)
+            || tracing::enabled!(target: "fsqlite_vdbe::slow_query", tracing::Level::INFO)
+        {
+            return Ok(SyncExecuteAttempt::YieldToAsync(None));
+        }
+
         let _record_profile_scope = enter_record_profile_scope(RecordProfileScope::VdbeEngine);
         let _pipeline_profile_stage = enter_vdbe_execute_profile_stage();
         let estimated_make_record_capacity =
@@ -16585,36 +16800,147 @@ impl VdbeEngine {
 
         let ops = program.ops();
         if ops.is_empty() {
-            return Ok(ExecOutcome::Done);
+            self.flush_pending_func_calls();
+            return Ok(SyncExecuteAttempt::Finished(ExecOutcome::Done));
         }
 
-        // Pre-size the register file to the program's declared register count
-        // so that per-opcode register writes never need bounds-check + resize.
-        // This eliminates a branch from every set_reg/set_reg_fast in the hot loop.
         let reg_count = usize::try_from(program.register_count()).unwrap_or(0);
         if self.registers.len() < reg_count {
             self.registers.resize(reg_count, SqliteValue::Null);
         }
-        // A reused engine can execute again without a reset. LIMIT zero may
-        // bypass OFFSET initialization, so never expose the previous run's
-        // counter as progress for this execution.
         if let Some(register) = program.result_offset_register() {
             self.set_reg(register, SqliteValue::Null);
         }
+        self.collect_vdbe_metrics = false;
 
-        let statement_debug_enabled =
-            tracing::enabled!(target: "fsqlite_vdbe::statement", tracing::Level::DEBUG);
-        let jit_enabled = vdbe_jit_enabled();
+        if let Err(err) = observe_execution_cancellation(&self.execution_cx) {
+            return self.finalize_execution_outcome(Err(err)).map(SyncExecuteAttempt::Finished);
+        }
+        let mut pc: usize = 0;
+        let mut opcode_count: u64 = 1;
+        match self.run_hot_opcodes_sync(
+            ops,
+            &mut pc,
+            &mut opcode_count,
+            &mut row_handler,
+            borrowed_bindings,
+        ) {
+            Ok(true) => {
+                self.flush_pending_func_calls();
+                Ok(SyncExecuteAttempt::Finished(ExecOutcome::Done))
+            }
+            Ok(false) => Ok(SyncExecuteAttempt::YieldToAsync(Some(SyncResumeState {
+                pc,
+                opcode_count,
+            }))),
+            Err(err) => self
+                .finalize_execution_outcome(Err(err))
+                .map(SyncExecuteAttempt::Finished),
+        }
+    }
+
+    /// Finish a program whose synchronous attempt yielded to the async/full
+    /// interpreter at `resume_state`.
+    pub async fn resume_after_sync_attempt(
+        &mut self,
+        program: &VdbeProgram,
+        borrowed_bindings: Option<&[SqliteValue]>,
+        row_handler: Option<&mut ResultRowCallback<'_>>,
+        resume_state: Option<SyncResumeState>,
+    ) -> Result<ExecOutcome> {
+        let outcome = self
+            .execute_program_body(program, borrowed_bindings, row_handler, resume_state)
+            .await;
+        self.finalize_execution_outcome(outcome)
+    }
+
+    async fn execute_with_borrowed_bindings_internal(
+        &mut self,
+        program: &VdbeProgram,
+        borrowed_bindings: Option<&[SqliteValue]>,
+        mut row_handler: Option<&mut ResultRowCallback<'_>>,
+    ) -> Result<ExecOutcome> {
+        let resume_state = match self.try_execute_with_borrowed_bindings_sync(
+            program,
+            borrowed_bindings,
+            row_handler.as_deref_mut(),
+        )? {
+            SyncExecuteAttempt::Finished(outcome) => return Ok(outcome),
+            SyncExecuteAttempt::YieldToAsync(resume_state) => resume_state,
+        };
+        let outcome = self
+            .execute_program_body(program, borrowed_bindings, row_handler, resume_state)
+            .await;
+        self.finalize_execution_outcome(outcome)
+    }
+
+    async fn execute_program_body(
+        &mut self,
+        program: &VdbeProgram,
+        borrowed_bindings: Option<&[SqliteValue]>,
+        mut row_handler: Option<&mut ResultRowCallback<'_>>,
+        resume_state: Option<SyncResumeState>,
+    ) -> Result<ExecOutcome> {
+        let _record_profile_scope = enter_record_profile_scope(RecordProfileScope::VdbeEngine);
+        let _pipeline_profile_stage = enter_vdbe_execute_profile_stage();
+        let ops = program.ops();
+        if resume_state.is_none() {
+            let estimated_make_record_capacity =
+                estimate_make_record_buffer_capacity(program, self.page_size);
+            self.make_record_lookaside
+                .prepare_for_statement(estimated_make_record_capacity);
+            if !self.statement_state_clean {
+                self.clear_statement_cold_state(self.retain_storage_cursors_on_close);
+                self.results.clear();
+                self.last_compare_result = None;
+                self.changes = 0;
+                self.replace_victims.clear();
+                self.last_insert_rowid = 0;
+                self.last_insert_rowid_valid = false;
+                self.last_insert_cursor_id = None;
+                self.fk_counter = 0;
+                self.cursor_root_pages.clear();
+            }
+            self.constraint_failure_action = None;
+            self.statement_state_clean = false;
+            let shared_table_index_meta = program.shared_table_index_meta();
+            if !Arc::ptr_eq(&self.table_index_meta, shared_table_index_meta) {
+                self.table_index_meta = Arc::clone(shared_table_index_meta);
+            }
+
+            if ops.is_empty() {
+                return Ok(ExecOutcome::Done);
+            }
+
+            // Pre-size the register file to the program's declared register count
+            // so that per-opcode register writes never need bounds-check + resize.
+            // This eliminates a branch from every set_reg/set_reg_fast in the hot loop.
+            let reg_count = usize::try_from(program.register_count()).unwrap_or(0);
+            if self.registers.len() < reg_count {
+                self.registers.resize(reg_count, SqliteValue::Null);
+            }
+            // A reused engine can execute again without a reset. LIMIT zero may
+            // bypass OFFSET initialization, so never expose the previous run's
+            // counter as progress for this execution.
+            if let Some(register) = program.result_offset_register() {
+                self.set_reg(register, SqliteValue::Null);
+            }
+        }
+
+        let statement_debug_enabled = resume_state.is_none()
+            && tracing::enabled!(target: "fsqlite_vdbe::statement", tracing::Level::DEBUG);
+        let jit_enabled = resume_state.is_none() && vdbe_jit_enabled();
         let jit_debug_enabled =
             jit_enabled && tracing::enabled!(target: "fsqlite_vdbe::jit", tracing::Level::DEBUG);
         let jit_info_enabled =
             jit_enabled && tracing::enabled!(target: "fsqlite_vdbe::jit", tracing::Level::INFO);
         let jit_warn_enabled =
             jit_enabled && tracing::enabled!(target: "fsqlite_vdbe::jit", tracing::Level::WARN);
-        let exec_info_enabled = tracing::enabled!(target: "fsqlite_vdbe", tracing::Level::INFO);
-        let slow_query_info_enabled =
-            tracing::enabled!(target: "fsqlite_vdbe::slow_query", tracing::Level::INFO);
-        let collect_vdbe_metrics = vdbe_metrics_enabled();
+        let exec_info_enabled =
+            resume_state.is_none() && tracing::enabled!(target: "fsqlite_vdbe", tracing::Level::INFO);
+        let slow_query_info_enabled = resume_state.is_none()
+            && tracing::enabled!(target: "fsqlite_vdbe::slow_query", tracing::Level::INFO);
+        let collect_vdbe_metrics = resume_state.is_none() && vdbe_metrics_enabled();
         self.collect_vdbe_metrics = collect_vdbe_metrics;
         let needs_statement_timing = collect_vdbe_metrics
             || statement_debug_enabled
@@ -16632,7 +16958,7 @@ impl VdbeEngine {
             0
         };
         let start_time = needs_statement_timing.then(Instant::now);
-        let mut opcode_count: u64 = 0;
+        let mut opcode_count: u64 = resume_state.map_or(0, |state| state.opcode_count);
         let mut local_opcode_execution_totals =
             collect_vdbe_metrics.then(|| vec![0_u64; Opcode::COUNT + 1].into_boxed_slice());
 
@@ -16821,7 +17147,8 @@ impl VdbeEngine {
             return Ok(outcome);
         }
 
-        let mut pc: usize = 0;
+        let mut pc: usize = resume_state.map_or(0, |state| state.pc);
+        let mut resumed_first_op = resume_state.is_some();
         // Opcode metrics and opcode tracing are recorded by this loop once per
         // opcode, so with either on the hot lane hands back after each one.
         let hot_lane_single_step = collect_vdbe_metrics || self.trace_opcodes;
@@ -16852,33 +17179,38 @@ impl VdbeEngine {
                 "VDBE pc={pc} out of bounds (len={})",
                 ops.len()
             );
-            if opcode_count & (VDBE_EXECUTION_CHECKPOINT_INTERVAL - 1) == 0 {
-                observe_execution_cancellation(&self.execution_cx)?;
-            }
-
-            let op = &ops[pc];
-            opcode_count += 1;
-            if collect_vdbe_metrics {
-                if let Some(local_opcode_execution_totals) = local_opcode_execution_totals.as_mut()
-                {
-                    let opcode_idx = usize::from(op.opcode as u8);
-                    local_opcode_execution_totals[opcode_idx] =
-                        local_opcode_execution_totals[opcode_idx].saturating_add(1);
+            if resumed_first_op {
+                resumed_first_op = false;
+            } else {
+                if opcode_count & (VDBE_EXECUTION_CHECKPOINT_INTERVAL - 1) == 0 {
+                    observe_execution_cancellation(&self.execution_cx)?;
                 }
-            }
-            if self.trace_opcodes {
-                self.trace_opcode(pc, op);
-            }
-            if !hot_lane_single_step
-                && self.run_hot_opcodes_sync(
-                    ops,
-                    &mut pc,
-                    &mut opcode_count,
-                    &mut row_handler,
-                    borrowed_bindings,
-                )?
-            {
-                break ExecOutcome::Done;
+
+                let op = &ops[pc];
+                opcode_count += 1;
+                if collect_vdbe_metrics {
+                    if let Some(local_opcode_execution_totals) =
+                        local_opcode_execution_totals.as_mut()
+                    {
+                        let opcode_idx = usize::from(op.opcode as u8);
+                        local_opcode_execution_totals[opcode_idx] =
+                            local_opcode_execution_totals[opcode_idx].saturating_add(1);
+                    }
+                }
+                if self.trace_opcodes {
+                    self.trace_opcode(pc, op);
+                }
+                if !hot_lane_single_step
+                    && self.run_hot_opcodes_sync(
+                        ops,
+                        &mut pc,
+                        &mut opcode_count,
+                        &mut row_handler,
+                        borrowed_bindings,
+                    )?
+                {
+                    break ExecOutcome::Done;
+                }
             }
             // Either single-stepping (metrics/tracing) skipped the sync lane,
             // or the sync lane stopped at an opcode it does not run after
@@ -23926,6 +24258,43 @@ impl VdbeEngine {
                         break;
                     }
                 }
+                // Synchronous staged-page B-tree fast paths (bd-fpr5g lever 8):
+                // Rewind (single-leaf resident root), NewRowid (verified cached
+                // max rowid), FusedAppendInsert, and Insert (same-rowid in-place
+                // UPDATE overwrite or rightmost staged-leaf append). Heavy bodies
+                // stay #[inline(never)] and decline cleanly to the async/full
+                // interpreter on first open, split, overflow, conflict, or miss.
+                Opcode::Rewind => match self.execute_rewind_hot(op)? {
+                    Some(true) => at = op.p2 as usize,
+                    Some(false) => at += 1,
+                    None => break,
+                },
+                Opcode::SeekRowid => match self.execute_seek_rowid_hot(op, at, ops)? {
+                    Some(true) => at += 1,
+                    Some(false) => at = op.p2 as usize,
+                    None => break,
+                },
+                Opcode::NewRowid => {
+                    if self.execute_new_rowid_hot(op)? {
+                        at += 1;
+                    } else {
+                        break;
+                    }
+                }
+                Opcode::FusedAppendInsert => {
+                    if self.execute_fused_append_insert_hot(op)? {
+                        at += 1;
+                    } else {
+                        break;
+                    }
+                }
+                Opcode::Insert => {
+                    if self.execute_insert_hot(op)? {
+                        at += 1;
+                    } else {
+                        break;
+                    }
+                }
                 _ => break,
             }
             #[allow(clippy::cast_possible_truncation)]
@@ -24286,6 +24655,462 @@ impl VdbeEngine {
             self.cursors.remove(&cursor_id);
         }
         true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_allocate_storage_rowid_sync(
+        allocator: Option<&ConcurrentRowIdAllocator>,
+        schema_epoch: SchemaEpoch,
+        session_id: u64,
+        statement: u64,
+        begin_generation: u64,
+        root_page: i32,
+        mode: RowIdMode,
+        autoinc_max: i64,
+        sc: &mut StorageCursor,
+        overflow_detail: &'static str,
+    ) -> Result<Option<i64>> {
+        if !matches!(mode, RowIdMode::Normal) {
+            return Ok(None);
+        }
+        if let Some(allocator) = allocator {
+            if sc.last_alloc_rowid > 0
+                && !sc.last_alloc_landed
+                && sc
+                    .last_successful_insert_rowid
+                    .is_none_or(|landed| landed < sc.last_alloc_rowid)
+            {
+                return Ok(Some(sc.last_alloc_rowid));
+            }
+            let Some(verified) = Self::verified_visible_max_rowid(sc) else {
+                return Ok(None);
+            };
+            let visible_max = verified.max(autoinc_max);
+            if visible_max == i64::MAX {
+                return Ok(None);
+            }
+            let key = Self::concurrent_rowid_key(schema_epoch, root_page)?;
+            let allocated = allocator.allocate_one_above_visible_max(
+                key,
+                visible_max,
+                autoinc_max,
+                mode,
+                session_id,
+                statement,
+                begin_generation,
+            );
+            sc.rowid_claimed = true;
+            let rowid = match allocated {
+                Ok(rowid) => rowid.get(),
+                Err(RowIdAllocError::Exhausted) => return Ok(None),
+                Err(err) => return Err(Self::map_rowid_allocator_error(err, overflow_detail)),
+            };
+            sc.last_alloc_rowid = rowid;
+            sc.last_alloc_landed = false;
+            return Ok(Some(rowid));
+        }
+        let Some(verified) = Self::verified_visible_max_rowid(sc) else {
+            return Ok(None);
+        };
+        let Some(rowid) = verified.max(autoinc_max).checked_add(1) else {
+            return Ok(None);
+        };
+        sc.last_alloc_rowid = rowid;
+        sc.last_alloc_landed = false;
+        Ok(Some(rowid))
+    }
+
+    #[inline(never)]
+    fn execute_rewind_hot(&mut self, op: &VdbeOp) -> Result<Option<bool>> {
+        let cursor_id = op.p1;
+        if !self.sorters.is_empty() && self.sorters.contains_key(&cursor_id) {
+            return Ok(None);
+        }
+        if !self.cursors.is_empty() && self.cursors.contains_key(&cursor_id) {
+            return Ok(None);
+        }
+        let Some(sc) = self.storage_cursors.get_mut(&cursor_id) else {
+            return Ok(None);
+        };
+        let Some(has_row) = sc.cursor.try_first_resident(&sc.cx)? else {
+            return Ok(None);
+        };
+        invalidate_storage_cursor_row_cache_with_reason(
+            sc,
+            false,
+            DecodeCacheInvalidationReason::PositionChange,
+        );
+        self.pending_next_after_delete.remove(cursor_id);
+        Ok(Some(!has_row))
+    }
+
+    #[inline(never)]
+    fn execute_seek_rowid_hot(
+        &mut self,
+        op: &VdbeOp,
+        at: usize,
+        ops: &[VdbeOp],
+    ) -> Result<Option<bool>> {
+        let cursor_id = op.p1;
+        if at > 0
+            && ops
+                .get(at - 1)
+                .is_some_and(|prev| prev.opcode == Opcode::RowSetRead && prev.p3 == op.p3)
+        {
+            return Ok(None);
+        }
+        let rowid_val = match self.get_reg(op.p3) {
+            SqliteValue::Integer(rowid) => *rowid,
+            key => {
+                let numeric = key
+                    .clone()
+                    .apply_affinity(fsqlite_types::TypeAffinity::Numeric);
+                let SqliteValue::Integer(rowid) = numeric else {
+                    self.pending_next_after_delete.remove(cursor_id);
+                    return Ok(Some(false));
+                };
+                rowid
+            }
+        };
+        if !self.cursors.is_empty() && self.cursors.contains_key(&cursor_id) {
+            return Ok(None);
+        }
+        let Some(sc) = self.storage_cursors.get_mut(&cursor_id) else {
+            return Ok(None);
+        };
+        let Some(seek_result) = sc.cursor.try_table_seek_within_leaf(&sc.cx, rowid_val)? else {
+            return Ok(None);
+        };
+        self.pending_next_after_delete.remove(cursor_id);
+        Ok(Some(seek_result.is_found()))
+    }
+
+    #[inline(never)]
+    fn execute_new_rowid_hot(&mut self, op: &VdbeOp) -> Result<bool> {
+        if self
+            .cold_state
+            .as_deref()
+            .is_some_and(|cold| cold.deferred_update_delete.is_some())
+        {
+            return Ok(false);
+        }
+        let cursor_id = op.p1;
+        let concurrent_mode = op.p3 != 0 || self.concurrent_rowid_allocator.is_some();
+        let allocator = if concurrent_mode {
+            self.concurrent_rowid_allocator.as_deref()
+        } else {
+            None
+        };
+        let schema_epoch = self.concurrent_rowid_schema_epoch;
+        let session_id = self.concurrent_rowid_session_id;
+        let statement = self.concurrent_rowid_statement;
+        let begin_generation = self.concurrent_rowid_begin_generation;
+        let Some(sc) = self.storage_cursors.get_mut(&cursor_id) else {
+            return Ok(false);
+        };
+        let root_page = sc.root_page;
+        let autoinc_max = sc.autoincrement_high_water;
+        let rowid_mode = sc.rowid_mode;
+        let Some(rowid) = Self::try_allocate_storage_rowid_sync(
+            allocator,
+            schema_epoch,
+            session_id,
+            statement,
+            begin_generation,
+            root_page,
+            rowid_mode,
+            autoinc_max,
+            sc,
+            "rowid overflow: maximum rowid reached",
+        )?
+        else {
+            return Ok(false);
+        };
+        self.pending_next_after_delete.remove(cursor_id);
+        self.set_reg_int(op.p2, rowid);
+        Ok(true)
+    }
+
+    #[inline(never)]
+    fn execute_fused_append_insert_hot(&mut self, op: &VdbeOp) -> Result<bool> {
+        let cursor_id = op.p1;
+        let first_reg = op.p2;
+        let num_cols = usize::try_from(op.p3).unwrap_or(0);
+        let allocator = self.concurrent_rowid_allocator.as_deref();
+        let schema_epoch = self.concurrent_rowid_schema_epoch;
+        let session_id = self.concurrent_rowid_session_id;
+        let statement = self.concurrent_rowid_statement;
+        let begin_generation = self.concurrent_rowid_begin_generation;
+        let previous_last_insert_rowid = self.last_insert_rowid;
+        let previous_last_insert_rowid_valid = self.last_insert_rowid_valid;
+
+        let (root_page, rowid) = {
+            let Some(sc) = self.storage_cursors.get_mut(&cursor_id) else {
+                return Ok(false);
+            };
+            if !sc.writable {
+                return Ok(false);
+            }
+            let root_page = sc.root_page;
+            let autoinc_max = sc.autoincrement_high_water;
+            let rowid_mode = sc.rowid_mode;
+            let Some(rowid) = Self::try_allocate_storage_rowid_sync(
+                allocator,
+                schema_epoch,
+                session_id,
+                statement,
+                begin_generation,
+                root_page,
+                rowid_mode,
+                autoinc_max,
+                sc,
+                "rowid overflow in FusedAppendInsert",
+            )?
+            else {
+                return Ok(false);
+            };
+            (root_page, rowid)
+        };
+
+        let mut rec_buf = self.make_record_lookaside.take_buf();
+        self.serialize_record_from_register_range(first_reg, num_cols, &op.p4, &mut rec_buf);
+        let append_res = {
+            let Some(sc) = self.storage_cursors.get_mut(&cursor_id) else {
+                rec_buf.clear();
+                self.make_record_lookaside.replace_buf(rec_buf);
+                return Ok(false);
+            };
+            let res = sc
+                .cursor
+                .try_table_append_in_staged_rightmost_leaf(&sc.cx, rowid, &rec_buf);
+            if matches!(res, Ok(true)) {
+                sc.last_successful_insert_rowid = Some(rowid);
+                sc.verified_rightmost_max_rowid = Some(rowid);
+                sc.last_alloc_landed = true;
+                invalidate_storage_cursor_row_cache_with_reason(
+                    sc,
+                    false,
+                    DecodeCacheInvalidationReason::WriteMutation,
+                );
+            }
+            res
+        };
+        rec_buf.clear();
+        self.make_record_lookaside.replace_buf(rec_buf);
+        if !append_res? {
+            return Ok(false);
+        }
+
+        self.clear_verified_rightmost_max_rowids_for_root(root_page, Some(cursor_id));
+        self.changes += 1;
+        self.last_insert_rowid = rowid;
+        self.last_insert_rowid_valid = true;
+        self.last_insert_cursor_id = Some(cursor_id);
+        self.set_conflict_skip_idx(false);
+        self.set_pending_insert_rollback(Some(PendingInsertRollback {
+            cursor_id,
+            rowid,
+            previous_last_insert_rowid,
+            previous_last_insert_rowid_valid,
+            update_restore: None,
+        }));
+        self.pending_next_after_delete.remove(cursor_id);
+        self.mark_storage_root_page_dirty(root_page);
+        Ok(true)
+    }
+
+    #[inline(never)]
+    fn execute_insert_hot(&mut self, op: &VdbeOp) -> Result<bool> {
+        let cursor_id = op.p1;
+        let record_reg = op.p2;
+        let rowid_reg = op.p3;
+        let oe_flag = op.p5 & 0x0F;
+        let is_update = (op.p5 & OPFLAG_ISUPDATE) != 0;
+        let rowid = self.get_reg(rowid_reg).to_integer();
+        let previous_last_insert_rowid = self.last_insert_rowid;
+        let previous_last_insert_rowid_valid = self.last_insert_rowid_valid;
+
+        let (deferred_delete, has_pending_update_restore) = self
+            .cold_state
+            .as_deref()
+            .map_or((None, false), |cold| {
+                (
+                    cold.deferred_update_delete,
+                    cold.pending_update_restore.is_some(),
+                )
+            });
+        if has_pending_update_restore {
+            return Ok(false);
+        }
+        let overwrite_in_place = match deferred_delete {
+            Some((deferred_cursor, deferred_rowid)) => {
+                if is_update && deferred_cursor == cursor_id && deferred_rowid == rowid {
+                    true
+                } else {
+                    return Ok(false);
+                }
+            }
+            None => {
+                if is_update || oe_flag != 2 {
+                    return Ok(false);
+                }
+                false
+            }
+        };
+
+        let preformatted_record = match &op.p4 {
+            P4::Blob(bytes) => Some(bytes.as_slice()),
+            _ => None,
+        };
+        let sideband_active = preformatted_record.is_none()
+            && self.make_record_lookaside.sideband_is_armed_for(record_reg);
+
+        let Some(sc) = self.storage_cursors.get_mut(&cursor_id) else {
+            return Ok(false);
+        };
+        if !sc.writable {
+            return Ok(false);
+        }
+        let root_page = sc.root_page;
+        let autoinc_max = sc.autoincrement_high_water;
+        let rowid_mode = sc.rowid_mode;
+        let is_implicit_alloc =
+            !overwrite_in_place && rowid == sc.last_alloc_rowid && !sc.last_alloc_landed;
+
+        if !overwrite_in_place
+            && sc
+                .last_successful_insert_rowid
+                .is_none_or(|last| rowid <= last)
+        {
+            return Ok(false);
+        }
+
+        let blob: &[u8] = if let Some(record) = preformatted_record {
+            record
+        } else if sideband_active {
+            &self.make_record_lookaside.buf[..]
+        } else {
+            let reg_val = usize::try_from(record_reg.saturating_sub(1))
+                .ok()
+                .and_then(|idx| self.registers.get(idx))
+                .unwrap_or(&SqliteValue::Null);
+            record_blob_bytes(reg_val)
+        };
+
+        if overwrite_in_place {
+            if !sc
+                .cursor
+                .try_table_overwrite_current_payload_in_staged_image(&sc.cx, rowid, blob)?
+            {
+                return Ok(false);
+            }
+            if rowid == sc.last_alloc_rowid {
+                sc.last_alloc_landed = true;
+            }
+            invalidate_storage_cursor_row_cache_with_reason(
+                sc,
+                false,
+                DecodeCacheInvalidationReason::WriteMutation,
+            );
+            // Consume deferred_update_delete and record register/sideband now
+            // that the staged-image overwrite succeeded.
+            let _ = self.take_deferred_update_delete();
+            if preformatted_record.is_some() {
+                self.clear_register_subtype(record_reg);
+                self.set_reg(record_reg, SqliteValue::Null);
+            } else if sideband_active {
+                self.clear_register_subtype(record_reg);
+                self.make_record_lookaside.clear_buf_and_disarm();
+            } else {
+                let _ = self.take_reg(record_reg);
+            }
+            self.mark_storage_root_page_dirty(root_page);
+            self.changes += 1;
+            self.set_pending_insert_rollback(Some(PendingInsertRollback {
+                cursor_id,
+                rowid,
+                previous_last_insert_rowid,
+                previous_last_insert_rowid_valid,
+                update_restore: None,
+            }));
+            self.last_insert_cursor_id = Some(cursor_id);
+            self.set_conflict_skip_idx(false);
+            self.clear_pending_idx_entries();
+            self.pending_next_after_delete.remove(cursor_id);
+            return Ok(true);
+        }
+
+        // Plain rightmost append in staged leaf image.
+        if !sc
+            .cursor
+            .try_table_append_in_staged_rightmost_leaf(&sc.cx, rowid, blob)?
+        {
+            return Ok(false);
+        }
+        FSQLITE_VDBE_INSERT_APPEND_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
+        sc.last_successful_insert_rowid = Some(rowid);
+        sc.verified_rightmost_max_rowid = if is_implicit_alloc
+            || sc
+                .verified_rightmost_max_rowid
+                .is_some_and(|prev| rowid > prev)
+        {
+            Some(rowid)
+        } else {
+            None
+        };
+        if is_implicit_alloc {
+            sc.last_alloc_landed = true;
+        }
+        invalidate_storage_cursor_row_cache_with_reason(
+            sc,
+            false,
+            DecodeCacheInvalidationReason::WriteMutation,
+        );
+        if !is_implicit_alloc
+            && let Some(allocator) = self.concurrent_rowid_allocator.as_deref()
+        {
+            let raised = Self::try_raise_concurrent_storage_rowid_floor_after_append(
+                allocator,
+                self.concurrent_rowid_schema_epoch,
+                self.concurrent_rowid_session_id,
+                self.concurrent_rowid_statement,
+                root_page,
+                rowid_mode,
+                autoinc_max,
+                sc,
+                rowid,
+            )?;
+            debug_assert!(
+                raised,
+                "try_raise_concurrent_storage_rowid_floor_after_append must succeed after setting last_successful_insert_rowid"
+            );
+        }
+        if preformatted_record.is_some() {
+            self.clear_register_subtype(record_reg);
+            self.set_reg(record_reg, SqliteValue::Null);
+        } else if sideband_active {
+            self.clear_register_subtype(record_reg);
+            self.make_record_lookaside.clear_buf_and_disarm();
+        } else {
+            let _ = self.take_reg(record_reg);
+        }
+        self.clear_verified_rightmost_max_rowids_for_root(root_page, Some(cursor_id));
+        self.mark_storage_root_page_dirty(root_page);
+        self.changes += 1;
+        self.last_insert_rowid = rowid;
+        self.last_insert_rowid_valid = true;
+        self.set_pending_insert_rollback(Some(PendingInsertRollback {
+            cursor_id,
+            rowid,
+            previous_last_insert_rowid,
+            previous_last_insert_rowid_valid,
+            update_restore: None,
+        }));
+        self.last_insert_cursor_id = Some(cursor_id);
+        self.set_conflict_skip_idx(false);
+        self.clear_pending_idx_entries();
+        self.pending_next_after_delete.remove(cursor_id);
+        Ok(true)
     }
 
     /// The main loop's `Delete` arm for a plain DELETE whose row the b-tree

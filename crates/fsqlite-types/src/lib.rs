@@ -588,6 +588,46 @@ impl PageData {
         )
     }
 
+    /// Returns `true` when this page is uniquely owned (`Owned` with no cached
+    /// shared snapshot, or `Shared` with strong count 1) so `as_bytes_mut`
+    /// mutates in place with zero allocation or byte copy.
+    #[inline]
+    #[must_use]
+    pub fn is_uniquely_owned(&self) -> bool {
+        match &self.repr {
+            PageDataRepr::Owned { shared, .. } => shared.get().is_none(),
+            PageDataRepr::Shared(bytes) => Arc::strong_count(bytes) == 1,
+        }
+    }
+
+    /// Clone this page image, promoting an `Owned` buffer into
+    /// `Shared(Arc<[u8]>)` in place so repeated mutate-then-clone cycles on a
+    /// staged page reuse the single `Arc<[u8]>` in place via `Arc::make_mut`
+    /// once the clone is dropped, instead of allocating and copying a fresh
+    /// 4 KiB snapshot on every mutation (bd-fpr5g lever 8).
+    #[inline]
+    #[must_use]
+    pub fn clone_shared(&mut self) -> Self {
+        match &mut self.repr {
+            PageDataRepr::Owned { bytes, shared } => {
+                let arc = if let Some(existing) = shared.get() {
+                    Arc::clone(existing)
+                } else {
+                    Arc::<[u8]>::from(std::mem::take(bytes))
+                };
+                self.repr = PageDataRepr::Shared(Arc::clone(&arc));
+                Self {
+                    repr: PageDataRepr::Shared(arc),
+                    image_token: self.image_token,
+                }
+            }
+            PageDataRepr::Shared(bytes) => Self {
+                repr: PageDataRepr::Shared(Arc::clone(bytes)),
+                image_token: self.image_token,
+            },
+        }
+    }
+
     /// Extend an owned page buffer with zero bytes in place.
     ///
     /// Returns `true` when the underlying representation stayed owned and was
@@ -3032,6 +3072,41 @@ mod tests {
 
         assert!(!shared.try_zero_extend_owned_to(8));
         assert_eq!(shared.as_bytes(), &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn page_data_clone_shared_reuses_arc_in_place_and_preserves_cow_snapshots() {
+        let mut staged = PageData::from_vec(vec![10, 20, 30, 40]);
+        let initial_token = staged.image_token();
+        assert!(staged.is_uniquely_owned());
+
+        // First clone_shared promotes Owned -> Shared once.
+        let cursor_view = staged.clone_shared();
+        assert_eq!(cursor_view.image_token(), initial_token);
+        assert_eq!(cursor_view.as_bytes(), &[10, 20, 30, 40]);
+        assert!(!staged.is_uniquely_owned());
+        let promoted_ptr = staged.as_bytes().as_ptr();
+        assert_eq!(cursor_view.as_bytes().as_ptr(), promoted_ptr);
+
+        // Dropping the cursor's view restores unique ownership: as_bytes_mut
+        // mutates the same Arc allocation in place with zero copy.
+        drop(cursor_view);
+        assert!(staged.is_uniquely_owned());
+        staged.as_bytes_mut()[0] = 99;
+        let second_token = staged.image_token();
+        assert_ne!(second_token, initial_token);
+        assert_eq!(staged.as_bytes().as_ptr(), promoted_ptr);
+        assert_eq!(staged.as_bytes(), &[99, 20, 30, 40]);
+
+        // Holding an immutable snapshot (e.g., a SAVEPOINT before-image)
+        // triggers CoW on mutation and leaves the snapshot untouched.
+        let savepoint_before = staged.clone_shared();
+        assert_eq!(savepoint_before.as_bytes().as_ptr(), promoted_ptr);
+        assert!(!staged.is_uniquely_owned());
+        staged.as_bytes_mut()[1] = 77;
+        assert_ne!(staged.as_bytes().as_ptr(), promoted_ptr);
+        assert_eq!(savepoint_before.as_bytes(), &[99, 20, 30, 40]);
+        assert_eq!(staged.as_bytes(), &[99, 77, 30, 40]);
     }
 
     fn make_header_for_tests() -> DatabaseHeader {

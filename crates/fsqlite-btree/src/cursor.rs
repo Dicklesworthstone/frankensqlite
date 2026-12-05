@@ -381,6 +381,12 @@ pub trait PageReader {
     fn write_epoch(&self) -> Option<u64> {
         None
     }
+
+    /// Image token of an unpublished staged page currently held in the active
+    /// transaction's write set without publishing or cloning its bytes.
+    fn staged_page_image_token(&self, _page_no: PageNumber) -> Option<u64> {
+        None
+    }
 }
 
 /// Trait for writing pages (needed for insert/delete).
@@ -694,6 +700,10 @@ impl<T: TransactionHandle + ?Sized> PageReader for TransactionPageIo<'_, T> {
 
     fn write_epoch(&self) -> Option<u64> {
         self.txn.write_epoch()
+    }
+
+    fn staged_page_image_token(&self, page_no: PageNumber) -> Option<u64> {
+        self.txn.staged_page_image_token(page_no)
     }
 }
 
@@ -7365,6 +7375,7 @@ impl<P: PageReader> BtCursor<P> {
         if self.at_eof {
             return Ok(None);
         }
+        let is_single_leaf_root = self.stack.len() == 1 && self.stack[0].page_no == self.root_page;
         let Some(top) = self.stack.last_mut() else {
             return Ok(None);
         };
@@ -7373,11 +7384,96 @@ impl<P: PageReader> BtCursor<P> {
         }
         let next_idx = top.cell_idx + 1;
         if next_idx >= top.header.cell_count {
+            if is_single_leaf_root {
+                observe_cursor_cancellation(cx)?;
+                // Past the last cell of a single-leaf root: EOF is certain with
+                // no parent to ascend to. Keeping `stack[0]` anchored at the
+                // leaf (the same EOF sentinel `table_move_to` leaves) lets
+                // `advance_prev` recover the last row and lets the next
+                // `try_first_resident` verify the root's image token without
+                // publishing `StagedPage.published` (bd-fpr5g lever 8).
+                self.at_eof = true;
+                return Ok(Some(false));
+            }
             return Ok(None);
         }
         observe_cursor_cancellation(cx)?;
         top.cell_idx = next_idx;
         Ok(Some(true))
+    }
+
+    /// Synchronous fast path of [`BtreeCursorOps::first`] for a single-leaf root
+    /// whose current page image is already resident without publishing a staged
+    /// page (bd-fpr5g lever 8).
+    ///
+    /// Returns `Ok(Some(has_row))` when the cursor was positioned without
+    /// awaiting, or `Ok(None)` without mutating cursor state so callers fall back
+    /// to async [`BtreeCursorOps::first`].
+    pub fn try_first_resident(&mut self, cx: &Cx) -> Result<Option<bool>> {
+        if tracing::enabled!(target: "fsqlite.btree", Level::DEBUG) {
+            return Ok(None);
+        }
+        observe_cursor_cancellation(cx)?;
+        let root_page = self.root_page;
+        if self.stack.len() == 1
+            && self.stack[0].page_no == root_page
+            && self.stack[0].header.page_type.is_leaf()
+        {
+            let shown_token = self.stack[0].page_data.image_token();
+            let valid = if self.pager.staged_page_image_token(root_page) == Some(shown_token) {
+                true
+            } else if self.pager.tracks_dirty_pages() && !self.pager.is_dirty(root_page) {
+                match self.pager.read_resident_btree_page_data(cx, root_page) {
+                    Some(Ok(page)) => page.image_token() == shown_token,
+                    Some(Err(err)) => return Err(err),
+                    None => false,
+                }
+            } else {
+                false
+            };
+            if valid {
+                if matches!(self.cached_leaf_image, CachedLeafImage::RetainedInsert(..)) {
+                    self.cached_leaf_image = CachedLeafImage::None;
+                }
+                self.note_page_visit(root_page);
+                self.record_range_page_witness(cx, root_page);
+                if self.stack[0].header.cell_count == 0 {
+                    self.stack.clear();
+                    self.at_eof = true;
+                    return Ok(Some(false));
+                }
+                self.stack[0].cell_idx = 0;
+                self.at_eof = false;
+                return Ok(Some(true));
+            }
+        }
+        // For clean (unmodified) single-leaf roots whose page is already in the
+        // transaction's resident cache, avoid publishing a dirty staged image and
+        // populate `self.stack[0]` synchronously.
+        if self.pager.tracks_dirty_pages()
+            && !self.pager.is_dirty(root_page)
+            && let Some(page_res) = self.pager.read_resident_btree_page_data(cx, root_page)
+        {
+            let page_data = page_res?;
+            let mut entry = self.stack_entry_for_page(root_page, page_data)?;
+            if entry.header.page_type.is_leaf() {
+                if matches!(self.cached_leaf_image, CachedLeafImage::RetainedInsert(..)) {
+                    self.cached_leaf_image = CachedLeafImage::None;
+                }
+                self.stack.clear();
+                self.note_page_visit(root_page);
+                self.record_range_page_witness(cx, root_page);
+                if entry.header.cell_count == 0 {
+                    self.at_eof = true;
+                    return Ok(Some(false));
+                }
+                entry.cell_idx = 0;
+                self.stack.push(entry);
+                self.at_eof = false;
+                return Ok(Some(true));
+            }
+        }
+        Ok(None)
     }
 
     /// Synchronous fast path of [`BtreeCursorOps::table_move_to`]: a rowid
@@ -7408,6 +7504,73 @@ impl<P: PageReader> BtCursor<P> {
         cx: &Cx,
         target_rowid: i64,
     ) -> Result<Option<SeekResult>> {
+        // bd-fpr5g lever 8: single-leaf table root already held on `stack[0]`.
+        // Verify via `staged_page_image_token` (dirty staged root, without
+        // publishing `StagedPage.published`) or clean resident token, then
+        // binary-search in place synchronously.
+        if self.is_table
+            && !tracing::enabled!(target: "fsqlite.btree", Level::DEBUG)
+            && self.stack.len() == 1
+            && self.stack[0].page_no == self.root_page
+            && self.stack[0].header.page_type == BtreePageType::LeafTable
+        {
+            let root_page = self.root_page;
+            let shown_token = self.stack[0].page_data.image_token();
+            let valid = if self.pager.staged_page_image_token(root_page) == Some(shown_token) {
+                true
+            } else if self.pager.tracks_dirty_pages() && !self.pager.is_dirty(root_page) {
+                match self.pager.read_resident_btree_page_data(cx, root_page) {
+                    Some(Ok(page)) => page.image_token() == shown_token,
+                    Some(Err(err)) => return Err(err),
+                    None => false,
+                }
+            } else {
+                false
+            };
+            if valid {
+                observe_cursor_cancellation(cx)?;
+                if matches!(self.cached_leaf_image, CachedLeafImage::RetainedInsert(..)) {
+                    self.cached_leaf_image = CachedLeafImage::None;
+                }
+                let cell_count = self.stack[0].header.cell_count;
+                let seek_result = if cell_count == 0 {
+                    self.stack.clear();
+                    self.at_eof = true;
+                    SeekResult::NotFound
+                } else {
+                    match Self::search_integer_key_table_leaf(cx, &self.stack[0], target_rowid)? {
+                        BinarySearchResult::Found(idx) => {
+                            self.stack[0].cell_idx = idx;
+                            self.at_eof = false;
+                            SeekResult::Found
+                        }
+                        BinarySearchResult::NotFound(idx) if idx < cell_count => {
+                            self.stack[0].cell_idx = idx;
+                            self.at_eof = false;
+                            SeekResult::NotFound
+                        }
+                        BinarySearchResult::NotFound(_) => {
+                            self.stack[0].cell_idx = cell_count.saturating_sub(1);
+                            self.at_eof = true;
+                            SeekResult::NotFound
+                        }
+                    }
+                };
+                instrumentation::record_operation(BtreeOpType::Seek);
+                self.note_page_visit(root_page);
+                self.record_point_witness(
+                    cx,
+                    WitnessKey::Cell {
+                        btree_root: root_page,
+                        leaf_page: root_page,
+                        tag: Self::cell_tag_from_rowid(target_rowid),
+                    },
+                );
+                self.last_known_depth = Some(self.stack.len());
+                instrumentation::set_depth_gauge(self.stack.len());
+                return Ok(Some(seek_result));
+            }
+        }
         let admits = |cached: &TableSeekCacheEntry| {
             !(target_rowid < cached.rowid && cached.cell_idx == 0)
                 && target_rowid >= cached.first_rowid
@@ -11342,7 +11505,7 @@ impl<P: PageWriter> BtCursor<P> {
             }
             drop(shown.take());
             rewrite(staged.as_bytes_mut());
-            rewritten = Some(staged.clone());
+            rewritten = Some(staged.clone_shared());
         };
         let ran = self
             .pager
@@ -12640,7 +12803,7 @@ impl<P: PageWriter> BtCursor<P> {
                 rowid,
                 payload,
             );
-            outcome = Some((appended, staged.clone()));
+            outcome = Some((appended, staged.clone_shared()));
         };
         self.pager
             .try_mutate_staged_page_data(page_no, &mut append_staged);
@@ -12675,6 +12838,86 @@ impl<P: PageWriter> BtCursor<P> {
         }
         cached.page_data = image;
         Ok(StagedLeafAppend::Ran(appended))
+    }
+
+    /// Synchronous fast path for appending a local table row at the right edge
+    /// of an already-staged cached rightmost leaf (bd-fpr5g lever 8).
+    ///
+    /// Returns `Ok(true)` when the cell was appended directly in the staged page
+    /// without awaiting; returns `Ok(false)` without changing tree bytes on any
+    /// cache miss, stale token, unstaged page, full leaf, or overflow payload so
+    /// callers fall back cleanly to the async insert path.
+    pub fn try_table_append_in_staged_rightmost_leaf(
+        &mut self,
+        cx: &Cx,
+        rowid: i64,
+        payload: &[u8],
+    ) -> Result<bool> {
+        if !self.is_table || tracing::enabled!(target: "fsqlite.btree", Level::DEBUG) {
+            return Ok(false);
+        }
+        observe_cursor_cancellation(cx)?;
+        let Some(mut cached) = self.rightmost_leaf_cache.take() else {
+            return Ok(false);
+        };
+        if rowid <= cached.rowid {
+            self.rightmost_leaf_cache = Some(cached);
+            return Ok(false);
+        }
+        let appended =
+            match self.try_append_in_staged_image_of_cached_leaf(&mut cached, rowid, payload)? {
+                StagedLeafAppend::Ran(Some(appended)) => appended,
+                StagedLeafAppend::Ran(None) | StagedLeafAppend::NotStaged => {
+                    self.rightmost_leaf_cache = Some(cached);
+                    return Ok(false);
+                }
+                StagedLeafAppend::StaleToken => {
+                    self.stack.clear();
+                    self.at_eof = true;
+                    return Ok(false);
+                }
+            };
+        let (insert_idx, new_cell_offset) = appended;
+        let leaf_page_no = cached.page_no;
+        self.last_insert_rowid = Some(rowid);
+        self.last_known_depth = Some(cached.tree_depth);
+        cached.rowid = rowid;
+        cached.cell_pointers.push(new_cell_offset);
+        let mutation_counter = Self::page_mutation_counter(&cached.page_data);
+        if self.stack.len() == 1
+            && self.stack[0].page_no == leaf_page_no
+            && self.stack[0].cell_pointers.len() == usize::from(insert_idx)
+        {
+            let entry = &mut self.stack[0];
+            entry.page_data = cached.page_data.clone();
+            entry.header = cached.header;
+            entry.cell_pointers.push(new_cell_offset);
+            entry.mutation_counter = mutation_counter;
+            entry.cell_idx = insert_idx;
+        } else {
+            let stack_page_data = cached.page_data.clone();
+            let stack_cell_pointers = cached.cell_pointers.clone();
+            self.stack.clear();
+            self.stack.push(StackEntry {
+                page_no: leaf_page_no,
+                page_data: stack_page_data,
+                header: cached.header,
+                cell_pointers: stack_cell_pointers,
+                mutation_counter,
+                usable_size: self.usable_size,
+                cell_idx: insert_idx,
+            });
+        }
+        self.at_eof = false;
+        self.rightmost_leaf_cache = Some(cached);
+        self.cached_leaf_image = CachedLeafImage::None;
+        self.clear_seek_cache();
+        self.clear_cell_slot_caches();
+        self.record_range_page_witness(cx, leaf_page_no);
+        self.note_page_visit(leaf_page_no);
+        instrumentation::record_operation(BtreeOpType::Insert);
+        self.bump_row_image_epoch();
+        Ok(true)
     }
 
     async fn try_append_on_cached_rightmost_leaf(
@@ -14368,6 +14611,187 @@ impl<P: PageWriter> BtCursor<P> {
             self.bump_row_image_epoch();
         }
         result
+    }
+
+    /// Synchronous staged-image fast path for overwriting the currently
+    /// positioned leaf-table cell in place (same-size or compact descending
+    /// resize, local payload only) without awaiting (bd-fpr5g lever 8).
+    ///
+    /// Returns `Ok(false)` without changing tree bytes or cursor state whenever
+    /// the leaf is not staged in the active transaction, requires overflow, is
+    /// not compact descending for a resize, or lacks free space — callers then
+    /// fall back to the async overwrite/delete+insert path.
+    #[doc(hidden)]
+    pub fn try_table_overwrite_current_payload_in_staged_image(
+        &mut self,
+        cx: &Cx,
+        rowid: i64,
+        payload: &[u8],
+    ) -> Result<bool> {
+        if !self.is_table || self.at_eof || tracing::enabled!(target: "fsqlite.btree", Level::DEBUG)
+        {
+            return Ok(false);
+        }
+        observe_cursor_cancellation(cx)?;
+        let depth = self.stack.len();
+        if depth == 0 {
+            return Ok(false);
+        }
+        let top = &self.stack[depth - 1];
+        if top.header.page_type != BtreePageType::LeafTable {
+            return Ok(false);
+        }
+        let leaf_page_no = top.page_no;
+        let cell_idx = top.cell_idx;
+        let old_cell = self.parse_cell_at_uncached(top, cell_idx)?;
+        if old_cell.rowid != Some(rowid) || old_cell.overflow_page.is_some() {
+            return Ok(false);
+        }
+
+        // Fast path A: same-size local payload overwrite in staged image.
+        if usize::try_from(old_cell.payload_size).ok() == Some(payload.len())
+            && usize::try_from(old_cell.local_size).ok() == Some(payload.len())
+        {
+            let usable_size = usize::try_from(self.usable_size).unwrap_or(usize::MAX);
+            let end = old_cell
+                .payload_offset
+                .checked_add(payload.len())
+                .ok_or_else(|| FrankenError::DatabaseCorrupt {
+                    detail: "same-size payload overwrite offset overflow".to_owned(),
+                })?;
+            if end > self.stack[depth - 1].page_data.as_bytes().len() || end > usable_size {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: "same-size payload overwrite extends past usable page".to_owned(),
+                });
+            }
+            let mut write_payload = |page_bytes: &mut [u8]| {
+                page_bytes[old_cell.payload_offset..end].copy_from_slice(payload);
+            };
+            if let Some(rewritten) =
+                self.try_rewrite_top_page_in_staged_image(depth, leaf_page_no, &mut write_payload)
+            {
+                let entry = &mut self.stack[depth - 1];
+                entry.mutation_counter = Self::page_mutation_counter(&rewritten);
+                entry.page_data = rewritten;
+                self.clear_rightmost_leaf_cache();
+                self.at_eof = false;
+                instrumentation::record_operation(BtreeOpType::Delete);
+                self.bump_row_image_epoch();
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+
+        // Fast path B: compact descending leaf resize in staged image.
+        let top = &self.stack[depth - 1];
+        let header = top.header;
+        let idx = usize::from(cell_idx);
+        let cell_count = top.cell_pointers.len();
+        if header.first_freeblock != 0
+            || header.fragmented_free_bytes != 0
+            || cell_count != usize::from(header.cell_count)
+            || idx >= cell_count
+        {
+            return Ok(false);
+        }
+        let usable = self.usable_size as usize;
+        let content_offset = header.content_offset(self.usable_size);
+        let known_descending = self.cached_leaf_image
+            == CachedLeafImage::DescendingDelete(leaf_page_no, top.page_data.image_token());
+        if usize::from(top.cell_pointers[cell_count - 1]) != content_offset
+            || !(known_descending || cell_ptrs_are_descending(&top.cell_pointers))
+        {
+            return Ok(false);
+        }
+        let Ok(payload_size) = u32::try_from(payload.len()) else {
+            return Ok(false);
+        };
+        let local =
+            cell::local_payload_size(payload_size, self.usable_size, BtreePageType::LeafTable);
+        if (local as usize) < payload.len() {
+            return Ok(false);
+        }
+        let mut size_varint = [0u8; 9];
+        let size_len = write_varint(&mut size_varint, u64::from(payload_size));
+        let mut rowid_varint = [0u8; 9];
+        let rowid_len = write_varint(&mut rowid_varint, u64::from_ne_bytes(rowid.to_ne_bytes()));
+        let new_size = size_len + rowid_len + payload.len();
+
+        let old_ptr = usize::from(top.cell_pointers[idx]);
+        let upper = if idx == 0 {
+            usable
+        } else {
+            usize::from(top.cell_pointers[idx - 1])
+        };
+        let header_offset = cell::header_offset_for_page(leaf_page_no);
+        let ptr_array_start = header_offset + usize::from(header.page_type.header_size());
+        let ptr_array_end = ptr_array_start + cell_count * 2;
+        if old_ptr >= upper || upper > usable || content_offset > old_ptr || new_size > upper {
+            return Ok(false);
+        }
+        let new_ptr = upper - new_size;
+        let Some(new_content_offset) = (content_offset + new_ptr).checked_sub(old_ptr) else {
+            return Ok(false);
+        };
+        if new_content_offset < ptr_array_end {
+            return Ok(false);
+        }
+        let (Ok(new_ptr_u16), Ok(old_ptr_u16), Ok(cell_content_offset)) = (
+            u16::try_from(new_ptr),
+            u16::try_from(old_ptr),
+            u32::try_from(new_content_offset),
+        ) else {
+            return Ok(false);
+        };
+        let mut new_header = header;
+        new_header.cell_content_offset = cell_content_offset;
+        let scrub_cells = self.pager.secure_delete_mode().scrubs_cells();
+
+        let mut ptrs = std::mem::take(&mut self.stack[depth - 1].cell_pointers);
+        let shift = |ptr: u16| ptr.wrapping_add(new_ptr_u16).wrapping_sub(old_ptr_u16);
+        let mut rewrite = |page: &mut [u8]| {
+            if content_offset < old_ptr {
+                page.copy_within(content_offset..old_ptr, new_content_offset);
+            }
+            let rowid_at = new_ptr + size_len;
+            let payload_at = rowid_at + rowid_len;
+            page[new_ptr..rowid_at].copy_from_slice(&size_varint[..size_len]);
+            page[rowid_at..payload_at].copy_from_slice(&rowid_varint[..rowid_len]);
+            page[payload_at..upper].copy_from_slice(payload);
+            new_header.write(page, header_offset);
+            let tail = &mut page[ptr_array_start + idx * 2..ptr_array_end];
+            let (slots, _) = tail.as_chunks_mut::<2>();
+            slots[0] = new_ptr_u16.to_be_bytes();
+            for (slot, &ptr) in slots[1..].iter_mut().zip(&ptrs[idx + 1..]) {
+                *slot = shift(ptr).to_be_bytes();
+            }
+            if scrub_cells && new_content_offset > content_offset {
+                page[content_offset..new_content_offset].fill(0);
+            }
+        };
+        let Some(image) =
+            self.try_rewrite_top_page_in_staged_image(depth, leaf_page_no, &mut rewrite)
+        else {
+            self.stack[depth - 1].cell_pointers = ptrs;
+            return Ok(false);
+        };
+        ptrs[idx] = new_ptr_u16;
+        for ptr in &mut ptrs[idx + 1..] {
+            *ptr = shift(*ptr);
+        }
+        let image_token = image.image_token();
+        let top = &mut self.stack[depth - 1];
+        top.cell_pointers = ptrs;
+        top.header = new_header;
+        top.mutation_counter = Self::page_mutation_counter(&image);
+        top.page_data = image;
+        self.cached_leaf_image = CachedLeafImage::DescendingDelete(leaf_page_no, image_token);
+        self.clear_rightmost_leaf_cache();
+        self.clear_seek_cache();
+        self.at_eof = false;
+        instrumentation::record_operation(BtreeOpType::Delete);
+        self.bump_row_image_epoch();
+        Ok(true)
     }
 
     /// Capture the currently positioned table leaf for batched payload patches.

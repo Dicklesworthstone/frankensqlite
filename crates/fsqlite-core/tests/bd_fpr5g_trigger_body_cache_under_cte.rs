@@ -2305,3 +2305,113 @@ fn lever7_vdbe_storep2_hoisted_case_and_unique_conflict_match_stock() {
         }
     });
 }
+
+#[test]
+fn lever8_sync_staged_btree_and_savepoint_split_overflow_match_stock() {
+    let _serial = serial();
+    asupersync::test_utils::run_test(|| async {
+        for file_backed in [false, true] {
+            let stock = rusqlite::Connection::open_in_memory().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let conn = Connection::open(&database_path(&dir, file_backed))
+                .await
+                .unwrap();
+            let setup_sql = [
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, n INTEGER)",
+                "CREATE TABLE lg(k, tag TEXT, payload TEXT)",
+                "CREATE TABLE u(k TEXT PRIMARY KEY, c INTEGER, note TEXT)",
+                "INSERT INTO u VALUES ('even', 0, 's'), ('odd', 0, 's')",
+                "CREATE TRIGGER ti AFTER INSERT ON t WHEN NEW.n <> 999 BEGIN \
+                   INSERT INTO lg VALUES (NEW.id, NEW.a, NEW.a || '-' || NEW.n); \
+                   UPDATE u SET c = c + NEW.n, note = CASE \
+                     WHEN NEW.n = 777 THEN printf('%05000d', NEW.id) \
+                     WHEN NEW.n % 50 = 0 THEN printf('%0200d', NEW.id) \
+                     ELSE 'x' || (c + NEW.n) \
+                   END WHERE k = CASE WHEN NEW.n % 2 = 0 THEN 'even' ELSE 'odd' END; \
+                 END",
+            ];
+            for sql in setup_sql {
+                stock.execute_batch(sql).unwrap();
+                conn.execute(sql).await.unwrap();
+            }
+
+            let steps = [
+                // 1. Staged-image writes + SAVEPOINT rollback + post-rollback writes.
+                "BEGIN",
+                "INSERT INTO t(id, a, n) VALUES (1, 'init', 120), (2, 'grow', 129)",
+                "SAVEPOINT sp1",
+                "INSERT INTO t(id, a, n) VALUES (3, 'sp_a', 50), (4, 'sp_b', 33000)",
+                "ROLLBACK TO sp1",
+                "INSERT INTO t(id, a, n) VALUES (3, 'after_rb', 2), (4, 'after_rb2', 3)",
+                // 1b. Mid-transaction read cursor retention across trigger writes:
+                // SELECT parks an OpenRead cursor on u with the pre-write root image,
+                // then triggered INSERT mutates u's staged root page, then SELECT
+                // re-scans u on the retained cursor and must observe the updated image.
+                "SELECT k, c FROM u ORDER BY k",
+                "UPDATE u SET c = c + (SELECT max(c) FROM u) WHERE k = 'even'",
+                "SELECT k, c FROM u ORDER BY k",
+                "INSERT INTO t(id, a, n) VALUES (5, 'after_self_subq', 2), (6, 'after_self_subq2', 3)",
+                "SELECT k, c FROM u ORDER BY k",
+                "RELEASE sp1",
+                // 2. Leaf splits across 300 rows on both t and lg + resized overwrites on u.
+                "WITH RECURSIVE s(i) AS (SELECT 10 UNION ALL SELECT i + 1 FROM s WHERE i < 310) \
+                 INSERT INTO t(id, a, n) SELECT i, printf('row_%04d_padding_padding_padding_padding', i), i FROM s",
+                // 3. Overflow payloads (6000-byte on t & lg, 5000-byte overwrite on u) then shrink back.
+                "INSERT INTO t(id, a, n) VALUES (400, printf('%06000d', 400), 777)",
+                "INSERT INTO t(id, a, n) VALUES (401, 'small_again', 2), (402, 'shrink_odd', 3)",
+                // 4. Mid-program constraint failure + rowid reclaim parity (no gap).
+                "!INSERT INTO t(id, a, n) VALUES (401, 'dup', 5)",
+                "INSERT INTO t(a, n) VALUES ('auto_after_fail', 6)",
+                // 5. Delete + non-append re-insert.
+                "DELETE FROM t WHERE id BETWEEN 20 AND 40",
+                "INSERT INTO t(id, a, n) VALUES (25, 'gap_fill', 8)",
+                // 6. Cross-cursor staged-page staleness: one trigger statement retains an
+                // OpenRead cursor scanning u while the second statement mutates u's root
+                // page via OpenWrite. On the next row, try_first_resident MUST reject the
+                // stale image_token and reload the updated staged page.
+                "CREATE TABLE u_probe(id INTEGER PRIMARY KEY, seen_sum INTEGER)",
+                "CREATE TABLE t_probe(id INTEGER PRIMARY KEY)",
+                "CREATE TRIGGER ti_probe AFTER INSERT ON t_probe BEGIN \
+                   INSERT INTO u_probe VALUES (NEW.id, (SELECT sum(c) FROM u)); \
+                   UPDATE u SET c = c + 1 WHERE k = 'even'; \
+                 END",
+                "WITH RECURSIVE p(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM p WHERE i < 10) \
+                 INSERT INTO t_probe SELECT i FROM p",
+                "SELECT id, seen_sum FROM u_probe ORDER BY id",
+                "COMMIT",
+                "PRAGMA integrity_check",
+            ];
+            for sql in steps {
+                if let Some(failing) = sql.strip_prefix('!') {
+                    assert!(stock.execute_batch(failing).is_err());
+                    assert!(
+                        conn.execute(failing).await.is_err(),
+                        "lever8 file_backed={file_backed}: must fail: {failing}"
+                    );
+                } else if sql.starts_with("PRAGMA integrity") || sql.starts_with("SELECT") {
+                    assert_eq!(
+                        fsqlite_rows(&conn, sql).await,
+                        stock_rows(&stock, sql),
+                        "lever8 file_backed={file_backed}: {sql}"
+                    );
+                } else {
+                    stock.execute_batch(sql).unwrap();
+                    conn.execute(sql).await.unwrap_or_else(|e| {
+                        panic!("lever8 file_backed={file_backed}: {sql}: {e}")
+                    });
+                }
+            }
+            for query in [
+                "SELECT count(*), min(id), max(id), sum(length(a)), sum(n) FROM t",
+                "SELECT count(*), min(rowid), max(rowid), sum(k), sum(length(payload)) FROM lg",
+                "SELECT k, c, length(note), substr(note, 1, 16) FROM u ORDER BY k",
+            ] {
+                assert_eq!(
+                    fsqlite_rows(&conn, query).await,
+                    stock_rows(&stock, query),
+                    "lever8 file_backed={file_backed}: {query}"
+                );
+            }
+        }
+    });
+}

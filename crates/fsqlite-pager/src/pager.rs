@@ -27668,11 +27668,11 @@ impl StagedPage {
                 if page_data.len() != data.len() {
                     return false;
                 }
-                // Only mutate when the `Owned` variant still holds
-                // single-owner bytes. `as_bytes_mut` would otherwise CoW
-                // through `Arc::make_mut`, which allocates — defeating the
-                // fast path.
-                if !page_data.is_single_owner_owned() {
+                // Only mutate when the staged PageData is uniquely owned
+                // (`Owned` without a cached snapshot, or `Shared` with strong
+                // count 1). `as_bytes_mut` would otherwise CoW through
+                // `Arc::make_mut`, which allocates — defeating the fast path.
+                if !page_data.is_uniquely_owned() {
                     return false;
                 }
                 page_data.as_bytes_mut().copy_from_slice(data);
@@ -35020,6 +35020,17 @@ where
         f(data);
         self.bump_write_epoch();
         true
+    }
+
+    fn staged_page_image_token(&self, page_no: PageNumber) -> Option<u64> {
+        if self.has_pending_recovery_barrier() || self.contains_freed_page(page_no) {
+            return None;
+        }
+        let staged = self.write_set.get(&page_no)?;
+        match &staged.backing {
+            StagedPageBacking::Owned(data) => Some(data.image_token()),
+            StagedPageBacking::Buffered(_) => staged.published.get().map(PageData::image_token),
+        }
     }
 
     fn write_epoch(&self) -> Option<u64> {
