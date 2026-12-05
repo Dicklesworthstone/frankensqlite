@@ -1101,6 +1101,7 @@ version = "0.6.0"
 dependencies = [
  "asupersync",
  "bitflags",
+ "fallible-iterator",
  "fsqlite-ast",
  "fsqlite-core",
  "fsqlite-error",

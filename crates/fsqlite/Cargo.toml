@@ -32,6 +32,7 @@ fsqlite-ast = { workspace = true }
 tracing = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+fallible-iterator = { version = "0.3", optional = true }
 # bd-w4pr1.28: `blocking` runs a call on a heap-allocated stack segment when
 # the calling thread has too little stack left for the engine (an opt-level 0
 # build needs about 2 MiB per statement; Rust gives spawned and test threads
@@ -45,7 +46,7 @@ stacker = { workspace = true, optional = true }
 # set adds `icu` + `misc` so a default facade build keeps the exact same
 # engine capabilities it had when core's `native` force-enabled everything.
 default = ["native", "linux-asupersync-uring", "json", "fts5", "rtree", "icu", "misc"]
-native = ["dep:asupersync", "dep:stacker", "fsqlite-types/native", "fsqlite-core/native", "fsqlite-vfs/native", "dep:fsqlite-wal", "fsqlite-wal/native"]
+native = ["dep:asupersync", "dep:stacker", "dep:fallible-iterator", "fsqlite-types/native", "fsqlite-core/native", "fsqlite-vfs/native", "dep:fsqlite-wal", "fsqlite-wal/native"]
 wasm = ["fsqlite-types/wasm", "fsqlite-core/wasm", "fsqlite-vfs/wasm"]
 linux-asupersync-uring = ["native", "fsqlite-core/linux-asupersync-uring", "fsqlite-vfs/linux-asupersync-uring"]
 json = ["dep:fsqlite-ext-json", "fsqlite-core/ext-json"]

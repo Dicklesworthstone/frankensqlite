@@ -20,7 +20,7 @@
 //! into another thread or a `Send` connection pool.
 //!
 //! Covered: opening (`open`, `open_in_memory`, `open_with_flags`), `execute`,
-//! `execute_batch`, `prepare`/`prepare_cached`, `query_row`, statements
+//! `execute_batch`, [`Batch`], `prepare`/`prepare_cached`, `query_row`, statements
 //! (`execute`, `insert`, `query`, `query_map`, `query_and_then`, `query_row`,
 //! `exists`, `raw_bind_parameter`, `raw_execute`, `raw_query`, `clear_bindings`,
 //! column and parameter metadata), `Rows`/`Row` with [`FromSql`]
@@ -53,12 +53,14 @@ use std::time::Duration;
 
 use fsqlite_error::FrankenError;
 use fsqlite_parser::{
-    BindParameterSlots, ParseErrorKind, bind_parameter_slots, parse_first_statement_with_tail,
+    BindParameterSlots, ParseErrorKind, Parser, bind_parameter_slots,
+    parse_first_statement_with_tail,
 };
 use fsqlite_types::SmallText;
 use fsqlite_types::value::SqliteValue;
 
 pub use crate::compat::OpenFlags;
+pub use fallible_iterator;
 pub use ffi::ErrorCode;
 pub use types::{FromSql, ToSql};
 
@@ -1916,10 +1918,23 @@ impl Connection {
         self.prepare(sql)?.execute(params)
     }
 
-    /// Run every statement in `sql`, without parameters. A NUL ends the SQL.
+    /// Run the statements in order, stopping on the first error or NUL.
+    /// Earlier statements have already executed, including transaction control.
     pub fn execute_batch(&self, sql: &str) -> Result<()> {
-        block_on(self.as_async().execute_batch(sql_before_nul(sql)))
-            .map_err(|error| prepare_error(sql, error))
+        let text = sql_before_nul(sql);
+        if !text.trim_end().trim_end_matches(';').contains(';') {
+            return block_on(self.as_async().execute_batch(text))
+                .map_err(|error| prepare_error(sql, error));
+        }
+        let mut batch = Batch::new(self, sql);
+        while batch
+            .next_with(|conn, statement| {
+                block_on(conn.as_async().execute_batch(statement))
+                    .map_err(|error| prepare_error(statement, error))
+            })?
+            .is_some()
+        {}
+        Ok(())
     }
 
     /// Compile `sql` into a statement. A NUL ends the SQL, as in SQLite.
@@ -2358,6 +2373,91 @@ impl Drop for Connection {
         if let Some(mut inner) = self.inner.take() {
             let _ = block_on(inner.close_in_place());
         }
+    }
+}
+
+/// Prepare statements from a SQL script one at a time with
+/// [`fallible_iterator::FallibleIterator::next`]. A caller can execute DDL
+/// before preparing the statements that depend on it.
+pub struct Batch<'conn, 'sql> {
+    conn: &'conn Connection,
+    sql: &'sql str,
+    end: usize,
+    start: usize,
+    parser: Option<Parser>,
+    parser_start: usize,
+}
+
+impl fmt::Debug for Batch<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Batch")
+            .field("offset", &self.start)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'conn, 'sql> Batch<'conn, 'sql> {
+    /// Open a batch on `conn`. Preparation starts at the first call to `next`.
+    #[must_use]
+    pub fn new(conn: &'conn Connection, sql: &'sql str) -> Self {
+        Self {
+            conn,
+            sql,
+            end: sql_before_nul(sql).len(),
+            start: 0,
+            parser: None,
+            parser_start: 0,
+        }
+    }
+
+    fn next_with<T>(
+        &mut self,
+        run: impl FnOnce(&'conn Connection, &str) -> Result<T>,
+    ) -> Result<Option<T>> {
+        if self.start == self.end {
+            return Ok(None);
+        }
+        // Keep one token cursor across successful steps. After an error,
+        // retry at the same statement, e.g. after the caller creates a table.
+        if self.parser.is_none() {
+            self.parser_start = self.start;
+            self.parser = Some(Parser::from_sql(&self.sql[self.start..self.end]));
+        }
+        let parser = self.parser.as_mut().expect("initialized above");
+        let tail = match parser.parse_next_statement_with_tail() {
+            Ok(Some((_, tail))) => self.parser_start + tail,
+            Ok(None) => {
+                self.start = self.end;
+                return Ok(None);
+            }
+            Err(mut error) => {
+                // The parser's spans cover its whole input. SQLite reports
+                // diagnostics relative to the current preparation's tail.
+                let skipped = u32::try_from(self.start - self.parser_start).unwrap_or(u32::MAX);
+                error.span.start = error.span.start.saturating_sub(skipped);
+                error.span.end = error.span.end.saturating_sub(skipped);
+                let error = crate::Connection::parse_error_to_franken_error(
+                    &self.sql[self.start..self.end],
+                    error,
+                );
+                self.parser = None;
+                return Err(prepare_error(&self.sql[self.start..], error));
+            }
+        };
+        let value = run(self.conn, &self.sql[self.start..tail]).inspect_err(|_| {
+            self.parser = None;
+        })?;
+        self.start = tail;
+        Ok(Some(value))
+    }
+}
+
+impl<'conn> fallible_iterator::FallibleIterator for Batch<'conn, '_> {
+    type Item = Statement<'conn>;
+    type Error = Error;
+
+    fn next(&mut self) -> Result<Option<Self::Item>> {
+        self.next_with(Connection::prepare)
     }
 }
 
@@ -3531,6 +3631,88 @@ mod tests {
         assert_eq!(expected[19], "transaction active true state (4, 12)");
         assert_eq!(expected[20], "committed true state (4, 12)");
         assert_eq!(statement_boundary_scenario!(ours), expected);
+    }
+
+    #[test]
+    fn batch_failure_preserves_the_executed_prefix_like_rusqlite() {
+        macro_rules! scenario {
+            ($m:ident) => {{
+                let conn = $m::Connection::open_in_memory().unwrap();
+                conn.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+                    .unwrap();
+                let mut trace = Vec::new();
+                for sql in [
+                    "INSERT INTO t VALUES(1); /* 雪; */ SELEC 2; DELETE FROM t",
+                    "BEGIN; INSERT INTO t VALUES(2); SELEC 3; COMMIT",
+                    "ROLLBACK; INSERT INTO t VALUES(3); INSERT INTO t VALUES(1); SELEC 4",
+                    "INSERT INTO t VALUES(4); -- comment ;\n SELEC 5\0; DELETE FROM t",
+                ] {
+                    let error = conn.execute_batch(sql).unwrap_err();
+                    let class = match error {
+                        $m::Error::SqlInputError { sql, offset, .. } => {
+                            format!("syntax {offset} {sql}")
+                        }
+                        $m::Error::SqliteFailure(err, _) => format!("code {}", err.extended_code),
+                        other => panic!("unexpected batch error {other:?}"),
+                    };
+                    let ids: Vec<i64> = conn
+                        .prepare("SELECT id FROM t ORDER BY id")
+                        .unwrap()
+                        .query_map([], |row| row.get(0))
+                        .unwrap()
+                        .collect::<$m::Result<_>>()
+                        .unwrap();
+                    trace.push((conn.is_autocommit(), ids, class));
+                }
+                trace
+            }};
+        }
+        let expected = scenario!(stock);
+        assert_eq!(expected[0].1, [1]);
+        assert!(!expected[1].0);
+        assert_eq!(expected[1].1, [1, 2]);
+        assert!(expected[2].0);
+        assert_eq!(expected[2].1, [1, 3]);
+        assert_eq!(expected[2].2, "code 1555");
+        assert_eq!(expected[3].1, [1, 3, 4]);
+        assert_eq!(scenario!(ours), expected);
+    }
+
+    #[test]
+    fn batch_prepares_each_statement_against_the_current_schema() {
+        macro_rules! scenario {
+            ($m:ident) => {{
+                use $m::fallible_iterator::FallibleIterator as _;
+                let conn = $m::Connection::open_in_memory().unwrap();
+                let mut batch = $m::Batch::new(
+                    &conn,
+                    "; /* ; */ CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+                     CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+                        UPDATE t SET v = 'semi;colon' WHERE id = NEW.id;
+                     END;
+                     INSERT INTO t VALUES(?1, 'ignored');
+                     SELECT v FROM audit; -- trailing ; \n ;",
+                );
+                batch.next().unwrap().unwrap().execute([]).unwrap();
+                batch.next().unwrap().unwrap().execute([]).unwrap();
+                batch.next().unwrap().unwrap().execute([7]).unwrap();
+                assert!(batch.next().is_err());
+                conn.execute_batch("CREATE TABLE audit(v TEXT); INSERT INTO audit SELECT v FROM t")
+                    .unwrap();
+                let value = batch
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .query_row([], |row| row.get::<_, String>(0))
+                    .unwrap();
+                assert!(batch.next().unwrap().is_none());
+                assert!(batch.next().unwrap().is_none());
+                value
+            }};
+        }
+        let expected = scenario!(stock);
+        assert_eq!(expected, "semi;colon");
+        assert_eq!(scenario!(ours), expected);
     }
 
     /// SQLite reads SQL only up to its first NUL, and records the byte offset
