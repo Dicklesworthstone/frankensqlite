@@ -94,6 +94,73 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-05 - WIN (LANDED; trig_src_20000 -269.05M Ir [-17.98%, 5.57x -> 4.57x stock 3.54.1, CPU 8.92x -> 6.44x], trig_cte_20000 -324.13M Ir [-24.07%, 6.04x -> 4.58x, CPU 8.66x -> 6.85x], trig_cte_nocase_20000 -333.18M Ir [-24.57%, 6.08x -> 4.58x], all 7 non-trigger controls -0.00%..-0.03%, 11/11 eq=True), with one REJECTED variant (v1 missed >=140M kill line on trig_src_20000 by 1.50M Ir): early CTE release before row replay, pre-materialized simple-join CompiledInsertReplay admission with zero-clone single-table emit, and inline CompiledInsertReplayDirectPlan (bd-fpr5g lever 6 v2; v1 REJECTED)
+
+- Target: per-row `MaterializedBindingsVisibilityGuard` hide/restore + `rebuild_schema_indices` +
+  `trigger_frame_schemas` cache invalidation churn on `trig_cte_20000`, `PreparedStatement` replay
+  fallback on bare-column triggered `INSERT ... SELECT` (`trig_src_20000`), and per-row `Box::pin` /
+  `execute_insert_dispatch` / `collect_insert_trigger_rows` / `fire_after_triggers` filter churn on
+  both workloads after Lever 5 v3 (`03dc53337`).
+- Touched:
+  - `crates/fsqlite-core/src/connection.rs`: `MaterializedTablesCleanupGuard::release`, early
+    release of consumed CTE temp tables + `bypass_compiled_cache` guard in `execute_insert_with_ctes`
+    when `stripped.upsert.is_empty() && stripped.returning.is_empty()` (preserving outer
+    materialized bindings and UPSERT/RETURNING CTE subqueries), `prepare_simple_join_select_rows`
+    pre-materialization in `try_execute_streaming_insert_select_fallback_outcome` when
+    `insert_select_target_has_triggers` is true (entering `execute_insert_select_row_stream` with
+    `source_rows_materialized = true`), zero-clone/single-copy single-table fast path in
+    `emit_prepared_simple_join_rows`, inline non-boxing dispatch in `InsertSelectReplayEmitter::replay`,
+    and shared `make_trigger_frame_with_schema` / `fire_after_triggers_with_cached_plan` /
+    `run_after_trigger_list`.
+  - `crates/fsqlite-core/src/connection/insert_batch.rs`: `CompiledInsertReplayDirectPlan`
+    (pre-resolved `runtime_requirements`, `rowid_alias_col_idx`, `triggers_version`,
+    `trigger_frame_schema_epoch`, `Rc<TriggerFrameSchema>`, and LIFO `after_triggers` for
+    AFTER-INSERT-only, non-RETURNING, non-FK, non-AUTOINCREMENT, non-generated-column, 1:1
+    column-order main-table targets), `execute_compiled_insert_replay_row_inline`,
+    `execute_compiled_insert_replay_direct_after_insert`, plus unit keepers in
+    `compiled_insert_replay_rows`.
+  - `crates/fsqlite-core/tests/bd_fpr5g_trigger_body_cache_under_cte.rs`: stock-oracle keeper
+    `lever6_bare_select_compiled_replay_and_early_cte_release_match_stock` (bundled SQLite 3.54.1,
+    `:memory:` and file-backed).
+- REJECTED variant Lever 6 v1 (`hz4` `j-30097323753227846`, shipped `--profile release-perf` LTO-on
+  SHA256 `876afdb17c62db0a` vs `P6` `03dc53337` SHA256 `dc1e420722810672` vs live SQLite 3.54.1
+  `e82be4ba9f1c98b4`, 5-rep counterbalanced A/B + A/A `scratch/bd_fpr5g_L6_ab_5rep.json`,
+  `11/11 eq=True`, max A/A `0.028%`): early CTE release + pre-materialized simple-join admission
+  only. Improved `trig_cte_20000` `-201.11M (-14.93%, 6.04x -> 5.14x, CPU 8.66x -> 7.53x)`,
+  `trig_cte_nocase_20000` `-210.24M (-15.50%)`, `trig_src_20000` `-138.50M (-9.25%, 5.57x -> 5.05x,
+  CPU 8.92x -> 7.31x)`, all 7 controls `-0.01%..+0.03%`, clippy 0 warnings (`vmi1227854`
+  `j-30097323753227851`). **REJECTED honestly** because `-138.50M` missed the pre-registered
+  `>= 140M Ir` kill line on `trig_src_20000` by `1.50M Ir`. Retry condition: folded directly into
+  v2 below (not standalone).
+- KEPT Lever 6 v2 (`hz4` `j-30097323753227859`, shipped `--profile release-perf` LTO-on SHA256
+  `1222bc15dec8c6e1` vs `P6` `dc1e420722810672` vs live SQLite 3.54.1 `e82be4ba9f1c98b4`, 5-rep
+  counterbalanced A/B + A/A `scratch/bd_fpr5g_L6v2_ab_5rep.json`, `11/11 eq=True`, max A/A `0.016%`;
+  pre-registered kill lines: `>= 220M Ir` saved on BOTH `trig_src_20000` & `trig_cte_20000`, BOTH
+  `< 5.00x` Ir, all 7 controls `<= +0.20%`, `11/11 eq=True`):
+  - `trig_src_20000`: `1,496.37M (5.57x) -> 1,227.31M (4.57x)` (**`-269.05M / -17.98%`**, A/A `+0.016%`, CPU ratio `8.92x -> 6.44x`)
+  - `trig_cte_20000`: `1,346.64M (6.04x) -> 1,022.51M (4.58x)` (**`-324.13M / -24.07%`**, A/A `-0.000%`, CPU ratio `8.66x -> 6.85x`)
+  - `trig_cte_nocase_20000`: `1,356.00M (6.08x) -> 1,022.81M (4.58x)` (**`-333.18M / -24.57%`**, A/A `+0.006%`, CPU ratio `8.96x -> 7.29x`)
+  - `trig_values_20000`: `1,419.90M (1.16x) -> 1,421.02M (1.16x)` (`+1.12M / +0.08%`, A/A `+0.000%`)
+  - All 7 non-trigger controls flat-to-faster: `notrig_src_20000` `-0.00%`, `notrig_cte_20000` `-0.03%`,
+    `ctl_select_20000` `-0.01%`, `ctl_insert_txn_20000` `-0.00%`, `point_lookups_20k` `-0.01%`,
+    `upd_50k` `-0.00%`, `scan_agg_200k` `-0.00%`.
+- Verification on `L6v2`: `rustfmt --edition 2024 --check` clean; `ubs --diff` 0 criticals;
+  `clippy --no-deps -p fsqlite-core --lib --test bd_fpr5g_trigger_body_cache_under_cte -- -D warnings -A clippy::too_long_first_doc_paragraph`
+  0 warnings (`vmi1227854` `j-30097323753227860`; `-A` solely for pre-existing `compat_persist.rs:1236`);
+  `compiled_insert_replay_rows` 3/3 (`hz3` `j-30097323753227861`);
+  `test_same_event_trigger_firing_order_lifo_bd_5vr3b` 1/1 (`hz3` `j-30097323753227863`);
+  10 `fsqlite-core` trigger/CTE/snapshot/FK/UPSERT oracle suites 91/91 (`hz3` `j-30097323753227864`:
+  `bd_fpr5g_trigger_body_cache_under_cte` 17/17, `bd_rcirs_triggered_insert_select_snapshot_oracle` 1/1,
+  `bd_cmsax_cte_autocommit_temp_trigger_unwind_oracle` 3/3, `bd_90jrv` 2/2, `bd_7b1wh` 1/1,
+  `bd_trigger_temp_ctas_oracle` 7/7, `bd_8c68u` 4/4, `gh448` 10/10, `trigger_fk_upsert_oracle_keepers` 41/41,
+  `trigger_timing_old_new_oracle` 5/5); `recursive_triggers_oracle_e2e` 3/3 (`hz3` `j-30097323753227867`);
+  planted Mutant RED (bypassing `stripped.upsert.is_empty() && stripped.returning.is_empty()` guard in
+  `execute_insert_with_ctes`) caught RED by `lever6_bare_select_compiled_replay_and_early_cte_release_match_stock`
+  (`hz4` `j-30097323753227918`, `no such table: c`) and restored.
+- Retry / next on `bd-fpr5g`: both `trig_src_20000` (`4.57x`) and `trig_cte_20000` (`4.58x`) now
+  clear `<= 5.0x` on instructions; remaining gap to close `bd-fpr5g` is bringing CPU ratio under
+  `<= 5.0x` on both (currently `6.44x` and `6.85x`) -> proceed to Lever 7 (VDBE codegen + hot-loop).
+
 ## 2026-12-04 - WIN (LANDED; trig_src_20000 -181.97M Ir [-10.84%, 6.24x -> 5.57x stock 3.54.1], trig_cte_20000 -175.97M Ir [-11.56%, 6.83x -> 6.04x], trig_cte_nocase_20000 -175.98M Ir [-11.49%], trig_values_20000 -156.19M Ir [-9.91%, 1.28x -> 1.16x], ALL 11/11 rows faster, 11/11 eq=True), with two REJECTED variants (v1 short of >=85M kill line; v2 regressed autocommit +98M): synchronous engine setup, in-place ColdVdbeState/register/Cx reuse, precomputed MakeRecord capacity, compiled_cache mutation epoch, and write_epoch+txn_generation-verified rightmost max rowid across drain/refill (bd-fpr5g lever 5 v3; v1 & v2 REJECTED)
 
 - Target: per-statement VDBE engine setup, cursor/Cx/Arc churn, repeated `OP_NewRowid` B-tree

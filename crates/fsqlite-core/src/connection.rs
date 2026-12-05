@@ -18789,6 +18789,14 @@ struct PlannedViewMaterialization {
     query: SelectStatement,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// Count of `MaterializedBindingsVisibilityGuard::hide_reserving` calls
+    /// that actually renamed at least one materialized binding and rebuilt the
+    /// schema indices (bd-fpr5g lever 6 keeper).
+    static MATERIALIZED_VISIBILITY_HIDE_CALLS: Cell<u64> = const { Cell::new(0) };
+}
+
 struct MaterializedTablesCleanupGuard<'a> {
     conn: &'a Connection,
     tables: Vec<(String, i32)>,
@@ -18823,15 +18831,23 @@ impl<'a> MaterializedTablesCleanupGuard<'a> {
             self.owned_temp_markers.push(marker);
         }
     }
+
+    fn release(&mut self) {
+        if self.tables.is_empty() && self.owned_temp_markers.is_empty() {
+            return;
+        }
+        self.conn.cleanup_cte_tables(&self.tables);
+        self.tables.clear();
+        let mut temp_table_names = self.conn.temp_table_names.borrow_mut();
+        for marker in self.owned_temp_markers.drain(..) {
+            temp_table_names.remove(&marker);
+        }
+    }
 }
 
 impl Drop for MaterializedTablesCleanupGuard<'_> {
     fn drop(&mut self) {
-        self.conn.cleanup_cte_tables(&self.tables);
-        let mut temp_table_names = self.conn.temp_table_names.borrow_mut();
-        for marker in &self.owned_temp_markers {
-            temp_table_names.remove(marker);
-        }
+        self.release();
     }
 }
 
@@ -18926,6 +18942,8 @@ impl<'a> MaterializedBindingsVisibilityGuard<'a> {
             }
         }
         if !names.is_empty() {
+            #[cfg(test)]
+            MATERIALIZED_VISIBILITY_HIDE_CALLS.with(|calls| calls.set(calls.get() + 1));
             conn.rebuild_schema_indices();
         }
         let bypass_cache =
@@ -54322,11 +54340,21 @@ impl InsertSelectReplayEmitter<'_> {
                 .execute_prepared_with_params_after_background_status(prepared, row_values, false)
                 .await
         } else if let Some(plan) = self.compiled_insert.as_ref() {
-            match self
-                .connection
-                .execute_compiled_insert_replay_row(plan, row_values)
-                .await
+            let outcome = if self.connection.fallback_statement_id.get().is_some()
+                || (!self.connection.fallback_capture_enabled.get()
+                    && !self.connection.commit_capture_enabled.get())
             {
+                lean_future(|| {
+                    self.connection
+                        .execute_compiled_insert_replay_row_inline(plan, row_values)
+                })
+                .await
+            } else {
+                self.connection
+                    .execute_compiled_insert_replay_row(plan, row_values)
+                    .await
+            };
+            match outcome {
                 Ok(outcome) => {
                     self.returning_rows.extend(outcome.returning_rows);
                     Ok(outcome.changes)
@@ -56809,6 +56837,35 @@ impl Connection {
         if insert.with.is_some() {
             return Ok(None);
         }
+        if self.insert_select_target_has_triggers(insert) {
+            // bd-fpr5g lever 6: when the target has triggers, neither chunked
+            // single-table streaming (`source_is_unwritten == false`) nor
+            // general streaming can run; only the simple-join scanner is
+            // eligible, and it materializes every source table into memory
+            // before emitting row 1 (pure column projections and pure
+            // equi-join ON predicates, zero DB reads between emitted rows).
+            // Pre-materialize first so the stream enters
+            // `execute_insert_select_row_stream` with
+            // `source_rows_materialized = true`, admitting
+            // `CompiledInsertReplay` and skipping a throwaway template
+            // prepare when the SELECT declines.
+            let Some(prepared) = self
+                .prepare_simple_join_select_rows(select_stmt, params)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let outcome = self
+                .execute_insert_select_row_stream(insert, true, false, async |emitter| {
+                    self.emit_prepared_simple_join_rows(&prepared, async |source_row| {
+                        emitter.emit_row(source_row).await
+                    })
+                    .await
+                })
+                .await?;
+            self.set_statement_change_count(outcome.changes);
+            return Ok(Some(outcome));
+        }
         let source_is_unwritten = self.insert_select_source_is_unwritten(insert, select_stmt);
         let flush_per_row = select_may_observe_change_tracking(select_stmt);
         let mut streamed = false;
@@ -57788,36 +57845,6 @@ impl Connection {
         Ok(true)
     }
 
-    async fn try_stream_simple_join_select_rows_with_scanner<F, S>(
-        &self,
-        select_stmt: &fsqlite_ast::SelectStatement,
-        params: Option<&[SqliteValue]>,
-        scan_source_rows: S,
-        mut emit_row: F,
-    ) -> Result<bool>
-    where
-        F: std::ops::AsyncFnMut(&[SqliteValue]) -> Result<()>,
-        S: std::ops::AsyncFnMut(&JoinTableSource) -> Result<Option<Vec<Vec<SqliteValue>>>>,
-    {
-        let prep_cx = self.op_cx_after_background_status();
-        self.prepare_streaming_join_select_read_boundary(select_stmt, &prep_cx)
-            .await?;
-        let Some(prepared) = self
-            .prepare_simple_join_select_rows_with_scanner(
-                select_stmt,
-                params,
-                scan_source_rows,
-                |table_name| self.has_live_vtab_instance(table_name),
-            )
-            .await?
-        else {
-            return Ok(false);
-        };
-        self.emit_prepared_simple_join_rows(&prepared, async |row| emit_row(row).await)
-            .await?;
-        Ok(true)
-    }
-
     async fn prepare_streaming_join_select_read_boundary(
         &self,
         select_stmt: &fsqlite_ast::SelectStatement,
@@ -58223,6 +58250,34 @@ impl Connection {
     where
         F: std::ops::AsyncFnMut(&[SqliteValue]) -> Result<()>,
     {
+        if prepared.join_plans.is_empty() {
+            let identity_projection = prepared.projection_indices.len() == prepared.primary_width
+                && prepared
+                    .projection_indices
+                    .iter()
+                    .enumerate()
+                    .all(|(slot, &idx)| slot == idx);
+            if identity_projection {
+                for primary_row in &prepared.table_rows[0] {
+                    emit_row(&primary_row[..prepared.primary_width]).await?;
+                }
+                return Ok(());
+            }
+            let mut projected_row = Vec::with_capacity(prepared.projection_indices.len());
+            for primary_row in &prepared.table_rows[0] {
+                projected_row.clear();
+                for &projection_index in &prepared.projection_indices {
+                    projected_row.push(
+                        primary_row
+                            .get(projection_index)
+                            .cloned()
+                            .unwrap_or(SqliteValue::Null),
+                    );
+                }
+                emit_row(&projected_row).await?;
+            }
+            return Ok(());
+        }
         let mut projected_row = Vec::with_capacity(prepared.projection_indices.len());
         self.emit_prepared_simple_join_rows_raw(prepared, async |joined_row| {
             projected_row.clear();
@@ -58361,16 +58416,15 @@ impl Connection {
         Ok(())
     }
 
-    async fn try_stream_simple_join_select_rows<F>(
+    async fn prepare_simple_join_select_rows(
         &self,
         select_stmt: &fsqlite_ast::SelectStatement,
         params: Option<&[SqliteValue]>,
-        mut emit_row: F,
-    ) -> Result<bool>
-    where
-        F: std::ops::AsyncFnMut(&[SqliteValue]) -> Result<()>,
-    {
-        self.try_stream_simple_join_select_rows_with_scanner(
+    ) -> Result<Option<PreparedStreamingJoinRows>> {
+        let prep_cx = self.op_cx_after_background_status();
+        self.prepare_streaming_join_select_read_boundary(select_stmt, &prep_cx)
+            .await?;
+        self.prepare_simple_join_select_rows_with_scanner(
             select_stmt,
             params,
             async |source| {
@@ -58386,9 +58440,29 @@ impl Connection {
                 let rows = self.query(&scan_sql).await?;
                 Ok(Some(rows_into_value_vectors(rows)))
             },
-            async |row| emit_row(row).await,
+            |table_name| self.has_live_vtab_instance(table_name),
         )
         .await
+    }
+
+    async fn try_stream_simple_join_select_rows<F>(
+        &self,
+        select_stmt: &fsqlite_ast::SelectStatement,
+        params: Option<&[SqliteValue]>,
+        mut emit_row: F,
+    ) -> Result<bool>
+    where
+        F: std::ops::AsyncFnMut(&[SqliteValue]) -> Result<()>,
+    {
+        let Some(prepared) = self
+            .prepare_simple_join_select_rows(select_stmt, params)
+            .await?
+        else {
+            return Ok(false);
+        };
+        self.emit_prepared_simple_join_rows(&prepared, async |row| emit_row(row).await)
+            .await?;
+        Ok(true)
     }
 
     /// bd-qdve2: whether nothing an INSERT ... SELECT does can write a table
@@ -88568,6 +88642,28 @@ impl Connection {
         new_loaded: Option<&[bool]>,
     ) -> Result<TriggerFrame<'a>> {
         let schema = self.cached_trigger_frame_schema(target)?;
+        self.make_trigger_frame_with_schema(
+            target,
+            schema,
+            old_values,
+            new_values,
+            old_rowid,
+            new_rowid,
+            new_loaded,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_trigger_frame_with_schema<'a>(
+        &self,
+        target: &QualifiedName,
+        schema: Rc<TriggerFrameSchema>,
+        old_values: Option<&'a [SqliteValue]>,
+        new_values: Option<&'a [SqliteValue]>,
+        old_rowid: Option<i64>,
+        new_rowid: Option<i64>,
+        new_loaded: Option<&[bool]>,
+    ) -> Result<TriggerFrame<'a>> {
         let rowid_alias_col_idx = schema.rowid_alias_col_idx;
         // bd-oh34i / bd-fpr5g lever 4: stock applies each column's affinity to
         // the NEW record before any BEFORE or AFTER trigger reads it
@@ -93301,29 +93397,66 @@ impl Connection {
         let _materialized_scope = MaterializedBindingsVisibilityGuard::for_trigger_scope(self);
         let base_frame =
             self.make_trigger_frame(target, old_values, new_values, old_rowid, new_rowid, None)?;
+        self.run_after_trigger_list(&matching, &base_frame).await
+    }
+
+    /// bd-fpr5g lever 6 v2: run a pre-filtered LIFO list of AFTER INSERT
+    /// triggers using a cached [`TriggerFrameSchema`] pinned by
+    /// `triggers_version` and `trigger_frame_schema_epoch`.
+    async fn fire_after_triggers_with_cached_plan(
+        &self,
+        target: &QualifiedName,
+        schema: &Rc<TriggerFrameSchema>,
+        matching: &[Arc<TriggerDef>],
+        new_values: &[SqliteValue],
+        new_rowid: i64,
+    ) -> Result<()> {
+        #[cfg(test)]
+        record_trigger_stack_probe(trigger_probe_site::FIRE_TRIGGERS);
+        if matching.is_empty() {
+            return Ok(());
+        }
+        let _materialized_scope = MaterializedBindingsVisibilityGuard::for_trigger_scope(self);
+        let base_frame = self.make_trigger_frame_with_schema(
+            target,
+            Rc::clone(schema),
+            None,
+            Some(new_values),
+            None,
+            Some(new_rowid),
+            None,
+        )?;
+        self.run_after_trigger_list(matching, &base_frame).await
+    }
+
+    async fn run_after_trigger_list(
+        &self,
+        matching: &[Arc<TriggerDef>],
+        base_frame: &TriggerFrame<'_>,
+    ) -> Result<()> {
         let mut bound_params = SmallVec::<[SqliteValue; 4]>::new();
         for trigger in matching {
-            if self.trigger_recursion_suppressed(&trigger) {
+            if self.trigger_recursion_suppressed(trigger) {
                 continue;
             }
             self.ensure_trigger_admission_available()?;
             let _frame_guard = self.push_trigger_frame(&trigger.name, trigger.temporary);
-            let pin_main_relations = self.trigger_pins_main_relations(&trigger);
+            let pin_main_relations = self.trigger_pins_main_relations(trigger);
             if let Some(when_expr) = trigger.when_clause.as_ref() {
                 let matched = if let Some(truth) = trigger_when_template_truth(
                     self,
-                    &trigger,
+                    trigger,
                     when_expr,
-                    &base_frame,
+                    base_frame,
                     pin_main_relations,
                 ) {
                     truth?
                 } else {
                     Box::pin(trigger_when_matches_slow(
                         self,
-                        &trigger,
+                        trigger,
                         when_expr,
-                        Some(&base_frame),
+                        Some(base_frame),
                         pin_main_relations,
                     ))
                     .await?
@@ -93338,10 +93471,10 @@ impl Connection {
             let _change_tracking_guard = TriggerChangeTrackingRestoreGuard::new(self);
             for (index, stmt) in trigger.body.iter().enumerate() {
                 let bound_stmt = self.bound_trigger_body_statement(
-                    &trigger,
+                    trigger,
                     index,
                     stmt,
-                    &base_frame,
+                    base_frame,
                     pin_main_relations,
                     &mut bound_params,
                 );
@@ -93352,7 +93485,7 @@ impl Connection {
                         &bound_params,
                     )
                     .await
-                    .map_err(|error| trigger_body_missing_table_error(error, &trigger, stmt))?
+                    .map_err(|error| trigger_body_missing_table_error(error, trigger, stmt))?
                 {
                     TriggerStatementOutcome::Continue => {}
                     TriggerStatementOutcome::SkipDml => return Ok(()),
@@ -123306,7 +123439,8 @@ impl Connection {
             "with_clause_materialization",
         )?;
         // Dynamic roots must not reuse programs from another WITH scope.
-        let _compiled_cache_guard = BoolCellRestoreGuard::new(&self.bypass_compiled_cache, true);
+        let mut compiled_cache_guard =
+            Some(BoolCellRestoreGuard::new(&self.bypass_compiled_cache, true));
         let _hydration_suppression = self
             .cte_statement_reads_only_own_ctes(CteConsumer::Insert(insert))
             .then(|| self.suppress_memdb_row_hydration());
@@ -123325,7 +123459,8 @@ impl Connection {
         // INSERT ... SELECT. A direct MemDatabase join/group executor only
         // evaluates one SELECT core, losing compound arms and their final
         // ORDER BY/LIMIT/OFFSET. Keep the materialized CTE roots alive through
-        // source evaluation and row replay.
+        // source evaluation, and through row replay only when UPSERT or
+        // RETURNING may still read them.
         if let InsertSource::Select(ref select_stmt) = stripped.source {
             let source_rows = self
                 .materialize_insert_select_source_rows(&stripped, select_stmt, params)
@@ -123334,15 +123469,26 @@ impl Connection {
             // before trigger replay so each row does not reload every table.
             drop(_hydration_suppression);
             drop(_mem_fallback_guard);
+            if stripped.upsert.is_empty() && stripped.returning.is_empty() {
+                // bd-fpr5g lever 6: neither UPSERT nor RETURNING exists to read
+                // this statement's CTEs, and target table constraints/triggers
+                // cannot see caller CTEs. Release this WITH scope's temporary
+                // tables and compiled-cache bypass before per-row replay so
+                // trigger scopes do not repeatedly hide and restore already
+                // consumed bindings on every fired row.
+                temp_tables.release();
+                let _ = compiled_cache_guard.take();
+            }
             if source_rows.is_empty() {
                 self.reset_statement_change_count();
                 return Ok(Vec::new());
             }
             // WITH t AS (...) INSERT INTO t reads its source from the CTE but
             // writes the persistent/TEMP table. Keep later UPSERT/RETURNING
-            // subqueries bound to the materialized rows under a private name.
-            let _target_scope =
-                MaterializedBindingsVisibilityGuard::for_insert_target(self, &mut stripped);
+            // subqueries (or any enclosing outer materialized bindings) bound
+            // under a private name.
+            let _target_scope = (!self.materialized_temp_root_pages.borrow().is_empty())
+                .then(|| MaterializedBindingsVisibilityGuard::for_insert_target(self, &mut stripped));
             // Replay the materialized CTE rows through the per-row INSERT
             // machinery, which correctly threads the ON CONFLICT/UPSERT
             // clause and RETURNING (the previous bespoke loop here dropped

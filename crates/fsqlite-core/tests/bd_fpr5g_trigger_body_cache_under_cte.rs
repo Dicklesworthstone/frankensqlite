@@ -2041,3 +2041,144 @@ fn case_statements_bind_every_placeholder_as_stock_does() {
         }
     });
 }
+
+/// bd-fpr5g lever 6: bare-column and equi-join triggered `INSERT ... SELECT`
+/// pre-materialize their source tables before entering `CompiledInsertReplay`,
+/// and `WITH ... INSERT INTO t SELECT ...` releases its consumed CTE tables
+/// before row replay when neither UPSERT nor RETURNING is present.
+const LEVER6_SCRIPT: &[&str] = &[
+    "CREATE TABLE src(i INTEGER PRIMARY KEY, n INTEGER, tag TEXT)",
+    "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 200) \
+     INSERT INTO src SELECT i, i, 'g' || (i % 3) FROM s",
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER, tag TEXT)",
+    "CREATE TABLE lg(k, m)",
+    "CREATE TABLE u(k TEXT PRIMARY KEY, c INTEGER)",
+    "INSERT INTO u VALUES ('even', 0), ('odd', 0)",
+    "CREATE TRIGGER tb BEFORE INSERT ON t WHEN NEW.n % 25 = 0 BEGIN \
+       SELECT RAISE(IGNORE); END",
+    "CREATE TRIGGER ti AFTER INSERT ON t WHEN NEW.n % 7 <> 3 BEGIN \
+       INSERT INTO lg VALUES (NEW.id, NEW.n * 2); \
+       UPDATE u SET c = c + 1 WHERE k = CASE WHEN NEW.n % 2 = 0 THEN 'even' ELSE 'odd' END; \
+     END",
+    // Bare-column triggered INSERT ... SELECT (takes lever 6 pre-materialized replay).
+    "INSERT INTO t(id, n, tag) SELECT i, n, tag FROM src",
+    "SELECT changes(), total_changes()",
+    "SELECT count(*), sum(id), sum(n) FROM t",
+    "SELECT count(*), sum(k), sum(m) FROM lg",
+    "SELECT k, c FROM u ORDER BY k",
+    // OR IGNORE and OR REPLACE over bare-column source.
+    "INSERT OR IGNORE INTO t(id, n, tag) SELECT i, n, tag FROM src",
+    "SELECT changes(), total_changes()",
+    "INSERT OR REPLACE INTO t(id, n, tag) SELECT i, n, tag FROM src",
+    "SELECT changes(), total_changes()",
+    "SELECT count(*), sum(id), sum(n) FROM t",
+    "SELECT count(*), sum(k), sum(m) FROM lg",
+    // Trigger mutating source table during bare-column INSERT ... SELECT: must
+    // match stock useTempTable (source snapshot taken before row 1).
+    "CREATE TABLE t2(id INTEGER PRIMARY KEY, n INTEGER, tag TEXT)",
+    "CREATE TRIGGER t2i AFTER INSERT ON t2 WHEN NEW.n % 5 = 0 BEGIN \
+       UPDATE src SET tag = 'mut' WHERE i = NEW.id + 1; \
+       INSERT INTO src VALUES (NEW.id + 10000, 0, 'new'); END",
+    "INSERT INTO t2(id, n, tag) SELECT i, n, tag FROM src",
+    "SELECT count(*), sum(tag = 'mut'), sum(tag = 'new') FROM t2",
+    "SELECT count(*), sum(tag = 'mut'), sum(tag = 'new') FROM src",
+    // Bare-column self-insert into triggered table (must not infinite-loop).
+    "CREATE TABLE self_t(a INTEGER, b TEXT)",
+    "CREATE TABLE self_lg(a, b)",
+    "CREATE TRIGGER self_ti AFTER INSERT ON self_t BEGIN \
+       INSERT INTO self_lg VALUES (NEW.a, NEW.b); END",
+    "INSERT INTO self_t VALUES (1, 'x'), (2, 'y'), (3, 'z')",
+    "INSERT INTO self_t SELECT a, b FROM self_t",
+    "SELECT count(*), sum(a) FROM self_t",
+    "SELECT count(*), sum(a) FROM self_lg",
+    // Equi-join bare-column INSERT ... SELECT with trigger mutating source + RAISE(ABORT).
+    "CREATE TABLE left_s(k INTEGER PRIMARY KEY, v INTEGER)",
+    "CREATE TABLE right_s(k INTEGER PRIMARY KEY, tag TEXT)",
+    "INSERT INTO left_s VALUES (1, 10), (2, 20), (3, 30), (4, 40)",
+    "INSERT INTO right_s VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')",
+    "CREATE TABLE jt(k INTEGER PRIMARY KEY, v INTEGER, tag TEXT)",
+    "CREATE TABLE jlg(k, v)",
+    "CREATE TRIGGER jti AFTER INSERT ON jt BEGIN \
+       INSERT INTO jlg VALUES (NEW.k, NEW.v); \
+       UPDATE right_s SET tag = 'changed' WHERE k = NEW.k + 1; END",
+    "INSERT INTO jt SELECT l.k, l.v, r.tag FROM left_s l JOIN right_s r ON l.k = r.k",
+    "SELECT k, v, tag FROM jt ORDER BY k",
+    "SELECT k, v FROM jlg ORDER BY k",
+    "CREATE TRIGGER jta BEFORE INSERT ON jt WHEN NEW.k = 3 BEGIN \
+       SELECT RAISE(ABORT, 'abort join at 3'); END",
+    "DELETE FROM jt",
+    "!INSERT INTO jt SELECT l.k, l.v, r.tag FROM left_s l JOIN right_s r ON l.k = r.k",
+    "SELECT count(*) FROM jt",
+    "SELECT count(*) FROM jlg",
+    // Early CTE release: CTE named like target table, CTE named like trigger table,
+    // and UPSERT subquery reading CTE.
+    "WITH t(id, n, tag) AS (SELECT 501, 501, 'same' UNION ALL SELECT 502, 502, 'same') \
+     INSERT INTO t(id, n, tag) SELECT id, n, tag FROM t",
+    "SELECT id, n, tag FROM t WHERE id >= 500 ORDER BY id",
+    "WITH u(k, c) AS (SELECT 601, 601 UNION ALL SELECT 602, 602) \
+     INSERT INTO t(id, n, tag) SELECT k, c, 'shadow' FROM u",
+    "SELECT k, c FROM u ORDER BY k",
+    "WITH c(v) AS (SELECT 9999) \
+     INSERT INTO t(id, n, tag) SELECT 1, 1, 'up' FROM c WHERE true \
+     ON CONFLICT(id) DO UPDATE SET n = (SELECT v FROM c)",
+    "SELECT id, n, tag FROM t WHERE id = 1",
+    // Direct AFTER-INSERT-only plan (no BEFORE trigger): LIFO ordering, NULL
+    // IPK auto-rowid, TEXT/REAL IPK coercion, OR IGNORE skip, OR REPLACE, and
+    // permuted column order fallback.
+    "CREATE TABLE da(id INTEGER PRIMARY KEY, a TEXT, n INTEGER)",
+    "CREATE TABLE dalg(seq INTEGER PRIMARY KEY AUTOINCREMENT, who TEXT, rid INTEGER, a TEXT, n INTEGER)",
+    "CREATE TRIGGER da_t1 AFTER INSERT ON da BEGIN \
+       INSERT INTO dalg(who, rid, a, n) VALUES ('first', NEW.id, NEW.a, NEW.n); END",
+    "CREATE TRIGGER da_t2 AFTER INSERT ON da WHEN NEW.n > 10 BEGIN \
+       INSERT INTO dalg(who, rid, a, n) VALUES ('second', NEW.id, NEW.a, NEW.n); END",
+    "CREATE TABLE dasrc(id, a, n)",
+    "INSERT INTO dasrc VALUES (NULL, 'n1', 5), ('10', 't10', 20), (11.0, 'f11', 30), (NULL, 'n2', 40)",
+    "INSERT INTO da(id, a, n) SELECT id, a, n FROM dasrc",
+    "SELECT id, a, n FROM da ORDER BY id",
+    "SELECT who, rid, a, n FROM dalg ORDER BY seq",
+    "INSERT OR IGNORE INTO da(id, a, n) VALUES (10, 'dup', 99), (15, 'ok', 25)",
+    "SELECT changes(), total_changes()",
+    "SELECT id, a, n FROM da ORDER BY id",
+    "SELECT who, rid, a, n FROM dalg ORDER BY seq",
+    "INSERT OR REPLACE INTO da(id, a, n) VALUES (10, 'rep', 50), (16, 'new', 60)",
+    "SELECT changes(), total_changes()",
+    "SELECT id, a, n FROM da ORDER BY id",
+    "SELECT who, rid, a, n FROM dalg ORDER BY seq",
+    "PRAGMA integrity_check",
+];
+
+#[test]
+fn lever6_bare_select_compiled_replay_and_early_cte_release_match_stock() {
+    let _serial = serial();
+    asupersync::test_utils::run_test(|| async {
+        assert_marked_script_matches_stock(LEVER6_SCRIPT, "lever6").await;
+        for file_backed in [false, true] {
+            let stock = rusqlite::Connection::open_in_memory().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let conn = Connection::open(&database_path(&dir, file_backed))
+                .await
+                .unwrap();
+            for setup in [
+                "CREATE TABLE rt(id INTEGER PRIMARY KEY, n INTEGER)",
+                "CREATE TABLE rlg(k, m)",
+                "CREATE TRIGGER rti AFTER INSERT ON rt BEGIN INSERT INTO rlg VALUES (NEW.id, NEW.n); END",
+            ] {
+                stock.execute_batch(setup).unwrap();
+                conn.execute(setup).await.unwrap();
+            }
+            let returning_sql = "WITH c(v) AS (SELECT 77) \
+                 INSERT INTO rt(id, n) SELECT 10, 20 FROM c \
+                 RETURNING id, n, (SELECT v FROM c)";
+            assert_eq!(
+                fsqlite_rows(&conn, returning_sql).await,
+                stock_rows(&stock, returning_sql),
+                "lever6 returning CTE file_backed={file_backed}"
+            );
+            assert_eq!(
+                fsqlite_rows(&conn, "SELECT k, m FROM rlg ORDER BY rowid").await,
+                stock_rows(&stock, "SELECT k, m FROM rlg ORDER BY rowid"),
+                "lever6 returning trigger log file_backed={file_backed}"
+            );
+        }
+    });
+}

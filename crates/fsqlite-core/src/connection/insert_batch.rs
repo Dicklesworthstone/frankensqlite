@@ -15,11 +15,27 @@ pub(super) struct InsertReplayIdentity {
     text_encoding: TextEncoding,
 }
 
+/// bd-fpr5g lever 6 v2: pre-resolved runtime metadata and cached LIFO AFTER
+/// INSERT triggers for a `CompiledInsertReplay` targeting an AFTER-INSERT-only,
+/// non-RETURNING, non-FK, non-AUTOINCREMENT, non-generated-column main table
+/// with 1:1 column order. Valid while `identity`, `!fk_enforcement_enabled()`,
+/// `triggers_version`, and `trigger_frame_schema_epoch` stay unchanged.
+struct CompiledInsertReplayDirectPlan {
+    runtime_requirements: TableExecutionRuntimeRequirements,
+    table_column_count: usize,
+    rowid_alias_col_idx: Option<usize>,
+    triggers_version: u64,
+    trigger_frame_schema_epoch: (u64, u64, u64, u64),
+    trigger_frame_schema: Rc<TriggerFrameSchema>,
+    after_triggers: SmallVec<[Arc<TriggerDef>; 2]>,
+}
+
 pub(super) struct CompiledInsertReplay {
     statement: Statement,
     program: VdbeProgram,
     identity: InsertReplayIdentity,
     cx: Cx,
+    direct_after_insert: Option<CompiledInsertReplayDirectPlan>,
 }
 
 /// A row's projected result belongs to the outer INSERT, not a synthetic
@@ -84,6 +100,10 @@ thread_local! {
     /// (`execute_compiled_insert_replay_row` with its identity unchanged), for
     /// the lib tests of which streams take it (bd-fpr5g lever 5).
     static COMPILED_INSERT_REPLAY_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Rows that additionally bypassed `execute_insert_dispatch` via
+    /// `CompiledInsertReplayDirectPlan` (bd-fpr5g lever 6 v2).
+    static COMPILED_INSERT_REPLAY_DIRECT_ROWS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// Whether a trigger body template's statement runs through a kernel.
@@ -297,15 +317,17 @@ impl Connection {
             return Ok(None);
         }
         let event = fsqlite_ast::TriggerEvent::Insert;
-        if !self.has_matching_triggers(
+        let has_before_insert = self.has_matching_triggers(
             &original.table.name,
             fsqlite_ast::TriggerTiming::Before,
             &event,
-        ) && !self.has_matching_triggers(
+        );
+        let has_after_insert = self.has_matching_triggers(
             &original.table.name,
             fsqlite_ast::TriggerTiming::After,
             &event,
-        ) {
+        );
+        if !has_before_insert && !has_after_insert {
             return Ok(None);
         }
         // VALUES have already been materialized by the enclosing dispatcher.
@@ -344,11 +366,85 @@ impl Connection {
         {
             return Ok(None);
         }
+        let direct_after_insert = self.prepare_compiled_insert_replay_direct_plan(
+            insert,
+            &program,
+            has_before_insert,
+            has_after_insert,
+        )?;
         Ok(Some(CompiledInsertReplay {
             statement,
             program,
             identity,
             cx: self.op_cx_after_background_status(),
+            direct_after_insert,
+        }))
+    }
+
+    fn prepare_compiled_insert_replay_direct_plan(
+        &self,
+        insert: &fsqlite_ast::InsertStatement,
+        program: &VdbeProgram,
+        has_before_insert: bool,
+        has_after_insert: bool,
+    ) -> Result<Option<CompiledInsertReplayDirectPlan>> {
+        if has_before_insert
+            || !has_after_insert
+            || !insert.returning.is_empty()
+            || self.fk_enforcement_enabled()
+            || fts5_insert_uses_command_column(insert)
+            || self.table_has_replace_victim_callbacks(&insert.table.name)
+            || self.is_autoincrement_target(&insert.table.name, insert.table.schema.as_deref())
+            || !self.insert_program_vtab_instances(insert, program)?.is_empty()
+        {
+            return Ok(None);
+        }
+        let layout = self.resolve_insert_target_layout(insert)?;
+        let identity_targets = layout.targets.len() == layout.table_column_count
+            && layout.explicit_rowid_source == layout.rowid_alias_col_idx
+            && layout
+                .targets
+                .iter()
+                .enumerate()
+                .all(|(idx, target)| matches!(target, InsertTarget::Column(col_idx) if *col_idx == idx));
+        if !identity_targets {
+            return Ok(None);
+        }
+        let trigger_frame_schema = self.cached_trigger_frame_schema(&insert.table)?;
+        if trigger_frame_schema.has_generated_columns {
+            return Ok(None);
+        }
+        let target_schema = insert
+            .table
+            .schema
+            .as_deref()
+            .unwrap_or_else(|| self.visible_trigger_target_schema(&insert.table.name));
+        let event = fsqlite_ast::TriggerEvent::Insert;
+        let triggers = self.triggers.borrow();
+        let after_triggers: SmallVec<[Arc<TriggerDef>; 2]> = triggers
+            .iter()
+            .rev()
+            .filter(|t| {
+                t.table_name.eq_ignore_ascii_case(&insert.table.name)
+                    && t.bound_table_schema.eq_ignore_ascii_case(target_schema)
+                    && t.timing == fsqlite_ast::TriggerTiming::After
+                    && trigger_event_matches(&t.event, &event)
+            })
+            .cloned()
+            .collect();
+        drop(triggers);
+        if after_triggers.is_empty() {
+            return Ok(None);
+        }
+        let runtime_requirements = self.insert_runtime_requirements(insert)?;
+        Ok(Some(CompiledInsertReplayDirectPlan {
+            runtime_requirements,
+            table_column_count: layout.table_column_count,
+            rowid_alias_col_idx: layout.rowid_alias_col_idx,
+            triggers_version: self.triggers.version(),
+            trigger_frame_schema_epoch: self.trigger_frame_schema_epoch(),
+            trigger_frame_schema,
+            after_triggers,
         }))
     }
 
@@ -360,61 +456,80 @@ impl Connection {
         // Keep the existing recursion/cancellation admission wrapper. Only
         // public SQL entry work is elided: no parse, rewrite, schema validation,
         // cache lookup, autocommit acquisition, or synthetic statement trace.
-        self.with_fallback_statement(Box::pin(async move {
-            if self.insert_replay_identity() != plan.identity {
-                // Reentrant application functions may change schema/functions.
-                // Never run bytecode whose binding proof has expired.
-                let returning_rows = self
-                    .execute_statement_impl_after_background_status(
-                        &plan.statement,
-                        Some(values),
-                        None,
-                        false,
-                    )
-                    .await?;
-                return Ok(CompiledInsertReplayOutcome {
-                    changes: self.last_changes.get(),
-                    returning_rows,
-                });
-            }
-            let Statement::Insert(insert) = &plan.statement else {
-                return Err(FrankenError::internal(
-                    "compiled INSERT row lost its statement",
-                ));
-            };
-            #[cfg(test)]
-            COMPILED_INSERT_REPLAY_ROWS.with(|rows| rows.set(rows.get() + 1));
-            self.clear_table_program_error_state();
-            self.forget_constraint_failure_action_at_top_level();
-            self.sync_change_tracking_context();
-            let _depth = self.enter_statement_exec();
-            let _conflict =
-                DmlConflictClauseGuard::new(&self.dml_conflict_clause, insert.or_conflict);
-            if self.pragma_state.borrow().query_only || self.pager.is_readonly() {
-                return Err(FrankenError::ReadOnly);
-            }
-            self.guard_mutation_encoding_supported(&plan.statement)?;
-            if Self::statement_may_invalidate_fk_parent_cache(&plan.statement) {
-                self.clear_fk_parent_validation_cache();
-            }
-            // A previous row's trigger may leave direct writes buffered. The
-            // parameter-only template is read-free, exactly the case admitted
-            // by plan_statement_execution's flush (rather than reload) branch.
-            if !self.skip_statement_memdb_refresh.get()
-                && (self.memdb_requires_active_txn_reload.get()
-                    || !self.pending_memdb_direct_upserts.borrow().is_empty())
-            {
-                self.flush_pending_direct_write_runs(&plan.cx).await?;
-            }
-            self.clear_prepared_direct_insert_append_hint();
-            let previous_changes = self.last_changes.get();
-            let previous_total = self.total_changes.get();
-            let previous_trigger_steps = self.trigger_step_changes.get();
-            let previous_rowid = self.current_last_insert_rowid();
-            // The stream owns the statement savepoint and final-image FK scope.
-            // The shared kernel keeps BEFORE -> write -> FK -> AFTER ordering,
-            // IGNORE row skips, implicit REPLACE victims, and sequence updates.
-            let result = lean_future(|| {
+        self.with_fallback_statement(Box::pin(
+            self.execute_compiled_insert_replay_row_inline(plan, values),
+        ))
+    }
+
+    pub(super) async fn execute_compiled_insert_replay_row_inline(
+        &self,
+        plan: &CompiledInsertReplay,
+        values: &[SqliteValue],
+    ) -> Result<CompiledInsertReplayOutcome> {
+        if self.insert_replay_identity() != plan.identity {
+            // Reentrant application functions may change schema/functions.
+            // Never run bytecode whose binding proof has expired.
+            let returning_rows = self
+                .execute_statement_impl_after_background_status(
+                    &plan.statement,
+                    Some(values),
+                    None,
+                    false,
+                )
+                .await?;
+            return Ok(CompiledInsertReplayOutcome {
+                changes: self.last_changes.get(),
+                returning_rows,
+            });
+        }
+        let Statement::Insert(insert) = &plan.statement else {
+            return Err(FrankenError::internal(
+                "compiled INSERT row lost its statement",
+            ));
+        };
+        #[cfg(test)]
+        COMPILED_INSERT_REPLAY_ROWS.with(|rows| rows.set(rows.get() + 1));
+        self.clear_table_program_error_state();
+        self.forget_constraint_failure_action_at_top_level();
+        self.sync_change_tracking_context();
+        let _depth = self.enter_statement_exec();
+        let _conflict =
+            DmlConflictClauseGuard::new(&self.dml_conflict_clause, insert.or_conflict);
+        if self.pragma_state.borrow().query_only || self.pager.is_readonly() {
+            return Err(FrankenError::ReadOnly);
+        }
+        self.guard_mutation_encoding_supported(&plan.statement)?;
+        if Self::statement_may_invalidate_fk_parent_cache(&plan.statement) {
+            self.clear_fk_parent_validation_cache();
+        }
+        // A previous row's trigger may leave direct writes buffered. The
+        // parameter-only template is read-free, exactly the case admitted
+        // by plan_statement_execution's flush (rather than reload) branch.
+        if !self.skip_statement_memdb_refresh.get()
+            && (self.memdb_requires_active_txn_reload.get()
+                || !self.pending_memdb_direct_upserts.borrow().is_empty())
+        {
+            self.flush_pending_direct_write_runs(&plan.cx).await?;
+        }
+        self.clear_prepared_direct_insert_append_hint();
+        let previous_changes = self.last_changes.get();
+        let previous_total = self.total_changes.get();
+        let previous_trigger_steps = self.trigger_step_changes.get();
+        let previous_rowid = self.current_last_insert_rowid();
+        // The stream owns the statement savepoint and final-image FK scope.
+        // When `direct_after_insert` is current, run the compiled row program
+        // and cached LIFO AFTER INSERT triggers directly without re-running
+        // `execute_insert_dispatch` and `collect_insert_trigger_rows` per row.
+        let result = if let Some(direct) = plan.direct_after_insert.as_ref()
+            && values.len() == direct.table_column_count
+            && !self.fk_enforcement_enabled()
+            && self.triggers.version() == direct.triggers_version
+            && self.trigger_frame_schema_epoch() == direct.trigger_frame_schema_epoch
+        {
+            self.execute_compiled_insert_replay_direct_after_insert(plan, insert, direct, values)
+                .await
+        } else {
+            lean_future(|| {
                 self.execute_insert_dispatch(
                     &plan.cx,
                     &plan.statement,
@@ -424,33 +539,107 @@ impl Connection {
                     Some(plan.identity),
                 )
             })
-            .await;
-            match result {
-                Ok(returning_rows) => Ok(CompiledInsertReplayOutcome {
-                    changes: self.last_changes.get(),
-                    returning_rows,
-                }),
-                Err(error) => {
-                    self.restore_failed_statement_tracking(
-                        statement_preserves_prior_changes_on_constraint(&plan.statement),
-                        &error,
-                        previous_changes,
-                        previous_total,
-                        previous_trigger_steps,
-                        previous_rowid,
-                    );
-                    // RAISE(ROLLBACK) inside an admitted trigger still rolls
-                    // back the transaction even though OR ROLLBACK uses replay.
-                    self.maybe_rollback_transaction_for_conflict_action(
-                        statement_rolls_back_transaction_on_constraint(&plan.statement),
-                        false,
-                        &error,
-                    )
-                    .await?;
-                    Err(error)
-                }
+            .await
+        };
+        match result {
+            Ok(returning_rows) => Ok(CompiledInsertReplayOutcome {
+                changes: self.last_changes.get(),
+                returning_rows,
+            }),
+            Err(error) => {
+                self.restore_failed_statement_tracking(
+                    statement_preserves_prior_changes_on_constraint(&plan.statement),
+                    &error,
+                    previous_changes,
+                    previous_total,
+                    previous_trigger_steps,
+                    previous_rowid,
+                );
+                // RAISE(ROLLBACK) inside an admitted trigger still rolls
+                // back the transaction even though OR ROLLBACK uses replay.
+                self.maybe_rollback_transaction_for_conflict_action(
+                    statement_rolls_back_transaction_on_constraint(&plan.statement),
+                    false,
+                    &error,
+                )
+                .await?;
+                Err(error)
             }
-        }))
+        }
+    }
+
+    async fn execute_compiled_insert_replay_direct_after_insert(
+        &self,
+        plan: &CompiledInsertReplay,
+        insert: &fsqlite_ast::InsertStatement,
+        direct: &CompiledInsertReplayDirectPlan,
+        values: &[SqliteValue],
+    ) -> Result<Vec<Row>> {
+        #[cfg(test)]
+        COMPILED_INSERT_REPLAY_DIRECT_ROWS.with(|rows| rows.set(rows.get() + 1));
+        let (_, mut affected, mut last_insert_rowid) = lean_future(|| {
+            self.execute_table_program_with_cx(
+                &plan.program,
+                Some(values),
+                true,
+                direct.runtime_requirements,
+                &plan.cx,
+                true,
+                Vec::new(),
+                None,
+                false,
+            )
+        })
+        .await?;
+        if !self.last_replace_victims.borrow().is_empty()
+            || self.pending_staged_replace_write.borrow().is_some()
+        {
+            let (staged_changes, staged_rowid) =
+                Box::pin(self.enforce_fk_on_replace_victims(&insert.table)).await?;
+            affected += staged_changes;
+            if let Some(rid) = staged_rowid {
+                last_insert_rowid = Some(rid);
+            }
+        }
+        if affected > 0 {
+            let after_insert_rowid = self.current_last_insert_rowid();
+            let trigger_result = if let Some(ipk_idx) = direct.rowid_alias_col_idx
+                && !matches!(values.get(ipk_idx), Some(SqliteValue::Integer(id)) if *id == after_insert_rowid)
+            {
+                let mut patched = SmallVec::<[SqliteValue; 8]>::with_capacity(values.len());
+                patched.extend(values.iter().cloned());
+                if ipk_idx < patched.len() {
+                    patched[ipk_idx] = SqliteValue::Integer(after_insert_rowid);
+                }
+                lean_future(|| {
+                    self.fire_after_triggers_with_cached_plan(
+                        &insert.table,
+                        &direct.trigger_frame_schema,
+                        &direct.after_triggers,
+                        &patched,
+                        after_insert_rowid,
+                    )
+                })
+                .await
+            } else {
+                lean_future(|| {
+                    self.fire_after_triggers_with_cached_plan(
+                        &insert.table,
+                        &direct.trigger_frame_schema,
+                        &direct.after_triggers,
+                        values,
+                        after_insert_rowid,
+                    )
+                })
+                .await
+            };
+            if let Err(error) = trigger_result {
+                self.record_after_trigger_error_state(affected, last_insert_rowid);
+                return Err(error);
+            }
+        }
+        self.record_statement_changes(affected);
+        Ok(Vec::new())
     }
 
     /// bd-fpr5g lever 3b: whether a trigger body statement's shape runs
@@ -3278,6 +3467,10 @@ mod compiled_insert_replay_rows {
         COMPILED_INSERT_REPLAY_ROWS.with(std::cell::Cell::get)
     }
 
+    fn direct_replayed_rows() -> u64 {
+        COMPILED_INSERT_REPLAY_DIRECT_ROWS.with(std::cell::Cell::get)
+    }
+
     async fn ints(conn: &Connection, sql: &str) -> Vec<i64> {
         conn.query(sql)
             .await
@@ -3333,14 +3526,22 @@ mod compiled_insert_replay_rows {
                 // A projected expression keeps the streaming producer out: the
                 // SELECT is materialized, then replayed.
                 let before = replayed_rows();
+                let direct_before = direct_replayed_rows();
                 conn.execute("INSERT INTO t SELECT i, n + 0 FROM src WHERE i <= 200")
                     .await
                     .unwrap();
                 assert_eq!(replayed_rows() - before, 200, "{path}: materialized SELECT");
+                assert_eq!(
+                    direct_replayed_rows() - direct_before,
+                    200,
+                    "{path}: direct after-insert materialized SELECT"
+                );
                 assert_eq!(totals(&conn).await, expected(1..=200), "{path}");
 
-                // Bare columns of one table: the streaming producer emits the
-                // rows while the stream runs, and they keep the prepared replay.
+                // bd-fpr5g lever 6: bare columns of one table (or an equi-join)
+                // into a triggered target pre-materialize all source tables in
+                // `prepare_simple_join_select_rows` before emitting row 1, so
+                // every row replays through the compiled row program.
                 conn.execute("CREATE TABLE src2(i INTEGER PRIMARY KEY, n INTEGER)")
                     .await
                     .unwrap();
@@ -3348,9 +3549,159 @@ mod compiled_insert_replay_rows {
                     .await
                     .unwrap();
                 let before = replayed_rows();
+                let direct_before = direct_replayed_rows();
                 conn.execute("INSERT INTO t SELECT i, n FROM src2").await.unwrap();
-                assert_eq!(replayed_rows() - before, 0, "{path}: streamed SELECT");
+                assert_eq!(
+                    replayed_rows() - before,
+                    50,
+                    "{path}: bare-column triggered SELECT"
+                );
+                assert_eq!(
+                    direct_replayed_rows() - direct_before,
+                    50,
+                    "{path}: direct after-insert bare-column SELECT"
+                );
                 assert_eq!(totals(&conn).await, expected(1..=250), "{path}");
+
+                // Equi-join bare-column SELECT into a triggered target also
+                // materializes all source tables before row 1 and takes the
+                // compiled row program.
+                conn.execute("CREATE TABLE src3(i INTEGER PRIMARY KEY, n INTEGER)")
+                    .await
+                    .unwrap();
+                conn.execute("INSERT INTO src3 SELECT i + 250, n + 250 FROM src WHERE i <= 25")
+                    .await
+                    .unwrap();
+                let before = replayed_rows();
+                let direct_before = direct_replayed_rows();
+                conn.execute(
+                    "INSERT INTO t SELECT a.i, b.n FROM src3 a JOIN src3 b ON a.i = b.i",
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    replayed_rows() - before,
+                    25,
+                    "{path}: equi-join triggered SELECT"
+                );
+                assert_eq!(
+                    direct_replayed_rows() - direct_before,
+                    25,
+                    "{path}: direct after-insert equi-join SELECT"
+                );
+                assert_eq!(totals(&conn).await, expected(1..=275), "{path}");
+
+                // NULL IPK auto-rowid and TEXT/REAL IPK coercion still pass
+                // exact assigned rowids to AFTER INSERT triggers via the direct path.
+                let direct_before = direct_replayed_rows();
+                conn.execute(
+                    "INSERT INTO t(id, n) VALUES (NULL, 301), ('400', 302), (401.0, 303)",
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    direct_replayed_rows() - direct_before,
+                    3,
+                    "{path}: direct after-insert NULL/TEXT/REAL IPK"
+                );
+                assert_eq!(
+                    ints(&conn, "SELECT k, m FROM lg WHERE k >= 276 ORDER BY k").await,
+                    vec![276, 602, 400, 604, 401, 606],
+                    "{path}: auto-rowid and coerced IPK trigger log"
+                );
+
+                // Negative admission still holds: OR FAIL keeps prepared replay,
+                // and a BEFORE trigger declines direct_after_insert (while still
+                // taking CompiledInsertReplay).
+                conn.execute("CREATE TABLE src4(i INTEGER PRIMARY KEY, n INTEGER)")
+                    .await
+                    .unwrap();
+                conn.execute("INSERT INTO src4 SELECT i + 500, n + 500 FROM src WHERE i <= 10")
+                    .await
+                    .unwrap();
+                let before = replayed_rows();
+                let direct_before = direct_replayed_rows();
+                conn.execute("INSERT OR FAIL INTO t SELECT i, n FROM src4")
+                    .await
+                    .unwrap();
+                assert_eq!(replayed_rows() - before, 0, "{path}: OR FAIL stays off compiled replay");
+                assert_eq!(
+                    direct_replayed_rows() - direct_before,
+                    0,
+                    "{path}: OR FAIL stays off direct plan"
+                );
+
+                conn.execute("CREATE TRIGGER tb BEFORE INSERT ON t BEGIN SELECT 1; END")
+                    .await
+                    .unwrap();
+                let before = replayed_rows();
+                let direct_before = direct_replayed_rows();
+                conn.execute("INSERT INTO t SELECT i + 600, n + 600 FROM src WHERE i <= 5")
+                    .await
+                    .unwrap();
+                assert_eq!(replayed_rows() - before, 5, "{path}: BEFORE trigger keeps compiled replay");
+                assert_eq!(
+                    direct_replayed_rows() - direct_before,
+                    0,
+                    "{path}: BEFORE trigger declines direct_after_insert"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn cte_insert_select_releases_consumed_ctes_before_trigger_replay() {
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("cte_release.db");
+            for path in [":memory:".to_owned(), file.to_string_lossy().into_owned()] {
+                let conn = Connection::open(&path).await.unwrap();
+                for sql in SETUP {
+                    conn.execute(sql).await.unwrap();
+                }
+                let hides_before = super::super::MATERIALIZED_VISIBILITY_HIDE_CALLS.with(Cell::get);
+                let replay_before = replayed_rows();
+                conn.execute(
+                    "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 120) \
+                     INSERT INTO t SELECT i, i FROM s",
+                )
+                .await
+                .unwrap();
+                let hides_delta =
+                    super::super::MATERIALIZED_VISIBILITY_HIDE_CALLS.with(Cell::get) - hides_before;
+                assert_eq!(
+                    hides_delta, 0,
+                    "{path}: consumed CTEs must be released before trigger replay (zero hide/rebuild churn)"
+                );
+                assert_eq!(replayed_rows() - replay_before, 120, "{path}: CTE replay rows");
+                assert_eq!(totals(&conn).await, expected(1..=120), "{path}");
+
+                // UPSERT and RETURNING still keep CTE bindings alive during replay.
+                conn.execute(
+                    "WITH c(v) AS (SELECT 999) \
+                     INSERT INTO t SELECT 1, 1 FROM c WHERE true \
+                     ON CONFLICT(id) DO UPDATE SET n = (SELECT v FROM c)",
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    ints(&conn, "SELECT n FROM t WHERE id = 1").await,
+                    vec![999],
+                    "{path}: UPSERT subquery still reads CTE"
+                );
+                let ret = conn
+                    .query(
+                        "WITH c(v) AS (SELECT 777) \
+                         INSERT INTO t SELECT 500, 500 FROM c \
+                         RETURNING id, (SELECT v FROM c)",
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    ret.iter().map(|r| r.values().to_vec()).collect::<Vec<_>>(),
+                    vec![vec![SqliteValue::Integer(500), SqliteValue::Integer(777)]],
+                    "{path}: RETURNING subquery still reads CTE"
+                );
             }
         });
     }
