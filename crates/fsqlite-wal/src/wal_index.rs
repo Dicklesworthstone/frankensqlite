@@ -371,14 +371,43 @@ pub fn write_shm_header(buf: &mut [u8], hdr: &WalIndexHdr, ckpt: &WalCkptInfo) -
 /// this operation alone does not protect a snapshot from checkpoint/reset.
 pub fn read_shared_wal_index_header(region: &ShmRegion) -> Result<Option<WalIndexHdr>> {
     validate_shared_segment(region)?;
-    let first = read_shared_header_copy(region, 0)?;
-    fence(Ordering::SeqCst);
-    let second = read_shared_header_copy(region, WAL_INDEX_HDR_BYTES)?;
+    let mut first = [0_u8; WAL_INDEX_HDR_BYTES];
+    let mut second = [0_u8; WAL_INDEX_HDR_BYTES];
+    region.atomic_copy_u32_pair_ne(
+        0,
+        &mut first,
+        WAL_INDEX_HDR_BYTES,
+        &mut second,
+        Ordering::Acquire,
+    )?;
     if first != second {
         return Ok(None);
     }
     let header = WalIndexHdr::from_bytes(&first)?;
     Ok(header.validate().is_ok().then_some(header))
+}
+
+/// Whether both live shared WAL-index header copies equal `expected_bytes`
+/// (with a `SeqCst` fence between copies, bd-ih8ak Lever 3).
+///
+/// The caller must supply bytes serialized from an already-validated
+/// [`WalIndexHdr`]. Matches `read_shared_wal_index_header(region)? == Some(hdr)`
+/// without redundant `from_bytes` decoding or checksum recomputation.
+pub fn shared_wal_index_header_matches_bytes(
+    region: &ShmRegion,
+    expected_bytes: &[u8; WAL_INDEX_HDR_BYTES],
+) -> Result<bool> {
+    validate_shared_segment(region)?;
+    let mut first = [0_u8; WAL_INDEX_HDR_BYTES];
+    let mut second = [0_u8; WAL_INDEX_HDR_BYTES];
+    region.atomic_copy_u32_pair_ne(
+        0,
+        &mut first,
+        WAL_INDEX_HDR_BYTES,
+        &mut second,
+        Ordering::Acquire,
+    )?;
+    Ok(first == *expected_bytes && second == *expected_bytes)
 }
 
 /// Whether the two live header copies differ.
@@ -389,9 +418,15 @@ pub fn read_shared_wal_index_header(region: &ShmRegion) -> Result<Option<WalInde
 /// validation, such as an invalidated index, are not torn.
 pub fn shared_wal_index_header_is_torn(region: &ShmRegion) -> Result<bool> {
     validate_shared_segment(region)?;
-    let first = read_shared_header_copy(region, 0)?;
-    fence(Ordering::SeqCst);
-    let second = read_shared_header_copy(region, WAL_INDEX_HDR_BYTES)?;
+    let mut first = [0_u8; WAL_INDEX_HDR_BYTES];
+    let mut second = [0_u8; WAL_INDEX_HDR_BYTES];
+    region.atomic_copy_u32_pair_ne(
+        0,
+        &mut first,
+        WAL_INDEX_HDR_BYTES,
+        &mut second,
+        Ordering::Acquire,
+    )?;
     Ok(first != second)
 }
 
@@ -1103,7 +1138,12 @@ const CLEAN_TAIL_APPEND_MAX_ENTRIES: usize = 64;
 /// region, and slots the batch's earlier frames would take count as taken.
 /// The caller holds the WAL write lock, so no other writer changes the table
 /// between this validation and the installation.
-fn validate_clean_tail_append(segment: &ShmRegion, entries: &[(u32, u32, bool)]) -> Result<()> {
+fn validate_clean_tail_append(
+    segment: &ShmRegion,
+    region_number: u32,
+    entries: &[(u32, u32, bool)],
+    hash_hints: &[(u32, u32, usize)],
+) -> Result<Vec<usize>> {
     let mut claimed = Vec::<usize>::with_capacity(entries.len());
     for (position, &(frame, page_number, _)) in entries.iter().enumerate() {
         let location = WalIndexFrameLocation::new(frame)?;
@@ -1115,14 +1155,34 @@ fn validate_clean_tail_append(segment: &ShmRegion, entries: &[(u32, u32, bool)])
                 detail: "WAL-index append would leave a frame gap".to_owned(),
             });
         }
-        let Some(slot) = first_empty_shared_hash_slot(segment, page_number, &claimed)? else {
+        // Within a single batch, an earlier frame for the same page already
+        // proved every slot up to its claimed slot is occupied; otherwise check
+        // the caller's consecutive-write hint for this exact baseline.
+        let hint_slot = entries[..position]
+            .iter()
+            .zip(claimed.iter())
+            .rev()
+            .find_map(|(&(_, prev_page, _), &prev_slot)| {
+                (prev_page == page_number).then_some(prev_slot)
+            })
+            .or_else(|| {
+                hash_hints
+                    .iter()
+                    .rev()
+                    .find_map(|&(hint_region, hint_page, slot)| {
+                        (hint_region == region_number && hint_page == page_number).then_some(slot)
+                    })
+            });
+        let Some(slot) =
+            first_empty_shared_hash_slot_from_hint(segment, page_number, &claimed, hint_slot)?
+        else {
             return Err(FrankenError::WalCorrupt {
                 detail: "WAL-index hash table has no empty slot".to_owned(),
             });
         };
         claimed.push(slot);
     }
-    Ok(())
+    Ok(claimed)
 }
 
 /// The slot a new mapping of `page_number` takes in a live region: the first
@@ -1141,10 +1201,41 @@ fn first_empty_shared_hash_slot(
     page_number: u32,
     claimed: &[usize],
 ) -> Result<Option<usize>> {
-    let mut from = usize::try_from(wal_index_hash_slot(page_number))
+    first_empty_shared_hash_slot_from_hint(segment, page_number, claimed, None)
+}
+
+/// Like [`first_empty_shared_hash_slot`], optionally starting right after
+/// `hint_slot` when the caller has proven that every published slot from
+/// `wal_index_hash_slot(page_number)` through `hint_slot` is already occupied
+/// (identical 48-byte baseline header since `self` installed `hint_slot`, or an
+/// earlier entry in the same clean-tail batch; bd-ih8ak Lever 3).
+///
+/// If `hint_slot` is out of range or no longer occupied in live SHM (when not
+/// in `claimed`), falls back to the full linear probe from the page's own slot.
+fn first_empty_shared_hash_slot_from_hint(
+    segment: &ShmRegion,
+    page_number: u32,
+    claimed: &[usize],
+    hint_slot: Option<usize>,
+) -> Result<Option<usize>> {
+    let base = usize::try_from(wal_index_hash_slot(page_number))
         .map_err(|_| FrankenError::internal("WAL-index hash slot exceeds usize"))?
         % WAL_INDEX_HASH_SLOTS;
-    let mut remaining = WAL_INDEX_HASH_SLOTS;
+    let (mut from, mut remaining) = if let Some(hint) = hint_slot
+        && hint < WAL_INDEX_HASH_SLOTS
+        && (claimed.contains(&hint)
+            || segment
+                .atomic_load_u16_ne(WAL_SHM_PAGE_ARRAY_BYTES + hint * 2, Ordering::Acquire)?
+                != 0)
+    {
+        let covered = ((hint + WAL_INDEX_HASH_SLOTS - base) % WAL_INDEX_HASH_SLOTS) + 1;
+        (
+            (hint + 1) % WAL_INDEX_HASH_SLOTS,
+            WAL_INDEX_HASH_SLOTS - covered,
+        )
+    } else {
+        (base, WAL_INDEX_HASH_SLOTS)
+    };
     while remaining > 0 {
         let stretch = remaining.min(WAL_INDEX_HASH_SLOTS - from);
         let Some(index) = segment.atomic_first_zero_u16_ne(
@@ -1223,6 +1314,15 @@ pub fn append_shared_wal_index_entry(
     frame: u32,
     page_number: u32,
 ) -> Result<()> {
+    append_shared_wal_index_entry_at_planned_slot(segment, frame, page_number, None).map(|_| ())
+}
+
+fn append_shared_wal_index_entry_at_planned_slot(
+    segment: &ShmRegion,
+    frame: u32,
+    page_number: u32,
+    planned_slot: Option<usize>,
+) -> Result<usize> {
     validate_shared_segment(segment)?;
     if page_number == 0 {
         return Err(FrankenError::WalCorrupt {
@@ -1241,10 +1341,18 @@ pub fn append_shared_wal_index_entry(
             detail: "WAL-index append would leave a frame gap".to_owned(),
         });
     }
-    let Some(slot) = first_empty_shared_hash_slot(segment, page_number, &[])? else {
-        return Err(FrankenError::WalCorrupt {
-            detail: "WAL-index hash table has no empty slot".to_owned(),
-        });
+    let slot = if let Some(slot) = planned_slot
+        && slot < WAL_INDEX_HASH_SLOTS
+        && segment.atomic_load_u16_ne(WAL_SHM_PAGE_ARRAY_BYTES + slot * 2, Ordering::Acquire)? == 0
+    {
+        slot
+    } else {
+        let Some(slot) = first_empty_shared_hash_slot(segment, page_number, &[])? else {
+            return Err(FrankenError::WalCorrupt {
+                detail: "WAL-index hash table has no empty slot".to_owned(),
+            });
+        };
+        slot
     };
     segment.atomic_store_u32_ne(page_offset, page_number, Ordering::Release)?;
     segment.atomic_store_u16_ne(
@@ -1252,7 +1360,7 @@ pub fn append_shared_wal_index_entry(
         location.entry,
         Ordering::Release,
     )?;
-    Ok(())
+    Ok(slot)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1421,9 +1529,18 @@ enum SharedWalPublicationPhase {
 /// only the unpublished suffix and affected region aliases.
 pub struct SharedWalIndexAppendPlan {
     baseline: WalIndexHdr,
+    baseline_bytes: [u8; WAL_INDEX_HDR_BYTES],
     generation: WalGenerationIdentity,
     regions: Vec<(u32, ShmRegion)>,
     entries: Vec<(u32, u32, bool)>,
+    /// Empty hash slots discovered for each entry during clean-tail
+    /// `prepare` under held `WAL_WRITE_LOCK`, consumed once in `publish`
+    /// without repeating the linear hash-table scan (bd-ih8ak Lever 3).
+    planned_slots: Option<Vec<usize>>,
+    /// `(region_number, page_number, slot)` installed by `publish`, allowing
+    /// the writer to seed consecutive-write hints for the next commit on the
+    /// exact published header.
+    installed_slots: Vec<(u32, u32, usize)>,
     target: Option<WalIndexHdr>,
     phase: SharedWalPublicationPhase,
 }
@@ -1439,6 +1556,19 @@ impl SharedWalIndexAppendPlan {
         generation: WalGenerationIdentity,
         regions: Vec<(u32, ShmRegion)>,
         entries: Vec<(u32, u32, bool)>,
+    ) -> Result<Self> {
+        Self::prepare_with_hash_hints(baseline, generation, regions, entries, &[])
+    }
+
+    /// Like [`Self::prepare`], accepting optional `(region, page_number, slot)`
+    /// hints from the caller's own prior publication when the live 48-byte
+    /// header has not moved since that publication (bd-ih8ak Lever 3).
+    pub fn prepare_with_hash_hints(
+        baseline: WalIndexHdr,
+        generation: WalGenerationIdentity,
+        regions: Vec<(u32, ShmRegion)>,
+        entries: Vec<(u32, u32, bool)>,
+        hash_hints: &[(u32, u32, usize)],
     ) -> Result<Self> {
         baseline.validate()?;
         // Stock SQLite's unindexed empty header (GH#431) has no salts yet; the
@@ -1470,10 +1600,12 @@ impl SharedWalIndexAppendPlan {
             }
             previous = frame;
         }
-        if read_shared_wal_index_header(&regions[0].1)? != Some(baseline) {
+        let baseline_bytes = baseline.to_bytes();
+        if !shared_wal_index_header_matches_bytes(&regions[0].1, &baseline_bytes)? {
             return Err(FrankenError::BusyRecovery);
         }
         let mut entry_cursor = 0;
+        let mut planned_slots = Some(Vec::with_capacity(entries.len()));
         for (number, region) in &regions {
             validate_shared_segment(region)?;
             let region_entries = entries[entry_cursor..]
@@ -1493,11 +1625,17 @@ impl SharedWalIndexAppendPlan {
                     &entries[entry_cursor..entry_cursor + region_entries],
                 )?
             {
-                validate_clean_tail_append(
+                let slots = validate_clean_tail_append(
                     region,
+                    *number,
                     &entries[entry_cursor..entry_cursor + region_entries],
+                    hash_hints,
                 )?;
+                if let Some(all_slots) = planned_slots.as_mut() {
+                    all_slots.extend_from_slice(&slots);
+                }
             } else {
+                planned_slots = None;
                 validate_append_on_captured_segment(
                     region,
                     *number,
@@ -1507,17 +1645,24 @@ impl SharedWalIndexAppendPlan {
             }
             entry_cursor += region_entries;
         }
-        if read_shared_wal_index_header(&regions[0].1)? != Some(baseline) {
-            return Err(FrankenError::BusyRecovery);
-        }
         Ok(Self {
             baseline,
+            baseline_bytes,
             generation,
             regions,
             entries,
+            planned_slots,
+            installed_slots: Vec::new(),
             target: None,
             phase: SharedWalPublicationPhase::Prepared,
         })
+    }
+
+    /// Hash slots installed during the most recent [`Self::publish`] call:
+    /// `(region_number, page_number, hash_slot)`.
+    #[must_use]
+    pub fn installed_hash_slots(&self) -> &[(u32, u32, usize)] {
+        &self.installed_slots
     }
 
     #[must_use]
@@ -1590,12 +1735,18 @@ impl SharedWalIndexAppendPlan {
             });
         }
         self.target = Some(target);
-        let live = read_shared_wal_index_header(&self.regions[0].1)?;
         match self.phase {
             SharedWalPublicationPhase::Prepared | SharedWalPublicationPhase::InstallingMappings => {
-                if live != Some(self.baseline) {
+                if !shared_wal_index_header_matches_bytes(&self.regions[0].1, &self.baseline_bytes)?
+                {
                     return Err(FrankenError::BusyRecovery);
                 }
+                let mut planned_slots = if self.phase == SharedWalPublicationPhase::Prepared {
+                    self.planned_slots.take()
+                } else {
+                    self.planned_slots = None;
+                    None
+                };
                 self.phase = SharedWalPublicationPhase::InstallingMappings;
                 // A region whose slots for this publication are all empty
                 // has nothing to clear (see
@@ -1618,24 +1769,36 @@ impl SharedWalIndexAppendPlan {
                         region,
                         &self.entries[cursor..cursor + in_region],
                     )? {
+                        // Tail cleanup can free earlier slots, so drop any
+                        // pre-cleanup planned hash positions and probe fresh.
+                        planned_slots = None;
                         clear_shared_wal_index_tail(region, *number, self.baseline.mx_frame)?;
                     }
                     cursor += in_region;
                 }
-                for &(frame, page, _) in &self.entries {
-                    if frame > target.mx_frame {
-                        break;
-                    }
+                self.installed_slots.clear();
+                self.installed_slots.reserve(installed);
+                for (entry_idx, &(frame, page, _)) in self.entries[..installed].iter().enumerate() {
                     let number = WalIndexFrameLocation::new(frame)?.region;
                     let index = self
                         .regions
                         .binary_search_by_key(&number, |(region, _)| *region)
                         .map_err(|_| FrankenError::BusyRecovery)?;
-                    append_shared_wal_index_entry(&self.regions[index].1, frame, page)?;
+                    let planned = planned_slots
+                        .as_ref()
+                        .and_then(|slots| slots.get(entry_idx).copied());
+                    let slot = append_shared_wal_index_entry_at_planned_slot(
+                        &self.regions[index].1,
+                        frame,
+                        page,
+                        planned,
+                    )?;
+                    self.installed_slots.push((number, page, slot));
                 }
                 self.phase = SharedWalPublicationPhase::PublishingHeaders;
             }
             SharedWalPublicationPhase::PublishingHeaders => {
+                let live = read_shared_wal_index_header(&self.regions[0].1)?;
                 if live == Some(target) {
                     self.phase = SharedWalPublicationPhase::HeadersPublished;
                     return Ok(());
@@ -1647,6 +1810,7 @@ impl SharedWalIndexAppendPlan {
                 // installed every mapping and already started these headers.
             }
             SharedWalPublicationPhase::HeadersPublished => {
+                let live = read_shared_wal_index_header(&self.regions[0].1)?;
                 return if live == Some(target) {
                     Ok(())
                 } else {
@@ -1669,6 +1833,9 @@ impl SharedWalIndexAppendPlan {
         self.entries
             .retain(|(frame, _, _)| *frame > target.mx_frame);
         self.baseline = target;
+        self.baseline_bytes = target.to_bytes();
+        self.planned_slots = None;
+        self.installed_slots.clear();
         self.phase = SharedWalPublicationPhase::Prepared;
         !self.entries.is_empty()
     }
@@ -4155,7 +4322,8 @@ mod tests {
                     "prefix {prefix_len}: only a region's first frame is refused on empty slots"
                 );
                 let before = region.lock().to_vec();
-                let probed = verdict(validate_clean_tail_append(&region, &entries));
+                let probed =
+                    verdict(validate_clean_tail_append(&region, 0, &entries, &[]).map(|_| ()));
                 let simulated = verdict(validate_append_on_captured_segment(
                     &region, 0, mx_frame, &entries,
                 ));
@@ -4179,7 +4347,7 @@ mod tests {
         let region = region_with_prefix(&[11, 12, 13, 14]);
         let gap = [(6_u32, 21_u32, true)];
         assert!(shared_wal_index_append_slots_are_empty(&region, &gap).unwrap());
-        let probed = verdict(validate_clean_tail_append(&region, &gap));
+        let probed = verdict(validate_clean_tail_append(&region, 0, &gap, &[]).map(|_| ()));
         assert_eq!(
             probed,
             verdict(validate_append_on_captured_segment(&region, 0, 5, &gap))
@@ -4209,12 +4377,15 @@ mod tests {
         let one = [(5_u32, 21_u32, true)];
         let two = [(5_u32, 21_u32, false), (6_u32, 22_u32, true)];
         assert!(shared_wal_index_append_slots_are_empty(&region, &two).unwrap());
-        assert_eq!(verdict(validate_clean_tail_append(&region, &one)), "ok");
+        assert_eq!(
+            verdict(validate_clean_tail_append(&region, 0, &one, &[]).map(|_| ())),
+            "ok"
+        );
         assert_eq!(
             verdict(validate_append_on_captured_segment(&region, 0, 4, &one)),
             "ok"
         );
-        let probed = verdict(validate_clean_tail_append(&region, &two));
+        let probed = verdict(validate_clean_tail_append(&region, 0, &two, &[]).map(|_| ()));
         assert_eq!(
             probed,
             verdict(validate_append_on_captured_segment(&region, 0, 4, &two))
@@ -4229,7 +4400,7 @@ mod tests {
                 Ordering::Release,
             )
             .unwrap();
-        let probed = verdict(validate_clean_tail_append(&region, &one));
+        let probed = verdict(validate_clean_tail_append(&region, 0, &one, &[]).map(|_| ()));
         assert_eq!(
             probed,
             verdict(validate_append_on_captured_segment(&region, 0, 4, &one))
@@ -4433,5 +4604,148 @@ mod tests {
             twin.lock().to_vec(),
             "once a batch has reached the leftover the segments are identical"
         );
+    }
+
+    #[test]
+    fn bd_ih8ak_planned_hash_slot_and_hints_match_full_scan_byte_for_byte() {
+        // Two identical SHM segments: one published via `prepare` (no hints),
+        // the other via `prepare_with_hash_hints` reusing installed slots across
+        // 300 repeated commits to hot page 2 + multi-page batches + wrap-around.
+        let hinted = ShmRegion::new(WAL_SHM_SEGMENT_BYTES);
+        let unhinted = ShmRegion::new(WAL_SHM_SEGMENT_BYTES);
+        let mut header = shared_header_fixture(4096, 0);
+        header.mx_frame = 0;
+        header.i_change = 1;
+        header.update_checksum().unwrap();
+        publish_shared_wal_index_header(&hinted, &header).unwrap();
+        publish_shared_wal_index_header(&unhinted, &header).unwrap();
+        let generation = WalGenerationIdentity {
+            checkpoint_seq: 0,
+            salts: crate::WalSalts {
+                salt1: header.a_salt[0],
+                salt2: header.a_salt[1],
+            },
+        };
+
+        let mut hints: Vec<(u32, u32, usize)> = Vec::new();
+        let mut frame = 1_u32;
+        for round in 0..300_u32 {
+            let batch = if round % 15 == 0 {
+                // Multi-frame batch repeating the same hot page + another page.
+                let b = vec![
+                    (frame, 2, false),
+                    (frame + 1, 7, false),
+                    (frame + 2, 2, true),
+                ];
+                frame += 3;
+                b
+            } else {
+                let b = vec![(frame, 2, true)];
+                frame += 1;
+                b
+            };
+            let mut plan_hinted = SharedWalIndexAppendPlan::prepare_with_hash_hints(
+                header,
+                generation,
+                vec![(0, hinted.share())],
+                batch.clone(),
+                &hints,
+            )
+            .unwrap();
+            let mut plan_unhinted = SharedWalIndexAppendPlan::prepare(
+                header,
+                generation,
+                vec![(0, unhinted.share())],
+                batch.clone(),
+            )
+            .unwrap();
+            let mut target = header;
+            target.mx_frame = batch.last().unwrap().0;
+            target.i_change = plan_hinted.publication_change(target.mx_frame).unwrap();
+            target.n_page = 10;
+            target.a_frame_cksum = [target.mx_frame, round + 1];
+            target.update_checksum().unwrap();
+
+            plan_hinted.publish(target).unwrap();
+            plan_unhinted.publish(target).unwrap();
+
+            for &(reg, pg, slot) in plan_hinted.installed_hash_slots() {
+                if let Some(existing) = hints.iter_mut().find(|(r, p, _)| *r == reg && *p == pg) {
+                    existing.2 = slot;
+                } else {
+                    hints.push((reg, pg, slot));
+                }
+            }
+            header = target;
+            assert!(shared_wal_index_header_matches_bytes(&hinted, &header.to_bytes()).unwrap());
+        }
+        assert_eq!(
+            hinted.lock().to_vec(),
+            unhinted.lock().to_vec(),
+            "hinted + planned-slot publication must produce byte-identical SHM segment"
+        );
+
+        // Tampering with the planned slot between prepare and publish must fall
+        // back to fresh probing rather than overwriting the occupied slot.
+        let next_frame = frame;
+        let mut tamper_plan = SharedWalIndexAppendPlan::prepare_with_hash_hints(
+            header,
+            generation,
+            vec![(0, hinted.share())],
+            vec![(next_frame, 2, true)],
+            &hints,
+        )
+        .unwrap();
+        let planned_slot = tamper_plan
+            .planned_slots
+            .as_ref()
+            .and_then(|s| s.first().copied())
+            .expect("clean-tail append should record planned slot");
+        hinted
+            .atomic_store_u16_ne(
+                WAL_SHM_PAGE_ARRAY_BYTES + planned_slot * 2,
+                999,
+                Ordering::Release,
+            )
+            .unwrap();
+        let mut target = header;
+        target.mx_frame = next_frame;
+        target.i_change = tamper_plan.publication_change(next_frame).unwrap();
+        target.n_page = 10;
+        target.a_frame_cksum = [next_frame, 777];
+        target.update_checksum().unwrap();
+        tamper_plan.publish(target).unwrap();
+        let installed = tamper_plan.installed_hash_slots()[0].2;
+        assert_ne!(
+            installed, planned_slot,
+            "occupied planned slot must trigger fallback probe"
+        );
+        assert_eq!(
+            hinted
+                .atomic_load_u16_ne(
+                    WAL_SHM_PAGE_ARRAY_BYTES + planned_slot * 2,
+                    Ordering::Acquire
+                )
+                .unwrap(),
+            999,
+            "occupied slot must not be overwritten"
+        );
+        assert_eq!(
+            lookup_native_wal_index_frame(&hinted.lock(), 0, 2, next_frame).unwrap(),
+            Some(next_frame)
+        );
+
+        // Stale / invalid hint slots (empty slot or out-of-range) must cleanly
+        // fall back to full probing.
+        let invalid_hints = [(0_u32, 2_u32, WAL_INDEX_HASH_SLOTS + 5), (0, 7, 8190)];
+        let fallback_plan = SharedWalIndexAppendPlan::prepare_with_hash_hints(
+            target,
+            generation,
+            vec![(0, hinted.share())],
+            vec![(next_frame + 1, 2, true)],
+            &invalid_hints,
+        )
+        .unwrap();
+        assert!(fallback_plan.planned_slots.is_some());
     }
 }

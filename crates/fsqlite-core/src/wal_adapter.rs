@@ -385,6 +385,27 @@ enum WalPathHeaderMatch {
     Mismatch,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalPathGenerationProof {
+    /// Read and compare the on-disk 32-byte WAL header.
+    Unproven,
+    /// Read admission already proved this handle's generation against `NativeReadProof`.
+    ProvenRead,
+    /// Under the held append gate (`WAL_WRITE_LOCK`), live `-shm` region 0
+    /// matches `NativeReadProof` (`mx_frame > 0`). Skip reading the 32-byte
+    /// header only when `statx` confirms BOTH the exact inode AND this exact
+    /// byte length; any size delta (unpublished tail or truncation) falls back
+    /// to the full header read and refresh (`bd-ih8ak`).
+    ProvenAppendExactSize(u64),
+}
+
+/// Cached consecutive-write SHM hash-slot hints `(region, page_number, slot)`
+/// tied to an exact 48-byte published shared WAL-index header (`bd-ih8ak` Lever 3).
+type PublishedHashHints = (
+    fsqlite_wal::wal_index::WalIndexHdr,
+    smallvec::SmallVec<[(u32, u32, usize); 8]>,
+);
+
 pub struct WalBackendAdapter<F: VfsFile> {
     wal: WalFile<F>,
     /// Committed WAL frames are immutable within a generation and every commit
@@ -404,6 +425,15 @@ pub struct WalBackendAdapter<F: VfsFile> {
     /// and leaving the append gate and reports it only inside one, where
     /// nothing else can change the header.
     header_under_append_gate: Option<fsqlite_wal::wal_index::WalIndexHdr>,
+    /// Validated baseline carried from `preflight_native_append` into the
+    /// immediately following `prepare_native_publication` under the same held
+    /// `WAL_WRITE_LOCK` (bd-ih8ak Lever 3). Consumed once by
+    /// `prepare_native_publication` and cleared on gate exit.
+    baseline_verified_for_next_prepare: Option<fsqlite_wal::wal_index::WalIndexHdr>,
+    /// Consecutive-write SHM hash-slot hints `(region, page_number, slot)`
+    /// valid only while the live 48-byte shared header equals the cached
+    /// published header (bd-ih8ak Lever 3).
+    last_published_hash_hints: Option<PublishedHashHints>,
     /// Gate-scoped cache active only while [`PathRefreshingWalBackend`] holds
     /// the pager's WAL append gate (`WAL_WRITE_LOCK`), holding the validated
     /// WAL header/size and region-0 SHM mapping (`bd-ih8ak`).
@@ -714,6 +744,8 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             refresh_before_append:true,
             append_baseline_proven_under_gate: false,
             header_under_append_gate: None,
+            baseline_verified_for_next_prepare: None,
+            last_published_hash_hints: None,
             append_gate_cache: None,
             own_first_append_header: None,
             published_snapshot: WalPublishedSnapshot::empty(0, generation),
@@ -769,6 +801,8 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             refresh_before_append:true,
             append_baseline_proven_under_gate: false,
             header_under_append_gate: None,
+            baseline_verified_for_next_prepare: None,
+            last_published_hash_hints: None,
             append_gate_cache: None,
             own_first_append_header: None,
             published_snapshot: WalPublishedSnapshot::empty(0, generation),
@@ -1809,8 +1843,18 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             return Err(FrankenError::BusyRecovery);
         }
         let source = self.wal_index_shm_source.clone().ok_or(FrankenError::Unsupported)?;
-        let region = source.map_region(cx, 0, false).await?;
-        let baseline = read_shared_wal_index_header(&region)?.ok_or(FrankenError::BusyRecovery)?;
+        let region = if let Some(cached) = self
+            .append_gate_cache
+            .as_ref()
+            .and_then(|cache| cache.region_zero.clone())
+        {
+            cached
+        } else {
+            source.map_region(cx, 0, false).await?
+        };
+        let baseline = source
+            .read_shared_wal_index_header_cached(&region)?
+            .ok_or(FrankenError::BusyRecovery)?;
         if baseline.mx_frame != 0 {
             return Err(FrankenError::BusyRecovery);
         }
@@ -1878,8 +1922,18 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             return Err(FrankenError::BusyRecovery);
         }
         let source = self.wal_index_shm_source.clone().ok_or(FrankenError::Unsupported)?;
-        let region = source.map_region(cx, 0, false).await?;
-        let baseline = read_shared_wal_index_header(&region)?.ok_or(FrankenError::BusyRecovery)?;
+        let region = if let Some(cached) = self
+            .append_gate_cache
+            .as_ref()
+            .and_then(|cache| cache.region_zero.clone())
+        {
+            cached
+        } else {
+            source.map_region(cx, 0, false).await?
+        };
+        let baseline = source
+            .read_shared_wal_index_header_cached(&region)?
+            .ok_or(FrankenError::BusyRecovery)?;
         let observed_wal = self
             .append_gate_cache
             .as_mut()
@@ -1951,37 +2005,51 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         } else {
             source.map_region(cx, 0, false).await?
         };
-        let baseline = read_shared_wal_index_header(&region_zero)?
-            .ok_or(FrankenError::BusyRecovery)?;
+        let verified_baseline = self.baseline_verified_for_next_prepare.take();
         let generation = self.wal.generation_identity();
         let start = u32::try_from(self.wal.frame_count()).map_err(|_| FrankenError::DatabaseFull)?;
-        if baseline.mx_frame > start {
-            return Err(FrankenError::BusyRecovery);
-        }
-        if let Some(previous) = &self.native_publication {
-            if previous.baseline() != baseline || previous.generation() != generation {
+        let baseline = if let Some(cached_baseline) = verified_baseline
+            && self.native_publication.is_none()
+            && self.pending_publication_frames.is_empty()
+            && cached_baseline.mx_frame == start
+        {
+            // `native_append_baseline` already validated this exact header's
+            // WAL binding and classified any unpublished tail under the same
+            // held `WAL_WRITE_LOCK`; `SharedWalIndexAppendPlan::prepare_with_hash_hints`
+            // below still verifies both live SHM header copies equal `baseline`.
+            cached_baseline
+        } else {
+            let baseline = read_shared_wal_index_header(&region_zero)?
+                .ok_or(FrankenError::BusyRecovery)?;
+            if baseline.mx_frame > start {
                 return Err(FrankenError::BusyRecovery);
             }
-        } else if !self.pending_publication_frames.is_empty() {
-            // An unexplained physical suffix is not ours to certify. Shared
-            // initialization/recovery belongs to the separate recovery owner.
-            return Err(FrankenError::BusyRecovery);
-        }
-        let terminal = if baseline.mx_frame == 0 {
-            None
-        } else {
-            let index = usize::try_from(baseline.mx_frame - 1)
-                .map_err(|_| FrankenError::DatabaseFull)?;
-            let header = match self.wal.last_commit_frame_header() {
-                Some((cached_index, header)) if cached_index == index => header,
-                _ => self.wal.read_frame_header(cx, index).await?,
+            if let Some(previous) = &self.native_publication {
+                if previous.baseline() != baseline || previous.generation() != generation {
+                    return Err(FrankenError::BusyRecovery);
+                }
+            } else if !self.pending_publication_frames.is_empty() {
+                // An unexplained physical suffix is not ours to certify. Shared
+                // initialization/recovery belongs to the separate recovery owner.
+                return Err(FrankenError::BusyRecovery);
+            }
+            let terminal = if baseline.mx_frame == 0 {
+                None
+            } else {
+                let index = usize::try_from(baseline.mx_frame - 1)
+                    .map_err(|_| FrankenError::DatabaseFull)?;
+                let header = match self.wal.last_commit_frame_header() {
+                    Some((cached_index, header)) if cached_index == index => header,
+                    _ => self.wal.read_frame_header(cx, index).await?,
+                };
+                Some((baseline.mx_frame, header))
             };
-            Some((baseline.mx_frame, header))
+            validate_shared_wal_index_wal_binding(&baseline, self.wal.header(), terminal)?;
+            if self.native_publication.is_none() {
+                self.classify_unpublished_native_tail(cx, baseline, start).await?;
+            }
+            baseline
         };
-        validate_shared_wal_index_wal_binding(&baseline, self.wal.header(), terminal)?;
-        if self.native_publication.is_none() {
-            self.classify_unpublished_native_tail(cx, baseline, start).await?;
-        }
         let capacity = self.pending_publication_frames.len().checked_add(frames.len())
             .ok_or(FrankenError::DatabaseFull)?;
         let mut entries = Vec::with_capacity(capacity);
@@ -2015,7 +2083,19 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         for number in region_numbers.into_iter().skip(1) {
             regions.push((number, source.map_region(cx, number, true).await?));
         }
-        SharedWalIndexAppendPlan::prepare(baseline, generation, regions, entries).map(Some)
+        let hash_hints: &[(u32, u32, usize)] = self
+            .last_published_hash_hints
+            .as_ref()
+            .filter(|(cached_hdr, _)| *cached_hdr == baseline)
+            .map_or(&[], |(_, hints)| hints.as_slice());
+        SharedWalIndexAppendPlan::prepare_with_hash_hints(
+            baseline,
+            generation,
+            regions,
+            entries,
+            hash_hints,
+        )
+        .map(Some)
     }
 
     fn publish_native_pending(&mut self, last_commit_frame: usize) -> Result<()> {
@@ -2051,6 +2131,26 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             &target, self.wal.header(), Some((target.mx_frame, marker)),
         )?;
         plan.publish(target)?;
+        let published_baseline = plan.baseline();
+        let mut next_hints = self
+            .last_published_hash_hints
+            .take()
+            .filter(|(cached_hdr, _)| *cached_hdr == published_baseline)
+            .map_or_else(smallvec::SmallVec::new, |(_, hints)| hints);
+        for &(region_num, page_num, slot) in plan.installed_hash_slots() {
+            if let Some(existing) = next_hints
+                .iter_mut()
+                .find(|(r, p, _)| *r == region_num && *p == page_num)
+            {
+                existing.2 = slot;
+            } else {
+                if next_hints.len() == 8 {
+                    next_hints.remove(0);
+                }
+                next_hints.push((region_num, page_num, slot));
+            }
+        }
+        self.last_published_hash_hints = Some((target, next_hints));
         // The header just published was validated against this WAL's own
         // header and terminal commit marker, the same binding a read admission
         // proves from the file. While that header, this handle's frame count
@@ -2066,6 +2166,9 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             salts: self.wal.header().salts,
         });
         self.header_under_append_gate = Some(target);
+        if let Some(source) = self.wal_index_shm_source.as_ref() {
+            source.note_verified_wal_index_header(target);
+        }
         Ok(())
     }
 
@@ -2875,6 +2978,792 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             "published WAL visibility snapshot from commit path"
         );
     }
+
+    // Inherent concrete `async fn` implementations of hot `WalBackend` methods
+    // so `PathRefreshingWalBackend<V>` can await `self.inner.*_inner(...)`
+    // directly inside its single `WalFuture` without allocating a second nested
+    // `Box::pin` future on every call (bd-ih8ak Lever 3).
+
+    async fn reconcile_checkpoint_reset_inner(&mut self, cx: &Cx) -> Result<()> {
+        self.passive_checkpoint_view = None;
+        self.last_published_hash_hints = None;
+        self.baseline_verified_for_next_prepare = None;
+        if let Some(cache) = self.append_gate_cache.as_mut() {
+            cache.observed_wal = None;
+            cache.region_zero = None;
+        }
+        let Some(reset) = self.pending_checkpoint_reset.as_mut() else {
+            return Ok(());
+        };
+        if self.wal.header() != &reset.old_header && self.wal.header() != &reset.target_header {
+            return Err(FrankenError::BusyRecovery);
+        }
+        if !reset.physical_complete {
+            // The old write can outlive its dropped caller. Do not issue
+            // another header write until that exact source is terminal.
+            reset.completion.wait().await;
+            let target = reset.target_header;
+            let truncate = reset.truncate;
+            let completion = VfsWriteCompletion::new();
+            reset.completion = completion.clone();
+            self.wal
+                .reset_tracked(cx, target.checkpoint_seq, target.salts, truncate, completion)
+                .await?;
+            let reset = self
+                .pending_checkpoint_reset
+                .as_mut()
+                .expect("reset owner survives physical retry");
+            if self.wal.header() != &reset.target_header {
+                return Err(FrankenError::BusyRecovery);
+            }
+            reset.physical_complete = true;
+        }
+        let reset = self
+            .pending_checkpoint_reset
+            .as_mut()
+            .expect("reset owner survives publication retry");
+        if !reset.shared_complete {
+            if let Some(native) = &mut reset.native {
+                native.publish()?;
+            }
+            reset.shared_complete = true;
+        }
+        self.finish_checkpoint_reset()
+    }
+
+    async fn preflight_native_append_inner(&mut self, cx: &Cx) -> Result<()> {
+        self.passive_checkpoint_view = None;
+        if self.wal_index_shm_source.is_none() {
+            return self.refresh_published_snapshot(cx).await.map(|_| ());
+        }
+        // The states `native_append_baseline` refuses are left to it, so
+        // their errors stay exactly what they were.
+        if self.append_baseline_proven_under_gate
+            && !self.has_pending_publication()
+            && self.native_recovery_requested.is_none()
+        {
+            return Ok(());
+        }
+        let baseline = self.native_append_baseline(cx).await?;
+        let horizon = usize::try_from(baseline.mx_frame)
+            .map_err(|_| FrankenError::DatabaseFull)?
+            .checked_sub(1);
+        // Advance the current shared conflict horizon, while the older
+        // read_snapshot and exact native token stay pinned unchanged.
+        self.publish_visible_snapshot(cx, horizon, "native_append_preflight")
+            .await
+    }
+
+    async fn begin_native_read_inner(
+        &mut self,
+        cx: &Cx,
+        binding: WalNativeReadBinding,
+    ) -> Result<WalNativeReadOutcome> {
+        self.passive_checkpoint_view = None;
+        if self.has_pending_publication() || self.native_read_binding.is_some() {
+            return Err(FrankenError::BusyRecovery);
+        }
+        if let Some(reason) = self.native_recovery_requested {
+            return Ok(WalNativeReadOutcome::RecoveryRequired(reason));
+        }
+        let source = self
+            .wal_index_shm_source
+            .as_ref()
+            .ok_or(FrankenError::Unsupported)?;
+        if !source.validates_reader_binding(&binding) {
+            return Err(FrankenError::BusyRecovery);
+        }
+        let header = binding.header();
+        header.validate()?;
+        // Slot zero protects the database image, not WAL frames. It can
+        // therefore pin an empty WAL horizon, but must never authorize
+        // reading a nonempty WAL without a corresponding reader mark.
+        if binding.boundary().database_only
+            && (header.mx_frame != 0 || binding.boundary().maximum_wal_frame != 0)
+        {
+            return Err(FrankenError::BusyRecovery);
+        }
+        if header.mx_frame != binding.boundary().maximum_wal_frame {
+            return Err(FrankenError::BusyRecovery);
+        }
+        let proven = self.native_read_proof
+            == Some(NativeReadProof {
+                header,
+                frame_count: self.wal.frame_count(),
+                salts: self.wal.header().salts,
+            });
+        if !proven {
+            self.wal.refresh(cx).await?;
+        }
+        let wal_header = self.wal.header();
+        // Stock SQLite's unindexed empty header (GH#431) binds to any
+        // generation only while that generation really has no frames;
+        // otherwise frames exist that the index does not cover. A
+        // header-less WAL (bd-yxqs9, stock TRUNCATE) has no generation of
+        // its own and binds only to an index that publishes no frame.
+        let generation_mismatch = if self.wal.is_headerless() {
+            header.mx_frame != 0
+        } else if header.is_unindexed_empty() {
+            self.wal.frame_count() != 0
+        } else {
+            header.page_size()? != wal_header.page_size
+                || header.big_end_cksum != u8::from(wal_header.big_endian_checksum())
+                || header.a_salt != [wal_header.salts.salt1, wal_header.salts.salt2]
+        };
+        if generation_mismatch {
+            return Ok(WalNativeReadOutcome::RecoveryRequired(
+                WalNativeRecoveryReason::WalGenerationMismatch,
+            ));
+        }
+        let frame_count =
+            usize::try_from(header.mx_frame).map_err(|_| FrankenError::BusyRecovery)?;
+        if frame_count > self.wal.frame_count() {
+            return Ok(WalNativeReadOutcome::RecoveryRequired(
+                WalNativeRecoveryReason::WalTerminalMismatch,
+            ));
+        }
+        if !proven {
+            let terminal = match frame_count.checked_sub(1) {
+                Some(index) => {
+                    Some((header.mx_frame, self.wal.read_frame_header(cx, index).await?))
+                }
+                None => None,
+            };
+            let binding_valid = if self.wal.is_headerless() {
+                terminal.is_none()
+            } else {
+                validate_shared_wal_index_wal_binding(&header, self.wal.header(), terminal).is_ok()
+            };
+            if !binding_valid {
+                return Ok(WalNativeReadOutcome::RecoveryRequired(
+                    WalNativeRecoveryReason::WalTerminalMismatch,
+                ));
+            }
+            if self.wal.frame_count() > frame_count {
+                let source = Arc::clone(
+                    self.wal_index_shm_source
+                        .as_ref()
+                        .ok_or(FrankenError::Unsupported)?,
+                );
+                if source.may_rebuild_shared_index()
+                    && source.wal_write_lock_is_free(cx).await?
+                    && read_shared_wal_index_header(&source.map_region(cx, 0, false).await?)?
+                        == Some(header)
+                {
+                    tracing::debug!(
+                        target: "fsqlite.wal.recovery",
+                        shared_frame = header.mx_frame,
+                        committed_frame = self.wal.frame_count(),
+                        "native reader found a committed WAL tail with no live publisher"
+                    );
+                    return Ok(WalNativeReadOutcome::RecoveryRequired(
+                        WalNativeRecoveryReason::UnpublishedWalTail,
+                    ));
+                }
+            } else {
+                self.native_read_proof = Some(NativeReadProof {
+                    header,
+                    frame_count: self.wal.frame_count(),
+                    salts: self.wal.header().salts,
+                });
+            }
+        }
+        self.publish_visible_snapshot(cx, frame_count.checked_sub(1), "begin_native_read")
+            .await?;
+        self.read_snapshot = None;
+        self.materialize_published_page_index();
+        self.pinned_backfilled_frames =
+            usize::try_from(binding.boundary().backfilled_frames).unwrap_or(usize::MAX);
+        self.read_snapshot = Some(self.published_snapshot.clone());
+        self.native_read_binding = Some(binding);
+        self.refresh_before_append = true;
+        Ok(WalNativeReadOutcome::Ready)
+    }
+
+    async fn begin_transaction_inner(&mut self, cx: &Cx) -> Result<()> {
+        self.passive_checkpoint_view = None;
+        if self.native_read_binding.is_some() || self.native_recovery_requested.is_some() {
+            return Err(FrankenError::BusyRecovery);
+        }
+        if self.pending_checkpoint_reset.is_some() {
+            return Err(FrankenError::BusyRecovery);
+        }
+        if self.has_pending_publication() {
+            return Err(FrankenError::Busy);
+        }
+        let native_backfilled = if self.native_reader_required() {
+            self.native_checkpoint_view(cx)
+                .await?
+                .and_then(|view| usize::try_from(view.backfilled_frames).ok())
+        } else {
+            None
+        };
+        self.wal.refresh(cx).await?;
+        self.publish_latest_committed_snapshot(cx, "begin_transaction")
+            .await?;
+        self.read_snapshot = None;
+        self.materialize_published_page_index();
+        self.read_snapshot = Some(self.published_snapshot.clone());
+        self.pinned_backfilled_frames =
+            native_backfilled.unwrap_or_else(|| self.backfilled_frame_count());
+        self.refresh_before_append = true;
+        Ok(())
+    }
+
+    async fn append_frame_inner(
+        &mut self,
+        cx: &Cx,
+        page_number: u32,
+        page_data: &[u8],
+        db_size_if_commit: u32,
+    ) -> Result<()> {
+        self.assert_no_pending_append_attempt()?;
+        let completion = VfsWriteCompletion::new();
+        let mut preflight = WalWriteCompletionPreflight::new(Some(&completion));
+        self.validate_append_page(page_data)?;
+        if self.refresh_before_append {
+            self.synchronize_publication_before_append(cx, "append_frame_pre_refresh")
+                .await?;
+        }
+        self.stage_append_attempt(
+            cx,
+            std::iter::once((page_number, db_size_if_commit)),
+            completion.clone(),
+        )
+        .await?;
+        let encrypted_page = match self.page_cipher.get() {
+            Some(active) => Some(encrypt_page_for_write(&active, cx, page_number, page_data)?),
+            None => None,
+        };
+        let effective_page_data = encrypted_page.as_deref().unwrap_or(page_data);
+        let frames = [WalAppendFrameRef {
+            page_number,
+            page_data: effective_page_data,
+            db_size_if_commit,
+        }];
+        preflight.hand_off();
+        drop(preflight);
+        self.wal
+            .append_frames_tracked(cx, &frames, completion)
+            .await?;
+        self.finish_successful_append_attempt()?;
+
+        #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+        if let Some(hook) = &mut self.fec_hook {
+            match hook.on_frame(cx, page_number, effective_page_data, db_size_if_commit) {
+                Ok(Some(result)) => {
+                    debug!(
+                        pages = result.page_numbers.len(),
+                        k_source = result.k_source,
+                        symbols = result.symbols.len(),
+                        "FEC commit group encoded"
+                    );
+                    self.fec_pending.push(result);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!(error = %e, "FEC encoding failed; commit proceeds without repair symbols");
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn append_frames_tracked_inner(
+        &mut self,
+        cx: &Cx,
+        frames: &[WalFrameRef<'_>],
+        completion: VfsWriteCompletion,
+    ) -> Result<()> {
+        let mut preflight = WalWriteCompletionPreflight::new(Some(&completion));
+        if frames.is_empty() {
+            completion.complete_success();
+            preflight.hand_off();
+            return Ok(());
+        }
+        self.assert_no_pending_append_attempt()?;
+
+        if self.refresh_before_append {
+            self.synchronize_publication_before_append(cx, "append_frames_pre_refresh")
+                .await?;
+        }
+
+        let active_cipher = self.page_cipher.get();
+        let mut encrypted_pages = if active_cipher.is_some() {
+            Vec::with_capacity(frames.len())
+        } else {
+            Vec::new()
+        };
+        for frame in frames {
+            self.validate_append_page(frame.page_data)?;
+            if let Some(active) = active_cipher.as_ref() {
+                encrypted_pages.push(encrypt_page_for_write(
+                    active,
+                    cx,
+                    frame.page_number,
+                    frame.page_data,
+                )?);
+            }
+        }
+        let mut wal_frames: smallvec::SmallVec<[WalAppendFrameRef<'_>; 8]> =
+            smallvec::SmallVec::with_capacity(frames.len());
+        for (index, frame) in frames.iter().enumerate() {
+            let page_data = encrypted_pages
+                .get(index)
+                .map_or(frame.page_data, Vec::as_slice);
+            wal_frames.push(WalAppendFrameRef {
+                page_number: frame.page_number,
+                page_data,
+                db_size_if_commit: frame.db_size_if_commit,
+            });
+        }
+        self.stage_append_attempt(
+            cx,
+            frames
+                .iter()
+                .map(|frame| (frame.page_number, frame.db_size_if_commit)),
+            completion.clone(),
+        )
+        .await?;
+        preflight.hand_off();
+        drop(preflight);
+        self.wal
+            .append_frames_tracked(cx, &wal_frames, completion)
+            .await?;
+        self.finish_successful_append_attempt()?;
+
+        #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+        if let Some(hook) = &mut self.fec_hook {
+            for frame in &wal_frames {
+                match hook.on_frame(
+                    cx,
+                    frame.page_number,
+                    frame.page_data,
+                    frame.db_size_if_commit,
+                ) {
+                    Ok(Some(result)) => {
+                        debug!(
+                            pages = result.page_numbers.len(),
+                            k_source = result.k_source,
+                            symbols = result.symbols.len(),
+                            "FEC commit group encoded"
+                        );
+                        self.fec_pending.push(result);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        warn!(
+                            error = %e,
+                            "FEC encoding failed; commit proceeds without repair symbols"
+                        );
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn append_prepared_frames_tracked_inner(
+        &mut self,
+        cx: &Cx,
+        prepared: &mut PreparedWalFrameBatch,
+        completion: VfsWriteCompletion,
+    ) -> Result<()> {
+        let mut preflight = WalWriteCompletionPreflight::new(Some(&completion));
+        self.validate_prepared_frame_metadata(prepared)?;
+        if prepared.frame_count() == 0 {
+            completion.complete_success();
+            preflight.hand_off();
+            return Ok(());
+        }
+        self.assert_no_pending_append_attempt()?;
+
+        let can_reuse_prelock_finalize = self.refresh_before_append
+            && self.prepared_batch_matches_current_state(prepared)
+            && self.prepared_batch_matches_disk_state(cx, prepared).await?;
+        if self.refresh_before_append && !can_reuse_prelock_finalize {
+            self.synchronize_publication_before_append(cx, "append_prepared_pre_refresh")
+                .await?;
+        }
+
+        if !self.prepared_batch_matches_current_state(prepared) {
+            self.finalize_prepared_batch_against_current_state(prepared)?;
+        }
+
+        let final_running_checksum = Self::finalized_running_checksum(prepared)?;
+        self.validate_finalized_prepared_generation(prepared)?;
+        self.stage_append_attempt(
+            cx,
+            prepared
+                .frame_metas
+                .iter()
+                .map(|frame| (frame.page_number, frame.db_size_if_commit)),
+            completion.clone(),
+        )
+        .await?;
+        preflight.hand_off();
+        drop(preflight);
+        let frame_count = prepared.frame_count();
+        let last_commit_frame_offset = prepared.last_commit_frame_offset;
+        #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+        let needs_frame_bytes_after_write = self.fec_hook.is_some();
+        #[cfg(not(all(not(target_arch = "wasm32"), feature = "native")))]
+        let needs_frame_bytes_after_write = false;
+        if needs_frame_bytes_after_write {
+            self.wal
+                .append_finalized_prepared_frame_bytes_tracked(
+                    cx,
+                    &prepared.frame_bytes,
+                    frame_count,
+                    final_running_checksum,
+                    last_commit_frame_offset,
+                    completion,
+                )
+                .await?;
+        } else {
+            self.wal
+                .append_finalized_prepared_frame_bytes_owned_tracked(
+                    cx,
+                    &mut prepared.frame_bytes,
+                    frame_count,
+                    final_running_checksum,
+                    last_commit_frame_offset,
+                    completion,
+                )
+                .await?;
+        }
+        self.finish_successful_append_attempt()?;
+
+        #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+        if let Some(hook) = &mut self.fec_hook {
+            for (index, frame) in prepared.frame_metas.iter().enumerate() {
+                match hook.on_frame(
+                    cx,
+                    frame.page_number,
+                    prepared.page_data(index),
+                    frame.db_size_if_commit,
+                ) {
+                    Ok(Some(result)) => {
+                        debug!(
+                            pages = result.page_numbers.len(),
+                            k_source = result.k_source,
+                            symbols = result.symbols.len(),
+                            "FEC commit group encoded"
+                        );
+                        self.fec_pending.push(result);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        warn!(
+                            error = %e,
+                            "FEC encoding failed; commit proceeds without repair symbols"
+                        );
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn read_page_inner(&mut self, cx: &Cx, page_number: u32) -> Result<Option<Vec<u8>>> {
+        if self.pending_checkpoint_reset.is_some() {
+            return Err(FrankenError::BusyRecovery);
+        }
+        let snapshot = if let Some(snapshot) = self.read_snapshot.clone() {
+            snapshot
+        } else {
+            self.publish_latest_committed_snapshot(cx, "read_page_unpinned")
+                .await?;
+            self.materialize_published_page_index();
+            self.published_snapshot.clone()
+        };
+        if snapshot.last_commit_frame.is_none() {
+            return Ok(None);
+        }
+        let snapshot_age = self
+            .published_snapshot
+            .publication_seq
+            .saturating_sub(snapshot.publication_seq);
+
+        let resolution = self
+            .resolve_visible_frame(cx, &snapshot, page_number)
+            .await?;
+        let Some(frame_index) = resolution.frame_index() else {
+            debug!(
+                page_number,
+                wal_checkpoint_seq = snapshot.generation.checkpoint_seq,
+                wal_salt1 = snapshot.generation.salts.salt1,
+                wal_salt2 = snapshot.generation.salts.salt2,
+                publication_seq = snapshot.publication_seq,
+                snapshot_age,
+                lookup_mode = resolution.lookup_mode(),
+                fallback_reason = resolution.fallback_reason(),
+                "WAL adapter: page absent from current generation"
+            );
+            return Ok(None);
+        };
+
+        let frame_buf = self
+            .read_resolved_frame_page(cx, &snapshot, frame_index, page_number)
+            .await?;
+        debug!(
+            page_number,
+            frame_index,
+            wal_checkpoint_seq = snapshot.generation.checkpoint_seq,
+            wal_salt1 = snapshot.generation.salts.salt1,
+            wal_salt2 = snapshot.generation.salts.salt2,
+            publication_seq = snapshot.publication_seq,
+            snapshot_age,
+            lookup_mode = resolution.lookup_mode(),
+            fallback_reason = resolution.fallback_reason(),
+            "WAL adapter: resolved page from current WAL generation"
+        );
+        Ok(Some(frame_buf))
+    }
+
+    async fn read_page_at_appended_tail_inner(
+        &mut self,
+        cx: &Cx,
+        page_number: u32,
+    ) -> Result<Option<Vec<u8>>> {
+        self.assert_no_pending_append_attempt()?;
+        let frame_count = self.wal.frame_count();
+        let Some(tail_frame) = frame_count.checked_sub(1) else {
+            return Ok(None);
+        };
+        let Some(frame_index) = self
+            .appended_tail_frame_for_page(cx, page_number, tail_frame)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let mut frame_buf = vec![0u8; self.wal.frame_size()];
+        let header = self
+            .wal
+            .read_frame_into(cx, frame_index, &mut frame_buf)
+            .await?;
+        if header.page_number != page_number {
+            return Err(FrankenError::WalCorrupt {
+                detail: format!(
+                    "WAL appended-tail scan integrity failure: expected page \
+                     {page_number} at frame {frame_index}, found page {}",
+                    header.page_number
+                ),
+            });
+        }
+        let header_size = fsqlite_wal::checksum::WAL_FRAME_HEADER_SIZE;
+        let page_size = self.wal.page_size();
+        frame_buf.copy_within(header_size.., 0);
+        frame_buf.truncate(page_size);
+        if let Some(active) = self.page_cipher.get() {
+            decrypt_page_after_read(&active, page_number, &mut frame_buf)?;
+        }
+        Ok(Some(frame_buf))
+    }
+
+    async fn read_page_pinned_inner(
+        &self,
+        cx: &Cx,
+        page_number: u32,
+    ) -> Result<Option<WalPageImage>> {
+        let snapshot = match self.pinned_page_read(page_number)? {
+            PinnedPageRead::NoFrame => return Ok(None),
+            PinnedPageRead::Frame(snapshot) => snapshot,
+        };
+
+        let resolution = self
+            .resolve_visible_frame(cx, snapshot, page_number)
+            .await?;
+        let Some(frame_index) = resolution.frame_index() else {
+            return Ok(None);
+        };
+        self.read_resolved_frame_image(cx, snapshot, frame_index, page_number)
+            .await
+            .map(Some)
+    }
+
+    async fn committed_txns_since_page_inner(&mut self, cx: &Cx, page_number: u32) -> Result<u64> {
+        if self.pending_checkpoint_reset.is_some() {
+            return Err(FrankenError::BusyRecovery);
+        }
+        let snapshot = if let Some(snapshot) = self.read_snapshot.clone() {
+            snapshot
+        } else {
+            self.publish_latest_committed_snapshot(cx, "committed_txns_since_page")
+                .await?;
+            self.materialize_published_page_index();
+            self.published_snapshot.clone()
+        };
+        let Some(last_commit_frame) = snapshot.last_commit_frame else {
+            return Ok(0);
+        };
+
+        let resolution = self
+            .resolve_visible_frame(cx, &snapshot, page_number)
+            .await?;
+        let Some(last_page_frame) = resolution.frame_index() else {
+            let mut total_commits = 0_u64;
+            for frame_index in 0..=last_commit_frame {
+                if self
+                    .wal
+                    .read_frame_header(cx, frame_index)
+                    .await?
+                    .is_commit()
+                {
+                    total_commits = total_commits.saturating_add(1);
+                }
+            }
+            return Ok(total_commits);
+        };
+
+        let mut page_commit_frame = None;
+        for frame_index in last_page_frame..=last_commit_frame {
+            if self
+                .wal
+                .read_frame_header(cx, frame_index)
+                .await?
+                .is_commit()
+            {
+                page_commit_frame = Some(frame_index);
+                break;
+            }
+        }
+
+        let Some(page_commit_frame) = page_commit_frame else {
+            return Ok(0);
+        };
+
+        let mut committed_txns_after_page = 0_u64;
+        for frame_index in page_commit_frame.saturating_add(1)..=last_commit_frame {
+            if self
+                .wal
+                .read_frame_header(cx, frame_index)
+                .await?
+                .is_commit()
+            {
+                committed_txns_after_page = committed_txns_after_page.saturating_add(1);
+            }
+        }
+
+        Ok(committed_txns_after_page)
+    }
+
+    async fn conflicting_pages_since_snapshot_inner(
+        &mut self,
+        cx: &Cx,
+        snapshot: TransactionConflictSnapshot,
+        page_numbers: &[u32],
+        _page_baselines: &[TransactionConflictPageBaseline],
+    ) -> Result<Vec<u32>> {
+        if page_numbers.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut candidates: smallvec::SmallVec<[u32; 8]> = page_numbers
+            .iter()
+            .copied()
+            .filter(|page| *page != 0)
+            .collect();
+        if candidates.len() > 1 {
+            candidates.sort_unstable();
+            candidates.dedup();
+        }
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        self.assert_no_pending_append_attempt()?;
+        if self.native_reader_required() {
+            self.preflight_native_append_inner(cx).await?;
+        } else {
+            self.wal.refresh(cx).await?;
+            self.publish_latest_committed_snapshot(cx, "conflicting_pages_since_snapshot")
+                .await?;
+        }
+        let latest = self.published_snapshot();
+
+        let mut conflicts: Option<HashSet<u32>> = None;
+
+        if !(latest.commit_count <= snapshot.commit_count
+            && latest.generation == snapshot.generation
+            && latest.last_commit_frame <= snapshot.last_commit_frame)
+        {
+            if latest.generation != snapshot.generation {
+                let set = conflicts.get_or_insert_with(|| HashSet::with_capacity(candidates.len()));
+                for &page in &candidates {
+                    set.insert(page);
+                }
+            } else if let Some(latest_last_commit_frame) = latest.last_commit_frame {
+                let start_frame = snapshot
+                    .last_commit_frame
+                    .map_or(0, |frame| frame.saturating_add(1));
+                if start_frame <= latest_last_commit_frame {
+                    let candidate_set = candidates.iter().copied().collect::<HashSet<_>>();
+                    for frame_index in start_frame..=latest_last_commit_frame {
+                        let header = self.wal.read_frame_header(cx, frame_index).await?;
+                        if candidate_set.contains(&header.page_number) {
+                            conflicts
+                                .get_or_insert_with(HashSet::new)
+                                .insert(header.page_number);
+                        }
+                    }
+                }
+            }
+        }
+
+        if snapshot.snapshot_db_size > 0
+            && latest.generation == snapshot.generation
+            && candidates
+                .iter()
+                .any(|page| *page > snapshot.snapshot_db_size)
+        {
+            self.materialize_published_page_index();
+            let published = self.published_snapshot.clone();
+            for &page in &candidates {
+                if page > snapshot.snapshot_db_size
+                    && !matches!(
+                        self.resolve_visible_frame(cx, &published, page).await?,
+                        WalPageLookupResolution::AuthoritativeMiss
+                            | WalPageLookupResolution::PartialIndexFallbackMiss
+                    )
+                {
+                    tracing::debug!(
+                        target: "fsqlite.wal.conflict",
+                        page,
+                        allocation_base_db_size = snapshot.snapshot_db_size,
+                        latest_commit_frame = ?latest.last_commit_frame,
+                        "fresh EOF allocation aliases a committed page; failing \
+                         closed with BusySnapshot (bd-o81ov)"
+                    );
+                    conflicts.get_or_insert_with(HashSet::new).insert(page);
+                }
+            }
+        }
+
+        let Some(conflicts) = conflicts else {
+            return Ok(Vec::new());
+        };
+        let mut conflicts = conflicts.into_iter().collect::<Vec<_>>();
+        conflicts.sort_unstable();
+        Ok(conflicts)
+    }
+
+    async fn committed_txn_count_inner(&mut self, cx: &Cx) -> Result<u64> {
+        if self.pending_checkpoint_reset.is_some() {
+            return Err(FrankenError::BusyRecovery);
+        }
+        let snapshot = if let Some(snapshot) = self.read_snapshot.clone() {
+            snapshot
+        } else {
+            self.publish_latest_committed_snapshot(cx, "committed_txn_count")
+                .await?;
+            self.published_snapshot.clone()
+        };
+        Ok(snapshot.commit_count)
+    }
 }
 
 /// Convert pager checkpoint mode to WAL checkpoint mode.
@@ -2893,38 +3782,7 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
     }
 
     fn reconcile_checkpoint_reset<'a>(&'a mut self, cx: &'a Cx) -> WalFuture<'a, ()> {
-        Box::pin(async move {
-            self.passive_checkpoint_view = None;
-            if let Some(cache) = self.append_gate_cache.as_mut() {
-                cache.observed_wal = None;
-                cache.region_zero = None;
-            }
-            let Some(reset) = self.pending_checkpoint_reset.as_mut() else { return Ok(()); };
-            if self.wal.header() != &reset.old_header && self.wal.header() != &reset.target_header {
-                return Err(FrankenError::BusyRecovery);
-            }
-            if !reset.physical_complete {
-                // The old write can outlive its dropped caller. Do not issue
-                // another header write until that exact source is terminal.
-                reset.completion.wait().await;
-                let target = reset.target_header;
-                let truncate = reset.truncate;
-                let completion = VfsWriteCompletion::new();
-                reset.completion = completion.clone();
-                self.wal.reset_tracked(cx, target.checkpoint_seq, target.salts, truncate, completion).await?;
-                let reset = self.pending_checkpoint_reset.as_mut().expect("reset owner survives physical retry");
-                if self.wal.header() != &reset.target_header {
-                    return Err(FrankenError::BusyRecovery);
-                }
-                reset.physical_complete = true;
-            }
-            let reset = self.pending_checkpoint_reset.as_mut().expect("reset owner survives publication retry");
-            if !reset.shared_complete {
-                if let Some(native) = &mut reset.native { native.publish()?; }
-                reset.shared_complete = true;
-            }
-            self.finish_checkpoint_reset()
-        })
+        Box::pin(self.reconcile_checkpoint_reset_inner(cx))
     }
 
     fn native_recovery_required(&self) -> Option<WalNativeRecoveryReason> {
@@ -2932,26 +3790,7 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
     }
 
     fn preflight_native_append<'a>(&'a mut self, cx: &'a Cx) -> WalFuture<'a, ()> {
-        Box::pin(async move {
-            self.passive_checkpoint_view = None;
-            if self.wal_index_shm_source.is_none() {
-                return self.refresh_published_snapshot(cx).await.map(|_| ());
-            }
-            // The states `native_append_baseline` refuses are left to it, so
-            // their errors stay exactly what they were.
-            if self.append_baseline_proven_under_gate
-                && !self.has_pending_publication()
-                && self.native_recovery_requested.is_none()
-            {
-                return Ok(());
-            }
-            let baseline = self.native_append_baseline(cx).await?;
-            let horizon = usize::try_from(baseline.mx_frame).map_err(|_| FrankenError::DatabaseFull)?
-                .checked_sub(1);
-            // Advance the current shared conflict horizon, while the older
-            // read_snapshot and exact native token stay pinned unchanged.
-            self.publish_visible_snapshot(cx, horizon, "native_append_preflight").await
-        })
+        Box::pin(self.preflight_native_append_inner(cx))
     }
 
     fn native_shared_header_invalid_under_append_gate<'a>(
@@ -2994,146 +3833,7 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
         cx: &'a Cx,
         binding: WalNativeReadBinding,
     ) -> WalFuture<'a, WalNativeReadOutcome> {
-        Box::pin(async move {
-            self.passive_checkpoint_view = None;
-            if self.has_pending_publication() || self.native_read_binding.is_some() {
-                return Err(FrankenError::BusyRecovery);
-            }
-            if let Some(reason) = self.native_recovery_requested {
-                return Ok(WalNativeReadOutcome::RecoveryRequired(reason));
-            }
-            let source = self.wal_index_shm_source.as_ref().ok_or(FrankenError::Unsupported)?;
-            if !source.validates_reader_binding(&binding) {
-                return Err(FrankenError::BusyRecovery);
-            }
-            let header = binding.header();
-            header.validate()?;
-            // Slot zero protects the database image, not WAL frames. It can
-            // therefore pin an empty WAL horizon, but must never authorize
-            // reading a nonempty WAL without a corresponding reader mark.
-            if binding.boundary().database_only
-                && (header.mx_frame != 0 || binding.boundary().maximum_wal_frame != 0)
-            {
-                return Err(FrankenError::BusyRecovery);
-            }
-            if header.mx_frame != binding.boundary().maximum_wal_frame {
-                return Err(FrankenError::BusyRecovery);
-            }
-            let proven = self.native_read_proof == Some(NativeReadProof {
-                header,
-                frame_count: self.wal.frame_count(),
-                salts: self.wal.header().salts,
-            });
-            if !proven {
-                self.wal.refresh(cx).await?;
-            }
-            let wal_header = self.wal.header();
-            // Stock SQLite's unindexed empty header (GH#431) binds to any
-            // generation only while that generation really has no frames;
-            // otherwise frames exist that the index does not cover. A
-            // header-less WAL (bd-yxqs9, stock TRUNCATE) has no generation of
-            // its own and binds only to an index that publishes no frame.
-            let generation_mismatch = if self.wal.is_headerless() {
-                header.mx_frame != 0
-            } else if header.is_unindexed_empty() {
-                self.wal.frame_count() != 0
-            } else {
-                header.page_size()? != wal_header.page_size
-                    || header.big_end_cksum != u8::from(wal_header.big_endian_checksum())
-                    || header.a_salt != [wal_header.salts.salt1, wal_header.salts.salt2]
-            };
-            if generation_mismatch {
-                return Ok(WalNativeReadOutcome::RecoveryRequired(
-                    WalNativeRecoveryReason::WalGenerationMismatch,
-                ));
-            }
-            let frame_count = usize::try_from(header.mx_frame)
-                .map_err(|_| FrankenError::BusyRecovery)?;
-            if frame_count > self.wal.frame_count() {
-                return Ok(WalNativeReadOutcome::RecoveryRequired(
-                    WalNativeRecoveryReason::WalTerminalMismatch,
-                ));
-            }
-            if !proven {
-                let terminal = match frame_count.checked_sub(1) {
-                    Some(index) => {
-                        Some((header.mx_frame, self.wal.read_frame_header(cx, index).await?))
-                    }
-                    None => None,
-                };
-                let binding_valid = if self.wal.is_headerless() {
-                    terminal.is_none()
-                } else {
-                    validate_shared_wal_index_wal_binding(&header, self.wal.header(), terminal)
-                        .is_ok()
-                };
-                if !binding_valid {
-                    return Ok(WalNativeReadOutcome::RecoveryRequired(
-                        WalNativeRecoveryReason::WalTerminalMismatch,
-                    ));
-                }
-                // GH#534: `frame_count()` counts through the WAL's last valid
-                // commit frame, so a count above the shared header's is a
-                // committed tail the index does not list. A writer holds
-                // WRITE from its first appended frame until it has published,
-                // so with WRITE free that tail's writer died between its WAL
-                // sync and its publication: rebuild the index under the
-                // recovery fences before any snapshot is bound, as stock's
-                // first attacher does. With WRITE held the publisher is alive;
-                // bind the published prefix and leave the proof unset, so the
-                // next begin looks again. A read-only pager may not rebuild
-                // and always binds the published prefix.
-                //
-                // WRITE is also free when the tail's writer published and
-                // left after this reader captured `header`: the commit is in
-                // the index and nothing is orphaned. The shared header is
-                // therefore read again after the probe. A writer keeps WRITE
-                // until it has published, so only a header that is still the
-                // captured one, with WRITE free, means the tail was never
-                // published. A header that moved on leaves this reader on its
-                // older, still pinned prefix, with the proof unset; a tail a
-                // second, dead writer left behind the publication is then
-                // found by the next begin. Without the second read a reader
-                // asked for a recovery it could not get whenever a commit
-                // finished inside its admission, and returned BusyRecovery
-                // from an ordinary SELECT (GH#457's steady state).
-                if self.wal.frame_count() > frame_count {
-                    let source = Arc::clone(
-                        self.wal_index_shm_source.as_ref().ok_or(FrankenError::Unsupported)?,
-                    );
-                    if source.may_rebuild_shared_index()
-                        && source.wal_write_lock_is_free(cx).await?
-                        && read_shared_wal_index_header(&source.map_region(cx, 0, false).await?)?
-                            == Some(header)
-                    {
-                        tracing::debug!(
-                            target: "fsqlite.wal.recovery",
-                            shared_frame = header.mx_frame,
-                            committed_frame = self.wal.frame_count(),
-                            "native reader found a committed WAL tail with no live publisher"
-                        );
-                        return Ok(WalNativeReadOutcome::RecoveryRequired(
-                            WalNativeRecoveryReason::UnpublishedWalTail,
-                        ));
-                    }
-                } else {
-                    self.native_read_proof = Some(NativeReadProof {
-                        header,
-                        frame_count: self.wal.frame_count(),
-                        salts: self.wal.header().salts,
-                    });
-                }
-            }
-            self.publish_visible_snapshot(cx, frame_count.checked_sub(1), "begin_native_read").await?;
-            self.read_snapshot = None;
-            self.materialize_published_page_index();
-            self.pinned_backfilled_frames =
-                usize::try_from(binding.boundary().backfilled_frames).unwrap_or(usize::MAX);
-            self.read_snapshot = Some(self.published_snapshot.clone());
-            self.native_read_binding = Some(binding);
-            self.refresh_before_append = true;
-            Ok(WalNativeReadOutcome::Ready)
-        })
+        Box::pin(self.begin_native_read_inner(cx, binding))
     }
 
     fn end_native_read(&mut self, token: &WalNativeReadToken) -> Result<()> {
@@ -3158,40 +3858,7 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
     }
 
     fn begin_transaction<'a>(&'a mut self, cx: &'a Cx) -> WalFuture<'a, ()> {
-        Box::pin(async move {
-            self.passive_checkpoint_view = None;
-            if self.native_read_binding.is_some() || self.native_recovery_requested.is_some() {
-                return Err(FrankenError::BusyRecovery);
-            }
-            if self.pending_checkpoint_reset.is_some() { return Err(FrankenError::BusyRecovery); }
-            // Reject at the earliest illegal transition: before `wal.refresh`,
-            // before pinning `read_snapshot`, and before re-arming
-            // `refresh_before_append`. Beginning a transaction on top of staged,
-            // unpublished frames would otherwise leave a half-transition whose
-            // only symptom is a later append failure.
-            if self.has_pending_publication() {
-                return Err(FrankenError::Busy);
-            }
-            let native_backfilled = if self.native_reader_required() {
-                self.native_checkpoint_view(cx)
-                    .await?
-                    .and_then(|view| usize::try_from(view.backfilled_frames).ok())
-            } else {
-                None
-            };
-            // Establish a transaction-bounded snapshot once, instead of doing an
-            // expensive refresh for every page read.
-            self.wal.refresh(cx).await?;
-            self.publish_latest_committed_snapshot(cx, "begin_transaction")
-                .await?;
-            self.read_snapshot = None;
-            self.materialize_published_page_index();
-            self.read_snapshot = Some(self.published_snapshot.clone());
-            self.pinned_backfilled_frames =
-                native_backfilled.unwrap_or_else(|| self.backfilled_frame_count());
-            self.refresh_before_append = true;
-            Ok(())
-        })
+        Box::pin(self.begin_transaction_inner(cx))
     }
 
     fn begin_passive_checkpoint_snapshot<'a>(&'a mut self, cx: &'a Cx) -> WalFuture<'a, u32> {
@@ -3317,62 +3984,7 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
         page_data: &'a [u8],
         db_size_if_commit: u32,
     ) -> WalFuture<'a, ()> {
-        Box::pin(async move {
-            self.assert_no_pending_append_attempt()?;
-            let completion = VfsWriteCompletion::new();
-            let mut preflight = WalWriteCompletionPreflight::new(Some(&completion));
-            self.validate_append_page(page_data)?;
-            if self.refresh_before_append {
-                // Refresh and synchronize the published base snapshot once before
-                // the commit batch starts, then publish local frame deltas directly
-                // from the append path.
-                self.synchronize_publication_before_append(cx, "append_frame_pre_refresh")
-                    .await?;
-            }
-            self.stage_append_attempt(
-                cx,
-                std::iter::once((page_number, db_size_if_commit)),
-                completion.clone(),
-            ).await?;
-            let encrypted_page = match self.page_cipher.get() {
-                Some(active) => Some(encrypt_page_for_write(&active, cx, page_number, page_data)?),
-                None => None,
-            };
-            let effective_page_data = encrypted_page.as_deref().unwrap_or(page_data);
-            let frames = [WalAppendFrameRef {
-                page_number,
-                page_data: effective_page_data,
-                db_size_if_commit,
-            }];
-            preflight.hand_off();
-            drop(preflight);
-            self.wal.append_frames_tracked(cx, &frames, completion).await?;
-            self.finish_successful_append_attempt()?;
-
-            // Feed the frame to the FEC hook.  On commit, it encodes repair
-            // symbols and stores them for later sidecar persistence.
-            #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
-            if let Some(hook) = &mut self.fec_hook {
-                match hook.on_frame(cx, page_number, effective_page_data, db_size_if_commit) {
-                    Ok(Some(result)) => {
-                        debug!(
-                            pages = result.page_numbers.len(),
-                            k_source = result.k_source,
-                            symbols = result.symbols.len(),
-                            "FEC commit group encoded"
-                        );
-                        self.fec_pending.push(result);
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        // FEC encoding failure is non-fatal -- log and continue.
-                        warn!(error = %e, "FEC encoding failed; commit proceeds without repair symbols");
-                    }
-                }
-            }
-
-            Ok(())
-        })
+        Box::pin(self.append_frame_inner(cx, page_number, page_data, db_size_if_commit))
     }
 
     fn append_frames<'a>(
@@ -3380,91 +3992,7 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
         cx: &'a Cx,
         frames: &'a [WalFrameRef<'a>],
     ) -> WalFuture<'a, ()> {
-        Box::pin(async move {
-            if frames.is_empty() {
-                return Ok(());
-            }
-            self.assert_no_pending_append_attempt()?;
-            let completion = VfsWriteCompletion::new();
-            let mut preflight = WalWriteCompletionPreflight::new(Some(&completion));
-
-            if self.refresh_before_append {
-                self.synchronize_publication_before_append(cx, "append_frames_pre_refresh")
-                    .await?;
-            }
-
-            let active_cipher = self.page_cipher.get();
-            let mut encrypted_pages = if active_cipher.is_some() {
-                Vec::with_capacity(frames.len())
-            } else {
-                Vec::new()
-            };
-            for frame in frames {
-                self.validate_append_page(frame.page_data)?;
-                if let Some(active) = active_cipher.as_ref() {
-                    encrypted_pages.push(encrypt_page_for_write(
-                        active,
-                        cx,
-                        frame.page_number,
-                        frame.page_data,
-                    )?);
-                }
-            }
-            let mut wal_frames: smallvec::SmallVec<[WalAppendFrameRef<'_>; 8]> =
-                smallvec::SmallVec::with_capacity(frames.len());
-            for (index, frame) in frames.iter().enumerate() {
-                let page_data = encrypted_pages
-                    .get(index)
-                    .map_or(frame.page_data, Vec::as_slice);
-                wal_frames.push(WalAppendFrameRef {
-                    page_number: frame.page_number,
-                    page_data,
-                    db_size_if_commit: frame.db_size_if_commit,
-                });
-            }
-            self.stage_append_attempt(
-                cx,
-                frames
-                    .iter()
-                    .map(|frame| (frame.page_number, frame.db_size_if_commit)),
-                completion.clone(),
-            ).await?;
-            preflight.hand_off();
-            drop(preflight);
-            self.wal.append_frames_tracked(cx, &wal_frames, completion).await?;
-            self.finish_successful_append_attempt()?;
-
-            #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
-            if let Some(hook) = &mut self.fec_hook {
-                for frame in &wal_frames {
-                    match hook.on_frame(
-                        cx,
-                        frame.page_number,
-                        frame.page_data,
-                        frame.db_size_if_commit,
-                    ) {
-                        Ok(Some(result)) => {
-                            debug!(
-                                pages = result.page_numbers.len(),
-                                k_source = result.k_source,
-                                symbols = result.symbols.len(),
-                                "FEC commit group encoded"
-                            );
-                            self.fec_pending.push(result);
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            warn!(
-                                error = %e,
-                                "FEC encoding failed; commit proceeds without repair symbols"
-                            );
-                        }
-                    }
-                }
-            }
-
-            Ok(())
-        })
+        Box::pin(self.append_frames_tracked_inner(cx, frames, VfsWriteCompletion::new()))
     }
 
     fn append_frames_tracked<'a>(
@@ -3473,92 +4001,7 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
         frames: &'a [WalFrameRef<'a>],
         completion: VfsWriteCompletion,
     ) -> WalFuture<'a, ()> {
-        Box::pin(async move {
-            let mut preflight = WalWriteCompletionPreflight::new(Some(&completion));
-            if frames.is_empty() {
-                completion.complete_success();
-                preflight.hand_off();
-                return Ok(());
-            }
-            self.assert_no_pending_append_attempt()?;
-
-            if self.refresh_before_append {
-                self.synchronize_publication_before_append(cx, "append_frames_pre_refresh")
-                    .await?;
-            }
-
-            let active_cipher = self.page_cipher.get();
-            let mut encrypted_pages = if active_cipher.is_some() {
-                Vec::with_capacity(frames.len())
-            } else {
-                Vec::new()
-            };
-            for frame in frames {
-                self.validate_append_page(frame.page_data)?;
-                if let Some(active) = active_cipher.as_ref() {
-                    encrypted_pages.push(encrypt_page_for_write(
-                        active,
-                        cx,
-                        frame.page_number,
-                        frame.page_data,
-                    )?);
-                }
-            }
-            let mut wal_frames: smallvec::SmallVec<[WalAppendFrameRef<'_>; 8]> =
-                smallvec::SmallVec::with_capacity(frames.len());
-            for (index, frame) in frames.iter().enumerate() {
-                let page_data = encrypted_pages
-                    .get(index)
-                    .map_or(frame.page_data, Vec::as_slice);
-                wal_frames.push(WalAppendFrameRef {
-                    page_number: frame.page_number,
-                    page_data,
-                    db_size_if_commit: frame.db_size_if_commit,
-                });
-            }
-            self.stage_append_attempt(
-                cx,
-                frames.iter().map(|frame| (frame.page_number, frame.db_size_if_commit)),
-                completion.clone(),
-            ).await?;
-            preflight.hand_off();
-            drop(preflight);
-            self.wal
-                .append_frames_tracked(cx, &wal_frames, completion)
-                .await?;
-            self.finish_successful_append_attempt()?;
-
-            #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
-            if let Some(hook) = &mut self.fec_hook {
-                for frame in &wal_frames {
-                    match hook.on_frame(
-                        cx,
-                        frame.page_number,
-                        frame.page_data,
-                        frame.db_size_if_commit,
-                    ) {
-                        Ok(Some(result)) => {
-                            debug!(
-                                pages = result.page_numbers.len(),
-                                k_source = result.k_source,
-                                symbols = result.symbols.len(),
-                                "FEC commit group encoded"
-                            );
-                            self.fec_pending.push(result);
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            warn!(
-                                error = %e,
-                                "FEC encoding failed; commit proceeds without repair symbols"
-                            );
-                        }
-                    }
-                }
-            }
-
-            Ok(())
-        })
+        Box::pin(self.append_frames_tracked_inner(cx, frames, completion))
     }
 
     fn prepare_append_frames(
@@ -3646,99 +4089,7 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
         cx: &'a Cx,
         prepared: &'a mut PreparedWalFrameBatch,
     ) -> WalFuture<'a, ()> {
-        Box::pin(async move {
-            self.validate_prepared_frame_metadata(prepared)?;
-            if prepared.frame_count() == 0 {
-                return Ok(());
-            }
-            self.assert_no_pending_append_attempt()?;
-            let completion = VfsWriteCompletion::new();
-            let mut preflight = WalWriteCompletionPreflight::new(Some(&completion));
-
-            let can_reuse_prelock_finalize = self.refresh_before_append
-                && self.prepared_batch_matches_current_state(prepared)
-                && self.prepared_batch_matches_disk_state(cx, prepared).await?;
-            if self.refresh_before_append && !can_reuse_prelock_finalize {
-                self.synchronize_publication_before_append(cx, "append_prepared_pre_refresh")
-                    .await?;
-            }
-
-            if !self.prepared_batch_matches_current_state(prepared) {
-                self.finalize_prepared_batch_against_current_state(prepared)?;
-            }
-
-            let final_running_checksum = Self::finalized_running_checksum(prepared)?;
-            self.validate_finalized_prepared_generation(prepared)?;
-            self.stage_append_attempt(
-                cx,
-                prepared.frame_metas.iter()
-                    .map(|frame| (frame.page_number, frame.db_size_if_commit)),
-                completion.clone(),
-            ).await?;
-            preflight.hand_off();
-            drop(preflight);
-            let frame_count = prepared.frame_count();
-            let last_commit_frame_offset = prepared.last_commit_frame_offset;
-            #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
-            let needs_frame_bytes_after_write = self.fec_hook.is_some();
-            #[cfg(not(all(not(target_arch = "wasm32"), feature = "native")))]
-            let needs_frame_bytes_after_write = false;
-            if needs_frame_bytes_after_write {
-                self.wal
-                    .append_finalized_prepared_frame_bytes_tracked(
-                        cx,
-                        &prepared.frame_bytes,
-                        frame_count,
-                        final_running_checksum,
-                        last_commit_frame_offset,
-                        completion,
-                    )
-                    .await?;
-            } else {
-                self.wal
-                    .append_finalized_prepared_frame_bytes_owned_tracked(
-                        cx,
-                        &mut prepared.frame_bytes,
-                        frame_count,
-                        final_running_checksum,
-                        last_commit_frame_offset,
-                        completion,
-                    )
-                    .await?;
-            }
-            self.finish_successful_append_attempt()?;
-
-            #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
-            if let Some(hook) = &mut self.fec_hook {
-                for (index, frame) in prepared.frame_metas.iter().enumerate() {
-                    match hook.on_frame(
-                        cx,
-                        frame.page_number,
-                        prepared.page_data(index),
-                        frame.db_size_if_commit,
-                    ) {
-                        Ok(Some(result)) => {
-                            debug!(
-                                pages = result.page_numbers.len(),
-                                k_source = result.k_source,
-                                symbols = result.symbols.len(),
-                                "FEC commit group encoded"
-                            );
-                            self.fec_pending.push(result);
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            warn!(
-                                error = %e,
-                                "FEC encoding failed; commit proceeds without repair symbols"
-                            );
-                        }
-                    }
-                }
-            }
-
-            Ok(())
-        })
+        Box::pin(self.append_prepared_frames_tracked_inner(cx, prepared, VfsWriteCompletion::new()))
     }
 
     fn append_prepared_frames_tracked<'a>(
@@ -3747,232 +4098,27 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
         prepared: &'a mut PreparedWalFrameBatch,
         completion: VfsWriteCompletion,
     ) -> WalFuture<'a, ()> {
-        Box::pin(async move {
-            let mut preflight = WalWriteCompletionPreflight::new(Some(&completion));
-            self.validate_prepared_frame_metadata(prepared)?;
-            if prepared.frame_count() == 0 {
-                completion.complete_success();
-                preflight.hand_off();
-                return Ok(());
-            }
-            self.assert_no_pending_append_attempt()?;
-
-            let can_reuse_prelock_finalize = self.refresh_before_append
-                && self.prepared_batch_matches_current_state(prepared)
-                && self.prepared_batch_matches_disk_state(cx, prepared).await?;
-            if self.refresh_before_append && !can_reuse_prelock_finalize {
-                self.synchronize_publication_before_append(cx, "append_prepared_pre_refresh")
-                    .await?;
-            }
-
-            if !self.prepared_batch_matches_current_state(prepared) {
-                self.finalize_prepared_batch_against_current_state(prepared)?;
-            }
-
-            let final_running_checksum = Self::finalized_running_checksum(prepared)?;
-            self.validate_finalized_prepared_generation(prepared)?;
-            self.stage_append_attempt(
-                cx,
-                prepared.frame_metas.iter()
-                    .map(|frame| (frame.page_number, frame.db_size_if_commit)),
-                completion.clone(),
-            ).await?;
-            preflight.hand_off();
-            drop(preflight);
-            let frame_count = prepared.frame_count();
-            let last_commit_frame_offset = prepared.last_commit_frame_offset;
-            #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
-            let needs_frame_bytes_after_write = self.fec_hook.is_some();
-            #[cfg(not(all(not(target_arch = "wasm32"), feature = "native")))]
-            let needs_frame_bytes_after_write = false;
-            if needs_frame_bytes_after_write {
-                self.wal
-                    .append_finalized_prepared_frame_bytes_tracked(
-                        cx,
-                        &prepared.frame_bytes,
-                        frame_count,
-                        final_running_checksum,
-                        last_commit_frame_offset,
-                        completion,
-                    )
-                    .await?;
-            } else {
-                self.wal
-                    .append_finalized_prepared_frame_bytes_owned_tracked(
-                        cx,
-                        &mut prepared.frame_bytes,
-                        frame_count,
-                        final_running_checksum,
-                        last_commit_frame_offset,
-                        completion,
-                    )
-                    .await?;
-            }
-            self.finish_successful_append_attempt()?;
-
-            #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
-            if let Some(hook) = &mut self.fec_hook {
-                for (index, frame) in prepared.frame_metas.iter().enumerate() {
-                    match hook.on_frame(
-                        cx,
-                        frame.page_number,
-                        prepared.page_data(index),
-                        frame.db_size_if_commit,
-                    ) {
-                        Ok(Some(result)) => {
-                            debug!(
-                                pages = result.page_numbers.len(),
-                                k_source = result.k_source,
-                                symbols = result.symbols.len(),
-                                "FEC commit group encoded"
-                            );
-                            self.fec_pending.push(result);
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            warn!(
-                                error = %e,
-                                "FEC encoding failed; commit proceeds without repair symbols"
-                            );
-                        }
-                    }
-                }
-            }
-
-            Ok(())
-        })
+        Box::pin(self.append_prepared_frames_tracked_inner(cx, prepared, completion))
     }
 
     fn read_page<'a>(&'a mut self, cx: &'a Cx, page_number: u32) -> WalFuture<'a, Option<Vec<u8>>> {
-        Box::pin(async move {
-            if self.pending_checkpoint_reset.is_some() { return Err(FrankenError::BusyRecovery); }
-            let snapshot = if let Some(snapshot) = self.read_snapshot.clone() {
-                snapshot
-            } else {
-                self.publish_latest_committed_snapshot(cx, "read_page_unpinned")
-                    .await?;
-                self.materialize_published_page_index();
-                self.published_snapshot.clone()
-            };
-            if snapshot.last_commit_frame.is_none() {
-                return Ok(None);
-            }
-            let snapshot_age = self
-                .published_snapshot
-                .publication_seq
-                .saturating_sub(snapshot.publication_seq);
-
-            let resolution = self
-                .resolve_visible_frame(cx, &snapshot, page_number)
-                .await?;
-            let Some(frame_index) = resolution.frame_index() else {
-                debug!(
-                    page_number,
-                    wal_checkpoint_seq = snapshot.generation.checkpoint_seq,
-                    wal_salt1 = snapshot.generation.salts.salt1,
-                    wal_salt2 = snapshot.generation.salts.salt2,
-                    publication_seq = snapshot.publication_seq,
-                    snapshot_age,
-                    lookup_mode = resolution.lookup_mode(),
-                    fallback_reason = resolution.fallback_reason(),
-                    "WAL adapter: page absent from current generation"
-                );
-                return Ok(None);
-            };
-
-            let frame_buf = self
-                .read_resolved_frame_page(cx, &snapshot, frame_index, page_number)
-                .await?;
-            debug!(
-                page_number,
-                frame_index,
-                wal_checkpoint_seq = snapshot.generation.checkpoint_seq,
-                wal_salt1 = snapshot.generation.salts.salt1,
-                wal_salt2 = snapshot.generation.salts.salt2,
-                publication_seq = snapshot.publication_seq,
-                snapshot_age,
-                lookup_mode = resolution.lookup_mode(),
-                fallback_reason = resolution.fallback_reason(),
-                "WAL adapter: resolved page from current WAL generation"
-            );
-            Ok(Some(frame_buf))
-        })
+        Box::pin(self.read_page_inner(cx, page_number))
     }
 
-    // bd-dw8oe: gate-held read from the PHYSICAL appended tail. The published
-    // snapshot consulted by `read_page` clamps to the fsynced prefix under
-    // deferred sync, so it can lag peers' appended-but-unfsynced commits; the
-    // append-gate guards (synthetic page-1 promotion, stale-header byte check,
-    // freelist resurrection/erasure walk) need the newest appended frame, not
-    // the newest published one. Under the gate the tail is stable, so one
-    // header pass over `0..frame_count()` is exact — and it is done once per
-    // stable tail (`AppendedTailIndex`), not once per page: the reclaim sweep
-    // asks for every ledger page in turn, and a per-page backwards scan made
-    // that O(ledger × frames) (cass GH #382).
     fn read_page_at_appended_tail<'a>(
         &'a mut self,
         cx: &'a Cx,
         page_number: u32,
     ) -> WalFuture<'a, Option<Vec<u8>>> {
-        Box::pin(async move {
-            self.assert_no_pending_append_attempt()?;
-            let frame_count = self.wal.frame_count();
-            let Some(tail_frame) = frame_count.checked_sub(1) else {
-                return Ok(None);
-            };
-            let Some(frame_index) = self
-                .appended_tail_frame_for_page(cx, page_number, tail_frame)
-                .await?
-            else {
-                return Ok(None);
-            };
-            let mut frame_buf = vec![0u8; self.wal.frame_size()];
-            let header = self
-                .wal
-                .read_frame_into(cx, frame_index, &mut frame_buf)
-                .await?;
-            if header.page_number != page_number {
-                return Err(FrankenError::WalCorrupt {
-                    detail: format!(
-                        "WAL appended-tail scan integrity failure: expected page \
-                         {page_number} at frame {frame_index}, found page {}",
-                        header.page_number
-                    ),
-                });
-            }
-            let header_size = fsqlite_wal::checksum::WAL_FRAME_HEADER_SIZE;
-            let page_size = self.wal.page_size();
-            frame_buf.copy_within(header_size.., 0);
-            frame_buf.truncate(page_size);
-            if let Some(active) = self.page_cipher.get() {
-                decrypt_page_after_read(&active, page_number, &mut frame_buf)?;
-            }
-            Ok(Some(frame_buf))
-        })
+        Box::pin(self.read_page_at_appended_tail_inner(cx, page_number))
     }
 
-    // bd-db300.3.8.7: shared-lock read path for pinned snapshots.
     fn read_page_pinned<'a>(
         &'a self,
         cx: &'a Cx,
         page_number: u32,
     ) -> WalFuture<'a, Option<WalPageImage>> {
-        Box::pin(async move {
-            let snapshot = match self.pinned_page_read(page_number)? {
-                PinnedPageRead::NoFrame => return Ok(None),
-                PinnedPageRead::Frame(snapshot) => snapshot,
-            };
-
-            let resolution = self
-                .resolve_visible_frame(cx, snapshot, page_number)
-                .await?;
-            let Some(frame_index) = resolution.frame_index() else {
-                return Ok(None);
-            };
-            self.read_resolved_frame_image(cx, snapshot, frame_index, page_number)
-                .await
-                .map(Some)
-        })
+        Box::pin(self.read_page_pinned_inner(cx, page_number))
     }
 
     fn read_page_pinned_without_io(
@@ -4005,69 +4151,7 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
         cx: &'a Cx,
         page_number: u32,
     ) -> WalFuture<'a, u64> {
-        Box::pin(async move {
-            if self.pending_checkpoint_reset.is_some() { return Err(FrankenError::BusyRecovery); }
-            let snapshot = if let Some(snapshot) = self.read_snapshot.clone() {
-                snapshot
-            } else {
-                self.publish_latest_committed_snapshot(cx, "committed_txns_since_page")
-                    .await?;
-                self.materialize_published_page_index();
-                self.published_snapshot.clone()
-            };
-            let Some(last_commit_frame) = snapshot.last_commit_frame else {
-                return Ok(0);
-            };
-
-            let resolution = self
-                .resolve_visible_frame(cx, &snapshot, page_number)
-                .await?;
-            let Some(last_page_frame) = resolution.frame_index() else {
-                let mut total_commits = 0_u64;
-                for frame_index in 0..=last_commit_frame {
-                    if self
-                        .wal
-                        .read_frame_header(cx, frame_index)
-                        .await?
-                        .is_commit()
-                    {
-                        total_commits = total_commits.saturating_add(1);
-                    }
-                }
-                return Ok(total_commits);
-            };
-
-            let mut page_commit_frame = None;
-            for frame_index in last_page_frame..=last_commit_frame {
-                if self
-                    .wal
-                    .read_frame_header(cx, frame_index)
-                    .await?
-                    .is_commit()
-                {
-                    page_commit_frame = Some(frame_index);
-                    break;
-                }
-            }
-
-            let Some(page_commit_frame) = page_commit_frame else {
-                return Ok(0);
-            };
-
-            let mut committed_txns_after_page = 0_u64;
-            for frame_index in page_commit_frame.saturating_add(1)..=last_commit_frame {
-                if self
-                    .wal
-                    .read_frame_header(cx, frame_index)
-                    .await?
-                    .is_commit()
-                {
-                    committed_txns_after_page = committed_txns_after_page.saturating_add(1);
-                }
-            }
-
-            Ok(committed_txns_after_page)
-        })
+        Box::pin(self.committed_txns_since_page_inner(cx, page_number))
     }
 
     fn conflicting_pages_since_snapshot<'a>(
@@ -4075,140 +4159,18 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
         cx: &'a Cx,
         snapshot: TransactionConflictSnapshot,
         page_numbers: &'a [u32],
-        _page_baselines: &'a [TransactionConflictPageBaseline],
+        page_baselines: &'a [TransactionConflictPageBaseline],
     ) -> WalFuture<'a, Vec<u32>> {
-        Box::pin(async move {
-            if page_numbers.is_empty() {
-                return Ok(Vec::new());
-            }
-
-            let mut candidates = page_numbers
-                .iter()
-                .copied()
-                .filter(|page| *page != 0)
-                .collect::<Vec<_>>();
-            candidates.sort_unstable();
-            candidates.dedup();
-            if candidates.is_empty() {
-                return Ok(Vec::new());
-            }
-
-            self.assert_no_pending_append_attempt()?;
-            if self.native_reader_required() {
-                self.preflight_native_append(cx).await?;
-            } else {
-                self.wal.refresh(cx).await?;
-                self.publish_latest_committed_snapshot(cx, "conflicting_pages_since_snapshot")
-                    .await?;
-            }
-            let latest = self.published_snapshot();
-
-            let mut conflicts = HashSet::<u32>::new();
-
-            // bd-o81ov: cross-connection EOF double-allocation guard.
-            //
-            // Each committing connection has its own pager allocator, so two
-            // connections can both hand out the same fresh EOF page number from
-            // a stale committed `db_size`, link that one physical page into
-            // different B-tree positions, and both commit — leaving the durable
-            // image referencing a single page from multiple parents ("page N
-            // referenced multiple times", broken point-seeks, duplicated rows).
-            // A candidate page beyond this transaction's allocator base
-            // (`snapshot_db_size`) that already exists within the current durable
-            // committed size was allocated and committed by a peer first: fail
-            // closed so the caller retries against the refreshed size and
-            // re-allocates a non-conflicting page. This runs regardless of the
-            // horizon short-circuits below, because the aliasing peer commit can
-            // predate this transaction's own conflict horizon (its allocator
-            // `db_size` lagged the WAL state its snapshot already observed).
-            // Existing cross-process first-committer-wins: reject any candidate a
-            // peer committed after this transaction's WAL conflict horizon.
-            if !(latest.commit_count <= snapshot.commit_count
-                && latest.generation == snapshot.generation
-                && latest.last_commit_frame <= snapshot.last_commit_frame)
-            {
-                if latest.generation != snapshot.generation {
-                    for &page in &candidates {
-                        conflicts.insert(page);
-                    }
-                } else if let Some(latest_last_commit_frame) = latest.last_commit_frame {
-                    let start_frame = snapshot
-                        .last_commit_frame
-                        .map_or(0, |frame| frame.saturating_add(1));
-                    if start_frame <= latest_last_commit_frame {
-                        let candidate_set = candidates.iter().copied().collect::<HashSet<_>>();
-                        for frame_index in start_frame..=latest_last_commit_frame {
-                            let header = self.wal.read_frame_header(cx, frame_index).await?;
-                            if candidate_set.contains(&header.page_number) {
-                                conflicts.insert(header.page_number);
-                            }
-                        }
-                    }
-                }
-            }
-
-            // A candidate beyond the allocator's begin-time committed size is a
-            // freshly allocated EOF page. If ANY committed frame for that page
-            // already exists in this WAL generation, a peer connection
-            // allocated and committed the same physical page first — committing
-            // ours would link one page into two B-tree positions ("page N
-            // referenced multiple times"). The horizon-relative scan above
-            // cannot catch this: a rebased/refreshed snapshot can sit PAST the
-            // peer's growth frame, and commit-frame `db_size` headers are not
-            // monotonic under concurrency (a stale-view pure-update commit
-            // regresses them), so a size comparison is unreliable. The
-            // generation-wide page index is the authoritative "was this page
-            // ever committed" source. A false positive is possible when the
-            // allocator base lags the publication plane and the candidate is
-            // an ordinary rewrite of a recently committed page — that fails
-            // closed as a transient BusySnapshot retry.
-            if snapshot.snapshot_db_size > 0
-                && latest.generation == snapshot.generation
-                && candidates
-                    .iter()
-                    .any(|page| *page > snapshot.snapshot_db_size)
-            {
-                self.materialize_published_page_index();
-                let published = self.published_snapshot.clone();
-                for &page in &candidates {
-                    if page > snapshot.snapshot_db_size
-                        && !matches!(
-                            self.resolve_visible_frame(cx, &published, page).await?,
-                            WalPageLookupResolution::AuthoritativeMiss
-                                | WalPageLookupResolution::PartialIndexFallbackMiss
-                        )
-                    {
-                        tracing::debug!(
-                            target: "fsqlite.wal.conflict",
-                            page,
-                            allocation_base_db_size = snapshot.snapshot_db_size,
-                            latest_commit_frame = ?latest.last_commit_frame,
-                            "fresh EOF allocation aliases a committed page; failing \
-                             closed with BusySnapshot (bd-o81ov)"
-                        );
-                        conflicts.insert(page);
-                    }
-                }
-            }
-
-            let mut conflicts = conflicts.into_iter().collect::<Vec<_>>();
-            conflicts.sort_unstable();
-            Ok(conflicts)
-        })
+        Box::pin(self.conflicting_pages_since_snapshot_inner(
+            cx,
+            snapshot,
+            page_numbers,
+            page_baselines,
+        ))
     }
 
     fn committed_txn_count<'a>(&'a mut self, cx: &'a Cx) -> WalFuture<'a, u64> {
-        Box::pin(async move {
-            if self.pending_checkpoint_reset.is_some() { return Err(FrankenError::BusyRecovery); }
-            let snapshot = if let Some(snapshot) = self.read_snapshot.clone() {
-                snapshot
-            } else {
-                self.publish_latest_committed_snapshot(cx, "committed_txn_count")
-                    .await?;
-                self.published_snapshot.clone()
-            };
-            Ok(snapshot.commit_count)
-        })
+        Box::pin(self.committed_txn_count_inner(cx))
     }
 
     fn sync(&mut self, cx: &Cx) -> Result<()> {
@@ -5259,13 +5221,13 @@ where
         generation_proven: bool,
         observed_path_identity: Option<fsqlite_vfs::FileIdentity>,
     ) -> Result<Option<bool>> {
+        let proof = if generation_proven {
+            WalPathGenerationProof::ProvenRead
+        } else {
+            WalPathGenerationProof::Unproven
+        };
         Ok(self
-            .current_handle_names_wal_path_with_observed(
-                cx,
-                generation_proven,
-                observed_path_identity,
-                true,
-            )
+            .current_handle_names_wal_path_with_observed(cx, proof, observed_path_identity, true)
             .await?
             .map(|(matched, _)| matched))
     }
@@ -5273,7 +5235,7 @@ where
     async fn current_handle_names_wal_path_with_observed(
         &self,
         cx: &Cx,
-        generation_proven: bool,
+        generation_proof: WalPathGenerationProof,
         observed_path_identity: Option<fsqlite_vfs::FileIdentity>,
         lock_first_attempt: bool,
     ) -> Result<Option<(bool, Option<ObservedAppendGateWalState>)>> {
@@ -5293,8 +5255,23 @@ where
         if path_identity != current_identity {
             return Ok(None);
         }
-        if generation_proven {
-            return Ok(Some((true, None)));
+        match generation_proof {
+            WalPathGenerationProof::ProvenRead => return Ok(Some((true, None))),
+            WalPathGenerationProof::ProvenAppendExactSize(expected_size)
+                if path_size == Some(expected_size) =>
+            {
+                let header = *self.inner.wal.header();
+                return Ok(Some((
+                    true,
+                    Some(ObservedAppendGateWalState {
+                        file_size: Some(expected_size),
+                        header,
+                        header_checksum: header.checksum,
+                    }),
+                )));
+            }
+            WalPathGenerationProof::Unproven
+            | WalPathGenerationProof::ProvenAppendExactSize(_) => {}
         }
         match self
             .path_header_matches_current_handle_observed(cx, current, lock_first_attempt)
@@ -5820,6 +5797,10 @@ where
         if let Some(proof) = &mut self.append_gate_proof {
             if proof.baseline {
                 self.inner.refresh_before_append = false;
+                if self.inner.append_baseline_proven_under_gate {
+                    self.inner.baseline_verified_for_next_prepare =
+                        self.inner.header_under_append_gate;
+                }
             }
             proof.baseline = false;
         }
@@ -5878,8 +5859,53 @@ where
             cache.observed_wal = None;
         }
         let under_append_gate = for_append && self.append_gate_proof.is_some();
+        // bd-ih8ak: under the held append gate (`WAL_WRITE_LOCK`), when live
+        // `-shm` region 0 still matches `NativeReadProof` (`mx_frame > 0`),
+        // every conforming reset changes `-shm` salts and every unpublished
+        // tail or truncation changes `-wal`'s byte length. Passing
+        // `ProvenAppendExactSize` still runs the mandatory `statx("-wal")`
+        // inode+size probe and skips only the redundant 32-byte header read
+        // when both inode and byte length match exactly.
+        let generation_proof = if under_append_gate
+            && !self.inner.wal.is_headerless()
+            && !self.inner.has_pending_publication()
+            && self.inner.native_recovery_requested.is_none()
+            && let Some(source) = self.inner.wal_index_shm_source.as_ref()
+            && let Some(region_zero) = self
+                .inner
+                .append_gate_cache
+                .as_ref()
+                .and_then(|cache| cache.region_zero.as_ref())
+            && let Some(baseline) = source.read_shared_wal_index_header_cached(region_zero)?
+            && !baseline.is_unindexed_empty()
+            && baseline.mx_frame > 0
+            && self.inner.native_read_proof
+                == Some(NativeReadProof {
+                    header: baseline,
+                    frame_count: self.inner.wal.frame_count(),
+                    salts: self.inner.wal.header().salts,
+                })
+        {
+            let expected_size = u64::try_from(WAL_HEADER_SIZE)
+                .expect("WAL header size fits u64")
+                .saturating_add(
+                    u64::try_from(self.inner.wal.frame_count())
+                        .unwrap_or(u64::MAX)
+                        .saturating_mul(
+                            u64::try_from(self.inner.wal.frame_size()).unwrap_or(u64::MAX),
+                        ),
+                );
+            WalPathGenerationProof::ProvenAppendExactSize(expected_size)
+        } else {
+            WalPathGenerationProof::Unproven
+        };
         match self
-            .current_handle_names_wal_path_with_observed(cx, false, None, !under_append_gate)
+            .current_handle_names_wal_path_with_observed(
+                cx,
+                generation_proof,
+                None,
+                !under_append_gate,
+            )
             .await?
         {
             Some((true, observed)) => {
@@ -6872,7 +6898,7 @@ where
                 &mut heap_buf
             };
             if file
-                .read(cx, tail, record_start)
+                .read_once_regular(cx, tail, record_start)
                 .await
                 .is_ok_and(|read| read == previous_bytes.len())
                 && tail[..previous_bytes.len()] == previous_bytes[..]
@@ -7692,6 +7718,33 @@ where
             (record_start, record) = previous;
         }
     }
+
+    async fn preflight_native_append_inner(&mut self, cx: &Cx) -> Result<()> {
+        if !self.inner.native_reader_required() {
+            self.inner.assert_no_pending_append_attempt()?;
+            self.ensure_current_wal_path(cx).await?;
+            return self.inner.refresh_published_snapshot(cx).await.map(|_| ());
+        }
+        if self.inner.has_pending_publication() || self.inner.native_recovery_requested.is_some() {
+            return Err(FrankenError::BusyRecovery);
+        }
+        if self.append_gate_proof.is_some_and(|proof| proof.baseline) {
+            return Ok(());
+        }
+        self.validate_current_native_wal_path(cx, true).await?;
+        if self.append_gate_proof.is_some() && self.inner.wal.is_headerless() {
+            // bd-reality-check-1022-llk6g.5.6: only under the append gate.
+            self.inner.bind_header_for_first_append(cx).await?;
+        }
+        self.inner.preflight_native_append_inner(cx).await?;
+        if let Some(proof) = &mut self.append_gate_proof {
+            proof.baseline = true;
+            // The inner adapter's own preflights (its conflict check makes
+            // one) would repeat this one against an unchanged WAL.
+            self.inner.append_baseline_proven_under_gate = true;
+        }
+        Ok(())
+    }
 }
 
 impl<V> WalBackend for PathRefreshingWalBackend<V>
@@ -7728,7 +7781,7 @@ where
                     "checkpoint reset path and close failed: identity={identity}; close={close}"
                 ))),
             }
-            self.inner.reconcile_checkpoint_reset(cx).await?;
+            self.inner.reconcile_checkpoint_reset_inner(cx).await?;
             #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
             {
                 if let Some(salts) = self.inner.checkpoint_retired_salts
@@ -7752,30 +7805,7 @@ where
     }
 
     fn preflight_native_append<'a>(&'a mut self, cx: &'a Cx) -> WalFuture<'a, ()> {
-        Box::pin(async move {
-            if !self.inner.native_reader_required() {
-                return self.refresh_published_snapshot(cx).await.map(|_| ());
-            }
-            if self.inner.has_pending_publication() || self.inner.native_recovery_requested.is_some() {
-                return Err(FrankenError::BusyRecovery);
-            }
-            if self.append_gate_proof.is_some_and(|proof| proof.baseline) {
-                return Ok(());
-            }
-            self.validate_current_native_wal_path(cx, true).await?;
-            if self.append_gate_proof.is_some() && self.inner.wal.is_headerless() {
-                // bd-reality-check-1022-llk6g.5.6: only under the append gate.
-                self.inner.bind_header_for_first_append(cx).await?;
-            }
-            self.inner.preflight_native_append(cx).await?;
-            if let Some(proof) = &mut self.append_gate_proof {
-                proof.baseline = true;
-                // The inner adapter's own preflights (its conflict check makes
-                // one) would repeat this one against an unchanged WAL.
-                self.inner.append_baseline_proven_under_gate = true;
-            }
-            Ok(())
-        })
+        Box::pin(self.preflight_native_append_inner(cx))
     }
 
     fn native_shared_header_invalid_under_append_gate<'a>(
@@ -7796,6 +7826,7 @@ where
         self.inner.append_gate_cache = held.then(AppendGateInnerCache::default);
         // A header read or published outside this gate says nothing inside it.
         self.inner.header_under_append_gate = None;
+        self.inner.baseline_verified_for_next_prepare = None;
         // Nor does a certificate boundary verified under another gate hold
         // (bd-o1wdd): the next append verifies its own.
         drop(
@@ -7804,6 +7835,12 @@ where
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take(),
         );
+    }
+
+    fn note_append_gate_region_zero(&mut self, region_zero: fsqlite_vfs::ShmRegion) {
+        if let Some(cache) = self.inner.append_gate_cache.as_mut() {
+            cache.region_zero = Some(region_zero);
+        }
     }
 
     fn prepare_certificate_append<'a>(&'a mut self, cx: &'a Cx) -> WalFuture<'a, ()> {
@@ -7848,7 +7885,7 @@ where
                 .ensure_current_wal_path_for_native_read(cx, Some(binding.header()), true)
                 .await?
             {
-                WalNativeReadOutcome::Ready => self.inner.begin_native_read(cx, binding).await,
+                WalNativeReadOutcome::Ready => self.inner.begin_native_read_inner(cx, binding).await,
                 outcome => Ok(outcome),
             }
         })
@@ -8008,7 +8045,7 @@ where
     fn begin_transaction<'a>(&'a mut self, cx: &'a Cx) -> WalFuture<'a, ()> {
         Box::pin(async move {
             self.ensure_current_wal_path(cx).await?;
-            self.inner.begin_transaction(cx).await
+            self.inner.begin_transaction_inner(cx).await
         })
     }
 
@@ -8171,7 +8208,7 @@ where
             self.ensure_current_wal_path_for_append(cx).await?;
             self.forget_append_gate_baseline();
             self.inner
-                .append_frame(cx, page_number, page_data, db_size_if_commit)
+                .append_frame_inner(cx, page_number, page_data, db_size_if_commit)
                 .await
         })
     }
@@ -8185,7 +8222,9 @@ where
             self.inner.assert_no_pending_append_attempt()?;
             self.ensure_current_wal_path_for_append(cx).await?;
             self.forget_append_gate_baseline();
-            self.inner.append_frames(cx, frames).await
+            self.inner
+                .append_frames_tracked_inner(cx, frames, VfsWriteCompletion::new())
+                .await
         })
     }
 
@@ -8203,7 +8242,7 @@ where
             preflight.hand_off();
             drop(preflight);
             self.inner
-                .append_frames_tracked(cx, frames, completion)
+                .append_frames_tracked_inner(cx, frames, completion)
                 .await
         })
     }
@@ -8232,7 +8271,9 @@ where
             self.inner.assert_no_pending_append_attempt()?;
             self.ensure_current_wal_path_for_append(cx).await?;
             self.forget_append_gate_baseline();
-            self.inner.append_prepared_frames(cx, prepared).await
+            self.inner
+                .append_prepared_frames_tracked_inner(cx, prepared, VfsWriteCompletion::new())
+                .await
         })
     }
 
@@ -8250,7 +8291,7 @@ where
             preflight.hand_off();
             drop(preflight);
             self.inner
-                .append_prepared_frames_tracked(cx, prepared, completion)
+                .append_prepared_frames_tracked_inner(cx, prepared, completion)
                 .await
         })
     }
@@ -8439,7 +8480,7 @@ where
     ) -> WalFuture<'a, Option<u32>> {
         Box::pin(async move {
             let current = if self.inner.native_reader_required() {
-                self.preflight_native_append(cx).await?;
+                self.preflight_native_append_inner(cx).await?;
                 self.inner.published_snapshot()
             } else {
                 self.ensure_current_wal_path(cx).await?;
@@ -8487,7 +8528,7 @@ where
     fn read_page<'a>(&'a mut self, cx: &'a Cx, page_number: u32) -> WalFuture<'a, Option<Vec<u8>>> {
         Box::pin(async move {
             self.ensure_current_wal_path(cx).await?;
-            self.inner.read_page(cx, page_number).await
+            self.inner.read_page_inner(cx, page_number).await
         })
     }
 
@@ -8501,7 +8542,7 @@ where
     ) -> WalFuture<'a, Option<Vec<u8>>> {
         Box::pin(async move {
             self.ensure_current_wal_path(cx).await?;
-            self.inner.read_page_at_appended_tail(cx, page_number).await
+            self.inner.read_page_at_appended_tail_inner(cx, page_number).await
         })
     }
 
@@ -8510,7 +8551,7 @@ where
         cx: &'a Cx,
         page_number: u32,
     ) -> WalFuture<'a, Option<WalPageImage>> {
-        Box::pin(async move { self.inner.read_page_pinned(cx, page_number).await })
+        Box::pin(self.inner.read_page_pinned_inner(cx, page_number))
     }
 
     fn read_page_pinned_without_io(
@@ -8531,7 +8572,7 @@ where
     ) -> WalFuture<'a, u64> {
         Box::pin(async move {
             self.ensure_current_wal_path(cx).await?;
-            self.inner.committed_txns_since_page(cx, page_number).await
+            self.inner.committed_txns_since_page_inner(cx, page_number).await
         })
     }
 
@@ -8544,7 +8585,7 @@ where
     ) -> WalFuture<'a, Vec<u32>> {
         Box::pin(async move {
             let latest = if self.inner.native_reader_required() {
-                self.preflight_native_append(cx).await?;
+                self.preflight_native_append_inner(cx).await?;
                 self.inner.published_snapshot()
             } else {
                 self.ensure_current_wal_path(cx).await?;
@@ -8571,11 +8612,16 @@ where
                 };
                 return self
                     .inner
-                    .conflicting_pages_since_snapshot(cx, snapshot, page_numbers, page_baselines)
+                    .conflicting_pages_since_snapshot_inner(
+                        cx,
+                        snapshot,
+                        page_numbers,
+                        page_baselines,
+                    )
                     .await;
             }
             self.inner
-                .conflicting_pages_since_snapshot(cx, snapshot, page_numbers, page_baselines)
+                .conflicting_pages_since_snapshot_inner(cx, snapshot, page_numbers, page_baselines)
                 .await
         })
     }
@@ -8592,7 +8638,7 @@ where
     fn committed_txn_count<'a>(&'a mut self, cx: &'a Cx) -> WalFuture<'a, u64> {
         Box::pin(async move {
             self.ensure_current_wal_path(cx).await?;
-            self.inner.committed_txn_count(cx).await
+            self.inner.committed_txn_count_inner(cx).await
         })
     }
 
@@ -18304,6 +18350,23 @@ mod tests {
         ) -> Result<Option<fsqlite_vfs::FileIdentity>> {
             self.inner.path_file_identity(cx, path)
         }
+
+        fn path_file_identity_and_size(
+            &self,
+            cx: &Cx,
+            path: &Path,
+        ) -> Result<Option<(fsqlite_vfs::FileIdentity, Option<u64>)>> {
+            let Ok((mut file, _)) =
+                self.inner
+                    .open(cx, Some(path), VfsOpenFlags::READONLY | VfsOpenFlags::WAL)
+            else {
+                return Ok(None);
+            };
+            let identity = file.file_identity()?;
+            let size = file.file_size(cx).ok();
+            let _ = file.close(cx);
+            Ok(identity.map(|id| (id, size)))
+        }
     }
 
     impl VfsFile for TornHeaderOnceFile {
@@ -18671,6 +18734,132 @@ mod tests {
             );
 
             probe_file.close(&cx).expect("close probe");
+        });
+    }
+
+    #[test]
+    fn bd_ih8ak_append_gate_generation_size_proof_skips_wal_header_read_and_detects_growth() {
+        asupersync::test_utils::run_test(|| async {
+            let cx = test_cx();
+            let vfs = TornHeaderOnceVfs {
+                inner: MemoryVfs::new(),
+                corrupt_remaining: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                header_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                header_locks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            };
+            let db_path = Path::new("/bd_ih8ak_append_gate_size_proof.db");
+            let wal_path = Path::new("/bd_ih8ak_append_gate_size_proof.db-wal");
+            let flags = VfsOpenFlags::READWRITE | VfsOpenFlags::CREATE | VfsOpenFlags::WAL;
+            let (file, _) = vfs.open(&cx, Some(wal_path), flags).expect("open wal");
+            let mut wal = WalFile::create(
+                &cx,
+                file,
+                PAGE_SIZE,
+                0,
+                WalSalts {
+                    salt1: 0x1122_3344,
+                    salt2: 0x5566_7788,
+                },
+            )
+            .await
+            .expect("create wal");
+            let page_data = vec![0xCD_u8; usize::try_from(PAGE_SIZE).unwrap()];
+            wal.append_frame(&cx, 1, &page_data, 1)
+                .await
+                .expect("append frame 1");
+            let expected_size = wal.file().file_size(&cx).expect("size after frame 1");
+            let expected_header = *wal.header();
+            let backend = PathRefreshingWalBackend::new(
+                vfs.clone(),
+                db_path,
+                wal_path,
+                PAGE_SIZE,
+                wal,
+                false,
+                None,
+            );
+
+            // 1. ProvenAppendExactSize matching on-disk inode and exact size skips the 32B header read.
+            vfs.header_reads
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            let (matched, observed) = backend
+                .current_handle_names_wal_path_with_observed(
+                    &cx,
+                    WalPathGenerationProof::ProvenAppendExactSize(expected_size),
+                    None,
+                    false,
+                )
+                .await
+                .expect("proven exact-size check succeeds")
+                .expect("inode matches");
+            assert!(matched);
+            assert_eq!(
+                vfs.header_reads.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "exact inode+size proof under append gate must skip redundant 32B WAL header read"
+            );
+            let observed = observed.expect("must return ObservedAppendGateWalState");
+            assert_eq!(observed.file_size, Some(expected_size));
+            assert_eq!(observed.header, expected_header);
+            assert_eq!(observed.header_checksum, expected_header.checksum);
+
+            // 2. Unproven proof always reads the WAL header.
+            vfs.header_reads
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            let (matched, _) = backend
+                .current_handle_names_wal_path_with_observed(
+                    &cx,
+                    WalPathGenerationProof::Unproven,
+                    None,
+                    false,
+                )
+                .await
+                .expect("unproven check succeeds")
+                .expect("inode matches");
+            assert!(matched);
+            assert_eq!(
+                vfs.header_reads.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "Unproven must read the WAL header"
+            );
+
+            // 3. Unpublished peer WAL growth (file size != expected_size) MUST NOT skip header read
+            // and must report the grown on-disk size so refresh/tail detection runs.
+            let (peer_file, _) = vfs
+                .open(&cx, Some(wal_path), VfsOpenFlags::READWRITE | VfsOpenFlags::WAL)
+                .expect("open peer wal");
+            let mut peer_wal = WalFile::open(&cx, peer_file).await.expect("open peer");
+            peer_wal
+                .append_frame(&cx, 2, &page_data, 2)
+                .await
+                .expect("peer append frame 2");
+            let grown_size = peer_wal.file().file_size(&cx).expect("grown size");
+            peer_wal.close(&cx).expect("close peer");
+            assert!(grown_size > expected_size);
+
+            vfs.header_reads
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            let (matched, observed_grown) = backend
+                .current_handle_names_wal_path_with_observed(
+                    &cx,
+                    WalPathGenerationProof::ProvenAppendExactSize(expected_size),
+                    None,
+                    false,
+                )
+                .await
+                .expect("growth check succeeds")
+                .expect("inode still matches");
+            assert!(matched);
+            assert_eq!(
+                vfs.header_reads.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "WAL size growth must fall back to full WAL header read"
+            );
+            assert_eq!(
+                observed_grown.expect("observed state").file_size,
+                Some(grown_size),
+                "grown WAL size must propagate to refresh_with_observed_header"
+            );
         });
     }
 

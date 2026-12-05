@@ -894,16 +894,27 @@ impl ParallelWalCommitCertificate {
     /// order, so the same certificate has identical bytes on every target.
     #[must_use]
     pub fn canonical_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(
-            2 + 1
-                + 8 * 4
-                + 2
-                + 4
-                + self.lane_record_counts.len() * 4
-                + 4 * 2
-                + PARALLEL_WAL_FRAME_PAYLOAD_DIGEST_SIZE
-                + 1,
-        );
+        let mut bytes = Vec::with_capacity(self.canonical_byte_len());
+        self.write_canonical_bytes_into(&mut bytes);
+        bytes
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn canonical_byte_len(&self) -> usize {
+        2 + 1
+            + 8 * 4
+            + 2
+            + 4
+            + self.lane_record_counts.len() * 4
+            + 4 * 2
+            + PARALLEL_WAL_FRAME_PAYLOAD_DIGEST_SIZE
+            + 1
+    }
+
+    /// Append the exact canonical byte layout into `bytes` without allocating
+    /// an intermediate buffer (bd-ih8ak Lever 3).
+    pub fn write_canonical_bytes_into(&self, bytes: &mut Vec<u8>) {
         bytes.extend_from_slice(&self.format_version.to_le_bytes());
         bytes.push(match self.residue {
             ParallelWalOrderedResidue::CommitCertificateThenPublish => 1,
@@ -925,15 +936,47 @@ impl ParallelWalCommitCertificate {
         bytes.extend_from_slice(&self.page_set_size.to_le_bytes());
         bytes.extend_from_slice(&self.wal_frame_payload_digest);
         bytes.push(u8::from(self.fallback_active));
-        bytes
     }
 
     #[must_use]
     pub fn computed_crc32c(&self) -> u32 {
-        // Stream the exact canonical byte layout into CRC32C without heap
-        // allocation (bd-ih8ak Lever 2). Must stay byte-for-byte identical to
+        // Hash the exact canonical byte layout in one contiguous stack pass for
+        // the common <=16-lane case (bd-ih8ak Lever 3), cutting 3 crc32c calls
+        // down to 1 while staying byte-for-byte identical to
         // `crc32c::crc32c(&self.canonical_bytes())`.
-        let mut header = [0_u8; 41];
+        const INLINE_MAX_LANES: usize = 16;
+        const HEADER_LEN: usize = 41;
+        const TAIL_LEN: usize = 41;
+        if self.lane_record_counts.len() <= INLINE_MAX_LANES {
+            let mut buf = [0_u8; HEADER_LEN + INLINE_MAX_LANES * 4 + TAIL_LEN];
+            buf[0..2].copy_from_slice(&self.format_version.to_le_bytes());
+            buf[2] = match self.residue {
+                ParallelWalOrderedResidue::CommitCertificateThenPublish => 1,
+            };
+            buf[3..11].copy_from_slice(&self.certificate_epoch.to_le_bytes());
+            buf[11..19].copy_from_slice(&self.commit_seq_lo.get().to_le_bytes());
+            buf[19..27].copy_from_slice(&self.commit_seq_hi.get().to_le_bytes());
+            buf[27..35].copy_from_slice(&self.durable_segment_epoch.to_le_bytes());
+            buf[35..37].copy_from_slice(&self.lane_count.to_le_bytes());
+            buf[37..41].copy_from_slice(
+                &u32::try_from(self.lane_record_counts.len())
+                    .unwrap_or(u32::MAX)
+                    .to_le_bytes(),
+            );
+            let mut pos = HEADER_LEN;
+            for &record_count in &self.lane_record_counts {
+                buf[pos..pos + 4].copy_from_slice(&record_count.to_le_bytes());
+                pos += 4;
+            }
+            buf[pos..pos + 4].copy_from_slice(&self.db_size_pages.to_le_bytes());
+            buf[pos + 4..pos + 8].copy_from_slice(&self.page_set_size.to_le_bytes());
+            buf[pos + 8..pos + 40].copy_from_slice(&self.wal_frame_payload_digest);
+            buf[pos + 40] = u8::from(self.fallback_active);
+            pos += TAIL_LEN;
+            return crc32c::crc32c(&buf[..pos]);
+        }
+
+        let mut header = [0_u8; HEADER_LEN];
         header[0..2].copy_from_slice(&self.format_version.to_le_bytes());
         header[2] = match self.residue {
             ParallelWalOrderedResidue::CommitCertificateThenPublish => 1,
@@ -952,7 +995,7 @@ impl ParallelWalCommitCertificate {
         for &record_count in &self.lane_record_counts {
             crc = crc32c::crc32c_append(crc, &record_count.to_le_bytes());
         }
-        let mut tail = [0_u8; 41];
+        let mut tail = [0_u8; TAIL_LEN];
         tail[0..4].copy_from_slice(&self.db_size_pages.to_le_bytes());
         tail[4..8].copy_from_slice(&self.page_set_size.to_le_bytes());
         tail[8..40].copy_from_slice(&self.wal_frame_payload_digest);
@@ -1093,9 +1136,9 @@ impl ParallelWalDurableCertificateRecord {
     /// Encode one self-delimiting sidecar record.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let certificate_bytes = self.certificate.canonical_bytes();
+        let certificate_len = self.certificate.canonical_byte_len();
         let total_len = Self::FIXED_PREFIX_SIZE
-            .saturating_add(certificate_bytes.len())
+            .saturating_add(certificate_len)
             .saturating_add(4)
             .saturating_add(Self::ENVELOPE_CRC_SIZE)
             .saturating_add(Self::LENGTH_FOOTER_SIZE);
@@ -1111,7 +1154,7 @@ impl ParallelWalDurableCertificateRecord {
         // bd-85x9y / GH#364: creation-stable db-file identity, fixed 16-byte
         // envelope field between the frame interval and the certificate payload.
         bytes.extend_from_slice(&self.db_file_id);
-        bytes.extend_from_slice(&certificate_bytes);
+        self.certificate.write_canonical_bytes_into(&mut bytes);
         bytes.extend_from_slice(&self.certificate.certificate_crc32c.to_le_bytes());
         let envelope_crc32c = crc32c::crc32c(&bytes);
         bytes.extend_from_slice(&envelope_crc32c.to_le_bytes());
@@ -1663,6 +1706,10 @@ struct ParallelWalCombinerState {
     visibility: ParallelWalVisibilitySnapshot,
     durable_segment_epoch: u64,
     last_certificate_crc32c: u32,
+    /// Exact immutable `Arc` most recently finalized by this combiner
+    /// (bd-ih8ak Lever 3). Cleared whenever an external seed or floor advances
+    /// the combiner state.
+    last_published_certificate: Option<Arc<ParallelWalCommitCertificate>>,
     metrics: ParallelWalCombinerMetricsSnapshot,
 }
 
@@ -1842,7 +1889,25 @@ impl ParallelWalDurabilityCombiner {
             // past it, an equal authorized seed must be allowed to bind the new
             // horizon's certificate identity.
             state.last_certificate_crc32c = 0;
+            state.last_published_certificate = None;
         }
+    }
+
+    /// Whether `certificate` is the exact immutable `Arc` most recently
+    /// finalized by this combiner with no intervening external seed or floor
+    /// mutation (bd-ih8ak Lever 3). When true, calling
+    /// [`Self::reconcile_authorized_seed`] is guaranteed to be a no-op.
+    #[must_use]
+    pub fn is_last_published_certificate(
+        &self,
+        certificate: &Arc<ParallelWalCommitCertificate>,
+    ) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last_published_certificate
+            .as_ref()
+            .is_some_and(|last| Arc::ptr_eq(last, certificate))
     }
 
     /// Advance this process-local combiner from an already-authorized durable
@@ -1899,6 +1964,7 @@ impl ParallelWalDurabilityCombiner {
                 .durable_segment_epoch
                 .max(certificate.durable_segment_epoch);
             state.last_certificate_crc32c = certificate.certificate_crc32c;
+            state.last_published_certificate = None;
             return Ok(());
         }
         if certificate.certificate_epoch <= state.visibility.certificate_epoch {
@@ -1937,6 +2003,7 @@ impl ParallelWalDurabilityCombiner {
         };
         state.durable_segment_epoch = certificate.durable_segment_epoch;
         state.last_certificate_crc32c = certificate.certificate_crc32c;
+        state.last_published_certificate = None;
         Ok(())
     }
 
@@ -2565,6 +2632,7 @@ fn finalize_parallel_wal_publication(
         publication_generation,
         lookup_mode,
     } = prepared;
+    let published_arc = Arc::clone(&certificate);
     let certificate = Arc::try_unwrap(certificate).unwrap_or_else(|arc| (*arc).clone());
 
     state.visibility = ParallelWalVisibilitySnapshot {
@@ -2578,6 +2646,7 @@ fn finalize_parallel_wal_publication(
     };
     state.durable_segment_epoch = certificate.durable_segment_epoch;
     state.last_certificate_crc32c = certificate.certificate_crc32c;
+    state.last_published_certificate = Some(published_arc);
     state.metrics.certificates_published = state.metrics.certificates_published.saturating_add(1);
     state.metrics.commits_published = state
         .metrics
@@ -7474,5 +7543,88 @@ mod tests {
         assert_eq!(metrics.certificates_published, 8);
         assert_eq!(metrics.commits_published, 8);
         assert!(metrics.ordered_region_ns_total >= metrics.ordered_region_ns_max);
+    }
+
+    #[test]
+    fn bd_ih8ak_certificate_crc_single_pass_parity_and_last_published_arc_identity() {
+        for lane_len in [0_usize, 1, 4, 16, 17, 24] {
+            let mut cert = ParallelWalCommitCertificate {
+                format_version: PARALLEL_WAL_COMMIT_CERTIFICATE_VERSION,
+                residue: ParallelWalOrderedResidue::CommitCertificateThenPublish,
+                certificate_epoch: 42 + u64::try_from(lane_len).unwrap_or(0),
+                commit_seq_lo: CommitSeq::new(10),
+                commit_seq_hi: CommitSeq::new(12),
+                durable_segment_epoch: 7,
+                lane_count: u16::try_from(lane_len).unwrap_or(0),
+                lane_record_counts: (0..lane_len)
+                    .map(|idx| u32::try_from(idx + 1).unwrap_or(1))
+                    .collect(),
+                db_size_pages: 128,
+                page_set_size: 5,
+                wal_frame_payload_digest: [0xA5; PARALLEL_WAL_FRAME_PAYLOAD_DIGEST_SIZE],
+                fallback_active: lane_len % 2 == 1,
+                certificate_crc32c: 0,
+            };
+            let canonical = cert.canonical_bytes();
+            assert_eq!(canonical.len(), cert.canonical_byte_len());
+            let expected_crc = crc32c::crc32c(&canonical);
+            assert_eq!(
+                cert.computed_crc32c(),
+                expected_crc,
+                "single-pass computed_crc32c must match canonical_bytes for lane_len={lane_len}"
+            );
+            cert.certificate_crc32c = expected_crc;
+            assert!(cert.checksum_is_valid());
+
+            let record = ParallelWalDurableCertificateRecord::new(
+                WalGenerationIdentity {
+                    checkpoint_seq: 3,
+                    salts: crate::WalSalts {
+                        salt1: 0x1122_3344,
+                        salt2: 0x5566_7788,
+                    },
+                },
+                1,
+                3,
+                [0x3C; 16],
+                cert,
+            )
+            .expect("valid certificate record");
+            let encoded = record.to_bytes();
+            let decoded = ParallelWalDurableCertificateRecord::from_bytes(&encoded)
+                .expect("encoded record must decode cleanly");
+            assert_eq!(decoded, record);
+        }
+
+        let combiner = ParallelWalDurabilityCombiner::default();
+        let request = durability_request(ParallelWalOperatingMode::Auto);
+        let pending = combiner
+            .prepare_pending_publication_blocking(
+                request,
+                Option::<fn(&ParallelWalCommitCertificate) -> ParallelWalCommitCertificate>::None,
+                None,
+            )
+            .expect("prepare pending publication");
+        assert!(
+            !combiner.is_last_published_certificate(&pending.certificate),
+            "pending certificate is not yet finalized"
+        );
+        let receipt = combiner
+            .finalize_pending_publication(&pending)
+            .expect("finalize pending publication");
+        assert!(
+            combiner.is_last_published_certificate(&pending.certificate),
+            "exact finalized Arc must be recognized as last published"
+        );
+        let cloned_arc = Arc::new(receipt.certificate);
+        assert!(
+            !combiner.is_last_published_certificate(&cloned_arc),
+            "distinct Arc clone must still go through full reconcile_authorized_seed"
+        );
+        combiner.reconcile_durable_visibility_floor(CommitSeq::new(999));
+        assert!(
+            !combiner.is_last_published_certificate(&pending.certificate),
+            "external visibility floor advancement must clear last_published_certificate"
+        );
     }
 }

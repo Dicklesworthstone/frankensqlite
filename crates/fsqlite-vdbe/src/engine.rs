@@ -704,12 +704,12 @@ async fn btree_cursor_page_layout_from_page_one<P: PageReader>(
     page_reader: &P,
     cx: &Cx,
 ) -> Result<Option<BtreeCursorPageLayout>> {
-    let page_one = match page_reader.read_page(cx, PageNumber::ONE).await {
+    let page_one = match page_reader.read_page_data(cx, PageNumber::ONE).await {
         Ok(page) => page,
         Err(error) if page_one_read_error_must_propagate(&error) => return Err(error),
         Err(_) => return Ok(None),
     };
-    let Some(header_prefix) = page_one.get(..DATABASE_HEADER_SIZE) else {
+    let Some(header_prefix) = page_one.as_bytes().get(..DATABASE_HEADER_SIZE) else {
         return Ok(None);
     };
     let Ok(header_prefix) = <[u8; DATABASE_HEADER_SIZE]>::try_from(header_prefix) else {
@@ -4428,6 +4428,18 @@ impl SharedTxnPageIo {
             None
         };
         txn
+    }
+
+    /// Release any `SharedConcurrentHandle` retained on a drained `SharedTxnPageIo`
+    /// at transaction teardown (`bd-ih8ak`) so `ConcurrentRegistry::recycle_handle`
+    /// observes `Arc::strong_count == 1` and reuses the handle and its maps across
+    /// autocommit transactions.
+    fn clear_drained_concurrent_context(&self) {
+        if matches!(&*self.txn.borrow(), TransactionKind::Drained) {
+            let mut state = self.state.borrow_mut();
+            state.concurrent = None;
+            state.last_drained_stamp = None;
+        }
     }
 
     fn concurrent_context(&self) -> Option<ConcurrentContext> {
@@ -17600,6 +17612,14 @@ impl VdbeEngine {
             .map(|io| io.drain_with_stamp(schema_cookie))
     }
 
+    /// Release any `SharedConcurrentHandle` held by a drained `txn_page_io`
+    /// before transaction teardown recycles the session handle (`bd-ih8ak`).
+    pub fn clear_drained_concurrent_context(&mut self) {
+        if let Some(io) = self.txn_page_io.as_ref() {
+            io.clear_drained_concurrent_context();
+        }
+    }
+
     /// bd-perf: Check if a txn_page_io is present (for cursor reuse decisions).
     pub fn has_txn_page_io(&self) -> bool {
         self.txn_page_io.is_some()
@@ -29312,7 +29332,7 @@ impl VdbeEngine {
                 // If the pager read itself fails, check if MemDatabase can serve
                 // this table before failing. This handles view materialization where
                 // MemDatabase allocates root pages beyond the pager's db_size.
-                let page_data = match page_io.read_page(&txn_cx, root_pgno).await {
+                let page_data = match page_io.read_page_data(&txn_cx, root_pgno).await {
                     Ok(bytes) => bytes,
                     // Cancellation and on-disk corruption/auth errors are terminal
                     // for this execution. They must never authorize a fallback to a
@@ -29383,16 +29403,17 @@ impl VdbeEngine {
                         return Ok(false);
                     }
                 };
+                let page_bytes = page_data.as_bytes();
                 let hdr_offset = header_offset_for_page(root_pgno);
-                let parsed_header = BtreePageHeader::parse(&page_data, hdr_offset).ok();
+                let parsed_header = BtreePageHeader::parse(page_bytes, hdr_offset).ok();
                 // A page is a valid B-tree if the header parses successfully.
                 // Legacy fallback: synthetic test pages with non-zero first byte
                 // but unparseable header are also accepted, but we infer
                 // is_table from the raw page-type byte rather than defaulting
                 // to true (which was incorrect for index pages).
                 let is_valid_btree =
-                    parsed_header.is_some() || (!page_data.is_empty() && page_data[0] != 0x00);
-                let is_zero_page = page_data.iter().all(|&byte| byte == 0);
+                    parsed_header.is_some() || (!page_bytes.is_empty() && page_bytes[0] != 0x00);
+                let is_zero_page = !is_valid_btree && page_bytes.iter().all(|&byte| byte == 0);
 
                 let page_layout = btree_cursor_page_layout_for_reader_or_default(
                     page_io,
@@ -29424,7 +29445,7 @@ impl VdbeEngine {
                         // Header parse failed but page has data. Use the raw
                         // page-type flag byte at the header offset to infer
                         // table vs index — do NOT blindly default to table.
-                        let type_byte = page_data.get(hdr_offset).copied().unwrap_or(0);
+                        let type_byte = page_bytes.get(hdr_offset).copied().unwrap_or(0);
                         let is_table = match type_byte {
                             0x02 | 0x0A => false, // InteriorIndex / LeafIndex
                             0x05 | 0x0D => true,  // InteriorTable / LeafTable
@@ -29756,7 +29777,7 @@ impl VdbeEngine {
                         mode,
                         backend_kind = "none",
                         decision_reason = "invalid_page_no_mem_fallback",
-                        first_byte = page_data.first().copied().unwrap_or_default(),
+                        first_byte = page_bytes.first().copied().unwrap_or_default(),
                         is_zero_page,
                         has_mem_table,
                         "open_storage_cursor: refusing on invalid transaction-backed root page"

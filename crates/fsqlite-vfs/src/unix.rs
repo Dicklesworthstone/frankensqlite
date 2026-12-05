@@ -330,6 +330,29 @@ where
     Ok(total)
 }
 
+/// Issue a single positional read retrying only `EINTR` (`bd-ih8ak`).
+pub(crate) fn read_once_at<R>(
+    mut read_at: R,
+    buf: &mut [u8],
+    offset: u64,
+    what: &'static str,
+) -> Result<usize>
+where
+    R: FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+{
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    let off = checked_io_offset(offset, 0, what)?;
+    loop {
+        match read_at(buf, off) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(FrankenError::Io(e)),
+        }
+    }
+}
+
 #[cfg(test)]
 macro_rules! lock_debug {
     ($($arg:tt)*) => {
@@ -2945,6 +2968,27 @@ impl UnixFile {
         Ok(total)
     }
 
+    /// Single-syscall positional read retrying only `EINTR`, zero-filling the tail (`bd-ih8ak`).
+    pub fn read_once_at_sync(&self, cx: &Cx, buf: &mut [u8], offset: u64) -> Result<usize> {
+        if let Some(total) = self.try_read_via_mmap(cx, buf, offset)? {
+            return Ok(total);
+        }
+        checkpoint_or_abort(cx)?;
+        checked_io_range(offset, buf.len(), "read")?;
+        let file = self
+            .file
+            .as_ref()
+            .ok_or_else(|| FrankenError::internal("unix file is closed"))?;
+        let total = read_once_at(|chunk, off| file.read_at(chunk, off), buf, offset, "read")?;
+        buf[total..].fill(0);
+        if buf.len() <= INLINE_IO_MAX_BYTES {
+            checkpoint_or_abort_if_cancel_published(cx)?;
+        } else {
+            checkpoint_or_abort(cx)?;
+        }
+        Ok(total)
+    }
+
     /// Synchronous positional write that retries interrupted and partial writes.
     pub fn write_at_sync(&self, cx: &Cx, buf: &[u8], offset: u64) -> Result<()> {
         checkpoint_or_abort(cx)?;
@@ -4899,6 +4943,13 @@ impl VfsFile for UnixFile {
         Ok(total)
     }
 
+    async fn read_once_regular(&self, cx: &Cx, buf: &mut [u8], offset: u64) -> Result<usize> {
+        if buf.len() <= INLINE_IO_MAX_BYTES {
+            return self.read_once_at_sync(cx, buf, offset);
+        }
+        <Self as VfsFile>::read(self, cx, buf, offset).await
+    }
+
     async fn write(&self, cx: &Cx, buf: &[u8], offset: u64) -> Result<()> {
         if buf.len() <= INLINE_IO_MAX_BYTES {
             return self.write_at_sync(cx, buf, offset);
@@ -6450,9 +6501,10 @@ impl VfsFile for UnixFile {
         // Acquisition never creates an attachment or a main-file/DMS claim.
         // Native reader admission already maps region zero before this call.
         let info_arc = self.shm_info.as_ref().ok_or(FrankenError::BusyRecovery)?;
-        let mut info = info_arc
+        let mut info_guard = info_arc
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let info = &mut *info_guard;
         let slot = wal_reader_lock_slot(reader_slot)?;
         let state = &info.slots[usize::try_from(slot).expect("reader slot fits usize")];
         if state.exclusive_owner.is_some() || !state.shared_holders.is_empty() {
@@ -6460,7 +6512,74 @@ impl VfsFile for UnixFile {
         }
         // Keep the owner mutex across the empty-slot test and raw acquisition.
         // The helper changes state only after its single fcntl lock succeeds.
-        self.acquire_shm_exclusive_slot(&mut info, slot).map(|_| ())
+        self.acquire_shm_exclusive_slot(info, slot).map(|_| ())
+    }
+
+    fn try_wal_reader_mark_downgrade_to_shared(
+        &mut self,
+        cx: &Cx,
+        reader_slot: u32,
+    ) -> Result<bool> {
+        checkpoint_or_abort(cx)?;
+        if !(1..WAL_NREADER).contains(&reader_slot) {
+            return Err(FrankenError::LockFailed {
+                detail: format!("invalid reader-mark update slot {reader_slot}"),
+            });
+        }
+        let info_arc = self.shm_info.as_ref().ok_or(FrankenError::BusyRecovery)?;
+        let mut info_guard = info_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let info = &mut *info_guard;
+        let slot = wal_reader_lock_slot(reader_slot)?;
+        let Some(lock_byte) = wal_lock_byte(slot) else {
+            return Err(FrankenError::LockFailed {
+                detail: format!("invalid SHM slot {slot}"),
+            });
+        };
+        let slot_idx = usize::try_from(slot).expect("reader slot fits usize");
+        let slot_state = &mut info.slots[slot_idx];
+        if slot_state.exclusive_owner != Some(self.shm_owner_id) {
+            return Err(FrankenError::LockFailed {
+                detail: format!(
+                    "owner {} does not hold exclusive slot {slot}",
+                    self.shm_owner_id
+                ),
+            });
+        }
+        let next_owner_count = slot_state
+            .shared_holders
+            .get(&self.shm_owner_id)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| FrankenError::internal("Unix SHM shared-owner count overflow"))?;
+        // Raw first, state second: atomically convert this process's own write
+        // lock to a read lock in one fcntl(F_RDLCK) syscall (matching
+        // `release_shm_exclusive_slot` and `end_first_attach_exclusive`).
+        if !posix_lock(&*info.file, libc::F_RDLCK, lock_byte, 1)? {
+            Self::log_lock_conflict(
+                slot,
+                "downgrade-reader-mark",
+                Self::observed_mode(slot_state),
+                &info.regions,
+                &info.file,
+            );
+            return Err(FrankenError::Busy);
+        }
+        slot_state.exclusive_owner = None;
+        slot_state
+            .shared_holders
+            .insert(self.shm_owner_id, next_owner_count);
+        lock_debug!(
+            slot,
+            lock_byte,
+            requested_mode = "downgrade-reader-mark",
+            observed_mode = Self::observed_mode(slot_state),
+            read_marks = ?diagnostic_read_marks(&info.regions, &info.file),
+            "downgraded shm reader-mark exclusive to shared"
+        );
+        Ok(true)
     }
 
     fn wal_reader_slot_acquire(&mut self, cx: &Cx, mx_frame: u32) -> Result<Option<u32>> {
@@ -11533,6 +11652,117 @@ mod tests {
         peer.shm_lock(&cx, slot, 1, SQLITE_SHM_UNLOCK | SQLITE_SHM_EXCLUSIVE)
             .unwrap();
         assert_eq!(region.lock().to_vec(), before);
+        file.close(&cx).unwrap();
+        peer.close(&cx).unwrap();
+    }
+
+    #[test]
+    fn bd_ih8ak_unix_reader_mark_downgrade_and_read_once_regular() {
+        let cx = Cx::new();
+        let vfs = UnixVfs::new();
+        let (_dir, path) = make_temp_path("bd_ih8ak_downgrade_and_read_once.db");
+        let (mut file, _) = vfs.open(&cx, Some(&path), open_flags_create()).unwrap();
+        let (mut peer, _) = vfs.open(&cx, Some(&path), open_flags_create()).unwrap();
+        let _region = file.shm_map(&cx, 0, SHM_SEGMENT_SIZE, true).unwrap();
+        let _peer_region = peer.shm_map(&cx, 0, SHM_SEGMENT_SIZE, false).unwrap();
+        let slot = crate::shm::WAL_READ_LOCK_BASE + 1;
+
+        // Invalid slots and non-owner downgrade fail closed.
+        for invalid in [0, WAL_NREADER] {
+            assert!(matches!(
+                file.try_wal_reader_mark_downgrade_to_shared(&cx, invalid),
+                Err(FrankenError::LockFailed { .. })
+            ));
+        }
+        assert!(matches!(
+            file.try_wal_reader_mark_downgrade_to_shared(&cx, 1),
+            Err(FrankenError::LockFailed { .. })
+        ));
+
+        // Acquire EXCLUSIVE, verify cancelled downgrade leaves EXCLUSIVE intact.
+        file.wal_reader_mark_exclusive_acquire(&cx, 1)
+            .expect("exclusive acquire");
+        let cancelled = Cx::new();
+        cancelled.cancel();
+        assert!(matches!(
+            file.try_wal_reader_mark_downgrade_to_shared(&cancelled, 1),
+            Err(FrankenError::Abort)
+        ));
+        assert!(
+            matches!(
+                peer.shm_lock(&cx, slot, 1, SQLITE_SHM_LOCK | SQLITE_SHM_SHARED),
+                Err(FrankenError::Busy)
+            ),
+            "cancelled downgrade must leave EXCLUSIVE lock intact"
+        );
+
+        // Atomic EXCLUSIVE -> SHARED downgrade: peer can now join SHARED, cannot take EXCLUSIVE.
+        assert!(
+            file.try_wal_reader_mark_downgrade_to_shared(&cx, 1)
+                .expect("downgrade succeeds"),
+            "UnixFile must perform atomic downgrade"
+        );
+        peer.shm_lock(&cx, slot, 1, SQLITE_SHM_LOCK | SQLITE_SHM_SHARED)
+            .expect("peer joins SHARED immediately after atomic downgrade");
+        peer.shm_lock(&cx, slot, 1, SQLITE_SHM_UNLOCK | SQLITE_SHM_SHARED)
+            .unwrap();
+        assert!(
+            matches!(
+                peer.wal_reader_mark_exclusive_acquire(&cx, 1),
+                Err(FrankenError::Busy)
+            ),
+            "downgraded SHARED lock must still block peer EXCLUSIVE"
+        );
+
+        // Releasing the downgraded SHARED lock frees the slot completely.
+        file.shm_lock(&cx, slot, 1, SQLITE_SHM_UNLOCK | SQLITE_SHM_SHARED)
+            .expect("unlock downgraded SHARED");
+        peer.wal_reader_mark_exclusive_acquire(&cx, 1)
+            .expect("peer takes EXCLUSIVE after SHARED release");
+        peer.shm_lock(&cx, slot, 1, SQLITE_SHM_UNLOCK | SQLITE_SHM_EXCLUSIVE)
+            .unwrap();
+
+        // `read_once_regular` reads exact tail at EOF without a second call, detects growth,
+        // and retries EINTR.
+        file.write(&cx, b"0123456789", 0).unwrap();
+        let mut probe = [0xAA_u8; 7];
+        let n = crate::block_on_test_io(
+            &cx,
+            <UnixFile as VfsFile>::read_once_regular(&file, &cx, &mut probe, 4),
+        )
+        .expect("read_once_regular at EOF");
+        assert_eq!(n, 6);
+        assert_eq!(&probe, b"456789\0");
+
+        file.write(&cx, b"X", 10).unwrap();
+        let n_grown = crate::block_on_test_io(
+            &cx,
+            <UnixFile as VfsFile>::read_once_regular(&file, &cx, &mut probe, 4),
+        )
+        .expect("read_once_regular past old EOF");
+        assert_eq!(n_grown, 7);
+        assert_eq!(&probe, b"456789X");
+
+        let mut calls = 0_usize;
+        let mut eintr_buf = [0_u8; 4];
+        let eintr_n = read_once_at(
+            |dst, _off| {
+                calls += 1;
+                if calls == 1 {
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                }
+                dst[..2].copy_from_slice(b"ok");
+                Ok(2)
+            },
+            &mut eintr_buf,
+            0,
+            "test",
+        )
+        .expect("EINTR retried once");
+        assert_eq!(calls, 2);
+        assert_eq!(eintr_n, 2);
+        assert_eq!(&eintr_buf[..2], b"ok");
+
         file.close(&cx).unwrap();
         peer.close(&cx).unwrap();
     }

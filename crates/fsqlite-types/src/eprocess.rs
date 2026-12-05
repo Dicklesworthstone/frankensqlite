@@ -154,12 +154,18 @@ impl EProcessTelemetryBridge {
 #[derive(Debug)]
 pub struct EProcessOracle {
     config: EProcessConfig,
+    /// Precomputed `1.0 / config.alpha` rejection threshold (avoids an f64
+    /// division on every `Cx::checkpoint()`).
+    rejection_threshold: f64,
     /// Priority threshold: only shed contexts with priority strictly above this value.
     priority_threshold: u8,
     /// Running e-value stored as f64 bits in an AtomicU64.
     evalue_bits: AtomicU64,
     /// Total observation count.
     observations: AtomicU64,
+    /// Monotonic generation bumped with `Release` after every mutation to
+    /// `evalue_bits`, `observations`, or `last_signal` (bd-ih8ak Lever 3).
+    state_generation: AtomicU64,
     /// Most recent telemetry signal, when supplied.
     signal_present: AtomicBool,
     fcw_abort_rate_bits: AtomicU64,
@@ -173,17 +179,29 @@ impl EProcessOracle {
     #[must_use]
     pub fn new(config: EProcessConfig, priority_threshold: u8) -> Self {
         let config = sanitize_config(config);
+        let rejection_threshold = 1.0 / config.alpha;
         Self {
             config,
+            rejection_threshold,
             priority_threshold,
             evalue_bits: AtomicU64::new(1.0_f64.to_bits()),
             observations: AtomicU64::new(0),
+            state_generation: AtomicU64::new(0),
             signal_present: AtomicBool::new(false),
             fcw_abort_rate_bits: AtomicU64::new(0.0_f64.to_bits()),
             cache_miss_ratio_bits: AtomicU64::new(0.0_f64.to_bits()),
             memory_pressure_bits: AtomicU64::new(0.0_f64.to_bits()),
             anomaly_score_bits: AtomicU64::new(0.0_f64.to_bits()),
         }
+    }
+
+    /// Monotonic state generation incremented after each observation or signal
+    /// update. Two checkpoints observing the same generation at the same
+    /// priority produce an identical [`EProcessDecision`].
+    #[inline]
+    #[must_use]
+    pub fn state_generation(&self) -> u64 {
+        self.state_generation.load(Ordering::Acquire)
     }
 
     /// Record an observation. `anomaly = true` means an anomaly was observed.
@@ -218,6 +236,7 @@ impl EProcessOracle {
                 break;
             }
         }
+        self.state_generation.fetch_add(1, Ordering::Release);
     }
 
     /// Record a full telemetry signal and update the e-process classification.
@@ -268,9 +287,10 @@ impl EProcessOracle {
     }
 
     /// Rejection threshold `1/alpha` for the current oracle configuration.
+    #[inline]
     #[must_use]
-    pub fn rejection_threshold(&self) -> f64 {
-        1.0 / self.config.alpha
+    pub const fn rejection_threshold(&self) -> f64 {
+        self.rejection_threshold
     }
 
     /// Priority threshold for shedding.
@@ -301,6 +321,7 @@ impl EProcessOracle {
         self.anomaly_score_bits
             .store(signal.anomaly_score.to_bits(), Ordering::Relaxed);
         self.signal_present.store(true, Ordering::Release);
+        self.state_generation.fetch_add(1, Ordering::Release);
     }
 
     #[must_use]

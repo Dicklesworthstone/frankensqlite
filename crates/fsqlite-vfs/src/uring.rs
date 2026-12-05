@@ -1733,6 +1733,15 @@ impl VfsFile for IoUringFile {
             .wal_reader_mark_exclusive_acquire(cx, reader_slot)
     }
 
+    fn try_wal_reader_mark_downgrade_to_shared(
+        &mut self,
+        cx: &Cx,
+        reader_slot: u32,
+    ) -> Result<bool> {
+        self.inner
+            .try_wal_reader_mark_downgrade_to_shared(cx, reader_slot)
+    }
+
     fn close(&mut self, cx: &Cx) -> Result<()> {
         self.inner.close(cx)
     }
@@ -1752,6 +1761,17 @@ impl VfsFile for IoUringFile {
         offset: u64,
     ) -> impl std::future::Future<Output = Result<usize>> + Send + 'a {
         self.read_data_path(cx, buf, offset)
+    }
+
+    async fn read_once_regular(&self, cx: &Cx, buf: &mut [u8], offset: u64) -> Result<usize> {
+        if buf.is_empty() {
+            checkpoint_or_abort(cx)?;
+            return Ok(0);
+        }
+        if buf.len() <= INLINE_IO_MAX_BYTES && FORCE_RING_READS_DEPTH.load(Ordering::Acquire) == 0 {
+            return self.inner.read_once_at_sync(cx, buf, offset);
+        }
+        self.read_data_path(cx, buf, offset).await
     }
 
     fn positional_reader(&self) -> Option<Arc<std::fs::File>> {

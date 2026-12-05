@@ -534,6 +534,104 @@ impl ShmRegion {
         Ok(())
     }
 
+    /// Copy two aligned native-endian `u32` ranges separated by a
+    /// [`Ordering::SeqCst`] fence while holding the local backing mutex once
+    /// (bd-ih8ak Lever 3).
+    ///
+    /// Matches two [`Self::atomic_copy_u32_ne`] calls with a `SeqCst` fence
+    /// between them (e.g. reading both copies of the WAL-index header) while
+    /// avoiding a second acquisition of the intra-process backing mutex.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FrankenError::OutOfRange`] before modifying either output if
+    /// either offset or length is not a multiple of four or exceeds the
+    /// visible or backing length.
+    pub fn atomic_copy_u32_pair_ne(
+        &self,
+        first_offset: usize,
+        first_output: &mut [u8],
+        second_offset: usize,
+        second_output: &mut [u8],
+        ordering: Ordering,
+    ) -> Result<()> {
+        if !first_offset.is_multiple_of(4)
+            || !first_output.len().is_multiple_of(4)
+            || !second_offset.is_multiple_of(4)
+            || !second_output.len().is_multiple_of(4)
+        {
+            return Err(FrankenError::OutOfRange {
+                what: "SHM atomic u32 pair copy".to_owned(),
+                value: format!(
+                    "unaligned first=({first_offset}, {}) second=({second_offset}, {})",
+                    first_output.len(),
+                    second_output.len()
+                ),
+            });
+        }
+        #[cfg(not(unix))]
+        let _ = ordering;
+        match &self.backing {
+            ShmRegionBacking::Heap(data) => {
+                let guard = data
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let first_range = self.checked_range(
+                    first_offset,
+                    first_output.len(),
+                    guard.len(),
+                    "SHM atomic u32 pair copy",
+                )?;
+                let second_range = self.checked_range(
+                    second_offset,
+                    second_output.len(),
+                    guard.len(),
+                    "SHM atomic u32 pair copy",
+                )?;
+                first_output.copy_from_slice(&guard[first_range]);
+                std::sync::atomic::fence(Ordering::SeqCst);
+                second_output.copy_from_slice(&guard[second_range]);
+            }
+            #[cfg(unix)]
+            ShmRegionBacking::Mmap(m) => {
+                self.checked_range(
+                    first_offset,
+                    first_output.len(),
+                    m.len,
+                    "SHM atomic u32 pair copy",
+                )?;
+                self.checked_range(
+                    second_offset,
+                    second_output.len(),
+                    m.len,
+                    "SHM atomic u32 pair copy",
+                )?;
+                let _guard = m
+                    .mutex
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for (index, bytes) in first_output.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    // SAFETY: The whole aligned range was checked before the
+                    // loop. The mapping and its local exclusion lock remain
+                    // live, and each reference is used only for one word load.
+                    let value =
+                        unsafe { atomic_u32_at(m, first_offset + index * 4) }.load(ordering);
+                    *bytes = value.to_ne_bytes();
+                }
+                std::sync::atomic::fence(Ordering::SeqCst);
+                for (index, bytes) in second_output.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    // SAFETY: The whole aligned range was checked before the
+                    // loop. The mapping and its local exclusion lock remain
+                    // live, and each reference is used only for one word load.
+                    let value =
+                        unsafe { atomic_u32_at(m, second_offset + index * 4) }.load(ordering);
+                    *bytes = value.to_ne_bytes();
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Store native-endian `u32` words from `input` while holding the local
     /// backing mutex once: the store-side mirror of [`Self::atomic_copy_u32_ne`].
     ///

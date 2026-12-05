@@ -487,15 +487,40 @@ struct CxInner {
     children: Mutex<Vec<Weak<Self>>>,
     last_checkpoint_msg: Mutex<Option<String>>,
     last_eprocess_decision: Mutex<Option<EProcessDecision>>,
+    /// Packed `(priority << 56) | oracle.state_generation()` for the last
+    /// non-shedding `EProcessDecision` recorded in `last_eprocess_decision`,
+    /// or `u64::MAX` before any checkpoint has recorded one (bd-ih8ak Lever 3).
+    last_eprocess_recorded_stamp: AtomicU64,
     eprocess_oracle: std::sync::OnceLock<Arc<EProcessOracle>>,
     #[cfg(feature = "native")]
     attached_native_cx: FastMutex<Option<NativeCx>>,
+    /// Lock-free mirror of `attached_native_cx.is_some()`, updated strictly
+    /// under `attached_native_cx.lock()` (bd-ih8ak Lever 3).
+    #[cfg(feature = "native")]
+    has_attached_native_cx: AtomicBool,
     // Set when `attached_native_cx` is borrowed (`Cx::set_shared_native_cx`):
     // checkpoints observe its cancellation, but cancelling this context or
     // its descendants never writes into it. Written while the attachment
     // lock is held.
     #[cfg(feature = "native")]
     attached_native_cx_is_shared: AtomicBool,
+    /// Set only when `attached_native_cx` is a shared runtime-root `NativeCx`
+    /// minted with `Budget::INFINITE` (`Cx::set_shared_unbounded_native_cx`),
+    /// whose budget can never tighten independently of cancellation. Written
+    /// strictly under `attached_native_cx.lock()` (bd-ih8ak Lever 3).
+    #[cfg(feature = "native")]
+    attached_native_cx_is_unbounded_shared: AtomicBool,
+    /// Lock-free fast-path slot for the first shared unbounded runtime-root
+    /// `NativeCx` attached to this `Cx` (bd-ih8ak Lever 3 v3). Consulted
+    /// without touching `attached_native_cx` until `attached_native_cx_overridden`
+    /// is set by a subsequent replacement or clear.
+    #[cfg(feature = "native")]
+    shared_unbounded_native_cx: std::sync::OnceLock<NativeCx>,
+    /// Permanently set under `attached_native_cx.lock()` once the attached
+    /// native context is cleared, replaced, or attached as non-unbounded/
+    /// non-shared so hot lock-free readers fall back to `attached_native_cx`.
+    #[cfg(feature = "native")]
+    attached_native_cx_overridden: AtomicBool,
     #[cfg(feature = "native")]
     fallback_native_cx: std::sync::OnceLock<NativeCx>,
     // bd-bjm5d: set only on the root Cx of a dedicated engine OS thread
@@ -530,11 +555,20 @@ impl CxInner {
             children: Mutex::new(Vec::new()),
             last_checkpoint_msg: Mutex::new(None),
             last_eprocess_decision: Mutex::new(None),
+            last_eprocess_recorded_stamp: AtomicU64::new(u64::MAX),
             eprocess_oracle: std::sync::OnceLock::new(),
             #[cfg(feature = "native")]
             attached_native_cx: FastMutex::new(None),
             #[cfg(feature = "native")]
+            has_attached_native_cx: AtomicBool::new(false),
+            #[cfg(feature = "native")]
             attached_native_cx_is_shared: AtomicBool::new(false),
+            #[cfg(feature = "native")]
+            attached_native_cx_is_unbounded_shared: AtomicBool::new(false),
+            #[cfg(feature = "native")]
+            shared_unbounded_native_cx: std::sync::OnceLock::new(),
+            #[cfg(feature = "native")]
+            attached_native_cx_overridden: AtomicBool::new(false),
             #[cfg(feature = "native")]
             fallback_native_cx: std::sync::OnceLock::new(),
             blocking_io_inline_safe: AtomicBool::new(false),
@@ -1272,13 +1306,40 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
     }
 
     #[cfg(feature = "native")]
-    fn with_native_cx_for_checkpoint<R>(&self, f: impl FnOnce(&NativeCx) -> R) -> Option<R> {
-        let attached = self.inner.attached_native_cx.lock();
-        if let Some(native) = attached.as_ref() {
-            return Some(f(native));
+    #[inline]
+    fn check_native_cx_cancel(
+        native: &NativeCx,
+        masked: bool,
+        unbounded_shared: bool,
+    ) -> Option<CancelReason> {
+        if unbounded_shared && !native.published_cancel_requested() {
+            return None;
         }
-        drop(attached);
-        self.inner.fallback_native_cx.get().map(f)
+        if masked {
+            if native.is_cancel_requested() {
+                Some(
+                    native
+                        .cancel_reason()
+                        .as_ref()
+                        .map_or(CancelReason::Timeout, native_reason_to_local),
+                )
+            } else {
+                None
+            }
+        } else if !native.is_cancel_requested()
+            && Self::native_budget_cannot_exhaust_without_clock(native.budget())
+        {
+            None
+        } else if native.checkpoint().is_err() {
+            Some(
+                native
+                    .cancel_reason()
+                    .as_ref()
+                    .map_or(CancelReason::Timeout, native_reason_to_local),
+            )
+        } else {
+            None
+        }
     }
 
     #[must_use]
@@ -1475,11 +1536,20 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
     /// The attached (or else fallback) native context's published cancellation.
     #[cfg(feature = "native")]
     fn native_published_cancel_requested(&self) -> bool {
-        let attached = self.inner.attached_native_cx.lock();
-        if let Some(native) = attached.as_ref() {
-            return native.published_cancel_requested();
+        if self.inner.has_attached_native_cx.load(Ordering::Acquire) {
+            if !self
+                .inner
+                .attached_native_cx_overridden
+                .load(Ordering::Acquire)
+                && let Some(native) = self.inner.shared_unbounded_native_cx.get()
+            {
+                return native.published_cancel_requested();
+            }
+            let attached = self.inner.attached_native_cx.lock();
+            if let Some(native) = attached.as_ref() {
+                return native.published_cancel_requested();
+            }
         }
-        drop(attached);
         self.inner
             .fallback_native_cx
             .get()
@@ -1499,6 +1569,17 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
     #[doc(hidden)]
     #[must_use]
     pub fn attached_native_cx_published_uncancelled(&self) -> bool {
+        if !self.inner.has_attached_native_cx.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self
+            .inner
+            .attached_native_cx_overridden
+            .load(Ordering::Acquire)
+            && let Some(native) = self.inner.shared_unbounded_native_cx.get()
+        {
+            return !native.published_cancel_requested();
+        }
         let attached = self.inner.attached_native_cx.lock();
         attached
             .as_ref()
@@ -1522,11 +1603,30 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
     #[doc(hidden)]
     #[must_use]
     pub fn attached_native_cx_allows_uncontended_lock(&self) -> bool {
+        if !self.inner.has_attached_native_cx.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self
+            .inner
+            .attached_native_cx_overridden
+            .load(Ordering::Acquire)
+            && let Some(native) = self.inner.shared_unbounded_native_cx.get()
+        {
+            return !native.published_cancel_requested();
+        }
         let attached = self.inner.attached_native_cx.lock();
+        let unbounded_shared = self
+            .inner
+            .attached_native_cx_is_unbounded_shared
+            .load(Ordering::Acquire);
         attached.as_ref().is_some_and(|native| {
-            !native.published_cancel_requested()
-                && !native.is_cancel_requested()
-                && Self::native_budget_cannot_exhaust_without_clock(native.budget())
+            if unbounded_shared {
+                !native.published_cancel_requested()
+            } else {
+                !native.published_cancel_requested()
+                    && !native.is_cancel_requested()
+                    && Self::native_budget_cannot_exhaust_without_clock(native.budget())
+            }
         })
     }
 
@@ -1652,7 +1752,7 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
     /// Attach a native asupersync context used by [`Self::checkpoint`].
     #[cfg(feature = "native")]
     pub fn set_native_cx(&self, native_cx: NativeCx) {
-        self.attach_native_cx(native_cx, false);
+        self.attach_native_cx(native_cx, false, false);
     }
 
     /// Attach a native context this `Cx` borrows rather than owns, such as a
@@ -1663,11 +1763,24 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
     /// or any descendant never cancels the shared native context.
     #[cfg(feature = "native")]
     pub fn set_shared_native_cx(&self, native_cx: NativeCx) {
-        self.attach_native_cx(native_cx, true);
+        self.attach_native_cx(native_cx, true, false);
+    }
+
+    /// Attach a shared runtime-root native I/O context minted with
+    /// [`NativeBudget::INFINITE`] whose budget cannot tighten independently of
+    /// cancellation (`RuntimeContext::io_native_cx`, bd-ih8ak Lever 3).
+    #[cfg(feature = "native")]
+    #[doc(hidden)]
+    pub fn set_shared_unbounded_native_cx(&self, native_cx: NativeCx) {
+        let budget = native_cx.budget();
+        let is_infinite = budget.deadline.is_none()
+            && budget.poll_quota == u32::MAX
+            && budget.cost_quota.is_none();
+        self.attach_native_cx(native_cx, true, is_infinite);
     }
 
     #[cfg(feature = "native")]
-    fn attach_native_cx(&self, native_cx: NativeCx, shared: bool) {
+    fn attach_native_cx(&self, native_cx: NativeCx, shared: bool, unbounded_shared: bool) {
         let retired = {
             let _dispatch = self
                 .inner
@@ -1678,7 +1791,27 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
             self.inner
                 .attached_native_cx_is_shared
                 .store(shared, Ordering::Release);
-            attached.replace(native_cx.clone())
+            self.inner
+                .attached_native_cx_is_unbounded_shared
+                .store(unbounded_shared, Ordering::Release);
+            let previous = attached.replace(native_cx.clone());
+            if unbounded_shared
+                && previous.is_none()
+                && !self
+                    .inner
+                    .attached_native_cx_overridden
+                    .load(Ordering::Relaxed)
+            {
+                let _ = self.inner.shared_unbounded_native_cx.set(native_cx.clone());
+            } else {
+                self.inner
+                    .attached_native_cx_overridden
+                    .store(true, Ordering::Release);
+            }
+            self.inner
+                .has_attached_native_cx
+                .store(true, Ordering::Release);
+            previous
         };
         // Synchronize the exact handle supplied by this call. Re-reading the
         // attachment here would let a racing replacement return with this
@@ -1699,6 +1832,11 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
     /// Attach a shared native context shim in non-native builds.
     #[cfg(not(feature = "native"))]
     pub fn set_shared_native_cx<T>(&self, _native_cx: T) {}
+
+    /// Attach a shared unbounded native context shim in non-native builds.
+    #[cfg(not(feature = "native"))]
+    #[doc(hidden)]
+    pub fn set_shared_unbounded_native_cx<T>(&self, _native_cx: T) {}
 
     /// Return the attached native asupersync context, if one exists.
     #[cfg(feature = "native")]
@@ -1741,7 +1879,17 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
             self.inner
                 .attached_native_cx_is_shared
                 .store(false, Ordering::Release);
-            attached.take()
+            self.inner
+                .attached_native_cx_is_unbounded_shared
+                .store(false, Ordering::Release);
+            let previous = attached.take();
+            self.inner
+                .attached_native_cx_overridden
+                .store(true, Ordering::Release);
+            self.inner
+                .has_attached_native_cx
+                .store(false, Ordering::Release);
+            previous
         };
         // NativeCx destruction may invoke executor-owned cleanup.
         drop(retired);
@@ -1770,11 +1918,37 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
     #[cfg(not(feature = "native"))]
     pub fn clear_native_cx(&self) {}
 
+    #[inline]
+    fn pack_eprocess_stamp(priority: u8, state_generation: u64) -> Option<u64> {
+        const MAX_GEN: u64 = (1_u64 << 56) - 2;
+        if state_generation > MAX_GEN {
+            return None;
+        }
+        Some((u64::from(priority) << 56) | state_generation)
+    }
+
     #[must_use]
     fn maybe_cancel_via_eprocess(&self) -> bool {
         let Some(oracle) = self.inner.eprocess_oracle.get() else {
             return false;
         };
+        let state_generation = oracle.state_generation();
+        let stamp = Self::pack_eprocess_stamp(self.budget.priority, state_generation);
+        // When the oracle's monotonic state generation and this context's
+        // priority match the last non-shedding decision already recorded in
+        // `last_eprocess_decision`, and debug tracing is disabled, recomputing
+        // and locking `last_eprocess_decision` would write an identical
+        // decision (bd-ih8ak Lever 3).
+        if let Some(expected_stamp) = stamp
+            && self
+                .inner
+                .last_eprocess_recorded_stamp
+                .load(Ordering::Acquire)
+                == expected_stamp
+            && !tracing::enabled!(target: "fsqlite::cx", tracing::Level::DEBUG)
+        {
+            return false;
+        }
         let decision = oracle.decision(self.budget.priority);
         self.record_eprocess_decision(decision.clone());
         tracing::debug!(
@@ -1792,6 +1966,9 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
             signal = ?decision.snapshot.last_signal
         );
         if decision.should_shed {
+            self.inner
+                .last_eprocess_recorded_stamp
+                .store(u64::MAX, Ordering::Release);
             tracing::info!(
                 target: "fsqlite::cx",
                 event = "eprocess_shedding_triggered",
@@ -1806,6 +1983,15 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
             self.cancel_with_reason(CancelReason::Abort);
             return true;
         }
+        // Only cache the stamp if the oracle did not advance concurrently
+        // while we built the decision.
+        if let Some(expected_stamp) = stamp
+            && oracle.state_generation() == state_generation
+        {
+            self.inner
+                .last_eprocess_recorded_stamp
+                .store(expected_stamp, Ordering::Release);
+        }
         false
     }
 
@@ -1814,39 +2000,38 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
     fn maybe_cancel_via_native_cx(&self, masked: bool) -> bool {
         // Inspect the attached (or fallback) native context by reference
         // without cloning its internal Arcs or reading the wall clock when it
-        // is uncancelled with an unbounded budget (bd-ih8ak Lever 2). Any
-        // cancellation, deadline, or exhausted poll/cost quota falls through
-        // to `native.checkpoint()`, and `cancel_with_reason` runs only after
-        // the attachment lock is released.
-        let cancel_reason = self
-            .with_native_cx_for_checkpoint(|native| {
-                if masked {
-                    if native.is_cancel_requested() {
-                        Some(
-                            native
-                                .cancel_reason()
-                                .as_ref()
-                                .map_or(CancelReason::Timeout, native_reason_to_local),
-                        )
-                    } else {
-                        None
-                    }
-                } else if !native.is_cancel_requested()
-                    && Self::native_budget_cannot_exhaust_without_clock(native.budget())
-                {
-                    None
-                } else if native.checkpoint().is_err() {
-                    Some(
-                        native
-                            .cancel_reason()
-                            .as_ref()
-                            .map_or(CancelReason::Timeout, native_reason_to_local),
-                    )
-                } else {
-                    None
-                }
-            })
-            .flatten();
+        // is uncancelled with an unbounded budget (bd-ih8ak Lever 2 + Lever 3).
+        // When no native context is attached, skip the attachment mutex
+        // entirely; when the attached handle is a shared unbounded runtime-root
+        // context, check only its lock-free `published_cancel_requested()` bit.
+        let cancel_reason = if !self.inner.has_attached_native_cx.load(Ordering::Acquire) {
+            self.inner
+                .fallback_native_cx
+                .get()
+                .and_then(|native| Self::check_native_cx_cancel(native, masked, false))
+        } else if !self
+            .inner
+            .attached_native_cx_overridden
+            .load(Ordering::Acquire)
+            && let Some(native) = self.inner.shared_unbounded_native_cx.get()
+        {
+            Self::check_native_cx_cancel(native, masked, true)
+        } else {
+            let attached = self.inner.attached_native_cx.lock();
+            if let Some(native) = attached.as_ref() {
+                let unbounded_shared = self
+                    .inner
+                    .attached_native_cx_is_unbounded_shared
+                    .load(Ordering::Acquire);
+                Self::check_native_cx_cancel(native, masked, unbounded_shared)
+            } else {
+                drop(attached);
+                self.inner
+                    .fallback_native_cx
+                    .get()
+                    .and_then(|native| Self::check_native_cx_cancel(native, masked, false))
+            }
+        };
         if let Some(reason) = cancel_reason {
             self.cancel_with_reason(reason);
             return true;
@@ -2126,23 +2311,51 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let attached_native = inherit_runtime_affinity
                 .then(|| {
+                    if !self
+                        .inner
+                        .attached_native_cx_overridden
+                        .load(Ordering::Acquire)
+                        && let Some(native) = self.inner.shared_unbounded_native_cx.get()
+                    {
+                        return Some((native.clone(), true, true));
+                    }
                     let attached = self.inner.attached_native_cx.lock();
                     attached.clone().map(|native| {
                         let shared = self
                             .inner
                             .attached_native_cx_is_shared
                             .load(Ordering::Acquire);
-                        (native, shared)
+                        let unbounded_shared = self
+                            .inner
+                            .attached_native_cx_is_unbounded_shared
+                            .load(Ordering::Acquire);
+                        (native, shared, unbounded_shared)
                     })
                 })
                 .flatten();
-            if let Some((native, shared)) = attached_native.as_ref() {
+            if let Some((native, shared, unbounded_shared)) = attached_native.as_ref() {
                 let mut child_attached = child.inner.attached_native_cx.lock();
                 child
                     .inner
                     .attached_native_cx_is_shared
                     .store(*shared, Ordering::Release);
+                child
+                    .inner
+                    .attached_native_cx_is_unbounded_shared
+                    .store(*unbounded_shared, Ordering::Release);
                 *child_attached = Some(native.clone());
+                if *unbounded_shared {
+                    let _ = child.inner.shared_unbounded_native_cx.set(native.clone());
+                } else {
+                    child
+                        .inner
+                        .attached_native_cx_overridden
+                        .store(true, Ordering::Release);
+                }
+                child
+                    .inner
+                    .has_attached_native_cx
+                    .store(true, Ordering::Release);
             }
 
             let local_reason = self.cancel_reason();
@@ -2164,8 +2377,8 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
             children.push(Arc::downgrade(&child.inner));
 
             attached_native
-                .filter(|(_, shared)| !shared && native_reason.is_some())
-                .map(|(native, _)| native)
+                .filter(|(_, shared, _)| !shared && native_reason.is_some())
+                .map(|(native, _, _)| native)
         };
 
         #[cfg(not(feature = "native"))]
@@ -5169,5 +5382,111 @@ fn feature_named_like_test() {
         cx_deadline.set_native_cx(native_deadline);
         assert!(!cx_deadline.attached_native_cx_allows_uncontended_lock());
         assert!(cx_deadline.checkpoint().is_err());
+    }
+
+    #[test]
+    fn bd_ih8ak_eprocess_checkpoint_stamp_invalidates_on_observation_signal_and_priority() {
+        let oracle = Arc::new(EProcessOracle::new(
+            EProcessConfig {
+                p0: 0.1,
+                lambda: 5.0,
+                alpha: 0.05,
+                max_evalue: 1e12,
+            },
+            1,
+        ));
+        let cx = Cx::<FullCaps>::with_budget(Budget::INFINITE.with_priority(3));
+        cx.set_eprocess_oracle(Arc::clone(&oracle));
+
+        // First checkpoint records decision at generation 0.
+        assert!(cx.checkpoint().is_ok());
+        let d0 = cx
+            .last_eprocess_decision()
+            .expect("first checkpoint records e-process decision");
+        assert_eq!(d0.snapshot.observations, 0);
+        assert!(!d0.should_shed);
+
+        // Repeated checkpoint at same generation hits stamp fast path and keeps
+        // identical recorded decision.
+        assert!(cx.checkpoint().is_ok());
+        assert_eq!(cx.last_eprocess_decision(), Some(d0));
+
+        // A single anomaly observation advances state_generation and updates
+        // last_eprocess_decision on the next checkpoint.
+        oracle.observe_sample(true);
+        assert!(cx.checkpoint().is_ok());
+        let d1 = cx
+            .last_eprocess_decision()
+            .expect("post-sample checkpoint refreshes decision");
+        assert_eq!(d1.snapshot.observations, 1);
+        assert!(!d1.should_shed);
+
+        // Crossing the rejection threshold must bypass the cached stamp and
+        // cancel the low-priority context immediately.
+        oracle.observe_sample(true);
+        assert!(cx.checkpoint().is_err());
+        let d2 = cx
+            .last_eprocess_decision()
+            .expect("shedding checkpoint records updated decision");
+        assert_eq!(d2.snapshot.observations, 2);
+        assert!(d2.should_shed);
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn bd_ih8ak_shared_unbounded_native_cx_propagates_and_observes_cancel() {
+        let parent = Cx::<FullCaps>::new();
+        let native = NativeCx::for_request_with_budget(NativeBudget::INFINITE);
+        parent.set_shared_unbounded_native_cx(native.clone());
+        let child = parent.create_child();
+
+        assert!(parent.attached_native_cx_allows_uncontended_lock());
+        assert!(child.attached_native_cx_allows_uncontended_lock());
+        assert!(parent.checkpoint().is_ok());
+        assert!(child.checkpoint().is_ok());
+
+        // Cancelling the shared unbounded native context is immediately
+        // observed on both parent and child, respecting masks.
+        native.set_cancel_requested(true);
+        assert!(!parent.attached_native_cx_allows_uncontended_lock());
+        assert!(!child.attached_native_cx_allows_uncontended_lock());
+        {
+            let _mask = child.masked();
+            assert!(child.checkpoint().is_ok());
+        }
+        assert!(child.checkpoint().is_err());
+        assert!(parent.checkpoint().is_err());
+
+        // Replacing with a bounded native context clears the unbounded flag.
+        let bounded_cx = Cx::<FullCaps>::new();
+        let initial_shared = NativeCx::for_request_with_budget(NativeBudget::INFINITE);
+        bounded_cx.set_shared_unbounded_native_cx(initial_shared.clone());
+        assert!(bounded_cx.attached_native_cx_allows_uncontended_lock());
+        bounded_cx.set_native_cx(NativeCx::for_request_with_budget(
+            NativeBudget::INFINITE.with_poll_quota(0),
+        ));
+        assert!(!bounded_cx.attached_native_cx_allows_uncontended_lock());
+        assert!(bounded_cx.checkpoint().is_err());
+
+        // Clearing or replacing a shared unbounded native context permanently
+        // bypasses the OnceLock fast slot so cancelling the retired handle
+        // cannot affect this Cx or a newly attached handle.
+        let cleared_cx = Cx::<FullCaps>::new();
+        let retired = NativeCx::for_request_with_budget(NativeBudget::INFINITE);
+        cleared_cx.set_shared_unbounded_native_cx(retired.clone());
+        assert!(cleared_cx.attached_native_cx_allows_uncontended_lock());
+        cleared_cx.clear_native_cx();
+        assert!(!cleared_cx.attached_native_cx_allows_uncontended_lock());
+        assert!(!cleared_cx.attached_native_cx_published_uncancelled());
+        retired.set_cancel_requested(true);
+        assert!(cleared_cx.checkpoint().is_ok());
+
+        let fresh = NativeCx::for_request_with_budget(NativeBudget::INFINITE);
+        cleared_cx.set_shared_unbounded_native_cx(fresh.clone());
+        assert!(cleared_cx.attached_native_cx_allows_uncontended_lock());
+        assert!(cleared_cx.checkpoint().is_ok());
+        fresh.set_cancel_requested(true);
+        assert!(!cleared_cx.attached_native_cx_allows_uncontended_lock());
+        assert!(cleared_cx.checkpoint().is_err());
     }
 }

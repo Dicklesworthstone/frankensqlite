@@ -46,8 +46,11 @@
 //! error records in the rewritten text is moved back to the text the caller
 //! wrote with [`ParameterizedLiteralStatement::original_offset`].
 
+use std::borrow::Cow;
+
 use fsqlite_parser::TokenKind;
 use fsqlite_types::value::SqliteValue;
+use smallvec::SmallVec;
 
 /// Most parameters one statement may be rewritten to. A wider row stays
 /// literal text.
@@ -70,24 +73,24 @@ pub(super) enum LiteralStatementKind {
 
 /// A literal statement rewritten to its parameterized form.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct ParameterizedLiteralStatement {
+pub(super) struct ParameterizedLiteralStatement<'a> {
     /// The recognized shape.
     pub(super) kind: LiteralStatementKind,
     /// The statement text with each parameterized literal replaced by `?N`.
     /// Everything else is copied verbatim.
     pub(super) sql: String,
     /// The replaced values, in `?N` order.
-    pub(super) params: Vec<SqliteValue>,
+    pub(super) params: SmallVec<[SqliteValue; 4]>,
     /// The target table, as written.
-    pub(super) table: String,
+    pub(super) table: &'a str,
     /// The column compared with the key literal in `WHERE` (not for INSERT).
     /// For [`LiteralStatementKind::AggregateSelect`] with `AND`-joined keys,
     /// the ASCII key column names are joined with `','` in text order so this
     /// struct keeps its exact size and drop glue on one-key statements
     /// (bd-dyt2n / bd-w4pr1.13.18).
-    pub(super) key_column: Option<String>,
+    pub(super) key_column: Option<Cow<'a, str>>,
     /// Where each parameter sits, in text order.
-    slots: Vec<Slot>,
+    slots: SmallVec<[Slot; 4]>,
 }
 
 /// One parameter's place: the bytes `?N` takes in the rewritten text and the
@@ -100,7 +103,7 @@ struct Slot {
     original_end: usize,
 }
 
-impl ParameterizedLiteralStatement {
+impl ParameterizedLiteralStatement<'_> {
     /// The byte offset, in the text the caller wrote, of the byte at `offset`
     /// in [`Self::sql`]. An offset inside a parameter is the start of the
     /// literal it replaced. Text outside the parameters is copied verbatim,
@@ -125,15 +128,17 @@ impl ParameterizedLiteralStatement {
 
 /// Rewrite `sql` to its parameterized form when it is one of the shapes this
 /// module recognizes; `None` for everything else.
-pub(super) fn parameterize_literal_statement(sql: &str) -> Option<ParameterizedLiteralStatement> {
+pub(super) fn parameterize_literal_statement(
+    sql: &str,
+) -> Option<ParameterizedLiteralStatement<'_>> {
     let mut scan = Scan {
         sql,
         bytes: sql.as_bytes(),
         pos: 0,
-        out: String::with_capacity(sql.len()),
+        out: String::new(),
         copied_to: 0,
-        params: Vec::new(),
-        slots: Vec::new(),
+        params: SmallVec::new(),
+        slots: SmallVec::new(),
     };
     let verb = scan.word()?;
     let (kind, table, key_column) = if verb.eq_ignore_ascii_case("insert") {
@@ -177,8 +182,8 @@ pub(super) fn parameterize_literal_statement(sql: &str) -> Option<ParameterizedL
         kind,
         sql: scan.out,
         params: scan.params,
-        table: table.to_owned(),
-        key_column: key_column.map(str::to_owned),
+        table,
+        key_column: key_column.map(Cow::Borrowed),
         slots: scan.slots,
     })
 }
@@ -190,8 +195,8 @@ struct Scan<'a> {
     /// The rewritten text so far: `sql[..copied_to]` with slots replaced.
     out: String,
     copied_to: usize,
-    params: Vec<SqliteValue>,
-    slots: Vec<Slot>,
+    params: SmallVec<[SqliteValue; 4]>,
+    slots: SmallVec<[Slot; 4]>,
 }
 
 impl<'a> Scan<'a> {
@@ -274,11 +279,15 @@ impl<'a> Scan<'a> {
         if self.params.len() >= MAX_LITERAL_PARAMETERS {
             return None;
         }
+        if self.out.capacity() == 0 {
+            self.out.reserve(self.sql.len());
+        }
         self.out.push_str(self.sql.get(self.copied_to..start)?);
         let rewritten_start = self.out.len();
         self.params.push(value);
         self.out.push('?');
-        self.out.push_str(&self.params.len().to_string());
+        let mut digits = itoa::Buffer::new();
+        self.out.push_str(digits.format(self.params.len()));
         self.slots.push(Slot {
             rewritten_start,
             rewritten_end: self.out.len(),
@@ -455,7 +464,10 @@ impl<'a> Scan<'a> {
     /// (bd-dyt2n / bd-w4pr1.13.18).
     #[cold]
     #[inline(never)]
-    fn finish_aggregate_select(mut self, first: &'a str) -> Option<ParameterizedLiteralStatement> {
+    fn finish_aggregate_select(
+        mut self,
+        first: &'a str,
+    ) -> Option<ParameterizedLiteralStatement<'a>> {
         self.aggregate_args(first)?;
         while self.peek()? == b',' {
             self.pos += 1;
@@ -470,7 +482,7 @@ impl<'a> Scan<'a> {
         self.keyword("from")?;
         let table = self.identifier()?;
         let first_key = self.key_filter()?;
-        let mut keys = first_key.to_owned();
+        let mut keys: Cow<'a, str> = Cow::Borrowed(first_key);
         // Further terms are `AND k = int`; any other word after a term
         // (OR, ORDER, LIMIT, GROUP, ...) refuses the statement.
         while self
@@ -479,8 +491,9 @@ impl<'a> Scan<'a> {
         {
             self.keyword("and")?;
             let next_key = self.key_term()?;
-            keys.push(',');
-            keys.push_str(next_key);
+            let owned = keys.to_mut();
+            owned.push(',');
+            owned.push_str(next_key);
         }
         // Inline the finish tail so `Scan::finish` keeps a single hot call site.
         if self.peek() == Some(b';') {
@@ -494,7 +507,7 @@ impl<'a> Scan<'a> {
             kind: LiteralStatementKind::AggregateSelect,
             sql: self.out,
             params: self.params,
-            table: table.to_owned(),
+            table,
             key_column: Some(keys),
             slots: self.slots,
         })
@@ -910,7 +923,8 @@ mod tests {
     use super::*;
 
     fn rewritten(sql: &str) -> Option<(String, Vec<SqliteValue>)> {
-        parameterize_literal_statement(sql).map(|statement| (statement.sql, statement.params))
+        parameterize_literal_statement(sql)
+            .map(|statement| (statement.sql, statement.params.into_vec()))
     }
 
     #[test]
@@ -927,8 +941,8 @@ mod tests {
             "INSERT INTO t(a, b, c, d) VALUES (?1, ?2, ?3, NULL);"
         );
         assert_eq!(
-            statement.params,
-            vec![
+            statement.params.as_slice(),
+            &[
                 SqliteValue::Integer(7),
                 SqliteValue::Float(-2.5),
                 SqliteValue::from("it's"),
@@ -974,8 +988,8 @@ mod tests {
             "SELECT count(*), sum(val) FROM s WHERE g = ?1 AND h = ?2;"
         );
         assert_eq!(
-            select.params,
-            vec![SqliteValue::Integer(919), SqliteValue::Integer(-31)]
+            select.params.as_slice(),
+            &[SqliteValue::Integer(919), SqliteValue::Integer(-31)]
         );
         assert_eq!(select.key_column.as_deref(), Some("g,h"));
 
@@ -1022,7 +1036,7 @@ mod tests {
         assert_eq!(select.kind, LiteralStatementKind::Select);
         assert_eq!(select.table, "t");
         assert_eq!(select.sql, "SELECT a, b FROM t WHERE id = ?1");
-        assert_eq!(select.params, vec![SqliteValue::Integer(42)]);
+        assert_eq!(select.params.as_slice(), &[SqliteValue::Integer(42)]);
         assert_eq!(select.key_column.as_deref(), Some("id"));
 
         let star = rewritten("SELECT * FROM t WHERE id = -1;").expect("recognized");
@@ -1046,8 +1060,8 @@ mod tests {
             "UPDATE t SET a = a + ?1, b = ?2, c = d, e = NULL, f = g - ?3 WHERE id = ?4"
         );
         assert_eq!(
-            update.params,
-            vec![
+            update.params.as_slice(),
+            &[
                 SqliteValue::Integer(1),
                 SqliteValue::from("x"),
                 SqliteValue::Float(0.5),
@@ -1250,22 +1264,22 @@ mod tests {
     /// The scan's answer for `sql` is the lexer-built matcher's, and every
     /// offset in the rewritten text maps back to the byte it was copied from
     /// (or, inside a parameter, to the start of the literal it replaced).
-    fn assert_agrees_with_the_lexer(sql: &str, scanned: &ParameterizedLiteralStatement) {
+    fn assert_agrees_with_the_lexer(sql: &str, scanned: &ParameterizedLiteralStatement<'_>) {
         let reference = lexer_reference::parameterize(sql)
             .unwrap_or_else(|| panic!("the lexer refuses what the scan accepts: {sql}"));
         assert_eq!(
             (
-                &scanned.sql,
-                &scanned.params,
-                &scanned.table,
-                &scanned.key_column,
+                scanned.sql.as_str(),
+                scanned.params.as_slice(),
+                scanned.table,
+                scanned.key_column.as_deref(),
                 scanned.kind == LiteralStatementKind::AggregateSelect
             ),
             (
-                &reference.sql,
-                &reference.params,
-                &reference.table,
-                &reference.key_column,
+                reference.sql.as_str(),
+                reference.params.as_slice(),
+                reference.table.as_str(),
+                reference.key_column.as_deref(),
                 reference.is_aggregate
             ),
             "the scan and the lexer disagree on: {sql}"
@@ -1407,5 +1421,20 @@ mod tests {
             accepted > 1_000 && compared > 2 * accepted,
             "the comparison covers accepted and refused statements alike: {accepted} of {compared}"
         );
+    }
+
+    #[test]
+    fn bd_ih8ak_literal_params_multi_digit_slots_and_smallvec_spill_match_lexer() {
+        let sql = "INSERT INTO wide_tbl VALUES (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 'twelve', -13.5, NULL, 14);";
+        let scanned = parameterize_literal_statement(sql).expect("recognized");
+        assert_agrees_with_the_lexer(sql, &scanned);
+        assert_eq!(
+            scanned.sql,
+            "INSERT INTO wide_tbl VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, ?14);"
+        );
+        assert_eq!(scanned.params.len(), 14);
+        assert!(scanned.params.spilled());
+        assert_eq!(scanned.table, "wide_tbl");
+        assert_eq!(scanned.key_column, None);
     }
 }

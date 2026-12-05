@@ -3959,7 +3959,7 @@ impl RuntimeContext {
         // with it every sibling, and an ATTACHed child's close (DETACH) killed
         // its parent connection.
         if let Some(io_cx) = self.io_native_cx() {
-            cx.set_shared_native_cx(io_cx);
+            cx.set_shared_unbounded_native_cx(io_cx);
         }
     }
 
@@ -12436,6 +12436,9 @@ fn scoped_catalog_position(
     name: &str,
     scope: PragmaSchemaScope,
 ) -> Option<usize> {
+    if index.is_empty() {
+        return None;
+    }
     let indices = if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
         index.get(&name.to_ascii_lowercase())
     } else {
@@ -15499,6 +15502,25 @@ struct ValidatedStatementGuard {
     fk_enforcement: bool,
 }
 
+/// Cached DML statement-journal and statement-savepoint metadata for a
+/// validated top-level statement (bd-ih8ak).
+///
+/// Every input these flags depend on is covered by [`ValidatedStatementGuard`]
+/// (`catalog_version`, `function_registry_generation`, `fk_enforcement`) plus
+/// [`Connection::validated_statement_eligible`]. Runtime pragmas
+/// (`ignore_check_constraints`, `foreign_keys`, `recursive_triggers`) are still
+/// checked live via [`Connection::stmt_journal_abort_profile_may_abort_now`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ValidatedStatementDmlMeta {
+    stmt_journal_abort_profile: StmtJournalAbortProfile,
+    skip_statement_savepoint_in_explicit_txn: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ValidatedStatementHit {
+    dml_meta: Option<ValidatedStatementDmlMeta>,
+}
+
 /// bd-5310l / bd-5h410: a top-level statement whose pre-dispatch rewrites all
 /// returned it unchanged and whose relation and semantic validation passed
 /// under `guard`. The entry holds the parse cache's `Arc`, so the address it
@@ -15506,6 +15528,7 @@ struct ValidatedStatementGuard {
 struct ValidatedStatementEntry {
     statement: Arc<Statement>,
     guard: ValidatedStatementGuard,
+    dml_meta: Option<ValidatedStatementDmlMeta>,
 }
 
 /// Puts back the previous top-level statement (normally none) when a text
@@ -16964,7 +16987,7 @@ pub struct Connection {
     /// Invariant: at any observable point, `schema_by_name.get(&k.to_ascii_lowercase()) == Some(i)`
     /// implies `schema[i].name.eq_ignore_ascii_case(&k)`. Rebuilt atomically with `schema`
     /// on every mutation (CREATE/DROP/ALTER/reload/restore).
-    schema_by_name: RefCell<HashMap<String, usize>>,
+    schema_by_name: RefCell<HbHashMap<String, usize, foldhash::fast::RandomState>>,
     /// bd-wjrs0: lowercased names of connection-local `TEMP` tables currently
     /// registered in `schema`. A `TEMP` table shadows a same-named `main` table
     /// for unqualified references, so the entry in `schema` is the `TEMP` one;
@@ -17250,6 +17273,10 @@ pub struct Connection {
     /// `SELECT sql FROM sqlite_master` retains source spelling after required
     /// CREATE-prefix normalization, without gratuitous identifier quoting.
     original_ddl_sql: TxnRestorableCell<HashMap<String, String>>,
+    /// Cached `(original_ddl_sql.version(), any_virtual_table_ddl)` summary so
+    /// [`Self::table_name_is_virtual`] avoids hashing into `original_ddl_sql`
+    /// when no persisted `CREATE VIRTUAL TABLE` DDL exists (bd-ih8ak).
+    original_ddl_vtab_cache: Cell<(u64, bool)>,
     /// Verbatim source text of the single top-level `CREATE` statement currently
     /// being executed through [`Connection::execute`], captured so DDL persists
     /// into `sqlite_master` with original body spelling after CREATE-prefix
@@ -19627,7 +19654,9 @@ impl Connection {
             prepared_direct_insert_append_hint: RefCell::new(None),
             prepared_direct_insert_gap_hint: Cell::new(None),
             schema: TxnRestorableCell::new(Vec::new()),
-            schema_by_name: RefCell::new(HashMap::new()),
+            schema_by_name: RefCell::new(HbHashMap::with_hasher(
+                foldhash::fast::RandomState::default(),
+            )),
             temp_table_names: TxnRestorableCell::new(HashSet::new()),
             temp_table_sql: TxnRestorableCell::new(HashMap::new()),
             temp_db_initialized: Cell::new(false),
@@ -19697,6 +19726,7 @@ impl Connection {
             rowid_alias_columns: TxnRestorableCell::new(HashMap::new()),
             without_rowid_pk_desc: RefCell::new(HashMap::new()),
             original_ddl_sql: TxnRestorableCell::new(HashMap::new()),
+            original_ddl_vtab_cache: Cell::new((u64::MAX, false)),
             pending_ddl_source: RefCell::new(None),
             pending_alter_source: RefCell::new(None),
             pending_alter_owner_schema: RefCell::new(None),
@@ -20377,7 +20407,9 @@ impl Connection {
             prepared_direct_insert_append_hint: RefCell::new(None),
             prepared_direct_insert_gap_hint: Cell::new(None),
             schema: TxnRestorableCell::new(Vec::new()),
-            schema_by_name: RefCell::new(HashMap::new()),
+            schema_by_name: RefCell::new(HbHashMap::with_hasher(
+                foldhash::fast::RandomState::default(),
+            )),
             temp_table_names: TxnRestorableCell::new(HashSet::new()),
             temp_table_sql: TxnRestorableCell::new(HashMap::new()),
             temp_db_initialized: Cell::new(false),
@@ -20447,6 +20479,7 @@ impl Connection {
             rowid_alias_columns: TxnRestorableCell::new(HashMap::new()),
             without_rowid_pk_desc: RefCell::new(HashMap::new()),
             original_ddl_sql: TxnRestorableCell::new(HashMap::new()),
+            original_ddl_vtab_cache: Cell::new((u64::MAX, false)),
             pending_ddl_source: RefCell::new(None),
             pending_alter_source: RefCell::new(None),
             pending_alter_owner_schema: RefCell::new(None),
@@ -26539,12 +26572,31 @@ impl Connection {
         }
     }
 
+    #[inline]
+    fn has_any_virtual_table_ddl(&self) -> bool {
+        let version = self.original_ddl_sql.version();
+        let (cached_version, has_vtab) = self.original_ddl_vtab_cache.get();
+        if cached_version == version {
+            return has_vtab;
+        }
+        let computed = self
+            .original_ddl_sql
+            .borrow()
+            .values()
+            .any(|sql| is_virtual_table_sql(sql));
+        self.original_ddl_vtab_cache.set((version, computed));
+        computed
+    }
+
     /// Whether `table_name` refers to a virtual table — either a live instance
     /// or a persisted `CREATE VIRTUAL TABLE` recorded in the original DDL. Used
     /// to forbid column DDL on vtabs (GH #215).
     fn table_name_is_virtual(&self, table_name: &str) -> bool {
         if self.has_live_vtab_instance(table_name) {
             return true;
+        }
+        if !self.has_any_virtual_table_ddl() {
+            return false;
         }
         let ddl = self.original_ddl_sql.borrow();
         let sql = if table_name.bytes().any(|byte| byte.is_ascii_uppercase()) {
@@ -30087,10 +30139,7 @@ impl Connection {
         }
 
         let stmt_or = override_conflict.or(insert.or_conflict);
-        let Some(table) = self
-            .local_dml_target_table(table_name, schema_name)
-            .map(|t| t.clone())
-        else {
+        let Some(table) = self.local_dml_target_table(table_name, schema_name) else {
             // View (INSTEAD OF INSERT trigger) or attached/unknown table.
             if self
                 .views
@@ -30372,10 +30421,7 @@ impl Connection {
                 fsqlite_ast::AssignmentTarget::ColumnList(cs) => cs.clone(),
             })
             .collect();
-        let Some(table) = self
-            .local_dml_target_table(table_name, schema_name)
-            .map(|t| t.clone())
-        else {
+        let Some(table) = self.local_dml_target_table(table_name, schema_name) else {
             if self
                 .views
                 .borrow()
@@ -30598,10 +30644,7 @@ impl Connection {
             return StmtJournalAbortProfile::ALWAYS;
         }
 
-        let Some(table) = self
-            .local_dml_target_table(table_name, schema_name)
-            .map(|t| t.clone())
-        else {
+        let Some(table) = self.local_dml_target_table(table_name, schema_name) else {
             if self
                 .views
                 .borrow()
@@ -32150,6 +32193,12 @@ impl Connection {
 
     fn clear_cached_concurrent_handle(&self) {
         self.cached_concurrent_handle.borrow_mut().take();
+        // Release any `SharedConcurrentHandle` retained on a drained VDBE
+        // `txn_page_io` (`bd-ih8ak`) so `ConcurrentRegistry::recycle_handle`
+        // sees `Arc::strong_count == 1` and reuses the handle and its maps.
+        if let Some(engine) = self.cached_vdbe_engine.borrow_mut().as_deref_mut() {
+            engine.clear_drained_concurrent_context();
+        }
     }
 
     /// Threads a scan of the statement about to run may use (bd-w4pr1.13.11):
@@ -36781,9 +36830,9 @@ impl Connection {
     /// collations match the columns' collations.
     fn literal_statement_may_run_parameterized(
         &self,
-        statement: &literal_params::ParameterizedLiteralStatement,
+        statement: &literal_params::ParameterizedLiteralStatement<'_>,
     ) -> bool {
-        let table = statement.table.as_str();
+        let table = statement.table;
         if table
             .as_bytes()
             .get(..7)
@@ -46348,17 +46397,17 @@ impl Connection {
         &self,
         statement: &Statement,
         guard: ValidatedStatementGuard,
-    ) -> bool {
+    ) -> Option<ValidatedStatementHit> {
         let key = std::ptr::from_ref(statement).addr();
         let mut cache = self.validated_statements.borrow_mut();
-        let Some(entry) = cache.get(&key) else {
-            return false;
-        };
+        let entry = cache.get(&key)?;
         if std::ptr::eq(Arc::as_ptr(&entry.statement), statement) && entry.guard == guard {
-            return true;
+            return Some(ValidatedStatementHit {
+                dml_meta: entry.dml_meta,
+            });
         }
         cache.pop(&key);
-        false
+        None
     }
 
     fn forget_validated_statement(&self, statement: &Statement) {
@@ -46367,21 +46416,140 @@ impl Connection {
             .pop(&std::ptr::from_ref(statement).addr());
     }
 
-    fn insert_validated_statement(&self, statement: &Statement, guard: ValidatedStatementGuard) {
-        let Some(source) = self.top_level_statement.borrow().as_ref().map(Arc::clone) else {
-            return;
-        };
-        if !std::ptr::eq(Arc::as_ptr(&source), statement) {
-            return;
+    fn expr_is_pure_single_row_insert_value(expr: &Expr) -> bool {
+        match expr {
+            Expr::Literal(_, _) | Expr::Placeholder(_, _) => true,
+            Expr::UnaryOp {
+                op: fsqlite_ast::UnaryOp::Plus | fsqlite_ast::UnaryOp::Negate,
+                expr: inner,
+                ..
+            } => matches!(inner.as_ref(), Expr::Literal(_, _) | Expr::Placeholder(_, _)),
+            _ => false,
         }
+    }
+
+    /// Whether a top-level single-row `INSERT ... VALUES (...)` inside an
+    /// explicit transaction can skip the internal statement savepoint without
+    /// changing error-atomicity semantics (bd-ih8ak; matches SQLite's
+    /// `isMultiWrite == 0` and the prepared single-row lane `bd-pktso` /
+    /// `bd-01qa9`).
+    ///
+    /// Every check here ensures only a single rowid table leaf entry can be
+    /// mutated by `OP_Insert` after all type/constraint/PK checks pass, with no
+    /// triggers, secondary indexes, active foreign keys, `OR REPLACE` victim
+    /// deletion, `AUTOINCREMENT`/`sqlite_sequence` updates, generated columns,
+    /// omitted `DEFAULT` expressions, or side-effecting value expressions.
+    fn single_row_insert_can_skip_statement_savepoint_in_explicit_txn(
+        &self,
+        insert: &fsqlite_ast::InsertStatement,
+    ) -> bool {
+        if matches!(
+            insert.or_conflict,
+            Some(fsqlite_ast::ConflictAction::Rollback | fsqlite_ast::ConflictAction::Replace)
+        ) || insert.with.is_some()
+            || !insert.upsert.is_empty()
+            || !insert.returning.is_empty()
+            || insert.table.schema.is_some()
+        {
+            return false;
+        }
+        let fsqlite_ast::InsertSource::Values(rows) = &insert.source else {
+            return false;
+        };
+        if rows.len() != 1
+            || !rows[0]
+                .iter()
+                .all(Self::expr_is_pure_single_row_insert_value)
+        {
+            return false;
+        }
+        let table_name = insert.table.name.as_str();
+        if is_sqlite_schema_name(table_name)
+            || self.insert_targets_temp_table(&insert.table)
+            || self.table_name_is_virtual(table_name)
+            || !self.prepared_insert_supports_direct_dispatch(insert)
+            || self.prepared_insert_post_write_action(table_name)
+                != PreparedInsertPostWriteAction::None
+        {
+            return false;
+        }
+        let Some(table) = self.local_dml_target_table(table_name, None) else {
+            return false;
+        };
+        if table.without_rowid
+            || !table.indexes.is_empty()
+            || (!table.foreign_keys.is_empty() && self.fk_enforcement_enabled())
+            || table.columns.iter().any(|c| c.generated_expr.is_some())
+        {
+            return false;
+        }
+        if insert.columns.is_empty() {
+            rows[0].len() == table.columns.len()
+        } else {
+            table.columns.iter().all(|col| {
+                col.default_value.is_none()
+                    || insert
+                        .columns
+                        .iter()
+                        .any(|listed| listed.eq_ignore_ascii_case(&col.name))
+            })
+        }
+    }
+
+    fn compute_validated_statement_dml_meta(
+        &self,
+        statement: &Statement,
+    ) -> Option<ValidatedStatementDmlMeta> {
+        match statement {
+            Statement::Insert(insert) => Some(ValidatedStatementDmlMeta {
+                stmt_journal_abort_profile: self.insert_stmt_journal_abort_profile(
+                    insert,
+                    None,
+                    &mut HashSet::new(),
+                ),
+                skip_statement_savepoint_in_explicit_txn: self
+                    .single_row_insert_can_skip_statement_savepoint_in_explicit_txn(insert),
+            }),
+            Statement::Update(update) => Some(ValidatedStatementDmlMeta {
+                stmt_journal_abort_profile: self.update_stmt_journal_abort_profile(
+                    update,
+                    None,
+                    &mut HashSet::new(),
+                ),
+                skip_statement_savepoint_in_explicit_txn: false,
+            }),
+            Statement::Delete(delete) => Some(ValidatedStatementDmlMeta {
+                stmt_journal_abort_profile: self.delete_stmt_journal_abort_profile(
+                    delete,
+                    None,
+                    &mut HashSet::new(),
+                ),
+                skip_statement_savepoint_in_explicit_txn: false,
+            }),
+            _ => None,
+        }
+    }
+
+    fn insert_validated_statement(
+        &self,
+        statement: &Statement,
+        guard: ValidatedStatementGuard,
+    ) -> Option<ValidatedStatementDmlMeta> {
+        let source = self.top_level_statement.borrow().as_ref().map(Arc::clone)?;
+        if !std::ptr::eq(Arc::as_ptr(&source), statement) {
+            return None;
+        }
+        let dml_meta = self.compute_validated_statement_dml_meta(statement);
         let key = std::ptr::from_ref(statement).addr();
         self.validated_statements.borrow_mut().put(
             key,
             ValidatedStatementEntry {
                 statement: source,
                 guard,
+                dml_meta,
             },
         );
+        dml_meta
     }
 
     /// Hits and misses of the validated-statement cache on this connection
@@ -48359,8 +48527,10 @@ impl Connection {
             .validated_statement_eligible(source)
             .then(|| self.validated_statement_guard());
         let vtab_callbacks_at_entry = self.live_vtab_callbacks.get();
-        let cached =
-            guard_at_entry.filter(|guard| self.lookup_validated_statement(source, *guard));
+        let cached = guard_at_entry.and_then(|guard| {
+            self.lookup_validated_statement(source, guard)
+                .map(|hit| (guard, hit.dml_meta))
+        });
         let rewritten_statement;
         let dml_canonical_statement;
         let statement: &Statement = if cached.is_some() {
@@ -48414,16 +48584,18 @@ impl Connection {
         // would have left it (they ran under the cached guard) and goes on to
         // bind and validate against the refreshed state, as uncached.
         if guard_at_entry.is_some() {
-            let hit = cached.is_some_and(|guard| self.validated_statement_guard() == guard);
-            let counter = if hit {
+            let hit = cached
+                .filter(|(guard, _)| self.validated_statement_guard() == *guard);
+            let counter = if hit.is_some() {
                 &self.validated_statement_hits
             } else {
                 &self.validated_statement_misses
             };
             counter.set(counter.get().wrapping_add(1));
-            if hit {
+            if let Some((guard, dml_meta)) = hit {
+                let cached_dml_meta = dml_meta.map(|meta| (guard, meta));
                 return lean_future(|| {
-                    self.execute_statement_impl_body(source, params, None, true)
+                    self.execute_statement_impl_body(source, params, None, true, cached_dml_meta)
                 })
                 .await;
             }
@@ -48481,19 +48653,23 @@ impl Connection {
                 // validation ran, and validation entered no virtual-table
                 // callback (a hit would skip it; the engine's own modules count
                 // too).
-                if let Some(guard) = guard_at_entry
+                let cached_dml_meta = if let Some(guard) = guard_at_entry
                     && std::ptr::eq(statement_snapshot.as_ref(), source)
                     && self.live_vtab_callbacks.get() == vtab_callbacks_at_entry
                     && self.validated_statement_guard() == guard
                 {
-                    self.insert_validated_statement(source, guard);
-                }
+                    self.insert_validated_statement(source, guard)
+                        .map(|meta| (guard, meta))
+                } else {
+                    None
+                };
                 return lean_future(|| {
                     self.execute_statement_impl_body(
                         statement_snapshot.as_ref(),
                         params,
                         None,
                         true,
+                        cached_dml_meta,
                     )
                 })
                 .await;
@@ -48910,6 +49086,7 @@ impl Connection {
             params,
             precompiled,
             select_structure_validated,
+            None,
         ))
     }
 
@@ -48925,6 +49102,7 @@ impl Connection {
         params: Option<&[SqliteValue]>,
         precompiled: Option<&VdbeProgram>,
         select_structure_validated: bool,
+        cached_dml_meta: Option<(ValidatedStatementGuard, ValidatedStatementDmlMeta)>,
     ) -> Result<Vec<Row>> {
         #[cfg(test)]
         record_trigger_stack_probe(trigger_probe_site::DISPATCH_IMPL);
@@ -49101,6 +49279,15 @@ impl Connection {
                 }
             }
         }
+        let valid_cached_dml_meta = cached_dml_meta.and_then(|(guard, meta)| {
+            (matches!(statement, RewrittenStatement::Borrowed(_))
+                && self.validated_statement_guard() == guard)
+                .then_some(meta)
+        });
+        let is_dml_statement = matches!(
+            statement.as_ref(),
+            Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_)
+        );
         let use_statement_savepoint = self.should_use_statement_savepoint(was_auto)
             && matches!(
                 statement.as_ref(),
@@ -49115,16 +49302,29 @@ impl Connection {
                         ..
                     })
                     | Statement::Reindex(_)
-            );
-        let is_dml_statement = matches!(
-            statement.as_ref(),
-            Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_)
-        );
+            )
+            && !match statement.as_ref() {
+                Statement::Insert(insert)
+                    if !self.retained_autocommit_batch_active()
+                        && self.internal_statement_savepoint_depth.get() == 0 =>
+                {
+                    valid_cached_dml_meta.map_or_else(
+                        || self.single_row_insert_can_skip_statement_savepoint_in_explicit_txn(insert),
+                        |meta| meta.skip_statement_savepoint_in_explicit_txn,
+                    )
+                }
+                _ => false,
+            };
         let elides_stmt_journal = is_dml_statement
             && !was_auto
             && !self.retained_autocommit_batch_active()
             && self.internal_statement_savepoint_depth.get() == 0
-            && !self.statement_may_abort_now(statement.as_ref());
+            && !match valid_cached_dml_meta {
+                Some(meta) => {
+                    self.stmt_journal_abort_profile_may_abort_now(meta.stmt_journal_abort_profile)
+                }
+                None => self.statement_may_abort_now(statement.as_ref()),
+            };
         let _elide_stmt_journal_guard = (self.internal_statement_savepoint_depth.get() == 0)
             .then(|| {
                 BoolCellRestoreGuard::new(&self.statement_elides_stmt_journal, elides_stmt_journal)
@@ -81156,11 +81356,45 @@ impl Connection {
     }
 
     fn is_autoincrement_target(&self, table_name: &str, schema: Option<&str>) -> bool {
-        let key = table_name.to_ascii_lowercase();
-        if schema.map_or_else(|| self.temp_table_names.borrow().contains(&key), |s| s.eq_ignore_ascii_case("temp")) {
-            self.temp_sqlite_sequence.borrow().contains_key(&key)
+        let temp_autoinc = self.temp_sqlite_sequence.borrow();
+        let main_autoinc = self.autoincrement_tables.borrow();
+        // Fast path (`bd-ih8ak`): when neither AUTOINCREMENT map contains any
+        // table, skip allocating `table_name.to_ascii_lowercase()` and probing
+        // `temp_table_names`.
+        if temp_autoinc.is_empty() && main_autoinc.is_empty() {
+            return false;
+        }
+        let is_temp = match schema {
+            Some(s) => s.eq_ignore_ascii_case("temp"),
+            None => {
+                let temp_names = self.temp_table_names.borrow();
+                if temp_names.is_empty() {
+                    false
+                } else if table_name.bytes().all(|b| !b.is_ascii_uppercase()) {
+                    temp_names.contains(table_name)
+                } else {
+                    temp_names.contains(&table_name.to_ascii_lowercase())
+                }
+            }
+        };
+        if is_temp {
+            if temp_autoinc.is_empty() {
+                return false;
+            }
+            if table_name.bytes().all(|b| !b.is_ascii_uppercase()) {
+                temp_autoinc.contains_key(table_name)
+            } else {
+                temp_autoinc.contains_key(&table_name.to_ascii_lowercase())
+            }
         } else {
-            self.autoincrement_tables.borrow().contains(&key)
+            if main_autoinc.is_empty() {
+                return false;
+            }
+            if table_name.bytes().all(|b| !b.is_ascii_uppercase()) {
+                main_autoinc.contains(table_name)
+            } else {
+                main_autoinc.contains(&table_name.to_ascii_lowercase())
+            }
         }
     }
 
@@ -96637,7 +96871,7 @@ impl Connection {
         // `triggers_by_name` never lag their backing Vecs. The previous
         // "clone all three Vecs, then `rebuild_schema_indices()`" sequence left
         // a window where a reentrant schema lookup could observe stale indices.
-        let new_schema_by_name: HashMap<String, usize> = state
+        let new_schema_by_name: HbHashMap<String, usize, foldhash::fast::RandomState> = state
             .schema
             .iter()
             .enumerate()
@@ -135277,12 +135511,13 @@ impl Connection {
             // reentrant schema lookup running during that window. This is the same
             // work the rebuild did (matching its `to_ascii_lowercase` keying and
             // first-binding-wins order), committed atomically alongside the data.
-            let new_schema_by_name: HashMap<String, usize> = new_schema
-                .iter()
-                .enumerate()
-                .rev()
-                .map(|(i, table)| (table.name.to_ascii_lowercase(), i))
-                .collect();
+            let new_schema_by_name: HbHashMap<String, usize, foldhash::fast::RandomState> =
+                new_schema
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .map(|(i, table)| (table.name.to_ascii_lowercase(), i))
+                    .collect();
             let new_views_by_name = build_scoped_view_index(&new_views);
             let new_triggers_by_name = build_scoped_trigger_index(&new_triggers);
 
@@ -360421,6 +360656,227 @@ mod ledger_sweep_tests {
                     "unexpected moved rows ({moved}) on `{sql}`"
                 );
             }
+        });
+    }
+
+    #[test]
+    fn bd_ih8ak_original_ddl_vtab_cache_tracks_create_drop_and_rollback() {
+        asupersync::test_utils::run_test(|| async {
+            let conn = Connection::open(":memory:").await.expect("open");
+            conn.execute("CREATE TABLE plain_t(id INTEGER PRIMARY KEY, v TEXT)")
+                .await
+                .expect("create plain table");
+            assert!(!conn.has_any_virtual_table_ddl());
+            assert!(!conn.table_name_is_virtual("plain_t"));
+            assert!(!conn.table_name_is_virtual("MISSING_VTAB"));
+            let cached_ver_before = conn.original_ddl_vtab_cache.get();
+            assert_eq!(cached_ver_before, (conn.original_ddl_sql.version(), false));
+
+            // Transaction-scoped DDL mutation and rollback must invalidate the versioned cache.
+            conn.original_ddl_sql.arm();
+            conn.original_ddl_sql.borrow_mut().insert(
+                "ghost_vtab".to_owned(),
+                "CREATE VIRTUAL TABLE ghost_vtab USING fts5(body)".to_owned(),
+            );
+            assert!(conn.has_any_virtual_table_ddl());
+            assert!(conn.table_name_is_virtual("ghost_vtab"));
+            assert!(conn.table_name_is_virtual("GHOST_VTAB"));
+            assert!(!conn.table_name_is_virtual("plain_t"));
+
+            assert!(conn.original_ddl_sql.restore_before_txn());
+            assert!(!conn.has_any_virtual_table_ddl());
+            assert!(!conn.table_name_is_virtual("ghost_vtab"));
+            assert!(!conn.table_name_is_virtual("GHOST_VTAB"));
+            assert_eq!(
+                conn.original_ddl_vtab_cache.get(),
+                (conn.original_ddl_sql.version(), false)
+            );
+        });
+    }
+
+    #[test]
+    fn bd_ih8ak_single_row_insert_skip_savepoint_atomicity_and_guard_invalidation() {
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let db_path = dir.path().join("skip_sp_test.db");
+            let conn = Connection::open(db_path.to_str().expect("utf8"))
+                .await
+                .expect("open");
+            conn.execute("PRAGMA journal_mode=WAL").await.expect("wal");
+            conn.execute(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT NOT NULL, n INTEGER CHECK(n >= 0))",
+            )
+            .await
+            .expect("create t");
+
+            let parse_insert = |sql: &str| match parse_single_statement(sql).expect("parse") {
+                Statement::Insert(ins) => ins,
+                other => panic!("expected Insert, got {other:?}"),
+            };
+
+            let single_param = parse_insert("INSERT INTO t VALUES (?1, ?2, ?3)");
+            assert!(conn.single_row_insert_can_skip_statement_savepoint_in_explicit_txn(&single_param));
+            let multi_row = parse_insert("INSERT INTO t VALUES (1, 'a', 1), (2, 'b', 2)");
+            assert!(!conn.single_row_insert_can_skip_statement_savepoint_in_explicit_txn(&multi_row));
+            let replace_ins = parse_insert("INSERT OR REPLACE INTO t VALUES (?1, ?2, ?3)");
+            assert!(!conn.single_row_insert_can_skip_statement_savepoint_in_explicit_txn(&replace_ins));
+
+            // Explicit txn: valid single-row literal inserts hit validated cache and skip savepoint,
+            // while duplicate PK, NOT NULL, and CHECK failures leave prior rows untouched.
+            conn.execute("BEGIN").await.expect("begin");
+            conn.execute("INSERT INTO t VALUES (1, 'a', 1)").await.expect("row 1");
+            conn.execute("INSERT INTO t VALUES (2, 'b', 2)").await.expect("row 2");
+            assert!(conn.execute("INSERT INTO t VALUES (1, 'dup', 3)").await.is_err());
+            assert!(conn.execute("INSERT INTO t VALUES (3, NULL, 3)").await.is_err());
+            assert!(conn.execute("INSERT INTO t VALUES (3, 'neg', -1)").await.is_err());
+            conn.execute("INSERT INTO t VALUES (3, 'c', 3)").await.expect("row 3");
+            conn.execute("COMMIT").await.expect("commit");
+
+            let rows = conn
+                .query("SELECT id, v, n FROM t ORDER BY id")
+                .await
+                .expect("select t");
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0].values()[0], SqliteValue::Integer(1));
+            assert_eq!(rows[1].values()[0], SqliteValue::Integer(2));
+            assert_eq!(rows[2].values()[0], SqliteValue::Integer(3));
+
+            // Adding a secondary index or trigger immediately disables elision and invalidates guard.
+            let guard_before_idx = conn.validated_statement_guard();
+            conn.execute("CREATE INDEX idx_t_v ON t(v)").await.expect("create idx");
+            assert_ne!(conn.validated_statement_guard(), guard_before_idx);
+            assert!(!conn.single_row_insert_can_skip_statement_savepoint_in_explicit_txn(&single_param));
+            conn.execute("DROP INDEX idx_t_v").await.expect("drop idx");
+            assert!(conn.single_row_insert_can_skip_statement_savepoint_in_explicit_txn(&single_param));
+
+            conn.execute("CREATE TRIGGER tr_t AFTER INSERT ON t BEGIN SELECT 1; END")
+                .await
+                .expect("create trigger");
+            assert!(!conn.single_row_insert_can_skip_statement_savepoint_in_explicit_txn(&single_param));
+            conn.execute("DROP TRIGGER tr_t").await.expect("drop trigger");
+            assert!(conn.single_row_insert_can_skip_statement_savepoint_in_explicit_txn(&single_param));
+
+            // Outbound FK table: allowed when foreign_keys=OFF, disabled and guard-invalidated when ON.
+            conn.execute("CREATE TABLE p(id INTEGER PRIMARY KEY)").await.expect("create p");
+            conn.execute("CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id))")
+                .await
+                .expect("create c");
+            let child_ins = parse_insert("INSERT INTO c VALUES (?1, ?2)");
+            conn.execute("PRAGMA foreign_keys = OFF").await.expect("fk off");
+            let guard_fk_off = conn.validated_statement_guard();
+            assert!(conn.single_row_insert_can_skip_statement_savepoint_in_explicit_txn(&child_ins));
+            conn.execute("PRAGMA foreign_keys = ON").await.expect("fk on");
+            assert_ne!(conn.validated_statement_guard(), guard_fk_off);
+            assert!(!conn.single_row_insert_can_skip_statement_savepoint_in_explicit_txn(&child_ins));
+
+            conn.execute("INSERT INTO p VALUES (10)").await.expect("seed p");
+            conn.execute("BEGIN").await.expect("begin fk");
+            conn.execute("INSERT INTO c VALUES (1, 10)").await.expect("good fk");
+            assert!(conn.execute("INSERT INTO c VALUES (2, 999)").await.is_err());
+            conn.execute("COMMIT").await.expect("commit fk");
+            let child_rows = conn.query("SELECT id, pid FROM c ORDER BY id").await.expect("select c");
+            assert_eq!(child_rows.len(), 1);
+            assert_eq!(child_rows[0].values()[0], SqliteValue::Integer(1));
+        });
+    }
+
+    #[test]
+    fn bd_ih8ak_concurrent_handle_recycles_across_autocommit_write_and_read() {
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let db_path = dir.path().join("recycle_autocommit.db");
+            let conn = Connection::open(db_path.to_str().expect("utf8 path"))
+                .await
+                .expect("open");
+            conn.execute("PRAGMA journal_mode = WAL").await.expect("wal");
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+                .await
+                .expect("create t");
+
+            let dummy_snapshot = Snapshot::new(CommitSeq::new(0), SchemaEpoch::new(0));
+            // Seed one recycled handle into the registry and remember its pointer.
+            let seed_ptr = {
+                let mut reg = lock_unpoisoned(&conn.concurrent_registry);
+                let (sid, handle) = reg
+                    .begin_concurrent_with_isolation_and_handle(dummy_snapshot, true)
+                    .expect("seed begin");
+                let ptr = Arc::as_ptr(&handle);
+                drop(handle);
+                assert!(reg.remove_and_recycle(sid));
+                ptr
+            };
+
+            // Autocommit write pops the recycled handle, runs through VDBE
+            // (which attaches it to `txn_page_io`), and must recycle it back.
+            conn.execute("INSERT INTO t VALUES (1, 'alpha')")
+                .await
+                .expect("autocommit insert");
+            {
+                let mut reg = lock_unpoisoned(&conn.concurrent_registry);
+                let (sid, handle) = reg
+                    .begin_concurrent_with_isolation_and_handle(dummy_snapshot, true)
+                    .expect("probe after write");
+                assert_eq!(
+                    Arc::as_ptr(&handle),
+                    seed_ptr,
+                    "autocommit write must release drained VDBE concurrent handle so registry recycles it"
+                );
+                drop(handle);
+                assert!(reg.remove_and_recycle(sid));
+            }
+
+            // Autocommit read ALSO runs through VDBE without calling
+            // `reset_for_next_transaction`; teardown must still recycle the handle.
+            let rows = conn
+                .query("SELECT v FROM t WHERE id = 1")
+                .await
+                .expect("autocommit select");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].values()[0], SqliteValue::Text("alpha".into()));
+            {
+                let mut reg = lock_unpoisoned(&conn.concurrent_registry);
+                let (sid, handle) = reg
+                    .begin_concurrent_with_isolation_and_handle(dummy_snapshot, true)
+                    .expect("probe after read");
+                assert_eq!(
+                    Arc::as_ptr(&handle),
+                    seed_ptr,
+                    "autocommit read must release drained VDBE concurrent handle so registry recycles it"
+                );
+                drop(handle);
+                assert!(reg.remove_and_recycle(sid));
+            }
+        });
+    }
+
+    #[test]
+    fn bd_ih8ak_is_autoincrement_target_empty_mixed_case_and_temp() {
+        asupersync::test_utils::run_test(|| async {
+            let conn = Connection::open(":memory:").await.expect("open memory");
+            conn.execute("CREATE TABLE plain_t(id INTEGER PRIMARY KEY, v TEXT)")
+                .await
+                .expect("create plain_t");
+            // Empty-map fast path: neither main nor temp has AUTOINCREMENT tables.
+            assert!(!conn.is_autoincrement_target("plain_t", None));
+            assert!(!conn.is_autoincrement_target("PLAIN_T", Some("main")));
+            assert!(!conn.is_autoincrement_target("plain_t", Some("temp")));
+
+            conn.execute("CREATE TABLE AutoMain(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)")
+                .await
+                .expect("create AutoMain");
+            assert!(!conn.is_autoincrement_target("plain_t", None));
+            assert!(conn.is_autoincrement_target("automain", None));
+            assert!(conn.is_autoincrement_target("AutoMain", None));
+            assert!(conn.is_autoincrement_target("AUTOMAIN", Some("main")));
+            assert!(!conn.is_autoincrement_target("AutoMain", Some("temp")));
+
+            conn.execute("CREATE TEMP TABLE TempAuto(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)")
+                .await
+                .expect("create TempAuto");
+            assert!(conn.is_autoincrement_target("tempauto", None));
+            assert!(conn.is_autoincrement_target("TempAuto", None));
+            assert!(conn.is_autoincrement_target("TEMPAUTO", Some("TEMP")));
+            assert!(!conn.is_autoincrement_target("TempAuto", Some("main")));
         });
     }
 }

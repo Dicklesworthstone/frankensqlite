@@ -363,6 +363,12 @@ pub trait WalBackend: Send + Sync {
     /// call. Leaving must discard anything proven inside.
     fn note_append_gate_held(&mut self, _held: bool) {}
 
+    /// Supply a freshly-mapped SHM region 0 obtained under the already-held
+    /// append-lock database-file guard so native preflight does not re-acquire
+    /// the database-file lock just to map region 0 again (bd-ih8ak Lever 3 v3).
+    /// Ignored outside a held append gate.
+    fn note_append_gate_region_zero(&mut self, _region_zero: fsqlite_vfs::ShmRegion) {}
+
     /// Under the held append gate, before a commit's durability boundary:
     /// verify that the certificate sidecar ends at a record boundary the
     /// commit's certificate can be appended at, for that commit's append to
