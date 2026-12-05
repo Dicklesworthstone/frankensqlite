@@ -13,7 +13,7 @@ it does not certify unrun suites or close the existing work items.
 
 | Source | asupersync requirement | Meaning for a downstream caller |
 |---|---|---|
-| Published/tagged [`fsqlite 0.6.0`](https://github.com/Dicklesworthstone/frankensqlite/blob/v0.6.0/Cargo.toml) | Registry `^0.7.0`, defaults off | Move the runtime and every directly used `fsqlite-*` crate to 0.6.0 together; the 0.6.0 registry README examples apply. |
+| Published/tagged [`fsqlite 0.6.0`](https://github.com/Dicklesworthstone/frankensqlite/blob/v0.6.0/Cargo.toml) | Registry `^0.7.0`, defaults off | Move every directly used `fsqlite-*` crate to 0.6.0 and the caller's runtime to asupersync 0.7.0, together; the 0.6.0 registry README examples apply. |
 | Published/tagged [`fsqlite 0.5.1`](https://github.com/Dicklesworthstone/frankensqlite/blob/v0.5.1/Cargo.toml) | Registry `^0.6.2`, defaults off | The 0.5.1 registry README examples still apply to 0.5.1. |
 | SQLite main from [`2fd94f0f7`](https://github.com/Dicklesworthstone/frankensqlite/commit/2fd94f0f7a7525f4676f46830df2226406b5f74c), inspected at `c2f0e44fb20a0707293815d13131de8625bc7db4` | Registry `^0.7.0`, defaults off | A Git/path consumer must align its runtime and all interacting siblings. At that revision the source still said package `0.5.1`, which was not a registry publication. |
 
@@ -49,7 +49,7 @@ over a lane; the entries here are a dated snapshot, not file reservations.
 | Lane | Verified state / existing owner record | Next gate |
 |---|---|---|
 | Runtime provenance | `asupersync-nfp4-01-usjz5j`, recorded at `b4bd86a2aa480ec6fe3ba67c55d63b304b3db442` | Retain the published archive/tag provenance when selecting consumer pins. |
-| FrankenSQLite | `2fd94f0f7` landed; mirror `bd-nfp4-01-9y312` reported in the local tracker | Finish runtime-boundary and central suites; resolve the read-path performance admission below. The handoff says five unrelated convergent-creation conflicts prevented the mirror's JSONL export; its absence from this checkout is not completion. |
+| FrankenSQLite | `2fd94f0f7` landed; mirror `bd-nfp4-01-9y312` reported in the local tracker | Finish runtime-boundary and central suites; resolve the read-path performance admission below (closed December 1, 2026). The handoff says five unrelated convergent-creation conflicts prevented the mirror's JSONL export; its absence from this checkout is not completion. |
 | FrankenTorch | Peer `6d9adb75` moved to `^0.7.0`; current main `ca6b730a` still declares 0.7.0 | The handoff's all-target gate is blocked by four pre-existing `ft-nn::manual_seed` compile errors. A resolved tree is not qualification. |
 | FrankenSim | [Issue #6](https://github.com/Dicklesworthstone/frankensim/issues/6), `frankensim-epic-foundations-huq.19`, NFp4-01 | Preserve peer-owned work; reconcile runtime/SQLite/constellation pins together. The recorded baseline `fsci-special =0.4.0` vs path 0.5.1 mismatch blocks the before-tree receipt. Qualify the registry-resolvable `fs-exec` boundary and the one-runtime/constellation negative controls. |
 | FastMCP | [Issue #111](https://github.com/Dicklesworthstone/fastmcp_rust/issues/111), mirror `bd-nfp4-01-mz75z`; current main `ee4f26cd` remains `=0.6.2` | Continue the existing owner lane at its recorded `v0140-rebased` pin, not a competing main edit. Its recorded RCH lease is `selection_unconfirmed`, without terminal acknowledgement: establish its terminal state before replay. Re-derive FND-04 against the new archive, then run its DSR/RCH qualification and MCP checks. |
@@ -138,14 +138,15 @@ The attribution is asupersync's RwLock acquire/release causality sampling and
 waiter-grant work. The later receipt explicitly excludes timer reads from
 the delta. These are workload-specific instruction measurements, not a
 universal wall-clock slowdown. The bead's close probe was to recover the
-per-miss cost to within 1% of the parent. Page-cache work that landed after the
-bump more than offset it: the strict probe (both arms built in one rch job on
+per-miss cost to within 1% of the parent. Page-miss work that landed after the
+bump, including this bead's levers C1 (`df53ed717`) and C2c (`1597e797d`),
+more than offset it: the strict probe (both arms built in one rch job on
 hz4, December 1, stock SQLite 3.54.1 live, answers and read counts equal)
 measured `join_100k` at **5,957.6 instructions per extra page read on the
 bump's parent `6d8fa72cd` and 5,044.5 on the tip `b3f37229d` (-15.3%)**, and
 `rowid_lookups_200k` -7.5%, so the bead closed on that evidence before the
-0.6.0 release. The remaining per-miss gap against stock (348.6 instructions
-per extra read) is separate open work (bd-w37wf).
+0.6.0 release. Stock SQLite costs 348.6 instructions per extra read on the
+same workload; that remaining 14.5x gap is separate open work (bd-w37wf).
 
 ## November 21, 2026 — v0.5.1 pre-release dependency sweep
 
