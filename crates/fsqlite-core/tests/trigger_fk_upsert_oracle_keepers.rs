@@ -1636,6 +1636,51 @@ fn test_aggregate_order_by_and_filter_placeholders_match_sqlite() {
 }
 
 #[test]
+fn stock_schema_with_required_foreign_key_reopens_and_enforces_constraints() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("required_fk.db");
+        let oracle = rusqlite::Connection::open_in_memory().unwrap();
+        let schema = "CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                      CREATE TABLE simple(pid INTEGER REFERENCES parent NOT NULL);
+                      CREATE TABLE child(pid INTEGER REFERENCES parent(id)
+                          ON DELETE CASCADE ON INSERT SET NULL NOT DEFERRABLE
+                          NOT NULL ON CONFLICT IGNORE);
+                      INSERT INTO parent VALUES(1);";
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(schema)
+            .unwrap();
+        oracle.execute_batch(schema).unwrap();
+        oracle.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        let frank = Connection::open(path.to_str().unwrap()).await.unwrap();
+        frank.execute("PRAGMA foreign_keys=ON").await.unwrap();
+
+        for sql in [
+            "INSERT INTO simple VALUES(NULL)",
+            "INSERT INTO child VALUES(2)",
+        ] {
+            let actual = frank.execute(sql).await.unwrap_err().to_string();
+            let expected = rusqlite_err_msg(&oracle.execute(sql, []).unwrap_err());
+            assert_eq!(actual, expected, "{sql}");
+        }
+        for sql in [
+            "INSERT INTO child VALUES(NULL)",
+            "INSERT INTO child VALUES(1)",
+            "DELETE FROM parent WHERE id=1",
+        ] {
+            assert_eq!(
+                frank.execute(sql).await.unwrap(),
+                oracle.execute(sql, []).unwrap(),
+                "{sql}"
+            );
+        }
+        let rows = frank.query("SELECT pid FROM child").await.unwrap();
+        assert!(rows.is_empty());
+    });
+}
+
+#[test]
 fn test_bd_dojku_comma_less_table_constraints_match_sqlite() {
     asupersync::test_utils::run_test(|| async {
         let frank = Connection::open(":memory:").await.unwrap();

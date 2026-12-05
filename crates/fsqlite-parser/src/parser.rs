@@ -2244,6 +2244,12 @@ impl Parser {
         loop {
             if self.check_kw(&TokenKind::KwOn) {
                 self.advance();
+                // SQLite accepts ON INSERT in an FK declaration and parses
+                // its action, but only UPDATE and DELETE install actions.
+                if self.eat_kw(&TokenKind::KwInsert) {
+                    self.parse_fk_action_type()?;
+                    continue;
+                }
                 let trigger = if self.eat_kw(&TokenKind::KwDelete) {
                     ForeignKeyTrigger::OnDelete
                 } else {
@@ -2252,7 +2258,10 @@ impl Parser {
                 };
                 let action = self.parse_fk_action_type()?;
                 actions.push(ForeignKeyAction { trigger, action });
-            } else if self.check_kw(&TokenKind::KwNot) || self.check_kw(&TokenKind::KwDeferrable) {
+            } else if self.check_kw(&TokenKind::KwDeferrable)
+                || (self.check_kw(&TokenKind::KwNot)
+                    && self.peek_nth(1) == &TokenKind::KwDeferrable)
+            {
                 let not = self.eat_kw(&TokenKind::KwNot);
                 self.expect_kw(&TokenKind::KwDeferrable)?;
                 let initially = if self.eat_kw(&TokenKind::KwInitially) {
@@ -8518,6 +8527,52 @@ mod tests {
         assert_eq!(errors.len(), 1);
         assert_eq!(statements.len(), 1);
         assert!(matches!(statements[0], Statement::Select(_)));
+    }
+
+    #[test]
+    fn foreign_key_actions_leave_following_column_constraints() {
+        let stmt = parse_one(
+            "CREATE TABLE child(a REFERENCES parent NOT NULL,
+                  b REFERENCES parent(id) ON DELETE CASCADE ON INSERT SET NULL
+                    NOT DEFERRABLE INITIALLY IMMEDIATE NOT NULL ON CONFLICT IGNORE)",
+        );
+        let Statement::CreateTable(ct) = stmt else {
+            panic!("expected CREATE TABLE");
+        };
+        let CreateTableBody::Columns { columns, .. } = ct.body else {
+            panic!("expected column definitions");
+        };
+        for col in &columns {
+            assert_eq!(col.constraints.len(), 2);
+            assert!(matches!(
+                col.constraints[0].kind,
+                ColumnConstraintKind::ForeignKey(_)
+            ));
+            assert!(matches!(
+                col.constraints[1].kind,
+                ColumnConstraintKind::NotNull { .. }
+            ));
+        }
+        let ColumnConstraintKind::ForeignKey(fk) = &columns[1].constraints[0].kind else {
+            unreachable!();
+        };
+        assert_eq!(fk.actions.len(), 1);
+        assert_eq!(fk.actions[0].trigger, ForeignKeyTrigger::OnDelete);
+        assert_eq!(fk.actions[0].action, ForeignKeyActionType::Cascade);
+        let deferral = fk.deferrable.as_ref().unwrap();
+        assert!(deferral.not);
+        assert_eq!(deferral.initially, Some(DeferrableInitially::Immediate));
+        assert!(matches!(
+            columns[1].constraints[1].kind,
+            ColumnConstraintKind::NotNull {
+                conflict: Some(ConflictAction::Ignore)
+            }
+        ));
+        assert!(
+            Parser::from_sql("CREATE TABLE child(a REFERENCES parent ON INSERT bogus)")
+                .parse_statement()
+                .is_err()
+        );
     }
 
     #[test]
