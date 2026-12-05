@@ -18,6 +18,7 @@
 //! - WAL writes are now embarrassingly parallel.
 //! - Epoch mechanism provides natural group commit semantics (Silo/Aether pattern).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -929,7 +930,34 @@ impl ParallelWalCommitCertificate {
 
     #[must_use]
     pub fn computed_crc32c(&self) -> u32 {
-        crc32c::crc32c(&self.canonical_bytes())
+        // Stream the exact canonical byte layout into CRC32C without heap
+        // allocation (bd-ih8ak Lever 2). Must stay byte-for-byte identical to
+        // `crc32c::crc32c(&self.canonical_bytes())`.
+        let mut header = [0_u8; 41];
+        header[0..2].copy_from_slice(&self.format_version.to_le_bytes());
+        header[2] = match self.residue {
+            ParallelWalOrderedResidue::CommitCertificateThenPublish => 1,
+        };
+        header[3..11].copy_from_slice(&self.certificate_epoch.to_le_bytes());
+        header[11..19].copy_from_slice(&self.commit_seq_lo.get().to_le_bytes());
+        header[19..27].copy_from_slice(&self.commit_seq_hi.get().to_le_bytes());
+        header[27..35].copy_from_slice(&self.durable_segment_epoch.to_le_bytes());
+        header[35..37].copy_from_slice(&self.lane_count.to_le_bytes());
+        header[37..41].copy_from_slice(
+            &u32::try_from(self.lane_record_counts.len())
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        );
+        let mut crc = crc32c::crc32c(&header);
+        for &record_count in &self.lane_record_counts {
+            crc = crc32c::crc32c_append(crc, &record_count.to_le_bytes());
+        }
+        let mut tail = [0_u8; 41];
+        tail[0..4].copy_from_slice(&self.db_size_pages.to_le_bytes());
+        tail[4..8].copy_from_slice(&self.page_set_size.to_le_bytes());
+        tail[8..40].copy_from_slice(&self.wal_frame_payload_digest);
+        tail[40] = u8::from(self.fallback_active);
+        crc32c::crc32c_append(crc, &tail)
     }
 
     #[must_use]
@@ -1340,7 +1368,7 @@ pub enum ParallelWalLookupMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParallelWalDurabilityRequest {
     pub trace_id: u64,
-    pub scenario_id: String,
+    pub scenario_id: Cow<'static, str>,
     /// Caller-provided epoch, or zero to allocate the next combiner epoch.
     pub certificate_epoch: u64,
     /// Durable segment generation, or zero to bind it to the certificate epoch.
@@ -1443,7 +1471,7 @@ pub struct ParallelWalDurabilityReceipt {
 pub struct ParallelWalPendingPublication {
     combiner_id: u64,
     pending_id: u64,
-    certificate: ParallelWalCommitCertificate,
+    certificate: Arc<ParallelWalCommitCertificate>,
 }
 
 impl ParallelWalPendingPublication {
@@ -1458,8 +1486,15 @@ impl ParallelWalPendingPublication {
 
     /// Certificate bytes that must precede the matching WAL commit interval.
     #[must_use]
-    pub const fn certificate(&self) -> &ParallelWalCommitCertificate {
+    pub fn certificate(&self) -> &ParallelWalCommitCertificate {
         &self.certificate
+    }
+
+    /// Shared handle to the certificate, avoiding deep `Vec<u32>` clones across
+    /// pager durability publication and refresh-carry state (`bd-ih8ak`).
+    #[must_use]
+    pub fn certificate_arc(&self) -> Arc<ParallelWalCommitCertificate> {
+        Arc::clone(&self.certificate)
     }
 }
 
@@ -1704,21 +1739,23 @@ impl Drop for ParallelWalBlockingWaiterGuard<'_> {
 /// Release the ordered-residue claim and wake blocking claimants, if any.
 /// Returns whether the claim was held.
 ///
-/// A blocking claimant counts itself before it takes `wait_lock` and retries
-/// its claim under that lock before sleeping, so a release that reads zero
-/// under the same lock has no claimant to wake: one that has not yet taken
-/// the lock will see the claim free on its retry.
+/// Dekker ordering (`SeqCst`): a blocking claimant increments
+/// `blocking_waiters` with `SeqCst` before retrying `try_claim` under
+/// `wait_lock`, and a releaser clears `claimed` with `SeqCst` before loading
+/// `blocking_waiters` with `SeqCst`. Either the releaser observes
+/// `blocking_waiters > 0` and takes `wait_lock` to notify, or the claimant's
+/// `try_claim` observes `claimed == false` and never sleeps (`bd-ih8ak`).
 fn release_ordered_residue_claim(
     claimed: &AtomicBool,
     wait_lock: &Mutex<()>,
     wait: &Condvar,
     blocking_waiters: &AtomicUsize,
 ) -> bool {
-    let _wait_guard = wait_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let was_claimed = claimed.swap(false, Ordering::Release);
-    if blocking_waiters.load(Ordering::Acquire) > 0 {
+    let was_claimed = claimed.swap(false, Ordering::SeqCst);
+    if blocking_waiters.load(Ordering::SeqCst) > 0 {
+        let _wait_guard = wait_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         wait.notify_all();
     }
     was_claimed
@@ -1746,7 +1783,7 @@ impl ParallelWalOrderedResidueGuard<'_> {
 
 #[derive(Debug)]
 struct PreparedParallelWalPublication {
-    certificate: ParallelWalCommitCertificate,
+    certificate: Arc<ParallelWalCommitCertificate>,
     fallback_reason: Option<ParallelWalFallbackReason>,
     shadow_certificate_verdict: ParallelWalShadowVerdict,
     durability_seq: u64,
@@ -1761,7 +1798,7 @@ struct PendingParallelWalPublicationState {
     request: ParallelWalDurabilityRequest,
     staged_state: ParallelWalCombinerState,
     prepared: PreparedParallelWalPublication,
-    ordered_start: Instant,
+    ordered_start: Option<Instant>,
 }
 
 impl ParallelWalDurabilityCombiner {
@@ -1907,7 +1944,7 @@ impl ParallelWalDurabilityCombiner {
         &self,
     ) -> Result<ParallelWalOrderedResidueGuard<'_>, ParallelWalCombinerError> {
         self.ordered_residue_claimed
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
             .map_err(|_| ParallelWalCombinerError::OrderedResidueBusy)?;
         Ok(ParallelWalOrderedResidueGuard {
             claimed: &self.ordered_residue_claimed,
@@ -1925,7 +1962,7 @@ impl ParallelWalDurabilityCombiner {
 
         let _waiter_guard = {
             self.ordered_residue_blocking_waiters
-                .fetch_add(1, Ordering::AcqRel);
+                .fetch_add(1, Ordering::SeqCst);
             ParallelWalBlockingWaiterGuard {
                 waiters: &self.ordered_residue_blocking_waiters,
             }
@@ -1987,7 +2024,9 @@ impl ParallelWalDurabilityCombiner {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let ordered_start = Instant::now();
+        let ordered_start =
+            tracing::enabled!(target: "fsqlite::wal::durability_combiner", tracing::Level::DEBUG)
+                .then(Instant::now);
         let mut staged_state = state.clone();
         let prepared = match prepare_parallel_wal_publication(
             &mut staged_state,
@@ -2007,7 +2046,7 @@ impl ParallelWalDurabilityCombiner {
         let pending = ParallelWalPendingPublication {
             combiner_id: self.combiner_id,
             pending_id,
-            certificate: prepared.certificate.clone(),
+            certificate: Arc::clone(&prepared.certificate),
         };
         let mut slot = self
             .pending_publication
@@ -2125,7 +2164,7 @@ impl ParallelWalDurabilityCombiner {
             .map(|pending| ParallelWalPendingPublication {
                 combiner_id: pending.combiner_id,
                 pending_id: pending.pending_id,
-                certificate: pending.prepared.certificate.clone(),
+                certificate: Arc::clone(&pending.prepared.certificate),
             })
     }
 
@@ -2149,7 +2188,8 @@ impl ParallelWalDurabilityCombiner {
             });
         }
         if current.pending_id != pending.pending_id
-            || current.prepared.certificate != pending.certificate
+            || (!Arc::ptr_eq(&current.prepared.certificate, &pending.certificate)
+                && current.prepared.certificate != pending.certificate)
         {
             return Err(ParallelWalCombinerError::PendingPublicationMismatch {
                 expected_pending_id: current.pending_id,
@@ -2370,7 +2410,7 @@ impl ParallelWalDurabilityCombiner {
         // handle exposed by `pending_publication()`.
         let durability_result = {
             let _durability_mask = cx.masked();
-            durable_write(pending.certificate.clone()).await
+            durable_write((*pending.certificate).clone()).await
         };
         durability_result.map_err(ParallelWalCombinerError::DurabilityWriteFailed)?;
         self.finalize_pending_publication(&pending)
@@ -2491,7 +2531,7 @@ where
     };
 
     Ok(PreparedParallelWalPublication {
-        certificate,
+        certificate: Arc::new(certificate),
         fallback_reason,
         shadow_certificate_verdict,
         durability_seq,
@@ -2515,7 +2555,7 @@ fn finalize_parallel_wal_publication(
     state: &mut ParallelWalCombinerState,
     request: &ParallelWalDurabilityRequest,
     prepared: PreparedParallelWalPublication,
-    ordered_start: Instant,
+    ordered_start: Option<Instant>,
 ) -> ParallelWalDurabilityReceipt {
     let PreparedParallelWalPublication {
         certificate,
@@ -2525,6 +2565,7 @@ fn finalize_parallel_wal_publication(
         publication_generation,
         lookup_mode,
     } = prepared;
+    let certificate = Arc::try_unwrap(certificate).unwrap_or_else(|arc| (*arc).clone());
 
     state.visibility = ParallelWalVisibilitySnapshot {
         certificate_epoch: certificate.certificate_epoch,
@@ -2545,7 +2586,9 @@ fn finalize_parallel_wal_publication(
     if certificate.fallback_active {
         state.metrics.fallback_entries = state.metrics.fallback_entries.saturating_add(1);
     }
-    let ordered_region_ns = u64::try_from(ordered_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let ordered_region_ns = ordered_start.map_or(0, |start| {
+        u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    });
     state.metrics.ordered_region_ns_total = state
         .metrics
         .ordered_region_ns_total
@@ -2589,7 +2632,7 @@ fn trace_parallel_wal_publication(
     tracing::debug!(
         target: "fsqlite::wal::durability_combiner",
         trace_id = request.trace_id,
-        scenario_id = request.scenario_id.as_str(),
+        scenario_id = request.scenario_id.as_ref(),
         commit_certificate = receipt.certificate.certificate_crc32c,
         certificate_epoch = receipt.certificate.certificate_epoch,
         commit_seq_lo = receipt.certificate.commit_seq_lo.get(),
@@ -5988,7 +6031,7 @@ mod tests {
     fn durability_request(mode: ParallelWalOperatingMode) -> ParallelWalDurabilityRequest {
         ParallelWalDurabilityRequest {
             trace_id: 7,
-            scenario_id: PARALLEL_WAL_PUBLICATION_SCENARIO_ID.to_owned(),
+            scenario_id: Cow::Borrowed(PARALLEL_WAL_PUBLICATION_SCENARIO_ID),
             certificate_epoch: 0,
             durable_segment_epoch: 0,
             batch_size: 2,
@@ -7046,7 +7089,7 @@ mod tests {
                 Err(ParallelWalCombinerError::PendingPublicationMismatch { .. })
             ));
             let mut wrong_certificate = pending.clone();
-            wrong_certificate.certificate.db_size_pages = wrong_certificate
+            Arc::make_mut(&mut wrong_certificate.certificate).db_size_pages = wrong_certificate
                 .certificate
                 .db_size_pages
                 .saturating_add(1);

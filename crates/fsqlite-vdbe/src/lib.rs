@@ -1044,6 +1044,7 @@ impl ProgramBuilder {
             max_register.max(opcode_register_spans(op).max_touched_register())
         });
         let has_insert = ops.iter().any(|op| op.opcode == Opcode::Insert);
+        let has_idx_insert = ops.iter().any(|op| op.opcode == Opcode::IdxInsert);
         // bd-perf (V2.1): Peephole pass — fuse NewRowid+MakeRecord+Insert
         // into FusedAppendInsert for simple sequential append patterns.
         peephole_fuse_append_insert(&mut ops);
@@ -1066,6 +1067,7 @@ impl ProgramBuilder {
             bind_parameter_requirement,
             table_index_meta: Arc::new(table_index_meta),
             has_insert,
+            has_idx_insert,
             requires_attached_memdb,
             requires_version_store,
             default_page_make_record_capacity,
@@ -1487,6 +1489,7 @@ enum ConstraintFailureRows {
 
 /// A finalized VDBE bytecode program ready for execution.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct VdbeProgram {
     /// The instruction sequence.
     ops: smallvec::SmallVec<[VdbeOp; 64]>,
@@ -1502,6 +1505,10 @@ pub struct VdbeProgram {
     /// Precomputed flag: true when the program contains at least one Insert
     /// opcode, meaning column defaults may be needed during execution.
     has_insert: bool,
+    /// Precomputed flag: true when the program contains at least one
+    /// `Opcode::IdxInsert`, meaning a table insert may need provisional
+    /// rollback metadata for secondary-index conflict unwinding.
+    has_idx_insert: bool,
     /// Precomputed flag: true when execution still needs an attached
     /// `MemDatabase` to preserve current opcode semantics.
     requires_attached_memdb: bool,
@@ -1867,6 +1874,14 @@ impl VdbeProgram {
     /// Precomputed at build time — O(1) at call time.
     pub fn has_insert_ops(&self) -> bool {
         self.has_insert
+    }
+
+    /// Returns `true` if the program contains any `IdxInsert` opcodes.
+    /// Precomputed at build time — O(1) at call time.
+    #[must_use]
+    #[inline]
+    pub fn has_idx_insert_ops(&self) -> bool {
+        self.has_idx_insert
     }
 
     /// Returns `true` when this program still requires an attached

@@ -194,17 +194,23 @@ pub enum WalNativeReadOutcome {
 }
 
 /// Identity of one reader attempt, distinct even for identical WAL horizons.
-#[derive(Debug, Clone)]
-pub struct WalNativeReadToken(Arc<()>);
+///
+/// Uses a process-monotonic `u64` rather than `Arc<()>` so binding/releasing
+/// a native read token on every transaction does zero heap allocation (`bd-ih8ak`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalNativeReadToken(u64);
 
 impl WalNativeReadToken {
     pub(crate) fn new() -> Self {
-        Self(Arc::new(()))
+        static NEXT_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        debug_assert!(id != 0, "WalNativeReadToken u64 counter wrapped");
+        Self(id)
     }
 
     #[must_use]
-    pub fn matches(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+    pub const fn matches(&self, other: &Self) -> bool {
+        self.0 == other.0
     }
 }
 
@@ -659,8 +665,8 @@ pub trait WalBackend: Send + Sync {
     /// make a completed WAL commit visible without forcing an fsync. Backends
     /// that stage visibility until explicit authorization can override this
     /// hook; backends without such staging need no action.
-    fn publish_authorized_deferred_commit<'a>(&'a mut self, _cx: &'a Cx) -> WalFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+    fn publish_authorized_deferred_commit(&mut self, _cx: &Cx) -> Result<()> {
+        Ok(())
     }
 
     /// Append a single frame to the WAL.

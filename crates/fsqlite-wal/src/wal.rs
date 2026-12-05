@@ -1989,7 +1989,7 @@ impl<F: VfsFile> WalFile<F> {
         let total_bytes = frame_count
             .checked_mul(frame_size)
             .ok_or(FrankenError::DatabaseFull)?;
-        frame_buf.resize(total_bytes, 0);
+        frame_buf.reserve(total_bytes);
         if checksum_transforms.capacity() < frame_count {
             checksum_transforms.reserve(frame_count - checksum_transforms.capacity());
         }
@@ -2018,12 +2018,14 @@ impl<F: VfsFile> WalFile<F> {
             let buf_offset = idx
                 .checked_mul(frame_size)
                 .ok_or(FrankenError::DatabaseFull)?;
-            let frame_slice = &mut frame_buf[buf_offset..buf_offset + frame_size];
-
-            frame_slice[..4].copy_from_slice(&frame.page_number.to_be_bytes());
-            frame_slice[4..8].copy_from_slice(&frame.db_size_if_commit.to_be_bytes());
-            write_wal_frame_salts(&mut frame_slice[..WAL_FRAME_HEADER_SIZE], self.header.salts)?;
-            frame_slice[WAL_FRAME_HEADER_SIZE..].copy_from_slice(frame.page_data);
+            push_wal_frame_bytes(
+                frame_buf,
+                frame.page_number,
+                frame.db_size_if_commit,
+                self.header.salts,
+                frame.page_data,
+            );
+            let frame_slice = &frame_buf[buf_offset..buf_offset + frame_size];
             checksum_transforms.push(WalChecksumTransform::for_wal_frame(
                 frame_slice,
                 self.page_size,

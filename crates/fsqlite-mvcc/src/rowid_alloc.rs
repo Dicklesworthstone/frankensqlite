@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use foldhash::fast::FixedState;
 use fsqlite_types::sync_primitives::Mutex;
@@ -438,6 +438,13 @@ pub struct ConcurrentRowIdAllocator {
     /// `concurrent_write_generation`, bd-11sz4). A transaction whose BEGIN
     /// sample still equals it has seen every committed row.
     write_generation: Arc<AtomicU64>,
+    /// Linearizable non-empty hints updated only while holding the matching
+    /// mutex (`session_reservations`, `tables`, `claims`). Lets `clear_session`
+    /// skip all three mutex locks on transactions that never touched the
+    /// allocator (bd-ih8ak Lever 2).
+    session_reservations_nonempty: AtomicBool,
+    active_runs_nonempty: AtomicBool,
+    claims_nonempty: AtomicBool,
 }
 
 /// Snapshot of a table's allocator state just before an operation.
@@ -585,7 +592,20 @@ impl ConcurrentRowIdAllocator {
             session_reservations: Mutex::new(HashMap::with_hasher(FixedState::default())),
             claims: Mutex::new(HashMap::with_hasher(FixedState::default())),
             write_generation,
+            session_reservations_nonempty: AtomicBool::new(false),
+            active_runs_nonempty: AtomicBool::new(false),
+            claims_nonempty: AtomicBool::new(false),
         }
+    }
+
+    fn record_claim_locked(
+        &self,
+        claims: &mut HashMap<AllocatorKey, Vec<u64>, FixedState>,
+        key: AllocatorKey,
+        session_id: u64,
+    ) {
+        record_claim(claims, key, session_id);
+        self.claims_nonempty.store(true, Ordering::Release);
     }
 
     /// Record one depth-advancing operation by `session_id` on `key`, the
@@ -594,6 +614,7 @@ impl ConcurrentRowIdAllocator {
     /// -> `claims`) so mutating `tables` and recording session ownership are
     /// atomic with respect to `mark_savepoint` and `rewind_*`.
     fn note_session_op_locked(
+        &self,
         session_reservations: &mut HashMap<(u64, AllocatorKey), SessionReservations, FixedState>,
         session_id: u64,
         key: AllocatorKey,
@@ -621,6 +642,8 @@ impl ConcurrentRowIdAllocator {
             entry.statement = Some((statement, prior, entry.ops));
         }
         entry.ops += 1;
+        self.session_reservations_nonempty
+            .store(true, Ordering::Release);
     }
 
     /// Snapshot the allocator state for `session_id` at a `SAVEPOINT` boundary.
@@ -877,18 +900,37 @@ impl ConcurrentRowIdAllocator {
     /// (bd-hi7qg); a committing session calls it after its commit is visible
     /// and the write generation counts it.
     pub fn clear_session(&self, session_id: u64) {
-        self.session_reservations
-            .lock()
-            .retain(|&(session, _), _| session != session_id);
+        if self.session_reservations_nonempty.load(Ordering::Acquire) {
+            let mut session_reservations = self.session_reservations.lock();
+            session_reservations.retain(|&(session, _), _| session != session_id);
+            if session_reservations.is_empty() {
+                self.session_reservations_nonempty
+                    .store(false, Ordering::Release);
+            }
+        }
         // bd-w4pr1.13: a run's later bumps ride on the claim its first bump
         // recorded, so the run ends with the claim.
-        for state in self.tables.lock().values_mut() {
-            state.end_run_of(session_id);
+        if self.active_runs_nonempty.load(Ordering::Acquire) {
+            let mut tables = self.tables.lock();
+            let mut any_run = false;
+            for state in tables.values_mut() {
+                state.end_run_of(session_id);
+                any_run |= state.run.is_some();
+            }
+            if !any_run {
+                self.active_runs_nonempty.store(false, Ordering::Release);
+            }
         }
-        self.claims.lock().retain(|_, claimants| {
-            claimants.retain(|&claimant| claimant != session_id);
-            !claimants.is_empty()
-        });
+        if self.claims_nonempty.load(Ordering::Acquire) {
+            let mut claims = self.claims.lock();
+            claims.retain(|_, claimants| {
+                claimants.retain(|&claimant| claimant != session_id);
+                !claimants.is_empty()
+            });
+            if claims.is_empty() {
+                self.claims_nonempty.store(false, Ordering::Release);
+            }
+        }
     }
 
     /// Number of live per-`(session, table)` reservation entries.
@@ -1008,6 +1050,9 @@ impl ConcurrentRowIdAllocator {
                     depth: state.depth,
                     last: None,
                 });
+                if statement != 0 {
+                    self.active_runs_nonempty.store(true, Ordering::Release);
+                }
                 prior
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -1018,13 +1063,16 @@ impl ConcurrentRowIdAllocator {
                     depth: 1,
                     last: None,
                 });
+                if statement != 0 {
+                    self.active_runs_nonempty.store(true, Ordering::Release);
+                }
                 entry.insert(derived);
                 PriorTableState::Absent
             }
         };
-        record_claim(&mut self.claims.lock(), key, session_id);
+        self.record_claim_locked(&mut self.claims.lock(), key, session_id);
         drop(tables);
-        Self::note_session_op_locked(
+        self.note_session_op_locked(
             &mut session_reservations,
             session_id,
             key,
@@ -1044,7 +1092,7 @@ impl ConcurrentRowIdAllocator {
     /// its own cursor's last row; an append follows an insert that claimed.
     /// No table state is needed: a claim only keeps the tip from falling.
     pub fn claim_table(&self, key: AllocatorKey, session_id: u64) {
-        record_claim(&mut self.claims.lock(), key, session_id);
+        self.record_claim_locked(&mut self.claims.lock(), key, session_id);
     }
 
     /// Allocate one rowid for an implicit-rowid insert by `session_id`
@@ -1107,7 +1155,7 @@ impl ConcurrentRowIdAllocator {
             );
             state.next_rowid = floor;
         }
-        record_claim(&mut claims, key, session_id);
+        self.record_claim_locked(&mut claims, key, session_id);
         drop(claims);
         let (reservation, prior_high_water, prior_depth) = state.reserve(key, 1)?;
         drop(tables);
@@ -1116,7 +1164,7 @@ impl ConcurrentRowIdAllocator {
             high_water: prior_high_water,
             depth: prior_depth,
         };
-        Self::note_session_op_locked(
+        self.note_session_op_locked(
             &mut session_reservations,
             session_id,
             key,
@@ -1192,7 +1240,7 @@ impl ConcurrentRowIdAllocator {
         let reserved = state.reserve(key, count)?;
         // Under the tables lock, so no lowering runs between the reservation
         // and its claim.
-        record_claim(&mut self.claims.lock(), key, claimant);
+        self.record_claim_locked(&mut self.claims.lock(), key, claimant);
         Ok(reserved)
     }
 
@@ -1230,7 +1278,7 @@ impl ConcurrentRowIdAllocator {
             high_water: prior_high_water,
             depth: prior_depth,
         };
-        Self::note_session_op_locked(
+        self.note_session_op_locked(
             &mut session_reservations,
             session_id,
             key,
@@ -1271,7 +1319,7 @@ impl ConcurrentRowIdAllocator {
             is_explicit: false,
             prior,
         });
-        Self::note_session_op_locked(
+        self.note_session_op_locked(
             &mut session_reservations,
             session_id,
             key,
@@ -3074,5 +3122,49 @@ mod tests {
             assert_eq!(alloc.next_rowid(&k), Some(3));
             assert_eq!(alloc.session_reservation_len(), 0);
         }
+    }
+
+    #[test]
+    fn bd_ih8ak_clear_session_empty_hint_fast_path_preserves_cleanup() {
+        let alloc = ConcurrentRowIdAllocator::new(epoch(1));
+        let k = key(1, 7);
+        alloc.init_table(k, Some(RowId::new(5)), 0, RowIdMode::Normal);
+
+        // Fresh allocator has all empty hints cleared.
+        assert!(!alloc.session_reservations_nonempty.load(Ordering::Acquire));
+        assert!(!alloc.active_runs_nonempty.load(Ordering::Acquire));
+        assert!(!alloc.claims_nonempty.load(Ordering::Acquire));
+        alloc.clear_session(99);
+
+        // Explicit bump with statement != 0 populates all three structures.
+        alloc.bump_explicit_floor_for_statement(
+            k,
+            Some(RowId::new(10)),
+            0,
+            RowIdMode::Normal,
+            11,
+            1,
+            10,
+        );
+        assert!(alloc.session_reservations_nonempty.load(Ordering::Acquire));
+        assert!(alloc.active_runs_nonempty.load(Ordering::Acquire));
+        assert!(alloc.claims_nonempty.load(Ordering::Acquire));
+        assert_eq!(alloc.session_reservation_len(), 1);
+
+        // Clearing an unrelated session leaves hints set and session 11 intact.
+        alloc.clear_session(12);
+        assert!(alloc.session_reservations_nonempty.load(Ordering::Acquire));
+        assert!(alloc.active_runs_nonempty.load(Ordering::Acquire));
+        assert!(alloc.claims_nonempty.load(Ordering::Acquire));
+        assert_eq!(alloc.session_reservation_len(), 1);
+
+        // Clearing session 11 empties all three and resets all three hints.
+        alloc.clear_session(11);
+        assert_eq!(alloc.session_reservation_len(), 0);
+        assert!(!alloc.session_reservations_nonempty.load(Ordering::Acquire));
+        assert!(!alloc.active_runs_nonempty.load(Ordering::Acquire));
+        assert!(!alloc.claims_nonempty.load(Ordering::Acquire));
+        assert!(alloc.claims.lock().is_empty());
+        assert!(alloc.tables.lock().get(&k).unwrap().run.is_none());
     }
 }

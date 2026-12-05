@@ -15268,7 +15268,11 @@ impl SharedConnectionPoolRegistry {
     }
 
     fn now_ms(&self) -> u64 {
-        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+        self.ms_at(Instant::now())
+    }
+
+    fn ms_at(&self, now: Instant) -> u64 {
+        u64::try_from(now.saturating_duration_since(self.epoch).as_millis()).unwrap_or(u64::MAX)
     }
 
     fn register_connection(&self) -> Arc<ConnectionPoolLiveMetrics> {
@@ -26524,21 +26528,31 @@ impl Connection {
     }
 
     fn has_live_vtab_instance(&self, table_name: &str) -> bool {
-        self.vtab_instances
-            .borrow()
-            .contains_key(&table_name.to_ascii_uppercase())
+        let vtabs = self.vtab_instances.borrow();
+        if vtabs.is_empty() {
+            return false;
+        }
+        if table_name.bytes().any(|byte| byte.is_ascii_lowercase()) {
+            vtabs.contains_key(&table_name.to_ascii_uppercase())
+        } else {
+            vtabs.contains_key(table_name)
+        }
     }
 
     /// Whether `table_name` refers to a virtual table — either a live instance
     /// or a persisted `CREATE VIRTUAL TABLE` recorded in the original DDL. Used
     /// to forbid column DDL on vtabs (GH #215).
     fn table_name_is_virtual(&self, table_name: &str) -> bool {
-        self.has_live_vtab_instance(table_name)
-            || self
-                .original_ddl_sql
-                .borrow()
-                .get(&table_name.to_ascii_lowercase())
-                .is_some_and(|sql| is_virtual_table_sql(sql))
+        if self.has_live_vtab_instance(table_name) {
+            return true;
+        }
+        let ddl = self.original_ddl_sql.borrow();
+        let sql = if table_name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            ddl.get(&table_name.to_ascii_lowercase())
+        } else {
+            ddl.get(table_name)
+        };
+        sql.is_some_and(|sql| is_virtual_table_sql(sql))
     }
 
     fn pragma_table_list_column_count(&self, table: &TableSchema) -> usize {
@@ -49382,34 +49396,41 @@ impl Connection {
             // bd-w78tx: stock refuses a statement whose triggers name a
             // missing relation before it changes any row.
             self.validate_dml_trigger_relations(statement)?;
-            let preserve_constraint_failure_rows =
-                statement_preserves_prior_changes_on_constraint(statement);
-            let preserve_last_insert_rowid_on_immediate_fk_failure = match statement {
-                Statement::Insert(insert) => {
-                    self.insert_immediate_fk_preserves_last_insert_rowid(insert)
-                }
-                _ => false,
-            };
-            return lean_future(|| {
-                self.with_statement_fk_validation_scope(
-                    preserve_constraint_failure_rows,
-                    preserve_last_insert_rowid_on_immediate_fk_failure,
-                    async || {
-                    lean_future(|| {
-                        self.execute_statement_dispatch_impl(
-                            cx,
-                            statement,
-                            params,
-                            precompiled,
-                            derived_storage_log_select,
-                        )
-                    })
-                    .await
-                    },
-                )
-            })
-            .await
-            .map_err(|error| Self::qualify_missing_target_table(error, statement));
+            // Only compute FK validation parameters and enter the FK scope
+            // wrapper when PRAGMA foreign_keys is enabled (bd-ih8ak Lever 2).
+            // Otherwise `with_statement_fk_validation_scope` is an immediate
+            // pass-through, so `insert_immediate_fk_preserves_last_insert_rowid`
+            // would clone TableSchema/Vec<ColumnInfo> only to discard the bool.
+            if self.pragma_state.borrow().foreign_keys {
+                let preserve_constraint_failure_rows =
+                    statement_preserves_prior_changes_on_constraint(statement);
+                let preserve_last_insert_rowid_on_immediate_fk_failure = match statement {
+                    Statement::Insert(insert) => {
+                        self.insert_immediate_fk_preserves_last_insert_rowid(insert)
+                    }
+                    _ => false,
+                };
+                return lean_future(|| {
+                    self.with_statement_fk_validation_scope(
+                        preserve_constraint_failure_rows,
+                        preserve_last_insert_rowid_on_immediate_fk_failure,
+                        async || {
+                            lean_future(|| {
+                                self.execute_statement_dispatch_impl(
+                                    cx,
+                                    statement,
+                                    params,
+                                    precompiled,
+                                    derived_storage_log_select,
+                                )
+                            })
+                            .await
+                        },
+                    )
+                })
+                .await
+                .map_err(|error| Self::qualify_missing_target_table(error, statement));
+            }
         }
 
         lean_future(|| {
@@ -51896,6 +51917,31 @@ impl Connection {
         statement: &'a Statement,
         params: Option<&[SqliteValue]>,
     ) -> Result<Cow<'a, Statement>> {
+        // Fast path (bd-ih8ak Lever 2): a plain `INSERT ... VALUES (...)` with
+        // no WITH/UPSERT/RETURNING whose values are purely scalar literals,
+        // placeholders, or unary signs over them cannot contain row values,
+        // subqueries, or `IN table_name` expressions. Skip all three AST walks.
+        if let Statement::Insert(insert) = statement
+            && insert.with.is_none()
+            && insert.upsert.is_empty()
+            && insert.returning.is_empty()
+            && let fsqlite_ast::InsertSource::Values(rows) = &insert.source
+            && rows.iter().flatten().all(|expr| {
+                matches!(
+                    expr,
+                    Expr::Literal(_, _) | Expr::Placeholder(_, _)
+                ) || matches!(
+                    expr,
+                    Expr::UnaryOp { expr: inner, .. }
+                        if matches!(
+                            inner.as_ref(),
+                            Expr::Literal(_, _) | Expr::Placeholder(_, _)
+                        )
+                )
+            })
+        {
+            return Ok(Cow::Borrowed(statement));
+        }
         // bd-s7gqh: codegen and the connection's evaluators compare single
         // values, and codegen reads a row value as NULL, so `(a, n) IS (NULL,
         // 1)` matched every row and `(a, n) = ('abc', 1)` none. Every
@@ -74238,22 +74284,23 @@ impl Connection {
     }
 
     fn txn_metrics_mark_started(&self) {
-        let mut started = false;
+        let mut started_at = None;
         {
             let mut metrics = self.txn_lifecycle_metrics.borrow_mut();
             if metrics.active_started_at.is_none() {
-                metrics.active_started_at = Some(Instant::now());
+                let now = Instant::now();
+                metrics.active_started_at = Some(now);
                 metrics.active_first_read_at = None;
                 metrics.active_first_write_at = None;
                 metrics.active_read_ops = 0;
                 metrics.active_write_ops = 0;
                 metrics.active_savepoint_depth = 0;
                 metrics.active_rollbacks = 0;
-                started = true;
+                started_at = Some(now);
             }
         }
-        if started {
-            self.note_connection_transaction_started();
+        if let Some(now) = started_at {
+            self.note_connection_transaction_started_at(now);
         }
     }
 
@@ -74293,13 +74340,16 @@ impl Connection {
     }
 
     fn txn_metrics_mark_finished(&self) {
-        {
-            let mut metrics = self.txn_lifecycle_metrics.borrow_mut();
-            let Some(started_at) = metrics.active_started_at.take() else {
-                return;
-            };
+        let _ = self.txn_metrics_mark_finished_returning_now();
+    }
 
-            let elapsed_ms_u128 = started_at.elapsed().as_millis();
+    fn txn_metrics_mark_finished_returning_now(&self) -> Option<Instant> {
+        let finished_at = {
+            let mut metrics = self.txn_lifecycle_metrics.borrow_mut();
+            let started_at = metrics.active_started_at.take()?;
+
+            let now = Instant::now();
+            let elapsed_ms_u128 = now.saturating_duration_since(started_at).as_millis();
             let elapsed_ms = u64::try_from(elapsed_ms_u128).unwrap_or(u64::MAX);
             metrics.completed_count = metrics.completed_count.saturating_add(1);
             metrics.completed_duration_ms_total = metrics
@@ -74315,8 +74365,10 @@ impl Connection {
             metrics.active_write_ops = 0;
             metrics.active_savepoint_depth = 0;
             metrics.active_rollbacks = 0;
-        }
-        self.note_connection_transaction_finished();
+            now
+        };
+        self.note_connection_transaction_finished_at(finished_at);
+        Some(finished_at)
     }
 
     fn note_connection_prepare_call(&self) {
@@ -74338,19 +74390,19 @@ impl Connection {
         }
     }
 
-    fn note_connection_transaction_started(&self) {
+    fn note_connection_transaction_started_at(&self, now: Instant) {
         let metrics = self.pool_metrics.get();
         if let Some(metrics) = metrics {
             self._shared_mvcc_state
-                .note_connection_transaction_started(metrics.as_ref());
+                .note_connection_transaction_started_at(metrics.as_ref(), now);
         }
     }
 
-    fn note_connection_transaction_finished(&self) {
+    fn note_connection_transaction_finished_at(&self, now: Instant) {
         let metrics = self.pool_metrics.get();
         if let Some(metrics) = metrics {
             self._shared_mvcc_state
-                .note_connection_transaction_finished(metrics.as_ref());
+                .note_connection_transaction_finished_at(metrics.as_ref(), now);
         }
     }
 
@@ -78276,8 +78328,9 @@ impl Connection {
         let txn_begin_schema_generation = self.autocommit_txn_begin_schema_generation.take();
         let txn_has_pending_writes = txn.has_pending_writes();
         let txn_begin_visible_commit_seq = txn.published_visible_commit_seq_hint();
-        let live_vtab_commit_keys: HashSet<String> =
-            self.active_live_vtab_names().into_iter().collect();
+        let has_live_vtab_txns = !self.live_vtab_transactions.borrow().is_empty();
+        let live_vtab_commit_keys: Option<HashSet<String>> = has_live_vtab_txns
+            .then(|| self.active_live_vtab_names().into_iter().collect());
 
         // Persistent read-only snapshot: if the autocommit transaction was
         // read-only and succeeded, park it for reuse by the next autocommit
@@ -78287,7 +78340,7 @@ impl Connection {
             && self.pager.is_memory()
             && !txn_has_pending_writes
             && !self.concurrent_txn.get()
-            && self.live_vtab_transactions.borrow().is_empty()
+            && !has_live_vtab_txns
         {
             // Rollback any previously parked snapshot (possible if a
             // re-entrant connection-fallback subquery parked its own
@@ -78311,9 +78364,13 @@ impl Connection {
         }
 
         // Virtual-table synchronization below may add writes to an initially
-        // clean pager transaction, so do not gate timing on its current dirtiness.
-        let commit_metrics_started =
-            (ok && !fsqlite_observability::metrics::metrics_disabled()).then(Instant::now);
+        // clean pager transaction, so time when either pager writes or active
+        // live virtual-table transactions can commit (avoiding `Instant::now()`
+        // on plain read-only autocommit queries).
+        let commit_metrics_started = (ok
+            && (txn_has_pending_writes || has_live_vtab_txns)
+            && !fsqlite_observability::metrics::metrics_disabled())
+        .then(Instant::now);
         let commit_pre_txn_start = hot_path_profile_enabled().then(Instant::now);
         if ok
             && !self.live_vtab_transactions.borrow().is_empty()
@@ -78937,7 +78994,7 @@ impl Connection {
         // Ensure connection-level transaction state is cleared regardless of outcome.
         self.concurrent_txn.set(false);
         self.end_concurrent_rowid_session();
-        self.txn_metrics_mark_finished();
+        let txn_finished_at = self.txn_metrics_mark_finished_returning_now();
         // This tail is only reached by autocommit paths that did not park a
         // retained writer transaction. Any direct-INSERT append hint was
         // learned inside the implicit transaction that just committed or
@@ -78958,7 +79015,10 @@ impl Connection {
         if committed_write && let Some(started) = commit_metrics_started {
             let metrics = fsqlite_observability::metrics::global();
             metrics.commits_total.inc();
-            metrics.commit_duration_seconds.observe(started.elapsed().as_secs_f64());
+            let now = txn_finished_at.unwrap_or_else(Instant::now);
+            metrics
+                .commit_duration_seconds
+                .observe(now.saturating_duration_since(started).as_secs_f64());
         }
         if committed_write && schema_change_boundary {
             self.publish_committed_schema_cookie(self.schema_cookie());
@@ -79018,13 +79078,17 @@ impl Connection {
             }
         }
         if committed_write {
-            self.arm_pending_local_live_vtab_preservation(
-                txn_begin_visible_commit_seq,
-                live_vtab_commit_keys,
-                !schema_change_boundary
-                    && txn_begin_schema_generation == Some(self.schema_generation()),
-                live_vtab_commit_succeeded,
-            );
+            if let Some(table_keys) = live_vtab_commit_keys {
+                self.arm_pending_local_live_vtab_preservation(
+                    txn_begin_visible_commit_seq,
+                    table_keys,
+                    !schema_change_boundary
+                        && txn_begin_schema_generation == Some(self.schema_generation()),
+                    live_vtab_commit_succeeded,
+                );
+            } else if self.pending_local_live_vtab_preservation.borrow().is_some() {
+                *self.pending_local_live_vtab_preservation.borrow_mut() = None;
+            }
         }
         // A failed post-durable xCommit leaves that user object suspect. It was
         // removed from both registries above; run its Rust destructor only after
@@ -97802,8 +97866,9 @@ impl Connection {
         // application must ROLLBACK or resolve the violation and COMMIT again).
         self.recheck_deferred_fk_at_commit().await?;
         let commit_pre_txn_start = hot_path_profile_enabled().then(Instant::now);
-        let live_vtab_commit_keys: HashSet<String> =
-            self.active_live_vtab_names().into_iter().collect();
+        let live_vtab_commit_keys: Option<HashSet<String>> =
+            (!self.live_vtab_transactions.borrow().is_empty())
+                .then(|| self.active_live_vtab_names().into_iter().collect());
         if !self.live_vtab_transactions.borrow().is_empty()
             && let Err(sync_error) = self.live_vtab_sync_all(cx)
         {
@@ -98458,12 +98523,16 @@ impl Connection {
             }
         }
         if committed_write {
-            self.arm_pending_local_live_vtab_preservation(
-                txn_begin_visible_commit_seq,
-                live_vtab_commit_keys,
-                txn_begin_schema_generation == Some(self.schema_generation()),
-                live_vtab_commit_succeeded,
-            );
+            if let Some(table_keys) = live_vtab_commit_keys {
+                self.arm_pending_local_live_vtab_preservation(
+                    txn_begin_visible_commit_seq,
+                    table_keys,
+                    txn_begin_schema_generation == Some(self.schema_generation()),
+                    live_vtab_commit_succeeded,
+                );
+            } else if self.pending_local_live_vtab_preservation.borrow().is_some() {
+                *self.pending_local_live_vtab_preservation.borrow_mut() = None;
+            }
         }
         if committed_write && let Some(schema_cookie) = schema_cookie_to_publish {
             self.publish_committed_schema_cookie(schema_cookie);
@@ -157136,12 +157205,20 @@ impl SharedMvccState {
         }
     }
 
-    fn note_connection_transaction_started(&self, metrics: &ConnectionPoolLiveMetrics) {
-        metrics.note_transaction_started(self.connection_pool_registry.now_ms());
+    fn note_connection_transaction_started_at(
+        &self,
+        metrics: &ConnectionPoolLiveMetrics,
+        now: Instant,
+    ) {
+        metrics.note_transaction_started(self.connection_pool_registry.ms_at(now));
     }
 
-    fn note_connection_transaction_finished(&self, metrics: &ConnectionPoolLiveMetrics) {
-        metrics.note_transaction_finished(self.connection_pool_registry.now_ms());
+    fn note_connection_transaction_finished_at(
+        &self,
+        metrics: &ConnectionPoolLiveMetrics,
+        now: Instant,
+    ) {
+        metrics.note_transaction_finished(self.connection_pool_registry.ms_at(now));
     }
 
     #[cfg(feature = "diagnostic-pragmas")]
@@ -195778,8 +195855,9 @@ fn is_implicit_autoindex_entry(name: &str, table_name: &str, sql: Option<&str>) 
 
 fn is_virtual_table_sql(sql: &str) -> bool {
     sql.trim_start()
-        .to_ascii_uppercase()
-        .starts_with("CREATE VIRTUAL TABLE")
+        .as_bytes()
+        .get(..20)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"CREATE VIRTUAL TABLE"))
 }
 
 /// Resolve a virtual table's shadow ownership using its declaration and the
@@ -272223,11 +272301,8 @@ mod autocommit_txn_tests {
             Box::pin(async move { self.inner.refresh_published_snapshot(cx).await })
         }
 
-        fn publish_authorized_deferred_commit<'a>(
-            &'a mut self,
-            cx: &'a Cx,
-        ) -> fsqlite_pager::traits::WalFuture<'a, ()> {
-            Box::pin(async move { self.inner.publish_authorized_deferred_commit(cx).await })
+        fn publish_authorized_deferred_commit(&mut self, cx: &Cx) -> Result<()> {
+            self.inner.publish_authorized_deferred_commit(cx)
         }
 
         // Conflict detection must see the real WAL state or the commit
@@ -272424,11 +272499,8 @@ mod autocommit_txn_tests {
             Box::pin(async move { self.inner.refresh_published_snapshot(cx).await })
         }
 
-        fn publish_authorized_deferred_commit<'a>(
-            &'a mut self,
-            cx: &'a Cx,
-        ) -> fsqlite_pager::traits::WalFuture<'a, ()> {
-            Box::pin(async move { self.inner.publish_authorized_deferred_commit(cx).await })
+        fn publish_authorized_deferred_commit(&mut self, cx: &Cx) -> Result<()> {
+            self.inner.publish_authorized_deferred_commit(cx)
         }
 
         fn append_frame<'a>(

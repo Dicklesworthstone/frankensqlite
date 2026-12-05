@@ -12041,11 +12041,13 @@ pub struct VdbeEngine {
     changes: usize,
     /// Exact logical rows implicitly deleted by REPLACE during this execution.
     replace_victims: Vec<ReplaceVictim>,
-    /// bd-ygcuj: when true, a single-row INSERT/UPDATE that deleted REPLACE
-    /// victims stages and unwinds its final row write before returning, so
-    /// connection-layer victim DELETE triggers and FK actions observe the
-    /// post-victim-delete pre-write state (matching stock SQLite).
-    stage_write_on_replace_victims: bool,
+    /// Packed per-statement insert-rollback bitflags (`bd-ih8ak` Lever 2 v2,
+    /// kept to 1 byte so `size_of::<VdbeEngine>()` stays within budget):
+    /// - bit 0 (`INSERT_ROLLBACK_STAGE_REPLACE_VICTIMS`): `bd-ygcuj` single-row
+    ///   REPLACE victim write deferral;
+    /// - bit 1 (`INSERT_ROLLBACK_PROGRAM_HAS_IDX_INSERT`): precomputed from the
+    ///   executing `VdbeProgram` iff it contains an `Opcode::IdxInsert`.
+    insert_rollback_flags: u8,
     /// Rowid of the last INSERT operation (for `last_insert_rowid()` support).
     last_insert_rowid: i64,
     /// Whether this execution recorded a real last-insert rowid.
@@ -13411,7 +13413,7 @@ impl VdbeEngine {
             last_compare_result: None,
             changes: 0,
             replace_victims: Vec::new(),
-            stage_write_on_replace_victims: false,
+            insert_rollback_flags: 0,
             last_insert_rowid: 0,
             last_insert_rowid_valid: false,
             autoinc_alloc_high_water: BTreeMap::new(),
@@ -13678,6 +13680,36 @@ impl VdbeEngine {
         }
     }
 
+    const INSERT_ROLLBACK_STAGE_REPLACE_VICTIMS: u8 = 1 << 0;
+    const INSERT_ROLLBACK_PROGRAM_HAS_IDX_INSERT: u8 = 1 << 1;
+
+    #[inline]
+    const fn stage_write_on_replace_victims(&self) -> bool {
+        (self.insert_rollback_flags & Self::INSERT_ROLLBACK_STAGE_REPLACE_VICTIMS) != 0
+    }
+
+    #[inline]
+    fn set_program_has_idx_insert(&mut self, has_idx_insert: bool) {
+        if has_idx_insert {
+            self.insert_rollback_flags |= Self::INSERT_ROLLBACK_PROGRAM_HAS_IDX_INSERT;
+        } else {
+            self.insert_rollback_flags &= !Self::INSERT_ROLLBACK_PROGRAM_HAS_IDX_INSERT;
+        }
+    }
+
+    /// Record provisional insert rollback metadata only when a later opcode
+    /// (`IdxInsert`) or caller (`stage_write_on_replace_victims` / UPDATE
+    /// restore) can actually consume it, avoiding a per-statement
+    /// `Box<ColdVdbeState>` allocation on plain indexless INSERTs (`bd-ih8ak`).
+    #[inline]
+    fn record_pending_insert_rollback(&mut self, rollback: PendingInsertRollback) {
+        if self.insert_rollback_flags != 0 || rollback.update_restore.is_some() {
+            self.set_pending_insert_rollback(Some(rollback));
+        } else if let Some(cold_state) = self.cold_state_mut() {
+            cold_state.pending_insert_rollback = None;
+        }
+    }
+
     #[inline]
     fn take_pending_idx_entries(&mut self) -> Vec<(i32, Vec<u8>)> {
         self.cold_state_mut().map_or_else(Vec::new, |cold_state| {
@@ -13872,7 +13904,7 @@ impl VdbeEngine {
         self.last_compare_result = None;
         self.changes = 0;
         self.replace_victims.clear();
-        self.stage_write_on_replace_victims = false;
+        self.insert_rollback_flags = 0;
         self.last_insert_rowid = 0;
         self.last_insert_rowid_valid = false;
         self.autoinc_alloc_high_water.clear();
@@ -13951,7 +13983,7 @@ impl VdbeEngine {
         if !self.replace_victims.is_empty() {
             self.replace_victims.clear();
         }
-        self.stage_write_on_replace_victims = false;
+        self.insert_rollback_flags = 0;
         self.last_insert_rowid = 0;
         self.last_insert_rowid_valid = false;
         if !self.autoinc_alloc_high_water.is_empty() {
@@ -15024,7 +15056,11 @@ impl VdbeEngine {
     /// Enable or disable bd-ygcuj staged-write deferral when REPLACE victims
     /// are deleted during a single-row INSERT or UPDATE.
     pub fn set_stage_write_on_replace_victims(&mut self, enabled: bool) {
-        self.stage_write_on_replace_victims = enabled;
+        if enabled {
+            self.insert_rollback_flags |= Self::INSERT_ROLLBACK_STAGE_REPLACE_VICTIMS;
+        } else {
+            self.insert_rollback_flags &= !Self::INSERT_ROLLBACK_STAGE_REPLACE_VICTIMS;
+        }
     }
 
     /// Take the staged REPLACE write captured by
@@ -15041,7 +15077,7 @@ impl VdbeEngine {
     /// database state.
     #[allow(clippy::too_many_lines)]
     pub async fn stash_staged_replace_write(&mut self) -> Result<()> {
-        if !self.stage_write_on_replace_victims || self.replace_victims.is_empty() {
+        if !self.stage_write_on_replace_victims() || self.replace_victims.is_empty() {
             return Ok(());
         }
 
@@ -17899,6 +17935,7 @@ impl VdbeEngine {
             self.cursor_root_pages.clear();
         }
         self.constraint_failure_action = None;
+        self.set_program_has_idx_insert(program.has_idx_insert_ops());
         self.statement_state_clean = false;
         let shared_table_index_meta = program.shared_table_index_meta();
         if !Arc::ptr_eq(&self.table_index_meta, shared_table_index_meta) {
@@ -18010,6 +18047,7 @@ impl VdbeEngine {
                 self.cursor_root_pages.clear();
             }
             self.constraint_failure_action = None;
+            self.set_program_has_idx_insert(program.has_idx_insert_ops());
             self.statement_state_clean = false;
             let shared_table_index_meta = program.shared_table_index_meta();
             if !Arc::ptr_eq(&self.table_index_meta, shared_table_index_meta) {
@@ -20896,13 +20934,13 @@ impl VdbeEngine {
                             self.last_insert_rowid = rowid;
                             self.last_insert_rowid_valid = true;
                         }
-                        self.set_pending_insert_rollback(Some(PendingInsertRollback {
+                        self.record_pending_insert_rollback(PendingInsertRollback {
                             cursor_id,
                             rowid,
                             previous_last_insert_rowid,
                             previous_last_insert_rowid_valid,
                             update_restore: pending_update_restore,
-                        }));
+                        });
                     } else {
                         self.set_pending_insert_rollback(None);
                         // When OE_IGNORE skips the insert (unique or rowid
@@ -21730,7 +21768,7 @@ impl VdbeEngine {
                             })
                             .await?
                         {
-                            let capture_wr_old_delete = self.stage_write_on_replace_victims
+                            let capture_wr_old_delete = self.stage_write_on_replace_victims()
                                 && (op.p5 & OPFLAG_REPLACE_VICTIM) == 0
                                 && !self.replace_victims.is_empty();
                             let mut removed_entry = None;
@@ -21764,7 +21802,7 @@ impl VdbeEngine {
                             }
                         }
                     } else {
-                        let capture_wr_old_delete = self.stage_write_on_replace_victims
+                        let capture_wr_old_delete = self.stage_write_on_replace_victims()
                             && (op.p5 & OPFLAG_REPLACE_VICTIM) == 0
                             && !self.replace_victims.is_empty();
                         let mut staged_wr_entry = None;
@@ -26156,13 +26194,13 @@ impl VdbeEngine {
         self.last_insert_rowid_valid = true;
         self.last_insert_cursor_id = Some(cursor_id);
         self.set_conflict_skip_idx(false);
-        self.set_pending_insert_rollback(Some(PendingInsertRollback {
+        self.record_pending_insert_rollback(PendingInsertRollback {
             cursor_id,
             rowid,
             previous_last_insert_rowid,
             previous_last_insert_rowid_valid,
             update_restore: None,
-        }));
+        });
         self.pending_next_after_delete.remove(cursor_id);
         self.mark_storage_root_page_dirty(root_page);
         Ok(true)
@@ -26275,13 +26313,13 @@ impl VdbeEngine {
             }
             self.mark_storage_root_page_dirty(root_page);
             self.changes += 1;
-            self.set_pending_insert_rollback(Some(PendingInsertRollback {
+            self.record_pending_insert_rollback(PendingInsertRollback {
                 cursor_id,
                 rowid,
                 previous_last_insert_rowid,
                 previous_last_insert_rowid_valid,
                 update_restore: None,
-            }));
+            });
             self.last_insert_cursor_id = Some(cursor_id);
             self.set_conflict_skip_idx(false);
             self.clear_pending_idx_entries();
@@ -26348,13 +26386,13 @@ impl VdbeEngine {
         self.changes += 1;
         self.last_insert_rowid = rowid;
         self.last_insert_rowid_valid = true;
-        self.set_pending_insert_rollback(Some(PendingInsertRollback {
+        self.record_pending_insert_rollback(PendingInsertRollback {
             cursor_id,
             rowid,
             previous_last_insert_rowid,
             previous_last_insert_rowid_valid,
             update_restore: None,
-        }));
+        });
         self.last_insert_cursor_id = Some(cursor_id);
         self.set_conflict_skip_idx(false);
         self.clear_pending_idx_entries();
@@ -26597,13 +26635,13 @@ impl VdbeEngine {
                         self.last_insert_rowid_valid = true;
                         self.last_insert_cursor_id = Some(cursor_id);
                         self.set_conflict_skip_idx(false);
-                        self.set_pending_insert_rollback(Some(PendingInsertRollback {
+                        self.record_pending_insert_rollback(PendingInsertRollback {
                             cursor_id,
                             rowid,
                             previous_last_insert_rowid,
                             previous_last_insert_rowid_valid,
                             update_restore: None,
-                        }));
+                        });
                         self.pending_next_after_delete.remove(cursor_id);
                         // CRITICAL FIX: Mark table dirty so MemDB fast paths
                         // know the data is stale and fall back to pager reads.
@@ -26683,13 +26721,13 @@ impl VdbeEngine {
                     self.last_insert_rowid_valid = true;
                     self.last_insert_cursor_id = Some(cursor_id);
                     self.set_conflict_skip_idx(false);
-                    self.set_pending_insert_rollback(Some(PendingInsertRollback {
+                    self.record_pending_insert_rollback(PendingInsertRollback {
                         cursor_id,
                         rowid,
                         previous_last_insert_rowid,
                         previous_last_insert_rowid_valid,
                         update_restore: None,
-                    }));
+                    });
                     self.pending_next_after_delete.remove(cursor_id);
                 } else {
                     return Err(FrankenError::internal(format!(
@@ -27232,13 +27270,13 @@ impl VdbeEngine {
         self.last_insert_rowid_valid = true;
         self.last_insert_cursor_id = Some(template.cursor_id);
         self.set_conflict_skip_idx(false);
-        self.set_pending_insert_rollback(Some(PendingInsertRollback {
+        self.record_pending_insert_rollback(PendingInsertRollback {
             cursor_id: template.cursor_id,
             rowid,
             previous_last_insert_rowid,
             previous_last_insert_rowid_valid,
             update_restore: None,
-        }));
+        });
         self.clear_pending_idx_entries();
         self.pending_next_after_delete.remove(template.cursor_id);
         self.mark_storage_root_page_dirty(template.root_page);
@@ -56517,6 +56555,113 @@ mod tests {
             "simple non-feature statements should not allocate the cold sidecar"
         );
         assert!(engine.statement_cold_state.is_empty());
+    }
+
+    #[test]
+    fn test_indexless_insert_does_not_allocate_cold_state_sidecar() {
+        let mut db = MemDatabase::new();
+        let table_root = db.create_table(1);
+
+        let mut builder = ProgramBuilder::new();
+        builder.emit_op(Opcode::OpenWrite, 0, table_root, 0, P4::None, 0);
+        builder.emit_op(Opcode::Integer, 1, 1, 0, P4::None, 0);
+        builder.emit_op(Opcode::Integer, 42, 2, 0, P4::None, 0);
+        builder.emit_op(Opcode::MakeRecord, 2, 1, 3, P4::None, 0);
+        builder.emit_op(Opcode::Insert, 0, 3, 1, P4::None, 2);
+        builder.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+        let program = builder.finish().expect("insert program should build");
+        assert!(
+            !program.has_idx_insert_ops(),
+            "indexless INSERT must not flag has_idx_insert_ops"
+        );
+
+        let mut engine = VdbeEngine::new(program.register_count());
+        engine.enable_storage_cursors(true);
+        engine.set_database(db);
+        engine.set_reject_mem_fallback(false);
+
+        assert_eq!(
+            run_async(engine.execute(&program)).expect("indexless insert should succeed"),
+            ExecOutcome::Done
+        );
+        assert!(
+            !engine.has_cold_state_allocated(),
+            "plain indexless INSERT should not allocate Box<ColdVdbeState>"
+        );
+        assert_eq!(engine.changes(), 1);
+    }
+
+    #[test]
+    fn test_indexed_insert_ignore_rolls_back_provisional_row_via_program_flag() {
+        let mut db = MemDatabase::new();
+        let table_root = db.create_table(1);
+        let index_root = db.allocate_root_page();
+
+        // Program: insert row (rowid=1, key=7) into table + index, then attempt
+        // INSERT OR IGNORE of row (rowid=2, key=7) which collides on the unique
+        // secondary index and must roll back the provisional table row.
+        let mut builder = ProgramBuilder::new();
+        builder.emit_op(Opcode::OpenWrite, 0, table_root, 0, P4::None, 0);
+        builder.emit_op(Opcode::OpenWrite, 1, index_root, 0, P4::None, 0);
+        // Row 1: rowid=1, key=7 (initializes index B-tree and inserts (7, 1)).
+        builder.emit_op(Opcode::Integer, 1, 1, 0, P4::None, 0);
+        builder.emit_op(Opcode::Integer, 7, 2, 0, P4::None, 0);
+        builder.emit_op(Opcode::Integer, 1, 3, 0, P4::None, 0);
+        builder.emit_op(Opcode::MakeRecord, 2, 1, 4, P4::None, 0);
+        builder.emit_op(Opcode::Insert, 0, 4, 1, P4::None, 2);
+        builder.emit_op(Opcode::MakeRecord, 2, 2, 5, P4::None, 0);
+        builder.emit_op(Opcode::IdxInsert, 1, 5, 1, P4::Table("t.k".to_owned()), 0);
+        // Row 2: rowid=2, duplicate key=7 with unique + OE_IGNORE (p5 = 1 | (4 << 1)).
+        builder.emit_op(Opcode::Integer, 2, 1, 0, P4::None, 0);
+        builder.emit_op(Opcode::Integer, 7, 2, 0, P4::None, 0);
+        builder.emit_op(Opcode::Integer, 2, 3, 0, P4::None, 0);
+        builder.emit_op(Opcode::MakeRecord, 2, 1, 4, P4::None, 0);
+        builder.emit_op(Opcode::Insert, 0, 4, 1, P4::None, 2);
+        builder.emit_op(Opcode::MakeRecord, 2, 2, 5, P4::None, 0);
+        builder.emit_op(
+            Opcode::IdxInsert,
+            1,
+            5,
+            1,
+            P4::Table("t.k".to_owned()),
+            1 | (4 << 1),
+        );
+        builder.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+        let program = builder
+            .finish()
+            .expect("indexed insert program should build");
+        assert!(
+            program.has_idx_insert_ops(),
+            "indexed INSERT must flag has_idx_insert_ops"
+        );
+
+        let mut engine = VdbeEngine::new(program.register_count());
+        engine.enable_storage_cursors(true);
+        engine.set_database(db);
+        engine.set_reject_mem_fallback(false);
+
+        assert_eq!(
+            run_async(engine.execute(&program))
+                .expect("INSERT OR IGNORE should roll back provisional table row on index conflict"),
+            ExecOutcome::Done
+        );
+        assert_eq!(engine.changes(), 1);
+        let tc = engine
+            .storage_cursors
+            .get_mut(&0)
+            .expect("table cursor should remain attached");
+        assert!(
+            !run_async(tc.cursor.table_move_to(&tc.cx, 2))
+                .expect("probe provisional rowid=2")
+                .is_found(),
+            "provisional table row must be rolled back after unique index conflict"
+        );
+        assert!(
+            run_async(tc.cursor.table_move_to(&tc.cx, 1))
+                .expect("probe original rowid=1")
+                .is_found(),
+            "original rowid=1 must remain intact"
+        );
     }
 
     #[test]

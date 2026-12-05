@@ -235,9 +235,15 @@ struct WalPublishedSnapshot {
     generation: WalGenerationIdentity,
     last_commit_frame: Option<usize>,
     commit_count: u64,
-    /// Sorted 0-based indices of committed frames within `0..=last_commit_frame`.
-    commit_frames: Arc<Vec<usize>>,
+    /// Prefix length into `WalBackendAdapter::generation_commit_frames` (or
+    /// `detached_commit_frames` when a later WAL generation reset detached
+    /// this pinned snapshot's prefix; bd-ih8ak Lever 2).
+    commit_frames_len: usize,
+    detached_commit_frames: Option<Arc<Vec<usize>>>,
     page_index: Arc<WalPageIndex>,
+    /// Exact entry count of the materialized `page_index` (including any
+    /// deferred same-generation updates awaiting an in-place flush).
+    page_index_entries: usize,
     index_is_partial: bool,
 }
 
@@ -249,8 +255,10 @@ impl WalPublishedSnapshot {
             generation,
             last_commit_frame: None,
             commit_count: 0,
-            commit_frames: Arc::new(Vec::new()),
+            commit_frames_len: 0,
+            detached_commit_frames: None,
             page_index: Arc::new(WalPageIndex::default()),
+            page_index_entries: 0,
             index_is_partial: false,
         }
     }
@@ -265,7 +273,7 @@ fn wal_publication_snapshot_from_published(
         generation: snapshot.generation,
         last_commit_frame: snapshot.last_commit_frame,
         commit_count: snapshot.commit_count,
-        latest_frame_entries: snapshot.page_index.len(),
+        latest_frame_entries: snapshot.page_index_entries,
         index_is_partial: snapshot.index_is_partial,
     }
 }
@@ -408,6 +416,19 @@ pub struct WalBackendAdapter<F: VfsFile> {
     own_first_append_header: Option<(WalGenerationIdentity, WalGenerationIdentity)>,
     /// Active commit-published visibility plane for the current WAL generation.
     published_snapshot: WalPublishedSnapshot,
+    /// Generation owning `generation_commit_frames` (bd-ih8ak Lever 2).
+    generation_commit_frames_gen: WalGenerationIdentity,
+    /// Append-only sorted 0-based commit frame indices for
+    /// `generation_commit_frames_gen`, shared by prefix length across
+    /// `published_snapshot` and any same-generation `read_snapshot` so commits
+    /// never O(N^2)-clone the vector via `Arc::make_mut`.
+    generation_commit_frames: Vec<usize>,
+    /// Page-index updates for `published_snapshot` deferred while a pinned
+    /// reader temporarily keeps `Arc::strong_count(&page_index) > 1` (notably
+    /// the committing transaction's own `read_snapshot` moments before
+    /// `end_native_read`). Flushed in-place as soon as the refcount drops to 1,
+    /// or via `Arc::make_mut` before any caller inspects `published_snapshot`.
+    deferred_page_index_updates: Vec<(u32, usize)>,
     /// Monotonic publication sequence assigned to the next published snapshot.
     next_publication_seq: u64,
     /// Transaction-bounded read snapshot pinned at `begin_transaction()`.
@@ -696,6 +717,9 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             append_gate_cache: None,
             own_first_append_header: None,
             published_snapshot: WalPublishedSnapshot::empty(0, generation),
+            generation_commit_frames_gen: generation,
+            generation_commit_frames: Vec::new(),
+            deferred_page_index_updates: Vec::new(),
             next_publication_seq: 1,
             read_snapshot: None,
             pinned_backfilled_frames: 0,
@@ -748,6 +772,9 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             append_gate_cache: None,
             own_first_append_header: None,
             published_snapshot: WalPublishedSnapshot::empty(0, generation),
+            generation_commit_frames_gen: generation,
+            generation_commit_frames: Vec::new(),
+            deferred_page_index_updates: Vec::new(),
             next_publication_seq: 1,
             read_snapshot: None,
             pinned_backfilled_frames: 0,
@@ -923,12 +950,82 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         if backfilled_frames == 0 {
             return 0;
         }
-        u64::try_from(
-            snapshot
-                .commit_frames
-                .partition_point(|&frame_index| frame_index < backfilled_frames),
-        )
-        .unwrap_or(u64::MAX)
+        let commit_frames = self.snapshot_commit_frames(snapshot);
+        u64::try_from(commit_frames.partition_point(|&frame_index| frame_index < backfilled_frames))
+            .unwrap_or(u64::MAX)
+    }
+
+    fn snapshot_commit_frames<'a>(&'a self, snapshot: &'a WalPublishedSnapshot) -> &'a [usize] {
+        if let Some(detached) = snapshot.detached_commit_frames.as_deref() {
+            let len = snapshot.commit_frames_len.min(detached.len());
+            return &detached[..len];
+        }
+        if self.generation_commit_frames_gen == snapshot.generation {
+            let len = snapshot
+                .commit_frames_len
+                .min(self.generation_commit_frames.len());
+            return &self.generation_commit_frames[..len];
+        }
+        &[]
+    }
+
+    fn detach_read_snapshot_commit_frames_if_needed(&mut self) {
+        if let Some(read_snapshot) = self.read_snapshot.as_mut()
+            && read_snapshot.generation == self.generation_commit_frames_gen
+            && read_snapshot.detached_commit_frames.is_none()
+            && read_snapshot.commit_frames_len > 0
+        {
+            let len = read_snapshot
+                .commit_frames_len
+                .min(self.generation_commit_frames.len());
+            read_snapshot.detached_commit_frames =
+                Some(Arc::new(self.generation_commit_frames[..len].to_vec()));
+            read_snapshot.commit_frames_len = len;
+        }
+    }
+
+    fn apply_deferred_page_index_into(
+        map: &mut WalPageIndex,
+        deferred: &mut Vec<(u32, usize)>,
+        page_index_cap: usize,
+        index_is_partial: &mut bool,
+    ) {
+        for (page_number, frame_index) in deferred.drain(..) {
+            if map.len() < page_index_cap || map.contains_key(&page_number) {
+                map.insert(page_number, frame_index);
+            } else {
+                *index_is_partial = true;
+            }
+        }
+    }
+
+    fn try_flush_deferred_page_index_in_place(&mut self) {
+        if self.deferred_page_index_updates.is_empty() {
+            return;
+        }
+        if let Some(map) = Arc::get_mut(&mut self.published_snapshot.page_index) {
+            Self::apply_deferred_page_index_into(
+                map,
+                &mut self.deferred_page_index_updates,
+                self.page_index_cap,
+                &mut self.published_snapshot.index_is_partial,
+            );
+            self.published_snapshot.page_index_entries = map.len();
+        }
+    }
+
+    fn materialize_published_page_index(&mut self) {
+        if self.deferred_page_index_updates.is_empty() {
+            return;
+        }
+        let map = Arc::make_mut(&mut self.published_snapshot.page_index);
+        Self::apply_deferred_page_index_into(
+            map,
+            &mut self.deferred_page_index_updates,
+            self.page_index_cap,
+            &mut self.published_snapshot.index_is_partial,
+        );
+        self.published_snapshot.page_index_entries = map.len();
     }
 
     /// Refresh this handle from disk and republish the latest committed WAL
@@ -946,6 +1043,7 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         self.wal.refresh(cx).await?;
         self.publish_latest_committed_snapshot(cx, "refresh_published_snapshot")
             .await?;
+        self.materialize_published_page_index();
         Ok(self.published_snapshot())
     }
 
@@ -955,6 +1053,9 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         self.pinned_backfilled_frames = 0;
         self.passive_checkpoint_view = None;
         self.discard_pending_publication();
+        self.deferred_page_index_updates.clear();
+        self.generation_commit_frames.clear();
+        self.generation_commit_frames_gen = self.published_snapshot.generation;
         self.published_snapshot = WalPublishedSnapshot::empty(
             self.published_snapshot.publication_seq,
             self.published_snapshot.generation,
@@ -993,6 +1094,9 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             ),
             _ => (0, 0, false),
         };
+        if extend_previous {
+            self.materialize_published_page_index();
+        }
 
         let frame_delta_count = match (previous_last_commit, last_commit_frame) {
             (Some(prev), Some(curr)) if curr >= prev => curr.saturating_sub(prev),
@@ -1026,20 +1130,22 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             }
             page_index
         } else {
+            self.deferred_page_index_updates.clear();
             Arc::new(delta.page_index_updates)
         };
-        let commit_frames = if extend_previous {
-            let mut commit_frames = std::mem::replace(
-                &mut self.published_snapshot.commit_frames,
-                Arc::new(Vec::new()),
-            );
-            if !delta.commit_frames.is_empty() {
-                Arc::make_mut(&mut commit_frames).extend(delta.commit_frames);
+        if extend_previous {
+            if self.generation_commit_frames_gen != generation {
+                self.detach_read_snapshot_commit_frames_if_needed();
+                self.generation_commit_frames_gen = generation;
+                self.generation_commit_frames.clear();
             }
-            commit_frames
+            self.generation_commit_frames.extend(delta.commit_frames);
         } else {
-            Arc::new(delta.commit_frames)
-        };
+            self.detach_read_snapshot_commit_frames_if_needed();
+            self.generation_commit_frames_gen = generation;
+            self.generation_commit_frames = delta.commit_frames;
+        }
+        let commit_frames_len = self.generation_commit_frames.len();
 
         let publication_seq = self.next_publication_seq;
         self.next_publication_seq = self.next_publication_seq.saturating_add(1);
@@ -1049,8 +1155,10 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             generation,
             last_commit_frame,
             commit_count,
-            commit_frames,
+            commit_frames_len,
+            detached_commit_frames: None,
             page_index,
+            page_index_entries: latest_frame_entries,
             index_is_partial,
         };
 
@@ -2126,7 +2234,9 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         #[cfg(not(all(not(target_arch = "wasm32"), feature = "native")))]
         let _ = reset;
         self.invalidate_publication();
-        self.published_snapshot = WalPublishedSnapshot::empty(self.next_publication_seq, self.wal.generation_identity());
+        let reset_generation = self.wal.generation_identity();
+        self.generation_commit_frames_gen = reset_generation;
+        self.published_snapshot = WalPublishedSnapshot::empty(self.next_publication_seq, reset_generation);
         self.next_publication_seq = self.next_publication_seq.saturating_add(1);
         self.appended_tail_index = None;
         self.checkpoint_backfill_watermark = None;
@@ -2584,6 +2694,8 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         last_commit_frame: usize,
         scenario_id: &'static str,
     ) {
+        const DEFERRED_PAGE_INDEX_FLUSH_THRESHOLD: usize = 64;
+
         let generation = self.wal.generation_identity();
         let previous_last_commit = self.published_snapshot.last_commit_frame;
         let can_extend_previous = self.published_snapshot.generation == generation
@@ -2597,20 +2709,18 @@ impl<F: VfsFile> WalBackendAdapter<F> {
                 Arc::new(WalPageIndex::default()),
             )
         } else {
+            self.deferred_page_index_updates.clear();
             Arc::new(WalPageIndex::default())
-        };
-        let mut commit_frames = if can_extend_previous {
-            std::mem::replace(
-                &mut self.published_snapshot.commit_frames,
-                Arc::new(Vec::new()),
-            )
-        } else {
-            Arc::new(Vec::new())
         };
         let mut index_is_partial = if can_extend_previous {
             self.published_snapshot.index_is_partial
         } else {
             false
+        };
+        let mut page_index_entries = if can_extend_previous {
+            self.published_snapshot.page_index_entries
+        } else {
+            0
         };
         let previous_last_commit = if can_extend_previous {
             previous_last_commit
@@ -2625,31 +2735,86 @@ impl<F: VfsFile> WalBackendAdapter<F> {
 
         let mut frame_delta_count = 0_usize;
         let mut commit_delta_count = 0_u64;
-        for frame in &self.pending_publication_frames {
+        for idx in 0..self.pending_publication_frames.len() {
+            let frame = self.pending_publication_frames[idx];
             if previous_last_commit
                 .is_some_and(|previous_last_commit| frame.frame_index <= previous_last_commit)
                 || frame.frame_index > last_commit_frame
             {
                 continue;
             }
+            if frame_delta_count == 0
+                && (!can_extend_previous || self.generation_commit_frames_gen != generation)
+            {
+                self.detach_read_snapshot_commit_frames_if_needed();
+                self.generation_commit_frames_gen = generation;
+                self.generation_commit_frames.clear();
+            }
 
             frame_delta_count = frame_delta_count.saturating_add(1);
-            let page_index_map = Arc::make_mut(&mut page_index);
-            if page_index_map.len() < self.page_index_cap
-                || page_index_map.contains_key(&frame.page_number)
+            if let Some(page_index_map) = Arc::get_mut(&mut page_index) {
+                if !self.deferred_page_index_updates.is_empty() {
+                    Self::apply_deferred_page_index_into(
+                        page_index_map,
+                        &mut self.deferred_page_index_updates,
+                        self.page_index_cap,
+                        &mut index_is_partial,
+                    );
+                }
+                if page_index_map.len() < self.page_index_cap
+                    || page_index_map.contains_key(&frame.page_number)
+                {
+                    page_index_map.insert(frame.page_number, frame.frame_index);
+                } else {
+                    index_is_partial = true;
+                }
+                page_index_entries = page_index_map.len();
+            } else if self.deferred_page_index_updates.len() >= DEFERRED_PAGE_INDEX_FLUSH_THRESHOLD
             {
-                page_index_map.insert(frame.page_number, frame.frame_index);
+                let page_index_map = Arc::make_mut(&mut page_index);
+                Self::apply_deferred_page_index_into(
+                    page_index_map,
+                    &mut self.deferred_page_index_updates,
+                    self.page_index_cap,
+                    &mut index_is_partial,
+                );
+                if page_index_map.len() < self.page_index_cap
+                    || page_index_map.contains_key(&frame.page_number)
+                {
+                    page_index_map.insert(frame.page_number, frame.frame_index);
+                } else {
+                    index_is_partial = true;
+                }
+                page_index_entries = page_index_map.len();
             } else {
-                index_is_partial = true;
+                // Keep `page_index` shared without CoW-cloning while the
+                // committing transaction's own `read_snapshot` is about to
+                // drop in `end_native_read` (bd-ih8ak Lever 2).
+                if let Some((_, existing_frame)) = self
+                    .deferred_page_index_updates
+                    .iter_mut()
+                    .find(|(pg, _)| *pg == frame.page_number)
+                {
+                    *existing_frame = frame.frame_index;
+                } else if page_index.contains_key(&frame.page_number) {
+                    self.deferred_page_index_updates
+                        .push((frame.page_number, frame.frame_index));
+                } else if page_index_entries < self.page_index_cap {
+                    self.deferred_page_index_updates
+                        .push((frame.page_number, frame.frame_index));
+                    page_index_entries = page_index_entries.saturating_add(1);
+                } else {
+                    index_is_partial = true;
+                }
             }
             if frame.is_commit {
                 commit_delta_count = commit_delta_count.saturating_add(1);
-                let commit_frames_vec = Arc::make_mut(&mut commit_frames);
-                if commit_frames_vec
+                if self
+                    .generation_commit_frames
                     .last()
                     .is_none_or(|&last| frame.frame_index > last)
                 {
-                    commit_frames_vec.push(frame.frame_index);
+                    self.generation_commit_frames.push(frame.frame_index);
                 }
             }
         }
@@ -2663,7 +2828,6 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             // retain the async rebuild for the cases that genuinely need it.
             if can_extend_previous {
                 self.published_snapshot.page_index = page_index;
-                self.published_snapshot.commit_frames = commit_frames;
             }
             self.pending_publication_frames
                 .retain(|frame| frame.frame_index > last_commit_frame);
@@ -2672,14 +2836,16 @@ impl<F: VfsFile> WalBackendAdapter<F> {
 
         let publication_seq = self.next_publication_seq;
         self.next_publication_seq = self.next_publication_seq.saturating_add(1);
-        let latest_frame_entries = page_index.len();
+        let latest_frame_entries = page_index_entries;
         self.published_snapshot = WalPublishedSnapshot {
             publication_seq,
             generation,
             last_commit_frame: Some(last_commit_frame),
             commit_count: previous_commit_count.saturating_add(commit_delta_count),
-            commit_frames,
+            commit_frames_len: self.generation_commit_frames.len(),
+            detached_commit_frames: None,
             page_index,
+            page_index_entries: latest_frame_entries,
             index_is_partial,
         };
         // A batch may end with uncommitted frames after its last marker.
@@ -2959,6 +3125,8 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
                 }
             }
             self.publish_visible_snapshot(cx, frame_count.checked_sub(1), "begin_native_read").await?;
+            self.read_snapshot = None;
+            self.materialize_published_page_index();
             self.pinned_backfilled_frames =
                 usize::try_from(binding.boundary().backfilled_frames).unwrap_or(usize::MAX);
             self.read_snapshot = Some(self.published_snapshot.clone());
@@ -2976,6 +3144,7 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
             self.read_snapshot = None;
             self.pinned_backfilled_frames = 0;
             self.native_read_binding = None;
+            self.try_flush_deferred_page_index_in_place();
         }
         Ok(())
     }
@@ -3015,6 +3184,8 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
             self.wal.refresh(cx).await?;
             self.publish_latest_committed_snapshot(cx, "begin_transaction")
                 .await?;
+            self.read_snapshot = None;
+            self.materialize_published_page_index();
             self.read_snapshot = Some(self.published_snapshot.clone());
             self.pinned_backfilled_frames =
                 native_backfilled.unwrap_or_else(|| self.backfilled_frame_count());
@@ -3046,6 +3217,8 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
                     .checked_sub(1);
                 self.publish_visible_snapshot(cx, horizon, "begin_passive_checkpoint")
                     .await?;
+                self.read_snapshot = None;
+                self.materialize_published_page_index();
                 self.read_snapshot = Some(self.published_snapshot.clone());
                 self.pinned_backfilled_frames =
                     usize::try_from(view.backfilled_frames).unwrap_or(usize::MAX);
@@ -3056,6 +3229,8 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
                 self.wal.refresh(cx).await?;
                 self.publish_latest_committed_snapshot(cx, "begin_passive_checkpoint")
                     .await?;
+                self.read_snapshot = None;
+                self.materialize_published_page_index();
                 self.read_snapshot = Some(self.published_snapshot.clone());
                 self.pinned_backfilled_frames = self.backfilled_frame_count();
                 self.refresh_before_append = true;
@@ -3131,8 +3306,8 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
         Box::pin(async move { Self::refresh_published_snapshot(self, cx).await.map(Some) })
     }
 
-    fn publish_authorized_deferred_commit<'a>(&'a mut self, cx: &'a Cx) -> WalFuture<'a, ()> {
-        Box::pin(async move { Self::publish_authorized_deferred_commit(self, cx) })
+    fn publish_authorized_deferred_commit(&mut self, cx: &Cx) -> Result<()> {
+        Self::publish_authorized_deferred_commit(self, cx)
     }
 
     fn append_frame<'a>(
@@ -3235,7 +3410,8 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
                     )?);
                 }
             }
-            let mut wal_frames = Vec::with_capacity(frames.len());
+            let mut wal_frames: smallvec::SmallVec<[WalAppendFrameRef<'_>; 8]> =
+                smallvec::SmallVec::with_capacity(frames.len());
             for (index, frame) in frames.iter().enumerate() {
                 let page_data = encrypted_pages
                     .get(index)
@@ -3328,7 +3504,8 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
                     )?);
                 }
             }
-            let mut wal_frames = Vec::with_capacity(frames.len());
+            let mut wal_frames: smallvec::SmallVec<[WalAppendFrameRef<'_>; 8]> =
+                smallvec::SmallVec::with_capacity(frames.len());
             for (index, frame) in frames.iter().enumerate() {
                 let page_data = encrypted_pages
                     .get(index)
@@ -3674,6 +3851,7 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
             } else {
                 self.publish_latest_committed_snapshot(cx, "read_page_unpinned")
                     .await?;
+                self.materialize_published_page_index();
                 self.published_snapshot.clone()
             };
             if snapshot.last_commit_frame.is_none() {
@@ -3834,6 +4012,7 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
             } else {
                 self.publish_latest_committed_snapshot(cx, "committed_txns_since_page")
                     .await?;
+                self.materialize_published_page_index();
                 self.published_snapshot.clone()
             };
             let Some(last_commit_frame) = snapshot.last_commit_frame else {
@@ -3989,6 +4168,7 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
                     .iter()
                     .any(|page| *page > snapshot.snapshot_db_size)
             {
+                self.materialize_published_page_index();
                 let published = self.published_snapshot.clone();
                 for &page in &candidates {
                     if page > snapshot.snapshot_db_size
@@ -4095,29 +4275,23 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
             if let Some(snapshot) = &self.read_snapshot
                 && snapshot.generation == generation
             {
-                let in_prefix = snapshot
-                    .commit_frames
-                    .partition_point(|&frame_index| frame_index < prefix);
-                return Ok(u64::try_from(
-                    snapshot.commit_frames.len().saturating_sub(in_prefix),
-                )
-                .unwrap_or(u64::MAX));
+                let commit_frames = self.snapshot_commit_frames(snapshot);
+                let in_prefix = commit_frames.partition_point(|&frame_index| frame_index < prefix);
+                return Ok(
+                    u64::try_from(commit_frames.len().saturating_sub(in_prefix))
+                        .unwrap_or(u64::MAX),
+                );
             }
             let last_commit_frame = self.wal.last_commit_frame(cx)?;
             if self.published_snapshot.generation == generation
                 && self.published_snapshot.last_commit_frame == last_commit_frame
             {
-                let in_prefix = self
-                    .published_snapshot
-                    .commit_frames
-                    .partition_point(|&frame_index| frame_index < prefix);
-                return Ok(u64::try_from(
-                    self.published_snapshot
-                        .commit_frames
-                        .len()
-                        .saturating_sub(in_prefix),
-                )
-                .unwrap_or(u64::MAX));
+                let commit_frames = self.snapshot_commit_frames(&self.published_snapshot);
+                let in_prefix = commit_frames.partition_point(|&frame_index| frame_index < prefix);
+                return Ok(
+                    u64::try_from(commit_frames.len().saturating_sub(in_prefix))
+                        .unwrap_or(u64::MAX),
+                );
             }
             let Some(end) = last_commit_frame else {
                 return Ok(0);
@@ -7981,8 +8155,8 @@ where
         })
     }
 
-    fn publish_authorized_deferred_commit<'a>(&'a mut self, cx: &'a Cx) -> WalFuture<'a, ()> {
-        Box::pin(async move { self.inner.publish_authorized_deferred_commit(cx) })
+    fn publish_authorized_deferred_commit(&mut self, cx: &Cx) -> Result<()> {
+        self.inner.publish_authorized_deferred_commit(cx)
     }
 
     fn append_frame<'a>(
@@ -11587,7 +11761,7 @@ mod tests {
         let request =
             |batch_id, wal_frame_payload_digest| fsqlite_wal::ParallelWalDurabilityRequest {
                 trace_id: batch_id,
-                scenario_id: "two-instance-continuity".to_owned(),
+                scenario_id: std::borrow::Cow::Borrowed("two-instance-continuity"),
                 certificate_epoch: 0,
                 durable_segment_epoch: 0,
                 batch_size: 1,
@@ -11799,7 +11973,7 @@ mod tests {
         let page = sample_page(u8::try_from(batch_id % 256).expect("seed fits u8"));
         let request = fsqlite_wal::ParallelWalDurabilityRequest {
             trace_id: batch_id,
-            scenario_id: "certificate-sidecar-compaction".to_owned(),
+            scenario_id: std::borrow::Cow::Borrowed("certificate-sidecar-compaction"),
             certificate_epoch: 0,
             durable_segment_epoch: 0,
             batch_size: 1,
@@ -12387,7 +12561,7 @@ mod tests {
                 .certify_and_publish(
                     fsqlite_wal::ParallelWalDurabilityRequest {
                         trace_id: batch_id,
-                        scenario_id: "bd-30ip9-epoch-check".to_owned(),
+                        scenario_id: std::borrow::Cow::Borrowed("bd-30ip9-epoch-check"),
                         certificate_epoch: 0,
                         durable_segment_epoch: 0,
                         batch_size: 1,
@@ -18498,5 +18672,92 @@ mod tests {
 
             probe_file.close(&cx).expect("close probe");
         });
+    }
+
+    #[test]
+    fn bd_ih8ak_deferred_page_index_and_shared_commit_frames_avoid_cow_and_preserve_isolation() {
+        let cx = test_cx();
+        let vfs = MemoryVfs::new();
+        let mut adapter = make_adapter(&vfs, &cx);
+
+        // Commit 1: page 1 = 0x11 (frame 0).
+        let page1_v1 = sample_page(0x11);
+        adapter.append_frame(&cx, 1, &page1_v1, 1).expect("append c1");
+        adapter.sync(&cx).expect("sync c1");
+
+        // Pin read_snapshot at commit 1 (strong_count == 2).
+        adapter.begin_transaction(&cx).expect("begin txn 1");
+        let base_map_ptr = Arc::as_ptr(&adapter.published_snapshot.page_index);
+        assert_eq!(adapter.read_page(&cx, 1).expect("read p1 v1"), Some(page1_v1.clone()));
+        assert_eq!(adapter.committed_txn_count_after_frame(&cx, 0).expect("count c1"), 1);
+
+        // Commit 2 (page 1 = 0x22, frame 1) & Commit 3 (page 2 = 0x33, frame 2)
+        // while read_snapshot is still pinned at commit 1.
+        let page1_v2 = sample_page(0x22);
+        let page2_v1 = sample_page(0x33);
+        adapter.append_frame(&cx, 1, &page1_v2, 1).expect("append c2");
+        adapter.sync(&cx).expect("sync c2");
+        adapter.append_frame(&cx, 2, &page2_v1, 2).expect("append c3");
+        adapter.sync(&cx).expect("sync c3");
+
+        // Published metadata tracks all 2 distinct pages and 3 commits while
+        // deferring page_index mutation so no HashMap clone occurred yet.
+        assert_eq!(
+            Arc::as_ptr(&adapter.published_snapshot.page_index),
+            base_map_ptr,
+            "pinned commit must defer page_index updates instead of CoW-cloning immediately"
+        );
+        assert_eq!(adapter.published_snapshot().latest_frame_entries, 2);
+        assert_eq!(adapter.published_snapshot().commit_count, 3);
+        assert_eq!(adapter.generation_commit_frames, vec![0, 1, 2]);
+        // Pinned reader still sees strictly commit 1 (both page data and commit count).
+        assert_eq!(adapter.read_page(&cx, 1).expect("pinned p1"), Some(page1_v1));
+        assert_eq!(adapter.read_page(&cx, 2).expect("pinned p2 absent"), None);
+        assert_eq!(adapter.committed_txn_count_after_frame(&cx, 0).expect("pinned count"), 1);
+
+        // Next begin_transaction drops the old read_snapshot before materializing:
+        // Arc::strong_count drops to 1, so deferred updates merge IN PLACE with 0 clone!
+        adapter.begin_transaction(&cx).expect("begin txn 2");
+        assert_eq!(
+            Arc::as_ptr(&adapter.published_snapshot.page_index),
+            base_map_ptr,
+            "in-place flush after releasing sole read_snapshot must reuse the same WalPageIndex Arc"
+        );
+        assert!(adapter.deferred_page_index_updates.is_empty());
+        assert_eq!(adapter.read_page(&cx, 1).expect("p1 v2"), Some(page1_v2));
+        assert_eq!(adapter.read_page(&cx, 2).expect("p2 v1"), Some(page2_v1));
+        assert_eq!(adapter.committed_txn_count_after_frame(&cx, 0).expect("count 3"), 3);
+        assert_eq!(adapter.committed_txn_count_after_frame(&cx, 1).expect("count after 1"), 2);
+
+        // External reader holding an Arc<WalPageIndex> clone across a commit +
+        // next begin MUST trigger true CoW so the external reader keeps its old view.
+        let (_, external_index) = adapter
+            .pinned_snapshot_page_index()
+            .expect("pinned page index");
+        assert_eq!(external_index.get(&1), Some(&1));
+        let page1_v3 = sample_page(0x44);
+        adapter.append_frame(&cx, 1, &page1_v3, 2).expect("append c4");
+        adapter.sync(&cx).expect("sync c4");
+        adapter.begin_transaction(&cx).expect("begin txn 3");
+        assert_ne!(
+            Arc::as_ptr(&adapter.published_snapshot.page_index),
+            Arc::as_ptr(&external_index),
+            "external reader pin must force CoW on materialize"
+        );
+        assert_eq!(external_index.get(&1), Some(&1));
+        assert_eq!(adapter.published_snapshot.page_index.get(&1), Some(&3));
+        assert_eq!(adapter.read_page(&cx, 1).expect("p1 v3"), Some(page1_v3));
+
+        // Detaching a pinned read_snapshot across a generation reset preserves
+        // its exact commit_frames prefix.
+        adapter.pinned_backfilled_frames = 3;
+        assert_eq!(adapter.pinned_backfilled_commit_count(), 3);
+        adapter.detach_read_snapshot_commit_frames_if_needed();
+        adapter.generation_commit_frames.clear();
+        assert_eq!(
+            adapter.pinned_backfilled_commit_count(),
+            3,
+            "detached pinned snapshot must retain its commit frames after generation clear"
+        );
     }
 }
