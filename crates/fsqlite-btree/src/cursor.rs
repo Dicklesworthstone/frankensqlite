@@ -38,7 +38,7 @@ use fsqlite_types::serial_type::{
     SerialTypeClass, classify_serial_type, read_varint, serial_type_len, varint_len, write_varint,
 };
 use fsqlite_types::sync_primitives::Instant;
-use fsqlite_types::value::binary_text_cmp;
+use fsqlite_types::value::{binary_text_cmp, int_float_cmp};
 use fsqlite_types::{
     PageData, PageNumber, PtrMapEntry, PtrMapType, SecureDeleteMode, SqliteValue, TextEncoding,
     WitnessKey, is_ptrmap_page, ptrmap_entry_offset, ptrmap_lock_byte_page, ptrmap_page_for,
@@ -6837,56 +6837,89 @@ impl<P: PageReader> BtCursor<P> {
 
     /// Order two stored index keys as this index orders them: exactly the
     /// order an insert of `lhs` finds against `rhs` already in the index, so
-    /// sorting keys with it and laying them out in that order builds the index
-    /// the inserts would have built.
+    /// Compare two stored index records in index order.
     ///
-    /// Two keys whose leading terms are different INTEGERs are ordered by
-    /// that term (reversed for a DESC first term) without decoding the rest,
-    /// on an index that compares stored bytes; everything else goes through
-    /// [`Self::compare_index_key_bytes_with_bias`] with `rhs` decoded.
+    /// Sorting keys with it and laying them out in that order builds the index
+    /// the inserts would have built. A compact leading [`IndexRecordSortKey`]
+    /// resolves distinct leading keys (NULL, INTEGER, REAL, UTF-8 TEXT up to
+    /// 16 bytes under built-in BINARY/NOCASE/RTRIM, and BLOB up to 16 bytes)
+    /// without decoding the record; ties and opaque keys fall back to
+    /// [`Self::compare_index_records_full`].
     #[must_use]
     pub fn compare_index_records(&self, lhs: &[u8], rhs: &[u8]) -> std::cmp::Ordering {
-        self.compare_index_records_keyed(
-            lhs,
-            self.index_record_sort_key(lhs),
-            rhs,
-            self.index_record_sort_key(rhs),
-        )
+        let spec = self.index_sort_key_spec();
+        let lhs_key = IndexRecordSortKey::from_record(lhs, spec);
+        let rhs_key = IndexRecordSortKey::from_record(rhs, spec);
+        if let Some(ord) = lhs_key.cmp_distinct(rhs_key, spec.first_desc) {
+            return ord;
+        }
+        self.compare_index_records_full(lhs, rhs)
     }
 
-    /// The term [`Self::compare_index_records`] orders `record` by before
-    /// decoding it: its leading INTEGER term, on an index that compares
-    /// stored bytes. A caller sorting many records reads it once per record
-    /// and passes it to [`Self::compare_index_records_keyed`].
+    /// Sort-key extraction metadata for this cursor's leading index term.
     #[must_use]
-    pub fn index_record_sort_key(&self, record: &[u8]) -> Option<i64> {
-        if matches!(self.index_key_compare_encoding(), TextEncoding::Utf8) {
-            record_leading_integer(record)
+    pub fn index_sort_key_spec(&self) -> IndexSortKeySpec {
+        let utf8 = matches!(self.index_key_compare_encoding(), TextEncoding::Utf8);
+        let first_desc = self.index_desc_flags.first().copied().unwrap_or(false);
+        let leading_collation = if !utf8 {
+            LeadingSortCollation::Other
         } else {
-            None
+            match self.index_collations.first().and_then(Option::as_deref) {
+                None => LeadingSortCollation::Binary,
+                Some(name) if name.eq_ignore_ascii_case("BINARY") => {
+                    let registry = self
+                        .collation_registry
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if registry.uses_builtin_implementation("BINARY") {
+                        LeadingSortCollation::Binary
+                    } else {
+                        LeadingSortCollation::Other
+                    }
+                }
+                Some(name) if name.eq_ignore_ascii_case("NOCASE") => {
+                    let registry = self
+                        .collation_registry
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if registry.uses_builtin_implementation("NOCASE") {
+                        LeadingSortCollation::Nocase
+                    } else {
+                        LeadingSortCollation::Other
+                    }
+                }
+                Some(name) if name.eq_ignore_ascii_case("RTRIM") => {
+                    let registry = self
+                        .collation_registry
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if registry.uses_builtin_implementation("RTRIM") {
+                        LeadingSortCollation::Rtrim
+                    } else {
+                        LeadingSortCollation::Other
+                    }
+                }
+                Some(_) => LeadingSortCollation::Other,
+            }
+        };
+        IndexSortKeySpec {
+            enabled: true,
+            utf8,
+            first_desc,
+            leading_collation,
         }
     }
 
-    /// [`Self::compare_index_records`] with each record's
-    /// [`Self::index_record_sort_key`] already read.
+    /// Extract the compact leading [`IndexRecordSortKey`] of `record`.
     #[must_use]
-    pub fn compare_index_records_keyed(
-        &self,
-        lhs: &[u8],
-        lhs_key: Option<i64>,
-        rhs: &[u8],
-        rhs_key: Option<i64>,
-    ) -> std::cmp::Ordering {
-        if let (Some(left), Some(right)) = (lhs_key, rhs_key)
-            && left != right
-        {
-            let ord = left.cmp(&right);
-            return if self.index_desc_flags.first().copied().unwrap_or(false) {
-                ord.reverse()
-            } else {
-                ord
-            };
-        }
+    pub fn index_record_sort_key(&self, record: &[u8]) -> IndexRecordSortKey {
+        IndexRecordSortKey::from_record(record, self.index_sort_key_spec())
+    }
+
+    /// Compare two stored index records by decoding `rhs` and comparing all
+    /// fields in index order without re-extracting a leading sort key.
+    #[must_use]
+    pub fn compare_index_records_full(&self, lhs: &[u8], rhs: &[u8]) -> std::cmp::Ordering {
         let parsed_rhs = {
             let _record_profile_scope = enter_record_profile_scope(RecordProfileScope::BtreeCursor);
             self.decode_index_key_for_compare(rhs)
@@ -6897,6 +6930,25 @@ impl<P: PageReader> BtCursor<P> {
             parsed_rhs.as_deref(),
             IndexSeekBias::LowerBound,
         )
+    }
+
+    /// Compare two stored index records with their leading
+    /// [`IndexRecordSortKey`]s already extracted.
+    #[must_use]
+    pub fn compare_index_records_keyed(
+        &self,
+        lhs: &[u8],
+        lhs_key: IndexRecordSortKey,
+        rhs: &[u8],
+        rhs_key: IndexRecordSortKey,
+    ) -> std::cmp::Ordering {
+        if let Some(ord) = lhs_key.cmp_distinct(
+            rhs_key,
+            self.index_desc_flags.first().copied().unwrap_or(false),
+        ) {
+            return ord;
+        }
+        self.compare_index_records_full(lhs, rhs)
     }
 
     /// Order two decoded key terms. TEXT compares its exact bytes (never the
@@ -8123,38 +8175,481 @@ enum TableLeafDeleteRewrite {
     Rebuilt(PageData),
 }
 
+/// Leading collation mode supported by [`IndexRecordSortKey`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeadingSortCollation {
+    /// Built-in UTF-8 `BINARY` collation.
+    Binary,
+    /// Built-in UTF-8 `NOCASE` collation (ASCII case fold; bails on embedded NUL).
+    Nocase,
+    /// Built-in UTF-8 `RTRIM` collation (strips trailing ASCII spaces `0x20`).
+    Rtrim,
+    /// Non-UTF-8 encoding or custom/overridden collation.
+    Other,
+}
+
+/// Sort-key extraction metadata read once from an [`IndexRecordOrder`] before
+/// sorting or merging staged index records (bd-w4pr1.13.15, bd-9gqop).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexSortKeySpec {
+    /// Whether leading sort-key extraction is active for this cursor.
+    pub enabled: bool,
+    /// Whether the index compares TEXT in UTF-8.
+    pub utf8: bool,
+    /// Whether the leading index term sorts descending.
+    pub first_desc: bool,
+    /// Leading collation mode for UTF-8 TEXT terms.
+    pub leading_collation: LeadingSortCollation,
+}
+
+impl IndexSortKeySpec {
+    /// Opaque spec for cursors that compare records by raw bytes rather than
+    /// SQLite index terms (e.g. time-travel cursors).
+    pub const OPAQUE: Self = Self {
+        enabled: false,
+        utf8: false,
+        first_desc: false,
+        leading_collation: LeadingSortCollation::Other,
+    };
+}
+
+const SORT_KEY_TAG_UNKNOWN: u8 = 0;
+const SORT_KEY_TAG_NULL: u8 = 1;
+const SORT_KEY_TAG_INT: u8 = 2;
+const SORT_KEY_TAG_REAL: u8 = 3;
+const SORT_KEY_TAG_TEXT: u8 = 4;
+const SORT_KEY_TAG_BLOB: u8 = 5;
+const SORT_KEY_FULL_BIT: u8 = 0x80;
+const SORT_KEY_LEN_MASK: u8 = 0x7f;
+
+/// Compact 18-byte pre-decoded leading key of a stored SQLite index record
+/// (bd-w4pr1.13.15, bd-9gqop).
+///
+/// Packs `NULL`, `INTEGER`, `REAL`, or a 16-byte zero-padded `TEXT`/`BLOB`
+/// prefix plus an exact-length flag with 1-byte alignment so `(u32, Self)`
+/// fits in 24 bytes with zero RSS growth over `(Option<i64>, usize)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexRecordSortKey {
+    bytes: [u8; 16],
+    tag: u8,
+    len_flag: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<IndexRecordSortKey>() == 18);
+
+impl IndexRecordSortKey {
+    /// Sentinel for malformed, disabled, or non-fast-path leading terms.
+    pub const UNKNOWN: Self = Self {
+        bytes: [0; 16],
+        tag: SORT_KEY_TAG_UNKNOWN,
+        len_flag: 0,
+    };
+
+    /// Leading `NULL` key (storage class 0).
+    pub const NULL: Self = Self {
+        bytes: [0; 16],
+        tag: SORT_KEY_TAG_NULL,
+        len_flag: 0,
+    };
+
+    #[inline]
+    const fn from_int(value: i64) -> Self {
+        let le = value.to_ne_bytes();
+        Self {
+            bytes: [
+                le[0], le[1], le[2], le[3], le[4], le[5], le[6], le[7], 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+            tag: SORT_KEY_TAG_INT,
+            len_flag: 0,
+        }
+    }
+
+    #[inline]
+    const fn from_real(value: f64) -> Self {
+        let le = value.to_bits().to_ne_bytes();
+        Self {
+            bytes: [
+                le[0], le[1], le[2], le[3], le[4], le[5], le[6], le[7], 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+            tag: SORT_KEY_TAG_REAL,
+            len_flag: 0,
+        }
+    }
+
+    #[inline]
+    fn from_bytes_prefix(tag: u8, field: &[u8]) -> Self {
+        let mut bytes = [0u8; 16];
+        let n = field.len().min(16);
+        bytes[..n].copy_from_slice(&field[..n]);
+        let full_bit = if field.len() <= 16 {
+            SORT_KEY_FULL_BIT
+        } else {
+            0
+        };
+        Self {
+            bytes,
+            tag,
+            len_flag: u8::try_from(n).unwrap_or(16) | full_bit,
+        }
+    }
+
+    #[inline]
+    fn from_text_nocase(field: &[u8]) -> Self {
+        let mut bytes = [0u8; 16];
+        let n = field.len().min(16);
+        for (dst, &src) in bytes[..n].iter_mut().zip(&field[..n]) {
+            // SQLite's NOCASE (sqlite3_strnicmp) stops byte comparison at a
+            // shared embedded NUL and breaks ties by full byte length. Defer
+            // any key with a NUL in its prefix to the full comparator.
+            if src == 0 {
+                return Self::UNKNOWN;
+            }
+            *dst = src.to_ascii_lowercase();
+        }
+        let full_bit = if field.len() <= 16 {
+            SORT_KEY_FULL_BIT
+        } else {
+            0
+        };
+        Self {
+            bytes,
+            tag: SORT_KEY_TAG_TEXT,
+            len_flag: u8::try_from(n).unwrap_or(16) | full_bit,
+        }
+    }
+
+    #[inline]
+    fn from_text_rtrim(field: &[u8]) -> Self {
+        let mut end = field.len();
+        while end > 0 && field[end - 1] == b' ' {
+            end -= 1;
+        }
+        Self::from_bytes_prefix(SORT_KEY_TAG_TEXT, &field[..end])
+    }
+
+    /// Returns `true` if this key holds a leading `INTEGER`.
+    #[inline]
+    #[must_use]
+    pub const fn is_int(self) -> bool {
+        self.tag == SORT_KEY_TAG_INT
+    }
+
+    /// Returns `true` if this key holds a leading `TEXT` prefix.
+    #[inline]
+    #[must_use]
+    pub const fn is_text(self) -> bool {
+        self.tag == SORT_KEY_TAG_TEXT
+    }
+
+    /// Extracts the `i64` payload of an `INTEGER` sort key.
+    #[inline]
+    #[must_use]
+    pub const fn as_int(self) -> i64 {
+        i64::from_ne_bytes([
+            self.bytes[0],
+            self.bytes[1],
+            self.bytes[2],
+            self.bytes[3],
+            self.bytes[4],
+            self.bytes[5],
+            self.bytes[6],
+            self.bytes[7],
+        ])
+    }
+
+    /// Extracts the `f64` payload of a `REAL` sort key.
+    #[inline]
+    #[must_use]
+    pub const fn as_real(self) -> f64 {
+        f64::from_bits(u64::from_ne_bytes([
+            self.bytes[0],
+            self.bytes[1],
+            self.bytes[2],
+            self.bytes[3],
+            self.bytes[4],
+            self.bytes[5],
+            self.bytes[6],
+            self.bytes[7],
+        ]))
+    }
+
+    /// Parse and validate `record` and extract its leading [`IndexRecordSortKey`].
+    #[inline]
+    #[must_use]
+    pub fn from_record(record: &[u8], spec: IndexSortKeySpec) -> Self {
+        if !spec.enabled {
+            return Self::UNKNOWN;
+        }
+        let Some(&first_byte) = record.first() else {
+            return Self::UNKNOWN;
+        };
+        let (header_size, mut offset) = if first_byte < 0x80 {
+            (usize::from(first_byte), 1usize)
+        } else {
+            let Some((hs, consumed)) = read_varint(record) else {
+                return Self::UNKNOWN;
+            };
+            let Ok(hs) = usize::try_from(hs) else {
+                return Self::UNKNOWN;
+            };
+            (hs, consumed)
+        };
+        if header_size > record.len() || header_size <= offset {
+            return Self::UNKNOWN;
+        }
+        let (leading_st, st_len) = if record[offset] < 0x80 {
+            (u64::from(record[offset]), 1usize)
+        } else {
+            let Some((st, consumed)) = read_varint(&record[offset..header_size]) else {
+                return Self::UNKNOWN;
+            };
+            (st, consumed)
+        };
+        offset += st_len;
+        let Some(leading_len_u64) = serial_type_len(leading_st) else {
+            return Self::UNKNOWN;
+        };
+        let Ok(leading_len) = usize::try_from(leading_len_u64) else {
+            return Self::UNKNOWN;
+        };
+        let Some(mut body) = header_size.checked_add(leading_len) else {
+            return Self::UNKNOWN;
+        };
+        if body > record.len() {
+            return Self::UNKNOWN;
+        }
+        while offset < header_size {
+            let (st, consumed) = if record[offset] < 0x80 {
+                (u64::from(record[offset]), 1usize)
+            } else {
+                let Some((st, consumed)) = read_varint(&record[offset..header_size]) else {
+                    return Self::UNKNOWN;
+                };
+                (st, consumed)
+            };
+            offset += consumed;
+            let Some(len_u64) = serial_type_len(st) else {
+                return Self::UNKNOWN;
+            };
+            let Ok(len) = usize::try_from(len_u64) else {
+                return Self::UNKNOWN;
+            };
+            let Some(next_body) = body.checked_add(len) else {
+                return Self::UNKNOWN;
+            };
+            body = next_body;
+        }
+        if body != record.len() {
+            return Self::UNKNOWN;
+        }
+
+        let field = &record[header_size..header_size + leading_len];
+        match leading_st {
+            0 => Self::NULL,
+            1 => Self::from_int(i64::from(i8::from_be_bytes([field[0]]))),
+            2 => Self::from_int(i64::from(i16::from_be_bytes([field[0], field[1]]))),
+            3 => {
+                let sign = if field[0] & 0x80 != 0 { 0xff } else { 0x00 };
+                Self::from_int(i64::from(i32::from_be_bytes([
+                    sign, field[0], field[1], field[2],
+                ])))
+            }
+            4 => Self::from_int(i64::from(i32::from_be_bytes([
+                field[0], field[1], field[2], field[3],
+            ]))),
+            5 => {
+                let sign = if field[0] & 0x80 != 0 { 0xff } else { 0x00 };
+                Self::from_int(i64::from_be_bytes([
+                    sign, sign, field[0], field[1], field[2], field[3], field[4], field[5],
+                ]))
+            }
+            6 => Self::from_int(i64::from_be_bytes([
+                field[0], field[1], field[2], field[3], field[4], field[5], field[6], field[7],
+            ])),
+            7 => {
+                let value = f64::from_bits(u64::from_be_bytes([
+                    field[0], field[1], field[2], field[3], field[4], field[5], field[6], field[7],
+                ]));
+                if value.is_nan() {
+                    Self::NULL
+                } else {
+                    Self::from_real(value)
+                }
+            }
+            8 => Self::from_int(0),
+            9 => Self::from_int(1),
+            10 | 11 => Self::UNKNOWN,
+            st if st % 2 == 0 => Self::from_bytes_prefix(SORT_KEY_TAG_BLOB, field),
+            _ => {
+                if !spec.utf8 {
+                    return Self::UNKNOWN;
+                }
+                match spec.leading_collation {
+                    LeadingSortCollation::Binary => {
+                        Self::from_bytes_prefix(SORT_KEY_TAG_TEXT, field)
+                    }
+                    LeadingSortCollation::Nocase => Self::from_text_nocase(field),
+                    LeadingSortCollation::Rtrim => Self::from_text_rtrim(field),
+                    LeadingSortCollation::Other => Self::UNKNOWN,
+                }
+            }
+        }
+    }
+
+    /// Compare two `TEXT` (or two `BLOB`) keys by their zero-padded 16-byte
+    /// prefixes and length/full metadata.
+    ///
+    /// Returns `None` on exact leading ties or >16-byte prefix ties so the
+    /// caller falls back to full record comparison.
+    #[inline]
+    #[must_use]
+    pub fn cmp_prefix_distinct(self, other: Self, first_desc: bool) -> Option<std::cmp::Ordering> {
+        let a_hi = u64::from_be_bytes([
+            self.bytes[0],
+            self.bytes[1],
+            self.bytes[2],
+            self.bytes[3],
+            self.bytes[4],
+            self.bytes[5],
+            self.bytes[6],
+            self.bytes[7],
+        ]);
+        let b_hi = u64::from_be_bytes([
+            other.bytes[0],
+            other.bytes[1],
+            other.bytes[2],
+            other.bytes[3],
+            other.bytes[4],
+            other.bytes[5],
+            other.bytes[6],
+            other.bytes[7],
+        ]);
+        let ord = if a_hi != b_hi {
+            a_hi.cmp(&b_hi)
+        } else {
+            let a_lo = u64::from_be_bytes([
+                self.bytes[8],
+                self.bytes[9],
+                self.bytes[10],
+                self.bytes[11],
+                self.bytes[12],
+                self.bytes[13],
+                self.bytes[14],
+                self.bytes[15],
+            ]);
+            let b_lo = u64::from_be_bytes([
+                other.bytes[8],
+                other.bytes[9],
+                other.bytes[10],
+                other.bytes[11],
+                other.bytes[12],
+                other.bytes[13],
+                other.bytes[14],
+                other.bytes[15],
+            ]);
+            if a_lo != b_lo {
+                a_lo.cmp(&b_lo)
+            } else {
+                let a_len = self.len_flag & SORT_KEY_LEN_MASK;
+                let b_len = other.len_flag & SORT_KEY_LEN_MASK;
+                if a_len != b_len {
+                    a_len.cmp(&b_len)
+                } else {
+                    let a_full = (self.len_flag & SORT_KEY_FULL_BIT) != 0;
+                    let b_full = (other.len_flag & SORT_KEY_FULL_BIT) != 0;
+                    if a_full == b_full {
+                        return None;
+                    }
+                    if a_full {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Greater
+                    }
+                }
+            }
+        };
+        Some(if first_desc { ord.reverse() } else { ord })
+    }
+
+    /// Compare two leading sort keys, returning `Some(ord)` only when the
+    /// leading term strictly orders the two records without needing full
+    /// record decoding or subsequent tie-breaker columns.
+    #[inline]
+    #[must_use]
+    pub fn cmp_distinct(self, other: Self, first_desc: bool) -> Option<std::cmp::Ordering> {
+        if self.tag == SORT_KEY_TAG_UNKNOWN || other.tag == SORT_KEY_TAG_UNKNOWN {
+            return None;
+        }
+        let ord = if self.tag == other.tag {
+            match self.tag {
+                SORT_KEY_TAG_INT => {
+                    let a = self.as_int();
+                    let b = other.as_int();
+                    if a == b {
+                        return None;
+                    }
+                    a.cmp(&b)
+                }
+                SORT_KEY_TAG_TEXT | SORT_KEY_TAG_BLOB => {
+                    return self.cmp_prefix_distinct(other, first_desc);
+                }
+                SORT_KEY_TAG_REAL => {
+                    let a = self.as_real();
+                    let b = other.as_real();
+                    if a < b {
+                        std::cmp::Ordering::Less
+                    } else if a > b {
+                        std::cmp::Ordering::Greater
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        } else {
+            match (self.tag, other.tag) {
+                (SORT_KEY_TAG_INT, SORT_KEY_TAG_REAL) => {
+                    let ord = int_float_cmp(self.as_int(), other.as_real());
+                    if ord == std::cmp::Ordering::Equal {
+                        return None;
+                    }
+                    ord
+                }
+                (SORT_KEY_TAG_REAL, SORT_KEY_TAG_INT) => {
+                    let ord = int_float_cmp(other.as_int(), self.as_real()).reverse();
+                    if ord == std::cmp::Ordering::Equal {
+                        return None;
+                    }
+                    ord
+                }
+                _ => self.tag.cmp(&other.tag),
+            }
+        };
+        Some(if first_desc { ord.reverse() } else { ord })
+    }
+}
+
 /// How an index orders its stored records ([`BtCursor::compare_index_records`]).
 ///
 /// It serves a caller that orders records while the cursor is otherwise
 /// borrowed: [`BtCursor::index_bulk_load_pulled_keys`] hands it to the closure
 /// that supplies the next key.
 pub trait IndexRecordOrder {
-    /// [`BtCursor::index_record_sort_key`].
-    fn index_record_sort_key(&self, record: &[u8]) -> Option<i64>;
+    /// Extraction metadata for [`IndexRecordSortKey::from_record`].
+    fn index_sort_key_spec(&self) -> IndexSortKeySpec;
 
-    /// [`BtCursor::compare_index_records_keyed`].
-    fn compare_index_records_keyed(
-        &self,
-        lhs: &[u8],
-        lhs_key: Option<i64>,
-        rhs: &[u8],
-        rhs_key: Option<i64>,
-    ) -> std::cmp::Ordering;
+    /// Full tie-break comparator used when [`IndexRecordSortKey::cmp_distinct`]
+    /// returns `None`.
+    fn compare_index_records_full(&self, lhs: &[u8], rhs: &[u8]) -> std::cmp::Ordering;
 }
 
 impl<P: PageReader> IndexRecordOrder for BtCursor<P> {
-    fn index_record_sort_key(&self, record: &[u8]) -> Option<i64> {
-        Self::index_record_sort_key(self, record)
+    fn index_sort_key_spec(&self) -> IndexSortKeySpec {
+        Self::index_sort_key_spec(self)
     }
 
-    fn compare_index_records_keyed(
-        &self,
-        lhs: &[u8],
-        lhs_key: Option<i64>,
-        rhs: &[u8],
-        rhs_key: Option<i64>,
-    ) -> std::cmp::Ordering {
-        Self::compare_index_records_keyed(self, lhs, lhs_key, rhs, rhs_key)
+    fn compare_index_records_full(&self, lhs: &[u8], rhs: &[u8]) -> std::cmp::Ordering {
+        Self::compare_index_records_full(self, lhs, rhs)
     }
 }
 
@@ -21239,6 +21734,129 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn test_index_record_sort_key_matches_full_comparator_across_collations_and_prefix_ties() {
+        // Every pair of leading keys across NULL, 1..8-byte INTEGERs, REALs
+        // (including -0.0, NaN, +/-inf, i64 boundary floats), TEXT with
+        // identical 16-byte prefixes / trailing spaces / embedded NULs / case
+        // variants / UTF-8, and BLOBs with identical 16-byte prefixes must
+        // agree strictly between `IndexRecordSortKey::cmp_distinct`,
+        // `compare_index_records`, and `compare_index_records_full` across
+        // BINARY, NOCASE, RTRIM, and ASC/DESC.
+        let leading_values: Vec<SqliteValue> = vec![
+            SqliteValue::Null,
+            SqliteValue::Integer(i64::MIN),
+            SqliteValue::Integer(-1_000_000_000_000), // 6-byte (serial type 5)
+            SqliteValue::Integer(-70_000),            // 3-byte (serial type 3)
+            SqliteValue::Integer(-1),
+            SqliteValue::Integer(0),
+            SqliteValue::Integer(1),
+            SqliteValue::Integer(42),
+            SqliteValue::Integer(70_000),
+            SqliteValue::Integer(1_000_000_000_000),
+            SqliteValue::Integer(9_007_199_254_740_993),
+            SqliteValue::Integer(i64::MAX),
+            SqliteValue::Float(f64::NEG_INFINITY),
+            SqliteValue::Float(-9_223_372_036_854_775_808.0),
+            SqliteValue::Float(-0.5),
+            SqliteValue::Float(-0.0),
+            SqliteValue::Float(0.0),
+            SqliteValue::Float(42.0),
+            SqliteValue::Float(42.25),
+            SqliteValue::Float(9_007_199_254_740_992.0),
+            SqliteValue::Float(9_223_372_036_854_775_808.0),
+            SqliteValue::Float(f64::INFINITY),
+            SqliteValue::Float(f64::NAN),
+            SqliteValue::Text("".into()),
+            SqliteValue::Text("   ".into()),
+            SqliteValue::Text("a".into()),
+            SqliteValue::Text("A".into()),
+            SqliteValue::Text("a ".into()),
+            SqliteValue::Text("a\x00".into()),
+            SqliteValue::Text("a\x00a".into()),
+            SqliteValue::Text("a\x00z".into()),
+            SqliteValue::Text("a\x01".into()),
+            SqliteValue::Text("abc".into()),
+            SqliteValue::Text("abc   ".into()),
+            SqliteValue::Text("ABC".into()),
+            SqliteValue::Text("abc!".into()),
+            SqliteValue::Text("0123456789abcde".into()), // 15 bytes
+            SqliteValue::Text("0123456789abcdef".into()), // exact 16 bytes
+            SqliteValue::Text("0123456789ABCDEF".into()), // exact 16 bytes uppercase
+            SqliteValue::Text("0123456789abcdef   ".into()), // 16 + trailing spaces
+            SqliteValue::Text("0123456789abcdefa".into()), // 17 bytes, same 16-byte prefix
+            SqliteValue::Text("0123456789abcdefA".into()), // 17 bytes uppercase suffix
+            SqliteValue::Text("0123456789abcdefb".into()), // 17 bytes, ties on 16-byte prefix
+            SqliteValue::Text("0123456789abcdef   x".into()), // 20 bytes, non-space after spaces
+            SqliteValue::Text("0123456789abcdef\x00a".into()),
+            SqliteValue::Text("0123456789abcdef\x00z".into()),
+            SqliteValue::Text("utf8-é-0123456789a".into()),
+            SqliteValue::Text("utf8-é-0123456789b".into()),
+            SqliteValue::Blob(Arc::from(&[][..])),
+            SqliteValue::Blob(Arc::from(&[0u8][..])),
+            SqliteValue::Blob(Arc::from(&[0u8, 0u8][..])),
+            SqliteValue::Blob(Arc::from(&[0u8, 1u8][..])),
+            SqliteValue::Blob(Arc::from(b"0123456789abcdef".as_slice())),
+            SqliteValue::Blob(Arc::from(b"0123456789abcdef\x00".as_slice())),
+            SqliteValue::Blob(Arc::from(b"0123456789abcdef\x01".as_slice())),
+        ];
+        let records: Vec<Vec<u8>> = leading_values
+            .into_iter()
+            .enumerate()
+            .map(|(idx, val)| {
+                serialize_record(&[
+                    val,
+                    SqliteValue::Integer(i64::try_from(idx).expect("small idx")),
+                ])
+            })
+            .collect();
+
+        for (desc, collation, encoding) in [
+            (false, None, TextEncoding::Utf8),
+            (true, None, TextEncoding::Utf8),
+            (false, Some("BINARY"), TextEncoding::Utf8),
+            (false, Some("NOCASE"), TextEncoding::Utf8),
+            (true, Some("NOCASE"), TextEncoding::Utf8),
+            (false, Some("RTRIM"), TextEncoding::Utf8),
+            (true, Some("RTRIM"), TextEncoding::Utf8),
+            (false, None, TextEncoding::Utf16le),
+        ] {
+            let mut store = MemPageStore::new(USABLE);
+            store.pages.insert(2, build_leaf_index(&[]));
+            let mut cursor =
+                BtCursor::new_with_index_desc(store, pn(2), USABLE, false, vec![desc, false]);
+            cursor.set_index_collation_context(
+                vec![collation.map(str::to_owned), None],
+                Arc::new(Mutex::new(CollationRegistry::new())),
+                encoding,
+            );
+            let spec = cursor.index_sort_key_spec();
+            let keys: Vec<IndexRecordSortKey> = records
+                .iter()
+                .map(|r| IndexRecordSortKey::from_record(r, spec))
+                .collect();
+
+            for (i, lhs) in records.iter().enumerate() {
+                for (j, rhs) in records.iter().enumerate() {
+                    let full = cursor.compare_index_records_full(lhs, rhs);
+                    let fast_only = keys[i].cmp_distinct(keys[j], spec.first_desc);
+                    if let Some(ord) = fast_only {
+                        assert_ne!(ord, std::cmp::Ordering::Equal);
+                        assert_eq!(
+                            ord, full,
+                            "cmp_distinct mismatch at ({i}, {j}) desc={desc} coll={collation:?} enc={encoding:?}"
+                        );
+                    }
+                    assert_eq!(
+                        cursor.compare_index_records_keyed(lhs, keys[i], rhs, keys[j]),
+                        full,
+                        "compare_index_records_keyed mismatch at ({i}, {j}) desc={desc} coll={collation:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

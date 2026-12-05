@@ -41,8 +41,9 @@ pub use cracking::{
     CrackedColumn, CrackingMetricsSnapshot, cracking_metrics_snapshot, reset_cracking_metrics,
 };
 pub use cursor::{
-    BtCursor, CursorPositionStamp, IndexRecordOrder, MemPageStore, PageReader, PageWriter,
-    TableAppendHint, TableLeafGapHint, TeardownTask, TransactionPageIo,
+    BtCursor, CursorPositionStamp, IndexRecordOrder, IndexRecordSortKey, IndexSortKeySpec,
+    LeadingSortCollation, MemPageStore, PageReader, PageWriter, TableAppendHint, TableLeafGapHint,
+    TeardownTask, TransactionPageIo,
 };
 pub use instrumentation::{
     BtreeCopyProfileSnapshot, BtreeLeafReuseSnapshot, BtreeMetricsSnapshot, BtreeOpType,

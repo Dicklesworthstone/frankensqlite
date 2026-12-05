@@ -318,8 +318,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use fsqlite_btree::cursor::{CursorPositionStamp, FirstIndexKeyIntegerLocalRunSegment};
 use fsqlite_btree::{
-    BtCursor, BtreeCursorOps, BtreePageHeader, BtreePageType, IndexRecordOrder, MemPageStore,
-    PageReader, PageWriter, SeekResult, header_offset_for_page,
+    BtCursor, BtreeCursorOps, BtreePageHeader, BtreePageType, IndexRecordOrder,
+    IndexRecordSortKey, IndexSortKeySpec, MemPageStore, PageReader, PageWriter, SeekResult,
+    header_offset_for_page,
 };
 use fsqlite_error::{
     ErrorCode, FrankenError, Result, SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_CONSTRAINT_ROWID,
@@ -6693,26 +6694,20 @@ enum CursorBackend {
 /// A time-travel cursor has no index comparison context and orders records
 /// by their bytes.
 impl IndexRecordOrder for CursorBackend {
-    fn index_record_sort_key(&self, record: &[u8]) -> Option<i64> {
+    fn index_sort_key_spec(&self) -> IndexSortKeySpec {
         match self {
-            Self::Mem(c) => c.index_record_sort_key(record),
-            Self::Temp(c) => c.index_record_sort_key(record),
-            Self::Txn(c) => c.index_record_sort_key(record),
-            Self::TimeTravel(_) => None,
+            Self::Mem(c) => c.index_sort_key_spec(),
+            Self::Temp(c) => c.index_sort_key_spec(),
+            Self::Txn(c) => c.index_sort_key_spec(),
+            Self::TimeTravel(_) => IndexSortKeySpec::OPAQUE,
         }
     }
 
-    fn compare_index_records_keyed(
-        &self,
-        lhs: &[u8],
-        lhs_key: Option<i64>,
-        rhs: &[u8],
-        rhs_key: Option<i64>,
-    ) -> Ordering {
+    fn compare_index_records_full(&self, lhs: &[u8], rhs: &[u8]) -> Ordering {
         match self {
-            Self::Mem(c) => c.compare_index_records_keyed(lhs, lhs_key, rhs, rhs_key),
-            Self::Temp(c) => c.compare_index_records_keyed(lhs, lhs_key, rhs, rhs_key),
-            Self::Txn(c) => c.compare_index_records_keyed(lhs, lhs_key, rhs, rhs_key),
+            Self::Mem(c) => c.compare_index_records_full(lhs, rhs),
+            Self::Temp(c) => c.compare_index_records_full(lhs, rhs),
+            Self::Txn(c) => c.compare_index_records_full(lhs, rhs),
             Self::TimeTravel(_) => lhs.cmp(rhs),
         }
     }
@@ -7720,9 +7715,17 @@ struct StagedRuns {
     records: u64,
 }
 
-/// One record's place in a [`StagedIndexBuild`]'s sort: its
-/// [`BtCursor::index_record_sort_key`], read once, and its position.
-type StagedSortEntry = (Option<i64>, usize);
+/// One record's place in a [`StagedIndexBuild`]'s sort: its compact pre-decoded
+/// leading [`IndexRecordSortKey`] (18 bytes) and its `u32` position in the
+/// arena (24 bytes total — identical to `(Option<i64>, usize)` for zero RSS
+/// growth; bd-w4pr1.13.15, bd-9gqop).
+#[derive(Clone, Copy, Debug)]
+struct StagedSortEntry {
+    pos: u32,
+    key: IndexRecordSortKey,
+}
+
+const _: () = assert!(std::mem::size_of::<StagedSortEntry>() == 24);
 
 /// What a bounded [`StagedIndexBuild`] counts per record besides its bytes:
 /// its end offset, and its entry in `build_staged_index`'s sort order.
@@ -7819,16 +7822,76 @@ impl StagedIndexBuild {
         self.runtime.is_some() && !self.ends.is_empty()
     }
 
-    /// The records' positions in index order, each with its sort key: the
-    /// order `order` gives them, comparing two records by their leading
-    /// INTEGER terms read once each where both have one and they differ.
+    /// The records' positions in index order, each with its compact pre-decoded
+    /// leading [`IndexRecordSortKey`]: compares inline by leading key and falls
+    /// back to `order.compare_index_records_full` only on ties or opaque keys.
     fn sorted_entries(&self, order: &dyn IndexRecordOrder) -> Vec<StagedSortEntry> {
-        let mut entries: Vec<StagedSortEntry> = (0..self.ends.len())
-            .map(|at| (order.index_record_sort_key(self.record(at)), at))
-            .collect();
-        entries.sort_unstable_by(|&(lhs_key, lhs), &(rhs_key, rhs)| {
-            order.compare_index_records_keyed(self.record(lhs), lhs_key, self.record(rhs), rhs_key)
-        });
+        let spec = order.index_sort_key_spec();
+        let mut entries: Vec<StagedSortEntry> = Vec::with_capacity(self.ends.len());
+        let mut all_int = true;
+        let mut all_text = true;
+        let mut start = 0usize;
+        for (at, &end) in self.ends.iter().enumerate() {
+            let record = &self.bytes[start..end];
+            start = end;
+            let key = IndexRecordSortKey::from_record(record, spec);
+            all_int &= key.is_int();
+            all_text &= key.is_text();
+            entries.push(StagedSortEntry {
+                pos: u32::try_from(at).expect("staged arena holds at most u32::MAX records"),
+                key,
+            });
+        }
+        let first_desc = spec.first_desc;
+        if all_int {
+            if first_desc {
+                entries.sort_unstable_by(|lhs, rhs| {
+                    let a = lhs.key.as_int();
+                    let b = rhs.key.as_int();
+                    if a == b {
+                        order.compare_index_records_full(
+                            self.record(usize::try_from(lhs.pos).expect("usize >= u32")),
+                            self.record(usize::try_from(rhs.pos).expect("usize >= u32")),
+                        )
+                    } else {
+                        b.cmp(&a)
+                    }
+                });
+            } else {
+                entries.sort_unstable_by(|lhs, rhs| {
+                    let a = lhs.key.as_int();
+                    let b = rhs.key.as_int();
+                    if a == b {
+                        order.compare_index_records_full(
+                            self.record(usize::try_from(lhs.pos).expect("usize >= u32")),
+                            self.record(usize::try_from(rhs.pos).expect("usize >= u32")),
+                        )
+                    } else {
+                        a.cmp(&b)
+                    }
+                });
+            }
+        } else if all_text {
+            entries.sort_unstable_by(|lhs, rhs| {
+                lhs.key
+                    .cmp_prefix_distinct(rhs.key, first_desc)
+                    .unwrap_or_else(|| {
+                        order.compare_index_records_full(
+                            self.record(usize::try_from(lhs.pos).expect("usize >= u32")),
+                            self.record(usize::try_from(rhs.pos).expect("usize >= u32")),
+                        )
+                    })
+            });
+        } else {
+            entries.sort_unstable_by(|lhs, rhs| {
+                lhs.key.cmp_distinct(rhs.key, first_desc).unwrap_or_else(|| {
+                    order.compare_index_records_full(
+                        self.record(usize::try_from(lhs.pos).expect("usize >= u32")),
+                        self.record(usize::try_from(rhs.pos).expect("usize >= u32")),
+                    )
+                })
+            });
+        }
         entries
     }
 
@@ -7864,9 +7927,13 @@ impl StagedIndexBuild {
             });
         let start = runs.end;
         let mut buffer: Vec<u8> = Vec::with_capacity(capacity);
-        for (at, &(_, position)) in entries.iter().enumerate() {
+        for (at, entry) in entries.iter().enumerate() {
             observe_bulk_execution_cancellation(cx, at)?;
-            let record = staged_record(&self.bytes, &self.ends, position);
+            let record = staged_record(
+                &self.bytes,
+                &self.ends,
+                usize::try_from(entry.pos).expect("usize >= u32"),
+            );
             let len = u32::try_from(record.len()).map_err(|_| FrankenError::TooBig)?;
             if !buffer.is_empty() && buffer.len() + 4 + record.len() > capacity {
                 runs.file.write_at(cx, runs.end, &buffer)?;
@@ -7890,6 +7957,9 @@ impl StagedIndexBuild {
     /// Stage `record`, or, with nothing staged, `false` when holding it would
     /// take a bounded arena past its bound.
     fn try_push(&mut self, record: &[u8]) -> bool {
+        if self.ends.len() >= usize::try_from(u32::MAX).unwrap_or(usize::MAX) {
+            return false;
+        }
         if let Some(bound) = self.bound.as_mut() {
             let bytes_needed = self.bytes.len().saturating_add(record.len());
             let records_needed = self.ends.len().saturating_add(1);
@@ -7925,9 +7995,9 @@ fn staged_record<'a>(bytes: &'a [u8], ends: &[usize], index: usize) -> &'a [u8] 
 /// A record of a staged build's merge (bd-lavaz).
 type StagedRecord = smallvec::SmallVec<[u8; 32]>;
 
-/// A record of a staged build's merge with its
-/// [`BtCursor::index_record_sort_key`].
-type StagedKeyedRecord = (StagedRecord, Option<i64>);
+/// A record of a staged build's merge with its compact leading
+/// [`IndexRecordSortKey`].
+type StagedKeyedRecord = (StagedRecord, IndexRecordSortKey);
 
 /// One run of a staged build's merge (bd-lavaz): a reader over its span of
 /// the run file and its current record with that record's sort key, `None`
@@ -7939,7 +8009,7 @@ struct StagedRunHead {
 
 impl StagedRunHead {
     /// Read the run's next record into `current`.
-    fn advance(&mut self, order: &dyn IndexRecordOrder) -> Result<()> {
+    fn advance(&mut self, spec: IndexSortKeySpec) -> Result<()> {
         let mut len = [0u8; 4];
         if !self.reader.read_exact_or_eof(&mut len)? {
             self.current = None;
@@ -7952,7 +8022,7 @@ impl StagedRunHead {
         if !self.reader.read_exact_or_eof(&mut record)? && len > 0 {
             return Err(FrankenError::internal("staged index run ends inside a record"));
         }
-        let key = order.index_record_sort_key(&record);
+        let key = IndexRecordSortKey::from_record(&record, spec);
         self.current = Some((record, key));
         Ok(())
     }
@@ -7963,6 +8033,7 @@ impl StagedRunHead {
 /// level of the tree. Equal heads go to the run written first. The merge
 /// owns the run file, which closes when the merge is dropped.
 struct StagedRunMerge {
+    spec: IndexSortKeySpec,
     heads: Vec<StagedRunHead>,
     tree: SorterMergeTree,
     /// The last record [`Self::next_ascending`] gave, with its sort key.
@@ -7982,6 +8053,7 @@ struct StagedRunMerge {
 fn staged_run_goes_first(
     heads: &[StagedRunHead],
     order: &dyn IndexRecordOrder,
+    first_desc: bool,
     left: usize,
     right: usize,
 ) -> bool {
@@ -7992,7 +8064,10 @@ fn staged_run_goes_first(
         (_, None) => false,
         (None, Some(_)) => true,
         (Some((lhs, lhs_key)), Some((rhs, rhs_key))) => {
-            order.compare_index_records_keyed(rhs, *rhs_key, lhs, *lhs_key) == Ordering::Less
+            rhs_key
+                .cmp_distinct(*lhs_key, first_desc)
+                .unwrap_or_else(|| order.compare_index_records_full(rhs, lhs))
+                == Ordering::Less
         }
     }
 }
@@ -8008,6 +8083,7 @@ impl StagedRunMerge {
         order: &dyn IndexRecordOrder,
         cx: &Cx,
     ) -> Result<(Self, usize)> {
+        let spec = order.index_sort_key_spec();
         let buffer = (budget / runs.spans.len().max(1)).max(1);
         let mut heads = Vec::with_capacity(runs.spans.len());
         for (at, &(start, end)) in runs.spans.iter().enumerate() {
@@ -8022,15 +8098,17 @@ impl StagedRunMerge {
                 ),
                 current: None,
             };
-            head.advance(order)?;
+            head.advance(spec)?;
             heads.push(head);
         }
+        let first_desc = spec.first_desc;
         let tree = SorterMergeTree::new(heads.len(), &mut |left, right| {
-            staged_run_goes_first(&heads, order, left, right)
+            staged_run_goes_first(&heads, order, first_desc, left, right)
         });
         let buffered = buffer.saturating_mul(heads.len());
         Ok((
             Self {
+                spec,
                 heads,
                 tree,
                 last: None,
@@ -8052,10 +8130,11 @@ impl StagedRunMerge {
         let Some((record, key)) = head.current.take() else {
             return Ok(None);
         };
-        head.advance(order)?;
+        head.advance(self.spec)?;
         let heads = &self.heads;
+        let first_desc = self.spec.first_desc;
         self.tree.replay(run, &mut |left, right| {
-            staged_run_goes_first(heads, order, left, right)
+            staged_run_goes_first(heads, order, first_desc, left, right)
         });
         self.taken += 1;
         Ok(Some((record, key)))
@@ -8077,7 +8156,10 @@ impl StagedRunMerge {
             }
         };
         if let Some((last, last_key)) = self.last.as_ref()
-            && order.compare_index_records_keyed(last, *last_key, &record, key) != Ordering::Less
+            && last_key
+                .cmp_distinct(key, self.spec.first_desc)
+                .unwrap_or_else(|| order.compare_index_records_full(last, &record))
+                != Ordering::Less
         {
             self.pending = Some(record);
             return None;
@@ -14938,17 +15020,18 @@ impl VdbeEngine {
             observe_execution_cancellation(&sc.cx)?;
             let order = staged.sorted_entries(&sc.cursor);
             observe_execution_cancellation(&sc.cx)?;
+            let first_desc = sc.cursor.index_sort_key_spec().first_desc;
             let mut ascends = true;
             for (at, pair) in order.windows(2).enumerate() {
                 observe_bulk_execution_cancellation(&sc.cx, at)?;
-                let ((lhs_key, lhs), (rhs_key, rhs)) = (pair[0], pair[1]);
-                if sc.cursor.compare_index_records_keyed(
-                    staged.record(lhs),
-                    lhs_key,
-                    staged.record(rhs),
-                    rhs_key,
-                ) != Ordering::Less
-                {
+                let (lhs, rhs) = (pair[0], pair[1]);
+                let ord = lhs.key.cmp_distinct(rhs.key, first_desc).unwrap_or_else(|| {
+                    sc.cursor.compare_index_records_full(
+                        staged.record(usize::try_from(lhs.pos).expect("usize >= u32")),
+                        staged.record(usize::try_from(rhs.pos).expect("usize >= u32")),
+                    )
+                });
+                if ord != Ordering::Less {
                     ascends = false;
                     break;
                 }
@@ -14959,7 +15042,9 @@ impl VdbeEngine {
                     .cursor
                     .index_bulk_load_sorted_keys(
                         &sc.cx,
-                        order.iter().map(|&(_, i)| staged.record(i)),
+                        order.iter().map(|entry| {
+                            staged.record(usize::try_from(entry.pos).expect("usize >= u32"))
+                        }),
                     )
                     .await?;
                 if usize::try_from(stored).ok() != Some(order.len()) {
@@ -14968,8 +15053,14 @@ impl VdbeEngine {
                     ));
                 }
             } else {
-                for &(_, i) in &order {
-                    lean_future(|| sc.cursor.index_insert(&sc.cx, staged.record(i))).await?;
+                for entry in &order {
+                    lean_future(|| {
+                        sc.cursor.index_insert(
+                            &sc.cx,
+                            staged.record(usize::try_from(entry.pos).expect("usize >= u32")),
+                        )
+                    })
+                    .await?;
                 }
             }
         }

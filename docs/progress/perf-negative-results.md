@@ -94,6 +94,100 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-05 - WIN (LANDED; text_200k_entry -3,758.10M Ir [-79.004%, 4.465x -> 0.937x FASTER THAN STOCK 3.54.1], text_self_join_1k -9.09M [-30.855%, 4.403x -> 3.044x], join_200k_entry -317.34M [-27.907%, 1.437x -> 1.036x], text_join_20k_x_20k -310.44M [-43.940%, 5.259x -> 2.948x], real_join_20k_x_20k -235.25M [-37.226%, 4.455x -> 2.796x], join_no_index_5k_x_5k -6.52M [-7.360%, 3.556x -> 3.294x], tb_join_200k -273.78M [-4.764%, 3.933x -> 3.746x], 200k peak RSS 0.994x-1.025x base [<=1.5x kill line], max non-autoindex control +0.007%, 12/12 stdout sha256 parity OK): compact 18-byte pre-decoded leading key on 24-byte staged autoindex entries with inline sort/merge comparisons (bd-w4pr1.13.15, bd-9gqop)
+
+- Target: staged automatic index sort and run-merge comparisons (`StagedIndexBuild::sorted_entries`,
+  `StagedRunMerge`, `build_staged_index`). On `956dd10f7` callgrind showed `compare_index_records_keyed`
+  spending `907-960 Ir/cmp` decoding full records on every comparison for TEXT/REAL keys (`77.6%` of
+  `text_200k_entry`, `42.6%` of `text_join_20k_x_20k`, `36.7%` of `real_join_20k_x_20k`, `29.2%` of
+  `text_self_join_1k`) and ~`100 Ir/cmp` through `&dyn IndexRecordOrder` + `self.record()` indexing
+  even on distinct INTEGER keys (`join_200k_entry`: `230.1M` quicksort + `144.66M`
+  `compare_index_records_keyed`). The earlier sorter salvage (`1733bc66b`) had been discarded over
+  `1.69x` peak RSS from a `~160 B` decoded key copy per entry.
+- Touched:
+  - `crates/fsqlite-btree/src/cursor.rs` & `crates/fsqlite-btree/src/lib.rs`:
+    - Added `LeadingSortCollation` (`Binary`, `Nocase`, `Rtrim`, `Other`), `IndexSortKeySpec`, and
+      compact 18-byte `IndexRecordSortKey { bytes: [u8; 16], tag: u8, len_flag: u8 }`
+      (`assert!(size_of::<IndexRecordSortKey>() == 18)`), covering `NULL`, `INTEGER` (inline
+      1/2/3/4/6/8-byte + 0/1 decode), `REAL` (IEEE-754 `f64`, `NaN -> NULL`, exact `int_float_cmp`
+      against `INTEGER`), UTF-8 `TEXT` (16-byte zero-padded prefix + exact-length `SORT_KEY_FULL_BIT`
+      for built-in `BINARY`, `NOCASE` [bailing to `UNKNOWN` on embedded `0x00` to match
+      `NoCaseCollation::compare`/`sqlite3_strnicmp`], and `RTRIM` [stripping trailing `0x20` before
+      prefixing], guarded by `CollationRegistry::uses_builtin_implementation`), and `BLOB` (16-byte
+      prefix + `SORT_KEY_FULL_BIT`).
+    - Added inline `cmp_prefix_distinct` (big-endian `u64` pair compare + length/full tie-break) and
+      `cmp_distinct`, plus `IndexRecordOrder::index_sort_key_spec` and `compare_index_records_full`
+      (skipping redundant leading-key extraction on ties).
+    - Added exhaustive unit keeper
+      `test_index_record_sort_key_matches_full_comparator_across_collations_and_prefix_ties`
+      (55x55 pairs x 8 collation/direction/encoding combinations = 24,200 pairwise checks).
+  - `crates/fsqlite-vdbe/src/engine.rs`:
+    - Replaced `type StagedSortEntry = (Option<i64>, usize)` with 24-byte
+      `struct StagedSortEntry { pos: u32, key: IndexRecordSortKey }`
+      (`assert!(size_of::<StagedSortEntry>() == 24)` — zero per-entry size growth; guarded at
+      `u32::MAX` records).
+    - Specialized `StagedIndexBuild::sorted_entries` for `all_int`, `all_text`, and mixed keys with
+      inline comparisons (eliminating `&dyn IndexRecordOrder` vtable calls and `staged_record()`
+      lookups on distinct keys), and wired inline `cmp_distinct` into `StagedRunHead`,
+      `staged_run_goes_first`, `StagedRunMerge::next_ascending`, and `build_staged_index`'s
+      strictly-ascending verification loop.
+  - `crates/fsqlite-core/tests/bd_9gqop_autoindex_compact_key_oracle.rs`: live stock SQLite `3.54.1`
+    (`rusqlite`) oracle keeper covering `BINARY`, `NOCASE`, `RTRIM`, 16-byte prefix ties
+    (15/16/17/24-byte strings, trailing spaces, case variants, UTF-8), mixed `INTEGER`/`REAL`
+    (`0`/`-0.0`, `42`/`42.0`, `9007199254740993`/`9007199254740992.0`, `i64::MIN`, 3B/6B ints),
+    `NULL`s, `BLOB`s, `STRICT` tables, `:memory:` + file-backed WAL, and multi-run external spills
+    (`PRAGMA cache_size = -16` over 600 prefix-tie TEXT rows).
+- Pre-registered kill lines (posted on `bd-9gqop` before building `V2`): `text_self_join_1k >= 25%`
+  Ir reduction, `join_200k_entry >= 20%` Ir reduction, 200k peak RSS `<= 1.5x` base,
+  `join_no_index_5k_x_5k <= +0.0%`, non-autoindex controls within `+0.1%`, 100% stdout parity vs
+  live stock `3.54.1`, keepers green, planted prefix-only no-tiebreak mutant red.
+- Measurement (`release-perf`, `strip=false`, live stock SQLite `3.54.1` `e82be4ba9f1c98b4`,
+  equal-length symlink arm & DB paths, 5-rep rotated `perf stat -e instructions:u` + 3-rep `wait4`
+  median peak RSS + `callgrind`, distinct-inode `A0` null control max `|A0-P|` `0.049%` on 11/12
+  rows and `0.133%` on `tb_join_200k`, `12/12` stdout sha256 parity OK; time cells VOID):
+  - Arms: `P` (`956dd10f7`, `hz3` `j-30097323753228026`, ELF `1c8b8729b6b04dda`), `V2`
+    (`956dd10f7` + `bd-9gqop`, `hz4` `j-30097323753228030`, ELF `3ffa554c88595624`).
+  - `text_self_join_1k`: stock `6.689M`, `P 29.453M (4.403x)` -> `V2 20.365M (-9.09M, -30.855%,
+    3.044x)`. Callgrind: `-9.105M` (`build 10.61M -> 1.52M`).
+  - `join_200k_entry` (INT): stock `791.087M`, `P 1,137.109M (1.437x)` -> `V2 819.773M (-317.34M,
+    -27.907%, 1.036x)`; peak RSS `35.4 MB -> 35.2 MB (0.994x)`. Callgrind: `-317.329M`.
+  - `text_200k_entry` (TEXT): stock `1,065.467M`, `P 4,756.856M (4.465x)` -> `V2 998.754M
+    (-3,758.10M, -79.004%, 0.937x FASTER THAN STOCK)`; peak RSS `35.3 MB -> 36.2 MB (1.025x)`.
+    Callgrind: `-3,757.725M`.
+  - `text_join_20k_x_20k`: stock `134.356M`, `P 706.519M (5.259x)` -> `V2 396.078M (-310.44M,
+    -43.940%, 2.948x)`.
+  - `real_join_20k_x_20k`: stock `141.860M`, `P 631.961M (4.455x)` -> `V2 396.707M (-235.25M,
+    -37.226%, 2.796x)`. Callgrind: `-235.261M` (`build 277.35M -> 42.46M`).
+  - `join_no_index_5k_x_5k`: stock `24.933M`, `P 88.650M (3.556x)` -> `V2 82.125M (-6.52M, -7.360%,
+    3.294x)`. Callgrind: `-6.524M`.
+  - `tb_join_200k`: stock `1,461.057M`, `P 5,746.969M (3.933x)` -> `V2 5,473.184M (-273.78M,
+    -4.764%, 3.746x)`.
+  - `text_prefix16_tie_1k` (adversarial 100%-tie 23-byte prefix): `+0.24M (+0.641%)`, exact parity.
+  - 4 non-autoindex controls: `scan_filter_agg +0.000%`, `group_by_1000_groups +0.004%`,
+    `rowid_lookups_200k +0.007%`, `join_1M_to_pk_1000 -0.001%`.
+- Verification:
+  - Planted Mutant RED (both keepers proven RED):
+    - `cmp_prefix_distinct` returning `Some(Equal)` on >16B shared prefix without tie-break decode
+      turned unit keeper `test_index_record_sort_key_matches_full_comparator_across_collations_and_prefix_ties`
+      RED (`exit 101`, `hz4` `j-30097323753228064`).
+    - Prefix-only compare without tie-break decode (breaking ties by `pos`) in `sorted_entries` +
+      `build_staged_index` turned stock oracle keeper `bd_9gqop_autoindex_compact_key_oracle` RED
+      (`exit 101`, `hz3` `j-30097323753228066`, `count(*) = 396` vs stock `720` — 324 missed matches).
+  - Gate 5 green: `clippy -D warnings` on `fsqlite-btree` + `fsqlite-vdbe` (`hz4`
+    `j-30097323753228044`) and `bd_9gqop_autoindex_compact_key_oracle` (`hz3`
+    `j-30097323753228045`); `fsqlite-btree --lib` `607/607` (`12` ignored, `hz2`
+    `j-30097323753228040`); `fsqlite-vdbe` `golden_bytecode_snapshots` `10/10` +
+    `issue_531_grouped_index_input` `15/15` + `fsqlite-vdbe --lib` `1,311` passed including all 13
+    staged/autoindex tests (only the 3 pre-existing `codegen::tests` failures, `hz4`
+    `j-30097323753228046`); `fsqlite-core` 14 keeper/join/DISTINCT/EXPLAIN/UTF-16/bulk-build oracle
+    suites `79/79` (`2` ignored, `hz4` `j-30097323753228047` + `j-30097323753228053`); `fsqlite-e2e`
+    8 join/EXPLAIN/concurrency suites `60/60` (`hz3` `j-30097323753228054`); `rustfmt --edition
+    2024 --check` clean; `ubs` 0 Critical.
+- Retry / follow-up condition: only revisit staged autoindex key representation if a profile shows
+  tie-heavy >16-byte shared-prefix keys (`compare_index_records_full`) or `COLLATE NOCASE`
+  expression-level join predicates (currently falling back to nested-loop without an autoindex)
+  dominating a user-shape workload.
+
 ## 2026-12-05 - WIN (LANDED; trig_src_20000 -173.34M Ir [-16.53%, 3.90x -> 3.26x stock 3.54.1, CPU 5.51x -> 4.22x], trig_cte_20000 -152.88M Ir [-17.46%, 3.93x -> 3.24x, CPU 5.88x -> 4.39x], trig_cte_nocase_20000 -156.38M [-17.85%, 3.23x, CPU 4.36x], trig_values_20000 -148.90M [-11.54%, 1.05x -> 0.93x — beats stock on Ir!], all 11/11 workloads faster -1.14%..-17.85%, max |A/A| 0.038%, 11/11 eq=True), with two REJECTED intermediate variants (v1 short of >=150M Ir / <=5.0x CPU kill lines; v2 regressed +15%..+20% Ir from secondary-index Expr::Case RowSet codegen + take_transaction cursor eviction): synchronous staged-page B-tree ops, single-session sync trigger replay, and PageData::clone_shared (bd-fpr5g lever 8 v3; closes bd-fpr5g)
 
 - Target: remaining async-future setup, `Box::pin` churn (~7 per row), `StagedPage.published` page-buffer cloning/poisoning, and `Opcode::Next`/EOF yields in `trig_src_20000` (`1,048.41M`, `3.90x Ir`, `5.51x CPU`) and `trig_cte_20000` (`875.66M`, `3.93x Ir`, `5.88x CPU`) after Lever 7 (`f3c99f29d`). Pre-registered kill lines: `>= 150M Ir` reduction on BOTH `trig_src_20000` and `trig_cte_20000`, BOTH `<= 5.0x` stock SQLite `3.54.1` on BOTH Ir AND CPU (`bd-fpr5g` close gate), `11/11 eq=True`, max `|A/A| <= 1.0%`, zero non-trigger control Ir regressions `> 1.0%`.
