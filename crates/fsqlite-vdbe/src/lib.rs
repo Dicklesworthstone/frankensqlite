@@ -1149,6 +1149,88 @@ fn append_hoisted_literal_prologue(
     }
 }
 
+/// Mark every instruction address targeted by a jump in `ops`.
+///
+/// Used by peephole passes so an instruction that is a branch target is never
+/// folded into a predecessor or replaced with `Noop` (which would cause jumps
+/// to skip the fused instruction).
+fn collect_jump_targets(ops: &[VdbeOp]) -> smallvec::SmallVec<[bool; 64]> {
+    let mut is_target = smallvec::smallvec![false; ops.len()];
+    let mut mark = |target: i32| {
+        if let Ok(idx) = usize::try_from(target)
+            && idx < is_target.len()
+        {
+            is_target[idx] = true;
+        }
+    };
+    for op in ops {
+        match op.opcode {
+            Opcode::Goto
+            | Opcode::Gosub
+            | Opcode::Once
+            | Opcode::If
+            | Opcode::IfNot
+            | Opcode::IsNull
+            | Opcode::NotNull
+            | Opcode::Rewind
+            | Opcode::Sort
+            | Opcode::SorterSort
+            | Opcode::Last
+            | Opcode::Next
+            | Opcode::SorterNext
+            | Opcode::Prev
+            | Opcode::SeekRowid
+            | Opcode::SeekGE
+            | Opcode::SeekGT
+            | Opcode::SeekLE
+            | Opcode::SeekLT
+            | Opcode::NotFound
+            | Opcode::NotExists
+            | Opcode::IfNoHope
+            | Opcode::Found
+            | Opcode::NoConflict
+            | Opcode::SorterCompare
+            | Opcode::IfNullRow
+            | Opcode::IfNotOpen
+            | Opcode::IsType
+            | Opcode::IfEmpty
+            | Opcode::IfSizeBetween
+            | Opcode::IdxLE
+            | Opcode::IdxGT
+            | Opcode::IdxLT
+            | Opcode::IdxGE
+            | Opcode::DecrJumpZero
+            | Opcode::IfPos
+            | Opcode::RowSetRead
+            | Opcode::RowSetTest
+            | Opcode::FkIfZero
+            | Opcode::IfNotZero
+            | Opcode::IncrVacuum
+            | Opcode::Filter
+            | Opcode::VFilter
+            | Opcode::VNext
+            | Opcode::IdxBulkLoad
+            | Opcode::HashAggOpen
+            | Opcode::HashAggStep
+            | Opcode::HashAggSort
+            | Opcode::HashAggNext => mark(op.p2),
+            Opcode::Init | Opcode::MustBeInt | Opcode::InitCoroutine if op.p2 > 0 => mark(op.p2),
+            Opcode::Eq | Opcode::Ne | Opcode::Lt | Opcode::Le | Opcode::Gt | Opcode::Ge
+                if (op.p5 & 0x20) == 0 =>
+            {
+                mark(op.p2);
+            }
+            Opcode::Jump => {
+                mark(op.p1);
+                mark(op.p2);
+                mark(op.p3);
+            }
+            _ => {}
+        }
+    }
+    is_target
+}
+
 /// bd-perf (V2.1): Peephole optimizer — fuse NewRowid+MakeRecord+Insert into
 /// FusedAppendInsert. Called from `ProgramBuilder::finish()` after label resolution.
 fn peephole_fuse_append_insert(ops: &mut smallvec::SmallVec<[VdbeOp; 64]>) {
@@ -1156,11 +1238,14 @@ fn peephole_fuse_append_insert(ops: &mut smallvec::SmallVec<[VdbeOp; 64]>) {
     if len < 3 {
         return;
     }
+    let is_jump_target = collect_jump_targets(ops);
     let mut i = 0;
     while i + 2 < len {
         if ops[i].opcode == Opcode::NewRowid
             && ops[i + 1].opcode == Opcode::MakeRecord
             && ops[i + 2].opcode == Opcode::Insert
+            && !is_jump_target[i + 1]
+            && !is_jump_target[i + 2]
         {
             let cursor = ops[i].p1;
             let r_rowid = ops[i].p2;
@@ -1173,12 +1258,34 @@ fn peephole_fuse_append_insert(ops: &mut smallvec::SmallVec<[VdbeOp; 64]>) {
             let insert_rowid_reg = ops[i + 2].p3;
             let insert_flags = ops[i + 2].p5;
             let oe_flag = insert_flags & 0x0F;
+            let rowid_in_record_inputs =
+                r_rowid >= r_start && r_rowid < r_start.saturating_add(n_cols);
+            let mut reg_read_elsewhere = rowid_in_record_inputs;
+            if !reg_read_elsewhere {
+                for (j, other) in ops.iter().enumerate() {
+                    if j == i || j == i + 1 || j == i + 2 {
+                        continue;
+                    }
+                    let spans = opcode_register_spans(other);
+                    if spans.read_len > 0 {
+                        let read_end = spans.read_start.saturating_add(spans.read_len);
+                        if (r_rowid >= spans.read_start && r_rowid < read_end)
+                            || (r_record >= spans.read_start && r_record < read_end)
+                        {
+                            reg_read_elsewhere = true;
+                            break;
+                        }
+                    }
+                }
+            }
 
             if cursor == insert_cursor
                 && r_record == insert_record_reg
                 && r_rowid == insert_rowid_reg
                 && oe_flag == 2
-            // OE_ABORT only
+                && (insert_flags & 0x10) == 0
+                && !reg_read_elsewhere
+            // OE_ABORT plain append only
             {
                 ops[i] = VdbeOp {
                     opcode: Opcode::FusedAppendInsert,

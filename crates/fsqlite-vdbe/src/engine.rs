@@ -13127,13 +13127,14 @@ impl VdbeEngine {
         Self::clear_storage_cursor_statement_state(sc);
     }
 
+    #[inline(never)]
     fn reclaim_all_unlanded_storage_cursor_rowids(&mut self, statement_failed: bool) {
-        let allocator = self.concurrent_rowid_allocator.clone();
+        let allocator = self.concurrent_rowid_allocator.as_deref();
         let schema_epoch = self.concurrent_rowid_schema_epoch;
         let session_id = self.concurrent_rowid_session_id;
         for sc in self.storage_cursors.values_mut() {
             Self::reclaim_unlanded_storage_cursor_rowid_with_allocator(
-                allocator.as_deref(),
+                allocator,
                 schema_epoch,
                 session_id,
                 sc,
@@ -15771,6 +15772,9 @@ impl VdbeEngine {
     }
 
     fn storage_cursor_runtime_meta(&self, root_page: i32) -> (RowIdMode, i64) {
+        if self.autoincrement_seq_by_root_page.is_empty() {
+            return (RowIdMode::Normal, 0);
+        }
         match self.autoincrement_seq_by_root_page.get(&root_page).copied() {
             Some(high_water) => (RowIdMode::AutoIncrement, high_water),
             None => (RowIdMode::Normal, 0),
@@ -16865,14 +16869,16 @@ impl VdbeEngine {
             if self.trace_opcodes {
                 self.trace_opcode(pc, op);
             }
-            if !hot_lane_single_step {
-                self.run_hot_opcodes_sync(
+            if !hot_lane_single_step
+                && self.run_hot_opcodes_sync(
                     ops,
                     &mut pc,
                     &mut opcode_count,
                     &mut row_handler,
                     borrowed_bindings,
-                )?;
+                )?
+            {
+                break ExecOutcome::Done;
             }
             // Either single-stepping (metrics/tracing) skipped the sync lane,
             // or the sync lane stopped at an opcode it does not run after
@@ -17877,64 +17883,7 @@ impl VdbeEngine {
                 }
 
                 Opcode::Close => {
-                    self.cursors.remove(&op.p1);
-                    if let Some(ephemeral_root) = self.ephemeral_roots_by_cursor.remove(&op.p1)
-                        && let Some(db) = self.db.as_mut()
-                    {
-                        db.tables.remove(&ephemeral_root);
-                    }
-                    if self.retain_storage_cursors_on_close {
-                        let allocator = self.concurrent_rowid_allocator.clone();
-                        let schema_epoch = self.concurrent_rowid_schema_epoch;
-                        let session_id = self.concurrent_rowid_session_id;
-                        if let Some(sc) = self.storage_cursors.get_mut(&op.p1) {
-                            Self::reclaim_unlanded_storage_cursor_rowid_with_allocator(
-                                allocator.as_deref(),
-                                schema_epoch,
-                                session_id,
-                                sc,
-                                false,
-                            );
-                        }
-                    } else if !self.writable_storage_cursor_opened
-                        && let Some(sc) = self.storage_cursors.get_mut(&op.p1)
-                        && !sc.writable
-                    {
-                        // bd-a3g0m: a correlated subquery opens and closes its
-                        // read cursors once per outer row. Until this execution
-                        // opens a writable cursor, park a closed read cursor in
-                        // its slot, so the next OpenRead of the same root reuses
-                        // it instead of re-reading the root page and page 1 and
-                        // rebuilding it. It must not carry a decoded row over.
-                        invalidate_storage_cursor_row_cache_with_reason(
-                            sc,
-                            self.collect_vdbe_metrics,
-                            DecodeCacheInvalidationReason::PositionChange,
-                        );
-                        if !self.parked_read_cursor_ids.contains(&op.p1) {
-                            self.parked_read_cursor_ids.push(op.p1);
-                        }
-                    } else if self.storage_cursors.contains_key(&op.p1) {
-                        let allocator = self.concurrent_rowid_allocator.clone();
-                        let schema_epoch = self.concurrent_rowid_schema_epoch;
-                        let session_id = self.concurrent_rowid_session_id;
-                        if let Some(sc) = self.storage_cursors.get_mut(&op.p1) {
-                            Self::reclaim_unlanded_storage_cursor_rowid_with_allocator(
-                                allocator.as_deref(),
-                                schema_epoch,
-                                session_id,
-                                sc,
-                                false,
-                            );
-                        }
-                        self.storage_cursors.clear_slot(&op.p1);
-                    }
-                    self.sorters.remove(&op.p1);
-                    if let Some(cold_state) = self.cold_state_mut() {
-                        cold_state.vtab_cursors.remove(&op.p1);
-                        cold_state.hash_groups.remove(&op.p1);
-                    }
-                    self.pending_next_after_delete.remove(op.p1);
+                    self.execute_close_hot(op.p1);
                     pc += 1;
                 }
 
@@ -23375,7 +23324,7 @@ impl VdbeEngine {
         opcode_count: &mut u64,
         row_handler: &mut Option<&mut ResultRowCallback<'_>>,
         borrowed_bindings: Option<&[SqliteValue]>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut at = *pc;
         let mut count = *opcode_count;
         loop {
@@ -23920,6 +23869,63 @@ impl VdbeEngine {
                     self.execute_affinity(op, false);
                     at += 1;
                 }
+                // Short statement entry/exit and boolean ops (bd-fpr5g lever 7):
+                // Init, Transaction, And, Or, Close, retained OpenWrite/OpenRead,
+                // and normal Halt(p1 == 0) never wait; keeping them on the sync
+                // lane avoids bouncing to the outer statement future around small
+                // DML/trigger statements. Heavy bodies stay #[inline(never)] so
+                // LLVM keeps `at`, `ops.ptr`, `self`, and `count` in registers.
+                Opcode::Init => {
+                    let target = op.p2 as usize;
+                    if op.p2 > 0 && target < ops.len() {
+                        at = target;
+                    } else {
+                        at += 1;
+                    }
+                }
+                Opcode::Transaction => {
+                    if op.p2 != 0
+                        && self.txn_page_io.is_some()
+                        && tracing::enabled!(target: "fsqlite.vdbe", tracing::Level::TRACE)
+                    {
+                        break;
+                    }
+                    at += 1;
+                }
+                Opcode::Halt if op.p1 == 0 => {
+                    self.reclaim_all_unlanded_storage_cursor_rowids(false);
+                    *pc = at;
+                    *opcode_count = count;
+                    return Ok(true);
+                }
+                Opcode::And => {
+                    self.execute_and_hot(op);
+                    at += 1;
+                }
+                Opcode::Or => {
+                    self.execute_or_hot(op);
+                    at += 1;
+                }
+                Opcode::Close => {
+                    self.execute_close_hot(op.p1);
+                    at += 1;
+                }
+                Opcode::OpenWrite => {
+                    if self.try_open_storage_cursor_retained_sync(op, true) {
+                        at += 1;
+                    } else {
+                        break;
+                    }
+                }
+                Opcode::OpenRead => {
+                    if self.parallel_workers <= 1
+                        && self.try_open_storage_cursor_retained_sync(op, false)
+                    {
+                        at += 1;
+                    } else {
+                        break;
+                    }
+                }
                 _ => break,
             }
             #[allow(clippy::cast_possible_truncation)]
@@ -23930,7 +23936,7 @@ impl VdbeEngine {
         }
         *pc = at;
         *opcode_count = count;
-        Ok(())
+        Ok(false)
     }
 
     /// Out-of-line body for `Opcode::FusedLiteralResultRow`, shared by the
@@ -24121,18 +24127,199 @@ impl VdbeEngine {
         Ok(true)
     }
 
-    /// The main loop's `Delete` arm for a plain DELETE (no `OPFLAG_ISUPDATE`)
-    /// whose row the b-tree removes without waiting. `Ok(false)` changes
-    /// nothing and leaves the opcode to that arm.
-    ///
-    /// Kept out of line so the synchronous lane's scan loop stays as small as
-    /// it was.
     #[inline(never)]
-    fn execute_plain_delete_hot(&mut self, op: &VdbeOp) -> Result<bool> {
-        if op.p5 & OPFLAG_ISUPDATE != 0 {
-            return Ok(false);
+    fn execute_and_hot(&mut self, op: &VdbeOp) {
+        let a = self.get_reg(op.p1);
+        let b = self.get_reg(op.p2);
+        if let (SqliteValue::Integer(ia), SqliteValue::Integer(ib)) = (a, b) {
+            self.set_reg_int(op.p3, i64::from(*ia != 0 && *ib != 0));
+        } else {
+            let result = sql_and(a, b, self.text_encoding);
+            self.set_reg_fast(op.p3, result);
+        }
+    }
+
+    #[inline(never)]
+    fn execute_or_hot(&mut self, op: &VdbeOp) {
+        let a = self.get_reg(op.p1);
+        let b = self.get_reg(op.p2);
+        if let (SqliteValue::Integer(ia), SqliteValue::Integer(ib)) = (a, b) {
+            self.set_reg_int(op.p3, i64::from(*ia != 0 || *ib != 0));
+        } else {
+            let result = sql_or(a, b, self.text_encoding);
+            self.set_reg_fast(op.p3, result);
+        }
+    }
+
+    #[inline(never)]
+    fn execute_close_hot(&mut self, cursor_id: i32) {
+        if !self.cursors.is_empty() {
+            self.cursors.remove(&cursor_id);
+        }
+        if !self.ephemeral_roots_by_cursor.is_empty()
+            && let Some(ephemeral_root) = self.ephemeral_roots_by_cursor.remove(&cursor_id)
+            && let Some(db) = self.db.as_mut()
+        {
+            db.tables.remove(&ephemeral_root);
+        }
+        if self.retain_storage_cursors_on_close {
+            let allocator = self.concurrent_rowid_allocator.as_deref();
+            let schema_epoch = self.concurrent_rowid_schema_epoch;
+            let session_id = self.concurrent_rowid_session_id;
+            if let Some(sc) = self.storage_cursors.get_mut(&cursor_id) {
+                Self::reclaim_unlanded_storage_cursor_rowid_with_allocator(
+                    allocator,
+                    schema_epoch,
+                    session_id,
+                    sc,
+                    false,
+                );
+            }
+        } else if !self.writable_storage_cursor_opened
+            && let Some(sc) = self.storage_cursors.get_mut(&cursor_id)
+            && !sc.writable
+        {
+            invalidate_storage_cursor_row_cache_with_reason(
+                sc,
+                self.collect_vdbe_metrics,
+                DecodeCacheInvalidationReason::PositionChange,
+            );
+            if !self.parked_read_cursor_ids.contains(&cursor_id) {
+                self.parked_read_cursor_ids.push(cursor_id);
+            }
+        } else if self.storage_cursors.contains_key(&cursor_id) {
+            let allocator = self.concurrent_rowid_allocator.as_deref();
+            let schema_epoch = self.concurrent_rowid_schema_epoch;
+            let session_id = self.concurrent_rowid_session_id;
+            if let Some(sc) = self.storage_cursors.get_mut(&cursor_id) {
+                Self::reclaim_unlanded_storage_cursor_rowid_with_allocator(
+                    allocator,
+                    schema_epoch,
+                    session_id,
+                    sc,
+                    false,
+                );
+            }
+            self.storage_cursors.clear_slot(&cursor_id);
+        }
+        if !self.sorters.is_empty() {
+            self.sorters.remove(&cursor_id);
+        }
+        if let Some(cold_state) = self.cold_state_mut() {
+            cold_state.vtab_cursors.remove(&cursor_id);
+            cold_state.hash_groups.remove(&cursor_id);
+        }
+        self.pending_next_after_delete.remove(cursor_id);
+    }
+
+    #[inline(never)]
+    fn try_open_storage_cursor_retained_sync(&mut self, op: &VdbeOp, writable: bool) -> bool {
+        if op.p3 != 0 || !self.parked_read_cursor_ids.is_empty() {
+            return false;
         }
         let cursor_id = op.p1;
+        let root_page = op.p2;
+        if u32::try_from(root_page).ok().and_then(PageNumber::new).is_none() {
+            return false;
+        }
+        let has_txn = self.txn_page_io.is_some();
+        let in_slot = self.cursor_root_pages.get(&cursor_id).copied() == Some(root_page)
+            && self.storage_cursors.get(&cursor_id).is_some_and(|existing| {
+                if has_txn {
+                    existing.cursor.is_txn()
+                } else {
+                    existing.cursor.is_mem()
+                }
+            });
+        if !in_slot {
+            let has_matching_spare = self.spare_storage_cursors.as_deref().is_some_and(|pool| {
+                pool.spares.iter().any(|spare| {
+                    spare.root_page == root_page
+                        && (*spare.slot).as_ref().is_some_and(|sc| {
+                            if has_txn {
+                                sc.cursor.is_txn()
+                            } else {
+                                sc.cursor.is_mem()
+                            }
+                        })
+                })
+            });
+            if !has_matching_spare {
+                return false;
+            }
+            self.swap_spare_storage_cursor_into_slot(cursor_id, root_page, has_txn);
+        }
+
+        let (rowid_mode, autoincrement_high_water) = self.storage_cursor_runtime_meta(root_page);
+        let append_hint_scope = (
+            self.concurrent_rowid_session_id,
+            self.concurrent_rowid_schema_epoch,
+        );
+        let Some(existing) = self.storage_cursors.get_mut(&cursor_id) else {
+            return false;
+        };
+        let backend_matches = if has_txn {
+            existing.cursor.is_txn()
+        } else {
+            existing.cursor.is_mem()
+        };
+        if !backend_matches || self.cursor_root_pages.get(&cursor_id).copied() != Some(root_page) {
+            return false;
+        }
+
+        existing.writable |= writable;
+        existing.cx.sync_from(&self.execution_cx);
+        existing.root_page = root_page;
+        existing.rowid_mode = rowid_mode;
+        existing.autoincrement_high_water = autoincrement_high_water;
+        if existing.append_hint_scope != append_hint_scope {
+            existing.last_successful_insert_rowid = None;
+            existing.verified_rightmost_max_rowid = None;
+            existing.append_hint_scope = append_hint_scope;
+            existing.rowid_claimed = false;
+        }
+        if writable {
+            self.writable_storage_cursor_opened = true;
+        }
+        self.pending_next_after_delete.remove(cursor_id);
+        if !self.cursors.is_empty() {
+            self.cursors.remove(&cursor_id);
+        }
+        true
+    }
+
+    /// The main loop's `Delete` arm for a plain DELETE whose row the b-tree
+    /// removes without waiting, plus an in-place non-restore UPDATE Delete
+    /// (`OPFLAG_ISUPDATE | OPFLAG_UPDATE_KEEPS_ROWID | OPFLAG_UPDATE_NO_RESTORE`)
+    /// which records the deferred delete for the paired `Insert`.
+    /// `Ok(false)` changes nothing and leaves the opcode to that arm.
+    ///
+    /// Kept out of line so the synchronous lane's scan loop stays compact.
+    #[inline(never)]
+    fn execute_plain_delete_hot(&mut self, op: &VdbeOp) -> Result<bool> {
+        let cursor_id = op.p1;
+        if op.p5 & OPFLAG_ISUPDATE != 0 {
+            if (op.p5 & OPFLAG_UPDATE_KEEPS_ROWID) == 0 || (op.p5 & OPFLAG_UPDATE_NO_RESTORE) == 0 {
+                return Ok(false);
+            }
+            let Some(sc) = self.storage_cursors.get_mut(&cursor_id) else {
+                return Ok(false);
+            };
+            if !sc.writable || sc.cursor.eof() {
+                return Ok(false);
+            }
+            let Some(current_rowid) = sc.cursor.try_table_leaf_rowid()? else {
+                return Ok(false);
+            };
+            drop(self.take_pending_update_idx_deletes());
+            self.set_pending_update_restore(None);
+            if op.p5 & 1 != 0 {
+                self.changes += 1;
+            }
+            self.ensure_cold_state_for(StatementColdState::CONFLICT_TRACKING)
+                .deferred_update_delete = Some((cursor_id, current_rowid));
+            return Ok(true);
+        }
         let collect_vdbe_metrics = self.collect_vdbe_metrics;
         let Some(sc) = self.storage_cursors.get_mut(&cursor_id) else {
             return Ok(false);

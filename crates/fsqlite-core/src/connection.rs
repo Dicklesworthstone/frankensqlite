@@ -60723,6 +60723,16 @@ impl Connection {
         right: &PreparedDirectSimpleInsertExpr,
         params: Option<&[SqliteValue]>,
     ) -> Result<Option<SqliteValue>> {
+        if !matches!(
+            op,
+            BinaryOp::Add
+                | BinaryOp::Subtract
+                | BinaryOp::Multiply
+                | BinaryOp::Divide
+                | BinaryOp::Modulo
+        ) {
+            return Ok(None);
+        }
         let Some(left_value) =
             Self::eval_prepared_direct_simple_insert_numeric_or_null(left, params)?
         else {

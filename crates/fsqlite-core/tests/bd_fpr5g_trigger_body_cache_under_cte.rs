@@ -2182,3 +2182,126 @@ fn lever6_bare_select_compiled_replay_and_early_cte_release_match_stock() {
         }
     });
 }
+
+const LEVER7_SCRIPT: &[&str] = &[
+    // 1. STOREP2 3-valued comparison logic + OR/AND + untyped FusedAppendInsert
+    "CREATE TABLE lg(k, m)",
+    "INSERT INTO lg VALUES (1, 'x' = 'x' OR 'a' = 'Y' OR 1 > 10)",
+    "INSERT INTO lg VALUES (2, 'a' = 'x' OR 'Y' = 'Y' OR 1 > 10)",
+    "INSERT INTO lg VALUES (3, 'a' = 'x' OR 'a' = 'Y' OR 11 > 10)",
+    "INSERT INTO lg VALUES (4, 'a' = 'x' OR 'a' = 'Y' OR 10 > 10)",
+    "INSERT INTO lg VALUES (5, NULL = 'x' OR 'a' = 'Y' OR 1 > 10)",
+    "INSERT INTO lg VALUES (6, NULL = 'x' OR 'Y' = 'Y' OR 1 > 10)",
+    "INSERT INTO lg VALUES (7, NULL = 'x' AND 'a' = 'Y')",
+    "INSERT INTO lg VALUES (8, NULL = 'x' AND 'x' = 'x')",
+    "INSERT INTO lg VALUES (9, NULL IS NULL)",
+    "INSERT INTO lg VALUES (10, NULL IS NOT 1)",
+    "INSERT INTO lg VALUES (11, 1 IS NULL)",
+    "INSERT INTO lg VALUES (12, NULL IS 1)",
+    "INSERT INTO lg VALUES (13, NULL OR 1)",
+    "INSERT INTO lg VALUES (14, NULL AND 0)",
+    "SELECT k, typeof(m), m FROM lg ORDER BY k",
+    "SELECT NULL IS NOT 1, NULL IS 1, NULL IS NULL, 1 IS NOT NULL, NULL OR 1, NULL AND 0",
+    // Explicit rowid on untyped table: peephole_fuse_append_insert must not fuse across Goto target.
+    "CREATE TABLE w_rid(x, y)",
+    "INSERT INTO w_rid(rowid, y, x) VALUES (101, NULL, 7), (102, 'b', 'a'), (NULL, 'c', 'd')",
+    "SELECT rowid, x, y FROM w_rid ORDER BY rowid",
+    // 2. Direct-mapped explicit column-list INSERT with out-of-order columns,
+    //    omitted IPK, DEFAULT, and CHECK.
+    "CREATE TABLE ins_map(id INTEGER PRIMARY KEY, a INT DEFAULT 7, b TEXT DEFAULT 'def', c INT)",
+    "INSERT INTO ins_map(c, b) VALUES (100, 'hi'), (200, 'yo')",
+    "INSERT INTO ins_map(b, a, c) VALUES ('z', '42', 300)",
+    "INSERT INTO ins_map(id, c) VALUES (NULL, 400), (10, 500)",
+    "SELECT id, a, typeof(a), b, c FROM ins_map ORDER BY id",
+    // 3. UPDATE with hoisted CASE on empty table, NULL CASE result, non-indexed
+    //    update (unmodified unique index + NO_RESTORE), AND unique-key conflict
+    //    with OR ABORT / OR IGNORE / OR REPLACE (proving restore & index maintenance).
+    "CREATE TABLE u(k TEXT PRIMARY KEY, c INT)",
+    "UPDATE u SET c = c + 1 WHERE k = CASE WHEN 2 % 2 = 0 THEN 'even' ELSE 'odd' END",
+    "SELECT count(*) FROM u",
+    "INSERT INTO u VALUES ('even', 0), ('odd', 0)",
+    "UPDATE u SET c = c + 1 WHERE k = CASE WHEN 2 % 2 = 0 THEN 'even' ELSE 'odd' END",
+    "UPDATE u SET c = c + 1 WHERE k = CASE WHEN 3 % 2 = 0 THEN 'even' ELSE 'odd' END",
+    "UPDATE u SET c = c + 10 WHERE k = CASE WHEN NULL = 0 THEN 'even' ELSE NULL END",
+    "SELECT k, c FROM u ORDER BY k",
+    "!UPDATE u SET k = 'odd', c = 99 WHERE k = 'even'",
+    "SELECT k, c FROM u ORDER BY k",
+    "UPDATE OR IGNORE u SET k = 'odd', c = 99 WHERE k = 'even'",
+    "SELECT k, c FROM u ORDER BY k",
+    "UPDATE OR REPLACE u SET k = 'odd', c = 99 WHERE k = 'even'",
+    "SELECT k, c FROM u ORDER BY k",
+    // 4. SELECT and DELETE with hoisted compound comparison operands (including NULL).
+    "CREATE TABLE sd(k TEXT, v INT)",
+    "INSERT INTO sd VALUES ('even', 1), ('odd', 2), ('even', 3), (NULL, 4)",
+    "SELECT k, v FROM sd WHERE k = CASE WHEN 4 % 2 = 0 THEN 'even' ELSE 'odd' END ORDER BY v",
+    "SELECT k, v FROM sd WHERE k = CASE WHEN 4 % 2 = 1 THEN 'even' ELSE NULL END ORDER BY v",
+    "DELETE FROM sd WHERE k = CASE WHEN 5 % 2 = 0 THEN 'even' ELSE 'odd' END",
+    "SELECT k, v FROM sd ORDER BY v",
+    "PRAGMA integrity_check",
+];
+
+#[test]
+fn lever7_vdbe_storep2_hoisted_case_and_unique_conflict_match_stock() {
+    let _serial = serial();
+    asupersync::test_utils::run_test(|| async {
+        assert_marked_script_matches_stock(LEVER7_SCRIPT, "lever7").await;
+        // Also verify parameterized trigger workload with NULLs, CASE, and
+        // anonymous placeholders matches stock bit-for-bit (:memory: & file).
+        for file_backed in [false, true] {
+            let stock = rusqlite::Connection::open_in_memory().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let conn = Connection::open(&database_path(&dir, file_backed))
+                .await
+                .unwrap();
+            for setup in [
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT, c TEXT, d INT)",
+                "CREATE TABLE lg(k, m)",
+                "CREATE TABLE u(k TEXT PRIMARY KEY, c INT)",
+                "INSERT INTO u VALUES ('even', 0), ('odd', 0)",
+                "CREATE TRIGGER tr AFTER INSERT ON t WHEN NEW.a % 7 != 0 BEGIN \
+                   INSERT INTO lg VALUES (NEW.id, NEW.b = 'x' OR NEW.c = 'Y' OR NEW.d > 10); \
+                   UPDATE u SET c = c + 1 WHERE k = CASE WHEN NEW.a % 2 = 0 THEN 'even' ELSE 'odd' END; \
+                 END",
+            ] {
+                stock.execute_batch(setup).unwrap();
+                conn.execute(setup).await.unwrap();
+            }
+            for step in [
+                "INSERT INTO t(a, b, c, d) VALUES (1, 'x', 'a', 5), (2, NULL, 'Y', 5), \
+                 (3, NULL, NULL, 5), (4, 'a', 'b', 15), (7, 'x', 'Y', 99), (8, 'a', 'b', 1)",
+                "WITH RECURSIVE s(i) AS (SELECT 10 UNION ALL SELECT i + 1 FROM s WHERE i < 30) \
+                 INSERT INTO t(a, b, c, d) SELECT i, CASE WHEN i % 3 = 0 THEN 'x' ELSE NULL END, \
+                 CASE WHEN i % 5 = 0 THEN 'Y' ELSE 'n' END, i % 15 FROM s",
+                "UPDATE u SET c = c + ? WHERE k = CASE WHEN ?2 % 2 = 0 THEN 'even' ELSE 'odd' END AND c >= ?",
+            ] {
+                if step.contains('?') {
+                    stock.execute(step, rusqlite::params![5_i64, 4_i64, 1_i64]).unwrap();
+                    conn.execute_with_params(
+                        step,
+                        &[
+                            fsqlite_types::SqliteValue::Integer(5),
+                            fsqlite_types::SqliteValue::Integer(4),
+                            fsqlite_types::SqliteValue::Integer(1),
+                        ],
+                    )
+                    .await
+                    .unwrap();
+                } else {
+                    stock.execute_batch(step).unwrap();
+                    conn.execute(step).await.unwrap();
+                }
+            }
+            for query in [
+                "SELECT id, a, b, c, d FROM t ORDER BY id",
+                "SELECT k, typeof(m), m FROM lg ORDER BY rowid",
+                "SELECT k, c FROM u ORDER BY k",
+            ] {
+                assert_eq!(
+                    fsqlite_rows(&conn, query).await,
+                    stock_rows(&stock, query),
+                    "lever7 parameterized trigger file_backed={file_backed}: {query}"
+                );
+            }
+        }
+    });
+}

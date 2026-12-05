@@ -94,6 +94,90 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-05 - WIN (LANDED; trig_src_20000 -120.88M Ir [-10.34%, 4.35x -> 3.90x stock 3.54.1, CPU 5.51x], trig_cte_20000 -103.22M Ir [-10.54%, 4.39x -> 3.93x, CPU 5.88x], trig_cte_nocase_20000 -103.25M Ir [-10.54%, 4.39x -> 3.93x], trig_values_20000 -93.48M [-6.75%, 1.05x], all 11/11 workloads faster -1.11%..-10.54%, max |A/A| 0.034%, 11/11 eq=True): STOREP2 1-op comparisons, direct-mapped INSERT + no-op Affinity elision, UPDATE unmodified-index / NO_RESTORE + compound WHERE operand hoisting, and short-statement sync-lane ops (bd-fpr5g lever 7)
+
+- Target: VDBE bytecode bloat and sync-lane exits across small DML/trigger statements (`INSERT INTO t`,
+  `INSERT INTO lg`, `UPDATE u`) plus general DML/SELECT programs.
+- Touched:
+  - `crates/fsqlite-vdbe/src/codegen.rs`:
+    - `STOREP2 (0x20)` 1-opcode comparison emission in `emit_register_comparison` (replaces 8-op
+      `IsNull`/`IsNull`/`Cmp`/`Integer`/`Goto` diamond) and direct `JUMPIFNULL (0x10)` inverse
+      comparison jump in `emit_searched_case_when_condition`.
+    - Direct-to-`table_regs` emission in `codegen_insert_values` (preserving exact SQL source order
+      for anonymous `?` numbering and error order), compile-time omitted-IPK `NewRowid` + `Copy`
+      fast path, duplicate `Opcode::Affinity` dedup via `row_body_needs_affinity_after_constraints`,
+      and no-op all-`'A'`/`'X'` `Opcode::Affinity` elision (when `check_constraints`, `upserts`, and
+      `indexes` are empty), unlocking `FusedAppendInsert` on untyped tables.
+    - `codegen_update`: `modifies_unique_index` / `can_conflict_on_update` / `open_index_mask` so
+      unmodified indexes are not opened/closed when no conflict/REPLACE is possible and
+      `OPFLAG_UPDATE_NO_RESTORE` is set whenever `keeps_rowid && !modifies_unique_index`.
+    - General `emit_hoisted_where_comparisons_after_rewind` / `emit_hoisted_where_comparison_checks`
+      wired into `codegen_update` (1-pass & 2-pass), `codegen_delete`, and `codegen_select_full_scan`
+      to hoist pure compound loop-invariant comparison operands (e.g. `CASE`) between `Rewind`/`Last`
+      and the loop body with an `IsNull -> done_label` guard.
+  - `crates/fsqlite-vdbe/src/lib.rs`:
+    - Pre-existing soundness fix in `peephole_fuse_append_insert` (exposed by no-op `Affinity`
+      elision on explicit-rowid `INSERT INTO w(rowid, ...)`): `collect_jump_targets` + register
+      liveness guard prevents fusing `NewRowid + MakeRecord + Insert` across a `Goto` jump target
+      or when `r_rowid`/`r_record` is read elsewhere.
+  - `crates/fsqlite-vdbe/src/engine.rs`:
+    - Promoted `Init`, `Transaction`, normal `Halt (p1 == 0)` (via `run_hot_opcodes_sync -> Result<bool>`),
+      out-of-line `#[inline(never)]` `And`/`Or`/`Close`/retained `OpenWrite`/`OpenRead`, and
+      in-place non-restore `UPDATE` `Delete` (`OPFLAG_ISUPDATE | OPFLAG_UPDATE_KEEPS_ROWID | OPFLAG_UPDATE_NO_RESTORE`)
+      onto `a0e6d5f46`'s `run_hot_opcodes_sync`; removed `Arc::clone` in `reclaim_all_unlanded_storage_cursor_rowids`
+      and added empty-map fast path in `storage_cursor_runtime_meta`.
+  - `crates/fsqlite-core/src/connection.rs`:
+    - Pre-existing correctness fix in `eval_prepared_direct_simple_insert_numeric_binary_op` (caught
+      by new Lever 7 stock-oracle keeper `INSERT INTO lg VALUES (10, NULL IS NOT 1)`): restricted
+      strict-NULL arithmetic fast path to `Add | Subtract | Multiply | Divide | Modulo` so
+      `NULL IS NOT 1`, `NULL IS 1`, `NULL OR 1`, `NULL AND 0` fall through to `eval_binary_op`.
+  - `crates/fsqlite-vdbe/tests/snapshots/*.snap` (5 manually reviewed golden bytecode snapshots):
+    `upsert_on_conflict_do_nothing`, `upsert_on_conflict_do_update`, `aggregate_group_by_filtered`,
+    `select_grouped_aggregate`, `update_with_where_predicate`.
+  - `crates/fsqlite-core/tests/bd_fpr5g_trigger_body_cache_under_cte.rs` & `codegen.rs` unit keepers.
+- Pre-registered kill lines (originally posted against `507cc62bc` before `a0e6d5f46` landed on `main`):
+  `>= 120M Ir` reduction on both `trig_src_20000` and `trig_cte_20000`, `11/11 eq=True`, max `|A/A| <= 1%`,
+  zero non-trigger control regressions `> 1.0%`, keepers GREEN, Mutant RED.
+  - Against pre-rebase `507cc62bc` (`hz4` `j-30097323753227924` vs `j-30097323753227939`): `trig_src_20000`
+    `-151.90M (-12.38%, 4.57x -> 4.00x)`, `trig_cte_20000` `-126.66M (-12.39%, 4.58x -> 4.02x)` (beat kill line).
+  - After rebasing onto `a0e6d5f46` (which independently promoted `Affinity` into `run_hot_opcodes_sync`,
+    capturing ~43.5M..58.1M Ir of overlap): incremental gain on top of `a0e6d5f46` is still `-10.34%` /
+    `-10.54%` with 11/11 workloads strictly faster and zero regressions.
+- Measurement (`release-perf`, LTO-on shipped CLIs built on the same worker `hz4` and pooled target dir;
+  live stock SQLite `3.54.1` `e82be4ba9f1c98b4`; 5-rep counterbalanced A/B + A/A, max `|A/A| = 0.034%`,
+  `11/11 eq=True`):
+  - Arms: `P7v2` (`a0e6d5f46`, `hz4` `j-30097323753227967`, SHA256 `f2c03cbae4665bd8`), `L7v2`
+    (`hz4` `j-30097323753227963`, SHA256 `46ed6528c5fdc98f`).
+  - `trig_src_20000`: `1,169.22M (4.35x) -> 1,048.33M (3.90x)` (`-120.88M, -10.34%`, CPU `135.3/24.6ms = 5.51x`, `A/A +0.000%`).
+  - `trig_cte_20000`: `978.88M (4.39x) -> 875.66M (3.93x)` (`-103.22M, -10.54%`, CPU `119.8/20.4ms = 5.88x`, `A/A -0.000%`).
+  - `trig_cte_nocase_20000`: `979.55M (4.39x) -> 876.29M (3.93x)` (`-103.25M, -10.54%`, CPU `5.91x`, `A/A -0.000%`).
+  - `trig_values_20000`: `1,384.16M (1.13x) -> 1,290.67M (1.05x)` (`-93.48M, -6.75%`, CPU `1.87x`).
+  - `notrig_src_20000`: `360.23M (2.80x) -> 355.08M (2.76x)` (`-5.15M, -1.43%`).
+  - `notrig_cte_20000`: `322.85M (3.61x) -> 294.88M (3.30x)` (`-27.97M, -8.66%`).
+  - `ctl_select_20000`: `981.26M (2.19x) -> 970.33M (2.17x)` (`-10.94M, -1.11%`).
+  - `ctl_insert_txn_20000`: `669.26M (1.80x) -> 634.39M (1.71x)` (`-34.87M, -5.21%`).
+  - `point_lookups_20k`: `537.39M (3.29x) -> 531.02M (3.25x)` (`-6.37M, -1.18%`).
+  - `upd_50k`: `768.33M (2.77x) -> 756.35M (2.73x)` (`-11.98M, -1.56%`).
+  - `scan_agg_200k`: `2,346.40M (2.79x) -> 2,315.72M (2.76x)` (`-30.68M, -1.31%`).
+- Verification & Planted Mutant RED:
+  - Planted Mutant RED (`modifies_unique_index = false` in `codegen.rs`): failed both VDBE unit keeper
+    `lever7_storep2_insert_direct_and_update_hoist_codegen` (`vmi1149989` `j-30097323753227965`, exit 101)
+    and live stock-oracle keeper `lever7_vdbe_storep2_hoisted_case_and_unique_conflict_match_stock`
+    (`hz3` `j-30097323753227966`, exit 101: row `'even'` lost on `UPDATE OR IGNORE` UNIQUE conflict).
+  - 11 `fsqlite-core` trigger/CTE/snapshot/FK/UPSERT/sync-lane oracle suites: `93/93` passed (`hz3` `j-30097323753227957`).
+  - `fsqlite-core --lib test_same_event_trigger_firing_order_lifo_bd_5vr3b`: `1/1` (`hz3` `j-30097323753227962`).
+  - `fsqlite-e2e --test recursive_triggers_oracle_e2e`: `3/3` (`hz3` `j-30097323753227964`).
+  - `golden_bytecode_snapshots`: `10/10` (`vmi1149989` `j-30097323753227955`).
+  - 6 VDBE unit keepers (incl. `lever7_storep2_insert_direct_and_update_hoist_codegen` and
+    `test_bd_h58i7_concat_affinity_and_fused_literal_in_lane_vs_out_of_lane`): `6/6` (`vmi1149989` `j-30097323753227960`).
+  - `clippy --no-deps ... -- -D warnings`: `0` warnings (`vmi1227854` `j-30097323753227961`); `rustfmt --edition 2024 --check` clean; `ubs --diff` `0` Critical.
+- Retry condition: Instructions are now `3.90x / 3.93x` (well under the `<= 5.0x` close gate), while CPU
+  remains `5.51x / 5.88x` due to the 11.7 KB `execute_table_program_with_db` / `execute_program_body`
+  async future polling on every statement and the 4 remaining async-exiting opcodes (`Rewind`, `NewRowid`,
+  `FusedAppendInsert`, `Insert`) driving ~17M LLC misses and ~821K iTLB misses. Next lever (Lever 8):
+  synchronous staged-page B-tree ops + synchronous VDBE/Connection front door eliminating the 11.7 KB
+  async future on resident-page statements.
+
 ## 2026-12-05 - WIN (LANDED; bulk_insert_1M_one_txn -500.52M Ir [-7.358%, 1.884x -> 1.745x stock 3.54.1], gb_id_mod100k -160.33M [-4.810%, 1.355x -> 1.290x], memory_script_200k -164.64M [-5.882%, 1.655x -> 1.558x], join_1M_to_pk_1000 -93.06M [-3.052%, 2.144x -> 2.078x], group_by_1000_groups -35.07M [-3.356%, 0.381x -> 0.368x], order_by_text_limit10 -33.03M [-2.842%, 1.799x -> 1.748x], update_10pct_300k -24.96M [-1.907%, 5.526x -> 5.420x], rowid_lookups_200k -16.24M [-0.936%, 3.766x -> 3.731x], delete_14pct_300k -15.43M [-4.451%, 3.261x -> 3.116x], scan_filter_agg +0.002%, count_star +0.037%, 11/11 stdout sha256 parity OK): Concat and Affinity as synchronous-lane arms plus sync-lane loop register/latch cleanup (bd-w4pr1.13, bd-h58i7, lever LA v2)
 
 - Target: `INSERT ... SELECT` row body in `bulk_insert_1M_one_txn` (3.008 sync-lane exits/row on

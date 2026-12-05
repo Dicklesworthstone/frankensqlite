@@ -5,14 +5,14 @@ expression: do_nothing
 case: upsert_on_conflict_do_nothing
 sql: INSERT INTO docs (id, category_id, title, body, score) VALUES (1, 2, 'title', 'body', 10) ON CONFLICT (id) DO NOTHING
 status: ok
-registers: 18
+registers: 13
 bind_parameters: 0
 requires_attached_memdb: false
 requires_version_store: false
 
 addr  opcode           p1    p2    p3    p4                 p5
 ----  ---------------  ----  ----  ----  -----------------  --
-0     Init             0     38    0                        0 
+0     Init             0     32    0                        0 
 1     Transaction      0     1     0                        0 
 2     OpenWrite        0     2     0     (tbl)docs          0 
 3     OpenWrite        1     10    0     (tbl)idx_docs_category  0 
@@ -22,31 +22,25 @@ addr  opcode           p1    p2    p3    p4                 p5
 7     String8          0     4     0     (str)title         0 
 8     String8          0     5     0     (str)body          0 
 9     Integer          10    6     0                        0 
-10    Copy             2     7     0                        0 
-11    Copy             3     8     0                        0 
-12    Copy             4     9     0                        0 
-13    Copy             5     10    0                        0 
-14    Copy             6     11    0                        0 
-15    IsNull           7     19    0                        0 
-16    MustBeInt        7     0     0                        0 
-17    Copy             7     1     0                        0 
-18    Goto             0     21    0                        0 
-19    NewRowid         0     1     1                        0 
-20    Copy             1     7     0                        0 
-21    Affinity         7     5     0     (aff)XDBBD         0 
-22    Affinity         7     5     0     (aff)XDBBD         0 
-23    NotExists        0     25    1                        0 
-24    Goto             0     34    0                        0 
-25    Insert           0     12    1     (blob)[17B]        2 
-26    Copy             8     13    0                        0 
-27    Copy             1     14    0                        0 
-28    MakeRecord       13    2     15                       0 
-29    IdxInsert        1     15    0     (tbl)idx_docs_category  0 
-30    Copy             9     16    0                        0 
-31    Copy             1     17    0                        0 
-32    MakeRecord       16    2     18                       0 
-33    IdxInsert        2     18    0     (tbl)idx_docs_title  0 
-34    Close            0     0     0                        0 
-35    Close            1     0     0                        0 
-36    Close            2     0     0                        0 
-37    Halt             0     0     0                        0
+10    IsNull           2     14    0                        0 
+11    MustBeInt        2     0     0                        0 
+12    Copy             2     1     0                        0 
+13    Goto             0     16    0                        0 
+14    NewRowid         0     1     1                        0 
+15    Copy             1     2     0                        0 
+16    Affinity         2     5     0     (aff)XDBBD         0 
+17    NotExists        0     19    1                        0 
+18    Goto             0     28    0                        0 
+19    Insert           0     7     1     (blob)[17B]        2 
+20    Copy             3     8     0                        0 
+21    Copy             1     9     0                        0 
+22    MakeRecord       8     2     10                       0 
+23    IdxInsert        1     10    0     (tbl)idx_docs_category  0 
+24    Copy             4     11    0                        0 
+25    Copy             1     12    0                        0 
+26    MakeRecord       11    2     13                       0 
+27    IdxInsert        2     13    0     (tbl)idx_docs_title  0 
+28    Close            0     0     0                        0 
+29    Close            1     0     0                        0 
+30    Close            2     0     0                        0 
+31    Halt             0     0     0                        0

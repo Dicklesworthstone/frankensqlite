@@ -8289,7 +8289,6 @@ fn codegen_select_full_scan(
 
     // Position at the first row in scan order (`Rewind` = ascending rowid, `Last` = descending); jump to
     // done if the table is empty.
-    let loop_start = b.current_addr();
     b.emit_jump_to_label(
         if descending {
             Opcode::Last
@@ -8303,18 +8302,28 @@ fn codegen_select_full_scan(
         0,
     );
 
+    let scan = ScanCtx {
+        cursor,
+        table,
+        table_alias,
+        schema: Some(schema),
+        register_base: None,
+        secondaries: &[],
+    };
+    let (hoisted_comparisons, per_row_where) = emit_hoisted_where_comparisons_after_rewind(
+        b,
+        per_row_where.as_deref(),
+        &scan,
+        done_label,
+    );
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let loop_body = b.current_addr() as i32;
+
     // Evaluate WHERE condition (if any) and skip non-matching rows.
     let skip_label = b.emit_label();
+    emit_hoisted_where_comparison_checks(b, &hoisted_comparisons, &scan, skip_label);
     if let Some(where_expr) = per_row_where.as_deref() {
-        emit_where_filter(
-            b,
-            where_expr,
-            cursor,
-            table,
-            table_alias,
-            schema,
-            skip_label,
-        );
+        emit_where_filter_with_ctx(b, where_expr, &scan, skip_label);
     }
 
     // OFFSET: if offset counter > 0, decrement by 1 and skip this row.
@@ -8337,9 +8346,7 @@ fn codegen_select_full_scan(
     b.resolve_label(skip_label);
 
     // Advance to the next row in scan order (`Next` ascending, `Prev` descending); jump back to the
-    // start of the loop body (the instruction after Rewind/Last).
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    let loop_body = (loop_start + 1) as i32;
+    // start of the loop body (after Rewind/Last and any hoisted comparison operands).
     b.emit_op(
         if descending {
             Opcode::Prev
@@ -35020,17 +35027,23 @@ pub fn codegen_insert(
 
             let rec_reg = b.alloc_reg();
             emit_strict_type_check(b, table, col_regs);
+            let aff_str = table.affinity_string();
+            let affinity_is_noop = table.check_constraints.is_empty()
+                && table.indexes.is_empty()
+                && aff_str.bytes().all(|ch| matches!(ch, b'A' | b'X'));
             // GH #169: coerce to column affinity before CHECK/NOT NULL so the
             // constraints see the affinity-coerced value (SQLite applies
             // affinity, then evaluates constraints).
-            b.emit_op(
-                Opcode::Affinity,
-                col_regs,
-                n_cols,
-                0,
-                P4::Affinity(table.affinity_string()),
-                0,
-            );
+            if !affinity_is_noop {
+                b.emit_op(
+                    Opcode::Affinity,
+                    col_regs,
+                    n_cols,
+                    0,
+                    P4::Affinity(aff_str.clone()),
+                    0,
+                );
+            }
             emit_check_constraints(
                 b,
                 table,
@@ -35047,16 +35060,18 @@ pub fn codegen_insert(
                     .find(|c| c.is_ipk)
                     .and_then(|c| c.conflict_action),
             );
-            // Apply column type affinities before packing the record.
-            let aff_str = table.affinity_string();
-            b.emit_op(
-                Opcode::Affinity,
-                col_regs,
-                n_cols,
-                0,
-                P4::Affinity(aff_str.clone()),
-                0,
-            );
+            // Apply column type affinities again only when constraints between
+            // the two passes can mutate a column register.
+            if !affinity_is_noop && row_body_needs_affinity_after_constraints(table, stmt_level) {
+                b.emit_op(
+                    Opcode::Affinity,
+                    col_regs,
+                    n_cols,
+                    0,
+                    P4::Affinity(aff_str.clone()),
+                    0,
+                );
+            }
             let row_done = b.emit_label();
             let prechecked_records = emit_unique_checks_before_rowid_replace(
                 b,
@@ -35709,11 +35724,48 @@ fn codegen_insert_values(
         return Err(CodegenError::SqlError(message));
     }
 
+    let direct_mapped_src_to_tbl: Option<Vec<usize>> = if explicit_rowid_source_pos.is_none()
+        && let Some(mapping) = col_mapping
+    {
+        let mut src_to_tbl = vec![None; n_source_cols];
+        let mut ok = true;
+        for (tbl_idx, src) in mapping.iter().enumerate() {
+            if let Some(source_pos) = *src {
+                if source_pos >= n_source_cols || src_to_tbl[source_pos].is_some() {
+                    ok = false;
+                    break;
+                }
+                src_to_tbl[source_pos] = Some(tbl_idx);
+            }
+        }
+        if ok {
+            src_to_tbl.into_iter().collect()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let rowid_reg = b.alloc_reg();
-    let source_regs = b.alloc_regs(n_source_cols as i32);
+    let source_regs = if direct_mapped_src_to_tbl.is_some() {
+        0
+    } else {
+        b.alloc_regs(n_source_cols as i32)
+    };
     let mapped_regs = col_mapping.map(|_| b.alloc_regs(table.columns.len() as i32));
     let rec_reg = b.alloc_reg();
     let concurrent_flag = i32::from(ctx.concurrent_mode);
+    let ipk_omitted_from_mapping = explicit_rowid_source_pos.is_none()
+        && !table.without_rowid
+        && ctx.rowid_alias_col_idx.is_some_and(|ipk_idx| {
+            col_mapping.is_some_and(|mapping| mapping.get(ipk_idx).copied().flatten().is_none())
+        });
+    let aff_str = table.affinity_string();
+    let affinity_is_noop = table.check_constraints.is_empty()
+        && upserts.is_empty()
+        && table.indexes.is_empty()
+        && aff_str.bytes().all(|ch| matches!(ch, b'A' | b'X'));
 
     for (row_index, row_values) in rows.iter().enumerate() {
         if row_values.len() != n_source_cols {
@@ -35728,43 +35780,82 @@ fn codegen_insert_values(
         // NULL (bd-xxqg5). DQS-ON double-quoted values are already rewritten to
         // string literals before codegen (bd-82jdw dqs_proactive_rewrite), so
         // only an unquoted bare column can reach here.
-        for (i, val_expr) in row_values.iter().enumerate() {
-            if let Expr::Column(col_ref, _) = val_expr
-                && col_ref.table.is_none()
-            {
-                return Err(CodegenError::ColumnNotFound {
-                    table: table.name.clone(),
-                    column: col_ref.column.to_string(),
-                });
-            }
-            let reg = source_regs + i as i32;
-            emit_expr(b, val_expr, reg, None);
-        }
-
         #[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
-        let (val_regs, n_cols) = if let Some(mapping) = col_mapping {
+        let (val_regs, n_cols) = if let (Some(mapping), Some(src_to_tbl)) =
+            (col_mapping, direct_mapped_src_to_tbl.as_deref())
+        {
             let table_regs = mapped_regs.expect("mapped registers allocated");
+            // Emit supplied VALUES in exact SQL source order directly into
+            // their destination table column registers (preserving anonymous
+            // placeholder numbering and column-not-found error order while
+            // avoiding intermediate Copy instructions and text clones).
+            for (i, val_expr) in row_values.iter().enumerate() {
+                if let Expr::Column(col_ref, _) = val_expr
+                    && col_ref.table.is_none()
+                {
+                    return Err(CodegenError::ColumnNotFound {
+                        table: table.name.clone(),
+                        column: col_ref.column.to_string(),
+                    });
+                }
+                let dest = table_regs + src_to_tbl[i] as i32;
+                emit_expr(b, val_expr, dest, None);
+            }
             for (tbl_idx, src) in mapping.iter().enumerate() {
+                if src.is_some() {
+                    continue;
+                }
                 let dest = table_regs + tbl_idx as i32;
-                if let Some(source_pos) = src {
-                    b.emit_op(
-                        Opcode::Copy,
-                        source_regs + *source_pos as i32,
-                        dest,
-                        0,
-                        P4::None,
-                        0,
-                    );
-                } else if ctx.rowid_alias_col_idx == Some(tbl_idx) {
-                    // Omission requests a fresh rowid, regardless of DEFAULT.
-                    b.emit_op(Opcode::Null, 0, dest, 0, P4::None, 0);
+                if ctx.rowid_alias_col_idx == Some(tbl_idx) {
+                    if !ipk_omitted_from_mapping {
+                        // Omission requests a fresh rowid, regardless of DEFAULT.
+                        b.emit_op(Opcode::Null, 0, dest, 0, P4::None, 0);
+                    }
                 } else {
                     emit_default_value(b, &table.columns[tbl_idx], dest)?;
                 }
             }
             (table_regs, table.columns.len())
         } else {
-            (source_regs, n_source_cols)
+            for (i, val_expr) in row_values.iter().enumerate() {
+                if let Expr::Column(col_ref, _) = val_expr
+                    && col_ref.table.is_none()
+                {
+                    return Err(CodegenError::ColumnNotFound {
+                        table: table.name.clone(),
+                        column: col_ref.column.to_string(),
+                    });
+                }
+                let reg = source_regs + i as i32;
+                emit_expr(b, val_expr, reg, None);
+            }
+
+            if let Some(mapping) = col_mapping {
+                let table_regs = mapped_regs.expect("mapped registers allocated");
+                for (tbl_idx, src) in mapping.iter().enumerate() {
+                    let dest = table_regs + tbl_idx as i32;
+                    if let Some(source_pos) = src {
+                        b.emit_op(
+                            Opcode::Copy,
+                            source_regs + *source_pos as i32,
+                            dest,
+                            0,
+                            P4::None,
+                            0,
+                        );
+                    } else if ctx.rowid_alias_col_idx == Some(tbl_idx) {
+                        if !ipk_omitted_from_mapping {
+                            // Omission requests a fresh rowid, regardless of DEFAULT.
+                            b.emit_op(Opcode::Null, 0, dest, 0, P4::None, 0);
+                        }
+                    } else {
+                        emit_default_value(b, &table.columns[tbl_idx], dest)?;
+                    }
+                }
+                (table_regs, table.columns.len())
+            } else {
+                (source_regs, n_source_cols)
+            }
         };
 
         // Rowid determination precedence:
@@ -35806,32 +35897,46 @@ fn codegen_insert_values(
         } else if let Some(ipk_idx) = ctx.rowid_alias_col_idx {
             #[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
             let ipk_reg = val_regs + ipk_idx as i32;
-            let auto_label = b.emit_label();
-            let done_label = b.emit_label();
+            if ipk_omitted_from_mapping {
+                // Omitted IPK always requests a fresh rowid; skip the runtime
+                // NULL/MustBeInt branch diamond.
+                b.emit_op(
+                    Opcode::NewRowid,
+                    cursor,
+                    rowid_reg,
+                    concurrent_flag,
+                    P4::None,
+                    0,
+                );
+                b.emit_op(Opcode::Copy, rowid_reg, ipk_reg, 0, P4::None, 0);
+            } else {
+                let auto_label = b.emit_label();
+                let done_label = b.emit_label();
 
-            // If the user-supplied IPK value is NULL, jump to auto-generate.
-            b.emit_jump_to_label(Opcode::IsNull, ipk_reg, 0, auto_label, P4::None, 0);
+                // If the user-supplied IPK value is NULL, jump to auto-generate.
+                b.emit_jump_to_label(Opcode::IsNull, ipk_reg, 0, auto_label, P4::None, 0);
 
-            // Non-NULL path: coerce the user value to an integer key and copy
-            // it into the rowid register.
-            emit_rowid_must_be_int(b, ipk_reg);
-            b.emit_op(Opcode::Copy, ipk_reg, rowid_reg, 0, P4::None, 0);
-            b.emit_jump_to_label(Opcode::Goto, 0, 0, done_label, P4::None, 0);
+                // Non-NULL path: coerce the user value to an integer key and copy
+                // it into the rowid register.
+                emit_rowid_must_be_int(b, ipk_reg);
+                b.emit_op(Opcode::Copy, ipk_reg, rowid_reg, 0, P4::None, 0);
+                b.emit_jump_to_label(Opcode::Goto, 0, 0, done_label, P4::None, 0);
 
-            // NULL path: auto-generate rowid, then sync it back into the
-            // IPK column register so MakeRecord includes the real rowid.
-            b.resolve_label(auto_label);
-            b.emit_op(
-                Opcode::NewRowid,
-                cursor,
-                rowid_reg,
-                concurrent_flag,
-                P4::None,
-                0,
-            );
-            b.emit_op(Opcode::Copy, rowid_reg, ipk_reg, 0, P4::None, 0);
+                // NULL path: auto-generate rowid, then sync it back into the
+                // IPK column register so MakeRecord includes the real rowid.
+                b.resolve_label(auto_label);
+                b.emit_op(
+                    Opcode::NewRowid,
+                    cursor,
+                    rowid_reg,
+                    concurrent_flag,
+                    P4::None,
+                    0,
+                );
+                b.emit_op(Opcode::Copy, rowid_reg, ipk_reg, 0, P4::None, 0);
 
-            b.resolve_label(done_label);
+                b.resolve_label(done_label);
+            }
         } else {
             // No IPK column — always auto-generate.
             b.emit_op(
@@ -35852,15 +35957,18 @@ fn codegen_insert_values(
         emit_strict_type_check(b, table, val_regs);
         // GH #169: coerce to column affinity before CHECK/NOT NULL so the
         // constraints see the affinity-coerced value (SQLite applies affinity,
-        // then evaluates constraints).
-        b.emit_op(
-            Opcode::Affinity,
-            val_regs,
-            n_cols as i32,
-            0,
-            P4::Affinity(table.affinity_string()),
-            0,
-        );
+        // then evaluates constraints). Skip when every column has BLOB/NONE
+        // affinity and no CHECK/index/UPSERT observes register subtypes.
+        if !affinity_is_noop {
+            b.emit_op(
+                Opcode::Affinity,
+                val_regs,
+                n_cols as i32,
+                0,
+                P4::Affinity(aff_str.clone()),
+                0,
+            );
+        }
 
         // CHECK / NOT NULL validation. A row is skipped (IGNORE) when the
         // statement is `INSERT OR IGNORE`, or when a violated NOT NULL column
@@ -35890,16 +35998,18 @@ fn codegen_insert_values(
         );
         emit_not_null_constraints(b, table, val_regs, stmt_level, ignore_skip);
 
-        // Apply column type affinities before packing the record.
-        let aff_str = table.affinity_string();
-        b.emit_op(
-            Opcode::Affinity,
-            val_regs,
-            n_cols as i32,
-            0,
-            P4::Affinity(aff_str.clone()),
-            0,
-        );
+        // Apply column type affinities again before packing the record only
+        // when constraints between the two passes can mutate a column register.
+        if !affinity_is_noop && row_body_needs_affinity_after_constraints(table, stmt_level) {
+            b.emit_op(
+                Opcode::Affinity,
+                val_regs,
+                n_cols as i32,
+                0,
+                P4::Affinity(aff_str.clone()),
+                0,
+            );
+        }
 
         // MakeRecord: pack columns into a record.
         let n_cols_i32 = n_cols as i32;
@@ -37076,6 +37186,23 @@ pub fn codegen_update(
     let kept_rowid_alias = rowid_alias_col_idx
         .filter(|&idx| keeps_rowid && table.columns.get(idx).is_some_and(|col| col.is_ipk));
 
+    // Only an update that changes the rowid or modifies a UNIQUE index can
+    // conflict on re-insert (and therefore trigger REPLACE victim cleanup or
+    // old-row restoration). When neither is possible, unmodified index cursors
+    // are never read or written and need not be opened or closed.
+    let modifies_unique_index = table
+        .indexes
+        .iter()
+        .enumerate()
+        .any(|(idx_offset, index)| index.is_unique && update_index_mask[idx_offset]);
+    let can_conflict_on_update = !keeps_rowid || modifies_unique_index;
+    let open_index_mask: Vec<bool> = table
+        .indexes
+        .iter()
+        .enumerate()
+        .map(|(idx_offset, _)| can_conflict_on_update || update_index_mask[idx_offset])
+        .collect();
+
     // OpenWrite for table.
     let table_cursor = cursor;
     b.emit_op(
@@ -37087,9 +37214,12 @@ pub fn codegen_update(
         0,
     );
 
-    // OpenWrite for each index (bd-2f9t: Phase 5I.5).
+    // OpenWrite for each index that may be modified or cleaned up on REPLACE.
     #[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
     for (idx_offset, index) in table.indexes.iter().enumerate() {
+        if !open_index_mask[idx_offset] {
+            continue;
+        }
         let idx_cursor = table_cursor + 1 + idx_offset as i32;
         b.emit_op(
             Opcode::OpenWrite,
@@ -37101,8 +37231,11 @@ pub fn codegen_update(
         );
     }
 
-    // Register table-to-index cursor metadata for REPLACE conflict resolution.
-    register_table_index_meta(b, table, table_cursor);
+    // Register table-to-index cursor metadata for REPLACE conflict resolution
+    // only when a conflict is possible.
+    if can_conflict_on_update {
+        register_table_index_meta(b, table, table_cursor);
+    }
 
     // The target's alias names its rowid too (`UPDATE t AS u ... WHERE u.rowid
     // = ?`): without it that WHERE took the full scan, and only the second
@@ -37251,7 +37384,6 @@ pub fn codegen_update(
         // bd-w4pr1.13.22: a constant-false term rewrites no row.
         let per_row_where =
             emit_loop_invariant_where_terms(b, stmt.where_clause.as_ref(), scan_done_label);
-        let scan_start = b.current_addr();
         b.emit_jump_to_label(
             Opcode::Rewind,
             table_cursor,
@@ -37260,17 +37392,26 @@ pub fn codegen_update(
             P4::None,
             0,
         );
+        let scan = ScanCtx {
+            cursor: table_cursor,
+            table,
+            table_alias: stmt.table.alias.as_deref(),
+            schema: Some(schema),
+            register_base: None,
+            secondaries: &[],
+        };
+        let (hoisted_comparisons, per_row_where) = emit_hoisted_where_comparisons_after_rewind(
+            b,
+            per_row_where.as_deref(),
+            &scan,
+            scan_done_label,
+        );
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let scan_body = b.current_addr() as i32;
+        emit_hoisted_where_comparison_checks(b, &hoisted_comparisons, &scan, scan_skip_label);
         if let Some(where_expr) = per_row_where.as_deref() {
             b.set_next_anon_placeholder(set_placeholder_count + 1);
-            emit_where_filter(
-                b,
-                where_expr,
-                table_cursor,
-                table,
-                stmt.table.alias.as_deref(),
-                schema,
-                scan_skip_label,
-            );
+            emit_where_filter_with_ctx(b, where_expr, &scan, scan_skip_label);
         }
         // With a kept INTEGER PRIMARY KEY alias nothing reads this register:
         // the CHECK rowid and the re-insert use the alias register, and a
@@ -37285,8 +37426,6 @@ pub fn codegen_update(
                 0,
             );
         }
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let scan_body = (scan_start + 1) as i32;
         one_pass_scan = Some((scan_skip_label, scan_body, scan_done_label));
         (None, None)
     } else {
@@ -37460,7 +37599,6 @@ pub fn codegen_update(
             // bd-w4pr1.13.22: a constant-false term collects no row.
             let per_row_where =
                 emit_loop_invariant_where_terms(b, stmt.where_clause.as_ref(), collect_done_label);
-            let collect_start = b.current_addr();
             b.emit_jump_to_label(
                 Opcode::Rewind,
                 table_cursor,
@@ -37469,19 +37607,33 @@ pub fn codegen_update(
                 P4::None,
                 0,
             );
+            let scan = ScanCtx {
+                cursor: table_cursor,
+                table,
+                table_alias: stmt.table.alias.as_deref(),
+                schema: Some(schema),
+                register_base: None,
+                secondaries: &[],
+            };
+            let (hoisted_comparisons, per_row_where) = emit_hoisted_where_comparisons_after_rewind(
+                b,
+                per_row_where.as_deref(),
+                &scan,
+                collect_done_label,
+            );
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let collect_body = b.current_addr() as i32;
 
             let collect_skip_label = b.emit_label();
+            emit_hoisted_where_comparison_checks(
+                b,
+                &hoisted_comparisons,
+                &scan,
+                collect_skip_label,
+            );
             if let Some(where_expr) = per_row_where.as_deref() {
                 b.set_next_anon_placeholder(set_placeholder_count + 1);
-                emit_where_filter(
-                    b,
-                    where_expr,
-                    table_cursor,
-                    table,
-                    stmt.table.alias.as_deref(),
-                    schema,
-                    collect_skip_label,
-                );
+                emit_where_filter_with_ctx(b, where_expr, &scan, collect_skip_label);
             }
 
             b.emit_op(
@@ -37501,8 +37653,6 @@ pub fn codegen_update(
                 0,
             );
             b.resolve_label(collect_skip_label);
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            let collect_body = (collect_start + 1) as i32;
             b.emit_op(Opcode::Next, table_cursor, collect_body, 0, P4::None, 0);
         }
         b.resolve_label(collect_done_label);
@@ -37681,12 +37831,13 @@ pub fn codegen_update(
 
     // Determine destination rowid for re-insertion.
     let mut rowid_reg = matched_rowid_reg;
-    // bd-w4pr1.13.20 lever UR: with the rowid kept, only a UNIQUE index can
-    // make the rewrite conflict (CHECK and NOT NULL ran above), and only a
-    // conflict reads the old row back; without one the engine keeps no copy.
+    // bd-w4pr1.13.20 lever UR: with the rowid kept, only a modified UNIQUE
+    // index can make the rewrite conflict (CHECK and NOT NULL ran above, and
+    // unmodified indexes are not touched), and only a conflict reads the old
+    // row back; without one the engine keeps no copy.
     let keeps_rowid_flag = if !keeps_rowid {
         0
-    } else if table.indexes.iter().any(|index| index.is_unique) {
+    } else if modifies_unique_index {
         OPFLAG_UPDATE_KEEPS_ROWID
     } else {
         OPFLAG_UPDATE_KEEPS_ROWID | OPFLAG_UPDATE_NO_RESTORE
@@ -37836,11 +37987,14 @@ pub fn codegen_update(
         b.resolve_label(scan_done_label);
     }
 
-    // Done: Close index cursors, then table cursor.
+    // Done: Close opened index cursors, then table cursor.
     b.resolve_label(apply_done_label);
     b.resolve_label(done_label);
     #[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
-    for idx_offset in 0..table.indexes.len() {
+    for (idx_offset, &opened) in open_index_mask.iter().enumerate() {
+        if !opened {
+            continue;
+        }
         let idx_cursor = table_cursor + 1 + idx_offset as i32;
         b.emit_op(Opcode::Close, idx_cursor, 0, 0, P4::None, 0);
     }
@@ -39712,7 +39866,6 @@ pub fn codegen_delete(
         // bd-w4pr1.13.22: a constant-false term deletes no row.
         let per_row_where =
             emit_loop_invariant_where_terms(b, stmt.where_clause.as_ref(), collect_done_label);
-        let collect_start = b.current_addr();
         b.emit_jump_to_label(
             Opcode::Rewind,
             table_cursor,
@@ -39721,18 +39874,32 @@ pub fn codegen_delete(
             P4::None,
             0,
         );
+        let scan = ScanCtx {
+            cursor: table_cursor,
+            table,
+            table_alias: stmt.table.alias.as_deref(),
+            schema: Some(schema),
+            register_base: None,
+            secondaries: &[],
+        };
+        let (hoisted_comparisons, per_row_where) = emit_hoisted_where_comparisons_after_rewind(
+            b,
+            per_row_where.as_deref(),
+            &scan,
+            collect_done_label,
+        );
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let collect_body = b.current_addr() as i32;
 
         let collect_skip_label = b.emit_label();
+        emit_hoisted_where_comparison_checks(
+            b,
+            &hoisted_comparisons,
+            &scan,
+            collect_skip_label,
+        );
         if let Some(where_expr) = per_row_where.as_deref() {
-            emit_where_filter(
-                b,
-                where_expr,
-                table_cursor,
-                table,
-                stmt.table.alias.as_deref(),
-                schema,
-                collect_skip_label,
-            );
+            emit_where_filter_with_ctx(b, where_expr, &scan, collect_skip_label);
         }
 
         if scan_deletes_in_one_pass {
@@ -39754,8 +39921,6 @@ pub fn codegen_delete(
         }
 
         b.resolve_label(collect_skip_label);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let collect_body = (collect_start + 1) as i32;
         b.emit_op(Opcode::Next, table_cursor, collect_body, 0, P4::None, 0);
     }
 
@@ -45508,6 +45673,252 @@ fn emit_loop_invariant_where_terms<'e>(
         }
     }
     per_row.map(std::borrow::Cow::Owned)
+}
+
+struct HoistedColumnComparison {
+    resolved: SortKeySource,
+    col_on_left: bool,
+    op: fsqlite_ast::BinaryOp,
+    val_reg: i32,
+    collation_p4: P4,
+    cmp_p5: u16,
+}
+
+fn expr_is_pure_loop_invariant_tree(expr: &Expr, allow_deterministic_functions: bool) -> bool {
+    match expr {
+        Expr::Literal(..) | Expr::BoundOuterValue { .. } => true,
+        Expr::Placeholder(placeholder, _) => {
+            !matches!(placeholder, fsqlite_ast::PlaceholderType::Anonymous)
+        }
+        Expr::BinaryOp { left, right, .. } => {
+            expr_is_pure_loop_invariant_tree(left, allow_deterministic_functions)
+                && expr_is_pure_loop_invariant_tree(right, allow_deterministic_functions)
+        }
+        Expr::UnaryOp { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Collate { expr, .. }
+        | Expr::IsNull { expr, .. } => {
+            expr_is_pure_loop_invariant_tree(expr, allow_deterministic_functions)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_is_pure_loop_invariant_tree(expr, allow_deterministic_functions)
+                && expr_is_pure_loop_invariant_tree(low, allow_deterministic_functions)
+                && expr_is_pure_loop_invariant_tree(high, allow_deterministic_functions)
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            operand
+                .as_deref()
+                .is_none_or(|e| expr_is_pure_loop_invariant_tree(e, allow_deterministic_functions))
+                && whens.iter().all(|(when_expr, then_expr)| {
+                    expr_is_pure_loop_invariant_tree(when_expr, allow_deterministic_functions)
+                        && expr_is_pure_loop_invariant_tree(
+                            then_expr,
+                            allow_deterministic_functions,
+                        )
+                })
+                && else_expr.as_deref().is_none_or(|e| {
+                    expr_is_pure_loop_invariant_tree(e, allow_deterministic_functions)
+                })
+        }
+        Expr::FunctionCall {
+            name,
+            args: FunctionArgs::List(args),
+            distinct: false,
+            order_by,
+            filter: None,
+            over: None,
+            ..
+        } if allow_deterministic_functions => {
+            order_by.is_empty()
+                && args
+                    .iter()
+                    .all(|arg| expr_is_pure_loop_invariant_tree(arg, allow_deterministic_functions))
+                && i32::try_from(args.len())
+                    .is_ok_and(|arity| scalar_is_deterministic_for_codegen(name, arity))
+        }
+        _ => false,
+    }
+}
+
+fn where_operand_is_hoistable_compound(expr: &Expr, allow_deterministic_functions: bool) -> bool {
+    !matches!(
+        expr,
+        Expr::Literal(..) | Expr::Placeholder(..) | Expr::BoundOuterValue { .. }
+    ) && expr_is_pure_loop_invariant_tree(expr, allow_deterministic_functions)
+}
+
+/// Hoist compound loop-invariant comparison operands (`col <op> expr` or
+/// `expr <op> col` in top-level AND conjuncts, such as `k = CASE ...`) to run
+/// once immediately after `Rewind`/`Last` and before the `Next`/`Prev` loop
+/// body target.
+///
+/// Running after `Rewind`/`Last` preserves empty-table semantics (no evaluation
+/// when 0 rows exist), and an `IsNull -> done_label` guard exits the whole scan
+/// immediately when a hoisted comparison operand evaluates to NULL.
+fn emit_hoisted_where_comparisons_after_rewind<'e>(
+    b: &mut ProgramBuilder,
+    where_clause: Option<&'e Expr>,
+    scan: &ScanCtx<'_>,
+    done_label: crate::Label,
+) -> (
+    Vec<HoistedColumnComparison>,
+    Option<std::borrow::Cow<'e, Expr>>,
+) {
+    fn and_terms<'e>(expr: &'e Expr, terms: &mut Vec<&'e Expr>) {
+        if let Expr::BinaryOp {
+            left,
+            op: fsqlite_ast::BinaryOp::And,
+            right,
+            ..
+        } = expr
+        {
+            and_terms(left, terms);
+            and_terms(right, terms);
+        } else {
+            terms.push(expr);
+        }
+    }
+
+    let Some(where_expr) = where_clause else {
+        return (Vec::new(), None);
+    };
+    let mut terms = Vec::new();
+    and_terms(where_expr, &mut terms);
+
+    let mut hoisted = Vec::new();
+    let mut remaining: Option<Expr> = None;
+    let mut seen_unhoisted = false;
+
+    for term in terms {
+        let mut hoisted_term = None;
+        if let Expr::BinaryOp {
+            left,
+            op:
+                op @ (fsqlite_ast::BinaryOp::Eq
+                | fsqlite_ast::BinaryOp::Ne
+                | fsqlite_ast::BinaryOp::Lt
+                | fsqlite_ast::BinaryOp::Le
+                | fsqlite_ast::BinaryOp::Gt
+                | fsqlite_ast::BinaryOp::Ge),
+            right,
+            ..
+        } = term
+        {
+            let allow_det_fns = !seen_unhoisted;
+            let comparison = ResolvedComparisonInfo::new(left, right, scan);
+            match (comparison.left_resolved, comparison.right_resolved) {
+                (Some(resolved), None)
+                    if where_operand_is_hoistable_compound(right, allow_det_fns) =>
+                {
+                    let val_reg = b.alloc_reg();
+                    emit_expr(b, right, val_reg, None);
+                    b.emit_jump_to_label(Opcode::IsNull, val_reg, 0, done_label, P4::None, 0);
+                    hoisted_term = Some(HoistedColumnComparison {
+                        resolved,
+                        col_on_left: true,
+                        op: *op,
+                        val_reg,
+                        collation_p4: comparison.collation_p4,
+                        cmp_p5: comparison.cmp_p5,
+                    });
+                }
+                (None, Some(resolved))
+                    if where_operand_is_hoistable_compound(left, allow_det_fns) =>
+                {
+                    let val_reg = b.alloc_reg();
+                    emit_expr(b, left, val_reg, None);
+                    b.emit_jump_to_label(Opcode::IsNull, val_reg, 0, done_label, P4::None, 0);
+                    hoisted_term = Some(HoistedColumnComparison {
+                        resolved,
+                        col_on_left: false,
+                        op: *op,
+                        val_reg,
+                        collation_p4: comparison.collation_p4,
+                        cmp_p5: comparison.cmp_p5,
+                    });
+                }
+                _ => {}
+            }
+        }
+        if let Some(item) = hoisted_term {
+            hoisted.push(item);
+        } else {
+            seen_unhoisted = true;
+            remaining = Some(match remaining.take() {
+                None => term.clone(),
+                Some(previous) => Expr::BinaryOp {
+                    left: Box::new(previous),
+                    op: fsqlite_ast::BinaryOp::And,
+                    right: Box::new(term.clone()),
+                    span: term.span(),
+                },
+            });
+        }
+    }
+
+    if hoisted.is_empty() {
+        return (hoisted, Some(std::borrow::Cow::Borrowed(where_expr)));
+    }
+    (hoisted, remaining.map(std::borrow::Cow::Owned))
+}
+
+fn emit_hoisted_where_comparison_checks(
+    b: &mut ProgramBuilder,
+    hoisted: &[HoistedColumnComparison],
+    scan: &ScanCtx<'_>,
+    skip_label: crate::Label,
+) {
+    for item in hoisted {
+        let col_reg = b.alloc_temp();
+        emit_resolved_column(b, &item.resolved, scan.cursor, col_reg, scan);
+        if item.op == fsqlite_ast::BinaryOp::Eq {
+            b.emit_jump_to_label(
+                Opcode::Ne,
+                item.val_reg,
+                col_reg,
+                skip_label,
+                item.collation_p4.clone(),
+                item.cmp_p5,
+            );
+        } else {
+            let skip_opcode = match item.op {
+                fsqlite_ast::BinaryOp::Ne => Opcode::Eq,
+                fsqlite_ast::BinaryOp::Lt => Opcode::Ge,
+                fsqlite_ast::BinaryOp::Le => Opcode::Gt,
+                fsqlite_ast::BinaryOp::Gt => Opcode::Le,
+                fsqlite_ast::BinaryOp::Ge => Opcode::Lt,
+                _ => unreachable!(),
+            };
+            b.emit_jump_to_label(Opcode::IsNull, col_reg, 0, skip_label, P4::None, 0);
+            if item.col_on_left {
+                b.emit_jump_to_label(
+                    skip_opcode,
+                    item.val_reg,
+                    col_reg,
+                    skip_label,
+                    item.collation_p4.clone(),
+                    item.cmp_p5,
+                );
+            } else {
+                b.emit_jump_to_label(
+                    skip_opcode,
+                    col_reg,
+                    item.val_reg,
+                    skip_label,
+                    item.collation_p4.clone(),
+                    item.cmp_p5,
+                );
+            }
+        }
+        b.free_temp(col_reg);
+    }
 }
 
 /// Emit a WHERE filter for scan-based UPDATE/DELETE.
@@ -56013,33 +56424,20 @@ fn emit_expr_with_fallback(
                     fsqlite_ast::BinaryOp::Ge => Opcode::Ge,
                     _ => unreachable!(),
                 };
-                // SQL three-valued logic: if either operand is NULL, result is NULL.
-                let null_label = b.emit_label();
-                let true_label = b.emit_label();
-                let done_label = b.emit_label();
                 let comparison_collation =
                     fallback_comparison_collation(left, right, inner_ctx, outer_ctx)
                         .map_or(P4::None, P4::Collation);
                 let comparison_affinity =
                     fallback_comparison_affinity_p5(left, right, inner_ctx, outer_ctx);
-                b.emit_jump_to_label(Opcode::IsNull, r_left, 0, null_label, P4::None, 0);
-                b.emit_jump_to_label(Opcode::IsNull, r_right, 0, null_label, P4::None, 0);
-                b.emit_jump_to_label(
+                emit_register_comparison(
+                    b,
                     cmp_opcode,
-                    r_right,
                     r_left,
-                    true_label,
+                    r_right,
+                    reg,
                     comparison_collation,
                     comparison_affinity,
                 );
-                b.emit_op(Opcode::Integer, 0, reg, 0, P4::None, 0);
-                b.emit_jump_to_label(Opcode::Goto, 0, 0, done_label, P4::None, 0);
-                b.resolve_label(true_label);
-                b.emit_op(Opcode::Integer, 1, reg, 0, P4::None, 0);
-                b.emit_jump_to_label(Opcode::Goto, 0, 0, done_label, P4::None, 0);
-                b.resolve_label(null_label);
-                b.emit_op(Opcode::Null, 0, reg, 0, P4::None, 0);
-                b.resolve_label(done_label);
             } else if matches!(op, fsqlite_ast::BinaryOp::Is | fsqlite_ast::BinaryOp::IsNot) {
                 if let Some((p3, p4)) = is_true_false_params(*op, right) {
                     b.emit_op(Opcode::IsTrue, r_left, reg, p3, p4, 0);
@@ -56048,26 +56446,20 @@ fn emit_expr_with_fallback(
                         fsqlite_ast::BinaryOp::Is => (Opcode::Eq, 0x80_u16),
                         _ => (Opcode::Ne, 0x80_u16),
                     };
-                    let true_label = b.emit_label();
-                    let done_label = b.emit_label();
                     let comparison_collation =
                         fallback_comparison_collation(left, right, inner_ctx, outer_ctx)
                             .map_or(P4::None, P4::Collation);
                     let comparison_affinity =
                         fallback_comparison_affinity_p5(left, right, inner_ctx, outer_ctx);
-                    b.emit_jump_to_label(
+                    emit_register_comparison(
+                        b,
                         cmp_opcode,
-                        r_right,
                         r_left,
-                        true_label,
+                        r_right,
+                        reg,
                         comparison_collation,
                         flag | comparison_affinity,
                     );
-                    b.emit_op(Opcode::Integer, 0, reg, 0, P4::None, 0);
-                    b.emit_jump_to_label(Opcode::Goto, 0, 0, done_label, P4::None, 0);
-                    b.resolve_label(true_label);
-                    b.emit_op(Opcode::Integer, 1, reg, 0, P4::None, 0);
-                    b.resolve_label(done_label);
                 }
             } else {
                 // Arithmetic / logical / bitwise.
@@ -57119,24 +57511,9 @@ fn emit_register_comparison(
     p4: P4,
     p5: u16,
 ) {
-    let null_label = (p5 & 0x80 == 0).then(|| b.emit_label());
-    let true_label = b.emit_label();
-    let done_label = b.emit_label();
-    if let Some(null) = null_label {
-        b.emit_jump_to_label(Opcode::IsNull, r_left, 0, null, P4::None, 0);
-        b.emit_jump_to_label(Opcode::IsNull, r_right, 0, null, P4::None, 0);
-    }
-    b.emit_jump_to_label(cmp_opcode, r_right, r_left, true_label, p4, p5);
-    b.emit_op(Opcode::Integer, 0, reg, 0, P4::None, 0);
-    b.emit_jump_to_label(Opcode::Goto, 0, 0, done_label, P4::None, 0);
-    b.resolve_label(true_label);
-    b.emit_op(Opcode::Integer, 1, reg, 0, P4::None, 0);
-    if let Some(null) = null_label {
-        b.emit_jump_to_label(Opcode::Goto, 0, 0, done_label, P4::None, 0);
-        b.resolve_label(null);
-        b.emit_op(Opcode::Null, 0, reg, 0, P4::None, 0);
-    }
-    b.resolve_label(done_label);
+    // SQLITE_STOREP2 (0x20): store 1/0/NULL (or 1/0 when NULLEQ 0x80 is set)
+    // directly into P2 in one opcode instead of an 8-opcode branch diamond.
+    b.emit_op(cmp_opcode, r_right, reg, r_left, p4, p5 | 0x20);
 }
 
 /// Check if a `BinaryOp::Is/IsNot` with `Literal::True/False` should use
@@ -57276,6 +57653,45 @@ fn emit_searched_case_when_condition(
             b.resolve_label(left_false);
             emit_searched_case_when_condition(b, right, scratch, false_label, ctx);
             b.resolve_label(pass);
+        }
+        Expr::BinaryOp {
+            left,
+            op:
+                op @ (fsqlite_ast::BinaryOp::Eq
+                | fsqlite_ast::BinaryOp::Ne
+                | fsqlite_ast::BinaryOp::Lt
+                | fsqlite_ast::BinaryOp::Le
+                | fsqlite_ast::BinaryOp::Gt
+                | fsqlite_ast::BinaryOp::Ge),
+            right,
+            ..
+        } => {
+            const JUMPIFNULL: u16 = 0x10;
+            let skip_opcode = match op {
+                fsqlite_ast::BinaryOp::Eq => Opcode::Ne,
+                fsqlite_ast::BinaryOp::Ne => Opcode::Eq,
+                fsqlite_ast::BinaryOp::Lt => Opcode::Ge,
+                fsqlite_ast::BinaryOp::Le => Opcode::Gt,
+                fsqlite_ast::BinaryOp::Gt => Opcode::Le,
+                fsqlite_ast::BinaryOp::Ge => Opcode::Lt,
+                _ => unreachable!(),
+            };
+            let r_left = b.alloc_temp();
+            let r_right = b.alloc_temp();
+            emit_expr(b, left, r_left, ctx);
+            emit_expr(b, right, r_right, ctx);
+            let p4 = comparison_collation_ctx(left, right, ctx).map_or(P4::None, P4::Collation);
+            let cmp_aff = comparison_affinity_p5(left, right, ctx);
+            b.emit_jump_to_label(
+                skip_opcode,
+                r_right,
+                r_left,
+                false_label,
+                p4,
+                cmp_aff | JUMPIFNULL,
+            );
+            b.free_temp(r_right);
+            b.free_temp(r_left);
         }
         _ => {
             emit_expr(b, cond, scratch, ctx);
@@ -66611,7 +67027,11 @@ mod tests {
                     1,
                     "fixture must emit one equality comparison: `{sql}`",
                 );
-                assert_eq!(comparisons[0].p5, expected_p5, "wrong P5 for `{sql}`");
+                assert_eq!(
+                    comparisons[0].p5,
+                    expected_p5 | 0x20,
+                    "wrong STOREP2 P5 for `{sql}`"
+                );
                 assert_eq!(
                     comparisons[0].p4,
                     P4::None,
@@ -66676,7 +67096,11 @@ mod tests {
                     .iter()
                     .find(|op| op.opcode == Opcode::Eq)
                     .expect("fallback expression should emit equality");
-                assert_eq!(comparison.p5, expected_p5, "wrong fallback P5 for `{sql}`");
+                assert_eq!(
+                    comparison.p5,
+                    expected_p5 | 0x20,
+                    "wrong fallback STOREP2 P5 for `{sql}`"
+                );
                 assert_eq!(
                     join_comparison_affinity_p5(left, right, &join_tables),
                     expected_p5,
@@ -79263,17 +79687,21 @@ mod tests {
         let prog = b.finish().unwrap();
         let ops = opcode_sequence(&prog);
 
-        // Reorder fills IPK slot with NULL → IPK routing still emitted
-        // (IsNull will always fire, triggering NewRowid).
+        // Omitted IPK allocates a fresh rowid directly via NewRowid and syncs
+        // it into the IPK column register without a runtime Null/IsNull check.
         assert!(
             ops.contains(&Opcode::NewRowid),
             "omitted IPK should use NewRowid"
         );
-        // The reordered row has 2 columns (full table width), not 1.
-        let n_null = ops.iter().filter(|&&op| op == Opcode::Null).count();
-        assert!(
-            n_null >= 1,
-            "reorder should emit Null for the omitted IPK column"
+        // The reordered row still packs 2 columns (full table width), not 1.
+        let make_rec = prog
+            .ops()
+            .iter()
+            .find(|op| op.opcode == Opcode::MakeRecord)
+            .expect("INSERT should emit MakeRecord");
+        assert_eq!(
+            make_rec.p2, 2,
+            "reordered row should pack full 2-column table width"
         );
     }
 
@@ -80023,15 +80451,20 @@ mod tests {
         let prog = b.finish().unwrap();
         let ops = opcode_sequence(&prog);
 
-        // The generated column (c = a + b) should emit Copy opcodes to read
-        // columns a and b from their registers, then Add to compute the result.
-        assert!(
-            ops.contains(&Opcode::Copy),
-            "STORED generated column should emit Copy opcodes for column references"
-        );
+        // The generated column (c = a + b) reads columns a and b directly from
+        // the register row and computes c with Add, then packs all 3 columns.
         assert!(
             ops.contains(&Opcode::Add),
             "STORED generated column 'a + b' should emit Add opcode"
+        );
+        let make_rec = prog
+            .ops()
+            .iter()
+            .find(|op| op.opcode == Opcode::MakeRecord)
+            .expect("INSERT should emit MakeRecord");
+        assert_eq!(
+            make_rec.p2, 3,
+            "STORED generated column should be packed into 3-column MakeRecord"
         );
     }
 
@@ -81114,5 +81547,232 @@ mod tests {
         let real_ops = open_ops("SELECT id, r FROM sr", &s_real, false);
         assert_eq!(opened_indexes(&real_ops), vec!["i_r"]);
         assert!(real_ops.iter().any(|(op, _)| *op == Opcode::RealAffinity));
+    }
+
+    #[test]
+    fn lever7_storep2_insert_direct_and_update_hoist_codegen() {
+        let mk_col = |name: &str, affinity: char, is_ipk: bool, type_name: Option<&str>| {
+            let mut c = ColumnInfo::basic(name, affinity, is_ipk);
+            c.type_name = type_name.map(str::to_owned);
+            c
+        };
+        let mk_unique_idx = |name: &str, root: i32, cols: &[&str]| IndexSchema {
+            name: name.to_owned(),
+            root_page: root,
+            columns: cols.iter().map(|c| (*c).to_owned()).collect(),
+            key_expressions: Vec::new(),
+            key_sort_directions: Vec::new(),
+            where_clause: None,
+            is_unique: true,
+            key_collations: Vec::new(),
+            conflict_action: None,
+        };
+        let schema = vec![
+            TableSchema {
+                name: "lg".to_owned(),
+                root_page: 2,
+                columns: vec![
+                    mk_col("k", 'A', false, None),
+                    mk_col("m", 'A', false, None),
+                ],
+                indexes: Vec::new(),
+                strict: false,
+                without_rowid: false,
+                without_rowid_pk_conflict: None,
+                without_rowid_pk_terms: Vec::new(),
+                primary_key_constraints: Vec::new(),
+                check_constraints: Vec::new(),
+                foreign_keys: Vec::new(),
+            },
+            TableSchema {
+                name: "t".to_owned(),
+                root_page: 3,
+                columns: vec![
+                    mk_col("id", 'D', true, Some("INTEGER")),
+                    mk_col("a", 'D', false, Some("INT")),
+                    mk_col("b", 'B', false, Some("TEXT")),
+                    mk_col("c", 'B', false, Some("TEXT")),
+                    mk_col("d", 'D', false, Some("INT")),
+                ],
+                indexes: Vec::new(),
+                strict: false,
+                without_rowid: false,
+                without_rowid_pk_conflict: None,
+                without_rowid_pk_terms: Vec::new(),
+                primary_key_constraints: Vec::new(),
+                check_constraints: Vec::new(),
+                foreign_keys: Vec::new(),
+            },
+            TableSchema {
+                name: "u".to_owned(),
+                root_page: 4,
+                columns: vec![
+                    mk_col("k", 'B', false, Some("TEXT")),
+                    mk_col("c", 'D', false, Some("INT")),
+                ],
+                indexes: vec![mk_unique_idx("sqlite_autoindex_u_1", 5, &["k"])],
+                strict: false,
+                without_rowid: false,
+                without_rowid_pk_conflict: None,
+                without_rowid_pk_terms: Vec::new(),
+                primary_key_constraints: Vec::new(),
+                check_constraints: Vec::new(),
+                foreign_keys: Vec::new(),
+            },
+        ];
+
+        let compile = |sql: &str, rowid_alias_col_idx: Option<usize>| -> Vec<VdbeOp> {
+            let (stmt, _) = fsqlite_parser::parse_first_statement_with_tail(sql)
+                .unwrap()
+                .unwrap();
+            let mut b = ProgramBuilder::new();
+            let ctx = CodegenContext {
+                concurrent_mode: true,
+                rowid_alias_col_idx,
+                ..CodegenContext::default()
+            };
+            match stmt {
+                fsqlite_ast::Statement::Insert(ins) => {
+                    codegen_insert(&mut b, &ins, &schema, &ctx).unwrap();
+                }
+                fsqlite_ast::Statement::Update(upd) => {
+                    codegen_update(&mut b, &upd, &schema, &ctx).unwrap();
+                }
+                other => panic!("unexpected statement: {other:?}"),
+            }
+            b.finish().unwrap().ops().to_vec()
+        };
+
+        // 1. Untyped INSERT INTO lg VALUES (?1, ?2 = 'x' OR ?3 = 'Y' OR ?4 > 10):
+        //    - Uses STOREP2 (0x20) single-opcode comparisons (no IsNull diamond)
+        //    - Elides no-op "AA" Affinity so peephole fuses into FusedAppendInsert
+        let lg_ops = compile(
+            "INSERT INTO lg VALUES (?1, ?2 = 'x' OR ?3 = 'Y' OR ?4 > 10)",
+            None,
+        );
+        let storep2_cmps = lg_ops
+            .iter()
+            .filter(|op| matches!(op.opcode, Opcode::Eq | Opcode::Gt) && (op.p5 & 0x20) != 0)
+            .count();
+        assert_eq!(storep2_cmps, 3, "expected 3 STOREP2 comparisons: {lg_ops:?}");
+        assert!(
+            !lg_ops.iter().any(|op| op.opcode == Opcode::IsNull),
+            "STOREP2 eliminates IsNull diamond: {lg_ops:?}"
+        );
+        assert!(
+            !lg_ops.iter().any(|op| op.opcode == Opcode::Affinity),
+            "all-A table without CHECK/index/UPSERT elides Affinity: {lg_ops:?}"
+        );
+        assert!(
+            lg_ops
+                .iter()
+                .any(|op| op.opcode == Opcode::FusedAppendInsert),
+            "eliding no-op Affinity unlocks FusedAppendInsert: {lg_ops:?}"
+        );
+
+        // 2. Explicit column-list INSERT INTO t(a, b, c, d) VALUES (?1, ?2, ?3, ?4):
+        //    - Writes Variables directly into table_regs (only 1 Copy: rowid -> ipk)
+        //    - Skips runtime IsNull/MustBeInt diamond for omitted IPK
+        //    - Emits Affinity once (not twice)
+        let t_ops = compile(
+            "INSERT INTO t(a, b, c, d) VALUES (?1, ?2, ?3, ?4)",
+            Some(0),
+        );
+        let copy_count = t_ops.iter().filter(|op| op.opcode == Opcode::Copy).count();
+        assert_eq!(copy_count, 1, "only rowid -> ipk Copy expected: {t_ops:?}");
+        assert!(
+            !t_ops
+                .iter()
+                .any(|op| matches!(op.opcode, Opcode::IsNull | Opcode::MustBeInt)),
+            "omitted IPK must not emit runtime IsNull/MustBeInt: {t_ops:?}"
+        );
+        let affinity_count = t_ops
+            .iter()
+            .filter(|op| op.opcode == Opcode::Affinity)
+            .count();
+        assert_eq!(affinity_count, 1, "single Affinity pass expected: {t_ops:?}");
+
+        // 3. UPDATE u SET c = c + 1 WHERE k = CASE WHEN ?1 % 2 = 0 THEN 'even' ELSE 'odd' END:
+        //    - Does not open/close unmodified unique index sqlite_autoindex_u_1
+        //    - Sets OPFLAG_UPDATE_NO_RESTORE on Delete
+        //    - Hoists CASE between Rewind and Next's loop target
+        let u_ops = compile(
+            "UPDATE u SET c = c + 1 WHERE k = CASE WHEN ?1 % 2 = 0 THEN 'even' ELSE 'odd' END",
+            None,
+        );
+        let open_writes: Vec<i32> = u_ops
+            .iter()
+            .filter(|op| op.opcode == Opcode::OpenWrite)
+            .map(|op| op.p1)
+            .collect();
+        assert_eq!(
+            open_writes,
+            vec![0],
+            "unmodified unique index must not be opened: {u_ops:?}"
+        );
+        let delete_op = u_ops
+            .iter()
+            .find(|op| op.opcode == Opcode::Delete)
+            .expect("UPDATE emits Delete");
+        assert_ne!(
+            delete_op.p5 & OPFLAG_UPDATE_NO_RESTORE,
+            0,
+            "unmodified unique index must allow OPFLAG_UPDATE_NO_RESTORE: {delete_op:?}"
+        );
+        let rewind_pc = u_ops
+            .iter()
+            .position(|op| op.opcode == Opcode::Rewind)
+            .expect("one-pass scan emits Rewind");
+        let rem_pc = u_ops
+            .iter()
+            .position(|op| op.opcode == Opcode::Remainder)
+            .expect("CASE emits Remainder");
+        let next_op = u_ops
+            .iter()
+            .find(|op| op.opcode == Opcode::Next)
+            .expect("one-pass scan emits Next");
+        assert!(
+            rewind_pc < rem_pc && rem_pc < next_op.p2 as usize,
+            "CASE must be hoisted after Rewind and before Next target: rewind={rewind_pc} rem={rem_pc} next_p2={}",
+            next_op.p2
+        );
+
+        // 4. Negative guard: updating the UNIQUE index column MUST open/close
+        //    cursor 1 AND omit OPFLAG_UPDATE_NO_RESTORE.
+        let u_conflict_ops = compile("UPDATE u SET k = 'z' WHERE k = 'even'", None);
+        let conflict_opens: Vec<i32> = u_conflict_ops
+            .iter()
+            .filter(|op| op.opcode == Opcode::OpenWrite)
+            .map(|op| op.p1)
+            .collect();
+        assert_eq!(
+            conflict_opens,
+            vec![0, 1],
+            "modified unique index must be opened: {u_conflict_ops:?}"
+        );
+        let conflict_delete = u_conflict_ops
+            .iter()
+            .find(|op| op.opcode == Opcode::Delete)
+            .expect("UPDATE emits Delete");
+        assert_eq!(
+            conflict_delete.p5 & OPFLAG_UPDATE_NO_RESTORE,
+            0,
+            "modified unique index must NOT set OPFLAG_UPDATE_NO_RESTORE: {conflict_delete:?}"
+        );
+
+        // 5. Soundness guard: explicit hidden rowid on an untyped table has a
+        //    Goto jumping directly to MakeRecord; peephole_fuse_append_insert
+        //    MUST NOT fuse NewRowid+MakeRecord+Insert across that jump target.
+        let explicit_rid_ops = compile("INSERT INTO lg(rowid, m, k) VALUES (?1, ?2, ?3)", None);
+        assert!(
+            !explicit_rid_ops
+                .iter()
+                .any(|op| op.opcode == Opcode::FusedAppendInsert),
+            "explicit rowid Goto -> MakeRecord must NOT fuse into FusedAppendInsert: {explicit_rid_ops:?}"
+        );
+        assert!(
+            explicit_rid_ops.iter().any(|op| op.opcode == Opcode::Insert),
+            "explicit rowid INSERT must retain Opcode::Insert: {explicit_rid_ops:?}"
+        );
     }
 }
