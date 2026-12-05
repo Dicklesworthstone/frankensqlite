@@ -28,10 +28,19 @@
 //! block in the order 7, 0, 6, 1, 5, 2, 4, 3). The gap holds 1,000 keys. They
 //! print `max(id)`, which costs the same at every N.
 //!
-//! usage: `prepared-dml-probe DB_PATH N [autocommit|txn|select-rowid|select-index|gap|append|interleaved]`
+//! The `open-fsqlite`, `open-csqlite`, `writers-fsqlite`, and `writers-csqlite`
+//! modes measure connection-open cost and 2/4/8/16/64 concurrent writers with
+//! live bundled SQLite (`rusqlite`) and published-page slot-exhaustion fallback
+//! counts (bd-qlc7z).
+//!
+//! usage: `prepared-dml-probe DB_PATH N [autocommit|txn|select-rowid|select-index|gap|append|interleaved|open-fsqlite|open-csqlite|writers-fsqlite|writers-csqlite]`
 //! (default autocommit)
 
+use std::sync::{Arc, Barrier};
+use std::thread;
+
 use fsqlite::blocking::Connection;
+use serde_json::json;
 
 /// Rows of the lookup modes' table, as in `blocking_vs_rusqlite_bench`.
 const LOOKUP_ROWS: i64 = 100_000;
@@ -142,13 +151,374 @@ fn run_lookups(conn: &Connection, count: i64, by_index: bool) -> fsqlite::blocki
     Ok(sum)
 }
 
+fn run_open_fsqlite(path: &str, iters: usize) -> Result<(), Box<dyn std::error::Error>> {
+    {
+        let init = Connection::open(path)?;
+        init.execute_batch(
+            "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY);",
+        )?;
+    }
+    let fb_before = fsqlite_pager::published_page_slot_exhaustion_fallbacks_total();
+    let mut sum = 0_i64;
+    for _ in 0..iters {
+        let conn = Connection::open(path)?;
+        let val: i64 = conn.query_row("SELECT 1;", [], |r| r.get(0))?;
+        sum += val;
+    }
+    let fb_after = fsqlite_pager::published_page_slot_exhaustion_fallbacks_total();
+    if sum != i64::try_from(iters)? {
+        return Err(format!("open-fsqlite sum mismatch: {sum} != {iters}").into());
+    }
+    println!(
+        "BD_QLC7Z_RESULT {}",
+        json!({
+            "mode": "open-fsqlite",
+            "iters": iters,
+            "sqlite_version": rusqlite::version(),
+            "fallbacks": fb_after.saturating_sub(fb_before),
+        })
+    );
+    Ok(())
+}
+
+fn run_open_csqlite(path: &str, iters: usize) -> Result<(), Box<dyn std::error::Error>> {
+    {
+        let init = rusqlite::Connection::open(path)?;
+        init.execute_batch(
+            "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY);",
+        )?;
+    }
+    let mut sum = 0_i64;
+    for _ in 0..iters {
+        let conn = rusqlite::Connection::open(path)?;
+        let val: i64 = conn.query_row("SELECT 1;", [], |r| r.get(0))?;
+        sum += val;
+    }
+    if sum != i64::try_from(iters)? {
+        return Err(format!("open-csqlite sum mismatch: {sum} != {iters}").into());
+    }
+    println!(
+        "BD_QLC7Z_RESULT {}",
+        json!({
+            "mode": "open-csqlite",
+            "iters": iters,
+            "sqlite_version": rusqlite::version(),
+        })
+    );
+    Ok(())
+}
+
+fn run_writers_fsqlite(
+    path: &str,
+    threads: usize,
+    batches_per_thread: usize,
+    rows_per_batch: usize,
+    payload_bytes: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    {
+        let setup = Connection::open(path)?;
+        assert!(
+            setup.as_async().is_concurrent_mode_default(),
+            "concurrent_mode_default must remain ON"
+        );
+        setup.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=15000;",
+        )?;
+        for w in 0..threads {
+            setup.execute_batch(&format!(
+                "CREATE TABLE t_{w} (id INTEGER PRIMARY KEY, batch_id INTEGER NOT NULL, payload TEXT NOT NULL);"
+            ))?;
+        }
+    }
+    let fb_before = fsqlite_pager::published_page_slot_exhaustion_fallbacks_total();
+    let payload = "x".repeat(payload_bytes);
+    let barrier = Arc::new(Barrier::new(threads));
+    let handles: Vec<_> = (0..threads)
+        .map(|tid| {
+            let db_str = path.to_owned();
+            let bar = Arc::clone(&barrier);
+            let body = payload.clone();
+            thread::spawn(move || -> Result<(u64, u64), String> {
+                let conn = Connection::open(&db_str).map_err(|e| format!("open {tid}: {e}"))?;
+                fsqlite::blocking::block_on(conn.as_async().execute("PRAGMA synchronous=NORMAL;"))
+                    .map_err(|e| format!("pragma sync {tid}: {e}"))?;
+                fsqlite::blocking::block_on(conn.as_async().execute("PRAGMA busy_timeout=15000;"))
+                    .map_err(|e| format!("pragma busy {tid}: {e}"))?;
+                let insert_sql =
+                    format!("INSERT INTO t_{tid} (id, batch_id, payload) VALUES (?1, ?2, ?3);");
+                let stmt = fsqlite::blocking::block_on(conn.as_async().prepare(&insert_sql))
+                    .map_err(|e| format!("prepare {tid}: {e}"))?;
+                let mut committed = 0_u64;
+                let mut retries = 0_u64;
+                bar.wait();
+                for batch in 0..batches_per_thread {
+                    let mut attempt = 0_u32;
+                    loop {
+                        let res: Result<(), fsqlite_error::FrankenError> = (|| {
+                            fsqlite::blocking::block_on(
+                                conn.as_async().execute("BEGIN CONCURRENT;"),
+                            )?;
+                            for r in 0..rows_per_batch {
+                                let row_id =
+                                    i64::try_from(tid * 1_000_000 + batch * rows_per_batch + r + 1)
+                                        .expect("rowid fits i64");
+                                let batch_i64 = i64::try_from(batch + 1).expect("batch fits i64");
+                                let params = [
+                                    fsqlite_types::value::SqliteValue::Integer(row_id),
+                                    fsqlite_types::value::SqliteValue::Integer(batch_i64),
+                                    fsqlite_types::value::SqliteValue::Text(body.as_str().into()),
+                                ];
+                                fsqlite::blocking::block_on(stmt.execute_with_params(&params))?;
+                            }
+                            fsqlite::blocking::block_on(conn.as_async().execute("COMMIT;"))?;
+                            Ok(())
+                        })(
+                        );
+                        match res {
+                            Ok(()) => {
+                                committed += 1;
+                                break;
+                            }
+                            Err(err) if err.is_transient() => {
+                                let _ = fsqlite::blocking::block_on(
+                                    conn.as_async().execute("ROLLBACK;"),
+                                );
+                                retries += 1;
+                                attempt = attempt.saturating_add(1);
+                                if attempt >= 2048 {
+                                    return Err(format!(
+                                        "writer {tid} exhausted retries on batch {batch}: {err}"
+                                    ));
+                                }
+                                let sleep_us =
+                                    (50_u64 << attempt.min(8)).min(10_000).saturating_add(
+                                        ((tid as u64 * 31 + u64::from(attempt) * 17) % 127) * 5,
+                                    );
+                                thread::sleep(std::time::Duration::from_micros(sleep_us));
+                            }
+                            Err(err) => {
+                                let _ = fsqlite::blocking::block_on(
+                                    conn.as_async().execute("ROLLBACK;"),
+                                );
+                                return Err(format!("writer {tid} batch {batch}: {err}"));
+                            }
+                        }
+                    }
+                }
+                Ok((committed, retries))
+            })
+        })
+        .collect();
+
+    let mut total_txns = 0_u64;
+    let mut total_retries = 0_u64;
+    for h in handles {
+        let (txns, retries) = h
+            .join()
+            .map_err(|_| "writer thread panicked".to_owned())??;
+        total_txns += txns;
+        total_retries += retries;
+    }
+    let fb_after = fsqlite_pager::published_page_slot_exhaustion_fallbacks_total();
+    let verify = Connection::open(path)?;
+    let integrity: String = verify.query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
+    if integrity != "ok" {
+        return Err(format!("integrity_check failed: {integrity}").into());
+    }
+    let page_count: i64 = verify.query_row("PRAGMA page_count;", [], |r| r.get(0))?;
+    let expected = i64::try_from(batches_per_thread * rows_per_batch)?;
+    for w in 0..threads {
+        let count: i64 =
+            verify.query_row(&format!("SELECT count(*) FROM t_{w};"), [], |r| r.get(0))?;
+        if count != expected {
+            return Err(format!("t_{w} count {count} != {expected}").into());
+        }
+    }
+    println!(
+        "BD_QLC7Z_RESULT {}",
+        json!({
+            "mode": "writers-fsqlite",
+            "threads": threads,
+            "batches_per_thread": batches_per_thread,
+            "rows_per_batch": rows_per_batch,
+            "payload_bytes": payload_bytes,
+            "committed_txns": total_txns,
+            "retries": total_retries,
+            "page_count": page_count,
+            "fallbacks": fb_after.saturating_sub(fb_before),
+            "sqlite_version": rusqlite::version(),
+        })
+    );
+    Ok(())
+}
+
+fn bd_qlc7z_table_name(worker_idx: usize) -> Result<String, Box<dyn std::error::Error>> {
+    if worker_idx >= 256 {
+        return Err(format!("worker index out of range: {worker_idx}").into());
+    }
+    Ok(format!("t_{worker_idx}"))
+}
+
+fn run_writers_csqlite(
+    path: &str,
+    threads: usize,
+    batches_per_thread: usize,
+    rows_per_batch: usize,
+    payload_bytes: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let table_names: Vec<String> = (0..threads)
+        .map(bd_qlc7z_table_name)
+        .collect::<Result<Vec<_>, _>>()?;
+    {
+        let setup = rusqlite::Connection::open(path)?;
+        setup.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=15000;",
+        )?;
+        for tbl in &table_names {
+            let mut ddl = String::from("CREATE TABLE ");
+            ddl.push_str(tbl);
+            ddl.push_str(
+                " (id INTEGER PRIMARY KEY, batch_id INTEGER NOT NULL, payload TEXT NOT NULL);",
+            );
+            setup.execute(&ddl, [])?;
+        }
+    }
+    let payload = "x".repeat(payload_bytes);
+    let barrier = Arc::new(Barrier::new(threads));
+    let handles: Vec<_> = (0..threads)
+        .map(|tid| {
+            let db_str = path.to_owned();
+            let bar = Arc::clone(&barrier);
+            let body = payload.clone();
+            let tbl = table_names[tid].clone();
+            thread::spawn(move || -> Result<u64, String> {
+                let conn =
+                    rusqlite::Connection::open(&db_str).map_err(|e| format!("open {tid}: {e}"))?;
+                conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=15000;")
+                    .map_err(|e| format!("pragma {tid}: {e}"))?;
+                let mut insert_sql = String::from("INSERT INTO ");
+                insert_sql.push_str(&tbl);
+                insert_sql.push_str(" (id, batch_id, payload) VALUES (?1, ?2, ?3);");
+                let mut stmt = conn
+                    .prepare(&insert_sql)
+                    .map_err(|e| format!("prep {tid}: {e}"))?;
+                let mut committed = 0_u64;
+                bar.wait();
+                for batch in 0..batches_per_thread {
+                    loop {
+                        let res: rusqlite::Result<()> = (|| {
+                            conn.execute_batch("BEGIN IMMEDIATE;")?;
+                            for r in 0..rows_per_batch {
+                                let row_id =
+                                    i64::try_from(tid * 1_000_000 + batch * rows_per_batch + r + 1)
+                                        .expect("rowid fits i64");
+                                let batch_i64 = i64::try_from(batch + 1).expect("batch fits i64");
+                                stmt.execute(rusqlite::params![row_id, batch_i64, body.as_str()])?;
+                            }
+                            conn.execute_batch("COMMIT;")?;
+                            Ok(())
+                        })();
+                        match res {
+                            Ok(()) => {
+                                committed += 1;
+                                break;
+                            }
+                            Err(err)
+                                if err.to_string().contains("locked")
+                                    || err.to_string().contains("busy") =>
+                            {
+                                let _ = conn.execute_batch("ROLLBACK;");
+                                thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                            Err(err) => return Err(format!("csqlite {tid} batch {batch}: {err}")),
+                        }
+                    }
+                }
+                Ok(committed)
+            })
+        })
+        .collect();
+    let mut total_txns = 0_u64;
+    for h in handles {
+        total_txns += h
+            .join()
+            .map_err(|_| "csqlite writer thread panicked".to_owned())??;
+    }
+    let verify = rusqlite::Connection::open(path)?;
+    let page_count: i64 = verify.query_row("PRAGMA page_count;", [], |r| r.get(0))?;
+    let expected = i64::try_from(batches_per_thread * rows_per_batch)?;
+    for tbl in &table_names {
+        let mut count_sql = String::from("SELECT count(*) FROM ");
+        count_sql.push_str(tbl);
+        count_sql.push(';');
+        let count: i64 = verify.query_row(&count_sql, [], |r| r.get(0))?;
+        if count != expected {
+            return Err(format!("csqlite {tbl} count {count} != {expected}").into());
+        }
+    }
+    println!(
+        "BD_QLC7Z_RESULT {}",
+        json!({
+            "mode": "writers-csqlite",
+            "threads": threads,
+            "batches_per_thread": batches_per_thread,
+            "rows_per_batch": rows_per_batch,
+            "payload_bytes": payload_bytes,
+            "committed_txns": total_txns,
+            "page_count": page_count,
+            "sqlite_version": rusqlite::version(),
+        })
+    );
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let path = args
         .next()
-        .ok_or("usage: prepared-dml-probe DB_PATH N [autocommit|txn|select-rowid|select-index|gap|append|interleaved]")?;
+        .ok_or("usage: prepared-dml-probe DB_PATH N [autocommit|txn|select-rowid|select-index|gap|append|interleaved|open-fsqlite|open-csqlite|writers-fsqlite|writers-csqlite]")?;
     let count: i64 = args.next().ok_or("missing N")?.parse()?;
     let mode = args.next();
+    let _temp_dir;
+    let resolved_path = if path == "@temp" {
+        let dir = tempfile::tempdir()?;
+        let p = dir.path().join("probe.db").to_string_lossy().into_owned();
+        _temp_dir = Some(dir);
+        p
+    } else {
+        _temp_dir = None;
+        path
+    };
+    match mode.as_deref() {
+        Some("open-fsqlite") => return run_open_fsqlite(&resolved_path, usize::try_from(count)?),
+        Some("open-csqlite") => return run_open_csqlite(&resolved_path, usize::try_from(count)?),
+        Some("writers-fsqlite") => {
+            let batches: usize = args.next().and_then(|s| s.parse().ok()).unwrap_or(10);
+            let rows_per_batch: usize = args.next().and_then(|s| s.parse().ok()).unwrap_or(100);
+            let payload_bytes: usize = args.next().and_then(|s| s.parse().ok()).unwrap_or(64);
+            return run_writers_fsqlite(
+                &resolved_path,
+                usize::try_from(count)?,
+                batches,
+                rows_per_batch,
+                payload_bytes,
+            );
+        }
+        Some("writers-csqlite") => {
+            let batches: usize = args.next().and_then(|s| s.parse().ok()).unwrap_or(10);
+            let rows_per_batch: usize = args.next().and_then(|s| s.parse().ok()).unwrap_or(100);
+            let payload_bytes: usize = args.next().and_then(|s| s.parse().ok()).unwrap_or(64);
+            return run_writers_csqlite(
+                &resolved_path,
+                usize::try_from(count)?,
+                batches,
+                rows_per_batch,
+                payload_bytes,
+            );
+        }
+        _ => {}
+    }
+    let path = resolved_path;
     let lookup = match mode.as_deref() {
         Some("select-rowid") => Some(false),
         Some("select-index") => Some(true),

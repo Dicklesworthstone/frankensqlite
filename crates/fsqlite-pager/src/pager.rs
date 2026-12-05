@@ -16755,53 +16755,86 @@ impl CacheAlignedAtomicU64 {
 
 #[derive(Debug)]
 struct StripedCounter64 {
-    stripes: [CacheAlignedAtomicU64; PUBLISHED_COUNTER_STRIPE_COUNT],
+    stripes: OnceLock<Box<[CacheAlignedAtomicU64]>>,
 }
 
 impl StripedCounter64 {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
-            stripes: std::array::from_fn(|_| CacheAlignedAtomicU64::new(0)),
+            stripes: OnceLock::new(),
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn alloc_stripes() -> Box<[CacheAlignedAtomicU64]> {
+        (0..PUBLISHED_COUNTER_STRIPE_COUNT)
+            .map(|_| CacheAlignedAtomicU64::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    }
+
+    #[inline]
     fn increment(&self) {
+        let stripes = self.stripes.get_or_init(Self::alloc_stripes);
         PUBLISHED_COUNTER_STRIPE_INDEX.with(|stripe| {
-            self.stripes[*stripe].fetch_add(1, AtomicOrdering::Relaxed);
+            stripes[*stripe].fetch_add(1, AtomicOrdering::Relaxed);
         });
     }
 
     fn load(&self) -> u64 {
-        self.stripes.iter().fold(0_u64, |sum, stripe| {
+        let Some(stripes) = self.stripes.get() else {
+            return 0;
+        };
+        stripes.iter().fold(0_u64, |sum, stripe| {
             sum.saturating_add(stripe.load(AtomicOrdering::Acquire))
         })
     }
 }
 
 const ATOMIC_PUBLISHED_PAGE_LIMIT: u32 = 65_535;
-/// Minimum size of the direct-index slot plane regardless of the initial
-/// database size. Each slot pays one `pthread_mutex_t` / `AtomicBool` /
-/// `AtomicUsize` (~80-100 bytes + a pthread_mutex_init syscall) at
-/// construction AND a matching destruction cost at
-/// [`Arc<PublishedPagerState>::drop_slow`]. On mt_mvcc_bench 8t the
-/// 2026-04-23 profile showed this pair (`PublishedPagerState::new` 4.65%
-/// and `drop_slow` 4.24%) as ~9% of self-time — dominated by the fixed
-/// floor of 4,096 slots per pager on the small-DB bench, even though each
-/// worker only publishes ~10-50 pages.
+/// Base slab size (`64 = 1 << 6`) for the grow-on-demand direct-index slot plane
+/// (`bd-qlc7z`).
 ///
-/// 512 is enough direct-slot capacity for every FrankenSQLite bench we
-/// ship today (mt_mvcc_bench, e2e_bench, mixed_oltp_bench,
-/// write_throughput_bench, read_heavy_bench all stay well below 512
-/// pages). Pager opens on larger databases still clamp upward via
-/// `initial_db_size` — the floor only governs the fresh-connection
-/// / small-DB case.
-///
-/// Pages beyond the direct-slot capacity fall through to the
-/// [`ConcurrentPublishedPages`] overflow plane (DashMap) — correctness
-/// is unchanged; only hit-path cost shifts from a direct atomic load to
-/// a sharded hash lookup for pages in the 512..db_size range.
-const ATOMIC_PUBLISHED_MIN_SLOT_COUNT: usize = 512;
+/// Instead of eagerly allocating a fixed `Box<[AtomicPublishedPageSlot]>` at
+/// `PublishedPagerState::new` (which paid upfront alloc/init/drop on every
+/// connection open AND still overflowed into `ConcurrentPublishedPages` whenever
+/// a database opened small and grew past the floor — e.g. `>128` pages at 8
+/// writers or `>512` pages at 64 writers), `AtomicPublishedPages` uses 11
+/// doubling `OnceLock` slabs (`64, 128, 256, 512, 1024, 2048, 4096, 8192,
+/// 16384, 32768, 63`, summing to `65_535`). Fresh opens allocate 0 slots;
+/// writes grow lock-free on demand up to `ATOMIC_PUBLISHED_MAX_SLOT_COUNT` with
+/// zero slot-exhaustion fallbacks.
+const ATOMIC_PUBLISHED_SLAB_BASE_SHIFT: u32 = 6;
+const ATOMIC_PUBLISHED_SLAB_BASE: usize = 1 << ATOMIC_PUBLISHED_SLAB_BASE_SHIFT;
+const ATOMIC_PUBLISHED_SLAB_COUNT: usize = 11;
 const ATOMIC_PUBLISHED_MAX_SLOT_COUNT: usize = ATOMIC_PUBLISHED_PAGE_LIMIT as usize;
+
+/// Global counter of `PublishedPages` operations on pages within the direct-slot
+/// ceiling (`page_no <= ATOMIC_PUBLISHED_PAGE_LIMIT`) that fell back to the
+/// [`ConcurrentPublishedPages`] overflow plane because the direct-slot table
+/// did not cover `page_no` (bd-qlc7z).
+static PUBLISHED_PAGE_SLOT_EXHAUSTION_FALLBACKS_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot the running total of direct-slot exhaustion fallbacks into the
+/// overflow published-page plane (`page_no <= 65_535`).
+#[must_use]
+pub fn published_page_slot_exhaustion_fallbacks_total() -> u64 {
+    PUBLISHED_PAGE_SLOT_EXHAUSTION_FALLBACKS_TOTAL.load(AtomicOrdering::Relaxed)
+}
+
+/// Reset the running total of direct-slot exhaustion fallbacks.
+pub fn reset_published_page_slot_exhaustion_fallbacks_total() {
+    PUBLISHED_PAGE_SLOT_EXHAUSTION_FALLBACKS_TOTAL.store(0, AtomicOrdering::Relaxed);
+}
+
+#[cold]
+#[inline(never)]
+fn record_published_slot_exhaustion_fallback(page_no: PageNumber) {
+    if page_no.get() <= ATOMIC_PUBLISHED_PAGE_LIMIT {
+        PUBLISHED_PAGE_SLOT_EXHAUSTION_FALLBACKS_TOTAL.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+}
 
 /// Direct-index slot for concurrently published pages below
 /// [`ATOMIC_PUBLISHED_PAGE_LIMIT`].
@@ -16818,13 +16851,14 @@ struct AtomicPublishedPageSlot {
     active_pos: AtomicUsize,
 }
 
-/// Lock-free-on-miss publication plane for the low page-number hot set.
+/// Lock-free-on-miss grow-on-demand publication plane for the `< 64K` page-number hot set.
 ///
 /// Writes are serialized by [`PublishedPagerState::publish_lock`], so the
-/// atomic state word only needs to coordinate readers with the active writer.
+/// atomic state word and `OnceLock` slab pointers only need to coordinate
+/// readers with the active writer.
 #[derive(Debug)]
 struct AtomicPublishedPages {
-    slots: Box<[AtomicPublishedPageSlot]>,
+    slabs: [OnceLock<Box<[AtomicPublishedPageSlot]>>; ATOMIC_PUBLISHED_SLAB_COUNT],
     active_indices: Mutex<Vec<usize>>,
     page_count: AtomicUsize,
     /// Test-only: `active_indices` entries `remove` has compared against the
@@ -16834,23 +16868,9 @@ struct AtomicPublishedPages {
 }
 
 impl AtomicPublishedPages {
-    fn new(initial_db_size: u32) -> Self {
-        let initial_pages =
-            usize::try_from(initial_db_size).unwrap_or(ATOMIC_PUBLISHED_MAX_SLOT_COUNT);
-        let slot_count = initial_pages.clamp(
-            ATOMIC_PUBLISHED_MIN_SLOT_COUNT,
-            ATOMIC_PUBLISHED_MAX_SLOT_COUNT,
-        );
-        let slots = (0..slot_count)
-            .map(|_| AtomicPublishedPageSlot {
-                present: AtomicBool::new(false),
-                page: Mutex::new(None),
-                active_pos: AtomicUsize::new(0),
-            })
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+    fn new(_initial_db_size: u32) -> Self {
         Self {
-            slots,
+            slabs: std::array::from_fn(|_| OnceLock::new()),
             active_indices: Mutex::new(Vec::new()),
             page_count: AtomicUsize::new(0),
             #[cfg(test)]
@@ -16859,13 +16879,62 @@ impl AtomicPublishedPages {
     }
 
     #[inline]
+    const fn slot_coords(idx: usize) -> (usize, usize) {
+        let shifted = idx + ATOMIC_PUBLISHED_SLAB_BASE;
+        let msb = usize::BITS - 1 - shifted.leading_zeros();
+        let slab = (msb - ATOMIC_PUBLISHED_SLAB_BASE_SHIFT) as usize;
+        let offset = shifted - (ATOMIC_PUBLISHED_SLAB_BASE << slab);
+        (slab, offset)
+    }
+
+    #[inline]
+    const fn slab_len(slab: usize) -> usize {
+        let nominal = ATOMIC_PUBLISHED_SLAB_BASE << slab;
+        let start = nominal - ATOMIC_PUBLISHED_SLAB_BASE;
+        let remaining = ATOMIC_PUBLISHED_MAX_SLOT_COUNT.saturating_sub(start);
+        if nominal < remaining {
+            nominal
+        } else {
+            remaining
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_slab(slab: usize) -> Box<[AtomicPublishedPageSlot]> {
+        let len = Self::slab_len(slab);
+        (0..len)
+            .map(|_| AtomicPublishedPageSlot {
+                present: AtomicBool::new(false),
+                page: Mutex::new(None),
+                active_pos: AtomicUsize::new(0),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    }
+
+    #[inline]
+    fn get_slot(&self, idx: usize) -> Option<&AtomicPublishedPageSlot> {
+        let (slab, offset) = Self::slot_coords(idx);
+        self.slabs.get(slab)?.get()?.get(offset)
+    }
+
+    #[inline]
+    fn get_or_init_slot(&self, idx: usize) -> &AtomicPublishedPageSlot {
+        let (slab, offset) = Self::slot_coords(idx);
+        let slots = self.slabs[slab].get_or_init(|| Self::alloc_slab(slab));
+        &slots[offset]
+    }
+
+    #[inline]
     fn slot_index(&self, page_no: PageNumber) -> Option<usize> {
+        let _ = self;
         let raw = page_no.get();
         if raw > ATOMIC_PUBLISHED_PAGE_LIMIT {
             return None;
         }
         let idx = usize::try_from(raw.saturating_sub(1)).ok()?;
-        (idx < self.slots.len()).then_some(idx)
+        (idx < ATOMIC_PUBLISHED_MAX_SLOT_COUNT).then_some(idx)
     }
 
     #[inline]
@@ -16875,7 +16944,17 @@ impl AtomicPublishedPages {
 
     #[cfg(test)]
     fn slot_count(&self) -> usize {
-        self.slots.len()
+        self.slabs
+            .iter()
+            .filter_map(OnceLock::get)
+            .map(|slab| slab.len())
+            .sum()
+    }
+
+    #[cfg(test)]
+    const fn slot_capacity(&self) -> usize {
+        let _ = self;
+        ATOMIC_PUBLISHED_MAX_SLOT_COUNT
     }
 
     #[cfg(test)]
@@ -16888,7 +16967,7 @@ impl AtomicPublishedPages {
 
     fn get(&self, page_no: PageNumber) -> Option<PageData> {
         let idx = self.slot_index(page_no)?;
-        let slot = &self.slots[idx];
+        let slot = self.get_slot(idx)?;
         if !slot.present.load(AtomicOrdering::Acquire) {
             return None;
         }
@@ -16906,7 +16985,7 @@ impl AtomicPublishedPages {
             .active_indices
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let slot = &self.slots[idx];
+        let slot = self.get_or_init_slot(idx);
         let mut guard = slot
             .page
             .lock()
@@ -16930,11 +17009,13 @@ impl AtomicPublishedPages {
         let Some(idx) = self.slot_index(page_no) else {
             return false;
         };
+        let Some(slot) = self.get_slot(idx) else {
+            return false;
+        };
         let mut active_indices = self
             .active_indices
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let slot = &self.slots[idx];
         if !slot.present.swap(false, AtomicOrdering::AcqRel) {
             return false;
         }
@@ -16957,10 +17038,10 @@ impl AtomicPublishedPages {
                 // refresh its own back-pointer so its next `remove`
                 // stays O(1) as well.
                 active_indices.swap_remove(pos);
-                if let Some(&moved_idx) = active_indices.get(pos) {
-                    self.slots[moved_idx]
-                        .active_pos
-                        .store(pos, AtomicOrdering::Relaxed);
+                if let Some(&moved_idx) = active_indices.get(pos)
+                    && let Some(moved_slot) = self.get_slot(moved_idx)
+                {
+                    moved_slot.active_pos.store(pos, AtomicOrdering::Relaxed);
                 }
             } else if let Some(fallback_pos) =
                 active_indices.iter().position(|&active_idx| {
@@ -16973,8 +17054,10 @@ impl AtomicPublishedPages {
                 // happen, but keep the structure consistent if it ever
                 // does rather than leaving a dangling active-index).
                 active_indices.swap_remove(fallback_pos);
-                if let Some(&moved_idx) = active_indices.get(fallback_pos) {
-                    self.slots[moved_idx]
+                if let Some(&moved_idx) = active_indices.get(fallback_pos)
+                    && let Some(moved_slot) = self.get_slot(moved_idx)
+                {
+                    moved_slot
                         .active_pos
                         .store(fallback_pos, AtomicOrdering::Relaxed);
                 }
@@ -16996,8 +17079,9 @@ impl AtomicPublishedPages {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for idx in active_indices.drain(..) {
-            let slot = &self.slots[idx];
-            if slot.present.swap(false, AtomicOrdering::AcqRel) {
+            if let Some(slot) = self.get_slot(idx)
+                && slot.present.swap(false, AtomicOrdering::AcqRel)
+            {
                 let _ = slot
                     .page
                     .lock()
@@ -17012,13 +17096,18 @@ impl AtomicPublishedPages {
     where
         F: Fn(&PageNumber) -> bool,
     {
+        if self.page_count.load(AtomicOrdering::Acquire) == 0 {
+            return;
+        }
         let mut active_indices = self
             .active_indices
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut retained_indices = Vec::with_capacity(active_indices.len());
         for idx in active_indices.drain(..) {
-            let slot = &self.slots[idx];
+            let Some(slot) = self.get_slot(idx) else {
+                continue;
+            };
             if !slot.present.load(AtomicOrdering::Acquire) {
                 continue;
             }
@@ -17059,7 +17148,7 @@ impl AtomicPublishedPages {
             let Some(idx) = self.slot_index(page_no) else {
                 continue;
             };
-            let slot = &self.slots[idx];
+            let slot = self.get_or_init_slot(idx);
             let mut guard = slot
                 .page
                 .lock()
@@ -17095,7 +17184,7 @@ impl AtomicPublishedPages {
                 continue;
             };
             let page = PageData::from_shared(Arc::<[u8]>::from(bytes));
-            let slot = &self.slots[idx];
+            let slot = self.get_or_init_slot(idx);
             let mut guard = slot
                 .page
                 .lock()
@@ -17125,7 +17214,9 @@ impl AtomicPublishedPages {
         let Some(idx) = self.slot_index(page_no) else {
             return;
         };
-        let slot = &self.slots[idx];
+        let Some(slot) = self.get_slot(idx) else {
+            return;
+        };
         prefetch_l1_read(std::ptr::from_ref(slot));
         if slot.present.load(AtomicOrdering::Relaxed)
             && let Ok(guard) = slot.page.try_lock()
@@ -17146,34 +17237,54 @@ impl AtomicPublishedPages {
 const OVERFLOW_PUBLISHED_PAGE_CAP: usize = 16_384;
 
 /// Concurrent overflow publication plane for pages outside the direct-index atomic range.
+///
+/// The backing `DashMap` is initialized lazily on first overflow insert so
+/// databases within the `< 64K` direct-index range pay zero shard allocation,
+/// initialization, or teardown cost on connection open/close (bd-qlc7z).
 #[derive(Debug)]
 struct ConcurrentPublishedPages {
-    pages: DashMap<PageNumber, PageData, foldhash::fast::FixedState>,
+    pages: OnceLock<DashMap<PageNumber, PageData, foldhash::fast::FixedState>>,
     page_count: AtomicUsize,
 }
 
 impl ConcurrentPublishedPages {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
-            pages: DashMap::with_hasher(foldhash::fast::FixedState::default()),
+            pages: OnceLock::new(),
             page_count: AtomicUsize::new(0),
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn pages_or_init(&self) -> &DashMap<PageNumber, PageData, foldhash::fast::FixedState> {
+        self.pages
+            .get_or_init(|| DashMap::with_hasher(foldhash::fast::FixedState::default()))
+    }
+
     /// Get a page from the concurrent overflow plane.
     fn get(&self, page_no: PageNumber) -> Option<PageData> {
-        self.pages.get(&page_no).map(|page| page.value().clone())
+        self.pages
+            .get()?
+            .get(&page_no)
+            .map(|page| page.value().clone())
     }
 
     /// Whether the plane is full and holds no image of `page_no`. Such a page
     /// is not published; a resident image is always replaced so the plane
     /// never serves a superseded version.
     fn skips_at_capacity(&self, page_no: PageNumber, pending_additions: usize) -> bool {
-        self.page_count
+        if self
+            .page_count
             .load(AtomicOrdering::Acquire)
             .saturating_add(pending_additions)
-            >= OVERFLOW_PUBLISHED_PAGE_CAP
-            && !self.pages.contains_key(&page_no)
+            < OVERFLOW_PUBLISHED_PAGE_CAP
+        {
+            return false;
+        }
+        self.pages
+            .get()
+            .is_none_or(|pages| !pages.contains_key(&page_no))
     }
 
     /// Insert a page into the concurrent overflow plane.
@@ -17181,7 +17292,7 @@ impl ConcurrentPublishedPages {
         if self.skips_at_capacity(page_no, 0) {
             return false;
         }
-        let inserted = self.pages.insert(page_no, page).is_none();
+        let inserted = self.pages_or_init().insert(page_no, page).is_none();
         if inserted {
             self.page_count.fetch_add(1, AtomicOrdering::Relaxed);
         }
@@ -17190,7 +17301,10 @@ impl ConcurrentPublishedPages {
 
     /// Remove a page from the concurrent overflow plane.
     fn remove(&self, page_no: PageNumber) -> bool {
-        let removed = self.pages.remove(&page_no).is_some();
+        let Some(pages) = self.pages.get() else {
+            return false;
+        };
+        let removed = pages.remove(&page_no).is_some();
         if removed {
             self.page_count.fetch_sub(1, AtomicOrdering::Relaxed);
         }
@@ -17208,7 +17322,9 @@ impl ConcurrentPublishedPages {
         if self.page_count.load(AtomicOrdering::Acquire) == 0 {
             return;
         }
-        self.pages.clear();
+        if let Some(pages) = self.pages.get() {
+            pages.clear();
+        }
         self.page_count.store(0, AtomicOrdering::Release);
     }
 
@@ -17217,9 +17333,16 @@ impl ConcurrentPublishedPages {
     where
         F: Fn(&PageNumber) -> bool,
     {
-        self.pages.retain(|page_no, _| f(page_no));
+        if self.page_count.load(AtomicOrdering::Acquire) == 0 {
+            return;
+        }
+        let Some(pages) = self.pages.get() else {
+            self.page_count.store(0, AtomicOrdering::Release);
+            return;
+        };
+        pages.retain(|page_no, _| f(page_no));
         self.page_count
-            .store(self.pages.len(), AtomicOrdering::Release);
+            .store(pages.len(), AtomicOrdering::Release);
     }
 
     /// Insert multiple pages into the overflow plane.
@@ -17228,11 +17351,13 @@ impl ConcurrentPublishedPages {
         I: IntoIterator<Item = (PageNumber, PageData)>,
     {
         let mut total_added = 0_usize;
+        let mut map: Option<&DashMap<PageNumber, PageData, foldhash::fast::FixedState>> = None;
         for (page_no, page) in pages {
             if self.skips_at_capacity(page_no, total_added) {
                 continue;
             }
-            if self.pages.insert(page_no, page).is_none() {
+            let target = *map.get_or_insert_with(|| self.pages_or_init());
+            if target.insert(page_no, page).is_none() {
                 total_added = total_added.saturating_add(1);
             }
         }
@@ -17249,12 +17374,14 @@ impl ConcurrentPublishedPages {
         I: IntoIterator<Item = (PageNumber, &'a [u8])>,
     {
         let mut total_added = 0_usize;
+        let mut map: Option<&DashMap<PageNumber, PageData, foldhash::fast::FixedState>> = None;
         for (page_no, bytes) in pages {
             if self.skips_at_capacity(page_no, total_added) {
                 continue;
             }
             let page = PageData::from_shared(Arc::<[u8]>::from(bytes));
-            if self.pages.insert(page_no, page).is_none() {
+            let target = *map.get_or_insert_with(|| self.pages_or_init());
+            if target.insert(page_no, page).is_none() {
                 total_added = total_added.saturating_add(1);
             }
         }
@@ -17270,8 +17397,11 @@ impl ConcurrentPublishedPages {
     }
 
     fn prefetch_hint(&self, page_no: PageNumber) {
-        prefetch_l1_read(std::ptr::from_ref(&self.pages));
-        if let Some(page) = self.pages.get(&page_no) {
+        let Some(pages) = self.pages.get() else {
+            return;
+        };
+        prefetch_l1_read(std::ptr::from_ref(pages));
+        if let Some(page) = pages.get(&page_no) {
             prefetch_l1_read(page.value().as_bytes().as_ptr());
         }
     }
@@ -17298,6 +17428,7 @@ impl PublishedPages {
         if self.atomic.accepts(page_no) {
             self.atomic.get(page_no)
         } else {
+            record_published_slot_exhaustion_fallback(page_no);
             self.overflow.get(page_no)
         }
     }
@@ -17306,6 +17437,7 @@ impl PublishedPages {
         if self.atomic.accepts(page_no) {
             self.atomic.insert(page_no, page)
         } else {
+            record_published_slot_exhaustion_fallback(page_no);
             self.overflow.insert(page_no, page)
         }
     }
@@ -17314,6 +17446,7 @@ impl PublishedPages {
         if self.atomic.accepts(page_no) {
             self.atomic.remove(page_no)
         } else {
+            record_published_slot_exhaustion_fallback(page_no);
             self.overflow.remove(page_no)
         }
     }
@@ -17341,6 +17474,7 @@ impl PublishedPages {
             if self.atomic.accepts(page_no) {
                 direct_pages.push((page_no, page));
             } else {
+                record_published_slot_exhaustion_fallback(page_no);
                 overflow_pages.push((page_no, page));
             }
         }
@@ -17362,6 +17496,7 @@ impl PublishedPages {
             if self.atomic.accepts(page_no) {
                 direct_pages.push((page_no, bytes));
             } else {
+                record_published_slot_exhaustion_fallback(page_no);
                 overflow_pages.push((page_no, bytes));
             }
         }
@@ -17381,6 +17516,7 @@ impl PublishedPages {
         if self.atomic.accepts(page_no) {
             self.atomic.prefetch_hint(page_no);
         } else {
+            record_published_slot_exhaustion_fallback(page_no);
             self.overflow.prefetch_hint(page_no);
         }
     }
@@ -17388,6 +17524,11 @@ impl PublishedPages {
     #[cfg(test)]
     fn atomic_slot_count(&self) -> usize {
         self.atomic.slot_count()
+    }
+
+    #[cfg(test)]
+    const fn atomic_slot_capacity(&self) -> usize {
+        self.atomic.slot_capacity()
     }
 
     #[cfg(test)]
@@ -75774,25 +75915,67 @@ mod tests {
         let published_pages = PublishedPages::new(1);
         assert_eq!(
             published_pages.atomic_slot_count(),
-            ATOMIC_PUBLISHED_MIN_SLOT_COUNT,
-            "small databases should not allocate the full direct-slot plane"
+            0,
+            "fresh PublishedPages should allocate zero direct slots upfront (bd-qlc7z)"
         );
 
-        let floor_page =
-            u32::try_from(ATOMIC_PUBLISHED_MIN_SLOT_COUNT).expect("slot floor fits in u32");
-        let direct_edge = PageNumber::new(floor_page).unwrap();
-        let overflow_edge = PageNumber::new(floor_page + 1).unwrap();
-        assert!(published_pages.insert(direct_edge, PageData::from_vec(sample_page(0xA1))));
-        assert!(published_pages.insert(overflow_edge, PageData::from_vec(sample_page(0xA2))));
+        let fb_before = published_page_slot_exhaustion_fallbacks_total();
+        let page_one = PageNumber::new(1).unwrap();
+        let page_513 = PageNumber::new(513).unwrap();
+        let max_direct = PageNumber::new(ATOMIC_PUBLISHED_PAGE_LIMIT).unwrap();
+        let first_overflow = PageNumber::new(ATOMIC_PUBLISHED_PAGE_LIMIT + 1).unwrap();
+
+        assert!(published_pages.insert(page_one, PageData::from_vec(sample_page(0xA1))));
         assert_eq!(
-            published_pages.get(direct_edge),
+            published_pages.atomic_slot_count(),
+            ATOMIC_PUBLISHED_SLAB_BASE,
+            "first low-page insert should allocate only slab 0"
+        );
+        assert!(published_pages.insert(page_513, PageData::from_vec(sample_page(0xA2))));
+        assert!(published_pages.insert(max_direct, PageData::from_vec(sample_page(0xA3))));
+        assert!(published_pages.insert(first_overflow, PageData::from_vec(sample_page(0xA4))));
+        assert_eq!(
+            published_pages.get(page_one),
             Some(PageData::from_vec(sample_page(0xA1)))
         );
         assert_eq!(
-            published_pages.get(overflow_edge),
+            published_pages.get(page_513),
             Some(PageData::from_vec(sample_page(0xA2)))
         );
-        assert_eq!(published_pages.len(), 2);
+        assert_eq!(
+            published_pages.get(max_direct),
+            Some(PageData::from_vec(sample_page(0xA3)))
+        );
+        assert_eq!(
+            published_pages.get(first_overflow),
+            Some(PageData::from_vec(sample_page(0xA4)))
+        );
+        assert_eq!(published_pages.len(), 4);
+        assert_eq!(
+            published_page_slot_exhaustion_fallbacks_total().saturating_sub(fb_before),
+            0,
+            "growing past 512 up to ATOMIC_PUBLISHED_PAGE_LIMIT must not exhaust direct slots"
+        );
+    }
+
+    #[test]
+    fn test_bd_qlc7z_exponential_slab_boundaries_exact() {
+        // Verify bijective slab mapping across every slab boundary up to 65_535.
+        let mut total_covered = 0_usize;
+        for slab in 0..ATOMIC_PUBLISHED_SLAB_COUNT {
+            let len = AtomicPublishedPages::slab_len(slab);
+            assert!(len > 0, "slab {slab} must be non-empty");
+            for offset in [0, len - 1] {
+                let idx = total_covered + offset;
+                assert_eq!(
+                    AtomicPublishedPages::slot_coords(idx),
+                    (slab, offset),
+                    "idx={idx} slab={slab} offset={offset}"
+                );
+            }
+            total_covered += len;
+        }
+        assert_eq!(total_covered, ATOMIC_PUBLISHED_MAX_SLOT_COUNT);
     }
 
     #[test]
@@ -75876,8 +76059,8 @@ mod tests {
         // regression this gate exists for) sends `remove` to the fallback
         // scan, which counts every entry it passes.
         const N: u32 = 4_000;
-        let slot_cap = u32::try_from(PublishedPages::new(N).atomic_slot_count())
-            .expect("direct slot count fits in u32");
+        let slot_cap = u32::try_from(PublishedPages::new(N).atomic_slot_capacity())
+            .expect("direct slot capacity fits in u32");
         assert!(
             N <= slot_cap,
             "N must stay within the direct-slot plane, where removes use the back-pointer"
@@ -76010,9 +76193,9 @@ mod tests {
 
         let per_pair = elapsed / ITERS as u32;
         eprintln!(
-            "PublishedPagerState::new + drop (small-DB, floor={}): \
+            "PublishedPagerState::new + drop (small-DB, grow-on-demand base={}): \
              {ITERS}x = {elapsed:?} ({per_pair:?} per pair)",
-            ATOMIC_PUBLISHED_MIN_SLOT_COUNT,
+            ATOMIC_PUBLISHED_SLAB_BASE,
         );
         // Very loose ceiling — mainly guards against a regression that
         // silently un-lowers the floor.

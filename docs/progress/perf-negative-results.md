@@ -94,6 +94,72 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-05 - KEPT (LANDED; bd-qlc7z salvage v2: Connection::open callgrind -29.4k Ir/open [-4.59%, 98.7% of PublishedPagerState open+drop cost] / hardware perf stat -14.4k user_Ir/open [-3.31%]; 64-writer bulk direct-slot exhaustion fallbacks 34,784..37,525 -> 0 across 50/50 runs; tot_Ir/txn -0.97% to -7.16% across all 2/4/8/16/64 writer shapes; 64w bulk retry-normalized user_Ir/att -4.12%, 64w 1row user_Ir/txn -2.52%; live stock SQLite 3.54.1 in same invocation): grow-on-demand exponential-slab AtomicPublishedPages + lazy OnceLock overflow DashMap + lazy OnceLock StripedCounter64
+
+- Target: Salvage rank 22 (`bd-qlc7z`) — replacing the fixed upfront `ATOMIC_PUBLISHED_MIN_SLOT_COUNT`
+  allocation in `PublishedPagerState` without incurring direct-slot exhaustion fallbacks under
+  concurrent writers (`2 / 4 / 8 / 16 / 64` writers).
+- Step 1 attribution (`origin/main` `a7a391169`, `release-perf` unstripped `prepared-dml-probe`, live
+  bundled stock SQLite `3.54.1`, `scratch/bd_qlc7z_step1/report.json`):
+  - Arms: `P` (`512`, `hz3` `j-30097323753228230`, `sha256=e75091fbdc034365b8be7c8349c64313f6a92faa063b7e976cbb0bf107da75b0`) vs `L` (`128`, `hz4` `j-30097323753228241`, `sha256=fde0646cfad7bf87db53f29bcb70341865b3a6e2a089581ad59b782cc9dafaba`).
+  - Answered Step 1 directly: **YES — 8 writers bulk (`10×100` rows, `161` pages) falls back at `L = 128`** (`77..113` fallbacks; `16w` `321` pages -> `1,069..2,017` fallbacks), AND **even `P = 512` falls back `37,476..39,046` times at 64 writers bulk (`1,283` pages)** (`L = 128` falls back `53,566..62,422` times, regressing 64w `user_Ir/txn +3.1%`).
+  - Callgrind attribution of `Connection::open + SELECT 1 + close` on `P = 512` (`N=120 - N=20` / 100):
+    `PublishedPagerState` open+drop totaled **`29,809 Ir/open` (`4.65%` of `641,527 Ir/open`)**:
+    `<Arc<PublishedPagerState>>::new` `17,550 Ir` (`96.5%` = two 8.5 KiB `__memcpy_avx_unaligned_erms` + `posix_memalign` from two inline 4 KiB 64B-aligned `StripedCounter64`s), `PublishedPagerState::new` `6,137 Ir` (512 slots + eager 256-shard `DashMap`), and `drop_slow` `6,123 Ir`. Lowering `512 -> 128` alone recovered only `~4.6k Ir/open` (`-0.72%`).
+- Touched (`v2`):
+  - `crates/fsqlite-pager/src/{pager,lib}.rs`:
+    - Replaced fixed `AtomicPublishedPages::slots: Box<[AtomicPublishedPageSlot]>` with 11 lock-free
+      doubling `OnceLock<Box<[AtomicPublishedPageSlot]>>` slabs (`64, 128, 256, 512, 1024, 2048,
+      4096, 8192, 16384, 32768, 63`, exact sum `ATOMIC_PUBLISHED_MAX_SLOT_COUNT = 65_535`). Fresh
+      opens allocate `0` slots; reads use a 4-instruction branchless `(slab, offset)` lookup +
+      Acquire `OnceLock::get()`; writes grow on demand up to `65,535` pages with zero direct-slot
+      exhaustion fallbacks regardless of `initial_db_size`.
+    - Wrapped `ConcurrentPublishedPages::pages` (`DashMap`) in `OnceLock` so databases within the
+      `< 64K` direct-index range pay zero 256-shard `posix_memalign`/init/drop on open/close.
+    - Wrapped `StripedCounter64::stripes` in `OnceLock<Box<[CacheAlignedAtomicU64]>>` (shrinking
+      `PublishedPagerState` from ~8.6 KiB / 64B-aligned to ~450 B / 8B-aligned, eliminating both
+      8.6 KiB `memcpy`s in `Arc::new` while keeping identical 64-stripe cache-aligned counting).
+    - Exposed read-only cold-path fallback counter `published_page_slot_exhaustion_fallbacks_total()`
+      / `reset_published_page_slot_exhaustion_fallbacks_total()`.
+    - Added unit boundary test `test_bd_qlc7z_exponential_slab_boundaries_exact` and updated small-DB
+      slot tests to assert grow-on-demand invariants.
+  - `crates/fsqlite-e2e/tests/correctness_concurrent_writes.rs`: added Step 4 keeper
+    `bd_qlc7z_64_concurrent_writers_published_state_exact_and_zero_fallbacks` (64 concurrent writers
+    + 4 concurrent snapshot-verifying readers growing a fresh WAL DB >512 pages, asserting atomic
+    multi-row batch visibility, monotonicity, `PRAGMA integrity_check == ok`, and `0` fallbacks).
+  - `crates/fsqlite-e2e/Cargo.toml`, `crates/fsqlite-e2e/src/bin/prepared_dml_probe.rs`: added
+    reusable `open-{fsqlite,csqlite}` and `writers-{fsqlite,csqlite}` modes with live bundled
+    `rusqlite` `3.54.1` and fallback counter output.
+- Evidence (`scratch/bd_qlc7z_step3/report.json`; BOTH `P` and `v2` built on `hz3` in the SAME pooled
+  target dir `.rch-target-hz3-pool-441553a3244bf8819c616bf669a8c0ef` with `--profile release-perf
+  --config profile.release-perf.strip=false`; `P` `j-30097323753228230` `sha256=e75091fbdc034365b8be7c8349c64313f6a92faa063b7e976cbb0bf107da75b0`,
+  `v2` `j-30097323753228276` `sha256=4ebbb2544d3164388e2d165d9338be0f9fde4e9bb16f2cb67f58974ad472b6e1`;
+  interleaved 5 reps with live bundled stock SQLite `3.54.1`; time cells VOID while judge A/A fails):
+  - `Connection::open + SELECT 1 + close` (`open-fsqlite`):
+    - Callgrind (`N=120 - N=20` / 100): `P 641,461.6` -> **`v2 612,045.2 Ir/open`** (**`-29,416.4 Ir/open`, `-4.59%`** — eliminating `98.7%` of `PublishedPagerState`'s `29,809 Ir/open` open+drop cost; stock `3.54.1`: `166,784.7`).
+    - Hardware `perf stat` (`N=500 - N=100` / 400, 5 reps): `P 435,556.6` -> **`v2 421,148.9 user_Ir/open`** (**`-14,407.7`, `-3.31%`**; `tot_Ir 1,299,424 -> 1,284,910`; stock `3.54.1`: `166,105.5 user_Ir` / `525,051 tot_Ir`). Note on Step 2 kill-line reconciliation: hardware `perf stat` retires AVX2 32B copies in ~2x fewer instructions than Callgrind's per-element emulation, explaining `-14.4k` hardware vs `-29.4k` Callgrind (`98.7%` of attributed symbol cost).
+  - Concurrent writers (`2 / 4 / 8 / 16 / 64` writers, 5 interleaved reps, exact `fallbacks` & `Ir`):
+    - `fallbacks`: `P` `64w bulk` (`1,283` pages) = **`[36177, 35694, 37041, 34784, 37525]`** -> **`v2` = `[0, 0, 0, 0, 0]`** (`0` fallbacks across all 50/50 runs at `2/4/8/16/64w`, both `bulk` and `1row`).
+    - `bulk 10×100` (`tot_Ir/txn`, retry-normalized `user_Ir/att`, stock `3.54.1` `user_Ir/txn`):
+      - `2w` (`41p`): `tot_Ir 3,813k -> 3,618k (-5.11%)`, `user/att 2,573k -> 2,565k (-0.33%)`, stock `417k`
+      - `4w` (`81p`): `tot_Ir 3,838k -> 3,621k (-5.65%)`, `user/txn 2,792k -> 2,705k (-3.12%)`, stock `400k`
+      - `8w` (`161p`): `tot_Ir 4,285k -> 4,079k (-4.80%)`, `user/txn 3,203k -> 3,077k (-3.95%)`, stock `399k`
+      - `16w` (`321p`): `tot_Ir/att 3,420k -> 3,410k (-0.29%)`, `user/att 2,532k -> 2,533k (+0.07%)`, stock `410k`
+      - `64w` (`1,283p`): `tot_Ir/att 8,131k -> 7,744k (-4.76%)`, `user/att 5,152k -> 4,939k (-4.12%)`, `fallbacks 36,177 -> 0`, stock `493k`
+    - `1row 25×1` (0 retries on all 50 runs; `tot_Ir/txn`, `user_Ir/txn`, stock `3.54.1` `user_Ir/txn`):
+      - `2w`: `tot_Ir 850k -> 789k (-7.16%)`, `user_Ir 354.3k -> 355.4k (+0.33%)`, stock `50.7k`
+      - `4w`: `tot_Ir 759k -> 722k (-4.82%)`, `user_Ir 343.7k -> 345.0k (+0.38%)`, stock `41.6k`
+      - `8w`: `tot_Ir 766k -> 743k (-3.08%)`, `user_Ir 367.8k -> 368.1k (+0.08%)`, stock `39.2k`
+      - `16w`: `tot_Ir 888k -> 879k (-0.97%)`, `user_Ir 448.0k -> 449.7k (+0.37%)`, stock `42.2k`
+      - `64w`: `tot_Ir 1,832k -> 1,732k (-5.41%)`, `user_Ir 961.4k -> 937.1k (-2.52%)`, stock `73.7k`
+- Verification:
+  - Planted Mutant RED (`hz3` `j-30097323753228290`, exit `101`): setting `ATOMIC_PUBLISHED_MAX_SLOT_COUNT = 1` failed `bd_qlc7z_64_concurrent_writers_published_state_exact_and_zero_fallbacks` with `71,973` fallbacks (`page_count=706`) vs `0` expected; cleanly reverted.
+  - `clippy --locked -p fsqlite-pager --all-targets -- -D warnings`: 0 warnings (`vmi1152480` `j-30097323753228244`).
+  - `fsqlite-pager --lib`: `1,182 passed; 0 failed; 13 ignored` (`hz4` `j-30097323753228250`).
+  - `fsqlite-e2e` concurrent targets (`hz3` `j-30097323753228302`): `bd_2yqp6_6_5_concurrent_mode_defaults` `5/5`, `concurrent_writer_mvcc_oracle_e2e` `13/13`, `correctness_concurrent_writes` `5/5`, `mvcc_concurrent_writers` `15/15` (`38/38` passed; `0` failed; concurrent mode ON by default).
+  - `rustfmt --edition 2024 --check`: clean; `ubs --only=rust --diff`: 0 Critical on `pager.rs`, `lib.rs`, `correctness_concurrent_writes.rs`.
+- Next-lever / retry condition: `PublishedPagerState` open+drop cost is now `<0.4k Ir/open` (`<0.1%` of `Connection::open`). Further connection-open reductions should target the remaining top Callgrind contributors on `open-fsqlite`: `reload_memdb_from_pager_with_mode_impl` (`12.9%`), `apply_cache_size_to_pager` / `PageCacheEvictionTracker::from_policy` (`5.7%`), and `bind_implicit_autoindex_catalog` (`2.4%`). Do not revisit `AtomicPublishedPages` sizing unless databases regularly publish pages above `ATOMIC_PUBLISHED_PAGE_LIMIT = 65_535`.
+
 ## 2026-12-05 - BENCH FIDELITY (LANDED under owner ruling 2d1c7c80a after bd-71vt5; NOT an engine win — harness change H removes -74.1k Ir/txn [-33.6%] of per-transaction runtime-entry + profiler tax from mt-mvcc-bench's FrankenSQLite arm; stock SQLite 3.54.1 A/A TOST PASS 0.99997 CI90 [0.9850, 1.0152] within +-3%; peak OS threads 1w 4->2, 8w 18-22->10; 6/6 integrity rows 0 failed): mt-mvcc-bench FrankenSQLite arm through fsqlite::blocking with opt-in stage profiler and wal_fec/thread/ELF receipts (bd-w4pr1.7 harness H, bd-4w8tj)
 
 - Classification: **HARNESS FIDELITY ONLY — never quote F/C changes here as an engine performance win.**

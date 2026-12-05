@@ -132,8 +132,9 @@ pub use pager::{
     ParallelWalPublicationIntent, ReconfigureEmptyPageSizeOutcome, RollbackCleanup, SimplePager,
     SimplePagerCheckpointWriter, SimpleTransaction, WalCommitSyncPolicy, WalIndexReaderLease,
     WalIndexShmSource, hole_marker_path, pager_commit_profile_enabled,
-    pager_commit_profile_snapshot, relocated_growth_batches_total, remove_group_commit_queue,
-    reset_pager_commit_profile,
+    pager_commit_profile_snapshot, published_page_slot_exhaustion_fallbacks_total,
+    relocated_growth_batches_total, remove_group_commit_queue, reset_pager_commit_profile,
+    reset_published_page_slot_exhaustion_fallbacks_total,
     reset_staged_page_overwrite_steals_total, set_pager_commit_profile_enabled,
     staged_page_overwrite_steals_total,
 };

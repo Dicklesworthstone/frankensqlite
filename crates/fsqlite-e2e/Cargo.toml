@@ -33,6 +33,9 @@ fsqlite-core = { workspace = true, default-features = false }
 # Already in the dependency graph via fsqlite-core, so this adds visibility,
 # not build weight.
 fsqlite-mvcc = { workspace = true }
+# Regular (not dev) dependency: prepared-dml-probe reads published-page slot
+# exhaustion fallback counters (bd-qlc7z). Already in the graph via fsqlite-core.
+fsqlite-pager = { workspace = true }
 fsqlite-error = { workspace = true }
 fsqlite-harness = { workspace = true }
 fsqlite-parser = { workspace = true }
@@ -69,7 +72,6 @@ jsonschema = { version = "0.61.0", default-features = false, features = ["idna"]
 fsqlite-ext-session = { workspace = true }
 fsqlite-func = { workspace = true }
 fsqlite-observability = { workspace = true }
-fsqlite-pager = { workspace = true }
 # This unifies only for e2e test builds, not shipped binaries.
 fsqlite-mvcc = { workspace = true, features = ["commit-combiner-test-support", "ebr-reclaim-test-support"] }
 

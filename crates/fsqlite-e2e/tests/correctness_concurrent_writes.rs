@@ -384,3 +384,236 @@ fn concurrent_writes_verify_no_data_loss() {
     );
     assert_eq!(rows.len(), n_threads * ops_per_thread);
 }
+
+fn bd_qlc7z_retry_exec(
+    conn: &fsqlite::blocking::Connection,
+    sql: &str,
+    params: &[fsqlite_types::value::SqliteValue],
+) -> Result<usize, fsqlite_error::FrankenError> {
+    if params.is_empty() {
+        fsqlite::blocking::block_on(conn.as_async().execute(sql))
+    } else {
+        fsqlite::blocking::block_on(conn.as_async().execute_with_params(sql, params))
+    }
+}
+
+fn bd_qlc7z_query_i64(
+    conn: &fsqlite::blocking::Connection,
+    sql: &str,
+) -> Result<i64, fsqlite_error::FrankenError> {
+    let rows = fsqlite::blocking::block_on(conn.as_async().query(sql))?;
+    let val = rows
+        .first()
+        .and_then(|r| r.values().first())
+        .and_then(fsqlite_types::value::SqliteValue::as_integer)
+        .unwrap_or(0);
+    Ok(val)
+}
+
+fn bd_qlc7z_query_text(
+    conn: &fsqlite::blocking::Connection,
+    sql: &str,
+) -> Result<String, fsqlite_error::FrankenError> {
+    let rows = fsqlite::blocking::block_on(conn.as_async().query(sql))?;
+    let val = rows
+        .first()
+        .and_then(|r| r.values().first())
+        .and_then(fsqlite_types::value::SqliteValue::as_text)
+        .unwrap_or("")
+        .to_owned();
+    Ok(val)
+}
+
+fn bd_qlc7z_run_fsqlite_writers(
+    db_path: &std::path::Path,
+    threads: usize,
+    batches_per_thread: usize,
+    rows_per_batch: usize,
+    payload_bytes: usize,
+    spawn_readers: bool,
+) -> (u64, u64, i64, u64) {
+    let db_str = db_path.to_str().expect("utf-8 temp path").to_owned();
+    {
+        let setup = fsqlite::blocking::Connection::open(&db_str).expect("open setup fsqlite conn");
+        assert!(
+            setup.as_async().is_concurrent_mode_default(),
+            "concurrent_mode_default must remain ON"
+        );
+        bd_qlc7z_retry_exec(&setup, "PRAGMA journal_mode=WAL;", &[]).unwrap();
+        bd_qlc7z_retry_exec(&setup, "PRAGMA synchronous=NORMAL;", &[]).unwrap();
+        bd_qlc7z_retry_exec(&setup, "PRAGMA busy_timeout=15000;", &[]).unwrap();
+        for w in 0..threads {
+            let ddl = format!(
+                "CREATE TABLE t_{w} (id INTEGER PRIMARY KEY, batch_id INTEGER NOT NULL, payload TEXT NOT NULL);"
+            );
+            bd_qlc7z_retry_exec(&setup, &ddl, &[]).unwrap();
+        }
+    }
+
+    let fallbacks_before = fsqlite_pager::published_page_slot_exhaustion_fallbacks_total();
+    let payload = "x".repeat(payload_bytes);
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader_count = if spawn_readers { 4 } else { 0 };
+    let barrier = Arc::new(Barrier::new(threads + reader_count));
+
+    let reader_handles: Vec<_> = (0..reader_count)
+        .map(|rid| {
+            let path = db_str.clone();
+            let bar = Arc::clone(&barrier);
+            let done_flag = Arc::clone(&done);
+            thread::spawn(move || -> u64 {
+                let conn = fsqlite::blocking::Connection::open(&path).expect("open reader");
+                bd_qlc7z_retry_exec(&conn, "PRAGMA busy_timeout=15000;", &[]).unwrap();
+                let mut last_seen = vec![0_i64; threads];
+                let mut snapshots_checked = 0_u64;
+                bar.wait();
+                while !done_flag.load(std::sync::atomic::Ordering::Acquire) {
+                    let t_idx = (rid * 17 + usize::try_from(snapshots_checked).unwrap_or(0)) % threads;
+                    let sql = format!("SELECT count(*) FROM t_{t_idx};");
+                    if let Ok(cnt) = bd_qlc7z_query_i64(&conn, &sql) {
+                        let batch_sz = i64::try_from(rows_per_batch).expect("batch size fits i64");
+                        assert_eq!(
+                            cnt % batch_sz,
+                            0,
+                            "torn published snapshot observed on t_{t_idx}: count={cnt} not multiple of {batch_sz}"
+                        );
+                        assert!(
+                            cnt >= last_seen[t_idx],
+                            "published snapshot regressed on t_{t_idx}: prev={} cur={cnt}",
+                            last_seen[t_idx]
+                        );
+                        last_seen[t_idx] = cnt;
+                        snapshots_checked += 1;
+                    }
+                    thread::yield_now();
+                }
+                snapshots_checked
+            })
+        })
+        .collect();
+
+    let writer_handles: Vec<_> = (0..threads)
+        .map(|tid| {
+            let path = db_str.clone();
+            let bar = Arc::clone(&barrier);
+            let body = payload.clone();
+            thread::spawn(move || -> (u64, u64) {
+                let conn = fsqlite::blocking::Connection::open(&path).expect("open writer");
+                assert!(
+                    conn.as_async().is_concurrent_mode_default(),
+                    "writer concurrent_mode_default must remain ON"
+                );
+                bd_qlc7z_retry_exec(&conn, "PRAGMA synchronous=NORMAL;", &[]).unwrap();
+                bd_qlc7z_retry_exec(&conn, "PRAGMA busy_timeout=15000;", &[]).unwrap();
+                let insert_sql =
+                    format!("INSERT INTO t_{tid} (id, batch_id, payload) VALUES (?1, ?2, ?3);");
+                let stmt = fsqlite::blocking::block_on(conn.as_async().prepare(&insert_sql))
+                    .expect("prepare insert");
+                let mut committed_txns = 0_u64;
+                let mut retries = 0_u64;
+                bar.wait();
+                for batch in 0..batches_per_thread {
+                    let mut attempt = 0_u32;
+                    loop {
+                        let res: Result<(), fsqlite_error::FrankenError> = (|| {
+                            bd_qlc7z_retry_exec(&conn, "BEGIN CONCURRENT;", &[])?;
+                            for r in 0..rows_per_batch {
+                                let row_id =
+                                    i64::try_from(tid * 1_000_000 + batch * rows_per_batch + r + 1)
+                                        .expect("rowid fits i64");
+                                let batch_i64 = i64::try_from(batch + 1).expect("batch fits i64");
+                                let params = [
+                                    fsqlite_types::value::SqliteValue::Integer(row_id),
+                                    fsqlite_types::value::SqliteValue::Integer(batch_i64),
+                                    fsqlite_types::value::SqliteValue::Text(body.as_str().into()),
+                                ];
+                                fsqlite::blocking::block_on(stmt.execute_with_params(&params))?;
+                            }
+                            bd_qlc7z_retry_exec(&conn, "COMMIT;", &[])?;
+                            Ok(())
+                        })(
+                        );
+                        match res {
+                            Ok(()) => {
+                                committed_txns += 1;
+                                break;
+                            }
+                            Err(err) if err.is_transient() => {
+                                let _ = bd_qlc7z_retry_exec(&conn, "ROLLBACK;", &[]);
+                                retries += 1;
+                                attempt = attempt.saturating_add(1);
+                                assert!(
+                                    attempt < 2048,
+                                    "writer {tid} exhausted retries on batch {batch}: {err}"
+                                );
+                                let sleep_us =
+                                    (50_u64 << attempt.min(8)).min(10_000).saturating_add(
+                                        ((tid as u64 * 31 + u64::from(attempt) * 17) % 127) * 5,
+                                    );
+                                thread::sleep(std::time::Duration::from_micros(sleep_us));
+                            }
+                            Err(err) => {
+                                let _ = bd_qlc7z_retry_exec(&conn, "ROLLBACK;", &[]);
+                                panic!("writer {tid} non-transient error on batch {batch}: {err}");
+                            }
+                        }
+                    }
+                }
+                (committed_txns, retries)
+            })
+        })
+        .collect();
+
+    let mut total_txns = 0_u64;
+    let mut total_retries = 0_u64;
+    for h in writer_handles {
+        let (txns, retries) = h.join().expect("writer thread panicked");
+        total_txns += txns;
+        total_retries += retries;
+    }
+    done.store(true, std::sync::atomic::Ordering::Release);
+    for h in reader_handles {
+        let _snapshots = h.join().expect("reader thread panicked");
+    }
+
+    let fallbacks_after = fsqlite_pager::published_page_slot_exhaustion_fallbacks_total();
+    let fallback_delta = fallbacks_after.saturating_sub(fallbacks_before);
+
+    let verify = fsqlite::blocking::Connection::open(&db_str).expect("open verify conn");
+    let integrity = bd_qlc7z_query_text(&verify, "PRAGMA integrity_check;").unwrap();
+    assert_eq!(integrity, "ok", "integrity_check failed: {integrity}");
+    let page_count = bd_qlc7z_query_i64(&verify, "PRAGMA page_count;").unwrap();
+    let expected_per_table =
+        i64::try_from(batches_per_thread * rows_per_batch).expect("expected rows fit i64");
+    for w in 0..threads {
+        let count = bd_qlc7z_query_i64(&verify, &format!("SELECT count(*) FROM t_{w};")).unwrap();
+        assert_eq!(
+            count, expected_per_table,
+            "table t_{w} row count mismatch: expected {expected_per_table}, got {count}"
+        );
+    }
+
+    (total_txns, total_retries, page_count, fallback_delta)
+}
+
+/// Keeper for bd-qlc7z: 64 concurrent writers grow a fresh WAL database well past
+/// 512 pages while concurrent readers verify atomic, monotonic published snapshots
+/// and direct-slot exhaustion fallbacks stay strictly zero.
+#[test]
+fn bd_qlc7z_64_concurrent_writers_published_state_exact_and_zero_fallbacks() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("bd_qlc7z_64w.db");
+    // 64 writers * 6 batches * 20 rows * 280B payload -> ~750-900 pages (> 512),
+    // exercising direct-slot growth well past both the 128 and 512 fixed floors.
+    let (txns, _retries, page_count, fallbacks) =
+        bd_qlc7z_run_fsqlite_writers(&db_path, 64, 6, 20, 280, true);
+    assert_eq!(txns, 64 * 6);
+    assert!(
+        page_count > 512,
+        "keeper DB must exceed 512 pages to stress direct-slot growth, got page_count={page_count}"
+    );
+    assert_eq!(
+        fallbacks, 0,
+        "bead_id=bd-qlc7z expected 0 published-page direct-slot exhaustion fallbacks at 64 writers (page_count={page_count}), got {fallbacks}"
+    );
+}
