@@ -94,6 +94,64 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-05 - BENCH FIDELITY (LANDED under owner ruling 2d1c7c80a after bd-71vt5; NOT an engine win — harness change H removes -74.1k Ir/txn [-33.6%] of per-transaction runtime-entry + profiler tax from mt-mvcc-bench's FrankenSQLite arm; stock SQLite 3.54.1 A/A TOST PASS 0.99997 CI90 [0.9850, 1.0152] within +-3%; peak OS threads 1w 4->2, 8w 18-22->10; 6/6 integrity rows 0 failed): mt-mvcc-bench FrankenSQLite arm through fsqlite::blocking with opt-in stage profiler and wal_fec/thread/ELF receipts (bd-w4pr1.7 harness H, bd-4w8tj)
+
+- Classification: **HARNESS FIDELITY ONLY — never quote F/C changes here as an engine performance win.**
+  Previously `mt-mvcc-bench` entered an `asupersync` current-thread runtime (`fsqlite_e2e::block_on`)
+  on every FrankenSQLite transaction, enabled global `set_commit_phase_timing_enabled(true)` and
+  `set_vdbe_metrics_enabled(true)` unconditionally, and read `CLOCK_THREAD_CPUTIME_ID` + `Instant::now`
+  6 times per one-row transaction while the C SQLite arm (`rusqlite` `3.54.1`) paid none of it.
+  Previously held on a WAL-FEC config mismatch; `bd-71vt5` (`7d15bd341`) made WAL-FEC opt-in (`0`) on
+  every API, satisfying owner ruling `2d1c7c80a` ("H lands after bd-71vt5").
+- Touched: `crates/fsqlite-e2e/src/bin/mt_mvcc_bench.rs` only (zero engine code changed):
+  - Added `--fsqlite-driver=poll|runtime` (default `poll`): `poll` opens through
+    `fsqlite::blocking::Connection::open` (inline blocking I/O, zero `asupersync` runtime or
+    background threads) and drives engine futures with `fsqlite::blocking::block_on`; `runtime`
+    retains `fsqlite_e2e::block_on` as a labeled diagnostic for side-by-side runs.
+  - Added `--stage-profile` (default `false`): stage clocks and global commit/VDBE instrumentation
+    run only when explicitly requested; `stage_profile: bool` is passed per-run (no global race).
+  - Added `FsqliteHarnessReceipt` (`driver`, `stage_profile`, live `PRAGMA raptorq_repair_symbols`
+    readback `wal_fec { enabled, repair_symbols }`, `stock_sqlite_version`, `fsqlite_version`,
+    `bench_elf_sha256`), `observed_fsqlite_os_threads_peak` / `observed_csqlite_os_threads_peak`
+    on `ConfigurationReceipt`, `observed_os_threads_peak` + `ArmIdentityReceipt` on `SampleEvidence`,
+    and `validate_truth_receipts_and_arm_identities` / `validate_distinct_arm_elf_identities`
+    (wired into `valid_truth_settings` so pre-H reports never compare as history and `"fl vs fl"`
+    same-engine/ELF collisions fail closed).
+  - Added 4 unit keepers (`bd_4w8tj_*`) covering CLI parsing, opt-in stage profiler isolation,
+    live integrity + receipt schema + `"fl vs fl"` guard, and pre-H history isolation.
+- Attribution & Measurement (both ELFs built on `hz4` in the same pooled target dir, `--profile release-perf --config profile.release-perf.strip=false`; live bundled stock SQLite `3.54.1` in every run; time ratios reported strictly as harness output while judge A/A fails):
+  - Arms: `P` (`d9fbee9b6` unmodified, `hz4` `j-30097323753228174`, `sha256=4bb41d90639a20f4`),
+    `H` (`d9fbee9b6` + H3, `hz4` `j-30097323753228190`, `sha256=216fa9d9f398e1ed`); artifact
+    `scratch/bd_4w8tj_step3/step3.json`.
+  - Exact callgrind per-transaction attribution (1w one-row NORMAL, delta `N=300 - N=100` / `200`):
+    - Old harness `P`: `221,330.6 Ir/txn` (stock SQLite `3.54.1`: `16,683.1 Ir/txn`).
+    - Same-ELF `H --fsqlite-driver=runtime --stage-profile`: `220,807.6 Ir/txn`
+      (`CurrentThreadDriver::drive` `185,857.7`, `Connection::execute` `125,813.8`,
+      `PreparedStatement::execute_with_params` `13,327.3`).
+    - Same-ELF `H --fsqlite-driver=poll`: **`146,688.1 Ir/txn`** (`drive_on_current_stack`,
+      **`-74,119.5 Ir/txn`, `-33.57%`**; `Connection::execute` `117,673.1`,
+      `PreparedStatement::execute_with_params` `13,194.7` — engine work preserved, runtime entry
+      and opt-in metrics removed).
+  - Stock SQLite `3.54.1` A/A null (TOST `±3%`, 8 batches × 4 interleaved pairs = 32 pairs, 1w 500
+    one-row NORMAL): `C_H / C_P` geom mean **`0.99997`**, 90% CI **`[0.9850, 1.0152]`** -> **PASS**.
+    In the same 32 pairs: `F_H / F_P` median `1.512x` (`F/C` old `0.094x` -> new `0.142x`).
+  - Side-by-side old-harness (`P`) vs new-harness (`H`) integrity table (all 6 rows `0` failed,
+    100% committed == offered, `PRAGMA integrity_check == ["ok"]`, `wal_fec = { enabled: false, repair_symbols: 0 }`, `stock_sqlite_version = "3.54.1"`):
+    - `1w_onerow_normal` (disk): `P` F `6,937 wps` / C `71,491` (`0.097x`, F threads `4`) -> `H` F `10,745 wps` / C `76,413` (`0.142x`, F threads `2`, C threads `2`).
+    - `8w_sep_onerow_normal` (tmpfs 5-rep 200 rows/thread, zero ext4 jitter): `runtime` F `18,304 wps` (`302.6 us CPU/txn`, F threads `18-22`, F/C `0.64x`) -> `poll` F `21,236 wps` (`230.7 us CPU/txn`, `-23.8%` CPU, F threads `10`, F/C `0.77x`); disk 3-rep integrity check `0/0` failed (`P` F `295.7 us/txn` -> `H` F `247.7 us/txn`, ext4 commit-jitter tail on both arms).
+    - `8w_shared_onerow_normal` (disk): `0/0` failed, `P` `275.6 us CPU/txn` (250 retries) -> `H` `188.2 us CPU/txn` (121 retries), F threads `18 -> 10`.
+    - `1w_onerow_full` (disk): `0/0` failed, `P` F `98` / C `95` (`1.024x`) -> `H` F `100` / C `103` (`1.047x`), `wal_fec.enabled = false`.
+    - `1w_bulk_normal` (disk): `0/0` failed, `P` `0.377x` (F `756,810`) -> `H` `0.385x` (F `815,425`).
+    - `8w_sep_bulk_normal` (disk): `0/0` failed, `P` `0.647x` (F `1,499,817`) -> `H` `0.574x` (F `1,344,631`), F threads `18 -> 10`.
+- Verification & planted mutant:
+  - Planted Mutant RED (`hz4` `j-30097323753228188`, `exit 101`): omitting the `"fl vs fl"` check in
+    `validate_distinct_arm_elf_identities` failed `bd_4w8tj_poll_driver_integrity_and_receipt_schema_with_fl_vs_fl_guard`; reverted cleanly.
+  - `rustfmt --edition 2024 --check` clean; `ubs --only=rust` `0` Critical; `clippy -p fsqlite-e2e --all-targets -- -D warnings` clean (`vmi1153651` `j-30097323753228193`); `mt-mvcc-bench` unit tests `75/75` passed (`vmi1153651` `j-30097323753228203`); `fsqlite-e2e --lib` `706` passed (`hz4` `j-30097323753228195`; 3 pre-existing `fsqlite_executor::tests::execution_lane_evidence_guard_*` failures assert `unix` vs `iouring` on untouched code).
+- Retry / follow-up condition: reports generated before Harness H carry `fsqlite_harness: None` and
+  are rejected by pass-over-pass history so pre-H and post-H ratios are never mixed. Remaining
+  1w one-row gap (`146.7k` Ir/txn vs stock `16.7k`) is engine work (`bd-ih8ak` Lever 2 / `bd-w4pr1.7`,
+  not harness overhead).
+
 ## 2026-12-05 - WIN (LANDED; autocommit user_Ir -14.87% [5.93x stock 3.54.1] / tot_Ir -8.97% [3.91x stock, 111.5 -> 100.5 us/txn], txn10 user_Ir -11.56% / tot_Ir -9.40% [2.52x stock], autocommit_5k_inserts tot_Ir -9.61% / wall -11.60%, txn_1000x10_rows tot_Ir -9.66% / wall -10.64%, ctl_select_autocommit_1k -6.40% bonus win, ctl_scan_agg_200k -2.62%, ctl_point_lookups_20k -2.26%, multiproc_8x500 7-rep interleaved -11.80% [0.6814s -> 0.6010s, 2.28x stock, 7/7 4000 rows + integrity_check=ok], 7/7 eq=True, max |A/A|=0.633%, exact 19.1 syscalls/txn preserving owner probe floor): eliminate per-transaction user-space allocations, cold-state/Cx churn, and lock/closure bloat across WAL autocommit & commit paths (bd-ih8ak, lever 2 v2)
 
 - Target: remaining steady-state `user_Ir` (`156.1k` vs stock `3.54.1` `22.4k`, `6.95x`) on file-backed WAL autocommit writes (`autocommit_5k_inserts`), small explicit transactions (`txn_1000x10_rows`), and 8-process concurrent writers (`multiproc_8x500`) after Lever 1 v2 (`fff95d742`) cut syscalls `30 -> 19`.

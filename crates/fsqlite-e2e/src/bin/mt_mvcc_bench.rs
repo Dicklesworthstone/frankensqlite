@@ -286,6 +286,79 @@ impl StockWriterConfig {
     }
 }
 
+/// How the FrankenSQLite arm opens connections and drives engine futures
+/// (bd-w4pr1.7 / bd-4w8tj, harness H).
+///
+/// `Poll` (default) opens through `fsqlite::blocking::Connection::open`
+/// (`dedicated_thread_env` with inline blocking I/O) and polls each engine
+/// future directly on the worker thread via `fsqlite::blocking::block_on`,
+/// without constructing an `asupersync` runtime or spawning runtime worker
+/// threads. `Runtime` retains the legacy `fsqlite_e2e::block_on` path for
+/// side-by-side harness-fidelity verification on the same binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum FsqliteDriver {
+    #[default]
+    Poll,
+    Runtime,
+}
+
+impl FsqliteDriver {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Poll => "poll",
+            Self::Runtime => "runtime",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "poll" => Some(Self::Poll),
+            "runtime" => Some(Self::Runtime),
+            _ => None,
+        }
+    }
+
+    const fn is_default(self) -> bool {
+        matches!(self, Self::Poll)
+    }
+}
+
+enum FsqliteBenchConnection {
+    Poll(fsqlite::blocking::Connection),
+    Runtime(Box<fsqlite::Connection>),
+}
+
+impl FsqliteBenchConnection {
+    fn as_conn(&self) -> &fsqlite::Connection {
+        match self {
+            Self::Poll(conn) => conn.as_async(),
+            Self::Runtime(conn) => conn,
+        }
+    }
+}
+
+fn drive_fsqlite<F: std::future::Future>(driver: FsqliteDriver, future: F) -> F::Output {
+    match driver {
+        FsqliteDriver::Poll => fsqlite::blocking::block_on(future),
+        FsqliteDriver::Runtime => fsqlite_e2e::block_on(future),
+    }
+}
+
+fn open_fsqlite_connection(
+    path: &str,
+    driver: FsqliteDriver,
+    context: &str,
+) -> Result<FsqliteBenchConnection, String> {
+    match driver {
+        FsqliteDriver::Poll => fsqlite::blocking::Connection::open(path)
+            .map(FsqliteBenchConnection::Poll)
+            .map_err(|error| format!("fsqlite open ({context}): {error}")),
+        FsqliteDriver::Runtime => fsqlite_e2e::block_on(fsqlite::Connection::open(path.to_owned()))
+            .map(|conn| FsqliteBenchConnection::Runtime(Box::new(conn)))
+            .map_err(|error| format!("fsqlite open ({context}): {error}")),
+    }
+}
+
 /// How the FrankenSQLite arm waits before it retries an attempt that failed
 /// with a retryable error (bd-emim5 retry-discipline measurement): the
 /// counterpart of `StockWriterConfig`, chosen per transaction shape by
@@ -762,6 +835,17 @@ fn file_identity(path: &Path) -> String {
         sha256_bytes(&bytes),
         bytes.len()
     )
+}
+
+fn self_elf_sha256() -> Option<String> {
+    static DIGEST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    DIGEST
+        .get_or_init(|| {
+            let path = std::env::current_exe().ok()?;
+            let bytes = fs::read(&path).ok()?;
+            Some(sha256_bytes(&bytes))
+        })
+        .clone()
 }
 
 fn self_identity() -> String {
@@ -1905,6 +1989,7 @@ impl ProvenanceCapture {
 
 // ─── CLI parsing (manual — no clap in workspace) ─────────────────────────
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone)]
 struct Options {
     rows_per_thread: usize,
@@ -1931,6 +2016,12 @@ struct Options {
     /// best schedule for the run's shape unless `--fsqlite-retry` overrides
     /// it.
     fsqlite_retry: FsqliteRetryPolicy,
+    /// How the FrankenSQLite arm opens connections and drives futures
+    /// (bd-w4pr1.7 / bd-4w8tj, harness H).
+    fsqlite_driver: FsqliteDriver,
+    /// Opt-in per-stage CPU/wall profiler and global commit/VDBE metrics
+    /// (bd-w4pr1.7 / bd-4w8tj, default off).
+    stage_profile: bool,
 }
 
 impl Default for Options {
@@ -1951,6 +2042,8 @@ impl Default for Options {
             short_transaction: ShortTransactionShape::default(),
             stock_writers: StockWriterConfig::best_for(TransactionGranularity::Bulk),
             fsqlite_retry: FsqliteRetryPolicy::best_for(TransactionGranularity::Bulk),
+            fsqlite_driver: FsqliteDriver::Poll,
+            stage_profile: false,
         }
     }
 }
@@ -1963,7 +2056,8 @@ fn print_usage_and_exit(code: i32) -> ! {
          [--separate-tables] [--one-row-per-transaction] [--retry-timeout-secs=N] \\\n\
          [--synchronous=normal|full] [--rows-per-transaction=K] \\\n\
          [--stock-begin=deferred|immediate] [--stock-writer-lock=app-mutex|none] \\\n\
-         [--fsqlite-retry=legacy|immediate|exp-50us]\n\
+         [--fsqlite-retry=legacy|immediate|exp-50us] \\\n\
+         [--fsqlite-driver=poll|runtime] [--stage-profile]\n\
          \n\
          defaults: --rows-per-thread={DEFAULT_ROWS_PER_THREAD} \
          --threads=1,2,4,8,16,32,64,128 --iters={DEFAULT_ITERS}\n\
@@ -1986,6 +2080,10 @@ fn print_usage_and_exit(code: i32) -> ! {
          --fsqlite-retry gives a labeled diagnostic. legacy is the bulk schedule used before (1 ms\n\
          doubling every 8 attempts, plus a fixed per-thread 0-4 ms jitter); immediate retries at once;\n\
          exp-50us waits 25-50 us, doubling per attempt to 25 ms.\n\
+         note: --fsqlite-driver=poll (default, bd-w4pr1.7/bd-4w8tj) drives FrankenSQLite through\n\
+         fsqlite::blocking without constructing an asupersync runtime per worker; =runtime retains\n\
+         the legacy fsqlite_e2e::block_on driver as a diagnostic. --stage-profile (default off)\n\
+         enables per-stage clocks and global commit/VDBE instrumentation as a diagnostic.\n\
          note: --rows-per-thread=0 reduces the run to shared-file worker open + synchronized start,\n\
          which is the minimal repro for the 13+ thread startup-open failure."
     );
@@ -2040,6 +2138,10 @@ where
         }
         if arg == "--json-stdout" {
             opts.json_stdout = true;
+            continue;
+        }
+        if arg == "--stage-profile" {
+            opts.stage_profile = true;
             continue;
         }
         let (key, val) = if let Some(eq) = arg.find('=') {
@@ -2144,6 +2246,13 @@ where
                     ))
                 })?);
             }
+            "--fsqlite-driver" => {
+                opts.fsqlite_driver = FsqliteDriver::parse(&val).ok_or_else(|| {
+                    ParseArgsError::Message(format!(
+                        "invalid --fsqlite-driver: {val}; expected poll or runtime"
+                    ))
+                })?;
+            }
             other => {
                 return Err(ParseArgsError::Message(format!(
                     "unknown argument: {other}"
@@ -2247,6 +2356,71 @@ struct CommittedStateOracle {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ArmIdentityReceipt {
+    engine: String,
+    engine_version: String,
+    elf_sha256: String,
+    wal_fec_enabled: bool,
+    wal_fec_repair_symbols: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct WalFecReceipt {
+    enabled: bool,
+    repair_symbols: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct FsqliteHarnessReceipt {
+    driver: String,
+    stage_profile: bool,
+    wal_fec: WalFecReceipt,
+    stock_sqlite_version: String,
+    fsqlite_version: String,
+    #[serde(default)]
+    bench_elf_sha256: Option<String>,
+}
+
+impl FsqliteHarnessReceipt {
+    fn for_options(
+        driver: FsqliteDriver,
+        stage_profile: bool,
+        wal_fec_repair_symbols: i64,
+    ) -> Self {
+        Self {
+            driver: driver.label().to_owned(),
+            stage_profile,
+            wal_fec: WalFecReceipt {
+                enabled: wal_fec_repair_symbols > 0,
+                repair_symbols: wal_fec_repair_symbols,
+            },
+            stock_sqlite_version: rusqlite::version().to_owned(),
+            fsqlite_version: env!("CARGO_PKG_VERSION").to_owned(),
+            bench_elf_sha256: self_elf_sha256(),
+        }
+    }
+
+    fn is_default_comparable(&self) -> bool {
+        self.driver == FsqliteDriver::Poll.label()
+            && !self.stage_profile
+            && self.wal_fec.enabled == (self.wal_fec.repair_symbols > 0)
+            && !self.stock_sqlite_version.is_empty()
+            && !self.fsqlite_version.is_empty()
+            && self
+                .bench_elf_sha256
+                .as_deref()
+                .is_some_and(is_valid_lower_sha256)
+    }
+}
+
+fn is_valid_lower_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct SampleEvidence {
     #[serde(default)]
     worker_startup_elapsed_ns: u128,
@@ -2255,6 +2429,10 @@ struct SampleEvidence {
     settings: EffectiveSettings,
     accounting: WorkAccounting,
     committed_state: CommittedStateOracle,
+    #[serde(default)]
+    observed_os_threads_peak: Option<usize>,
+    #[serde(default)]
+    arm_identity: Option<ArmIdentityReceipt>,
 }
 
 #[derive(Debug, Clone)]
@@ -2266,6 +2444,8 @@ struct RunResult {
     settings: EffectiveSettings,
     accounting: WorkAccounting,
     committed_state: CommittedStateOracle,
+    observed_os_threads_peak: Option<usize>,
+    arm_identity: Option<ArmIdentityReceipt>,
 }
 
 impl RunResult {
@@ -2295,6 +2475,8 @@ impl RunResult {
             settings: self.settings.clone(),
             accounting: self.accounting.clone(),
             committed_state: self.committed_state.clone(),
+            observed_os_threads_peak: self.observed_os_threads_peak,
+            arm_identity: self.arm_identity.clone(),
         }
     }
 }
@@ -2565,6 +2747,12 @@ struct ConfigurationReceipt {
     offered_writes_per_sample: Option<usize>,
     #[serde(default)]
     retry_policy: Option<RetryPolicyReceipt>,
+    #[serde(default)]
+    fsqlite_harness: Option<FsqliteHarnessReceipt>,
+    #[serde(default)]
+    observed_fsqlite_os_threads_peak: Option<usize>,
+    #[serde(default)]
+    observed_csqlite_os_threads_peak: Option<usize>,
     status: String,
     comparison_eligible: bool,
     measured: bool,
@@ -3415,6 +3603,132 @@ struct EffectiveSettingsFingerprint {
     wal_autocheckpoint_overridden: bool,
     offered_writes_per_sample: usize,
     retry_policy: RetryPolicyReceipt,
+    fsqlite_harness: FsqliteHarnessReceipt,
+}
+
+/// Validates that two arm receipts being compared as distinct arms do not
+/// accidentally point at the same engine/ELF ("fl vs fl" harness bug, bd-4w8tj).
+fn validate_distinct_arm_elf_identities(
+    baseline: &ArmIdentityReceipt,
+    candidate: &ArmIdentityReceipt,
+) -> Result<(), String> {
+    if !is_valid_lower_sha256(&baseline.elf_sha256) {
+        return Err(format!(
+            "baseline arm `{}` has invalid ELF SHA-256 `{}`",
+            baseline.engine, baseline.elf_sha256
+        ));
+    }
+    if !is_valid_lower_sha256(&candidate.elf_sha256) {
+        return Err(format!(
+            "candidate arm `{}` has invalid ELF SHA-256 `{}`",
+            candidate.engine, candidate.elf_sha256
+        ));
+    }
+    if baseline.engine == candidate.engine && baseline.elf_sha256 == candidate.elf_sha256 {
+        return Err(format!(
+            "arm identity collision (fl vs fl): baseline and candidate both reported engine `{}` with identical ELF SHA-256 `{}`",
+            baseline.engine, baseline.elf_sha256
+        ));
+    }
+    Ok(())
+}
+
+/// Validates harness receipt schema (`wal_fec`, actual peak OS thread counts,
+/// stock version, self-reported ELF SHA-256) and cross-arm engine/ELF identity
+/// on a `ThreadTruthReport` (bd-4w8tj).
+fn validate_truth_receipts_and_arm_identities(truth: &ThreadTruthReport) -> Result<(), String> {
+    let config = &truth.configuration;
+    let harness = config.fsqlite_harness.as_ref().ok_or_else(|| {
+        "configuration receipt is missing `fsqlite_harness` (pre-H report)".to_owned()
+    })?;
+    if harness.wal_fec.enabled != (harness.wal_fec.repair_symbols > 0) {
+        return Err(format!(
+            "inconsistent wal_fec receipt: enabled={} repair_symbols={}",
+            harness.wal_fec.enabled, harness.wal_fec.repair_symbols
+        ));
+    }
+    if harness.stock_sqlite_version.is_empty() {
+        return Err("fsqlite_harness receipt is missing stock_sqlite_version".to_owned());
+    }
+    if !harness
+        .bench_elf_sha256
+        .as_deref()
+        .is_some_and(is_valid_lower_sha256)
+    {
+        return Err(
+            "fsqlite_harness receipt is missing a valid 64-hex bench_elf_sha256".to_owned(),
+        );
+    }
+    let fsqlite_peak = config.observed_fsqlite_os_threads_peak.ok_or_else(|| {
+        "configuration receipt is missing observed_fsqlite_os_threads_peak".to_owned()
+    })?;
+    let csqlite_peak = config.observed_csqlite_os_threads_peak.ok_or_else(|| {
+        "configuration receipt is missing observed_csqlite_os_threads_peak".to_owned()
+    })?;
+    if fsqlite_peak < config.writers || csqlite_peak < config.writers {
+        return Err(format!(
+            "observed OS thread peaks (fsqlite={fsqlite_peak}, csqlite={csqlite_peak}) below requested writers={}",
+            config.writers
+        ));
+    }
+    for (label, samples, expected_engine) in [
+        ("null_c_a", &truth.null_c_a_samples, "csqlite"),
+        ("null_c_b", &truth.null_c_b_samples, "csqlite"),
+        ("sqlite", &truth.sqlite_samples, "csqlite"),
+        ("fsqlite", &truth.fsqlite_samples, "fsqlite"),
+    ] {
+        for (idx, sample) in samples.iter().enumerate() {
+            let peak = sample
+                .observed_os_threads_peak
+                .ok_or_else(|| format!("{label}[{idx}] missing observed_os_threads_peak"))?;
+            if peak < config.writers {
+                return Err(format!(
+                    "{label}[{idx}] observed_os_threads_peak={peak} < writers={}",
+                    config.writers
+                ));
+            }
+            let identity = sample
+                .arm_identity
+                .as_ref()
+                .ok_or_else(|| format!("{label}[{idx}] missing arm_identity receipt"))?;
+            if !is_valid_lower_sha256(&identity.elf_sha256) {
+                return Err(format!(
+                    "{label}[{idx}] arm_identity has invalid elf_sha256 `{}`",
+                    identity.elf_sha256
+                ));
+            }
+            if identity.engine != expected_engine {
+                return Err(format!(
+                    "{label}[{idx}] arm_identity engine `{}` != expected `{expected_engine}`",
+                    identity.engine
+                ));
+            }
+            if expected_engine == "fsqlite"
+                && (identity.wal_fec_enabled != harness.wal_fec.enabled
+                    || identity.wal_fec_repair_symbols != Some(harness.wal_fec.repair_symbols))
+            {
+                return Err(format!(
+                    "{label}[{idx}] wal_fec receipt ({}, {:?}) does not match configuration ({}, {})",
+                    identity.wal_fec_enabled,
+                    identity.wal_fec_repair_symbols,
+                    harness.wal_fec.enabled,
+                    harness.wal_fec.repair_symbols
+                ));
+            }
+        }
+    }
+    for (baseline, candidate) in truth.sqlite_samples.iter().zip(&truth.fsqlite_samples) {
+        let base_id = baseline
+            .arm_identity
+            .as_ref()
+            .ok_or_else(|| "sqlite sample missing arm_identity".to_owned())?;
+        let cand_id = candidate
+            .arm_identity
+            .as_ref()
+            .ok_or_else(|| "fsqlite sample missing arm_identity".to_owned())?;
+        validate_distinct_arm_elf_identities(base_id, cand_id)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -3511,6 +3825,13 @@ fn valid_truth_settings(
     if wal_autocheckpoint_pages < 0 {
         return None;
     }
+    let fsqlite_harness = configuration.fsqlite_harness.clone()?;
+    if !fsqlite_harness.is_default_comparable() {
+        return None;
+    }
+    if validate_truth_receipts_and_arm_identities(truth).is_err() {
+        return None;
+    }
 
     let null_c_a = uniform_effective_settings(&truth.null_c_a_samples, offered_writes_per_sample)?;
     let null_c_b = uniform_effective_settings(&truth.null_c_b_samples, offered_writes_per_sample)?;
@@ -3548,6 +3869,7 @@ fn valid_truth_settings(
         wal_autocheckpoint_overridden: false,
         offered_writes_per_sample,
         retry_policy,
+        fsqlite_harness,
     })
 }
 
@@ -3566,6 +3888,8 @@ fn run_result_from_sample_evidence(sample: &SampleEvidence) -> Option<RunResult>
         settings: sample.settings.clone(),
         accounting: sample.accounting.clone(),
         committed_state: sample.committed_state.clone(),
+        observed_os_threads_peak: sample.observed_os_threads_peak,
+        arm_identity: sample.arm_identity.clone(),
     })
 }
 
@@ -3985,6 +4309,13 @@ fn configuration_receipt(
         wal_autocheckpoint_overridden: Some(wal_autocheckpoint_overridden),
         offered_writes_per_sample,
         retry_policy: Some(retry_policy),
+        fsqlite_harness: Some(FsqliteHarnessReceipt::for_options(
+            FsqliteDriver::Poll,
+            false,
+            0,
+        )),
+        observed_fsqlite_os_threads_peak: None,
+        observed_csqlite_os_threads_peak: None,
         status,
         comparison_eligible,
         measured,
@@ -4026,6 +4357,57 @@ fn configuration_receipt(
         }
     }
     receipt
+}
+
+fn apply_fsqlite_harness_options(
+    receipt: &mut ConfigurationReceipt,
+    driver: FsqliteDriver,
+    stage_profile: bool,
+    wal_fec_repair_symbols: i64,
+) {
+    receipt.fsqlite_harness = Some(FsqliteHarnessReceipt::for_options(
+        driver,
+        stage_profile,
+        wal_fec_repair_symbols,
+    ));
+    if !driver.is_default() || stage_profile {
+        receipt.comparison_eligible = false;
+        if receipt.status == "supported" {
+            "diagnostic_override".clone_into(&mut receipt.status);
+        }
+        receipt.reason.push_str(&format!(
+            "; diagnostic fsqlite harness override (driver={}, stage_profile={stage_profile}) \
+             cannot update or compare against default-harness history",
+            driver.label()
+        ));
+    }
+}
+
+fn apply_observed_run_receipts(receipt: &mut ConfigurationReceipt, claim: &PairedRunStats) {
+    receipt.observed_csqlite_os_threads_peak = claim
+        .arm_a
+        .samples
+        .iter()
+        .filter_map(|sample| sample.observed_os_threads_peak)
+        .max();
+    receipt.observed_fsqlite_os_threads_peak = claim
+        .arm_b
+        .samples
+        .iter()
+        .filter_map(|sample| sample.observed_os_threads_peak)
+        .max();
+    if let Some(repair_symbols) = claim.arm_b.samples.iter().find_map(|sample| {
+        sample
+            .arm_identity
+            .as_ref()
+            .and_then(|identity| identity.wal_fec_repair_symbols)
+    }) && let Some(harness) = receipt.fsqlite_harness.as_mut()
+    {
+        harness.wal_fec = WalFecReceipt {
+            enabled: repair_symbols > 0,
+            repair_symbols,
+        };
+    }
 }
 
 fn validate_workload_bounds(rows_per_thread: usize, separate_tables: bool) -> Result<(), String> {
@@ -4089,8 +4471,12 @@ fn normalize_fsqlite_value(value: &fsqlite::SqliteValue) -> String {
     }
 }
 
-fn query_fsqlite_scalar(conn: &fsqlite::Connection, sql: &str) -> Result<String, String> {
-    let rows = fsqlite_e2e::block_on(conn.query(sql))
+fn query_fsqlite_scalar(
+    conn: &fsqlite::Connection,
+    sql: &str,
+    driver: FsqliteDriver,
+) -> Result<String, String> {
+    let rows = drive_fsqlite(driver, conn.query(sql))
         .map_err(|error| format!("FrankenSQLite `{sql}` failed: {error}"))?;
     if rows.len() != 1 {
         return Err(format!(
@@ -4223,7 +4609,8 @@ fn configure_fsqlite_connection(
     conn: &fsqlite::Connection,
     wal_autocheckpoint_pages: i64,
     synchronous: SynchronousMode,
-) -> Result<EffectiveSettings, String> {
+    driver: FsqliteDriver,
+) -> Result<(EffectiveSettings, i64), String> {
     if !conn.is_concurrent_mode_default() {
         return Err(
             "FrankenSQLite concurrent-writer mode was not default-on before benchmark setup"
@@ -4239,10 +4626,10 @@ fn configure_fsqlite_connection(
         format!("PRAGMA wal_autocheckpoint={wal_autocheckpoint_pages};"),
         "PRAGMA fsqlite.concurrent_mode=ON;".to_owned(),
     ] {
-        fsqlite_e2e::block_on(conn.execute(&pragma))
+        drive_fsqlite(driver, conn.execute(&pragma))
             .map_err(|error| format!("FrankenSQLite `{pragma}` failed: {error}"))?;
     }
-    let concurrent_mode = query_fsqlite_scalar(conn, "PRAGMA fsqlite.concurrent_mode;")?;
+    let concurrent_mode = query_fsqlite_scalar(conn, "PRAGMA fsqlite.concurrent_mode;", driver)?;
     if !matches!(concurrent_mode.as_str(), "1" | "true" | "on") {
         return Err(format!(
             "FrankenSQLite concurrent-mode readback was `{concurrent_mode}`, expected enabled"
@@ -4254,15 +4641,22 @@ fn configure_fsqlite_connection(
                 .to_owned(),
         );
     }
-    let observed =
-        parse_effective_settings(|sql| query_fsqlite_scalar(conn, sql), "fsqlite_mvcc_on")?;
-    verify_effective_settings(
+    let wal_fec_raw = query_fsqlite_scalar(conn, "PRAGMA raptorq_repair_symbols;", driver)?;
+    let wal_fec_repair_symbols = wal_fec_raw.parse::<i64>().map_err(|error| {
+        format!("invalid PRAGMA raptorq_repair_symbols `{wal_fec_raw}`: {error}")
+    })?;
+    let observed = parse_effective_settings(
+        |sql| query_fsqlite_scalar(conn, sql, driver),
+        "fsqlite_mvcc_on",
+    )?;
+    let settings = verify_effective_settings(
         "FrankenSQLite",
         observed,
         "fsqlite_mvcc_on",
         wal_autocheckpoint_pages,
         synchronous,
-    )
+    )?;
+    Ok((settings, wal_fec_repair_symbols))
 }
 
 fn configure_rusqlite_connection(
@@ -4320,17 +4714,22 @@ fn prepare_fsqlite_schema(
     separate_tables: bool,
     wal_autocheckpoint_pages: i64,
     synchronous: SynchronousMode,
-) -> Result<(fsqlite::Connection, EffectiveSettings), String> {
-    let conn = fsqlite_e2e::block_on(fsqlite::Connection::open(path.to_owned()))
-        .map_err(|error| format!("fsqlite open (init): {error}"))?;
-    let settings = configure_fsqlite_connection(&conn, wal_autocheckpoint_pages, synchronous)?;
+    driver: FsqliteDriver,
+) -> Result<(FsqliteBenchConnection, EffectiveSettings, i64), String> {
+    let conn = open_fsqlite_connection(path, driver, "init")?;
+    let (settings, wal_fec_repair_symbols) = configure_fsqlite_connection(
+        conn.as_conn(),
+        wal_autocheckpoint_pages,
+        synchronous,
+        driver,
+    )?;
     for tid in 0..worker_table_count(threads, separate_tables) {
         let table_name = worker_table_name(tid, separate_tables);
         let create_sql = create_table_sql(&table_name);
-        fsqlite_e2e::block_on(conn.execute(&create_sql))
+        drive_fsqlite(driver, conn.as_conn().execute(&create_sql))
             .map_err(|error| format!("create table {table_name}: {error}"))?;
     }
-    Ok((conn, settings))
+    Ok((conn, settings, wal_fec_repair_symbols))
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -4471,16 +4870,16 @@ fn query_fsqlite_committed_state(
     path: &str,
     threads: usize,
     separate_tables: bool,
+    driver: FsqliteDriver,
 ) -> Result<(DatabaseState, Vec<String>), String> {
-    let conn = fsqlite_e2e::block_on(fsqlite::Connection::open(path.to_owned()))
-        .map_err(|error| format!("FrankenSQLite post-run verifier open failed: {error}"))?;
+    let conn = open_fsqlite_connection(path, driver, "post-run verifier")?;
     let mut rows_total = 0usize;
     let mut id_sum = 0i64;
     let mut hasher = Sha256::new();
     for table_index in 0..worker_table_count(threads, separate_tables) {
         let table_name = worker_table_name(table_index, separate_tables);
         let sql = format!("SELECT id, payload FROM {table_name} ORDER BY id");
-        let rows = fsqlite_e2e::block_on(conn.query(&sql))
+        let rows = drive_fsqlite(driver, conn.as_conn().query(&sql))
             .map_err(|error| format!("FrankenSQLite post-run `{sql}` failed: {error}"))?;
         for row in rows {
             let id = row
@@ -4506,7 +4905,7 @@ fn query_fsqlite_committed_state(
             hash_committed_row(&mut hasher, table_index, id, payload)?;
         }
     }
-    let integrity_rows = fsqlite_e2e::block_on(conn.query("PRAGMA integrity_check;"))
+    let integrity_rows = drive_fsqlite(driver, conn.as_conn().query("PRAGMA integrity_check;"))
         .map_err(|error| format!("FrankenSQLite `PRAGMA integrity_check` failed: {error}"))?;
     let integrity_check = integrity_rows
         .iter()
@@ -4906,14 +5305,16 @@ fn run_fsqlite_one_row_transactions(
     rows_per_transaction: usize,
     worker_retry_deadline: OneRowWorkerRetryDeadline,
     retry_policy: FsqliteRetryPolicy,
+    driver: FsqliteDriver,
+    profile_enabled: bool,
 ) -> Result<(usize, usize, u64), String> {
     use one_row_stage_profile as profile;
     let mut attempted_writes = 0usize;
     let mut retried_transactions = 0usize;
     let mut statements_executed = 0u64;
-    let profile_wall_started = std::time::Instant::now();
-    let profile_cpu_started = profile::thread_cpu_ns();
-    let profile_runqueue_started = profile::thread_runqueue_ns();
+    let profile_wall_started = profile_enabled.then(std::time::Instant::now);
+    let profile_cpu_started = profile_enabled.then(profile::thread_cpu_ns).flatten();
+    let profile_runqueue_started = profile_enabled.then(profile::thread_runqueue_ns).flatten();
     let result = run_fsqlite_one_row_transactions_inner(
         conn,
         stmt,
@@ -4923,16 +5324,20 @@ fn run_fsqlite_one_row_transactions(
         rows_per_transaction,
         worker_retry_deadline,
         retry_policy,
+        driver,
+        profile_enabled,
         &mut attempted_writes,
         &mut retried_transactions,
         &mut statements_executed,
     );
-    profile::add_since(&profile::WRITER_WALL_NS, profile_wall_started);
-    profile::add_cpu_since(&profile::WRITER_ON_CPU_NS, profile_cpu_started);
-    profile::add(
-        &profile::WRITER_RUNQUEUE_NS,
-        profile::delta(profile_runqueue_started, profile::thread_runqueue_ns()),
-    );
+    if let Some(started) = profile_wall_started {
+        profile::add_since(&profile::WRITER_WALL_NS, started);
+        profile::add_cpu_since(&profile::WRITER_ON_CPU_NS, profile_cpu_started);
+        profile::add(
+            &profile::WRITER_RUNQUEUE_NS,
+            profile::delta(profile_runqueue_started, profile::thread_runqueue_ns()),
+        );
+    }
     result.map(|()| (attempted_writes, retried_transactions, statements_executed))
 }
 
@@ -4946,6 +5351,8 @@ fn run_fsqlite_one_row_transactions_inner(
     rows_per_transaction: usize,
     worker_retry_deadline: OneRowWorkerRetryDeadline,
     retry_policy: FsqliteRetryPolicy,
+    driver: FsqliteDriver,
+    profile_enabled: bool,
     attempted_writes: &mut usize,
     retried_transactions: &mut usize,
     statements_executed: &mut u64,
@@ -4973,12 +5380,14 @@ fn run_fsqlite_one_row_transactions_inner(
         let mut retry_budget = worker_retry_deadline.fsqlite_budget(retry_policy);
 
         loop {
-            let outcome = fsqlite_e2e::block_on(async {
-                let begin_started = std::time::Instant::now();
-                let begin_cpu = profile::thread_cpu_ns();
+            let outcome = drive_fsqlite(driver, async {
+                let begin_started = profile_enabled.then(std::time::Instant::now);
+                let begin_cpu = profile_enabled.then(profile::thread_cpu_ns).flatten();
                 let begin_result = conn.execute("BEGIN CONCURRENT").await;
-                profile::add_cpu_since(&profile::BEGIN_ON_CPU_NS, begin_cpu);
-                profile::add_since(&profile::BEGIN_NS, begin_started);
+                if let Some(started) = begin_started {
+                    profile::add_cpu_since(&profile::BEGIN_ON_CPU_NS, begin_cpu);
+                    profile::add_since(&profile::BEGIN_NS, started);
+                }
                 if let Err(error) = begin_result {
                     if one_row_failure_disposition(
                         OneRowRetryStage::Begin,
@@ -5000,11 +5409,13 @@ fn run_fsqlite_one_row_transactions_inner(
                     *attempted_writes = attempted_writes.checked_add(1).ok_or_else(|| {
                         format!("[fsqlite t{tid}] write-attempt counter overflow")
                     })?;
-                    let insert_started = std::time::Instant::now();
-                    let insert_cpu = profile::thread_cpu_ns();
+                    let insert_started = profile_enabled.then(std::time::Instant::now);
+                    let insert_cpu = profile_enabled.then(profile::thread_cpu_ns).flatten();
                     let insert_result = stmt.execute_with_params(params).await;
-                    profile::add_cpu_since(&profile::INSERT_ON_CPU_NS, insert_cpu);
-                    profile::add_since(&profile::INSERT_NS, insert_started);
+                    if let Some(started) = insert_started {
+                        profile::add_cpu_since(&profile::INSERT_ON_CPU_NS, insert_cpu);
+                        profile::add_since(&profile::INSERT_NS, started);
+                    }
                     match insert_result {
                         Ok(affected) => {
                             // Consume the affected-row result so this INSERT is
@@ -5026,14 +5437,18 @@ fn run_fsqlite_one_row_transactions_inner(
                     }
                 }
 
-                let commit_started = std::time::Instant::now();
-                let commit_cpu = profile::thread_cpu_ns();
+                let commit_started = profile_enabled.then(std::time::Instant::now);
+                let commit_cpu = profile_enabled.then(profile::thread_cpu_ns).flatten();
                 let commit_result = conn.execute("COMMIT").await;
-                profile::add_cpu_since(&profile::COMMIT_ON_CPU_NS, commit_cpu);
-                profile::add_since(&profile::COMMIT_NS, commit_started);
+                if let Some(started) = commit_started {
+                    profile::add_cpu_since(&profile::COMMIT_ON_CPU_NS, commit_cpu);
+                    profile::add_since(&profile::COMMIT_NS, started);
+                }
                 match commit_result {
                     Ok(_) => {
-                        profile::add(&profile::COMMITS, 1);
+                        if profile_enabled {
+                            profile::add(&profile::COMMITS, 1);
+                        }
                         Ok(OneRowAttempt::Committed)
                     }
                     Err(error) => Ok(OneRowAttempt::RollbackRequired {
@@ -5047,7 +5462,7 @@ fn run_fsqlite_one_row_transactions_inner(
                 OneRowAttempt::Committed => break,
                 OneRowAttempt::Retry { stage, error } => (stage, error, 0),
                 OneRowAttempt::RollbackRequired { stage, error } => {
-                    let rollback_started = std::time::Instant::now();
+                    let rollback_started = profile_enabled.then(std::time::Instant::now);
                     // bd-reality-check-1022-llk6g.5.1, bd-3yi6t: a COMMIT that
                     // fails with anything but a plain BUSY or a deferred
                     // foreign-key violation rolls its transaction back itself,
@@ -5061,10 +5476,12 @@ fn run_fsqlite_one_row_transactions_inner(
                         Ok(0)
                     } else {
                         rollback_fsqlite_one_row_with_retry(tid, &mut retry_budget, || {
-                            fsqlite_e2e::block_on(conn.execute("ROLLBACK")).map(|_| ())
+                            drive_fsqlite(driver, conn.execute("ROLLBACK")).map(|_| ())
                         })
                     };
-                    profile::add_since(&profile::ROLLBACK_NS, rollback_started);
+                    if let Some(started) = rollback_started {
+                        profile::add_since(&profile::ROLLBACK_NS, started);
+                    }
                     let rollback_retries = rollback_outcome.map_err(|rollback_error| match stage {
                         OneRowRetryStage::Insert => format!(
                             "[fsqlite t{tid}] one-row INSERT failed for id {id}: {error}; \
@@ -5117,9 +5534,11 @@ fn run_fsqlite_one_row_transactions_inner(
             *retried_transactions = retried_transactions
                 .checked_add(1)
                 .ok_or_else(|| format!("[fsqlite t{tid}] retry counter overflow"))?;
-            let sleep_started = std::time::Instant::now();
+            let sleep_started = profile_enabled.then(std::time::Instant::now);
             thread::sleep(wait);
-            profile::add_since(&profile::RETRY_SLEEP_NS, sleep_started);
+            if let Some(started) = sleep_started {
+                profile::add_since(&profile::RETRY_SLEEP_NS, started);
+            }
         }
     }
     Ok(())
@@ -5286,10 +5705,21 @@ fn open_fsqlite_worker(
     path: &str,
     wal_autocheckpoint_pages: i64,
     synchronous: SynchronousMode,
-) -> Result<(fsqlite::Connection, EffectiveSettings), String> {
-    let conn = fsqlite_e2e::block_on(fsqlite::Connection::open(path.to_owned()))
-        .map_err(|error| format!("fsqlite open (worker): {error}"))?;
-    let settings = configure_fsqlite_connection(&conn, wal_autocheckpoint_pages, synchronous)?;
+    driver: FsqliteDriver,
+    expected_wal_fec_symbols: i64,
+) -> Result<(FsqliteBenchConnection, EffectiveSettings), String> {
+    let conn = open_fsqlite_connection(path, driver, "worker")?;
+    let (settings, wal_fec_symbols) = configure_fsqlite_connection(
+        conn.as_conn(),
+        wal_autocheckpoint_pages,
+        synchronous,
+        driver,
+    )?;
+    if wal_fec_symbols != expected_wal_fec_symbols {
+        return Err(format!(
+            "FrankenSQLite worker WAL-FEC repair_symbols mismatch: expected {expected_wal_fec_symbols}, observed {wal_fec_symbols}"
+        ));
+    }
     Ok((conn, settings))
 }
 
@@ -5304,6 +5734,8 @@ fn run_fsqlite(
     retry_policy: FsqliteRetryPolicy,
     wal_autocheckpoint_pages: i64,
     synchronous: SynchronousMode,
+    driver: FsqliteDriver,
+    stage_profile: bool,
     scratch_root: &Path,
 ) -> Result<RunResult, String> {
     // Removed with every file the engine created in it when this returns
@@ -5313,12 +5745,13 @@ fn run_fsqlite(
 
     // Held open until every worker has finished: see the setup-connection note in
     // `run_rusqlite` (bd-w4pr1.27).
-    let (init_conn, init_settings) = prepare_fsqlite_schema(
+    let (init_conn, init_settings, init_wal_fec_symbols) = prepare_fsqlite_schema(
         &path,
         threads,
         separate_tables,
         wal_autocheckpoint_pages,
         synchronous,
+        driver,
     )?;
 
     let path = Arc::new(path);
@@ -5333,25 +5766,31 @@ fn run_fsqlite(
         let startup_tx = startup_tx.clone();
         let handle = thread::spawn(move || -> Result<WorkerWork, String> {
             // Each thread owns its own Connection (Connection: !Send + !Sync).
-            let (conn, settings) =
-                match open_fsqlite_worker(path.as_str(), wal_autocheckpoint_pages, synchronous) {
-                    Ok(worker) => {
-                        let _ = startup_tx.send(StartupOutcome {
-                            tid,
-                            kind: StartupResultKind::Ready,
-                            error: None,
-                        });
-                        worker
-                    }
-                    Err(error) => {
-                        let _ = startup_tx.send(StartupOutcome {
-                            tid,
-                            kind: StartupResultKind::Failed,
-                            error: Some(error.clone()),
-                        });
-                        return Err(error);
-                    }
-                };
+            let (conn_handle, settings) = match open_fsqlite_worker(
+                path.as_str(),
+                wal_autocheckpoint_pages,
+                synchronous,
+                driver,
+                init_wal_fec_symbols,
+            ) {
+                Ok(worker) => {
+                    let _ = startup_tx.send(StartupOutcome {
+                        tid,
+                        kind: StartupResultKind::Ready,
+                        error: None,
+                    });
+                    worker
+                }
+                Err(error) => {
+                    let _ = startup_tx.send(StartupOutcome {
+                        tid,
+                        kind: StartupResultKind::Failed,
+                        error: Some(error.clone()),
+                    });
+                    return Err(error);
+                }
+            };
+            let conn = conn_handle.as_conn();
 
             let (gate_lock, gate_cv) = &*startup_gate;
             let mut gate_state = gate_lock
@@ -5375,31 +5814,20 @@ fn run_fsqlite(
             } else {
                 tid as i64 * ROWID_BASE_STRIDE
             };
-            // The v7 bulk path below prepares once per transaction attempt.
-            // The v10 one-row path retains one successfully prepared statement
-            // per worker across all row transactions, matching its rusqlite
-            // reference arm. Transient preparation failures may retry under
-            // the shared worker deadline. In both modes, bind+execute rather
-            // than SQL formatting is the per-row operation.
-            //
-            // Using `format!` per-iter on the fsqlite side was an
-            // apples-to-oranges artifact that pinned `Lexer::tokenize_into`
-            // at 2.53% self-time and drove 12%+ allocator churn on MT 8t
-            // (2026-04-23 capture `fsqlite-t3b-validation-185110`).
             let insert_sql = worker_insert_sql(tid, separate_tables);
 
             if transaction_granularity == TransactionGranularity::OneRow {
                 let worker_retry_deadline = OneRowWorkerRetryDeadline::new(retry_timeout);
                 let (stmt, prepare_retries) = prepare_fsqlite_one_row_with_retry(
-                    &conn,
+                    conn,
                     tid,
                     worker_retry_deadline,
                     retry_policy,
-                    |worker_conn| fsqlite_e2e::block_on(worker_conn.prepare(&insert_sql)),
+                    |worker_conn| drive_fsqlite(driver, worker_conn.prepare(&insert_sql)),
                 )?;
                 let (attempted_writes, transaction_retries, statements_executed) =
                     run_fsqlite_one_row_transactions(
-                        &conn,
+                        conn,
                         &stmt,
                         tid,
                         base,
@@ -5407,6 +5835,8 @@ fn run_fsqlite(
                         short_transaction.rows_per_transaction,
                         worker_retry_deadline,
                         retry_policy,
+                        driver,
+                        stage_profile,
                     )?;
                 let retried_operations = prepare_retries
                     .checked_add(transaction_retries)
@@ -5424,16 +5854,6 @@ fn run_fsqlite(
 
             // Single transaction spanning all rows; retry on transient
             // conflicts by rolling back and reopening the transaction.
-            //
-            // bd-mnlk2 / bd-zavyn: each transaction attempt runs inside ONE
-            // runtime entry. The previous shape entered the harness runtime
-            // once per BEGIN/prepare/row/COMMIT, putting a ~333 ns bridge
-            // tax on every FrankenSQLite row while the rusqlite arm paid
-            // nothing, so published F/C ratios from this binary
-            // under-reported FrankenSQLite. The transient-retry backoff
-            // sleeps *outside* the entered runtime (Gate 0 requirement:
-            // never hold a sync sleep inside a current-thread runtime that
-            // owns engine progress).
             enum TxnRetry {
                 Begin,
                 Insert(i64),
@@ -5445,7 +5865,7 @@ fn run_fsqlite(
             let mut statements_executed = 0u64;
             let final_failed = loop {
                 let mut attempt_failed = 0usize;
-                let outcome = fsqlite_e2e::block_on(async {
+                let outcome = drive_fsqlite(driver, async {
                     if let Err(e) = conn.execute("BEGIN CONCURRENT").await {
                         if fsqlite_error_is_retryable(&e) {
                             return Ok(Some((TxnRetry::Begin, e.to_string())));
@@ -5477,10 +5897,6 @@ fn run_fsqlite(
                         })?;
                         match stmt.execute_with_params(&params).await {
                             Ok(affected) => {
-                                // Consume the affected-row result so this INSERT
-                                // is proven to have physically executed rather
-                                // than a future being constructed and dropped
-                                // unpolled (bd-h9pzn/bd-i8pt6).
                                 let _affected = affected;
                                 statements_executed =
                                     statements_executed.checked_add(1).ok_or_else(|| {
@@ -5528,14 +5944,6 @@ fn run_fsqlite(
                                 })?;
                             thread::sleep(wait);
                         } else {
-                            // Budget exhaustion is a MEASUREMENT-ENVELOPE
-                            // event, not an engine correctness failure
-                            // (bd-caa6u): mirror the C arm — count the whole
-                            // transaction's rows as failed (which flags the
-                            // result row via fsqlite_failed) and keep the
-                            // run alive instead of killing every thread's
-                            // data. The stderr line keeps the distinction
-                            // auditable.
                             let stage = match what {
                                 TxnRetry::Begin => "BEGIN".to_owned(),
                                 TxnRetry::Insert(id) => format!("INSERT {id}"),
@@ -5548,7 +5956,7 @@ fn run_fsqlite(
                                 retry_budget.timeout,
                                 retry_budget.attempts()
                             );
-                            let _ = fsqlite_e2e::block_on(conn.execute("ROLLBACK"));
+                            let _ = drive_fsqlite(driver, conn.execute("ROLLBACK"));
                             break rows_per_thread;
                         }
                     }
@@ -5597,22 +6005,25 @@ fn run_fsqlite(
     let workload_cpu_started = one_row_stage_profile::process_cpu_ns();
     let workload_started = publish_startup_decision(&startup_gate, true);
     let work = join_worker_handles("FrankenSQLite", handles, &init_settings)?;
+    let observed_os_threads_peak = arm_cost::peak_os_threads();
     let workload_cpu_ns = one_row_stage_profile::delta(
         workload_cpu_started,
         one_row_stage_profile::process_cpu_ns(),
     );
-    let topology_domain = init_conn.conflict_topology_domain();
-    let topo = topology_domain.metrics_snapshot();
-    eprintln!(
-        "conflict_topology threads={threads} separate_tables={separate_tables} \
-         policy_mode={} heat_updates={} consulted={} hot={} applied={} deflected={}",
-        topology_domain.policy_mode().as_str(),
-        topo.heat_updates,
-        topo.split_advice_consulted,
-        topo.split_advice_topology_hot,
-        topo.split_advice_applied,
-        topo.split_advice_deflection_applied,
-    );
+    if stage_profile {
+        let topology_domain = init_conn.as_conn().conflict_topology_domain();
+        let topo = topology_domain.metrics_snapshot();
+        eprintln!(
+            "conflict_topology threads={threads} separate_tables={separate_tables} \
+             policy_mode={} heat_updates={} consulted={} hot={} applied={} deflected={}",
+            topology_domain.policy_mode().as_str(),
+            topo.heat_updates,
+            topo.split_advice_consulted,
+            topo.split_advice_topology_hot,
+            topo.split_advice_applied,
+            topo.split_advice_deflection_applied,
+        );
+    }
     drop(init_conn);
     let workload_elapsed = work
         .workload_finished
@@ -5620,7 +6031,7 @@ fn run_fsqlite(
         .ok_or_else(|| "FrankenSQLite worker completion preceded workload start".to_owned())?;
     let expected = expected_database_state(threads, rows_per_thread, separate_tables)?;
     let (observed, integrity_check) =
-        query_fsqlite_committed_state(path.as_str(), threads, separate_tables)?;
+        query_fsqlite_committed_state(path.as_str(), threads, separate_tables, driver)?;
     let committed_state = build_committed_state_oracle(expected, observed, integrity_check);
     arm_cost::report(
         "fsqlite",
@@ -5648,6 +6059,14 @@ fn run_fsqlite(
         settings: init_settings,
         accounting,
         committed_state,
+        observed_os_threads_peak: Some(observed_os_threads_peak),
+        arm_identity: Some(ArmIdentityReceipt {
+            engine: "fsqlite".to_owned(),
+            engine_version: env!("CARGO_PKG_VERSION").to_owned(),
+            elf_sha256: self_elf_sha256().unwrap_or_default(),
+            wal_fec_enabled: init_wal_fec_symbols > 0,
+            wal_fec_repair_symbols: Some(init_wal_fec_symbols),
+        }),
     })
 }
 
@@ -5918,6 +6337,7 @@ fn run_rusqlite(
     let workload_cpu_started = one_row_stage_profile::process_cpu_ns();
     let workload_started = publish_startup_decision(&startup_gate, true);
     let work = join_worker_handles("C SQLite", handles, &init_settings)?;
+    let observed_os_threads_peak = arm_cost::peak_os_threads();
     let workload_cpu_ns = one_row_stage_profile::delta(
         workload_cpu_started,
         one_row_stage_profile::process_cpu_ns(),
@@ -5957,6 +6377,14 @@ fn run_rusqlite(
         settings: init_settings,
         accounting,
         committed_state,
+        observed_os_threads_peak: Some(observed_os_threads_peak),
+        arm_identity: Some(ArmIdentityReceipt {
+            engine: "csqlite".to_owned(),
+            engine_version: rusqlite::version().to_owned(),
+            elf_sha256: self_elf_sha256().unwrap_or_default(),
+            wal_fec_enabled: false,
+            wal_fec_repair_symbols: None,
+        }),
     })
 }
 
@@ -6039,7 +6467,7 @@ fn run(opts: Options) -> Result<(), String> {
         .map(|value| value.get());
 
     eprintln!(
-        "mt-mvcc-bench: rows_per_thread={} rows_per_transaction={} stock_begin={:?} stock_writer_lock={} stock_writers={} fsqlite_retry={}:{} threads={:?} paired_rounds={} bootstrap_reps={} synchronous={} wal_autocheckpoint={} available_parallelism={available_parallelism:?} apples_to_apples={} separate_tables={} transaction_granularity={}",
+        "mt-mvcc-bench: rows_per_thread={} rows_per_transaction={} stock_begin={:?} stock_writer_lock={} stock_writers={} stock_sqlite_version={} fsqlite_retry={}:{} fsqlite_driver={} stage_profile={} threads={:?} paired_rounds={} bootstrap_reps={} synchronous={} wal_autocheckpoint={} available_parallelism={available_parallelism:?} apples_to_apples={} separate_tables={} transaction_granularity={}",
         opts.rows_per_thread,
         arm_cost::rows_per_transaction(
             opts.transaction_granularity,
@@ -6049,8 +6477,11 @@ fn run(opts: Options) -> Result<(), String> {
         opts.stock_writers.begin.sql(),
         opts.stock_writers.lock.label(),
         opts.stock_writers.role(opts.transaction_granularity),
+        rusqlite::version(),
         opts.fsqlite_retry.role(opts.transaction_granularity),
         opts.fsqlite_retry.label(),
+        opts.fsqlite_driver.label(),
+        opts.stage_profile,
         opts.threads,
         opts.iters,
         CONTRACT_BOOTSTRAP_REPS,
@@ -6072,10 +6503,19 @@ fn run(opts: Options) -> Result<(), String> {
          finish, so neither engine creates its WAL inside the timed window (bd-w4pr1.27)"
     );
     eprintln!(
-        "mt-mvcc-bench: connection teardown: every FrankenSQLite connection (setup, workers, \
-         verifier) ends through Drop, never an awaited close(), so no close-time checkpoint runs; \
-         WAL state left after a run is not part of the measurement"
+        "mt-mvcc-bench: connection teardown: under --fsqlite-driver=poll (default, bd-w4pr1.7/\
+         bd-4w8tj), connections open through fsqlite::blocking::Connection::open and drop outside \
+         the timed window after workload_finished; under --fsqlite-driver=runtime, connections \
+         drop through fsqlite::Connection::Drop"
     );
+    if !opts.fsqlite_driver.is_default() || opts.stage_profile {
+        eprintln!(
+            "mt-mvcc-bench: DIAGNOSTIC FSQLITE HARNESS fsqlite_driver={} stage_profile={}: \
+             diagnostic-only override (default is --fsqlite-driver=poll with stage_profile=false)",
+            opts.fsqlite_driver.label(),
+            opts.stage_profile,
+        );
+    }
     if !opts.stock_writers.is_best_for(opts.transaction_granularity) {
         let best = StockWriterConfig::best_for(opts.transaction_granularity);
         eprintln!(
@@ -6126,7 +6566,7 @@ fn run(opts: Options) -> Result<(), String> {
             opts.stock_writers,
             opts.fsqlite_retry,
         )?;
-        let configuration = configuration_receipt(
+        let mut configuration = configuration_receipt(
             n,
             opts.rows_per_thread,
             available_parallelism,
@@ -6134,9 +6574,15 @@ fn run(opts: Options) -> Result<(), String> {
             wal_autocheckpoint_overridden,
             retry_policy,
         );
+        apply_fsqlite_harness_options(
+            &mut configuration,
+            opts.fsqlite_driver,
+            opts.stage_profile,
+            0,
+        );
         human_output!(
             opts.json_stdout,
-            "case={} threads={n} configuration_status={} comparison_eligible={} measured={} available_parallelism={:?} max_supported_writers={} offered_writes_per_sample={:?} wal_autocheckpoint_pages={:?} wal_autocheckpoint_overridden={:?} retry_policy={:?} reason={:?}",
+            "case={} threads={n} configuration_status={} comparison_eligible={} measured={} available_parallelism={:?} max_supported_writers={} offered_writes_per_sample={:?} wal_autocheckpoint_pages={:?} wal_autocheckpoint_overridden={:?} retry_policy={:?} fsqlite_harness={:?} reason={:?}",
             workload_shape(opts.separate_tables),
             configuration.status,
             configuration.comparison_eligible,
@@ -6147,10 +6593,11 @@ fn run(opts: Options) -> Result<(), String> {
             configuration.wal_autocheckpoint_pages,
             configuration.wal_autocheckpoint_overridden,
             configuration.retry_policy,
+            configuration.fsqlite_harness,
             configuration.reason,
         );
-        configuration_receipts.push(configuration.clone());
         if !configuration.measured {
+            configuration_receipts.push(configuration);
             continue;
         }
         let (null, claim, round_order_receipts) = collect_contract(
@@ -6198,23 +6645,21 @@ fn run(opts: Options) -> Result<(), String> {
                 )
             },
             || {
-                // Registry commit-lock decomposition (bd-i0tn6 evidence):
-                // reset before / snapshot after each F invocation so every
-                // paired round prints its own hold/wait line, tagged with
-                // the thread count. The bench writers run in-process, so
-                // the process-global counters are exactly this run's.
-                fsqlite_mvcc::reset_registry_commit_lock_metrics();
-                // bd-5fnex 1->2 cliff attribution: decompose the two
-                // commit-path locks the group-commit path serializes on
-                // (consolidator Mutex + flusher inner.lock) plus the
-                // rightmost-leaf page-lock, so a single --threads=1,2 run
-                // shows which lock's wait-time explodes from 1w to 2w.
-                fsqlite_wal::set_commit_phase_timing_enabled(true);
-                fsqlite_vdbe::engine::set_vdbe_metrics_enabled(true);
-                fsqlite_wal::GLOBAL_CONSOLIDATION_METRICS.reset();
-                fsqlite_vdbe::engine::reset_vdbe_metrics();
-                one_row_stage_profile::reset();
-                let process_cpu_before = one_row_stage_profile::process_cpu_ns();
+                // Opt-in stage profiler and global engine diagnostics
+                // (bd-w4pr1.7 / bd-4w8tj, harness H): off by default so the
+                // FrankenSQLite arm is not charged per-transaction clocks or
+                // non-default global instrumentation that users do not enable.
+                fsqlite_wal::set_commit_phase_timing_enabled(opts.stage_profile);
+                fsqlite_vdbe::engine::set_vdbe_metrics_enabled(opts.stage_profile);
+                let process_cpu_before = if opts.stage_profile {
+                    fsqlite_mvcc::reset_registry_commit_lock_metrics();
+                    fsqlite_wal::GLOBAL_CONSOLIDATION_METRICS.reset();
+                    fsqlite_vdbe::engine::reset_vdbe_metrics();
+                    one_row_stage_profile::reset();
+                    one_row_stage_profile::process_cpu_ns()
+                } else {
+                    None
+                };
                 let result = run_fsqlite(
                     n,
                     opts.rows_per_thread,
@@ -6225,151 +6670,146 @@ fn run(opts: Options) -> Result<(), String> {
                     opts.fsqlite_retry,
                     wal_autocheckpoint_pages,
                     opts.synchronous,
+                    opts.fsqlite_driver,
+                    opts.stage_profile,
                     &scratch_root,
                 );
-                let m = fsqlite_mvcc::registry_commit_lock_metrics();
-                if m.holds_total > 0 {
-                    eprintln!(
-                        "registry_lock threads={n} holds={} wait_ns_total={} wait_ns_max={} \
-                         hold_ns_total={} hold_ns_max={} mean_hold_us={:.1} mean_wait_us={:.1}",
-                        m.holds_total,
-                        m.wait_ns_total,
-                        m.wait_ns_max,
-                        m.hold_ns_total,
-                        m.hold_ns_max,
-                        m.hold_ns_total as f64 / m.holds_total as f64 / 1_000.0,
-                        m.wait_ns_total as f64 / m.holds_total as f64 / 1_000.0,
-                    );
-                }
-                // bd-i0tn6 GATE: validate/io/publish decomposition of the hold.
-                // `io_frac` is the share of the mean hold spent in the physical
-                // WAL/pager write under the lock — the fraction moving the write
-                // outside the guard (S3) can recover. Printed only when the
-                // steady-state concurrent-write path recorded a decomposition.
-                if m.decomposed_holds > 0 {
-                    let d = m.decomposed_holds as f64;
-                    let val_us = m.validate_ns_total as f64 / d / 1_000.0;
-                    let io_us = m.io_ns_total as f64 / d / 1_000.0;
-                    let pub_us = m.publish_ns_total as f64 / d / 1_000.0;
-                    let sum_us = val_us + io_us + pub_us;
-                    let io_frac = if sum_us > 0.0 { io_us / sum_us } else { 0.0 };
-                    eprintln!(
-                        "registry_lock_decomp threads={n} decomposed_holds={} \
-                         mean_validate_us={:.2} mean_io_us={:.2} mean_publish_us={:.2} \
-                         io_ns_max={} io_frac={:.3}",
-                        m.decomposed_holds, val_us, io_us, pub_us, m.io_ns_max, io_frac,
-                    );
-                }
-                // bd-i0tn6 S3: commits whose physical write ran without the
-                // guard (their decomposition's io term is then unlocked), the
-                // wait to re-acquire it for publication, and validations that
-                // waited for a peer's pending publication.
-                if m.publish_reacquires_total > 0 || m.publication_waits_total > 0 {
-                    eprintln!(
-                        "registry_lock_split threads={n} unlocked_write_commits={} \
-                         mean_publish_reacquire_wait_us={:.2} publication_waits={} \
-                         mean_publication_wait_us={:.2}",
-                        m.publish_reacquires_total,
-                        m.publish_reacquire_wait_ns_total as f64
-                            / m.publish_reacquires_total.max(1) as f64
-                            / 1_000.0,
-                        m.publication_waits_total,
-                        m.publication_wait_ns_total as f64
-                            / m.publication_waits_total.max(1) as f64
-                            / 1_000.0,
-                    );
-                }
-                let cons = fsqlite_wal::GLOBAL_CONSOLIDATION_METRICS.snapshot();
-                let vdbe = fsqlite_vdbe::engine::vdbe_metrics_snapshot();
-                eprintln!(
-                    "commit_lock_decomp threads={n} \
-                     arrival_wait_us={} consolidator_lock_wait_us={} inner_lock_wait_us={} \
-                     exclusive_lock_us={} wal_append_us={} wal_sync_us={} \
-                     waiter_epoch_wait_us={} flusher_commits={} waiter_commits={} \
-                     page_lock_waits={} page_lock_wait_us={}",
-                    cons.flusher_arrival_wait_us_total,
-                    cons.consolidator_lock_wait_us_total,
-                    cons.inner_lock_wait_us_total,
-                    cons.exclusive_lock_us_total,
-                    cons.wal_append_us_total,
-                    cons.wal_sync_us_total,
-                    cons.waiter_epoch_wait_us_total,
-                    cons.flusher_commits,
-                    cons.waiter_commits,
-                    vdbe.mvcc_write_path.page_lock_waits_total,
-                    vdbe.mvcc_write_path.page_lock_wait_time_ns_total / 1_000,
-                );
-                // bd-acuhw: how many transactions each group-commit epoch
-                // flushed. One epoch shares one append and, at FULL, one sync.
-                {
-                    let epochs: u64 = cons.flush_batch_size_histogram.iter().sum();
-                    let buckets = cons
-                        .flush_batch_size_histogram
-                        .iter()
-                        .enumerate()
-                        .map(|(bucket, count)| {
-                            let (low, high) = fsqlite_wal::flush_batch_size_bucket_bounds(bucket);
-                            if low == high {
-                                format!("{low}:{count}")
-                            } else if high == usize::MAX {
-                                format!("{low}+:{count}")
-                            } else {
-                                format!("{low}-{high}:{count}")
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    eprintln!(
-                        "group_commit_batches threads={n} epochs={epochs} \
-                         transactions_batched={} mean_batch={:.2} histogram={buckets}",
-                        cons.transactions_batched,
-                        if epochs > 0 {
-                            cons.transactions_batched as f64 / epochs as f64
-                        } else {
-                            0.0
-                        },
-                    );
-                }
-                // bd-i0tn6 scaling profile: every group-commit phase total and
-                // histogram, and where the one-row writers' wall time went.
-                if let Ok(json) = serde_json::to_string(&cons) {
-                    eprintln!("commit_phase_json threads={n} {json}");
-                }
-                {
-                    use one_row_stage_profile as profile;
-                    let process_cpu = profile::delta(process_cpu_before, profile::process_cpu_ns());
-                    let commits = profile::get(&profile::COMMITS);
-                    if commits > 0 {
-                        let per = |ns: u64| ns as f64 / commits as f64 / 1_000.0;
-                        let wall = profile::get(&profile::WRITER_WALL_NS);
-                        let on_cpu = profile::get(&profile::WRITER_ON_CPU_NS);
-                        let runqueue = profile::get(&profile::WRITER_RUNQUEUE_NS);
+                if opts.stage_profile {
+                    let m = fsqlite_mvcc::registry_commit_lock_metrics();
+                    if m.holds_total > 0 {
                         eprintln!(
-                            "fsqlite_stage threads={n} commits={commits} \
-                             writer_wall_us={:.1} begin_us={:.1} insert_us={:.1} \
-                             commit_us={:.1} rollback_us={:.1} retry_sleep_us={:.1} \
-                             writer_on_cpu_us={:.1} writer_runqueue_us={:.1} \
-                             writer_blocked_us={:.1} process_cpu_us={:.1} \
-                             begin_cpu_us={:.1} insert_cpu_us={:.1} commit_cpu_us={:.1}",
-                            per(wall),
-                            per(profile::get(&profile::BEGIN_NS)),
-                            per(profile::get(&profile::INSERT_NS)),
-                            per(profile::get(&profile::COMMIT_NS)),
-                            per(profile::get(&profile::ROLLBACK_NS)),
-                            per(profile::get(&profile::RETRY_SLEEP_NS)),
-                            per(on_cpu),
-                            per(runqueue),
-                            per(wall.saturating_sub(on_cpu).saturating_sub(runqueue)),
-                            per(process_cpu),
-                            per(profile::get(&profile::BEGIN_ON_CPU_NS)),
-                            per(profile::get(&profile::INSERT_ON_CPU_NS)),
-                            per(profile::get(&profile::COMMIT_ON_CPU_NS)),
+                            "registry_lock threads={n} holds={} wait_ns_total={} wait_ns_max={} \
+                             hold_ns_total={} hold_ns_max={} mean_hold_us={:.1} mean_wait_us={:.1}",
+                            m.holds_total,
+                            m.wait_ns_total,
+                            m.wait_ns_max,
+                            m.hold_ns_total,
+                            m.hold_ns_max,
+                            m.hold_ns_total as f64 / m.holds_total as f64 / 1_000.0,
+                            m.wait_ns_total as f64 / m.holds_total as f64 / 1_000.0,
                         );
+                    }
+                    if m.decomposed_holds > 0 {
+                        let d = m.decomposed_holds as f64;
+                        let val_us = m.validate_ns_total as f64 / d / 1_000.0;
+                        let io_us = m.io_ns_total as f64 / d / 1_000.0;
+                        let pub_us = m.publish_ns_total as f64 / d / 1_000.0;
+                        let sum_us = val_us + io_us + pub_us;
+                        let io_frac = if sum_us > 0.0 { io_us / sum_us } else { 0.0 };
+                        eprintln!(
+                            "registry_lock_decomp threads={n} decomposed_holds={} \
+                             mean_validate_us={:.2} mean_io_us={:.2} mean_publish_us={:.2} \
+                             io_ns_max={} io_frac={:.3}",
+                            m.decomposed_holds, val_us, io_us, pub_us, m.io_ns_max, io_frac,
+                        );
+                    }
+                    if m.publish_reacquires_total > 0 || m.publication_waits_total > 0 {
+                        eprintln!(
+                            "registry_lock_split threads={n} unlocked_write_commits={} \
+                             mean_publish_reacquire_wait_us={:.2} publication_waits={} \
+                             mean_publication_wait_us={:.2}",
+                            m.publish_reacquires_total,
+                            m.publish_reacquire_wait_ns_total as f64
+                                / m.publish_reacquires_total.max(1) as f64
+                                / 1_000.0,
+                            m.publication_waits_total,
+                            m.publication_wait_ns_total as f64
+                                / m.publication_waits_total.max(1) as f64
+                                / 1_000.0,
+                        );
+                    }
+                    let cons = fsqlite_wal::GLOBAL_CONSOLIDATION_METRICS.snapshot();
+                    let vdbe = fsqlite_vdbe::engine::vdbe_metrics_snapshot();
+                    eprintln!(
+                        "commit_lock_decomp threads={n} \
+                         arrival_wait_us={} consolidator_lock_wait_us={} inner_lock_wait_us={} \
+                         exclusive_lock_us={} wal_append_us={} wal_sync_us={} \
+                         waiter_epoch_wait_us={} flusher_commits={} waiter_commits={} \
+                         page_lock_waits={} page_lock_wait_us={}",
+                        cons.flusher_arrival_wait_us_total,
+                        cons.consolidator_lock_wait_us_total,
+                        cons.inner_lock_wait_us_total,
+                        cons.exclusive_lock_us_total,
+                        cons.wal_append_us_total,
+                        cons.wal_sync_us_total,
+                        cons.waiter_epoch_wait_us_total,
+                        cons.flusher_commits,
+                        cons.waiter_commits,
+                        vdbe.mvcc_write_path.page_lock_waits_total,
+                        vdbe.mvcc_write_path.page_lock_wait_time_ns_total / 1_000,
+                    );
+                    {
+                        let epochs: u64 = cons.flush_batch_size_histogram.iter().sum();
+                        let buckets = cons
+                            .flush_batch_size_histogram
+                            .iter()
+                            .enumerate()
+                            .map(|(bucket, count)| {
+                                let (low, high) =
+                                    fsqlite_wal::flush_batch_size_bucket_bounds(bucket);
+                                if low == high {
+                                    format!("{low}:{count}")
+                                } else if high == usize::MAX {
+                                    format!("{low}+:{count}")
+                                } else {
+                                    format!("{low}-{high}:{count}")
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        eprintln!(
+                            "group_commit_batches threads={n} epochs={epochs} \
+                             transactions_batched={} mean_batch={:.2} histogram={buckets}",
+                            cons.transactions_batched,
+                            if epochs > 0 {
+                                cons.transactions_batched as f64 / epochs as f64
+                            } else {
+                                0.0
+                            },
+                        );
+                    }
+                    if let Ok(json) = serde_json::to_string(&cons) {
+                        eprintln!("commit_phase_json threads={n} {json}");
+                    }
+                    {
+                        use one_row_stage_profile as profile;
+                        let process_cpu =
+                            profile::delta(process_cpu_before, profile::process_cpu_ns());
+                        let commits = profile::get(&profile::COMMITS);
+                        if commits > 0 {
+                            let per = |ns: u64| ns as f64 / commits as f64 / 1_000.0;
+                            let wall = profile::get(&profile::WRITER_WALL_NS);
+                            let on_cpu = profile::get(&profile::WRITER_ON_CPU_NS);
+                            let runqueue = profile::get(&profile::WRITER_RUNQUEUE_NS);
+                            eprintln!(
+                                "fsqlite_stage threads={n} commits={commits} \
+                                 writer_wall_us={:.1} begin_us={:.1} insert_us={:.1} \
+                                 commit_us={:.1} rollback_us={:.1} retry_sleep_us={:.1} \
+                                 writer_on_cpu_us={:.1} writer_runqueue_us={:.1} \
+                                 writer_blocked_us={:.1} process_cpu_us={:.1} \
+                                 begin_cpu_us={:.1} insert_cpu_us={:.1} commit_cpu_us={:.1}",
+                                per(wall),
+                                per(profile::get(&profile::BEGIN_NS)),
+                                per(profile::get(&profile::INSERT_NS)),
+                                per(profile::get(&profile::COMMIT_NS)),
+                                per(profile::get(&profile::ROLLBACK_NS)),
+                                per(profile::get(&profile::RETRY_SLEEP_NS)),
+                                per(on_cpu),
+                                per(runqueue),
+                                per(wall.saturating_sub(on_cpu).saturating_sub(runqueue)),
+                                per(process_cpu),
+                                per(profile::get(&profile::BEGIN_ON_CPU_NS)),
+                                per(profile::get(&profile::INSERT_ON_CPU_NS)),
+                                per(profile::get(&profile::COMMIT_ON_CPU_NS)),
+                            );
+                        }
                     }
                 }
                 result
             },
         )?;
+        apply_observed_run_receipts(&mut configuration, &claim);
+        configuration_receipts.push(configuration.clone());
         let report_round_order_receipts =
             if opts.transaction_granularity == TransactionGranularity::OneRow {
                 round_order_receipts.as_slice()
@@ -6647,15 +7087,17 @@ mod tests {
         );
 
         let fsqlite = dir.path().join("fsqlite.db");
-        let (fsqlite_conn, fsqlite_settings) = prepare_fsqlite_schema(
+        let (fsqlite_conn, fsqlite_settings, fsqlite_wal_fec) = prepare_fsqlite_schema(
             fsqlite.to_str().expect("utf-8 path"),
             2,
             true,
             DEFAULT_WAL_AUTOCHECKPOINT_PAGES,
             SynchronousMode::Normal,
+            FsqliteDriver::Poll,
         )
         .expect("fsqlite setup");
         assert_eq!(fsqlite_settings.journal_mode, "wal");
+        assert_eq!(fsqlite_wal_fec, 0);
         assert!(
             wal_of(&fsqlite).exists(),
             "fsqlite setup connection must leave its -wal in place while it is open"
@@ -7548,6 +7990,14 @@ mod tests {
                 valid: failed_rows == 0,
                 diagnostics: Vec::new(),
             },
+            observed_os_threads_peak: Some(2),
+            arm_identity: Some(ArmIdentityReceipt {
+                engine: "test_engine".to_owned(),
+                engine_version: "0.0.0".to_owned(),
+                elf_sha256: self_elf_sha256().unwrap_or_else(|| "a".repeat(64)),
+                wal_fec_enabled: false,
+                wal_fec_repair_symbols: None,
+            }),
         }
     }
 
@@ -7557,14 +8007,17 @@ mod tests {
     }
 
     fn supported_configuration(writers: usize) -> ConfigurationReceipt {
-        configuration_receipt(
+        let mut receipt = configuration_receipt(
             writers,
             DEFAULT_ROWS_PER_THREAD,
             Some(writers),
             DEFAULT_WAL_AUTOCHECKPOINT_PAGES,
             false,
             default_retry_policy(writers, DEFAULT_ROWS_PER_THREAD),
-        )
+        );
+        receipt.observed_fsqlite_os_threads_peak = Some(writers + 1);
+        receipt.observed_csqlite_os_threads_peak = Some(writers + 1);
+        receipt
     }
 
     fn engine_sample_result(
@@ -7579,6 +8032,18 @@ mod tests {
             wal_autocheckpoint_pages,
             SynchronousMode::Normal,
         );
+        let is_fsqlite = concurrent_mode == "fsqlite_mvcc_on";
+        sample.arm_identity = Some(ArmIdentityReceipt {
+            engine: if is_fsqlite { "fsqlite" } else { "csqlite" }.to_owned(),
+            engine_version: if is_fsqlite {
+                env!("CARGO_PKG_VERSION").to_owned()
+            } else {
+                rusqlite::version().to_owned()
+            },
+            elf_sha256: self_elf_sha256().unwrap_or_else(|| "a".repeat(64)),
+            wal_fec_enabled: false,
+            wal_fec_repair_symbols: is_fsqlite.then_some(0),
+        });
         sample
     }
 
@@ -7607,24 +8072,26 @@ mod tests {
         let offered_writes = threads
             .checked_mul(DEFAULT_ROWS_PER_THREAD)
             .expect("test offered work must fit");
-        let sqlite = engine_sample_result(
+        let mut sqlite = engine_sample_result(
             sqlite_elapsed_ms,
             offered_writes,
             "sqlite_wal_single_writer",
             wal_autocheckpoint_pages,
         );
-        let fsqlite = engine_sample_result(
+        sqlite.observed_os_threads_peak = Some(threads + 1);
+        let mut fsqlite = engine_sample_result(
             fsqlite_elapsed_ms,
             offered_writes,
             "fsqlite_mvcc_on",
             wal_autocheckpoint_pages,
         );
+        fsqlite.observed_os_threads_peak = Some(threads + 1);
         let null = paired_run_stats(
             vec![sqlite.clone(); iterations],
             vec![sqlite.clone(); iterations],
         );
         let claim = paired_run_stats(vec![sqlite; iterations], vec![fsqlite; iterations]);
-        let configuration = configuration_receipt(
+        let mut configuration = configuration_receipt(
             threads,
             DEFAULT_ROWS_PER_THREAD,
             Some(threads),
@@ -7632,6 +8099,7 @@ mod tests {
             false,
             default_retry_policy(threads, DEFAULT_ROWS_PER_THREAD),
         );
+        apply_observed_run_receipts(&mut configuration, &claim);
         build_thread_report(threads, &null, &claim, &configuration, &[])
     }
 
@@ -9159,6 +9627,8 @@ mod tests {
             FsqliteRetryPolicy::Immediate,
             DEFAULT_WAL_AUTOCHECKPOINT_PAGES,
             SynchronousMode::Normal,
+            FsqliteDriver::Poll,
+            false,
             &std::env::temp_dir(),
         )
         .expect("FrankenSQLite one-row workload must complete");
@@ -9217,6 +9687,8 @@ mod tests {
             FsqliteRetryPolicy::Exp50us,
             DEFAULT_WAL_AUTOCHECKPOINT_PAGES,
             SynchronousMode::Full,
+            FsqliteDriver::Poll,
+            false,
             &std::env::temp_dir(),
         )
         .expect("FrankenSQLite short-transaction workload must complete");
@@ -9447,6 +9919,8 @@ mod tests {
                 FsqliteRetryPolicy::best_for(granularity),
                 DEFAULT_WAL_AUTOCHECKPOINT_PAGES,
                 SynchronousMode::Normal,
+                FsqliteDriver::Poll,
+                false,
                 root.path(),
             )
             .expect("FrankenSQLite workload must complete");
@@ -9507,6 +9981,8 @@ mod tests {
             FsqliteRetryPolicy::Legacy,
             DEFAULT_WAL_AUTOCHECKPOINT_PAGES,
             SynchronousMode::Normal,
+            FsqliteDriver::Poll,
+            false,
             &missing,
         )
         .expect_err("FrankenSQLite must not run outside its scratch root");
@@ -9547,5 +10023,318 @@ mod tests {
         assert!(!fsqlite_error_is_retryable(
             &fsqlite::FrankenError::DatabaseFull
         ));
+    }
+
+    #[test]
+    fn bd_4w8tj_cli_parses_fsqlite_driver_and_stage_profile_flags() {
+        let defaults = parse_args_from(Vec::<String>::new()).expect("default args");
+        assert_eq!(defaults.fsqlite_driver, FsqliteDriver::Poll);
+        assert!(!defaults.stage_profile);
+
+        let overrides = parse_args_from(["--fsqlite-driver=runtime", "--stage-profile"])
+            .expect("override args");
+        assert_eq!(overrides.fsqlite_driver, FsqliteDriver::Runtime);
+        assert!(overrides.stage_profile);
+
+        let poll_explicit =
+            parse_args_from(["--fsqlite-driver", "poll"]).expect("explicit poll arg");
+        assert_eq!(poll_explicit.fsqlite_driver, FsqliteDriver::Poll);
+
+        let err = parse_args_from(["--fsqlite-driver=bogus"]).expect_err("invalid driver");
+        assert!(
+            matches!(err, ParseArgsError::Message(ref msg) if msg.contains("invalid --fsqlite-driver")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn bd_4w8tj_stage_profiler_off_records_nothing_and_on_records_commits() {
+        let root = tempfile::tempdir().expect("tempdir");
+        one_row_stage_profile::reset();
+        let res_off = run_fsqlite(
+            1,
+            5,
+            true,
+            TransactionGranularity::OneRow,
+            ShortTransactionShape::default(),
+            fsqlite_retry_timeout(1, 5),
+            FsqliteRetryPolicy::Legacy,
+            DEFAULT_WAL_AUTOCHECKPOINT_PAGES,
+            SynchronousMode::Normal,
+            FsqliteDriver::Poll,
+            false,
+            root.path(),
+        )
+        .expect("poll run with stage_profile=false");
+        assert!(res_off.correctness_valid());
+        assert_eq!(
+            one_row_stage_profile::get(&one_row_stage_profile::COMMITS),
+            0,
+            "disabled stage profiler must not touch per-commit counters"
+        );
+        assert_eq!(
+            one_row_stage_profile::get(&one_row_stage_profile::BEGIN_NS),
+            0,
+            "disabled stage profiler must not measure stage timings"
+        );
+
+        one_row_stage_profile::reset();
+        let res_on = run_fsqlite(
+            1,
+            5,
+            true,
+            TransactionGranularity::OneRow,
+            ShortTransactionShape::default(),
+            fsqlite_retry_timeout(1, 5),
+            FsqliteRetryPolicy::Legacy,
+            DEFAULT_WAL_AUTOCHECKPOINT_PAGES,
+            SynchronousMode::Normal,
+            FsqliteDriver::Poll,
+            true,
+            root.path(),
+        )
+        .expect("poll run with stage_profile=true");
+        assert!(res_on.correctness_valid());
+        assert_eq!(
+            one_row_stage_profile::get(&one_row_stage_profile::COMMITS),
+            5,
+            "enabled stage profiler must count all committed transactions"
+        );
+        assert!(
+            one_row_stage_profile::get(&one_row_stage_profile::WRITER_WALL_NS) > 0,
+            "enabled stage profiler must record writer wall time"
+        );
+    }
+
+    #[test]
+    fn bd_4w8tj_poll_driver_integrity_and_receipt_schema_with_fl_vs_fl_guard() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let threads = 2;
+        let rows_per_thread = 10;
+        let retry_timeout = fsqlite_retry_timeout(threads, rows_per_thread);
+        let c_a = run_rusqlite(
+            threads,
+            rows_per_thread,
+            true,
+            TransactionGranularity::OneRow,
+            ShortTransactionShape::default(),
+            StockWriterConfig::best_for(TransactionGranularity::OneRow),
+            retry_timeout,
+            DEFAULT_WAL_AUTOCHECKPOINT_PAGES,
+            SynchronousMode::Normal,
+            root.path(),
+        )
+        .expect("stock null A");
+        let c_b = run_rusqlite(
+            threads,
+            rows_per_thread,
+            true,
+            TransactionGranularity::OneRow,
+            ShortTransactionShape::default(),
+            StockWriterConfig::best_for(TransactionGranularity::OneRow),
+            retry_timeout,
+            DEFAULT_WAL_AUTOCHECKPOINT_PAGES,
+            SynchronousMode::Normal,
+            root.path(),
+        )
+        .expect("stock null B");
+        let c_base = run_rusqlite(
+            threads,
+            rows_per_thread,
+            true,
+            TransactionGranularity::OneRow,
+            ShortTransactionShape::default(),
+            StockWriterConfig::best_for(TransactionGranularity::OneRow),
+            retry_timeout,
+            DEFAULT_WAL_AUTOCHECKPOINT_PAGES,
+            SynchronousMode::Normal,
+            root.path(),
+        )
+        .expect("stock baseline");
+        let f_cand = run_fsqlite(
+            threads,
+            rows_per_thread,
+            true,
+            TransactionGranularity::OneRow,
+            ShortTransactionShape::default(),
+            retry_timeout,
+            FsqliteRetryPolicy::best_for(TransactionGranularity::OneRow),
+            DEFAULT_WAL_AUTOCHECKPOINT_PAGES,
+            SynchronousMode::Normal,
+            FsqliteDriver::Poll,
+            false,
+            root.path(),
+        )
+        .expect("fsqlite poll candidate");
+
+        // 1. Integrity check: every row committed and payload-SHA256 verified on both arms.
+        for (label, res) in [("csqlite", &c_base), ("fsqlite", &f_cand)] {
+            assert!(
+                res.correctness_valid(),
+                "{label} integrity failed: {res:#?}"
+            );
+            assert_eq!(res.committed_state.observed_rows, threads * rows_per_thread);
+            assert_eq!(res.committed_state.integrity_check, ["ok"]);
+            assert!(
+                res.observed_os_threads_peak
+                    .is_some_and(|peak| peak >= threads),
+                "{label} must report observed_os_threads_peak >= {threads}"
+            );
+        }
+
+        let f_id = f_cand
+            .arm_identity
+            .as_ref()
+            .expect("fsqlite sample must carry arm_identity");
+        assert_eq!(f_id.engine, "fsqlite");
+        assert!(
+            !f_id.wal_fec_enabled,
+            "bd-71vt5 default WAL-FEC must be off"
+        );
+        assert_eq!(f_id.wal_fec_repair_symbols, Some(0));
+        assert!(is_valid_lower_sha256(&f_id.elf_sha256));
+
+        let c_id = c_base
+            .arm_identity
+            .as_ref()
+            .expect("csqlite sample must carry arm_identity");
+        assert_eq!(c_id.engine, "csqlite");
+        assert_eq!(c_id.engine_version, rusqlite::version());
+        assert!(!c_id.wal_fec_enabled);
+        assert!(is_valid_lower_sha256(&c_id.elf_sha256));
+
+        // 2. Full receipt validation passes on a valid paired ThreadTruthReport.
+        let retry_policy = retry_policy_receipt_for_granularity(
+            retry_timeout,
+            false,
+            TransactionGranularity::OneRow,
+            StockWriterConfig::best_for(TransactionGranularity::OneRow),
+            FsqliteRetryPolicy::best_for(TransactionGranularity::OneRow),
+        )
+        .expect("retry policy");
+        let mut config = configuration_receipt(
+            threads,
+            rows_per_thread,
+            Some(8),
+            DEFAULT_WAL_AUTOCHECKPOINT_PAGES,
+            false,
+            retry_policy,
+        );
+        let null = paired_run_stats(vec![c_a], vec![c_b]);
+        let claim = paired_run_stats(vec![c_base], vec![f_cand]);
+        apply_observed_run_receipts(&mut config, &claim);
+        let report =
+            build_thread_report(threads, &null, &claim, &config, &[round_order_receipt(0)]);
+        let truth = report.truth.as_ref().expect("truth report");
+        validate_truth_receipts_and_arm_identities(truth)
+            .expect("valid paired report must pass receipt & arm-identity checks");
+        assert!(
+            valid_truth_settings(&report, rows_per_thread, TransactionGranularity::OneRow)
+                .is_some(),
+            "valid post-H report must pass valid_truth_settings"
+        );
+
+        // 3. Receipt-schema checks fail closed when wal_fec or thread-count fields are missing.
+        let mut missing_harness = truth.clone();
+        missing_harness.configuration.fsqlite_harness = None;
+        assert!(
+            validate_truth_receipts_and_arm_identities(&missing_harness).is_err(),
+            "pre-H report missing fsqlite_harness (and wal_fec) must be rejected"
+        );
+
+        let mut bad_wal_fec = truth.clone();
+        bad_wal_fec
+            .configuration
+            .fsqlite_harness
+            .as_mut()
+            .expect("harness")
+            .wal_fec
+            .enabled = true;
+        assert!(
+            validate_truth_receipts_and_arm_identities(&bad_wal_fec).is_err(),
+            "inconsistent wal_fec enabled/repair_symbols must be rejected"
+        );
+
+        let mut missing_threads = truth.clone();
+        missing_threads
+            .configuration
+            .observed_fsqlite_os_threads_peak = None;
+        assert!(
+            validate_truth_receipts_and_arm_identities(&missing_threads).is_err(),
+            "missing observed_fsqlite_os_threads_peak must be rejected"
+        );
+
+        // 4. 'fl vs fl' ELF/engine identity collision guard MUST fail closed if both arms
+        //    point at the same engine.
+        let mut fl_vs_fl = truth.clone();
+        fl_vs_fl.sqlite_samples = fl_vs_fl.fsqlite_samples.clone();
+        let err = validate_truth_receipts_and_arm_identities(&fl_vs_fl)
+            .expect_err("pointing both arms at fsqlite (fl vs fl) must fail closed");
+        assert!(
+            err.contains("engine") || err.contains("collision"),
+            "unexpected error: {err}"
+        );
+        let direct_err = validate_distinct_arm_elf_identities(
+            fl_vs_fl.sqlite_samples[0].arm_identity.as_ref().unwrap(),
+            fl_vs_fl.fsqlite_samples[0].arm_identity.as_ref().unwrap(),
+        )
+        .expect_err("identical (engine, elf_sha256) pair must fail ELF identity check");
+        assert!(
+            direct_err.contains("fl vs fl"),
+            "direct ELF collision check must name fl vs fl: {direct_err}"
+        );
+        let mut fl_vs_fl_report = report;
+        fl_vs_fl_report.truth = Some(fl_vs_fl);
+        assert!(
+            valid_truth_settings(
+                &fl_vs_fl_report,
+                rows_per_thread,
+                TransactionGranularity::OneRow
+            )
+            .is_none(),
+            "fl vs fl report must be rejected by valid_truth_settings"
+        );
+    }
+
+    #[test]
+    fn bd_4w8tj_diagnostic_runtime_driver_and_pre_h_history_are_non_comparable() {
+        let row = valid_history_row(2, 100, 120, DEFAULT_WAL_AUTOCHECKPOINT_PAGES);
+        let mut pre_h_row = row.clone();
+        pre_h_row
+            .truth
+            .as_mut()
+            .expect("truth")
+            .configuration
+            .fsqlite_harness = None;
+        let pre_h_history = history_with_rows(DEFAULT_ROWS_PER_THREAD, vec![pre_h_row]);
+        let current_configs = configuration_receipts_from_rows(std::slice::from_ref(&row));
+        let gate = build_pass_over_pass_gate(PassOverPassGateInput {
+            history_json: Path::new(DEFAULT_HISTORY_JSON),
+            previous: Some(&pre_h_history),
+            historical_baseline_authentication:
+                HistoricalBaselineAuthentication::VerifiedTestFixture,
+            current_rows: std::slice::from_ref(&row),
+            current_configuration_receipts: &current_configs,
+            current_workload_shape: "shared_table",
+            current_rows_per_thread: DEFAULT_ROWS_PER_THREAD,
+            current_iterations: 1,
+            current_transaction_granularity: TransactionGranularity::Bulk,
+            current_wal_autocheckpoint_overridden: false,
+            current_retry_timeout_overridden: false,
+        });
+        assert_eq!(
+            gate.status, "no_prior_report",
+            "pre-H history without fsqlite_harness must never compare against post-H reports"
+        );
+
+        let mut runtime_cfg = supported_configuration(2);
+        apply_fsqlite_harness_options(&mut runtime_cfg, FsqliteDriver::Runtime, false, 0);
+        assert_eq!(runtime_cfg.status, "diagnostic_override");
+        assert!(!runtime_cfg.comparison_eligible);
+
+        let mut profile_cfg = supported_configuration(2);
+        apply_fsqlite_harness_options(&mut profile_cfg, FsqliteDriver::Poll, true, 0);
+        assert_eq!(profile_cfg.status, "diagnostic_override");
+        assert!(!profile_cfg.comparison_eligible);
     }
 }
