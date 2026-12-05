@@ -33,13 +33,24 @@
 //! live bundled SQLite (`rusqlite`) and published-page slot-exhaustion fallback
 //! counts (bd-qlc7z).
 //!
-//! usage: `prepared-dml-probe DB_PATH N [autocommit|txn|select-rowid|select-index|gap|append|interleaved|open-fsqlite|open-csqlite|writers-fsqlite|writers-csqlite]`
+//! The `wal-prep` mode runs `N` iterations of `WalFile::prepare_frame_bytes_with_transforms_into`
+//! at a chosen batch size (`1, 2, 8, 64, ...`) and prints an exact checksum digest
+//! across all transforms and serialized bytes for Callgrind / `perf stat` attribution
+//! (bd-ocljy).
+//!
+//! usage: `prepared-dml-probe DB_PATH N [autocommit|txn|select-rowid|select-index|gap|append|interleaved|open-fsqlite|open-csqlite|writers-fsqlite|writers-csqlite|wal-prep]`
 //! (default autocommit)
 
+use std::path::Path;
 use std::sync::{Arc, Barrier};
 use std::thread;
 
 use fsqlite::blocking::Connection;
+use fsqlite_types::cx::Cx;
+use fsqlite_types::flags::VfsOpenFlags;
+use fsqlite_vfs::{MemoryVfs, Vfs};
+use fsqlite_wal::wal::WalAppendFrameRef;
+use fsqlite_wal::{SqliteWalChecksum, WalFile, WalSalts};
 use serde_json::json;
 
 /// Rows of the lookup modes' table, as in `blocking_vs_rusqlite_bench`.
@@ -472,13 +483,106 @@ fn run_writers_csqlite(
     Ok(())
 }
 
+fn run_wal_prep(
+    iters: usize,
+    batch_size: usize,
+    page_size: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cx = Cx::new();
+    let vfs = MemoryVfs::new();
+    let (file, _) = vfs.open(
+        &cx,
+        Some(Path::new("/bd-ocljy-probe.db-wal")),
+        VfsOpenFlags::READWRITE | VfsOpenFlags::CREATE | VfsOpenFlags::WAL,
+    )?;
+    let salts = WalSalts {
+        salt1: 0x73A6_C921,
+        salt2: 0x28D5_B407,
+    };
+    let page_size_u32 = u32::try_from(page_size)?;
+    let wal = fsqlite::blocking::block_on(WalFile::create(&cx, file, page_size_u32, 0, salts))?;
+
+    let mut pages = Vec::with_capacity(batch_size);
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    for f_idx in 0..batch_size {
+        let mut page = vec![0_u8; page_size];
+        for chunk in page.as_chunks_mut::<8>().0 {
+            state = state
+                .wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                .wrapping_add(u64::try_from(f_idx + 1).unwrap_or(1));
+            state ^= state >> 27;
+            *chunk = state.to_le_bytes();
+        }
+        pages.push(page);
+    }
+
+    let mut frame_buf = Vec::new();
+    let mut transforms = Vec::new();
+    let mut running = SqliteWalChecksum {
+        s1: 0x1357_9BDF,
+        s2: 0x2468_ACE0,
+    };
+    let mut digest_a: u64 = 0;
+
+    for iter in 0..iters {
+        let base_pg = u32::try_from((iter % 1024) + 1).unwrap_or(1);
+        let frames_iter = pages.iter().enumerate().map(|(idx, page)| {
+            let page_number = base_pg.saturating_add(u32::try_from(idx).unwrap_or(0));
+            let db_size_if_commit = if idx + 1 == batch_size {
+                page_number
+            } else {
+                0
+            };
+            WalAppendFrameRef {
+                page_number,
+                page_data: page.as_slice(),
+                db_size_if_commit,
+            }
+        });
+        let _last_commit = wal.prepare_frame_bytes_with_transforms_into(
+            batch_size,
+            frames_iter,
+            &mut frame_buf,
+            &mut transforms,
+        )?;
+        for t in &transforms {
+            running = t.apply(running);
+            digest_a = digest_a.rotate_left(7)
+                ^ ((u64::from(t.a11) << 32) | u64::from(t.a22))
+                ^ ((u64::from(t.c1) << 32) | u64::from(t.c2));
+        }
+    }
+
+    println!(
+        "BD_OCLJY_RESULT {}",
+        json!({
+            "mode": "wal-prep",
+            "iters": iters,
+            "batch_size": batch_size,
+            "page_size": page_size,
+            "total_frames": iters * batch_size,
+            "final_s1": running.s1,
+            "final_s2": running.s2,
+            "digest_a": digest_a,
+            "frame_buf_len": frame_buf.len(),
+            "sqlite_version": rusqlite::version(),
+        })
+    );
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let path = args
         .next()
-        .ok_or("usage: prepared-dml-probe DB_PATH N [autocommit|txn|select-rowid|select-index|gap|append|interleaved|open-fsqlite|open-csqlite|writers-fsqlite|writers-csqlite]")?;
+        .ok_or("usage: prepared-dml-probe DB_PATH N [autocommit|txn|select-rowid|select-index|gap|append|interleaved|open-fsqlite|open-csqlite|writers-fsqlite|writers-csqlite|wal-prep]")?;
     let count: i64 = args.next().ok_or("missing N")?.parse()?;
     let mode = args.next();
+    if mode.as_deref() == Some("wal-prep") {
+        let batch_size: usize = args.next().and_then(|s| s.parse().ok()).unwrap_or(8);
+        let page_size: usize = args.next().and_then(|s| s.parse().ok()).unwrap_or(4096);
+        return run_wal_prep(usize::try_from(count)?, batch_size, page_size);
+    }
     let _temp_dir;
     let resolved_path = if path == "@temp" {
         let dir = tempfile::tempdir()?;

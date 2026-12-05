@@ -375,11 +375,12 @@ fn push_wal_frame_bytes(
     salts: WalSalts,
     page_data: &[u8],
 ) {
-    frame_scratch.extend_from_slice(&page_number.to_be_bytes());
-    frame_scratch.extend_from_slice(&db_size_if_commit.to_be_bytes());
-    frame_scratch.extend_from_slice(&salts.salt1.to_be_bytes());
-    frame_scratch.extend_from_slice(&salts.salt2.to_be_bytes());
-    frame_scratch.extend_from_slice(&[0_u8; 8]);
+    let mut header = [0_u8; WAL_FRAME_HEADER_SIZE];
+    header[..4].copy_from_slice(&page_number.to_be_bytes());
+    header[4..8].copy_from_slice(&db_size_if_commit.to_be_bytes());
+    header[8..12].copy_from_slice(&salts.salt1.to_be_bytes());
+    header[12..16].copy_from_slice(&salts.salt2.to_be_bytes());
+    frame_scratch.extend_from_slice(&header);
     frame_scratch.extend_from_slice(page_data);
 }
 
@@ -1993,6 +1994,8 @@ impl<F: VfsFile> WalFile<F> {
         if checksum_transforms.capacity() < frame_count {
             checksum_transforms.reserve(frame_count - checksum_transforms.capacity());
         }
+        let frame_coefficients =
+            WalChecksumTransform::frame_linear_coefficients_for_page_size(self.page_size);
 
         let mut observed_frame_count = 0usize;
         let mut last_commit_offset = None;
@@ -2015,9 +2018,6 @@ impl<F: VfsFile> WalFile<F> {
                 });
             }
 
-            let buf_offset = idx
-                .checked_mul(frame_size)
-                .ok_or(FrankenError::DatabaseFull)?;
             push_wal_frame_bytes(
                 frame_buf,
                 frame.page_number,
@@ -2025,12 +2025,13 @@ impl<F: VfsFile> WalFile<F> {
                 self.header.salts,
                 frame.page_data,
             );
-            let frame_slice = &frame_buf[buf_offset..buf_offset + frame_size];
-            checksum_transforms.push(WalChecksumTransform::for_wal_frame(
-                frame_slice,
-                self.page_size,
+            checksum_transforms.push(WalChecksumTransform::for_wal_frame_parts_with_coefficients(
+                frame.page_number,
+                frame.db_size_if_commit,
+                frame.page_data,
                 self.big_endian_checksum,
-            )?);
+                frame_coefficients,
+            ));
             if frame.db_size_if_commit != 0 {
                 last_commit_offset = Some(idx);
             }

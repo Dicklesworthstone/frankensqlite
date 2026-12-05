@@ -94,6 +94,83 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-05 - KEPT (LANDED; bd-ocljy salvage v2: WAL frame prepare `prepare_frame_bytes_with_transforms_into` Callgrind & hardware `perf stat` exact `Ir/frame` `-24.72%` at `b=1` [3,410.0 -> 2,567.0], `-25.30%` at `b=2` [3,373.5 -> 2,520.0], `-25.74%` at `b=8` [3,346.1 -> 2,484.8], `-25.86%` at `b=64` [3,340.1 -> 2,476.5], `2.42x–2.88x` faster per-frame wall time, bit-identical digests; all 6 concurrent-writer shapes improved in both `user_Ir/txn` [-0.58%..-2.77%] and `tot_Ir/txn` [-1.50%..-4.86%] with live bundled SQLite `3.54.1` in the same invocation): safe `#![forbid(unsafe_code)]` 4-quarter 128-bit SSE2/NEON homomorphic Fibonacci WAL checksum kernel + compile-time `const` full-frame linear coefficients + closed-form 1-chunk header fold + 2-call `push_wal_frame_bytes`
+
+- Target: Salvage rank 21 (`bd-ocljy`) — precomputing WAL checksum affine linear coefficients
+  per batch and accelerating SQLite's rolling WAL checksum across `prepare_frame_bytes_with_transforms_into`,
+  `WalChecksumTransform`, `compute_wal_frame_checksum`, and `sqlite_wal_checksum` (superseding the
+  2026-07-05 wall-time rejection of historical `db922b5ae^`).
+- Files touched:
+  - `crates/fsqlite-wal/src/checksum.rs`: `const` `WAL_CHUNK_LINEAR_COEFFS`, `WAL_HEADER_CHUNK_COEFFS`,
+    `multiply_linear_coefficients`, `linear_coefficients_pow`, `linear_coefficients_fast` (compile-time
+    `const { ... }` table for all 8 SQLite page sizes `512..=65536` and quarter chunk counts `16..=8192`),
+    `WalChecksumTransform::frame_linear_coefficients_for_page_size`,
+    `WalChecksumTransform::for_wal_frame_parts_with_coefficients` (closed-form 1-chunk header `(h1 = x0,
+    h2 = x0 + x1)` seeded directly into `accumulate_wal_checksum_seeded`, eliminating `header.then(payload)`
+    and serialized frame-buffer re-read), and safe portable 4-quarter 128-bit Fibonacci kernel
+    `fib4_q4_kernel_{le,be}` (`#[repr(C, align(16))] struct U32x4([u32; 4])`, 4 independent quarters *
+    4-lane `[u32; 4]` advancing 4 Fibonacci steps per 16-byte block -> LLVM emits 100% baseline SSE2
+    `movdqu + 5 paddd` with zero spills/shuffles/unsafe under `#![forbid(unsafe_code)]`); wired into
+    `sqlite_wal_checksum`, `compute_wal_frame_checksum`, `for_wal_frame`, `from_aligned_bytes`, and
+    `for_wal_frame_parts_with_coefficients`, plus bit-exactness keeper across all 8 page sizes, odd
+    aligned lengths, batches `1/2/8/64`, and LE/BE.
+  - `crates/fsqlite-wal/src/wal.rs`: `push_wal_frame_bytes` packs the 24-byte header into `[u8; 24]`
+    and calls `extend_from_slice` twice instead of five times; `prepare_frame_bytes_with_transforms_into`
+    precomputes `frame_coefficients` once per batch and invokes `for_wal_frame_parts_with_coefficients`
+    directly on `frame.page_data`.
+  - `crates/fsqlite-e2e/src/bin/prepared_dml_probe.rs`: added `wal-prep` probe mode for exact
+    `prepare_frame_bytes_with_transforms_into` benchmarking and digest verification.
+  - `crates/fsqlite-e2e/tests/correctness_concurrent_writes.rs`: added
+    `bd_ocljy_wal_prepared_batch_recovered_and_read_by_stock_sqlite3` keeper verifying live stock
+    C SQLite `3.54.1` (`rusqlite`) recovers an uncheckpointed multi-batch WAL (>64 frames, `-shm`
+    omitted) from scratch with `PRAGMA integrity_check == "ok"` and exact row/sum parity.
+- Baseline & Step 1 Attribution (`4ca903433` Arm `P` `hz3` `j-30097323753228312` `sha256=ab220580f2fdc34e`
+  vs historical `H1` `hz3` `j-30097323753228315` `sha256=d3a44b055a20e3ad`, `scratch/bd_ocljy_step1/report.json`):
+  - Historical `H1` alone cut `-2.99%` (`b=1`), `-5.72%` (`b=2`), `-7.81%` (`b=8`), `-8.42%` (`b=64`)
+    with zero `b=1` penalty and zero `mt-mvcc-bench` `user_Ir` regression (proving the 2026-07-05
+    `+1.7..+1.9%` was wall-time noise), but missed the `-20%` Step 2 bar because `~2,450 Ir/frame`
+    (`80%` of `H1`) sat inside the 512-iteration serial scalar checksum loop.
+  - Rejected intermediate SIMD prototypes (do not retry): scattered byte-load 4/8-lane loops without
+    `U32x4` (LLVM stayed scalar, `2,375–3,484 Ir/page`), 16/32/1024-word Fibonacci dot products
+    (baseline SSE2 lacks `pmulld`, expanding 32-bit multiplies to `5,041–13,041 Ir/page`), single-stream
+    `fib4` (only 1 `U32x4` pair left lanes 0 & 3 scalar, `5,151 Ir/page`), and `core::arch::x86_64`
+    intrinsics (calling `#[target_feature]` requires `unsafe`, forbidden by `#![forbid(unsafe_code)]`).
+- Step 3 Evidence (Arm `P` `hz3` `j-30097323753228312` `prepared-dml-probe sha256=ab220580f2fdc34e` /
+  `mt-mvcc-bench sha256=11c8d53a91435c9a` vs Arm `v2` `hz4` `j-30097323753228329` `prepared-dml-probe
+  sha256=1397f2d0c042ffba` / `mt-mvcc-bench sha256=9a1457576d4b58d6`, 5 interleaved reps with live
+  bundled SQLite `3.54.1`, `scratch/bd_ocljy_step3/report.json`; time cells informational / VOID under
+  judge A/A):
+  - `wal-prep` Callgrind == hardware `perf stat` `user_Ir/frame` (identical digests across all batches):
+    - `b=1`: `3,410.0 -> 2,567.0` (`-843.0`, **`-24.72%`**; wall `429.3 -> 159.3 ns/f`, `2.69x`; `s1=0x4c0ef2df`)
+    - `b=2`: `3,373.5 -> 2,520.0` (`-853.5`, **`-25.30%`**; wall `431.0 -> 149.6 ns/f`, `2.88x`; `s1=0x12ea6e5f`)
+    - `b=8`: `3,346.1 -> 2,484.8` (`-861.3`, **`-25.74%`**; wall `453.7 -> 183.2 ns/f`, `2.48x`; `s1=0x237775bf`)
+    - `b=64`: `3,340.1 -> 2,476.5` (`-863.6`, **`-25.86%`**; wall `463.9 -> 191.8 ns/f`, `2.42x`; `s1=0xbc2103f7`)
+    - Callgrind breakdown: `for_wal_frame` (`2,728.0 Ir/f`) -> `accumulate_wal_checksum_seeded` (`1,932.0 Ir/f`,
+      `fib4_q4_kernel_le = 1,760.0 Ir/f`), `objdump -d` confirmed 4-way 128-bit SSE2 `movdqu + 5 paddd`.
+  - Concurrent writers (`writers-fsqlite` + live `writers-csqlite` `3.54.1`):
+    - Bulk `2w`: `user_Ir/txn 2,582,188 -> 2,567,200` (`-0.58%`), `tot_Ir/txn 3,748,673 -> 3,644,344` (`-2.78%`), stock `415,765 / 797,460`.
+    - Bulk `4w`: `user_Ir/txn 2,726,212 -> 2,704,279` (`-0.80%`), `tot_Ir/txn 3,724,305 -> 3,637,662` (`-2.33%`), stock `398,421 / 703,998`.
+    - Bulk `8w`: `user_Ir/txn 3,101,213 -> 3,015,354` (`-2.77%`), `tot_Ir/txn 4,101,061 -> 3,994,408` (`-2.60%`), stock `397,496 / 697,976`.
+    - 1-row `2w`: `user_Ir/txn 290,891 -> 287,108` (`-1.30%`), `tot_Ir/txn 618,566 -> 588,485` (`-4.86%`), stock `32,551 / 117,576`.
+    - 1-row `4w`: `user_Ir/txn 295,800 -> 292,828` (`-1.00%`), `tot_Ir/txn 603,783 -> 588,406` (`-2.55%`), stock `28,033 / 95,862`.
+    - 1-row `8w`: `user_Ir/txn 320,492 -> 312,897` (`-2.37%`), `tot_Ir/txn 636,226 -> 626,682` (`-1.50%`), stock `26,848 / 93,326`.
+  - `mt-mvcc-bench` `2/4/8w` bulk `user_Ir`: `790.18M -> 790.28M` (`+0.01%`), `1,014.77M -> 1,014.96M` (`+0.02%`), `1,476.24M -> 1,473.93M` (`-0.16%`).
+- Keepers, Mutant, & Gates:
+  - Mutant RED (`hz3` `j-30097323753228356`, `exit 101`): mutating `WAL_HEADER_CHUNK_COEFFS = (1, 1, 1, 3)`
+    tripped `bd_ocljy_wal_checksum_transform_bit_identical_across_sizes_batches_and_endianness` on the
+    very first frame (`page_size=512, batch=1, idx=0`); cleanly reverted to `(1, 1, 1, 2)`.
+  - `clippy -p fsqlite-wal --all-targets -- -D warnings` (`vmi1227854` `j-30097323753228324`) and
+    `clippy -p fsqlite-e2e --bin prepared-dml-probe --test correctness_concurrent_writes -- -D warnings`
+    (`hz3` `j-30097323753228360`) 0 warnings; `fsqlite-wal --lib --tests` (`hz4` `j-30097323753228328`)
+    1,337 passed, 0 failed; `fsqlite-e2e` concurrent targets (`hz3` `j-30097323753228341` +
+    `j-30097323753228353`) 39/39 passed including
+    `bd_ocljy_wal_prepared_batch_recovered_and_read_by_stock_sqlite3`.
+- Retry / further-work condition: Remaining `~2,477 Ir/frame` is `1,760 Ir` in the 4-quarter SSE2
+  Fibonacci kernel (0.42 instrs/byte) + `411 Ir` `memcpy` + `~306 Ir` fold/header/Vec setup. Only
+  revisit WAL checksum throughput if a target ISA adds portable 256-bit SIMD (`std::simd` / AVX2
+  under `#![forbid(unsafe_code)]`) or if zero-copy vectored WAL writes (`writev`) eliminate the
+  `411 Ir` `memcpy` in `push_wal_frame_bytes`.
+
 ## 2026-12-05 - WIN (LANDED; autocommit user_Ir -15.25% [5.02x stock 3.54.1] / kern_Ir -12.53% / tot_Ir -13.96% [3.21x stock, 111.8 -> 96.0 us/txn], txn10 user_Ir -20.79% [1.99x stock] / tot_Ir -18.06% [2.09x stock, 170.4 -> 141.7 us/txn], autocommit_5k_inserts user_Ir -14.53% / tot_Ir -12.81% [3.89x stock] / wall -9.67%, txn_1000x10_rows user_Ir -20.57% / tot_Ir -18.42% [2.08x stock] / wall -12.17%, controls -6.70% / -0.90% / -4.51%, multiproc_8x500 7-rep interleaved -12.17% [0.7247s -> 0.6365s, 2.31x stock = 0.433x throughput, 7/7 4000 rows + integrity_check=ok], syscalls 19.09 -> 16.10/txn beating stock fcntl(-shm) 5 vs 6 while preserving 2 statx(.db) + 2 statx(-wal) owner floor, 7/7 eq=True, max |A/A|=1.061%): cut 3 steady-state syscalls (single blocking cert pread, exact-size append-gate WAL generation proof, atomic F_RDLCK reader-mark downgrade) + user-space WAL/pager/VDBE/core allocation & caching trims (bd-ih8ak, lever 3 v5)
 
 - Target: remaining steady-state `user_Ir` (`132.5k` vs stock `3.54.1` `22.4k`, `5.92x`) and `kern_Ir` (`113.0k` at `19.09` syscalls/txn vs stock `43.4k` at `8.03`) on `autocommit`, `txn10`, `autocommit_5k_inserts`, `txn_1000x10_rows`, and `multiproc_8x500` after Lever 2 v2 (`a708fd8d0`).

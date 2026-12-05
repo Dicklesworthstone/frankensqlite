@@ -60,6 +60,325 @@ pub struct WalChecksumTransform {
     pub c2: u32,
 }
 
+/// Linear matrix `M(1)` for one 8-byte SQLite WAL checksum chunk.
+///
+/// One chunk `(x0, x1)` transforms `(s1, s2)` via:
+/// `s1' = s1 + s2 + x0`, `s2' = s1 + 2*s2 + (x0 + x1)`.
+const WAL_CHUNK_LINEAR_COEFFS: (u32, u32, u32, u32) = (1, 1, 1, 2);
+
+/// Linear matrix for the single 8-byte WAL frame header checksum chunk
+/// (`page_number || db_size_if_commit`) composed before the payload.
+const WAL_HEADER_CHUNK_COEFFS: (u32, u32, u32, u32) = (1, 1, 1, 2);
+
+/// Minimum payload length (in bytes) where the 4-quarter homomorphic Fibonacci
+/// SIMD kernel beats the scalar 8-byte loop. All SQLite page sizes (`512..=65536`)
+/// satisfy `len >= 256 && len % 64 == 0`.
+const WAL_CHECKSUM_SIMD_MIN_BYTES: usize = 256;
+
+#[inline]
+const fn multiply_linear_coefficients(
+    left: (u32, u32, u32, u32),
+    right: (u32, u32, u32, u32),
+) -> (u32, u32, u32, u32) {
+    let (l11, l12, l21, l22) = left;
+    let (r11, r12, r21, r22) = right;
+    (
+        l11.wrapping_mul(r11).wrapping_add(l12.wrapping_mul(r21)),
+        l11.wrapping_mul(r12).wrapping_add(l12.wrapping_mul(r22)),
+        l21.wrapping_mul(r11).wrapping_add(l22.wrapping_mul(r21)),
+        l21.wrapping_mul(r12).wrapping_add(l22.wrapping_mul(r22)),
+    )
+}
+
+const fn linear_coefficients_pow(mut chunk_count: usize) -> (u32, u32, u32, u32) {
+    let mut result = (1, 0, 0, 1);
+    let mut base = WAL_CHUNK_LINEAR_COEFFS;
+    while chunk_count != 0 {
+        if chunk_count & 1 == 1 {
+            result = multiply_linear_coefficients(result, base);
+        }
+        chunk_count >>= 1;
+        if chunk_count != 0 {
+            base = multiply_linear_coefficients(base, base);
+        }
+    }
+    result
+}
+
+#[inline]
+const fn linear_coefficients_fast(chunk_count: usize) -> (u32, u32, u32, u32) {
+    match chunk_count {
+        0 => (1, 0, 0, 1),
+        1 => WAL_CHUNK_LINEAR_COEFFS,
+        16 => const { linear_coefficients_pow(16) },
+        32 => const { linear_coefficients_pow(32) },
+        64 => const { linear_coefficients_pow(64) },
+        128 => const { linear_coefficients_pow(128) },
+        256 => const { linear_coefficients_pow(256) },
+        512 => const { linear_coefficients_pow(512) },
+        1024 => const { linear_coefficients_pow(1024) },
+        2048 => const { linear_coefficients_pow(2048) },
+        4096 => const { linear_coefficients_pow(4096) },
+        8192 => const { linear_coefficients_pow(8192) },
+        n => linear_coefficients_pow(n),
+    }
+}
+
+/// 16-byte aligned 4-lane `u32` vector for portable safe SIMD codegen.
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct U32x4([u32; 4]);
+
+#[inline]
+fn fib4_step_lane_le(a: &mut [u32; 4], b: &mut [u32; 4], block: &[u8; 16]) {
+    let words = [
+        u32::from_le_bytes([block[0], block[1], block[2], block[3]]),
+        u32::from_le_bytes([block[4], block[5], block[6], block[7]]),
+        u32::from_le_bytes([block[8], block[9], block[10], block[11]]),
+        u32::from_le_bytes([block[12], block[13], block[14], block[15]]),
+    ];
+    let u2 = [
+        a[0].wrapping_add(b[0]),
+        a[1].wrapping_add(b[1]),
+        a[2].wrapping_add(b[2]),
+        a[3].wrapping_add(b[3]),
+    ];
+    let u3 = [
+        u2[0].wrapping_add(b[0]),
+        u2[1].wrapping_add(b[1]),
+        u2[2].wrapping_add(b[2]),
+        u2[3].wrapping_add(b[3]),
+    ];
+    let u4 = [
+        u3[0].wrapping_add(u2[0]),
+        u3[1].wrapping_add(u2[1]),
+        u3[2].wrapping_add(u2[2]),
+        u3[3].wrapping_add(u2[3]),
+    ];
+    let u5 = [
+        u4[0].wrapping_add(u3[0]),
+        u4[1].wrapping_add(u3[1]),
+        u4[2].wrapping_add(u3[2]),
+        u4[3].wrapping_add(u3[3]),
+    ];
+    *a = u4;
+    *b = [
+        u5[0].wrapping_add(words[0]),
+        u5[1].wrapping_add(words[1]),
+        u5[2].wrapping_add(words[2]),
+        u5[3].wrapping_add(words[3]),
+    ];
+}
+
+#[inline]
+fn fib4_step_lane_be(a: &mut [u32; 4], b: &mut [u32; 4], block: &[u8; 16]) {
+    let words = [
+        u32::from_be_bytes([block[0], block[1], block[2], block[3]]),
+        u32::from_be_bytes([block[4], block[5], block[6], block[7]]),
+        u32::from_be_bytes([block[8], block[9], block[10], block[11]]),
+        u32::from_be_bytes([block[12], block[13], block[14], block[15]]),
+    ];
+    let u2 = [
+        a[0].wrapping_add(b[0]),
+        a[1].wrapping_add(b[1]),
+        a[2].wrapping_add(b[2]),
+        a[3].wrapping_add(b[3]),
+    ];
+    let u3 = [
+        u2[0].wrapping_add(b[0]),
+        u2[1].wrapping_add(b[1]),
+        u2[2].wrapping_add(b[2]),
+        u2[3].wrapping_add(b[3]),
+    ];
+    let u4 = [
+        u3[0].wrapping_add(u2[0]),
+        u3[1].wrapping_add(u2[1]),
+        u3[2].wrapping_add(u2[2]),
+        u3[3].wrapping_add(u2[3]),
+    ];
+    let u5 = [
+        u4[0].wrapping_add(u3[0]),
+        u4[1].wrapping_add(u3[1]),
+        u4[2].wrapping_add(u3[2]),
+        u4[3].wrapping_add(u3[3]),
+    ];
+    *a = u4;
+    *b = [
+        u5[0].wrapping_add(words[0]),
+        u5[1].wrapping_add(words[1]),
+        u5[2].wrapping_add(words[2]),
+        u5[3].wrapping_add(words[3]),
+    ];
+}
+
+/// 4-quarter parallel 128-bit Fibonacci WAL checksum kernel (little-endian words).
+///
+/// SQLite's WAL checksum is a 2nd-order linear recurrence `u[j+2] = u[j+1] + u[j] + w[j]`
+/// over `u32` words. Partitioning the input into 4 equal quarters and advancing
+/// four independent 4-lane `[u32; 4]` accumulators by 4 Fibonacci steps per 16-byte
+/// block keeps all 8 accumulators in 128-bit SIMD registers (`movdqu` + 5 `paddd`
+/// per block on baseline x86_64 SSE2, or equivalent NEON/SIMD128 instructions)
+/// under `#![forbid(unsafe_code)]`.
+#[inline(never)]
+fn fib4_q4_kernel_le(
+    b0s: &[[u8; 16]],
+    b1s: &[[u8; 16]],
+    b2s: &[[u8; 16]],
+    b3s: &[[u8; 16]],
+    out: &mut [U32x4; 8],
+) {
+    let mut a0 = [0_u32; 4];
+    let mut b0 = [0_u32; 4];
+    let mut a1 = [0_u32; 4];
+    let mut b1 = [0_u32; 4];
+    let mut a2 = [0_u32; 4];
+    let mut b2 = [0_u32; 4];
+    let mut a3 = [0_u32; 4];
+    let mut b3 = [0_u32; 4];
+    for (((blk0, blk1), blk2), blk3) in b0s.iter().zip(b1s).zip(b2s).zip(b3s) {
+        fib4_step_lane_le(&mut a0, &mut b0, blk0);
+        fib4_step_lane_le(&mut a1, &mut b1, blk1);
+        fib4_step_lane_le(&mut a2, &mut b2, blk2);
+        fib4_step_lane_le(&mut a3, &mut b3, blk3);
+    }
+    out[0].0 = a0;
+    out[1].0 = b0;
+    out[2].0 = a1;
+    out[3].0 = b1;
+    out[4].0 = a2;
+    out[5].0 = b2;
+    out[6].0 = a3;
+    out[7].0 = b3;
+}
+
+/// 4-quarter parallel 128-bit Fibonacci WAL checksum kernel (big-endian words).
+#[inline(never)]
+fn fib4_q4_kernel_be(
+    b0s: &[[u8; 16]],
+    b1s: &[[u8; 16]],
+    b2s: &[[u8; 16]],
+    b3s: &[[u8; 16]],
+    out: &mut [U32x4; 8],
+) {
+    let mut a0 = [0_u32; 4];
+    let mut b0 = [0_u32; 4];
+    let mut a1 = [0_u32; 4];
+    let mut b1 = [0_u32; 4];
+    let mut a2 = [0_u32; 4];
+    let mut b2 = [0_u32; 4];
+    let mut a3 = [0_u32; 4];
+    let mut b3 = [0_u32; 4];
+    for (((blk0, blk1), blk2), blk3) in b0s.iter().zip(b1s).zip(b2s).zip(b3s) {
+        fib4_step_lane_be(&mut a0, &mut b0, blk0);
+        fib4_step_lane_be(&mut a1, &mut b1, blk1);
+        fib4_step_lane_be(&mut a2, &mut b2, blk2);
+        fib4_step_lane_be(&mut a3, &mut b3, blk3);
+    }
+    out[0].0 = a0;
+    out[1].0 = b0;
+    out[2].0 = a1;
+    out[3].0 = b1;
+    out[4].0 = a2;
+    out[5].0 = b2;
+    out[6].0 = a3;
+    out[7].0 = b3;
+}
+
+#[inline]
+const fn fold_fib4(a: [u32; 4], b: [u32; 4]) -> (u32, u32) {
+    let c1 = a[3]
+        .wrapping_add(b[2])
+        .wrapping_add(a[1])
+        .wrapping_add(b[1])
+        .wrapping_add(a[0])
+        .wrapping_add(b[0].wrapping_mul(2));
+    let c2 = b[3]
+        .wrapping_add(a[2])
+        .wrapping_add(b[2])
+        .wrapping_add(a[1])
+        .wrapping_add(b[1].wrapping_mul(2))
+        .wrapping_add(a[0].wrapping_mul(2))
+        .wrapping_add(b[0].wrapping_mul(3));
+    (c1, c2)
+}
+
+#[inline]
+fn accumulate_wal_checksum_scalar(
+    data: &[u8],
+    mut s1: u32,
+    mut s2: u32,
+    big_endian_checksum_words: bool,
+) -> (u32, u32) {
+    let (chunks, _rest) = data.as_chunks::<8>();
+    if big_endian_checksum_words {
+        for &[b0, b1, b2, b3, b4, b5, b6, b7] in chunks {
+            let x0 = u32::from_be_bytes([b0, b1, b2, b3]);
+            let x1 = u32::from_be_bytes([b4, b5, b6, b7]);
+            s1 = s1.wrapping_add(x0).wrapping_add(s2);
+            s2 = s2.wrapping_add(x1).wrapping_add(s1);
+        }
+    } else {
+        for &[b0, b1, b2, b3, b4, b5, b6, b7] in chunks {
+            let x0 = u32::from_le_bytes([b0, b1, b2, b3]);
+            let x1 = u32::from_le_bytes([b4, b5, b6, b7]);
+            s1 = s1.wrapping_add(x0).wrapping_add(s2);
+            s2 = s2.wrapping_add(x1).wrapping_add(s1);
+        }
+    }
+    (s1, s2)
+}
+
+/// Accumulate SQLite's rolling WAL checksum over 8-byte aligned `data` starting
+/// from `(seed_s1, seed_s2)`.
+#[inline]
+fn accumulate_wal_checksum_seeded(
+    data: &[u8],
+    seed_s1: u32,
+    seed_s2: u32,
+    big_endian_checksum_words: bool,
+) -> (u32, u32) {
+    debug_assert!(
+        data.len().is_multiple_of(8),
+        "WAL checksum input must be 8-byte aligned"
+    );
+    if data.len() >= WAL_CHECKSUM_SIMD_MIN_BYTES && data.len().is_multiple_of(64) {
+        let quarter_bytes = data.len() / 4;
+        let (q0, rest) = data.split_at(quarter_bytes);
+        let (q1, rest) = rest.split_at(quarter_bytes);
+        let (q2, q3) = rest.split_at(quarter_bytes);
+        let (b0s, _) = q0.as_chunks::<16>();
+        let (b1s, _) = q1.as_chunks::<16>();
+        let (b2s, _) = q2.as_chunks::<16>();
+        let (b3s, _) = q3.as_chunks::<16>();
+        let mut out = [U32x4([0; 4]); 8];
+        if big_endian_checksum_words {
+            fib4_q4_kernel_be(b0s, b1s, b2s, b3s, &mut out);
+        } else {
+            fib4_q4_kernel_le(b0s, b1s, b2s, b3s, &mut out);
+        }
+        let (m11, m12, m21, m22) = linear_coefficients_fast(b0s.len() * 2);
+        let mut s1 = seed_s1;
+        let mut s2 = seed_s2;
+        let (pairs, _) = out.as_chunks::<2>();
+        for [a, b] in pairs {
+            let (c1, c2) = fold_fib4(a.0, b.0);
+            let next_s1 = m11
+                .wrapping_mul(s1)
+                .wrapping_add(m12.wrapping_mul(s2))
+                .wrapping_add(c1);
+            let next_s2 = m21
+                .wrapping_mul(s1)
+                .wrapping_add(m22.wrapping_mul(s2))
+                .wrapping_add(c2);
+            s1 = next_s1;
+            s2 = next_s2;
+        }
+        (s1, s2)
+    } else {
+        accumulate_wal_checksum_scalar(data, seed_s1, seed_s2, big_endian_checksum_words)
+    }
+}
+
 impl WalChecksumTransform {
     /// Identity transform.
     #[must_use]
@@ -125,34 +444,148 @@ impl WalChecksumTransform {
     }
 
     #[must_use]
-    fn linear_coefficients_for_chunk_count(chunk_count: usize) -> (u32, u32, u32, u32) {
-        fn multiply(
-            left: (u32, u32, u32, u32),
-            right: (u32, u32, u32, u32),
-        ) -> (u32, u32, u32, u32) {
-            let (l11, l12, l21, l22) = left;
-            let (r11, r12, r21, r22) = right;
-            (
-                l11.wrapping_mul(r11).wrapping_add(l12.wrapping_mul(r21)),
-                l11.wrapping_mul(r12).wrapping_add(l12.wrapping_mul(r22)),
-                l21.wrapping_mul(r11).wrapping_add(l22.wrapping_mul(r21)),
-                l21.wrapping_mul(r12).wrapping_add(l22.wrapping_mul(r22)),
-            )
-        }
+    pub(crate) const fn linear_coefficients_for_chunk_count(
+        chunk_count: usize,
+    ) -> (u32, u32, u32, u32) {
+        linear_coefficients_fast(chunk_count)
+    }
 
-        let mut result = (1, 0, 0, 1);
-        let mut base = (1, 1, 1, 2);
-        let mut exp = chunk_count;
-        while exp != 0 {
-            if exp & 1 == 1 {
-                result = multiply(result, base);
+    /// Precomputed full-frame linear coefficients `M(page_size / 8) * M(1)` for
+    /// one WAL frame (8-byte header prefix + `page_size` payload).
+    #[must_use]
+    pub(crate) const fn frame_linear_coefficients_for_page_size(
+        page_size: usize,
+    ) -> (u32, u32, u32, u32) {
+        match page_size {
+            512 => {
+                const {
+                    multiply_linear_coefficients(
+                        linear_coefficients_pow(64),
+                        WAL_HEADER_CHUNK_COEFFS,
+                    )
+                }
             }
-            exp >>= 1;
-            if exp != 0 {
-                base = multiply(base, base);
+            1024 => {
+                const {
+                    multiply_linear_coefficients(
+                        linear_coefficients_pow(128),
+                        WAL_HEADER_CHUNK_COEFFS,
+                    )
+                }
             }
+            2048 => {
+                const {
+                    multiply_linear_coefficients(
+                        linear_coefficients_pow(256),
+                        WAL_HEADER_CHUNK_COEFFS,
+                    )
+                }
+            }
+            4096 => {
+                const {
+                    multiply_linear_coefficients(
+                        linear_coefficients_pow(512),
+                        WAL_HEADER_CHUNK_COEFFS,
+                    )
+                }
+            }
+            8192 => {
+                const {
+                    multiply_linear_coefficients(
+                        linear_coefficients_pow(1024),
+                        WAL_HEADER_CHUNK_COEFFS,
+                    )
+                }
+            }
+            16384 => {
+                const {
+                    multiply_linear_coefficients(
+                        linear_coefficients_pow(2048),
+                        WAL_HEADER_CHUNK_COEFFS,
+                    )
+                }
+            }
+            32768 => {
+                const {
+                    multiply_linear_coefficients(
+                        linear_coefficients_pow(4096),
+                        WAL_HEADER_CHUNK_COEFFS,
+                    )
+                }
+            }
+            65536 => {
+                const {
+                    multiply_linear_coefficients(
+                        linear_coefficients_pow(8192),
+                        WAL_HEADER_CHUNK_COEFFS,
+                    )
+                }
+            }
+            _ => multiply_linear_coefficients(
+                linear_coefficients_fast(page_size / 8),
+                WAL_HEADER_CHUNK_COEFFS,
+            ),
         }
-        result
+    }
+
+    #[must_use]
+    pub(crate) fn from_aligned_bytes_with_coefficients(
+        data: &[u8],
+        big_endian_checksum_words: bool,
+        coefficients: (u32, u32, u32, u32),
+    ) -> Self {
+        debug_assert!(
+            data.len().is_multiple_of(8),
+            "WAL checksum transform input must be 8-byte aligned"
+        );
+        let (a11, a12, a21, a22) = coefficients;
+        let (c1, c2) = accumulate_wal_checksum_seeded(data, 0, 0, big_endian_checksum_words);
+        Self {
+            a11,
+            a12,
+            a21,
+            a22,
+            c1,
+            c2,
+        }
+    }
+
+    /// Build the transform for one WAL frame directly from `(page_number, db_size_if_commit)`
+    /// and `page_data`, using caller-precomputed full-frame linear coefficients.
+    ///
+    /// Folds the 8-byte frame header chunk `(page_number || db_size_if_commit)` in
+    /// closed form `(h1 = x0, h2 = x0 + x1)` directly as the initial seed to the
+    /// payload pass, avoiding a separate header transform and `header.then(payload)`
+    /// composition as well as any re-read of serialized frame bytes.
+    #[must_use]
+    pub(crate) fn for_wal_frame_parts_with_coefficients(
+        page_number: u32,
+        db_size_if_commit: u32,
+        page_data: &[u8],
+        big_endian_checksum_words: bool,
+        frame_coefficients: (u32, u32, u32, u32),
+    ) -> Self {
+        debug_assert!(
+            page_data.len().is_multiple_of(8),
+            "WAL frame payload must be 8-byte aligned"
+        );
+        let (x0, x1) = if big_endian_checksum_words {
+            (page_number, db_size_if_commit)
+        } else {
+            (page_number.swap_bytes(), db_size_if_commit.swap_bytes())
+        };
+        let h1 = x0;
+        let h2 = x0.wrapping_add(x1);
+        let (a11, a12, a21, a22) = frame_coefficients;
+        let (c1, c2) = accumulate_wal_checksum_seeded(page_data, h1, h2, big_endian_checksum_words);
+        Self {
+            a11,
+            a12,
+            a21,
+            a22,
+            c1,
+            c2,
+        }
     }
 
     /// Build the transform for aligned WAL checksum bytes.
@@ -166,34 +599,12 @@ impl WalChecksumTransform {
             });
         }
 
-        let (a11, a12, a21, a22) = Self::linear_coefficients_for_chunk_count(data.len() / 8);
-        let mut c1 = 0_u32;
-        let mut c2 = 0_u32;
-        let (chunks, _rest) = data.as_chunks::<8>();
-        if big_endian_checksum_words {
-            for &[b0, b1, b2, b3, b4, b5, b6, b7] in chunks {
-                let x0 = u32::from_be_bytes([b0, b1, b2, b3]);
-                let x1 = u32::from_be_bytes([b4, b5, b6, b7]);
-                c1 = c1.wrapping_add(x0).wrapping_add(c2);
-                c2 = c2.wrapping_add(x1).wrapping_add(c1);
-            }
-        } else {
-            for &[b0, b1, b2, b3, b4, b5, b6, b7] in chunks {
-                let x0 = u32::from_le_bytes([b0, b1, b2, b3]);
-                let x1 = u32::from_le_bytes([b4, b5, b6, b7]);
-                c1 = c1.wrapping_add(x0).wrapping_add(c2);
-                c2 = c2.wrapping_add(x1).wrapping_add(c1);
-            }
-        }
-
-        Ok(Self {
-            a11,
-            a12,
-            a21,
-            a22,
-            c1,
-            c2,
-        })
+        let coefficients = Self::linear_coefficients_for_chunk_count(data.len() / 8);
+        Ok(Self::from_aligned_bytes_with_coefficients(
+            data,
+            big_endian_checksum_words,
+            coefficients,
+        ))
     }
 
     /// Build the transform for one WAL frame.
@@ -203,12 +614,34 @@ impl WalChecksumTransform {
         big_endian_checksum_words: bool,
     ) -> Result<Self> {
         ensure_frame_len(frame, page_size)?;
-        let header = Self::from_aligned_bytes(&frame[..8], big_endian_checksum_words)?;
-        let payload = Self::from_aligned_bytes(
+        let (x0, x1) = if big_endian_checksum_words {
+            (
+                u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]),
+                u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]),
+            )
+        } else {
+            (
+                u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]),
+                u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]),
+            )
+        };
+        let h1 = x0;
+        let h2 = x0.wrapping_add(x1);
+        let (a11, a12, a21, a22) = Self::frame_linear_coefficients_for_page_size(page_size);
+        let (c1, c2) = accumulate_wal_checksum_seeded(
             &frame[WAL_FRAME_HEADER_SIZE..WAL_FRAME_HEADER_SIZE + page_size],
+            h1,
+            h2,
             big_endian_checksum_words,
-        )?;
-        Ok(header.then(payload))
+        );
+        Ok(Self {
+            a11,
+            a12,
+            a21,
+            a22,
+            c1,
+            c2,
+        })
     }
 }
 
@@ -1399,18 +1832,26 @@ pub fn compute_wal_frame_checksum(
     big_endian_checksum_words: bool,
 ) -> Result<SqliteWalChecksum> {
     ensure_frame_len(frame, page_size)?;
-    let c1 = sqlite_wal_checksum(
-        &frame[..8],
-        previous.s1,
-        previous.s2,
-        big_endian_checksum_words,
-    )?;
-    sqlite_wal_checksum(
+    let (x0, x1) = if big_endian_checksum_words {
+        (
+            u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]),
+            u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]),
+        )
+    } else {
+        (
+            u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]),
+            u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]),
+        )
+    };
+    let h1 = previous.s1.wrapping_add(x0).wrapping_add(previous.s2);
+    let h2 = previous.s2.wrapping_add(x1).wrapping_add(h1);
+    let (s1, s2) = accumulate_wal_checksum_seeded(
         &frame[WAL_FRAME_HEADER_SIZE..WAL_FRAME_HEADER_SIZE + page_size],
-        c1.s1,
-        c1.s2,
+        h1,
+        h2,
         big_endian_checksum_words,
-    )
+    );
+    Ok(SqliteWalChecksum { s1, s2 })
 }
 
 /// Compute and write checksum for one WAL frame, returning the next running checksum.
@@ -1561,28 +2002,8 @@ pub fn sqlite_wal_checksum(
         });
     }
 
-    let mut s1 = seed_s1;
-    let mut s2 = seed_s2;
-
-    let (chunks, _rest) = data.as_chunks::<8>();
-    if big_endian_checksum_words {
-        for &[b0, b1, b2, b3, b4, b5, b6, b7] in chunks {
-            let x0 = u32::from_be_bytes([b0, b1, b2, b3]);
-            let x1 = u32::from_be_bytes([b4, b5, b6, b7]);
-
-            s1 = s1.wrapping_add(x0).wrapping_add(s2);
-            s2 = s2.wrapping_add(x1).wrapping_add(s1);
-        }
-    } else {
-        for &[b0, b1, b2, b3, b4, b5, b6, b7] in chunks {
-            let x0 = u32::from_le_bytes([b0, b1, b2, b3]);
-            let x1 = u32::from_le_bytes([b4, b5, b6, b7]);
-
-            s1 = s1.wrapping_add(x0).wrapping_add(s2);
-            s2 = s2.wrapping_add(x1).wrapping_add(s1);
-        }
-    }
-
+    let (s1, s2) =
+        accumulate_wal_checksum_seeded(data, seed_s1, seed_s2, big_endian_checksum_words);
     Ok(SqliteWalChecksum { s1, s2 })
 }
 
@@ -2034,6 +2455,190 @@ mod tests {
                         transform.apply(seed),
                         direct,
                         "transform must match direct checksum for big_endian={big_endian} chunk_count={chunk_count} seed={seed:?}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bd_ocljy_wal_checksum_transform_bit_identical_across_sizes_batches_and_endianness() {
+        fn independent_scalar_reference(
+            data: &[u8],
+            mut s1: u32,
+            mut s2: u32,
+            big_endian: bool,
+        ) -> SqliteWalChecksum {
+            for &[b0, b1, b2, b3, b4, b5, b6, b7] in data.as_chunks::<8>().0 {
+                let x0 = if big_endian {
+                    u32::from_be_bytes([b0, b1, b2, b3])
+                } else {
+                    u32::from_le_bytes([b0, b1, b2, b3])
+                };
+                let x1 = if big_endian {
+                    u32::from_be_bytes([b4, b5, b6, b7])
+                } else {
+                    u32::from_le_bytes([b4, b5, b6, b7])
+                };
+                s1 = s1.wrapping_add(x0).wrapping_add(s2);
+                s2 = s2.wrapping_add(x1).wrapping_add(s1);
+            }
+            SqliteWalChecksum { s1, s2 }
+        }
+
+        fn fill_prng(buf: &mut [u8], mut state: u64) {
+            for chunk in buf.as_chunks_mut::<8>().0 {
+                state = state
+                    .wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                    .wrapping_add(0x94D0_49BB_1331_11EB);
+                state ^= state >> 27;
+                *chunk = state.to_le_bytes();
+            }
+        }
+
+        let seeds = [
+            SqliteWalChecksum { s1: 0, s2: 0 },
+            SqliteWalChecksum {
+                s1: 0x1234_5678,
+                s2: 0x9ABC_DEF0,
+            },
+            SqliteWalChecksum {
+                s1: u32::MAX,
+                s2: 0x8000_0001,
+            },
+        ];
+
+        // 1. Raw buffer checks across scalar, threshold, non-power-of-two multiples of 64,
+        //    unaligned-to-64 large buffers, and all 8 valid SQLite page sizes.
+        let raw_sizes = [
+            0_usize, 8, 16, 24, 56, 64, 72, 120, 128, 136, 192, 248, 256, 264, 320, 328, 512, 1024,
+            2048, 4096, 8192, 16384, 32768, 65536,
+        ];
+        for big_endian in [false, true] {
+            for (case_idx, &len) in raw_sizes.iter().enumerate() {
+                let mut data = vec![0_u8; len];
+                fill_prng(
+                    &mut data,
+                    0xCAFE_BABE_u64 ^ ((case_idx as u64 + 1) * 0x9E37_79B9),
+                );
+                let transform = WalChecksumTransform::from_aligned_bytes(&data, big_endian)
+                    .expect("aligned transform");
+                for seed in seeds {
+                    let expected =
+                        independent_scalar_reference(&data, seed.s1, seed.s2, big_endian);
+                    let direct = sqlite_wal_checksum(&data, seed.s1, seed.s2, big_endian)
+                        .expect("sqlite_wal_checksum");
+                    assert_eq!(
+                        direct, expected,
+                        "sqlite_wal_checksum mismatch (be={big_endian}, len={len}, seed={seed:?})"
+                    );
+                    assert_eq!(
+                        transform.apply(seed),
+                        expected,
+                        "from_aligned_bytes mismatch (be={big_endian}, len={len}, seed={seed:?})"
+                    );
+                }
+            }
+        }
+
+        // 2. Full WAL frame transforms (both `for_wal_frame` and
+        //    `for_wal_frame_parts_with_coefficients`) chained across batches 1, 2, 8, 64
+        //    and all 8 SQLite page sizes for both LE and BE checksum words.
+        let page_sizes = [512_usize, 1024, 2048, 4096, 8192, 16384, 32768, 65536];
+        for big_endian in [false, true] {
+            for &page_size in &page_sizes {
+                let frame_coeffs =
+                    WalChecksumTransform::frame_linear_coefficients_for_page_size(page_size);
+                let batch_sizes: &[usize] = if page_size <= 4096 {
+                    &[1, 2, 8, 64]
+                } else {
+                    &[1, 2, 8]
+                };
+                for &batch_size in batch_sizes {
+                    let initial_seed = SqliteWalChecksum {
+                        s1: 0xDEAD_BEEF ^ (page_size as u32),
+                        s2: 0xCAFE_1234 ^ (batch_size as u32),
+                    };
+                    let mut ref_running = initial_seed;
+                    let mut parts_running = initial_seed;
+                    let mut frame_running = initial_seed;
+                    let mut compute_running = initial_seed;
+                    let mut chained = WalChecksumTransform::identity();
+                    let mut page = vec![0_u8; page_size];
+                    let mut frame = vec![0_u8; WAL_FRAME_HEADER_SIZE + page_size];
+
+                    for frame_idx in 0..batch_size {
+                        let page_number = u32::try_from(frame_idx + 1).expect("fits u32");
+                        let db_size = if frame_idx + 1 == batch_size {
+                            u32::try_from(batch_size + 3).expect("fits u32")
+                        } else {
+                            0
+                        };
+                        fill_prng(
+                            &mut page,
+                            ((page_size as u64) << 32)
+                                ^ ((batch_size as u64) << 16)
+                                ^ (frame_idx as u64 + 1),
+                        );
+                        frame[..4].copy_from_slice(&page_number.to_be_bytes());
+                        frame[4..8].copy_from_slice(&db_size.to_be_bytes());
+                        frame[8..12].copy_from_slice(&0x1122_3344_u32.to_be_bytes());
+                        frame[12..16].copy_from_slice(&0x5566_7788_u32.to_be_bytes());
+                        frame[16..24].fill(0);
+                        frame[WAL_FRAME_HEADER_SIZE..].copy_from_slice(&page);
+
+                        let hdr_ref = independent_scalar_reference(
+                            &frame[..8],
+                            ref_running.s1,
+                            ref_running.s2,
+                            big_endian,
+                        );
+                        ref_running =
+                            independent_scalar_reference(&page, hdr_ref.s1, hdr_ref.s2, big_endian);
+
+                        let t_parts = WalChecksumTransform::for_wal_frame_parts_with_coefficients(
+                            page_number,
+                            db_size,
+                            &page,
+                            big_endian,
+                            frame_coeffs,
+                        );
+                        let t_frame =
+                            WalChecksumTransform::for_wal_frame(&frame, page_size, big_endian)
+                                .expect("for_wal_frame");
+                        assert_eq!(
+                            t_parts, t_frame,
+                            "parts vs frame transform mismatch (be={big_endian}, page_size={page_size}, frame_idx={frame_idx})"
+                        );
+
+                        parts_running = t_parts.apply(parts_running);
+                        frame_running = t_frame.apply(frame_running);
+                        compute_running = compute_wal_frame_checksum(
+                            &frame,
+                            page_size,
+                            compute_running,
+                            big_endian,
+                        )
+                        .expect("compute_wal_frame_checksum");
+                        chained = chained.then(t_parts);
+
+                        assert_eq!(
+                            parts_running, ref_running,
+                            "parts running mismatch (be={big_endian}, page_size={page_size}, batch={batch_size}, idx={frame_idx})"
+                        );
+                        assert_eq!(
+                            frame_running, ref_running,
+                            "frame running mismatch (be={big_endian}, page_size={page_size}, batch={batch_size}, idx={frame_idx})"
+                        );
+                        assert_eq!(
+                            compute_running, ref_running,
+                            "compute_wal_frame_checksum mismatch (be={big_endian}, page_size={page_size}, batch={batch_size}, idx={frame_idx})"
+                        );
+                    }
+                    assert_eq!(
+                        chained.apply(initial_seed),
+                        ref_running,
+                        "composed batch transform mismatch (be={big_endian}, page_size={page_size}, batch={batch_size})"
                     );
                 }
             }

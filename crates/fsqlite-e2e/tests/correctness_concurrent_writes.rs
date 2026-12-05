@@ -617,3 +617,119 @@ fn bd_qlc7z_64_concurrent_writers_published_state_exact_and_zero_fallbacks() {
         "bead_id=bd-qlc7z expected 0 published-page direct-slot exhaustion fallbacks at 64 writers (page_count={page_count}), got {fallbacks}"
     );
 }
+
+/// Keeper for bd-ocljy: FrankenSQLite writes uncheckpointed WAL batches across
+/// varying transaction sizes (single-page through multi-dozen-page batches) via
+/// the concurrent WAL append path (`prepare_frame_bytes_with_transforms_into`).
+/// Copying the raw `.db` + `.db-wal` (deliberately omitting `-shm`) and opening
+/// with stock C SQLite (`rusqlite` 3.54.1) forces a full from-scratch WAL
+/// checksum recovery (`walIndexRecover`) and proves 100% wire/checksum parity.
+#[test]
+fn bd_ocljy_wal_prepared_batch_recovered_and_read_by_stock_sqlite3() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("bd_ocljy_src.db");
+    let db_str = db_path.to_str().expect("utf-8 path").to_owned();
+
+    // Keep one connection alive until after copying `.db` + `.db-wal` so a
+    // clean close-time checkpoint cannot erase the WAL before stock SQLite
+    // verifies every frame checksum from scratch.
+    let keeper_conn = fsqlite::blocking::Connection::open(&db_str).expect("open keeper conn");
+    bd_qlc7z_retry_exec(&keeper_conn, "PRAGMA journal_mode=WAL;", &[]).unwrap();
+    bd_qlc7z_retry_exec(&keeper_conn, "PRAGMA synchronous=NORMAL;", &[]).unwrap();
+    bd_qlc7z_retry_exec(&keeper_conn, "PRAGMA wal_autocheckpoint=0;", &[]).unwrap();
+    bd_qlc7z_retry_exec(&keeper_conn, "PRAGMA busy_timeout=10000;", &[]).unwrap();
+    bd_qlc7z_retry_exec(
+        &keeper_conn,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, batch INTEGER NOT NULL, val INTEGER NOT NULL, payload TEXT NOT NULL);",
+        &[],
+    )
+    .unwrap();
+
+    // Force one checkpoint of the empty schema so the main DB contains the
+    // table definition, then disable autocheckpoint and write all data frames
+    // purely into the uncheckpointed WAL across small, medium, and large batches.
+    bd_qlc7z_retry_exec(&keeper_conn, "PRAGMA wal_checkpoint(TRUNCATE);", &[]).unwrap();
+    bd_qlc7z_retry_exec(&keeper_conn, "PRAGMA wal_autocheckpoint=0;", &[]).unwrap();
+
+    // Batch sizes chosen to exercise 1-frame, ~2-frame, ~8-frame, and >64-frame
+    // prepared WAL batches (each row payload is ~500 bytes, ~7 rows/page).
+    let batch_row_counts: &[i64] = &[1, 10, 60, 500];
+    let mut next_id = 1_i64;
+    let mut expected_rows = 0_i64;
+    let mut expected_val_sum = 0_i64;
+
+    let writer = fsqlite::blocking::Connection::open(&db_str).expect("open writer conn");
+    bd_qlc7z_retry_exec(&writer, "PRAGMA journal_mode=WAL;", &[]).unwrap();
+    bd_qlc7z_retry_exec(&writer, "PRAGMA synchronous=NORMAL;", &[]).unwrap();
+    bd_qlc7z_retry_exec(&writer, "PRAGMA wal_autocheckpoint=0;", &[]).unwrap();
+    bd_qlc7z_retry_exec(&writer, "PRAGMA busy_timeout=10000;", &[]).unwrap();
+
+    for (batch_idx, &rows_in_batch) in batch_row_counts.iter().enumerate() {
+        let batch_tag = i64::try_from(batch_idx + 1).expect("batch fits i64");
+        bd_qlc7z_retry_exec(&writer, "BEGIN CONCURRENT;", &[]).unwrap();
+        for row_i in 0..rows_in_batch {
+            let id = next_id;
+            next_id += 1;
+            let val = batch_tag * 10_000 + row_i;
+            let payload = format!("bd-ocljy-b{batch_tag}-r{row_i:04}-{}", "X".repeat(480));
+            bd_qlc7z_retry_exec(
+                &writer,
+                "INSERT INTO items (id, batch, val, payload) VALUES (?1, ?2, ?3, ?4);",
+                &[
+                    fsqlite::SqliteValue::Integer(id),
+                    fsqlite::SqliteValue::Integer(batch_tag),
+                    fsqlite::SqliteValue::Integer(val),
+                    fsqlite::SqliteValue::Text(payload.into()),
+                ],
+            )
+            .unwrap();
+            expected_rows += 1;
+            expected_val_sum += val;
+        }
+        bd_qlc7z_retry_exec(&writer, "COMMIT;", &[]).unwrap();
+    }
+
+    let wal_src = dir.path().join("bd_ocljy_src.db-wal");
+    let wal_len = std::fs::metadata(&wal_src)
+        .expect("uncheckpointed -wal file must exist")
+        .len();
+    // 500 rows * ~500B > 250 KiB -> well over 64 WAL frames (4120 bytes each).
+    assert!(
+        wal_len > 32 + 64 * 4120,
+        "expected uncheckpointed WAL > 64 frames, got {wal_len} bytes"
+    );
+
+    // Copy ONLY `.db` and `.db-wal` (no `-shm`) so stock C SQLite MUST run full
+    // WAL header + frame checksum validation on every frame during recovery.
+    let recovery_dir = tempfile::tempdir().expect("recovery tempdir");
+    let rec_db = recovery_dir.path().join("recovered.db");
+    let rec_wal = recovery_dir.path().join("recovered.db-wal");
+    std::fs::copy(&db_path, &rec_db).expect("copy db");
+    std::fs::copy(&wal_src, &rec_wal).expect("copy wal");
+    drop(writer);
+    drop(keeper_conn);
+
+    let stock = rusqlite::Connection::open(&rec_db).expect("stock sqlite3 open");
+    let integrity: String = stock
+        .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+        .expect("stock integrity_check");
+    assert_eq!(
+        integrity, "ok",
+        "stock SQLite integrity_check failed after WAL recovery: {integrity}"
+    );
+    let (actual_rows, actual_val_sum): (i64, i64) = stock
+        .query_row(
+            "SELECT count(*), coalesce(sum(val), 0) FROM items;",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("stock query items");
+    assert_eq!(
+        actual_rows, expected_rows,
+        "bead_id=bd-ocljy stock SQLite WAL recovery lost rows (expected {expected_rows}, got {actual_rows}); check WAL frame checksums"
+    );
+    assert_eq!(
+        actual_val_sum, expected_val_sum,
+        "bead_id=bd-ocljy stock SQLite WAL recovery value sum mismatch"
+    );
+}
