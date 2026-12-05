@@ -1344,27 +1344,39 @@ unsafe fn run_bind_destructor(xdel: SqliteDestructor, ptr: *const c_void) {
     func(ptr.cast_mut());
 }
 
-/// Resolve a 1-based parameter index to its 0-based binding slot, or `None`
-/// (which callers map to `SQLITE_RANGE`) when out of range. bd-w2i2w.
-unsafe fn binding_slot_index(stmt: *const Sqlite3Stmt, index: c_int) -> Option<usize> {
-    if index < 1 {
-        return None;
+/// SQLite requires an explicit reset before rebinding a stepped statement,
+/// including after DONE or an execution error. Check readiness before range
+/// and before copying any caller data.
+unsafe fn binding_slot_index(stmt: *mut Sqlite3Stmt, index: c_int) -> Result<usize, c_int> {
+    let Some(stmt) = stmt.as_ref() else {
+        return Err(SQLITE_MISUSE);
+    };
+    let db = &*stmt.db;
+    if stmt.last_step_code != SQLITE_OK {
+        db.set_error_message_and_code("bad parameter or other API misuse", SQLITE_MISUSE);
+        return Err(SQLITE_MISUSE);
     }
-    let s = &*stmt;
-    let slot = (index as usize).checked_sub(1)?;
-    (slot < s.bindings.len()).then_some(slot)
+    if index < 1 || index as usize > stmt.bindings.len() {
+        db.set_error_message_and_code("column index out of range", SQLITE_RANGE);
+        return Err(SQLITE_RANGE);
+    }
+    if db.last_error_code.load(Ordering::Relaxed) != SQLITE_OK {
+        db.clear_error();
+    }
+    Ok(index as usize - 1)
 }
 
-/// Store a resolved value into parameter `index`, mapping out-of-range to
-/// `SQLITE_RANGE`. bd-w2i2w.
-unsafe fn store_binding(stmt: *mut Sqlite3Stmt, index: c_int, value: SqliteValue) -> c_int {
+unsafe fn store_binding(
+    stmt: *mut Sqlite3Stmt,
+    index: c_int,
+    value: impl FnOnce() -> SqliteValue,
+) -> c_int {
     match binding_slot_index(stmt, index) {
-        Some(slot) => {
-            let s = &mut *stmt;
-            s.bindings[slot] = value;
+        Ok(slot) => {
+            (&mut *stmt).bindings[slot] = value();
             SQLITE_OK
         }
-        None => SQLITE_RANGE,
+        Err(code) => code,
     }
 }
 
@@ -1378,10 +1390,7 @@ pub unsafe extern "C" fn sqlite3_bind_int64(
     index: c_int,
     value: i64,
 ) -> c_int {
-    if stmt.is_null() {
-        return SQLITE_MISUSE;
-    }
-    store_binding(stmt, index, SqliteValue::Integer(value))
+    store_binding(stmt, index, || SqliteValue::Integer(value))
 }
 
 /// Bind a 32-bit integer to parameter `index` (1-based).
@@ -1407,10 +1416,7 @@ pub unsafe extern "C" fn sqlite3_bind_double(
     index: c_int,
     value: c_double,
 ) -> c_int {
-    if stmt.is_null() {
-        return SQLITE_MISUSE;
-    }
-    store_binding(stmt, index, SqliteValue::Float(value))
+    store_binding(stmt, index, || SqliteValue::Float(value))
 }
 
 /// Bind SQL NULL to parameter `index` (1-based).
@@ -1419,10 +1425,7 @@ pub unsafe extern "C" fn sqlite3_bind_double(
 /// `stmt` must be a valid handle from `sqlite3_prepare_v2`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_bind_null(stmt: *mut Sqlite3Stmt, index: c_int) -> c_int {
-    if stmt.is_null() {
-        return SQLITE_MISUSE;
-    }
-    store_binding(stmt, index, SqliteValue::Null)
+    store_binding(stmt, index, || SqliteValue::Null)
 }
 
 /// Bind UTF-8 text to parameter `index` (1-based).
@@ -1443,33 +1446,22 @@ pub unsafe extern "C" fn sqlite3_bind_text(
     n: c_int,
     xdel: SqliteDestructor,
 ) -> c_int {
-    // Stock SQLite invokes a real destructor even when the bind FAILS: its
-    // `bindText` runs `xDel(zData)` whenever `vdbeUnbind` returns non-OK (null /
-    // not-ready stmt → SQLITE_MISUSE, out-of-range index → SQLITE_RANGE). Match
-    // that so a caller's heap-backed buffer is not leaked on a failed bind
-    // (bd-3745a). STATIC/TRANSIENT sentinels are no-ops inside the helper.
-    if stmt.is_null() {
-        run_bind_destructor(xdel, text.cast());
-        return SQLITE_MISUSE;
-    }
-    // Validate the index before touching the caller's buffer, matching SQLite.
-    if binding_slot_index(stmt, index).is_none() {
-        run_bind_destructor(xdel, text.cast());
-        return SQLITE_RANGE;
-    }
-    let value = if text.is_null() {
-        SqliteValue::Null
-    } else {
-        let bytes: &[u8] = if n < 0 {
+    let code = store_binding(stmt, index, || {
+        if text.is_null() {
+            return SqliteValue::Null;
+        }
+        let bytes = if n < 0 {
             CStr::from_ptr(text).to_bytes()
         } else {
             std::slice::from_raw_parts(text.cast::<u8>(), n as usize)
         };
-        let value = SqliteValue::Text(SmallText::from_bytes(bytes));
+        SqliteValue::Text(SmallText::from_bytes(bytes))
+    });
+    // SQLite also disposes of the caller's buffer when binding fails.
+    if code != SQLITE_OK || !text.is_null() {
         run_bind_destructor(xdel, text.cast());
-        value
-    };
-    store_binding(stmt, index, value)
+    }
+    code
 }
 
 /// Bind a BLOB to parameter `index` (1-based).
@@ -1489,30 +1481,24 @@ pub unsafe extern "C" fn sqlite3_bind_blob(
     n: c_int,
     xdel: SqliteDestructor,
 ) -> c_int {
-    // See `sqlite3_bind_text`: dispose of a real destructor on the failing bind
-    // paths so heap-backed blobs are not leaked (bd-3745a).
-    if stmt.is_null() {
-        run_bind_destructor(xdel, data);
-        return SQLITE_MISUSE;
-    }
-    if binding_slot_index(stmt, index).is_none() {
-        run_bind_destructor(xdel, data);
-        return SQLITE_RANGE;
-    }
-    let value = if data.is_null() {
-        SqliteValue::Null
+    let slot = match binding_slot_index(stmt, index) {
+        Ok(slot) => slot,
+        Err(code) => {
+            run_bind_destructor(xdel, data);
+            return code;
+        }
+    };
+    if data.is_null() {
+        (&mut *stmt).bindings[slot] = SqliteValue::Null;
     } else {
         if n < 0 {
-            // Negative length is an API-armor misuse; stock rejects it up front
-            // (before the bind machinery) and does not invoke the destructor.
             return SQLITE_MISUSE;
         }
         let bytes = std::slice::from_raw_parts(data.cast::<u8>(), n as usize);
-        let value = SqliteValue::Blob(std::sync::Arc::from(bytes));
+        (&mut *stmt).bindings[slot] = SqliteValue::Blob(std::sync::Arc::from(bytes));
         run_bind_destructor(xdel, data);
-        value
-    };
-    store_binding(stmt, index, value)
+    }
+    SQLITE_OK
 }
 
 /// Bind a BLOB of `n` zero bytes to parameter `index` (1-based).
@@ -1525,12 +1511,9 @@ pub unsafe extern "C" fn sqlite3_bind_zeroblob(
     index: c_int,
     n: c_int,
 ) -> c_int {
-    if stmt.is_null() {
-        return SQLITE_MISUSE;
-    }
-    let len = n.max(0) as usize;
-    let value = SqliteValue::Blob(std::sync::Arc::from(vec![0u8; len].as_slice()));
-    store_binding(stmt, index, value)
+    store_binding(stmt, index, || {
+        SqliteValue::Blob(vec![0u8; n.max(0) as usize].into())
+    })
 }
 
 /// Number of bindable parameters in the prepared statement (the largest index).
@@ -4244,6 +4227,80 @@ mod tests {
             assert_eq!(sqlite3_bind_parameter_index(stmt, numbered.as_ptr()), 2);
             sqlite3_finalize(stmt);
             sqlite3_close(db);
+        }
+    }
+
+    #[test]
+    fn test_bind_requires_reset_after_row_and_done() {
+        unsafe {
+            static FREES: AtomicUsize = AtomicUsize::new(0);
+            unsafe extern "C" fn destructor(_: *mut c_void) {
+                FREES.fetch_add(1, Ordering::Relaxed);
+            }
+
+            let db = open_memory();
+            let stmt = prepare(db, "SELECT ?1");
+            assert_eq!(sqlite3_bind_int(stmt, 1, 7), SQLITE_OK);
+            assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+            assert_eq!(sqlite3_bind_int64(stmt, 1, 8), SQLITE_MISUSE);
+            assert_eq!(sqlite3_column_int(stmt, 0), 7);
+            assert_eq!(
+                sqlite3_bind_text(stmt, 2, c"x".as_ptr(), -1, Some(destructor)),
+                SQLITE_MISUSE
+            );
+            assert_eq!(
+                sqlite3_bind_blob(stmt, 1, c"y".as_ptr().cast(), 1, Some(destructor)),
+                SQLITE_MISUSE
+            );
+            assert_eq!(FREES.load(Ordering::Relaxed), 2);
+            assert_eq!(sqlite3_step(stmt), SQLITE_DONE);
+            assert_eq!(sqlite3_bind_zeroblob(stmt, 0, 8), SQLITE_MISUSE);
+            assert_eq!(sqlite3_bind_double(stmt, 1, 3.5), SQLITE_MISUSE);
+            // Automatic reexecution retains the original binding.
+            assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+            assert_eq!(sqlite3_column_int(stmt, 0), 7);
+
+            // Clearing bindings during execution preserves the current row.
+            assert_eq!(sqlite3_bind_null(stmt, 1), SQLITE_MISUSE);
+            assert_eq!(sqlite3_clear_bindings(stmt), SQLITE_OK);
+            assert_eq!(sqlite3_errcode(db), SQLITE_MISUSE);
+            assert_eq!(sqlite3_column_int(stmt, 0), 7);
+            assert_eq!(sqlite3_bind_null(stmt, 1), SQLITE_MISUSE);
+            assert_eq!(sqlite3_reset(stmt), SQLITE_OK);
+            assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+            assert_eq!(sqlite3_column_type(stmt, 0), SQLITE_NULL);
+            assert_eq!(sqlite3_reset(stmt), SQLITE_OK);
+
+            assert_eq!(sqlite3_bind_int(stmt, 2, 9), SQLITE_RANGE);
+            assert_eq!(sqlite3_errcode(db), SQLITE_RANGE);
+            assert_eq!(sqlite3_bind_int(stmt, 1, 9), SQLITE_OK);
+            assert_eq!(sqlite3_errcode(db), SQLITE_OK);
+            assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+            assert_eq!(sqlite3_column_int(stmt, 0), 9);
+            assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    #[test]
+    fn test_bind_after_failed_step_requires_reset() {
+        unsafe {
+            let db = open_memory();
+            schema_exec_ok(
+                db,
+                "CREATE TABLE t(x INTEGER PRIMARY KEY); INSERT INTO t VALUES(1)",
+            );
+            let stmt = prepare(db, "INSERT INTO t VALUES(?1)");
+            assert_eq!(sqlite3_bind_int(stmt, 1, 1), SQLITE_OK);
+            assert_eq!(sqlite3_step(stmt), SQLITE_CONSTRAINT);
+            assert_eq!(sqlite3_bind_int(stmt, 1, 2), SQLITE_MISUSE);
+            assert_eq!(sqlite3_errcode(db), SQLITE_MISUSE);
+            assert_eq!(sqlite3_reset(stmt), SQLITE_CONSTRAINT);
+            assert_eq!(sqlite3_bind_int(stmt, 1, 2), SQLITE_OK);
+            assert_eq!(sqlite3_step(stmt), SQLITE_DONE);
+            assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+            assert_eq!(schema_query_int(db, "SELECT count(*) FROM t"), 2);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
         }
     }
 
