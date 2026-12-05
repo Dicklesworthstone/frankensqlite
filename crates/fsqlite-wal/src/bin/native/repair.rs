@@ -335,6 +335,7 @@ fn settle_writes<W: RepairFile>(
     }
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)] // WindowsVfs is non-Copy
 fn recheck_names(vfs: &NativeVfs, cx: &Cx, source: &Path, captured: &CapturedSource) -> Result<()> {
     let wal_path = companion(source, "-wal");
     for (path, identity, flags) in [
@@ -357,6 +358,7 @@ fn recheck_names(vfs: &NativeVfs, cx: &Cx, source: &Path, captured: &CapturedSou
 
 /// Return the verified backup owner, not merely a successful pathname write.
 /// Its descriptor stays alive until source settlement and fence restoration end.
+#[allow(clippy::trivially_copy_pass_by_ref)] // WindowsVfs is non-Copy
 fn backup_original(
     vfs: &NativeVfs,
     cx: &Cx,

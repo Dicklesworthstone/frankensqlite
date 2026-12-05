@@ -484,6 +484,7 @@ fn is_source_artifact(source: &Path, destination: &Path) -> bool {
             .any(|suffix| destination == companion(source, suffix).as_path())
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)] // WindowsVfs is non-Copy
 fn refuse_destination_artifacts(vfs: &NativeVfs, cx: &Cx, path: &Path) -> Result<()> {
     for suffix in RECOVERY_COMPANION_SUFFIXES {
         let artifact = companion(path, suffix);
