@@ -1234,10 +1234,12 @@ pub async fn persist_to_reserved_sqlite_with_header_and_master_entries<S: BuildH
 }
 
 /// Like [`persist_to_reserved_sqlite_with_header_and_master_entries`], but
-/// optionally activates page-level encryption on the staged pager before any
-/// schema or user row pages are written. `collation_registry` carries the
-/// source connection's comparators, including replacements of built-in names,
-/// into table/index ordering and partial-index expression evaluation.
+/// optionally activates page-level encryption on the staged pager.
+///
+/// The cipher is active before any schema or user row pages are written.
+/// `collation_registry` carries the source connection's comparators, including
+/// replacements of built-in names, into table/index ordering and partial-index
+/// expression evaluation.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
 pub async fn persist_to_reserved_sqlite_with_header_and_master_entries_and_cipher<S: BuildHasher>(

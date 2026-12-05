@@ -790,9 +790,11 @@ pub struct ReusableTableExecutionState {
 }
 
 /// Borrowed counterpart of [`ReusableTableExecutionState`] for steady-state
-/// `VdbeEngine` reuse (bd-fpr5g lever 5): compares each shared `Arc` by
-/// `Arc::ptr_eq` first and clones only when an identity actually changed,
-/// avoiding ~20+ atomic refcount operations per statement.
+/// `VdbeEngine` reuse (bd-fpr5g lever 5).
+///
+/// Compares each shared `Arc` by `Arc::ptr_eq` first and clones only when an
+/// identity actually changed, avoiding ~20+ atomic refcount operations per
+/// statement.
 #[allow(clippy::struct_excessive_bools)]
 pub struct ReusableTableExecutionStateRef<'a> {
     pub func_registry: &'a Arc<FunctionRegistry>,
