@@ -1500,6 +1500,220 @@ impl DecodedPageMemo {
     }
 }
 
+/// Routing keys and child page numbers of interior table images one cursor
+/// searches repeatedly (bd-w4pr1.13.18, bd-ad0ey).
+///
+/// An interior descent decodes `~log2(cells)` routing rowids and one child
+/// pointer from their cells; an image searched repeatedly keeps all of them
+/// and is searched as a slice via `partition_point` instead.
+///
+/// Nothing is heap-allocated until the cursor has performed
+/// `ROUTING_KEY_FIRST_MIN_SEARCHES` root descents, which sits above short
+/// multi-lookup statements (`point_rowid` = 1 lookup, `multicol_eq_1000` = 5
+/// lookups, `orderby_page_500x20` = 20 lookups) so short cursors stay
+/// allocation-free and decode-free and execute only a single integer check per
+/// level. Once allocated, `table` is direct-mapped by page number across
+/// `ROUTING_KEY_MEMO_SLOTS` slots and never handed to another page, preventing
+/// collision thrash.
+#[derive(Debug, Default)]
+struct RoutingKeyMemo {
+    table: Option<Box<RoutingKeyTable>>,
+    root_searches: u32,
+}
+
+const ROUTING_KEY_MEMO_SLOTS: usize = 64;
+const ROUTING_KEY_FIRST_MIN_SEARCHES: u32 = 32;
+
+#[derive(Debug)]
+struct KeptRoutingPage {
+    page_no: PageNumber,
+    image_token: u64,
+    keys: Box<[i64]>,
+    children: Box<[PageNumber]>,
+}
+
+#[derive(Debug)]
+enum RoutingEntry {
+    Counting {
+        page_no: PageNumber,
+        image_token: u64,
+        searches: u32,
+    },
+    Kept(KeptRoutingPage),
+}
+
+#[derive(Debug)]
+struct RoutingKeyTable {
+    entries: [Option<RoutingEntry>; ROUTING_KEY_MEMO_SLOTS],
+}
+
+impl RoutingKeyTable {
+    fn new_boxed() -> Box<Self> {
+        const NONE_ENTRY: Option<RoutingEntry> = None;
+        Box::new(Self {
+            entries: [NONE_ENTRY; ROUTING_KEY_MEMO_SLOTS],
+        })
+    }
+}
+
+/// Searches after which an interior image keeps its keys once the cursor's
+/// routing table is active: `2 + cell_count / 20`.
+#[inline]
+fn routing_key_threshold(cell_count: u16) -> u32 {
+    2 + u32::from(cell_count) / 20
+}
+
+/// Decode every routing rowid and child page pointer of an interior table
+/// image, matching [`BtCursor::table_interior_rowid_at`] and
+/// [`BtCursor::read_interior_child_inline`]: 4-byte big-endian left child plus
+/// rowid varint at each checked cell pointer, followed by `right_child`.
+///
+/// Returns `None` if any cell/child fails to decode or if keys are not
+/// monotonic non-decreasing; the caller then keeps no keys and falls back to
+/// cell-by-cell decoding so corruption errors surface identically.
+#[cold]
+#[inline(never)]
+fn decode_routing_keys(
+    entry: &StackEntry,
+    page_no: PageNumber,
+    image_token: u64,
+) -> Option<KeptRoutingPage> {
+    if !(entry.header.page_type.is_interior() && entry.header.page_type.is_table()) {
+        return None;
+    }
+    let cell_count = usize::from(entry.header.cell_count);
+    if entry.cell_pointers.len() != cell_count {
+        return None;
+    }
+    let right_child = entry.header.right_child?;
+    let page = entry.usable_bytes();
+    let mut keys = Vec::with_capacity(cell_count);
+    let mut children = Vec::with_capacity(cell_count + 1);
+    for &offset in &entry.cell_pointers {
+        let cell = page.get(usize::from(offset)..)?;
+        let child_bytes: [u8; 4] = cell.get(..4)?.try_into().ok()?;
+        let child = PageNumber::new(u32::from_be_bytes(child_bytes))?;
+        let (rowid_raw, _) = read_varint(cell.get(4..)?)?;
+        #[allow(clippy::cast_possible_wrap)]
+        let rowid = rowid_raw as i64;
+        if keys.last().is_some_and(|&prev| rowid < prev) {
+            return None;
+        }
+        keys.push(rowid);
+        children.push(child);
+    }
+    children.push(right_child);
+    Some(KeptRoutingPage {
+        page_no,
+        image_token,
+        keys: keys.into_boxed_slice(),
+        children: children.into_boxed_slice(),
+    })
+}
+
+impl RoutingKeyMemo {
+    #[inline]
+    fn slot(page_no: PageNumber) -> usize {
+        usize::try_from(page_no.get()).unwrap_or(0) & (ROUTING_KEY_MEMO_SLOTS - 1)
+    }
+
+    /// Record one root descent before entering the descent loop.
+    #[inline]
+    fn note_descent(&mut self) {
+        if self.root_searches < ROUTING_KEY_FIRST_MIN_SEARCHES {
+            self.root_searches += 1;
+        }
+    }
+
+    /// Whether this cursor has crossed the warm-up threshold and should consult
+    /// (or initialize) its routing-key table on interior levels.
+    #[inline]
+    fn is_ready(&self) -> bool {
+        self.root_searches >= ROUTING_KEY_FIRST_MIN_SEARCHES
+    }
+
+    /// Kept routing keys and child pointers for `entry`'s exact immutable image.
+    #[inline]
+    fn lookup(&self, entry: &StackEntry) -> Option<(&[i64], &[PageNumber])> {
+        let table = self.table.as_deref()?;
+        match table.entries[Self::slot(entry.page_no)].as_ref()? {
+            RoutingEntry::Kept(kept)
+                if kept.page_no == entry.page_no
+                    && kept.image_token == entry.page_data.image_token() =>
+            {
+                Some((kept.keys.as_ref(), kept.children.as_ref()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Count one uncached interior table search once the cursor is warm,
+    /// allocating the table on the first warm interior search and keeping
+    /// images once they reach [`routing_key_threshold`].
+    #[cold]
+    #[inline(never)]
+    fn note_miss_cold(&mut self, entry: &StackEntry) {
+        let page_no = entry.page_no;
+        let token = entry.page_data.image_token();
+        let threshold = routing_key_threshold(entry.header.cell_count);
+        let first_init = self.table.is_none();
+        let table = self.table.get_or_insert_with(RoutingKeyTable::new_boxed);
+        let slot = &mut table.entries[Self::slot(page_no)];
+        let searches = if first_init {
+            self.root_searches
+        } else {
+            match slot {
+                None => 1,
+                Some(RoutingEntry::Counting {
+                    page_no: counted_page,
+                    image_token,
+                    searches,
+                }) if *counted_page == page_no => {
+                    if *image_token == token {
+                        searches.saturating_add(1)
+                    } else {
+                        1
+                    }
+                }
+                // An older image of this page kept keys: count the new one.
+                Some(RoutingEntry::Kept(kept))
+                    if kept.page_no == page_no && kept.image_token != token =>
+                {
+                    1
+                }
+                // Another page already owns this slot: never replace it.
+                Some(_) => return,
+            }
+        };
+        if searches >= threshold {
+            Self::keep_in_table(table, entry, token);
+        } else {
+            *slot = Some(RoutingEntry::Counting {
+                page_no,
+                image_token: token,
+                searches,
+            });
+        }
+    }
+
+    /// Keep `entry`'s keys and children in its slot, or reset count to 0 when
+    /// decoding declines so malformed pages are not retried on every search.
+    #[cold]
+    #[inline(never)]
+    fn keep_in_table(table: &mut RoutingKeyTable, entry: &StackEntry, image_token: u64) {
+        let page_no = entry.page_no;
+        let slot = &mut table.entries[Self::slot(page_no)];
+        *slot = Some(match decode_routing_keys(entry, page_no, image_token) {
+            Some(kept) => RoutingEntry::Kept(kept),
+            None => RoutingEntry::Counting {
+                page_no,
+                image_token,
+                searches: 0,
+            },
+        });
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Cursor stack entry
 // ---------------------------------------------------------------------------
@@ -3280,6 +3494,8 @@ pub struct BtCursor<P> {
     last_known_depth: Option<usize>,
     /// Headers and checked cell pointers of page images this cursor loaded.
     decoded_pages: DecodedPageMemo,
+    /// Thresholded routing keys and child pointers of hot interior table pages.
+    routing_keys: RoutingKeyMemo,
     /// Whether the last `index_insert` seek ran past the last cell of the
     /// rightmost leaf, i.e. the key sorts after every key already stored.
     last_index_insert_past_rightmost: bool,
@@ -3890,6 +4106,7 @@ impl<P: PageReader> BtCursor<P> {
             rightmost_leaf_cache: None,
             last_known_depth: None,
             decoded_pages: DecodedPageMemo::default(),
+            routing_keys: RoutingKeyMemo::default(),
             last_index_insert_past_rightmost: false,
             resident_seek_declined: false,
             seek_cache: TableSeekCache::default(),
@@ -5483,6 +5700,7 @@ impl<P: PageReader> BtCursor<P> {
         // holds only the landing leaf, so it offers no root to reuse. Only a
         // reader that tracks dirty pages qualifies (`tracks_dirty_pages`).
         let reuse_path = self.pager.tracks_dirty_pages();
+        self.routing_keys.note_descent();
         let mut depth = 0_usize;
         let mut current_page = self.root_page;
 
@@ -5577,8 +5795,21 @@ impl<P: PageReader> BtCursor<P> {
             }
 
             // Interior table page: binary search to find which child to descend.
-            let child_idx = Self::binary_search_table_interior(cx, entry, target_rowid)?;
-            let child = Self::read_interior_child_inline(entry, child_idx)?;
+            // Short cursors stay below the routing-key warm-up threshold and
+            // run the unmodified cell search directly; warm cursors dispatch
+            // out-of-line so this async loop stays compact for short queries.
+            let (child_idx, child) = if self.routing_keys.is_ready() {
+                Self::search_interior_with_routing_keys(
+                    &mut self.routing_keys,
+                    cx,
+                    entry,
+                    target_rowid,
+                )?
+            } else {
+                let child_idx = Self::binary_search_table_interior(cx, entry, target_rowid)?;
+                let child = Self::read_interior_child_inline(entry, child_idx)?;
+                (child_idx, child)
+            };
             self.stack[depth].cell_idx = child_idx;
             self.issue_prefetch_hint(cx, child);
             current_page = child;
@@ -6014,6 +6245,35 @@ impl<P: PageReader> BtCursor<P> {
             }
         }
         Ok(lo)
+    }
+
+    /// Search an interior table image's kept routing keys (bd-w4pr1.13.18,
+    /// bd-ad0ey), returning the same child index `0..=keys.len()` as
+    /// [`Self::binary_search_table_interior`].
+    #[inline]
+    fn binary_search_routing_keys(keys: &[i64], target: i64) -> Result<u16> {
+        let idx = keys.partition_point(|&key| key < target);
+        u16::try_from(idx).map_err(|_| FrankenError::internal("routing key index overflow"))
+    }
+
+    /// Out-of-line interior table search for warm cursors (bd-w4pr1.13.18,
+    /// bd-ad0ey): uses the kept routing-key slice and child array on hit, or
+    /// falls back to cell decoding and counts toward promotion on miss.
+    #[inline(never)]
+    fn search_interior_with_routing_keys(
+        routing_keys: &mut RoutingKeyMemo,
+        cx: &Cx,
+        entry: &StackEntry,
+        target_rowid: i64,
+    ) -> Result<(u16, PageNumber)> {
+        if let Some((keys, children)) = routing_keys.lookup(entry) {
+            let child_idx = Self::binary_search_routing_keys(keys, target_rowid)?;
+            return Ok((child_idx, children[usize::from(child_idx)]));
+        }
+        let child_idx = Self::binary_search_table_interior(cx, entry, target_rowid)?;
+        routing_keys.note_miss_cold(entry);
+        let child = Self::read_interior_child_inline(entry, child_idx)?;
+        Ok((child_idx, child))
     }
 
     /// Seek to a key in an index B-tree. Returns the seek result.
@@ -20712,6 +20972,322 @@ mod tests {
                 assert_eq!(cursor.payload(&cx).await.unwrap(), payload(rowid));
             }
             assert!(!cursor.table_move_to(&cx, 4_001).await.unwrap().is_found());
+        });
+    }
+
+    /// bd-w4pr1.13.18 / bd-ad0ey: short cursors stay below the warm-up
+    /// threshold with zero routing-table allocation; warm cursors keep routing
+    /// keys and child pointers whose search matches `binary_search_table_interior`
+    /// + `read_interior_child_inline` and full uncached descent across random
+    /// trees (including negative keys, sparse gaps, and empty interior pages).
+    #[test]
+    fn test_routing_key_memo_threshold_and_descent_equality_over_random_trees() {
+        type Cursor = BtCursor<MemPageStore>;
+        run_async(async {
+            let cx = Cx::new();
+            let routing: Vec<(PageNumber, i64)> = (0_u32..300)
+                .map(|i| (pn(10 + i), i64::from(i) * i64::from(i) - 2_000))
+                .collect();
+            let mut store = MemPageStore::new(USABLE);
+            store.pages.insert(2, build_interior_table(&routing, pn(9)));
+            let mut cursor = BtCursor::new(store, pn(2), USABLE, true);
+            let entry = cursor.load_page(&cx, pn(2)).await.unwrap();
+
+            // Short cursor (< ROUTING_KEY_FIRST_MIN_SEARCHES descents): zero allocation.
+            for _ in 0..(ROUTING_KEY_FIRST_MIN_SEARCHES - 1) {
+                cursor.routing_keys.note_descent();
+                assert!(!cursor.routing_keys.is_ready());
+                assert!(cursor.routing_keys.table.is_none());
+                assert!(cursor.routing_keys.lookup(&entry).is_none());
+            }
+
+            // Crossing the warm-up threshold allocates the table and promotes the root.
+            cursor.routing_keys.note_descent();
+            assert!(cursor.routing_keys.is_ready());
+            let _ =
+                Cursor::search_interior_with_routing_keys(&mut cursor.routing_keys, &cx, &entry, 0)
+                    .unwrap();
+            let (keys, children) = cursor
+                .routing_keys
+                .lookup(&entry)
+                .expect("warm root image keeps its routing keys and children");
+            let keys = keys.to_vec();
+            let children = children.to_vec();
+            assert_eq!(keys.len(), 300);
+            assert_eq!(children.len(), 301);
+
+            for target in (-2_050_i64..=90_500).step_by(7) {
+                let kept_idx = Cursor::binary_search_routing_keys(&keys, target).unwrap();
+                let decoded_idx =
+                    Cursor::binary_search_table_interior(&cx, &entry, target).unwrap();
+                assert_eq!(kept_idx, decoded_idx, "index mismatch for target {target}");
+                assert_eq!(
+                    children[usize::from(kept_idx)],
+                    Cursor::read_interior_child_inline(&entry, decoded_idx).unwrap(),
+                    "child mismatch for target {target}"
+                );
+            }
+            for &exact in &[
+                i64::MIN,
+                -2_001,
+                -2_000,
+                -1_999,
+                0,
+                89_400,
+                89_401,
+                i64::MAX,
+            ] {
+                let kept_idx = Cursor::binary_search_routing_keys(&keys, exact).unwrap();
+                let decoded_idx = Cursor::binary_search_table_interior(&cx, &entry, exact).unwrap();
+                assert_eq!(kept_idx, decoded_idx, "boundary mismatch for {exact}");
+                assert_eq!(
+                    children[usize::from(kept_idx)],
+                    Cursor::read_interior_child_inline(&entry, decoded_idx).unwrap(),
+                    "boundary child mismatch for {exact}"
+                );
+            }
+            assert_eq!(
+                Cursor::binary_search_routing_keys(&[], 5).unwrap(),
+                0,
+                "empty interior page routes to right_child"
+            );
+
+            // Property check over multiple deterministic pseudo-random multi-level trees:
+            // warmed cursor descents match a fresh uncached cursor on every present and absent key.
+            let mut rng_state: u64 = 0x5EED_AD0E_CAFE_1234;
+            let mut next_u64 = || {
+                rng_state = rng_state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                rng_state
+            };
+
+            for trial in 0..3_u32 {
+                let mut tree_store = MemPageStore::new(USABLE);
+                tree_store.pages.insert(2, build_leaf_table(&[]));
+                let mut writer = BtCursor::new(tree_store, pn(2), USABLE, true);
+                let mut inserted = Vec::with_capacity(2_500);
+                let mut cur_id: i64 = -5_000 + i64::from(trial) * 777;
+                for i in 0..2_500_u32 {
+                    #[allow(clippy::cast_possible_wrap)]
+                    let step = 1 + (next_u64() % 19) as i64;
+                    cur_id += step;
+                    let val = serialize_record(&[
+                        SqliteValue::Integer(cur_id),
+                        SqliteValue::Text(
+                            format!("t{trial}-r{i}-{}", "x".repeat(48)).as_str().into(),
+                        ),
+                    ]);
+                    writer.table_insert(&cx, cur_id, &val).await.unwrap();
+                    inserted.push((cur_id, val));
+                }
+
+                // Warm the cursor past threshold with random-order seeks.
+                for step in 0..600_usize {
+                    let pick = usize::try_from(next_u64()).unwrap_or(0) % inserted.len();
+                    let (rid, ref expected) = inserted[pick];
+                    assert!(
+                        writer.table_move_to(&cx, rid).await.unwrap().is_found(),
+                        "trial {trial} warm seek #{step} row {rid}"
+                    );
+                    assert_eq!(writer.payload(&cx).await.unwrap(), *expected);
+                }
+                let kept_slots = writer.routing_keys.table.as_deref().map_or(0, |t| {
+                    t.entries
+                        .iter()
+                        .filter(|e| matches!(e, Some(RoutingEntry::Kept(_))))
+                        .count()
+                });
+                assert!(
+                    kept_slots >= 1,
+                    "trial {trial}: expected at least one kept interior routing page"
+                );
+
+                // Compare warmed cursor against a fresh cursor (routing_keys cold) on hits & misses.
+                let snapshot = writer.pager.clone();
+                for step in 0..300_usize {
+                    let pick = usize::try_from(next_u64()).unwrap_or(0) % inserted.len();
+                    let (rid, ref expected) = inserted[pick];
+                    let probe = if step % 3 == 0 { rid - 1 } else { rid };
+                    let mut fresh = BtCursor::new(snapshot.clone(), pn(2), USABLE, true);
+                    let got_warm = writer.table_move_to(&cx, probe).await.unwrap();
+                    let got_fresh = fresh.table_move_to(&cx, probe).await.unwrap();
+                    assert_eq!(
+                        got_warm, got_fresh,
+                        "trial {trial} probe {probe}: warm vs fresh SeekResult diverged"
+                    );
+                    if got_warm.is_found() {
+                        assert_eq!(
+                            writer.payload(&cx).await.unwrap(),
+                            fresh.payload(&cx).await.unwrap(),
+                            "trial {trial} probe {probe}: payload diverged"
+                        );
+                        if probe == rid {
+                            assert_eq!(writer.payload(&cx).await.unwrap(), *expected);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// bd-w4pr1.13.18 / bd-ad0ey (mutant-killing keeper): interior pages that
+    /// keep routing keys are rewritten in-place by splits when gap rows are
+    /// inserted. Every subsequent seek must invalidate the stale image token
+    /// and land on the exact payload (a mutant that skips `image_token` checks
+    /// routes to the wrong child and turns this test red).
+    #[test]
+    fn test_kept_routing_keys_invalidate_when_interior_page_rewrites_on_split() {
+        run_async(async {
+            let cx = Cx::new();
+            let mut store = MemPageStore::new(USABLE);
+            store.pages.insert(2, build_leaf_table(&[]));
+            let mut cursor = BtCursor::new(store, pn(2), USABLE, true);
+            let payload = |rowid: i64| {
+                serialize_record(&[
+                    SqliteValue::Integer(rowid),
+                    SqliteValue::Text(format!("value-{rowid}-{}", "p".repeat(64)).as_str().into()),
+                ])
+            };
+
+            // Seed sparse rows to build a multi-level tree with multiple interior pages.
+            for rowid in (3..=9_000_i64).step_by(3) {
+                cursor
+                    .table_insert(&cx, rowid, &payload(rowid))
+                    .await
+                    .unwrap();
+            }
+
+            // Perform enough dispersed seeks to warm and keep routing keys on root + interior pages.
+            for pass in 0..3 {
+                for rowid in (3..=9_000_i64).step_by(21) {
+                    assert!(
+                        cursor.table_move_to(&cx, rowid).await.unwrap().is_found(),
+                        "warm pass {pass} row {rowid}"
+                    );
+                    assert_eq!(cursor.payload(&cx).await.unwrap(), payload(rowid));
+                }
+            }
+            let kept_before = cursor.routing_keys.table.as_deref().map_or(0, |t| {
+                t.entries
+                    .iter()
+                    .filter(|e| matches!(e, Some(RoutingEntry::Kept(_))))
+                    .count()
+            });
+            assert!(
+                kept_before >= 1,
+                "expected kept routing keys before splits, got {kept_before}"
+            );
+
+            // Interleaved gap inserts split leaves and rewrite interior pages while their old
+            // routing keys remain in `routing_keys.table`.
+            for rowid in (1..=9_000_i64).filter(|r| r % 3 != 0) {
+                cursor
+                    .table_insert(&cx, rowid, &payload(rowid))
+                    .await
+                    .unwrap();
+                if rowid % 1_000 == 1 {
+                    for probe in (3..=9_000_i64).step_by(15) {
+                        assert!(
+                            cursor.table_move_to(&cx, probe).await.unwrap().is_found(),
+                            "row {probe} missing after gap insert {rowid}"
+                        );
+                        assert_eq!(
+                            cursor.payload(&cx).await.unwrap(),
+                            payload(probe),
+                            "wrong payload on row {probe} after gap insert {rowid}"
+                        );
+                    }
+                }
+            }
+
+            // Exhaustive seek verification across all 9,000 rows + out-of-range boundaries.
+            for rowid in 1..=9_000_i64 {
+                assert!(
+                    cursor.table_move_to(&cx, rowid).await.unwrap().is_found(),
+                    "row {rowid} missing after full split pass"
+                );
+                assert_eq!(cursor.payload(&cx).await.unwrap(), payload(rowid));
+            }
+            assert!(!cursor.table_move_to(&cx, 0).await.unwrap().is_found());
+            assert!(!cursor.table_move_to(&cx, 9_001).await.unwrap().is_found());
+        });
+    }
+
+    /// bd-w4pr1.13.18 / bd-ad0ey: two interior pages sharing one direct-mapped
+    /// slot never thrash; the first owner keeps its keys, the colliding page
+    /// never steals the slot, and both route identically to cell decoding.
+    #[test]
+    fn test_routing_key_slot_collision_never_thrashes_owner() {
+        type Cursor = BtCursor<MemPageStore>;
+        run_async(async {
+            let cx = Cx::new();
+            let first: Vec<(PageNumber, i64)> = (0_u32..40)
+                .map(|i| (pn(100 + i), i64::from(i) * 10))
+                .collect();
+            let second: Vec<(PageNumber, i64)> = (0_u32..40)
+                .map(|i| (pn(200 + i), i64::from(i) * 7 - 50))
+                .collect();
+            let other = 2 + u32::try_from(ROUTING_KEY_MEMO_SLOTS).unwrap();
+            let mut store = MemPageStore::new(USABLE);
+            store.pages.insert(2, build_interior_table(&first, pn(99)));
+            store
+                .pages
+                .insert(other, build_interior_table(&second, pn(98)));
+            let mut cursor = BtCursor::new(store, pn(2), USABLE, true);
+
+            let first_entry = cursor.load_page(&cx, pn(2)).await.unwrap();
+            let second_entry = cursor.load_page(&cx, pn(other)).await.unwrap();
+
+            for _ in 0..ROUTING_KEY_FIRST_MIN_SEARCHES {
+                cursor.routing_keys.note_descent();
+            }
+            let _ = Cursor::search_interior_with_routing_keys(
+                &mut cursor.routing_keys,
+                &cx,
+                &first_entry,
+                50,
+            )
+            .unwrap();
+            assert!(cursor.routing_keys.lookup(&first_entry).is_some());
+
+            // Repeated searches on the colliding page must not displace `pn(2)`.
+            for target in -60_i64..300 {
+                let got = Cursor::search_interior_with_routing_keys(
+                    &mut cursor.routing_keys,
+                    &cx,
+                    &second_entry,
+                    target,
+                )
+                .unwrap();
+                let exp_idx =
+                    Cursor::binary_search_table_interior(&cx, &second_entry, target).unwrap();
+                let exp_child = Cursor::read_interior_child_inline(&second_entry, exp_idx).unwrap();
+                assert_eq!(got, (exp_idx, exp_child));
+            }
+            assert!(cursor.routing_keys.lookup(&first_entry).is_some());
+            assert!(cursor.routing_keys.lookup(&second_entry).is_none());
+        });
+    }
+
+    /// bd-w4pr1.13.18 / bd-ad0ey: `decode_routing_keys` declines an interior
+    /// page with non-monotonic keys so fallback preserves exact cell-search
+    /// behavior without assuming sortedness.
+    #[test]
+    fn test_routing_key_decode_declines_non_monotonic_corrupt_interior() {
+        run_async(async {
+            let cx = Cx::new();
+            let unsorted = vec![(pn(10), 100), (pn(11), 50), (pn(12), 200)];
+            let mut store = MemPageStore::new(USABLE);
+            store
+                .pages
+                .insert(2, build_interior_table(&unsorted, pn(13)));
+            let mut cursor = BtCursor::new(store, pn(2), USABLE, true);
+            let entry = cursor.load_page(&cx, pn(2)).await.unwrap();
+            assert!(
+                decode_routing_keys(&entry, entry.page_no, entry.page_data.image_token()).is_none(),
+                "non-monotonic routing keys must be declined"
+            );
         });
     }
 
