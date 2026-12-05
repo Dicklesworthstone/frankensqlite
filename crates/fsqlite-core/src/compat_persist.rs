@@ -3851,12 +3851,7 @@ fn parse_column_name_and_remainder(def: &str) -> Option<(String, &str)> {
 }
 
 fn parse_single_statement(sql: &str) -> Option<Statement> {
-    let mut parser = Parser::from_sql(sql);
-    let (statements, errors) = parser.parse_all();
-    if !errors.is_empty() || statements.len() != 1 {
-        return None;
-    }
-    statements.into_iter().next()
+    Parser::parse_stored_schema_statement(sql).ok()
 }
 
 pub(crate) fn format_default_value(dv: &DefaultValue) -> String {

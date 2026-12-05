@@ -1636,6 +1636,89 @@ fn test_aggregate_order_by_and_filter_placeholders_match_sqlite() {
 }
 
 #[test]
+fn legacy_table_constraint_order_can_be_read_and_migrated() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy_order.db");
+        // Recreate the catalog text an older FrankenSQLite would store. The
+        // data records and the implicit UNIQUE index have the original layout.
+        let stock = rusqlite::Connection::open(&path).unwrap();
+        stock.execute_batch(
+            "CREATE TABLE legacy(a INTEGER, b TEXT, UNIQUE(b), CHECK(a > 0));
+             INSERT INTO legacy VALUES (7, 'kept');
+             PRAGMA writable_schema=ON;
+             UPDATE sqlite_schema SET sql='CREATE TABLE legacy(a INTEGER, UNIQUE(b), b TEXT, CHECK(a > 0))'
+             WHERE type='table' AND name='legacy';",
+        ).unwrap();
+        drop(stock);
+
+        let frank = Connection::open(path.to_str().unwrap()).await.unwrap();
+        let rows = frank.query("SELECT a, b FROM legacy").await.unwrap();
+        assert_eq!(
+            rows[0].values(),
+            &[SqliteValue::Integer(7), SqliteValue::Text("kept".into())]
+        );
+        for bad_insert in [
+            "INSERT INTO legacy VALUES (9, 'kept')",
+            "INSERT INTO legacy VALUES (-1, 'bad')",
+        ] {
+            assert!(frank.execute(bad_insert).await.is_err(), "{bad_insert}");
+        }
+        for sql in [
+            "BEGIN",
+            "CREATE TABLE rescued(a INTEGER, b TEXT, UNIQUE(b), CHECK(a > 0))",
+            "INSERT INTO rescued SELECT a, b FROM legacy",
+            "DROP TABLE legacy",
+            "COMMIT",
+        ] {
+            frank.execute(sql).await.unwrap();
+        }
+        drop(frank);
+
+        let stock = rusqlite::Connection::open(path).unwrap();
+        let answer: (i64, String) = stock
+            .query_row("SELECT a, b FROM rescued", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(answer, (7, "kept".to_owned()));
+        let integrity: String = stock.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(integrity, "ok");
+    });
+}
+
+#[test]
+fn misplaced_table_constraints_cannot_leave_an_unreadable_schema() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schema_order.db");
+        let frank = Connection::open(path.to_str().unwrap()).await.unwrap();
+        let oracle = rusqlite::Connection::open_in_memory().unwrap();
+        let ddl = "CREATE TABLE keep(a, b, CHECK(a > 0) UNIQUE(a), CHECK(b > 0))";
+        frank.execute(ddl).await.unwrap();
+        oracle.execute_batch(ddl).unwrap();
+        for sql in [
+            "CREATE TABLE bad(a, CHECK(a > 0), b INTEGER)",
+            "CREATE TABLE bad(PRIMARY KEY(a), a INTEGER)",
+        ] {
+            let expected = rusqlite_err_msg(&oracle.execute(sql, []).unwrap_err());
+            assert_eq!(frank.execute(sql).await.unwrap_err().to_string(), expected);
+        }
+        frank.execute("INSERT INTO keep VALUES(1, 2)").await.unwrap();
+        drop(frank);
+        let stock = rusqlite::Connection::open(path).unwrap();
+        let row = stock
+            .query_row("SELECT a, b FROM keep", [], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })
+            .unwrap();
+        assert_eq!(row, (1, 2));
+        let rejected_entries: i64 = stock
+            .query_row("SELECT count(*) FROM sqlite_schema WHERE name='bad'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rejected_entries, 0);
+    });
+}
+
+#[test]
 fn stock_schema_with_required_foreign_key_reopens_and_enforces_constraints() {
     asupersync::test_utils::run_test(|| async {
         let dir = tempfile::tempdir().unwrap();

@@ -293,6 +293,9 @@ pub(crate) struct HeightTracked<T> {
 
 pub struct Parser {
     pub(crate) tokens: Vec<Token>,
+    // Older FrankenSQLite files may contain a table constraint followed by
+    // a column. Only the stored-schema reader accepts this historical order.
+    reading_stored_schema: bool,
     // The source text, kept only where token spelling matters: cache PRAGMAs
     // interpret a number's spelling, virtual table modules receive their
     // argument text, and ATTACH retains the case of keyword aliases. Only
@@ -335,6 +338,7 @@ impl Parser {
         }
         Self {
             tokens,
+            reading_stored_schema: false,
             source_sql: None,
             pos: 0,
             errors: Vec::new(),
@@ -384,6 +388,18 @@ impl Parser {
         let mut parser = Self::new(Lexer::tokenize(sql));
         parser.preserve_source_where_needed(sql);
         parser
+    }
+
+    /// Parse one existing sqlite_schema entry, including CREATE TABLE bodies
+    /// stored by older versions with columns and table constraints interleaved.
+    pub fn parse_stored_schema_statement(sql: &str) -> Result<Statement, ParseError> {
+        let mut parser = Self::from_sql(sql);
+        parser.reading_stored_schema = true;
+        let (statements, errors) = parser.parse_all();
+        if let Some(error) = errors.into_iter().next() {
+            return Err(error);
+        }
+        exactly_one_statement(statements)
     }
 
     fn preserve_source_where_needed(&mut self, sql: &str) {
@@ -1945,6 +1961,9 @@ impl Parser {
             let mut active_constraint_name: Option<String> = None;
             loop {
                 if self.is_table_constraint_start() {
+                    if columns.is_empty() && !self.reading_stored_schema {
+                        return Err(self.err_expected("column definition"));
+                    }
                     let mut constraint = self.parse_table_constraint()?;
                     if constraint.name.is_some() {
                         active_constraint_name.clone_from(&constraint.name);
@@ -1960,6 +1979,11 @@ impl Parser {
                         continue;
                     }
                     break;
+                }
+                // The original body is persisted in sqlite_schema. Accepting
+                // a column here would leave stock SQLite unable to reopen it.
+                if !constraints.is_empty() && !self.reading_stored_schema {
+                    return Err(self.err_expected("table constraint"));
                 }
                 columns.push(self.parse_column_def()?);
                 if !self.eat(&TokenKind::Comma) {
@@ -3017,6 +3041,7 @@ fn parse_statements_with_scratch_inner(
     Lexer::tokenize_into_with_interner(sql, &mut scratch.tokens, &mut scratch.identifier_interner);
     let mut parser = Parser {
         tokens: std::mem::take(&mut scratch.tokens),
+        reading_stored_schema: false,
         source_sql: None,
         pos: 0,
         errors: std::mem::take(&mut scratch.errors),
@@ -3059,6 +3084,10 @@ pub fn parse_single_statement_with_scratch(
     scratch: &mut StatementParseScratch,
 ) -> Result<Statement, ParseError> {
     let statements = parse_statements_with_scratch(sql, scratch)?;
+    exactly_one_statement(statements)
+}
+
+fn exactly_one_statement(statements: Vec<Statement>) -> Result<Statement, ParseError> {
     let mut iter = statements.into_iter();
     let statement = iter
         .next()
@@ -8527,6 +8556,24 @@ mod tests {
         assert_eq!(errors.len(), 1);
         assert_eq!(statements.len(), 1);
         assert!(matches!(statements[0], Statement::Select(_)));
+    }
+
+    #[test]
+    fn table_constraints_follow_all_column_definitions() {
+        for sql in [
+            "CREATE TABLE bad(a, CHECK(a > 0), b INTEGER)",
+            "CREATE TABLE bad(PRIMARY KEY(a), a INTEGER)",
+            "CREATE TABLE bad(a, CONSTRAINT positive CHECK(a > 0), b)",
+        ] {
+            Parser::from_sql(sql)
+                .parse_statement()
+                .expect_err("a column cannot follow a table constraint");
+            Parser::parse_stored_schema_statement(sql)
+                .expect("old catalogs may already contain this order");
+        }
+        assert!(Parser::parse_stored_schema_statement("CREATE TABLE bad(a, CHECK())").is_err());
+        assert!(Parser::parse_stored_schema_statement("CREATE TABLE t(a); SELECT 1").is_err());
+        parse_one("CREATE TABLE ok(a, b, CHECK(a > 0) UNIQUE(a), CHECK(b > 0))");
     }
 
     #[test]

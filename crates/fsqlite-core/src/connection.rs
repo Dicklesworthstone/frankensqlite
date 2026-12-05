@@ -101030,7 +101030,8 @@ impl Connection {
     }
 
     pub(crate) fn without_rowid_primary_key_from_ddl(table: &TableSchema, sql: &str) -> Result<IndexSchema> {
-        let statement = parse_single_statement(sql)?;
+        let statement = Parser::parse_stored_schema_statement(sql)
+            .map_err(|error| Self::parse_error_to_franken_error(sql, error))?;
         let Statement::CreateTable(create) = statement else {
             return Err(FrankenError::DatabaseCorrupt {
                 detail: format!("WITHOUT ROWID table `{}` has an invalid definition", table.name),
@@ -108459,7 +108460,8 @@ impl Connection {
         // A miss used to re-parse the whole CREATE TABLE on every call, which
         // join and scan planning make per table per statement. Remember the
         // parse under the same schema-cookie generation the reload uses.
-        let Ok(statement @ Statement::CreateTable(_)) = parse_single_statement(sql) else {
+        let Ok(statement @ Statement::CreateTable(_)) = Parser::parse_stored_schema_statement(sql)
+        else {
             return is_without_rowid_table_sql(sql);
         };
         let without_rowid = matches!(&statement, Statement::CreateTable(create) if create.without_rowid);
@@ -133833,7 +133835,8 @@ impl Connection {
         // Cache miss (or the schema generation advanced): perform the real parse
         // and record it, so the regression keeper can assert parses stay
         // O(schema) rather than O(rows_written × schema).
-        let statement = parse_single_statement(sql)?;
+        let statement = Parser::parse_stored_schema_statement(sql)
+            .map_err(|error| Self::parse_error_to_franken_error(sql, error))?;
         self.schema_reload_parse_count
             .set(self.schema_reload_parse_count.get().wrapping_add(1));
         {
