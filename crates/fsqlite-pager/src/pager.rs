@@ -11497,6 +11497,30 @@ impl<F: VfsFile> PagerInner<F> {
         page_no: PageNumber,
         db_reader: Option<&SnapshotDbFileReader>,
     ) -> Result<Vec<u8>> {
+        if page_no.get() <= self.db_size
+            && !(page_no == PageNumber::ONE
+                && self.serves_zero_length_main_file(self.committed_db_file_size_bytes))
+            && !self.page_cipher.is_enabled()
+            && let Some(data) = cache.get_copy(page_no)
+        {
+            return Ok(data);
+        }
+
+        self.read_page_copy_outside_wal_after_cache_miss(cx, cache, page_no, db_reader)
+            .await
+    }
+
+    /// Disk-read tail of [`Self::read_page_copy_outside_wal`] when the caller
+    /// has already probed the main page cache (for example via
+    /// [`ShardedPageCache::get_shared_bytes`]) and missed (bd-05xlf, bd-i9v91).
+    /// Keeps the `Result<Vec<u8>>` return width and avoids probing `cache` twice.
+    async fn read_page_copy_outside_wal_after_cache_miss(
+        &self,
+        cx: &Cx,
+        cache: &ShardedPageCache,
+        page_no: PageNumber,
+        db_reader: Option<&SnapshotDbFileReader>,
+    ) -> Result<Vec<u8>> {
         // Reads of yet-unallocated pages should observe zero-filled content.
         // This is relied upon by savepoint rollback semantics for pages that
         // were allocated and then rolled back before commit.
@@ -11512,10 +11536,6 @@ impl<F: VfsFile> PagerInner<F> {
 
         if self.page_cipher.is_enabled() {
             return self.read_page_copy_uncached(cx, page_no).await;
-        }
-
-        if let Some(data) = cache.get_copy(page_no) {
-            return Ok(data);
         }
 
         let first_read = if let Some(db_reader) = db_reader {
@@ -34792,6 +34812,36 @@ where
             // no frame of this page; asking it again inside read_page_copy
             // cost a second lookup (620 instructions) per page miss. An
             // unpinned lookup reads the latest state, so it is asked again.
+            //
+            // bd-05xlf / bd-i9v91: probe the main page cache synchronously with
+            // the 16-byte register-returned `get_shared_bytes` before entering
+            // the async disk-read path. A hit shares the cached `Arc<[u8]>`
+            // with zero 4 KiB copies; a miss falls straight into the unchanged
+            // `Result<Vec<u8>>` disk-read tail without probing the cache again.
+            if pinned_wal_miss
+                && page_no.get() <= inner.db_size
+                && !(page_no == PageNumber::ONE
+                    && inner.serves_zero_length_main_file(inner.committed_db_file_size_bytes))
+                && !inner.page_cipher.is_enabled()
+                && let Some(shared) = self.cache.get_shared_bytes(page_no)
+            {
+                let page = PageData::from_shared(shared);
+                let publish_update = PublishedPagerUpdate {
+                    visible_commit_seq: inner.commit_seq,
+                    db_size: inner.db_size,
+                    journal_mode: inner.journal_mode,
+                    freelist_count: inner.freelist.len(),
+                    checkpoint_active: inner.checkpoint_active,
+                };
+                let publish_page = inner.commit_seq == self.published_visible_commit_seq.get();
+                drop(inner);
+                if publish_page && !single_connection_fast_path {
+                    self.published
+                        .publish_observed_page(cx, publish_update, page_no, page.clone());
+                }
+                self.cache_transaction_read_page(page_no, &page);
+                return Ok(page);
+            }
             let data = if pinned_wal_miss {
                 // bd-ci4kt lever C2: a page the pinned index lacks is read
                 // through the file's positional reader, without its lock.
@@ -34801,7 +34851,12 @@ where
                     None
                 };
                 inner
-                    .read_page_copy_outside_wal(cx, &self.cache, page_no, db_reader.as_ref())
+                    .read_page_copy_outside_wal_after_cache_miss(
+                        cx,
+                        &self.cache,
+                        page_no,
+                        db_reader.as_ref(),
+                    )
                     .await?
             } else {
                 inner
@@ -81884,6 +81939,176 @@ mod tests {
                 "partial checkpoint writer must still preserve a newer on-disk change_counter"
             );
             assert_eq!(parsed.version_valid_for, 7);
+        });
+    }
+
+    #[test]
+    fn test_bd_i9v91_checkpointed_wal_main_cache_hit_shares_image_with_cow_isolation() {
+        asupersync::test_utils::run_test(|| async {
+            struct EmptyPinnedWal;
+
+            impl crate::traits::WalBackend for EmptyPinnedWal {
+                fn begin_transaction<'a>(&'a mut self, _cx: &'a Cx) -> WalFuture<'a, ()> {
+                    Box::pin(async { Ok(()) })
+                }
+
+                fn append_frame<'a>(
+                    &'a mut self,
+                    _cx: &'a Cx,
+                    _page_number: u32,
+                    _page_data: &'a [u8],
+                    _db_size_if_commit: u32,
+                ) -> WalFuture<'a, ()> {
+                    Box::pin(async { Ok(()) })
+                }
+
+                fn read_page<'a>(
+                    &'a mut self,
+                    _cx: &'a Cx,
+                    _page_number: u32,
+                ) -> WalFuture<'a, Option<Vec<u8>>> {
+                    Box::pin(async { Ok(None) })
+                }
+
+                fn read_page_pinned<'a>(
+                    &'a self,
+                    _cx: &'a Cx,
+                    _page_number: u32,
+                ) -> WalFuture<'a, Option<WalPageImage>> {
+                    Box::pin(async { Ok(None) })
+                }
+
+                fn supports_pinned_reads(&self) -> bool {
+                    true
+                }
+
+                fn sync(&mut self, _cx: &Cx) -> fsqlite_error::Result<()> {
+                    Ok(())
+                }
+
+                fn frame_count(&self) -> usize {
+                    0
+                }
+
+                fn checkpoint<'a>(
+                    &'a mut self,
+                    _cx: &'a Cx,
+                    mode: crate::traits::CheckpointMode,
+                    _writer: &'a mut dyn crate::traits::CheckpointPageWriter,
+                    _backfilled_frames: u32,
+                    _oldest_reader_frame: Option<u32>,
+                ) -> WalFuture<'a, crate::traits::CheckpointResult> {
+                    Box::pin(async move {
+                        Ok(crate::traits::CheckpointResult {
+                            total_frames: 0,
+                            frames_backfilled: 0,
+                            completed: true,
+                            wal_was_reset: false,
+                            requested_mode: mode,
+                            effective_mode: mode,
+                        })
+                    })
+                }
+            }
+
+            let vfs = MemoryVfs::new();
+            let path = PathBuf::from("/bd_i9v91_main_cache_share_cow.db");
+            let cx = Cx::new();
+            let ps = PageSize::DEFAULT.as_usize();
+            let original = vec![0x42_u8; ps];
+            let updated = vec![0x99_u8; ps];
+
+            let page_no = {
+                let seed = SimplePager::open(vfs.clone(), &path, PageSize::DEFAULT)
+                    .await
+                    .unwrap();
+                let mut txn = seed.begin(&cx, TransactionMode::Immediate).await.unwrap();
+                let p = txn.allocate_page(&cx).await.unwrap();
+                txn.write_page(&cx, p, &original).await.unwrap();
+                txn.commit(&cx).await.unwrap();
+                p
+            };
+
+            let pager = SimplePager::open(vfs, &path, PageSize::DEFAULT)
+                .await
+                .unwrap();
+            pager.bind_shared_connection_count(Arc::new(AtomicUsize::new(1)));
+            pager.set_wal_backend(Box::new(EmptyPinnedWal)).unwrap();
+            pager.set_journal_mode(&cx, JournalMode::Wal).await.unwrap();
+
+            // Warm the main page cache from disk on a cold miss.
+            {
+                let warm = pager.begin(&cx, TransactionMode::ReadOnly).await.unwrap();
+                assert_eq!(warm.get_page(&cx, page_no).await.unwrap().as_bytes(), &original[..]);
+            }
+
+            // Two independent WAL readers whose pinned WAL has no frame for `page_no`
+            // must share the main page cache's Arc<[u8]> (zero-copy hit).
+            let cached_before = pager
+                .cache
+                .get_shared_bytes(page_no)
+                .expect("page must be resident in main cache");
+            let r1 = pager.begin(&cx, TransactionMode::ReadOnly).await.unwrap();
+            let r2 = pager.begin(&cx, TransactionMode::ReadOnly).await.unwrap();
+            let p1 = r1.get_page(&cx, page_no).await.unwrap();
+            let p2 = r2.get_page(&cx, page_no).await.unwrap();
+            assert_eq!(p1.as_bytes(), &original[..]);
+            assert_eq!(p2.as_bytes(), &original[..]);
+            assert!(
+                std::ptr::eq(p1.as_bytes().as_ptr(), cached_before.as_ptr()),
+                "checkpointed WAL main-cache hit must share cached Arc<[u8]> without copying"
+            );
+            assert!(
+                std::ptr::eq(p1.as_bytes().as_ptr(), p2.as_bytes().as_ptr()),
+                "concurrent readers must share the same immutable main-cache image"
+            );
+
+            // Mutate the main-cache entry in place (as checkpoint/writeback does)
+            // AND mutate a staged copy inside a writer transaction while r1/r2 hold
+            // their shared images: copy-on-write must keep r1/r2 bytes untouched.
+            let mut writer = pager.begin(&cx, TransactionMode::Immediate).await.unwrap();
+            let mut w_img = writer.get_page(&cx, page_no).await.unwrap();
+            assert!(
+                std::ptr::eq(w_img.as_bytes().as_ptr(), cached_before.as_ptr()),
+                "writer's initial read should also share before first mutation"
+            );
+            w_img.as_bytes_mut()[0] = 0x77;
+            assert!(
+                !std::ptr::eq(w_img.as_bytes().as_ptr(), cached_before.as_ptr()),
+                "PageData::as_bytes_mut must copy-on-write when shared with cache/readers"
+            );
+            assert_eq!(
+                p1.as_bytes(),
+                &original[..],
+                "reader holding shared image must not see writer's CoW mutation"
+            );
+            writer.write_page(&cx, page_no, &updated).await.unwrap();
+            writer.rollback(&cx).await.unwrap();
+
+            pager
+                .cache
+                .with_page_mut(page_no, |buf| buf.copy_from_slice(&updated))
+                .expect("cached page present for mutation");
+            assert_eq!(
+                p1.as_bytes(),
+                &original[..],
+                "reader's shared image must retain pre-write bytes after main-cache mutation"
+            );
+            assert_eq!(
+                r1.get_page(&cx, page_no).await.unwrap().as_bytes(),
+                &original[..],
+                "reader's transaction read cache must retain pre-write bytes"
+            );
+
+            // A fresh reader after main-cache mutation must observe the updated
+            // bytes (CachedPageEntry::mark_dirty invalidated stale `shared`).
+            let r3 = pager.begin(&cx, TransactionMode::ReadOnly).await.unwrap();
+            let p3 = r3.get_page(&cx, page_no).await.unwrap();
+            assert_eq!(
+                p3.as_bytes(),
+                &updated[..],
+                "fresh reader after main-cache mutation must observe updated bytes, not stale Arc"
+            );
         });
     }
 }

@@ -1962,16 +1962,20 @@ impl CachedPageEntry {
     }
 
     #[inline]
-    fn shared_page(&mut self) -> PageData {
+    fn shared_bytes(&mut self) -> Arc<[u8]> {
         self.record_access();
-        let shared = if let Some(shared) = self.shared.as_ref() {
+        if let Some(shared) = self.shared.as_ref() {
             Arc::clone(shared)
         } else {
             let shared = Arc::<[u8]>::from(self.buf.as_slice());
             self.shared = Some(Arc::clone(&shared));
             shared
-        };
-        PageData::from_shared(shared)
+        }
+    }
+
+    #[inline]
+    fn shared_page(&mut self) -> PageData {
+        PageData::from_shared(self.shared_bytes())
     }
 
     #[inline]
@@ -2404,11 +2408,11 @@ impl FastPageArray {
     }
 
     #[inline]
-    fn get_shared(&mut self, page_no: PageNumber) -> Option<PageData> {
+    fn get_shared_bytes(&mut self, page_no: PageNumber) -> Option<Arc<[u8]>> {
         let idx = Self::pgno_to_idx(page_no);
         if let Some(entry) = self.pages.get_mut(idx) {
             self.hits = self.hits.saturating_add(1);
-            Some(entry.shared_page())
+            Some(entry.shared_bytes())
         } else {
             self.misses = self.misses.saturating_add(1);
             None
@@ -3320,15 +3324,16 @@ impl FlatPageSlots {
         guard.as_ref().map(|entry| entry.as_slice().to_vec())
     }
 
-    /// Get page data as a shared [`PageData`].
-    fn get_shared(&self, page_no: PageNumber) -> Option<PageData> {
+    /// Get page data as a shared immutable [`Arc<[u8]>`] (16-byte register return).
+    #[inline]
+    fn get_shared_bytes(&self, page_no: PageNumber) -> Option<Arc<[u8]>> {
         let idx = self.find_slot(page_no)?;
         let mut guard = self.slots[idx].data.lock();
         if self.slots[idx].pgno.load(Ordering::Acquire) != page_no.get() {
             return None;
         }
         self.hits.fetch_add(1, Ordering::Relaxed);
-        guard.as_mut().map(CachedPageEntry::shared_page)
+        guard.as_mut().map(CachedPageEntry::shared_bytes)
     }
 
     #[inline]
@@ -3739,10 +3744,10 @@ impl PageCacheShard {
     }
 
     #[inline]
-    fn get_shared(&mut self, page_no: PageNumber) -> Option<PageData> {
+    fn get_shared_bytes(&mut self, page_no: PageNumber) -> Option<Arc<[u8]>> {
         if let Some(page) = self.pages.get_mut(&page_no) {
             self.hits = self.hits.saturating_add(1);
-            Some(page.shared_page())
+            Some(page.shared_bytes())
         } else {
             self.misses = self.misses.saturating_add(1);
             None
@@ -5984,35 +5989,45 @@ impl ShardedPageCache {
         self.flat_slots.misses.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// bd-perf (V1.2): Return a shared `PageData` (Arc) instead of copying
-    /// the page bytes. Each cache entry materializes at most one immutable
-    /// shared snapshot, then hot reads clone that snapshot until a mutation
-    /// invalidates it.
-    pub fn get_shared(&self, page_no: PageNumber) -> Option<PageData> {
+    /// bd-05xlf / bd-i9v91: Return a shared immutable `Arc<[u8]>` instead of
+    /// copying the page bytes or constructing a 48-byte `PageData` on misses.
+    /// `Option<Arc<[u8]>>` is 16 bytes (returned in two registers on x86_64),
+    /// narrower than `get_copy`'s 24-byte `Option<Vec<u8>>`.
+    #[inline]
+    pub fn get_shared_bytes(&self, page_no: PageNumber) -> Option<Arc<[u8]>> {
+        const _: () = assert!(std::mem::size_of::<Option<Arc<[u8]>>>() == 16);
         // Fast path (bd-fzr07)
         if self.use_fast_path.load(Ordering::Relaxed)
             && let Some(ref fast) = self.fast_array
         {
-            let result = fast.lock().get_shared(page_no);
+            let result = fast.lock().get_shared_bytes(page_no);
             if result.is_some() {
                 self.record_eviction_access(page_no);
             }
             return result;
         }
         // Flat slots (bd-eorms)
-        if let Some(data) = self.flat_slots.get_shared(page_no) {
+        if let Some(data) = self.flat_slots.get_shared_bytes(page_no) {
             self.record_eviction_access(page_no);
             return Some(data);
         }
         // Overflow shard
         let idx = self.shard_index(page_no);
         let mut shard = self.shards[idx].lock();
-        let result = shard.get_shared(page_no);
+        let result = shard.get_shared_bytes(page_no);
         drop(shard);
         if result.is_some() {
             self.record_eviction_access(page_no);
         }
         result
+    }
+
+    /// bd-perf (V1.2): Return a shared `PageData` (Arc) instead of copying
+    /// the page bytes. Each cache entry materializes at most one immutable
+    /// shared snapshot, then hot reads clone that snapshot until a mutation
+    /// invalidates it.
+    pub fn get_shared(&self, page_no: PageNumber) -> Option<PageData> {
+        self.get_shared_bytes(page_no).map(PageData::from_shared)
     }
 
     /// Best-effort software prefetch for an upcoming `page_no` lookup.

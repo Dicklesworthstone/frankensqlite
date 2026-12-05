@@ -94,6 +94,101 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-05 - WIN (LANDED; prepared_select_index_ckpt -5,861.4 Ir/op [-9.92%, 10.72x -> 9.66x stock 3.54.1], rowid_lookups_200k -2.54M [-0.143%, 3.856x -> 3.850x], range_noncovering_200k -1.14M [-0.057%, 4.159x -> 4.157x], point_rowid_2000 -7.80M [-5.004%, 3.637x -> 3.455x], orderby_page_500x20 -14.81M [-5.090%, 4.177x -> 3.964x], multicol_eq_1000 callgrind -15.00M [-4.25%], 9/9 stdout sha256 parity OK): share main page cache Arc<[u8]> on checkpointed WAL hits without widening the miss path (bd-05xlf, bd-i9v91, P1 main-cache half v2)
+
+- Target: non-resident page fetches on checkpointed WAL databases (`SimpleTransaction::get_nonresident_page`
+  -> `read_page_copy_outside_wal` -> `ShardedPageCache::get_copy` -> `cache_transaction_read_page`).
+  Previously each main-cache hit copied 4 KiB twice and allocated twice (`get_copy` returned a
+  4 KiB `Vec<u8>`, then `cache_transaction_read_page` cloned `PageData::Owned` into a second 4 KiB
+  `Arc<[u8]>`). The earlier P1 v2–v5 attempts (`2026-11-15`) delivered the checkpointed lookup gain
+  but failed the `+0.2%` kill line on miss-heavy rows (`rowid_lookups_200k +0.40%`,
+  `range_noncovering_200k +0.31%`) because returning 48-byte `PageData` through
+  `read_page_copy_outside_wal` and `get_nonresident_page` added `+71 Ir/miss` across ~188k misses.
+- Touched:
+  - `crates/fsqlite-pager/src/page_cache.rs`:
+    - Added `CachedPageEntry::shared_bytes(&mut self) -> Arc<[u8]>` and
+      `FastPageArray`/`FlatPageSlots`/`PageCache`/`ShardedPageCache::get_shared_bytes(&self, page_no) -> Option<Arc<[u8]>>`
+      (`assert!(size_of::<Option<Arc<[u8]>>>() == 16)` — returned in two registers `rax:rdx` on
+      x86_64 SysV ABI, 8 bytes narrower than `Option<Vec<u8>>` and 32 bytes narrower than
+      `Option<PageData>`, zero stack `sret` on misses). Delegated `ShardedPageCache::get_shared`
+      to `get_shared_bytes(page_no).map(PageData::from_shared)` and removed 3 dead private
+      `get_shared` wrappers.
+  - `crates/fsqlite-pager/src/pager.rs`:
+    - In `SimpleTransaction::get_nonresident_page` under `inner.lock()`, on `pinned_wal_miss` for
+      in-bounds plaintext pages, probe `self.cache.get_shared_bytes(page_no)` synchronously before
+      acquiring `positional_db_reader` or constructing the async disk-read future. On HIT, return
+      `Ok(PageData::from_shared(shared))` immediately (zero 4 KiB copies, zero new `.await` states,
+      CoW protected by `CachedPageEntry::mark_dirty` clearing `self.shared = None` and
+      `PageData::as_bytes_mut`/`is_uniquely_owned`). On MISS, fall straight into
+      `read_page_copy_outside_wal_after_cache_miss`, keeping the exact 24-byte `Result<Vec<u8>>`
+      return width without probing the cache twice.
+    - Added unit keeper `test_bd_i9v91_checkpointed_wal_main_cache_hit_shares_image_with_cow_isolation`
+      verifying pointer-identical `Arc<[u8]>` sharing across concurrent readers, CoW isolation on
+      writer `as_bytes_mut()` and main-cache `with_page_mut`, and stale-`Arc` invalidation for
+      subsequent readers.
+  - `crates/fsqlite-core/tests/bd_i9v91_main_cache_shared_image_oracle.rs`: live stock SQLite
+    `3.54.1` (`rusqlite`) concurrent reader/writer oracle keeper covering checkpointed WAL snapshot
+    isolation under concurrent updates/deletes/inserts + passive/truncate checkpoints, plus
+    single-connection fast-path CoW write + `ROLLBACK` directly over `get_shared_bytes` and
+    `PRAGMA integrity_check`.
+- Pre-registered kill lines (posted on `bd-i9v91` before editing or building `V2`):
+  `prepared_select_index_ckpt >= 5,000 Ir/op` reduction, `rowid_lookups_200k` and
+  `range_noncovering_200k` within `+0.1% Ir`, 100% stdout parity vs live SQLite `3.54.1`, keepers
+  green, planted CoW/invalidation mutants red.
+- Measurement (`release-perf`, `strip=false`, BOTH arms built on the SAME worker `hz4` in the same
+  pooled target dir; live SQLite `3.54.1` CLI `e82be4ba9f1c98b4` & `stock_prepared_probe`
+  `15bce3bbf350e307`; equal-length symlink arm & DB paths; 5-rep rotated `perf stat -e instructions:u`
+  with distinct-inode `A0` null control + 3-rep `wait4` peak RSS + `callgrind`; `9/9` stdout sha256
+  parity OK; time cells VOID):
+  - Arms: `P` (`450140c5f`, `hz4` `j-30097323753228073`, `fsqlite` `3908958a81ff7e21`,
+    `prepared-dml-probe` `6244eb2d1631d9dd`), `V2` (`450140c5f` + `bd-i9v91`, `hz4`
+    `j-30097323753228075`, `fsqlite` `feec7f7dc4285375`, `prepared-dml-probe` `1a6d9d36299b9384`).
+  - `prepared_select_index_ckpt` (`N=12000-2000` warm): stock `5,508.8`, `P 59,073.0 (10.72x)`,
+    `A0 59,239.1 (+0.28%)` -> `V2 53,211.6` (**`-5,861.4 Ir/op`, `-9.92%`, `9.66x` stock**; beat
+    `-5,000 Ir/op` kill line; callgrind `read_page_copy_outside_wal` calls `8.02 -> 0.52/op`,
+    `malloc/free` `76.25 -> 50.84/op`).
+  - `prepared_select_index_wal` (`N=12000-2000` uncheckpointed control): stock `5,524.8`,
+    `P 56,983.2 (10.31x)` -> `V2 57,108.6 (+0.22%, 10.34x)`.
+  - `prepared_select_rowid_ckpt` (`N=12000-2000` control): stock `4,902.1`, `P 8,908.2 (1.82x)` ->
+    `V2 8,908.0 (-0.00%, 1.82x)`.
+  - `rowid_lookups_200k` (miss-heavy guard): stock `460.865M`, `P 1,777.067M (3.856x)` ->
+    `V2 1,774.526M` (**`-2.54M`, `-0.143%`, `3.850x`**, peak RSS `34.2 -> 34.1 MB`; callgrind
+    `1,769.338M -> 1,766.783M`, `-2.555M`, `get_copy 21.93M -> get_shared_bytes 16.70M`).
+  - `range_noncovering_200k` (miss-heavy guard): stock `483.482M`, `P 2,011.030M (4.159x)` ->
+    `V2 2,009.893M` (**`-1.14M`, `-0.057%`, `4.157x`**, peak RSS `34.4 -> 35.1 MB`; callgrind
+    `2,003.705M -> 2,002.195M`, `-1.509M`).
+  - `point_rowid_2000`: stock `42.848M`, `P 155.846M (3.637x)` -> `V2 148.048M` (**`-7.80M`,
+    `-5.004%`, `3.455x`**; callgrind `-7.03M`).
+  - `orderby_page_500x20`: stock `69.684M`, `P 291.056M (4.177x)` -> `V2 276.242M` (**`-14.81M`,
+    `-5.090%`, `3.964x`**; callgrind `-14.95M`).
+  - `multicol_eq_1000`: stock `52.892M`, callgrind `353.310M -> 338.312M` (**`-15.00M`, `-4.25%`**;
+    native `perf stat` showed `+5.30M` glibc allocator bin shift, `A0 -0.73M`, matching prior
+    `bd-ad0ey` glibc heap-bin sensitivity).
+  - `rowid_lookups_200k_hot`: stock `396.543M`, `P 1,074.314M (2.709x)` -> `V2 1,073.335M`
+    (`-0.98M`, `-0.091%`, `2.707x`).
+- Verification:
+  - Planted Mutants RED (both keepers proven RED):
+    - Mutant 1 (`CachedPageEntry::mark_dirty` omitting `self.shared = None`): turned
+      `test_bd_i9v91_checkpointed_wal_main_cache_hit_shares_image_with_cow_isolation` RED
+      (`exit 101`, `hz4` `j-30097323753228107`, fresh reader saw stale `[0x42]` instead of `[0x99]`).
+    - Mutant 2 (`write_page`/`write_page_data` mutating main-cache buffer without CoW isolation):
+      turned `bd_i9v91_main_cache_shared_image_oracle` RED (`exit 101`, `hz3`
+      `j-30097323753228113`, rolled-back mutation corrupted main cache `page 31 > db_size 30`).
+  - Gate 5 green: `clippy -D warnings` on `fsqlite-pager` + `fsqlite-btree --all-targets` (`hz4`
+    `j-30097323753228081`) and `bd_i9v91_main_cache_shared_image_oracle` (`hz4`
+    `j-30097323753228105`); `fsqlite-btree --lib` `607/607` + `fsqlite-pager --lib` `1,179/1,179` +
+    unit keeper `1/1` (`hz4` `j-30097323753228083` + `j-30097323753228086`); `fsqlite-core --lib`
+    `4,263` passed (only the 2 known pre-existing/parallel-race failures) +
+    `bd_i9v91_main_cache_shared_image_oracle` `1/1` + `cache_staleness_cross_txn_regression` `13/13`
+    (`hz3` `j-30097323753228088`); 8 `fsqlite-e2e` concurrent & WAL suites `74/74` (`hz4`
+    `j-30097323753228097` + serial `hz3` `j-30097323753228101`); `rustfmt --edition 2024 --check`
+    clean; `ubs` 0 Critical.
+- Retry / follow-up condition: both halves of P1 (WAL frame-cache `d93eda4b7` and main page cache
+  here) have now landed. Further point-lookup reductions on `prepared_select_index_ckpt` (`9.66x`
+  stock) must target `SimpleTransaction::get_nonresident_page` / `TransactionKind` async dispatch,
+  autocommit transaction begin/end overhead, or `fsqlite::blocking` statement execution rather than
+  main-cache page copying.
+
 ## 2026-12-05 - WIN (LANDED; autoindex_5kx5k_int -41.30% [3.83x -> 2.25x Ir, 2.45x CPU], autoindex_5kx5k_text -47.21% [4.41x -> 2.33x Ir, 2.54x CPU], autoindex_200kx5k_int -56.52% [-1.97B Ir, 5.42x -> 2.36x Ir, LLC -72.7%, br-miss -87.5%], in_list_50_int -28.41% [3.82x -> 2.74x Ir, 2.92x CPU], in_list_50_text -25.54% [1.60x Ir], in_subquery_int -30.33% [1.91x Ir], in_subquery_text -26.66% [1.34x Ir], distinct_direct_int -33.80% [1.34x Ir, 1.25x CPU], distinct_direct_text -28.50% [0.96x Ir — BEATS STOCK, 1.09x CPU], distinct_subq_int -33.90% [1.34x Ir], controls +0.99% / +0.37% [<= +1.0% kill line], 200k-autoindex Peak RSS 1.001x-1.078x [<= 1.1x kill line], 13/13 eq=True, max |A/A|=0.052%): zero-materialization SortedAutoindex cursor, hashbrown MembershipSet with direct i64 set, and unified out-of-line sync-lane Once/Found/IdxInsert/Seek* (bd-w4pr1.13.15, lever 5 v4)
 
 - Target: automatic-index joins (`join_no_index_5k_x_5k`, `autoindex_200kx5k_int`, `autoindex_5kx5k_text`), `IN` lists, `IN` subqueries, and `SELECT DISTINCT` (`bd-w4pr1.13.15`, feeding GATE 1 `bd-w4pr1.25`). On `17e44e408`, `build_staged_index` sorted the flat arena and immediately discarded it to build 4 KiB B-tree pages; `SeekGE`/`Once`/`Found`/`IdxInsert` exited `run_hot_opcodes_sync` into async on every row and materialized `MakeRecordLookaside`; and `MembershipSet` used `std::collections::HashSet<Box<[u8]>>` (SipHash + heap alloc) even for 1-column integers.
