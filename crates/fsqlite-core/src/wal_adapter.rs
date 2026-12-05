@@ -45,7 +45,7 @@ use fsqlite_wal::{
     TransactionConflictPageBaseline, TransactionConflictSnapshot, WAL_HEADER_SIZE, WalFile,
     WalGenerationIdentity, WalHeader, WalSalts, durable_certificate_record_version_is_honored,
     durable_certificate_record_version_is_legacy, execute_checkpoint,
-    execute_passive_checkpoint_concurrent, read_wal_header_torn_tolerant,
+    execute_passive_checkpoint_concurrent, read_wal_header_torn_tolerant_with_lock_policy,
 };
 use tracing::debug;
 #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
@@ -349,6 +349,34 @@ struct NativeReadProof {
     salts: WalSalts,
 }
 
+/// `(file_size, header, header_checksum)` observed from a single path-identity
+/// probe and WAL header read under the held append gate (`bd-ih8ak`).
+#[derive(Debug, Clone, Copy)]
+struct ObservedAppendGateWalState {
+    file_size: Option<u64>,
+    header: WalHeader,
+    header_checksum: fsqlite_wal::SqliteWalChecksum,
+}
+
+/// Gate-scoped state cached on [`WalBackendAdapter`] only while
+/// [`PathRefreshingWalBackend`] holds the WAL append gate (`WAL_WRITE_LOCK`).
+#[derive(Default)]
+struct AppendGateInnerCache {
+    observed_wal: Option<ObservedAppendGateWalState>,
+    region_zero: Option<fsqlite_vfs::ShmRegion>,
+}
+
+/// Outcome of comparing an on-disk WAL header against the attached handle.
+#[derive(Debug)]
+enum WalPathHeaderMatch {
+    MatchedHeader {
+        header: WalHeader,
+        header_checksum: fsqlite_wal::SqliteWalChecksum,
+    },
+    MatchedHeaderless,
+    Mismatch,
+}
+
 pub struct WalBackendAdapter<F: VfsFile> {
     wal: WalFile<F>,
     /// Committed WAL frames are immutable within a generation and every commit
@@ -368,6 +396,10 @@ pub struct WalBackendAdapter<F: VfsFile> {
     /// and leaving the append gate and reports it only inside one, where
     /// nothing else can change the header.
     header_under_append_gate: Option<fsqlite_wal::wal_index::WalIndexHdr>,
+    /// Gate-scoped cache active only while [`PathRefreshingWalBackend`] holds
+    /// the pager's WAL append gate (`WAL_WRITE_LOCK`), holding the validated
+    /// WAL header/size and region-0 SHM mapping (`bd-ih8ak`).
+    append_gate_cache: Option<AppendGateInnerCache>,
     /// bd-70qrk: set when this handle wrote the header of a WAL it found
     /// header-less under the append gate while the shared WAL index still
     /// held exactly the header its pinned read bound: (that read's generation,
@@ -661,6 +693,7 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             refresh_before_append:true,
             append_baseline_proven_under_gate: false,
             header_under_append_gate: None,
+            append_gate_cache: None,
             own_first_append_header: None,
             published_snapshot: WalPublishedSnapshot::empty(0, generation),
             next_publication_seq: 1,
@@ -712,6 +745,7 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             refresh_before_append:true,
             append_baseline_proven_under_gate: false,
             header_under_append_gate: None,
+            append_gate_cache: None,
             own_first_append_header: None,
             published_snapshot: WalPublishedSnapshot::empty(0, generation),
             next_publication_seq: 1,
@@ -1738,7 +1772,17 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         let source = self.wal_index_shm_source.clone().ok_or(FrankenError::Unsupported)?;
         let region = source.map_region(cx, 0, false).await?;
         let baseline = read_shared_wal_index_header(&region)?.ok_or(FrankenError::BusyRecovery)?;
-        self.wal.refresh(cx).await?;
+        let observed_wal = self
+            .append_gate_cache
+            .as_mut()
+            .and_then(|cache| cache.observed_wal.take());
+        self.wal
+            .refresh_with_observed_header(
+                cx,
+                observed_wal.and_then(|state| state.file_size),
+                observed_wal.map(|state| (state.header, state.header_checksum)),
+            )
+            .await?;
         // bd-reality-check-1022-llk6g.5.6: a header-less WAL gets its header
         // only from `bind_header_for_first_append`, under the append gate. A
         // preflight outside the gate (the advisory db_size floor) refuses
@@ -1767,6 +1811,9 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         validate_shared_wal_index_wal_binding(&baseline, self.wal.header(), terminal)?;
         self.classify_unpublished_native_tail(cx, baseline, start).await?;
         self.header_under_append_gate = Some(baseline);
+        if let Some(cache) = self.append_gate_cache.as_mut() {
+            cache.region_zero = Some(region);
+        }
         Ok(baseline)
     }
 
@@ -1787,7 +1834,15 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         if self.native_publication.as_ref().is_some_and(|plan| !plan.can_extend()) {
             return Err(FrankenError::BusyRecovery);
         }
-        let region_zero = source.map_region(cx, 0, false).await?;
+        let region_zero = if let Some(cached) = self
+            .append_gate_cache
+            .as_ref()
+            .and_then(|cache| cache.region_zero.clone())
+        {
+            cached
+        } else {
+            source.map_region(cx, 0, false).await?
+        };
         let baseline = read_shared_wal_index_header(&region_zero)?
             .ok_or(FrankenError::BusyRecovery)?;
         let generation = self.wal.generation_identity();
@@ -2674,6 +2729,10 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
     fn reconcile_checkpoint_reset<'a>(&'a mut self, cx: &'a Cx) -> WalFuture<'a, ()> {
         Box::pin(async move {
             self.passive_checkpoint_view = None;
+            if let Some(cache) = self.append_gate_cache.as_mut() {
+                cache.observed_wal = None;
+                cache.region_zero = None;
+            }
             let Some(reset) = self.pending_checkpoint_reset.as_mut() else { return Ok(()); };
             if self.wal.header() != &reset.old_header && self.wal.header() != &reset.target_header {
                 return Err(FrankenError::BusyRecovery);
@@ -5026,10 +5085,31 @@ where
         generation_proven: bool,
         observed_path_identity: Option<fsqlite_vfs::FileIdentity>,
     ) -> Result<Option<bool>> {
+        Ok(self
+            .current_handle_names_wal_path_with_observed(
+                cx,
+                generation_proven,
+                observed_path_identity,
+                true,
+            )
+            .await?
+            .map(|(matched, _)| matched))
+    }
+
+    async fn current_handle_names_wal_path_with_observed(
+        &self,
+        cx: &Cx,
+        generation_proven: bool,
+        observed_path_identity: Option<fsqlite_vfs::FileIdentity>,
+        lock_first_attempt: bool,
+    ) -> Result<Option<(bool, Option<ObservedAppendGateWalState>)>> {
         let current = self.inner.wal.file();
-        let path_identity = match observed_path_identity {
-            Some(identity) => Some(identity),
-            None => self.vfs.path_file_identity(cx, &self.wal_path)?,
+        let (path_identity, path_size) = match observed_path_identity {
+            Some(identity) => (Some(identity), None),
+            None => match self.vfs.path_file_identity_and_size(cx, &self.wal_path)? {
+                Some((identity, size)) => (Some(identity), size),
+                None => (None, None),
+            },
         };
         let (Some(path_identity), Some(current_identity)) =
             (path_identity, current.file_identity()?)
@@ -5040,9 +5120,26 @@ where
             return Ok(None);
         }
         if generation_proven {
-            return Ok(Some(true));
+            return Ok(Some((true, None)));
         }
-        self.path_header_matches_current_handle(cx, current).await.map(Some)
+        match self
+            .path_header_matches_current_handle_observed(cx, current, lock_first_attempt)
+            .await?
+        {
+            WalPathHeaderMatch::MatchedHeader {
+                header,
+                header_checksum,
+            } => Ok(Some((
+                true,
+                Some(ObservedAppendGateWalState {
+                    file_size: path_size,
+                    header,
+                    header_checksum,
+                }),
+            ))),
+            WalPathHeaderMatch::MatchedHeaderless => Ok(Some((true, None))),
+            WalPathHeaderMatch::Mismatch => Ok(Some((false, None))),
+        }
     }
 
     async fn path_header_matches_current_handle(
@@ -5050,34 +5147,62 @@ where
         cx: &Cx,
         path_file: &V::File,
     ) -> Result<bool> {
+        Ok(!matches!(
+            self.path_header_matches_current_handle_observed(cx, path_file, true)
+                .await?,
+            WalPathHeaderMatch::Mismatch
+        ))
+    }
+
+    /// Compare `path_file`'s on-disk WAL header against `self.inner.wal`.
+    async fn path_header_matches_current_handle_observed(
+        &self,
+        cx: &Cx,
+        path_file: &V::File,
+        lock_first_attempt: bool,
+    ) -> Result<WalPathHeaderMatch> {
         let identities = (path_file.file_identity()?, self.inner.wal.file().file_identity()?);
         if let (Some(path_identity), Some(current_identity)) = identities
             && path_identity != current_identity
         {
-            return Ok(false);
+            return Ok(WalPathHeaderMatch::Mismatch);
         }
-        let Some((path_header, _)) = read_wal_header_torn_tolerant(
-            path_file,
-            cx,
-            "path refresh",
-            self.inner.wal.frame_count(),
-        )
-        .await?
+        let Some((path_header, path_header_checksum)) =
+            read_wal_header_torn_tolerant_with_lock_policy(
+                path_file,
+                cx,
+                "path refresh",
+                self.inner.wal.frame_count(),
+                lock_first_attempt,
+            )
+            .await?
         else {
             // bd-reality-check-1022-llk6g.5.6: a header-less handle names a
             // path that still has no header, when both are the same known
             // file. Its next writer binds a header under the append gate.
             let same_known_file =
                 matches!(identities, (Some(path), Some(current)) if path == current);
-            return Ok(self.inner.wal.is_headerless() && same_known_file);
+            return Ok(if self.inner.wal.is_headerless() && same_known_file {
+                WalPathHeaderMatch::MatchedHeaderless
+            } else {
+                WalPathHeaderMatch::Mismatch
+            });
         };
 
         let current_header = self.inner.inner().header();
-        Ok(path_header.magic == current_header.magic
+        if path_header.magic == current_header.magic
             && path_header.format_version == current_header.format_version
             && path_header.page_size == current_header.page_size
             && path_header.checkpoint_seq == current_header.checkpoint_seq
-            && path_header.salts == current_header.salts)
+            && path_header.salts == current_header.salts
+        {
+            Ok(WalPathHeaderMatch::MatchedHeader {
+                header: path_header,
+                header_checksum: path_header_checksum,
+            })
+        } else {
+            Ok(WalPathHeaderMatch::Mismatch)
+        }
     }
 
     /// Revalidate conflict candidates across a WAL-generation transition.
@@ -5575,16 +5700,30 @@ where
         // unlinking live companions, including after unrelated descriptor
         // closes (GH#540). Still validate the actual path: a missing or
         // replaced WAL cannot be trusted merely because a claim was recorded.
-        match self.current_handle_names_wal_path(cx, false, None).await? {
-            Some(true) => return Ok(()),
-            Some(false)
+        if let Some(cache) = self.inner.append_gate_cache.as_mut() {
+            cache.observed_wal = None;
+        }
+        let under_append_gate = for_append && self.append_gate_proof.is_some();
+        match self
+            .current_handle_names_wal_path_with_observed(cx, false, None, !under_append_gate)
+            .await?
+        {
+            Some((true, observed)) => {
+                if under_append_gate
+                    && let Some(cache) = self.inner.append_gate_cache.as_mut()
+                {
+                    cache.observed_wal = observed;
+                }
+                return Ok(());
+            }
+            Some((false, _))
                 if for_append
                     && self.inner.native_read_admits_no_wal_frame()
                     && !self.inner.has_pending_publication() =>
             {
                 return self.rebind_append_to_in_place_generation(cx).await;
             }
-            Some(false) => return Err(self.native_wal_path_mismatch(for_append)),
+            Some((false, _)) => return Err(self.native_wal_path_mismatch(for_append)),
             None => {}
         }
         if !self.vfs.access(cx, &self.wal_path, AccessFlags::EXISTS)? {
@@ -6549,9 +6688,17 @@ where
             && let Some(record_start) =
                 end_offset.checked_sub(u64::try_from(previous_bytes.len()).unwrap_or(u64::MAX))
         {
-            let mut tail = vec![0_u8; previous_bytes.len() + 1];
+            let probe_len = previous_bytes.len() + 1;
+            let mut stack_buf = [0_u8; 512];
+            let mut heap_buf = Vec::new();
+            let tail: &mut [u8] = if probe_len <= stack_buf.len() {
+                &mut stack_buf[..probe_len]
+            } else {
+                heap_buf.resize(probe_len, 0);
+                &mut heap_buf
+            };
             if file
-                .read(cx, &mut tail, record_start)
+                .read(cx, tail, record_start)
                 .await
                 .is_ok_and(|read| read == previous_bytes.len())
                 && tail[..previous_bytes.len()] == previous_bytes[..]
@@ -7472,6 +7619,7 @@ where
     fn note_append_gate_held(&mut self, held: bool) {
         self.append_gate_proof = held.then(AppendGateProof::default);
         self.inner.append_baseline_proven_under_gate = false;
+        self.inner.append_gate_cache = held.then(AppendGateInnerCache::default);
         // A header read or published outside this gate says nothing inside it.
         self.inner.header_under_append_gate = None;
         // Nor does a certificate boundary verified under another gate hold
@@ -17924,12 +18072,14 @@ mod tests {
         inner: MemoryVfs,
         corrupt_remaining: Arc<std::sync::atomic::AtomicUsize>,
         header_reads: Arc<std::sync::atomic::AtomicUsize>,
+        header_locks: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     struct TornHeaderOnceFile {
         inner: fsqlite_vfs::MemoryFile,
         corrupt_remaining: Arc<std::sync::atomic::AtomicUsize>,
         header_reads: Arc<std::sync::atomic::AtomicUsize>,
+        header_locks: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl Vfs for TornHeaderOnceVfs {
@@ -17955,6 +18105,7 @@ mod tests {
                     inner,
                     corrupt_remaining: Arc::clone(&self.corrupt_remaining),
                     header_reads: Arc::clone(&self.header_reads),
+                    header_locks: Arc::clone(&self.header_locks),
                 },
                 out,
             ))
@@ -18001,6 +18152,8 @@ mod tests {
             exclusive: bool,
         ) -> impl std::future::Future<Output = Result<fsqlite_vfs::WalHeaderLockGuard>> + Send + 'a
         {
+            self.header_locks
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.inner.acquire_wal_header_lock(cx, exclusive)
         }
 
@@ -18115,6 +18268,7 @@ mod tests {
                 inner: MemoryVfs::new(),
                 corrupt_remaining: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 header_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                header_locks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             };
             let db_path = Path::new("/bd_m4vw5_path_refresh.db");
             let wal_path = Path::new("/bd_m4vw5_path_refresh.db-wal");
@@ -18178,6 +18332,170 @@ mod tests {
                 2,
                 "both attempts are exhausted before reporting WalCorrupt"
             );
+            probe_file.close(&cx).expect("close probe");
+        });
+    }
+
+    #[test]
+    fn bd_ih8ak_append_gate_lockless_header_read_retries_locked_and_reuses_observed_state() {
+        asupersync::test_utils::run_test(|| async {
+            let cx = test_cx();
+            let vfs = TornHeaderOnceVfs {
+                inner: MemoryVfs::new(),
+                corrupt_remaining: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                header_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                header_locks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            };
+            let db_path = Path::new("/bd_ih8ak_append_gate_obs.db");
+            let wal_path = Path::new("/bd_ih8ak_append_gate_obs.db-wal");
+            let flags = VfsOpenFlags::READWRITE | VfsOpenFlags::CREATE | VfsOpenFlags::WAL;
+            let (file, _) = vfs.open(&cx, Some(wal_path), flags).expect("open wal");
+            let wal = WalFile::create(
+                &cx,
+                file,
+                PAGE_SIZE,
+                0,
+                WalSalts {
+                    salt1: 0x3344_5566,
+                    salt2: 0x7788_99AA,
+                },
+            )
+            .await
+            .expect("create wal");
+            let mut backend = PathRefreshingWalBackend::new(
+                vfs.clone(),
+                db_path,
+                wal_path,
+                PAGE_SIZE,
+                wal,
+                false,
+                None,
+            );
+            let (mut probe_file, _) = vfs
+                .open(&cx, Some(wal_path), VfsOpenFlags::READWRITE | VfsOpenFlags::WAL)
+                .expect("open probe");
+
+            // 1. Healthy lockless-first read under append gate: 1 read, 0 locks.
+            vfs.header_reads
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            vfs.header_locks
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            let WalPathHeaderMatch::MatchedHeader {
+                header,
+                header_checksum,
+            } = backend
+                .path_header_matches_current_handle_observed(&cx, &probe_file, false)
+                .await
+                .expect("healthy lockless-first header read succeeds")
+            else {
+                panic!("header-present WAL must yield MatchedHeader");
+            };
+            let observed = (header, header_checksum);
+            assert_eq!(
+                vfs.header_reads.load(std::sync::atomic::Ordering::SeqCst),
+                1
+            );
+            assert_eq!(
+                vfs.header_locks.load(std::sync::atomic::Ordering::SeqCst),
+                0
+            );
+
+            // 2. Single torn checksum on attempt 1 MUST take the shared header
+            // lock on attempt 2 and recover cleanly.
+            vfs.header_reads
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            vfs.header_locks
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            vfs.corrupt_remaining
+                .store(1, std::sync::atomic::Ordering::SeqCst);
+            let recovered = backend
+                .path_header_matches_current_handle_observed(&cx, &probe_file, false)
+                .await
+                .expect("torn lockless-first read must recover on locked retry");
+            assert!(matches!(recovered, WalPathHeaderMatch::MatchedHeader { .. }));
+            assert_eq!(
+                vfs.header_reads.load(std::sync::atomic::Ordering::SeqCst),
+                2
+            );
+            assert_eq!(
+                vfs.header_locks.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "attempt 2 must acquire the WAL header lock after checksum mismatch"
+            );
+
+            // 3. Persistent corruption fails closed with WalCorrupt after 1
+            // unlocked attempt and 1 locked attempt.
+            vfs.header_reads
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            vfs.header_locks
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            vfs.corrupt_remaining
+                .store(2, std::sync::atomic::Ordering::SeqCst);
+            let err = backend
+                .path_header_matches_current_handle_observed(&cx, &probe_file, false)
+                .await
+                .expect_err("persistent corruption must fail closed");
+            assert!(matches!(err, FrankenError::WalCorrupt { .. }));
+            assert_eq!(
+                vfs.header_reads.load(std::sync::atomic::Ordering::SeqCst),
+                2
+            );
+            assert_eq!(
+                vfs.header_locks.load(std::sync::atomic::Ordering::SeqCst),
+                1
+            );
+
+            // 4. WalFile::refresh_with_observed_header skips re-reading the
+            // header on unchanged size AND still absorbs peer-appended frames.
+            let initial_size = u64::try_from(WAL_HEADER_SIZE).expect("header size fits u64");
+            vfs.header_reads
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            backend
+                .inner
+                .wal
+                .refresh_with_observed_header(&cx, Some(initial_size), Some(observed))
+                .await
+                .expect("unchanged observed state refreshes cleanly");
+            assert_eq!(
+                vfs.header_reads.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "refresh_with_observed_header must not re-read WAL header"
+            );
+
+            // Peer appends one committed frame to the same WAL; passing the
+            // grown size with the observed header must still absorb frame 1
+            // without re-reading the WAL header.
+            let (peer_file, _) = vfs
+                .open(&cx, Some(wal_path), VfsOpenFlags::READWRITE | VfsOpenFlags::WAL)
+                .expect("open peer wal");
+            let mut peer_wal = WalFile::open(&cx, peer_file).await.expect("open peer");
+            let page_data = vec![0xAB_u8; usize::try_from(PAGE_SIZE).unwrap()];
+            peer_wal
+                .append_frame(&cx, 1, &page_data, 1)
+                .await
+                .expect("peer append");
+            let grown_size = peer_wal.file().file_size(&cx).expect("grown size");
+            peer_wal.close(&cx).expect("close peer");
+
+            vfs.header_reads
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            backend
+                .inner
+                .wal
+                .refresh_with_observed_header(&cx, Some(grown_size), Some(observed))
+                .await
+                .expect("refresh_with_observed_header absorbs peer frame");
+            assert_eq!(
+                vfs.header_reads.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "observed header avoids redundant header read even when absorbing peer frames"
+            );
+            assert_eq!(
+                backend.inner.wal.frame_count(),
+                1,
+                "peer-appended frame must be absorbed when observed_file_size grew"
+            );
+
             probe_file.close(&cx).expect("close probe");
         });
     }

@@ -832,6 +832,21 @@ pub trait Vfs: Send + Sync {
         Ok(None)
     }
 
+    /// Identity and optional byte length of the file `path` names now, from the
+    /// same `stat` probe as [`Self::path_file_identity`] (`bd-ih8ak`).
+    ///
+    /// VFSes that do not report size alongside identity return `(identity, None)`
+    /// via the default delegation.
+    fn path_file_identity_and_size(
+        &self,
+        cx: &Cx,
+        path: &Path,
+    ) -> Result<Option<(FileIdentity, Option<u64>)>> {
+        Ok(self
+            .path_file_identity(cx, path)?
+            .map(|identity| (identity, None)))
+    }
+
     /// bd-sz9j5: report whether another process visibly participates in the
     /// WAL-mode database at `path` the way every 0.4.x engine does, without
     /// taking, waiting for, or disturbing any lock.

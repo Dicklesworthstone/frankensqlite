@@ -597,10 +597,50 @@ impl<T> ParallelWalLaneStager<T> {
         &self,
         contexts: &[TransactionFrameBatchContext],
     ) -> Option<HashMap<u64, ParallelWalLaneBatch<T>>> {
+        let ordered = self.take_batches_for_flush_ordered(contexts)?;
+        let mut by_batch_id = HashMap::with_capacity(ordered.len());
+        for candidate in ordered {
+            by_batch_id.insert(candidate.batch_id, candidate);
+        }
+        Some(by_batch_id)
+    }
+
+    /// Pop prepared lane batches in the exact slice order of `contexts` without
+    /// building intermediate `HashMap` tables (`bd-ih8ak`).
+    pub fn take_batches_for_flush_ordered(
+        &self,
+        contexts: &[TransactionFrameBatchContext],
+    ) -> Option<Vec<ParallelWalLaneBatch<T>>> {
         let mut lane_batches = self
             .lane_batches
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        if let [single] = contexts {
+            let queue = lane_batches.get_mut(&single.lane_id)?;
+            if queue.front()?.batch_id != single.batch_id {
+                return None;
+            }
+            let candidate = queue
+                .pop_front()
+                .expect("verified single lane-local batch must still exist");
+            if queue.is_empty() {
+                lane_batches.remove(&single.lane_id);
+            }
+            let mut lane_backlog = self
+                .lane_backlog_frames
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(backlog) = lane_backlog.get_mut(&single.lane_id) {
+                *backlog = backlog.saturating_sub(
+                    usize::try_from(candidate.staged_frame_count).unwrap_or(usize::MAX),
+                );
+                if *backlog == 0 {
+                    lane_backlog.remove(&single.lane_id);
+                }
+            }
+            return Some(vec![candidate]);
+        }
 
         let mut expected_offsets = HashMap::<u16, usize>::new();
         for context in contexts {
@@ -613,7 +653,7 @@ impl<T> ParallelWalLaneStager<T> {
             *offset = offset.saturating_add(1);
         }
 
-        let mut by_batch_id = HashMap::with_capacity(contexts.len());
+        let mut ordered = Vec::with_capacity(contexts.len());
         let mut lane_backlog = self
             .lane_backlog_frames
             .lock()
@@ -636,10 +676,10 @@ impl<T> ParallelWalLaneStager<T> {
             {
                 lane_batches.remove(&context.lane_id);
             }
-            by_batch_id.insert(candidate.batch_id, candidate);
+            ordered.push(candidate);
         }
 
-        Some(by_batch_id)
+        Some(ordered)
     }
 
     /// Discard prepared payloads for batches that already fell back to the
@@ -2584,6 +2624,25 @@ fn checked_next_commit_seq(seq: CommitSeq) -> Result<CommitSeq, ParallelWalCombi
         .ok_or(ParallelWalCombinerError::CommitSequenceOverflow)
 }
 
+fn first_duplicate_batch_id(batch_ids: &[u64]) -> Option<u64> {
+    if batch_ids.len() <= 1 {
+        return None;
+    }
+    if batch_ids.len() <= 8 {
+        for (idx, &batch_id) in batch_ids.iter().enumerate().skip(1) {
+            if batch_ids[..idx].contains(&batch_id) {
+                return Some(batch_id);
+            }
+        }
+        return None;
+    }
+    let mut seen = HashSet::with_capacity(batch_ids.len());
+    batch_ids
+        .iter()
+        .copied()
+        .find(|&batch_id| !seen.insert(batch_id))
+}
+
 fn build_commit_certificate(
     state: &ParallelWalCombinerState,
     request: &ParallelWalDurabilityRequest,
@@ -2603,13 +2662,8 @@ fn build_commit_certificate(
             identity_count: request.batch_ids.len(),
         });
     }
-    let mut batch_ids = HashSet::with_capacity(request.batch_ids.len());
-    for batch_id in &request.batch_ids {
-        if !batch_ids.insert(*batch_id) {
-            return Err(ParallelWalCombinerError::DuplicateBatchIdentity {
-                batch_id: *batch_id,
-            });
-        }
+    if let Some(batch_id) = first_duplicate_batch_id(&request.batch_ids) {
+        return Err(ParallelWalCombinerError::DuplicateBatchIdentity { batch_id });
     }
     if request.lane_record_counts.is_empty() {
         return Err(ParallelWalCombinerError::EmptyLaneEvidence);
@@ -2700,13 +2754,8 @@ fn build_conservative_shadow_certificate(
     if evidence.batch_ids.is_empty() {
         return Err(ParallelWalCombinerError::EmptyBatch);
     }
-    let mut unique_batch_ids = HashSet::with_capacity(evidence.batch_ids.len());
-    for batch_id in &evidence.batch_ids {
-        if !unique_batch_ids.insert(*batch_id) {
-            return Err(ParallelWalCombinerError::DuplicateBatchIdentity {
-                batch_id: *batch_id,
-            });
-        }
+    if let Some(batch_id) = first_duplicate_batch_id(&evidence.batch_ids) {
+        return Err(ParallelWalCombinerError::DuplicateBatchIdentity { batch_id });
     }
     if evidence.lane_record_counts.is_empty() {
         return Err(ParallelWalCombinerError::EmptyLaneEvidence);

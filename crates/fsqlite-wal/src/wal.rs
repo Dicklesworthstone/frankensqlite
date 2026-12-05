@@ -219,11 +219,29 @@ pub async fn read_wal_header_torn_tolerant<F: VfsFile>(
     context: &'static str,
     frame_count: usize,
 ) -> Result<Option<(WalHeader, SqliteWalChecksum)>> {
+    read_wal_header_torn_tolerant_with_lock_policy(file, cx, context, frame_count, true).await
+}
+
+/// Read the 32-byte WAL header with configurable first-attempt locking (`bd-ih8ak`).
+///
+/// When `lock_first_attempt` is `false` (for callers already holding the WAL
+/// write lock), attempt 1 skips the advisory header-lock dance while still
+/// validating the 64-bit WAL header checksum; any mismatch takes the shared
+/// WAL header lock on attempt 2 (`bd-m4vw5`).
+pub async fn read_wal_header_torn_tolerant_with_lock_policy<F: VfsFile>(
+    file: &F,
+    cx: &Cx,
+    context: &'static str,
+    frame_count: usize,
+    lock_first_attempt: bool,
+) -> Result<Option<(WalHeader, SqliteWalChecksum)>> {
     const MAX_ATTEMPTS: usize = 2;
     for attempt in 1..=MAX_ATTEMPTS {
         let mut header_buf = [0u8; WAL_HEADER_SIZE];
-        let header_read = {
+        let header_read = if lock_first_attempt || attempt > 1 {
             let _header_lock = file.acquire_wal_header_lock(cx, false).await?;
+            file.read_fully(cx, &mut header_buf, 0).await?
+        } else {
             file.read_fully(cx, &mut header_buf, 0).await?
         };
         if header_read < WAL_HEADER_SIZE {
@@ -575,6 +593,20 @@ impl<F: VfsFile> WalFile<F> {
     /// This keeps `frame_count` and `running_checksum` coherent across
     /// multiple concurrently-open `WalFile` handles.
     pub async fn refresh(&mut self, cx: &Cx) -> Result<()> {
+        self.refresh_with_observed_header(cx, None, None).await
+    }
+
+    /// Re-synchronize this handle with the on-disk WAL, reusing an already-observed header/size.
+    ///
+    /// Callers holding the WAL write lock may pass `observed_file_size` and/or
+    /// a checksum-validated `(WalHeader, SqliteWalChecksum)` from the same
+    /// inode probe (`bd-ih8ak`).
+    pub async fn refresh_with_observed_header(
+        &mut self,
+        cx: &Cx,
+        observed_file_size: Option<u64>,
+        observed_header: Option<(WalHeader, SqliteWalChecksum)>,
+    ) -> Result<()> {
         if self.headerless_observation.is_some() {
             // A stock writer can commit and truncate again between two
             // observations of a header-less WAL, leaving nothing on disk that
@@ -591,7 +623,10 @@ impl<F: VfsFile> WalFile<F> {
                     .unwrap_or(u64::MAX)
                     .saturating_mul(u64::try_from(frame_size).unwrap_or(u64::MAX)),
             );
-        let file_size = self.file.file_size(cx)?;
+        let file_size = match observed_file_size {
+            Some(size) => size,
+            None => self.file.file_size(cx)?,
+        };
 
         // If file shrank (checkpoint reset/truncate, external compaction, etc.),
         // or changed in a way we cannot safely reason about incrementally,
@@ -607,9 +642,12 @@ impl<F: VfsFile> WalFile<F> {
         // A torn read of an in-progress header rewrite is retried (bd-mlz2t).
         // A file that shrank below its header since the size check is
         // rebuilt like any other shrink.
-        let Some((disk_header, disk_header_checksum)) =
-            read_wal_header_torn_tolerant(&self.file, cx, "refresh", self.frame_count).await?
-        else {
+        let Some((disk_header, disk_header_checksum)) = (match observed_header {
+            Some(observed) => Some(observed),
+            None => {
+                read_wal_header_torn_tolerant(&self.file, cx, "refresh", self.frame_count).await?
+            }
+        }) else {
             return self.rebuild_state_from_file(cx).await;
         };
 
@@ -3753,6 +3791,7 @@ mod tests {
     struct ScriptedHeaderFile {
         headers: Vec<[u8; WAL_HEADER_SIZE]>,
         reads: std::sync::atomic::AtomicUsize,
+        header_locks: std::sync::atomic::AtomicUsize,
     }
 
     impl ScriptedHeaderFile {
@@ -3760,16 +3799,31 @@ mod tests {
             Self {
                 headers,
                 reads: std::sync::atomic::AtomicUsize::new(0),
+                header_locks: std::sync::atomic::AtomicUsize::new(0),
             }
         }
         fn read_count(&self) -> usize {
             self.reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn header_lock_count(&self) -> usize {
+            self.header_locks.load(std::sync::atomic::Ordering::SeqCst)
         }
     }
 
     impl VfsFile for ScriptedHeaderFile {
         fn wal_reader_mark_exclusive_acquire(&mut self, _: &Cx, _: u32) -> Result<()> {
             Err(FrankenError::Unsupported)
+        }
+
+        fn acquire_wal_header_lock<'a>(
+            &'a self,
+            _cx: &'a Cx,
+            _exclusive: bool,
+        ) -> impl std::future::Future<Output = Result<fsqlite_vfs::WalHeaderLockGuard>> + Send + 'a
+        {
+            self.header_locks
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::ready(Ok(fsqlite_vfs::WalHeaderLockGuard::noop()))
         }
 
         fn read<'a>(
@@ -3915,6 +3969,64 @@ mod tests {
                 .is_some()
         );
         assert_eq!(good.read_count(), 1, "a valid header does not retry");
+    }
+
+    #[test]
+    fn bd_ih8ak_lockless_first_header_read_skips_lock_on_clean_and_retries_locked_on_torn() {
+        let cx = test_cx();
+        let (valid, corrupt) = valid_and_corrupt_wal_headers(&cx);
+
+        // Clean header with `lock_first_attempt = false`: 1 read, 0 header locks.
+        let good = ScriptedHeaderFile::new(vec![valid]);
+        let (header, _) = read_wal_header_torn_tolerant_with_lock_policy(
+            &good,
+            &cx,
+            "test_lockless_good",
+            0,
+            false,
+        )
+        .expect("clean lockless header read succeeds")
+        .expect("full header read");
+        assert_eq!(header.page_size, PAGE_SIZE);
+        assert_eq!(good.read_count(), 1);
+        assert_eq!(
+            good.header_lock_count(),
+            0,
+            "clean lockless first attempt must not acquire advisory header lock"
+        );
+
+        // Torn header on attempt 1: retries WITH shared header lock on attempt 2 (`bd-m4vw5`).
+        let torn = ScriptedHeaderFile::new(vec![corrupt, valid]);
+        let (header, _) = read_wal_header_torn_tolerant_with_lock_policy(
+            &torn,
+            &cx,
+            "test_lockless_torn",
+            0,
+            false,
+        )
+        .expect("torn lockless read recovers under locked retry")
+        .expect("full header read");
+        assert_eq!(header.page_size, PAGE_SIZE);
+        assert_eq!(torn.read_count(), 2);
+        assert_eq!(
+            torn.header_lock_count(),
+            1,
+            "attempt 2 must acquire the shared WAL header lock after a checksum mismatch"
+        );
+
+        // Persistent corruption: still takes locked attempt 2 and fails closed.
+        let bad = ScriptedHeaderFile::new(vec![corrupt]);
+        let err = read_wal_header_torn_tolerant_with_lock_policy(
+            &bad,
+            &cx,
+            "test_lockless_bad",
+            0,
+            false,
+        )
+        .expect_err("persistent corruption fails closed");
+        assert!(matches!(err, FrankenError::WalCorrupt { .. }));
+        assert_eq!(bad.read_count(), 2);
+        assert_eq!(bad.header_lock_count(), 1);
     }
 
     // bd-m4vw5: split 32-byte WAL header writes at offset 0 into two 16-byte

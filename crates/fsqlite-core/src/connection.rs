@@ -5057,6 +5057,20 @@ impl PagerBackend {
         }
     }
 
+    /// Fast non-blocking advisory probe of the WAL frame count (`bd-ih8ak`).
+    #[must_use]
+    pub fn try_wal_frame_count_fast(&self) -> Option<usize> {
+        match self {
+            Self::Memory(p) => p.try_wal_frame_count_fast(),
+            #[cfg(all(feature = "native", target_os = "linux"))]
+            Self::IoUring(p) => p.try_wal_frame_count_fast(),
+            #[cfg(all(feature = "native", unix))]
+            Self::Unix(p) => p.try_wal_frame_count_fast(),
+            #[cfg(all(feature = "native", target_os = "windows"))]
+            Self::Windows(p) => p.try_wal_frame_count_fast(),
+        }
+    }
+
     /// Number of current-generation WAL frames already backfilled into the
     /// database file (GH#402 autocheckpoint scheduling probe).
     #[must_use]
@@ -46717,17 +46731,21 @@ impl Connection {
         // bd-z22mq: the bucket memo caches only schema-derived products, but a
         // write commit is the conservative superset boundary — drop it too.
         *self.group_by_bucket_fast_memo.borrow_mut() = None;
-        self.discard_cached_vdbe_engine();
+        self.reset_cached_vdbe_engine_for_next_transaction();
         self.reset_statement_lookaside();
     }
 
     fn prune_prepared_cache_after_write_commit(&self) {
         let mut cache = self.prepared_cache.borrow_mut();
-        let stale_keys = cache
-            .iter()
-            .filter(|(_, entry)| !entry.template.can_survive_write_commit())
-            .map(|(key, _)| *key)
-            .collect::<Vec<_>>();
+        if cache.is_empty() {
+            return;
+        }
+        let mut stale_keys = SmallVec::<[_; 8]>::new();
+        for (key, entry) in cache.iter() {
+            if !entry.template.can_survive_write_commit() {
+                stale_keys.push(*key);
+            }
+        }
         for key in stale_keys {
             cache.pop(&key);
         }
@@ -75003,6 +75021,20 @@ impl Connection {
     }
 
     async fn checkpoint_runtime_snapshot(&self) -> CheckpointRuntimeSnapshot {
+        self.checkpoint_runtime_snapshot_with_options(false).await
+    }
+
+    /// Snapshot runtime checkpoint telemetry (`bd-ih8ak`).
+    ///
+    /// When `probe_backfill_only_above_threshold` is true (the post-commit
+    /// autocheckpoint path), `wal_backfilled_frame_count` — which re-acquires
+    /// the WAL read lock and maps `-shm` — is skipped whenever raw
+    /// `wal_frames_estimate` is strictly below both the adaptive target and
+    /// the urgent threshold (`unbackfilled <= frames < target`).
+    async fn checkpoint_runtime_snapshot_with_options(
+        &self,
+        probe_backfill_only_above_threshold: bool,
+    ) -> CheckpointRuntimeSnapshot {
         let wal_metrics = fsqlite_wal::GLOBAL_WAL_METRICS.snapshot();
         let local_active_txn_count = u64::from(
             self.txn_lifecycle_metrics
@@ -75017,6 +75049,92 @@ impl Connection {
             let raw = self.pragma_state.borrow().wal_autocheckpoint.max(0);
             u64::try_from(raw).unwrap_or(u64::MAX)
         };
+
+        let now = Instant::now();
+        let (
+            write_rate_frames_per_sec,
+            adaptive_autocheckpoint_target_pages,
+            last_checkpoint_throughput_frames_per_sec,
+            last_checkpoint_age_ms,
+            local_checkpoint_count,
+            last_checkpoint_mode,
+            last_checkpoint_total_frames,
+            last_checkpoint_frames_backfilled,
+            last_checkpoint_duration_us,
+            urgent_wal_frames_threshold,
+            low_activity_txn_threshold,
+            write_pressure_frames_per_sec,
+        ) = {
+            let mut state = self.checkpoint_advisor_state.borrow_mut();
+            let write_rate_frames_per_sec =
+                if let Some(previous_sample_at) = state.last_wal_sample_at {
+                    let elapsed_us = now
+                        .saturating_duration_since(previous_sample_at)
+                        .as_micros();
+                    let elapsed_us_u64 = u64::try_from(elapsed_us).unwrap_or(u64::MAX);
+                    let delta_frames = wal_metrics
+                        .frames_written_total
+                        .saturating_sub(state.last_wal_sample_frames_written_total);
+                    if elapsed_us_u64 == 0 {
+                        delta_frames
+                    } else {
+                        delta_frames
+                            .saturating_mul(1_000_000)
+                            .checked_div(elapsed_us_u64)
+                            .unwrap_or(0)
+                    }
+                } else {
+                    0
+                };
+            state.last_wal_sample_frames_written_total = wal_metrics.frames_written_total;
+            state.last_wal_sample_at = Some(now);
+
+            let adaptive_autocheckpoint_target_pages = if wal_autocheckpoint_pages == 0 {
+                0
+            } else if write_rate_frames_per_sec >= state.write_pressure_frames_per_sec {
+                wal_autocheckpoint_pages.saturating_add((wal_autocheckpoint_pages / 2).max(1))
+            } else if active_txn_count <= state.low_activity_txn_threshold {
+                wal_autocheckpoint_pages
+                    .saturating_mul(3)
+                    .checked_div(4)
+                    .unwrap_or(1)
+                    .max(1)
+            } else {
+                wal_autocheckpoint_pages
+            };
+
+            let last_checkpoint_throughput_frames_per_sec = if state.last_checkpoint_duration_us == 0
+            {
+                0
+            } else {
+                state
+                    .last_checkpoint_frames_backfilled
+                    .saturating_mul(1_000_000)
+                    .checked_div(state.last_checkpoint_duration_us)
+                    .unwrap_or(0)
+            };
+
+            let last_checkpoint_age_ms = state.last_checkpoint_at.map_or(0, |at| {
+                let elapsed_ms = now.saturating_duration_since(at).as_millis();
+                u64::try_from(elapsed_ms).unwrap_or(u64::MAX)
+            });
+
+            (
+                write_rate_frames_per_sec,
+                adaptive_autocheckpoint_target_pages,
+                last_checkpoint_throughput_frames_per_sec,
+                last_checkpoint_age_ms,
+                state.local_checkpoint_count,
+                state.last_checkpoint_mode,
+                state.last_checkpoint_total_frames,
+                state.last_checkpoint_frames_backfilled,
+                state.last_checkpoint_duration_us,
+                state.urgent_wal_frames_threshold,
+                state.low_activity_txn_threshold,
+                state.write_pressure_frames_per_sec,
+            )
+        };
+
         #[allow(clippy::cast_possible_truncation)]
         // bd-asupersync-043 release triage: this is an advisory metrics read
         // on paths that already passed the background-status gate (commit,
@@ -75025,62 +75143,16 @@ impl Connection {
         let (wal_frames_estimate, wal_unbackfilled_frames_estimate) = {
             let cx = self.op_cx_after_background_status();
             let frames = self.pager.wal_frame_count(&cx).await as u64;
-            let backfilled = self.pager.wal_backfilled_frame_count(&cx).await as u64;
-            (frames, frames.saturating_sub(backfilled))
-        };
-
-        let now = Instant::now();
-        let mut state = self.checkpoint_advisor_state.borrow_mut();
-        let write_rate_frames_per_sec = if let Some(previous_sample_at) = state.last_wal_sample_at {
-            let elapsed_us = now
-                .saturating_duration_since(previous_sample_at)
-                .as_micros();
-            let elapsed_us_u64 = u64::try_from(elapsed_us).unwrap_or(u64::MAX);
-            let delta_frames = wal_metrics
-                .frames_written_total
-                .saturating_sub(state.last_wal_sample_frames_written_total);
-            if elapsed_us_u64 == 0 {
-                delta_frames
+            if probe_backfill_only_above_threshold
+                && frames < adaptive_autocheckpoint_target_pages.max(1)
+                && frames < urgent_wal_frames_threshold.max(1)
+            {
+                (frames, frames)
             } else {
-                delta_frames
-                    .saturating_mul(1_000_000)
-                    .checked_div(elapsed_us_u64)
-                    .unwrap_or(0)
+                let backfilled = self.pager.wal_backfilled_frame_count(&cx).await as u64;
+                (frames, frames.saturating_sub(backfilled))
             }
-        } else {
-            0
         };
-        state.last_wal_sample_frames_written_total = wal_metrics.frames_written_total;
-        state.last_wal_sample_at = Some(now);
-
-        let adaptive_autocheckpoint_target_pages = if wal_autocheckpoint_pages == 0 {
-            0
-        } else if write_rate_frames_per_sec >= state.write_pressure_frames_per_sec {
-            wal_autocheckpoint_pages.saturating_add((wal_autocheckpoint_pages / 2).max(1))
-        } else if active_txn_count <= state.low_activity_txn_threshold {
-            wal_autocheckpoint_pages
-                .saturating_mul(3)
-                .checked_div(4)
-                .unwrap_or(1)
-                .max(1)
-        } else {
-            wal_autocheckpoint_pages
-        };
-
-        let last_checkpoint_throughput_frames_per_sec = if state.last_checkpoint_duration_us == 0 {
-            0
-        } else {
-            state
-                .last_checkpoint_frames_backfilled
-                .saturating_mul(1_000_000)
-                .checked_div(state.last_checkpoint_duration_us)
-                .unwrap_or(0)
-        };
-
-        let last_checkpoint_age_ms = state.last_checkpoint_at.map_or(0, |at| {
-            let elapsed_ms = now.saturating_duration_since(at).as_millis();
-            u64::try_from(elapsed_ms).unwrap_or(u64::MAX)
-        });
 
         CheckpointRuntimeSnapshot {
             active_txn_count,
@@ -75092,18 +75164,18 @@ impl Connection {
             bytes_written_total: wal_metrics.bytes_written_total,
             write_rate_frames_per_sec,
             checkpoint_count: wal_metrics.checkpoint_count,
-            local_checkpoint_count: state.local_checkpoint_count,
+            local_checkpoint_count,
             checkpoint_frames_backfilled_total: wal_metrics.checkpoint_frames_backfilled_total,
             checkpoint_avg_duration_us: wal_metrics.avg_checkpoint_duration_us(),
-            last_checkpoint_mode: state.last_checkpoint_mode,
-            last_checkpoint_total_frames: state.last_checkpoint_total_frames,
-            last_checkpoint_frames_backfilled: state.last_checkpoint_frames_backfilled,
-            last_checkpoint_duration_us: state.last_checkpoint_duration_us,
+            last_checkpoint_mode,
+            last_checkpoint_total_frames,
+            last_checkpoint_frames_backfilled,
+            last_checkpoint_duration_us,
             last_checkpoint_throughput_frames_per_sec,
             last_checkpoint_age_ms,
-            urgent_wal_frames_threshold: state.urgent_wal_frames_threshold,
-            low_activity_txn_threshold: state.low_activity_txn_threshold,
-            write_pressure_frames_per_sec: state.write_pressure_frames_per_sec,
+            urgent_wal_frames_threshold,
+            low_activity_txn_threshold,
+            write_pressure_frames_per_sec,
         }
     }
 
@@ -75519,7 +75591,49 @@ impl Connection {
             return;
         }
 
-        let snapshot = self.checkpoint_runtime_snapshot().await;
+        let wal_autocheckpoint_pages = {
+            let raw = self.pragma_state.borrow().wal_autocheckpoint;
+            if raw <= 0 {
+                #[cfg(feature = "bench-internals")]
+                if let Some(record) = autocheckpoint_record {
+                    record.finish(AutocheckpointTerminal::Disabled);
+                }
+                return;
+            }
+            u64::try_from(raw).unwrap_or(u64::MAX)
+        };
+
+        // bd-ih8ak: fast-path the common below-threshold case without touching
+        // global WAL metrics, `Instant::now()`, `op_cx`, or async lock polling.
+        // Once the initial write-rate sample is seeded, `adaptive_target` is
+        // always `>= max(1, wal_autocheckpoint_pages * 3 / 4)` and
+        // `unbackfilled <= frames`, so a frame count strictly below both that
+        // lower bound and `urgent_wal_frames_threshold` can never schedule a
+        // checkpoint.
+        if let Some(frames) = self.pager.try_wal_frame_count_fast() {
+            let frames = frames as u64;
+            let min_adaptive_target = wal_autocheckpoint_pages
+                .saturating_mul(3)
+                .checked_div(4)
+                .unwrap_or(1)
+                .max(1);
+            let (seeded, urgent_threshold) = {
+                let state = self.checkpoint_advisor_state.borrow();
+                (
+                    state.last_wal_sample_at.is_some(),
+                    state.urgent_wal_frames_threshold.max(1),
+                )
+            };
+            if seeded && frames < min_adaptive_target && frames < urgent_threshold {
+                #[cfg(feature = "bench-internals")]
+                if let Some(record) = autocheckpoint_record {
+                    record.finish(AutocheckpointTerminal::BelowThreshold);
+                }
+                return;
+            }
+        }
+
+        let snapshot = self.checkpoint_runtime_snapshot_with_options(true).await;
         if snapshot.wal_autocheckpoint_pages == 0 {
             #[cfg(feature = "bench-internals")]
             if let Some(record) = autocheckpoint_record {
@@ -78876,6 +78990,16 @@ impl Connection {
                     .is_some_and(|begin| begin == mirror_seq && begin.next() == committed_seq)
             {
                 *self.memdb_visible_commit_seq.borrow_mut() = committed_seq;
+                if self.pager.journal_mode() == JournalMode::Wal {
+                    self.remember_autocommit_publication(
+                        "autocommit_begin",
+                        BoundPagerPublication {
+                            snapshot: self.pager.published_snapshot(),
+                            read_retry_count: self.pager.published_read_retry_count(),
+                            source: PagerPublicationSource::PagerPlane,
+                        },
+                    );
+                }
             }
             // bd-nsktt (Track H): attribute this file-backed autocommit write commit
             // when it ran in FORCED single-writer mode (the benchmark comparison
@@ -97669,7 +97793,7 @@ impl Connection {
             (!fsqlite_observability::metrics::metrics_disabled()).then(Instant::now);
         // AAC-P6: txn boundary — the micro-batch epoch ends at COMMIT.
         self.stmt_microbatch_flush();
-        self.discard_cached_vdbe_engine();
+        self.reset_cached_vdbe_engine_for_next_transaction();
         self.clear_prepared_direct_insert_append_hint();
         self.flush_pending_direct_write_runs(cx).await?;
         // bd-do0d6: validate DEFERRABLE INITIALLY DEFERRED foreign keys that
@@ -98343,6 +98467,7 @@ impl Connection {
         }
         if committed_write && let Some(schema_cookie) = schema_cookie_to_publish {
             self.publish_committed_schema_cookie(schema_cookie);
+            self.discard_cached_vdbe_engine();
         }
 
         // Discard rollback snapshot and savepoints — changes are committed.

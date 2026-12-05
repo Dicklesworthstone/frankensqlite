@@ -1686,6 +1686,14 @@ impl Vfs for IoUringVfs {
         self.unix.path_file_identity(cx, path)
     }
 
+    fn path_file_identity_and_size(
+        &self,
+        cx: &Cx,
+        path: &Path,
+    ) -> Result<Option<(FileIdentity, Option<u64>)>> {
+        self.unix.path_file_identity_and_size(cx, path)
+    }
+
     fn probe_foreign_wal_participation(
         &self,
         cx: &Cx,

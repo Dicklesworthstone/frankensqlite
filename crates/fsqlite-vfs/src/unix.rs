@@ -2438,6 +2438,20 @@ impl Vfs for UnixVfs {
             .map(|meta| FileIdentity::from_unix_parts(meta.dev(), meta.ino())))
     }
 
+    fn path_file_identity_and_size(
+        &self,
+        _cx: &Cx,
+        path: &Path,
+    ) -> Result<Option<(FileIdentity, Option<u64>)>> {
+        use std::os::unix::fs::MetadataExt;
+        Ok(fs::metadata(path).ok().map(|meta| {
+            (
+                FileIdentity::from_unix_parts(meta.dev(), meta.ino()),
+                Some(meta.len()),
+            )
+        }))
+    }
+
     fn probe_foreign_wal_participation(
         &self,
         _cx: &Cx,

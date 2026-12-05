@@ -1390,7 +1390,7 @@ trait PendingGroupCommitTxnAttemptOperation: Send + Sync {
     fn complete_authorized_global(
         &self,
         authorization: ParallelWalPublicationAuthorization,
-        complete_group_pages: &HashMap<PageNumber, &[u8]>,
+        complete_group_pages: &[(PageNumber, &[u8])],
         group_allocator_delta: &PendingGroupCommitAllocatorDelta,
         apply_allocator_delta: bool,
         reconciled_durable_freelist: Option<&[u32]>,
@@ -2155,6 +2155,7 @@ impl GroupCommitQueue {
         self.parallel_wal_lanes.record_batch(prepared_batch)
     }
 
+    #[cfg(test)]
     fn take_prepared_batches_for_flush(
         &self,
         batches: &[TransactionFrameBatch],
@@ -2162,8 +2163,20 @@ impl GroupCommitQueue {
         let contexts = batches
             .iter()
             .map(|batch| batch.context)
-            .collect::<Vec<_>>();
+            .collect::<smallvec::SmallVec<[TransactionFrameBatchContext; 4]>>();
         self.parallel_wal_lanes.take_batches_for_flush(&contexts)
+    }
+
+    fn take_prepared_batches_for_flush_ordered(
+        &self,
+        batches: &[TransactionFrameBatch],
+    ) -> Option<Vec<LaneStagedPreparedBatch>> {
+        let contexts = batches
+            .iter()
+            .map(|batch| batch.context)
+            .collect::<smallvec::SmallVec<[TransactionFrameBatchContext; 4]>>();
+        self.parallel_wal_lanes
+            .take_batches_for_flush_ordered(&contexts)
     }
 
     fn discard_prepared_batches_for_flush(&self, batches: &[TransactionFrameBatch]) -> usize {
@@ -2420,7 +2433,7 @@ impl GroupCommitQueue {
         epoch: u64,
         batches: &[TransactionFrameBatch],
         durability_receipt: &ParallelWalDurabilityReceipt,
-        complete_group_pages: &HashMap<PageNumber, &[u8]>,
+        complete_group_pages: &[(PageNumber, &[u8])],
     ) -> Result<GroupCommitKeyedSet<*const ()>> {
         let (attempts, registered_for_epoch) = {
             #[cfg(test)]
@@ -4723,13 +4736,18 @@ impl<F: VfsFile + 'static> BeginExternalLockState<F> {
     }
 
     async fn acquire_snapshot(&mut self, cx: &Cx) -> Result<()> {
+        let _ = self.acquire_snapshot_reporting_wal_lifetime(cx).await?;
+        Ok(())
+    }
+
+    async fn acquire_snapshot_reporting_wal_lifetime(&mut self, cx: &Cx) -> Result<bool> {
         debug_assert!(
             self.restore_target.is_none(),
             "snapshot acquisition requires no previously armed external lock"
         );
         self.restore_target = Some(PendingExternalUnlockTarget::ExternalSnapshot);
         self.restore_scope = Some(ProcessRootFinalizationScope::IdentityWide);
-        let result = shared_db_lock_external_snapshot(&self.db_file, cx).await;
+        let result = shared_db_lock_external_snapshot_reporting_wal_lifetime(&self.db_file, cx).await;
         if result.is_ok() {
             self.restore_scope = Some(ProcessRootFinalizationScope::ExactHandle(
                 shared_db_file_key(&self.db_file),
@@ -6420,13 +6438,13 @@ async fn shared_db_file_write_within_budget<'a, F: VfsFile>(
     .await
 }
 
-async fn shared_db_lock_external_snapshot<F: VfsFile>(
+async fn shared_db_lock_external_snapshot_reporting_wal_lifetime<F: VfsFile>(
     file: &SharedDbFile<F>,
     cx: &Cx,
-) -> Result<()> {
-    shared_db_file_write(file, cx)
-        .await?
-        .lock_external_shared_snapshot(cx)
+) -> Result<bool> {
+    let mut guard = shared_db_file_write(file, cx).await?;
+    guard.lock_external_shared_snapshot(cx)?;
+    Ok(guard.holds_main_wal_lifetime_read_lock())
 }
 
 async fn shared_db_restore_external_snapshot_attempt<F: VfsFile>(
@@ -10539,7 +10557,7 @@ impl<F: VfsFile + 'static> PendingGroupCommitTxnAttemptOperation
     fn complete_authorized_global(
         &self,
         authorization: ParallelWalPublicationAuthorization,
-        complete_group_pages: &HashMap<PageNumber, &[u8]>,
+        complete_group_pages: &[(PageNumber, &[u8])],
         group_allocator_delta: &PendingGroupCommitAllocatorDelta,
         apply_allocator_delta: bool,
         reconciled_durable_freelist: Option<&[u32]>,
@@ -12768,12 +12786,19 @@ async fn try_renumber_aliased_eof_batches_under_gate<F: VfsFile>(
             continue;
         };
         let snap_db_size = snapshot.snapshot_db_size;
-        let mut seen_pages: HashSet<u32> = HashSet::with_capacity(batch.frames.len());
+        let mut seen_pages: Option<HashSet<u32>> =
+            (batch.frames.len() > 8).then(|| HashSet::with_capacity(batch.frames.len()));
         let mut eof_pages: Vec<u32> = Vec::new();
         let mut page_one_count = 0_usize;
         let mut batch_is_aliased = false;
-        for frame in &batch.frames {
-            if !seen_pages.insert(frame.page_number) {
+        for (frame_idx, frame) in batch.frames.iter().enumerate() {
+            let duplicate = match seen_pages.as_mut() {
+                Some(set) => !set.insert(frame.page_number),
+                None => batch.frames[..frame_idx]
+                    .iter()
+                    .any(|prev| prev.page_number == frame.page_number),
+            };
+            if duplicate {
                 return Ok(None);
             }
             if frame.page_number == 1 {
@@ -16482,6 +16507,9 @@ fn lane_flush_stats(
 }
 
 fn conflicting_pages_across_group_commit_batches(batches: &[TransactionFrameBatch]) -> Vec<u32> {
+    if batches.len() <= 1 {
+        return Vec::new();
+    }
     let mut first_batch_by_page = HashMap::<u32, usize>::new();
     let mut conflicts = HashSet::<u32>::new();
     let mut page_one_conflict_batches = Vec::<usize>::new();
@@ -17206,8 +17234,8 @@ impl PublishedPages {
     where
         I: IntoIterator<Item = (PageNumber, &'a [u8])>,
     {
-        let mut direct_pages = Vec::new();
-        let mut overflow_pages = Vec::new();
+        let mut direct_pages = smallvec::SmallVec::<[(PageNumber, &'a [u8]); 8]>::new();
+        let mut overflow_pages = smallvec::SmallVec::<[(PageNumber, &'a [u8]); 8]>::new();
         for (page_no, bytes) in pages {
             if self.atomic.accepts(page_no) {
                 direct_pages.push((page_no, bytes));
@@ -17484,6 +17512,8 @@ struct PublishedPagerState {
     // range, with sharded overflow for large page numbers.
     pages: PublishedPages,
 }
+
+type PreparedParallelWalGroupPages<'a> = smallvec::SmallVec<[(PageNumber, &'a [u8]); 8]>;
 
 impl PublishedPagerState {
     fn new(
@@ -17888,13 +17918,35 @@ impl PublishedPagerState {
 
     fn prepare_parallel_wal_group_pages(
         batches: &[TransactionFrameBatch],
-    ) -> Result<HashMap<PageNumber, &[u8]>> {
-        let mut complete_group_pages = HashMap::with_capacity(
-            batches
-                .iter()
-                .map(|batch| batch.frames.len())
-                .sum::<usize>(),
-        );
+    ) -> Result<PreparedParallelWalGroupPages<'_>> {
+        let total_frames: usize = batches.iter().map(|batch| batch.frames.len()).sum();
+        let mut complete_group_pages = PreparedParallelWalGroupPages::new();
+        if total_frames <= 8 {
+            for batch in batches {
+                for frame in &batch.frames {
+                    let page_no = PageNumber::new(frame.page_number).ok_or_else(|| {
+                        FrankenError::internal(format!(
+                            "parallel WAL group certificate contains page number {}",
+                            frame.page_number
+                        ))
+                    })?;
+                    let slice = frame.page_data.as_slice();
+                    // Later frames in certificate order replace earlier images of
+                    // the same page, matching WAL replay semantics.
+                    if let Some(existing) = complete_group_pages
+                        .iter_mut()
+                        .find(|(existing_page, _)| *existing_page == page_no)
+                    {
+                        existing.1 = slice;
+                    } else {
+                        complete_group_pages.push((page_no, slice));
+                    }
+                }
+            }
+            return Ok(complete_group_pages);
+        }
+        complete_group_pages.reserve(total_frames);
+        let mut slot_by_page: HashMap<PageNumber, usize> = HashMap::with_capacity(total_frames);
         for batch in batches {
             for frame in &batch.frames {
                 let page_no = PageNumber::new(frame.page_number).ok_or_else(|| {
@@ -17903,9 +17955,13 @@ impl PublishedPagerState {
                         frame.page_number
                     ))
                 })?;
-                // Later frames in certificate order replace earlier images of
-                // the same page, matching WAL replay semantics.
-                complete_group_pages.insert(page_no, frame.page_data.as_slice());
+                let slice = frame.page_data.as_slice();
+                if let Some(&slot) = slot_by_page.get(&page_no) {
+                    complete_group_pages[slot].1 = slice;
+                } else {
+                    slot_by_page.insert(page_no, complete_group_pages.len());
+                    complete_group_pages.push((page_no, slice));
+                }
             }
         }
         Ok(complete_group_pages)
@@ -17921,7 +17977,7 @@ impl PublishedPagerState {
         &self,
         cx: &Cx,
         update: PublishedPagerUpdate,
-        complete_group_pages: &HashMap<PageNumber, &[u8]>,
+        complete_group_pages: &[(PageNumber, &[u8])],
         certificate_commit_seq_lo: CommitSeq,
     ) {
         #[cfg(test)]
@@ -17955,11 +18011,8 @@ impl PublishedPagerState {
             self.pages.retain(|page_no| page_no.get() <= update.db_size);
         }
 
-        self.pages.insert_borrowed_batch(
-            complete_group_pages
-                .iter()
-                .map(|(&page_no, &bytes)| (page_no, bytes)),
-        );
+        self.pages
+            .insert_borrowed_batch(complete_group_pages.iter().copied());
         let page_set_size = self.pages.len();
         self.finalize_publish(cx, update, page_set_size, start, true);
     }
@@ -17972,7 +18025,7 @@ impl PublishedPagerState {
         &self,
         cx: &Cx,
         update: PublishedPagerUpdate,
-        complete_group_pages: &HashMap<PageNumber, &[u8]>,
+        complete_group_pages: &[(PageNumber, &[u8])],
     ) {
         #[cfg(test)]
         record_commit_fast_path_lock(CommitFastPathLockClass::PublishedPagerState);
@@ -17988,11 +18041,8 @@ impl PublishedPagerState {
         self.visible_commit_seq
             .store(update.visible_commit_seq.get(), AtomicOrdering::Release);
         self.db_size.store(update.db_size, AtomicOrdering::Release);
-        self.pages.insert_borrowed_batch(
-            complete_group_pages
-                .iter()
-                .map(|(&page_no, &bytes)| (page_no, bytes)),
-        );
+        self.pages
+            .insert_borrowed_batch(complete_group_pages.iter().copied());
         let page_set_size = self.pages.len();
         self.finalize_publish(cx, update, page_set_size, start, true);
     }
@@ -23409,11 +23459,31 @@ where
         {
             return 0;
         }
-        with_wal_backend_read(&self.wal_backend, cx, |wal, _| {
-            Box::pin(async move { Ok(wal.frame_count()) })
-        })
-        .await
-        .unwrap_or(0)
+        let Ok(backend) = wal_backend_handle(&self.wal_backend) else {
+            return 0;
+        };
+        #[cfg(test)]
+        record_commit_fast_path_lock(CommitFastPathLockClass::WalBackendRead);
+        async_rwlock_read(&backend, cx, "WAL backend")
+            .await
+            .map_or(0, |wal| wal.frame_count())
+    }
+
+    /// Fast non-blocking advisory probe of the WAL frame count (`bd-ih8ak`).
+    ///
+    /// Returns `None` when the WAL backend lock is contended or no backend is
+    /// installed so callers fall back to [`Self::wal_frame_count`].
+    #[must_use]
+    pub fn try_wal_frame_count_fast(&self) -> Option<usize> {
+        if self
+            .group_commit_queue
+            .has_process_root_finalization_attempt()
+        {
+            return Some(0);
+        }
+        let guard = self.wal_backend.read().ok()?;
+        let backend = guard.as_ref()?;
+        backend.try_read().ok().map(|wal| wal.frame_count())
     }
 
     /// Number of current-generation WAL frames already backfilled into the
@@ -24315,20 +24385,37 @@ where
         let external_lock = begin_external_lock
             .or(standalone_external_lock.as_mut())
             .expect("runtime refresh must own one external-lock attempt guard");
-        external_lock.acquire_snapshot(cx).await?;
+        let wal_lifetime_held = external_lock
+            .acquire_snapshot_reporting_wal_lifetime(cx)
+            .await?;
 
-        let journal_exists = match self.vfs.access(cx, journal_path, AccessFlags::EXISTS) {
-            Ok(exists) => exists,
-            Err(error) => {
-                return match external_lock.restore().await {
-                    Ok(()) => Err(error),
-                    Err(unlock_error) => Err(FrankenError::internal(format!(
-                        "rollback-journal probe failed and could not release SHARED: probe={error}; unlock={unlock_error}"
-                    ))),
-                };
+        let had_pending = inner.rollback_journal_recovery_state.is_pending();
+        // bd-ih8ak: once this connection already holds the main-file
+        // WAL-lifetime SHARED claim (`holds_main_wal_lifetime_read_lock()`),
+        // no peer process can obtain main-file EXCLUSIVE to leave WAL mode
+        // and create a rollback journal, and this pager is in WAL mode with
+        // no pending rollback recovery. Match stock SQLite by skipping
+        // `access(-journal)` while attached in WAL mode.
+        let skip_journal_probe = wal_lifetime_held
+            && inner.journal_mode == JournalMode::Wal
+            && !had_pending
+            && !inner.access_mode.is_readonly()
+            && !self.vfs.is_memory();
+        let journal_exists = if skip_journal_probe {
+            false
+        } else {
+            match self.vfs.access(cx, journal_path, AccessFlags::EXISTS) {
+                Ok(exists) => exists,
+                Err(error) => {
+                    return match external_lock.restore().await {
+                        Ok(()) => Err(error),
+                        Err(unlock_error) => Err(FrankenError::internal(format!(
+                            "rollback-journal probe failed and could not release SHARED: probe={error}; unlock={unlock_error}"
+                        ))),
+                    };
+                }
             }
         };
-        let had_pending = inner.rollback_journal_recovery_state.is_pending();
 
         if inner.access_mode.is_readonly() {
             let operation_result = if had_pending {
@@ -31541,16 +31628,41 @@ where
                 // refs so synthetic Page 1 headers can be promoted to the same
                 // db_size carried by the final WAL commit marker.
                 let batch_count = batches.len();
-                let (flush_base_db_size, remembered_floor, floor_db_file) = {
+                let has_relocatable_batches = batches
+                    .iter()
+                    .any(|batch| batch.relocatable_raw_pages.is_some());
+                let carries_page_one = batches
+                    .iter()
+                    .flat_map(|batch| batch.frames.iter())
+                    .any(|frame| frame.page_number == 1);
+                let (
+                    flush_base_db_size,
+                    remembered_floor,
+                    floor_db_file,
+                    skip_pre_gate_shm_probe,
+                ) = {
                     #[cfg(test)]
                     record_commit_fast_path_lock(CommitFastPathLockClass::PagerInner);
                     let inner = inner_arc
                         .lock()
                         .map_err(|_| FrankenError::internal("SimpleTransaction lock poisoned"))?;
+                    let floor_matches_begin_signature =
+                        inner.durable_db_size_floor.as_ref().is_some_and(|remembered| {
+                            inner
+                                .wal_refresh_signature
+                                .is_some_and(|sig| sig.shm_header == remembered.shm_header)
+                        });
+                    let skip_pre_gate_shm_probe = !has_relocatable_batches
+                        && !carries_page_one
+                        && floor_matches_begin_signature;
+                    let floor_db_file = (!skip_pre_gate_shm_probe
+                        && inner.durable_db_size_floor.is_some())
+                    .then(|| Arc::clone(&inner.db_file));
                     (
                         inner.db_size,
                         inner.durable_db_size_floor.clone(),
-                        Arc::clone(&inner.db_file),
+                        floor_db_file,
+                        skip_pre_gate_shm_probe,
                     )
                 };
                 // bd-vnxjd: the flusher connection's `inner.db_size` lags the
@@ -31571,34 +31683,51 @@ where
                 // the published one (see `DurableDbSizeFloor`), so only a
                 // header some other publisher has moved sends this back to the
                 // WAL and the certificate sidecar.
-                let published_header = match remembered_floor {
-                    Some(_) => observe_vouched_wal_index_header(cx, wal_backend, &floor_db_file)
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|(header, _)| header),
-                    None => None,
-                };
-                let durable_certified_db_size = if let Some(remembered) = remembered_floor
-                    .as_ref()
-                    .filter(|remembered| Some(remembered.shm_header) == published_header)
+                //
+                // bd-ih8ak: when this connection's begin already observed our
+                // own last publication as the shared WAL-index header and this
+                // group neither relocates EOF pages nor rewrites page 1 before
+                // the append gate, use `remembered.db_size` directly without an
+                // extra pre-gate `-shm` map/statx. Any peer growth landing
+                // between begin and WAL_WRITE_LOCK is detected authoritatively
+                // under HeldAppendGate (`bd-vnxjd` / `bd-9inpb`) and certified
+                // in place without aborting.
+                let durable_certified_db_size = if skip_pre_gate_shm_probe
+                    && let Some(remembered) = remembered_floor.as_ref()
                 {
                     remembered.db_size
                 } else {
-                    match wal_backend_handle(wal_backend) {
-                        Ok(backend) => {
-                            match async_rwlock_write(&backend, cx, "WAL backend").await {
-                                Ok(mut wal_guard) => wal_guard
-                                    .as_mut()
-                                    .current_parallel_wal_db_size_floor(cx)
-                                    .await
-                                    .ok()
-                                    .flatten()
-                                    .unwrap_or(0),
-                                Err(_) => 0,
-                            }
+                    let published_header = match floor_db_file.as_ref() {
+                        Some(floor_db_file) => {
+                            observe_vouched_wal_index_header(cx, wal_backend, floor_db_file)
+                                .await
+                                .ok()
+                                .flatten()
+                                .map(|(header, _)| header)
                         }
-                        Err(_) => 0,
+                        None => None,
+                    };
+                    if let Some(remembered) = remembered_floor
+                        .as_ref()
+                        .filter(|remembered| Some(remembered.shm_header) == published_header)
+                    {
+                        remembered.db_size
+                    } else {
+                        match wal_backend_handle(wal_backend) {
+                            Ok(backend) => {
+                                match async_rwlock_write(&backend, cx, "WAL backend").await {
+                                    Ok(mut wal_guard) => wal_guard
+                                        .as_mut()
+                                        .current_parallel_wal_db_size_floor(cx)
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                        .unwrap_or(0),
+                                    Err(_) => 0,
+                                }
+                            }
+                            Err(_) => 0,
+                        }
                     }
                 };
                 // bd-9inpb: preserve the PRE-floor snapshot base. Our newly
@@ -31622,10 +31751,7 @@ where
                 // (growth that lands after this read leaves renumbered frames
                 // inside (snapshot, floor] and is refused). A batch that is not
                 // renumbered is refused as before.
-                if batches
-                    .iter()
-                    .any(|batch| batch.relocatable_raw_pages.is_some())
-                {
+                if has_relocatable_batches {
                     let (relocator, db_file, page_cipher) = {
                         let inner = inner_arc.lock().map_err(|_| {
                             FrankenError::internal("SimpleTransaction lock poisoned")
@@ -31935,8 +32061,8 @@ where
                     let _ = queue.discard_prepared_batches_for_flush(&batches);
                     None
                 } else if fallback_reason.is_none() {
-                    match queue.take_prepared_batches_for_flush(&batches) {
-                        Some(mut staged_by_batch_id) => {
+                    match queue.take_prepared_batches_for_flush_ordered(&batches) {
+                        Some(ordered_staged_batches) => {
                             if promoted_page_one_headers {
                                 // Lane-local prepared batches were created
                                 // before the flusher knew the consolidated
@@ -31949,53 +32075,37 @@ where
                                     Some(ParallelWalFallbackReason::ControllerEvidenceLost);
                                 None
                             } else {
-                                match batches
-                                    .iter()
-                                    .map(|batch| staged_by_batch_id.remove(&batch.context.batch_id))
-                                    .collect::<Option<Vec<_>>>()
-                                {
-                                    Some(ordered_staged_batches) => {
-                                        let staged_shadow_verdict =
-                                            aggregate_shadow_verdict(&ordered_staged_batches);
-                                        match merge_prepared_group_commit_batches(
-                                            ordered_staged_batches,
-                                            final_db_size,
+                                let staged_shadow_verdict =
+                                    aggregate_shadow_verdict(&ordered_staged_batches);
+                                match merge_prepared_group_commit_batches(
+                                    ordered_staged_batches,
+                                    final_db_size,
+                                ) {
+                                    Ok(merged) => {
+                                        if should_shadow_compare_batches(
+                                            &parallel_wal_control,
+                                            &batches,
                                         ) {
-                                            Ok(merged) => {
-                                                if should_shadow_compare_batches(
-                                                    &parallel_wal_control,
-                                                    &batches,
-                                                ) {
-                                                    if prepared_batch_matches_frame_refs(
-                                                        &merged,
-                                                        &frame_refs,
-                                                    ) {
-                                                        shadow_verdict =
-                                                            ParallelWalShadowVerdict::Clean;
-                                                        prepared_is_digested_frames = true;
-                                                        Some(merged)
-                                                    } else {
-                                                        shadow_verdict =
-                                                            ParallelWalShadowVerdict::Diverged;
-                                                        fallback_reason = Some(
-                                                            ParallelWalFallbackReason::PublicationMismatch,
-                                                        );
-                                                        None
-                                                    }
-                                                } else {
-                                                    shadow_verdict = staged_shadow_verdict;
-                                                    Some(merged)
-                                                }
-                                            }
-                                            Err(_) => {
+                                            if prepared_batch_matches_frame_refs(
+                                                &merged,
+                                                &frame_refs,
+                                            ) {
+                                                shadow_verdict = ParallelWalShadowVerdict::Clean;
+                                                prepared_is_digested_frames = true;
+                                                Some(merged)
+                                            } else {
+                                                shadow_verdict = ParallelWalShadowVerdict::Diverged;
                                                 fallback_reason = Some(
-                                                    ParallelWalFallbackReason::ControllerEvidenceLost,
+                                                    ParallelWalFallbackReason::PublicationMismatch,
                                                 );
                                                 None
                                             }
+                                        } else {
+                                            shadow_verdict = staged_shadow_verdict;
+                                            Some(merged)
                                         }
                                     }
-                                    None => {
+                                    Err(_) => {
                                         fallback_reason =
                                             Some(ParallelWalFallbackReason::ControllerEvidenceLost);
                                         None
@@ -42394,7 +42504,7 @@ mod tests {
             attempt
                 .complete_authorized_global(
                     authorization,
-                    &HashMap::from([(committed_page, committed_bytes.as_slice())]),
+                    &[(committed_page, committed_bytes.as_slice())],
                     &group_delta,
                     true,
                     None,
@@ -42464,7 +42574,7 @@ mod tests {
             attempt
                 .complete_authorized_global(
                     publication_authorization_for_test(false),
-                    &HashMap::from([(PageNumber::ONE, certified_page_one.as_bytes())]),
+                    &[(PageNumber::ONE, certified_page_one.as_bytes())],
                     &group_delta,
                     true,
                     None,
@@ -80953,7 +81063,7 @@ mod tests {
                 freelist_count: 0,
                 checkpoint_active: false,
             },
-            &HashMap::from([(current_group_page, current_page.as_bytes())]),
+            &[(current_group_page, current_page.as_bytes())],
             CommitSeq::new(3),
         );
 
@@ -80972,7 +81082,7 @@ mod tests {
         let overflow_total =
             usize::try_from(ATOMIC_PUBLISHED_PAGE_LIMIT).unwrap() + OVERFLOW_PUBLISHED_PAGE_CAP + 32;
         let raw_page = sample_page(0x5A);
-        let group_pages: HashMap<PageNumber, &[u8]> = (1..=overflow_total)
+        let group_pages: Vec<(PageNumber, &[u8])> = (1..=overflow_total)
             .map(|idx| {
                 (
                     PageNumber::new(u32::try_from(idx).unwrap()).unwrap(),
