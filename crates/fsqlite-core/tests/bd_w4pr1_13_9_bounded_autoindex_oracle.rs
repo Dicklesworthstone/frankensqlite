@@ -374,3 +374,105 @@ fn in_and_distinct_sets_are_admitted_and_spill_within_the_budget_like_stock() {
         }
     }
 }
+
+/// Keeper 5 (bd-w4pr1.13.15 lever 5): exercises `CursorBackend::SortedAutoindex`
+/// and synchronous `Once`/`Found`/`IdxInsert` `MembershipSet` across every
+/// SQLite boundary condition against live stock SQLite 3.54.1:
+/// - pure-INTEGER autoindex probed by REAL (`1.0`, `1.5`, `-0.0`, `1e30`),
+///   TEXT, BLOB, NULL, and `i64::MIN`/`i64::MAX`;
+/// - pure-TEXT BINARY autoindex probed by INTEGER/REAL/NULL/empty/long/UTF-8;
+/// - `COLLATE NOCASE` and `COLLATE RTRIM` unindexed equi-joins;
+/// - `LEFT JOIN` null extension, composite two-column autoindex, empty inner;
+/// - `IN` / `NOT IN` / `DISTINCT` with `1`/`1.0`/`-0.0`/`0`/`NULL`/big ints.
+#[test]
+fn sorted_autoindex_and_sync_membership_edge_cases_match_stock() {
+    let setup: Vec<String> = [
+        "CREATE TABLE inner_int(id INTEGER PRIMARY KEY, k INTEGER, tag TEXT)",
+        "INSERT INTO inner_int VALUES \
+            (1, -9223372036854775808, 'min'), \
+            (2, -5, 'neg'), \
+            (3, 0, 'zero_a'), \
+            (4, 0, 'zero_b'), \
+            (5, 1, 'one_a'), \
+            (6, 1, 'one_b'), \
+            (7, 2, 'two'), \
+            (8, 9007199254740993, 'big1'), \
+            (9, 9223372036854775807, 'max'), \
+            (10, 42, 'forty_two')",
+        "CREATE TABLE outer_any(id INTEGER PRIMARY KEY, v)",
+        "INSERT INTO outer_any VALUES \
+            (1, NULL), (2, -9223372036854775808), (3, -5.0), (4, -0.0), \
+            (5, 0), (6, 1.0), (7, 1.5), (8, 2), (9, '1'), (10, '42'), \
+            (11, 9007199254740992), (12, 9007199254740993), \
+            (13, 9223372036854775807), (14, 1e30), (15, X'0102'), \
+            (16, 1), (17, -5), (18, 2.0)",
+        "CREATE TABLE inner_txt(id INTEGER PRIMARY KEY, k TEXT, v INTEGER)",
+        "INSERT INTO inner_txt VALUES \
+            (1, '', 10), (2, 'a', 20), (3, 'A', 30), (4, 'a  ', 40), \
+            (5, 'aa', 50), (6, 'ab', 60), (7, 'café', 70), \
+            (8, printf('%0120d', 7), 80), (9, 'z', 90), (10, 'a', 100)",
+        "CREATE TABLE outer_txt(id INTEGER PRIMARY KEY, k)",
+        "INSERT INTO outer_txt VALUES \
+            (1, NULL), (2, ''), (3, 'a'), (4, 'A'), (5, 'a   '), \
+            (6, 'aa'), (7, 'café'), (8, printf('%0120d', 7)), \
+            (9, 1), (10, 1.5), (11, X'61'), (12, 'missing')",
+        "CREATE TABLE comp_a(id INTEGER PRIMARY KEY, a INTEGER, b TEXT, x INTEGER)",
+        "INSERT INTO comp_a VALUES \
+            (1, 1, 'x', 10), (2, 1, 'y', 20), (3, 2, 'x', 30), \
+            (4, 1, 'x', 40), (5, NULL, 'x', 50)",
+        "CREATE TABLE comp_b(id INTEGER PRIMARY KEY, a INTEGER, b TEXT, y INTEGER)",
+        "INSERT INTO comp_b VALUES \
+            (1, 1, 'x', 100), (2, 1, 'x', 200), (3, 2, 'z', 300), \
+            (4, NULL, 'x', 400)",
+        "CREATE TABLE empty_tbl(id INTEGER PRIMARY KEY, k INTEGER)",
+    ]
+    .into_iter()
+    .map(ToOwned::to_owned)
+    .collect();
+
+    let queries = [
+        // Pure-int SortedAutoindex probed with mixed types (REAL/TEXT/BLOB/NULL/extremes)
+        "SELECT o.id, i.id, i.tag FROM outer_any o JOIN inner_int i ON i.k = o.v ORDER BY o.id, i.id",
+        "SELECT o.id, i.id, i.tag FROM outer_any o LEFT JOIN inner_int i ON i.k = o.v ORDER BY o.id, i.id",
+        // Pure-text BINARY SortedAutoindex probed with mixed types, empty, long (>100B), UTF-8
+        "SELECT o.id, i.id, i.v FROM outer_txt o JOIN inner_txt i ON i.k = o.k ORDER BY o.id, i.id",
+        "SELECT o.id, i.id, i.v FROM outer_txt o LEFT JOIN inner_txt i ON i.k = o.k ORDER BY o.id, i.id",
+        // Collated NOCASE and RTRIM autoindexes
+        "SELECT o.id, i.id, i.v FROM outer_txt o JOIN inner_txt i ON i.k COLLATE NOCASE = o.k COLLATE NOCASE ORDER BY o.id, i.id",
+        "SELECT o.id, i.id, i.v FROM outer_txt o JOIN inner_txt i ON i.k COLLATE RTRIM = o.k COLLATE RTRIM ORDER BY o.id, i.id",
+        // Composite 2-column autoindex + LEFT JOIN
+        "SELECT a.id, b.id, a.x + b.y FROM comp_a a JOIN comp_b b ON b.a = a.a AND b.b = a.b ORDER BY a.id, b.id",
+        "SELECT a.id, b.id FROM comp_a a LEFT JOIN comp_b b ON b.a = a.a AND b.b = a.b ORDER BY a.id, b.id",
+        // Empty inner autoindex
+        "SELECT count(*), count(e.id) FROM outer_any o LEFT JOIN empty_tbl e ON e.k = o.v",
+        // Sync Once + Found + MembershipSet (int_keys + bytes keys + NULL + 1 == 1.0 + -0.0 == 0)
+        "SELECT id FROM outer_any WHERE v IN (SELECT k FROM inner_int) ORDER BY id",
+        "SELECT id FROM outer_any WHERE v NOT IN (SELECT k FROM inner_int) ORDER BY id",
+        "SELECT id FROM outer_any WHERE v IN (-5, 0, 1, 2, 42, 9007199254740993, 999) ORDER BY id",
+        "SELECT id FROM outer_any WHERE v IN (-5, 0, 1, NULL, 42) ORDER BY id",
+        "SELECT id FROM outer_any WHERE v NOT IN (-5, 0, 1, NULL, 42) ORDER BY id",
+        "SELECT id FROM outer_txt WHERE k IN (SELECT k FROM inner_txt) ORDER BY id",
+        "SELECT id FROM outer_txt WHERE k IN ('', 'a', 'café', 'missing', 'z') ORDER BY id",
+        "SELECT DISTINCT k FROM inner_int ORDER BY k",
+        "SELECT DISTINCT k FROM inner_txt ORDER BY k",
+        "SELECT DISTINCT v FROM outer_any ORDER BY typeof(v), v",
+        // Unordered DISTINCT (emits OpenAutoindex p5=1 + Found p5=1 -> sync MembershipSet)
+        "SELECT count(*) FROM (SELECT DISTINCT v FROM outer_any)",
+        // Typeless IN-subquery (no NUMERIC affinity coercion before MakeRecord -> hits MembershipSet st=7 real==int)
+        "SELECT id FROM outer_any WHERE v IN (SELECT v FROM outer_any WHERE id IN (5, 8, 16, 17)) ORDER BY id",
+        // Large IN-list (>= 20 elements -> emits OpenAutoindex p5=1 + sync MembershipSet)
+        "SELECT id FROM outer_any WHERE v IN (-5, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 42, 9007199254740993) ORDER BY id",
+    ];
+
+    for file_backed in [false, true] {
+        let setup = setup.clone();
+        asupersync::test_utils::run_test(|| async move {
+            let arms = open_arms(file_backed, false, &setup).await;
+            for sql in queries {
+                let expected = rows_r(&arms.stock, sql);
+                let actual = rows_f(&arms.franken, sql).await;
+                assert_eq!(actual, expected, "file_backed={file_backed}: `{sql}`");
+            }
+        });
+    }
+}

@@ -6677,8 +6677,555 @@ impl PageWriter for TempSpillPageStore {
     fn record_write_witness(&mut self, _cx: &Cx, _key: WitnessKey) {}
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SortedAutoindexPos {
+    Unpositioned,
+    At(usize),
+    AfterLast,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeLowerBoundKind {
+    /// 1-column probe record `(k)`: exact for both LowerBound (`< k`) and
+    /// UpperBound (`<= k`).
+    SingleCol,
+    /// 2-column probe record `(k, i64::MIN)`: exact for LowerBound (`< k`)
+    /// whenever every stored record has an ascending INTEGER column 1.
+    TwoColMinInt,
+}
+
+/// Decode a well-formed SQLite signed integer field (serial types 1..=6, 8, 9).
+#[inline]
+fn decode_index_int_field(serial_type: u64, field: &[u8]) -> Option<i64> {
+    match serial_type {
+        8 => Some(0),
+        9 => Some(1),
+        1..=6 if !field.is_empty() => {
+            let mut value = i64::from(i8::from_be_bytes([field[0]]));
+            for &byte in &field[1..] {
+                value = (value << 8) | i64::from(byte);
+            }
+            Some(value)
+        }
+        _ => None,
+    }
+}
+
+struct StagedRecordHeaderInfo {
+    col0_text: Option<(usize, usize)>,
+    col1_is_int: bool,
+}
+
+/// Inspect a well-formed stored index record's first two columns:
+/// returns `None` if the record header/body is malformed.
+fn inspect_staged_index_record(record: &[u8]) -> Option<StagedRecordHeaderInfo> {
+    let (header_size, header_varint_len) = read_varint(record)?;
+    let header_size = usize::try_from(header_size).ok()?;
+    if header_size > record.len() || header_size < header_varint_len {
+        return None;
+    }
+    let mut offset = header_varint_len;
+    let mut body = header_size;
+    let mut col_idx = 0usize;
+    let mut col0_text = None;
+    let mut col1_is_int = false;
+    while offset < header_size {
+        let (serial_type, consumed) = read_varint(&record[offset..header_size])?;
+        offset += consumed;
+        let len = usize::try_from(serial_type_len(serial_type)?).ok()?;
+        let start = body;
+        body = body.checked_add(len)?;
+        if body > record.len() {
+            return None;
+        }
+        if col_idx == 0 && serial_type >= 13 && (serial_type & 1) == 1 {
+            col0_text = Some((start, body));
+        } else if col_idx == 1 {
+            col1_is_int = matches!(serial_type, 1..=6 | 8 | 9);
+        }
+        col_idx += 1;
+    }
+    if body != record.len() || col_idx == 0 {
+        return None;
+    }
+    Some(StagedRecordHeaderInfo {
+        col0_text,
+        col1_is_int,
+    })
+}
+
+/// Fast-path probe classification for a leading INTEGER probe record.
+/// Validates the entire header/body so malformed records fall back cleanly.
+#[inline]
+fn probe_leading_int_shape(record: &[u8]) -> Option<(i64, ProbeLowerBoundKind)> {
+    // Ultra-fast path for standard 1-byte header records (covers 99.9%+ of probes).
+    let &header_byte = record.first()?;
+    if header_byte == 2 {
+        // 1-column record with 1-byte serial type.
+        let st = *record.get(1)?;
+        if st >= 0x80 {
+            return None;
+        }
+        let len = usize::from(ONE_BYTE_SERIAL_TYPE_LEN[usize::from(st)]);
+        if record.len() != 2 + len {
+            return None;
+        }
+        let val = decode_index_int_field(u64::from(st), &record[2..])?;
+        return Some((val, ProbeLowerBoundKind::SingleCol));
+    }
+    if header_byte == 3 {
+        // 2-column record with two 1-byte serial types — exact shape emitted by
+        // `autoindex_join` (`(key, i64::MIN)`).
+        let st0 = *record.get(1)?;
+        let st1 = *record.get(2)?;
+        if st0 >= 0x80 || st1 != 6 {
+            return None;
+        }
+        let len0 = usize::from(ONE_BYTE_SERIAL_TYPE_LEN[usize::from(st0)]);
+        if record.len() != 3 + len0 + 8 {
+            return None;
+        }
+        let val = decode_index_int_field(u64::from(st0), &record[3..3 + len0])?;
+        let col1_bytes = &record[3 + len0..];
+        if col1_bytes == i64::MIN.to_be_bytes() {
+            return Some((val, ProbeLowerBoundKind::TwoColMinInt));
+        }
+        return None;
+    }
+    None
+}
+
+/// Fast-path probe classification for a leading UTF-8 TEXT probe record.
+#[inline]
+fn probe_leading_text_shape(record: &[u8]) -> Option<(&[u8], ProbeLowerBoundKind)> {
+    let (header_size, header_varint_len) = read_varint(record)?;
+    let header_size = usize::try_from(header_size).ok()?;
+    if header_size > record.len() || header_size <= header_varint_len {
+        return None;
+    }
+    let (st0, used0) = read_varint(&record[header_varint_len..header_size])?;
+    if st0 < 13 || (st0 & 1) == 0 {
+        return None;
+    }
+    let len0 = usize::try_from(serial_type_len(st0)?).ok()?;
+    let end0 = header_size.checked_add(len0)?;
+    if end0 > record.len() {
+        return None;
+    }
+    let next_offset = header_varint_len + used0;
+    if next_offset == header_size {
+        if end0 != record.len() {
+            return None;
+        }
+        return Some((&record[header_size..end0], ProbeLowerBoundKind::SingleCol));
+    }
+    let (st1, used1) = read_varint(&record[next_offset..header_size])?;
+    if next_offset + used1 != header_size || st1 != 6 || end0.checked_add(8) != Some(record.len()) {
+        return None;
+    }
+    if &record[end0..] == i64::MIN.to_be_bytes().as_slice() {
+        return Some((&record[header_size..end0], ProbeLowerBoundKind::TwoColMinInt));
+    }
+    None
+}
+
+/// Underlying empty B-tree cursor preserved by [`SortedAutoindexCursor`] so it
+/// can reuse exact index comparison rules and materialize transparently on any
+/// post-build mutation.
+#[derive(Debug)]
+enum SortedAutoindexFallback {
+    Mem(BtCursor<MemPageStore>),
+    Temp(BtCursor<TempSpillPageStore>),
+}
+
+impl SortedAutoindexFallback {
+    fn is_mem(&self) -> bool {
+        matches!(self, Self::Mem(_))
+    }
+
+    fn kind_str(&self) -> &'static str {
+        match self {
+            Self::Mem(_) => "mem",
+            Self::Temp(_) => "temp",
+        }
+    }
+
+    fn usable_size(&self) -> u32 {
+        match self {
+            Self::Mem(c) => c.usable_size(),
+            Self::Temp(c) => c.usable_size(),
+        }
+    }
+
+    fn page_size(&self) -> u32 {
+        match self {
+            Self::Mem(c) => c.page_size(),
+            Self::Temp(c) => c.page_size(),
+        }
+    }
+
+    fn index_desc_flags(&self) -> &[bool] {
+        match self {
+            Self::Mem(c) => c.index_desc_flags(),
+            Self::Temp(c) => c.index_desc_flags(),
+        }
+    }
+
+    fn index_collations(&self) -> &[Option<String>] {
+        match self {
+            Self::Mem(c) => c.index_collations(),
+            Self::Temp(c) => c.index_collations(),
+        }
+    }
+
+    fn collation_registry(&self) -> Arc<Mutex<CollationRegistry>> {
+        match self {
+            Self::Mem(c) => c.collation_registry(),
+            Self::Temp(c) => c.collation_registry(),
+        }
+    }
+
+    fn index_sort_key_spec(&self) -> IndexSortKeySpec {
+        match self {
+            Self::Mem(c) => c.index_sort_key_spec(),
+            Self::Temp(c) => c.index_sort_key_spec(),
+        }
+    }
+
+    fn compare_index_records_full(&self, lhs: &[u8], rhs: &[u8]) -> Ordering {
+        match self {
+            Self::Mem(c) => c.compare_index_records_full(lhs, rhs),
+            Self::Temp(c) => c.compare_index_records_full(lhs, rhs),
+        }
+    }
+
+    fn compare_index_key_prefixes(
+        &self,
+        lhs: &[SqliteValue],
+        rhs: &[SqliteValue],
+    ) -> Option<Ordering> {
+        match self {
+            Self::Mem(c) => c.compare_index_key_prefixes(lhs, rhs),
+            Self::Temp(c) => c.compare_index_key_prefixes(lhs, rhs),
+        }
+    }
+
+    fn prepare_index_probe(&self, target: &[u8]) -> Option<Vec<SqliteValue>> {
+        match self {
+            Self::Mem(c) => c.prepare_index_probe(target),
+            Self::Temp(c) => c.prepare_index_probe(target),
+        }
+    }
+
+    fn compare_index_record_to_probe(
+        &self,
+        record: &[u8],
+        target: &[u8],
+        parsed_target: Option<&[SqliteValue]>,
+        upper_bound: bool,
+    ) -> Ordering {
+        match self {
+            Self::Mem(c) => {
+                c.compare_index_record_to_probe(record, target, parsed_target, upper_bound)
+            }
+            Self::Temp(c) => {
+                c.compare_index_record_to_probe(record, target, parsed_target, upper_bound)
+            }
+        }
+    }
+}
+
+/// Sorted contiguous in-memory automatic index built directly from a
+/// [`StagedIndexBuild`] without constructing 4 KiB B-tree pages
+/// (`bd-w4pr1.13.15`).
+#[derive(Debug)]
+struct SortedAutoindexCursor {
+    fallback: Option<SortedAutoindexFallback>,
+    bytes: Vec<u8>,
+    spans: Vec<(u32, u32)>,
+    leading_ints: Vec<i64>,
+    leading_texts: Vec<(u32, u32)>,
+    all_second_col_int_asc: bool,
+    pos: SortedAutoindexPos,
+    mutation_epoch: u64,
+    _bound: Option<ShortcutBound>,
+}
+
+impl SortedAutoindexCursor {
+    fn fallback_ref(&self) -> &SortedAutoindexFallback {
+        self.fallback
+            .as_ref()
+            .expect("SortedAutoindexCursor always owns its fallback until materialized")
+    }
+
+    #[inline]
+    fn record(&self, index: usize) -> &[u8] {
+        let (s, e) = self.spans[index];
+        &self.bytes[s as usize..e as usize]
+    }
+
+    #[inline]
+    fn current_record(&self) -> Option<&[u8]> {
+        match self.pos {
+            SortedAutoindexPos::At(pos) => Some(self.record(pos)),
+            SortedAutoindexPos::Unpositioned | SortedAutoindexPos::AfterLast => None,
+        }
+    }
+
+    #[inline]
+    fn eof(&self) -> bool {
+        !matches!(self.pos, SortedAutoindexPos::At(_))
+    }
+
+    #[inline]
+    fn first(&mut self, cx: &Cx) -> Result<bool> {
+        observe_execution_cancellation(cx)?;
+        if self.spans.is_empty() {
+            self.pos = SortedAutoindexPos::AfterLast;
+            Ok(false)
+        } else {
+            self.pos = SortedAutoindexPos::At(0);
+            Ok(true)
+        }
+    }
+
+    #[inline]
+    fn last(&mut self, cx: &Cx) -> Result<bool> {
+        observe_execution_cancellation(cx)?;
+        if self.spans.is_empty() {
+            self.pos = SortedAutoindexPos::AfterLast;
+            Ok(false)
+        } else {
+            self.pos = SortedAutoindexPos::At(self.spans.len() - 1);
+            Ok(true)
+        }
+    }
+
+    #[inline]
+    fn next(&mut self, cx: &Cx) -> Result<bool> {
+        observe_execution_cancellation(cx)?;
+        match self.pos {
+            SortedAutoindexPos::At(pos) if pos + 1 < self.spans.len() => {
+                self.pos = SortedAutoindexPos::At(pos + 1);
+                Ok(true)
+            }
+            SortedAutoindexPos::At(_) => {
+                self.pos = SortedAutoindexPos::AfterLast;
+                Ok(false)
+            }
+            SortedAutoindexPos::Unpositioned | SortedAutoindexPos::AfterLast => Ok(false),
+        }
+    }
+
+    #[inline]
+    fn prev(&mut self, cx: &Cx) -> Result<bool> {
+        observe_execution_cancellation(cx)?;
+        match self.pos {
+            SortedAutoindexPos::At(pos) if pos > 0 => {
+                self.pos = SortedAutoindexPos::At(pos - 1);
+                Ok(true)
+            }
+            SortedAutoindexPos::At(0) => {
+                self.pos = SortedAutoindexPos::Unpositioned;
+                Ok(false)
+            }
+            SortedAutoindexPos::AfterLast => {
+                if self.spans.is_empty() {
+                    Ok(false)
+                } else {
+                    self.pos = SortedAutoindexPos::At(self.spans.len() - 1);
+                    Ok(true)
+                }
+            }
+            SortedAutoindexPos::Unpositioned | SortedAutoindexPos::At(_) => Ok(false),
+        }
+    }
+
+    #[inline]
+    fn seek_bound_idx(&self, target: &[u8], upper_bound: bool) -> usize {
+        if !self.leading_ints.is_empty()
+            && let Some((val, kind)) = probe_leading_int_shape(target)
+        {
+            match (upper_bound, kind) {
+                (false, ProbeLowerBoundKind::SingleCol) => {
+                    return self.leading_ints.partition_point(|&k| k < val);
+                }
+                (false, ProbeLowerBoundKind::TwoColMinInt) if self.all_second_col_int_asc => {
+                    return self.leading_ints.partition_point(|&k| k < val);
+                }
+                (true, ProbeLowerBoundKind::SingleCol) => {
+                    return self.leading_ints.partition_point(|&k| k <= val);
+                }
+                _ => {}
+            }
+        }
+        if !self.leading_texts.is_empty()
+            && let Some((probe_text, kind)) = probe_leading_text_shape(target)
+        {
+            let bytes = &self.bytes;
+            match (upper_bound, kind) {
+                (false, ProbeLowerBoundKind::SingleCol) => {
+                    return self
+                        .leading_texts
+                        .partition_point(|&(s, e)| &bytes[s as usize..e as usize] < probe_text);
+                }
+                (false, ProbeLowerBoundKind::TwoColMinInt) if self.all_second_col_int_asc => {
+                    return self
+                        .leading_texts
+                        .partition_point(|&(s, e)| &bytes[s as usize..e as usize] < probe_text);
+                }
+                (true, ProbeLowerBoundKind::SingleCol) => {
+                    return self
+                        .leading_texts
+                        .partition_point(|&(s, e)| &bytes[s as usize..e as usize] <= probe_text);
+                }
+                _ => {}
+            }
+        }
+        let fallback = self.fallback_ref();
+        let parsed = fallback.prepare_index_probe(target);
+        let bytes = &self.bytes;
+        self.spans.partition_point(|&(s, e)| {
+            fallback.compare_index_record_to_probe(
+                &bytes[s as usize..e as usize],
+                target,
+                parsed.as_deref(),
+                upper_bound,
+            ) == Ordering::Less
+        })
+    }
+
+    #[inline]
+    fn index_move_to(&mut self, cx: &Cx, target: &[u8]) -> Result<SeekResult> {
+        observe_execution_cancellation(cx)?;
+        if self.spans.is_empty() {
+            self.pos = SortedAutoindexPos::AfterLast;
+            return Ok(SeekResult::NotFound);
+        }
+        let idx = self.seek_bound_idx(target, false);
+        if idx >= self.spans.len() {
+            self.pos = SortedAutoindexPos::AfterLast;
+            return Ok(SeekResult::NotFound);
+        }
+        self.pos = SortedAutoindexPos::At(idx);
+        let fallback = self.fallback_ref();
+        let parsed = fallback.prepare_index_probe(target);
+        let eq = fallback.compare_index_record_to_probe(
+            self.record(idx),
+            target,
+            parsed.as_deref(),
+            false,
+        ) == Ordering::Equal;
+        Ok(if eq {
+            SeekResult::Found
+        } else {
+            SeekResult::NotFound
+        })
+    }
+
+    #[inline]
+    fn index_move_to_upper_bound(&mut self, cx: &Cx, target: &[u8]) -> Result<()> {
+        observe_execution_cancellation(cx)?;
+        if self.spans.is_empty() {
+            self.pos = SortedAutoindexPos::AfterLast;
+            return Ok(());
+        }
+        let idx = self.seek_bound_idx(target, true);
+        if idx >= self.spans.len() {
+            self.pos = SortedAutoindexPos::AfterLast;
+        } else {
+            self.pos = SortedAutoindexPos::At(idx);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn seek_opcode(&mut self, cx: &Cx, target: &[u8], opcode: Opcode) -> Result<bool> {
+        observe_execution_cancellation(cx)?;
+        if self.spans.is_empty() {
+            self.pos = SortedAutoindexPos::AfterLast;
+            return Ok(false);
+        }
+        match opcode {
+            Opcode::SeekGE => {
+                let idx = self.seek_bound_idx(target, false);
+                if idx < self.spans.len() {
+                    self.pos = SortedAutoindexPos::At(idx);
+                    Ok(true)
+                } else {
+                    self.pos = SortedAutoindexPos::AfterLast;
+                    Ok(false)
+                }
+            }
+            Opcode::SeekGT => {
+                let idx = self.seek_bound_idx(target, true);
+                if idx < self.spans.len() {
+                    self.pos = SortedAutoindexPos::At(idx);
+                    Ok(true)
+                } else {
+                    self.pos = SortedAutoindexPos::AfterLast;
+                    Ok(false)
+                }
+            }
+            Opcode::SeekLE => {
+                let idx = self.seek_bound_idx(target, true);
+                if idx == 0 {
+                    self.pos = SortedAutoindexPos::Unpositioned;
+                    Ok(false)
+                } else {
+                    self.pos = SortedAutoindexPos::At(idx - 1);
+                    Ok(true)
+                }
+            }
+            Opcode::SeekLT => {
+                let idx = self.seek_bound_idx(target, false);
+                if idx == 0 {
+                    self.pos = SortedAutoindexPos::Unpositioned;
+                    Ok(false)
+                } else {
+                    self.pos = SortedAutoindexPos::At(idx - 1);
+                    Ok(true)
+                }
+            }
+            _ => unreachable!("seek_opcode called with non-seek opcode"),
+        }
+    }
+
+    #[inline]
+    fn leading_column_value(
+        &self,
+        col_idx: usize,
+        real_columns: Option<&[bool]>,
+        text_encoding: TextEncoding,
+    ) -> Option<SqliteValue> {
+        if col_idx != 0 {
+            return None;
+        }
+        let SortedAutoindexPos::At(pos) = self.pos else {
+            return None;
+        };
+        if !self.leading_ints.is_empty() {
+            let stored = self.leading_ints[pos];
+            if is_real_column(real_columns, 0) {
+                return Some(integer_as_real(stored));
+            }
+            return Some(SqliteValue::Integer(stored));
+        }
+        if !self.leading_texts.is_empty() && text_encoding == TextEncoding::Utf8 {
+            let (s, e) = self.leading_texts[pos];
+            let slice = &self.bytes[s as usize..e as usize];
+            return Some(SqliteValue::Text(SmallText::from_record_text_bytes_shared(
+                slice,
+                text_encoding,
+            )));
+        }
+        None
+    }
+}
+
 /// Backend for a storage cursor, dispatching between in-memory,
-/// spillable temporary B-tree, transaction-backed, and time-travel page I/O.
+/// spillable temporary B-tree, transaction-backed, time-travel, and sorted
+/// in-memory automatic-index page I/O.
 enum CursorBackend {
     /// In-memory page store (used by tests and Phase 4 fallback).
     Mem(BtCursor<MemPageStore>),
@@ -6688,6 +7235,9 @@ enum CursorBackend {
     Txn(BtCursor<SharedTxnPageIo>),
     /// Time-travel snapshot (historical reads via MVCC version store).
     TimeTravel(BtCursor<TimeTravelPageIo>),
+    /// Sorted contiguous in-memory automatic index built directly by
+    /// `IdxBulkLoad` (`bd-w4pr1.13.15`).
+    SortedAutoindex(Box<SortedAutoindexCursor>),
 }
 
 /// The order of the index under this cursor ([`BtCursor::compare_index_records`]).
@@ -6700,6 +7250,7 @@ impl IndexRecordOrder for CursorBackend {
             Self::Temp(c) => c.index_sort_key_spec(),
             Self::Txn(c) => c.index_sort_key_spec(),
             Self::TimeTravel(_) => IndexSortKeySpec::OPAQUE,
+            Self::SortedAutoindex(s) => s.fallback_ref().index_sort_key_spec(),
         }
     }
 
@@ -6709,6 +7260,7 @@ impl IndexRecordOrder for CursorBackend {
             Self::Temp(c) => c.compare_index_records_full(lhs, rhs),
             Self::Txn(c) => c.compare_index_records_full(lhs, rhs),
             Self::TimeTravel(_) => lhs.cmp(rhs),
+            Self::SortedAutoindex(s) => s.fallback_ref().compare_index_records_full(lhs, rhs),
         }
     }
 }
@@ -6720,6 +7272,7 @@ impl std::fmt::Debug for CursorBackend {
             Self::Temp(c) => f.debug_tuple("Temp").field(c).finish(),
             Self::Txn(c) => f.debug_tuple("Txn").field(c).finish(),
             Self::TimeTravel(c) => f.debug_tuple("TimeTravel").field(c).finish(),
+            Self::SortedAutoindex(s) => f.debug_tuple("SortedAutoindex").field(s).finish(),
         }
     }
 }
@@ -6728,7 +7281,17 @@ impl CursorBackend {
     /// Returns `true` if this cursor is backed by the in-memory page store.
     #[must_use]
     fn is_mem(&self) -> bool {
-        matches!(self, Self::Mem(_))
+        match self {
+            Self::Mem(_) => true,
+            Self::SortedAutoindex(s) => s.fallback_ref().is_mem(),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if this cursor is a sorted in-memory automatic index.
+    #[must_use]
+    fn is_sorted_autoindex(&self) -> bool {
+        matches!(self, Self::SortedAutoindex(_))
     }
 
     /// Returns `true` if this cursor is backed by the real pager transaction.
@@ -6753,6 +7316,7 @@ impl CursorBackend {
             Self::Temp(_) => "temp",
             Self::Txn(_) => "txn",
             Self::TimeTravel(_) => "time_travel",
+            Self::SortedAutoindex(s) => s.fallback_ref().kind_str(),
         }
     }
 
@@ -6764,6 +7328,7 @@ impl CursorBackend {
             Self::Temp(c) => c.is_table(),
             Self::Txn(c) => c.is_table(),
             Self::TimeTravel(c) => c.is_table(),
+            Self::SortedAutoindex(_) => false,
         }
     }
 
@@ -6774,6 +7339,7 @@ impl CursorBackend {
             Self::Temp(c) => c.usable_size(),
             Self::Txn(c) => c.usable_size(),
             Self::TimeTravel(c) => c.usable_size(),
+            Self::SortedAutoindex(s) => s.fallback_ref().usable_size(),
         }
     }
 
@@ -6784,6 +7350,7 @@ impl CursorBackend {
             Self::Temp(c) => c.page_size(),
             Self::Txn(c) => c.page_size(),
             Self::TimeTravel(c) => c.page_size(),
+            Self::SortedAutoindex(s) => s.fallback_ref().page_size(),
         }
     }
 
@@ -6794,6 +7361,7 @@ impl CursorBackend {
             Self::Temp(c) => c.index_desc_flags(),
             Self::Txn(c) => c.index_desc_flags(),
             Self::TimeTravel(c) => c.index_desc_flags(),
+            Self::SortedAutoindex(s) => s.fallback_ref().index_desc_flags(),
         }
     }
 
@@ -6804,6 +7372,7 @@ impl CursorBackend {
             Self::Temp(c) => c.index_collations(),
             Self::Txn(c) => c.index_collations(),
             Self::TimeTravel(c) => c.index_collations(),
+            Self::SortedAutoindex(s) => s.fallback_ref().index_collations(),
         }
     }
 
@@ -6814,7 +7383,76 @@ impl CursorBackend {
             Self::Temp(c) => c.collation_registry(),
             Self::Txn(c) => c.collation_registry(),
             Self::TimeTravel(c) => c.collation_registry(),
+            Self::SortedAutoindex(s) => s.fallback_ref().collation_registry(),
         }
+    }
+
+    #[inline]
+    fn try_sorted_autoindex_seek(&mut self, cx: &Cx, target: &[u8], opcode: Opcode) -> Result<bool> {
+        let Self::SortedAutoindex(sorted) = self else {
+            return Err(FrankenError::internal(
+                "try_sorted_autoindex_seek called on non-SortedAutoindex cursor",
+            ));
+        };
+        sorted.seek_opcode(cx, target, opcode)
+    }
+
+    /// Materialize a [`Self::SortedAutoindex`] back into its underlying `Mem`
+    /// or `Temp` B-tree cursor when a post-build mutation or unsupported op
+    /// arrives.
+    async fn materialize_sorted_autoindex(&mut self, cx: &Cx) -> Result<()> {
+        let Self::SortedAutoindex(sorted) = self else {
+            return Ok(());
+        };
+        let mut fallback = sorted
+            .fallback
+            .take()
+            .expect("SortedAutoindexCursor must own fallback");
+        if !sorted.spans.is_empty() {
+            let stored = match &mut fallback {
+                SortedAutoindexFallback::Mem(c) => {
+                    c.index_bulk_load_sorted_keys(
+                        cx,
+                        sorted
+                            .spans
+                            .iter()
+                            .map(|&(s, e)| &sorted.bytes[s as usize..e as usize]),
+                    )
+                    .await?
+                }
+                SortedAutoindexFallback::Temp(c) => {
+                    c.index_bulk_load_sorted_keys(
+                        cx,
+                        sorted
+                            .spans
+                            .iter()
+                            .map(|&(s, e)| &sorted.bytes[s as usize..e as usize]),
+                    )
+                    .await?
+                }
+            };
+            if usize::try_from(stored).ok() != Some(sorted.spans.len()) {
+                return Err(FrankenError::internal(
+                    "SortedAutoindex materialization stored mismatched record count",
+                ));
+            }
+            if let SortedAutoindexPos::At(pos) = sorted.pos {
+                let rec = sorted.record(pos);
+                match &mut fallback {
+                    SortedAutoindexFallback::Mem(c) => {
+                        c.index_move_to(cx, rec).await?;
+                    }
+                    SortedAutoindexFallback::Temp(c) => {
+                        c.index_move_to(cx, rec).await?;
+                    }
+                }
+            }
+        }
+        *self = match fallback {
+            SortedAutoindexFallback::Mem(c) => Self::Mem(c),
+            SortedAutoindexFallback::Temp(c) => Self::Temp(c),
+        };
+        Ok(())
     }
 }
 
@@ -6826,6 +7464,7 @@ impl CursorBackend {
             Self::Temp(c) => c.first(cx).await,
             Self::Txn(c) => c.first(cx).await,
             Self::TimeTravel(c) => c.first(cx).await,
+            Self::SortedAutoindex(s) => s.first(cx),
         }
     }
 
@@ -6835,6 +7474,7 @@ impl CursorBackend {
             Self::Temp(c) => c.last(cx).await,
             Self::Txn(c) => c.last(cx).await,
             Self::TimeTravel(c) => c.last(cx).await,
+            Self::SortedAutoindex(s) => s.last(cx),
         }
     }
 
@@ -6846,6 +7486,7 @@ impl CursorBackend {
             Self::Temp(c) => c.last_without_read_witness(cx).await,
             Self::Txn(c) => c.last_without_read_witness(cx).await,
             Self::TimeTravel(c) => c.last_without_read_witness(cx).await,
+            Self::SortedAutoindex(s) => s.last(cx),
         }
     }
 
@@ -6855,6 +7496,7 @@ impl CursorBackend {
             Self::Temp(c) => c.next(cx).await,
             Self::Txn(c) => c.next(cx).await,
             Self::TimeTravel(c) => c.next(cx).await,
+            Self::SortedAutoindex(s) => s.next(cx),
         }
     }
 
@@ -6867,6 +7509,7 @@ impl CursorBackend {
             Self::Temp(c) => c.try_advance_next_within_leaf(cx),
             Self::Txn(c) => c.try_advance_next_within_leaf(cx),
             Self::TimeTravel(c) => c.try_advance_next_within_leaf(cx),
+            Self::SortedAutoindex(s) => s.next(cx).map(Some),
         }
     }
 
@@ -6880,6 +7523,7 @@ impl CursorBackend {
             Self::Temp(c) => c.try_table_seek_within_leaf(cx, rowid),
             Self::Txn(c) => c.try_table_seek_within_leaf(cx, rowid),
             Self::TimeTravel(c) => c.try_table_seek_within_leaf(cx, rowid),
+            Self::SortedAutoindex(_) => Ok(None),
         }
     }
 
@@ -6891,6 +7535,10 @@ impl CursorBackend {
             Self::Temp(c) => c.count_all_rows(cx).await,
             Self::Txn(c) => c.count_all_rows(cx).await,
             Self::TimeTravel(c) => c.count_all_rows(cx).await,
+            Self::SortedAutoindex(s) => {
+                observe_execution_cancellation(cx)?;
+                Ok(s.spans.len() as i64)
+            }
         }
     }
 
@@ -6901,11 +7549,15 @@ impl CursorBackend {
         bound: Option<&[u8]>,
         inclusive: bool,
     ) -> Result<u64> {
+        if self.is_sorted_autoindex() {
+            self.materialize_sorted_autoindex(cx).await?;
+        }
         match self {
             Self::Mem(c) => c.count_entries_before(cx, bound, inclusive).await,
             Self::Temp(c) => c.count_entries_before(cx, bound, inclusive).await,
             Self::Txn(c) => c.count_entries_before(cx, bound, inclusive).await,
             Self::TimeTravel(c) => c.count_entries_before(cx, bound, inclusive).await,
+            Self::SortedAutoindex(_) => unreachable!("materialized above"),
         }
     }
 
@@ -6915,6 +7567,7 @@ impl CursorBackend {
             Self::Temp(c) => c.prev(cx).await,
             Self::Txn(c) => c.prev(cx).await,
             Self::TimeTravel(c) => c.prev(cx).await,
+            Self::SortedAutoindex(s) => s.prev(cx),
         }
     }
 
@@ -6924,6 +7577,7 @@ impl CursorBackend {
             Self::Temp(c) => c.eof(),
             Self::Txn(c) => c.eof(),
             Self::TimeTravel(c) => c.eof(),
+            Self::SortedAutoindex(s) => s.eof(),
         }
     }
 
@@ -6933,6 +7587,9 @@ impl CursorBackend {
             Self::Temp(c) => c.rowid(cx).await,
             Self::Txn(c) => c.rowid(cx).await,
             Self::TimeTravel(c) => c.rowid(cx).await,
+            Self::SortedAutoindex(_) => Err(FrankenError::internal(
+                "rowid() called on SortedAutoindex index cursor",
+            )),
         }
     }
 
@@ -6945,6 +7602,7 @@ impl CursorBackend {
             Self::Temp(c) => c.try_table_leaf_rowid(),
             Self::Txn(c) => c.try_table_leaf_rowid(),
             Self::TimeTravel(c) => c.try_table_leaf_rowid(),
+            Self::SortedAutoindex(_) => Ok(None),
         }
     }
 
@@ -6957,7 +7615,7 @@ impl CursorBackend {
             Self::Mem(c) => c.try_delete_table_leaf_cell_in_staged_image(),
             Self::Temp(c) => c.try_delete_table_leaf_cell_in_staged_image(),
             Self::Txn(c) => c.try_delete_table_leaf_cell_in_staged_image(),
-            Self::TimeTravel(_) => false,
+            Self::TimeTravel(_) | Self::SortedAutoindex(_) => false,
         }
     }
 
@@ -6969,6 +7627,7 @@ impl CursorBackend {
             Self::Temp(c) => c.try_first_resident(cx),
             Self::Txn(c) => c.try_first_resident(cx),
             Self::TimeTravel(c) => c.try_first_resident(cx),
+            Self::SortedAutoindex(s) => s.first(cx).map(Some),
         }
     }
 
@@ -6984,7 +7643,7 @@ impl CursorBackend {
             Self::Mem(c) => c.try_table_append_in_staged_rightmost_leaf(cx, rowid, payload),
             Self::Temp(c) => c.try_table_append_in_staged_rightmost_leaf(cx, rowid, payload),
             Self::Txn(c) => c.try_table_append_in_staged_rightmost_leaf(cx, rowid, payload),
-            Self::TimeTravel(_) => Ok(false),
+            Self::TimeTravel(_) | Self::SortedAutoindex(_) => Ok(false),
         }
     }
 
@@ -7000,7 +7659,7 @@ impl CursorBackend {
             Self::Mem(c) => c.try_table_overwrite_current_payload_in_staged_image(cx, rowid, payload),
             Self::Temp(c) => c.try_table_overwrite_current_payload_in_staged_image(cx, rowid, payload),
             Self::Txn(c) => c.try_table_overwrite_current_payload_in_staged_image(cx, rowid, payload),
-            Self::TimeTravel(_) => Ok(false),
+            Self::TimeTravel(_) | Self::SortedAutoindex(_) => Ok(false),
         }
     }
 
@@ -7013,6 +7672,7 @@ impl CursorBackend {
             Self::Temp(c) => c.current_row_has_local_table_payload(),
             Self::Txn(c) => c.current_row_has_local_table_payload(),
             Self::TimeTravel(c) => c.current_row_has_local_table_payload(),
+            Self::SortedAutoindex(_) => Ok(false),
         }
     }
 
@@ -7029,6 +7689,7 @@ impl CursorBackend {
             Self::Temp(c) => c.try_local_table_payload_prefix_into(max_prefix_bytes, buf),
             Self::Txn(c) => c.try_local_table_payload_prefix_into(max_prefix_bytes, buf),
             Self::TimeTravel(c) => c.try_local_table_payload_prefix_into(max_prefix_bytes, buf),
+            Self::SortedAutoindex(_) => Ok(false),
         }
     }
 
@@ -7043,6 +7704,7 @@ impl CursorBackend {
             Self::Temp(c) => c.current_local_table_row(),
             Self::Txn(c) => c.current_local_table_row(),
             Self::TimeTravel(c) => c.current_local_table_row(),
+            Self::SortedAutoindex(_) => Ok(None),
         }
     }
 
@@ -7055,6 +7717,14 @@ impl CursorBackend {
             Self::Temp(c) => c.current_local_index_row(),
             Self::Txn(c) => c.current_local_index_row(),
             Self::TimeTravel(c) => c.current_local_index_row(),
+            Self::SortedAutoindex(s) => match s.pos {
+                SortedAutoindexPos::At(pos) => {
+                    let (start, end) = s.spans[pos];
+                    let range = start as usize..end as usize;
+                    Ok(Some((range.clone(), &s.bytes[range])))
+                }
+                SortedAutoindexPos::Unpositioned | SortedAutoindexPos::AfterLast => Ok(None),
+            },
         }
     }
 
@@ -7066,6 +7736,7 @@ impl CursorBackend {
             Self::Temp(c) => c.current_page_span(span),
             Self::Txn(c) => c.current_page_span(span),
             Self::TimeTravel(c) => c.current_page_span(span),
+            Self::SortedAutoindex(s) => s.bytes.get(span),
         }
     }
 
@@ -7075,6 +7746,12 @@ impl CursorBackend {
             Self::Temp(c) => c.payload(cx).await,
             Self::Txn(c) => c.payload(cx).await,
             Self::TimeTravel(c) => c.payload(cx).await,
+            Self::SortedAutoindex(s) => {
+                observe_execution_cancellation(cx)?;
+                s.current_record()
+                    .map(<[u8]>::to_vec)
+                    .ok_or_else(|| FrankenError::internal("SortedAutoindex cursor at EOF"))
+            }
         }
     }
 
@@ -7084,6 +7761,15 @@ impl CursorBackend {
             Self::Temp(c) => c.payload_into(cx, buf).await,
             Self::Txn(c) => c.payload_into(cx, buf).await,
             Self::TimeTravel(c) => c.payload_into(cx, buf).await,
+            Self::SortedAutoindex(s) => {
+                observe_execution_cancellation(cx)?;
+                let rec = s
+                    .current_record()
+                    .ok_or_else(|| FrankenError::internal("SortedAutoindex cursor at EOF"))?;
+                buf.clear();
+                buf.extend_from_slice(rec);
+                Ok(())
+            }
         }
     }
 
@@ -7098,6 +7784,16 @@ impl CursorBackend {
             Self::Temp(c) => c.payload_prefix_into(cx, max_prefix_bytes, buf).await,
             Self::Txn(c) => c.payload_prefix_into(cx, max_prefix_bytes, buf).await,
             Self::TimeTravel(c) => c.payload_prefix_into(cx, max_prefix_bytes, buf).await,
+            Self::SortedAutoindex(s) => {
+                observe_execution_cancellation(cx)?;
+                let rec = s
+                    .current_record()
+                    .ok_or_else(|| FrankenError::internal("SortedAutoindex cursor at EOF"))?;
+                let take = rec.len().min(max_prefix_bytes);
+                buf.clear();
+                buf.extend_from_slice(&rec[..take]);
+                Ok(())
+            }
         }
     }
 
@@ -7110,6 +7806,15 @@ impl CursorBackend {
             Self::Temp(c) => c.try_probe_current_first_index_key_integer_local(probe_value),
             Self::Txn(c) => c.try_probe_current_first_index_key_integer_local(probe_value),
             Self::TimeTravel(c) => c.try_probe_current_first_index_key_integer_local(probe_value),
+            Self::SortedAutoindex(s) => {
+                if !s.leading_ints.is_empty()
+                    && let SortedAutoindexPos::At(pos) = s.pos
+                {
+                    let key = s.leading_ints[pos];
+                    return Ok(Some((key == probe_value, key)));
+                }
+                Ok(None)
+            }
         }
     }
 
@@ -7118,6 +7823,9 @@ impl CursorBackend {
         cx: &Cx,
         probe_value: i64,
     ) -> Result<FirstIndexKeyIntegerLocalRunSegment> {
+        if self.is_sorted_autoindex() {
+            self.materialize_sorted_autoindex(cx).await?;
+        }
         match self {
             Self::Mem(c) => {
                 c.count_equal_first_index_key_run_integer_local_segment(cx, probe_value)
@@ -7135,6 +7843,7 @@ impl CursorBackend {
                 c.count_equal_first_index_key_run_integer_local_segment(cx, probe_value)
                     .await
             }
+            Self::SortedAutoindex(_) => unreachable!("materialized above"),
         }
     }
 
@@ -7144,6 +7853,7 @@ impl CursorBackend {
             Self::Temp(c) => c.pager_write_epoch(),
             Self::Txn(c) => c.pager_write_epoch(),
             Self::TimeTravel(c) => c.pager_write_epoch(),
+            Self::SortedAutoindex(_) => None,
         }
     }
 
@@ -7156,7 +7866,7 @@ impl CursorBackend {
             Self::Mem(c) => c.try_table_seek_for_insert_in_retained_leaf(cx, rowid),
             Self::Temp(c) => c.try_table_seek_for_insert_in_retained_leaf(cx, rowid),
             Self::Txn(c) => c.try_table_seek_for_insert_in_retained_leaf(cx, rowid),
-            Self::TimeTravel(_) => Ok(None),
+            Self::TimeTravel(_) | Self::SortedAutoindex(_) => Ok(None),
         }
     }
 
@@ -7166,6 +7876,9 @@ impl CursorBackend {
             Self::Temp(c) => c.table_move_to(cx, rowid).await,
             Self::Txn(c) => c.table_move_to(cx, rowid).await,
             Self::TimeTravel(c) => c.table_move_to(cx, rowid).await,
+            Self::SortedAutoindex(_) => Err(FrankenError::internal(
+                "table_move_to called on SortedAutoindex index cursor",
+            )),
         }
     }
 
@@ -7175,6 +7888,9 @@ impl CursorBackend {
             Self::Temp(c) => c.advance_to(cx, rowid).await,
             Self::Txn(c) => c.advance_to(cx, rowid).await,
             Self::TimeTravel(c) => c.advance_to(cx, rowid).await,
+            Self::SortedAutoindex(_) => Err(FrankenError::internal(
+                "table_advance_to called on SortedAutoindex index cursor",
+            )),
         }
     }
 
@@ -7185,6 +7901,9 @@ impl CursorBackend {
             Self::Txn(c) => c.table_insert(cx, rowid, data).await,
             Self::TimeTravel(_) => Err(FrankenError::Internal(
                 "time-travel cursors are read-only: table_insert not permitted".to_owned(),
+            )),
+            Self::SortedAutoindex(_) => Err(FrankenError::internal(
+                "table_insert called on SortedAutoindex index cursor",
             )),
         }
     }
@@ -7202,6 +7921,9 @@ impl CursorBackend {
             Self::TimeTravel(_) => Err(FrankenError::Internal(
                 "time-travel cursors are read-only: table_insert not permitted".to_owned(),
             )),
+            Self::SortedAutoindex(_) => Err(FrankenError::internal(
+                "table_insert_prechecked_absent called on SortedAutoindex index cursor",
+            )),
         }
     }
 
@@ -7217,6 +7939,9 @@ impl CursorBackend {
             Self::Txn(c) => c.table_replace_prechecked_absent(cx, rowid, data).await,
             Self::TimeTravel(_) => Err(FrankenError::Internal(
                 "time-travel cursors are read-only: table_replace not permitted".to_owned(),
+            )),
+            Self::SortedAutoindex(_) => Err(FrankenError::internal(
+                "table_replace_prechecked_absent called on SortedAutoindex index cursor",
             )),
         }
     }
@@ -7243,6 +7968,7 @@ impl CursorBackend {
             Self::TimeTravel(_) => Err(FrankenError::Internal(
                 "time-travel cursors are read-only: table_insert not permitted".to_owned(),
             )),
+            Self::SortedAutoindex(_) => Ok(false),
         }
     }
 
@@ -7270,6 +7996,7 @@ impl CursorBackend {
             Self::TimeTravel(_) => Err(FrankenError::Internal(
                 "time-travel cursors are read-only: table_insert not permitted".to_owned(),
             )),
+            Self::SortedAutoindex(_) => Ok(false),
         }
     }
 
@@ -7294,6 +8021,7 @@ impl CursorBackend {
             Self::TimeTravel(_) => Err(FrankenError::Internal(
                 "time-travel cursors are read-only: table_insert not permitted".to_owned(),
             )),
+            Self::SortedAutoindex(_) => Ok(()),
         }
     }
 
@@ -7302,7 +8030,7 @@ impl CursorBackend {
             Self::Mem(c) => c.clear_rightmost_leaf_cache(),
             Self::Temp(c) => c.clear_rightmost_leaf_cache(),
             Self::Txn(c) => c.clear_rightmost_leaf_cache(),
-            Self::TimeTravel(_) => {}
+            Self::TimeTravel(_) | Self::SortedAutoindex(_) => {}
         }
     }
 
@@ -7318,6 +8046,9 @@ impl CursorBackend {
             Self::Txn(c) => c.table_append_after_last_position(cx, rowid, data).await,
             Self::TimeTravel(_) => Err(FrankenError::Internal(
                 "time-travel cursors are read-only: table_insert not permitted".to_owned(),
+            )),
+            Self::SortedAutoindex(_) => Err(FrankenError::internal(
+                "table_append_after_last_position called on SortedAutoindex index cursor",
             )),
         }
     }
@@ -7348,10 +8079,14 @@ impl CursorBackend {
             Self::TimeTravel(_) => Err(FrankenError::Internal(
                 "time-travel cursors are read-only: table_insert not permitted".to_owned(),
             )),
+            Self::SortedAutoindex(_) => Ok(false),
         }
     }
 
     async fn delete(&mut self, cx: &Cx) -> Result<()> {
+        if self.is_sorted_autoindex() {
+            self.materialize_sorted_autoindex(cx).await?;
+        }
         match self {
             Self::Mem(c) => c.delete(cx).await,
             Self::Temp(c) => c.delete(cx).await,
@@ -7359,6 +8094,7 @@ impl CursorBackend {
             Self::TimeTravel(_) => Err(FrankenError::Internal(
                 "time-travel cursors are read-only: delete not permitted".to_owned(),
             )),
+            Self::SortedAutoindex(_) => unreachable!("materialized above"),
         }
     }
 
@@ -7369,6 +8105,7 @@ impl CursorBackend {
             Self::Temp(c) => c.index_move_to(cx, key).await,
             Self::Txn(c) => c.index_move_to(cx, key).await,
             Self::TimeTravel(c) => c.index_move_to(cx, key).await,
+            Self::SortedAutoindex(s) => s.index_move_to(cx, key),
         }
     }
 
@@ -7378,11 +8115,15 @@ impl CursorBackend {
             Self::Temp(c) => c.index_move_to_upper_bound(cx, key).await,
             Self::Txn(c) => c.index_move_to_upper_bound(cx, key).await,
             Self::TimeTravel(c) => c.index_move_to_upper_bound(cx, key).await,
+            Self::SortedAutoindex(s) => s.index_move_to_upper_bound(cx, key),
         }
     }
 
     /// Insert a key into an index B-tree.
     async fn index_insert(&mut self, cx: &Cx, key: &[u8]) -> Result<()> {
+        if self.is_sorted_autoindex() {
+            self.materialize_sorted_autoindex(cx).await?;
+        }
         match self {
             Self::Mem(c) => c.index_insert(cx, key).await,
             Self::Temp(c) => c.index_insert(cx, key).await,
@@ -7390,6 +8131,7 @@ impl CursorBackend {
             Self::TimeTravel(_) => Err(FrankenError::Internal(
                 "time-travel cursors are read-only: index_insert not permitted".to_owned(),
             )),
+            Self::SortedAutoindex(_) => unreachable!("materialized above"),
         }
     }
 
@@ -7402,6 +8144,9 @@ impl CursorBackend {
         n_unique_cols: usize,
         columns_label: &str,
     ) -> Result<bool> {
+        if self.is_sorted_autoindex() {
+            self.materialize_sorted_autoindex(cx).await?;
+        }
         match self {
             Self::Mem(c) => {
                 c.index_insert_unique_with_rightmost_report(cx, key, n_unique_cols, columns_label)
@@ -7418,6 +8163,7 @@ impl CursorBackend {
             Self::TimeTravel(_) => Err(FrankenError::Internal(
                 "time-travel cursors are read-only: index_insert_unique not permitted".to_owned(),
             )),
+            Self::SortedAutoindex(_) => unreachable!("materialized above"),
         }
     }
 
@@ -7427,6 +8173,9 @@ impl CursorBackend {
         cx: &Cx,
         key: &[u8],
     ) -> Result<bool> {
+        if self.is_sorted_autoindex() {
+            self.materialize_sorted_autoindex(cx).await?;
+        }
         match self {
             Self::Mem(c) => {
                 c.index_append_after_current_rightmost_position(cx, key)
@@ -7443,6 +8192,7 @@ impl CursorBackend {
             Self::TimeTravel(_) => Err(FrankenError::Internal(
                 "time-travel cursors are read-only: index_insert not permitted".to_owned(),
             )),
+            Self::SortedAutoindex(_) => unreachable!("materialized above"),
         }
     }
 
@@ -7453,6 +8203,7 @@ impl CursorBackend {
             Self::Temp(c) => c.index_root_is_empty_leaf(cx).await,
             Self::Txn(c) => c.index_root_is_empty_leaf(cx).await,
             Self::TimeTravel(_) => Ok(false),
+            Self::SortedAutoindex(s) => Ok(s.spans.is_empty()),
         }
     }
 
@@ -7461,6 +8212,9 @@ impl CursorBackend {
     where
         I: Iterator<Item = &'k [u8]>,
     {
+        if self.is_sorted_autoindex() {
+            self.materialize_sorted_autoindex(cx).await?;
+        }
         match self {
             Self::Mem(c) => c.index_bulk_load_sorted_keys(cx, keys).await,
             Self::Temp(c) => c.index_bulk_load_sorted_keys(cx, keys).await,
@@ -7468,6 +8222,7 @@ impl CursorBackend {
             Self::TimeTravel(_) => Err(FrankenError::Internal(
                 "time-travel cursors are read-only: index bulk load not permitted".to_owned(),
             )),
+            Self::SortedAutoindex(_) => unreachable!("materialized above"),
         }
     }
 
@@ -7478,6 +8233,9 @@ impl CursorBackend {
         K: AsRef<[u8]>,
         F: FnMut(&dyn IndexRecordOrder) -> Option<K>,
     {
+        if self.is_sorted_autoindex() {
+            self.materialize_sorted_autoindex(cx).await?;
+        }
         match self {
             Self::Mem(c) => c.index_bulk_load_pulled_keys(cx, next).await,
             Self::Temp(c) => c.index_bulk_load_pulled_keys(cx, next).await,
@@ -7485,6 +8243,7 @@ impl CursorBackend {
             Self::TimeTravel(_) => Err(FrankenError::Internal(
                 "time-travel cursors are read-only: index bulk load not permitted".to_owned(),
             )),
+            Self::SortedAutoindex(_) => unreachable!("materialized above"),
         }
     }
 
@@ -7500,6 +8259,7 @@ impl CursorBackend {
             Self::Temp(c) => c.compare_index_key_prefixes(lhs, rhs),
             Self::Txn(c) => c.compare_index_key_prefixes(lhs, rhs),
             Self::TimeTravel(c) => c.compare_index_key_prefixes(lhs, rhs),
+            Self::SortedAutoindex(s) => s.fallback_ref().compare_index_key_prefixes(lhs, rhs),
         }
     }
 
@@ -7510,7 +8270,7 @@ impl CursorBackend {
             Self::Mem(c) => c.last_index_insert_was_past_rightmost(),
             Self::Temp(c) => c.last_index_insert_was_past_rightmost(),
             Self::Txn(c) => c.last_index_insert_was_past_rightmost(),
-            Self::TimeTravel(_) => false,
+            Self::TimeTravel(_) | Self::SortedAutoindex(_) => false,
         }
     }
 
@@ -7524,9 +8284,13 @@ impl CursorBackend {
             Self::Temp(c) => c.invalidate(),
             Self::Txn(c) => c.invalidate(),
             Self::TimeTravel(c) => c.invalidate(),
+            Self::SortedAutoindex(s) => {
+                s.pos = SortedAutoindexPos::Unpositioned;
+            }
         }
     }
 
+    #[inline]
     #[must_use]
     fn position_stamp(&self) -> Option<CursorPositionStamp> {
         match self {
@@ -7534,6 +8298,12 @@ impl CursorBackend {
             Self::Temp(c) => c.position_stamp(),
             Self::Txn(c) => c.position_stamp(),
             Self::TimeTravel(c) => c.position_stamp(),
+            Self::SortedAutoindex(s) => match s.pos {
+                SortedAutoindexPos::At(pos) => Some(
+                    CursorPositionStamp::from_synthetic_index_pos(pos, s.mutation_epoch),
+                ),
+                SortedAutoindexPos::Unpositioned | SortedAutoindexPos::AfterLast => None,
+            },
         }
     }
 
@@ -7545,6 +8315,7 @@ impl CursorBackend {
             Self::Temp(c) => c.row_image_epoch(),
             Self::Txn(c) => c.row_image_epoch(),
             Self::TimeTravel(c) => c.row_image_epoch(),
+            Self::SortedAutoindex(s) => s.mutation_epoch,
         }
     }
 }
@@ -8184,11 +8955,22 @@ impl StagedRunMerge {
 /// that would take a bounded set past its [`ShortcutBound`] (bd-w4pr1.13.9).
 #[derive(Debug)]
 struct MembershipSet {
-    keys: HashSet<Box<[u8]>>,
+    keys: hashbrown::HashSet<Box<[u8]>>,
+    /// Direct 1-column canonical INTEGER keys (including integer-valued REALs
+    /// like `1.0` and `-0.0` via [`real_equals_an_integer`]), avoiding
+    /// `Box<[u8]>` allocation and slice hashing on integer `DISTINCT`/`IN`
+    /// sets (`bd-w4pr1.13.15`).
+    int_keys: hashbrown::HashSet<i64>,
     /// Whether TEXT key fields compare by their stored bytes: every key
     /// column uses built-in BINARY and the database is UTF-8.
     text_is_bytewise: bool,
     bound: Option<ShortcutBound>,
+}
+
+/// Canonical lookup key for [`MembershipSet`].
+enum MembershipKey<'a> {
+    Int(i64),
+    Bytes(Cow<'a, [u8]>),
 }
 
 /// What a bounded [`MembershipSet`] counts for a key of `len` bytes: its
@@ -8202,6 +8984,15 @@ const fn membership_key_cost(len: usize) -> usize {
 }
 
 impl MembershipSet {
+    fn new(text_is_bytewise: bool, bound: Option<ShortcutBound>) -> Self {
+        Self {
+            keys: hashbrown::HashSet::new(),
+            int_keys: hashbrown::HashSet::new(),
+            text_is_bytewise,
+            bound,
+        }
+    }
+
     /// Hold `key`, or `false` when the set lacks it and holding it would take
     /// a bounded set past its bound.
     fn try_insert(&mut self, key: Cow<'_, [u8]>) -> bool {
@@ -8218,6 +9009,111 @@ impl MembershipSet {
         self.keys.insert(key.into_owned().into_boxed_slice());
         true
     }
+
+    #[inline]
+    fn try_insert_int(&mut self, value: i64) -> bool {
+        if let Some(bound) = self.bound.as_mut() {
+            // Keep conservative `membership_key_cost(0)` (= 72, identical to
+            // any 1..=24-byte key) so temp-budget spill boundaries stay
+            // consistent across integer and byte keys.
+            let cost = membership_key_cost(0);
+            if bound.held.saturating_add(cost) > bound.limit {
+                return self.int_keys.contains(&value);
+            }
+            if self.int_keys.insert(value) {
+                bound.held += cost;
+            }
+            return true;
+        }
+        self.int_keys.insert(value);
+        true
+    }
+
+    /// Check whether `record` is present in this set. Returns `None` if
+    /// `record` has no canonical key here (caller must spill set mode).
+    #[inline]
+    fn contains_record(&self, record: &[u8]) -> Option<bool> {
+        match classify_membership_set_key(record, self.text_is_bytewise)? {
+            MembershipKey::Int(value) => Some(self.int_keys.contains(&value)),
+            MembershipKey::Bytes(key) => Some(self.keys.contains(key.as_ref())),
+        }
+    }
+
+    /// Insert `record` into this set. Returns `None` if `record` has no
+    /// canonical key here (non-bytewise TEXT, NaN, malformed), `Some(false)`
+    /// if inserting would exceed `ShortcutBound`, or `Some(true)` on success.
+    #[inline]
+    fn try_insert_record(&mut self, record: &[u8]) -> Option<bool> {
+        match classify_membership_set_key(record, self.text_is_bytewise)? {
+            MembershipKey::Int(value) => Some(self.try_insert_int(value)),
+            MembershipKey::Bytes(key) => Some(self.try_insert(key)),
+        }
+    }
+}
+
+/// Fast single-column + general canonical key classifier for [`MembershipSet`].
+/// Every 1-column canonical integer (including integer-valued REALs like `1.0`
+/// and `-0.0`) maps bijectively to [`MembershipKey::Int`]; every other valid
+/// canonical record maps to [`MembershipKey::Bytes`].
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+fn classify_membership_set_key(record: &[u8], text_is_bytewise: bool) -> Option<MembershipKey<'_>> {
+    if record.len() >= 2 && record[0] == 2 {
+        let st = record[1];
+        match st {
+            0 => {
+                return (record.len() == 2).then_some(MembershipKey::Bytes(Cow::Borrowed(record)));
+            }
+            8 => return (record.len() == 2).then_some(MembershipKey::Int(0)),
+            9 => return (record.len() == 2).then_some(MembershipKey::Int(1)),
+            1..=6 => {
+                let len = usize::from(ONE_BYTE_SERIAL_TYPE_LEN[usize::from(st)]);
+                if record.len() != 2 + len {
+                    return None;
+                }
+                let value = decode_index_int_field(u64::from(st), &record[2..])?;
+                return Some(MembershipKey::Int(value));
+            }
+            7 => {
+                if record.len() != 10 {
+                    return None;
+                }
+                let real = f64::from_be_bytes(record[2..10].try_into().ok()?);
+                if real.is_nan() {
+                    return None;
+                }
+                if real_equals_an_integer(real) {
+                    return Some(MembershipKey::Int(real as i64));
+                }
+                return Some(MembershipKey::Bytes(Cow::Borrowed(record)));
+            }
+            10 | 11 => return None,
+            12..=127 => {
+                if (st & 1) == 1 && !text_is_bytewise {
+                    return None;
+                }
+                let len = usize::from(ONE_BYTE_SERIAL_TYPE_LEN[usize::from(st)]);
+                if record.len() != 2 + len {
+                    return None;
+                }
+                return Some(MembershipKey::Bytes(Cow::Borrowed(record)));
+            }
+            _ => {}
+        }
+    }
+    let key = membership_set_key(record, text_is_bytewise)?;
+    // Ensure even a 1-column integer arriving with a non-minimal varint header
+    // routes to `MembershipKey::Int` for exact bijection with the fast path.
+    let bytes = key.as_ref();
+    if bytes.len() >= 2 && bytes[0] == 2 && matches!(bytes[1], 1..=6 | 8 | 9) {
+        let len = usize::from(ONE_BYTE_SERIAL_TYPE_LEN[usize::from(bytes[1])]);
+        if bytes.len() == 2 + len
+            && let Some(value) = decode_index_int_field(u64::from(bytes[1]), &bytes[2..])
+        {
+            return Some(MembershipKey::Int(value));
+        }
+    }
+    Some(MembershipKey::Bytes(key))
 }
 
 /// Whether some INTEGER equals `real` under the index's numeric comparison
@@ -10833,6 +11729,11 @@ impl MakeRecordStatementLookaside {
         self.sideband_reg == register && !self.buf.is_empty()
     }
 
+    #[inline]
+    fn buf_bytes(&self) -> &[u8] {
+        &self.buf
+    }
+
     #[must_use]
     fn armed_register(&self) -> Option<i32> {
         (self.sideband_reg != 0 && !self.buf.is_empty()).then_some(self.sideband_reg)
@@ -11240,6 +12141,8 @@ pub struct VdbeEngine {
     table_index_meta: Arc<TableIndexMetaMap>,
     /// Statement-local lookaside for `MakeRecord` serialization sideband.
     make_record_lookaside: MakeRecordStatementLookaside,
+    /// Per-statement `OP_Once` fired-instruction bitset (inline up to 256 ops).
+    once_bits: smallvec::SmallVec<[u64; 4]>,
     /// Whether `OP_ResultRow` should materialize and retain result rows.
     /// DML-only execution lanes can disable this to avoid row-buffer work.
     collect_result_rows: bool,
@@ -12538,6 +13441,7 @@ impl VdbeEngine {
             time_travel_gc_horizon: None,
             table_index_meta: Arc::new(HashMap::new()),
             make_record_lookaside: MakeRecordStatementLookaside::default(),
+            once_bits: smallvec::SmallVec::new(),
             collect_result_rows: true,
             max_collected_result_rows: None,
             result_row_buf: Vec::new(),
@@ -13585,6 +14489,7 @@ impl VdbeEngine {
         if !backend_matches
             || displaced.staged_build.is_some()
             || displaced.membership_set.is_some()
+            || displaced.cursor.is_sorted_autoindex()
             || self
                 .storage_cursors
                 .values()
@@ -14940,8 +15845,8 @@ impl VdbeEngine {
             .get(&cursor_id)
             .and_then(|cursor| cursor.membership_set.as_deref())
         {
-            if let Some(key) = membership_set_key(key_bytes, set.text_is_bytewise) {
-                return Ok(set.keys.contains(key.as_ref()));
+            if let Some(found) = set.contains_record(key_bytes) {
+                return Ok(found);
             }
             self.spill_membership_set(cursor_id).await?;
         }
@@ -14983,6 +15888,13 @@ impl VdbeEngine {
         let Some(set) = cursor.membership_set.take() else {
             return Ok(());
         };
+        for &val in &set.int_keys {
+            let rec = fsqlite_types::record::serialize_record_with_encoding(
+                &[SqliteValue::Integer(val)],
+                cursor.text_encoding,
+            );
+            lean_future(|| cursor.cursor.index_insert(&cursor.cx, &rec)).await?;
+        }
         for key in &set.keys {
             lean_future(|| cursor.cursor.index_insert(&cursor.cx, key)).await?;
         }
@@ -14993,8 +15905,10 @@ impl VdbeEngine {
     /// staged, and end staging for the cursor. The records are sorted with
     /// the index's own comparator; when each sorts strictly after the one
     /// before it (a join's `(key, rowid)` entries always do, their rowids
-    /// differing) and the index is still one empty leaf, the pages are laid
-    /// out in one pass. Otherwise they are inserted one at a time in sorted
+    /// differing) and the index is still one empty leaf, the sorted arena is
+    /// kept directly in [`CursorBackend::SortedAutoindex`] so probes and scans
+    /// run synchronously in RAM without building 4 KiB B-tree pages
+    /// (`bd-w4pr1.13.15`). Otherwise they are inserted one at a time in sorted
     /// order. Either way the index holds exactly the staged records, as if
     /// each had been inserted when it arrived.
     ///
@@ -15005,6 +15919,7 @@ impl VdbeEngine {
     /// time in merged order.
     async fn build_staged_index(&mut self, cursor_id: i32) -> Result<()> {
         let collect_vdbe_metrics = self.collect_vdbe_metrics;
+        let builtin_collations_overridden = self.builtin_collations_overridden();
         let Some(sc) = self.storage_cursors.get_mut(&cursor_id) else {
             return Ok(());
         };
@@ -15037,7 +15952,108 @@ impl VdbeEngine {
                 }
             }
             observe_execution_cancellation(&sc.cx)?;
-            if ascends && sc.cursor.index_root_is_empty_leaf(&sc.cx).await? {
+            let can_keep_sorted_arena = ascends
+                && matches!(sc.cursor, CursorBackend::Mem(_) | CursorBackend::Temp(_))
+                && u32::try_from(staged.bytes.len()).is_ok()
+                && sc.cursor.index_root_is_empty_leaf(&sc.cx).await?;
+            if can_keep_sorted_arena {
+                let utf8_bytewise = match &sc.cursor {
+                    CursorBackend::Mem(c) => c.index_uses_utf8_bytewise_compare(),
+                    CursorBackend::Temp(c) => c.index_uses_utf8_bytewise_compare(),
+                    _ => false,
+                };
+                let first_col_desc = sc.cursor.index_desc_flags().first().copied().unwrap_or(false);
+                let second_col_desc = sc.cursor.index_desc_flags().get(1).copied().unwrap_or(false);
+                let first_col_bytewise_text = utf8_bytewise
+                    && !first_col_desc
+                    && sc
+                        .cursor
+                        .index_collations()
+                        .first()
+                        .and_then(Option::as_deref)
+                        .is_none_or(|name| {
+                            name.eq_ignore_ascii_case("BINARY") && !builtin_collations_overridden
+                        });
+                let all_int = utf8_bytewise
+                    && !first_col_desc
+                    && order.iter().all(|entry| entry.key.is_int());
+                let mut spans = Vec::with_capacity(order.len());
+                let mut leading_ints = if all_int {
+                    Vec::with_capacity(order.len())
+                } else {
+                    Vec::new()
+                };
+                let mut leading_texts = if !all_int && first_col_bytewise_text {
+                    Vec::with_capacity(order.len())
+                } else {
+                    Vec::new()
+                };
+                let mut track_texts = !all_int && first_col_bytewise_text;
+                let mut all_second_col_int_asc = !second_col_desc;
+                for (at, entry) in order.iter().enumerate() {
+                    observe_bulk_execution_cancellation(&sc.cx, at)?;
+                    let orig_idx = usize::try_from(entry.pos).expect("usize >= u32");
+                    let start = if orig_idx == 0 {
+                        0
+                    } else {
+                        staged.ends[orig_idx - 1]
+                    };
+                    let end = staged.ends[orig_idx];
+                    spans.push((start as u32, end as u32));
+                    let rec = &staged.bytes[start..end];
+                    if all_int {
+                        leading_ints.push(entry.key.as_int());
+                    }
+                    if track_texts || all_second_col_int_asc {
+                        if let Some(info) = inspect_staged_index_record(rec) {
+                            if !info.col1_is_int {
+                                all_second_col_int_asc = false;
+                            }
+                            if track_texts {
+                                if let Some((ts, te)) = info.col0_text {
+                                    leading_texts.push(((start + ts) as u32, (start + te) as u32));
+                                } else {
+                                    track_texts = false;
+                                    leading_texts.clear();
+                                    leading_texts.shrink_to(0);
+                                }
+                            }
+                        } else {
+                            all_second_col_int_asc = false;
+                            if track_texts {
+                                track_texts = false;
+                                leading_texts.clear();
+                                leading_texts.shrink_to(0);
+                            }
+                        }
+                    }
+                }
+                if let Some(bound) = staged.bound.as_ref() {
+                    bound.stats.record_in_memory_index_bytes(bound.held);
+                }
+                let epoch = sc.cursor.row_image_epoch().wrapping_add(1);
+                let sorted_cursor = Box::new(SortedAutoindexCursor {
+                    fallback: None,
+                    bytes: staged.bytes,
+                    spans,
+                    leading_ints,
+                    leading_texts,
+                    all_second_col_int_asc,
+                    pos: SortedAutoindexPos::Unpositioned,
+                    mutation_epoch: epoch,
+                    _bound: staged.bound,
+                });
+                let prev_backend =
+                    std::mem::replace(&mut sc.cursor, CursorBackend::SortedAutoindex(sorted_cursor));
+                let fallback = match prev_backend {
+                    CursorBackend::Mem(c) => SortedAutoindexFallback::Mem(c),
+                    CursorBackend::Temp(c) => SortedAutoindexFallback::Temp(c),
+                    _ => unreachable!("checked Mem or Temp above"),
+                };
+                if let CursorBackend::SortedAutoindex(ref mut sorted) = sc.cursor {
+                    sorted.fallback = Some(fallback);
+                }
+            } else if ascends && sc.cursor.index_root_is_empty_leaf(&sc.cx).await? {
                 let stored = sc
                     .cursor
                     .index_bulk_load_sorted_keys(
@@ -16903,6 +17919,7 @@ impl VdbeEngine {
             self.set_reg(register, SqliteValue::Null);
         }
         self.collect_vdbe_metrics = false;
+        self.once_bits.clear();
 
         if let Err(err) = observe_execution_cancellation(&self.execution_cx) {
             return self.finalize_execution_outcome(Err(err)).map(SyncExecuteAttempt::Finished);
@@ -17243,19 +18260,10 @@ impl VdbeEngine {
         // Opcode metrics and opcode tracing are recorded by this loop once per
         // opcode, so with either on the hot lane hands back after each one.
         let hot_lane_single_step = collect_vdbe_metrics || self.trace_opcodes;
-        // "once" flags: one bit per instruction address (stack-backed for small programs).
+        // "once" flags: one bit per instruction address (inline SmallVec up to 256 ops).
         let n_ops = ops.len();
-        let mut once_stack = [0u64; 4]; // covers up to 256 opcodes on the stack
-        let mut once_heap: Vec<u64> = if n_ops > 256 {
-            vec![0u64; n_ops.div_ceil(64)]
-        } else {
-            Vec::new()
-        };
-        let once_bits: &mut [u64] = if n_ops > 256 {
-            &mut once_heap
-        } else {
-            &mut once_stack
-        };
+        self.once_bits.clear();
+        self.once_bits.resize(n_ops.div_ceil(64), 0);
 
         // bd-perf (V2.3): Bounds check eliminated — all programs terminate via
         // OP_Halt which breaks the loop. The sentinel is guaranteed by codegen.
@@ -17844,12 +18852,12 @@ impl VdbeEngine {
                     // matches C SQLite's OP_Once semantics.
                     let word = pc / 64;
                     let bit = 1u64 << (pc % 64);
-                    if once_bits[word] & bit != 0 {
+                    if self.once_bits[word] & bit != 0 {
                         // Already fired — skip the body.
                         pc = op.p2 as usize;
                     } else {
                         // First time — mark as fired, fall through.
-                        once_bits[word] |= bit;
+                        self.once_bits[word] |= bit;
                         pc += 1;
                     }
                 }
@@ -18127,11 +19135,10 @@ impl VdbeEngine {
                                         .is_none_or(|name| name.eq_ignore_ascii_case("BINARY"))
                                 });
                             temp_runtime.stats().record_membership_set_opened();
-                            Some(Box::new(MembershipSet {
-                                keys: HashSet::new(),
+                            Some(Box::new(MembershipSet::new(
                                 text_is_bytewise,
-                                bound: shortcut_bound(),
-                            }))
+                                shortcut_bound(),
+                            )))
                         };
                         // bd-lavaz: a bounded staged build writes sorted
                         // runs through the same temp runtime.
@@ -20144,9 +21151,9 @@ impl VdbeEngine {
                         .and_then(|sc| sc.membership_set.as_deref_mut())
                     {
                         if op.p5 == 0
-                            && let Some(key) = membership_set_key(&key_blob, set.text_is_bytewise)
+                            && let Some(inserted) = set.try_insert_record(&key_blob)
                         {
-                            if set.try_insert(key) {
+                            if inserted {
                                 if sideband_active {
                                     self.make_record_lookaside.replace_cleared_buf(key_blob);
                                 }
@@ -24386,6 +25393,19 @@ impl VdbeEngine {
                         break;
                     }
                 }
+                Opcode::Once
+                | Opcode::Found
+                | Opcode::IdxInsert
+                | Opcode::SeekGE
+                | Opcode::SeekGT
+                | Opcode::SeekLE
+                | Opcode::SeekLT => {
+                    if let Some(next_pc) = self.execute_index_and_once_hot(op, at)? {
+                        at = next_pc;
+                    } else {
+                        break;
+                    }
+                }
                 _ => break,
             }
             #[allow(clippy::cast_possible_truncation)]
@@ -24397,6 +25417,144 @@ impl VdbeEngine {
         *pc = at;
         *opcode_count = count;
         Ok(false)
+    }
+
+    /// Unified out-of-line sync-lane dispatcher for `Once`, membership-only
+    /// `Found`, non-spilling staged/membership `IdxInsert`, and
+    /// [`CursorBackend::SortedAutoindex`] seeks (bd-w4pr1.13.15). Keeping a
+    /// single call site in `run_hot_opcodes_sync` preserves register allocation
+    /// (`ops.ptr`/`ops.len`/`at`) for unrelated scan and lookup loops.
+    #[inline(never)]
+    fn execute_index_and_once_hot(&mut self, op: &VdbeOp, at: usize) -> Result<Option<usize>> {
+        match op.opcode {
+            Opcode::Once => Ok(self.execute_once_hot(op, at)),
+            Opcode::Found if (op.p5 & OPFLAG_PROBE_MEMBERSHIP_ONLY) != 0 => {
+                Ok(self.execute_found_membership_hot(op, at))
+            }
+            Opcode::IdxInsert if op.p5 == 0 => {
+                Ok(self.execute_idx_insert_staged_or_membership_hot(op).then_some(at + 1))
+            }
+            Opcode::SeekGE | Opcode::SeekGT | Opcode::SeekLE | Opcode::SeekLT => {
+                self.execute_sorted_autoindex_seek_hot(op, at)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::cast_sign_loss)]
+    fn execute_once_hot(&mut self, op: &VdbeOp, at: usize) -> Option<usize> {
+        let slot = self.once_bits.get_mut(at / 64)?;
+        let bit = 1u64 << (at % 64);
+        if *slot & bit != 0 {
+            Some(op.p2 as usize)
+        } else {
+            *slot |= bit;
+            Some(at + 1)
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::cast_sign_loss)]
+    fn execute_found_membership_hot(&mut self, op: &VdbeOp, at: usize) -> Option<usize> {
+        let cursor_id = op.p1;
+        let set = self
+            .storage_cursors
+            .get(&cursor_id)
+            .and_then(|cursor| cursor.membership_set.as_deref())?;
+        let key_bytes = if self.make_record_lookaside.sideband_is_armed_for(op.p3) {
+            self.make_record_lookaside.buf_bytes()
+        } else {
+            if op.p3 < 0 {
+                return None;
+            }
+            match self.registers.get(op.p3 as usize) {
+                Some(SqliteValue::Null) | None => {
+                    if !self.pending_next_after_delete.is_empty() {
+                        self.pending_next_after_delete.remove(cursor_id);
+                    }
+                    return Some(at + 1);
+                }
+                Some(SqliteValue::Blob(bytes)) => bytes.as_ref(),
+                Some(_) => return None,
+            }
+        };
+        let exists = set.contains_record(key_bytes)?;
+        if !self.pending_next_after_delete.is_empty() {
+            self.pending_next_after_delete.remove(cursor_id);
+        }
+        Some(if exists { op.p2 as usize } else { at + 1 })
+    }
+
+    #[inline]
+    #[allow(clippy::cast_sign_loss)]
+    fn execute_idx_insert_staged_or_membership_hot(&mut self, op: &VdbeOp) -> bool {
+        let cursor_id = op.p1;
+        let key_reg = op.p2;
+        let Some(sc) = self.storage_cursors.get_mut(&cursor_id) else {
+            return false;
+        };
+        if sc.staged_build.is_none() && sc.membership_set.is_none() {
+            return false;
+        }
+        let key_bytes = if self.make_record_lookaside.sideband_is_armed_for(key_reg) {
+            self.make_record_lookaside.buf_bytes()
+        } else {
+            if key_reg < 0 {
+                return false;
+            }
+            match self.registers.get(key_reg as usize) {
+                Some(SqliteValue::Blob(bytes)) => bytes.as_ref(),
+                _ => return false,
+            }
+        };
+        if let Some(staged) = sc.staged_build.as_deref_mut() {
+            staged.try_push(key_bytes)
+        } else if let Some(set) = sc.membership_set.as_deref_mut() {
+            matches!(set.try_insert_record(key_bytes), Some(true))
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::cast_sign_loss)]
+    fn execute_sorted_autoindex_seek_hot(
+        &mut self,
+        op: &VdbeOp,
+        at: usize,
+    ) -> Result<Option<usize>> {
+        let cursor_id = op.p1;
+        let Some(cursor) = self.storage_cursors.get_mut(&cursor_id) else {
+            return Ok(None);
+        };
+        if !cursor.cursor.is_sorted_autoindex() {
+            return Ok(None);
+        }
+        let key_bytes = if self.make_record_lookaside.sideband_is_armed_for(op.p3) {
+            self.make_record_lookaside.buf_bytes()
+        } else {
+            if op.p3 < 0 {
+                return Ok(None);
+            }
+            match self.registers.get(op.p3 as usize) {
+                Some(SqliteValue::Null) | None => {
+                    if !self.pending_next_after_delete.is_empty() {
+                        self.pending_next_after_delete.remove(cursor_id);
+                    }
+                    return Ok(Some(op.p2 as usize));
+                }
+                Some(SqliteValue::Blob(bytes)) => bytes.as_ref(),
+                Some(_) => return Ok(None),
+            }
+        };
+        if !self.pending_next_after_delete.is_empty() {
+            self.pending_next_after_delete.remove(cursor_id);
+        }
+        let found = cursor
+            .cursor
+            .try_sorted_autoindex_seek(&cursor.cx, key_bytes, op.opcode)?;
+        Ok(Some(if found { at + 1 } else { op.p2 as usize }))
     }
 
     /// Out-of-line body for `Opcode::FusedLiteralResultRow`, shared by the
@@ -27428,12 +28586,48 @@ impl VdbeEngine {
     /// payload, and for such a row no later step can decline. The one value
     /// cached before a later decline, the rowid-alias verdict, is a pure
     /// function of the row that the async function would cache as well.
+    #[inline(never)]
+    fn try_sorted_autoindex_column_to_reg(
+        &mut self,
+        cursor_id: i32,
+        col_idx: usize,
+        target: i32,
+    ) -> Result<bool> {
+        let text_encoding = self.text_encoding;
+        let Some(cursor) = self.storage_cursors.get_mut(&cursor_id) else {
+            return Ok(false);
+        };
+        if let Some(value) =
+            try_read_sorted_autoindex_column_in_place(cursor, col_idx, text_encoding)?
+        {
+            match value {
+                SqliteValue::Integer(v)
+                    if usize::try_from(target).is_ok_and(|idx| idx < self.registers.len()) =>
+                {
+                    self.set_reg_int(target, v);
+                }
+                other => self.set_reg_fast(target, other),
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn try_column_to_reg_direct_local(
         &mut self,
         cursor_id: i32,
         col_idx: usize,
         target: i32,
     ) -> Result<bool> {
+        if !self.collect_vdbe_metrics
+            && self
+                .storage_cursors
+                .get(&cursor_id)
+                .is_some_and(|cursor| cursor.cursor.is_sorted_autoindex())
+            && self.try_sorted_autoindex_column_to_reg(cursor_id, col_idx, target)?
+        {
+            return Ok(true);
+        }
         let Some(cursor) = self.storage_cursors.get_mut(&cursor_id) else {
             return Ok(false);
         };
@@ -30639,12 +31833,90 @@ const fn integer_as_real(value: i64) -> SqliteValue {
     SqliteValue::Float(value as f64)
 }
 
+#[inline(never)]
+fn try_read_sorted_autoindex_column_in_place(
+    cursor: &mut StorageCursor,
+    col_idx: usize,
+    text_encoding: TextEncoding,
+) -> Result<Option<SqliteValue>> {
+    let CursorBackend::SortedAutoindex(sorted) = &cursor.cursor else {
+        return Ok(None);
+    };
+    if let Some(value) =
+        sorted.leading_column_value(col_idx, cursor.real_columns.as_deref(), text_encoding)
+    {
+        return Ok(Some(value));
+    }
+    let SortedAutoindexPos::At(pos) = sorted.pos else {
+        return Ok(None);
+    };
+    let stamp = CursorPositionStamp::from_synthetic_index_pos(pos, sorted.mutation_epoch);
+    let (start, end) = sorted.spans[pos];
+    let range = start as usize..end as usize;
+    let bytes = &sorted.bytes[range.clone()];
+    let view = &mut cursor.page_row;
+    if view.stamp != Some(stamp) {
+        view.stamp = None;
+        if !view.layout.parse(bytes) {
+            return Ok(None);
+        }
+        view.rowid = 0;
+        view.is_index_row = true;
+        view.payload = range;
+        view.includes_rowid_alias = None;
+        view.stamp = Some(stamp);
+    }
+    if cursor.ipk_col_idx.is_some() {
+        return Ok(None);
+    }
+    let payload_idx =
+        storage_payload_column_index(col_idx, None, false, cursor.record_slots.as_deref());
+    let Some(col) = view.layout.column_offset(payload_idx) else {
+        return Ok(None);
+    };
+    let Some(value_bytes) = usize::try_from(col.body_offset)
+        .ok()
+        .zip(column_payload_end(col))
+        .and_then(|(s, e)| bytes.get(s..e))
+    else {
+        return Ok(None);
+    };
+    if let Some(value) = fsqlite_types::record::decode_scalar_value(col.serial_type, value_bytes) {
+        if let SqliteValue::Integer(stored) = value
+            && is_real_column(cursor.real_columns.as_deref(), col_idx)
+        {
+            return Ok(Some(integer_as_real(stored)));
+        }
+        return Ok(Some(value));
+    }
+    if classify_serial_type(col.serial_type) == SerialTypeClass::Text
+        && text_encoding == TextEncoding::Utf8
+        && value_bytes.len() <= SmallText::INLINE_CAPACITY
+    {
+        return Ok(Some(SqliteValue::Text(
+            SmallText::from_record_text_bytes_shared(value_bytes, text_encoding),
+        )));
+    }
+    Ok(None)
+}
+
 fn try_read_column_in_place(
     cursor: &mut StorageCursor,
     col_idx: usize,
     text_encoding: TextEncoding,
 ) -> Result<Option<SqliteValue>> {
-    let Some(stamp) = cursor.cursor.position_stamp() else {
+    // Handle `SortedAutoindex` in `try_column_to_reg_direct_local` rather than
+    // calling an out-of-line `SqliteValue`-returning helper here; keeping a
+    // single jump-table dispatch without an sret `SqliteValue` merge keeps
+    // normal table/index `Opcode::Column` reads register-resident (bd-w4pr1.13.15).
+    let stamp = match &cursor.cursor {
+        CursorBackend::Mem(c) => c.position_stamp(),
+        CursorBackend::Temp(c) => c.position_stamp(),
+        CursorBackend::Txn(c) => c.position_stamp(),
+        CursorBackend::TimeTravel(c) => c.position_stamp(),
+        CursorBackend::SortedAutoindex(_) => return Ok(None),
+    };
+    let Some(stamp) = stamp else {
         return Ok(None);
     };
     let view = &mut cursor.page_row;
@@ -40266,11 +41538,7 @@ mod tests {
         assert_eq!(membership_key_cost(25), 88);
         let cost = membership_key_cost(4);
         let stats = Arc::new(TempStoreStats::new());
-        let mut set = MembershipSet {
-            keys: HashSet::new(),
-            text_is_bytewise: true,
-            bound: Some(ShortcutBound::new(3 * cost + cost / 2, &stats)),
-        };
+        let mut set = MembershipSet::new(true, Some(ShortcutBound::new(3 * cost + cost / 2, &stats)));
         for key in 0..3_u8 {
             assert!(set.try_insert(Cow::Owned(vec![key; 4])));
             assert!(set.try_insert(Cow::Owned(vec![key; 4])), "a duplicate costs nothing");
@@ -40467,6 +41735,75 @@ mod tests {
         let snapshot = stats.snapshot();
         assert_eq!(snapshot.staged_index_builds, 1);
         assert_eq!(snapshot.staged_index_budget_spills, 0);
+    }
+
+    #[test]
+    fn test_sorted_autoindex_seeks_navigation_and_mutation_materialization() {
+        let (runtime, _stats) = tb_file_runtime(64 << 20);
+        let mut engine = VdbeEngine::new(16);
+        engine.set_temp_store_runtime(runtime);
+        let mut b = ProgramBuilder::new();
+        let end = b.emit_label();
+        b.emit_jump_to_label(Opcode::Init, 0, 0, end, P4::None, 0);
+        let r_key = b.alloc_regs(2);
+        let r_record = b.alloc_reg();
+        b.emit_op(Opcode::OpenAutoindex, 1, 2, 0, P4::None, OPFLAG_STAGED_BUILD);
+        for (key, rowid) in [(30, 1), (10, 2), (20, 3), (20, 4), (40, 5)] {
+            b.emit_op(Opcode::Integer, key, r_key, 0, P4::None, 0);
+            b.emit_op(Opcode::Integer, rowid, r_key + 1, 0, P4::None, 0);
+            b.emit_op(Opcode::MakeRecord, r_key, 2, r_record, P4::None, 0);
+            b.emit_op(Opcode::IdxInsert, 1, r_record, 0, P4::None, 0);
+        }
+        b.emit_op(Opcode::IdxBulkLoad, 1, 0, 1, P4::None, 0);
+        b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+        b.resolve_label(end);
+        let program = b.finish().expect("program should build");
+        run_async(engine.execute(&program)).expect("staged build should run");
+
+        let sc = engine
+            .storage_cursors
+            .get_mut(&1)
+            .expect("autoindex cursor open");
+        assert!(sc.cursor.is_sorted_autoindex());
+        let cx = sc.cx.clone();
+        let rec = |k: i64, r: i64| encode_record(&[SqliteValue::Integer(k), SqliteValue::Integer(r)]);
+        let probe1 = |k: i64| encode_record(&[SqliteValue::Integer(k)]);
+        let probe2 = |k: i64, r: i64| encode_record(&[SqliteValue::Integer(k), SqliteValue::Integer(r)]);
+
+        // SeekGE with (20, i64::MIN) -> (20, 3)
+        assert!(sc.cursor.try_sorted_autoindex_seek(&cx, &probe2(20, i64::MIN), Opcode::SeekGE).unwrap());
+        assert_eq!(run_async(sc.cursor.payload(&cx)).unwrap(), rec(20, 3));
+        // SeekGT with 1-col (20) -> skips both (20,3) and (20,4), lands on (30,1)
+        assert!(sc.cursor.try_sorted_autoindex_seek(&cx, &probe1(20), Opcode::SeekGT).unwrap());
+        assert_eq!(run_async(sc.cursor.payload(&cx)).unwrap(), rec(30, 1));
+        // SeekLE with 1-col (20) -> (20, 4)
+        assert!(sc.cursor.try_sorted_autoindex_seek(&cx, &probe1(20), Opcode::SeekLE).unwrap());
+        assert_eq!(run_async(sc.cursor.payload(&cx)).unwrap(), rec(20, 4));
+        // SeekLT with 1-col (20) -> (10, 2)
+        assert!(sc.cursor.try_sorted_autoindex_seek(&cx, &probe1(20), Opcode::SeekLT).unwrap());
+        assert_eq!(run_async(sc.cursor.payload(&cx)).unwrap(), rec(10, 2));
+        // Prev from first row -> false (Unpositioned)
+        assert!(!run_async(sc.cursor.prev(&cx)).unwrap());
+        // SeekGE past end -> AfterLast, then Prev recovers last row (40, 5)
+        assert!(!sc.cursor.try_sorted_autoindex_seek(&cx, &probe1(99), Opcode::SeekGE).unwrap());
+        assert!(run_async(sc.cursor.prev(&cx)).unwrap());
+        assert_eq!(run_async(sc.cursor.payload(&cx)).unwrap(), rec(40, 5));
+
+        // Post-build mutation transparently materializes into fallback B-tree.
+        run_async(sc.cursor.index_insert(&cx, &rec(25, 6))).unwrap();
+        assert!(!sc.cursor.is_sorted_autoindex());
+        let mut all = Vec::new();
+        assert!(run_async(sc.cursor.first(&cx)).unwrap());
+        loop {
+            all.push(run_async(sc.cursor.payload(&cx)).unwrap());
+            if !run_async(sc.cursor.next(&cx)).unwrap() {
+                break;
+            }
+        }
+        assert_eq!(
+            all,
+            vec![rec(10, 2), rec(20, 3), rec(20, 4), rec(25, 6), rec(30, 1), rec(40, 5)]
+        );
     }
 
     /// Run an automatic-index program that inserts `records` (serialized

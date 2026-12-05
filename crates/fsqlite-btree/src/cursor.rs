@@ -2308,6 +2308,19 @@ impl CursorPositionStamp {
     pub const fn same_logical_position(self, other: Self) -> bool {
         self.page_no == other.page_no && self.cell_idx == other.cell_idx
     }
+
+    /// Construct a unique position stamp for a synthetic sorted in-memory
+    /// index cursor at entry `pos` (`bd-w4pr1.13.15`).
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub const fn from_synthetic_index_pos(pos: usize, row_image_epoch: u64) -> Self {
+        Self {
+            page_no: (pos >> 16) as u32,
+            cell_idx: (pos & 0xFFFF) as u16,
+            row_image_epoch,
+            page_image_token: pos as u64,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6908,6 +6921,41 @@ impl<P: PageReader> BtCursor<P> {
             first_desc,
             leading_collation,
         }
+    }
+
+    /// Whether this index compares stored UTF-8 bytes directly (no UTF-16
+    /// collation re-decoding).
+    #[must_use]
+    pub fn index_uses_utf8_bytewise_compare(&self) -> bool {
+        matches!(self.index_key_compare_encoding(), TextEncoding::Utf8)
+    }
+
+    /// Decode an index probe key once for repeated
+    /// [`Self::compare_index_record_to_probe`] calls (`bd-w4pr1.13.15`).
+    #[must_use]
+    pub fn prepare_index_probe(&self, target: &[u8]) -> Option<Vec<SqliteValue>> {
+        let _record_profile_scope = enter_record_profile_scope(RecordProfileScope::BtreeCursor);
+        self.decode_index_key_for_compare(target)
+    }
+
+    /// Compare a stored index `record` against a probe `target` (with its
+    /// pre-decoded `parsed_target` from [`Self::prepare_index_probe`]) using
+    /// the exact lower/upper seek bias of [`Self::index_move_to`] and
+    /// [`Self::index_move_to_upper_bound`] (`bd-w4pr1.13.15`).
+    #[must_use]
+    pub fn compare_index_record_to_probe(
+        &self,
+        record: &[u8],
+        target: &[u8],
+        parsed_target: Option<&[SqliteValue]>,
+        upper_bound: bool,
+    ) -> std::cmp::Ordering {
+        let bias = if upper_bound {
+            IndexSeekBias::UpperBound
+        } else {
+            IndexSeekBias::LowerBound
+        };
+        self.compare_index_key_bytes_with_bias(record, target, parsed_target, bias)
     }
 
     /// Extract the compact leading [`IndexRecordSortKey`] of `record`.
