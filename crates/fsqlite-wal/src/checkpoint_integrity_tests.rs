@@ -585,3 +585,205 @@ fn checkpoint_integrity_copy_pass_binds_a_rewritten_pages_last_frame() {
     assert!(target.inner.published_prefixes.is_empty());
     assert_eq!(wal.frame_count(), 3);
 }
+
+/// bd-ebcr6 / bd-w4pr1.13.20 keeper 1:
+/// A torn or corrupt frame in the middle of a multi-chunk window (spanning
+/// both the 64 KiB inline read chunks and the 256 KiB read-back chunks) is
+/// detected during validation, backfills nothing past it (in fact nothing at
+/// all), preserves the WAL, and after restoring the source succeeds and reuses
+/// the bounded `WalFile::frame_scratch` buffer across repeated checkpoints.
+#[test]
+fn bd_ebcr6_corrupt_or_torn_frame_mid_chunk_backfills_nothing_and_preserves_wal() {
+    let cx = test_cx();
+    let vfs = MemoryVfs::new();
+    let mut wal = WalFile::create(&cx, open_wal_file(&vfs, &cx), PAGE_SIZE, 0, test_salts())
+        .expect("create WAL");
+    // 80 frames (~330 KiB): spans 6 inline 64 KiB chunks (15 frames each) and
+    // crosses the 256 KiB read-back chunk boundary (62 frames).
+    let frame_count: usize = 80;
+    populate_wal(&mut wal, &cx, u32::try_from(frame_count).expect("fits u32"));
+    let clean_wal = checkpoint_integrity_wal_bytes(&wal, &cx);
+    let state = CheckpointState {
+        total_frames: u32::try_from(frame_count).expect("fits u32"),
+        backfilled_frames: 0,
+        oldest_reader_frame: None,
+    };
+
+    // (a) Corrupt byte in the middle of chunk 2 (frame 22, payload byte 123).
+    checkpoint_integrity_flip(&wal, &cx, 22, crate::checksum::WAL_FRAME_HEADER_SIZE + 123);
+    let mut target = ReadbackTarget::new(&vfs, &cx);
+    let err = execute_checkpoint(&cx, &mut wal, CheckpointMode::Truncate, state, &mut target)
+        .expect_err("corrupt frame in the middle of a chunk must be rejected");
+    assert!(
+        matches!(err, FrankenError::WalCorrupt { .. }),
+        "bead_id=bd-ebcr6 case=corrupt_mid_chunk error={err:?}"
+    );
+    checkpoint_integrity_assert_no_effects(&target);
+    assert_eq!(wal.frame_count(), frame_count);
+
+    // (b) Torn frame in the middle of chunk 3 (truncate inside frame 37).
+    wal.file()
+        .write(&cx, &clean_wal, 0)
+        .expect("restore clean WAL");
+    let torn_len = u64::try_from(crate::checksum::WAL_HEADER_SIZE + 37 * wal.frame_size() + 512)
+        .expect("fits u64");
+    wal.file_mut()
+        .truncate(&cx, torn_len)
+        .expect("truncate mid-chunk");
+    let mut target = ReadbackTarget::new(&vfs, &cx);
+    let err = execute_checkpoint(&cx, &mut wal, CheckpointMode::Truncate, state, &mut target)
+        .expect_err("torn frame in the middle of a chunk must be rejected");
+    assert!(
+        matches!(err, FrankenError::WalCorrupt { .. }),
+        "bead_id=bd-ebcr6 case=torn_mid_chunk error={err:?}"
+    );
+    checkpoint_integrity_assert_no_effects(&target);
+
+    // (c) Restore clean WAL: checkpoint succeeds across all chunks and leaves
+    // the reused scratch buffer bounded and ready for a second checkpoint.
+    wal.file()
+        .write(&cx, &clean_wal, 0)
+        .expect("restore clean WAL");
+    let mut target = ReadbackTarget::new(&vfs, &cx);
+    let res1 = execute_checkpoint(&cx, &mut wal, CheckpointMode::Truncate, state, &mut target)
+        .expect("clean multi-chunk checkpoint succeeds");
+    assert_eq!(
+        res1.frames_backfilled,
+        u32::try_from(frame_count).expect("u32")
+    );
+    assert!(res1.wal_was_reset);
+    assert_eq!(target.written_pages.len(), frame_count);
+    assert_eq!(target.read_pages.len(), frame_count);
+    assert_eq!(
+        target.published_prefixes,
+        vec![u32::try_from(frame_count).expect("u32")]
+    );
+
+    // Second multi-chunk checkpoint on the same WalFile handle reuses the
+    // already-allocated scratch buffer cleanly.
+    populate_wal(&mut wal, &cx, u32::try_from(frame_count).expect("fits u32"));
+    let mut target2 = ReadbackTarget::new(&vfs, &cx);
+    let res2 = execute_checkpoint(&cx, &mut wal, CheckpointMode::Truncate, state, &mut target2)
+        .expect("second multi-chunk checkpoint succeeds");
+    assert_eq!(
+        res2.frames_backfilled,
+        u32::try_from(frame_count).expect("u32")
+    );
+    assert!(res2.wal_was_reset);
+    assert_eq!(target2.read_pages.len(), frame_count);
+}
+
+/// bd-ebcr6 / bd-w4pr1.13.20 keeper 2:
+/// Frames spanning both the 64 KiB inline chunk boundary (frame 15 / page 16)
+/// and the 256 KiB read-back chunk boundary (frame 62 / page 63) are verified
+/// during validation, copy binding, and post-final-sync database read-back.
+#[test]
+fn bd_ebcr6_frames_spanning_chunk_boundaries_are_verified_in_validation_and_readback() {
+    let cx = test_cx();
+    let frame_count: u32 = 80;
+    let state = CheckpointState {
+        total_frames: frame_count,
+        backfilled_frames: 0,
+        oldest_reader_frame: None,
+    };
+
+    // (a) Corrupt database page right at the 64 KiB boundary (page 16 = frame 15)
+    // and right at the 256 KiB boundary (page 63 = frame 62) during the final
+    // sync fence: post-sync read-back must detect both and refuse reset.
+    for boundary_page_no in [15_u32, 16, 62, 63] {
+        let vfs = MemoryVfs::new();
+        let mut wal = WalFile::create(&cx, open_wal_file(&vfs, &cx), PAGE_SIZE, 0, test_salts())
+            .expect("create WAL");
+        populate_wal(&mut wal, &cx, frame_count);
+        let original_wal = checkpoint_integrity_wal_bytes(&wal, &cx);
+        let mut target = ReadbackTarget::new(&vfs, &cx);
+        let boundary_page = PageNumber::new(boundary_page_no).expect("valid page");
+        target.corrupt_on_sync = Some((boundary_page, 77));
+        target.corrupt_sync_call = 3;
+
+        let err = execute_checkpoint(&cx, &mut wal, CheckpointMode::Truncate, state, &mut target)
+            .expect_err("boundary page corruption must refuse publication and reset");
+        assert!(
+            matches!(err, FrankenError::DatabaseCorrupt { .. }),
+            "bead_id=bd-ebcr6 boundary_page={boundary_page_no} error={err:?}"
+        );
+        assert!(target.published_prefixes.is_empty());
+        assert_eq!(checkpoint_integrity_wal_bytes(&wal, &cx), original_wal);
+    }
+
+    // (b) Mutate the WAL source frame at the 256 KiB boundary (frame 62) after
+    // page 1 is written: copy pass must detect the binding mismatch before
+    // writing page 63.
+    let vfs = MemoryVfs::new();
+    let mut wal = WalFile::create(&cx, open_wal_file(&vfs, &cx), PAGE_SIZE, 0, test_salts())
+        .expect("create WAL");
+    populate_wal(&mut wal, &cx, frame_count);
+    let mut replacement = checkpoint_integrity_frame_bytes(&wal, &cx, 62);
+    replacement[crate::checksum::WAL_FRAME_HEADER_SIZE + 200] ^= 0x40;
+    let seed = wal
+        .read_frame_header(&cx, 61)
+        .expect("predecessor")
+        .checksum;
+    crate::checksum::write_wal_frame_checksum(
+        &mut replacement,
+        usize::try_from(PAGE_SIZE).expect("page size"),
+        seed,
+        wal.header().big_endian_checksum(),
+    )
+    .expect("recompute checksum");
+    let mut target = CheckpointSourceMutationTarget {
+        inner: ReadbackTarget::new(&vfs, &cx),
+        peer: open_wal_file(&vfs, &cx),
+        replacement: Some((
+            u64::try_from(crate::checksum::WAL_HEADER_SIZE + 62 * wal.frame_size())
+                .expect("offset"),
+            replacement,
+        )),
+    };
+    let err = execute_checkpoint(&cx, &mut wal, CheckpointMode::Truncate, state, &mut target)
+        .expect_err("mutated WAL frame across chunk boundary must be rejected before write");
+    assert!(matches!(err, FrankenError::WalCorrupt { .. }));
+    assert!(
+        !target
+            .inner
+            .written_pages
+            .contains(&PageNumber::new(63).expect("page 63")),
+        "mutated page 63 must never be written"
+    );
+    assert!(target.inner.published_prefixes.is_empty());
+
+    // (c) fast_frame_digest_128 detects single-bit flips, 8-byte lane swaps,
+    // and 64-byte block swaps across a full 4,120-byte WAL frame.
+    let mut frame = vec![0_u8; 4120];
+    for (idx, b) in frame.iter_mut().enumerate() {
+        *b = u8::try_from((idx * 37 + 13) & 0xFF).expect("u8");
+    }
+    let base = super::validation::fast_frame_digest_128(&frame);
+    for pos in [0_usize, 7, 23, 24, 63, 64, 511, 2048, 4095, 4119] {
+        let mut flipped = frame.clone();
+        flipped[pos] ^= 1;
+        assert_ne!(
+            super::validation::fast_frame_digest_128(&flipped),
+            base,
+            "single-bit flip at offset {pos} must change digest"
+        );
+    }
+    let mut lane_swapped = frame.clone();
+    for i in 0..8 {
+        lane_swapped.swap(64 + i, 72 + i);
+    }
+    assert_ne!(
+        super::validation::fast_frame_digest_128(&lane_swapped),
+        base,
+        "lane swap inside 64-byte block must change digest"
+    );
+    let mut block_swapped = frame;
+    for i in 0..64 {
+        block_swapped.swap(64 + i, 128 + i);
+    }
+    assert_ne!(
+        super::validation::fast_frame_digest_128(&block_swapped),
+        base,
+        "64-byte block swap must change digest"
+    );
+}

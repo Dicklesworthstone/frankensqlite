@@ -39138,43 +39138,57 @@ where
                 // identical bytes would still bump the main file's mtime and
                 // ctime on every open/close cycle, so compare first and only
                 // touch the file when the page content genuinely differs.
-                let mut existing = vec![0_u8; data.len()];
-                let already_backfilled = cipher_read_page(
-                    cx,
-                    &*db_file,
-                    &self.page_cipher,
-                    page_no.get(),
-                    &mut existing,
-                )
-                .await
-                .is_ok_and(|bytes_read| {
-                    bytes_read == data.len()
-                        && if page_no == PageNumber::ONE && data.len() >= DATABASE_HEADER_SIZE {
-                            // Page 1 compares with the patch-owned header
-                            // fields masked out: `patch_page1_header`
-                            // re-stamps the change counter (24..32) and
-                            // version-valid-for (92..96) after every real
-                            // backfill, so the on-disk values are the
-                            // authoritative successors of the frame's
-                            // values. Re-writing the frame's stale copy
-                            // would dirty the pass and re-stamp the header
-                            // with a drifted commit clock on every
-                            // open/close cycle (GH #294).
-                            existing[..24] == data[..24]
-                                && existing[32..92] == data[32..92]
-                                && existing[96..] == data[96..]
-                        } else {
-                            existing == data
-                        }
-                });
+                //
+                // Once this checkpoint pass has already mutated the main file
+                // (`self.dirty`), timestamps are already moving and `sync` will
+                // re-stamp page 1 anyway; keep the compare only while the pass
+                // is still clean or for page 1 (so `page1_header_patch` still
+                // captures preserved header fields when page 1 itself is
+                // unchanged; `bd-w4pr1.13.20` lever N1 / `bd-ebcr6`).
+                let compare = !self.dirty || page_no == PageNumber::ONE;
+                let already_backfilled = if compare {
+                    let mut existing = vec![0_u8; data.len()];
+                    let matched = cipher_read_page(
+                        cx,
+                        &*db_file,
+                        &self.page_cipher,
+                        page_no.get(),
+                        &mut existing,
+                    )
+                    .await
+                    .is_ok_and(|bytes_read| {
+                        bytes_read == data.len()
+                            && if page_no == PageNumber::ONE && data.len() >= DATABASE_HEADER_SIZE {
+                                // Page 1 compares with the patch-owned header
+                                // fields masked out: `patch_page1_header`
+                                // re-stamps the change counter (24..32) and
+                                // version-valid-for (92..96) after every real
+                                // backfill, so the on-disk values are the
+                                // authoritative successors of the frame's
+                                // values. Re-writing the frame's stale copy
+                                // would dirty the pass and re-stamp the header
+                                // with a drifted commit clock on every
+                                // open/close cycle (GH #294).
+                                existing[..24] == data[..24]
+                                    && existing[32..92] == data[32..92]
+                                    && existing[96..] == data[96..]
+                            } else {
+                                existing == data
+                            }
+                    });
+                    if matched && page_no == PageNumber::ONE && data.len() >= DATABASE_HEADER_SIZE {
+                        // The exact existing successors were accepted by the
+                        // comparison above. Capture before any verification read.
+                        self.record_page1_header_patch(&existing);
+                    }
+                    matched
+                } else {
+                    false
+                };
                 if !already_backfilled {
                     cipher_write_page(cx, &*db_file, &self.page_cipher, page_no.get(), data)
                         .await?;
                     self.dirty = true;
-                } else if page_no == PageNumber::ONE && data.len() >= DATABASE_HEADER_SIZE {
-                    // The exact existing successors were accepted by the
-                    // comparison above. Capture before any verification read.
-                    self.record_page1_header_patch(&existing);
                 }
             }
 
@@ -54522,6 +54536,130 @@ mod tests {
                 encode_durable_sync_kind(SyncKind::FullDurable),
                 "checkpoint durability fence must cross the VFS as \
                  durable_sync(FullDurable) (GH #198), got encoded request {request:#04x}"
+            );
+        });
+    }
+
+    /// bd-ebcr6 / bd-w4pr1.13.20 (lever N1): GH #294 compare-before-write reads
+    /// existing pages while the pass is clean (so an already-backfilled no-op
+    /// checkpoint performs zero writes), and stops issuing pre-write reads on
+    /// non-page-1 pages once a real write has dirtied the pass.
+    #[test]
+    fn test_bd_ebcr6_n1_checkpoint_compare_before_write_stops_at_first_changed_page() {
+        asupersync::test_utils::run_test(|| async {
+            use crate::traits::CheckpointPageWriter as _;
+            let cx = Cx::new();
+            let vfs = CheckpointFaultVfs::new();
+            let db_reads = Arc::clone(&vfs.db_reads);
+            let pager =
+                SimplePager::open(vfs, Path::new("/ckpt-n1-compare.db"), PageSize::DEFAULT)
+                    .await
+                    .unwrap();
+            let page_size = PageSize::DEFAULT.as_usize();
+
+            let mut page1 = vec![0x11_u8; page_size];
+            page1[..16].copy_from_slice(b"SQLite format 3\0");
+            let page2 = vec![0x22_u8; page_size];
+            let page3 = vec![0x33_u8; page_size];
+            let page4 = vec![0x44_u8; page_size];
+
+            // Pass 1: seed pages 1..=4 (page 1 dirties the pass, so pages 2..=4
+            // skip pre-write compare reads).
+            db_reads.lock().unwrap().clear();
+            {
+                let mut writer = pager.checkpoint_writer();
+                writer.write_page(&cx, PageNumber::ONE, &page1).await.unwrap();
+                writer
+                    .write_page(&cx, PageNumber::new(2).unwrap(), &page2)
+                    .await
+                    .unwrap();
+                writer
+                    .write_page(&cx, PageNumber::new(3).unwrap(), &page3)
+                    .await
+                    .unwrap();
+                writer
+                    .write_page(&cx, PageNumber::new(4).unwrap(), &page4)
+                    .await
+                    .unwrap();
+                writer.sync(&cx).await.unwrap();
+            }
+            let pass1_reads = db_reads.lock().unwrap().clone();
+            assert!(
+                !pass1_reads.contains(&(page_size as u64))
+                    && !pass1_reads.contains(&((2 * page_size) as u64))
+                    && !pass1_reads.contains(&((3 * page_size) as u64)),
+                "once page 1 dirties the pass, pages 2..=4 must skip pre-write compare reads; got {pass1_reads:?}"
+            );
+
+            // Pass 2: replay identical pages (GH #294 no-op pass). Every page
+            // must be compared while clean and `dirty` stays false.
+            db_reads.lock().unwrap().clear();
+            {
+                let mut writer = pager.checkpoint_writer();
+                writer.write_page(&cx, PageNumber::ONE, &page1).await.unwrap();
+                writer
+                    .write_page(&cx, PageNumber::new(2).unwrap(), &page2)
+                    .await
+                    .unwrap();
+                writer
+                    .write_page(&cx, PageNumber::new(3).unwrap(), &page3)
+                    .await
+                    .unwrap();
+                writer
+                    .write_page(&cx, PageNumber::new(4).unwrap(), &page4)
+                    .await
+                    .unwrap();
+                assert!(!writer.dirty, "no-op replay must stay clean (GH #294)");
+                assert!(
+                    writer.checkpoint_page1_header_patch().is_some(),
+                    "unchanged page 1 must capture its header patch receipt"
+                );
+            }
+            let pass2_reads = db_reads.lock().unwrap().clone();
+            assert_eq!(
+                pass2_reads,
+                vec![
+                    0,
+                    page_size as u64,
+                    (2 * page_size) as u64,
+                    (3 * page_size) as u64,
+                ],
+                "clean no-op pass must compare every page"
+            );
+
+            // Pass 3: page 1 unchanged, page 2 changed -> page 3 & 4 skip compare.
+            db_reads.lock().unwrap().clear();
+            let page2_new = vec![0x99_u8; page_size];
+            let page3_new = vec![0x88_u8; page_size];
+            let page4_new = vec![0x77_u8; page_size];
+            {
+                let mut writer = pager.checkpoint_writer();
+                writer.write_page(&cx, PageNumber::ONE, &page1).await.unwrap();
+                assert!(!writer.dirty);
+                writer
+                    .write_page(&cx, PageNumber::new(2).unwrap(), &page2_new)
+                    .await
+                    .unwrap();
+                assert!(writer.dirty);
+                writer
+                    .write_page(&cx, PageNumber::new(3).unwrap(), &page3_new)
+                    .await
+                    .unwrap();
+                writer
+                    .write_page(&cx, PageNumber::new(4).unwrap(), &page4_new)
+                    .await
+                    .unwrap();
+                writer.sync(&cx).await.unwrap();
+            }
+            let pass3_reads = db_reads.lock().unwrap().clone();
+            assert!(
+                pass3_reads.contains(&0) && pass3_reads.contains(&(page_size as u64)),
+                "pages before and at the first changed page must be compared"
+            );
+            assert!(
+                !pass3_reads.contains(&((2 * page_size) as u64))
+                    && !pass3_reads.contains(&((3 * page_size) as u64)),
+                "pages after first changed page must skip pre-write compare reads; got {pass3_reads:?}"
             );
         });
     }

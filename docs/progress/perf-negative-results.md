@@ -94,6 +94,97 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-05 - WIN (LANDED; delete_14pct_300k -20.965M Ir:u [-6.284%, 3.138x -> 2.940x stock 3.54.1], update_10pct_300k -22.350M [-1.750%, 5.394x -> 5.300x], multi_ckpt_5x -70.703M [-2.058%, 4.933x -> 4.831x], bulk_insert_1M_one_txn -76.582M [-1.387%, 1.529x -> 1.508x], scan_count_300k +0.002%, Ir:k down -3.4% to -4.7%, faults -10, RSS flat/-2.04 MiB, 6/6 stdout sha256 parity OK): chunked zero-fault WAL checkpoint validation + readback via reused WalFile::frame_scratch with <=64 KiB inline reads, 192-bit fast frame binding, and clean-pass-only compare-before-write (bd-w4pr1.13.20 lever B + folded N1, bd-ebcr6)
+
+- Target: WAL checkpoint backfill, validation, and post-final-sync read-back
+  (`execute_checkpoint_with_options`, `validate_checkpoint_frames`, `WalFile::read_frame_into`,
+  `verify_checkpoint_pages_via_target`, and `SimplePagerCheckpointWriter::write_page`).
+  On `delete_14pct_300k` (2,056 frames = 8.47 MiB WAL), `execute_checkpoint_with_options` took
+  53.985M callgrind Ir (16.18% of total process Ir): every frame was hashed 5 times
+  (2x `compute_wal_frame_checksum` [Pass 1 validation 5.20M + Pass 2 `WalFile::read_frame_into`
+  5.20M] + 3x `Xxh3Checksum128::compute` [17.79M]), read via per-frame 4 KiB VFS calls, and
+  compared against existing DB pages via `vec![0; 4096]` + `cipher_read_page` on all 2,056 pages
+  even after the first write dirtied the pass (folded salvage lever N1, rank 60).
+- Abandoned V2 intermediate (`scratch/fsqlite_ebcr6_V2`, sha256 `d9a838ed734f7d34`, `hz3`
+  `j-30097323753228130`, artifact `scratch/bd_ebcr6_runs/step3_v2b.json`): used single 1 MiB
+  `read_fully` VFS calls + `crc32c` x3. Only reached `-2.98M` Ir:u and regressed `Ir:k` by `+8.21M`
+  on `delete_14pct_300k` (missed `-18M` kill line). Callgrind root-caused two surprises:
+  (1) `IoUringFile` has `attached_native_cx() == Some` during autocheckpoint, so any `VfsFile::read`
+  exceeding `INLINE_IO_MAX_BYTES = 64 KiB` bypasses `read_hot_inline` (`preadv2(RWF_NOWAIT)`) and
+  submits async io_uring ring ops (`+19.14M` cg Ir, `+8.2M` `Ir:k`, `+20 ms`);
+  (2) `crc32c::hw_x86_64::crc_u64_parallel3` costs `2,027 Ir/frame` (`12.50M` across 3 passes).
+  Abandoned V2; replaced with V3 below.
+- Touched (V3, landed):
+  - `crates/fsqlite-wal/src/wal.rs`: made `WAL_APPEND_BUFFER_BYTES` (1 MiB) `pub(crate)` and added
+    `WalFile::take_frame_scratch` / `restore_frame_scratch` so checkpoint reuses the already-faulted
+    append scratch buffer with zero extra page faults or RSS growth.
+  - `crates/fsqlite-wal/src/checkpoint_validation.rs`: added `CHECKPOINT_INLINE_READ_BYTES = 64 KiB`,
+    `fast_frame_digest_128` (8-lane parallel `u64` Fletcher-style second-order accumulator over
+    `as_chunks::<64>()` + SplitMix64 finalization; `1,129 Ir/frame` vs XXH3 `2,884` and crc32c
+    `2,027`), `CheckpointFrameBinding` (64-bit `SqliteWalChecksum` + 128-bit digest = 192-bit
+    binding), and `validate_checkpoint_window_chunked` / `validate_checkpoint_frames_with_binding`
+    streaming in `<= 64 KiB` inline reads while keeping `bd-fuwx0 C3` superseded-frame skip.
+  - `crates/fsqlite-wal/src/checkpoint_executor_impl.rs`: wired `execute_checkpoint_with_options`
+    to borrow/restore `WalFile::frame_scratch` across all 3 passes, pre-size `latest_frames`, read
+    surviving Pass-2 frames directly via `wal.file().read_fully` (eliminating redundant 2nd
+    `compute_wal_frame_checksum`) with full 192-bit `CheckpointFrameBinding::matches` check before
+    `target.write_page`, and stream Pass-3 post-final-sync DB + WAL read-back through reused
+    64 KiB DB runs and 256 KiB WAL chunks (`<= 64 KiB` inline VFS reads) with single-frame fallback
+    and zero-copy byte comparison (no page-1 4 KiB clone/mutate).
+  - `crates/fsqlite-pager/src/pager.rs` (folded lever N1): in
+    `SimplePagerCheckpointWriter::write_page`, gate the GH#294 compare-before-write check on
+    `!self.dirty || page_no == PageNumber::ONE`, preserving no-op immutability and
+    `record_page1_header_patch` while eliminating redundant DB reads/allocs after first dirty write;
+    added unit keeper `test_bd_ebcr6_n1_checkpoint_compare_before_write_stops_at_first_changed_page`.
+  - `crates/fsqlite-wal/src/checkpoint_integrity_tests.rs`: added multi-chunk corruption/torn-frame
+    and chunk-boundary sync-tamper / WAL-swap keepers (`bd_ebcr6_*`); zero existing tests modified.
+  - `crates/fsqlite-core/tests/bd_ebcr6_chunked_checkpoint_oracle.rs`: live stock SQLite `3.54.1`
+    (`rusqlite`) oracle keeper covering >1 MiB multi-chunk repeated `TRUNCATE` checkpoints,
+    mid-checkpoint crash recovery parity, and mid-chunk WAL corruption refusal.
+- Pre-registered kill lines (posted on `bd-ebcr6` before editing or building V2/V3):
+  `delete_14pct_300k >= 18M Ir:u` drop, `update_10pct_300k >= 15M Ir:u` drop, `scan_count_300k <= +0.5%`,
+  `bulk_insert_1M_one_txn` peak RSS delta `<= +2 MiB`, `6/6` live stock parity OK.
+- Measured (5-rep rotated `perf stat` + 3-rep `wait4` peak RSS + callgrind; equal-length symlink
+  arm/DB paths; live stock SQLite `3.54.1` `/tmp/stock354/sqlite3` `sha256=e82be4ba9f1c98b4`;
+  `P` `88793d773` `hz4` `j-30097323753228120` `sha256=00f4a61b622cfe10` `inode=10230018`;
+  distinct-inode `A0` `inode=10230032`; `V3` `hz4` `j-30097323753228132` `sha256=57f26e5bf6297a08`;
+  artifact `scratch/bd_ebcr6_runs/step3_v3.json`; time cells VOID while host judge A/A fails,
+  reported only as `>3.5%` safeguard):
+  - `delete_14pct_300k` (stock `106.337M`): `P 333.639M (3.138x S)`, `A0 333.635M (-0.001%)` ->
+    `V3 312.674M (2.940x S)` (**`-20.965M Ir:u`, `-6.284%`**); cg `execute_checkpoint_with_options`
+    `53.985M -> 25.301M (-53.13%)`; `Ir:k 112.979M -> 109.161M (-3.38%)`; faults `10,214 -> 10,204`
+    (`-10`); RSS `59.62 -> 59.66 MiB` (`+0.04 MiB`); task-clock VOID safeguard `84.04 -> 79.91 ms (-4.9%)`.
+  - `update_10pct_300k` (stock `236.815M`): `P 1,277.380M (5.394x S)`, `A0 1,277.381M (+0.000%)` ->
+    `V3 1,255.030M (5.300x S)` (**`-22.350M Ir:u`, `-1.750%`**); cg `execute_checkpoint_with_options`
+    `58.183M -> 27.108M (-53.41%)`; `Ir:k 127.303M -> 121.323M (-4.70%)`; faults `10,912 -> 10,902`
+    (`-10`); RSS `63.17 -> 62.90 MiB` (`-0.27 MiB`); task-clock VOID safeguard `165.34 -> 160.77 ms (-2.8%)`.
+  - `multi_ckpt_5x` (stock `696.634M`): `P 3,436.236M (4.933x)` -> `V3 3,365.533M (4.831x)`
+    (**`-70.703M`, `-2.058%`**); RSS `68.58 -> 67.84 MiB` (`-0.74 MiB`); task-clock `435.40 -> 428.05 ms (-1.7%)`.
+  - `bulk_insert_1M_one_txn` (stock `3,610.953M`): `P 5,521.843M (1.529x)` -> `V3 5,445.261M (1.508x)`
+    (**`-76.582M`, `-1.387%`**); `Ir:k 443.14M -> 422.58M (-4.64%)`; faults `25,566 -> 25,572 (+6)`;
+    RSS `122.08 -> 120.04 MiB` (`-2.04 MiB`); task-clock `664.69 -> 651.19 ms (-2.0%)`.
+  - `small_ckpt_200` (stock `118.136M`): `P 264.596M (2.240x)` -> `V3 264.550M (2.239x)` (`-0.046M`);
+    `Ir:k -1.03%`; faults `-9`; RSS `-0.10 MiB`.
+  - `scan_count_300k` (control, stock `136.281M`): `P 256.774M (1.884x)`, `A0 256.774M` ->
+    `V3 256.778M (1.884x)` (`+0.002%`); `Ir:k -1.00%`; faults `-6`; RSS `-0.09 MiB`.
+  - `6/6` stdout sha256 parity OK vs live stock SQLite `3.54.1`.
+- Verification & planted mutants:
+  - Mutant 1 (`hz3` `j-30097323753228138`, `exit 101`): skipping `header.checksum != checksum` in
+    `validate_checkpoint_frames_with_binding` failed `bd_ebcr6_corrupt_or_torn_frame_mid_chunk_backfills_nothing_and_preserves_wal`.
+  - Mutant 2 (`vmi1153651` `j-30097323753228143`, `exit 101`): skipping `!matched` return in
+    `verify_checkpoint_pages_via_target_chunked` failed `bd_ebcr6_frames_spanning_chunk_boundaries_are_verified_in_validation_and_readback`.
+  - Both cleanly reverted; clippy `-D warnings` 0 warnings (`hz4` `j-30097323753228147`, `j-30097323753228154`);
+    `ubs` 0 Critical; `fsqlite-wal` 1,211 lib + 124 integration passed (`hz4` `j-30097323753228148`);
+    `fsqlite-pager` 1,181 lib passed (`hz3` `j-30097323753228149`); `fsqlite-core` 6 checkpoint/WAL
+    suites 45/45 passed (`vmi1153651` `j-30097323753228152`); `fsqlite-e2e` 10 WAL/recovery suites
+    84/84 passed (`hz4` `j-30097323753228153`).
+- Retry / follow-up condition: `execute_checkpoint_with_options` is down from `53.99M` to `25.30M`
+  cg Ir (`delete_14pct_300k`), with the remaining ~25M dominated by the required Pass-1 WAL checksum
+  chain (`5.20M`), 3x `fast_frame_digest_128` (`6.96M`), DB page `pwrite64` (`SimplePagerCheckpointWriter`),
+  and mandatory Pass-3 post-final-sync DB+WAL read-back verification (`bd-fuwx0`). Further checkpoint
+  reduction requires either batching consecutive DB `pwrite64` runs in `CheckpointPageWriter` or an
+  explicit durability-contract decision on Pass-3 read-back (not as a standalone patch).
+
 ## 2026-12-05 - WIN (LANDED; autocommit syscalls 30 -> 19 [-36.7%, stock 8], autocommit kern_Ir -22.89%, user_Ir -10.52% [-18.3k Ir/txn], tot_Ir -16.26% [4.29x stock 3.54.1, 130.1 -> 113.9 us/txn], txn10 tot_Ir -8.12% [2.83x stock], ctl_select_autocommit_1k -7.19% bonus win, ctl_scan_agg_200k -0.15%, ctl_point_lookups_20k -0.21%, multiproc_8x500 -9.42% median / -7.22% mean [3.15x -> 2.86x stock], 5/5 eq=True, max |A/A|=0.538%): steady-state WAL autocommit & commit-path syscall + instruction cuts (bd-ih8ak, lever 1 v2)
 
 - Target: file-backed WAL autocommit writes (`autocommit_5k_inserts`), small explicit transactions (`txn_1000x10_rows`), and 8-process concurrent writers (`multiproc_8x500`) under `bd-ih8ak` / `bd-w4pr1.7` (feeding GATE 1 `bd-w4pr1.25`). On `9d494a146`, a steady-state autocommit `INSERT` paid 30 syscalls (17 inside `WAL_WRITE_LOCK`) vs stock SQLite 3.54.1's 8, plus 174k `user_Ir` and 145k `kern_Ir`.

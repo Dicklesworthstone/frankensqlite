@@ -24,11 +24,11 @@ use tracing::{debug, info};
 use crate::checkpoint::{
     CheckpointMode, CheckpointPlan, CheckpointPostAction, CheckpointState, plan_checkpoint,
 };
-use crate::checksum::{
-    WAL_FRAME_HEADER_SIZE, WalFrameHeader, WalHeader, WalSalts, Xxh3Checksum128,
-};
+#[cfg(test)]
+use crate::checksum::Xxh3Checksum128;
+use crate::checksum::{WAL_FRAME_HEADER_SIZE, WalFrameHeader, WalHeader, WalSalts};
 use crate::recovery_fence::CheckpointChecksumVerdict;
-use crate::wal::WalFile;
+use crate::wal::{WAL_APPEND_BUFFER_BYTES, WalFile};
 
 #[path = "checkpoint_validation.rs"]
 mod validation;
@@ -212,13 +212,25 @@ impl CheckpointExecutionResult {
 // Execution entry point
 // ---------------------------------------------------------------------------
 
-/// The exact source frame used for one deduplicated database write. Keep its
-/// frame index and digest instead of retaining a page-sized allocation; final
-/// verification rereads and checks the WAL source before applying any receipt.
+/// The exact source frame used for one deduplicated database write on the
+/// legacy XXH3-128 test helper path.
+#[cfg(test)]
 struct CheckpointPageExpectation {
     page: PageNumber,
     frame_index: usize,
     source_checksum: Xxh3Checksum128,
+}
+
+/// The exact source frame used for one deduplicated database write on the
+/// chunked checkpoint path (`bd-w4pr1.13.20`, `bd-ebcr6`). Keeps its frame
+/// index and 192-bit `(wal_checksum, fast_frame_digest_128)` binding so
+/// validation, copy, and post-sync read-back stream through the WAL handle's
+/// reused `frame_scratch` buffer without triple XXH3-128 hashing or fresh
+/// multi-megabyte allocations.
+struct CheckpointBoundExpectation {
+    page: PageNumber,
+    frame_index: usize,
+    binding: validation::CheckpointFrameBinding,
 }
 
 /// Execute a WAL checkpoint.
@@ -286,144 +298,182 @@ pub(super) async fn execute_checkpoint_with_options<F: VfsFile>(
         "checkpoint plan computed"
     );
 
-    let mut frames_backfilled: u32 = 0;
-    let mut last_db_size: Option<u32> = None;
-    // Retain exact written WAL pages for full-byte database readback before
-    // discarding this generation. No reserved checksum trailer is required.
-    let mut expected_pages: Vec<CheckpointPageExpectation> = Vec::new();
-    if plan.frames_to_backfill > 0 {
-        // Backfill frames [backfilled_frames .. backfilled_frames + frames_to_backfill).
-        let start = usize::try_from(normalized.backfilled_frames).unwrap_or(usize::MAX);
-        let count = usize::try_from(plan.frames_to_backfill).unwrap_or(usize::MAX);
-        let end = start.saturating_add(count).min(wal.frame_count());
+    let mut chunk_buf = wal.take_frame_scratch();
+    let exec_result: Result<(u32, Option<u32>, bool)> = async {
+        let mut frames_backfilled: u32 = 0;
+        let mut last_db_size: Option<u32> = None;
+        // Retain exact written WAL frame bindings for full-byte database
+        // readback before publishing or discarding this generation. No
+        // reserved checksum trailer is required.
+        let mut expected_pages: Vec<CheckpointBoundExpectation> = Vec::new();
+        if plan.frames_to_backfill > 0 {
+            // Backfill frames [backfilled_frames .. backfilled_frames + frames_to_backfill).
+            let start = usize::try_from(normalized.backfilled_frames).unwrap_or(usize::MAX);
+            let count = usize::try_from(plan.frames_to_backfill).unwrap_or(usize::MAX);
+            let end = start.saturating_add(count).min(wal.frame_count());
 
-        // Each page's last frame in the window and its digest (bd-fuwx0 3b-i:
-        // validation digests only the frames no later frame supersedes).
-        let mut latest_frames: std::collections::HashMap<
-            PageNumber,
-            (usize, Option<Xxh3Checksum128>),
-        > = std::collections::HashMap::new();
+            // Each page's last frame in the window and its binding (bd-fuwx0
+            // 3b-i: validation binds only the frames no later frame supersedes).
+            let mut latest_frames: std::collections::HashMap<
+                PageNumber,
+                (usize, Option<validation::CheckpointFrameBinding>),
+            > = std::collections::HashMap::with_capacity((end - start).min(4096));
 
-        // Validate every source frame before deduplication or database mutation.
-        // Readback alone would bless bytes already corrupt before this checkpoint.
-        let headers = validation::read_checkpoint_frame_headers(wal, cx, start, end).await?;
-        for (frame_idx, (header, source_checksum)) in (start..end).zip(headers) {
-            let page_no =
-                PageNumber::new(header.page_number).ok_or_else(|| FrankenError::OutOfRange {
-                    what: "checkpoint frame page number".to_owned(),
-                    value: header.page_number.to_string(),
+            // Validate every source frame before deduplication or database
+            // mutation, streaming through `wal.frame_scratch` in 1 MiB chunks.
+            // Readback alone would bless bytes already corrupt before this checkpoint.
+            let headers =
+                validation::validate_checkpoint_window_chunked(wal, cx, start, end, &mut chunk_buf)
+                    .await?;
+            for (frame_idx, (header, binding)) in (start..end).zip(headers) {
+                let page_no = PageNumber::new(header.page_number).ok_or_else(|| {
+                    FrankenError::OutOfRange {
+                        what: "checkpoint frame page number".to_owned(),
+                        value: header.page_number.to_string(),
+                    }
                 })?;
 
-            latest_frames.insert(page_no, (frame_idx, source_checksum));
-            frames_backfilled += 1;
+                latest_frames.insert(page_no, (frame_idx, binding));
+                frames_backfilled += 1;
 
-            if header.is_commit() && header.db_size > 0 {
-                last_db_size = Some(header.db_size);
-            }
-        }
-
-        // Readable/checksummed WAL bytes may still be only in the OS page cache.
-        // Persist the recovery source before the first database overwrite, not
-        // merely before reset. Use WalFile's sync path so failed writeback also
-        // retains its rewrite-before-retry fence (fsyncgate).
-        wal.durable_sync(cx, SyncKind::FullDurable)?;
-
-        // Pass 2: Bind each sorted write to the bytes validated in pass 1.
-        // A complete checkpoint installs the final commit's database extent.
-        // Writing a discarded page first can exhaust the target's capacity even
-        // when the final database fits. A reader-limited pass keeps its full
-        // validated window until a complete checkpoint can truncate the file.
-        let final_db_size = last_db_size.filter(|_| plan.completes_checkpoint());
-        let mut sorted_pages = latest_frames
-            .into_iter()
-            .filter(|(page, _)| final_db_size.is_none_or(|size| page.get() <= size))
-            .map(|(page, (frame_index, source_checksum))| {
-                source_checksum
-                    .map(|source_checksum| CheckpointPageExpectation {
-                        page,
-                        frame_index,
-                        source_checksum,
-                    })
-                    .ok_or_else(|| {
-                        FrankenError::internal(format!(
-                            "checkpoint validation left page {} without a source digest",
-                            page.get()
-                        ))
-                    })
-            })
-            .collect::<Result<Vec<CheckpointPageExpectation>>>()?;
-        sorted_pages.sort_unstable_by_key(|expected| expected.page.get());
-
-        let mut frame_buf = vec![0u8; wal.frame_size()];
-        for (fault_page_idx, expected) in sorted_pages.into_iter().enumerate() {
-            let page_no = expected.page;
-            let frame_idx = expected.frame_index;
-            #[cfg(not(any(test, feature = "fault-injection")))]
-            let _ = fault_page_idx;
-            #[cfg(any(test, feature = "fault-injection"))]
-            {
-                if fault_page_idx > 0 {
-                    crate::fault_hooks::maybe_inject_crash_at(
-                        crate::fault_hooks::CrashBoundary::MidCheckpoint,
-                        &format!("page_idx={fault_page_idx} page_no={}", page_no.get()),
-                    )?;
+                if header.is_commit() && header.db_size > 0 {
+                    last_db_size = Some(header.db_size);
                 }
             }
 
-            let header = wal.read_frame_into(cx, frame_idx, &mut frame_buf).await?;
-            if header.page_number != page_no.get()
-                || header.salts != wal.header().salts
-                || !expected.source_checksum.verify(&frame_buf)
-            {
-                return Err(FrankenError::WalCorrupt {
-                    detail: "checkpoint source changed after validation; database write refused"
-                        .to_owned(),
-                });
+            // Readable/checksummed WAL bytes may still be only in the OS page cache.
+            // Persist the recovery source before the first database overwrite, not
+            // merely before reset. Use WalFile's sync path so failed writeback also
+            // retains its rewrite-before-retry fence (fsyncgate).
+            wal.durable_sync(cx, SyncKind::FullDurable)?;
+
+            // Pass 2: Bind each sorted write to the bytes validated in pass 1.
+            // A complete checkpoint installs the final commit's database extent.
+            // Writing a discarded page first can exhaust the target's capacity even
+            // when the final database fits. A reader-limited pass keeps its full
+            // validated window until a complete checkpoint can truncate the file.
+            let final_db_size = last_db_size.filter(|_| plan.completes_checkpoint());
+            let mut sorted_pages = latest_frames
+                .into_iter()
+                .filter(|(page, _)| final_db_size.is_none_or(|size| page.get() <= size))
+                .map(|(page, (frame_index, binding))| {
+                    binding
+                        .map(|binding| CheckpointBoundExpectation {
+                            page,
+                            frame_index,
+                            binding,
+                        })
+                        .ok_or_else(|| {
+                            FrankenError::internal(format!(
+                                "checkpoint validation left page {} without a source binding",
+                                page.get()
+                            ))
+                        })
+                })
+                .collect::<Result<Vec<CheckpointBoundExpectation>>>()?;
+            sorted_pages.sort_unstable_by_key(|expected| expected.page.get());
+
+            let frame_size = wal.frame_size();
+            let expected_salts = wal.header().salts;
+            if chunk_buf.len() < frame_size {
+                if chunk_buf.capacity() < frame_size {
+                    chunk_buf.reserve_exact(frame_size - chunk_buf.len());
+                }
+                chunk_buf.resize(frame_size, 0);
             }
-            let page_data = &frame_buf[WAL_FRAME_HEADER_SIZE..];
-            target.write_page(cx, page_no, page_data).await?;
-            expected_pages.push(expected);
+            let frame_buf = &mut chunk_buf[..frame_size];
+            for (fault_page_idx, expected) in sorted_pages.into_iter().enumerate() {
+                let page_no = expected.page;
+                let frame_idx = expected.frame_index;
+                #[cfg(not(any(test, feature = "fault-injection")))]
+                let _ = fault_page_idx;
+                #[cfg(any(test, feature = "fault-injection"))]
+                {
+                    if fault_page_idx > 0 {
+                        crate::fault_hooks::maybe_inject_crash_at(
+                            crate::fault_hooks::CrashBoundary::MidCheckpoint,
+                            &format!("page_idx={fault_page_idx} page_no={}", page_no.get()),
+                        )?;
+                    }
+                }
 
-            debug!(
-                frame_idx,
-                page_number = page_no.get(),
-                "checkpoint: page backfilled"
-            );
-        }
+                // Read the frame directly into the reused scratch buffer without
+                // `read_frame_into`'s redundant rolling checksum re-computation;
+                // `expected.binding.matches` verifies both the validated 64-bit
+                // WAL checksum and the full-frame 128-bit digest before writing.
+                let bytes_read = wal
+                    .file()
+                    .read_fully(cx, frame_buf, wal.frame_offset(frame_idx))
+                    .await?;
+                if bytes_read < frame_size {
+                    return Err(FrankenError::WalCorrupt {
+                        detail: format!(
+                            "short checkpoint read at frame {frame_idx}: got {bytes_read}, need {frame_size}"
+                        ),
+                    });
+                }
+                let header = WalFrameHeader::from_bytes(&frame_buf[..WAL_FRAME_HEADER_SIZE])?;
+                if header.page_number != page_no.get()
+                    || header.salts != expected_salts
+                    || !expected.binding.matches(&header, frame_buf)
+                {
+                    return Err(FrankenError::WalCorrupt {
+                        detail:
+                            "checkpoint source changed after validation; database write refused"
+                                .to_owned(),
+                    });
+                }
+                let page_data = &frame_buf[WAL_FRAME_HEADER_SIZE..];
+                target.write_page(cx, page_no, page_data).await?;
+                expected_pages.push(expected);
 
-        // Sync database after all frame writes.
-        target.sync_db(cx).await?;
+                debug!(
+                    frame_idx,
+                    page_number = page_no.get(),
+                    "checkpoint: page backfilled"
+                );
+            }
 
-        // If the checkpoint completed fully, truncate the database to the last
-        // committed size.
-        if let Some(db_size) = final_db_size {
-            target.truncate_db(cx, db_size).await?;
+            // Sync database after all frame writes.
             target.sync_db(cx).await?;
+
+            // If the checkpoint completed fully, truncate the database to the last
+            // committed size.
+            if let Some(db_size) = final_db_size {
+                target.truncate_db(cx, db_size).await?;
+                target.sync_db(cx).await?;
+            }
         }
+
+        // Native backfill publication authorizes database-only readers, including
+        // in PASSIVE/FULL mode. The read-back that guards it runs inside the
+        // post-action, on each path immediately before its publication, so it
+        // follows that path's last database write and sync (bd-w4pr1.13.20).
+        let backfilled_prefix = normalized
+            .backfilled_frames
+            .saturating_add(frames_backfilled);
+
+        // Post-action: reset or truncate WAL. Passes `target` so the
+        // truncate path can issue an explicit fsync(db, FULL) before the
+        // WAL is truncated, and the expected-page prefix so every path can
+        // verify on-disk DB state matches the post-checkpoint state before
+        // it publishes or truncates (both bd-yfdb6).
+        let wal_was_reset = apply_checkpoint_post_action(
+            cx,
+            wal,
+            plan.post_action,
+            target,
+            &expected_pages,
+            backfilled_prefix,
+            &mut chunk_buf,
+        )
+        .await?;
+
+        Ok((frames_backfilled, last_db_size, wal_was_reset))
     }
-
-    // Native backfill publication authorizes database-only readers, including
-    // in PASSIVE/FULL mode. The read-back that guards it runs inside the
-    // post-action, on each path immediately before its publication, so it
-    // follows that path's last database write and sync (bd-w4pr1.13.20).
-    let backfilled_prefix = normalized
-        .backfilled_frames
-        .saturating_add(frames_backfilled);
-
-    // Post-action: reset or truncate WAL. Passes `target` so the
-    // truncate path can issue an explicit fsync(db, FULL) before the
-    // WAL is truncated, and the expected-page prefix so every path can
-    // verify on-disk DB state matches the post-checkpoint state before
-    // it publishes or truncates (both bd-yfdb6).
-    let wal_was_reset = apply_checkpoint_post_action(
-        cx,
-        wal,
-        plan.post_action,
-        target,
-        &expected_pages,
-        backfilled_prefix,
-    )
-    .await?;
+    .await;
+    wal.restore_frame_scratch(chunk_buf);
+    let (frames_backfilled, last_db_size, wal_was_reset) = exec_result?;
 
     let checkpoint_duration_us = crate::metrics::duration_us_saturating(checkpoint_start.elapsed());
 
@@ -473,8 +523,9 @@ async fn apply_checkpoint_post_action<F: VfsFile>(
     wal: &mut WalFile<F>,
     post_action: CheckpointPostAction,
     target: &mut impl CheckpointTarget,
-    expected_pages: &[CheckpointPageExpectation],
+    expected_pages: &[CheckpointBoundExpectation],
     backfilled_prefix: u32,
+    chunk_buf: &mut Vec<u8>,
 ) -> Result<bool> {
     match post_action {
         CheckpointPostAction::ResetWal | CheckpointPostAction::TruncateWal => {
@@ -492,7 +543,7 @@ async fn apply_checkpoint_post_action<F: VfsFile>(
                 );
                 // No reset fence runs on this path, so it verifies here,
                 // after the backfill's last sync, before publishing.
-                require_checkpoint_pages_match(cx, wal, target, expected_pages).await?;
+                require_checkpoint_pages_match(cx, wal, target, expected_pages, chunk_buf).await?;
                 target
                     .publish_backfill(cx, wal.header(), backfilled_prefix)
                     .await?;
@@ -505,6 +556,7 @@ async fn apply_checkpoint_post_action<F: VfsFile>(
                 target,
                 expected_pages,
                 backfilled_prefix,
+                chunk_buf,
             )
             .await;
             if target.wal_reset_pending() {
@@ -523,7 +575,7 @@ async fn apply_checkpoint_post_action<F: VfsFile>(
             }
         }
         CheckpointPostAction::None => {
-            require_checkpoint_pages_match(cx, wal, target, expected_pages).await?;
+            require_checkpoint_pages_match(cx, wal, target, expected_pages, chunk_buf).await?;
             target
                 .publish_backfill(cx, wal.header(), backfilled_prefix)
                 .await?;
@@ -540,8 +592,9 @@ async fn replace_wal_generation<F: VfsFile>(
     wal: &mut WalFile<F>,
     post_action: CheckpointPostAction,
     target: &mut impl CheckpointTarget,
-    expected_pages: &[CheckpointPageExpectation],
+    expected_pages: &[CheckpointBoundExpectation],
     backfilled_prefix: u32,
+    chunk_buf: &mut Vec<u8>,
 ) -> Result<()> {
     match post_action {
         CheckpointPostAction::ResetWal | CheckpointPostAction::TruncateWal => {
@@ -578,7 +631,7 @@ async fn replace_wal_generation<F: VfsFile>(
             // read-back (bd-w4pr1.13.20): it follows the last database
             // write and sync, and both the publication and the reset below
             // depend on it.
-            require_checkpoint_pages_match(cx, wal, target, expected_pages).await?;
+            require_checkpoint_pages_match(cx, wal, target, expected_pages, chunk_buf).await?;
             // No database writes/syncs follow this publication. Publishing
             // before the final sync could advertise a copy that later fails
             // verification while cleanup releases the database-only reader gate.
@@ -611,12 +664,13 @@ async fn require_checkpoint_pages_match<F: VfsFile>(
     cx: &Cx,
     wal: &WalFile<F>,
     target: &mut impl CheckpointTarget,
-    expected: &[CheckpointPageExpectation],
+    expected: &[CheckpointBoundExpectation],
+    chunk_buf: &mut Vec<u8>,
 ) -> Result<()> {
     if expected.is_empty() {
         return Ok(());
     }
-    match verify_checkpoint_pages_via_target(cx, wal, target, expected).await? {
+    match verify_checkpoint_pages_via_target_chunked(cx, wal, target, expected, chunk_buf).await? {
         CheckpointChecksumVerdict::Match => Ok(()),
         CheckpointChecksumVerdict::Mismatch { first_bad_page } => {
             tracing::error!(
@@ -635,12 +689,231 @@ async fn require_checkpoint_pages_match<F: VfsFile>(
     }
 }
 
-/// WAL bytes one read-back read fetches at most, as frame validation reads.
+/// Database bytes one read-back read fetches at most.
 const CHECKPOINT_RUN_READ_BYTES: usize = 64 * 1024;
+
+/// How many entries at the head of `pages` form one consecutive database-page
+/// run, capped at `max`.
+fn checkpoint_db_read_back_run(pages: &[CheckpointBoundExpectation], max: usize) -> usize {
+    let Some(first) = pages.first() else {
+        return 0;
+    };
+    let mut run = 1;
+    while run < max.min(pages.len())
+        && pages[run]
+            .page
+            .get()
+            .checked_sub(first.page.get())
+            .and_then(|distance| usize::try_from(distance).ok())
+            == Some(run)
+    {
+        run += 1;
+    }
+    run
+}
+
+/// Read `count` consecutive WAL frames from frame `first` into `buf`, keeping
+/// every individual VFS read at or below `CHECKPOINT_INLINE_READ_BYTES`
+/// (64 KiB) so `IoUringFile` stays on its synchronous `read_hot_inline` path
+/// instead of submitting async io_uring ring ops (`bd-w4pr1.13.20`, `bd-ebcr6`).
+async fn read_checkpoint_frame_run<F: VfsFile>(
+    wal: &WalFile<F>,
+    cx: &Cx,
+    first: usize,
+    count: usize,
+    buf: &mut [u8],
+) -> Result<()> {
+    let end = first.saturating_add(count);
+    if end > wal.frame_count() {
+        return Err(FrankenError::WalCorrupt {
+            detail: format!(
+                "checkpoint frames {first}..{end} out of range (count: {})",
+                wal.frame_count()
+            ),
+        });
+    }
+    let frame_size = wal.frame_size();
+    let max_inline_frames = (validation::CHECKPOINT_INLINE_READ_BYTES / frame_size).max(1);
+    let mut done = 0;
+    while done < count {
+        let step = max_inline_frames.min(count - done);
+        let byte_off = done * frame_size;
+        let wanted = step * frame_size;
+        let read = wal
+            .file()
+            .read_fully(
+                cx,
+                &mut buf[byte_off..byte_off + wanted],
+                wal.frame_offset(first + done),
+            )
+            .await?;
+        if read != wanted {
+            return Err(FrankenError::WalCorrupt {
+                detail: format!(
+                    "short checkpoint read at frame {}: got {read}, need {wanted}",
+                    first + done
+                ),
+            });
+        }
+        done += step;
+    }
+    Ok(())
+}
+
+/// Maximum WAL bytes held in the reused `frame_scratch` chunk during read-back
+/// verification (stays inside L2 cache and bounded below `WAL_APPEND_BUFFER_BYTES`).
+const CHECKPOINT_READBACK_WAL_CHUNK_BYTES: usize = 256 * 1024;
+
+/// Walk each expected page through the target's optional read-back hook and
+/// compare all bytes against the unchanged WAL source plus the target's exact
+/// page-1 normalization receipt (`bd-w4pr1.13.20`, `bd-ebcr6`).
+///
+/// Database pages are read in consecutive runs of at most
+/// [`CHECKPOINT_RUN_READ_BYTES`]. WAL source frames stream through the handle's
+/// reused `chunk_buf` in L2-resident chunks (filled via `<= 64 KiB` inline
+/// VFS reads), verifying each frame's page number, salts, 64-bit WAL checksum,
+/// and 128-bit frame digest before byte-for-byte comparison with the database page.
+#[allow(clippy::too_many_lines)]
+async fn verify_checkpoint_pages_via_target_chunked<F: VfsFile>(
+    cx: &Cx,
+    wal: &WalFile<F>,
+    target: &mut impl CheckpointTarget,
+    expected: &[CheckpointBoundExpectation],
+    chunk_buf: &mut Vec<u8>,
+) -> Result<CheckpointChecksumVerdict> {
+    let page_size = wal.page_size();
+    let frame_size = wal.frame_size();
+    let expected_salts = wal.header().salts;
+    let max_db_run = (CHECKPOINT_RUN_READ_BYTES / page_size).max(1);
+    let max_wal_chunk_frames =
+        (CHECKPOINT_READBACK_WAL_CHUNK_BYTES.min(WAL_APPEND_BUFFER_BYTES) / frame_size).max(1);
+    let max_expected_end = expected
+        .iter()
+        .map(|exp| exp.frame_index.saturating_add(1))
+        .max()
+        .unwrap_or(0)
+        .min(wal.frame_count());
+    let buffered_db = max_db_run.min(expected.len());
+    let mut pages = vec![0u8; page_size * buffered_db];
+    let mut single_frame: Vec<u8> = Vec::new();
+    let mut loaded_wal_chunk: Option<(usize, usize)> = None;
+    let page1_patch = target.checkpoint_page1_header_patch();
+    let mut start = 0;
+    while start < expected.len() {
+        let run = checkpoint_db_read_back_run(&expected[start..], max_db_run);
+        let first = &expected[start];
+        let maybe_read = target
+            .read_pages_if_supported(cx, first.page, page_size, &mut pages[..run * page_size])
+            .await?;
+        let Some(read) = maybe_read else {
+            // Target does not support read-back; abort further checks.
+            return Ok(CheckpointChecksumVerdict::Match);
+        };
+        for (k, exp) in expected[start..start + run].iter().enumerate() {
+            if read < (k + 1) * page_size {
+                return Ok(CheckpointChecksumVerdict::Mismatch {
+                    first_bad_page: exp.page,
+                });
+            }
+            let frame: &[u8] = if let Some((chunk_start, chunk_len)) = loaded_wal_chunk
+                && exp.frame_index >= chunk_start
+                && exp.frame_index < chunk_start + chunk_len
+            {
+                let off = (exp.frame_index - chunk_start) * frame_size;
+                &chunk_buf[off..off + frame_size]
+            } else {
+                let next_stays_in_loaded = loaded_wal_chunk.is_some_and(|(cs, cl)| {
+                    expected
+                        .get(start + k + 1)
+                        .is_some_and(|next| next.frame_index >= cs && next.frame_index < cs + cl)
+                });
+                if next_stays_in_loaded {
+                    if single_frame.len() < frame_size {
+                        single_frame.resize(frame_size, 0);
+                    }
+                    read_checkpoint_frame_run(
+                        wal,
+                        cx,
+                        exp.frame_index,
+                        1,
+                        &mut single_frame[..frame_size],
+                    )
+                    .await?;
+                    &single_frame[..frame_size]
+                } else {
+                    let count =
+                        max_wal_chunk_frames.min(max_expected_end.saturating_sub(exp.frame_index));
+                    if count == 0 {
+                        return Err(FrankenError::WalCorrupt {
+                            detail: format!(
+                                "checkpoint frame {} out of range (count: {})",
+                                exp.frame_index,
+                                wal.frame_count()
+                            ),
+                        });
+                    }
+                    let wanted = count * frame_size;
+                    if chunk_buf.len() < wanted {
+                        if chunk_buf.capacity() < wanted {
+                            chunk_buf.reserve_exact(wanted - chunk_buf.len());
+                        }
+                        chunk_buf.resize(wanted, 0);
+                    }
+                    read_checkpoint_frame_run(
+                        wal,
+                        cx,
+                        exp.frame_index,
+                        count,
+                        &mut chunk_buf[..wanted],
+                    )
+                    .await?;
+                    loaded_wal_chunk = Some((exp.frame_index, count));
+                    &chunk_buf[..frame_size]
+                }
+            };
+            let header = WalFrameHeader::from_bytes(&frame[..WAL_FRAME_HEADER_SIZE])?;
+            if header.page_number != exp.page.get()
+                || header.salts != expected_salts
+                || !exp.binding.matches(&header, frame)
+            {
+                return Err(FrankenError::WalCorrupt {
+                    detail: "checkpoint verification source changed after its database write"
+                        .to_owned(),
+                });
+            }
+            let wal_page = &frame[WAL_FRAME_HEADER_SIZE..];
+            let db_page = &pages[k * page_size..(k + 1) * page_size];
+            let matched = if exp.page == PageNumber::ONE
+                && let Some(patch) = page1_patch
+            {
+                if wal_page.len() < 96 {
+                    return Err(FrankenError::WalCorrupt {
+                        detail: "checkpoint page-1 patch exceeds the WAL page".to_owned(),
+                    });
+                }
+                db_page[..24] == wal_page[..24]
+                    && db_page[24..32] == patch[..8]
+                    && db_page[32..92] == wal_page[32..92]
+                    && db_page[92..96] == patch[8..]
+                    && db_page[96..] == wal_page[96..]
+            } else {
+                db_page == wal_page
+            };
+            if !matched {
+                return Ok(CheckpointChecksumVerdict::Mismatch {
+                    first_bad_page: exp.page,
+                });
+            }
+        }
+        start += run;
+    }
+    Ok(CheckpointChecksumVerdict::Match)
+}
 
 /// How many entries at the head of `pages` form one read-back run: their
 /// pages follow one another in the database and their source frames follow
 /// one another in the WAL. At most `max`.
+#[cfg(test)]
 fn checkpoint_read_back_run(pages: &[CheckpointPageExpectation], max: usize) -> usize {
     let Some(first) = pages.first() else {
         return 0;
@@ -660,48 +933,10 @@ fn checkpoint_read_back_run(pages: &[CheckpointPageExpectation], max: usize) -> 
     run
 }
 
-/// Read the `count` WAL frames from frame `first` with one read into `buf`.
-async fn read_checkpoint_frame_run<F: VfsFile>(
-    wal: &WalFile<F>,
-    cx: &Cx,
-    first: usize,
-    count: usize,
-    buf: &mut [u8],
-) -> Result<()> {
-    let end = first.saturating_add(count);
-    if end > wal.frame_count() {
-        return Err(FrankenError::WalCorrupt {
-            detail: format!(
-                "checkpoint frames {first}..{end} out of range (count: {})",
-                wal.frame_count()
-            ),
-        });
-    }
-    let wanted = count * wal.frame_size();
-    let read = wal
-        .file()
-        .read(cx, &mut buf[..wanted], wal.frame_offset(first))
-        .await?;
-    if read != wanted {
-        return Err(FrankenError::WalCorrupt {
-            detail: format!("short checkpoint read at frame {first}: got {read}, need {wanted}"),
-        });
-    }
-    Ok(())
-}
-
 /// Walk each expected page through the target's optional read-back hook
 /// and compare all bytes against the unchanged WAL source plus the target's
-/// exact page-1 normalization receipt. When the target opts out
-/// (`read_pages_if_supported` returns `None`), verification is silently
-/// skipped — which matches the audit-requested behaviour of "additive
-/// insurance, not a hard invariant" for targets without a read path.
-///
-/// Pages written from consecutive frames are read in runs of at most
-/// [`CHECKPOINT_RUN_READ_BYTES`] of WAL bytes: one database read and one WAL
-/// read a run (bd-w4pr1.13.20, lever N2). Every page is still checked on
-/// its own and in order: a short database read, then its source frame's page
-/// number, salts and validated digest, then the bytes.
+/// exact page-1 normalization receipt (legacy XXH3-128 test helper).
+#[cfg(test)]
 async fn verify_checkpoint_pages_via_target<F: VfsFile>(
     cx: &Cx,
     wal: &WalFile<F>,

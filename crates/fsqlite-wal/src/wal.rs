@@ -48,7 +48,7 @@ use crate::checksum::{
 
 /// Maximum serialized append scratch and borrowed buffer handed to the VFS.
 /// Keep whole frames together and reuse this storage across large transactions.
-const WAL_APPEND_BUFFER_BYTES: usize = 1024 * 1024;
+pub(crate) const WAL_APPEND_BUFFER_BYTES: usize = 1024 * 1024;
 
 /// Keep replay reads within the VFS inline-read limit. A 64 KiB page requires
 /// one indivisible frame (page plus header) larger than this budget.
@@ -1305,6 +1305,27 @@ impl<F: VfsFile> WalFile<F> {
     #[must_use]
     pub fn running_checksum(&self) -> SqliteWalChecksum {
         self.running_checksum
+    }
+
+    /// Borrow the reusable per-handle frame scratch buffer for chunked
+    /// checkpoint validation and read-back (`bd-w4pr1.13.20`, `bd-ebcr6`).
+    ///
+    /// Callers must pair this with [`Self::restore_frame_scratch`] so the
+    /// already-faulted buffer stays warm across subsequent appends and
+    /// checkpoints without adding page faults or peak RSS.
+    pub(crate) fn take_frame_scratch(&mut self) -> Vec<u8> {
+        let mut scratch = std::mem::take(&mut self.frame_scratch);
+        scratch.clear();
+        scratch
+    }
+
+    /// Return a previously taken scratch buffer to this handle, keeping its
+    /// capacity bounded by [`WAL_APPEND_BUFFER_BYTES`].
+    pub(crate) fn restore_frame_scratch(&mut self, mut scratch: Vec<u8>) {
+        scratch.clear();
+        if scratch.capacity() <= WAL_APPEND_BUFFER_BYTES {
+            self.frame_scratch = scratch;
+        }
     }
 
     #[cfg(test)]
