@@ -34,7 +34,7 @@ use fsqlite::Connection;
 use fsqlite::blocking::block_on;
 use fsqlite_ast::Statement;
 use fsqlite_error::{ErrorCode, FrankenError};
-use fsqlite_parser::{Parser, parse_first_statement_with_tail};
+use fsqlite_parser::Parser;
 use fsqlite_types::SmallText;
 use fsqlite_types::value::SqliteValue;
 
@@ -417,19 +417,23 @@ struct PreparedSqlInfo<'conn> {
     prepared: Option<fsqlite::PreparedStatement<'conn>>,
 }
 
-fn validate_and_classify_prepared_sql<'conn>(
+fn prepare_next_c_statement<'conn>(
     conn: &'conn Connection,
     sql: &str,
+    parser: &mut Parser,
+    start: usize,
 ) -> Result<Option<PreparedSqlInfo<'conn>>, FrankenError> {
     let Some((statement, tail_offset)) =
-        parse_first_statement_with_tail(sql).map_err(|err| FrankenError::ParseError {
-            offset: err.span.start as usize,
-            detail: err.message,
-        })?
+        parser
+            .parse_next_statement_with_tail()
+            .map_err(|err| FrankenError::ParseError {
+                offset: err.span.start as usize,
+                detail: err.message,
+            })?
     else {
         return Ok(None);
     };
-    let consumed_sql = &sql[..tail_offset];
+    let consumed_sql = &sql[start..tail_offset];
     let step_mode = prepared_step_mode(&statement);
     let (column_count, column_names, prepared) = if can_prepare_statement(&statement) {
         let prepared = block_on(conn.prepare(consumed_sql))?;
@@ -494,61 +498,39 @@ fn compute_prepared_param_info(sql: &str) -> PreparedParamInfo {
     }
 }
 
-fn first_statement_tail_offset(sql: &str) -> Result<Option<usize>, FrankenError> {
-    parse_first_statement_with_tail(sql)
-        .map_err(|err| FrankenError::ParseError {
-            offset: err.span.start as usize,
-            detail: err.message,
-        })
-        .map(|parsed| parsed.map(|(_, tail_offset)| tail_offset))
-}
-
-fn best_effort_exec_callback_column_names(conn: &Connection, sql: &str) -> Option<Vec<String>> {
-    let mut parser = Parser::from_sql(sql);
-    let (statements, errors) = parser.parse_all();
-    if let Some(error) = errors.into_iter().next() {
-        tracing::warn!(
-            target: "fsqlite.compat",
-            error = %error,
-            "failed to recover sqlite3_exec callback column names"
-        );
-        return None;
-    }
-
-    let statement = statements.last()?;
-    if let Statement::Explain { query_plan, .. } = statement {
-        return Some(
-            explain_column_names(*query_plan)
-                .iter()
-                .map(|name| (*name).to_owned())
-                .collect(),
-        );
-    }
-
-    match block_on(conn.prepare(&statement.to_string())) {
-        Ok(prepared) => Some(prepared.column_names()),
-        Err(error) => {
-            tracing::warn!(
-                target: "fsqlite.compat",
-                error = %error,
-                "failed to prepare sqlite3_exec callback column metadata"
-            );
-            None
+fn run_c_statement(
+    conn: &Connection,
+    sql: &str,
+    prepared: Option<&fsqlite::PreparedStatement<'_>>,
+    mode: PreparedStepMode,
+    bindings: &[SqliteValue],
+) -> Result<Vec<fsqlite::Row>, FrankenError> {
+    let Some(prepared) = prepared else {
+        // EXPLAIN uses connection dispatch.
+        return if bindings.is_empty() {
+            block_on(conn.query(sql))
+        } else {
+            block_on(conn.query_with_params(sql, bindings))
+        };
+    };
+    match (mode, bindings.is_empty()) {
+        (PreparedStepMode::Query, true) => block_on(prepared.query()),
+        (PreparedStepMode::Query, false) => block_on(prepared.query_with_params(bindings)),
+        (PreparedStepMode::Execute, true) => block_on(prepared.execute()).map(|_| Vec::new()),
+        (PreparedStepMode::Execute, false) => {
+            block_on(prepared.execute_with_params(bindings)).map(|_| Vec::new())
         }
     }
 }
 
 unsafe fn emit_exec_callback_rows(
     handle: &Sqlite3,
-    sql: &str,
+    column_names: &[CString],
     rows: &[fsqlite::Row],
     callback: ExecCallback,
     parg: *mut c_void,
     errmsg: *mut *mut c_char,
 ) -> c_int {
-    let callback_column_names = (!rows.is_empty())
-        .then(|| best_effort_exec_callback_column_names(&handle.conn, sql))
-        .flatten();
     for row in rows {
         let vals = row.values();
         let ncols = vals.len() as c_int;
@@ -556,17 +538,9 @@ unsafe fn emit_exec_callback_rows(
         let mut c_values: Vec<*mut c_char> = Vec::with_capacity(vals.len());
         let mut c_names: Vec<*mut c_char> = Vec::with_capacity(vals.len());
         let mut owned_vals: Vec<Option<Vec<u8>>> = Vec::with_capacity(vals.len());
-        let mut owned_names: Vec<CString> = Vec::with_capacity(vals.len());
 
         for (i, v) in vals.iter().enumerate() {
-            let col_name = callback_column_names
-                .as_ref()
-                .and_then(|names| names.get(i))
-                .cloned()
-                .unwrap_or_else(|| format!("column{i}"));
-            let cname = c_string_truncate_on_nul(&col_name);
-            c_names.push(cname.as_ptr().cast_mut());
-            owned_names.push(cname);
+            c_names.push(column_names[i].as_ptr().cast_mut());
 
             if matches!(v, SqliteValue::Null) {
                 c_values.push(std::ptr::null_mut());
@@ -579,7 +553,6 @@ unsafe fn emit_exec_callback_rows(
         }
 
         debug_assert_eq!(owned_vals.len(), c_values.len());
-        debug_assert_eq!(owned_names.len(), c_names.len());
         let rc = callback(parg, ncols, c_values.as_mut_ptr(), c_names.as_mut_ptr());
         if rc != SQLITE_OK {
             let err = FrankenError::Abort;
@@ -635,35 +608,15 @@ unsafe fn execute_exec_batch(
     parg: *mut c_void,
     errmsg: *mut *mut c_char,
 ) -> c_int {
-    let mut remaining = sql;
+    let mut parser = Parser::from_sql(sql);
+    let mut start = 0;
 
     loop {
-        let trimmed = remaining.trim_start();
-        if trimmed.is_empty() {
-            handle.clear_error();
-            return SQLITE_OK;
-        }
-        let statement_offset = sql.len().saturating_sub(trimmed.len());
-
-        let tail_offset = match first_statement_tail_offset(trimmed) {
-            Ok(Some(tail_offset)) => tail_offset,
+        let mut info = match prepare_next_c_statement(&handle.conn, sql, &mut parser, start) {
+            Ok(Some(info)) => info,
             Ok(None) => {
                 handle.clear_error();
                 return SQLITE_OK;
-            }
-            Err(FrankenError::ParseError { offset, detail }) => {
-                let error = FrankenError::ParseError {
-                    offset: statement_offset.saturating_add(offset),
-                    detail,
-                };
-                tracing::warn!(
-                    target: "fsqlite.compat",
-                    error = %error,
-                    "sqlite3_exec failed while parsing statement batch"
-                );
-                handle.set_error(&error);
-                write_error_message(errmsg, &error.to_string());
-                return error_to_code(&error);
             }
             Err(error) => {
                 tracing::warn!(
@@ -677,15 +630,24 @@ unsafe fn execute_exec_batch(
             }
         };
 
-        let statement_sql = &trimmed[..tail_offset];
-        let rows = match block_on(handle.conn.query(statement_sql)) {
+        // sqlite3_exec has no binding interface. Every parameter starts at NULL,
+        // including holes before a numbered parameter.
+        let count = fsqlite_parser::bind_parameter_slots(&info.consumed_sql).count;
+        let bindings = vec![SqliteValue::Null; count];
+        let rows = match run_c_statement(
+            &handle.conn,
+            &info.consumed_sql,
+            info.prepared.as_ref(),
+            info.step_mode,
+            &bindings,
+        ) {
             Ok(rows) => rows,
             Err(FrankenError::QueryReturnedNoRows) => Vec::new(),
             Err(error) => {
                 tracing::warn!(
                     target: "fsqlite.compat",
                     error = %error,
-                    statement_sql = %statement_sql,
+                    statement_sql = %info.consumed_sql,
                     "sqlite3_exec failed while executing statement batch"
                 );
                 handle.set_error(&error);
@@ -694,14 +656,30 @@ unsafe fn execute_exec_batch(
             }
         };
 
-        if let Some(cb) = callback {
-            let rc = emit_exec_callback_rows(handle, statement_sql, &rows, cb, parg, errmsg);
+        if let Some(cb) = callback
+            && let Some(first) = rows.first()
+        {
+            if let Some(prepared) = &info.prepared
+                && prepared.reprepare_count() != 0
+            {
+                info.column_names = prepared
+                    .column_names()
+                    .iter()
+                    .map(|name| c_string_truncate_on_nul(name))
+                    .collect();
+            }
+            // Some dynamically shaped results have only partial metadata.
+            for i in info.column_names.len()..first.values().len() {
+                info.column_names
+                    .push(c_string_truncate_on_nul(&format!("column{i}")));
+            }
+            let rc = emit_exec_callback_rows(handle, &info.column_names, &rows, cb, parg, errmsg);
             if rc != SQLITE_OK {
                 return rc;
             }
         }
 
-        remaining = &trimmed[tail_offset..];
+        start = info.tail_offset;
     }
 }
 
@@ -1044,7 +1022,7 @@ pub unsafe extern "C" fn sqlite3_prepare_v2(
     let source_len = source.len();
 
     let compile_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        validate_and_classify_prepared_sql(&handle.conn, source)
+        prepare_next_c_statement(&handle.conn, source, &mut Parser::from_sql(source), 0)
     }));
 
     match compile_result {
@@ -1135,49 +1113,20 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut Sqlite3Stmt) -> c_int {
         // schema or pragma invalidation, bd-w9s20). Statements that
         // Connection::prepare does not yet compile fall back to Connection
         // dispatch. Unbound slots default to NULL (SQLite semantics).
-        let has_params = !s.bindings.is_empty();
         let execute_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let result = if let Some(ref prepared) = s.prepared {
-                match s.step_mode {
-                    PreparedStepMode::Query => {
-                        if has_params {
-                            block_on(prepared.query_with_params(&s.bindings)).map(Some)
-                        } else {
-                            block_on(prepared.query()).map(Some)
-                        }
-                    }
-                    PreparedStepMode::Execute => {
-                        if has_params {
-                            block_on(prepared.execute_with_params(&s.bindings)).map(|_| None)
-                        } else {
-                            block_on(prepared.execute()).map(|_| None)
-                        }
-                    }
-                }
-            } else {
-                match s.step_mode {
-                    PreparedStepMode::Query => {
-                        if has_params {
-                            block_on(db.conn.query_with_params(&s.sql, &s.bindings)).map(Some)
-                        } else {
-                            block_on(db.conn.query(&s.sql)).map(Some)
-                        }
-                    }
-                    PreparedStepMode::Execute => {
-                        if has_params {
-                            block_on(db.conn.execute_with_params(&s.sql, &s.bindings)).map(|_| None)
-                        } else {
-                            block_on(db.conn.execute(&s.sql)).map(|_| None)
-                        }
-                    }
-                }
-            };
+            let result = run_c_statement(
+                &db.conn,
+                &s.sql,
+                s.prepared.as_ref(),
+                s.step_mode,
+                &s.bindings,
+            );
             s.refresh_column_metadata();
             result
         }));
 
         match execute_result {
-            Ok(Ok(Some(rows))) => {
+            Ok(Ok(rows)) => {
                 db.clear_error();
                 if s.prepared.is_none()
                     && let Some(first) = rows.first()
@@ -1185,14 +1134,6 @@ pub unsafe extern "C" fn sqlite3_step(stmt: *mut Sqlite3Stmt) -> c_int {
                     s.column_count = usize_to_c_int_saturating(first.values().len());
                 }
                 s.rows = Some(rows);
-                s.cursor = 0;
-                s.active_row = false;
-                s.last_step_code = SQLITE_OK;
-                s.text_cache.clear();
-            }
-            Ok(Ok(None)) => {
-                db.clear_error();
-                s.rows = Some(Vec::new());
                 s.cursor = 0;
                 s.active_row = false;
                 s.last_step_code = SQLITE_OK;
@@ -3638,6 +3579,37 @@ mod tests {
                 ]
             );
 
+            // Exec has no bind calls: fresh positional, numbered, and named
+            // slots are SQL NULL in every statement of the batch.
+            callback_rows.clear();
+            let sql = c"CREATE TABLE t(v); INSERT INTO t VALUES (?3) RETURNING v AS stored; SELECT :a AS named, ? AS positional FROM t;";
+            assert_eq!(
+                sqlite3_exec(
+                    db,
+                    sql.as_ptr(),
+                    Some(capture_rows_cb),
+                    std::ptr::from_mut(&mut callback_rows).cast(),
+                    ptr::null_mut(),
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(
+                callback_rows,
+                vec![
+                    CallbackRow {
+                        names: vec!["stored".to_owned()],
+                        values: vec![None],
+                    },
+                    CallbackRow {
+                        names: vec!["named".to_owned(), "positional".to_owned()],
+                        values: vec![None, None],
+                    },
+                ]
+            );
+            assert_eq!(
+                schema_query_int(db, "SELECT count(*) FROM t WHERE v IS NULL"),
+                1
+            );
             sqlite3_close(db);
         }
     }
@@ -3705,7 +3677,7 @@ mod tests {
             assert_eq!(
                 emit_exec_callback_rows(
                     &handle,
-                    "SELECT v FROM t",
+                    &[CString::new("v").unwrap()],
                     &rows,
                     capture_bytes_cb,
                     std::ptr::from_mut(&mut captured).cast(),
@@ -3838,7 +3810,7 @@ mod tests {
             assert_eq!(
                 emit_exec_callback_rows(
                     &handle,
-                    "SELECT X'CAFE'",
+                    &[CString::new("X'CAFE'").unwrap()],
                     &rows,
                     capture_blob_cb,
                     std::ptr::from_mut(&mut captured).cast(),
