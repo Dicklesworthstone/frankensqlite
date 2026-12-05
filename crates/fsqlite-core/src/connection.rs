@@ -2162,6 +2162,7 @@ struct JoinMaterializationProfile {
     generic_route_hits: usize,
     generic_source_rows: usize,
     generic_source_payload_bytes: usize,
+    projected_rows_moved: usize,
 }
 
 #[cfg(test)]
@@ -128019,6 +128020,61 @@ impl Connection {
             .as_ref()
             .map_or(combined.len(), |(_, _, budget)| combined.len().min(*budget));
         let mut result: Vec<Row> = Vec::with_capacity(initial_result_cap);
+        // bd-w4pr1.12 / bd-d1n25 (lever DS): when the projection is the joined
+        // row itself (identity slot order, optionally overwriting unnamed raw
+        // projection slots with NULL) and nothing is appended for ORDER BY,
+        // move each matching-width source row directly into `Row { values: row }`
+        // instead of allocating a fresh `Vec`, cloning every value, and freeing
+        // the source row. Checking the first row's width avoids consuming
+        // `combined` on narrower prefixes or rows with trailing hidden rowid
+        // slots; checking every row keeps ragged inputs safe.
+        if lazy_distinct_state.is_none()
+            && let Some(move_plan) = plan_join_projection_move(
+                columns,
+                &direct_slots,
+                &star_column_indices,
+                &coalesced_star_indices,
+                &table_star_column_indices,
+                &extra_order_exprs,
+            )
+            && combined
+                .first()
+                .is_some_and(|first| first.len() == move_plan.width)
+        {
+            let width = move_plan.width;
+            let mut mismatch: Option<Vec<SqliteValue>> = None;
+            let mut iter = combined.into_iter();
+            if move_plan.null_slots.is_empty() {
+                for row in &mut iter {
+                    if row.len() != width {
+                        mismatch = Some(row);
+                        break;
+                    }
+                    result.push(Row { values: row });
+                }
+            } else {
+                let null_slots = move_plan.null_slots.as_slice();
+                for mut row in &mut iter {
+                    if row.len() != width {
+                        mismatch = Some(row);
+                        break;
+                    }
+                    for &slot in null_slots {
+                        row[slot] = SqliteValue::Null;
+                    }
+                    result.push(Row { values: row });
+                }
+            }
+            #[cfg(test)]
+            {
+                self.join_materialization_profile
+                    .borrow_mut()
+                    .projected_rows_moved += result.len();
+            }
+            combined = mismatch.map_or_else(Vec::new, |first_mismatch| {
+                std::iter::once(first_mismatch).chain(iter).collect()
+            });
+        }
         // bd-w4pr1.12: every projected row has the previous row's width, so
         // reserve exactly that. Growing from empty reserved four values for a
         // one-column row: 192 bytes a row, held for the whole result.
@@ -201894,6 +201950,75 @@ fn join_raw_projection(
             }
         })
         .collect()
+}
+
+/// Plan for moving a joined/derived row directly into `Row { values: row }`
+/// when a projection reads slots `0..width` in order (bd-w4pr1.12, bd-d1n25,
+/// lever DS).
+struct JoinProjectionMovePlan {
+    width: usize,
+    null_slots: SmallVec<[usize; 8]>,
+}
+
+/// Returns `Some` when every projected output position `i` reads source slot
+/// `i` verbatim (via `direct_slots`, non-coalesced `Star`, or `TableStar`) or
+/// is a literal `NULL` (such as `join_raw_projection`'s unnamed-column
+/// placeholder) and nothing is appended for `ORDER BY`.
+fn plan_join_projection_move(
+    columns: &[ResultColumn],
+    direct_slots: &[Option<usize>],
+    star_column_indices: &[usize],
+    coalesced_star_indices: &HashSet<usize>,
+    table_star_column_indices: &[Option<Vec<usize>>],
+    extra_order_exprs: &[Expr],
+) -> Option<JoinProjectionMovePlan> {
+    if !extra_order_exprs.is_empty() {
+        return None;
+    }
+    let mut out_idx = 0usize;
+    let mut null_slots = SmallVec::<[usize; 8]>::new();
+    for ((col, direct_slot), table_star_indices) in columns
+        .iter()
+        .zip(direct_slots)
+        .zip(table_star_column_indices)
+    {
+        match col {
+            ResultColumn::Star => {
+                if !coalesced_star_indices.is_empty() {
+                    return None;
+                }
+                for &slot in star_column_indices {
+                    if slot != out_idx {
+                        return None;
+                    }
+                    out_idx += 1;
+                }
+            }
+            ResultColumn::TableStar(_) => {
+                let indices = table_star_indices.as_deref()?;
+                for &slot in indices {
+                    if slot != out_idx {
+                        return None;
+                    }
+                    out_idx += 1;
+                }
+            }
+            ResultColumn::Expr { expr, .. } => {
+                if *direct_slot == Some(out_idx) {
+                    out_idx += 1;
+                } else if matches!(expr, Expr::Literal(Literal::Null, _)) {
+                    null_slots.push(out_idx);
+                    out_idx += 1;
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(JoinProjectionMovePlan {
+        width: out_idx,
+        null_slots,
+    })
 }
 
 /// The entries of a single-table window scan's column map that `sql` (from
@@ -359537,6 +359662,153 @@ mod ledger_sweep_tests {
                     && after.rows == ROWS + extra_rows,
                 "bd-126l1 / bd-9inpb: stale-generation pen entries must NEVER double-free live pages after external checkpoint: held={held:?} after={after:?}"
             );
+        });
+    }
+
+    #[test]
+    fn join_projection_move_tests() {
+        fn encode_fsql(rows: &[Row]) -> Vec<Vec<String>> {
+            rows.iter()
+                .map(|r| {
+                    r.values()
+                        .iter()
+                        .map(|v| match v {
+                            SqliteValue::Null => "NULL".to_owned(),
+                            SqliteValue::Integer(i) => format!("I:{i}"),
+                            SqliteValue::Float(f) => format!("R:{:#018x}:{f}", f.to_bits()),
+                            SqliteValue::Text(s) => format!("T:{s}"),
+                            SqliteValue::Blob(b) => format!("B:{b:02x?}"),
+                        })
+                        .collect()
+                })
+                .collect()
+        }
+
+        fn encode_stock(conn: &rusqlite::Connection, sql: &str) -> Vec<Vec<String>> {
+            let mut stmt = conn.prepare(sql).expect("stock prepare");
+            let ncols = stmt.column_count();
+            stmt.query_map([], |row| {
+                let mut out = Vec::with_capacity(ncols);
+                for i in 0..ncols {
+                    let s = match row.get_ref(i)? {
+                        rusqlite::types::ValueRef::Null => "NULL".to_owned(),
+                        rusqlite::types::ValueRef::Integer(n) => format!("I:{n}"),
+                        rusqlite::types::ValueRef::Real(f) => {
+                            format!("R:{:#018x}:{f}", f.to_bits())
+                        }
+                        rusqlite::types::ValueRef::Text(b) => {
+                            format!("T:{}", String::from_utf8_lossy(b))
+                        }
+                        rusqlite::types::ValueRef::Blob(b) => format!("B:{b:02x?}"),
+                    };
+                    out.push(s);
+                }
+                Ok(out)
+            })
+            .expect("stock query")
+            .map(|r| r.expect("stock row"))
+            .collect()
+        }
+
+        asupersync::test_utils::run_test(|| async {
+            let conn = Connection::open(":memory:").await.expect("open fsqlite");
+            let stock = rusqlite::Connection::open_in_memory().expect("open stock");
+            let setup = [
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c REAL);",
+                "INSERT INTO t VALUES (1, 10, 'alpha', 1.5), (2, 10, 'beta', 2.5), \
+                 (3, 20, 'gamma', 3.5), (4, 20, 'delta', 4.5), (5, 30, 'eps', NULL), \
+                 (6, 30, NULL, 6.5), (7, 10, 'zeta', 7.5), (8, 20, 'eta', 8.5);",
+                "CREATE TABLE l (k INTEGER, lv TEXT);",
+                "CREATE TABLE r (k INTEGER, rv TEXT);",
+                "INSERT INTO l VALUES (1, 'L1'), (2, 'L2'), (3, 'L3');",
+                "INSERT INTO r VALUES (2, 'R2'), (3, 'R3'), (4, 'R4');",
+            ];
+            for sql in setup {
+                conn.execute(sql).await.expect("fsql setup");
+                stock.execute(sql, []).expect("stock setup");
+            }
+
+            // Statements that MUST move their joined/derived rows verbatim.
+            let must_move: &[(&str, usize)] = &[
+                (
+                    "SELECT count(*), sum(n) FROM (SELECT id g, count(*) n FROM t GROUP BY id)",
+                    8,
+                ),
+                (
+                    "SELECT sum(s) FROM (SELECT sum(c) OVER (PARTITION BY a) s FROM t)",
+                    8,
+                ),
+                (
+                    "SELECT sum(rn) FROM (SELECT row_number() OVER (PARTITION BY a ORDER BY c) rn FROM t)",
+                    8,
+                ),
+                (
+                    "SELECT g, n FROM (SELECT id g, count(*) n FROM t GROUP BY id) ORDER BY g",
+                    8,
+                ),
+                (
+                    "SELECT * FROM (SELECT id g, a, b FROM t GROUP BY id) ORDER BY g",
+                    8,
+                ),
+                (
+                    "SELECT NULL, b FROM (SELECT id g, b FROM t GROUP BY id) ORDER BY b",
+                    8,
+                ),
+                (
+                    "SELECT s1.*, s2.* FROM (SELECT id, a, b FROM t WHERE id <= 3 GROUP BY id) s1 \
+                     JOIN (SELECT id AS k, a, c FROM t WHERE id <= 3 GROUP BY id) s2 ON s1.a = s2.a \
+                     ORDER BY s1.id, s2.k",
+                    5,
+                ),
+                (
+                    "SELECT g, sum(v) OVER (PARTITION BY grp ORDER BY g ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) \
+                     FROM (SELECT id g, a grp, c v FROM t GROUP BY id) ORDER BY g",
+                    8,
+                ),
+            ];
+            for &(sql, expected_moved) in must_move {
+                conn.join_materialization_profile
+                    .replace(JoinMaterializationProfile::default());
+                let rows = conn.query(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+                let moved = conn.join_materialization_profile.borrow().projected_rows_moved;
+                assert_eq!(
+                    encode_fsql(&rows),
+                    encode_stock(&stock, sql),
+                    "stock parity mismatch on must_move `{sql}`"
+                );
+                assert_eq!(
+                    moved, expected_moved,
+                    "expected {expected_moved} moved rows on `{sql}`, got {moved}"
+                );
+            }
+
+            // Statements where the joined row is reused, reordered, narrowed,
+            // USING-coalesced, or extended for ORDER BY: MUST NOT move and MUST
+            // match live stock SQLite 3.54.1.
+            let must_not_move = [
+                "SELECT g, g FROM (SELECT id g, count(*) n FROM t GROUP BY id) ORDER BY g",
+                "SELECT n, g FROM (SELECT id g, count(*) n FROM t GROUP BY id) ORDER BY g",
+                "SELECT g FROM (SELECT id g, count(*) n FROM t GROUP BY id) ORDER BY g",
+                "SELECT g, n FROM (SELECT id g, count(*) n FROM t GROUP BY id) ORDER BY g + n DESC, g",
+                "SELECT s.g, (SELECT count(*) FROM t WHERE t.a = s.a) \
+                 FROM (SELECT id g, a FROM t GROUP BY id) s ORDER BY s.g",
+                "SELECT * FROM l LEFT JOIN r USING (k) ORDER BY k",
+            ];
+            for sql in must_not_move {
+                conn.join_materialization_profile
+                    .replace(JoinMaterializationProfile::default());
+                let rows = conn.query(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+                let moved = conn.join_materialization_profile.borrow().projected_rows_moved;
+                assert_eq!(
+                    encode_fsql(&rows),
+                    encode_stock(&stock, sql),
+                    "stock parity mismatch on must_not_move `{sql}`"
+                );
+                assert_eq!(
+                    moved, 0,
+                    "unexpected moved rows ({moved}) on `{sql}`"
+                );
+            }
         });
     }
 }

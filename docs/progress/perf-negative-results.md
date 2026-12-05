@@ -94,6 +94,84 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-05 - WIN (LANDED; gb_id -337.05M Ir [-11.132%, 2.283x -> 2.029x stock 3.54.1], window_row_number -243.99M [-7.131%, 0.452x -> 0.420x], window_sum_over -242.93M [-7.064%, 0.561x -> 0.521x], gb_id_mod100k -33.67M [-1.061%, 1.290x -> 1.276x], update_10pct_300k -0.000%, max non-target delta +0.020%, 14/14 stdout sha256 parity OK): move join/derived-table rows verbatim when projection reads slots 0..width in order (bd-w4pr1.12, bd-d1n25, lever DS)
+
+- Target: `execute_join_select_with_offset_progress`'s projection loop over derived tables and
+  joins (`gb_id` `321.00M` self + `63.00M` malloc/free; `window_sum_over` `227.00M` self + `63.00M`
+  malloc/free; `window_row_number` `228.00M` self + `63.00M` malloc/free; `gb_id_mod100k` `32.10M`
+  self + `6.30M` malloc/free). Previously every row allocated a fresh `Vec<SqliteValue>`, cloned
+  every value, evaluated `Expr::Literal(Null)` through `eval_join_expr_with_using_registry`, and
+  freed the source `Vec`.
+- Touched:
+  - `crates/fsqlite-core/src/connection.rs`:
+    - Added `JoinProjectionMovePlan` and `plan_join_projection_move` detecting projections where
+      `extra_order_exprs` is empty and every output slot `i` either maps directly to source slot
+      `i` (via `direct_slots`, non-coalesced `Star`, or `TableStar`) or is `Expr::Literal(Null)`
+      (e.g. `join_raw_projection`'s placeholder for unnamed columns).
+    - In `execute_join_select_with_offset_progress`, when `lazy_distinct_state.is_none()` and the
+      first row matches `move_plan.width`, run a tight synchronous loop before the `.await`
+      projection loop that moves each matching-width `row` directly into `Row { values: row }`
+      (writing `null_slots` in place when non-empty) and falls back cleanly on any ragged row
+      width. Added `#[cfg(test)] projected_rows_moved` counter and unit keeper
+      `join_projection_move_tests` verifying both move counts and stock parity.
+  - `crates/fsqlite-core/tests/bd_d1n25_join_projection_move_oracle.rs`: stock-compared SQL
+    oracle keeper against live `rusqlite` SQLite `3.54.1` on both `:memory:` and file-backed WAL
+    databases across move-eligible shapes and reuse/non-move shapes (duplicate columns,
+    correlated scalar/EXISTS subqueries, window frames over derived tables, permutations, narrower
+    prefixes, `USING` coalescing, extra `ORDER BY`, `DISTINCT`, `LIMIT`/`OFFSET`).
+- Step 1 `update_10pct_300k` attribution (historical 2026-11-22 `+6.2%/+12.5%` CPU LOSE does NOT
+  reproduce): 7 rotated reps of `perf stat` (`S`, `P`, distinct physical copy `A0`, `V2`, equal-length
+  symlink arm & DB paths, stdout sha256 `2b5cfc55ad1820b4` equal) gave `instructions:u`
+  `1,283.553M -> 1,283.550M (-0.000%)`, `instructions:k` `130.554M -> 128.834M (-1.32%)`,
+  `cycles:k` `+1.93%` (inside `A0 +2.77%`), `task-clock` `169.28 -> 172.36 ms (+1.82%` vs
+  `A0 +1.19%`, under `3.5%`), `page-faults` `10,907 -> 10,865 (-0.39%)`; `strace -c` identical I/O
+  counts (`4,266 pread64`, `4,890 preadv2`, `2,211 pwrite64`, `8 fdatasync`, `3 fsync`, `12,937` vs
+  `12,941` total); `callgrind` confirms `ejs_calls = 0` on both `P` and `V2`.
+- Pre-registered kill lines (posted on `bd-d1n25` before building `V2`): `window_sum_over` and
+  `window_row_number` `>= 150M Ir` reduction, `gb_id >= 250M Ir`, every non-target row within
+  `+0.1% Ir`, 100% stdout parity vs live stock `3.54.1`, keepers green, planted mutant red.
+- Measurement (`release-perf`, `strip=false`, BOTH arms built on worker `hz4` in the same pooled
+  target dir; live stock SQLite `3.54.1` `e82be4ba9f1c98b4`; equal-length symlink arm & DB paths;
+  5-rep rotated `perf stat -e instructions:u` with distinct-inode `A0` null control max `|A0-P|`
+  `0.032%`; `14/14` stdout sha256 parity OK; time cells VOID):
+  - Arms: `P` (`a0e6d5f46`, `hz4` `j-30097323753227946`, ELF `ad93ba79e768363a`), `V2` (`hz4`
+    `j-30097323753227950`, ELF `14e4ec88e49392b2`).
+  - `gb_id`: stock `1,326.170M`, `P 3,027.687M (2.283x)` -> `V2 2,690.637M (-337.05M, -11.132%,
+    2.029x)`. Callgrind: `-337.007M` (`ejs_self 321.00M -> 47.00M`, 1M `malloc` + 1M `free` gone).
+  - `gb_id_mod100k`: stock `2,460.659M`, `P 3,173.155M (1.290x)` -> `V2 3,139.483M (-33.67M,
+    -1.061%, 1.276x)`. Callgrind: `-33.685M` (`ejs_self 32.10M -> 4.70M`).
+  - `window_sum_over`: stock `6,130.627M`, `P 3,438.904M (0.561x)` -> `V2 3,195.971M (-242.93M,
+    -7.064%, 0.521x)`. Callgrind: `-242.825M` (`ejs_self 227.00M -> 47.00M`, 1M `malloc`+`free` gone).
+  - `window_row_number`: stock `7,562.478M`, `P 3,421.389M (0.452x)` -> `V2 3,177.397M (-243.99M,
+    -7.131%, 0.420x)`. Callgrind: `-244.219M` (`ejs_self 228.00M -> 47.00M`, 1M `malloc`+`free` gone).
+  - `group_by_1000_groups`: `-0.40M (-0.040%)`. `memory_script_200k`: `-0.10M (-0.004%)`.
+  - All other 8 rows (`scan_filter_agg`, `rowid_lookups_200k`, `join_1M_to_pk_1000`,
+    `order_by_text_limit10`, `count_star`, `update_10pct_300k`, `delete_14pct_300k`,
+    `bulk_insert_1M_one_txn`): `-0.032%..+0.020%`.
+- Gate & Planted Mutant:
+  - Planted Mutant RED (`hz4` `j-30097323753228018`): moving a direct slot via
+    `std::mem::replace(v, SqliteValue::Null)` even when reused caused the second use of `g` in
+    `SELECT g, g FROM (SELECT id g, count(*) n FROM t GROUP BY id)` to read `NULL` and failed
+    `test_bd_d1n25_join_projection_move_matches_stock_sqlite`; mutant reverted.
+  - `join_projection_move_tests`: `1/1` passed (`hz3` `j-30097323753227973`).
+  - `fsqlite-core --lib`: `4,263/4,265` passed (`hz4` `j-30097323753227983`; only the 2 known
+    pre-existing/parallel-race failures on `main`).
+  - 8 `fsqlite-core` join/window/correlated-subquery/derived-table integration oracle targets
+    (including `bd_d1n25_join_projection_move_oracle`): `42/42` passed (`vmi1152480`
+    `j-30097323753227994`).
+  - `clippy -D warnings` on `fsqlite-vdbe --all-targets` (`hz4` `j-30097323753228005`) and
+    `fsqlite-core --lib --test bd_d1n25_join_projection_move_oracle` (`hz4` `j-30097323753228006`):
+    0 warnings.
+  - `fsqlite-vdbe --lib`: `1,310/1,313` (`hz4` `j-30097323753228007`; 3 pre-existing `codegen::tests`).
+  - `golden_bytecode_snapshots`: `10/10` (`ovh-a` `j-30097323753228011`).
+  - 10 `fsqlite-e2e` join, window, differential, and concurrent-writer oracle suites: `78/78`
+    passed (`hz4` `j-30097323753228014`).
+  - `rustfmt --edition 2024 --check` clean; `ubs` 0 Critical.
+- Retry condition: none for DS; remaining `~72M Ir` in `execute_join_select_with_offset_progress`
+  on 1M-row derived tables is `47M` self + `25M` `Map<IntoIter<Row>>` moving `Vec<Row>` to
+  `Vec<Vec<SqliteValue>>` and back to `Vec<Row>` (`#[repr(transparent)]` or keeping `Vec<Row>`
+  directly for single-subquery sources could save another `~50-70M Ir`).
+
 ## 2026-12-05 - WIN (LANDED; trig_src_20000 -120.88M Ir [-10.34%, 4.35x -> 3.90x stock 3.54.1, CPU 5.51x], trig_cte_20000 -103.22M Ir [-10.54%, 4.39x -> 3.93x, CPU 5.88x], trig_cte_nocase_20000 -103.25M Ir [-10.54%, 4.39x -> 3.93x], trig_values_20000 -93.48M [-6.75%, 1.05x], all 11/11 workloads faster -1.11%..-10.54%, max |A/A| 0.034%, 11/11 eq=True): STOREP2 1-op comparisons, direct-mapped INSERT + no-op Affinity elision, UPDATE unmodified-index / NO_RESTORE + compound WHERE operand hoisting, and short-statement sync-lane ops (bd-fpr5g lever 7)
 
 - Target: VDBE bytecode bloat and sync-lane exits across small DML/trigger statements (`INSERT INTO t`,
