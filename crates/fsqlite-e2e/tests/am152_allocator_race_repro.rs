@@ -1152,8 +1152,13 @@ fn am152_allocator_race_barrier_wal() {
 /// than hanging if a peer never reports.
 const EOF_RACE_RESULT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Wide enough that one row cannot share the seed page and must allocate.
-const EOF_RACE_PAYLOAD_BYTES: usize = 3_000;
+/// Too wide for one row to fit in its table's root leaf, so each insert must
+/// allocate an overflow page. With the default 4096-byte page a table leaf
+/// holds at most 4061 payload bytes locally; a 3000-byte row fit in the root
+/// page and allocated nothing, which left the race unexercised. 6000 bytes
+/// spill exactly one overflow page per writer. The overflow assertion in the
+/// test checks this premise instead of assuming it.
+const EOF_RACE_PAYLOAD_BYTES: usize = 6_000;
 
 #[derive(Debug)]
 struct EofRaceOutcome {
@@ -1238,7 +1243,6 @@ async fn eof_race_worker(
 }
 
 #[test]
-#[ignore = "bd-9inpb discriminator: red until the shared-page allocation race is fixed; run with --ignored"]
 fn two_eof_allocators_never_publish_the_same_page() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("am152_eof_race.db");
@@ -1394,6 +1398,22 @@ fn two_eof_allocators_never_publish_the_same_page() {
             })
             .collect()
     };
+    // Premise: every committed writer allocated at least one fresh page (an
+    // overflow page) instead of fitting its row into the seed root page.
+    // Without this the race below has nothing to collide on.
+    for outcome in &committed {
+        let table = if outcome.writer == 0 { "a" } else { "b" };
+        let allocated_overflow = classification
+            .ownership
+            .iter()
+            .any(|owner| owner.name == table && !owner.overflow_pages.is_empty());
+        assert!(
+            allocated_overflow,
+            "writer {} committed without allocating an overflow page in table {table}; \
+             the EOF race was not exercised (pages_grown={pages_grown}): {outcomes:?}",
+            outcome.writer
+        );
+    }
     let owned_a = owned("a");
     let owned_b = owned("b");
     let shared: Vec<u32> = owned_a.intersection(&owned_b).copied().collect();

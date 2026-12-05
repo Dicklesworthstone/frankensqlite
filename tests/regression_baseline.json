@@ -605,18 +605,6 @@
       }
     },
     {
-      "source_path": "crates/fsqlite-e2e/tests/am152_allocator_race_repro.rs",
-      "test_name": "two_eof_allocators_never_publish_the_same_page",
-      "reason": "bd-9inpb discriminator: red until the shared-page allocation race is fixed; run with --ignored",
-      "cfg_condition": null,
-      "kind": "known_bug",
-      "policy": "block_release",
-      "evidence": {
-        "requirement": "Remove the ignore only after the unchanged exact discriminator passes three consecutive runs at the release commit; content-hash the transcripts with commit and toolchain provenance (bd-9inpb).",
-        "receipt": null
-      }
-    },
-    {
       "source_path": "crates/fsqlite-e2e/tests/bd_1lsfu_1_generate_baseline.rs",
       "test_name": "generate_operation_baseline",
       "reason": "baseline artifact generation is long-running and writes files",
