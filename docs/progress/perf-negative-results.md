@@ -94,6 +94,81 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-05 - WIN (LANDED; bulk_insert_1M_one_txn -500.52M Ir [-7.358%, 1.884x -> 1.745x stock 3.54.1], gb_id_mod100k -160.33M [-4.810%, 1.355x -> 1.290x], memory_script_200k -164.64M [-5.882%, 1.655x -> 1.558x], join_1M_to_pk_1000 -93.06M [-3.052%, 2.144x -> 2.078x], group_by_1000_groups -35.07M [-3.356%, 0.381x -> 0.368x], order_by_text_limit10 -33.03M [-2.842%, 1.799x -> 1.748x], update_10pct_300k -24.96M [-1.907%, 5.526x -> 5.420x], rowid_lookups_200k -16.24M [-0.936%, 3.766x -> 3.731x], delete_14pct_300k -15.43M [-4.451%, 3.261x -> 3.116x], scan_filter_agg +0.002%, count_star +0.037%, 11/11 stdout sha256 parity OK): Concat and Affinity as synchronous-lane arms plus sync-lane loop register/latch cleanup (bd-w4pr1.13, bd-h58i7, lever LA v2)
+
+- Target: `INSERT ... SELECT` row body in `bulk_insert_1M_one_txn` (3.008 sync-lane exits/row on
+  `Concat`, `Affinity`, `Insert`; `execute_program_body` self `1,060.71M Ir`) and the per-opcode
+  latch/spill cost in `run_hot_opcodes_sync` that caused 2026-11-19 `LA v1` to regress scan rows.
+- Touched:
+  - `crates/fsqlite-vdbe/src/engine.rs`:
+    - Extracted out-of-line `#[inline(never)] execute_concat`, `execute_affinity`, and
+      `execute_fused_literal_result_row`, shared between `run_hot_opcodes_sync` and the main
+      interpreter match (`Opcode::FusedLiteralResultRow` added to the main match so single-step
+      mode handles all 61 sync-lane opcodes).
+    - Added `Opcode::Concat` and `Opcode::Affinity` arms to `run_hot_opcodes_sync`, dropping
+      `bulk_insert_1M_one_txn` sync-lane calls from `3,007,565` (`3.008/row`) to `1,007,565`
+      (`1.008/row`) and `execute_program_body` self from `1,060.71M` to `630.66M Ir`.
+    - Hoisted `!hot_lane_single_step` (`!(collect_vdbe_metrics || self.trace_opcodes)`) outside
+      `run_hot_opcodes_sync`, eliminating the `single_step` and `collect_vdbe_metrics` parameters,
+      dead metrics branches, and the `Result<bool>` return/PHI (`ran` check).
+    - Inlined the opcode match directly inside `run_hot_opcodes_sync`'s loop (handled arms fall
+      through to the latch; declined arms `break` directly to the exit block), narrowed the
+      cancellation mask to `(count as u32) & (VDBE_EXECUTION_CHECKPOINT_INTERVAL as u32 - 1) == 0`,
+      and stopped taking `&mut at` for out-of-line helpers (`execute_idx_rowid_hot`,
+      `execute_plain_delete_hot`, `execute_vcolumn_hot`, `execute_vnext_hot`,
+      `execute_sorter_compare`), letting LLVM hold `at` (`%rbx`), `ops.ptr` (`%r11`), `self`
+      (`%r10`), and `count` (`%r14`) in registers across the dispatch header.
+    - Added unit keeper `test_bd_h58i7_concat_affinity_and_fused_literal_in_lane_vs_out_of_lane`.
+  - `crates/fsqlite-core/tests/bd_h58i7_concat_affinity_sync_lane_oracle.rs`: stock-compared SQL
+    oracle keeper against live `rusqlite` SQLite `3.54.1` across all 29x29 `Concat` pairs, all
+    29x5 column affinities (including `-0.0`, `42.0`, `-9223372036854775808.0`,
+    `-9223372036854774784.0`, large integer strings, and raw BLOBs), 232-row bulk `INSERT ... SELECT`,
+    and `FusedLiteralResultRow`, in both in-lane (`hot_lane_single_step=false`) and out-of-lane
+    (`set_vdbe_metrics_thread_override(Some(true))`) modes.
+- Pre-registered kill lines (posted on `bd-h58i7` before building `V2`): `bulk_insert_1M_one_txn`
+  exact Ir reduction `>= 250M`, every scan and scorecard row within `+0.1%` exact Ir, 100% stdout
+  parity vs live stock SQLite `3.54.1`, all keepers green and planted mutant red. Time cells VOID.
+- Measurement (`release-perf`, `strip=false`, all three fsqlite arms built on the same worker `hz3`
+  and pooled target dir; live stock SQLite `3.54.1` `e82be4ba9f1c98b4`; equal-length symlink arm
+  paths and DB filenames; 5-rep rotated `perf stat -e instructions:u` with `A0` null control, max
+  `|A0-P|` `0.032%`; `11/11` stdout sha256 parity OK):
+  - Arms: `P` (`e02c32dcf`, `hz3` `j-30097323753227862`, ELF `c72e9c7b9b5db2a0`), `V1` (only
+    `Concat`+`Affinity` arms, `hz3` `j-30097323753227866`, ELF `48d21e93ca23d7ae`), `V2` (full
+    lever, `hz3` `j-30097323753227869`, ELF `14700c8d262de30f`).
+  - `bulk_insert_1M_one_txn`: stock `3,610.953M`, `P 6,802.508M (1.884x)` -> `V1 6,477.137M
+    (-325.37M, -4.783%, 1.794x)` -> `V2 6,301.987M (-500.52M, -7.358%, 1.745x)`. Callgrind:
+    `6,918.782M -> 6,595.029M -> 6,419.631M` (`-499.15M`).
+  - `gb_id_mod100k`: stock `2,460.659M`, `P 3,333.483M (1.355x)` -> `V1 +0.030%` ->
+    `V2 3,173.156M (-160.33M, -4.810%, 1.290x)`. Callgrind: `-160.42M`.
+  - `group_by_1000_groups`: stock `2,745.626M`, `P 1,045.098M (0.381x)` -> `V1 +0.093%` ->
+    `V2 1,010.025M (-35.07M, -3.356%, 0.368x)`. Callgrind: `-35.20M`.
+  - `delete_14pct_300k`: stock `106.334M`, `P 346.739M (3.261x)` -> `V1 +0.051%` ->
+    `V2 331.307M (-15.43M, -4.451%, 3.116x)`. Callgrind: `-15.43M`.
+  - `scan_filter_agg`: stock `433.924M`, `P 459.445M (1.059x)` -> `V2 459.453M (+0.002%)`.
+  - `memory_script_200k`: stock `1,691.045M`, `P 2,799.048M (1.655x)` -> `V2 2,634.411M (-164.64M, -5.882%, 1.558x)`.
+  - `join_1M_to_pk_1000`: stock `1,422.091M`, `P 3,048.864M (2.144x)` -> `V2 2,955.807M (-93.06M, -3.052%, 2.078x)`.
+  - `order_by_text_limit10`: stock `646.015M`, `P 1,162.199M (1.799x)` -> `V2 1,129.166M (-33.03M, -2.842%, 1.748x)`.
+  - `update_10pct_300k`: stock `236.806M`, `P 1,308.534M (5.526x)` -> `V2 1,283.577M (-24.96M, -1.907%, 5.420x)`.
+  - `rowid_lookups_200k`: stock `460.926M`, `P 1,736.044M (3.766x)` -> `V2 1,719.801M (-16.24M, -0.936%, 3.731x)`.
+  - `count_star`: stock `5.976M`, `P 8.356M (1.398x)` -> `V2 8.359M (+0.037%)`.
+- Gate & Planted Mutant:
+  - Planted Mutant RED (`hz3` `j-30097323753227910`, exit 101): skipping in-lane REAL-to-INTEGER
+    conversion in `execute_affinity` failed `test_bd_h58i7_concat_affinity_and_fused_literal_in_lane_vs_out_of_lane`
+    on `idx_neg_zero`.
+  - `cargo clippy --locked -p fsqlite-vdbe --all-targets -- -D warnings`: 0 warnings (`hz4` `j-30097323753227912`).
+  - `fsqlite-vdbe --lib`: `1,310/1,313` passed (`hz4` `j-30097323753227914`; 100% of `engine::tests`
+    passed; 3 failures are pre-existing unrelated `codegen::tests`).
+  - `golden_bytecode_snapshots`: `10/10` passed (`hz4` `j-30097323753227916`, zero `.snap` drift).
+  - `bd_h58i7_concat_affinity_sync_lane_oracle`: `1/1` passed (`hz4` `j-30097323753227905`).
+  - `fsqlite-core --lib`: `4,261/4,263` passed (`hz4` `j-30097323753227921`; only the 2 known
+    pre-existing/parallel-race failures on `main`).
+  - 10 `fsqlite-e2e` concurrent & bytecode-oracle targets: `60/60` passed (`hz4` `j-30097323753227925`).
+  - `rustfmt --edition 2024 --check` clean; `ubs` 0 Critical.
+- Retry condition: none for `Concat`/`Affinity` or the sync-lane latch; remaining sync-lane exit
+  candidates are `Opcode::HashAggStep` (1.009 exits/row on `group_by_1000_groups`, `64.8M Ir` in
+  `execute_program_body` self) and `Opcode::Insert` (1.008 exits/row on `bulk_insert_1M_one_txn`,
+  `630.7M Ir` in `execute_program_body` self).
+
 ## 2026-12-05 - WIN (LANDED; trig_src_20000 -269.05M Ir [-17.98%, 5.57x -> 4.57x stock 3.54.1, CPU 8.92x -> 6.44x], trig_cte_20000 -324.13M Ir [-24.07%, 6.04x -> 4.58x, CPU 8.66x -> 6.85x], trig_cte_nocase_20000 -333.18M Ir [-24.57%, 6.08x -> 4.58x], all 7 non-trigger controls -0.00%..-0.03%, 11/11 eq=True), with one REJECTED variant (v1 missed >=140M kill line on trig_src_20000 by 1.50M Ir): early CTE release before row replay, pre-materialized simple-join CompiledInsertReplay admission with zero-clone single-table emit, and inline CompiledInsertReplayDirectPlan (bd-fpr5g lever 6 v2; v1 REJECTED)
 
 - Target: per-row `MaterializedBindingsVisibilityGuard` hide/restore + `rebuild_schema_indices` +

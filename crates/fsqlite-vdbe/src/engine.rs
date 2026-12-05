@@ -12500,7 +12500,7 @@ impl VdbeEngine {
     /// for a cursor that is missing, on a NULL row or at EOF; otherwise the
     /// module's value between the same two requested-cancellation loads. A
     /// module error is kept for the main arm (`Ok(false)`, `pc` unchanged).
-    fn execute_vcolumn_hot(&mut self, op: &VdbeOp, pc: &mut usize) -> Result<bool> {
+    fn execute_vcolumn_hot(&mut self, op: &VdbeOp) -> Result<bool> {
         let column = match self
             .cold_state
             .as_deref()
@@ -12522,7 +12522,6 @@ impl VdbeEngine {
         match column {
             Ok(value) => {
                 self.set_reg(op.p3, value);
-                *pc += 1;
                 Ok(true)
             }
             Err(error) => {
@@ -12537,9 +12536,9 @@ impl VdbeEngine {
     /// through for a missing cursor, a NULL row or the last row; otherwise
     /// jump to P2. The module steps between the same two
     /// requested-cancellation loads, with the execution context the main arm
-    /// clones. A module error is kept for the main arm (`Ok(false)`, `pc`
+    /// clones. A module error is kept for the main arm (`Ok(None)`, `pc`
     /// unchanged, the cursor where the failed step left it).
-    fn execute_vnext_hot(&mut self, op: &VdbeOp, pc: &mut usize) -> Result<bool> {
+    fn execute_vnext_hot(&mut self, op: &VdbeOp) -> Result<Option<bool>> {
         let cx = &self.execution_cx;
         let step = match self
             .cold_state
@@ -12559,21 +12558,11 @@ impl VdbeEngine {
             _ => Ok(false),
         };
         match step {
-            Ok(true) => {
-                #[allow(clippy::cast_sign_loss)]
-                {
-                    *pc = op.p2 as usize;
-                }
-                Ok(true)
-            }
-            Ok(false) => {
-                *pc += 1;
-                Ok(true)
-            }
+            Ok(has_next) => Ok(Some(has_next)),
             Err(error) => {
                 self.ensure_cold_state_for(StatementColdState::VTAB_LANE_ERROR)
                     .vtab_lane_error = Some(error);
-                Ok(false)
+                Ok(None)
             }
         }
     }
@@ -16876,20 +16865,18 @@ impl VdbeEngine {
             if self.trace_opcodes {
                 self.trace_opcode(pc, op);
             }
-            if self.run_hot_opcodes_sync(
-                ops,
-                &mut pc,
-                &mut opcode_count,
-                hot_lane_single_step,
-                collect_vdbe_metrics,
-                &mut row_handler,
-                borrowed_bindings,
-            )? {
-                continue;
+            if !hot_lane_single_step {
+                self.run_hot_opcodes_sync(
+                    ops,
+                    &mut pc,
+                    &mut opcode_count,
+                    &mut row_handler,
+                    borrowed_bindings,
+                )?;
             }
-            // The hot lane stopped at an opcode it does not run. It has already
-            // counted that opcode and made its cancellation check, so the rest
-            // of this iteration treats it as the opcode fetched above.
+            // Either single-stepping (metrics/tracing) skipped the sync lane,
+            // or the sync lane stopped at an opcode it does not run after
+            // counting that opcode and making its cancellation check.
             let op = &ops[pc];
             if Self::hot_opcode_has_async_lane(op.opcode)
                 && lean_future(|| self.try_execute_hot_opcode_async(op, &mut pc)).await?
@@ -17108,13 +17095,7 @@ impl VdbeEngine {
 
                 // ── String Concatenation ────────────────────────────────
                 Opcode::Concat => {
-                    // Concatenate p1 and p2 into p3.
-                    // SQLite concat order: result = b || a  (p2 first, then p1).
-                    // BLOB operands contribute their raw bytes (no U+FFFD).
-                    let a = self.get_reg(op.p1);
-                    let b = self.get_reg(op.p2);
-                    let result = b.sql_concat(a);
-                    self.set_reg_fast(op.p3, result);
+                    self.execute_concat(op);
                     pc += 1;
                 }
 
@@ -20480,51 +20461,16 @@ impl VdbeEngine {
                 }
 
                 Opcode::Affinity => {
-                    // Apply type affinity to p2 registers starting at p1.
-                    // Uses p4 as affinity string.
-                    if let P4::Affinity(aff) = &op.p4 {
-                        let start = op.p1;
-                        // bd-i3csr.3: a value that already has the column's
-                        // affinity stays where it is (an INSERT row body runs
-                        // this twice per row, and take_reg + set_reg cost ~100
-                        // instructions a column). Of what that pair does
-                        // besides moving the value, only the subtype clear
-                        // applies then: a NaN REAL, which set_reg turns into
-                        // NULL, takes the full path, and so does every
-                        // register of an op whose range holds the MakeRecord
-                        // sideband register, which take_reg materializes and
-                        // set_reg resets. With metrics on, every register
-                        // takes the full path so coercions are counted.
-                        let in_place = !collect_vdbe_metrics
-                            && !Self::register_range_contains(
-                                start,
-                                aff.len(),
-                                self.make_record_lookaside.sideband_register(),
-                            );
-                        for (i, ch) in aff.chars().enumerate() {
-                            #[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
-                            let reg = start + i as i32;
-                            let affinity = char_to_affinity(ch);
-                            if in_place {
-                                let value = self.get_reg(reg);
-                                if value.affinity_is_noop(affinity)
-                                    && !matches!(value, SqliteValue::Float(f) if f.is_nan())
-                                {
-                                    self.clear_register_subtype(reg);
-                                    continue;
-                                }
-                            }
-                            let val = self.take_reg(reg);
-                            if collect_vdbe_metrics {
-                                let before = val.clone();
-                                let coerced = val.apply_affinity(affinity);
-                                record_type_coercion(&before, &coerced);
-                                self.set_reg(reg, coerced);
-                            } else {
-                                self.set_reg(reg, val.apply_affinity(affinity));
-                            }
-                        }
-                    }
+                    self.execute_affinity(op, collect_vdbe_metrics);
+                    pc += 1;
+                }
+
+                Opcode::FusedLiteralResultRow => {
+                    self.execute_fused_literal_result_row(
+                        op,
+                        collect_vdbe_metrics,
+                        &mut row_handler,
+                    )?;
                     pc += 1;
                 }
 
@@ -23396,692 +23342,714 @@ impl VdbeEngine {
     /// the statement loop would. On entry the caller has done them for the
     /// opcode at `*pc`.
     ///
-    /// Returns `Ok(false)` with `*pc` at an opcode that
-    /// [`Self::try_execute_hot_opcode_sync`] declined: that opcode is counted
-    /// and checked, and nothing of it has run. With `single_step` it returns
-    /// `Ok(true)` after one opcode, for callers that record something per
-    /// opcode themselves.
+    /// Returns `Ok(())` with `*pc` at the first opcode that this synchronous
+    /// lane declined (or does not handle): that opcode is counted and checked,
+    /// and nothing of it has run. Callers that single-step for metrics or
+    /// opcode tracing skip this lane and execute directly in the main loop, so
+    /// metrics collection and single-stepping are statically off inside this
+    /// hot loop (bd-w4pr1.13, bd-h58i7).
     ///
     /// It is kept out of line: the caller is the statement future's poll
     /// function, already the largest function in the engine, and a separate
     /// frame keeps the program counter and this match's operands in
     /// registers. Returning to the future after every opcode cost a table
     /// scan the call protocol and the future's state traffic once per opcode.
+    ///
+    /// We keep direct enum dispatch instead of switching to indexed
+    /// function-pointer dispatch because indirect branches inhibit inlining
+    /// and usually lose to the compiler's jump-table lowering for a dense
+    /// opcode enum. Opcodes that may wait for page I/O take their synchronous
+    /// step here when the data is already at hand and otherwise `break`
+    /// unchanged, so the caller can run them through
+    /// [`Self::try_execute_hot_opcode_async`] or the main interpreter match.
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::cast_sign_loss
+    )]
     fn run_hot_opcodes_sync(
         &mut self,
         ops: &[VdbeOp],
         pc: &mut usize,
         opcode_count: &mut u64,
-        single_step: bool,
-        collect_vdbe_metrics: bool,
         row_handler: &mut Option<&mut ResultRowCallback<'_>>,
         borrowed_bindings: Option<&[SqliteValue]>,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let mut at = *pc;
         let mut count = *opcode_count;
         loop {
-            let ran = self.try_execute_hot_opcode_sync(
-                ops,
-                &mut at,
-                collect_vdbe_metrics,
-                row_handler,
-                borrowed_bindings,
-            )?;
-            if !ran || single_step {
-                *pc = at;
-                *opcode_count = count;
-                return Ok(ran);
+            let op = &ops[at];
+            match op.opcode {
+                Opcode::Column => {
+                    // A row whose payload is on the cursor's leaf page is read
+                    // here, from the page when the value needs no heap and
+                    // through the copying lane otherwise, and so is the current
+                    // row of a sorter; anything else is left for
+                    // `execute_column_hot`.
+                    let col_idx = op.p2 as usize;
+                    if self.try_column_to_reg_in_place(op.p1, col_idx, op.p3)?
+                        || self.try_column_to_reg_direct_local(op.p1, col_idx, op.p3)?
+                        || self.try_sorter_column_to_reg(op.p1, col_idx, op.p3)?
+                    {
+                        at += 1;
+                    } else {
+                        break;
+                    }
+                }
+                Opcode::ResultRow => {
+                    self.execute_result_row_hot(op, false, row_handler)?;
+                    at += 1;
+                }
+                Opcode::Eq | Opcode::Ne | Opcode::Lt | Opcode::Le | Opcode::Gt | Opcode::Ge => {
+                    self.execute_comparison_jump_hot(op, &mut at)?;
+                }
+                Opcode::MakeRecord => {
+                    self.execute_make_record_hot(op, false);
+                    at += 1;
+                }
+                // Hot-path additions: Integer/Goto/Null are among the most frequent
+                // opcodes in INSERT/UPDATE/DELETE programs. Handling them here avoids
+                // falling through to the 190-arm match statement (~5-10ns saved per
+                // occurrence from better branch prediction and smaller code footprint).
+                Opcode::Integer => {
+                    self.set_reg_int(op.p2, i64::from(op.p1));
+                    at += 1;
+                }
+                Opcode::Int64 => {
+                    let val = match &op.p4 {
+                        P4::Int64(v) => *v,
+                        _ => 0,
+                    };
+                    self.set_reg_int(op.p2, val);
+                    at += 1;
+                }
+                Opcode::Variable => {
+                    let idx = usize::try_from(op.p1)
+                        .ok()
+                        .and_then(|one_based| one_based.checked_sub(1));
+                    let bound = idx.and_then(|idx| {
+                        borrowed_bindings
+                            .and_then(|bindings| bindings.get(idx))
+                            .or_else(|| self.bindings.get(idx))
+                    });
+                    // Integer parameters — the dominant prepared-statement bind
+                    // type — update a pre-sized register in place via set_reg_int,
+                    // skipping the clone + replace_register_value that the general
+                    // path pays (mirrors copy_single_reg's Copy/SCopy fast lane).
+                    if let Some(SqliteValue::Integer(v)) = bound {
+                        let v = *v;
+                        self.set_reg_int(op.p2, v);
+                    } else {
+                        let value = bound.cloned().unwrap_or(SqliteValue::Null);
+                        self.set_reg_fast(op.p2, value);
+                    }
+                    at += 1;
+                }
+                Opcode::Goto => {
+                    at = op.p2 as usize;
+                }
+                Opcode::Noop => {
+                    at += 1;
+                }
+                Opcode::Null => {
+                    // p2 = target register, p3 = end register (if range fill)
+                    let target = op.p2;
+                    if op.p3 > 0 {
+                        for reg in target..=op.p3 {
+                            self.set_reg_null(reg);
+                        }
+                    } else {
+                        self.set_reg_null(target);
+                    }
+                    at += 1;
+                }
+                Opcode::SoftNull => {
+                    self.set_reg_null(op.p1);
+                    at += 1;
+                }
+                // AddImm is the canonical counter/accumulator increment, emitted
+                // in row counters, aggregate folding, recursive-CTE step counters,
+                // and conformance-test hot loops. Nearly every execution finds an
+                // Integer already in the target register, so the work is a read +
+                // `wrapping_add` + integer write — promoting it out of the 190-arm
+                // main match shortens the per-op instruction window meaningfully.
+                Opcode::AddImm => {
+                    let val = self
+                        .get_reg(op.p1)
+                        .to_integer()
+                        .wrapping_add(i64::from(op.p2));
+                    self.set_reg_int(op.p1, val);
+                    at += 1;
+                }
+                Opcode::Add => {
+                    let a = self.get_reg(op.p2);
+                    let b = self.get_reg(op.p1);
+                    let result = a.sql_add(b);
+                    self.set_reg_arith_result(op.p3, result);
+                    at += 1;
+                }
+                Opcode::Subtract => {
+                    let a = self.get_reg(op.p2);
+                    let b = self.get_reg(op.p1);
+                    let result = a.sql_sub(b);
+                    self.set_reg_arith_result(op.p3, result);
+                    at += 1;
+                }
+                Opcode::Multiply => {
+                    let a = self.get_reg(op.p2);
+                    let b = self.get_reg(op.p1);
+                    let result = a.sql_mul(b);
+                    self.set_reg_arith_result(op.p3, result);
+                    at += 1;
+                }
+                Opcode::Divide => {
+                    let divisor = self.get_reg(op.p1);
+                    let dividend = self.get_reg(op.p2);
+                    let result = dividend.sql_div(divisor);
+                    self.set_reg_arith_result(op.p3, result);
+                    at += 1;
+                }
+                Opcode::Remainder => {
+                    let divisor = self.get_reg(op.p1);
+                    let dividend = self.get_reg(op.p2);
+                    // Two INTEGER operands take `sql_rem`'s integer path without
+                    // its numeric-type tests and conversions, and update the
+                    // result register in place (bd-w4pr1.13.20).
+                    if let (SqliteValue::Integer(dividend), SqliteValue::Integer(divisor)) =
+                        (dividend, divisor)
+                    {
+                        let (dividend, divisor) = (*dividend, *divisor);
+                        if divisor == 0 {
+                            self.set_reg_fast(op.p3, SqliteValue::Null);
+                        } else {
+                            // i64::MIN % -1 is 0, as in `sql_rem`.
+                            self.set_reg_int(
+                                op.p3,
+                                dividend.checked_rem(divisor).unwrap_or_default(),
+                            );
+                        }
+                    } else {
+                        let result = dividend.sql_rem(divisor);
+                        self.set_reg_arith_result(op.p3, result);
+                    }
+                    at += 1;
+                }
+                Opcode::BitAnd => {
+                    let a = self.get_reg(op.p1);
+                    let b = self.get_reg(op.p2);
+                    if a.is_null() || b.is_null() {
+                        self.set_reg_fast(op.p3, SqliteValue::Null);
+                    } else {
+                        self.set_reg_int(op.p3, a.to_integer() & b.to_integer());
+                    }
+                    at += 1;
+                }
+                Opcode::BitOr => {
+                    let a = self.get_reg(op.p1);
+                    let b = self.get_reg(op.p2);
+                    if a.is_null() || b.is_null() {
+                        self.set_reg_fast(op.p3, SqliteValue::Null);
+                    } else {
+                        self.set_reg_int(op.p3, a.to_integer() | b.to_integer());
+                    }
+                    at += 1;
+                }
+                Opcode::BitNot => {
+                    let a = self.get_reg(op.p1);
+                    if a.is_null() {
+                        self.set_reg_fast(op.p2, SqliteValue::Null);
+                    } else {
+                        self.set_reg_int(op.p2, !a.to_integer());
+                    }
+                    at += 1;
+                }
+                Opcode::ShiftLeft => {
+                    let a = self.get_reg(op.p1);
+                    let b = self.get_reg(op.p2);
+                    if a.is_null() || b.is_null() {
+                        self.set_reg_fast(op.p3, SqliteValue::Null);
+                    } else {
+                        let result = sql_shift_left(b.to_integer(), a.to_integer());
+                        self.set_reg_fast(op.p3, result);
+                    }
+                    at += 1;
+                }
+                Opcode::ShiftRight => {
+                    let a = self.get_reg(op.p1);
+                    let b = self.get_reg(op.p2);
+                    if a.is_null() || b.is_null() {
+                        self.set_reg_fast(op.p3, SqliteValue::Null);
+                    } else {
+                        let result = sql_shift_right(b.to_integer(), a.to_integer());
+                        self.set_reg_fast(op.p3, result);
+                    }
+                    at += 1;
+                }
+                // Copy is the most frequently emitted register-motion opcode in
+                // codegen (71 sites), driving SELECT projection, expression
+                // propagation, and materialization staging. p3 is almost always 0
+                // (single-register copy); the body is `clone + set_reg_fast`.
+                // Keeping the loop form preserves semantics for the rare range
+                // copies while leaving the single-reg case a straight line.
+                Opcode::Copy => {
+                    if op.p3 == 0 {
+                        self.copy_single_reg(op.p1, op.p2);
+                    } else {
+                        self.copy_reg_range(op.p1, op.p2, op.p3);
+                    }
+                    at += 1;
+                }
+                // SCopy is the shallow single-register copy. A MakeRecord sideband
+                // is still the source register's logical value, so use the same
+                // sideband-safe transfer body as single-register Copy.
+                Opcode::SCopy => {
+                    self.copy_single_reg(op.p1, op.p2);
+                    at += 1;
+                }
+                Opcode::IntCopy => {
+                    let val = self.get_reg(op.p1).to_integer();
+                    self.set_reg_int(op.p2, val);
+                    at += 1;
+                }
+                // Move is emitted for register handoff where the source range is
+                // drained. The common p3=1 case skips the range helper's loop and
+                // overlap checks; multi-register moves still delegate to
+                // `move_reg_range` so overlap handling stays identical to the
+                // main-match arm.
+                Opcode::Move => {
+                    if op.p3 == 1 {
+                        let (value, subtype) = self.take_reg_with_subtype(op.p1);
+                        self.set_reg_fast(op.p2, value);
+                        if let Some(subtype) = subtype {
+                            self.set_register_subtype(op.p2, subtype);
+                        }
+                    } else {
+                        let count = usize::try_from(op.p3).unwrap_or(0);
+                        self.move_reg_range(op.p1, op.p2, count);
+                    }
+                    at += 1;
+                }
+                // DecrJumpZero is the canonical LIMIT counter: fires once per
+                // emitted result row. Body reads a register as integer,
+                // decrements if positive, writes the new value back, and jumps
+                // to p2 when the counter reaches zero. Every live DML/OLTP
+                // query with a LIMIT clause hits this on every row, so even a
+                // few-ns per-op dispatch saving compounds. Mirrors the
+                // existing main-match arm verbatim.
+                Opcode::DecrJumpZero => {
+                    let mut val = self.get_reg(op.p1).to_integer();
+                    if val > 0 {
+                        val -= 1;
+                        self.set_reg_int(op.p1, val);
+                        if val == 0 {
+                            at = op.p2 as usize;
+                        } else {
+                            at += 1;
+                        }
+                    } else {
+                        at += 1;
+                    }
+                }
+                // IfPos is the canonical OFFSET counter: fires once per
+                // skipped row in any LIMIT/OFFSET-bounded query (25 codegen
+                // sites). Body reads a register as integer; if positive,
+                // subtracts p3 and jumps to p2; otherwise falls through.
+                // Mirror-structure to DecrJumpZero — same dispatch-shortening
+                // logic applies. Body mirrors the existing main-match arm
+                // verbatim.
+                Opcode::IfPos => {
+                    let val = self.get_reg(op.p1).to_integer();
+                    if val > 0 {
+                        let decremented = val - i64::from(op.p3);
+                        self.set_reg_int(op.p1, decremented);
+                        at = op.p2 as usize;
+                    } else {
+                        at += 1;
+                    }
+                }
+                // IfNotZero backs countdown loops such as recursive query
+                // step limits: read integer register p1, decrement when
+                // non-zero, and jump to p2 until it reaches zero. Same
+                // small-body branch-counter shape as IfPos/DecrJumpZero.
+                Opcode::IfNotZero => {
+                    let val = self.get_reg(op.p1).to_integer();
+                    if val != 0 {
+                        self.set_reg_int(op.p1, val.wrapping_sub(1));
+                        at = op.p2 as usize;
+                    } else {
+                        at += 1;
+                    }
+                }
+                // IsNull is the highest-frequency unpromoted opcode in
+                // codegen (87 emit sites — more than Goto/Column/Copy/Null
+                // individually). It backs every NOT NULL constraint check,
+                // every IS NULL / IS NOT NULL WHERE clause, and the
+                // null-guarding boilerplate around aggregate folding,
+                // CASE/COALESCE evaluation, and JOIN match probing. Body
+                // is a single `is_null` read + branch — the smallest
+                // possible body shape, where dispatch routing cost
+                // dominates work cost. Mirrors the existing main-match
+                // arm verbatim.
+                Opcode::IsNull => {
+                    if self.get_reg(op.p1).is_null() {
+                        at = op.p2 as usize;
+                    } else {
+                        at += 1;
+                    }
+                }
+                // IfNot is the canonical falsy-branch jump: emitted ~48
+                // production sites driving CASE/COALESCE WHEN-fallthrough,
+                // AND-short-circuit, LIMIT-zero detection, HAVING-skip,
+                // and the second arm of every truthiness probe.  Same
+                // family as the already-promoted IsNull/IfPos/DecrJumpZero
+                // — small body, high call frequency, dispatch routing
+                // cost dominates work cost.  Body mirrors the existing
+                // main-match arm verbatim, including the C-SQLite
+                // null-as-jump-iff-p3 semantics.
+                Opcode::IfNot => {
+                    let val = self.get_reg(op.p1);
+                    let should_jump = if val.is_null() {
+                        op.p3 != 0
+                    } else {
+                        !val.is_sql_truthy_in(self.text_encoding)
+                    };
+                    if should_jump {
+                        at = op.p2 as usize;
+                    } else {
+                        at += 1;
+                    }
+                }
+                Opcode::IsTrue => {
+                    let val = self.get_reg(op.p1);
+                    let p4_val = match &op.p4 {
+                        P4::Int(n) => *n,
+                        _ => 0,
+                    };
+                    if val.is_null() {
+                        self.set_reg_int(op.p2, i64::from(op.p3 ^ p4_val));
+                    } else {
+                        let v = i32::from(val.is_sql_truthy_in(self.text_encoding));
+                        self.set_reg_int(op.p2, i64::from((v ^ p4_val) & 1));
+                    }
+                    at += 1;
+                }
+                Opcode::ZeroOrNull => {
+                    if self.get_reg(op.p1).is_null() || self.get_reg(op.p3).is_null() {
+                        self.set_reg_fast(op.p2, SqliteValue::Null);
+                    } else {
+                        self.set_reg_int(op.p2, 0);
+                    }
+                    at += 1;
+                }
+                // Not is a compact expression-evaluation opcode: read p1, apply
+                // SQLite truthiness, and write a boolean/null result into p2. Keep
+                // the body byte-equivalent to the main-match arm while avoiding
+                // the large dispatch table for repeated boolean projections.
+                Opcode::Not => {
+                    let val = self.get_reg(op.p1);
+                    if val.is_null() {
+                        self.set_reg_fast(op.p2, SqliteValue::Null);
+                    } else {
+                        self.set_reg_int(
+                            op.p2,
+                            i64::from(!val.is_sql_truthy_in(self.text_encoding)),
+                        );
+                    }
+                    at += 1;
+                }
+                // IMPL-13: Fused `Integer(p1=lit, p2=reg) + ResultRow(p1=reg, p2=1)`.
+                Opcode::FusedLiteralResultRow => {
+                    self.execute_fused_literal_result_row(op, false, row_handler)?;
+                    at += 1;
+                }
+                Opcode::String8 => {
+                    match &op.p4 {
+                        P4::Str(s) => self.write_text_to_reg(op.p2, s),
+                        _ => self.set_reg_fast(op.p2, SqliteValue::Text(SmallText::new(""))),
+                    }
+                    at += 1;
+                }
+                Opcode::String => {
+                    match &op.p4 {
+                        P4::Str(s) => self.write_text_to_reg(op.p2, s),
+                        _ => self.set_reg_fast(op.p2, SqliteValue::Text(SmallText::new(""))),
+                    }
+                    at += 1;
+                }
+                Opcode::Real => {
+                    let val = match &op.p4 {
+                        P4::Real(v) => *v,
+                        _ => 0.0,
+                    };
+                    self.set_reg_real(op.p2, val);
+                    at += 1;
+                }
+                Opcode::If => {
+                    let val = self.get_reg(op.p1);
+                    let should_jump = if val.is_null() {
+                        op.p3 != 0
+                    } else {
+                        val.is_sql_truthy_in(self.text_encoding)
+                    };
+                    if should_jump {
+                        at = op.p2 as usize;
+                    } else {
+                        at += 1;
+                    }
+                }
+                Opcode::Next | Opcode::SorterNext => match self.next_hot_step(op.p1)? {
+                    Some(has_next) => {
+                        Self::apply_next_jump(op, &mut at, has_next);
+                    }
+                    None => break,
+                },
+                // The rowid of a storage cursor on a table leaf is in the cell the
+                // cursor stands on. Everything else `Rowid` serves (an index
+                // cursor, a virtual table, an in-memory cursor, a cursor at EOF)
+                // keeps its arm in `try_execute_hot_opcode_async`.
+                //
+                // The cell is read directly; the row-decode cache is neither
+                // consulted nor filled (bd-w4pr1.13.20, lever R). Each of its
+                // readers compares the cursor's position stamp itself before
+                // trusting it, and keeping it coherent here (the stamp compare and
+                // the invalidation of a moved row) cost more than the two varints
+                // of the read on every scanned row.
+                Opcode::Rowid => {
+                    let Some(cursor) = self.storage_cursors.get_mut(&op.p1) else {
+                        break;
+                    };
+                    if cursor.cursor.eof() {
+                        break;
+                    }
+                    let Some(rowid) = cursor.cursor.try_table_leaf_rowid()? else {
+                        break;
+                    };
+                    self.set_reg_int(op.p2, rowid);
+                    at += 1;
+                }
+                // Extract the trailing integer rowid of a local index cell directly
+                // from the page bytes (reusing `page_row.layout` when `Column` just
+                // decoded the same entry). Kept out of line so non-index scan loops
+                // keep their compact instruction footprint.
+                Opcode::IdxRowid => {
+                    if self.execute_idx_rowid_hot(op)? {
+                        at += 1;
+                    } else {
+                        break;
+                    }
+                }
+                // A virtual-table cursor's column read and step are synchronous
+                // calls into the module (bd-w4pr1.13.21, lever S): leaving this
+                // lane for them cost an INSERT ... SELECT from a table-valued
+                // function ~85 instructions each per row. A module error goes to
+                // the main loop's arm, which reports it as before.
+                Opcode::VColumn => {
+                    if self.execute_vcolumn_hot(op)? {
+                        at += 1;
+                    } else {
+                        break;
+                    }
+                }
+                Opcode::VNext => match self.execute_vnext_hot(op)? {
+                    Some(has_next) => {
+                        Self::apply_next_jump(op, &mut at, has_next);
+                    }
+                    None => break,
+                },
+                // An INTEGER is already an integer key: MustBeInt converts nothing
+                // and does not jump; of the main arm's take and write only the
+                // subtype clear remains. Every other value takes that arm.
+                Opcode::MustBeInt => {
+                    if !matches!(self.get_reg(op.p1), SqliteValue::Integer(_)) {
+                        break;
+                    }
+                    self.clear_register_subtype(op.p1);
+                    at += 1;
+                }
+                // A scalar function call never awaits. Keeping it on the hot lane
+                // avoids bouncing back to the statement future on every row of an
+                // expression index build or scalar-function scan (bd-imwu9).
+                Opcode::Function | Opcode::PureFunc => {
+                    self.execute_function_hot(ops, at)?;
+                    at += 1;
+                }
+                // An aggregate step never waits. Keeping it on this lane lets an
+                // aggregating scan run its whole row loop here.
+                Opcode::AggStep | Opcode::AggStep1 => {
+                    self.execute_agg_step(ops, at)?;
+                    at += 1;
+                }
+                // The sorter opcodes of a sorting or grouping scan never wait
+                // either: one of them per row is what ended the run in ORDER BY
+                // and GROUP BY loops.
+                Opcode::SorterInsert => {
+                    self.execute_sorter_insert(ops, op)?;
+                    at += 1;
+                }
+                Opcode::SorterCompare => {
+                    let mut next_pc = at;
+                    self.execute_sorter_compare(op, &mut next_pc)?;
+                    at = next_pc;
+                }
+                Opcode::SorterData => {
+                    self.execute_sorter_data(op);
+                    at += 1;
+                }
+                // A plain DELETE's row on a table leaf the transaction holds
+                // staged is removed here (bd-w4pr1.13.20, lever SD): that b-tree
+                // delete never waits, and leaving this lane for it cost ~260
+                // instructions a deleted row. An UPDATE's Delete and every delete
+                // the b-tree declines (a leaf's last or only row, an overflowing
+                // row, the first write of a leaf) take the main loop's arm.
+                Opcode::Delete => {
+                    if self.execute_plain_delete_hot(op)? {
+                        at += 1;
+                    } else {
+                        break;
+                    }
+                }
+                // Concat and Affinity never wait; keeping them on the synchronous
+                // lane avoids leaving for the outer statement future on every row
+                // of INSERT ... SELECT bodies (bd-w4pr1.13, bd-h58i7).
+                Opcode::Concat => {
+                    self.execute_concat(op);
+                    at += 1;
+                }
+                Opcode::Affinity => {
+                    self.execute_affinity(op, false);
+                    at += 1;
+                }
+                _ => break,
             }
-            if count & (VDBE_EXECUTION_CHECKPOINT_INTERVAL - 1) == 0 {
+            #[allow(clippy::cast_possible_truncation)]
+            if (count as u32) & (VDBE_EXECUTION_CHECKPOINT_INTERVAL as u32 - 1) == 0 {
                 observe_execution_cancellation(&self.execution_cx)?;
             }
             count += 1;
         }
+        *pc = at;
+        *opcode_count = count;
+        Ok(())
     }
 
-    /// Explicit hot-opcode fast lane for the main interpreter loop.
+    /// Out-of-line body for `Opcode::FusedLiteralResultRow`, shared by the
+    /// synchronous lane and the main interpreter loop (bd-h58i7).
     ///
-    /// We keep direct enum dispatch instead of switching to indexed
-    /// function-pointer dispatch because indirect branches inhibit inlining
-    /// and usually lose to the compiler's jump-table lowering for a dense
-    /// opcode enum.
-    ///
-    /// This is a plain function on purpose. An `async fn` here costs every
-    /// opcode a future to build, poll and drop, and keeps the handlers out of
-    /// the loop's registers; on a table scan that protocol was roughly a third
-    /// of the run time. Opcodes that may wait for page I/O take their
-    /// synchronous step here when the data is already at hand and otherwise
-    /// return `Ok(false)` unchanged, so the loop can run them through
-    /// [`Self::try_execute_hot_opcode_async`].
-    ///
-    /// Its one caller is [`Self::run_hot_opcodes_sync`], which it is inlined
-    /// into so the match sits inside that function's loop.
-    #[inline(always)]
-    #[allow(clippy::inline_always)]
-    fn try_execute_hot_opcode_sync(
+    /// Emits a single-column result row whose only value is the literal
+    /// integer `op.p1`, then clears register `op.p2` to mirror the drain
+    /// semantics of `ResultRow` (`take_reg_range_into`).
+    #[inline(never)]
+    fn execute_fused_literal_result_row(
         &mut self,
-        ops: &[VdbeOp],
-        pc: &mut usize,
+        op: &VdbeOp,
         collect_vdbe_metrics: bool,
         row_handler: &mut Option<&mut ResultRowCallback<'_>>,
-        borrowed_bindings: Option<&[SqliteValue]>,
-    ) -> Result<bool> {
-        let op = &ops[*pc];
-        match op.opcode {
-            Opcode::Column => {
-                // A row whose payload is on the cursor's leaf page is read
-                // here, from the page when the value needs no heap and
-                // through the copying lane otherwise, and so is the current
-                // row of a sorter; anything else is left for
-                // `execute_column_hot`.
-                #[allow(clippy::cast_sign_loss)]
-                let col_idx = op.p2 as usize;
-                if self.try_column_to_reg_in_place(op.p1, col_idx, op.p3)?
-                    || self.try_column_to_reg_direct_local(op.p1, col_idx, op.p3)?
-                    || self.try_sorter_column_to_reg(op.p1, col_idx, op.p3)?
-                {
-                    *pc += 1;
-                    Ok(true)
-                } else {
-                    Ok(false)
-                }
-            }
-            Opcode::ResultRow => {
-                self.execute_result_row_hot(op, collect_vdbe_metrics, row_handler)?;
-                *pc += 1;
-                Ok(true)
-            }
-            Opcode::Eq | Opcode::Ne | Opcode::Lt | Opcode::Le | Opcode::Gt | Opcode::Ge => {
-                self.execute_comparison_jump_hot(op, pc)?;
-                Ok(true)
-            }
-            Opcode::MakeRecord => {
-                self.execute_make_record_hot(op, collect_vdbe_metrics);
-                *pc += 1;
-                Ok(true)
-            }
-            // Hot-path additions: Integer/Goto/Null are among the most frequent
-            // opcodes in INSERT/UPDATE/DELETE programs. Handling them here avoids
-            // falling through to the 190-arm match statement (~5-10ns saved per
-            // occurrence from better branch prediction and smaller code footprint).
-            Opcode::Integer => {
-                self.set_reg_int(op.p2, i64::from(op.p1));
-                *pc += 1;
-                Ok(true)
-            }
-            Opcode::Int64 => {
-                let val = match &op.p4 {
-                    P4::Int64(v) => *v,
-                    _ => 0,
-                };
-                self.set_reg_int(op.p2, val);
-                *pc += 1;
-                Ok(true)
-            }
-            Opcode::Variable => {
-                let idx = usize::try_from(op.p1)
-                    .ok()
-                    .and_then(|one_based| one_based.checked_sub(1));
-                let bound = idx.and_then(|idx| {
-                    borrowed_bindings
-                        .and_then(|bindings| bindings.get(idx))
-                        .or_else(|| self.bindings.get(idx))
-                });
-                // Integer parameters — the dominant prepared-statement bind
-                // type — update a pre-sized register in place via set_reg_int,
-                // skipping the clone + replace_register_value that the general
-                // path pays (mirrors copy_single_reg's Copy/SCopy fast lane).
-                if let Some(SqliteValue::Integer(v)) = bound {
-                    let v = *v;
-                    self.set_reg_int(op.p2, v);
-                } else {
-                    let value = bound.cloned().unwrap_or(SqliteValue::Null);
-                    self.set_reg_fast(op.p2, value);
-                }
-                *pc += 1;
-                Ok(true)
-            }
-            Opcode::Goto => {
-                *pc = op.p2 as usize;
-                Ok(true)
-            }
-            Opcode::Noop => {
-                *pc += 1;
-                Ok(true)
-            }
-            Opcode::Null => {
-                // p2 = target register, p3 = end register (if range fill)
-                let target = op.p2;
-                if op.p3 > 0 {
-                    for reg in target..=op.p3 {
-                        self.set_reg_null(reg);
-                    }
-                } else {
-                    self.set_reg_null(target);
-                }
-                *pc += 1;
-                Ok(true)
-            }
-            Opcode::SoftNull => {
-                self.set_reg_null(op.p1);
-                *pc += 1;
-                Ok(true)
-            }
-            // AddImm is the canonical counter/accumulator increment, emitted
-            // in row counters, aggregate folding, recursive-CTE step counters,
-            // and conformance-test hot loops. Nearly every execution finds an
-            // Integer already in the target register, so the work is a read +
-            // `wrapping_add` + integer write — promoting it out of the 190-arm
-            // main match shortens the per-op instruction window meaningfully.
-            Opcode::AddImm => {
-                let val = self
-                    .get_reg(op.p1)
-                    .to_integer()
-                    .wrapping_add(i64::from(op.p2));
-                self.set_reg_int(op.p1, val);
-                *pc += 1;
-                Ok(true)
-            }
-            Opcode::Add => {
-                let a = self.get_reg(op.p2);
-                let b = self.get_reg(op.p1);
-                let result = a.sql_add(b);
-                self.set_reg_arith_result(op.p3, result);
-                *pc += 1;
-                Ok(true)
-            }
-            Opcode::Subtract => {
-                let a = self.get_reg(op.p2);
-                let b = self.get_reg(op.p1);
-                let result = a.sql_sub(b);
-                self.set_reg_arith_result(op.p3, result);
-                *pc += 1;
-                Ok(true)
-            }
-            Opcode::Multiply => {
-                let a = self.get_reg(op.p2);
-                let b = self.get_reg(op.p1);
-                let result = a.sql_mul(b);
-                self.set_reg_arith_result(op.p3, result);
-                *pc += 1;
-                Ok(true)
-            }
-            Opcode::Divide => {
-                let divisor = self.get_reg(op.p1);
-                let dividend = self.get_reg(op.p2);
-                let result = dividend.sql_div(divisor);
-                self.set_reg_arith_result(op.p3, result);
-                *pc += 1;
-                Ok(true)
-            }
-            Opcode::Remainder => {
-                let divisor = self.get_reg(op.p1);
-                let dividend = self.get_reg(op.p2);
-                // Two INTEGER operands take `sql_rem`'s integer path without
-                // its numeric-type tests and conversions, and update the
-                // result register in place (bd-w4pr1.13.20).
-                if let (SqliteValue::Integer(dividend), SqliteValue::Integer(divisor)) =
-                    (dividend, divisor)
-                {
-                    let (dividend, divisor) = (*dividend, *divisor);
-                    if divisor == 0 {
-                        self.set_reg_fast(op.p3, SqliteValue::Null);
-                    } else {
-                        // i64::MIN % -1 is 0, as in `sql_rem`.
-                        self.set_reg_int(op.p3, dividend.checked_rem(divisor).unwrap_or_default());
-                    }
-                } else {
-                    let result = dividend.sql_rem(divisor);
-                    self.set_reg_arith_result(op.p3, result);
-                }
-                *pc += 1;
-                Ok(true)
-            }
-            Opcode::BitAnd => {
-                let a = self.get_reg(op.p1);
-                let b = self.get_reg(op.p2);
-                if a.is_null() || b.is_null() {
-                    self.set_reg_fast(op.p3, SqliteValue::Null);
-                } else {
-                    self.set_reg_int(op.p3, a.to_integer() & b.to_integer());
-                }
-                *pc += 1;
-                Ok(true)
-            }
-            Opcode::BitOr => {
-                let a = self.get_reg(op.p1);
-                let b = self.get_reg(op.p2);
-                if a.is_null() || b.is_null() {
-                    self.set_reg_fast(op.p3, SqliteValue::Null);
-                } else {
-                    self.set_reg_int(op.p3, a.to_integer() | b.to_integer());
-                }
-                *pc += 1;
-                Ok(true)
-            }
-            Opcode::BitNot => {
-                let a = self.get_reg(op.p1);
-                if a.is_null() {
-                    self.set_reg_fast(op.p2, SqliteValue::Null);
-                } else {
-                    self.set_reg_int(op.p2, !a.to_integer());
-                }
-                *pc += 1;
-                Ok(true)
-            }
-            Opcode::ShiftLeft => {
-                let a = self.get_reg(op.p1);
-                let b = self.get_reg(op.p2);
-                if a.is_null() || b.is_null() {
-                    self.set_reg_fast(op.p3, SqliteValue::Null);
-                } else {
-                    let result = sql_shift_left(b.to_integer(), a.to_integer());
-                    self.set_reg_fast(op.p3, result);
-                }
-                *pc += 1;
-                Ok(true)
-            }
-            Opcode::ShiftRight => {
-                let a = self.get_reg(op.p1);
-                let b = self.get_reg(op.p2);
-                if a.is_null() || b.is_null() {
-                    self.set_reg_fast(op.p3, SqliteValue::Null);
-                } else {
-                    let result = sql_shift_right(b.to_integer(), a.to_integer());
-                    self.set_reg_fast(op.p3, result);
-                }
-                *pc += 1;
-                Ok(true)
-            }
-            // Copy is the most frequently emitted register-motion opcode in
-            // codegen (71 sites), driving SELECT projection, expression
-            // propagation, and materialization staging. p3 is almost always 0
-            // (single-register copy); the body is `clone + set_reg_fast`.
-            // Keeping the loop form preserves semantics for the rare range
-            // copies while leaving the single-reg case a straight line.
-            Opcode::Copy => {
-                if op.p3 == 0 {
-                    self.copy_single_reg(op.p1, op.p2);
-                } else {
-                    self.copy_reg_range(op.p1, op.p2, op.p3);
-                }
-                *pc += 1;
-                Ok(true)
-            }
-            // SCopy is the shallow single-register copy. A MakeRecord sideband
-            // is still the source register's logical value, so use the same
-            // sideband-safe transfer body as single-register Copy.
-            Opcode::SCopy => {
-                self.copy_single_reg(op.p1, op.p2);
-                *pc += 1;
-                Ok(true)
-            }
-            Opcode::IntCopy => {
-                let val = self.get_reg(op.p1).to_integer();
-                self.set_reg_int(op.p2, val);
-                *pc += 1;
-                Ok(true)
-            }
-            // Move is emitted for register handoff where the source range is
-            // drained. The common p3=1 case skips the range helper's loop and
-            // overlap checks; multi-register moves still delegate to
-            // `move_reg_range` so overlap handling stays identical to the
-            // main-match arm.
-            Opcode::Move => {
-                if op.p3 == 1 {
-                    let (value, subtype) = self.take_reg_with_subtype(op.p1);
-                    self.set_reg_fast(op.p2, value);
-                    if let Some(subtype) = subtype {
-                        self.set_register_subtype(op.p2, subtype);
-                    }
-                } else {
-                    let count = usize::try_from(op.p3).unwrap_or(0);
-                    self.move_reg_range(op.p1, op.p2, count);
-                }
-                *pc += 1;
-                Ok(true)
-            }
-            // DecrJumpZero is the canonical LIMIT counter: fires once per
-            // emitted result row. Body reads a register as integer,
-            // decrements if positive, writes the new value back, and jumps
-            // to p2 when the counter reaches zero. Every live DML/OLTP
-            // query with a LIMIT clause hits this on every row, so even a
-            // few-ns per-op dispatch saving compounds. Mirrors the
-            // existing main-match arm verbatim.
-            Opcode::DecrJumpZero => {
-                let mut val = self.get_reg(op.p1).to_integer();
-                if val > 0 {
-                    val -= 1;
-                    self.set_reg_int(op.p1, val);
-                    if val == 0 {
-                        #[allow(clippy::cast_sign_loss)]
-                        {
-                            *pc = op.p2 as usize;
-                        }
-                    } else {
-                        *pc += 1;
-                    }
-                } else {
-                    *pc += 1;
-                }
-                Ok(true)
-            }
-            // IfPos is the canonical OFFSET counter: fires once per
-            // skipped row in any LIMIT/OFFSET-bounded query (25 codegen
-            // sites). Body reads a register as integer; if positive,
-            // subtracts p3 and jumps to p2; otherwise falls through.
-            // Mirror-structure to DecrJumpZero — same dispatch-shortening
-            // logic applies. Body mirrors the existing main-match arm
-            // verbatim.
-            Opcode::IfPos => {
-                let val = self.get_reg(op.p1).to_integer();
-                if val > 0 {
-                    let decremented = val - i64::from(op.p3);
-                    self.set_reg_int(op.p1, decremented);
-                    #[allow(clippy::cast_sign_loss)]
-                    {
-                        *pc = op.p2 as usize;
-                    }
-                } else {
-                    *pc += 1;
-                }
-                Ok(true)
-            }
-            // IfNotZero backs countdown loops such as recursive query
-            // step limits: read integer register p1, decrement when
-            // non-zero, and jump to p2 until it reaches zero. Same
-            // small-body branch-counter shape as IfPos/DecrJumpZero.
-            Opcode::IfNotZero => {
-                let val = self.get_reg(op.p1).to_integer();
-                if val != 0 {
-                    self.set_reg_int(op.p1, val.wrapping_sub(1));
-                    #[allow(clippy::cast_sign_loss)]
-                    {
-                        *pc = op.p2 as usize;
-                    }
-                } else {
-                    *pc += 1;
-                }
-                Ok(true)
-            }
-            // IsNull is the highest-frequency unpromoted opcode in
-            // codegen (87 emit sites — more than Goto/Column/Copy/Null
-            // individually). It backs every NOT NULL constraint check,
-            // every IS NULL / IS NOT NULL WHERE clause, and the
-            // null-guarding boilerplate around aggregate folding,
-            // CASE/COALESCE evaluation, and JOIN match probing. Body
-            // is a single `is_null` read + branch — the smallest
-            // possible body shape, where dispatch routing cost
-            // dominates work cost. Mirrors the existing main-match
-            // arm verbatim.
-            Opcode::IsNull => {
-                if self.get_reg(op.p1).is_null() {
-                    #[allow(clippy::cast_sign_loss)]
-                    {
-                        *pc = op.p2 as usize;
-                    }
-                } else {
-                    *pc += 1;
-                }
-                Ok(true)
-            }
-            // IfNot is the canonical falsy-branch jump: emitted ~48
-            // production sites driving CASE/COALESCE WHEN-fallthrough,
-            // AND-short-circuit, LIMIT-zero detection, HAVING-skip,
-            // and the second arm of every truthiness probe.  Same
-            // family as the already-promoted IsNull/IfPos/DecrJumpZero
-            // — small body, high call frequency, dispatch routing
-            // cost dominates work cost.  Body mirrors the existing
-            // main-match arm verbatim, including the C-SQLite
-            // null-as-jump-iff-p3 semantics.
-            Opcode::IfNot => {
-                let val = self.get_reg(op.p1);
-                let should_jump = if val.is_null() {
-                    op.p3 != 0
-                } else {
-                    !val.is_sql_truthy_in(self.text_encoding)
-                };
-                if should_jump {
-                    #[allow(clippy::cast_sign_loss)]
-                    {
-                        *pc = op.p2 as usize;
-                    }
-                } else {
-                    *pc += 1;
-                }
-                Ok(true)
-            }
-            Opcode::IsTrue => {
-                let val = self.get_reg(op.p1);
-                let p4_val = match &op.p4 {
-                    P4::Int(n) => *n,
-                    _ => 0,
-                };
-                if val.is_null() {
-                    self.set_reg_int(op.p2, i64::from(op.p3 ^ p4_val));
-                } else {
-                    let v = i32::from(val.is_sql_truthy_in(self.text_encoding));
-                    self.set_reg_int(op.p2, i64::from((v ^ p4_val) & 1));
-                }
-                *pc += 1;
-                Ok(true)
-            }
-            Opcode::ZeroOrNull => {
-                if self.get_reg(op.p1).is_null() || self.get_reg(op.p3).is_null() {
-                    self.set_reg_fast(op.p2, SqliteValue::Null);
-                } else {
-                    self.set_reg_int(op.p2, 0);
-                }
-                *pc += 1;
-                Ok(true)
-            }
-            // Not is a compact expression-evaluation opcode: read p1, apply
-            // SQLite truthiness, and write a boolean/null result into p2. Keep
-            // the body byte-equivalent to the main-match arm while avoiding
-            // the large dispatch table for repeated boolean projections.
-            Opcode::Not => {
-                let val = self.get_reg(op.p1);
-                if val.is_null() {
-                    self.set_reg_fast(op.p2, SqliteValue::Null);
-                } else {
-                    self.set_reg_int(op.p2, i64::from(!val.is_sql_truthy_in(self.text_encoding)));
-                }
-                *pc += 1;
-                Ok(true)
-            }
-            // IMPL-13: Fused `Integer(p1=lit, p2=reg) + ResultRow(p1=reg, p2=1)`.
-            // Emits a single-column result row whose only value is the literal
-            // integer `p1`, then clears the source register to mirror the
-            // drain semantics of `ResultRow` (`take_reg_range_into`).
-            //
-            // Correctness: byte-equivalent to the unfused sequence. The
-            // codegen-side peephole pass is responsible for verifying that
-            // the `ResultRow` consumes exactly the register written by the
-            // preceding `Integer` and emits exactly one column.
-            Opcode::FusedLiteralResultRow => {
-                let lit = i64::from(op.p1);
-                let reg = op.p2;
-                // Preserve Integer's write-then-ResultRow-drain side effects:
-                // the register ends up cleared after `take_reg_range_into`.
-                self.set_reg_int(reg, lit);
+    ) -> Result<()> {
+        let lit = i64::from(op.p1);
+        let reg = op.p2;
+        // Preserve Integer's write-then-ResultRow-drain side effects:
+        // the register ends up cleared after `take_reg_range_into`.
+        self.set_reg_int(reg, lit);
 
-                let should_retain_row = self.collect_result_rows
-                    && match self.max_collected_result_rows {
-                        Some(limit) => self.results.len() < limit,
-                        None => true,
-                    };
-                if row_handler.is_some() || should_retain_row {
-                    let materialize_start = collect_vdbe_metrics.then(Instant::now);
-                    // Single-column row: drain the register just like
-                    // `take_reg_range_into(reg, 1, ..)` would.
-                    let mut row = if row_handler.is_some() {
-                        std::mem::take(&mut self.result_row_buf)
-                    } else {
-                        Vec::with_capacity(1)
-                    };
-                    row.push(self.take_reg(reg));
-                    if collect_vdbe_metrics {
-                        if let Some(materialize_start) = materialize_start {
-                            FSQLITE_VDBE_RESULT_ROW_MATERIALIZATION_TIME_NS_TOTAL.fetch_add(
-                                u64::try_from(materialize_start.elapsed().as_nanos())
-                                    .unwrap_or(u64::MAX),
-                                AtomicOrdering::Relaxed,
-                            );
-                        }
-                        record_result_row_metrics(&row);
-                    }
-                    if let Some(handler) = row_handler.as_mut() {
-                        self.hand_result_row(row, &mut **handler)?;
-                    } else {
-                        self.results.push(retained_result_row(row));
-                    }
-                } else {
-                    // No retention: still drain the register to match the
-                    // unfused ResultRow's `discard_reg_range` behavior.
-                    let _ = self.take_reg(reg);
+        let should_retain_row = self.collect_result_rows
+            && match self.max_collected_result_rows {
+                Some(limit) => self.results.len() < limit,
+                None => true,
+            };
+        if row_handler.is_some() || should_retain_row {
+            let materialize_start = collect_vdbe_metrics.then(Instant::now);
+            // Single-column row: drain the register just like
+            // `take_reg_range_into(reg, 1, ..)` would.
+            let mut row = if row_handler.is_some() {
+                std::mem::take(&mut self.result_row_buf)
+            } else {
+                Vec::with_capacity(1)
+            };
+            row.push(self.take_reg(reg));
+            if collect_vdbe_metrics {
+                if let Some(materialize_start) = materialize_start {
+                    FSQLITE_VDBE_RESULT_ROW_MATERIALIZATION_TIME_NS_TOTAL.fetch_add(
+                        u64::try_from(materialize_start.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                        AtomicOrdering::Relaxed,
+                    );
                 }
-                *pc += 1;
-                Ok(true)
+                record_result_row_metrics(&row);
             }
-            Opcode::String8 => {
-                match &op.p4 {
-                    P4::Str(s) => self.write_text_to_reg(op.p2, s),
-                    _ => self.set_reg_fast(op.p2, SqliteValue::Text(SmallText::new(""))),
-                }
-                *pc += 1;
-                Ok(true)
+            if let Some(handler) = row_handler.as_mut() {
+                self.hand_result_row(row, &mut **handler)?;
+            } else {
+                self.results.push(retained_result_row(row));
             }
-            Opcode::String => {
-                match &op.p4 {
-                    P4::Str(s) => self.write_text_to_reg(op.p2, s),
-                    _ => self.set_reg_fast(op.p2, SqliteValue::Text(SmallText::new(""))),
-                }
-                *pc += 1;
-                Ok(true)
-            }
-            Opcode::Real => {
-                let val = match &op.p4 {
-                    P4::Real(v) => *v,
-                    _ => 0.0,
-                };
-                self.set_reg_real(op.p2, val);
-                *pc += 1;
-                Ok(true)
-            }
-            Opcode::If => {
-                let val = self.get_reg(op.p1);
-                let should_jump = if val.is_null() {
-                    op.p3 != 0
-                } else {
-                    val.is_sql_truthy_in(self.text_encoding)
-                };
-                if should_jump {
-                    #[allow(clippy::cast_sign_loss)]
+        } else {
+            // No retention: still drain the register to match the
+            // unfused ResultRow's `discard_reg_range` behavior.
+            let _ = self.take_reg(reg);
+        }
+        Ok(())
+    }
+
+    /// Out-of-line body for `Opcode::Concat`, shared by the synchronous lane
+    /// and the main interpreter loop (bd-w4pr1.13, bd-h58i7).
+    #[inline(never)]
+    fn execute_concat(&mut self, op: &VdbeOp) {
+        // Concatenate p1 and p2 into p3.
+        // SQLite concat order: result = b || a  (p2 first, then p1).
+        // BLOB operands contribute their raw bytes (no U+FFFD).
+        let a = self.get_reg(op.p1);
+        let b = self.get_reg(op.p2);
+        let result = b.sql_concat(a);
+        self.set_reg_fast(op.p3, result);
+    }
+
+    /// Out-of-line body for `Opcode::Affinity`, shared by the synchronous lane
+    /// and the main interpreter loop (bd-w4pr1.13, bd-h58i7).
+    #[inline(never)]
+    fn execute_affinity(&mut self, op: &VdbeOp, collect_vdbe_metrics: bool) {
+        // Apply type affinity to p2 registers starting at p1.
+        // Uses p4 as affinity string.
+        if let P4::Affinity(aff) = &op.p4 {
+            let start = op.p1;
+            // bd-i3csr.3: a value that already has the column's
+            // affinity stays where it is (an INSERT row body runs
+            // this twice per row, and take_reg + set_reg cost ~100
+            // instructions a column). Of what that pair does
+            // besides moving the value, only the subtype clear
+            // applies then: a NaN REAL, which set_reg turns into
+            // NULL, takes the full path, and so does every
+            // register of an op whose range holds the MakeRecord
+            // sideband register, which take_reg materializes and
+            // set_reg resets. With metrics on, every register
+            // takes the full path so coercions are counted.
+            let in_place = !collect_vdbe_metrics
+                && !Self::register_range_contains(
+                    start,
+                    aff.len(),
+                    self.make_record_lookaside.sideband_register(),
+                );
+            for (i, ch) in aff.chars().enumerate() {
+                #[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
+                let reg = start + i as i32;
+                let affinity = char_to_affinity(ch);
+                if in_place {
+                    let value = self.get_reg(reg);
+                    if value.affinity_is_noop(affinity)
+                        && !matches!(value, SqliteValue::Float(f) if f.is_nan())
                     {
-                        *pc = op.p2 as usize;
+                        self.clear_register_subtype(reg);
+                        continue;
                     }
+                }
+                let val = self.take_reg(reg);
+                if collect_vdbe_metrics {
+                    let before = val.clone();
+                    let coerced = val.apply_affinity(affinity);
+                    record_type_coercion(&before, &coerced);
+                    self.set_reg(reg, coerced);
                 } else {
-                    *pc += 1;
+                    self.set_reg(reg, val.apply_affinity(affinity));
                 }
-                Ok(true)
             }
-            Opcode::Next | Opcode::SorterNext => match self.next_hot_step(op.p1)? {
-                Some(has_next) => {
-                    Self::apply_next_jump(op, pc, has_next);
-                    Ok(true)
-                }
-                None => Ok(false),
-            },
-            // The rowid of a storage cursor on a table leaf is in the cell the
-            // cursor stands on. Everything else `Rowid` serves (an index
-            // cursor, a virtual table, an in-memory cursor, a cursor at EOF)
-            // keeps its arm in `try_execute_hot_opcode_async`.
-            //
-            // The cell is read directly; the row-decode cache is neither
-            // consulted nor filled (bd-w4pr1.13.20, lever R). Each of its
-            // readers compares the cursor's position stamp itself before
-            // trusting it, and keeping it coherent here (the stamp compare and
-            // the invalidation of a moved row) cost more than the two varints
-            // of the read on every scanned row.
-            Opcode::Rowid => {
-                let Some(cursor) = self.storage_cursors.get_mut(&op.p1) else {
-                    return Ok(false);
-                };
-                if cursor.cursor.eof() {
-                    return Ok(false);
-                }
-                let Some(rowid) = cursor.cursor.try_table_leaf_rowid()? else {
-                    return Ok(false);
-                };
-                self.set_reg_int(op.p2, rowid);
-                *pc += 1;
-                Ok(true)
-            }
-            // Extract the trailing integer rowid of a local index cell directly
-            // from the page bytes (reusing `page_row.layout` when `Column` just
-            // decoded the same entry). Kept out of line so non-index scan loops
-            // keep their compact instruction footprint.
-            Opcode::IdxRowid => self.execute_idx_rowid_hot(op, pc),
-            // A virtual-table cursor's column read and step are synchronous
-            // calls into the module (bd-w4pr1.13.21, lever S): leaving this
-            // lane for them cost an INSERT ... SELECT from a table-valued
-            // function ~85 instructions each per row. A module error goes to
-            // the main loop's arm, which reports it as before.
-            Opcode::VColumn => self.execute_vcolumn_hot(op, pc),
-            Opcode::VNext => self.execute_vnext_hot(op, pc),
-            // An INTEGER is already an integer key: MustBeInt converts nothing
-            // and does not jump; of the main arm's take and write only the
-            // subtype clear remains. Every other value takes that arm.
-            Opcode::MustBeInt => {
-                if !matches!(self.get_reg(op.p1), SqliteValue::Integer(_)) {
-                    return Ok(false);
-                }
-                self.clear_register_subtype(op.p1);
-                *pc += 1;
-                Ok(true)
-            }
-            // A scalar function call never awaits. Keeping it on the hot lane
-            // avoids bouncing back to the statement future on every row of an
-            // expression index build or scalar-function scan (bd-imwu9).
-            Opcode::Function | Opcode::PureFunc => {
-                self.execute_function_hot(ops, *pc)?;
-                *pc += 1;
-                Ok(true)
-            }
-            // An aggregate step never waits. Keeping it on this lane lets an
-            // aggregating scan run its whole row loop here.
-            Opcode::AggStep | Opcode::AggStep1 => {
-                self.execute_agg_step(ops, *pc)?;
-                *pc += 1;
-                Ok(true)
-            }
-            // The sorter opcodes of a sorting or grouping scan never wait
-            // either: one of them per row is what ended the run in ORDER BY
-            // and GROUP BY loops.
-            Opcode::SorterInsert => {
-                self.execute_sorter_insert(ops, op)?;
-                *pc += 1;
-                Ok(true)
-            }
-            Opcode::SorterCompare => {
-                self.execute_sorter_compare(op, pc)?;
-                Ok(true)
-            }
-            Opcode::SorterData => {
-                self.execute_sorter_data(op);
-                *pc += 1;
-                Ok(true)
-            }
-            // A plain DELETE's row on a table leaf the transaction holds
-            // staged is removed here (bd-w4pr1.13.20, lever SD): that b-tree
-            // delete never waits, and leaving this lane for it cost ~260
-            // instructions a deleted row. An UPDATE's Delete and every delete
-            // the b-tree declines (a leaf's last or only row, an overflowing
-            // row, the first write of a leaf) take the main loop's arm.
-            Opcode::Delete => self.execute_plain_delete_hot(op, pc),
-            _ => Ok(false),
         }
     }
 
@@ -24090,7 +24058,7 @@ impl VdbeEngine {
     /// parsed the current entry's header, reading the trailing integer rowid
     /// straight from the page bytes without allocating or leaving the sync loop.
     #[inline(never)]
-    fn execute_idx_rowid_hot(&mut self, op: &VdbeOp, pc: &mut usize) -> Result<bool> {
+    fn execute_idx_rowid_hot(&mut self, op: &VdbeOp) -> Result<bool> {
         if self.collect_vdbe_metrics {
             return Ok(false);
         }
@@ -24150,7 +24118,6 @@ impl VdbeEngine {
         } else {
             self.set_reg_fast(op.p2, SqliteValue::Integer(rowid));
         }
-        *pc += 1;
         Ok(true)
     }
 
@@ -24161,7 +24128,7 @@ impl VdbeEngine {
     /// Kept out of line so the synchronous lane's scan loop stays as small as
     /// it was.
     #[inline(never)]
-    fn execute_plain_delete_hot(&mut self, op: &VdbeOp, pc: &mut usize) -> Result<bool> {
+    fn execute_plain_delete_hot(&mut self, op: &VdbeOp) -> Result<bool> {
         if op.p5 & OPFLAG_ISUPDATE != 0 {
             return Ok(false);
         }
@@ -24197,7 +24164,6 @@ impl VdbeEngine {
             self.changes += 1;
         }
         self.pending_next_after_delete.insert(cursor_id);
-        *pc += 1;
         Ok(true)
     }
 
@@ -24222,7 +24188,7 @@ impl VdbeEngine {
     }
 
     /// Hot opcodes that can wait for page I/O, for the cases
-    /// [`Self::try_execute_hot_opcode_sync`] declined.
+    /// [`Self::run_hot_opcodes_sync`] declined.
     #[inline(always)]
     async fn try_execute_hot_opcode_async(&mut self, op: &VdbeOp, pc: &mut usize) -> Result<bool> {
         debug_assert!(Self::hot_opcode_has_async_lane(op.opcode));
@@ -55808,5 +55774,221 @@ mod tests {
             None,
             "brand-new serialized txn must invalidate verified_rightmost_max_rowid via txn_generation"
         );
+    }
+
+    #[test]
+    fn test_bd_h58i7_concat_affinity_and_fused_literal_in_lane_vs_out_of_lane() {
+        fn value_tag_and_bits(v: &SqliteValue) -> String {
+            match v {
+                SqliteValue::Null => "NULL".to_owned(),
+                SqliteValue::Integer(i) => format!("INT({i})"),
+                SqliteValue::Float(f) => format!("REAL({:#018x})", f.to_bits()),
+                SqliteValue::Text(s) => format!("TEXT({:?})", s.as_str()),
+                SqliteValue::Blob(b) => format!("BLOB({b:02x?})"),
+            }
+        }
+
+        fn emit_load(b: &mut ProgramBuilder, reg: i32, val: &SqliteValue) {
+            match val {
+                SqliteValue::Null => {
+                    b.emit_op(Opcode::Null, 0, reg, 0, P4::None, 0);
+                }
+                SqliteValue::Integer(i) => {
+                    b.emit_op(Opcode::Int64, 0, reg, 0, P4::Int64(*i), 0);
+                }
+                SqliteValue::Float(f) => {
+                    b.emit_op(Opcode::Real, 0, reg, 0, P4::Real(*f), 0);
+                }
+                SqliteValue::Text(s) => {
+                    b.emit_op(Opcode::String8, 0, reg, 0, P4::Str(s.to_string()), 0);
+                }
+                SqliteValue::Blob(bytes) => {
+                    b.emit_op(
+                        Opcode::Blob,
+                        i32::try_from(bytes.len()).expect("blob len fits i32"),
+                        reg,
+                        0,
+                        P4::Blob(bytes.to_vec()),
+                        0,
+                    );
+                }
+            }
+        }
+
+        fn run_three_modes(program: &VdbeProgram) -> Vec<Box<[SqliteValue]>> {
+            struct ThreadMetricsGuard;
+            impl Drop for ThreadMetricsGuard {
+                fn drop(&mut self) {
+                    set_vdbe_metrics_thread_override(None);
+                }
+            }
+            let _metrics_guard = ThreadMetricsGuard;
+
+            // 1. In-lane (default fast synchronous loop: hot_lane_single_step == false)
+            set_vdbe_metrics_thread_override(Some(false));
+            let mut in_lane = VdbeEngine::new(program.register_count());
+            in_lane.collect_vdbe_metrics = false;
+            in_lane.trace_opcodes = false;
+            assert_eq!(
+                run_async(in_lane.execute(program)).expect("in-lane execute"),
+                ExecOutcome::Done
+            );
+            let res_in_lane: Vec<Box<[SqliteValue]>> = in_lane.results().to_vec();
+
+            // 2. Out-of-lane via metrics (hot_lane_single_step == true -> main loop)
+            set_vdbe_metrics_thread_override(Some(true));
+            let mut out_metrics = VdbeEngine::new(program.register_count());
+            out_metrics.collect_vdbe_metrics = true;
+            out_metrics.trace_opcodes = false;
+            assert_eq!(
+                run_async(out_metrics.execute(program)).expect("out-of-lane metrics execute"),
+                ExecOutcome::Done
+            );
+            let res_metrics: Vec<Box<[SqliteValue]>> = out_metrics.results().to_vec();
+
+            // 3. Out-of-lane via opcode tracing (hot_lane_single_step == true -> main loop)
+            set_vdbe_metrics_thread_override(Some(false));
+            let mut out_trace = VdbeEngine::new(program.register_count());
+            out_trace.collect_vdbe_metrics = false;
+            out_trace.trace_opcodes = true;
+            assert_eq!(
+                run_async(out_trace.execute(program)).expect("out-of-lane trace execute"),
+                ExecOutcome::Done
+            );
+            let res_trace: Vec<Box<[SqliteValue]>> = out_trace.results().to_vec();
+
+            let enc = |rows: &[Box<[SqliteValue]>]| -> Vec<Vec<String>> {
+                rows.iter()
+                    .map(|r| r.iter().map(value_tag_and_bits).collect())
+                    .collect()
+            };
+            assert_eq!(
+                enc(&res_in_lane),
+                enc(&res_metrics),
+                "in-lane must match out-of-lane (metrics) bit-for-bit"
+            );
+            assert_eq!(
+                enc(&res_in_lane),
+                enc(&res_trace),
+                "in-lane must match out-of-lane (trace) bit-for-bit"
+            );
+            res_in_lane
+        }
+
+        let samples: Vec<SqliteValue> = vec![
+            SqliteValue::Null,
+            SqliteValue::Integer(0),
+            SqliteValue::Integer(-1),
+            SqliteValue::Integer(42),
+            SqliteValue::Integer(i64::MAX),
+            SqliteValue::Integer(i64::MIN),
+            SqliteValue::Integer(9_007_199_254_740_993),
+            SqliteValue::Float(0.0),
+            SqliteValue::Float(-0.0),
+            SqliteValue::Float(42.0),
+            SqliteValue::Float(-42.0),
+            SqliteValue::Float(42.5),
+            SqliteValue::Float(9_223_372_036_854_775_808.0),
+            SqliteValue::Float(-9_223_372_036_854_775_808.0),
+            SqliteValue::Float(-9_223_372_036_854_774_784.0),
+            SqliteValue::Float(f64::NAN),
+            SqliteValue::Text(SmallText::new("")),
+            SqliteValue::Text(SmallText::new("abc")),
+            SqliteValue::Text(SmallText::new("42")),
+            SqliteValue::Text(SmallText::new("42.0")),
+            SqliteValue::Text(SmallText::new("-0.0")),
+            SqliteValue::Text(SmallText::new("9223372036854775807")),
+            SqliteValue::Text(SmallText::new("9223372036854775808")),
+            SqliteValue::Text(SmallText::new("-9223372036854775808")),
+            SqliteValue::Text(SmallText::new("-9223372036854775809")),
+            SqliteValue::Text(SmallText::new("utf8-é")),
+            SqliteValue::Blob(Arc::from(b"".as_slice())),
+            SqliteValue::Blob(Arc::from(b"42".as_slice())),
+            SqliteValue::Blob(Arc::from([0x00u8, 0xff, 0x80].as_slice())),
+        ];
+
+        // A. Concat across every ordered pair (lhs || rhs), in-lane vs out-of-lane.
+        let mut concat_pb = ProgramBuilder::new();
+        let r_lhs = concat_pb.alloc_reg();
+        let r_rhs = concat_pb.alloc_reg();
+        let r_out = concat_pb.alloc_reg();
+        for lhs in &samples {
+            for rhs in &samples {
+                emit_load(&mut concat_pb, r_lhs, lhs);
+                emit_load(&mut concat_pb, r_rhs, rhs);
+                // Opcode::Concat computes p2 || p1 -> p3.
+                concat_pb.emit_op(Opcode::Concat, r_rhs, r_lhs, r_out, P4::None, 0);
+                concat_pb.emit_op(Opcode::ResultRow, r_out, 1, 0, P4::None, 0);
+            }
+        }
+        concat_pb.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+        let concat_prog = concat_pb.finish().expect("valid concat matrix program");
+        let concat_rows = run_three_modes(&concat_prog);
+        assert_eq!(concat_rows.len(), samples.len() * samples.len());
+
+        // B. Affinity across all 5 SQLite column affinities (A=BLOB, B=TEXT, C=NUMERIC, D=INTEGER, E=REAL)
+        //    plus MakeRecord sideband interaction, verifying REAL-to-INTEGER conversions explicitly.
+        let mut aff_pb = ProgramBuilder::new();
+        let r_base = aff_pb.alloc_regs(5);
+        for sample in &samples {
+            for offset in 0..5 {
+                emit_load(&mut aff_pb, r_base + offset, sample);
+            }
+            aff_pb.emit_op(
+                Opcode::Affinity,
+                r_base,
+                5,
+                0,
+                P4::Affinity("ABCDE".to_owned()),
+                0,
+            );
+            aff_pb.emit_op(Opcode::ResultRow, r_base, 5, 0, P4::None, 0);
+        }
+        // Also exercise FusedLiteralResultRow across all three execution modes.
+        let r_lit = aff_pb.alloc_reg();
+        aff_pb.emit_op(Opcode::FusedLiteralResultRow, 777, r_lit, 0, P4::None, 0);
+        aff_pb.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+        let aff_prog = aff_pb.finish().expect("valid affinity matrix program");
+        let aff_rows = run_three_modes(&aff_prog);
+        assert_eq!(aff_rows.len(), samples.len() + 1);
+        assert_eq!(aff_rows.last().unwrap().as_ref(), &[SqliteValue::Integer(777)]);
+
+        // Explicit REAL-to-INTEGER conversion checks (planted mutant trigger: skipping REAL->INT in-lane).
+        let idx_neg_zero = samples
+            .iter()
+            .position(|v| matches!(v, SqliteValue::Float(f) if f.to_bits() == (-0.0_f64).to_bits()))
+            .unwrap();
+        let idx_real_42 = samples
+            .iter()
+            .position(|v| matches!(v, SqliteValue::Float(f) if *f == 42.0))
+            .unwrap();
+        let idx_real_min_i64 = samples
+            .iter()
+            .position(|v| matches!(v, SqliteValue::Float(f) if *f == -9_223_372_036_854_775_808.0))
+            .unwrap();
+        let idx_real_next_above_min_i64 = samples
+            .iter()
+            .position(|v| matches!(v, SqliteValue::Float(f) if *f == -9_223_372_036_854_774_784.0))
+            .unwrap();
+        let idx_real_over_i64 = samples
+            .iter()
+            .position(|v| matches!(v, SqliteValue::Float(f) if *f == 9_223_372_036_854_775_808.0))
+            .unwrap();
+        // Column 2 is 'C' (NUMERIC), column 3 is 'D' (INTEGER).
+        // Assert storage class explicitly (never rely on SqliteValue numeric PartialEq).
+        assert!(matches!(aff_rows[idx_neg_zero][2], SqliteValue::Integer(0)));
+        assert!(matches!(aff_rows[idx_neg_zero][3], SqliteValue::Integer(0)));
+        assert!(matches!(aff_rows[idx_real_42][2], SqliteValue::Integer(42)));
+        assert!(matches!(aff_rows[idx_real_42][3], SqliteValue::Integer(42)));
+        assert!(matches!(
+            aff_rows[idx_real_next_above_min_i64][2],
+            SqliteValue::Integer(-9_223_372_036_854_774_784)
+        ));
+        assert!(matches!(
+            aff_rows[idx_real_next_above_min_i64][3],
+            SqliteValue::Integer(-9_223_372_036_854_774_784)
+        ));
+        assert!(matches!(aff_rows[idx_real_min_i64][3], SqliteValue::Float(_)));
+        assert!(matches!(aff_rows[idx_real_over_i64][3], SqliteValue::Float(_)));
     }
 }
