@@ -127,19 +127,24 @@ performance row and known issue with its bead and commit; this entry is the summ
 
 ### Performance
 
-Measured as instructions against stock SQLite 3.54.1 live in the same job (time verdicts are void since 2026-11-26,
-bd-j0jc0); see the GitHub release for each row. Concurrent writers: FrankenSQLite still loses every 2/4/8-writer
-default cell of `realdb-e2e`, `mt-mvcc-bench` and `comprehensive_bench` against stock configured as its documentation
-recommends; earlier published wins used a misconfigured stock arm (bd-hu85x, bd-5p6y2, bd-k3bvv).
+Most rows are instructions against stock SQLite 3.54.1 live in the same job (time verdicts are void since 2026-11-26,
+bd-j0jc0); the GitHub release gives each row with its metric and stock version. Concurrent writers: FrankenSQLite
+still loses every 2/4/8-writer default cell of `realdb-e2e`, `mt-mvcc-bench` and `comprehensive_bench` against stock
+configured as its documentation recommends; earlier published wins used a misconfigured stock arm (bd-hu85x, bd-5p6y2,
+bd-k3bvv).
 
 ### Known issues
 
+- Open data-safety beads: `VACUUM INTO` and in-place VACUUM export connection-local TEMP tables (bd-fw7xr); TEMP
+  tables with UNIQUE constraints can lose rows under an overridden built-in collation or a UTF-16 `INSERT OR REPLACE`
+  (bd-puv2t, bd-gz5io); a multi-page concurrent UPDATE can lose an update
+  (bd-multipage-concurrent-update-missing-row-1fc2c, P0; last verified red on 2026-08-13, not re-verified this cycle).
 - When an application overrides the built-in BINARY collation, a point lookup through a WITHOUT ROWID table's
   composite UNIQUE key can return no row (found before `54bf24aa4`, not re-checked on the tag).
 - `PRAGMA secure_delete = ON` in WAL mode leaves a deleted overflow chain's bytes after a TRUNCATE checkpoint; freed
   pages are not reused in some shapes, so the file grows; time-travel queries under a TEMP shadow return no rows.
-- Cross-process writers can fail with `BUSY` where stock waits (llk6g.5, bd-ze4zu, bd-s6kfi); SSI over-approximates
-  conflicts on root-page writes (bd-5893y).
+- Cross-process writers can fail with `BUSY` where stock waits (llk6g.5, bd-ze4zu, bd-s6kfi; bd-s6kfi is fixed on
+  `main` after the tag by `4e848dfda`); SSI over-approximates conflicts on root-page writes (bd-5893y).
 - `cargo audit`: RUSTSEC-2026-0620 (curve25519-dalek 4.1.3, AVX-512 backend) is linked through asupersync 0.7.0's
   nkeys; fsqlite does not call it (bd-9x5gc).
 - The complete list is in the GitHub release.

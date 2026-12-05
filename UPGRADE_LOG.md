@@ -2,8 +2,9 @@
 
 ## November 28, 2026 — asupersync 0.7.0 downstream coordination
 
-**Status: the SQLite source change has landed; downstream admission and a
-registry release of this runtime change remain pending.** This record joins
+**Status: the SQLite source change has landed and was published to crates.io
+as `fsqlite 0.6.0` on December 4, 2026; downstream admission remains
+pending.** This record joins
 the existing NFp4-01 rollout, rather than claiming a second completed train.
 It records source observations and the receipts explicitly identified below;
 it does not certify unrun suites or close the existing work items.
@@ -12,8 +13,9 @@ it does not certify unrun suites or close the existing work items.
 
 | Source | asupersync requirement | Meaning for a downstream caller |
 |---|---|---|
-| Published/tagged [`fsqlite 0.5.1`](https://github.com/Dicklesworthstone/frankensqlite/blob/v0.5.1/Cargo.toml) | Registry `^0.6.2`, defaults off | The existing registry README examples still apply. |
-| SQLite main from [`2fd94f0f7`](https://github.com/Dicklesworthstone/frankensqlite/commit/2fd94f0f7a7525f4676f46830df2226406b5f74c), inspected at `c2f0e44fb20a0707293815d13131de8625bc7db4` | Registry `^0.7.0`, defaults off | A Git/path consumer must align its runtime and all interacting siblings. The source still says package `0.5.1`; that is not registry publication. |
+| Published/tagged [`fsqlite 0.6.0`](https://github.com/Dicklesworthstone/frankensqlite/blob/v0.6.0/Cargo.toml) | Registry `^0.7.0`, defaults off | Move the runtime and every directly used `fsqlite-*` crate to 0.6.0 together; the 0.6.0 registry README examples apply. |
+| Published/tagged [`fsqlite 0.5.1`](https://github.com/Dicklesworthstone/frankensqlite/blob/v0.5.1/Cargo.toml) | Registry `^0.6.2`, defaults off | The 0.5.1 registry README examples still apply to 0.5.1. |
+| SQLite main from [`2fd94f0f7`](https://github.com/Dicklesworthstone/frankensqlite/commit/2fd94f0f7a7525f4676f46830df2226406b5f74c), inspected at `c2f0e44fb20a0707293815d13131de8625bc7db4` | Registry `^0.7.0`, defaults off | A Git/path consumer must align its runtime and all interacting siblings. At that revision the source still said package `0.5.1`, which was not a registry publication. |
 
 The chosen published runtime is **asupersync 0.7.0**, tag `v0.7.0` at
 `d6364ac476b51b5dea9abeb10d7897d96ac8fba3`, crate SHA-256
@@ -30,8 +32,8 @@ also cannot satisfy a sibling's `^0.6.2` requirement. Align all direct engine
 edges (`fsqlite`, `fsqlite-core`, `fsqlite-types`, etc.) to one release or Git
 revision; changing only the facade can leave a mixed engine graph.
 
-A future registry release must explicitly account for this public runtime
-type break; do not imply that the existing 0.5.1 archive changed. Preserve
+`fsqlite 0.6.0` is the registry release that carries this public runtime type
+break, as a minor-version bump; the 0.5.1 archive did not change. Preserve
 native/async-api features, each consumer's required runtime features, and the
 current compiler floor while qualifying the runtime change. This task does
 not admit an MSRV reduction or a different runtime profile.
@@ -59,10 +61,10 @@ In practical order: finish the existing sibling qualifications and SQLite
 source admission; qualify the SQLite release and dependent Search/SQLModel
 families; finish the existing FastMCP lane; then move application pins as a
 coherent set. Independent qualifications can run in parallel under their
-owners' resource and reservation rules. Registry consumers cannot obtain
-SQLite's new runtime edge with `cargo update` until a compatible engine
-release is published. An immutable Git candidate can establish integration
-evidence before that publication, but is not a new registry release.
+owners' resource and reservation rules. Registry consumers obtain SQLite's
+new runtime edge by moving their `fsqlite-*` requirements to 0.6.0 (published
+December 4, 2026); `cargo update` does not cross from a `^0.5` requirement to
+a new minor version.
 
 FrankenRobotics' inspected `franken-stack.lock` still names SQLite revision
 `8a4b4a5fa047423cce6cc4ef6158cf23bd8ab771`, which predates the 0.7.0 change,
@@ -123,10 +125,10 @@ reopen, connection teardown, the async storage facade and dirty-drop
 persistence. They supplement each downstream's own tests; they do not replace
 the central suites, model E2E, cross-platform qualification or release gates.
 
-### Open performance admission: bd-ci4kt
+### Performance admission: bd-ci4kt (closed December 1, 2026)
 
-`bd-ci4kt` is in progress with **OliveGrove**. Its November 28 comment 15083
-supersedes the older estimate in the title: a same-job A/B at `2fd94f0f7`,
+`bd-ci4kt`'s November 28 comment 15083 (OliveGrove) superseded the older
+estimate in the title: a same-job A/B at `2fd94f0f7`,
 changing only the dependency manifests/lock, measured **5,942.0 → 6,864.6
 instructions per extra page read (+15.5%)**. The ten-join workload increased
 instructions **3.71% at cache size -2000** and **0.17% at -128000**. Stock SQLite
@@ -135,11 +137,15 @@ instructions **3.71% at cache size -2000** and **0.17% at -128000**. Stock SQLit
 The attribution is asupersync's RwLock acquire/release causality sampling and
 waiter-grant work. The later receipt explicitly excludes timer reads from
 the delta. These are workload-specific instruction measurements, not a
-universal wall-clock slowdown. The bead's close probe remains unmet: recover
-the per-miss cost to within 1% of the parent, or establish what the extra cost
-buys and record the owner's acceptance. Carry that open result into release
-admission; source alignment or a passing compile does not establish
-performance neutrality.
+universal wall-clock slowdown. The bead's close probe was to recover the
+per-miss cost to within 1% of the parent. Page-cache work that landed after the
+bump more than offset it: the strict probe (both arms built in one rch job on
+hz4, December 1, stock SQLite 3.54.1 live, answers and read counts equal)
+measured `join_100k` at **5,957.6 instructions per extra page read on the
+bump's parent `6d8fa72cd` and 5,044.5 on the tip `b3f37229d` (-15.3%)**, and
+`rowid_lookups_200k` -7.5%, so the bead closed on that evidence before the
+0.6.0 release. The remaining per-miss gap against stock (348.6 instructions
+per extra read) is separate open work (bd-w37wf).
 
 ## November 21, 2026 — v0.5.1 pre-release dependency sweep
 

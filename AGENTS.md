@@ -54,7 +54,8 @@ success** — one line, revert, next lever, no retraction narrative.
 
 **The default branch is `main`. The `master` branch exists only for legacy URL compatibility.**
 
-- **All work happens on `main`** — commits, PRs, feature branches all merge to `main`
+- **All work happens on `main`** — commits land directly on `main`; no feature branches (see "NO GIT WORKTREES, NO
+  BRANCHES" below)
 - **Never reference `master` in code or docs** — if you see `master` anywhere, it's a bug that needs fixing
 - **The `master` branch must stay synchronized with `main`** — after pushing to `main`, also push to `master`:
   ```bash
