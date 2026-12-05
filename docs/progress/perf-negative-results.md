@@ -94,6 +94,79 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-04 - WIN (LANDED; trig_src_20000 -181.97M Ir [-10.84%, 6.24x -> 5.57x stock 3.54.1], trig_cte_20000 -175.97M Ir [-11.56%, 6.83x -> 6.04x], trig_cte_nocase_20000 -175.98M Ir [-11.49%], trig_values_20000 -156.19M Ir [-9.91%, 1.28x -> 1.16x], ALL 11/11 rows faster, 11/11 eq=True), with two REJECTED variants (v1 short of >=85M kill line; v2 regressed autocommit +98M): synchronous engine setup, in-place ColdVdbeState/register/Cx reuse, precomputed MakeRecord capacity, compiled_cache mutation epoch, and write_epoch+txn_generation-verified rightmost max rowid across drain/refill (bd-fpr5g lever 5 v3; v1 & v2 REJECTED)
+
+- Target: per-statement VDBE engine setup, cursor/Cx/Arc churn, repeated `OP_NewRowid` B-tree
+  `last()` descents, `MakeRecord` op-scans, and `trigger_body_kernel_is_current` `compiled_cache`
+  probes on `trig_src_20000` (`6.24x` stock) and `trig_cte_20000` (`6.83x` stock) after lever 4 v2
+  (`4f62da575`).
+- Touched: `crates/fsqlite-types/src/cx.rs` (`BusyWaitBudget::same_budget`, `Cx::sync_from`),
+  `crates/fsqlite-pager/src/pager.rs` (`SimpleTransaction::txn_generation` in upper 32 bits of
+  `TransactionHandle::write_epoch`, reset at commit/rollback/retained-commit boundaries),
+  `crates/fsqlite-btree/src/cursor.rs` (`pub fn clear_rightmost_leaf_cache`, `StagedLeafAppend::StaleToken`
+  preventing stale `rightmost_leaf_cache` overwrite of a modified staged page),
+  `crates/fsqlite-vdbe/src/lib.rs` (`TempStoreRuntime::matches_policy`, precomputed
+  `VdbeProgram::estimated_make_record_buffer_capacity`),
+  `crates/fsqlite-vdbe/src/engine.rs` (`StatementColdState::VTAB_LANE_ERROR`, bit-gated register
+  subtypes, in-place `ColdVdbeState` & `registers` reset under `retain_cursors`, empty
+  `take_results` zero-cap fast path, `ReusableTableExecutionStateRef`, `SharedTxnState { concurrent,
+  last_drained_stamp }`, `refill_serialized` / `refill_concurrent_refs`, `verified_rightmost_max_rowid`
+  with full write/delete/rollback/epoch invalidation, `Arc::ptr_eq` guard on `table_index_meta`,
+  deferred `derive_execution_cx` in `open_storage_cursor`),
+  `crates/fsqlite-core/src/connection.rs` (`CachedDefaultTempBackend`, synchronous
+  `prepare_table_program_engine` / `apply_table_execution_state_to_engine` / `attach_transaction_to_engine`,
+  `compiled_cache_mutation_epoch`),
+  `crates/fsqlite-core/src/connection/insert_batch.rs` (`TriggerBodyKernel::compiled_cache_epoch`
+  fast path with `Cell<u64>` refresh).
+- Pre-registered kill lines (posted on `bd-fpr5g` before build; NEVER weakened across v1/v2/v3):
+  `>= 85M Ir` saved on BOTH `trig_src_20000` AND `trig_cte_20000`, `<= +0.20%` on all 7 non-trigger
+  controls, `11/11 eq=True`, all trigger/VDBE/temp-store/gap-insert keepers green.
+- REJECTED variant Lever 5 v1 (`hz3` `j-30097323753227788`, shipped `--profile release-perf` LTO-on
+  SHA256 `470802a5bcbd3652` vs `P5` `4f62da575` SHA256 `c34988fe02c851f0` vs live SQLite 3.54.1
+  `e82be4ba9f1c98b4`, 5-rep counterbalanced A/B + A/A `scratch/bd_fpr5g_L5_ab_5rep.json`):
+  synchronous setup + in-place `ColdVdbeState`/register reset + borrowed runtime-state/concurrent
+  refill only. Improved 11/11 rows (`trig_src_20000` `-82.46M / -4.91%`, `trig_cte_20000`
+  `-81.55M / -5.36%`, `trig_values_20000` `-66.12M / -4.20%`, controls `-0.32%..-3.49%`,
+  A/A `<= 0.010%`), **REJECTED honestly** because `-82.46M` and `-81.55M` missed the pre-registered
+  `>= 85M Ir` kill line by `2.54M` / `3.45M Ir`. Retry condition: folded directly into v3 below
+  (not standalone).
+- REJECTED variant Lever 5 v2 (`hz4` `j-30097323753227819`, shipped `--profile release-perf` LTO-on
+  SHA256 `58a217d6189b1efd` vs `P5` `c34988fe02c851f0`, 5-rep `scratch/bd_fpr5g_L5v2_ab_5rep.json`):
+  added `Cx::sync_from`, precomputed `MakeRecord` capacity, `compiled_cache_mutation_epoch`, and
+  `verified_rightmost_max_rowid` stamped ONLY on concurrent sessions (`ConcurrentContext`). Cut
+  `trig_values_20000` by `-159.90M (-10.14%, 1.28x -> 1.15x)` and `ctl_insert_txn_20000` by `-30.11M`,
+  **BUT regressed `trig_src_20000` `+98.21M (+5.85%)` and `trig_cte_20000` `+98.33M (+6.46%)`**
+  because autocommit `INSERT ... SELECT` / `WITH ... INSERT` routes through `VdbeEngine::set_transaction`
+  (serialized), which unconditionally invalidated `verified_rightmost_max_rowid`,
+  `last_successful_insert_rowid`, and `rightmost_leaf_cache` across all 60,000 statements.
+  **REJECTED honestly.** Retry condition: stamp serialized/autocommit transactions too (done in v3).
+- KEPT Lever 5 v3 (`hz4` `j-30097323753227826`, shipped `--profile release-perf` LTO-on SHA256
+  `dc1e420722810672` vs `P5` `c34988fe02c851f0` vs live SQLite 3.54.1 `e82be4ba9f1c98b4`, 5-rep
+  counterbalanced A/B + A/A `scratch/bd_fpr5g_L5v3_ab_5rep.json`, `11/11 eq=True`, max A/A `0.029%`):
+  - `trig_src_20000`: `1,678.34M (6.24x) -> 1,496.37M (5.57x)` (`-181.97M / -10.84%`, A/A `+0.013%`, CPU `217.7/24.4ms 8.92x`)
+  - `trig_cte_20000`: `1,522.60M (6.83x) -> 1,346.63M (6.04x)` (`-175.97M / -11.56%`, A/A `-0.006%`, CPU `176.7/20.4ms 8.66x`)
+  - `trig_cte_nocase_20000`: `1,532.07M (6.87x) -> 1,356.10M (6.08x)` (`-175.98M / -11.49%`, A/A `+0.002%`)
+  - `trig_values_20000`: `1,576.09M (1.28x) -> 1,419.90M (1.16x)` (`-156.19M / -9.91%`, A/A `+0.000%`)
+  - `notrig_src_20000`: `-3.99M (-1.04%)`; `notrig_cte_20000`: `-6.41M (-1.84%)`;
+    `ctl_select_20000`: `-16.13M (-1.60%)`; `ctl_insert_txn_20000`: `-30.30M (-4.24%)`;
+    `point_lookups_20k`: `-10.05M (-1.72%)`; `upd_50k`: `-11.81M (-1.45%)`;
+    `scan_agg_200k`: `-40.76M (-1.63%, 2.97x -> 2.92x)`.
+- Verification on `L5v3`: `rustfmt --edition 2024 --check` clean; `ubs --diff` 0 new criticals;
+  5-crate `clippy --no-deps -- -D warnings` 0 warnings (`hz2` `j-30097323753227832`);
+  `fsqlite-types` `test_cx_sync_from` 1/1 (`hz3` `j-30097323753227806`);
+  `fsqlite-vdbe` Lever 5 unit tests 6/6 + `test_vdbe_engine_inline_size_stays_bounded` 1/1
+  (`vmi1152480` `j-30097323753227827`) and full `engine::tests` 529/529 (`hz4` `j-30097323753227815`);
+  9 `fsqlite-core` trigger/VDBE/temp-store/gap-insert integration targets 57/57 (`hz3` `j-30097323753227828`);
+  `test_same_event_trigger_firing_order_lifo_bd_5vr3b` 1/1 (`hz3` `j-30097323753227833`);
+  `recursive_triggers_oracle_e2e` 3/3 (`hz3` `j-30097323753227836`);
+  planted Mutant RED (disabling `if !same_unmodified_txn` in `VdbeEngine::set_transaction`) caught RED by
+  `test_bd_fpr5g_lever5_v3_serialized_txn_generation_and_write_epoch_invalidation` (`vmi1152480`
+  `j-30097323753227842`) and restored.
+- Retry / next on `bd-fpr5g`: remaining gap to `<= 5.0x` on both Ir and CPU (`trig_src_20000` `5.57x` Ir /
+  `8.92x` CPU, `trig_cte_20000` `6.04x` Ir / `8.66x` CPU) is per-row `CompiledInsertReplay` dispatch
+  (`Box::pin` + `execute_insert_dispatch` + `collect_insert_trigger_rows`) and 3x VDBE engine round-trips
+  per fired row -> proceed to Lever 6.
+
 ## 2026-12-04 - WIN (LANDED; 1w callgrind -2,066.07 Ir/txn [-0.76%], execute_commit -1,731.39 Ir/txn [-1.49%], plan+finalize -792.34 Ir/txn [-25.4%], __memcpy -57.97 Ir/txn BELOW P; all 8 uncontended 1/2/4/8w one-row & bulk-1000 rows improved; live SQLite 3.54.1; time/wps cells VOID): inline SmallVec<[PageNumber; 4]> + shared held-lock page set + in-place commit planning in PreparedConcurrentCommit (bd-oidt7)
 
 - Target: concurrent-writer MVCC commit preparation & finalization (`mt-mvcc-bench` 1/2/4/8 writers,

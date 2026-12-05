@@ -19397,6 +19397,7 @@ where
                     original_db_size,
                     savepoint_stack: Vec::new(),
                     savepoint_journal: SavepointJournal::default(),
+                    txn_generation: next_simple_txn_generation(),
                     journal_mode,
                     pool,
                     cleanup_cx,
@@ -19671,6 +19672,7 @@ where
                 original_db_size,
                 savepoint_stack: Vec::new(),
                 savepoint_journal: SavepointJournal::default(),
+                txn_generation: next_simple_txn_generation(),
                 journal_mode,
                 pool,
                 cleanup_cx,
@@ -27920,6 +27922,11 @@ where
     /// Stack of savepoints, pushed on SAVEPOINT and popped on RELEASE.
     savepoint_stack: Vec<SavepointEntry>,
     savepoint_journal: SavepointJournal,
+    /// Monotonic non-zero transaction identity packed into the upper 32 bits of
+    /// [`TransactionHandle::write_epoch`] so distinct transactions (and
+    /// retained-commit boundaries) never share a stamp even at zero writes
+    /// (bd-fpr5g lever 5 v3).
+    txn_generation: u32,
     /// Journal mode captured at transaction start.
     journal_mode: JournalMode,
     /// Buffer pool for allocating write-set pages.
@@ -28036,6 +28043,20 @@ enum ResidentPageLookup {
     NotResident,
 }
 
+static NEXT_SIMPLE_TXN_GENERATION: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(1);
+
+#[inline]
+fn next_simple_txn_generation() -> u32 {
+    loop {
+        let generation =
+            NEXT_SIMPLE_TXN_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if generation != 0 {
+            return generation;
+        }
+    }
+}
+
 impl<V> SimpleTransaction<V>
 where
     V: Vfs,
@@ -28045,6 +28066,12 @@ where
     fn bump_write_epoch(&mut self) {
         self.savepoint_journal.write_epoch =
             self.savepoint_journal.write_epoch.wrapping_add(1);
+    }
+
+    #[inline]
+    fn reset_txn_generation_and_write_epoch(&mut self) {
+        self.txn_generation = next_simple_txn_generation();
+        self.bump_write_epoch();
     }
 
     #[cfg(all(feature = "native", any(unix, windows)))]
@@ -28330,7 +28357,7 @@ where
         self.page_lease.clear();
         self.savepoint_quarantined_allocations.clear();
         self.writes_observed = false;
-        self.bump_write_epoch();
+        self.reset_txn_generation_and_write_epoch();
 
         let mut inner = self
             .inner
@@ -28535,7 +28562,7 @@ where
         self.retained_memory_overlay_dirty_pages.clear();
         self.reset_current_write_set_accounting();
         self.writes_observed = false;
-        self.bump_write_epoch();
+        self.reset_txn_generation_and_write_epoch();
         {
             let mut inner = self
                 .inner
@@ -30055,7 +30082,7 @@ where
         self.reclaimed_abandoned_reservations.clear();
         self.reset_current_write_set_accounting();
         self.writes_observed = false;
-        self.bump_write_epoch();
+        self.reset_txn_generation_and_write_epoch();
         self.original_db_size = update.db_size;
         self.published_visible_commit_seq
             .set(update.visible_commit_seq);
@@ -34332,7 +34359,7 @@ where
         self.clear_savepoints();
         self.rolled_back_pages.clear();
         self.writes_observed = false;
-        self.bump_write_epoch();
+        self.reset_txn_generation_and_write_epoch();
         self.scratch_arena.reset();
 
         attempt.finish_terminal(release)?;
@@ -34996,7 +35023,7 @@ where
     }
 
     fn write_epoch(&self) -> Option<u64> {
-        Some(u64::from(self.savepoint_journal.write_epoch))
+        Some((u64::from(self.txn_generation) << 32) | u64::from(self.savepoint_journal.write_epoch))
     }
 
     fn restore_staged_page_data<'a>(
@@ -37470,7 +37497,7 @@ where
                 self.vacuum_override_freelist = None;
                 self.vacuum_relocated_conflict_pages.clear();
                 self.writes_observed = false;
-                self.bump_write_epoch();
+                self.reset_txn_generation_and_write_epoch();
                 if !metadata_only_single_connection_fast_path {
                     self.txn_read_cache.borrow_mut().clear();
                 }
@@ -37845,7 +37872,7 @@ where
             // explicitly discarded, so a subsequent commit entry with an empty
             // write_set must not trip the defensive assertion.
             self.writes_observed = false;
-            self.bump_write_epoch();
+            self.reset_txn_generation_and_write_epoch();
             let restored_from_journal = self.recover_pending_rollback_journal(&cleanup_cx).await?;
             let inner_arc = Arc::clone(&self.inner);
             let mut inner = inner_arc

@@ -51,6 +51,15 @@ pub(super) struct TriggerBodyKernel {
     sql_key: u64,
     sql_text: Rc<str>,
     identity: InsertReplayIdentity,
+    /// bd-fpr5g lever 5: `compiled_cache_mutation_epoch` at which `program` was
+    /// last verified live in `compiled_cache`, plus the entry's runtime guards
+    /// so `trigger_body_kernel_is_current` skips the `RefCell` + LRU probe +
+    /// SQL comparison while `compiled_cache` is unchanged.
+    compiled_cache_epoch: std::cell::Cell<u64>,
+    reverse_unordered_selects: bool,
+    ignore_check_constraints: bool,
+    concurrent_mode: Option<bool>,
+    plan_statistics_epoch: Option<std::num::NonZeroU32>,
     /// bd-fpr5g lever 2: cached runtime metadata for an admitted one-row
     /// `INSERT ... VALUES` body statement whose program runs directly through
     /// `execute_table_program_with_cx` without re-running `execute_insert_dispatch`'s
@@ -618,6 +627,11 @@ impl Connection {
             sql_key,
             sql_text: Rc::from(&*sql_text),
             identity: self.insert_replay_identity(),
+            compiled_cache_epoch: std::cell::Cell::new(self.compiled_cache_mutation_epoch.get()),
+            reverse_unordered_selects: entry.reverse_unordered_selects,
+            ignore_check_constraints: entry.ignore_check_constraints,
+            concurrent_mode: entry.concurrent_mode,
+            plan_statistics_epoch: entry.plan_statistics_epoch,
             direct_insert,
         }))
     }
@@ -626,10 +640,34 @@ impl Connection {
     /// would run: the replay identity is unchanged and the compiled cache
     /// still holds that entry.
     pub(super) fn trigger_body_kernel_is_current(&self, kernel: &TriggerBodyKernel) -> bool {
-        self.insert_replay_identity() == kernel.identity
-            && self
-                .lookup_compiled_cache(kernel.sql_key, &kernel.sql_text)
-                .is_some_and(|entry| Arc::ptr_eq(&entry.program, &kernel.program))
+        if self.insert_replay_identity() != kernel.identity {
+            return false;
+        }
+        let current_epoch = self.compiled_cache_mutation_epoch.get();
+        if current_epoch == kernel.compiled_cache_epoch.get() {
+            let (reverse_unordered_selects, ignore_check_constraints) = {
+                let state = self.pragma_state.borrow();
+                (
+                    state.reverse_unordered_selects,
+                    state.ignore_check_constraints,
+                )
+            };
+            return kernel.reverse_unordered_selects == reverse_unordered_selects
+                && kernel.ignore_check_constraints == ignore_check_constraints
+                && kernel
+                    .concurrent_mode
+                    .is_none_or(|mode| mode == self.is_concurrent_transaction())
+                && kernel
+                    .plan_statistics_epoch
+                    .is_none_or(|epoch| epoch == self.compiled_cache_write_commit_epoch.get());
+        }
+        let still_cached = self
+            .lookup_compiled_cache(kernel.sql_key, &kernel.sql_text)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.program, &kernel.program));
+        if still_cached {
+            kernel.compiled_cache_epoch.set(current_epoch);
+        }
+        still_cached
     }
 
     /// Whether a kernel may run in the connection's current state. Each of

@@ -2106,12 +2106,21 @@ impl Drop for RightmostLeafCacheEntry {
 /// What an append to the cached rightmost leaf did in the transaction's
 /// staged image of that leaf (bd-i3csr.4).
 enum StagedLeafAppend {
-    /// The store holds no unpublished staged image of the leaf, or a
-    /// different one; nothing changed.
+    /// The store holds no unpublished staged image of the leaf; nothing changed.
     NotStaged,
+    /// The store holds a staged image whose `image_token` differs from the
+    /// cursor's cached copy (another cursor or external write modified the
+    /// leaf), so the cached copy is stale and must NOT be written back.
+    StaleToken,
     /// The append ran there: the row's index and cell offset, or `None` when
     /// it does not fit the leaf.
     Ran(Option<(u16, u16)>),
+}
+
+enum CachedRightmostAppend {
+    Appended,
+    FallbackToHinted,
+    StaleToken,
 }
 
 /// Opaque retained append hint for monotonic table inserts.
@@ -3397,7 +3406,7 @@ impl<P> BtCursor<P> {
         self.seek_cache.clear();
     }
 
-    fn clear_rightmost_leaf_cache(&mut self) {
+    pub fn clear_rightmost_leaf_cache(&mut self) {
         self.rightmost_leaf_cache = None;
     }
 
@@ -12352,8 +12361,13 @@ impl<P: PageWriter> BtCursor<P> {
         ));
         let mut header = cached.header;
         let mut outcome = None;
+        let mut token_mismatch = false;
         let mut append_staged = |staged: &mut PageData| {
-            if outcome.is_some() || staged.image_token() != shown_token {
+            if outcome.is_some() {
+                return;
+            }
+            if staged.image_token() != shown_token {
+                token_mismatch = true;
                 return;
             }
             drop(shown.take());
@@ -12377,7 +12391,11 @@ impl<P: PageWriter> BtCursor<P> {
             if let (Some(page_data), Some(entry)) = (stack_shown, self.stack.last_mut()) {
                 entry.page_data = page_data;
             }
-            return Ok(StagedLeafAppend::NotStaged);
+            return Ok(if token_mismatch {
+                StagedLeafAppend::StaleToken
+            } else {
+                StagedLeafAppend::NotStaged
+            });
         };
         let appended = match appended {
             Ok(appended) => appended,
@@ -12404,18 +12422,23 @@ impl<P: PageWriter> BtCursor<P> {
         cx: &Cx,
         rowid: i64,
         data: &[u8],
-    ) -> Result<bool> {
+    ) -> Result<CachedRightmostAppend> {
         observe_cursor_cancellation(cx)?;
         let Some(mut cached) = self.rightmost_leaf_cache.take() else {
-            return Ok(false);
+            return Ok(CachedRightmostAppend::FallbackToHinted);
         };
         if rowid <= cached.rowid {
-            return Ok(false);
+            return Ok(CachedRightmostAppend::FallbackToHinted);
         }
 
         let appended =
             match self.try_append_in_staged_image_of_cached_leaf(&mut cached, rowid, data)? {
                 StagedLeafAppend::Ran(appended) => appended,
+                StagedLeafAppend::StaleToken => {
+                    self.stack.clear();
+                    self.at_eof = true;
+                    return Ok(CachedRightmostAppend::StaleToken);
+                }
                 StagedLeafAppend::NotStaged => {
                     self.try_append_table_leaf_payload_in_place_no_overflow(
                         cx,
@@ -12448,7 +12471,7 @@ impl<P: PageWriter> BtCursor<P> {
             });
             self.at_eof = false;
             self.rightmost_leaf_cache = Some(cached);
-            return Ok(true);
+            return Ok(CachedRightmostAppend::Appended);
         }
 
         // GH#441: decide fit before an overflow chain is allocated.
@@ -12462,7 +12485,7 @@ impl<P: PageWriter> BtCursor<P> {
             self.stack.clear();
             self.at_eof = true;
             self.clear_rightmost_leaf_cache();
-            return Ok(false);
+            return Ok(CachedRightmostAppend::FallbackToHinted);
         }
 
         let mut cell_data = std::mem::take(&mut self.cell_buf);
@@ -12508,7 +12531,7 @@ impl<P: PageWriter> BtCursor<P> {
                 });
                 self.at_eof = false;
                 self.rightmost_leaf_cache = Some(cached);
-                Ok(true)
+                Ok(CachedRightmostAppend::Appended)
             }
             Ok(None) => {
                 self.cell_buf = cell_data;
@@ -12518,7 +12541,7 @@ impl<P: PageWriter> BtCursor<P> {
                 self.stack.clear();
                 self.at_eof = true;
                 self.clear_rightmost_leaf_cache();
-                Ok(false)
+                Ok(CachedRightmostAppend::FallbackToHinted)
             }
             Err(error) => {
                 self.cell_buf = cell_data;
@@ -13873,11 +13896,15 @@ impl<P: PageWriter> BtCursor<P> {
             .with_btree_op(cx, BtreeOpType::Insert, async |cursor| {
                 if cursor.rightmost_leaf_cache.as_ref().is_some_and(|cached| {
                     cached.page_no == hinted_leaf_page && cached.rowid == hinted_last_rowid
-                }) && cursor
-                    .try_append_on_cached_rightmost_leaf(cx, rowid, data)
-                    .await?
-                {
-                    return Ok(Some(hinted_leaf_page));
+                }) {
+                    match cursor
+                        .try_append_on_cached_rightmost_leaf(cx, rowid, data)
+                        .await?
+                    {
+                        CachedRightmostAppend::Appended => return Ok(Some(hinted_leaf_page)),
+                        CachedRightmostAppend::StaleToken => return Ok(None),
+                        CachedRightmostAppend::FallbackToHinted => {}
+                    }
                 }
                 let hint = cursor
                     .try_table_append_on_hinted_leaf_with_known_last_rowid(
@@ -13913,14 +13940,20 @@ impl<P: PageWriter> BtCursor<P> {
             .with_btree_op(cx, BtreeOpType::Insert, async |cursor| {
                 if cursor.rightmost_leaf_cache.as_ref().is_some_and(|cached| {
                     cached.page_no == hinted_leaf_page && cached.rowid == hinted_last_rowid
-                }) && cursor
-                    .try_append_on_cached_rightmost_leaf(cx, rowid, data)
-                    .await?
-                {
-                    return Ok(cursor
-                        .rightmost_leaf_cache
-                        .as_ref()
-                        .map(TableAppendHint::from));
+                }) {
+                    match cursor
+                        .try_append_on_cached_rightmost_leaf(cx, rowid, data)
+                        .await?
+                    {
+                        CachedRightmostAppend::Appended => {
+                            return Ok(cursor
+                                .rightmost_leaf_cache
+                                .as_ref()
+                                .map(TableAppendHint::from));
+                        }
+                        CachedRightmostAppend::StaleToken => return Ok(None),
+                        CachedRightmostAppend::FallbackToHinted => {}
+                    }
                 }
                 cursor
                     .try_table_append_on_hinted_leaf_with_known_last_rowid(
@@ -15106,25 +15139,28 @@ impl<P: PageWriter> BtreeCursorOps for BtCursor<P> {
                     .map(|cached| (cached.page_no, cached.rowid))
                 {
                     if rowid > cached_rowid {
-                        if cursor
+                        match cursor
                             .try_append_on_cached_rightmost_leaf(cx, rowid, data)
                             .await?
                         {
-                            return Ok(());
-                        }
-                        if cursor
-                            .try_table_append_on_hinted_leaf_with_known_last_rowid(
-                                cx,
-                                cached_page_no,
-                                cached_rowid,
-                                rowid,
-                                data,
-                                true,
-                            )
-                            .await?
-                            .is_some()
-                        {
-                            return Ok(());
+                            CachedRightmostAppend::Appended => return Ok(()),
+                            CachedRightmostAppend::StaleToken => {}
+                            CachedRightmostAppend::FallbackToHinted => {
+                                if cursor
+                                    .try_table_append_on_hinted_leaf_with_known_last_rowid(
+                                        cx,
+                                        cached_page_no,
+                                        cached_rowid,
+                                        rowid,
+                                        data,
+                                        true,
+                                    )
+                                    .await?
+                                    .is_some()
+                                {
+                                    return Ok(());
+                                }
+                            }
                         }
                     } else {
                         // A midstream insert can rebalance the right edge, so drop

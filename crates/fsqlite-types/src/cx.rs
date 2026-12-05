@@ -1152,6 +1152,11 @@ impl BusyWaitBudget {
             started: Arc::clone(&self.started),
         }
     }
+
+    #[inline]
+    fn same_budget(&self, other: &Self) -> bool {
+        self.timeout == other.timeout && Arc::ptr_eq(&self.started, &other.started)
+    }
 }
 
 /// Capability context passed through all effectful operations.
@@ -1372,6 +1377,25 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
     pub fn with_policy_id(mut self, policy_id: u64) -> Self {
         self.policy_id = policy_id;
         self
+    }
+
+    /// Refresh `self` from `other` in place without touching `Arc` refcounts
+    /// when both contexts already share the same `inner` and `busy_wait_budget`
+    /// (bd-fpr5g lever 5 v2).
+    #[inline]
+    pub fn sync_from(&mut self, other: &Self) {
+        if !Arc::ptr_eq(&self.inner, &other.inner) {
+            self.inner = Arc::clone(&other.inner);
+        }
+        self.budget = other.budget;
+        match (&self.busy_wait_budget, &other.busy_wait_budget) {
+            (None, None) => {}
+            (Some(dst), Some(src)) if dst.same_budget(src) => {}
+            _ => self.busy_wait_budget.clone_from(&other.busy_wait_budget),
+        }
+        self.trace_id = other.trace_id;
+        self.decision_id = other.decision_id;
+        self.policy_id = other.policy_id;
     }
 
     /// Returns a view of this context with a tighter effective budget.
@@ -5037,5 +5061,31 @@ fn feature_named_like_test() {
         // child has its own CxInner.
         child.mark_blocking_io_inline_safe();
         assert!(!cx.blocking_io_inline_safe());
+    }
+
+    #[test]
+    fn test_cx_sync_from_skips_reclone_when_identical_and_updates_on_change() {
+        let base = Cx::<FullCaps>::new().with_trace_context(7, 8, 9);
+        let mut target = base.clone();
+        // Identical inner + budget + deadline + trace IDs: sync_from is a no-op.
+        target.sync_from(&base);
+        assert!(Arc::ptr_eq(&target.inner, &base.inner));
+        assert_eq!(target.trace_id(), 7);
+        assert_eq!(target.decision_id(), 8);
+        assert_eq!(target.policy_id(), 9);
+
+        // Changing trace IDs updates in place without re-cloning Arc when inner matches.
+        let updated_ids = base.clone().with_decision_id(42);
+        target.sync_from(&updated_ids);
+        assert!(Arc::ptr_eq(&target.inner, &base.inner));
+        assert_eq!(target.decision_id(), 42);
+
+        // Changing inner (distinct Cx) updates Arc to match the new source.
+        let other = Cx::<FullCaps>::with_budget(Budget::MINIMAL).with_trace_context(1, 2, 3);
+        target.sync_from(&other);
+        assert!(Arc::ptr_eq(&target.inner, &other.inner));
+        assert_eq!(target.trace_id(), 1);
+        assert_eq!(target.decision_id(), 2);
+        assert_eq!(target.policy_id(), 3);
     }
 }

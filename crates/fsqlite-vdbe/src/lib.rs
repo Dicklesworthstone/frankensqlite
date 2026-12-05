@@ -17,7 +17,9 @@ use fsqlite_error::{FrankenError, Result};
 use fsqlite_types::opcode::{
     Opcode, P4, SORTER_COMPARE_TOP_N_PREFLIGHT, SORTER_OPEN_TOP_N_REGISTER, VdbeOp,
 };
+use fsqlite_types::record::PrecomputedSerialTypeKind;
 use fsqlite_types::sync_primitives::Instant;
+use fsqlite_types::PageSize;
 use std::sync::Arc;
 
 pub mod codegen;
@@ -1057,6 +1059,7 @@ impl ProgramBuilder {
         }
         let requires_attached_memdb = compute_requires_attached_memdb(&ops);
         let requires_version_store = ops.iter().any(|op| op.opcode == Opcode::SetSnapshot);
+        let default_page_make_record_capacity = compute_default_page_make_record_capacity(&ops);
         let program = VdbeProgram {
             ops,
             register_count: self.regs.count().max(inferred_register_count),
@@ -1065,6 +1068,7 @@ impl ProgramBuilder {
             has_insert,
             requires_attached_memdb,
             requires_version_store,
+            default_page_make_record_capacity,
             constraint_failure_rows: if self.preserves_rows_on_constraint {
                 ConstraintFailureRows::Preserve
             } else {
@@ -1396,6 +1400,10 @@ pub struct VdbeProgram {
     requires_attached_memdb: bool,
     /// Precomputed flag: true when execution can request historical pages.
     requires_version_store: bool,
+    /// Precomputed MakeRecord lookaside buffer capacity hint for
+    /// [`PageSize::DEFAULT`] (`0` iff the program contains no `Opcode::MakeRecord`)
+    /// so repeated executions do not re-scan `ops` (bd-fpr5g lever 5 v2).
+    default_page_make_record_capacity: u32,
     /// bd-5bq6u: `OR FAIL` keeps rows already written when a later row
     /// violates a constraint; ABORT discards them.
     constraint_failure_rows: ConstraintFailureRows,
@@ -1406,7 +1414,120 @@ pub struct VdbeProgram {
     result_offset_register: Option<i32>,
 }
 
+const MAKE_RECORD_FIXED_WIDTH_RESERVE_BYTES: usize = 9;
+const MAKE_RECORD_VARIABLE_WIDTH_RESERVE_MIN: usize = 64;
+const MAKE_RECORD_VARIABLE_WIDTH_RESERVE_MAX: usize = 512;
+
+#[inline]
+fn compute_record_header_size_hint(content_size: usize) -> usize {
+    let mut header_size = content_size + 1;
+    loop {
+        let needed = fsqlite_types::serial_type::varint_len(header_size as u64) + content_size;
+        if needed <= header_size {
+            return header_size;
+        }
+        header_size = needed;
+    }
+}
+
+#[inline]
+fn make_record_variable_width_reserve(page_size: PageSize) -> usize {
+    usize::try_from(page_size.get())
+        .unwrap_or(fsqlite_types::limits::DEFAULT_PAGE_SIZE as usize)
+        .div_ceil(16)
+        .clamp(
+            MAKE_RECORD_VARIABLE_WIDTH_RESERVE_MIN,
+            MAKE_RECORD_VARIABLE_WIDTH_RESERVE_MAX,
+        )
+}
+
+fn estimate_make_record_capacity_for_affinity(
+    affinity: Option<&str>,
+    n_cols: usize,
+    variable_width_hint: usize,
+) -> usize {
+    let chars = affinity.map_or_else(
+        || smallvec::SmallVec::<[char; 16]>::from_elem('C', n_cols),
+        |aff| aff.chars().collect(),
+    );
+    let column_count = chars.len().max(n_cols);
+    let mut header_content_size = 0usize;
+    let mut body_size = 0usize;
+
+    for idx in 0..column_count {
+        match chars.get(idx).copied().unwrap_or('C') {
+            'X' => {
+                header_content_size += 1;
+            }
+            'C' | 'D' | 'E' => {
+                header_content_size += 1;
+                body_size += MAKE_RECORD_FIXED_WIDTH_RESERVE_BYTES;
+            }
+            _ => {
+                header_content_size += 2;
+                body_size += variable_width_hint;
+            }
+        }
+    }
+
+    compute_record_header_size_hint(header_content_size) + body_size
+}
+
+pub(crate) fn compute_make_record_buffer_capacity(ops: &[VdbeOp], page_size: PageSize) -> usize {
+    let variable_width_hint = make_record_variable_width_reserve(page_size);
+    ops.iter()
+        .filter(|op| op.opcode == Opcode::MakeRecord)
+        .map(|op| -> usize {
+            let n_cols = usize::try_from(op.p2.max(0)).unwrap_or(0);
+            match &op.p4 {
+                P4::Affinity(aff) => estimate_make_record_capacity_for_affinity(
+                    Some(aff.as_str()),
+                    n_cols,
+                    variable_width_hint,
+                ),
+                P4::PrecomputedHeader(header) => {
+                    let body_size = header
+                        .slots
+                        .iter()
+                        .map(|slot| match slot.kind {
+                            PrecomputedSerialTypeKind::NullPlaceholder => 0,
+                            PrecomputedSerialTypeKind::AnyOneByteVarintOrNull => {
+                                MAKE_RECORD_VARIABLE_WIDTH_RESERVE_MIN
+                            }
+                            PrecomputedSerialTypeKind::IntegerOrNull
+                            | PrecomputedSerialTypeKind::RealOrNull => {
+                                MAKE_RECORD_FIXED_WIDTH_RESERVE_BYTES
+                            }
+                        })
+                        .sum::<usize>();
+                    header.template.len() + body_size
+                }
+                _ => estimate_make_record_capacity_for_affinity(None, n_cols, variable_width_hint),
+            }
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn compute_default_page_make_record_capacity(ops: &[VdbeOp]) -> u32 {
+    let cap = compute_make_record_buffer_capacity(ops, PageSize::DEFAULT);
+    u32::try_from(cap).unwrap_or(u32::MAX)
+}
+
 impl VdbeProgram {
+    /// Precomputed MakeRecord lookaside buffer capacity hint for `page_size`
+    /// (O(1) for programs without `MakeRecord` or at `PageSize::DEFAULT`).
+    #[must_use]
+    #[inline]
+    pub fn estimated_make_record_buffer_capacity(&self, page_size: PageSize) -> usize {
+        if self.default_page_make_record_capacity == 0 {
+            return 0;
+        }
+        if page_size == PageSize::DEFAULT && self.default_page_make_record_capacity < u32::MAX {
+            return self.default_page_make_record_capacity as usize;
+        }
+        compute_make_record_buffer_capacity(self.ops.as_slice(), page_size)
+    }
     /// bd-5bq6u: does a constraint failure in this statement keep the rows it
     /// already wrote? True for `OR FAIL`; false for the default ABORT.
     #[must_use]
@@ -3740,6 +3861,31 @@ pub mod temp_store {
         #[must_use]
         pub fn stats(&self) -> &Arc<TempStoreStats> {
             &self.stats
+        }
+
+        /// Whether this runtime already carries the exact policy, budget,
+        /// backend `Arc`, and telemetry `Arc` requested by a connection.
+        /// Used on steady-state `VdbeEngine` reuse to skip rebuilding a fresh
+        /// `TempStoreRuntime` (and repeating atomic policy updates) per
+        /// statement (bd-fpr5g lever 5).
+        #[must_use]
+        pub fn matches_policy(
+            &self,
+            mode: TempStoreMode,
+            budget_bytes: usize,
+            hard_heap_limit_bytes: Option<usize>,
+            backend: Option<&Arc<dyn TempFileBackend>>,
+            stats: &Arc<TempStoreStats>,
+        ) -> bool {
+            self.mode == mode
+                && self.budget_bytes == budget_bytes.max(1)
+                && self.hard_heap_limit_bytes == hard_heap_limit_bytes
+                && Arc::ptr_eq(&self.stats, stats)
+                && match (self.backend.as_ref(), backend) {
+                    (Some(current), Some(next)) => Arc::ptr_eq(current, next),
+                    (None, None) => true,
+                    _ => false,
+                }
         }
 
         /// Enforce `hard_heap_limit` when operating in memory-only mode.

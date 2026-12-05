@@ -269,7 +269,7 @@ use fsqlite_vdbe::codegen::{
 use fsqlite_vdbe::engine::set_vdbe_metrics_enabled;
 use fsqlite_vdbe::engine::{
     ConstraintFailureAction, ExactResultRowOutcome, ExecOutcome, MemDatabase, MemDbVersionToken,
-    MemRowValues, MemTable, ReplaceVictim, ReusableTableExecutionState, SharedTxnPageIo,
+    MemRowValues, MemTable, ReplaceVictim, ReusableTableExecutionStateRef, SharedTxnPageIo,
     StagedReplaceWrite, VdbeEngine,
     VdbeMetricsSnapshot, reset_vdbe_metrics, vdbe_metrics_snapshot,
 };
@@ -11248,18 +11248,18 @@ impl PreparedStatement<'_> {
         &self,
     ) -> (
         TableExecutionRuntimeRequirements,
-        Option<TableExecutionRuntimeInputs>,
+        Option<&TableExecutionRuntimeInputs>,
     ) {
         if let Some(dispatch) = self.precompiled_dml() {
             return (
                 dispatch.runtime_requirements,
-                dispatch.static_runtime_inputs.clone(),
+                dispatch.static_runtime_inputs.as_ref(),
             );
         }
         if let Some(fast_path) = self.prepared_update_delete_fast_path() {
             return (
                 fast_path.runtime_requirements,
-                fast_path.static_runtime_inputs.clone(),
+                fast_path.static_runtime_inputs.as_ref(),
             );
         }
         (TableExecutionRuntimeRequirements::read_path(), None)
@@ -11508,55 +11508,40 @@ impl PreparedStatement<'_> {
         let reject_mem = *self.conn.reject_mem_fallback.borrow();
         let (runtime_requirements, static_runtime_inputs) =
             self.prepared_table_program_runtime_inputs();
-        let runtime_inputs = match static_runtime_inputs {
-            Some(inputs) => inputs,
-            None => self.conn.table_execution_runtime_inputs(runtime_requirements),
-        };
         let cookie = *self.conn.schema_cookie.borrow();
+        let concurrent_session_id = self.conn.ensure_cached_concurrent_session_id()?;
         let txn = self.conn.active_txn.borrow_mut().take().ok_or_else(|| {
             FrankenError::Internal(
                 "prepared UPDATE/DELETE DML handoff expected active transaction".to_owned(),
             )
         })?;
-        let concurrent_ctx = self.conn.concurrent_exec_context()?;
-
-        let cached = self.conn.cached_vdbe_engine.borrow_mut().take();
-        let ((result, txn_back), mut engine_back) = execute_table_program_with_db(
+        let prepared = self.conn.prepare_table_program_engine(
             self.program.as_ref(),
             params,
-            func_registry,
-            &self.conn.collation_registry,
-            &self.conn.conflict_topology_domain,
+            Some(func_registry),
             op_cx,
-            db,
             Some(txn),
             cookie,
-            concurrent_ctx,
-            runtime_inputs.autoincrement_seq_by_root_page,
-            runtime_inputs.rowid_alias_col_by_root_page,
-            runtime_inputs.table_column_count_by_root_page,
-            runtime_inputs.first_not_null_non_ipk_col_by_root_page,
-            runtime_inputs.ipk_label_by_root_page,
-            runtime_inputs.column_defaults_by_root_page,
-            runtime_inputs.index_desc_flags_by_root_page,
-            runtime_inputs.index_collations_by_root_page,
-            runtime_inputs.record_slots_by_root_page,
-            runtime_inputs.real_columns_by_root_page,
+            concurrent_session_id,
+            runtime_requirements,
+            static_runtime_inputs,
             reject_mem,
-            self.conn.memdb_rows_loaded.get(),
-            self.conn.memdb_storage_count_shortcuts_safe.get(),
-            self.conn.version_store_for_program(self.program.as_ref()),
             page_size,
-            self.conn.db_text_encoding.get(),
             false,
-            None,
             None,
             false,
             true,
-            cached,
             Vec::new(),
-            self.conn.statement_parallel_workers(),
-            self.conn.build_temp_store_runtime(),
+            Some(self.conn.statement_parallel_workers()),
+            false,
+        );
+        let ((result, txn_back), mut engine_back) = execute_table_program_with_db(
+            prepared,
+            self.program.as_ref(),
+            params,
+            db,
+            false,
+            None,
             false,
             self.conn.statement_elides_stmt_journal.get(),
         )
@@ -11695,10 +11680,6 @@ impl PreparedStatement<'_> {
         let reject_mem = *self.conn.reject_mem_fallback.borrow();
         let (runtime_requirements, static_runtime_inputs) =
             self.prepared_table_program_runtime_inputs();
-        let runtime_inputs = match static_runtime_inputs {
-            Some(inputs) => inputs,
-            None => self.conn.table_execution_runtime_inputs(runtime_requirements),
-        };
         let cookie = *self.conn.schema_cookie.borrow();
         let had_active_txn = self.conn.active_txn.borrow().is_some();
         let inherited_implicit_read_txn =
@@ -11706,41 +11687,33 @@ impl PreparedStatement<'_> {
         let had_owned_txn = had_active_txn && !inherited_implicit_read_txn;
 
         let (result, txn_back, was_auto, memdb_count_shortcuts_safe_after_exec) = if had_owned_txn {
+            let concurrent_session_id = self.conn.ensure_cached_concurrent_session_id()?;
             let txn = self.conn.active_txn.borrow_mut().take();
-            let concurrent_ctx = self.conn.concurrent_exec_context()?;
-
-            let cached = self.conn.cached_vdbe_engine.borrow_mut().take();
-            let ((result, txn_back), engine_back) = execute_table_program_exactly_one_row_with_db(
+            let prepared = self.conn.prepare_table_program_engine(
                 self.program.as_ref(),
                 params,
-                func_registry,
-                &self.conn.collation_registry,
-                &self.conn.conflict_topology_domain,
+                Some(func_registry),
                 op_cx,
-                db,
                 txn,
                 cookie,
-                concurrent_ctx,
-                runtime_inputs.autoincrement_seq_by_root_page,
-                runtime_inputs.rowid_alias_col_by_root_page,
-                runtime_inputs.table_column_count_by_root_page,
-                runtime_inputs.first_not_null_non_ipk_col_by_root_page,
-                runtime_inputs.ipk_label_by_root_page,
-                runtime_inputs.column_defaults_by_root_page,
-                runtime_inputs.index_desc_flags_by_root_page,
-                runtime_inputs.index_collations_by_root_page,
-                runtime_inputs.record_slots_by_root_page,
-                runtime_inputs.real_columns_by_root_page,
+                concurrent_session_id,
+                runtime_requirements,
+                static_runtime_inputs,
                 reject_mem,
-                self.conn.memdb_rows_loaded.get(),
-                self.conn.memdb_storage_count_shortcuts_safe.get(),
-                self.conn.version_store_for_program(self.program.as_ref()),
                 page_size,
-                self.conn.db_text_encoding.get(),
-                max_collected_result_rows,
                 true,
-                cached,
-                self.conn.build_temp_store_runtime(),
+                Some(max_collected_result_rows),
+                false,
+                true,
+                Vec::new(),
+                None,
+                false,
+            );
+            let ((result, txn_back), engine_back) = execute_table_program_exactly_one_row_with_db(
+                prepared,
+                self.program.as_ref(),
+                params,
+                db,
                 self.conn.statement_elides_stmt_journal.get(),
             )
             .await;
@@ -11767,38 +11740,31 @@ impl PreparedStatement<'_> {
                     .await?
             };
             let txn = self.conn.active_txn.borrow_mut().take();
-            let cached = self.conn.cached_vdbe_engine.borrow_mut().take();
-            let ((result, txn_back), engine_back) = execute_table_program_exactly_one_row_with_db(
+            let prepared = self.conn.prepare_table_program_engine(
                 self.program.as_ref(),
                 params,
-                func_registry,
-                &self.conn.collation_registry,
-                &self.conn.conflict_topology_domain,
+                Some(func_registry),
                 op_cx,
-                db,
                 txn,
                 cookie,
                 None,
-                runtime_inputs.autoincrement_seq_by_root_page,
-                runtime_inputs.rowid_alias_col_by_root_page,
-                runtime_inputs.table_column_count_by_root_page,
-                runtime_inputs.first_not_null_non_ipk_col_by_root_page,
-                runtime_inputs.ipk_label_by_root_page,
-                runtime_inputs.column_defaults_by_root_page,
-                runtime_inputs.index_desc_flags_by_root_page,
-                runtime_inputs.index_collations_by_root_page,
-                runtime_inputs.record_slots_by_root_page,
-                runtime_inputs.real_columns_by_root_page,
+                runtime_requirements,
+                static_runtime_inputs,
                 reject_mem,
-                self.conn.memdb_rows_loaded.get(),
-                self.conn.memdb_storage_count_shortcuts_safe.get(),
-                self.conn.version_store_for_program(self.program.as_ref()),
                 page_size,
-                self.conn.db_text_encoding.get(),
-                max_collected_result_rows,
                 true,
-                cached,
-                self.conn.build_temp_store_runtime(),
+                Some(max_collected_result_rows),
+                false,
+                true,
+                Vec::new(),
+                None,
+                false,
+            );
+            let ((result, txn_back), engine_back) = execute_table_program_exactly_one_row_with_db(
+                prepared,
+                self.program.as_ref(),
+                params,
+                db,
                 self.conn.statement_elides_stmt_journal.get(),
             )
             .await;
@@ -11892,10 +11858,6 @@ impl PreparedStatement<'_> {
         let reject_mem = *self.conn.reject_mem_fallback.borrow();
         let (runtime_requirements, static_runtime_inputs) =
             self.prepared_table_program_runtime_inputs();
-        let runtime_inputs = match static_runtime_inputs {
-            Some(inputs) => inputs,
-            None => self.conn.table_execution_runtime_inputs(runtime_requirements),
-        };
         let cookie = *self.conn.schema_cookie.borrow();
         let had_active_txn = self.conn.active_txn.borrow().is_some();
         let inherited_implicit_read_txn =
@@ -11903,46 +11865,35 @@ impl PreparedStatement<'_> {
         let had_owned_txn = had_active_txn && !inherited_implicit_read_txn;
 
         let (result, txn_back, was_auto, memdb_count_shortcuts_safe_after_exec) = if had_owned_txn {
+            let concurrent_session_id = self.conn.ensure_cached_concurrent_session_id()?;
             let txn = self.conn.active_txn.borrow_mut().take();
-            let concurrent_ctx = self.conn.concurrent_exec_context()?;
-
-            let cached = self.conn.cached_vdbe_engine.borrow_mut().take();
-            let ((result, txn_back), engine_back) = execute_table_program_with_db(
+            let prepared = self.conn.prepare_table_program_engine(
                 self.program.as_ref(),
                 params,
-                func_registry,
-                &self.conn.collation_registry,
-                &self.conn.conflict_topology_domain,
+                Some(func_registry),
                 op_cx,
-                db,
                 txn,
                 cookie,
-                concurrent_ctx,
-                runtime_inputs.autoincrement_seq_by_root_page,
-                runtime_inputs.rowid_alias_col_by_root_page,
-                runtime_inputs.table_column_count_by_root_page,
-                runtime_inputs.first_not_null_non_ipk_col_by_root_page,
-                runtime_inputs.ipk_label_by_root_page,
-                runtime_inputs.column_defaults_by_root_page,
-                runtime_inputs.index_desc_flags_by_root_page,
-                runtime_inputs.index_collations_by_root_page,
-                runtime_inputs.record_slots_by_root_page,
-                runtime_inputs.real_columns_by_root_page,
+                concurrent_session_id,
+                runtime_requirements,
+                static_runtime_inputs,
                 reject_mem,
-                self.conn.memdb_rows_loaded.get(),
-                self.conn.memdb_storage_count_shortcuts_safe.get(),
-                self.conn.version_store_for_program(self.program.as_ref()),
                 page_size,
-                self.conn.db_text_encoding.get(),
                 collect_rows,
                 max_collected_result_rows,
-                row_handler.map(TableRowSink::Handler),
                 invalidate_memdb_count_shortcuts_on_success,
                 true,
-                cached,
                 Vec::new(),
-                self.conn.statement_parallel_workers(),
-                self.conn.build_temp_store_runtime(),
+                Some(self.conn.statement_parallel_workers()),
+                false,
+            );
+            let ((result, txn_back), engine_back) = execute_table_program_with_db(
+                prepared,
+                self.program.as_ref(),
+                params,
+                db,
+                collect_rows,
+                row_handler.map(TableRowSink::Handler),
                 false,
                 self.conn.statement_elides_stmt_journal.get(),
             )
@@ -11970,43 +11921,33 @@ impl PreparedStatement<'_> {
                     .await?
             };
             let txn = self.conn.active_txn.borrow_mut().take();
-            let cached = self.conn.cached_vdbe_engine.borrow_mut().take();
-            let ((result, txn_back), engine_back) = execute_table_program_with_db(
+            let prepared = self.conn.prepare_table_program_engine(
                 self.program.as_ref(),
                 params,
-                func_registry,
-                &self.conn.collation_registry,
-                &self.conn.conflict_topology_domain,
+                Some(func_registry),
                 op_cx,
-                db,
                 txn,
                 cookie,
                 None,
-                runtime_inputs.autoincrement_seq_by_root_page,
-                runtime_inputs.rowid_alias_col_by_root_page,
-                runtime_inputs.table_column_count_by_root_page,
-                runtime_inputs.first_not_null_non_ipk_col_by_root_page,
-                runtime_inputs.ipk_label_by_root_page,
-                runtime_inputs.column_defaults_by_root_page,
-                runtime_inputs.index_desc_flags_by_root_page,
-                runtime_inputs.index_collations_by_root_page,
-                runtime_inputs.record_slots_by_root_page,
-                runtime_inputs.real_columns_by_root_page,
+                runtime_requirements,
+                static_runtime_inputs,
                 reject_mem,
-                self.conn.memdb_rows_loaded.get(),
-                self.conn.memdb_storage_count_shortcuts_safe.get(),
-                self.conn.version_store_for_program(self.program.as_ref()),
                 page_size,
-                self.conn.db_text_encoding.get(),
                 collect_rows,
                 max_collected_result_rows,
-                row_handler.map(TableRowSink::Handler),
                 invalidate_memdb_count_shortcuts_on_success,
                 true,
-                cached,
                 Vec::new(),
-                self.conn.statement_parallel_workers(),
-                self.conn.build_temp_store_runtime(),
+                Some(self.conn.statement_parallel_workers()),
+                false,
+            );
+            let ((result, txn_back), engine_back) = execute_table_program_with_db(
+                prepared,
+                self.program.as_ref(),
+                params,
+                db,
+                collect_rows,
+                row_handler.map(TableRowSink::Handler),
                 false,
                 self.conn.statement_elides_stmt_journal.get(),
             )
@@ -16013,6 +15954,7 @@ struct TableExecutionMetadataCacheEntry {
     /// column (bd-real-affinity-on-read-lsjei). See
     /// `VdbeEngine::set_shared_real_columns_by_root_page`.
     real_columns_by_root_page: Arc<HbHashMap<i32, Arc<[bool]>>>,
+    #[cfg(test)]
     cached_read_runtime_inputs: TableExecutionRuntimeInputs,
 }
 
@@ -17213,6 +17155,10 @@ pub struct Connection {
     /// Optional caller-injected [`TempFileBackend`] (used by fault-injection
     /// and custom-VFS tests without mutating process-global state).
     custom_temp_file_backend: RefCell<Option<Arc<dyn TempFileBackend>>>,
+    /// Cached default VFS [`TempFileBackend`] (bd-fpr5g lever 5): boxed so
+    /// `Connection` pays only 8 bytes inline and invalidated whenever
+    /// `temp_store_directory` changes or cipher state flips.
+    cached_default_temp_backend: RefCell<Option<Box<CachedDefaultTempBackend>>>,
     /// Commit-path safety regime. `Safe` (default) always runs the full
     /// SSI validation. `LabUnsafe` enables the `ssi_e_process_gate` skip
     /// path. Controlled by `PRAGMA fsqlite.write_merge`.
@@ -17820,6 +17766,8 @@ pub struct Connection {
     /// repeated `execute()`/`execute_with_params()` calls skip compilation.
     /// Invalidated alongside parse_cache when schema_cookie changes.
     compiled_cache: RefCell<LruCache<u64, Arc<CompiledCacheEntry>>>,
+    /// bd-fpr5g lever 5: bumped whenever `compiled_cache` mutates (`put`, `pop`, `clear`).
+    compiled_cache_mutation_epoch: Cell<u64>,
     /// bd-5310l / bd-5h410: top-level statements known to pass pre-dispatch
     /// validation unchanged, keyed by the address of their parse-cache `Arc`;
     /// each entry holds that `Arc` and the guard it passed under.
@@ -19677,6 +19625,7 @@ impl Connection {
             temp_store_stats: Arc::new(TempStoreStats::new()),
             temp_store_directory: RefCell::new(None),
             custom_temp_file_backend: RefCell::new(None),
+            cached_default_temp_backend: RefCell::new(None),
             write_merge_mode: Cell::new(WriteMergeMode::Safe),
             write_merge_lab_unsafe_warned: Cell::new(false),
             fused_lane_tracing_suppression_warned: Cell::new(false),
@@ -19831,6 +19780,7 @@ impl Connection {
             parse_cache: RefCell::new(LruCache::new(default_statement_cache_capacity())),
             parse_cache_cookie: RefCell::new(0),
             compiled_cache: RefCell::new(LruCache::new(default_statement_cache_capacity())),
+            compiled_cache_mutation_epoch: Cell::new(0),
             validated_statements: RefCell::new(LruCache::new(validated_statement_cache_capacity())),
             top_level_statement: RefCell::new(None),
             validated_statement_hits: Cell::new(0),
@@ -20425,6 +20375,7 @@ impl Connection {
             temp_store_stats: Arc::new(TempStoreStats::new()),
             temp_store_directory: RefCell::new(None),
             custom_temp_file_backend: RefCell::new(None),
+            cached_default_temp_backend: RefCell::new(None),
             write_merge_mode: Cell::new(WriteMergeMode::Safe),
             write_merge_lab_unsafe_warned: Cell::new(false),
             fused_lane_tracing_suppression_warned: Cell::new(false),
@@ -20597,6 +20548,7 @@ impl Connection {
             parse_cache_cookie: RefCell::new(0),
             // Compiled bytecode cache (bd-1dp9.6.7.2.2)
             compiled_cache: RefCell::new(LruCache::new(default_statement_cache_capacity())),
+            compiled_cache_mutation_epoch: Cell::new(0),
             validated_statements: RefCell::new(LruCache::new(validated_statement_cache_capacity())),
             top_level_statement: RefCell::new(None),
             validated_statement_hits: Cell::new(0),
@@ -21351,6 +21303,7 @@ impl Connection {
         let _ = self.cached_write_txn.borrow_mut().take();
         self.parse_cache.borrow_mut().clear();
         self.compiled_cache.borrow_mut().clear();
+        self.bump_compiled_cache_mutation_epoch();
         self.prepared_cache.borrow_mut().clear();
         self.storage_count_cache.borrow_mut().clear();
         self.prepared_indexed_equality_cache.borrow_mut().clear();
@@ -32172,6 +32125,7 @@ impl Connection {
             }
         }
         *self.temp_store_directory.borrow_mut() = dir;
+        *self.cached_default_temp_backend.borrow_mut() = None;
         Ok(())
     }
 
@@ -32193,11 +32147,39 @@ impl Connection {
         )
     }
 
+    #[inline]
+    fn ensure_default_temp_file_backend_cached(&self, encrypt_temp_files: bool) {
+        let needs_init = self
+            .cached_default_temp_backend
+            .borrow()
+            .as_ref()
+            .is_none_or(|cached| cached.encrypt_temp_files != encrypt_temp_files);
+        if needs_init {
+            let dir = self.temp_store_directory.borrow().clone();
+            let backend = default_vfs_temp_file_backend(dir, encrypt_temp_files);
+            *self.cached_default_temp_backend.borrow_mut() = Some(Box::new(
+                CachedDefaultTempBackend {
+                    encrypt_temp_files,
+                    backend,
+                },
+            ));
+        }
+    }
+
     /// Construct the active [`TempStoreRuntime`] governing VDBE sorters,
     /// ephemeral B-trees, and `TEMP` tables for the next operation.
     fn build_temp_store_runtime(&self) -> TempStoreRuntime {
-        let mode = TempStoreMode::from_pragma_i64(self.pragma_state.borrow().temp_store);
-        let budget_bytes = self.temp_store_budget_bytes();
+        let (mode, budget_bytes) = {
+            let state = self.pragma_state.borrow();
+            (
+                TempStoreMode::from_pragma_i64(state.temp_store),
+                fsqlite_vdbe::pragma::effective_temp_budget_bytes(
+                    state.temp_cache_size,
+                    state.cache_size,
+                    state.page_size,
+                ),
+            )
+        };
         let hard_raw = fsqlite_vdbe::pragma::hard_heap_limit();
         let hard_heap_limit_bytes =
             (hard_raw > 0).then(|| usize::try_from(hard_raw).unwrap_or(usize::MAX));
@@ -32205,9 +32187,12 @@ impl Connection {
             if let Some(custom) = self.custom_temp_file_backend.borrow().clone() {
                 Some(custom)
             } else {
-                let dir = self.temp_store_directory.borrow().clone();
                 let encrypt_temp_files = self.pager.page_cipher_slot().is_enabled();
-                Some(default_vfs_temp_file_backend(dir, encrypt_temp_files))
+                self.ensure_default_temp_file_backend_cached(encrypt_temp_files);
+                self.cached_default_temp_backend
+                    .borrow()
+                    .as_ref()
+                    .map(|cached| Arc::clone(&cached.backend))
             };
         TempStoreRuntime::new(
             mode,
@@ -32216,6 +32201,50 @@ impl Connection {
             backend,
             Arc::clone(&self.temp_store_stats),
         )
+    }
+
+    /// Synchronize a reusable `VdbeEngine`'s [`TempStoreRuntime`] policy in
+    /// place without allocating a fresh backend or cloning `Arc`s when the
+    /// active policy matches (bd-fpr5g lever 5).
+    fn sync_engine_temp_store_runtime(&self, engine: &mut VdbeEngine) {
+        let (mode, budget_bytes) = {
+            let state = self.pragma_state.borrow();
+            (
+                TempStoreMode::from_pragma_i64(state.temp_store),
+                fsqlite_vdbe::pragma::effective_temp_budget_bytes(
+                    state.temp_cache_size,
+                    state.cache_size,
+                    state.page_size,
+                ),
+            )
+        };
+        let hard_raw = fsqlite_vdbe::pragma::hard_heap_limit();
+        let hard_heap_limit_bytes =
+            (hard_raw > 0).then(|| usize::try_from(hard_raw).unwrap_or(usize::MAX));
+        let custom_guard = self.custom_temp_file_backend.borrow();
+        if let Some(custom) = custom_guard.as_ref() {
+            engine.sync_temp_store_runtime_ref(
+                mode,
+                budget_bytes,
+                hard_heap_limit_bytes,
+                Some(custom),
+                &self.temp_store_stats,
+            );
+            return;
+        }
+        drop(custom_guard);
+
+        let encrypt_temp_files = self.pager.page_cipher_slot().is_enabled();
+        self.ensure_default_temp_file_backend_cached(encrypt_temp_files);
+        let default_guard = self.cached_default_temp_backend.borrow();
+        let backend = default_guard.as_ref().map(|cached| &cached.backend);
+        engine.sync_temp_store_runtime_ref(
+            mode,
+            budget_bytes,
+            hard_heap_limit_bytes,
+            backend,
+            &self.temp_store_stats,
+        );
     }
 
     /// Whether in-memory `MemDatabase` fast paths that bypass VDBE sorting or
@@ -32475,22 +32504,81 @@ impl Connection {
         }
     }
 
-    fn concurrent_exec_context(&self) -> Result<Option<ConcurrentExecContext>> {
-        let Some((session_id, handle)) = self.concurrent_session_handle()? else {
+    /// Validate that an active concurrent transaction has its session handle
+    /// cached in `self.cached_concurrent_handle` without cloning any `Arc`s
+    /// (bd-fpr5g lever 5).
+    fn ensure_cached_concurrent_session_id(&self) -> Result<Option<u64>> {
+        if !self.concurrent_txn.get() {
             return Ok(None);
-        };
-        Ok(Some(ConcurrentExecContext {
-            session_id,
-            handle,
-            lock_table: Arc::clone(&self.concurrent_lock_table),
-            commit_index: Arc::clone(&self.concurrent_commit_index),
-            rowid_allocator: Arc::clone(&self._shared_mvcc_state.rowid_allocator),
-            schema_epoch: SchemaEpoch::new((*self.schema_cookie.borrow()).into()),
-            rowid_statement: self.concurrent_rowid_statement.get(),
-            rowid_begin_generation: self.concurrent_begin_write_generation.get(),
-            #[allow(clippy::cast_sign_loss)]
-            busy_timeout_ms: self.pragma_state.borrow().busy_timeout_ms.max(0) as u64,
-        }))
+        }
+        let session_id = (*self.concurrent_session_id.borrow()).ok_or_else(|| {
+            FrankenError::Internal(
+                "concurrent transaction missing session during VDBE setup; rollback required"
+                    .to_owned(),
+            )
+        })?;
+        let has_cached = self
+            .cached_concurrent_handle
+            .borrow()
+            .as_ref()
+            .is_some_and(|(cached_id, _)| *cached_id == session_id);
+        if !has_cached {
+            let handle = lock_unpoisoned(&self.concurrent_registry)
+                .handle(session_id)
+                .ok_or_else(|| {
+                    FrankenError::Internal(
+                        "concurrent transaction missing handle during VDBE setup".to_owned(),
+                    )
+                })?;
+            *self.cached_concurrent_handle.borrow_mut() = Some((session_id, handle));
+        }
+        Ok(Some(session_id))
+    }
+
+    /// Attach `txn` (and its concurrent MVCC context when `concurrent_session_id`
+    /// is `Some`) to `engine` by borrowing `Arc`s from `self`, avoiding per-statement
+    /// `Arc` refcount traffic and handle mutex locks on steady-state reuse
+    /// (bd-fpr5g lever 5).
+    fn attach_transaction_to_engine(
+        &self,
+        engine: &mut VdbeEngine,
+        txn: Option<TransactionKind>,
+        concurrent_session_id: Option<u64>,
+        enable_storage_reads_when_no_txn: bool,
+    ) {
+        if let Some(txn) = txn {
+            if let Some(session_id) = concurrent_session_id {
+                let handle_guard = self.cached_concurrent_handle.borrow();
+                if let Some((cached_id, handle)) = handle_guard.as_ref()
+                    && *cached_id == session_id
+                {
+                    #[allow(clippy::cast_sign_loss)]
+                    let busy_timeout_ms =
+                        self.pragma_state.borrow().busy_timeout_ms.max(0) as u64;
+                    engine.set_transaction_concurrent_ref(
+                        txn,
+                        session_id,
+                        handle,
+                        &self.concurrent_lock_table,
+                        &self.concurrent_commit_index,
+                        busy_timeout_ms,
+                    );
+                    engine.set_concurrent_rowid_allocator_ref(
+                        &self._shared_mvcc_state.rowid_allocator,
+                        SchemaEpoch::new((*self.schema_cookie.borrow()).into()),
+                        session_id,
+                        self.concurrent_rowid_statement.get(),
+                        self.concurrent_begin_write_generation.get(),
+                    );
+                } else {
+                    engine.set_transaction(txn);
+                }
+            } else {
+                engine.set_transaction(txn);
+            }
+        } else if enable_storage_reads_when_no_txn {
+            engine.enable_storage_read_cursors(true);
+        }
     }
 
     /// Returns a reference to the root capability context for this connection.
@@ -32990,18 +33078,16 @@ impl Connection {
     }
 
     #[inline]
-    fn version_store(&self) -> Arc<VersionStore> {
-        Arc::clone(
-            self.version_store
-                .get_or_init(|| Arc::new(VersionStore::new(self.pager.page_size()))),
-        )
+    fn version_store_ref(&self) -> &Arc<VersionStore> {
+        self.version_store
+            .get_or_init(|| Arc::new(VersionStore::new(self.pager.page_size())))
     }
 
     #[inline]
-    fn version_store_for_program(&self, program: &VdbeProgram) -> Option<Arc<VersionStore>> {
+    fn version_store_ref_for_program(&self, program: &VdbeProgram) -> Option<&Arc<VersionStore>> {
         program
             .requires_version_store()
-            .then(|| self.version_store())
+            .then(|| self.version_store_ref())
     }
 
     /// An explicit BEGIN on a `:memory:` connection leaves a stale row mirror
@@ -46521,6 +46607,7 @@ impl Connection {
     /// CTEs to force dispatch through the uncached slow path. See issue #72.
     pub fn clear_compilation_reuse_caches(&self) {
         self.compiled_cache.borrow_mut().clear();
+        self.bump_compiled_cache_mutation_epoch();
         self.prepared_cache.borrow_mut().clear();
         if let Some(cache) = self.trigger_frame_schemas.borrow_mut().as_mut() {
             cache.entries.clear();
@@ -46578,6 +46665,7 @@ impl Connection {
                 // connection: clear before wrapping to 1 so an ancient entry
                 // can never match epoch 1.
                 self.compiled_cache.borrow_mut().clear();
+                self.bump_compiled_cache_mutation_epoch();
                 self.compiled_cache_write_commit_epoch
                     .set(std::num::NonZeroU32::MIN);
             }
@@ -46741,6 +46829,12 @@ impl Connection {
 
     // ── bd-1dp9.6.7.2.2: Schema-scoped compiled cache ─────────────────
 
+    #[inline]
+    fn bump_compiled_cache_mutation_epoch(&self) {
+        self.compiled_cache_mutation_epoch
+            .set(self.compiled_cache_mutation_epoch.get().wrapping_add(1));
+    }
+
     /// Look up a cached compiled VdbeProgram by SQL hash.
     fn lookup_compiled_cache(&self, key: u64, sql: &str) -> Option<Arc<CompiledCacheEntry>> {
         let (reverse_unordered_selects, ignore_check_constraints) = {
@@ -46776,6 +46870,7 @@ impl Connection {
         let compiled_removed = cache.peek(&key).is_some_and(|e| e.sql == sql);
         if compiled_removed {
             cache.pop(&key);
+            self.bump_compiled_cache_mutation_epoch();
         }
         drop(cache);
 
@@ -46849,6 +46944,7 @@ impl Connection {
             plan_statistics_epoch,
         });
         cache.put(key, Arc::clone(&entry));
+        self.bump_compiled_cache_mutation_epoch();
         entry
     }
 
@@ -81621,6 +81717,7 @@ impl Connection {
             .collect()
     }
 
+    #[cfg(test)]
     fn table_execution_runtime_inputs(
         &self,
         requirements: TableExecutionRuntimeRequirements,
@@ -81663,6 +81760,238 @@ impl Connection {
             index_collations_by_root_page: Arc::clone(&metadata.index_collations_by_root_page),
             record_slots_by_root_page: Arc::clone(&metadata.record_slots_by_root_page),
             real_columns_by_root_page: Arc::clone(&metadata.real_columns_by_root_page),
+        }
+    }
+
+    #[inline]
+    fn ensure_table_execution_metadata_cached(&self) {
+        let schema_generation = self.schema_generation();
+        let hit = self
+            .table_execution_metadata_cache
+            .borrow()
+            .as_ref()
+            .is_some_and(|entry| entry.schema_generation == schema_generation);
+        if !hit {
+            let _ = self.table_execution_metadata();
+        }
+    }
+
+    /// Apply schema/runtime execution metadata to `engine` by borrowing `Arc`s
+    /// directly from `static_runtime_inputs` or `table_execution_metadata_cache`,
+    /// avoiding ~20 atomic refcount updates per statement on steady-state reuse
+    /// (bd-fpr5g lever 5).
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+    fn apply_table_execution_state_to_engine(
+        &self,
+        engine: &mut VdbeEngine,
+        program: Option<&VdbeProgram>,
+        func_registry_override: Option<&Arc<FunctionRegistry>>,
+        schema_cookie: u32,
+        runtime_requirements: TableExecutionRuntimeRequirements,
+        static_runtime_inputs: Option<&TableExecutionRuntimeInputs>,
+        reject_mem_fallback: bool,
+        collect_result_rows: bool,
+        max_collected_result_rows: Option<usize>,
+    ) {
+        let owned_func_guard = func_registry_override
+            .is_none()
+            .then(|| self.func_registry.borrow());
+        let func_registry: &Arc<FunctionRegistry> =
+            match (func_registry_override, owned_func_guard.as_deref()) {
+                (Some(reg), _) | (None, Some(reg)) => reg,
+                (None, None) => {
+                    unreachable!("func_registry borrow guard always present when override is None")
+                }
+            };
+        let version_store = program.and_then(|prog| self.version_store_ref_for_program(prog));
+        let memdb_rows_loaded = self.memdb_rows_loaded.get();
+        let storage_cursor_memdb_count_shortcuts_safe =
+            self.memdb_storage_count_shortcuts_safe.get();
+        let text_encoding = self.db_text_encoding.get();
+
+        if let Some(inputs) = static_runtime_inputs {
+            let _ = engine.apply_reusable_table_execution_state_ref(
+                ReusableTableExecutionStateRef {
+                    func_registry,
+                    collation_registry: &self.collation_registry,
+                    schema_cookie,
+                    autoincrement_seq_by_root_page: (!inputs
+                        .autoincrement_seq_by_root_page
+                        .is_empty())
+                    .then_some(&inputs.autoincrement_seq_by_root_page),
+                    rowid_alias_col_by_root_page: &inputs.rowid_alias_col_by_root_page,
+                    table_column_count_by_root_page: &inputs.table_column_count_by_root_page,
+                    first_not_null_non_ipk_col_by_root_page: &inputs
+                        .first_not_null_non_ipk_col_by_root_page,
+                    ipk_label_by_root_page: &inputs.ipk_label_by_root_page,
+                    column_defaults_by_root_page: &inputs.column_defaults_by_root_page,
+                    index_desc_flags_by_root_page: &inputs.index_desc_flags_by_root_page,
+                    index_collations_by_root_page: &inputs.index_collations_by_root_page,
+                    record_slots_by_root_page: &inputs.record_slots_by_root_page,
+                    real_columns_by_root_page: &inputs.real_columns_by_root_page,
+                    reject_mem_fallback,
+                    memdb_rows_loaded,
+                    storage_cursor_memdb_count_shortcuts_safe,
+                    version_store,
+                    collect_result_rows,
+                    max_collected_result_rows,
+                    text_encoding,
+                },
+            );
+            return;
+        }
+
+        self.ensure_table_execution_metadata_cached();
+        let metadata_guard = self.table_execution_metadata_cache.borrow();
+        let metadata = metadata_guard.as_ref().expect(
+            "table_execution_metadata_cache populated by ensure_table_execution_metadata_cached",
+        );
+        let autoincrement_seq_map =
+            runtime_requirements
+                .autoincrement_root_page
+                .and_then(|root_page| {
+                    metadata
+                        .autoincrement_table_name_by_root_page
+                        .get(&root_page)
+                        .map(|table_name| {
+                            let mut map = HbHashMap::with_capacity(1);
+                            map.insert(
+                                root_page,
+                                self.autoincrement_sequence(root_page, table_name),
+                            );
+                            map
+                        })
+                });
+        let column_defaults_by_root_page = if runtime_requirements.needs_column_defaults {
+            &metadata.column_defaults_by_root_page
+        } else {
+            empty_column_defaults_arc_ref()
+        };
+        let _ = engine.apply_reusable_table_execution_state_ref(ReusableTableExecutionStateRef {
+            func_registry,
+            collation_registry: &self.collation_registry,
+            schema_cookie,
+            autoincrement_seq_by_root_page: autoincrement_seq_map.as_ref(),
+            rowid_alias_col_by_root_page: &metadata.rowid_alias_col_by_root_page,
+            table_column_count_by_root_page: &metadata.table_column_count_by_root_page,
+            first_not_null_non_ipk_col_by_root_page: &metadata
+                .first_not_null_non_ipk_col_by_root_page,
+            ipk_label_by_root_page: &metadata.ipk_label_by_root_page,
+            column_defaults_by_root_page,
+            index_desc_flags_by_root_page: &metadata.index_desc_flags_by_root_page,
+            index_collations_by_root_page: &metadata.index_collations_by_root_page,
+            record_slots_by_root_page: &metadata.record_slots_by_root_page,
+            real_columns_by_root_page: &metadata.real_columns_by_root_page,
+            reject_mem_fallback,
+            memdb_rows_loaded,
+            storage_cursor_memdb_count_shortcuts_safe,
+            version_store,
+            collect_result_rows,
+            max_collected_result_rows,
+            text_encoding,
+        });
+    }
+
+    /// Synchronously prepare a cached or fresh `VdbeEngine` for a table program
+    /// before entering the async execution future (bd-fpr5g lever 5): all
+    /// `RefCell` borrows end before `.await`, all steady-state `Arc`s are
+    /// compared by pointer without refcount churn, and the async future no
+    /// longer captures ~256 B of owned setup inputs across suspension points.
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+    fn prepare_table_program_engine(
+        &self,
+        program: &VdbeProgram,
+        params: Option<&[SqliteValue]>,
+        func_registry_override: Option<&Arc<FunctionRegistry>>,
+        execution_cx: &Cx,
+        txn: Option<TransactionKind>,
+        schema_cookie: u32,
+        concurrent_session_id: Option<u64>,
+        runtime_requirements: TableExecutionRuntimeRequirements,
+        static_runtime_inputs: Option<&TableExecutionRuntimeInputs>,
+        reject_mem_fallback: bool,
+        page_size: PageSize,
+        collect_rows: bool,
+        max_collected_result_rows: Option<usize>,
+        allow_retained_cursor_reuse: bool,
+        prepared_engine_reuse_profile: bool,
+        vtab_instances: Vec<(i32, Box<dyn ErasedVtabInstance>)>,
+        parallel_workers: Option<usize>,
+        stage_write_on_replace_victims: bool,
+    ) -> PreparedTableProgramEngine {
+        let cached_engine = self.cached_vdbe_engine.borrow_mut().take();
+        let reusing_engine = cached_engine.is_some();
+        if prepared_engine_reuse_profile && hot_path_profile_enabled() {
+            if reusing_engine {
+                FSQLITE_PREPARED_TABLE_ENGINE_REUSES.fetch_add(1, AtomicOrdering::Relaxed);
+            } else {
+                FSQLITE_PREPARED_TABLE_ENGINE_FRESH_ALLOCS.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+        }
+        let mut engine = if let Some(mut cached) = cached_engine {
+            let can_retain =
+                allow_retained_cursor_reuse && txn.is_some() && cached.has_txn_page_io();
+            cached.reset_for_reuse_preserving_runtime_setup(
+                program.register_count(),
+                execution_cx,
+                page_size,
+                can_retain,
+            );
+            cached
+        } else {
+            let mut engine = Box::new(VdbeEngine::new_with_execution_cx(
+                program.register_count(),
+                execution_cx,
+                page_size,
+            ));
+            engine.set_conflict_topology_domain(Arc::clone(&self.conflict_topology_domain));
+            engine
+        };
+        if !engine.has_conflict_topology_domain() {
+            engine.set_conflict_topology_domain(Arc::clone(&self.conflict_topology_domain));
+        }
+        if let Some(workers) = parallel_workers {
+            engine.set_retain_storage_cursors_on_close(
+                allow_retained_cursor_reuse || stage_write_on_replace_victims,
+            );
+            engine.set_stage_write_on_replace_victims(stage_write_on_replace_victims);
+            engine.set_parallel_workers(workers);
+        }
+        self.sync_engine_temp_store_runtime(&mut engine);
+        for (cursor_id, instance) in vtab_instances {
+            engine.register_vtab_instance(cursor_id, instance);
+        }
+        if let Some(params) = params
+            && let Err(e) = validate_bound_parameters(program, params)
+        {
+            return PreparedTableProgramEngine::ValidationFailed {
+                error: TableProgramExecError {
+                    error: e,
+                    changes: 0,
+                    last_insert_rowid: None,
+                    constraint_failure_action: None,
+                },
+                txn,
+                engine,
+            };
+        }
+
+        self.apply_table_execution_state_to_engine(
+            &mut engine,
+            Some(program),
+            func_registry_override,
+            schema_cookie,
+            runtime_requirements,
+            static_runtime_inputs,
+            reject_mem_fallback,
+            collect_rows,
+            max_collected_result_rows,
+        );
+        self.attach_transaction_to_engine(&mut engine, txn, concurrent_session_id, true);
+        let attach_memdb = !reject_mem_fallback || program.requires_attached_memdb();
+        PreparedTableProgramEngine::Ready {
+            engine,
+            attach_memdb,
         }
     }
 
@@ -81905,6 +82234,7 @@ impl Connection {
         let index_collations_by_root_page = Arc::new(index_collations_by_root_page);
         let record_slots_by_root_page = Arc::new(record_slots_by_root_page);
         let real_columns_by_root_page = Arc::new(real_columns_by_root_page);
+        #[cfg(test)]
         let cached_read_runtime_inputs = TableExecutionRuntimeInputs {
             autoincrement_seq_by_root_page: HbHashMap::new(),
             rowid_alias_col_by_root_page: Arc::clone(&rowid_alias_col_by_root_page),
@@ -81934,6 +82264,7 @@ impl Connection {
             index_collations_by_root_page,
             record_slots_by_root_page,
             real_columns_by_root_page,
+            #[cfg(test)]
             cached_read_runtime_inputs,
         });
         *self.table_execution_metadata_cache.borrow_mut() = Some(Arc::clone(&entry));
@@ -90675,59 +91006,25 @@ impl Connection {
             return Ok((1, insert_rowid));
         }
 
-        let func_reg = self.func_registry.borrow().clone();
         let reject_mem = *self.reject_mem_fallback.borrow();
-        let runtime_inputs =
-            self.table_execution_runtime_inputs(TableExecutionRuntimeRequirements::read_path());
         let page_size = page_size_from_pragma_state(self.pragma_state.borrow().page_size)?;
+        let concurrent_session_id = self.ensure_cached_concurrent_session_id()?;
         let txn = self.active_txn.borrow_mut().take();
         let cookie = *self.schema_cookie.borrow();
-        let concurrent_ctx = self.concurrent_exec_context()?;
         let mut engine = VdbeEngine::new_with_execution_cx(1, &op_cx, page_size);
         engine.set_conflict_topology_domain(Arc::clone(&self.conflict_topology_domain));
-        let _ = engine.apply_reusable_table_execution_state(ReusableTableExecutionState {
-            func_registry: Arc::clone(&func_reg),
-            collation_registry: Arc::clone(&self.collation_registry),
-            schema_cookie: cookie,
-            autoincrement_seq_by_root_page: runtime_inputs.autoincrement_seq_by_root_page,
-            rowid_alias_col_by_root_page: runtime_inputs.rowid_alias_col_by_root_page,
-            table_column_count_by_root_page: runtime_inputs.table_column_count_by_root_page,
-            first_not_null_non_ipk_col_by_root_page: runtime_inputs
-                .first_not_null_non_ipk_col_by_root_page,
-            ipk_label_by_root_page: runtime_inputs.ipk_label_by_root_page,
-            column_defaults_by_root_page: runtime_inputs.column_defaults_by_root_page,
-            index_desc_flags_by_root_page: runtime_inputs.index_desc_flags_by_root_page,
-            index_collations_by_root_page: runtime_inputs.index_collations_by_root_page,
-            reject_mem_fallback: reject_mem,
-            memdb_rows_loaded: self.memdb_rows_loaded.get(),
-            storage_cursor_memdb_count_shortcuts_safe: self
-                .memdb_storage_count_shortcuts_safe
-                .get(),
-            version_store: None,
-            collect_result_rows: false,
-            max_collected_result_rows: None,
-            text_encoding: self.db_text_encoding.get(),
-        });
-        if let Some(txn) = txn {
-            if let Some(ctx) = concurrent_ctx {
-                engine.set_transaction_concurrent(
-                    txn,
-                    ctx.handle,
-                    ctx.lock_table,
-                    ctx.commit_index,
-                    ctx.busy_timeout_ms,
-                );
-                engine.set_concurrent_rowid_allocator(
-                    ctx.rowid_allocator,
-                    ctx.schema_epoch,
-                    ctx.session_id,
-                    ctx.rowid_statement,
-                    ctx.rowid_begin_generation,
-                );
-            } else {
-                engine.set_transaction(txn);
-            }
-        }
+        self.apply_table_execution_state_to_engine(
+            &mut engine,
+            None,
+            None,
+            cookie,
+            TableExecutionRuntimeRequirements::read_path(),
+            None,
+            reject_mem,
+            false,
+            None,
+        );
+        self.attach_transaction_to_engine(&mut engine, txn, concurrent_session_id, false);
         let apply_res = engine.apply_staged_replace_write(staged).await;
         let txn_back = engine.take_transaction()?;
         if let Some(txn) = txn_back {
@@ -130977,63 +131274,50 @@ impl Connection {
             });
         let _execution_guard = execution_span.as_ref().map(tracing::Span::enter);
         self.flush_pending_direct_write_runs(execution_cx).await?;
-        let func_reg = self.func_registry.borrow().clone();
         let reject_mem = *self.reject_mem_fallback.borrow();
-        let runtime_inputs = self.table_execution_runtime_inputs(runtime_requirements);
         let page_size = page_size_from_pragma_state(self.pragma_state.borrow().page_size)?;
 
+        // bd-kivg / 5E.2: Validate concurrent session handle before lending the
+        // active transaction to the VDBE engine.
+        let concurrent_session_id = self.ensure_cached_concurrent_session_id()?;
         // Lend the active transaction to the VDBE engine so that storage
         // cursors route through the real pager/WAL stack (Phase 5, bd-2a3y).
         let txn = self.active_txn.borrow_mut().take();
         let cookie = *self.schema_cookie.borrow();
-
-        // bd-kivg / 5E.2: Build concurrent context if in concurrent mode.
-        let concurrent_ctx = self.concurrent_exec_context()?;
-
-        // Take cached engine if available (avoids 21+ collection re-allocations).
-        let cached_engine = self.cached_vdbe_engine.borrow_mut().take();
         // DML callers pass `invalidate_memdb_count_shortcuts_on_success = true`.
         // For those table programs, retaining storage cursors preserves the
         // proven right-edge insert hint across repeated ad-hoc statements.
         // `OP_OpenWrite` still gates reuse by cursor id, root page, and backend
         // kind, so mixed DML shapes replace incompatible retained cursors.
         let allow_retained_cursor_reuse = invalidate_memdb_count_shortcuts_on_success;
-        let ((result, txn_back), mut engine_back) = execute_table_program_with_db(
+        let collect_rows = row_sink.is_none();
+        let prepared = self.prepare_table_program_engine(
             program,
             params,
-            &func_reg,
-            &self.collation_registry,
-            &self.conflict_topology_domain,
+            None,
             execution_cx,
-            &self.db,
             txn,
             cookie,
-            concurrent_ctx,
-            runtime_inputs.autoincrement_seq_by_root_page,
-            runtime_inputs.rowid_alias_col_by_root_page,
-            runtime_inputs.table_column_count_by_root_page,
-            runtime_inputs.first_not_null_non_ipk_col_by_root_page,
-            runtime_inputs.ipk_label_by_root_page,
-            runtime_inputs.column_defaults_by_root_page,
-            runtime_inputs.index_desc_flags_by_root_page,
-            runtime_inputs.index_collations_by_root_page,
-            runtime_inputs.record_slots_by_root_page,
-            runtime_inputs.real_columns_by_root_page,
-            reject_mem,
-            self.memdb_rows_loaded.get(),
-            self.memdb_storage_count_shortcuts_safe.get(),
-            self.version_store_for_program(program),
-            page_size,
-            self.db_text_encoding.get(),
-            row_sink.is_none(),
+            concurrent_session_id,
+            runtime_requirements,
             None,
-            row_sink,
+            reject_mem,
+            page_size,
+            collect_rows,
+            None,
             allow_retained_cursor_reuse,
             false,
-            cached_engine,
             vtab_instances,
-            self.statement_parallel_workers(),
-            self.build_temp_store_runtime(),
+            Some(self.statement_parallel_workers()),
+            stage_write_on_replace_victims,
+        );
+        let ((result, txn_back), mut engine_back) = execute_table_program_with_db(
+            prepared,
+            program,
+            params,
+            &self.db,
+            collect_rows,
+            row_sink,
             stage_write_on_replace_victims,
             self.statement_elides_stmt_journal.get(),
         )
@@ -175689,10 +175973,14 @@ fn default_expr_is_self_contained(expr: &Expr) -> bool {
 /// Convert a `CodegenError` to a `FrankenError`.
 /// Shared empty Arc for column defaults — avoids per-statement heap allocation
 /// when no tables have column defaults (the common case for read-only queries).
-fn empty_column_defaults_arc() -> Arc<HbHashMap<i32, Vec<Option<SqliteValue>>>> {
+fn empty_column_defaults_arc_ref() -> &'static Arc<HbHashMap<i32, Vec<Option<SqliteValue>>>> {
     use std::sync::OnceLock;
     static EMPTY: OnceLock<Arc<HbHashMap<i32, Vec<Option<SqliteValue>>>>> = OnceLock::new();
-    Arc::clone(EMPTY.get_or_init(|| Arc::new(HbHashMap::new())))
+    EMPTY.get_or_init(|| Arc::new(HbHashMap::new()))
+}
+
+fn empty_column_defaults_arc() -> Arc<HbHashMap<i32, Vec<Option<SqliteValue>>>> {
+    Arc::clone(empty_column_defaults_arc_ref())
 }
 
 /// bd-u608s: the table `statement` writes or drops, as written.
@@ -179451,21 +179739,26 @@ async fn execute_program_exactly_one_row_with_row_cap(
     }
 }
 
-/// MVCC concurrent context for page-level locking (bd-kivg / 5E.2).
-/// Passed to `execute_table_program_with_db` when in concurrent mode.
-struct ConcurrentExecContext {
-    session_id: u64,
-    handle: SharedConcurrentHandle,
-    lock_table: Arc<InProcessPageLockTable>,
-    commit_index: Arc<CommitIndex>,
-    rowid_allocator: Arc<ConcurrentRowIdAllocator>,
-    schema_epoch: SchemaEpoch,
-    /// bd-8a8pr: the statement the program's implicit rowids belong to.
-    rowid_statement: u64,
-    /// bd-hi7qg: the write generation the transaction sampled at BEGIN,
-    /// before its snapshot bound.
-    rowid_begin_generation: u64,
-    busy_timeout_ms: u64,
+/// Cached default VFS [`TempFileBackend`] held behind an `Option<Box<_>>` on
+/// [`Connection`] so steady-state VDBE execution reuses the same `Arc` without
+/// allocating a new `VfsTempFileBackend` per statement (bd-fpr5g lever 5).
+struct CachedDefaultTempBackend {
+    encrypt_temp_files: bool,
+    backend: Arc<dyn TempFileBackend>,
+}
+
+/// Output of synchronous VDBE engine setup prior to awaiting execution
+/// (bd-fpr5g lever 5).
+enum PreparedTableProgramEngine {
+    Ready {
+        engine: Box<VdbeEngine>,
+        attach_memdb: bool,
+    },
+    ValidationFailed {
+        error: TableProgramExecError,
+        txn: Option<TransactionKind>,
+        engine: Box<VdbeEngine>,
+    },
 }
 
 /// Minimal MVCC context for direct B-tree DML.
@@ -179934,44 +180227,24 @@ fn default_vfs_temp_file_backend(
 
 #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 async fn execute_table_program_with_db(
+    prepared: PreparedTableProgramEngine,
     program: &VdbeProgram,
     params: Option<&[SqliteValue]>,
-    func_registry: &Arc<FunctionRegistry>,
-    collation_registry: &Arc<Mutex<CollationRegistry>>,
-    conflict_topology_domain: &Arc<fsqlite_btree::ConflictTopologyDomain>,
-    execution_cx: &Cx,
     db: &Rc<RefCell<MemDatabase>>,
-    txn: Option<TransactionKind>,
-    schema_cookie: u32,
-    concurrent_ctx: Option<ConcurrentExecContext>,
-    autoincrement_seq_by_root_page: HbHashMap<i32, i64>,
-    rowid_alias_col_by_root_page: Arc<HbHashMap<i32, usize>>,
-    table_column_count_by_root_page: Arc<HbHashMap<i32, usize>>,
-    first_not_null_non_ipk_col_by_root_page: Arc<HbHashMap<i32, usize>>,
-    ipk_label_by_root_page: Arc<HbHashMap<i32, String>>,
-    column_defaults_by_root_page: Arc<HbHashMap<i32, Vec<Option<SqliteValue>>>>,
-    index_desc_flags_by_root_page: Arc<HbHashMap<i32, Vec<bool>>>,
-    index_collations_by_root_page: Arc<HbHashMap<i32, Vec<Option<String>>>>,
-    record_slots_by_root_page: Arc<HbHashMap<i32, Arc<[usize]>>>,
-    real_columns_by_root_page: Arc<HbHashMap<i32, Arc<[bool]>>>,
-    reject_mem_fallback: bool,
-    memdb_rows_loaded: bool,
-    storage_cursor_memdb_count_shortcuts_safe: bool,
-    version_store: Option<Arc<VersionStore>>,
-    page_size: PageSize,
-    text_encoding: TextEncoding,
     collect_rows: bool,
-    max_collected_result_rows: Option<usize>,
     mut row_sink: Option<TableRowSink<'_, '_>>,
-    allow_retained_cursor_reuse: bool,
-    prepared_engine_reuse_profile: bool,
-    cached_engine: Option<Box<VdbeEngine>>,
-    vtab_instances: Vec<(i32, Box<dyn ErasedVtabInstance>)>,
-    parallel_workers: usize,
-    temp_store_runtime: TempStoreRuntime,
     stage_write_on_replace_victims: bool,
     elide_stmt_journal_on_abort: bool,
 ) -> (TableProgramExecOutcome, Option<Box<VdbeEngine>>) {
+    let (mut engine, attach_memdb) = match prepared {
+        PreparedTableProgramEngine::Ready {
+            engine,
+            attach_memdb,
+        } => (engine, attach_memdb),
+        PreparedTableProgramEngine::ValidationFailed { error, txn, engine } => {
+            return ((Err(error), txn), Some(engine));
+        }
+    };
     // bd-5bq6u: statement-scoped atomicity for the MemDatabase (TEMP) lane.
     //
     // Main-schema statements are atomic because they run inside the pager's
@@ -179993,132 +180266,7 @@ async fn execute_table_program_with_db(
             span
         });
     let _execution_guard = execution_span.as_ref().map(tracing::Span::enter);
-    // Reuse a cached engine if available (avoids 21+ collection allocations).
-    // If no cached engine exists, create a fresh one.
-    // bd-perf: When reusing AND a transaction is available AND the engine
-    // already has a txn_page_io from a previous retain, keep cursors alive
-    // to avoid StorageCursor recreation (~500-1000ns/row). The Rc refill
-    // pattern keeps cursor references valid across executions of the SAME
-    // prepared statement. On the first call or when the engine has no
-    // existing txn_page_io, create fresh cursors.
-    let reusing_engine = cached_engine.is_some();
-    if prepared_engine_reuse_profile && hot_path_profile_enabled() {
-        if reusing_engine {
-            FSQLITE_PREPARED_TABLE_ENGINE_REUSES.fetch_add(1, AtomicOrdering::Relaxed);
-        } else {
-            FSQLITE_PREPARED_TABLE_ENGINE_FRESH_ALLOCS.fetch_add(1, AtomicOrdering::Relaxed);
-        }
-    }
-    let mut engine = if let Some(mut cached) = cached_engine {
-        let can_retain = allow_retained_cursor_reuse && txn.is_some() && cached.has_txn_page_io();
-        cached.reset_for_reuse_preserving_runtime_setup(
-            program.register_count(),
-            execution_cx,
-            page_size,
-            can_retain,
-        );
-        cached
-    } else {
-        let mut engine = Box::new(VdbeEngine::new_with_execution_cx(
-            program.register_count(),
-            execution_cx,
-            page_size,
-        ));
-        engine.set_conflict_topology_domain(Arc::clone(conflict_topology_domain));
-        engine
-    };
-    if !engine.has_conflict_topology_domain() {
-        engine.set_conflict_topology_domain(Arc::clone(conflict_topology_domain));
-    }
-    engine.set_retain_storage_cursors_on_close(
-        allow_retained_cursor_reuse || stage_write_on_replace_victims,
-    );
-    engine.set_stage_write_on_replace_victims(stage_write_on_replace_victims);
-    engine.set_parallel_workers(parallel_workers);
-    engine.set_temp_store_runtime(temp_store_runtime);
-    // bd-i3csr.2: the table-valued-function instances the program's VOpen
-    // cursors scan.
-    for (cursor_id, instance) in vtab_instances {
-        engine.register_vtab_instance(cursor_id, instance);
-    }
-    if let Some(params) = params
-        && let Err(e) = validate_bound_parameters(program, params)
-    {
-        return (
-            (
-                Err(TableProgramExecError {
-                    error: e,
-                    changes: 0,
-                    last_insert_rowid: None,
-                    constraint_failure_action: None,
-                }),
-                txn,
-            ),
-            Some(engine),
-        );
-    }
 
-    let _setup_outcome = engine.apply_reusable_table_execution_state(ReusableTableExecutionState {
-        func_registry: Arc::clone(func_registry),
-        collation_registry: Arc::clone(collation_registry),
-        schema_cookie,
-        autoincrement_seq_by_root_page,
-        rowid_alias_col_by_root_page,
-        table_column_count_by_root_page,
-        first_not_null_non_ipk_col_by_root_page,
-        ipk_label_by_root_page,
-        column_defaults_by_root_page,
-        index_desc_flags_by_root_page,
-        index_collations_by_root_page,
-        reject_mem_fallback,
-        memdb_rows_loaded,
-        storage_cursor_memdb_count_shortcuts_safe,
-        version_store,
-        collect_result_rows: collect_rows,
-        max_collected_result_rows,
-        text_encoding,
-    });
-
-    // bd-w4pr1.31 / bd-v6pjf: hand the engine the declared column -> record
-    // slot map so a table cursor reads a VIRTUAL-before-stored or
-    // non-leading-PK WITHOUT ROWID record in stock's layout. Only such tables
-    // have an entry; every other cursor opens with no map.
-    engine.set_shared_record_slots_by_root_page(record_slots_by_root_page);
-    // bd-real-affinity-on-read-lsjei: and the REAL columns, whose stored
-    // integers a cursor reads back as reals as stock does.
-    engine.set_shared_real_columns_by_root_page(real_columns_by_root_page);
-
-    // Phase 5 (bd-2a3y): if a transaction handle is available, lend it to
-    // the engine so storage cursors route through the real pager/WAL stack.
-    // bd-kivg / 5E.2: if concurrent context is provided, use set_transaction_concurrent
-    // to enable MVCC page-level locking.
-    // bd-perf: set_transaction* now refills any retained shared txn state in
-    // place so cached cursors keep the same Rc while both txn and concurrent
-    // metadata are refreshed together.
-    if let Some(txn) = txn {
-        if let Some(ctx) = concurrent_ctx {
-            engine.set_transaction_concurrent(
-                txn,
-                ctx.handle,
-                ctx.lock_table,
-                ctx.commit_index,
-                ctx.busy_timeout_ms,
-            );
-            engine.set_concurrent_rowid_allocator(
-                ctx.rowid_allocator,
-                ctx.schema_epoch,
-                ctx.session_id,
-                ctx.rowid_statement,
-                ctx.rowid_begin_generation,
-            );
-        } else {
-            engine.set_transaction(txn);
-        }
-    } else {
-        engine.enable_storage_read_cursors(true);
-    }
-
-    let attach_memdb = !reject_mem_fallback || program.requires_attached_memdb();
     if attach_memdb {
         // Lend the MemDatabase to the engine for the duration of execution.
         // bd-perf: Reuse a thread-local placeholder to avoid MemDatabase::new()
@@ -180252,40 +180400,22 @@ async fn execute_table_program_with_db(
     ((result, txn_back), Some(engine))
 }
 
-#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 async fn execute_table_program_exactly_one_row_with_db(
+    prepared: PreparedTableProgramEngine,
     program: &VdbeProgram,
     params: Option<&[SqliteValue]>,
-    func_registry: &Arc<FunctionRegistry>,
-    collation_registry: &Arc<Mutex<CollationRegistry>>,
-    conflict_topology_domain: &Arc<fsqlite_btree::ConflictTopologyDomain>,
-    execution_cx: &Cx,
     db: &Rc<RefCell<MemDatabase>>,
-    txn: Option<TransactionKind>,
-    schema_cookie: u32,
-    concurrent_ctx: Option<ConcurrentExecContext>,
-    autoincrement_seq_by_root_page: HbHashMap<i32, i64>,
-    rowid_alias_col_by_root_page: Arc<HbHashMap<i32, usize>>,
-    table_column_count_by_root_page: Arc<HbHashMap<i32, usize>>,
-    first_not_null_non_ipk_col_by_root_page: Arc<HbHashMap<i32, usize>>,
-    ipk_label_by_root_page: Arc<HbHashMap<i32, String>>,
-    column_defaults_by_root_page: Arc<HbHashMap<i32, Vec<Option<SqliteValue>>>>,
-    index_desc_flags_by_root_page: Arc<HbHashMap<i32, Vec<bool>>>,
-    index_collations_by_root_page: Arc<HbHashMap<i32, Vec<Option<String>>>>,
-    record_slots_by_root_page: Arc<HbHashMap<i32, Arc<[usize]>>>,
-    real_columns_by_root_page: Arc<HbHashMap<i32, Arc<[bool]>>>,
-    reject_mem_fallback: bool,
-    memdb_rows_loaded: bool,
-    storage_cursor_memdb_count_shortcuts_safe: bool,
-    version_store: Option<Arc<VersionStore>>,
-    page_size: PageSize,
-    text_encoding: TextEncoding,
-    max_collected_result_rows: usize,
-    prepared_engine_reuse_profile: bool,
-    cached_engine: Option<Box<VdbeEngine>>,
-    temp_store_runtime: TempStoreRuntime,
     elide_stmt_journal_on_abort: bool,
 ) -> (TableProgramSingleRowExecOutcome, Option<Box<VdbeEngine>>) {
+    let (mut engine, attach_memdb) = match prepared {
+        PreparedTableProgramEngine::Ready {
+            engine,
+            attach_memdb,
+        } => (engine, attach_memdb),
+        PreparedTableProgramEngine::ValidationFailed { error, txn, engine } => {
+            return ((Err(error), txn), Some(engine));
+        }
+    };
     // bd-5bq6u: statement-scoped atomicity for the MemDatabase (TEMP) lane.
     //
     // Main-schema statements are atomic because they run inside the pager's
@@ -180307,102 +180437,7 @@ async fn execute_table_program_exactly_one_row_with_db(
             span
         });
     let _execution_guard = execution_span.as_ref().map(tracing::Span::enter);
-    let reusing_engine = cached_engine.is_some();
-    if prepared_engine_reuse_profile && hot_path_profile_enabled() {
-        if reusing_engine {
-            FSQLITE_PREPARED_TABLE_ENGINE_REUSES.fetch_add(1, AtomicOrdering::Relaxed);
-        } else {
-            FSQLITE_PREPARED_TABLE_ENGINE_FRESH_ALLOCS.fetch_add(1, AtomicOrdering::Relaxed);
-        }
-    }
-    let mut engine = if let Some(mut cached) = cached_engine {
-        cached.reset_for_reuse_preserving_runtime_setup(
-            program.register_count(),
-            execution_cx,
-            page_size,
-            false,
-        );
-        cached
-    } else {
-        let mut engine = Box::new(VdbeEngine::new_with_execution_cx(
-            program.register_count(),
-            execution_cx,
-            page_size,
-        ));
-        engine.set_conflict_topology_domain(Arc::clone(conflict_topology_domain));
-        engine
-    };
-    if !engine.has_conflict_topology_domain() {
-        engine.set_conflict_topology_domain(Arc::clone(conflict_topology_domain));
-    }
-    engine.set_temp_store_runtime(temp_store_runtime);
-    if let Some(params) = params
-        && let Err(e) = validate_bound_parameters(program, params)
-    {
-        return (
-            (
-                Err(TableProgramExecError {
-                    error: e,
-                    changes: 0,
-                    last_insert_rowid: None,
-                    constraint_failure_action: None,
-                }),
-                txn,
-            ),
-            Some(engine),
-        );
-    }
 
-    let _setup_outcome = engine.apply_reusable_table_execution_state(ReusableTableExecutionState {
-        func_registry: Arc::clone(func_registry),
-        collation_registry: Arc::clone(collation_registry),
-        schema_cookie,
-        autoincrement_seq_by_root_page,
-        rowid_alias_col_by_root_page,
-        table_column_count_by_root_page,
-        first_not_null_non_ipk_col_by_root_page,
-        ipk_label_by_root_page,
-        column_defaults_by_root_page,
-        index_desc_flags_by_root_page,
-        index_collations_by_root_page,
-        reject_mem_fallback,
-        memdb_rows_loaded,
-        storage_cursor_memdb_count_shortcuts_safe,
-        version_store,
-        collect_result_rows: true,
-        max_collected_result_rows: Some(max_collected_result_rows),
-        text_encoding,
-    });
-
-    // bd-w4pr1.31 / bd-v6pjf, bd-real-affinity-on-read-lsjei: see
-    // execute_table_program_with_db.
-    engine.set_shared_record_slots_by_root_page(record_slots_by_root_page);
-    engine.set_shared_real_columns_by_root_page(real_columns_by_root_page);
-
-    if let Some(txn) = txn {
-        if let Some(ctx) = concurrent_ctx {
-            engine.set_transaction_concurrent(
-                txn,
-                ctx.handle,
-                ctx.lock_table,
-                ctx.commit_index,
-                ctx.busy_timeout_ms,
-            );
-            engine.set_concurrent_rowid_allocator(
-                ctx.rowid_allocator,
-                ctx.schema_epoch,
-                ctx.session_id,
-                ctx.rowid_statement,
-                ctx.rowid_begin_generation,
-            );
-        } else {
-            engine.set_transaction(txn);
-        }
-    } else {
-        engine.enable_storage_read_cursors(true);
-    }
-
-    let attach_memdb = !reject_mem_fallback || program.requires_attached_memdb();
     if attach_memdb {
         // bd-perf: Reuse thread-local placeholder (same pattern as execute_table_program_with_db).
         let placeholder = MEMDB_PLACEHOLDER
