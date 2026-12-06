@@ -2846,6 +2846,14 @@ pub(super) async fn rewrite_expr_bottom_up(
             op: BinaryOp,
             span: Span,
         },
+        /// Puts the rewritten kept operand of an `AND` / `OR` back beside the
+        /// operand that is never evaluated (bd-5pdwm).
+        FinishKeptOperand {
+            op: BinaryOp,
+            span: Span,
+            kept_left: bool,
+            dropped: Box<Expr>,
+        },
         FinishUnary {
             op: UnaryOp,
             span: Span,
@@ -3019,31 +3027,64 @@ pub(super) async fn rewrite_expr_bottom_up(
                 conn.scalar_subquery_row_value_context.set(val);
             }
             Task::EvalExpr(expr, hints) => {
-                let and_false_span = if let Expr::BinaryOp {
+                // Only the integer literal 0 triggers this parse-time fold
+                // (sqlite3ExprAnd, also through nested ANDs and only with no
+                // function call outside a subquery: `(a = 1 AND 0) AND (SELECT
+                // ...)` is 0), before any subquery is hoisted.
+                if let Expr::BinaryOp {
                     op: BinaryOp::And,
-                    left,
-                    right,
                     span,
+                    ..
                 } = &expr
+                    && expr.and_folds_to_zero()
                 {
-                    if !left.calls_function()
-                        && !right.calls_function()
-                        && (matches!(left.as_ref(), Expr::Literal(Literal::Integer(0), _))
-                            || matches!(right.as_ref(), Expr::Literal(Literal::Integer(0), _)))
-                    {
-                        Some(*span)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                if let Some(span) = and_false_span {
-                    out_exprs.push(Expr::Literal(Literal::False, span));
+                    out_exprs.push(Expr::Literal(Literal::Integer(0), *span));
                     continue;
                 }
+                // bd-5pdwm: stock codes only what sqlite3ExprSimplifiedAndOr
+                // keeps of an AND / OR, so a subquery in a dropped operand never
+                // runs (`1 OR (SELECT ...)`, `(SELECT ...) AND FALSE`). Hoist
+                // only the kept operand; every evaluator drops the rest the same
+                // way. Names in the dropped operand are still resolved, as stock
+                // resolves them.
+                let kept_left = match &expr {
+                    Expr::BinaryOp {
+                        left,
+                        op: BinaryOp::And | BinaryOp::Or,
+                        ..
+                    } => {
+                        let kept = expr.simplified_and_or();
+                        (!std::ptr::eq(kept, &raw const expr))
+                            .then(|| std::ptr::eq(kept, left.simplified_and_or()))
+                    }
+                    _ => None,
+                };
 
                 match expr {
+                    Expr::BinaryOp {
+                        left,
+                        op,
+                        right,
+                        span,
+                    } if kept_left.is_some() => {
+                        let kept_left = kept_left == Some(true);
+                        let (kept, dropped) = if kept_left {
+                            (left, right)
+                        } else {
+                            (right, left)
+                        };
+                        // The kept operand is a truth value, never a row value.
+                        let prev_ctx = conn.scalar_subquery_row_value_context.get();
+                        tasks.push(Task::FinishKeptOperand {
+                            op,
+                            span,
+                            kept_left,
+                            dropped,
+                        });
+                        tasks.push(Task::SetRowValueCtx(prev_ctx));
+                        tasks.push(Task::EvalExpr(*kept, hints));
+                        tasks.push(Task::SetRowValueCtx(false));
+                    }
                     Expr::In {
                         expr: inner,
                         mut set,
@@ -3672,6 +3713,25 @@ pub(super) async fn rewrite_expr_bottom_up(
             Task::FinishBinary { op, span } => {
                 let right = Box::new(out_exprs.pop().expect("binary right"));
                 let left = Box::new(out_exprs.pop().expect("binary left"));
+                out_exprs.push(Expr::BinaryOp {
+                    left,
+                    op,
+                    right,
+                    span,
+                });
+            }
+            Task::FinishKeptOperand {
+                op,
+                span,
+                kept_left,
+                dropped,
+            } => {
+                let kept = Box::new(out_exprs.pop().expect("kept AND / OR operand"));
+                let (left, right) = if kept_left {
+                    (kept, dropped)
+                } else {
+                    (dropped, kept)
+                };
                 out_exprs.push(Expr::BinaryOp {
                     left,
                     op,

@@ -38,8 +38,18 @@ async fn frank_rows(conn: &Connection, sql: &str) -> Result<Vec<Vec<String>>, St
         .collect())
 }
 
+/// Stock's own message: rusqlite's Display appends " in <sql> at offset N"
+/// to an error SQLite reports with an offset (a prepare-time name error).
+fn stock_error_message(error: rusqlite::Error) -> String {
+    match error {
+        rusqlite::Error::SqliteFailure(_, Some(msg))
+        | rusqlite::Error::SqlInputError { msg, .. } => msg,
+        other => other.to_string(),
+    }
+}
+
 fn sqlite_rows(conn: &rusqlite::Connection, sql: &str) -> Result<Vec<Vec<String>>, String> {
-    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare(sql).map_err(stock_error_message)?;
     let n = stmt.column_count();
     stmt.query_map([], |row| {
         let mut out = Vec::with_capacity(n);
@@ -58,9 +68,9 @@ fn sqlite_rows(conn: &rusqlite::Connection, sql: &str) -> Result<Vec<Vec<String>
         }
         Ok(out)
     })
-    .map_err(|e| e.to_string())?
+    .map_err(stock_error_message)?
     .collect::<Result<Vec<_>, _>>()
-    .map_err(|e| e.to_string())
+    .map_err(stock_error_message)
 }
 
 async fn check(f: &Connection, r: &rusqlite::Connection, queries: &[&str], label: &str) {
@@ -296,15 +306,17 @@ fn and_false_folds_before_uncorrelated_subquery_hoist() {
 }
 
 /// These ordinary scalar operands are evaluated even in the presence of a
-/// false floating-point or text value. A subquery operand has different rules.
+/// false floating-point or text value. A subquery operand has different rules,
+/// and the literals that do drop an operand in a VALUE context (`1 OR E`,
+/// `E AND FALSE`) are bd-5pdwm's keepers below.
 #[test]
 fn and_or_fold_does_not_over_fold_value_context() {
     asupersync::test_utils::run_test(|| async {
         let (f, r) = setup_mem().await;
-        // Only the *integer literal 0* AND-absorbs. Every other AND operand stays
-        // eager and the erroring operand IS reached, so each must ERROR in both
-        // engines (`check` treats both-error as parity; a spurious fold surfaces as
-        // an Ok-vs-Err mismatch). Use json_extract('bare','$.a') — it raises
+        // `1 AND E` keeps E, and 0.0 / '0' are not FALSE literals, so the erroring
+        // operand IS reached and each must ERROR in both engines (`check` treats
+        // both-error as parity; a spurious fold surfaces as an Ok-vs-Err
+        // mismatch). Use json_extract('bare','$.a') — it raises
         // "malformed JSON" identically in both engines (unlike `json_each('bare')`,
         // which rusqlite's laxer bundled sqlite treats as zero rows). The value arm
         // is on the RIGHT so a truthy/non-fold left cannot short-circuit it away.
@@ -335,12 +347,10 @@ fn and_or_fold_does_not_over_fold_value_context() {
 /// operands. Pre-fix fsqlite eager-ran `json_each('bare')` and errored; post-fix it
 /// short-circuits and returns 1 — matching rusqlite (whose laxer json_each yields
 /// zero rows, so `1 OR 0` = 1). Either way `check` requires fsqlite == stock, so a
-/// missing fold surfaces as an Ok-vs-Err mismatch, not a false pass.
-///
-/// NB residual (tracked on bd-lryih): the pure-*scalar* FROM-less form
-/// `SELECT CASE WHEN 1 OR json_extract('bare','$.a') THEN 1 ELSE 0 END` routes
-/// through `compile_expression_select` (fsqlite-vdbe expression compiler), whose
-/// CASE-WHEN codegen is still eager — not closed here.
+/// missing fold surfaces as an Ok-vs-Err mismatch, not a false pass. The
+/// pure-scalar FROM-less form (`SELECT CASE WHEN json_extract('bare','$.a') OR 1
+/// ...`), compiled by `compile_expression_select`, is in bd-5pdwm's
+/// `SIMPLIFY_TRUTH_QUERIES` below.
 #[test]
 fn case_when_const_true_or_short_circuits() {
     asupersync::test_utils::run_test(|| async {
@@ -427,6 +437,240 @@ fn bd_idwug_value_subqueries_respect_operand_order_and_null() {
                 "SELECT a FROM h GROUP BY a HAVING CASE count(*) WHEN 1 THEN (SELECT json_extract(h.b,'$.a')) ELSE 1 END",
             ],
         ).await;
+    });
+}
+
+// ── bd-5pdwm: sqlite3ExprSimplifiedAndOr in every context ───────────────────────
+//
+// SQLite codes only what sqlite3ExprSimplifiedAndOr keeps of an AND / OR. A TRUE
+// / FALSE literal (`TRUE`, `FALSE`, or an integer within 32 bits) decides it and
+// the other operand never runs, in a value (reduced to the kept operand's truth
+// value) and in a WHERE / HAVING / CASE / trigger WHEN condition alike. fsqlite
+// applied the rule only to an expression containing a RAISE, so a dropped
+// operand that raises failed the statement. json_extract('bare', '$.a') raises
+// "malformed JSON" in both engines.
+
+const SIMPLIFY_DDL: [&str; 4] = [
+    "CREATE TABLE t(a, b)",
+    "INSERT INTO t VALUES (1, 'x'), (2, 'y')",
+    "CREATE TABLE u(c)",
+    "INSERT INTO u VALUES (1)",
+];
+
+/// Value contexts: FROM-less (VDBE expression compiler and the interpreter for
+/// a subquery), table scans, GROUP BY, HAVING, window, join, correlated and
+/// hoisted subqueries.
+const SIMPLIFY_VALUE_QUERIES: &[&str] = &[
+    "SELECT 1 OR json_extract('bare','$.a')",
+    "SELECT json_extract('bare','$.a') OR 1",
+    "SELECT json_extract('bare','$.a') OR TRUE",
+    "SELECT json_extract('bare','$.a') OR 2147483647",
+    "SELECT json_extract('bare','$.a') AND FALSE",
+    "SELECT FALSE AND json_extract('bare','$.a')",
+    "SELECT 1 OR json_extract('bare','$.a') AND json_extract('bare','$.b')",
+    "SELECT (json_extract('bare','$.a') OR 1) AND NULL",
+    "SELECT NOT (json_extract('bare','$.a') OR 1), -(json_extract('bare','$.a') OR 1), \
+     (json_extract('bare','$.a') OR 1) + 5",
+    "SELECT (SELECT json_extract('bare','$.a')) AND FALSE",
+    "SELECT (SELECT json_extract('bare','$.a')) OR 1",
+    "SELECT 1 OR (SELECT json_extract('bare','$.a'))",
+    // The kept operand's truth value, not the operand: 1, not 7 or 'x'.
+    "SELECT 0 OR json_extract('[7]','$[0]'), 1 AND 'x', 'x' AND 1, NULL AND 1, NULL OR 0, \
+     5 AND 1, 0 OR 5, (json_extract('bare','$.a') AND 0) OR 3",
+    "SELECT typeof(json_extract('bare','$.a') OR 1), typeof('abc' AND 1)",
+    "SELECT 1 OR abs(-9223372036854775807 - 1) FROM t",
+    "SELECT a, json_extract('bare','$.a') OR 1, json_extract(b,'$.a') AND 0 FROM t",
+    "SELECT a, json_extract(b,'$.a') AND FALSE FROM t",
+    "SELECT a, json_extract(b,'$.a') OR TRUE FROM t ORDER BY 2, 1",
+    // The parser folds `a = 1 AND 0` and then the whole AND to 0, before name
+    // resolution (sqlite3ExprAnd): the missing table is never looked up.
+    "SELECT a, (a = 1 AND 0 AND (SELECT json_extract('bare','$.a'))) FROM t",
+    "SELECT a, (a = 1 AND 0) AND (SELECT x FROM missing) FROM t",
+    "SELECT nosuch AND 0, (nosuch OR 1) AND 0",
+    "SELECT a, json_extract(b,'$.a') OR 1 FROM t GROUP BY a",
+    "SELECT a, max(json_extract('bare','$.a') OR 1) FROM t GROUP BY a",
+    "SELECT a, sum(json_extract(b,'$.a') OR 1) OVER () FROM t",
+    "SELECT a, json_extract(b,'$.a') OR 1 FROM t WHERE a IN (SELECT 1)",
+    "SELECT a, json_extract(b,'$.a') OR 1 FROM t JOIN u ON u.c = t.a",
+    "SELECT (SELECT json_extract(v.b,'$.a') OR 1 FROM t AS v WHERE v.a = t.a) FROM t",
+    "SELECT a, (SELECT json_extract('bare','$.a') FROM t) AND FALSE FROM t",
+    "SELECT a, 1 OR (SELECT json_extract('bare','$.a') FROM t) FROM t",
+    "SELECT a, 1 OR a IN (SELECT json_extract('bare','$.a') FROM t) FROM t",
+    "SELECT a, 1 OR EXISTS (SELECT json_extract('bare','$.a') FROM t) FROM t",
+];
+
+/// Truth contexts: WHERE (single table and join), HAVING, CASE WHEN, iif().
+const SIMPLIFY_TRUTH_QUERIES: &[&str] = &[
+    "SELECT a FROM t WHERE json_extract(b,'$.a') OR 1",
+    "SELECT a FROM t WHERE json_extract('bare','$.a') OR 1",
+    "SELECT a FROM t WHERE (json_extract(b,'$.a') AND FALSE) OR a = 1",
+    "SELECT a FROM t WHERE a = 1 AND (json_extract(b,'$.a') OR 1)",
+    "SELECT a FROM t WHERE NOT (json_extract(b,'$.a') AND FALSE)",
+    "SELECT a FROM t, u WHERE json_extract(t.b,'$.a') OR 1",
+    "SELECT a FROM t, u WHERE json_extract(t.b,'$.a') AND FALSE",
+    "SELECT a FROM t GROUP BY a HAVING json_extract(b,'$.a') OR 1",
+    "SELECT a FROM t GROUP BY a HAVING (json_extract(b,'$.a') AND FALSE) OR a = 2",
+    "SELECT a FROM t GROUP BY a HAVING 1 OR json_extract(b,'$.a')",
+    "SELECT a FROM t GROUP BY a HAVING json_extract(b,'$.a') AND FALSE",
+    "SELECT a, count(*) FROM t GROUP BY a HAVING json_extract(b,'$.a') AND FALSE OR count(*) = 1",
+    "SELECT a FROM t GROUP BY a HAVING CASE WHEN 1 OR json_extract(b,'$.a') THEN 1 END",
+    "SELECT a FROM t GROUP BY a HAVING abs(1 OR json_extract(b,'$.a'))",
+    "SELECT CASE WHEN json_extract(b,'$.a') OR 1 THEN 'y' ELSE 'n' END FROM t",
+    "SELECT CASE WHEN json_extract(b,'$.a') AND FALSE THEN 'y' ELSE 'n' END FROM t",
+    "SELECT CASE WHEN json_extract('bare','$.a') OR 1 THEN 'y' ELSE 'n' END",
+    "SELECT CASE WHEN json_extract('bare','$.a') AND FALSE THEN 'y' ELSE 'n' END",
+    "SELECT iif(json_extract('bare','$.a') OR 1, 'y', 'n')",
+    "SELECT iif(json_extract('bare','$.a') AND FALSE, 'y', 'n')",
+    // The parser folds these ANDs to 0 before `nosuch` is resolved.
+    "SELECT CASE WHEN nosuch AND 0 THEN 1 ELSE 2 END, \
+     CASE WHEN (nosuch OR 1) AND 0 THEN 1 ELSE 2 END",
+];
+
+/// No TRUE / FALSE literal decides these, or the dropped operand still fails
+/// name resolution, so both engines raise.
+const SIMPLIFY_CONTROLS: &[&str] = &[
+    "SELECT json_extract('bare','$.a') OR 4294967296",
+    "SELECT json_extract('bare','$.a') OR 2147483648",
+    "SELECT json_extract('bare','$.a') OR 2.5",
+    "SELECT json_extract('bare','$.a') OR -1",
+    "SELECT json_extract('bare','$.a') OR '1'",
+    "SELECT json_extract('bare','$.a') AND 0.0",
+    "SELECT 1 AND json_extract('bare','$.a')",
+    "SELECT a FROM t WHERE json_extract(b,'$.a') OR 4294967296",
+    "SELECT CASE WHEN json_extract(b,'$.a') OR 2.5 THEN 'y' END FROM t",
+    "SELECT a FROM t GROUP BY a HAVING json_extract(b,'$.a') OR 4294967296",
+    "SELECT 1 OR (SELECT x FROM missing)",
+    "SELECT a, 1 OR (SELECT nosuch FROM t) FROM t",
+];
+
+/// SQLite resolves every name before it simplifies, so a missing column in a
+/// dropped operand still fails, and the message names the first missing column
+/// in text order. A function call keeps the parser from folding `X AND 0`.
+const SIMPLIFY_NAME_ERRORS: &[&str] = &[
+    "SELECT 1 OR nosuch",
+    "SELECT nosuch AND FALSE",
+    "SELECT k AND (d OR 1)",
+    "SELECT 1 OR (d AND k)",
+    "SELECT abs(nosuch) AND 0",
+    "SELECT CASE WHEN 1 OR nosuch THEN 'y' END",
+    "SELECT CASE WHEN 1 OR (d AND k) THEN 'y' END",
+    "SELECT CASE WHEN abs(nosuch) AND 0 THEN 1 ELSE 2 END",
+    "SELECT iif(nosuch AND FALSE, 'y', 'n')",
+    "SELECT a FROM t WHERE 1 OR nosuch",
+    "SELECT a FROM t GROUP BY a HAVING 1 OR nosuch",
+];
+
+async fn open_simplify_pair(dir: Option<&std::path::Path>) -> (Connection, rusqlite::Connection) {
+    let (f, r) = match dir {
+        None => (
+            Connection::open(":memory:").await.unwrap(),
+            rusqlite::Connection::open_in_memory().unwrap(),
+        ),
+        Some(dir) => (
+            Connection::open(dir.join("fs.db").to_str().unwrap())
+                .await
+                .unwrap(),
+            rusqlite::Connection::open(dir.join("stock.db")).unwrap(),
+        ),
+    };
+    for s in SIMPLIFY_DDL {
+        f.execute(s)
+            .await
+            .unwrap_or_else(|e| panic!("frank `{s}`: {e}"));
+        r.execute_batch(s)
+            .unwrap_or_else(|e| panic!("rusqlite `{s}`: {e}"));
+    }
+    (f, r)
+}
+
+/// Each query returns rows in stock, which shows the raising operand is dropped
+/// there, and the same rows in fsqlite.
+async fn expect_stock_rows(
+    f: &Connection,
+    r: &rusqlite::Connection,
+    queries: &[&str],
+    label: &str,
+) {
+    let mut mismatches = Vec::new();
+    for q in queries {
+        let stock =
+            sqlite_rows(r, q).unwrap_or_else(|e| panic!("{label}: stock raised `{q}`: {e}"));
+        match frank_rows(f, q).await {
+            Ok(rows) if rows == stock => {}
+            Ok(rows) => mismatches.push(format!(
+                "MISMATCH: {q}\n  frank: {rows:?}\n  csql:  {stock:?}"
+            )),
+            Err(e) => mismatches.push(format!(
+                "FRANK_ERR: {q}\n  frank: ERROR({e})\n  csql:  {stock:?}"
+            )),
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{label}: {} mismatch(es)\n{}",
+        mismatches.len(),
+        mismatches.join("\n")
+    );
+}
+
+/// Each control raises in stock and in fsqlite.
+async fn expect_both_raise(
+    f: &Connection,
+    r: &rusqlite::Connection,
+    queries: &[&str],
+    label: &str,
+) {
+    for q in queries {
+        let stock = sqlite_rows(r, q);
+        assert!(
+            stock.is_err(),
+            "{label}: stock must raise `{q}`, got {stock:?}"
+        );
+        let frank = frank_rows(f, q).await;
+        assert!(
+            frank.is_err(),
+            "{label}: fsqlite must raise `{q}`, got {frank:?}"
+        );
+    }
+}
+
+/// Each query raises in stock, and fsqlite raises with an error carrying
+/// stock's message.
+async fn expect_stock_error(
+    f: &Connection,
+    r: &rusqlite::Connection,
+    queries: &[&str],
+    label: &str,
+) {
+    let mut mismatches = Vec::new();
+    for q in queries {
+        let stock = match sqlite_rows(r, q) {
+            Err(message) => message,
+            Ok(rows) => panic!("{label}: stock must raise `{q}`, got {rows:?}"),
+        };
+        match frank_rows(f, q).await {
+            Err(message) if message.contains(&stock) => {}
+            outcome => mismatches.push(format!(
+                "MISMATCH: {q}\n  frank: {outcome:?}\n  csql:  ERROR({stock})"
+            )),
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{label}: {} mismatch(es)\n{}",
+        mismatches.len(),
+        mismatches.join("\n")
+    );
+}
+
+#[test]
+fn simplified_and_or_drops_the_operand_in_memory_bd_5pdwm() {
+    asupersync::test_utils::run_test(|| async {
+        let (f, r) = open_simplify_pair(None).await;
+        expect_stock_rows(&f, &r, SIMPLIFY_VALUE_QUERIES, "value, :memory:").await;
+        expect_stock_rows(&f, &r, SIMPLIFY_TRUTH_QUERIES, "truth, :memory:").await;
+        expect_both_raise(&f, &r, SIMPLIFY_CONTROLS, "controls, :memory:").await;
+        expect_stock_error(&f, &r, SIMPLIFY_NAME_ERRORS, "names, :memory:").await;
     });
 }
 
@@ -549,6 +793,295 @@ fn independent_boolean_probe_runs_once_on_first_use() {
                 assert_eq!(rows.len(), 3, "{sql}");
                 assert_eq!(calls.load(Ordering::Relaxed), run * expected, "{sql}");
             }
+        }
+    });
+}
+
+#[test]
+fn simplified_and_or_drops_the_operand_file_backed_bd_5pdwm() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (f, r) = open_simplify_pair(Some(dir.path())).await;
+        expect_stock_rows(&f, &r, SIMPLIFY_VALUE_QUERIES, "value, file").await;
+        expect_stock_rows(&f, &r, SIMPLIFY_TRUTH_QUERIES, "truth, file").await;
+        expect_both_raise(&f, &r, SIMPLIFY_CONTROLS, "controls, file").await;
+        expect_stock_error(&f, &r, SIMPLIFY_NAME_ERRORS, "names, file").await;
+    });
+}
+
+/// sqlite3SetJoinExpr marks the ON tree of a LEFT, RIGHT or FULL join
+/// EP_OuterON, every operand but a subquery's body, and ExprAlwaysTrue /
+/// ExprAlwaysFalse reject a marked literal. So no literal there drops an
+/// operand: `json_extract(t.b, '$.a') OR 1` runs the call first and raises.
+/// An inner or CROSS join's ON, the WHERE clause and a subquery body in the
+/// ON still drop it; so does an AND the parser folds to 0 before marking.
+const OUTER_ON_RAISES: &[&str] = &[
+    "SELECT a FROM t LEFT JOIN u ON json_extract(t.b,'$.a') OR 1",
+    "SELECT a FROM t LEFT JOIN u ON (json_extract(t.b,'$.a') OR 1) AND u.c = t.a",
+    "SELECT a, c FROM t LEFT JOIN u ON u.c = t.a AND (json_extract(t.b,'$.a') OR TRUE)",
+    "SELECT a FROM t LEFT JOIN u ON CASE WHEN json_extract(t.b,'$.a') OR 1 THEN 1 END",
+    "SELECT a FROM t LEFT JOIN u ON abs(json_extract(t.b,'$.a') OR 1)",
+    "SELECT a FROM t LEFT JOIN u ON u.c IN (json_extract(t.b,'$.a') OR 1, 5)",
+    "SELECT a FROM t LEFT JOIN u \
+     ON u.c = t.a AND (json_extract(t.b,'$.a') OR 1) BETWEEN 0 AND 2",
+    "SELECT a FROM u RIGHT JOIN t ON json_extract(t.b,'$.a') OR 1",
+    "SELECT a FROM t FULL JOIN u ON json_extract(t.b,'$.a') OR 1",
+];
+
+const OUTER_ON_ROWS: &[&str] = &[
+    "SELECT a FROM t JOIN u ON json_extract(t.b,'$.a') OR 1",
+    "SELECT a FROM t JOIN u ON (json_extract(t.b,'$.a') OR 1) AND u.c = t.a",
+    "SELECT a FROM t CROSS JOIN u ON json_extract(t.b,'$.a') OR 1",
+    "SELECT a FROM t LEFT JOIN u ON u.c = 1 WHERE json_extract(t.b,'$.a') OR 1",
+    "SELECT a FROM t LEFT JOIN u ON (SELECT json_extract(t.b,'$.a') OR 1)",
+    "SELECT a FROM t LEFT JOIN u ON (u.c = 1 AND 0) AND json_extract(t.b,'$.a')",
+    "SELECT a, c FROM t LEFT JOIN u ON (u.c = t.a AND 0) OR u.c = t.a",
+];
+
+/// Stock collects a group's aggregates before it simplifies HAVING, so an
+/// aggregate in a dropped operand still steps and its overflow still raises;
+/// the kept literal alone would pass every group.
+#[test]
+fn dropped_having_operand_still_steps_its_aggregates_bd_5pdwm() {
+    asupersync::test_utils::run_test(|| async {
+        for file_backed in [false, true] {
+            let label = if file_backed { "file" } else { ":memory:" };
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (f, r) = open_simplify_pair(file_backed.then(|| dir.path())).await;
+            for s in [
+                "CREATE TABLE big(a, b)",
+                "INSERT INTO big VALUES (1, 9223372036854775807), (1, 1), (2, 5)",
+            ] {
+                f.execute(s).await.expect("frank setup");
+                r.execute_batch(s).expect("stock setup");
+            }
+            expect_stock_error(
+                &f,
+                &r,
+                &[
+                    "SELECT a FROM big GROUP BY a HAVING 1 OR sum(b)",
+                    "SELECT a FROM big GROUP BY a HAVING sum(b) AND FALSE",
+                    "SELECT a FROM big GROUP BY a HAVING (sum(b) OR 1) AND a > 0",
+                ],
+                label,
+            )
+            .await;
+            // Without the overflowing group the same HAVING keeps every group.
+            expect_stock_rows(
+                &f,
+                &r,
+                &["SELECT a FROM big WHERE a = 2 GROUP BY a HAVING 1 OR sum(b)"],
+                label,
+            )
+            .await;
+        }
+    });
+}
+
+/// The mark is a unary plus, which the compiled join codes as its operand (as
+/// stock codes TK_UPLUS), so an outer join whose ON holds a literal keeps its
+/// join loop: the plan scans both tables, as stock's does. Before, `+x` in an
+/// ON sent the join to the interpreter and the plan lost the right table.
+#[test]
+fn outer_join_on_literal_keeps_the_compiled_join_bd_5pdwm() {
+    asupersync::test_utils::run_test(|| async {
+        let (f, r) = open_simplify_pair(None).await;
+        for q in [
+            "EXPLAIN QUERY PLAN SELECT a FROM t LEFT JOIN u ON a = c OR 1",
+            "EXPLAIN QUERY PLAN SELECT a FROM t LEFT JOIN u ON a = c OR +1",
+            "EXPLAIN QUERY PLAN SELECT a FROM t LEFT JOIN u ON +a = +c OR 0",
+        ] {
+            let detail = |rows: Vec<Vec<String>>| -> Vec<String> {
+                rows.into_iter().map(|row| row[3].clone()).collect()
+            };
+            let stock = detail(sqlite_rows(&r, q).expect("stock plan"));
+            let frank = detail(frank_rows(&f, q).await.expect("frank plan"));
+            assert_eq!(frank, stock, "`{q}`");
+        }
+    });
+}
+
+/// `+x` in a compiled join's ON: the value of `x`, no affinity, `x`'s
+/// collation, and no index on `x`. `+a = +c` compares '1' with 1 unconverted
+/// (no match, where `a = c` matches), `+m = n` compares BINARY (m's), and
+/// `u LEFT JOIN t ON +a = c` matches '1.0' to 1 by scanning t: a seek on
+/// `t(a)` would convert the probe to TEXT '1' and miss it.
+const JOIN_UNARY_PLUS_DDL: [&str; 4] = [
+    "CREATE TABLE p(a TEXT, b INTEGER, n TEXT COLLATE NOCASE)",
+    "CREATE TABLE q(c INTEGER, d TEXT, m TEXT)",
+    "INSERT INTO p VALUES ('1', 1, 'A'), ('2', 2, 'b'), ('1.0', 3, 'z'), ('x', NULL, NULL)",
+    "INSERT INTO q VALUES (1, '1', 'a'), (3, '3.0', 'B'), (NULL, 'x', NULL)",
+];
+
+const JOIN_UNARY_PLUS_QUERIES: &[&str] = &[
+    "SELECT a, c FROM p LEFT JOIN q ON a = c ORDER BY 1, 2",
+    "SELECT a, c FROM p LEFT JOIN q ON +a = c ORDER BY 1, 2",
+    "SELECT a, c FROM p LEFT JOIN q ON a = +c ORDER BY 1, 2",
+    "SELECT a, c FROM p LEFT JOIN q ON +a = +c ORDER BY 1, 2",
+    "SELECT b, d FROM p LEFT JOIN q ON +b = d ORDER BY 1, 2",
+    "SELECT b, d FROM p LEFT JOIN q ON +b = +d ORDER BY 1, 2",
+    "SELECT n, m FROM p LEFT JOIN q ON +n = m ORDER BY 1, 2",
+    "SELECT n, m FROM p LEFT JOIN q ON m = +n ORDER BY 1, 2",
+    "SELECT n, m FROM p LEFT JOIN q ON +m = n ORDER BY 1, 2",
+    "SELECT n, m FROM p LEFT JOIN q ON +n COLLATE BINARY = m ORDER BY 1, 2",
+    "SELECT a, c FROM p LEFT JOIN q ON +a < +c ORDER BY 1, 2",
+    "SELECT a, c FROM p LEFT JOIN q ON +-b = -c ORDER BY 1, 2",
+    "SELECT a, c FROM p LEFT JOIN q ON a = c OR +NULL ORDER BY 1, 2",
+    "SELECT typeof(+c), a FROM p LEFT JOIN q ON +a = c ORDER BY 2",
+    "SELECT a, c FROM p JOIN q ON +a = +c ORDER BY 1, 2",
+    "SELECT a, c FROM q RIGHT JOIN p ON +a = c ORDER BY 1, 2",
+    "SELECT a, c FROM p FULL JOIN q ON +a = +c ORDER BY 1, 2",
+];
+
+const JOIN_UNARY_PLUS_INDEXED: &[&str] = &[
+    "SELECT a, c FROM q LEFT JOIN p ON a = c ORDER BY 1, 2",
+    "SELECT a, c FROM q LEFT JOIN p ON +a = c ORDER BY 1, 2",
+    "SELECT a, c FROM q LEFT JOIN p ON c = +a ORDER BY 1, 2",
+    "SELECT a, c FROM p LEFT JOIN q ON +a = c ORDER BY 1, 2",
+    "SELECT a, c FROM p LEFT JOIN q ON +a = +c ORDER BY 1, 2",
+    "SELECT n, m FROM p LEFT JOIN q ON +n = m ORDER BY 1, 2",
+    "SELECT a, c FROM q JOIN p ON +a = c ORDER BY 1, 2",
+    "SELECT count(*) FROM q LEFT JOIN p ON +a = c WHERE a IS NULL",
+];
+
+#[test]
+fn join_on_unary_plus_keeps_affinity_collation_and_scan_bd_5pdwm() {
+    asupersync::test_utils::run_test(|| async {
+        for file_backed in [false, true] {
+            let label = if file_backed { "file" } else { ":memory:" };
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (f, r) = open_simplify_pair(file_backed.then(|| dir.path())).await;
+            for s in JOIN_UNARY_PLUS_DDL {
+                f.execute(s).await.expect("frank setup");
+                r.execute_batch(s).expect("stock setup");
+            }
+            expect_stock_rows(&f, &r, JOIN_UNARY_PLUS_QUERIES, label).await;
+            for s in [
+                "CREATE INDEX pa ON p(a)",
+                "CREATE INDEX qc ON q(c)",
+                "CREATE INDEX qm ON q(m COLLATE NOCASE)",
+            ] {
+                f.execute(s).await.expect("frank index");
+                r.execute_batch(s).expect("stock index");
+            }
+            expect_stock_rows(&f, &r, JOIN_UNARY_PLUS_INDEXED, label).await;
+        }
+    });
+}
+
+#[test]
+fn outer_join_on_literals_decide_nothing_bd_5pdwm() {
+    asupersync::test_utils::run_test(|| async {
+        for file_backed in [false, true] {
+            let label = if file_backed { "file" } else { ":memory:" };
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (f, r) = open_simplify_pair(file_backed.then(|| dir.path())).await;
+            expect_stock_error(&f, &r, OUTER_ON_RAISES, label).await;
+            expect_stock_rows(&f, &r, OUTER_ON_ROWS, label).await;
+        }
+    });
+}
+
+/// DML, upsert and trigger statements: stock runs each, fsqlite must too, and
+/// the final tables must match. The last case is a control whose final
+/// statement raises in both engines (4294967296 is not a TRUE literal).
+#[test]
+fn simplified_and_or_in_dml_upsert_and_triggers_bd_5pdwm() {
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["UPDATE t SET a = a + 10 WHERE json_extract(b, '$.a') OR 1"],
+            "SELECT a, b FROM t ORDER BY a",
+        ),
+        (
+            &["UPDATE t SET a = (json_extract(b, '$.a') OR 1) + 10"],
+            "SELECT a, b FROM t ORDER BY a",
+        ),
+        (
+            &["DELETE FROM t WHERE json_extract(b, '$.a') AND FALSE"],
+            "SELECT a, b FROM t ORDER BY a",
+        ),
+        (
+            &["DELETE FROM t WHERE json_extract(b, '$.a') OR 1"],
+            "SELECT count(*) FROM t",
+        ),
+        (
+            &["INSERT INTO t SELECT 3, json_extract('bare', '$.a') OR 1"],
+            "SELECT a, b FROM t ORDER BY a",
+        ),
+        (
+            &[
+                "CREATE UNIQUE INDEX ta ON t(a)",
+                "INSERT INTO t VALUES (1, 'z') ON CONFLICT(a) DO UPDATE \
+                 SET b = (json_extract(excluded.b, '$.a') OR 1) \
+                 WHERE json_extract(excluded.b, '$.a') OR 1",
+                "INSERT INTO t VALUES (2, 'z') ON CONFLICT(a) DO UPDATE \
+                 SET b = CASE WHEN json_extract(excluded.b, '$.a') OR 1 THEN 'c' END",
+            ],
+            "SELECT a, b FROM t ORDER BY a",
+        ),
+        (
+            &[
+                "CREATE TABLE log(m)",
+                "CREATE TRIGGER tr AFTER UPDATE ON t \
+                 WHEN json_extract(new.b, '$.a') AND FALSE \
+                 BEGIN INSERT INTO log VALUES ('fired'); END",
+                "UPDATE t SET a = a + 1",
+            ],
+            "SELECT (SELECT count(*) FROM log), group_concat(a) FROM t",
+        ),
+        (
+            &[
+                "CREATE TABLE log(m)",
+                "CREATE TRIGGER tr AFTER UPDATE ON t \
+                 WHEN json_extract(new.b, '$.a') OR 1 \
+                 BEGIN INSERT INTO log SELECT json_extract(new.b, '$.a') OR TRUE; END",
+                "UPDATE t SET a = a + 1",
+            ],
+            "SELECT m FROM log",
+        ),
+    ];
+    let control: &[&str] = &[
+        "CREATE TABLE log(m)",
+        "CREATE TRIGGER tr AFTER UPDATE ON t \
+         WHEN json_extract(new.b, '$.a') OR 4294967296 \
+         BEGIN INSERT INTO log VALUES ('fired'); END",
+        "UPDATE t SET a = a + 1",
+    ];
+    asupersync::test_utils::run_test(|| async move {
+        for file_backed in [false, true] {
+            let storage = if file_backed { "file" } else { ":memory:" };
+            for (statements, final_query) in cases {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let (f, r) = open_simplify_pair(file_backed.then(|| dir.path())).await;
+                for s in *statements {
+                    r.execute_batch(s)
+                        .unwrap_or_else(|e| panic!("{storage}: stock raised `{s}`: {e}"));
+                    f.execute(s)
+                        .await
+                        .unwrap_or_else(|e| panic!("{storage}: fsqlite raised `{s}`: {e}"));
+                }
+                let stock = sqlite_rows(&r, final_query).expect("stock final query");
+                let frank = frank_rows(&f, final_query)
+                    .await
+                    .expect("frank final query");
+                assert_eq!(frank, stock, "{storage}: after {statements:?}");
+            }
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (f, r) = open_simplify_pair(file_backed.then(|| dir.path())).await;
+            let (last, setup) = control.split_last().expect("control statements");
+            for s in setup {
+                r.execute_batch(s).expect("stock control setup");
+                f.execute(s).await.expect("frank control setup");
+            }
+            assert!(
+                r.execute_batch(last).is_err(),
+                "{storage}: stock must raise `{last}`"
+            );
+            let frank = f.execute(last).await;
+            assert!(
+                frank.is_err(),
+                "{storage}: fsqlite must raise `{last}`, got {frank:?}"
+            );
         }
     });
 }

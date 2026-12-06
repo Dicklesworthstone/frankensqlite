@@ -2120,6 +2120,26 @@ fn emit_upsert_expr(
         } => {
             use fsqlite_ast::BinaryOp;
 
+            // As in emit_expr: only what sqlite3ExprSimplifiedAndOr keeps of an
+            // AND / OR is coded, then `OP_And r, r, r` for its truth value.
+            if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                let kept = expr.simplified_and_or();
+                if !std::ptr::eq(kept, expr) {
+                    emit_upsert_expr(
+                        b,
+                        kept,
+                        reg,
+                        existing_ctx,
+                        excluded_ctx,
+                        _table,
+                        existing_hidden_rowid_reg,
+                        excluded_hidden_rowid_reg,
+                    );
+                    b.emit_op(Opcode::And, reg, reg, reg, P4::None, 0);
+                    return;
+                }
+            }
+
             let Ok(emitted) =
                 try_emit_subquery_boolean_value(b, left, *op, right, reg, |b, expr, reg| {
                     emit_upsert_expr(
@@ -21145,6 +21165,16 @@ fn emit_join_expr(
             left, op, right, ..
         } => {
             use fsqlite_ast::BinaryOp;
+            // As in emit_expr: only what sqlite3ExprSimplifiedAndOr keeps of an
+            // AND / OR is coded, then `OP_And r, r, r` for its truth value.
+            if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                let kept = expr.simplified_and_or();
+                if !std::ptr::eq(kept, expr) {
+                    emit_join_expr(b, kept, target, tables, _ctx, outer_row)?;
+                    b.emit_op(Opcode::And, target, target, target, P4::None, 0);
+                    return Ok(());
+                }
+            }
             let left_reg = b.alloc_regs(1);
             let right_reg = b.alloc_regs(1);
             emit_join_expr(b, left, left_reg, tables, _ctx, outer_row)?;
@@ -21456,9 +21486,13 @@ fn emit_join_expr(
                 b.emit_op(Opcode::Not, target, target, 0, P4::None, 0);
                 Ok(())
             }
-            fsqlite_ast::UnaryOp::Plus => Err(CodegenError::Unsupported(
-                "unary + in JOIN codegen".to_owned(),
-            )),
+            // Stock codes TK_UPLUS as its operand. Its effect on a comparison
+            // (no affinity, the operand's collation) is read from the
+            // expression by the comparison's metadata helpers. An outer
+            // join's ON carries one per AND / OR literal (bd-5pdwm).
+            fsqlite_ast::UnaryOp::Plus => {
+                emit_join_expr(b, operand, target, tables, _ctx, outer_row)
+            }
         },
         _ => Err(CodegenError::Unsupported(format!(
             "expression {expr:?} in JOIN codegen"
@@ -47959,14 +47993,21 @@ fn emit_or_filter(
 ///
 /// Mirrors SQLite's `sqlite3ExprIfFalse` on `AND`/`OR` so a dead branch
 /// containing an erroring subquery (e.g. `count(*) > 5 AND (SELECT ...)` or
-/// `count(*) = 1 OR (SELECT ...)`) is never evaluated (bd-93im7). Leaf
-/// predicates keep the exact `emit_expr` + `IfNot` sequence.
+/// `count(*) = 1 OR (SELECT ...)`) is never evaluated (bd-93im7), and like it
+/// codes only what `sqlite3ExprSimplifiedAndOr` keeps of an `AND` / `OR`
+/// (`HAVING json_extract(b, '$.a') OR 1` keeps every group). Leaf predicates
+/// keep the exact `emit_expr` + `IfNot` sequence.
 fn emit_having_condition_jump(
     b: &mut ProgramBuilder,
     expr: &Expr,
     ctx: &ScanCtx<'_>,
     skip_label: crate::Label,
 ) {
+    let kept = expr.simplified_and_or();
+    if !std::ptr::eq(kept, expr) {
+        emit_having_condition_jump(b, kept, ctx, skip_label);
+        return;
+    }
     match expr {
         Expr::BinaryOp {
             left,
@@ -48108,10 +48149,10 @@ fn emit_loop_invariant_where_terms<'e>(
     where_clause: Option<&'e Expr>,
     no_rows_label: crate::Label,
 ) -> Option<std::borrow::Cow<'e, Expr>> {
-    // `fold`: the WHERE has a RAISE, so an AND stock's parser folds to 0
-    // (sqlite3ExprAnd) must not reach the coder as its separate terms.
-    fn and_terms<'e>(expr: &'e Expr, fold: bool, terms: &mut Vec<&'e Expr>) {
-        if fold && expr.and_folds_to_zero() {
+    // An AND stock's parser folds to 0 (sqlite3ExprAnd) is one term, the 0,
+    // before the WHERE is split: its operands are never coded.
+    fn and_terms<'e>(expr: &'e Expr, terms: &mut Vec<&'e Expr>) {
+        if expr.and_folds_to_zero() {
             terms.push(&FOLDED_AND);
         } else if let Expr::BinaryOp {
             left,
@@ -48120,8 +48161,8 @@ fn emit_loop_invariant_where_terms<'e>(
             ..
         } = expr
         {
-            and_terms(left, fold, terms);
-            and_terms(right, fold, terms);
+            and_terms(left, terms);
+            and_terms(right, terms);
         } else {
             terms.push(expr);
         }
@@ -48129,7 +48170,7 @@ fn emit_loop_invariant_where_terms<'e>(
 
     let where_expr = where_clause?;
     let mut terms = Vec::new();
-    and_terms(where_expr, where_expr.contains_raise(), &mut terms);
+    and_terms(where_expr, &mut terms);
     if !terms.iter().any(|term| where_term_is_loop_invariant(term)) {
         return Some(std::borrow::Cow::Borrowed(where_expr));
     }
@@ -48445,25 +48486,24 @@ fn emit_where_filter_with_ctx(
     // Stock's parser folds an AND with an integer 0 operand and no function
     // call to 0 (sqlite3ExprAnd) before the WHERE is split into its AND terms,
     // and codes each term with sqlite3ExprIfFalse, which codes only what
-    // sqlite3ExprSimplifiedAndOr keeps of an OR. Only a RAISE in a dropped
-    // operand makes either observable: `WHERE 0 AND RAISE(...)` and
-    // `WHERE 1 OR RAISE(...)` are accepted outside a trigger, while
-    // `WHERE FALSE AND RAISE(...)` codes the RAISE as its own term.
-    if where_expr.contains_raise() {
-        if where_expr.and_folds_to_zero() {
-            emit_where_filter_with_ctx(b, &FOLDED_AND, scan, skip_label);
+    // sqlite3ExprSimplifiedAndOr keeps of an OR. A dropped operand never
+    // runs: `WHERE json_extract(b, '$.a') OR 1` reads every row, and
+    // `WHERE 1 OR RAISE(...)` is accepted outside a trigger. `FALSE AND E`
+    // is not folded: its terms are coded in order, and `FALSE` rejects the
+    // row before `E` runs.
+    if where_expr.and_folds_to_zero() {
+        emit_where_filter_with_ctx(b, &FOLDED_AND, scan, skip_label);
+        return;
+    }
+    if let Expr::BinaryOp {
+        op: fsqlite_ast::BinaryOp::Or,
+        ..
+    } = where_expr
+    {
+        let kept = where_expr.simplified_and_or();
+        if !std::ptr::eq(kept, where_expr) {
+            emit_where_filter_with_ctx(b, kept, scan, skip_label);
             return;
-        }
-        if let Expr::BinaryOp {
-            op: fsqlite_ast::BinaryOp::Or,
-            ..
-        } = where_expr
-        {
-            let kept = where_expr.simplified_and_or();
-            if !std::ptr::eq(kept, where_expr) {
-                emit_where_filter_with_ctx(b, kept, scan, skip_label);
-                return;
-            }
         }
     }
     match where_expr {
@@ -55806,11 +55846,10 @@ fn emit_expr(b: &mut ProgramBuilder, expr: &Expr, reg: i32, ctx: Option<&ScanCtx
             left, op, right, ..
         } => {
             // Stock codes only what sqlite3ExprSimplifiedAndOr keeps of an AND /
-            // OR, then `OP_And r, r, r` for its truth value. Only a RAISE in a
-            // dropped operand makes that observable (`0 AND RAISE(...)` is 0).
-            if matches!(op, fsqlite_ast::BinaryOp::And | fsqlite_ast::BinaryOp::Or)
-                && expr.contains_raise()
-            {
+            // OR, then `OP_And r, r, r` for its truth value (exprCodeTargetAndOr).
+            // The dropped operand never runs: `json_extract('bare', '$.a') OR 1`
+            // is 1 and `0 AND RAISE(...)` is 0.
+            if matches!(op, fsqlite_ast::BinaryOp::And | fsqlite_ast::BinaryOp::Or) {
                 let kept = expr.simplified_and_or();
                 if !std::ptr::eq(kept, expr) {
                     emit_expr(b, kept, reg, ctx);
@@ -59380,6 +59419,16 @@ fn emit_expr_with_fallback(
         Expr::BinaryOp {
             left, op, right, ..
         } => {
+            // As in emit_expr: only what sqlite3ExprSimplifiedAndOr keeps of an
+            // AND / OR is coded, then `OP_And r, r, r` for its truth value.
+            if matches!(op, fsqlite_ast::BinaryOp::And | fsqlite_ast::BinaryOp::Or) {
+                let kept = expr.simplified_and_or();
+                if !std::ptr::eq(kept, expr) {
+                    emit_expr_with_fallback(b, kept, reg, inner_ctx, outer_ctx);
+                    b.emit_op(Opcode::And, reg, reg, reg, P4::None, 0);
+                    return;
+                }
+            }
             // Recursively resolve column refs in children, then apply the op.
             let Ok(emitted) =
                 try_emit_subquery_boolean_value(b, left, *op, right, reg, |b, expr, reg| {
@@ -60688,6 +60737,9 @@ fn emit_case_expr(
 /// `sqlite3ExprIfFalse(jumpIfNull=1)` polarity. False and NULL both jump
 /// to `false_label`. AND needs two true operands and OR stops at the first
 /// true operand. The caller can reuse `scratch` immediately after the branch.
+///
+/// Like `sqlite3ExprIfFalse`, it first drops what `sqlite3ExprSimplifiedAndOr`
+/// drops: `WHEN json_extract(b, '$.a') OR 1` never runs the call.
 fn emit_truth_condition(
     b: &mut ProgramBuilder,
     cond: &Expr,
@@ -60695,6 +60747,11 @@ fn emit_truth_condition(
     false_label: crate::Label,
     ctx: Option<&ScanCtx<'_>>,
 ) {
+    let kept = cond.simplified_and_or();
+    if !std::ptr::eq(kept, cond) {
+        emit_truth_condition(b, kept, scratch, false_label, ctx);
+        return;
+    }
     match cond {
         Expr::BinaryOp {
             left,
@@ -60774,6 +60831,11 @@ fn emit_truth_condition_with_fallback(
     inner_ctx: &ScanCtx<'_>,
     outer_ctx: Option<&ScanCtx<'_>>,
 ) {
+    let kept = cond.simplified_and_or();
+    if !std::ptr::eq(kept, cond) {
+        emit_truth_condition_with_fallback(b, kept, false_label, inner_ctx, outer_ctx);
+        return;
+    }
     match cond {
         Expr::BinaryOp {
             left,
@@ -60811,8 +60873,9 @@ fn emit_truth_condition_with_fallback(
 /// [`emit_truth_condition`]. Leaves emit through `emit_upsert_expr`
 /// (preserving existing/excluded pseudo-table + hidden-rowid dispatch); only
 /// AND/OR-topped WHEN conditions change, gaining left-to-right short-circuit so a
-/// would-be-skipped erroring operand is never evaluated. Byte-identical for every
-/// non-AND/OR condition (bd-and-or-short-circuit GAP-2).
+/// would-be-skipped erroring operand is never evaluated, and dropping what
+/// `sqlite3ExprSimplifiedAndOr` drops. Byte-identical for every non-AND/OR
+/// condition (bd-and-or-short-circuit GAP-2).
 #[allow(clippy::too_many_arguments)]
 fn emit_upsert_case_when_condition(
     b: &mut ProgramBuilder,
@@ -60825,6 +60888,21 @@ fn emit_upsert_case_when_condition(
     existing_hidden_rowid_reg: Option<i32>,
     excluded_hidden_rowid_reg: i32,
 ) {
+    let kept = cond.simplified_and_or();
+    if !std::ptr::eq(kept, cond) {
+        emit_upsert_case_when_condition(
+            b,
+            kept,
+            scratch,
+            false_label,
+            existing_ctx,
+            excluded_ctx,
+            table,
+            existing_hidden_rowid_reg,
+            excluded_hidden_rowid_reg,
+        );
+        return;
+    }
     match cond {
         Expr::BinaryOp {
             left,

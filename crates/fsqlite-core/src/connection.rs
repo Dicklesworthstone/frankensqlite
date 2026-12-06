@@ -128957,15 +128957,15 @@ impl Connection {
     ) -> Option<Result<Option<bool>>> {
         match expr {
             Expr::BinaryOp { op, .. } if matches!(op, BinaryOp::And | BinaryOp::Or) => {
+                // As in eval_expr_truthiness: drop what
+                // sqlite3ExprSimplifiedAndOr drops before the walk.
+                let kept = expr.simplified_and_or();
+                if !std::ptr::eq(kept, expr) {
+                    return self.try_eval_expr_truthiness_sync(kept, seeking_true, row, col_map);
+                }
                 let mut chain = SmallVec::<[&Expr; 4]>::new();
                 collect_same_binary_op_operands_small(expr, *op, &mut chain);
                 let is_and = matches!(op, BinaryOp::And);
-                if chain
-                    .iter()
-                    .any(|operand| expr_is_constant_absorbing_for(operand, is_and))
-                {
-                    return Some(Ok(Some(!is_and)));
-                }
                 let mut saw_null = false;
                 for operand in &chain {
                     match self.try_eval_expr_truthiness_sync(operand, seeking_true, row, col_map)? {
@@ -187067,6 +187067,18 @@ fn evaluate_having_value(
         Expr::BinaryOp {
             left, op, right, ..
         } => {
+            // bd-5pdwm: only what sqlite3ExprSimplifiedAndOr keeps of an AND /
+            // OR runs, reduced to its truth value (`1 OR json_extract(b,
+            // '$.a')` is 1). Stock collects the group's aggregates before it
+            // simplifies, so those in a dropped operand still step.
+            if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                let kept = expr.simplified_and_or();
+                if !std::ptr::eq(kept, expr) {
+                    step_group_aggregates_outside(expr, kept, group_rows, col_map)?;
+                    let value = evaluate_having_value(kept, values, columns, group_rows, col_map)?;
+                    return Ok(eval_binary_op(&value, BinaryOp::And, &value));
+                }
+            }
             let lv = evaluate_having_value(left, values, columns, group_rows, col_map)?;
             if let Some(expected) = op.truth_test(right) {
                 return Ok(sqlite_truth_test_result(&lv, expected, *op));
@@ -197415,7 +197427,7 @@ fn fold_select_filters_never_true(select: &mut SelectStatement) {
 }
 
 /// bd-xmpma: whether an OR pair `left OR right` folds to a constant-true filter
-/// because one operand is a truthy constant (TRUE / non-zero integer) sitting
+/// because one operand is a truthy constant (TRUE / nonzero 32-bit integer) sitting
 /// beside a subquery-bearing operand whose (possibly erroring) evaluation the
 /// compile-time fold legitimately drops. Mirrors [`and_pair_folds_never_true`]'s
 /// subquery-sibling guard so a bare column/aggregate sibling is left live for
@@ -197560,24 +197572,20 @@ fn expr_folds_to_integer_zero_via_and(expr: &Expr) -> bool {
     expr_folds_to_integer_zero_via_and_iter(expr)
 }
 
-/// bd-0ivvf / bd-vi8lh: the compile-time truthiness of a *literal* constant that
-/// stock SQLite treats as ABSORBING, or `None` otherwise (a subquery, column
-/// reference, `NULL`, or any runtime-dependent expression).
+/// bd-0ivvf / bd-vi8lh: the truth of a literal SQLite marks always-true or
+/// always-false when it codes an expression (`EP_IsTrue` / `EP_IsFalse`, the
+/// marks sqlite3ExprSimplifiedAndOr reads), or `None` for anything else.
 ///
-/// Recognises integer literals (both `0` and non-zero) and the keyword `TRUE`,
-/// but NOT the keyword `FALSE`. This asymmetry mirrors stock exactly (verified vs
-/// sqlite3 3.46.1): `X OR TRUE` and `X OR 1` compile-fold to TRUE (absorbing an
-/// erroring operand in either position), and `X AND 0` folds to FALSE — but
-/// `X AND FALSE` does NOT fold: `(erroring subquery) AND FALSE` still evaluates
-/// the subquery and errors, so `FALSE` must not be an absorbing constant here
-/// (only its runtime left-to-right short-circuit applies, e.g. `FALSE AND X`).
-/// `TRUE` was previously unrecognised, so `X OR TRUE` failed to absorb and
-/// diverged from stock (bd-vi8lh (c)).
+/// `TRUE` and a nonzero integer within 32 bits are true; `FALSE` and `0` are
+/// false. `NULL`, `0.0`, `'1'`, `-1` (a negation) and `4294967296` are neither,
+/// so `X OR 4294967296` evaluates `X` (SQLite 3.54.1).
 fn literal_boolean_constant(expr: &Expr) -> Option<bool> {
-    match expr {
-        Expr::Literal(Literal::Integer(n), _) => Some(*n != 0),
-        Expr::Literal(Literal::True, _) => Some(true),
-        _ => None,
+    if expr.is_true_literal() {
+        Some(true)
+    } else if expr.is_false_literal() {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -197585,9 +197593,8 @@ fn literal_boolean_constant(expr: &Expr) -> Option<bool> {
 /// boolean chain of the given kind. A constant that is TRUE absorbs an OR
 /// (`X OR TRUE` = TRUE); a constant that is FALSE absorbs an AND
 /// (`X AND FALSE` = FALSE). An identity constant (FALSE in OR / TRUE in AND) does
-/// not absorb. This matches stock SQLite's compile-time fold, which discards the
-/// other operands — even ones that would error — when an absorbing constant is
-/// present anywhere in the chain.
+/// not absorb. The evaluators apply the general rule through
+/// [`Expr::simplified_and_or`]; this checks one operand of a flattened chain.
 fn expr_is_constant_absorbing_for(expr: &Expr, is_and: bool) -> bool {
     // OR (is_and = false) absorbs on a TRUE constant; AND (is_and = true)
     // absorbs on a FALSE constant.
@@ -208602,11 +208609,27 @@ fn emit_expr(
             left, op, right, ..
         } => {
             // Stock codes only what sqlite3ExprSimplifiedAndOr keeps of an AND /
-            // OR, then `OP_And r, r, r` for its truth value. Only a RAISE in a
-            // dropped operand makes that observable (`0 AND RAISE(...)` is 0).
-            if matches!(op, BinaryOp::And | BinaryOp::Or) && expr.contains_raise() {
+            // OR, then `OP_And r, r, r` for its truth value (exprCodeTargetAndOr).
+            // The dropped operand never runs: `json_extract('bare', '$.a') OR 1`
+            // is 1 and `0 AND RAISE(...)` is 0.
+            if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                // The parser folds `X AND 0` to 0 before any name in X is
+                // resolved (sqlite3ExprAnd): `SELECT nosuch AND 0` is 0.
+                if expr.and_folds_to_zero() {
+                    builder.emit_op(Opcode::Integer, 0, target_reg, 0, P4::None, 0);
+                    return Ok(());
+                }
                 let kept = expr.simplified_and_or();
                 if !std::ptr::eq(kept, expr) {
+                    // Stock resolves names before it simplifies, and a column
+                    // here, with no FROM (outer and trigger references are
+                    // bound by now), resolves to nothing: `SELECT 1 OR nosuch`
+                    // fails on `nosuch`, the first such name in text order.
+                    if let Some(column) = expr.first_column_ref() {
+                        return Err(FrankenError::NoSuchColumn {
+                            name: format_external_column_ref_name(column),
+                        });
+                    }
                     emit_expr(builder, kept, target_reg, bind_state)?;
                     builder.emit_op(Opcode::And, target_reg, target_reg, target_reg, P4::None, 0);
                     return Ok(());
@@ -211085,7 +211108,6 @@ enum CompiledWhenExpr {
     },
     LogicChain {
         is_and: bool,
-        absorbing_result: Option<bool>,
         operands: Vec<Self>,
     },
     Case {
@@ -211147,22 +211169,23 @@ impl CompiledWhenExpr {
                     });
                 }
                 if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                    // Only what sqlite3ExprSimplifiedAndOr keeps is evaluated;
+                    // a one-operand chain gives its truth value.
+                    let kept = expr.simplified_and_or();
+                    if !std::ptr::eq(kept, expr) {
+                        return Some(Self::LogicChain {
+                            is_and: true,
+                            operands: vec![Self::compile(kept, slots, param_count)?],
+                        });
+                    }
                     let mut chain = SmallVec::<[&Expr; 4]>::new();
                     collect_same_binary_op_operands_small(expr, *op, &mut chain);
                     let is_and = matches!(op, BinaryOp::And);
-                    let absorbing_result = chain
-                        .iter()
-                        .any(|operand| expr_is_constant_absorbing_for(operand, is_and))
-                        .then_some(!is_and);
                     let mut operands = Vec::with_capacity(chain.len());
                     for operand in chain {
                         operands.push(Self::compile(operand, slots, param_count)?);
                     }
-                    return Some(Self::LogicChain {
-                        is_and,
-                        absorbing_result,
-                        operands,
-                    });
+                    return Some(Self::LogicChain { is_and, operands });
                 }
                 let compiled_left = Box::new(Self::compile(left, slots, param_count)?);
                 let compiled_right = Box::new(Self::compile(right, slots, param_count)?);
@@ -211289,14 +211312,7 @@ impl CompiledWhenExpr {
         seeking_true: bool,
     ) -> Option<CompiledTruth> {
         match self {
-            Self::LogicChain {
-                is_and,
-                absorbing_result,
-                operands,
-            } => {
-                if let Some(absorbed) = *absorbing_result {
-                    return Some(CompiledTruth::from_bool(absorbed));
-                }
+            Self::LogicChain { is_and, operands } => {
                 let mut saw_null = false;
                 for operand in operands {
                     match operand.eval_truthiness(frame, params, seeking_true)? {
@@ -212405,6 +212421,39 @@ fn emit_searched_case_when_condition(
     false_label: fsqlite_vdbe::Label,
     bind_state: &mut BindParamState,
 ) -> Result<()> {
+    // bd-x25ka(c): the parser folds `X AND 0` to 0 before any name in X is
+    // resolved, so the WHEN fails straight to `false_label` (`CASE WHEN
+    // nosuchcol AND 0` -> ELSE). FALSE, NULL and 0.0 do not fold, nor does a
+    // function call, and the other operand's names are resolved.
+    if cond.and_folds_to_zero() {
+        builder.emit_jump_to_label(Opcode::Goto, 0, 0, false_label, P4::None, 0);
+        return Ok(());
+    }
+    // bd-5pdwm: sqlite3ExprIfFalse codes only what sqlite3ExprSimplifiedAndOr
+    // keeps, after names are resolved (see the AND / OR arm of `emit_expr`).
+    if matches!(
+        cond,
+        Expr::BinaryOp {
+            op: BinaryOp::And | BinaryOp::Or,
+            ..
+        }
+    ) {
+        let kept = cond.simplified_and_or();
+        if !std::ptr::eq(kept, cond) {
+            if let Some(column) = cond.first_column_ref() {
+                return Err(FrankenError::NoSuchColumn {
+                    name: format_external_column_ref_name(column),
+                });
+            }
+            return emit_searched_case_when_condition(
+                builder,
+                kept,
+                scratch,
+                false_label,
+                bind_state,
+            );
+        }
+    }
     match cond {
         Expr::BinaryOp {
             left,
@@ -212412,18 +212461,6 @@ fn emit_searched_case_when_condition(
             right,
             ..
         } => {
-            // bd-x25ka(c): a literal `X AND 0` is FALSE regardless of X, and stock
-            // never lowers/evaluates/resolves the discarded operand — so the WHEN
-            // fails straight to `false_label` without emitting either operand (e.g.
-            // `CASE WHEN nosuchcol AND 0` -> ELSE, nosuchcol dropped). Only the
-            // literal integer 0 absorbs here; FALSE / NULL / 0.0 fall through and
-            // resolve the other operand, matching stock (verified vs sqlite3).
-            if matches!(left.as_ref(), Expr::Literal(Literal::Integer(0), _))
-                || matches!(right.as_ref(), Expr::Literal(Literal::Integer(0), _))
-            {
-                builder.emit_jump_to_label(Opcode::Goto, 0, 0, false_label, P4::None, 0);
-                return Ok(());
-            }
             // A AND B fails the WHEN if either operand is not TRUE; both jump to
             // the same `false_label`, so a false/NULL left short-circuits B.
             emit_searched_case_when_condition(builder, left, scratch, false_label, bind_state)?;
@@ -218849,6 +218886,16 @@ pub(crate) fn eval_join_expr(
             {
                 return eval_join_row_value_comparison(left, *op, right, row, col_map);
             }
+            // Only what sqlite3ExprSimplifiedAndOr keeps of an AND / OR is
+            // evaluated, then reduced to its truth value: a dropped operand
+            // never runs (`json_extract(b, '$.a') OR 1` is 1).
+            if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                let kept = expr.simplified_and_or();
+                if !std::ptr::eq(kept, expr) {
+                    let value = eval_join_expr(kept, row, col_map)?;
+                    return Ok(eval_binary_op(&value, BinaryOp::And, &value));
+                }
+            }
             let lv = eval_join_expr(left, row, col_map)?;
             // Short-circuit SQLite three-valued OR/AND on decisive non-NULL LHS
             // (TRUE OR x == 1, FALSE AND x == 0), matching SQLite's OP_If /
@@ -219712,9 +219759,33 @@ fn order_by_follows_group_keys(
         .collect()
 }
 
-/// bd-7td98: whether evaluating `having` may read the group's computed
-/// result columns, through a result alias or a name that no source column
-/// provides (`evaluate_having_value` resolves those from the result values).
+/// bd-5pdwm: steps the aggregate calls of the operands that
+/// [`Expr::simplified_and_or`] drops from `expr` on the way to `kept`. The
+/// simplification descends only through `AND` / `OR`, so every other subtree
+/// that is not `kept` is dropped whole.
+fn step_group_aggregates_outside(
+    expr: &Expr,
+    kept: &Expr,
+    rows: &GroupRows<'_>,
+    col_map: &[(String, String, bool)],
+) -> Result<()> {
+    if std::ptr::eq(expr, kept) {
+        return Ok(());
+    }
+    match expr {
+        Expr::BinaryOp {
+            left,
+            op: BinaryOp::And | BinaryOp::Or,
+            right,
+            ..
+        } => {
+            step_group_aggregates_outside(left, kept, rows, col_map)?;
+            step_group_aggregates_outside(right, kept, rows, col_map)
+        }
+        _ => step_group_aggregate_calls(expr, rows, col_map),
+    }
+}
+
 /// bd-7td98 / bd-5odn4: steps every aggregate call of `expr` (a result column
 /// of a group that HAVING drops or OFFSET skips) over the group and discards
 /// the values. Stock finalizes a group's aggregates before HAVING and
@@ -219809,6 +219880,9 @@ fn step_group_aggregate_calls(
     }
 }
 
+/// bd-7td98: whether evaluating `having` may read the group's computed
+/// result columns, through a result alias or a name that no source column
+/// provides (`evaluate_having_value` resolves those from the result values).
 fn having_may_read_result_values(
     having: &Expr,
     columns: &[ResultColumn],

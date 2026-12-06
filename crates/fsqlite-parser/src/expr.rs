@@ -3404,8 +3404,16 @@ impl<'a> ParseMachine<'a> {
                 join_type,
                 table,
             } => {
-                let expr = self.pop_expr()?;
-                self.append_join(build, join_type, table, Some(JoinConstraint::On(expr.expr)))
+                let mut on = self.pop_expr()?.expr;
+                // sqlite3SetJoinExpr marks an outer join's ON tree EP_OuterON,
+                // so no literal there decides an AND / OR (bd-5pdwm).
+                if matches!(
+                    join_type.kind,
+                    JoinKind::Left | JoinKind::Right | JoinKind::Full
+                ) {
+                    on.mark_outer_join_on();
+                }
+                self.append_join(build, join_type, table, Some(JoinConstraint::On(on)))
             }
             ParseControl::TableStart => self.table_start(),
             ParseControl::TableSubqueryDone => {

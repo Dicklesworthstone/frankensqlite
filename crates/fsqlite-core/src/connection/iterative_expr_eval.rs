@@ -49,6 +49,22 @@ impl ExprNode<'_> {
             Self::Owned(_) => None,
         }
     }
+
+    /// What `sqlite3ExprSimplifiedAndOr` keeps of this `AND` / `OR`, or `None`
+    /// when it drops nothing (bd-5pdwm).
+    fn simplified_and_or(&self) -> Option<Self> {
+        match self {
+            Self::Borrowed(expr) => {
+                let expr = *expr;
+                let kept = expr.simplified_and_or();
+                (!std::ptr::eq(kept, expr)).then_some(Self::Borrowed(kept))
+            }
+            Self::Owned(expr) => {
+                let kept = expr.simplified_and_or();
+                (!std::ptr::eq(kept, expr)).then(|| Self::Owned(kept.clone()))
+            }
+        }
+    }
 }
 
 /// Captures only the shallow metadata-carrying wrapper (`Collate`, `Cast`,
@@ -344,6 +360,9 @@ enum EvalCont<'a> {
         expected: bool,
         op: BinaryOp,
     },
+    /// Reduces the operand kept of an `AND` / `OR` to its truth value, as
+    /// `OP_And r, r, r` does.
+    AndOrTruthValue,
     BoolChain {
         op: BinaryOp,
         has_subqueries: bool,
@@ -1380,6 +1399,15 @@ impl Connection {
                                     work = EvalWork::DeliverValue(SqliteValue::Integer(0));
                                     continue;
                                 }
+                                // Stock codes only what sqlite3ExprSimplifiedAndOr keeps,
+                                // then `OP_And r, r, r` for its truth value: a dropped
+                                // operand never runs (`json_extract('bare', '$.a') OR 1`
+                                // is 1, `FALSE AND E` is 0).
+                                if let Some(kept) = node.simplified_and_or() {
+                                    conts.push(EvalCont::AndOrTruthValue);
+                                    work = EvalWork::EvalExpr(kept);
+                                    continue;
+                                }
                                 let has_subqueries = expr_has_subquery_or_in_table(node.as_expr());
                                 let mut pending = Vec::new();
                                 let mut next = node;
@@ -2200,19 +2228,24 @@ impl Connection {
                 EvalWork::EvalTruth { expr, seeking_true } => match expr.as_expr() {
                     Expr::BinaryOp { op, .. } if matches!(op, BinaryOp::And | BinaryOp::Or) => {
                         let target_op = *op;
+                        // bd-0ivvf: like sqlite3ExprIfTrue / IfFalse, first drop what
+                        // sqlite3ExprSimplifiedAndOr drops, so a TRUE / FALSE literal
+                        // decides the chain wherever it sits and the operands it
+                        // discards never run, even ahead of it (`E OR 1`,
+                        // `E AND FALSE`).
+                        if let Some(kept) = expr.simplified_and_or() {
+                            work = EvalWork::EvalTruth {
+                                expr: kept,
+                                seeking_true,
+                            };
+                            continue;
+                        }
                         let is_and = matches!(target_op, BinaryOp::And);
                         let mut chain = collect_same_binary_op_nodes(expr, target_op);
                         debug_assert!(
                             chain.len() >= 2,
                             "And/Or BinaryOp must have at least two operands"
                         );
-                        if chain
-                            .iter()
-                            .any(|operand| expr_is_constant_absorbing_for(operand.as_expr(), is_and))
-                        {
-                            work = EvalWork::DeliverTruth(Some(!is_and));
-                            continue;
-                        }
                         let first = chain.pop_front().expect("chain has >= 2 elements");
                         conts.push(EvalCont::TruthChain {
                             is_and,
@@ -2516,6 +2549,13 @@ impl Connection {
                         EvalCont::TruthTest { expected, op } => {
                             work = EvalWork::DeliverValue(sqlite_truth_test_result(
                                 &val, expected, op,
+                            ));
+                        }
+                        EvalCont::AndOrTruthValue => {
+                            work = EvalWork::DeliverValue(eval_binary_op(
+                                &val,
+                                BinaryOp::And,
+                                &val,
                             ));
                         }
                         EvalCont::BoolChain {

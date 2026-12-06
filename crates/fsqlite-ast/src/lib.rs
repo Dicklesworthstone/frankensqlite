@@ -1222,8 +1222,8 @@ pub struct SqlFunctionCallRef<'a> {
 
 impl Expr {
     /// Whether `test` holds for one of this expression's direct operands,
-    /// leaving its subqueries out.
-    pub fn any_operand(&self, mut test: impl FnMut(&Self) -> bool) -> bool {
+    /// tried in text order, leaving its subqueries out.
+    pub fn any_operand<'s>(&'s self, mut test: impl FnMut(&'s Self) -> bool) -> bool {
         match self {
             Self::BinaryOp { left, right, .. } => test(left) || test(right),
             Self::UnaryOp { expr, .. }
@@ -1241,7 +1241,7 @@ impl Expr {
                 pattern,
                 escape,
                 ..
-            } => test(expr) || test(pattern) || escape.as_deref().is_some_and(test),
+            } => test(expr) || test(pattern) || escape.as_deref().is_some_and(&mut test),
             Self::Case {
                 operand,
                 whens,
@@ -1250,7 +1250,7 @@ impl Expr {
             } => {
                 operand.as_deref().is_some_and(&mut test)
                     || whens.iter().any(|(when, then)| test(when) || test(then))
-                    || else_expr.as_deref().is_some_and(test)
+                    || else_expr.as_deref().is_some_and(&mut test)
             }
             Self::FunctionCall {
                 args,
@@ -1260,7 +1260,7 @@ impl Expr {
             } => {
                 matches!(args, FunctionArgs::List(exprs) if exprs.iter().any(&mut test))
                     || order_by.iter().any(|term| test(&term.expr))
-                    || filter.as_deref().is_some_and(test)
+                    || filter.as_deref().is_some_and(&mut test)
             }
             Self::JsonAccess { expr, path, .. } => test(expr) || test(path),
             Self::RowValue(values, _) => values.iter().any(test),
@@ -1274,9 +1274,9 @@ impl Expr {
         }
     }
 
-    /// Calls `visit` on each of this expression's direct operands, leaving its
-    /// subqueries out: the operands [`Self::any_operand`] tests.
-    pub fn for_each_operand_mut(&mut self, mut visit: impl FnMut(&mut Self)) {
+    /// Applies `visit` to each of this expression's direct operands, the same
+    /// operands [`Self::any_operand`] tests, leaving its subqueries out.
+    pub fn for_each_operand_mut<'s>(&'s mut self, mut visit: impl FnMut(&'s mut Self)) {
         match self {
             Self::BinaryOp { left, right, .. } => {
                 visit(left);
@@ -1400,9 +1400,75 @@ impl Expr {
         iterative_ast::expr_simplified_and_or(self)
     }
 
+    /// The first column this expression names, in text order, outside its
+    /// subqueries.
+    #[must_use]
+    pub fn first_column_ref(&self) -> Option<&ColumnRef> {
+        let mut pending = vec![self];
+        while let Some(expr) = pending.pop() {
+            if let Self::Column(column, _) = expr {
+                return Some(column);
+            }
+            // Operands come in text order; the first is popped first.
+            let first = pending.len();
+            expr.any_operand(|operand| {
+                pending.push(operand);
+                false
+            });
+            pending[first..].reverse();
+        }
+        None
+    }
+
+    /// Marks the ON expression of a `LEFT`, `RIGHT` or `FULL` join the way
+    /// SQLite's `sqlite3SetJoinExpr` marks it `EP_OuterON`: every operand and
+    /// list element, not a subquery's body. `ExprAlwaysTrue` /
+    /// `ExprAlwaysFalse` reject a marked literal, so no literal decides an
+    /// `AND` / `OR` there, and in `t LEFT JOIN u ON json_extract(t.b, '$.a')
+    /// OR 1` the call runs. Each `TRUE` / `FALSE` operand of an `AND` / `OR`
+    /// becomes `+literal`: the same value, kept by [`Self::simplified_and_or`]
+    /// like any other operand. An `AND` that the parser folds to `0` before
+    /// the mark ([`Self::and_folds_to_zero`]) becomes that `0` first, as in
+    /// SQLite's tree.
+    pub fn mark_outer_join_on(&mut self) {
+        let mut pending = vec![self];
+        while let Some(expr) = pending.pop() {
+            if expr.and_folds_to_zero() {
+                *expr = Self::Literal(Literal::Integer(0), expr.span());
+                continue;
+            }
+            if let Self::BinaryOp {
+                left,
+                op: BinaryOp::And | BinaryOp::Or,
+                right,
+                ..
+            } = &mut *expr
+            {
+                for operand in [left, right] {
+                    let span = operand.span();
+                    let literal = if operand.and_folds_to_zero() {
+                        Self::Literal(Literal::Integer(0), span)
+                    } else if operand.is_true_literal() || operand.is_false_literal() {
+                        std::mem::replace(&mut **operand, Self::Literal(Literal::Null, span))
+                    } else {
+                        continue;
+                    };
+                    **operand = Self::UnaryOp {
+                        op: UnaryOp::Plus,
+                        expr: Box::new(literal),
+                        span,
+                    };
+                }
+            }
+            expr.for_each_operand_mut(|operand| pending.push(operand));
+        }
+    }
+
     /// `TRUE`, or an integer literal SQLite marks always-true: nonzero and
-    /// within 32 bits (`EP_IsTrue`).
-    pub(crate) fn is_true_literal(&self) -> bool {
+    /// within 32 bits (`EP_IsTrue`). `2.5`, `'1'`, `-1` (a negation) and
+    /// `4294967296` are not.
+    #[must_use]
+    pub fn is_true_literal(&self) -> bool {
         match self {
             Self::Literal(Literal::True, _) => true,
             Self::Literal(Literal::Integer(value), _) => {
@@ -1412,8 +1478,10 @@ impl Expr {
         }
     }
 
-    /// `FALSE`, or the integer literal `0` (`EP_IsFalse`).
-    pub(crate) const fn is_false_literal(&self) -> bool {
+    /// `FALSE`, or the integer literal `0` (`EP_IsFalse`). `0.0`, `'0'` and
+    /// `NULL` are not.
+    #[must_use]
+    pub const fn is_false_literal(&self) -> bool {
         matches!(self, Self::Literal(Literal::False | Literal::Integer(0), _))
     }
 
@@ -5230,6 +5298,119 @@ mod tests {
         assert!(!exists_abs.calls_function());
         assert!(Expr::Literal(Literal::CurrentTimestamp, Span::ZERO).calls_function());
         assert!(!raise_abort().calls_function());
+    }
+
+    #[test]
+    fn mark_outer_join_on_keeps_each_operand_outside_subqueries() {
+        let call = |args: Vec<Expr>| Expr::FunctionCall {
+            name: "json_extract".to_owned(),
+            args: FunctionArgs::List(args),
+            distinct: false,
+            order_by: Vec::new(),
+            filter: None,
+            over: None,
+            span: Span::ZERO,
+        };
+        let plus = |expr: Expr| Expr::UnaryOp {
+            op: UnaryOp::Plus,
+            expr: Box::new(expr),
+            span: Span::ZERO,
+        };
+        let truth = || Expr::Literal(Literal::True, Span::ZERO);
+        let marked = |mut expr: Expr| {
+            expr.mark_outer_join_on();
+            expr
+        };
+
+        // `E OR 1` and `FALSE AND E` keep E: no literal decides them any more.
+        let on = marked(binary(call(vec![col("b")]), BinaryOp::Or, int(1)));
+        assert_eq!(on, binary(call(vec![col("b")]), BinaryOp::Or, plus(int(1))));
+        assert!(std::ptr::eq(on.simplified_and_or(), &raw const on));
+        let falsity = Expr::Literal(Literal::False, Span::ZERO);
+        let on = marked(binary(falsity.clone(), BinaryOp::And, call(vec![col("b")])));
+        assert_eq!(
+            on,
+            binary(plus(falsity), BinaryOp::And, call(vec![col("b")]))
+        );
+
+        // The mark reaches a CASE arm, a function argument and an IN list.
+        let case = |when: Expr| Expr::Case {
+            operand: None,
+            whens: vec![(when, int(1))],
+            else_expr: None,
+            span: Span::ZERO,
+        };
+        assert_eq!(
+            marked(case(binary(col("x"), BinaryOp::And, truth()))),
+            case(binary(col("x"), BinaryOp::And, plus(truth())))
+        );
+        assert_eq!(
+            marked(call(vec![binary(int(7), BinaryOp::Or, col("x"))])),
+            call(vec![binary(plus(int(7)), BinaryOp::Or, col("x"))])
+        );
+        let in_list = |value: Expr| Expr::In {
+            expr: Box::new(col("c")),
+            set: InSet::List(vec![value, int(5)]),
+            not: false,
+            span: Span::ZERO,
+        };
+        assert_eq!(
+            marked(in_list(binary(col("x"), BinaryOp::Or, int(1)))),
+            in_list(binary(col("x"), BinaryOp::Or, plus(int(1))))
+        );
+
+        // Not a subquery's body: `(SELECT x OR 1)` still drops x.
+        let subquery = Expr::Subquery(
+            Box::new(SelectStatement {
+                with: None,
+                body: SelectBody {
+                    select: SelectCore::Values(
+                        vec![vec![binary(col("x"), BinaryOp::Or, int(1))]].into(),
+                    ),
+                    compounds: vec![],
+                },
+                order_by: vec![],
+                limit: None,
+            }),
+            Span::ZERO,
+        );
+        assert_eq!(marked(subquery.clone()), subquery);
+
+        // What is not an always-true / always-false literal is left alone, and
+        // so is an operator other than AND / OR.
+        for kept in [
+            binary(col("x"), BinaryOp::Or, int(4_294_967_296)),
+            binary(
+                col("x"),
+                BinaryOp::Or,
+                Expr::Literal(Literal::Float(2.5), Span::ZERO),
+            ),
+            binary(
+                col("x"),
+                BinaryOp::Or,
+                Expr::UnaryOp {
+                    op: UnaryOp::Negate,
+                    expr: Box::new(int(1)),
+                    span: Span::ZERO,
+                },
+            ),
+            binary(col("x"), BinaryOp::Eq, int(1)),
+        ] {
+            assert_eq!(marked(kept.clone()), kept);
+        }
+
+        // The parser folds `a = 1 AND 0` to 0 before SQLite marks the tree, so
+        // the 0 is marked like any literal, and a folding root is that 0.
+        let folded = binary(
+            binary(col("a"), BinaryOp::Eq, int(1)),
+            BinaryOp::And,
+            int(0),
+        );
+        assert_eq!(
+            marked(binary(folded.clone(), BinaryOp::Or, call(vec![col("b")]))),
+            binary(plus(int(0)), BinaryOp::Or, call(vec![col("b")]))
+        );
+        assert_eq!(marked(folded), int(0));
     }
 
     #[test]
