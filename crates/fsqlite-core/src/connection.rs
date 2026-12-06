@@ -12465,6 +12465,10 @@ struct ViewDef {
     #[allow(dead_code)] // Retained for future PRAGMA table_info(view) and schema introspection.
     columns: Vec<String>,
     query: SelectStatement,
+    /// Byte spans `(start, end)` in `query` of bare double-quoted identifier
+    /// tokens from `create_sql`, eligible for SQLite DQS fallback to string
+    /// literals when they resolve to no column against the live schema (`bd-oije4`).
+    dqs_quoted_spans: DqsQuotedSpanList,
     /// `true` for a connection-local TEMP view; `false` for the owning
     /// connection's persistent MAIN catalog. Attached databases use their own
     /// child `Connection`, so they do not need a third durable scope here.
@@ -15576,6 +15580,7 @@ struct ValidatedStatementGuard {
     catalog_version: u64,
     function_registry_generation: u64,
     fk_enforcement: bool,
+    dqs_enabled: bool,
 }
 
 /// Cached DML statement-journal and statement-savepoint metadata for a
@@ -26737,8 +26742,9 @@ impl Connection {
     /// of its SELECT rather than 0.
     fn pragma_table_list_view_column_count(&self, view: &ViewDef) -> usize {
         if view.columns.is_empty() {
+            let query = self.view_metadata_query(view);
             let _view_sql = self.enter_source_sql(Rc::clone(&view.create_sql));
-            self.select_result_column_names(&view.query, &[], &mut Vec::new())
+            self.select_result_column_names(&query, &[], &mut Vec::new())
                 .len()
         } else {
             view.columns.len()
@@ -47137,6 +47143,60 @@ impl Connection {
         if parsed.to_string() == expected {
             return Some(text.to_owned());
         }
+        // bd-oije4: bare double-quoted identifiers inside a view's result
+        // expression that fell back to DQS string literals still keep their
+        // original quoted ENAME_SPAN (e.g. `"zz"` or `x || "tag"`), matching
+        // stock SQLite's sqlite3ColumnsFromExprList. Verify exact byte spans
+        // against `sql` before normalizing `parsed` so foreign spans stay
+        // fail-closed.
+        if text.as_bytes().contains(&b'"')
+            && let Some(text_offset) = text
+                .as_ptr()
+                .addr()
+                .checked_sub(sql.as_ptr().addr())
+                .and_then(|offset| u32::try_from(offset).ok())
+        {
+            let mut dqs_literals: Vec<(u32, u32, String)> = Vec::new();
+            let mut expr_probe = expr.clone();
+            let site = AggregateWalkSite {
+                clause: AggregateClause::Result,
+                core_is_aggregate: false,
+            };
+            walk_expr_mut(&mut expr_probe, site, true, &mut |node, _| {
+                if let Expr::Literal(Literal::String(value), span) = node
+                    && sql
+                        .get(span.start as usize..span.end as usize)
+                        .is_some_and(|raw| {
+                            raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"')
+                        })
+                {
+                    dqs_literals.push((span.start, span.end, value.clone()));
+                }
+                true
+            });
+            if !dqs_literals.is_empty() {
+                walk_expr_mut(&mut parsed, site, true, &mut |node, _| {
+                    if let Expr::Column(column, col_span) = node
+                        && column.table.is_none()
+                        && let Some(abs_start) = text_offset.checked_add(col_span.start)
+                        && let Some(abs_end) = text_offset.checked_add(col_span.end)
+                        && dqs_literals.iter().any(|(start, end, value)| {
+                            *start == abs_start
+                                && *end == abs_end
+                                && value.as_str() == column.column.as_ref()
+                        })
+                    {
+                        let value = column.column.to_string();
+                        let span = *col_span;
+                        *node = Expr::Literal(Literal::String(value), span);
+                    }
+                    true
+                });
+                if parsed.to_string() == expected {
+                    return Some(text.to_owned());
+                }
+            }
+        }
         if expr_has_any_subquery(expr) {
             let mut scopes: Vec<HashSet<String>> = visible_ctes
                 .iter()
@@ -47153,6 +47213,48 @@ impl Connection {
             }
         }
         None
+    }
+
+    /// bd-oije4: error-driven DQS fallback for a view's expanded SELECT body.
+    ///
+    /// Evaluates dynamically against the live schema on every use (never
+    /// mutating `ViewDef::query`): when DQS is enabled and a bare double-quoted
+    /// identifier recorded in `dqs_quoted_spans` fails name resolution, rewrite
+    /// only that exact AST span to a string literal and re-check. Qualified
+    /// refs (`t."nope"`), unquoted typos, and names that match a real column
+    /// (including one added later via `ALTER TABLE ADD COLUMN`) are untouched.
+    fn resolve_view_query_dqs(
+        &self,
+        dqs_quoted_spans: &[(u32, u32)],
+        create_sql: &Rc<str>,
+        query: &mut SelectStatement,
+        view_state: Option<Rc<RefCell<SelectViewValidationState>>>,
+    ) {
+        if !self.dqs_enabled.get() || dqs_quoted_spans.is_empty() {
+            return;
+        }
+        let _view_sql = self.enter_source_sql(Rc::clone(create_sql));
+        for _ in 0..dqs_quoted_spans.len() {
+            let mut resolver = match &view_state {
+                Some(state) => {
+                    SelectColumnReferenceResolver::with_view_state(self, Rc::clone(state))
+                }
+                None => SelectColumnReferenceResolver::new(self),
+            };
+            let result = self.with_fallback_function_registry(|| resolver.validate_select(query));
+            let Err(FrankenError::NoSuchColumn { .. }) = result else {
+                return;
+            };
+            let Some(missing_span) = resolver.missing_bare_column_span else {
+                return;
+            };
+            if !dqs_quoted_spans.contains(&(missing_span.start, missing_span.end)) {
+                return;
+            }
+            if !replace_bare_column_with_dqs_literal_in_select(query, missing_span) {
+                return;
+            }
+        }
     }
 
     /// The validated-statement cache serves only a SELECT, INSERT, UPDATE or
@@ -47221,6 +47323,7 @@ impl Connection {
             catalog_version: self.catalog_version(),
             function_registry_generation: self.function_registry_generation.get(),
             fk_enforcement: self.fk_enforcement_enabled(),
+            dqs_enabled: self.dqs_enabled.get(),
         }
     }
 
@@ -66689,6 +66792,7 @@ impl Connection {
         if !view.temporary {
             qualify_persistent_view_relations(&mut query);
         }
+        self.resolve_view_query_dqs(&view.dqs_quoted_spans, &view.create_sql, &mut query, None);
         let statement = Statement::Select(query);
         let statement = self
             .bind_schema_qualified_columns(&statement)
@@ -68518,6 +68622,7 @@ impl Connection {
         let mut query = view.query.clone();
         let temporary = view.temporary;
         let create_sql = Rc::clone(&view.create_sql);
+        let dqs_quoted_spans = view.dqs_quoted_spans.clone();
         drop(views);
         // A stored view starts a new CTE scope and a persistent view uses
         // its owning catalog even when it has a same-named TEMP source.
@@ -68531,6 +68636,7 @@ impl Connection {
                 infer_select_column_names(&query),
             ));
         };
+        self.resolve_view_query_dqs(&dqs_quoted_spans, &create_sql, &mut query, None);
         let _view_sql = self.enter_source_sql(create_sql);
         Some(Self::deduplicate_relation_column_names(
             with_view_expansion_stack(|| self.select_result_column_names(&query, &[], active_ctes)),
@@ -87769,6 +87875,7 @@ impl Connection {
                 let stored = self.view_stored_sql(view);
                 let sql = rename.apply(stored.as_deref(), render_create_view_sql(view));
                 view.query = self.parse_canonical_view_query(&sql, &view.query);
+                view.dqs_quoted_spans = collect_view_dqs_quoted_spans(&mut view.query, &sql);
                 view.create_sql = Rc::from(sql.as_str());
                 if !view.temporary {
                     updates.push((view.name.clone(), sql));
@@ -88009,6 +88116,7 @@ impl Connection {
             }
             let sql = rename.apply(stored.as_deref(), render_create_view_sql(view));
             view.query = self.parse_canonical_view_query(&sql, &view.query);
+            view.dqs_quoted_spans = collect_view_dqs_quoted_spans(&mut view.query, &sql);
             view.create_sql = Rc::from(sql.as_str());
             if !view.temporary {
                 updates.push((view.name.clone(), sql));
@@ -90055,11 +90163,13 @@ impl Connection {
                 stored_stmt.temporary = false;
                 stored_stmt.to_string()
             });
-        let canonical_query = self.parse_canonical_view_query(&create_sql, &stmt.query);
+        let mut canonical_query = self.parse_canonical_view_query(&create_sql, &stmt.query);
+        let dqs_quoted_spans = collect_view_dqs_quoted_spans(&mut canonical_query, &create_sql);
         self.views.borrow_mut().push(ViewDef {
             name: view_name.clone(),
             columns: stmt.columns.clone(),
             query: canonical_query,
+            dqs_quoted_spans,
             temporary: target_is_temp,
             create_sql: Rc::from(create_sql.as_str()),
         });
@@ -93870,6 +93980,13 @@ impl Connection {
                     if !view.temporary {
                         qualify_persistent_view_relations(&mut query);
                     }
+                    self.resolve_view_query_dqs(
+                        &view.dqs_quoted_spans,
+                        &view.create_sql,
+                        &mut query,
+                        Some(Rc::clone(&column_view_state)),
+                    );
+                    let _view_sql = self.enter_source_sql(Rc::clone(&view.create_sql));
                     self.with_fallback_function_registry(|| {
                         SelectColumnReferenceResolver::with_view_state(self, column_view_state)
                             .validate_select(&query)
@@ -95339,7 +95456,7 @@ impl Connection {
     /// INSTEAD OF trigger frame: the explicit `CREATE VIEW v(cols)` list when
     /// present, otherwise the column names inferred from the view's SELECT.
     fn view_trigger_column_names(&self, view_name: &str) -> Result<Vec<String>> {
-        let (query, create_sql) = {
+        let (mut query, temporary, create_sql, dqs_quoted_spans) = {
             let views = self.views.borrow();
             let view = views
                 .iter()
@@ -95350,8 +95467,17 @@ impl Connection {
             if !view.columns.is_empty() {
                 return Ok(view.columns.clone());
             }
-            (view.query.clone(), Rc::clone(&view.create_sql))
+            (
+                view.query.clone(),
+                view.temporary,
+                Rc::clone(&view.create_sql),
+                view.dqs_quoted_spans.clone(),
+            )
         };
+        if !temporary {
+            qualify_persistent_view_relations(&mut query);
+        }
+        self.resolve_view_query_dqs(&dqs_quoted_spans, &create_sql, &mut query, None);
         let _view_sql = self.enter_source_sql(create_sql);
         Ok(self.select_result_column_names(&query, &[], &mut Vec::new()))
     }
@@ -95772,7 +95898,8 @@ impl Connection {
         let column_collations = self
             .view_index_of(view_name)
             .and_then(|index| {
-                let query = self.views.borrow().get(index)?.query.clone();
+                let view = self.views.borrow().get(index)?.clone();
+                let query = self.view_metadata_query(&view);
                 let schemas = self.schema.borrow().clone();
                 let collations = self.select_result_collations_for_connection(&query, &schemas);
                 (collations.len() == column_names.len()
@@ -96072,6 +96199,12 @@ impl Connection {
                     if !view.temporary {
                         qualify_persistent_view_relations(&mut query);
                     }
+                    self.resolve_view_query_dqs(
+                        &view.dqs_quoted_spans,
+                        &view.create_sql,
+                        &mut query,
+                        None,
+                    );
                     let dependencies =
                         if query.with.is_none() && extract_temporal_clause(&query).is_none() {
                             // bd-at0bx binds `schema.table.column` against the
@@ -97277,6 +97410,7 @@ impl Connection {
         if !view.temporary {
             qualify_persistent_view_relations(&mut body);
         }
+        self.resolve_view_query_dqs(&view.dqs_quoted_spans, &view.create_sql, &mut body, None);
         if let Some(Statement::Select(bound)) = self
             .bind_schema_qualified_columns(&Statement::Select(body.clone()))
             .ok()?
@@ -136130,10 +136264,14 @@ impl Connection {
                             ),
                         });
                     }
+                    let mut view_query = stmt.query.clone();
+                    let dqs_quoted_spans =
+                        collect_view_dqs_quoted_spans(&mut view_query, &create_sql);
                     new_views.push(ViewDef {
                         name: stmt.name.name.clone(),
                         columns: stmt.columns.clone(),
-                        query: stmt.query.clone(),
+                        query: view_query,
+                        dqs_quoted_spans,
                         temporary: false,
                         create_sql: Rc::from(create_sql.as_str()),
                     });
@@ -138085,6 +138223,12 @@ impl<'a> CteResultMetadataResolver<'a> {
         if !view.temporary {
             qualify_persistent_view_relations(&mut query);
         }
+        self.connection.resolve_view_query_dqs(
+            &view.dqs_quoted_spans,
+            &view.create_sql,
+            &mut query,
+            None,
+        );
         // A stored view owns a fresh lexical scope. In particular, CTEs from
         // the statement that references the view must not leak into its body.
         // Use a short-lived resolver for the cloned query while sharing only
@@ -153964,6 +154108,62 @@ fn replace_bare_column_with_dqs_literal_in_statement(
         true
     });
     replaced
+}
+
+fn replace_bare_column_with_dqs_literal_in_select(
+    select: &mut SelectStatement,
+    target_span: Span,
+) -> bool {
+    let mut replaced = false;
+    walk_select_exprs_mut(select, &mut |node, _| {
+        if replaced {
+            return false;
+        }
+        if let Expr::Column(column, span) = node
+            && column.table.is_none()
+            && *span == target_span
+        {
+            let name = column.column.to_string();
+            let span = *span;
+            *node = Expr::Literal(Literal::String(name), span);
+            replaced = true;
+            return false;
+        }
+        true
+    });
+    replaced
+}
+
+/// bd-oije4: record byte spans `(start, end)` of every bare double-quoted
+/// column reference in `query` whose spans index `create_sql`, so dynamic
+/// view-expansion DQS fallback can rewrite only unresolved bare double-quoted
+/// tokens without touching qualified refs (`t."nope"`) or unquoted names.
+fn collect_view_dqs_quoted_spans(
+    query: &mut SelectStatement,
+    create_sql: &str,
+) -> DqsQuotedSpanList {
+    if !create_sql.as_bytes().contains(&b'"') {
+        return Vec::new();
+    }
+    let quoted = Connection::double_quoted_identifier_tokens(create_sql);
+    if quoted.is_empty() {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    walk_select_exprs_mut(query, &mut |expr, _| {
+        if let Expr::Column(column, span) = expr
+            && column.table.is_none()
+            && quoted.iter().any(|(start, end, name)| {
+                *start == span.start
+                    && *end == span.end
+                    && name.as_str() == column.column.as_ref()
+            })
+        {
+            spans.push((span.start, span.end));
+        }
+        true
+    });
+    spans
 }
 
 /// Visit every expression of `select` in one fixed pre-order: the WITH
@@ -190400,6 +190600,13 @@ impl<'connection, 'select> SelectRelationResolver<'connection, 'select> {
                 if !view.temporary {
                     qualify_persistent_view_relations(&mut query);
                 }
+                self.connection.resolve_view_query_dqs(
+                    &view.dqs_quoted_spans,
+                    &view.create_sql,
+                    &mut query,
+                    Some(Rc::clone(&column_view_state)),
+                );
+                let _view_sql = self.connection.enter_source_sql(Rc::clone(&view.create_sql));
                 self.connection.with_fallback_function_registry(|| {
                     SelectColumnReferenceResolver::with_view_state(
                         self.connection,
@@ -191940,6 +192147,12 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
         if !view.temporary {
             qualify_persistent_view_relations(&mut query);
         }
+        self.connection.resolve_view_query_dqs(
+            &view.dqs_quoted_spans,
+            &view.create_sql,
+            &mut query,
+            Some(Rc::clone(&self.view_state)),
+        );
         let view_state = Rc::clone(&self.view_state);
         let result = {
             let _view_sql = self.connection.enter_source_sql(Rc::clone(&view.create_sql));
@@ -192159,6 +192372,12 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
         if !view.temporary {
             qualify_persistent_view_relations(&mut query);
         }
+        self.connection.resolve_view_query_dqs(
+            &view.dqs_quoted_spans,
+            &view.create_sql,
+            &mut query,
+            Some(Rc::clone(&self.view_state)),
+        );
         let view_state = Rc::clone(&self.view_state);
         let result = {
             let _view_sql = self.connection.enter_source_sql(Rc::clone(&view.create_sql));

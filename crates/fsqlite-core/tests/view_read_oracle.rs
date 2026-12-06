@@ -360,6 +360,10 @@ fn bd_onefg_derived_table_column_names_and_quoted_refs_match_stock() {
                 "quoted references on TEMP view",
             ),
             (
+                "SELECT * FROM v_ord",
+                "negative: ORDER BY \"x+1\" inside view stays DQS literal, not alias (bd-onefg + bd-oije4)",
+            ),
+            (
                 "SELECT * FROM (SELECT x+1 FROM u ORDER BY \"x+1\")",
                 "negative: ORDER BY \"x+1\" inside derived table stays DQS literal, not alias",
             ),
@@ -505,6 +509,163 @@ fn bd_onefg_file_backed_reopen_temp_and_alter_rename_match_stock() {
                 &r,
                 "SELECT \"z+1\", \"y*2\" FROM vr",
                 "quoted ref after ALTER RENAME COLUMN",
+            )
+            .await;
+        }
+    });
+}
+
+fn set_stock_dqs(r: &rusqlite::Connection, enabled: bool) {
+    r.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DQS_DML, enabled)
+        .unwrap();
+    r.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DQS_DDL, enabled)
+        .unwrap();
+}
+
+#[test]
+fn bd_oije4_view_body_dqs_creating_reopen_alter_and_negatives_match_stock() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let f_path = dir.path().join("frank_bd_oije4.db");
+        let r_path = dir.path().join("stock_bd_oije4.db");
+        let f_str = f_path.to_str().unwrap();
+
+        let setup_sql = [
+            "CREATE TABLE t(x, y)",
+            "INSERT INTO t VALUES(5, 6), (7, 'nope')",
+            "CREATE VIEW v5 AS SELECT x FROM t WHERE y = \"nope\"",
+            "CREATE VIEW v4 AS SELECT \"zz\" FROM t",
+            "CREATE VIEW v_sub AS SELECT x, (SELECT \"sub_lit\" FROM t t2 WHERE t2.y = \"nope\" LIMIT 1) AS s FROM t WHERE y = \"nope\"",
+            "CREATE VIEW v_cte_dqs AS WITH c AS (SELECT x, \"tag_lit\" AS tag FROM t WHERE y = \"nope\") SELECT x, tag FROM c",
+            "CREATE VIEW v_nested_over_dqs AS SELECT x, \"outer_lit\" AS o FROM v5",
+            "CREATE VIEW v_expr_dqs AS SELECT x || \"tag\" FROM t ORDER BY x",
+            "CREATE VIEW v_real AS SELECT \"x\", \"y\" FROM t WHERE \"x\" = 5",
+            "CREATE VIEW v_qual AS SELECT t.\"nope_qual\" FROM t",
+            "CREATE VIEW v_unq AS SELECT nope_unq FROM t",
+        ];
+
+        let dqs_on_queries = [
+            ("SELECT * FROM v5 ORDER BY x", "WHERE DQS literal"),
+            ("SELECT cid, name FROM pragma_table_info('v4') ORDER BY cid", "pragma_table_info(v4) DQS"),
+            ("SELECT name, ncol FROM pragma_table_list('v4')", "pragma_table_list(v4) DQS"),
+            ("SELECT * FROM v4", "result-list DQS literal"),
+            ("SELECT \"\"\"zz\"\"\" FROM v4", "quoted ref to DQS result column"),
+            ("SELECT * FROM v_expr_dqs", "nested expr DQS literal keeps quoted ENAME_SPAN"),
+            ("SELECT \"x || \"\"tag\"\"\" FROM v_expr_dqs", "quoted ref to nested expr DQS column"),
+            ("SELECT * FROM v_sub ORDER BY x", "nested subquery DQS literal"),
+            ("SELECT * FROM v_cte_dqs ORDER BY x", "CTE inside view DQS literal"),
+            ("SELECT * FROM v_nested_over_dqs ORDER BY x", "nested view over DQS view"),
+            ("SELECT * FROM v_real", "real double-quoted column binds column"),
+        ];
+
+        // 1. Creating connection: DQS ON, plus qualified/unquoted error negatives.
+        {
+            let f = Connection::open(f_str).await.unwrap();
+            let r = rusqlite::Connection::open(&r_path).unwrap();
+            set_stock_dqs(&r, true);
+
+            for sql in setup_sql {
+                f.execute(sql).await.unwrap();
+                r.execute_batch(sql).unwrap();
+            }
+            for (sql, msg) in dqs_on_queries {
+                agree_cols_and_rows(&f, &r, sql, &format!("creating conn: {msg}")).await;
+            }
+            for (sql, msg) in [
+                ("SELECT * FROM v_qual", "qualified t.\"nope_qual\" must still error"),
+                ("SELECT * FROM v_unq", "unquoted nope_unq must still error"),
+            ] {
+                assert!(f.query(sql).await.is_err(), "fsqlite: {msg}");
+                assert!(r.prepare(sql).is_err(), "stock: {msg}");
+            }
+        }
+
+        // 2. Reopened file-backed DB (views loaded from sqlite_master):
+        //    - DQS ON matches creating connection and stock;
+        //    - DQS OFF errors on every DQS view (matching stock);
+        //    - ALTER TABLE ADD COLUMN makes view bind the real column dynamically.
+        {
+            let f = Connection::open(f_str).await.unwrap();
+            let r = rusqlite::Connection::open(&r_path).unwrap();
+            set_stock_dqs(&r, true);
+
+            for (sql, msg) in dqs_on_queries {
+                agree_cols_and_rows(&f, &r, sql, &format!("reopened conn: {msg}")).await;
+            }
+
+            // Negative: DQS OFF must error on DQS views, while v_real stays valid.
+            f.execute("PRAGMA fsqlite.dqs = OFF").await.unwrap();
+            set_stock_dqs(&r, false);
+            for (sql, msg) in [
+                ("SELECT * FROM v5", "DQS OFF rejects WHERE DQS in view"),
+                ("SELECT * FROM v4", "DQS OFF rejects SELECT-list DQS in view"),
+                ("SELECT * FROM v_sub", "DQS OFF rejects subquery DQS in view"),
+                ("SELECT * FROM v_cte_dqs", "DQS OFF rejects CTE DQS in view"),
+            ] {
+                assert!(f.query(sql).await.is_err(), "fsqlite: {msg}");
+                assert!(f.prepare(sql).await.is_err(), "fsqlite prepare: {msg}");
+                assert!(r.prepare(sql).is_err(), "stock: {msg}");
+            }
+            agree_cols_and_rows(&f, &r, "SELECT * FROM v_real", "DQS OFF keeps real quoted cols")
+                .await;
+
+            // Re-enable DQS and verify ALTER TABLE ADD COLUMN yields to real columns,
+            // including across a previously prepared statement re-prepare.
+            f.execute("PRAGMA fsqlite.dqs = ON").await.unwrap();
+            set_stock_dqs(&r, true);
+
+            let prepared_v5 = f.prepare("SELECT * FROM v5 ORDER BY x").await.unwrap();
+            let before_rows: Vec<Vec<String>> = prepared_v5
+                .query()
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.values().iter().map(tag_f).collect())
+                .collect();
+            assert_eq!(before_rows, vec![vec!["7".to_owned()]]);
+
+            f.execute("ALTER TABLE t ADD COLUMN nope DEFAULT 6")
+                .await
+                .unwrap();
+            r.execute_batch("ALTER TABLE t ADD COLUMN nope DEFAULT 6")
+                .unwrap();
+            agree_cols_and_rows(
+                &f,
+                &r,
+                "SELECT * FROM v5 ORDER BY x",
+                "after ALTER ADD COLUMN nope, v5 binds real column nope (returns 5)",
+            )
+            .await;
+            let after_rows: Vec<Vec<String>> = prepared_v5
+                .query()
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.values().iter().map(tag_f).collect())
+                .collect();
+            assert_eq!(
+                after_rows,
+                vec![vec!["5".to_owned()]],
+                "prepared v5 must re-prepare and bind newly added column nope"
+            );
+
+            f.execute("ALTER TABLE t ADD COLUMN zz DEFAULT 99")
+                .await
+                .unwrap();
+            r.execute_batch("ALTER TABLE t ADD COLUMN zz DEFAULT 99")
+                .unwrap();
+            agree_cols_and_rows(
+                &f,
+                &r,
+                "SELECT cid, name FROM pragma_table_info('v4') ORDER BY cid",
+                "after ALTER ADD COLUMN zz, pragma_table_info(v4) reports unquoted zz",
+            )
+            .await;
+            agree_cols_and_rows(
+                &f,
+                &r,
+                "SELECT * FROM v4 ORDER BY zz",
+                "after ALTER ADD COLUMN zz, v4 binds real column zz (returns 99)",
             )
             .await;
         }
