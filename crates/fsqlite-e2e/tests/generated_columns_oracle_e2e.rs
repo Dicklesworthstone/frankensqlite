@@ -191,6 +191,199 @@ fn generated_type_affinity_coercion() {
     });
 }
 
+/// bd-8e5ry: stock's `sqlite3ComputeGeneratedColumns` gives the ordinary
+/// columns their affinity before any generated column is computed, computes a
+/// STORED column only after the generated columns it references, and in a
+/// STRICT table type-checks each VIRTUAL value as it is computed (INSERT,
+/// INSERT ... SELECT, UPDATE, upsert, REPLACE, WITHOUT ROWID and TEMP alike),
+/// before NOT NULL, CHECK and the STORED columns' own type check.
+const BD_8E5RY_STEPS: &[&str] = &[
+    "CREATE TABLE z (a, m1 AS (m2 + 1) STORED, m2 AS (a * 2) STORED)",
+    "INSERT INTO z(a) VALUES (1)",
+    "SELECT 'z1', * FROM z",
+    "UPDATE z SET a = 10",
+    "SELECT 'z2', * FROM z",
+    "CREATE TABLE z2 (a, m1 AS (v + 1) STORED, v AS (m2 * 3), m2 AS (a + 1) STORED)",
+    "INSERT INTO z2(a) VALUES (1)",
+    "SELECT 'z3', * FROM z2",
+    "CREATE TABLE n (a INT, m TEXT AS (typeof(a)) STORED, v TEXT AS (typeof(a)))",
+    "INSERT INTO n(a) VALUES ('5')",
+    "SELECT 'n1', a, typeof(a), m, v FROM n",
+    "CREATE TABLE z4 (a INT, m1 AS (m2 || 'x') STORED, m2 AS (typeof(a)) STORED)",
+    "INSERT INTO z4(a) VALUES ('8')",
+    "SELECT 'z4', * FROM z4",
+    "CREATE TABLE z5 (id INTEGER PRIMARY KEY, a REAL, m AS (typeof(a) || a) STORED)",
+    "INSERT INTO z5(id, a) VALUES (1, 3), (2, '4')",
+    "UPDATE z5 SET a = 7 WHERE id = 1",
+    "INSERT INTO z5(id, a) VALUES (2, 9) ON CONFLICT(id) DO UPDATE SET a = excluded.a",
+    "REPLACE INTO z5(id, a) VALUES (3, 5)",
+    "SELECT 'z5', * FROM z5 ORDER BY id",
+    "CREATE TABLE z6 (k TEXT PRIMARY KEY, a INT, m AS (typeof(a)) STORED) WITHOUT ROWID",
+    "INSERT INTO z6 VALUES ('x', '5')",
+    "SELECT 'z6', * FROM z6",
+    "CREATE TABLE z7 (a INT, b TEXT, m AS (typeof(a) || typeof(b)) STORED)",
+    "INSERT INTO z7(a, b) SELECT '1', 2",
+    "SELECT 'z7', * FROM z7",
+    "CREATE TABLE z8 (a INT, m AS (typeof(a)) STORED, CHECK (m = 'integer'))",
+    "INSERT INTO z8(a) VALUES ('5')",
+    "SELECT 'z8', * FROM z8",
+    "CREATE TEMP TABLE z9 (a INT, m AS (typeof(a)) STORED)",
+    "INSERT INTO z9(a) VALUES ('5')",
+    "SELECT 'z9', * FROM z9",
+    "CREATE TABLE s2 (a INT, g INT AS (a * 2), \
+     n INT AS (CASE WHEN a > 1 THEN 'bad' END)) STRICT",
+    "INSERT INTO s2(a) VALUES (1), (2)",
+    "SELECT 's1', count(*) FROM s2",
+    "INSERT INTO s2(a) VALUES (1)",
+    "UPDATE s2 SET a = 5",
+    "INSERT INTO s2(a) SELECT 3",
+    "SELECT 's2', a, g, n FROM s2",
+    "CREATE TABLE u (id INTEGER PRIMARY KEY, a INT, \
+     g INT AS (CASE WHEN a > 5 THEN 'big' ELSE a END)) STRICT",
+    "INSERT INTO u(id, a) VALUES (1, 1), (2, 2)",
+    "UPDATE u SET a = 9 WHERE id = 2",
+    "INSERT INTO u(id, a) VALUES (1, 9) ON CONFLICT(id) DO UPDATE SET a = excluded.a",
+    "REPLACE INTO u(id, a) VALUES (2, 10)",
+    "SELECT 'u1', id, a, g FROM u ORDER BY id",
+    "CREATE TABLE w (k TEXT PRIMARY KEY, a INT, g INT AS (a || 'w')) STRICT, WITHOUT ROWID",
+    "INSERT INTO w(k, a) VALUES ('x', 1)",
+    "SELECT 'w1', count(*) FROM w",
+    "CREATE TEMP TABLE tt (a INT, m INT AS (a || 'm') STORED, g INT AS (a || 't')) STRICT",
+    "INSERT INTO tt(a) VALUES (1)",
+    "CREATE TABLE o (a INT, g INT AS (a || 'x'), b TEXT NOT NULL CHECK (b <> 'z'), \
+     m INT AS (a || 'm') STORED) STRICT",
+    "INSERT INTO o(a, b) VALUES ('q', 'ok')",
+    "INSERT INTO o(a, b) VALUES (1, X'00')",
+    "INSERT INTO o(a, b) VALUES (1, NULL)",
+    "INSERT INTO o(a, b) VALUES (1, 'z')",
+    "CREATE TABLE o5 (a INT, g INT AS (m + 1), m INT AS (a || 'm') STORED) STRICT",
+    "INSERT INTO o5(a) VALUES (1)",
+    // Controls: a STRICT VIRTUAL value that converts losslessly is kept
+    // converted, a STRICT ANY value keeps its type, a non-STRICT VIRTUAL value
+    // is never type-checked, and a table without generated columns is as before.
+    "CREATE TABLE sv (a INT, g REAL AS (a), h INTEGER AS (a * 1.0), v ANY AS (b), b ANY) STRICT",
+    "INSERT INTO sv(a, b) VALUES ('4', '7')",
+    "SELECT 'v1', typeof(g), g, typeof(h), h, typeof(v), v FROM sv",
+    "CREATE TABLE ns (a INT, g INT AS (a || 'x'), h AS (a + 0.5) STORED)",
+    "INSERT INTO ns(a) VALUES (1)",
+    "SELECT 'v2', typeof(g), g, typeof(h), h FROM ns",
+    "CREATE TABLE pl (a INT, b REAL, c TEXT)",
+    "INSERT INTO pl VALUES ('5', '6', 7)",
+    "SELECT 'v3', typeof(a), typeof(b), typeof(c) FROM pl",
+];
+
+/// Stock outcomes the keeper pins, so a scenario that stopped exercising the
+/// fix (or a stock change) cannot pass by both engines agreeing on nothing.
+const BD_8E5RY_PINNED: &[(&str, &str)] = &[
+    ("SELECT 'z1', * FROM z", "[[\"'z1'\", \"1\", \"3\", \"2\"]]"),
+    (
+        "SELECT 'z2', * FROM z",
+        "[[\"'z2'\", \"10\", \"21\", \"20\"]]",
+    ),
+    (
+        "SELECT 'n1', a, typeof(a), m, v FROM n",
+        "[[\"'n1'\", \"5\", \"'integer'\", \"'integer'\", \"'integer'\"]]",
+    ),
+    (
+        "INSERT INTO s2(a) VALUES (1), (2)",
+        "ERR cannot store TEXT value in INT column s2.n",
+    ),
+    (
+        "INSERT INTO o(a, b) VALUES ('q', 'ok')",
+        "ERR cannot store TEXT value in INT column o.a",
+    ),
+    (
+        "INSERT INTO o(a, b) VALUES (1, NULL)",
+        "ERR cannot store TEXT value in INT column o.g",
+    ),
+    (
+        "SELECT 'v2', typeof(g), g, typeof(h), h FROM ns",
+        "[[\"'v2'\", \"'text'\", \"'1x'\", \"'real'\", \"1.5\"]]",
+    ),
+];
+
+async fn bd_8e5ry_frank_outcome(conn: &Connection, sql: &str) -> String {
+    if sql.starts_with("SELECT") {
+        match frank_rows(conn, sql).await {
+            Ok(rows) => format!("{rows:?}"),
+            Err(e) => format!("ERR {e}"),
+        }
+    } else {
+        match conn.execute(sql).await {
+            Ok(_) => "OK".to_owned(),
+            Err(e) => format!("ERR {e}"),
+        }
+    }
+}
+
+fn bd_8e5ry_stock_outcome(conn: &rusqlite::Connection, sql: &str) -> String {
+    if sql.starts_with("SELECT") {
+        match sqlite_rows(conn, sql) {
+            Ok(rows) => format!("{rows:?}"),
+            Err(e) => format!("ERR {e}"),
+        }
+    } else {
+        match conn.execute_batch(sql) {
+            Ok(()) => "OK".to_owned(),
+            Err(e) => format!("ERR {e}"),
+        }
+    }
+}
+
+#[test]
+fn generated_columns_computed_like_stock_bd_8e5ry() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut mismatches = Vec::new();
+        for file_backed in [false, true] {
+            let (frank, stock) = if file_backed {
+                let frank_path = dir.path().join("frank.db");
+                let stock_path = dir.path().join("stock.db");
+                (
+                    Connection::open(frank_path.to_str().expect("utf-8 path"))
+                        .await
+                        .expect("open frank"),
+                    rusqlite::Connection::open(&stock_path).expect("open stock"),
+                )
+            } else {
+                (
+                    Connection::open(":memory:").await.expect("open frank"),
+                    rusqlite::Connection::open_in_memory().expect("open stock"),
+                )
+            };
+            let mode = if file_backed { "file" } else { "memory" };
+            for sql in BD_8E5RY_STEPS {
+                let expected = bd_8e5ry_stock_outcome(&stock, sql);
+                let actual = bd_8e5ry_frank_outcome(&frank, sql).await;
+                // An error matches when frank's message carries stock's.
+                let agrees = match (expected.strip_prefix("ERR "), actual.strip_prefix("ERR ")) {
+                    (Some(stock_msg), Some(frank_msg)) => frank_msg.contains(stock_msg),
+                    (None, None) => expected == actual,
+                    _ => false,
+                };
+                if !agrees {
+                    mismatches.push(format!(
+                        "[{mode}] {sql}\n  frank: {actual}\n  stock: {expected}"
+                    ));
+                }
+                if let Some((_, pinned)) = BD_8E5RY_PINNED.iter().find(|(pin, _)| pin == sql)
+                    && expected != *pinned
+                {
+                    mismatches.push(format!(
+                        "[{mode}] stock changed: {sql}\n  stock:  {expected}\n  pinned: {pinned}"
+                    ));
+                }
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "{} mismatch(es)\n{}",
+            mismatches.len(),
+            mismatches.join("\n")
+        );
+    });
+}
+
 #[test]
 fn generated_recomputes_on_update() {
     asupersync::test_utils::run_test(|| async {

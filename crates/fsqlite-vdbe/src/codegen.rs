@@ -929,10 +929,8 @@ impl TableSchema {
             .map(|c| {
                 if c.is_ipk {
                     'X'
-                } else if c.strict_type == Some(StrictColumnType::Any) {
-                    'A'
                 } else {
-                    c.affinity
+                    column_record_affinity(c)
                 }
             })
             .collect()
@@ -1629,16 +1627,22 @@ fn emit_strict_type_check(b: &mut ProgramBuilder, table: &TableSchema, first_reg
     if let Some(pattern) = table.strict_type_pattern() {
         #[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
         let n_cols = table.columns.len() as i32;
-        // Encode "pattern\ttable_name\tcol1\tcol2\t..." for error messages.
-        let mut encoded = pattern;
-        encoded.push('\t');
-        encoded.push_str(&table.name);
-        for col in &table.columns {
-            encoded.push('\t');
-            encoded.push_str(&col.name);
-        }
-        b.emit_op(Opcode::TypeCheck, first_reg, n_cols, 0, P4::Str(encoded), 0);
+        let p4 = P4::Str(strict_type_check_p4(table, pattern));
+        b.emit_op(Opcode::TypeCheck, first_reg, n_cols, 0, p4, 0);
     }
+}
+
+/// `Opcode::TypeCheck`'s P4 over a table's column registers: the type
+/// pattern, then the table and column names for its error message
+/// ("pattern\ttable_name\tcol1\tcol2\t...").
+fn strict_type_check_p4(table: &TableSchema, mut pattern: String) -> String {
+    pattern.push('\t');
+    pattern.push_str(&table.name);
+    for col in &table.columns {
+        pattern.push('\t');
+        pattern.push_str(&col.name);
+    }
+    pattern
 }
 
 /// COLLATE may be retained on the parsed expression or the indexed term.
@@ -45420,44 +45424,75 @@ fn emit_index_key_term(
     }
 }
 
-/// Evaluate STORED generated column expressions during INSERT/UPDATE.
+/// Compute a row's generated columns before it is checked and stored, as
+/// stock's `sqlite3ComputeGeneratedColumns` does for INSERT, UPDATE, upsert
+/// and REPLACE (bd-8e5ry):
 ///
-/// For each column with `generated_stored == Some(true)`, parses the stored
-/// expression SQL, evaluates it using register-based column resolution, and
-/// writes the result into the corresponding column register.
-///
-/// VIRTUAL generated columns are set to NULL (they are computed at SELECT time).
+/// - the ordinary columns first take their affinity (a STRICT table
+///   type-checks them), so an expression reads each one as it is stored;
+/// - a generated column is computed once every generated column it references
+///   is, otherwise in declared order, so a STORED column never reads a later
+///   STORED column's empty or old register;
+/// - a STORED value takes its column's affinity at once, so the expressions
+///   computed after it read the stored value;
+/// - a VIRTUAL column is left out of the table record, as stock does
+///   (bd-w4pr1.31, emit_table_row_record), so its register only holds NULL and
+///   its value is computed on read (bd-r3303); a STRICT table type-checks the
+///   computed value here, before NOT NULL, CHECK and the record's type check.
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 fn emit_stored_generated_columns(b: &mut ProgramBuilder, table: &TableSchema, val_regs: i32) {
-    for (col_idx, col) in table.columns.iter().enumerate() {
-        let Some(ref expr_sql) = col.generated_expr else {
-            continue;
-        };
+    if !table.columns.iter().any(|col| col.generated_expr.is_some()) {
+        return;
+    }
+    emit_ordinary_column_affinity(b, table, val_regs);
+    let generated_exprs: Vec<Option<Expr>> = table
+        .columns
+        .iter()
+        .map(|col| {
+            col.generated_expr
+                .as_deref()
+                .and_then(|expr_sql| parse_table_expr(expr_sql, table))
+        })
+        .collect();
+    let gen_ctx = ScanCtx {
+        cursor: 0,
+        table,
+        table_alias: None,
+        schema: None,
+        register_base: Some(RegisterRow::columns(val_regs)),
+        secondaries: &[],
+    };
+    let materializes_virtual = b.writes_mem_table(table.root_page);
+    for col_idx in generated_column_order(table, &generated_exprs) {
+        let col = &table.columns[col_idx];
         let dest_reg = val_regs + col_idx as i32;
+        let expr = generated_exprs[col_idx].as_ref();
         if col.generated_stored == Some(true) {
-            // STORED: evaluate expression and write result to register.
-            if let Some(expr) = parse_table_expr(expr_sql, table) {
-                let gen_ctx = ScanCtx {
-                    cursor: 0,
-                    table,
-                    table_alias: None,
-                    schema: None,
-                    register_base: Some(RegisterRow::columns(val_regs)),
-                    secondaries: &[],
-                };
+            if let Some(expr) = expr {
                 b.with_schema_evaluation_context(SchemaEvaluationContext::GeneratedColumn, |b| {
-                    emit_expr(b, &expr, dest_reg, Some(&gen_ctx));
+                    emit_expr(b, expr, dest_reg, Some(&gen_ctx));
                 });
+                let affinity = column_record_affinity(col);
+                if !affinity.eq_ignore_ascii_case(&'A') {
+                    emit_single_column_affinity(b, dest_reg, affinity);
+                }
             } else {
                 // Expression parse failed — store NULL.
                 b.emit_op(Opcode::Null, 0, dest_reg, 0, P4::None, 0);
             }
         } else {
-            // VIRTUAL: left out of the table record, as stock does
-            // (bd-w4pr1.31, emit_table_row_record), so its register only holds
-            // NULL. The real value is computed on read (bd-r3303,
-            // virtual_generated_column_expr).
             b.emit_op(Opcode::Null, 0, dest_reg, 0, P4::None, 0);
+            // A MemDatabase row computes its VIRTUAL values below, and
+            // emit_virtual_generated_column type-checks them there.
+            if table.strict
+                && !materializes_virtual
+                && strict_type_code(col.strict_type, col.type_name.as_deref()) != 'A'
+                && let Some(expr) = expr
+            {
+                let value = b.alloc_temp();
+                emit_virtual_generated_column(b, col_idx, expr, value, &gen_ctx);
+                b.free_temp(value);
+            }
         }
     }
     // bd-01uq7: a MemDatabase row is also its own UNIQUE index and keeps every
@@ -45465,20 +45500,129 @@ fn emit_stored_generated_columns(b: &mut ProgramBuilder, table: &TableSchema, va
     // Register-context reads of a VIRTUAL column always re-expand its
     // expression, so the order of these writes cannot change any value
     // computed above or below.
-    if b.writes_mem_table(table.root_page) {
-        let gen_ctx = ScanCtx {
-            cursor: 0,
-            table,
-            table_alias: None,
-            schema: None,
-            register_base: Some(RegisterRow::columns(val_regs)),
-            secondaries: &[],
-        };
+    if materializes_virtual {
         for (col_idx, col) in table.columns.iter().enumerate() {
             if let Some(expr) = virtual_generated_column_expr(col, table) {
                 emit_virtual_generated_column(b, col_idx, &expr, val_regs + col_idx as i32, &gen_ctx);
             }
         }
+    }
+}
+
+/// Before any generated column is computed, stock's
+/// `sqlite3ComputeGeneratedColumns` gives the ordinary columns their affinity
+/// (`sqlite3TableAffinity`); a STRICT table type-checks them instead, skipping
+/// its generated columns (OP_TypeCheck with P3 = 1) (bd-8e5ry).
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+fn emit_ordinary_column_affinity(b: &mut ProgramBuilder, table: &TableSchema, val_regs: i32) {
+    let n_cols = table.columns.len() as i32;
+    if table.strict {
+        let pattern: String = table
+            .columns
+            .iter()
+            .map(|col| {
+                if col.generated_expr.is_some() {
+                    'A'
+                } else {
+                    strict_type_code(col.strict_type, col.type_name.as_deref())
+                }
+            })
+            .collect();
+        if pattern.bytes().all(|code| code == b'A') {
+            return;
+        }
+        let p4 = P4::Str(strict_type_check_p4(table, pattern));
+        b.emit_op(Opcode::TypeCheck, val_regs, n_cols, 0, p4, 0);
+    } else {
+        let affinity: String = table
+            .affinity_string()
+            .chars()
+            .zip(&table.columns)
+            .map(|(affinity, col)| {
+                if col.generated_expr.is_some() {
+                    'A'
+                } else {
+                    affinity
+                }
+            })
+            .collect();
+        if affinity.bytes().all(|code| matches!(code, b'A' | b'X')) {
+            return;
+        }
+        let p4 = P4::Affinity(affinity);
+        b.emit_op(Opcode::Affinity, val_regs, n_cols, 0, p4, 0);
+    }
+}
+
+/// The order stock's `sqlite3ComputeGeneratedColumns` computes a table's
+/// generated columns in: passes over declared order, each computing every
+/// generated column whose referenced generated columns are already computed.
+/// A loop, which CREATE TABLE rejects, leaves the rest in declared order.
+fn generated_column_order(table: &TableSchema, generated_exprs: &[Option<Expr>]) -> Vec<usize> {
+    let references: Vec<Vec<usize>> = generated_exprs
+        .iter()
+        .map(|expr| {
+            expr.as_ref()
+                .map(|expr| generated_column_references(expr, table))
+                .unwrap_or_default()
+        })
+        .collect();
+    let mut ready: Vec<bool> = table
+        .columns
+        .iter()
+        .map(|col| col.generated_expr.is_none())
+        .collect();
+    let mut order = Vec::new();
+    loop {
+        let mut progressed = false;
+        let mut deferred = false;
+        for (index, column_references) in references.iter().enumerate() {
+            if ready[index] {
+                continue;
+            }
+            if column_references.iter().any(|&reference| !ready[reference]) {
+                deferred = true;
+                continue;
+            }
+            ready[index] = true;
+            order.push(index);
+            progressed = true;
+        }
+        if !deferred || !progressed {
+            break;
+        }
+    }
+    order.extend((0..ready.len()).filter(|&index| !ready[index]));
+    order
+}
+
+/// The generated columns of `table` that `expr` references.
+fn generated_column_references(expr: &Expr, table: &TableSchema) -> Vec<usize> {
+    let references = std::cell::RefCell::new(Vec::new());
+    // Reuse the expression-column visitor; this callback never rejects a
+    // reference.
+    let _ = validate_expr_columns_with(expr, &|reference| {
+        if reference
+            .table
+            .as_deref()
+            .is_none_or(|qualifier| matches_table_or_alias(qualifier, table, None))
+            && let Some(index) = table.column_index(&reference.column)
+            && table.columns[index].generated_expr.is_some()
+        {
+            references.borrow_mut().push(index);
+        }
+        Ok(())
+    });
+    references.into_inner()
+}
+
+/// The affinity a column's stored value takes: a STRICT `ANY` column keeps
+/// its value as given (stock gives it BLOB affinity).
+fn column_record_affinity(col: &ColumnInfo) -> char {
+    if col.strict_type == Some(StrictColumnType::Any) {
+        'A'
+    } else {
+        col.affinity
     }
 }
 
@@ -45539,7 +45683,20 @@ fn emit_virtual_generated_column(
         .active
         .pop();
     debug_assert_eq!(popped, Some(key));
-    emit_single_column_affinity(b, reg, scan.table.columns[column_index].affinity);
+    let column = &scan.table.columns[column_index];
+    if scan.table.strict {
+        // bd-8e5ry: a STRICT table type-checks a VIRTUAL value wherever it is
+        // computed, as stock's sqlite3ExprCodeGeneratedColumn does with a
+        // one-column OP_TypeCheck in place of the affinity (which leaves an
+        // ANY value as given).
+        let code = strict_type_code(column.strict_type, column.type_name.as_deref());
+        if code != 'A' {
+            let p4 = P4::Str(format!("{code}\t{}\t{}", scan.table.name, column.name));
+            b.emit_op(Opcode::TypeCheck, reg, 1, 0, p4, 0);
+        }
+    } else {
+        emit_single_column_affinity(b, reg, column.affinity);
+    }
 }
 
 /// Traverse generated-column dependencies without recursive column expansion.
