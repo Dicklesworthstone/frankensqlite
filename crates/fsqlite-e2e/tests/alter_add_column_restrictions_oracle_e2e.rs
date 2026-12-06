@@ -244,6 +244,33 @@ const BD_B2DSQ_STEPS: &[&str] = &[
     "ALTER TABLE fe ADD COLUMN r INT REFERENCES fe(id) DEFAULT 1",
     "SELECT 'e1', group_concat(name, ',') FROM pragma_table_xinfo('se')",
     "SELECT 'e2', group_concat(name, ',') FROM pragma_table_xinfo('fe')",
+    // bd-hh8k2: the new column's CHECK and generated expression get CREATE
+    // TABLE's function resolution, on an empty table as on a non-empty one,
+    // under stock's "error in table T after add column: " prefix.
+    "CREATE TABLE ae (a)",
+    "CREATE TABLE af (a)",
+    "INSERT INTO af VALUES (1)",
+    "ALTER TABLE ae ADD COLUMN g AS (abs(1, 2))",
+    "ALTER TABLE ae ADD COLUMN c CHECK (sum(a) > 0)",
+    "ALTER TABLE ae ADD COLUMN g AS (random())",
+    "ALTER TABLE ae ADD COLUMN g AS (abs(sum(a), 2))",
+    "ALTER TABLE af ADD COLUMN g AS (abs(1, 2))",
+    "ALTER TABLE af ADD COLUMN c CHECK (count(*) > 0)",
+    "ALTER TABLE af ADD COLUMN g AS (changes()) NOT NULL",
+    "ALTER TABLE af ADD COLUMN c CHECK (abs(1, 2)) AS (sum(a))",
+    "ALTER TABLE af ADD COLUMN d CHECK (abs(a ORDER BY a))",
+    // Bound parameters, and the error carried from the CHECK into the
+    // generated expression.
+    "ALTER TABLE ae ADD COLUMN p CHECK (p > ?)",
+    "ALTER TABLE af ADD COLUMN p AS (a + ?)",
+    "ALTER TABLE ae ADD COLUMN p CHECK (? > 0) AS (a + abs(1, 2))",
+    "ALTER TABLE af ADD COLUMN p CHECK (? > 0) AS (abs(1, 2))",
+    "ALTER TABLE ae ADD COLUMN p CHECK (abs(1, sum(a)))",
+    "ALTER TABLE ae ADD COLUMN c CHECK (random() IS NOT NULL)",
+    "ALTER TABLE af ADD COLUMN g AS (max(a, 1))",
+    "SELECT 'a1', group_concat(name, ',') FROM pragma_table_xinfo('ae')",
+    "SELECT 'a2', group_concat(name, ',') FROM pragma_table_xinfo('af')",
+    "SELECT 'a3', a, g FROM af",
 ];
 
 /// Stock outcomes the keeper pins, so the scenario cannot pass by both engines
@@ -311,6 +338,31 @@ const BD_B2DSQ_PINNED: &[(&str, &str)] = &[
     (
         "SELECT 's3', group_concat(name, ',') FROM pragma_table_xinfo('sge')",
         "[[\"'s3'\", \"'id,a,g1,g3'\"]]",
+    ),
+    (
+        "ALTER TABLE ae ADD COLUMN g AS (abs(1, 2))",
+        "ERR error in table ae after add column: wrong number of arguments to function abs()",
+    ),
+    (
+        "ALTER TABLE af ADD COLUMN g AS (changes()) NOT NULL",
+        "ERR error in table af after add column: \
+         non-deterministic functions prohibited in generated columns",
+    ),
+    (
+        "ALTER TABLE af ADD COLUMN c CHECK (abs(1, 2)) AS (sum(a))",
+        "ERR error in table af after add column: misuse of aggregate function sum()",
+    ),
+    (
+        "ALTER TABLE af ADD COLUMN p AS (a + ?)",
+        "ERR error in table af after add column: parameters prohibited in generated columns",
+    ),
+    (
+        "ALTER TABLE ae ADD COLUMN p CHECK (? > 0) AS (a + abs(1, 2))",
+        "ERR error in table ae after add column: parameters prohibited in CHECK constraints",
+    ),
+    (
+        "SELECT 'a1', group_concat(name, ',') FROM pragma_table_xinfo('ae')",
+        "[[\"'a1'\", \"'a,c'\"]]",
     ),
 ];
 

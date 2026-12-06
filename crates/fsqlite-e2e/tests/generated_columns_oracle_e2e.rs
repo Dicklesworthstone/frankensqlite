@@ -36,8 +36,20 @@ async fn frank_rows(conn: &Connection, sql: &str) -> Result<Vec<Vec<String>>, St
         .collect())
 }
 
+/// Stock's message for an error. rusqlite's Display appends " in <sql> at
+/// offset N" to a message stock reports with an error offset (a function
+/// resolved while CREATE TABLE prepares, a parameter in a CHECK); fsqlite
+/// reports the message alone.
+fn stock_error_message(error: rusqlite::Error) -> String {
+    match error {
+        rusqlite::Error::SqliteFailure(_, Some(msg))
+        | rusqlite::Error::SqlInputError { msg, .. } => msg,
+        other => other.to_string(),
+    }
+}
+
 fn sqlite_rows(conn: &rusqlite::Connection, sql: &str) -> Result<Vec<Vec<String>>, String> {
-    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare(sql).map_err(stock_error_message)?;
     let n = stmt.column_count();
     stmt.query_map([], |row| {
         let mut out = Vec::with_capacity(n);
@@ -56,9 +68,9 @@ fn sqlite_rows(conn: &rusqlite::Connection, sql: &str) -> Result<Vec<Vec<String>
         }
         Ok(out)
     })
-    .map_err(|e| e.to_string())?
+    .map_err(stock_error_message)?
     .collect::<Result<Vec<_>, _>>()
-    .map_err(|e| e.to_string())
+    .map_err(stock_error_message)
 }
 
 /// Run `stmts` (DDL/DML) on both engines, asserting they agree on success/
@@ -302,7 +314,7 @@ const BD_8E5RY_PINNED: &[(&str, &str)] = &[
     ),
 ];
 
-async fn bd_8e5ry_frank_outcome(conn: &Connection, sql: &str) -> String {
+async fn step_frank_outcome(conn: &Connection, sql: &str) -> String {
     if sql.starts_with("SELECT") {
         match frank_rows(conn, sql).await {
             Ok(rows) => format!("{rows:?}"),
@@ -316,7 +328,7 @@ async fn bd_8e5ry_frank_outcome(conn: &Connection, sql: &str) -> String {
     }
 }
 
-fn bd_8e5ry_stock_outcome(conn: &rusqlite::Connection, sql: &str) -> String {
+fn step_stock_outcome(conn: &rusqlite::Connection, sql: &str) -> String {
     if sql.starts_with("SELECT") {
         match sqlite_rows(conn, sql) {
             Ok(rows) => format!("{rows:?}"),
@@ -325,7 +337,7 @@ fn bd_8e5ry_stock_outcome(conn: &rusqlite::Connection, sql: &str) -> String {
     } else {
         match conn.execute_batch(sql) {
             Ok(()) => "OK".to_owned(),
-            Err(e) => format!("ERR {e}"),
+            Err(e) => format!("ERR {}", stock_error_message(e)),
         }
     }
 }
@@ -353,8 +365,8 @@ fn generated_columns_computed_like_stock_bd_8e5ry() {
             };
             let mode = if file_backed { "file" } else { "memory" };
             for sql in BD_8E5RY_STEPS {
-                let expected = bd_8e5ry_stock_outcome(&stock, sql);
-                let actual = bd_8e5ry_frank_outcome(&frank, sql).await;
+                let expected = step_stock_outcome(&stock, sql);
+                let actual = step_frank_outcome(&frank, sql).await;
                 // An error matches when frank's message carries stock's.
                 let agrees = match (expected.strip_prefix("ERR "), actual.strip_prefix("ERR ")) {
                     (Some(stock_msg), Some(frank_msg)) => frank_msg.contains(stock_msg),
@@ -374,6 +386,218 @@ fn generated_columns_computed_like_stock_bd_8e5ry() {
                     ));
                 }
             }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "{} mismatch(es)\n{}",
+            mismatches.len(),
+            mismatches.join("\n")
+        );
+    });
+}
+
+/// bd-hh8k2: stock's CREATE TABLE resolves the functions its CHECK
+/// constraints and generated columns call and rejects their bound
+/// parameters, and raises the same errors again while it loads a schema, so
+/// a table that kept one would not open in SQLite. The CHECKs are resolved
+/// up to the first that fails, then every generated column, one error
+/// carried through: each new error replaces it, and once one is set the walk
+/// stops at the next node that is not a call, a column, TRUE / FALSE,
+/// IS [NOT] NULL or IS [NOT] TRUE (the y rows). A call's FILTER and ORDER BY
+/// terms are not resolved. A CHECK may call a non-deterministic function, a
+/// generated column may not. A FOREIGN KEY error comes first: stock raises
+/// it while parsing.
+const BD_HH8K2_STEPS: &[&str] = &[
+    "CREATE TABLE x1 (a, g AS (abs(1, 2)))",
+    "CREATE TABLE x2 (a, g AS (sum(a)))",
+    "CREATE TABLE x3 (a, c CHECK (sum(a) > 0))",
+    "CREATE TABLE x4 (a, c CHECK (row_number() OVER () > 0))",
+    "CREATE TABLE x5 (a, g AS (random()))",
+    "CREATE TABLE x6 (a, g AS (CURRENT_TIME))",
+    "CREATE TABLE x7 (a, g AS (likelihood(a, 2.0)))",
+    "CREATE TABLE x8 (a, g AS (abs(sum(a), 2)))",
+    "CREATE TABLE x9 (a, c CHECK (sum(a) OVER () > 0))",
+    "CREATE TABLE x10 (a, c CHECK (abs(a) OVER () > 0))",
+    "CREATE TABLE x11 (a, c CHECK (sum(a, a) > 0))",
+    "CREATE TABLE x12 (a, c CHECK (row_number(a) OVER () > 0))",
+    "CREATE TABLE x13 (a, c CHECK (abs(a) FILTER (WHERE a) > 0))",
+    "CREATE TABLE x14 (a, c CHECK (abs(a ORDER BY a) > 0))",
+    "CREATE TABLE x15 (a, c CHECK (sum(a) FILTER (WHERE abs(1, 2)) > 0))",
+    "CREATE TABLE x16 (a, c CHECK (count(DISTINCT a, a) > 0))",
+    "CREATE TABLE x17 (a, g AS (changes()))",
+    "CREATE TABLE x18 (a, c CHECK (abs(1, 2)), g AS (sum(a)))",
+    "CREATE TABLE x19 (a, c CHECK (abs(1, 2)), d CHECK (sum(a)))",
+    "CREATE TABLE x20 (a, g AS (abs(1, 2)), h AS (sum(a)))",
+    "CREATE TABLE x21 (a, CHECK (coalesce(a)))",
+    "CREATE TEMP TABLE x22 (a, g AS (random()))",
+    "CREATE TABLE x23 (a, g AS (abs(1, 2) OVER ()))",
+    "CREATE TABLE x24 (a, g AS (json_group_array(a)))",
+    "CREATE TABLE x25 (a, g AS (max(a)))",
+    "CREATE TABLE x26 (a, g AS (likelihood(sum(a), 2.0)))",
+    "CREATE TABLE x27 (a, g AS (a LIKE 'x' ESCAPE abs(1, 2)))",
+    "CREATE TABLE x28 (a, g AS (CASE WHEN a THEN randomblob(4) END))",
+    "CREATE TABLE y1 (a, c CHECK (abs(1, sum(a))))",
+    "CREATE TABLE y2 (a, c CHECK (abs(1, 2) + -sum(a)))",
+    "CREATE TABLE y3 (a, c CHECK (abs(1, 2) + sum(a)))",
+    "CREATE TABLE y4 (a, c CHECK (? + abs(1, 2)))",
+    "CREATE TABLE y5 (a, c CHECK (abs(1, 2) + ?))",
+    "CREATE TABLE y6 (a, c CHECK (? > 0), g AS (a + abs(1, 2)))",
+    "CREATE TABLE y7 (a, c CHECK (? > 0), g AS (abs(1, 2)))",
+    "CREATE TABLE y8 (a, c CHECK (coalesce(abs(1, 2), TRUE, sum(a))))",
+    "CREATE TABLE y9 (a, c CHECK (coalesce(abs(1, 2), NULL, sum(a))))",
+    "CREATE TABLE y10 (a, c CHECK (abs(1, 2) + (sum(a) IS NULL)))",
+    "CREATE TABLE y11 (a, c CHECK (abs(1, 2) + (sum(a) IS NOT TRUE)))",
+    "CREATE TABLE y12 (a, c CHECK (abs(1, 2) + (sum(a) IS 1)))",
+    "CREATE TABLE y13 (a, c CHECK (abs(1, 2) LIKE sum(a)))",
+    "CREATE TABLE y14 (a, g AS (abs(1, 2)), h AS (?))",
+    "CREATE TABLE y15 (a, g AS (abs(1, 2)), h AS (a + ?))",
+    "CREATE TABLE y16 (a, g AS (a + ?))",
+    "CREATE TABLE y17 (a, c CHECK (a > ?1), d CHECK (a > :x))",
+    "CREATE TABLE y18 (a, g AS (abs(1, 2) + ?), c CHECK (sum(a)))",
+    "CREATE TABLE y19 (a, c CHECK (abs(1, 2) + a + sum(a)))",
+    "CREATE TABLE y20 (a, c CHECK (abs(1, 2) + (a = 1) + sum(a)))",
+    "CREATE TABLE y21 (a, c CHECK (abs(1, 2)), FOREIGN KEY (zz) REFERENCES p)",
+    "CREATE TABLE y22 (a, c CHECK (abs(1, 2) + CASE sum(a) WHEN 1 THEN 2 END))",
+    "CREATE TABLE y23 (a, c CHECK (abs(1, 2) BETWEEN sum(a) AND 1))",
+    "CREATE TABLE y24 (a, c CHECK ((SELECT 1)), FOREIGN KEY (zz) REFERENCES p)",
+    "CREATE TABLE y25 (a, c CHECK (likelihood(a, ?)))",
+    "CREATE TABLE y26 (a, c CHECK (a IN (abs(1, 2), sum(a))))",
+    "CREATE TABLE y27 (a, g AS (random() + ?))",
+    "CREATE TABLE y28 (a, c CHECK (abs(1, 2) + CURRENT_TIME + sum(a)))",
+    "CREATE TABLE ok1 (a, c CHECK (random() IS NOT NULL), d CHECK (changes() >= 0), \
+     e CHECK (CURRENT_TIME IS NOT NULL))",
+    "CREATE TABLE ok2 (a, g2 AS (max(a, 1)), g3 AS (likelihood(a, 0.5)), \
+     g4 AS (json_extract(a, '$')), g5 AS (a -> '$'), g6 AS (abs(DISTINCT a)), \
+     g7 AS (coalesce(a, 9)), g8 AS (iif(a, 'y', 'n')))",
+    "INSERT INTO ok1(a) VALUES (1)",
+    "INSERT INTO ok2(a) VALUES (3)",
+    "SELECT 'k1', * FROM ok2",
+    // CREATE INDEX resolves likelihood()'s probability too.
+    "CREATE TABLE ix (a)",
+    "CREATE INDEX ix1 ON ix(likelihood(a, 2.0))",
+    "CREATE INDEX ix2 ON ix(a) WHERE likelihood(a, 1)",
+    "CREATE INDEX ix3 ON ix(likelihood(a, 0.5))",
+    "SELECT 'k2', group_concat(name, ',') FROM sqlite_schema",
+];
+
+/// Stock outcomes the keeper pins.
+const BD_HH8K2_PINNED: &[(&str, &str)] = &[
+    (
+        "CREATE TABLE x1 (a, g AS (abs(1, 2)))",
+        "ERR wrong number of arguments to function abs()",
+    ),
+    (
+        "CREATE TABLE x5 (a, g AS (random()))",
+        "ERR non-deterministic functions prohibited in generated columns",
+    ),
+    (
+        "CREATE TABLE x8 (a, g AS (abs(sum(a), 2)))",
+        "ERR misuse of aggregate function sum()",
+    ),
+    (
+        "CREATE TABLE x15 (a, c CHECK (sum(a) FILTER (WHERE abs(1, 2)) > 0))",
+        "ERR misuse of aggregate function sum()",
+    ),
+    (
+        "CREATE TABLE x18 (a, c CHECK (abs(1, 2)), g AS (sum(a)))",
+        "ERR misuse of aggregate function sum()",
+    ),
+    (
+        "CREATE TABLE x19 (a, c CHECK (abs(1, 2)), d CHECK (sum(a)))",
+        "ERR wrong number of arguments to function abs()",
+    ),
+    (
+        "CREATE TABLE y1 (a, c CHECK (abs(1, sum(a))))",
+        "ERR wrong number of arguments to function abs()",
+    ),
+    (
+        "CREATE TABLE y4 (a, c CHECK (? + abs(1, 2)))",
+        "ERR parameters prohibited in CHECK constraints",
+    ),
+    (
+        "CREATE TABLE y6 (a, c CHECK (? > 0), g AS (a + abs(1, 2)))",
+        "ERR parameters prohibited in CHECK constraints",
+    ),
+    (
+        "CREATE TABLE y8 (a, c CHECK (coalesce(abs(1, 2), TRUE, sum(a))))",
+        "ERR misuse of aggregate function sum()",
+    ),
+    (
+        "CREATE TABLE y10 (a, c CHECK (abs(1, 2) + (sum(a) IS NULL)))",
+        "ERR misuse of aggregate function sum()",
+    ),
+    (
+        "CREATE TABLE y13 (a, c CHECK (abs(1, 2) LIKE sum(a)))",
+        "ERR wrong number of arguments to function abs()",
+    ),
+    (
+        "CREATE TABLE y16 (a, g AS (a + ?))",
+        "ERR parameters prohibited in generated columns",
+    ),
+    (
+        "CREATE TABLE y18 (a, g AS (abs(1, 2) + ?), c CHECK (sum(a)))",
+        "ERR misuse of aggregate function sum()",
+    ),
+    (
+        "CREATE TABLE y21 (a, c CHECK (abs(1, 2)), FOREIGN KEY (zz) REFERENCES p)",
+        "ERR unknown column \"zz\" in foreign key definition",
+    ),
+    (
+        "CREATE INDEX ix1 ON ix(likelihood(a, 2.0))",
+        "ERR second argument to likelihood() must be a constant between 0.0 and 1.0",
+    ),
+    (
+        "SELECT 'k2', group_concat(name, ',') FROM sqlite_schema",
+        "[[\"'k2'\", \"'ok1,ok2,ix,ix3'\"]]",
+    ),
+];
+
+#[test]
+fn table_expression_functions_resolved_like_stock_bd_hh8k2() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let frank_path = dir.path().join("frank.db");
+        let mut mismatches = Vec::new();
+        for file_backed in [false, true] {
+            let (frank, stock) = if file_backed {
+                (
+                    Connection::open(frank_path.to_str().expect("utf-8 path"))
+                        .await
+                        .expect("open frank"),
+                    rusqlite::Connection::open(dir.path().join("stock.db")).expect("open stock"),
+                )
+            } else {
+                (
+                    Connection::open(":memory:").await.expect("open frank"),
+                    rusqlite::Connection::open_in_memory().expect("open stock"),
+                )
+            };
+            let mode = if file_backed { "file" } else { "memory" };
+            for sql in BD_HH8K2_STEPS {
+                let expected = step_stock_outcome(&stock, sql);
+                let actual = step_frank_outcome(&frank, sql).await;
+                if actual != expected {
+                    mismatches.push(format!(
+                        "[{mode}] {sql}\n  frank: {actual}\n  stock: {expected}"
+                    ));
+                }
+                if let Some((_, pinned)) = BD_HH8K2_PINNED.iter().find(|(pin, _)| pin == sql)
+                    && expected != *pinned
+                {
+                    mismatches.push(format!(
+                        "[{mode}] stock changed: {sql}\n  stock:  {expected}\n  pinned: {pinned}"
+                    ));
+                }
+            }
+        }
+        // The schema fsqlite wrote opens in SQLite.
+        let reopened = rusqlite::Connection::open(&frank_path).expect("open frank.db in stock");
+        let schema = step_stock_outcome(
+            &reopened,
+            "SELECT 'k2', group_concat(name, ',') FROM sqlite_schema",
+        );
+        if schema != "[[\"'k2'\", \"'ok1,ok2,ix,ix3'\"]]" {
+            mismatches.push(format!("stock reading frank.db: {schema}"));
         }
         assert!(
             mismatches.is_empty(),

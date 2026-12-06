@@ -39328,6 +39328,10 @@ impl Connection {
 
     fn validate_live_index_expr_functions(&self, expr: &Expr) -> Result<()> {
         visit_index_expr_function_calls(expr, &mut |name, args| {
+            // Stock checks likelihood()'s probability here too, and again
+            // while loading a schema, so a file that kept a bad one would
+            // not open in SQLite (bd-hh8k2).
+            validate_likelihood_probability_arg(name, args).map_err(|error| error.to_string())?;
             self.validate_index_function_call(name, args, false)
         })
         .map_err(FrankenError::FunctionError)
@@ -39340,6 +39344,292 @@ impl Connection {
         visit_index_expr_function_calls(expr, &mut |name, args| {
             self.validate_index_function_call(name, args, true)
         })
+    }
+
+    /// Resolves a CHECK constraint, or with `generated` a generated
+    /// column's expression, as stock's `sqlite3EndTable` does
+    /// (`sqlite3ResolveSelfReference` under NC_IsCheck / NC_GenCol), for
+    /// the errors fsqlite has not raised before this point: the functions
+    /// the expression calls and its bound parameters. Stock raises them
+    /// again while it loads a schema, so a table that kept such an
+    /// expression would not open in SQLite ("malformed database schema").
+    ///
+    /// `error` is the statement's error so far, which stock carries from
+    /// one expression to the next. Each new error replaces it
+    /// (`sqlite3ErrorMsg`), and once one is set `resolveExprStep` stops the
+    /// walk (WRC_Abort) at the next node it meets, except a function call,
+    /// a column, TRUE or FALSE, `IS [NOT] NULL` and `IS [NOT] TRUE/FALSE`,
+    /// which it resolves past an error. A call walks its arguments up to
+    /// the first that stops the walk and then lets its parent go on.
+    /// Returns whether the walk stopped. An unknown function is not
+    /// reported: stock defers that one while loading, and the registry does
+    /// not list every name stock resolves (bd-hh8k2).
+    fn resolve_table_expr(&self, expr: &Expr, generated: bool, error: &mut Option<String>) -> bool {
+        let context = if generated {
+            "generated columns"
+        } else {
+            "CHECK constraints"
+        };
+        match expr {
+            Expr::FunctionCall {
+                name,
+                args,
+                order_by,
+                filter,
+                over,
+                ..
+            } => {
+                let call = TableExprCall::Function {
+                    name,
+                    args,
+                    windowed: over.is_some(),
+                    filtered: filter.is_some(),
+                    ordered: !order_by.is_empty(),
+                };
+                self.resolve_table_call(call, args, generated, error);
+                false
+            }
+            Expr::Like {
+                expr: operand,
+                pattern,
+                escape,
+                op,
+                ..
+            } => {
+                let name = match op {
+                    LikeOp::Like => "LIKE",
+                    LikeOp::Glob => "GLOB",
+                    LikeOp::Match => "MATCH",
+                    LikeOp::Regexp => "REGEXP",
+                };
+                // Resolved as like(pattern, operand[, escape]).
+                let mut values = vec![pattern.as_ref().clone(), operand.as_ref().clone()];
+                values.extend(escape.iter().map(|escape| escape.as_ref().clone()));
+                let args = FunctionArgs::List(values);
+                self.resolve_table_call(
+                    TableExprCall::operator(name, &args),
+                    &args,
+                    generated,
+                    error,
+                );
+                false
+            }
+            Expr::JsonAccess {
+                expr: operand,
+                path,
+                arrow,
+                ..
+            } => {
+                let name = match arrow {
+                    JsonArrow::Arrow => "->",
+                    JsonArrow::DoubleArrow => "->>",
+                };
+                let args =
+                    FunctionArgs::List(vec![operand.as_ref().clone(), path.as_ref().clone()]);
+                self.resolve_table_call(
+                    TableExprCall::operator(name, &args),
+                    &args,
+                    generated,
+                    error,
+                );
+                false
+            }
+            Expr::Literal(
+                Literal::CurrentDate | Literal::CurrentTime | Literal::CurrentTimestamp,
+                _,
+            ) => {
+                if let Some(call_error) =
+                    self.table_expr_call_error(TableExprCall::CurrentTimeKeyword, generated)
+                {
+                    *error = Some(call_error);
+                }
+                false
+            }
+            // lookupName returns WRC_Prune for a column and for TRUE / FALSE.
+            Expr::Column(..)
+            | Expr::BoundOuterValue { .. }
+            | Expr::Literal(Literal::True | Literal::False, _) => false,
+            // TK_ISNULL / TK_NOTNULL walk their operand and return WRC_Prune.
+            Expr::IsNull { expr: operand, .. } => {
+                self.resolve_table_expr(operand, generated, error);
+                false
+            }
+            Expr::Placeholder(..) => {
+                *error = Some(format!("parameters prohibited in {context}"));
+                true
+            }
+            Expr::Subquery(..)
+            | Expr::Exists { .. }
+            | Expr::In {
+                set: InSet::Subquery(_) | InSet::Table(_),
+                ..
+            } => {
+                *error = Some(format!("subqueries prohibited in {context}"));
+                true
+            }
+            // `x IS [NOT] TRUE` becomes TK_TRUTH, which walks its operand
+            // past an error.
+            Expr::BinaryOp {
+                left,
+                op: BinaryOp::Is | BinaryOp::IsNot,
+                right,
+                ..
+            } if matches!(
+                right.as_ref(),
+                Expr::Literal(Literal::True | Literal::False, _)
+            ) =>
+            {
+                self.resolve_table_expr(left, generated, error) || error.is_some()
+            }
+            _ if error.is_some() => true,
+            Expr::BinaryOp { left, right, .. } => {
+                self.resolve_table_expr(left, generated, error)
+                    || self.resolve_table_expr(right, generated, error)
+            }
+            Expr::UnaryOp { expr: operand, .. }
+            | Expr::Cast { expr: operand, .. }
+            | Expr::Collate { expr: operand, .. } => {
+                self.resolve_table_expr(operand, generated, error)
+            }
+            Expr::Between {
+                expr: operand,
+                low,
+                high,
+                ..
+            } => [operand, low, high]
+                .into_iter()
+                .any(|term| self.resolve_table_expr(term, generated, error)),
+            Expr::In {
+                expr: operand,
+                set: InSet::List(values),
+                ..
+            } => {
+                self.resolve_table_expr(operand, generated, error)
+                    || values
+                        .iter()
+                        .any(|value| self.resolve_table_expr(value, generated, error))
+            }
+            Expr::Case {
+                operand,
+                whens,
+                else_expr,
+                ..
+            } => operand
+                .as_deref()
+                .into_iter()
+                .chain(whens.iter().flat_map(|(when, then)| [when, then]))
+                .chain(else_expr.as_deref())
+                .any(|term| self.resolve_table_expr(term, generated, error)),
+            Expr::RowValue(values, _) => values
+                .iter()
+                .any(|value| self.resolve_table_expr(value, generated, error)),
+            Expr::Literal(..) | Expr::Raise { .. } => false,
+        }
+    }
+
+    /// A call for [`Self::resolve_table_expr`]: its own error, then its
+    /// arguments up to the first that stops the walk.
+    fn resolve_table_call(
+        &self,
+        call: TableExprCall<'_>,
+        args: &FunctionArgs,
+        generated: bool,
+        error: &mut Option<String>,
+    ) {
+        if let Some(call_error) = self.table_expr_call_error(call, generated) {
+            *error = Some(call_error);
+        }
+        if let FunctionArgs::List(values) = args {
+            for value in values {
+                if self.resolve_table_expr(value, generated, error) {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// One call's error for [`Self::resolve_table_expr`], as
+    /// `resolveExprStep` raises them for a function: a later check
+    /// overwrites an earlier one, so they run in stock's order.
+    fn table_expr_call_error(&self, call: TableExprCall<'_>, generated: bool) -> Option<String> {
+        const NON_DETERMINISTIC: &str =
+            "non-deterministic functions prohibited in generated columns";
+        let TableExprCall::Function {
+            name,
+            args,
+            windowed,
+            filtered,
+            ordered,
+        } = call
+        else {
+            // CURRENT_TIME, CURRENT_DATE or CURRENT_TIMESTAMP.
+            return generated.then(|| NON_DETERMINISTIC.to_owned());
+        };
+        let arity = aggregate_args_len_for_lookup(args);
+        let aggregate = self.function_call_is_current_aggregate(name, args);
+        // FTS5 registers MATCH and its auxiliary functions for any argument
+        // count, and none of them is deterministic.
+        let fts5_function = is_stock_fts5_variadic_function(name);
+        let registry = self.func_registry.borrow();
+        let scalar = if fts5_function {
+            Some(true)
+        } else {
+            registry.scalar_accepts_arg_count(name, arity)
+        };
+        let window = registry.window_accepts_arg_count(name, arity);
+        let window_only = !aggregate && scalar.is_none() && window.is_some();
+        let arity_accepted = if is_builtin_json_aggregate(name) {
+            let wanted = if name.to_ascii_lowercase().ends_with("_group_array") {
+                1
+            } else {
+                2
+            };
+            arity == wanted
+        } else if aggregate {
+            registry.aggregate_accepts_arg_count(name, arity) != Some(false)
+        } else if window_only {
+            window == Some(true)
+        } else {
+            scalar == Some(true)
+        };
+        let deterministic =
+            !fts5_function && registry.scalar_is_deterministic(name, arity) == Some(true);
+        drop(registry);
+
+        let mut error = None;
+        if scalar == Some(true) && !aggregate {
+            if let Err(probability) = validate_likelihood_probability_arg(name, args) {
+                error = Some(probability.to_string());
+            }
+            if generated && !deterministic {
+                error = Some(NON_DETERMINISTIC.to_owned());
+            }
+        }
+        let resolution_error = if windowed && !aggregate && !window_only && scalar.is_some() {
+            Some(format!("{name}() may not be used as a window function"))
+        } else if !arity_accepted && (aggregate || window_only || scalar.is_some()) {
+            Some(format!("wrong number of arguments to function {name}()"))
+        } else if aggregate || window_only {
+            let kind = if windowed || window_only {
+                "window"
+            } else {
+                "aggregate"
+            };
+            Some(format!("misuse of {kind} function {name}()"))
+        } else if scalar.is_none() {
+            None
+        } else if filtered {
+            Some(format!(
+                "FILTER may not be used with non-aggregate {name}()"
+            ))
+        } else if ordered {
+            Some(format!(
+                "ORDER BY may not be used with non-aggregate {name}()"
+            ))
+        } else {
+            None
+        };
+        resolution_error.or(error)
     }
 
     fn application_function_kind(&self, name: &str, arity: i32) -> Option<ApplicationFunctionKind> {
@@ -93360,6 +93650,40 @@ impl Connection {
                         )?;
                     }
                 }
+                // The functions those expressions call and their bound
+                // parameters, as stock's sqlite3EndTable resolves them: the
+                // CHECK constraints in order up to the first that fails,
+                // then every generated column, one error carried through
+                // (bd-hh8k2).
+                let mut resolution_error = None;
+                let column_checks =
+                    columns
+                        .iter()
+                        .flat_map(|col| &col.constraints)
+                        .filter_map(|c| match &c.kind {
+                            ColumnConstraintKind::Check(expr) => Some(expr),
+                            _ => None,
+                        });
+                let table_checks = constraints.iter().filter_map(|tc| match &tc.kind {
+                    TableConstraintKind::Check(expr) => Some(expr),
+                    _ => None,
+                });
+                for expr in column_checks.chain(table_checks) {
+                    self.resolve_table_expr(expr, false, &mut resolution_error);
+                    if resolution_error.is_some() {
+                        break;
+                    }
+                }
+                for col in columns {
+                    for c in &col.constraints {
+                        if let ColumnConstraintKind::Generated { expr, .. } = &c.kind {
+                            self.resolve_table_expr(expr, true, &mut resolution_error);
+                        }
+                    }
+                }
+                if let Some(error) = resolution_error {
+                    return Err(FrankenError::FunctionError(error));
+                }
                 // bd-6potf: stock's sqlite3EndTable ends a CREATE TABLE with
                 // generated columns by running `SELECT * FROM <t>`, which codes
                 // every VIRTUAL column (a STORED one is read from the record),
@@ -95786,6 +96110,30 @@ impl Connection {
                                 }
                                 _ => {}
                             }
+                        }
+                        // The functions they call and their bound parameters,
+                        // as CREATE TABLE resolves them: the column's CHECKs
+                        // up to the first that fails, then its generated
+                        // expression (bd-hh8k2). The table's own expressions
+                        // already resolve cleanly.
+                        let mut resolution_error = None;
+                        for constraint in &col_def.constraints {
+                            if let ColumnConstraintKind::Check(expr) = &constraint.kind {
+                                self.resolve_table_expr(expr, false, &mut resolution_error);
+                                if resolution_error.is_some() {
+                                    break;
+                                }
+                            }
+                        }
+                        for constraint in &col_def.constraints {
+                            if let ColumnConstraintKind::Generated { expr, .. } = &constraint.kind {
+                                self.resolve_table_expr(expr, true, &mut resolution_error);
+                            }
+                        }
+                        if let Some(msg) = resolution_error {
+                            return Err(FrankenError::FunctionError(format!(
+                                "error in table {table_name} after add column: {msg}"
+                            )));
                         }
                     }
                 }
@@ -218746,6 +219094,50 @@ fn is_unregistered_fts5_aux_function(name: &str) -> bool {
 #[cfg(not(feature = "ext-fts5"))]
 fn is_unregistered_fts5_aux_function(_name: &str) -> bool {
     false
+}
+
+/// MATCH and FTS5's auxiliary functions, which SQLite's FTS5 registers as SQL
+/// functions of any argument count that are not deterministic. A CHECK
+/// constraint or generated column resolves them that way in stock whether or
+/// not this build has FTS5 (bd-hh8k2).
+fn is_stock_fts5_variadic_function(name: &str) -> bool {
+    ["match", "bm25", "highlight", "snippet"]
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
+}
+
+/// A call [`Connection::resolve_table_expr`] meets in a CHECK constraint or
+/// a generated column.
+#[derive(Clone, Copy)]
+enum TableExprCall<'a> {
+    /// A function call, or an operator stock resolves as one (LIKE, GLOB,
+    /// MATCH, REGEXP, `->`, `->>`).
+    Function {
+        name: &'a str,
+        args: &'a FunctionArgs,
+        /// The call has an OVER clause.
+        windowed: bool,
+        /// The call has a FILTER clause.
+        filtered: bool,
+        /// The call has an aggregate ORDER BY.
+        ordered: bool,
+    },
+    /// CURRENT_TIME, CURRENT_DATE or CURRENT_TIMESTAMP, which stock resolves
+    /// as a call of that name.
+    CurrentTimeKeyword,
+}
+
+impl<'a> TableExprCall<'a> {
+    /// An operator resolved as a function call.
+    const fn operator(name: &'a str, args: &'a FunctionArgs) -> Self {
+        Self::Function {
+            name,
+            args,
+            windowed: false,
+            filtered: false,
+            ordered: false,
+        }
+    }
 }
 
 #[cfg(feature = "ext-fts5")]
