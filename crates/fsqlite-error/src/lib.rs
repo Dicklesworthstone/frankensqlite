@@ -93,7 +93,8 @@ pub enum FrankenError {
     )]
     IncompatiblePeerEngine { path: PathBuf },
 
-    /// Database is full (max page count reached).
+    /// Database is full (max page count reached). The text is SQLite's
+    /// `sqlite3ErrStr(SQLITE_FULL)`, which every SQLITE_FULL carries.
     #[error("database or disk is full")]
     DatabaseFull,
 

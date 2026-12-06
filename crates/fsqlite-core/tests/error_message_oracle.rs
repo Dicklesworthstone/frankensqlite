@@ -1047,3 +1047,44 @@ fn function_error_vs_missing_column_oracle_bd_zki6v() {
         }
     });
 }
+
+/// bd-z0riy: SQLite reports every SQLITE_FULL with `sqlite3ErrStr(SQLITE_FULL)`,
+/// "database or disk is full". An AUTOINCREMENT table whose sequence already
+/// holds the largest rowid is one, checked live against stock; one rowid below
+/// the ceiling the same insert goes through.
+#[test]
+fn full_database_message_matches_stock() {
+    asupersync::test_utils::run_test(|| async {
+        let create = "CREATE TABLE s(id INTEGER PRIMARY KEY AUTOINCREMENT, v)";
+        let at_ceiling = "INSERT INTO s VALUES (9223372036854775807, 'max')";
+        let overflow = "INSERT INTO s(v) VALUES ('next')";
+
+        let stock = rusqlite::Connection::open_in_memory().unwrap();
+        stock.execute_batch(create).unwrap();
+        stock.execute_batch(at_ceiling).unwrap();
+        let stock_error = stock.execute_batch(overflow).expect_err("stock refuses");
+        assert_eq!(
+            stock_error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DiskFull)
+        );
+        let stock_message = match stock_error {
+            rusqlite::Error::SqliteFailure(_, Some(message)) => message,
+            other => other.to_string(),
+        };
+        assert_eq!(stock_message, "database or disk is full");
+        err_is(&[create, at_ceiling], overflow, &stock_message).await;
+
+        let below = Connection::open(":memory:").await.unwrap();
+        below.execute(create).await.unwrap();
+        below
+            .execute("INSERT INTO s VALUES (9223372036854775806, 'one below')")
+            .await
+            .unwrap();
+        below.execute(overflow).await.unwrap();
+        let rows = below.query("SELECT max(id) FROM s").await.unwrap();
+        assert_eq!(
+            rows[0].values()[0],
+            fsqlite_types::value::SqliteValue::Integer(i64::MAX)
+        );
+    });
+}
