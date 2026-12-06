@@ -12773,6 +12773,15 @@ impl PreparedStatement<'_> {
         self.db.is_some() || self.dml_dispatch.is_some() || self.deferred_query_statement.is_some()
     }
 
+    /// bd-fy65d: a schema change or a flag pragma (`PRAGMA foreign_keys`)
+    /// expired this statement, so its schema check fails and
+    /// `with_same_connection_schema_reprepare` runs it again re-prepared.
+    /// Choosing a fast lane for the expired attempt would count a fallback
+    /// for a run that never happens.
+    fn schema_generation_expired(&self) -> bool {
+        self.requires_schema_validation() && self.conn.schema_generation() != self.schema_generation
+    }
+
     fn requires_external_schema_refresh(&self) -> bool {
         self.requires_schema_validation()
             && !self.conn.pager.is_memory()
@@ -19689,6 +19698,9 @@ pub struct Connection {
     /// `Connection::validate_dml_trigger_relations` found, for one schema
     /// generation.
     trigger_relation_checks: RefCell<TriggerRelationChecks>,
+    /// bd-fy65d: the tables whose DML `Connection::validate_dml_foreign_key_schema`
+    /// must check, for one schema epoch.
+    fk_schema_defect_tables: RefCell<ForeignKeySchemaDefectTables>,
     /// Bounded statement-reuse trace buffer keyed by cache kind + statement
     /// fingerprint. Records per-lane reuse distance observations so compile
     /// governance can distinguish same-lane reuse from cross-lane churn.
@@ -21843,6 +21855,7 @@ impl Connection {
             trigger_when_templates: RefCell::new(Vec::new()),
             trigger_frame_schemas: RefCell::new(None),
             trigger_relation_checks: RefCell::new(TriggerRelationChecks::default()),
+            fk_schema_defect_tables: RefCell::new(ForeignKeySchemaDefectTables::default()),
             statement_reuse_trace: RefCell::new(StatementReuseTraceState::default()),
             planner_directive_cache: RefCell::new(LruCache::sparse(
                 default_statement_cache_capacity(),
@@ -23161,6 +23174,7 @@ impl Connection {
             trigger_when_templates: RefCell::new(Vec::new()),
             trigger_frame_schemas: RefCell::new(None),
             trigger_relation_checks: RefCell::new(TriggerRelationChecks::default()),
+            fk_schema_defect_tables: RefCell::new(ForeignKeySchemaDefectTables::default()),
             statement_reuse_trace: RefCell::new(StatementReuseTraceState::default()),
             planner_directive_cache: RefCell::new(LruCache::sparse(
                 default_statement_cache_capacity(),
@@ -39901,6 +39915,11 @@ impl Connection {
             // bd-w78tx: preparing a DML statement compiles its triggers in
             // stock, which refuses one that names a missing relation.
             self.validate_dml_trigger_relations(statement_snapshot.as_ref())?;
+            // bd-fy65d: and resolves the parents of the foreign keys it
+            // enforces, refusing one with no parent table or no parent key.
+            if self.pragma_state.borrow().foreign_keys {
+                self.validate_dml_foreign_key_schema(statement_snapshot.as_ref())?;
+            }
             let statement_result = {
                 let parse_span = tracing::enabled!(target: "fsqlite.parse", tracing::Level::TRACE)
                     .then(|| {
@@ -44644,6 +44663,7 @@ impl Connection {
                 // actually use it. The slow/fallback path keeps the cheaper
                 // ensure_schema_unchanged() without publication binding.
                 if let Some(fast_path) = stmt.prepared_update_delete_fast_path()
+                    && !stmt.schema_generation_expired()
                     && fast_path.supports_direct_dispatch_now(self)
                 {
                     let has_precompiled_program = stmt.dispatch_precompiled_program().is_some();
@@ -57086,6 +57106,9 @@ impl Connection {
             // pass-through, so `insert_immediate_fk_preserves_last_insert_rowid`
             // would clone TableSchema/Vec<ColumnInfo> only to discard the bool.
             if self.pragma_state.borrow().foreign_keys {
+                // bd-fy65d: refuse a statement whose foreign keys stock
+                // cannot resolve, before it changes any row.
+                self.validate_dml_foreign_key_schema(statement)?;
                 let preserve_constraint_failure_rows =
                     statement_preserves_prior_changes_on_constraint(statement);
                 let preserve_last_insert_rowid_on_immediate_fk_failure = match statement {
@@ -59074,14 +59097,7 @@ impl Connection {
                 // fires none of the table's triggers (stock disables them),
                 // also when it replays row by row; the FK actions it runs are
                 // one level deeper and fire their tables' triggers.
-                let triggers_disabled = self
-                    .drop_table_implicit_delete
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|(name, depth)| {
-                        name.eq_ignore_ascii_case(table_name)
-                            && *depth == self.fk_cascade_depth.get()
-                    });
+                let triggers_disabled = self.is_drop_table_implicit_delete(table_name);
                 let has_before_delete = !triggers_disabled
                     && self.has_matching_triggers(
                         table_name,
@@ -93872,6 +93888,18 @@ impl Connection {
         self.execute_with_params(&sql, &[]).await.map(|_| ())
     }
 
+    /// Whether a DELETE of `table_name` running now is the one DROP TABLE runs
+    /// first (`delete_rows_of_dropped_fk_parent`), not a DELETE by one of the
+    /// foreign-key actions that one runs.
+    fn is_drop_table_implicit_delete(&self, table_name: &str) -> bool {
+        self.drop_table_implicit_delete
+            .borrow()
+            .as_ref()
+            .is_some_and(|(name, depth)| {
+                name.eq_ignore_ascii_case(table_name) && *depth == self.fk_cascade_depth.get()
+            })
+    }
+
     async fn execute_drop_single(
         &self,
         drop_stmt: &fsqlite_ast::DropStatement,
@@ -102682,19 +102710,429 @@ impl Connection {
             .unwrap_or_default()
     }
 
+    /// bd-fy65d: run `f` on the table named `name` in one database, as stock's
+    /// `sqlite3LocateTable(.., pFKey->zTo, zDb)` finds a foreign key's parent:
+    /// in the child's own database only. A TEMP child never sees a MAIN table,
+    /// and a MAIN child sees a MAIN table that a same-named TEMP table shadows.
+    fn with_table_in_database<R>(
+        &self,
+        in_temp: bool,
+        name: &str,
+        f: impl FnOnce(Option<&TableSchema>) -> R,
+    ) -> R {
+        let lowered = name.to_ascii_lowercase();
+        let temp_holds_name = self.temp_table_names.borrow().contains(&lowered);
+        if in_temp != temp_holds_name {
+            if in_temp {
+                return f(None);
+            }
+            return f(self.shadowed_main_tables.borrow().get(&lowered));
+        }
+        let slot = self.schema_by_name.borrow().get(&lowered).copied();
+        let schema = self.schema.borrow();
+        f(slot.and_then(|slot| schema.get(slot)))
+    }
+
+    /// bd-fy65d: every table of one database that declares foreign keys, with
+    /// them, in catalog order.
+    fn foreign_keys_in_database(&self, in_temp: bool) -> Vec<(String, Vec<FkDef>)> {
+        let temp_names = self.temp_table_names.borrow();
+        let schema = self.schema.borrow();
+        let mut tables: Vec<(String, Vec<FkDef>)> = schema
+            .iter()
+            .filter(|table| {
+                !table.foreign_keys.is_empty()
+                    && temp_names.contains(&table.name.to_ascii_lowercase()) == in_temp
+            })
+            .map(|table| (table.name.clone(), table.foreign_keys.clone()))
+            .collect();
+        drop(schema);
+        drop(temp_names);
+        if !in_temp {
+            tables.extend(
+                self.shadowed_main_tables
+                    .borrow()
+                    .values()
+                    .filter(|table| !table.foreign_keys.is_empty())
+                    .map(|table| (table.name.clone(), table.foreign_keys.clone())),
+            );
+        }
+        tables
+    }
+
+    /// bd-fy65d: what stock's code generator refuses about a foreign key that
+    /// a table in the TEMP (`child_in_temp`) or MAIN database declares, if
+    /// anything: a parent table it cannot find there, or a parent key that is
+    /// no key of the parent (a view is never a usable parent).
+    fn foreign_key_schema_defect(
+        &self,
+        child_in_temp: bool,
+        fk: &FkDef,
+    ) -> Option<ForeignKeySchemaDefect> {
+        let usable = self.with_table_in_database(child_in_temp, &fk.parent_table, |parent| {
+            parent.map(|parent| foreign_key_parent_key_is_unique(parent, fk))
+        });
+        match usable {
+            Some(true) => None,
+            Some(false) => Some(ForeignKeySchemaDefect::Mismatch),
+            None => {
+                let scope = if child_in_temp {
+                    PragmaSchemaScope::Temp
+                } else {
+                    PragmaSchemaScope::Main
+                };
+                Some(
+                    if self.view_index_for_scope(&fk.parent_table, scope).is_some() {
+                        ForeignKeySchemaDefect::Mismatch
+                    } else {
+                        ForeignKeySchemaDefect::MissingParent
+                    },
+                )
+            }
+        }
+    }
+
+    /// bd-fy65d: whether any foreign key in MAIN or TEMP has a schema defect,
+    /// so that a DML statement must look its target up in
+    /// `fk_schema_defect_tables`. Rebuilt once per schema epoch; when every
+    /// foreign key resolves, the set is empty and this is the whole cost.
+    fn foreign_key_schema_defects_present(&self) -> bool {
+        let epoch = self.trigger_frame_schema_epoch();
+        {
+            let cache = self.fk_schema_defect_tables.borrow();
+            if cache.epoch == Some(epoch) {
+                return !cache.tables.is_empty();
+            }
+        }
+        let mut tables = HashSet::new();
+        for in_temp in [false, true] {
+            for (child, fks) in self.foreign_keys_in_database(in_temp) {
+                for fk in &fks {
+                    let Some(defect) = self.foreign_key_schema_defect(in_temp, fk) else {
+                        continue;
+                    };
+                    tables.insert((in_temp, child.to_ascii_lowercase()));
+                    if defect == ForeignKeySchemaDefect::Mismatch {
+                        tables.insert((in_temp, fk.parent_table.to_ascii_lowercase()));
+                    }
+                }
+            }
+        }
+        let present = !tables.is_empty();
+        *self.fk_schema_defect_tables.borrow_mut() = ForeignKeySchemaDefectTables {
+            epoch: Some(epoch),
+            tables,
+        };
+        present
+    }
+
+    /// bd-fy65d: whether stock compiles a foreign-key action program for
+    /// `action`, which resolves the key again (`fkActionTrigger`).
+    fn fk_action_compiles(&self, action: FkActionType) -> bool {
+        match action {
+            FkActionType::NoAction => false,
+            FkActionType::Restrict => !self.defer_foreign_keys.get(),
+            FkActionType::Cascade | FkActionType::SetNull | FkActionType::SetDefault => true,
+        }
+    }
+
+    /// bd-fy65d: whether a trigger fires on INSERT into `table` of the TEMP or
+    /// MAIN database. Stock compiles such an INSERT as one that may write
+    /// several rows. Unlike `table_has_insert_trigger`, the conservative
+    /// lane check that ignores the database, this one must not count a
+    /// trigger on a same-named table of the other database.
+    fn schema_table_has_insert_trigger(&self, in_temp: bool, table: &str) -> bool {
+        let database = if in_temp { "temp" } else { "main" };
+        self.triggers.borrow().iter().any(|trigger| {
+            matches!(trigger.event, fsqlite_ast::TriggerEvent::Insert)
+                && trigger.table_name.eq_ignore_ascii_case(table)
+                && trigger.bound_table_schema.eq_ignore_ascii_case(database)
+        })
+    }
+
+    /// bd-fy65d: stock resolves the parent table and parent key of the foreign
+    /// keys an INSERT, UPDATE or DELETE must enforce while it compiles the
+    /// statement, and refuses the statement before it changes any row,
+    /// whatever rows it would touch, when one has no parent table in the
+    /// child's database (`no such table: main.P`) or a parent key that is no
+    /// key of the parent (`foreign key mismatch - "C" referencing "P"`). The
+    /// keys it resolves (fkey.c):
+    ///
+    /// - the target's own foreign keys: all of them for INSERT and DELETE; for
+    ///   UPDATE those whose child columns change, and self-references;
+    /// - the foreign keys naming the target as their parent: all of them for
+    ///   DELETE, and for an UPDATE that changes a column of any foreign key of
+    ///   the target (`sqlite3FkOldmask`); for INSERT, only when the insert may
+    ///   write several rows (a SELECT or multi-row VALUES source, an INSERT
+    ///   trigger on the target, a REPLACE that deletes, a trigger program),
+    ///   the key is deferred, or `defer_foreign_keys` is on.
+    ///
+    /// When several resolve badly stock reports the one it compiled last; this
+    /// follows its order (newest foreign key first), but only single-defect
+    /// shapes are pinned against stock.
+    ///
+    /// The DELETE that DROP TABLE runs first is refused for none of them: stock
+    /// skips a key it cannot resolve there (`isIgnoreErrors`), and so does
+    /// `inbound_foreign_keys`.
+    fn validate_dml_foreign_key_schema(&self, statement: &Statement) -> Result<()> {
+        if !self.foreign_key_schema_defects_present() {
+            return Ok(());
+        }
+        let target = match statement {
+            Statement::Insert(insert) => &insert.table,
+            Statement::Update(update) => &update.table.name,
+            Statement::Delete(delete)
+                if self.is_drop_table_implicit_delete(&delete.table.name.name) =>
+            {
+                return Ok(());
+            }
+            Statement::Delete(delete) => &delete.table.name,
+            _ => return Ok(()),
+        };
+        let lowered = target.name.to_ascii_lowercase();
+        let in_temp = match target.schema.as_deref() {
+            Some(schema) if schema.eq_ignore_ascii_case("temp") => true,
+            Some(schema) if schema.eq_ignore_ascii_case("main") => false,
+            Some(_) => return Ok(()),
+            None => self.temp_table_names.borrow().contains(&lowered),
+        };
+        if !self
+            .fk_schema_defect_tables
+            .borrow()
+            .tables
+            .contains(&(in_temp, lowered))
+        {
+            return Ok(());
+        }
+        let Some(table) =
+            self.with_table_in_database(in_temp, &target.name, |table| table.cloned())
+        else {
+            return Ok(());
+        };
+        let inbound: Vec<(String, FkDef)> = self
+            .foreign_keys_in_database(in_temp)
+            .into_iter()
+            .flat_map(|(child, fks)| {
+                fks.into_iter()
+                    .filter(|fk| fk.parent_table.eq_ignore_ascii_case(&table.name))
+                    .map(move |fk| (child.clone(), fk))
+            })
+            .collect();
+        let outbound_error = |fk: &FkDef| {
+            self.foreign_key_schema_defect(in_temp, fk)
+                .map(|defect| foreign_key_schema_error(defect, in_temp, &table.name, fk))
+        };
+        let inbound_error = |(child, fk): &(String, FkDef)| {
+            self.foreign_key_schema_defect(in_temp, fk)
+                .map(|defect| foreign_key_schema_error(defect, in_temp, child, fk))
+        };
+        let mut error = None;
+        match statement {
+            Statement::Insert(insert) => {
+                for clause in &insert.upsert {
+                    if let UpsertAction::Update { assignments, .. } = &clause.action
+                        && let Some(found) = self.update_foreign_key_schema_error(
+                            &table,
+                            in_temp,
+                            &inbound,
+                            assignments,
+                        )
+                    {
+                        error = Some(found);
+                    }
+                }
+                let replaces = insert_may_replace_row(&table, insert.or_conflict);
+                if replaces {
+                    // The REPLACE row delete resolves every key naming the
+                    // target (`sqlite3FkOldmask`).
+                    for found in inbound.iter().rev().filter_map(inbound_error) {
+                        error = Some(found);
+                    }
+                }
+                if let Some(found) = table.foreign_keys.iter().rev().find_map(outbound_error) {
+                    error = Some(found);
+                } else {
+                    let multi_write = replaces
+                        || self.in_trigger_program()
+                        || match &insert.source {
+                            InsertSource::Select(_) => true,
+                            InsertSource::Values(rows) => rows.len() > 1,
+                            InsertSource::DefaultValues => false,
+                        }
+                        || self.schema_table_has_insert_trigger(in_temp, &table.name);
+                    let defer_all = self.defer_foreign_keys.get();
+                    if let Some(found) = inbound
+                        .iter()
+                        .rev()
+                        .filter(|(_, fk)| multi_write || defer_all || fk.deferred)
+                        .find_map(inbound_error)
+                    {
+                        error = Some(found);
+                    }
+                }
+            }
+            Statement::Update(update) => {
+                error = self.update_foreign_key_schema_error(
+                    &table,
+                    in_temp,
+                    &inbound,
+                    &update.assignments,
+                );
+            }
+            Statement::Delete(_) => {
+                for found in inbound.iter().rev().filter_map(inbound_error) {
+                    error = Some(found);
+                }
+                if let Some(found) = table
+                    .foreign_keys
+                    .iter()
+                    .rev()
+                    .find_map(outbound_error)
+                    .or_else(|| inbound.iter().rev().find_map(inbound_error))
+                {
+                    error = Some(found);
+                }
+                for found in inbound
+                    .iter()
+                    .rev()
+                    .filter(|(_, fk)| self.fk_action_compiles(fk.on_delete))
+                    .filter_map(inbound_error)
+                {
+                    error = Some(found);
+                }
+            }
+            _ => {}
+        }
+        error.map_or(Ok(()), Err)
+    }
+
+    /// bd-fy65d: the foreign-key schema error stock raises compiling an UPDATE
+    /// of `table`, or an upsert's DO UPDATE, that assigns `assignments`; `inbound`
+    /// holds the foreign keys naming `table` as their parent. See
+    /// `validate_dml_foreign_key_schema`.
+    fn update_foreign_key_schema_error(
+        &self,
+        table: &TableSchema,
+        in_temp: bool,
+        inbound: &[(String, FkDef)],
+        assignments: &[fsqlite_ast::Assignment],
+    ) -> Option<FrankenError> {
+        let assigned: Vec<&str> = assignments
+            .iter()
+            .flat_map(|assignment| match &assignment.target {
+                fsqlite_ast::AssignmentTarget::Column(column) => std::slice::from_ref(column),
+                fsqlite_ast::AssignmentTarget::ColumnList(columns) => columns.as_slice(),
+            })
+            .map(String::as_str)
+            .collect();
+        // A declared column wins; on a rowid table `rowid`, `_rowid_` or `oid`
+        // otherwise names the rowid, which the INTEGER PRIMARY KEY is.
+        let rowid_changed = !table.without_rowid
+            && assigned.iter().any(|name| match table.column_index(name) {
+                Some(column) => table.columns[column].is_ipk,
+                None => is_rowid_alias(name),
+            });
+        let column_changed = |column: usize| {
+            table.columns.get(column).is_some_and(|info| {
+                (rowid_changed && info.is_ipk)
+                    || assigned
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(&info.name))
+            })
+        };
+        let child_changed = |fk: &FkDef| {
+            fk.child_columns
+                .iter()
+                .any(|&column| column_changed(column))
+        };
+        let primary_key = table.primary_key_constraints.first();
+        let parent_changed = |fk: &FkDef| {
+            table.columns.iter().enumerate().any(|(column, info)| {
+                column_changed(column)
+                    && if fk.parent_columns.is_empty() {
+                        info.is_ipk
+                            || primary_key.is_some_and(|key| {
+                                key.iter().any(|name| name.eq_ignore_ascii_case(&info.name))
+                            })
+                    } else {
+                        fk.parent_columns
+                            .iter()
+                            .any(|name| name.eq_ignore_ascii_case(&info.name))
+                    }
+            })
+        };
+        if !table.foreign_keys.iter().any(child_changed)
+            && !inbound.iter().any(|(_, fk)| parent_changed(fk))
+        {
+            return None;
+        }
+        let outbound_error = |fk: &FkDef| {
+            self.foreign_key_schema_defect(in_temp, fk)
+                .map(|defect| foreign_key_schema_error(defect, in_temp, &table.name, fk))
+        };
+        let inbound_error = |(child, fk): &(String, FkDef)| {
+            self.foreign_key_schema_defect(in_temp, fk)
+                .map(|defect| foreign_key_schema_error(defect, in_temp, child, fk))
+        };
+        let mut error = None;
+        // `sqlite3FkOldmask` resolves every key naming the target.
+        for found in inbound.iter().rev().filter_map(inbound_error) {
+            error = Some(found);
+        }
+        if let Some(found) = table
+            .foreign_keys
+            .iter()
+            .rev()
+            .filter(|fk| child_changed(fk) || fk.parent_table.eq_ignore_ascii_case(&table.name))
+            .find_map(outbound_error)
+            .or_else(|| {
+                inbound
+                    .iter()
+                    .rev()
+                    .filter(|(_, fk)| parent_changed(fk))
+                    .find_map(inbound_error)
+            })
+        {
+            error = Some(found);
+        }
+        for found in inbound
+            .iter()
+            .rev()
+            .filter(|(_, fk)| parent_changed(fk) && self.fk_action_compiles(fk.on_update))
+            .filter_map(inbound_error)
+        {
+            error = Some(found);
+        }
+        error
+    }
+
     fn inbound_foreign_keys(&self, table_name: &str) -> Result<Vec<InboundForeignKey>> {
+        // A DML statement whose keys do not all resolve was refused before
+        // this; only DROP TABLE's DELETE gets here with one, and skips it.
+        let skip_unresolved = self.is_drop_table_implicit_delete(table_name)
+            && self.foreign_key_schema_defects_present();
         let schema = self.schema.borrow();
         let parent = schema
             .iter()
             .find(|t| t.name.eq_ignore_ascii_case(table_name));
         let mut references = Vec::new();
         for child in schema.iter() {
+            let child_in_temp = skip_unresolved
+                && self
+                    .temp_table_names
+                    .borrow()
+                    .contains(&child.name.to_ascii_lowercase());
             for (fk_index, fk) in child
                 .foreign_keys
                 .iter()
                 .enumerate()
                 .filter(|(_, fk)| fk.parent_table.eq_ignore_ascii_case(table_name))
             {
+                if skip_unresolved
+                    && self.foreign_key_schema_defect(child_in_temp, fk).is_some()
+                {
+                    continue;
+                }
                 let parent = parent.ok_or(FrankenError::ForeignKeyViolation)?;
                 let implicit;
                 let names = if fk.parent_columns.is_empty() {
@@ -116061,12 +116499,19 @@ impl Connection {
             None
         };
 
+        // bd-fy65d: a statement resolves the parent tables and keys of the
+        // foreign keys it enforces when it compiles, so setting the pragma
+        // expires held prepared statements, as stock's `PragTyp_FLAG` handler
+        // does with `OP_Expire` (inside a transaction too).
         // bd-2yqp6.4.3: SQLite silently ignores PRAGMA foreign_keys = X
         // when a transaction is active (sqlite3.c pragma.c).  We must guard
         // the setter here because `apply_connection_pragma` doesn't have
         // access to connection transaction state.
-        if pragma_name == "foreign_keys" && pragma.value.is_some() && self.in_transaction.get() {
-            return Ok(Vec::new());
+        if pragma_name == "foreign_keys" && pragma.value.is_some() {
+            self.expire_prepared_statements_for_pragma_flag();
+            if self.in_transaction.get() {
+                return Ok(Vec::new());
+            }
         }
 
         // GH #161: `PRAGMA defer_foreign_keys` is a per-connection,
@@ -118865,6 +119310,9 @@ impl Connection {
                     fkid: i64,
                     child_cols: Vec<String>,
                     parent_cols: Vec<String>,
+                    /// bd-fy65d: the child's database has no parent table, so
+                    /// stock reports every child row with a non-NULL key.
+                    parent_missing: bool,
                 }
                 let checks: Vec<FkCheck> = {
                     let mut checks = Vec::new();
@@ -118878,6 +119326,16 @@ impl Connection {
                         {
                             continue;
                         }
+                        // bd-fy65d: stock resolves a parent in the child's own
+                        // database.
+                        let child_in_temp = match check_scope {
+                            PragmaSchemaScope::Temp => true,
+                            PragmaSchemaScope::Main => false,
+                            PragmaSchemaScope::Unqualified => self
+                                .temp_table_names
+                                .borrow()
+                                .contains(&t.name.to_ascii_lowercase()),
+                        };
                         let n_fks = t.foreign_keys.len();
                         for (decl_idx, fk) in t.foreign_keys.iter().enumerate() {
                             // FK numbering mirrors foreign_key_list: the
@@ -118889,6 +119347,33 @@ impl Connection {
                                 .filter_map(|&ci| t.columns.get(ci).map(|c| c.name.clone()))
                                 .collect();
                             if child_cols.len() != fk.child_columns.len() {
+                                continue;
+                            }
+                            // bd-fy65d: a parent key that is no key of the
+                            // parent fails the whole pragma, as stock compiles it.
+                            let parent_missing =
+                                match self.foreign_key_schema_defect(child_in_temp, fk) {
+                                    None => false,
+                                    Some(ForeignKeySchemaDefect::MissingParent) => true,
+                                    Some(defect @ ForeignKeySchemaDefect::Mismatch) => {
+                                        return Err(foreign_key_schema_error(
+                                            defect,
+                                            child_in_temp,
+                                            &t.name,
+                                            fk,
+                                        ));
+                                    }
+                                };
+                            if parent_missing {
+                                checks.push(FkCheck {
+                                    child_table: t.name.clone(),
+                                    child_without_rowid: t.without_rowid,
+                                    parent_table: fk.parent_table.clone(),
+                                    fkid,
+                                    child_cols,
+                                    parent_cols: Vec::new(),
+                                    parent_missing,
+                                });
                                 continue;
                             }
                             // Parent match columns (empty => declared parent PK).
@@ -118913,6 +119398,7 @@ impl Connection {
                                 fkid,
                                 child_cols,
                                 parent_cols,
+                                parent_missing,
                             });
                         }
                     }
@@ -118966,15 +119452,19 @@ impl Connection {
                         })
                         .collect::<Vec<_>>()
                         .join(" AND ");
-                    let sql = format!(
-                        "SELECT {} FROM {child_q} AS c WHERE {not_null} \
-                         AND NOT EXISTS (SELECT 1 FROM {parent_q} AS p WHERE {join_eq})",
-                        if chk.child_without_rowid {
-                            "NULL"
-                        } else {
-                            "c.rowid"
-                        }
-                    );
+                    let locator = if chk.child_without_rowid {
+                        "NULL"
+                    } else {
+                        "c.rowid"
+                    };
+                    let sql = if chk.parent_missing {
+                        format!("SELECT {locator} FROM {child_q} AS c WHERE {not_null}")
+                    } else {
+                        format!(
+                            "SELECT {locator} FROM {child_q} AS c WHERE {not_null} \
+                             AND NOT EXISTS (SELECT 1 FROM {parent_q} AS p WHERE {join_eq})"
+                        )
+                    };
                     let violating = self.query_with_params(&sql, &[]).await?;
                     for row in &violating {
                         if let Some(rowid_val) = row.values().first().cloned() {
@@ -209892,6 +210382,134 @@ fn bind_trigger_body_statement(
 struct TriggerRelationChecks {
     schema_generation: u64,
     validated: HashSet<usize>,
+}
+
+/// bd-fy65d: for one schema epoch (`Connection::trigger_frame_schema_epoch`),
+/// the `(in TEMP, lowercased name)` of every table that declares a foreign key
+/// stock cannot resolve, or is the parent of one whose key it cannot match.
+/// Empty when every foreign key resolves.
+#[derive(Debug, Default)]
+struct ForeignKeySchemaDefectTables {
+    epoch: Option<(u64, u64, u64, u64)>,
+    tables: HashSet<(bool, String)>,
+}
+
+/// bd-fy65d: why stock's code generator refuses a foreign key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForeignKeySchemaDefect {
+    /// `sqlite3LocateTable` finds no parent table in the child's database.
+    MissingParent,
+    /// `sqlite3FkLocateIndex` finds no key of the parent the foreign key names.
+    Mismatch,
+}
+
+/// bd-fy65d: the error stock raises for a foreign key `child` declares.
+fn foreign_key_schema_error(
+    defect: ForeignKeySchemaDefect,
+    child_in_temp: bool,
+    child: &str,
+    fk: &FkDef,
+) -> FrankenError {
+    match defect {
+        ForeignKeySchemaDefect::MissingParent => FrankenError::NoSuchTable {
+            name: format!(
+                "{}.{}",
+                if child_in_temp { "temp" } else { "main" },
+                fk.parent_table
+            ),
+        },
+        ForeignKeySchemaDefect::Mismatch => FrankenError::FunctionError(format!(
+            "foreign key mismatch - \"{}\" referencing \"{}\"",
+            child.replace('"', "\"\""),
+            fk.parent_table.replace('"', "\"\"")
+        )),
+    }
+}
+
+/// bd-fy65d: stock's `sqlite3FkLocateIndex`, whether `fk`'s parent key is a
+/// key of `parent`: its INTEGER PRIMARY KEY (one column, named or implicit),
+/// its PRIMARY KEY (implicit), or exactly the columns of a UNIQUE index that is
+/// neither partial nor on an expression and compares each column with the
+/// column's own collation. Anything else is a "foreign key mismatch".
+fn foreign_key_parent_key_is_unique(parent: &TableSchema, fk: &FkDef) -> bool {
+    let key_len = fk.child_columns.len();
+    if !fk.parent_columns.is_empty() && fk.parent_columns.len() != key_len {
+        return false;
+    }
+    if key_len == 1
+        && let Some(ipk) = parent.columns.iter().find(|column| column.is_ipk)
+        && fk
+            .parent_columns
+            .first()
+            .is_none_or(|name| name.eq_ignore_ascii_case(&ipk.name))
+    {
+        return true;
+    }
+    // A named key matches a key term by term: each term is a column the
+    // foreign key names, compared with that column's own collation.
+    let term_is_named = |column: Option<usize>, collation: Option<&str>| {
+        column
+            .and_then(|column| parent.columns.get(column))
+            .is_some_and(|column| {
+                collation
+                    .unwrap_or("BINARY")
+                    .eq_ignore_ascii_case(column.collation.as_deref().unwrap_or("BINARY"))
+                    && fk
+                        .parent_columns
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(&column.name))
+            })
+    };
+    if parent.without_rowid
+        && let Some(primary_key) = parent.primary_key_constraints.first()
+        && primary_key.len() == key_len
+        && (fk.parent_columns.is_empty()
+            || primary_key.iter().enumerate().all(|(slot, name)| {
+                let column = parent.column_index(name);
+                term_is_named(
+                    column,
+                    column.and_then(|column| parent.without_rowid_pk_collation(slot, column)),
+                )
+            }))
+    {
+        return true;
+    }
+    parent.indexes.iter().any(|index| {
+        index.is_unique
+            && index.where_clause.is_none()
+            && index.key_term_count() == key_len
+            && if fk.parent_columns.is_empty() {
+                parent.index_is_primary_key(index)
+            } else {
+                (0..key_len).all(|slot| {
+                    term_is_named(
+                        index.key_term_column(parent, slot),
+                        index.key_term_collation(slot),
+                    )
+                })
+            }
+    })
+}
+
+/// bd-fy65d: whether an INSERT into `table` compiles stock's REPLACE row
+/// delete: some uniqueness constraint resolves a conflict by REPLACE, from the
+/// statement's OR clause or, without one, the constraint's own ON CONFLICT.
+fn insert_may_replace_row(
+    table: &TableSchema,
+    or_conflict: Option<fsqlite_ast::ConflictAction>,
+) -> bool {
+    let replaces = |declared: Option<fsqlite_ast::ConflictAction>| {
+        or_conflict.or(declared) == Some(fsqlite_ast::ConflictAction::Replace)
+    };
+    table
+        .columns
+        .iter()
+        .any(|column| column.is_ipk && replaces(column.conflict_action))
+        || (table.without_rowid && replaces(table.without_rowid_pk_conflict))
+        || table
+            .indexes
+            .iter()
+            .any(|index| index.is_unique && replaces(index.conflict_action))
 }
 
 /// bd-nf30k: the row changes one INSERT, UPDATE or DELETE makes to a table,
