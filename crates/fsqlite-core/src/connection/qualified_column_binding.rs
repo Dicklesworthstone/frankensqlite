@@ -974,6 +974,7 @@ impl<'a> QualifiedColumnBinder<'a> {
                 join_type,
                 table,
                 constraint,
+                ..
             } = join;
             self.register_source(table, constraint.as_ref(), join_type.natural, scope);
         }

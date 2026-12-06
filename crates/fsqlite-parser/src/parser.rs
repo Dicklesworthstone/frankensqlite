@@ -1366,6 +1366,7 @@ impl Parser {
                     join_type: jt,
                     table,
                     constraint,
+                    omitted_using: Vec::new(),
                 });
             } else if self.eat(&TokenKind::Comma) {
                 let table = self.parse_table_or_subquery()?;
@@ -1377,6 +1378,7 @@ impl Parser {
                     },
                     table,
                     constraint,
+                    omitted_using: Vec::new(),
                 });
             } else {
                 break;

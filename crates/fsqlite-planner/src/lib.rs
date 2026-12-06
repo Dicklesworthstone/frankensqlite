@@ -10327,6 +10327,7 @@ mod tests {
                 },
                 table: tbl(None),
                 constraint: None,
+                omitted_using: Vec::new(),
             }],
         );
         assert!(single_table_source_name_and_alias(&with_join).is_err());
@@ -10352,6 +10353,7 @@ mod tests {
                 join_type: jt,
                 table: tbl("b"),
                 constraint,
+                omitted_using: Vec::new(),
             }],
         };
         let inner = || JoinType {
@@ -10602,6 +10604,7 @@ mod tests {
                     right: Box::new(Expr::Column(ColumnRef::qualified("b", "k"), Span::ZERO)),
                     span: Span::ZERO,
                 })),
+                omitted_using: Vec::new(),
             }],
         };
         let tables = [
@@ -10649,6 +10652,7 @@ mod tests {
                     time_travel: None,
                 },
                 constraint: None,
+                omitted_using: Vec::new(),
             }],
         };
 
@@ -11301,6 +11305,7 @@ mod tests {
                         time_travel: None,
                     },
                     constraint: None,
+                    omitted_using: Vec::new(),
                 }],
             }),
             where_clause: None,
@@ -13384,6 +13389,7 @@ mod tests {
                     time_travel: None,
                 },
                 constraint: None,
+                omitted_using: Vec::new(),
             }],
         };
         let table_hints = collect_table_index_hints(&from);

@@ -1765,6 +1765,10 @@ pub struct JoinClause {
     pub table: TableOrSubquery,
     /// Join constraint (ON or USING).
     pub constraint: Option<JoinConstraint>,
+    /// `USING` column names consumed as hidden table-valued-function arguments
+    /// (`xBestIndex` `omit = 1`). Name resolution still observes them in
+    /// `constraint`, while join executors skip their equality checks.
+    pub omitted_using: Vec<String>,
 }
 
 /// Join type modifiers.

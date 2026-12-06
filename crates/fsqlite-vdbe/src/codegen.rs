@@ -59784,6 +59784,7 @@ mod tests {
                                 )),
                                 span: Span::ZERO,
                             })),
+                            omitted_using: Vec::new(),
                         }],
                     }),
                     where_clause: None,
@@ -59867,6 +59868,7 @@ mod tests {
                                 )),
                                 span: Span::ZERO,
                             })),
+                            omitted_using: Vec::new(),
                         }],
                     }),
                     where_clause: None,
@@ -72750,6 +72752,7 @@ mod tests {
                                 )),
                                 span: Span::ZERO,
                             })),
+                            omitted_using: Vec::new(),
                         }],
                     }),
                     where_clause: None,
@@ -72835,6 +72838,7 @@ mod tests {
                                 )),
                                 span: Span::ZERO,
                             })),
+                            omitted_using: Vec::new(),
                         }],
                     }),
                     where_clause: None,
@@ -72920,6 +72924,7 @@ mod tests {
                                 )),
                                 span: Span::ZERO,
                             })),
+                            omitted_using: Vec::new(),
                         }],
                     }),
                     where_clause: None,
@@ -73114,6 +73119,7 @@ mod tests {
                                     time_travel: None,
                                 },
                                 constraint: Some(fsqlite_ast::JoinConstraint::On(on_m_c)),
+                                omitted_using: Vec::new(),
                             },
                             fsqlite_ast::JoinClause {
                                 join_type: fsqlite_ast::JoinType {
@@ -73127,6 +73133,7 @@ mod tests {
                                     time_travel: None,
                                 },
                                 constraint: Some(fsqlite_ast::JoinConstraint::On(on_c_a)),
+                                omitted_using: Vec::new(),
                             },
                             fsqlite_ast::JoinClause {
                                 join_type: fsqlite_ast::JoinType {
@@ -73140,6 +73147,7 @@ mod tests {
                                     time_travel: None,
                                 },
                                 constraint: Some(fsqlite_ast::JoinConstraint::On(on_c_w)),
+                                omitted_using: Vec::new(),
                             },
                         ],
                     }),
@@ -73547,6 +73555,7 @@ mod tests {
                                         time_travel: None,
                                     },
                                     constraint: Some(fsqlite_ast::JoinConstraint::On(on_m_c)),
+                                    omitted_using: Vec::new(),
                                 },
                                 fsqlite_ast::JoinClause {
                                     join_type: fsqlite_ast::JoinType {
@@ -73560,6 +73569,7 @@ mod tests {
                                         time_travel: None,
                                     },
                                     constraint: Some(fsqlite_ast::JoinConstraint::On(on_c_a)),
+                                    omitted_using: Vec::new(),
                                 },
                             ],
                         }),
@@ -73860,6 +73870,7 @@ mod tests {
                                     time_travel: None,
                                 },
                                 constraint: Some(fsqlite_ast::JoinConstraint::On(on_m_w)),
+                                omitted_using: Vec::new(),
                             },
                             fsqlite_ast::JoinClause {
                                 join_type: fsqlite_ast::JoinType {
@@ -73873,6 +73884,7 @@ mod tests {
                                     time_travel: None,
                                 },
                                 constraint: Some(fsqlite_ast::JoinConstraint::On(on_m_a)),
+                                omitted_using: Vec::new(),
                             },
                             fsqlite_ast::JoinClause {
                                 join_type: fsqlite_ast::JoinType {
@@ -73886,6 +73898,7 @@ mod tests {
                                     time_travel: None,
                                 },
                                 constraint: Some(fsqlite_ast::JoinConstraint::On(on_m_c)),
+                                omitted_using: Vec::new(),
                             },
                         ],
                     }),
@@ -74064,6 +74077,7 @@ mod tests {
                                     time_travel: None,
                                 },
                                 constraint: Some(fsqlite_ast::JoinConstraint::On(on_m_c)),
+                                omitted_using: Vec::new(),
                             },
                             fsqlite_ast::JoinClause {
                                 join_type: fsqlite_ast::JoinType {
@@ -74077,6 +74091,7 @@ mod tests {
                                     time_travel: None,
                                 },
                                 constraint: Some(fsqlite_ast::JoinConstraint::On(on_c_a)),
+                                omitted_using: Vec::new(),
                             },
                         ],
                     }),
@@ -74338,6 +74353,7 @@ mod tests {
                                     time_travel: None,
                                 },
                                 constraint: Some(fsqlite_ast::JoinConstraint::On(on_m_c)),
+                                omitted_using: Vec::new(),
                             },
                             fsqlite_ast::JoinClause {
                                 join_type: fsqlite_ast::JoinType {
@@ -74351,6 +74367,7 @@ mod tests {
                                     time_travel: None,
                                 },
                                 constraint: Some(fsqlite_ast::JoinConstraint::On(on_c_a)),
+                                omitted_using: Vec::new(),
                             },
                         ],
                     }),
@@ -74722,6 +74739,7 @@ mod tests {
                                 )),
                                 span: Span::ZERO,
                             })),
+                            omitted_using: Vec::new(),
                         }],
                     }),
                     where_clause: None,
@@ -74805,6 +74823,7 @@ mod tests {
                                 )),
                                 span: Span::ZERO,
                             })),
+                            omitted_using: Vec::new(),
                         }],
                     }),
                     where_clause: None,
@@ -74876,6 +74895,7 @@ mod tests {
                                     time_travel: None,
                                 },
                                 constraint: Some(fsqlite_ast::JoinConstraint::On(on_m_c)),
+                                omitted_using: Vec::new(),
                             },
                             fsqlite_ast::JoinClause {
                                 join_type: fsqlite_ast::JoinType {
@@ -74889,6 +74909,7 @@ mod tests {
                                     time_travel: None,
                                 },
                                 constraint: Some(fsqlite_ast::JoinConstraint::On(on_c_a)),
+                                omitted_using: Vec::new(),
                             },
                         ],
                     }),
@@ -75094,6 +75115,7 @@ mod tests {
                                     time_travel: None,
                                 },
                                 constraint: Some(fsqlite_ast::JoinConstraint::On(on_m_c)),
+                                omitted_using: Vec::new(),
                             },
                             fsqlite_ast::JoinClause {
                                 join_type: fsqlite_ast::JoinType {
@@ -75107,6 +75129,7 @@ mod tests {
                                     time_travel: None,
                                 },
                                 constraint: Some(fsqlite_ast::JoinConstraint::On(on_c_a)),
+                                omitted_using: Vec::new(),
                             },
                         ],
                     }),
@@ -77381,6 +77404,7 @@ mod tests {
                                 )),
                                 span: Span::ZERO,
                             })),
+                            omitted_using: Vec::new(),
                         }],
                     }),
                     where_clause: None,
@@ -77616,6 +77640,7 @@ mod tests {
                                 right: Box::new(Expr::Literal(Literal::Integer(1), Span::ZERO)),
                                 span: Span::ZERO,
                             })),
+                            omitted_using: Vec::new(),
                         }],
                     }),
                     where_clause: None,
@@ -77812,6 +77837,7 @@ mod tests {
                                 )),
                                 span: Span::ZERO,
                             })),
+                            omitted_using: Vec::new(),
                         }],
                     }),
                     where_clause: None,

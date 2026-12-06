@@ -59054,10 +59054,10 @@ impl Connection {
                     .collect();
                 Some(JoinConstraint::Using(shared))
             } else {
-                join.constraint.clone()
+                filter_omitted_using_constraint(join.constraint.as_ref(), &join.omitted_using)
             };
             let effective_constraint = match (base_constraint, where_clause.as_deref()) {
-                (None | Some(JoinConstraint::On(_)), Some(where_expr))
+                (base @ (None | Some(JoinConstraint::On(_))), Some(where_expr))
                     if from_joins_are_all_inner =>
                 {
                     let mut terms = where_equi_terms_for_join_step(
@@ -59067,9 +59067,9 @@ impl Connection {
                         right_width,
                     );
                     if terms.is_empty() {
-                        join.constraint.clone()
+                        base
                     } else {
-                        if let Some(JoinConstraint::On(on_expr)) = &join.constraint {
+                        if let Some(JoinConstraint::On(on_expr)) = &base {
                             terms.insert(0, on_expr.clone());
                         }
                         rebuild_and_terms(terms).map(JoinConstraint::On)
@@ -69295,6 +69295,7 @@ impl Connection {
                 },
                 table: from.source.clone(),
                 constraint: None,
+                omitted_using: Vec::new(),
             });
             target_from.joins.extend(from.joins.iter().cloned());
         }
@@ -94502,6 +94503,7 @@ impl Connection {
                         },
                         table: update_from.source.clone(),
                         constraint: None,
+                        omitted_using: Vec::new(),
                     });
                     from.joins.extend(update_from.joins.iter().cloned());
                 }
@@ -97060,7 +97062,7 @@ impl Connection {
         enum BindingSite {
             Where(usize),
             On { join: usize, term: usize },
-            Using,
+            Using { join: usize, col_idx: usize },
         }
         type Binding = Option<(Expr, BindingSite)>;
 
@@ -97196,7 +97198,7 @@ impl Connection {
                 ) => {
                     let slot = &slots[right_idx];
                     if slot.arg_count < slot.hidden_columns.len() {
-                        for col in using_cols {
+                        for (col_idx, col) in using_cols.iter().enumerate() {
                             let Some(hidden_pos) = slot
                                 .hidden_columns
                                 .iter()
@@ -97207,11 +97209,21 @@ impl Connection {
                             if hidden_pos < slot.arg_count || hidden_pos >= 3 {
                                 continue;
                             }
-                            if let Some(donor) = slots[..right_idx].iter().find(|left_slot| {
-                                left_slot.known_columns.as_ref().is_some_and(|cols| {
-                                    cols.iter().any(|c| c.eq_ignore_ascii_case(col))
+                            let donor = slots[..right_idx]
+                                .iter()
+                                .find(|left_slot| {
+                                    left_slot.known_columns.as_ref().is_some_and(|cols| {
+                                        cols.iter().any(|c| c.eq_ignore_ascii_case(col))
+                                    })
                                 })
-                            }) {
+                                .or_else(|| {
+                                    let mut unknown = slots[..right_idx]
+                                        .iter()
+                                        .filter(|left_slot| left_slot.known_columns.is_none());
+                                    let first = unknown.next()?;
+                                    unknown.next().is_none().then_some(first)
+                                });
+                            if let Some(donor) = donor {
                                 let rhs = Expr::Column(
                                     ColumnRef {
                                         schema: None,
@@ -97221,12 +97233,15 @@ impl Connection {
                                     },
                                     Span::ZERO,
                                 );
-                                // The USING column stays in the join, so its
-                                // equality is never consumed (bd-mddtj) and it
-                                // binds only a column nothing else bound.
+                                // bd-mddtj: record the USING site so that if the
+                                // TVF consumes this binding, join executors skip
+                                // re-evaluating the USING equality while name
+                                // resolution still observes the USING column.
                                 if bound_args[right_idx][hidden_pos].is_none() {
-                                    bound_args[right_idx][hidden_pos] =
-                                        Some((rhs, BindingSite::Using));
+                                    bound_args[right_idx][hidden_pos] = Some((
+                                        rhs,
+                                        BindingSite::Using { join: j, col_idx },
+                                    ));
                                 }
                             }
                         }
@@ -97238,10 +97253,11 @@ impl Connection {
 
         let mut consumed_where = Vec::new();
         let mut consumed_on = vec![Vec::new(); from.joins.len()];
+        let mut consumed_using = vec![Vec::new(); from.joins.len()];
         let mut consume = |site: BindingSite| match site {
             BindingSite::Where(term) => consumed_where.push(term),
             BindingSite::On { join, term } => consumed_on[join].push(term),
-            BindingSite::Using => {}
+            BindingSite::Using { join, col_idx } => consumed_using[join].push(col_idx),
         };
         for (i, mut bindings) in bound_args.into_iter().enumerate() {
             if bindings.iter().all(Option::is_none) {
@@ -97312,6 +97328,22 @@ impl Connection {
         for (join, terms) in from.joins.iter_mut().zip(&consumed_on) {
             if let Some(JoinConstraint::On(on_expr)) = &mut join.constraint {
                 replace_and_conjuncts_with_true(on_expr, terms);
+            }
+        }
+        for (join, col_indices) in from.joins.iter_mut().zip(&consumed_using) {
+            if !col_indices.is_empty()
+                && let Some(JoinConstraint::Using(cols)) = &join.constraint
+            {
+                for &col_idx in col_indices {
+                    if let Some(col) = cols.get(col_idx)
+                        && !join
+                            .omitted_using
+                            .iter()
+                            .any(|existing| existing.eq_ignore_ascii_case(col))
+                    {
+                        join.omitted_using.push(col.clone());
+                    }
+                }
             }
         }
     }
@@ -127780,6 +127812,12 @@ impl Connection {
             .min()
             .unwrap_or(n);
 
+        let col_is_omitted_using = |join: &JoinClause, col: &str| {
+            join.omitted_using
+                .iter()
+                .any(|omitted| omitted.eq_ignore_ascii_case(col))
+        };
+
         // Build the reordered FROM clause and collect moved WHERE conjuncts.
         let mut rebuilt_joins: Vec<JoinClause> = Vec::with_capacity(n - 1);
         for (pos, &orig_idx) in order.iter().enumerate() {
@@ -127793,7 +127831,9 @@ impl Connection {
                         conjuncts.push(expr.clone());
                     }
                     for (col, left_idx) in &join_using_pairs[orig_idx] {
-                        conjuncts.push(make_using_eq(*left_idx, orig_idx, col));
+                        if !col_is_omitted_using(orig_join, col) {
+                            conjuncts.push(make_using_eq(*left_idx, orig_idx, col));
+                        }
                         if let Some(label) = labels[*left_idx].as_ref() {
                             qualify_bare_using
                                 .entry(col.to_ascii_lowercase())
@@ -127821,13 +127861,14 @@ impl Connection {
                 if convert_left_using {
                     let on_expr = join_using_pairs[orig_idx]
                         .iter()
-                        .map(|(col, left_idx)| {
+                        .filter_map(|(col, left_idx)| {
                             if let Some(label) = labels[*left_idx].as_ref() {
                                 qualify_bare_using
                                     .entry(col.to_ascii_lowercase())
                                     .or_insert_with(|| label.clone());
                             }
-                            make_using_eq(*left_idx, orig_idx, col)
+                            (!col_is_omitted_using(orig_join, col))
+                                .then(|| make_using_eq(*left_idx, orig_idx, col))
                         })
                         .reduce(|left, right| Expr::BinaryOp {
                             left: Box::new(left),
@@ -127842,6 +127883,7 @@ impl Connection {
                         },
                         table: sources[orig_idx].clone(),
                         constraint: on_expr.map(JoinConstraint::On),
+                        omitted_using: Vec::new(),
                     });
                 } else {
                     rebuilt_joins.push(orig_join.clone());
@@ -127855,7 +127897,9 @@ impl Connection {
                     && orig_idx > first_reordered_start;
                 if convert_inner_using {
                     for (col, left_idx) in &join_using_pairs[orig_idx] {
-                        conjuncts.push(make_using_eq(*left_idx, orig_idx, col));
+                        if !col_is_omitted_using(orig_join, col) {
+                            conjuncts.push(make_using_eq(*left_idx, orig_idx, col));
+                        }
                         if let Some(label) = labels[*left_idx].as_ref() {
                             qualify_bare_using
                                 .entry(col.to_ascii_lowercase())
@@ -127869,6 +127913,7 @@ impl Connection {
                         },
                         table: sources[orig_idx].clone(),
                         constraint: None,
+                        omitted_using: Vec::new(),
                     });
                 } else {
                     rebuilt_joins.push(orig_join.clone());
@@ -127883,7 +127928,9 @@ impl Connection {
                         conjuncts.push(expr.clone());
                     }
                     for (col, left_idx) in &join_using_pairs[orig_idx] {
-                        conjuncts.push(make_using_eq(*left_idx, orig_idx, col));
+                        if !col_is_omitted_using(orig_join, col) {
+                            conjuncts.push(make_using_eq(*left_idx, orig_idx, col));
+                        }
                         if let Some(label) = labels[*left_idx].as_ref() {
                             qualify_bare_using
                                 .entry(col.to_ascii_lowercase())
@@ -127902,6 +127949,7 @@ impl Connection {
                     },
                     table: sources[orig_idx].clone(),
                     constraint: None,
+                    omitted_using: Vec::new(),
                 });
             }
         }
@@ -128405,6 +128453,7 @@ impl Connection {
 
             let natural_constraint;
             let resolved_on_constraint;
+            let filtered_using_constraint;
             let effective_constraint = if join.join_type.natural {
                 let left_cols: Vec<&str> = table_sources[..=join_idx]
                     .iter()
@@ -128430,6 +128479,10 @@ impl Connection {
                 } else {
                     join.constraint.as_ref()
                 }
+            } else if !join.omitted_using.is_empty() {
+                filtered_using_constraint =
+                    filter_omitted_using_constraint(join.constraint.as_ref(), &join.omitted_using);
+                filtered_using_constraint.as_ref()
             } else {
                 join.constraint.as_ref()
             };
@@ -129670,6 +129723,7 @@ impl Connection {
             // IN-Subquery shapes it can't execute. Resolved expression is
             // owned here and referenced through `effective_constraint`.
             let resolved_on_constraint;
+            let filtered_using_constraint;
             let effective_constraint = if join.join_type.natural {
                 let left_cols: Vec<&str> = table_sources[..=join_idx]
                     .iter()
@@ -129695,6 +129749,10 @@ impl Connection {
                 } else {
                     join.constraint.as_ref()
                 }
+            } else if !join.omitted_using.is_empty() {
+                filtered_using_constraint =
+                    filter_omitted_using_constraint(join.constraint.as_ref(), &join.omitted_using);
+                filtered_using_constraint.as_ref()
             } else {
                 join.constraint.as_ref()
             };
@@ -147159,6 +147217,30 @@ fn expr_is_literal_one_conjunction(expr: &Expr) -> bool {
     }
 }
 
+/// Filter out `USING` columns that were consumed as hidden TVF arguments
+/// (`JoinClause::omitted_using`), so join-row evaluators skip those equalities
+/// while name resolution continues observing `JoinClause::constraint`.
+fn filter_omitted_using_constraint(
+    constraint: Option<&JoinConstraint>,
+    omitted_using: &[String],
+) -> Option<JoinConstraint> {
+    match constraint {
+        Some(JoinConstraint::Using(cols)) if !omitted_using.is_empty() => {
+            let remaining: Vec<String> = cols
+                .iter()
+                .filter(|col| {
+                    !omitted_using
+                        .iter()
+                        .any(|omitted| omitted.eq_ignore_ascii_case(col))
+                })
+                .cloned()
+                .collect();
+            (!remaining.is_empty()).then_some(JoinConstraint::Using(remaining))
+        }
+        other => other.cloned(),
+    }
+}
+
 fn unwrap_single_item_source(mut source: &TableOrSubquery) -> &TableOrSubquery {
     while let TableOrSubquery::ParenJoin(inner) = source {
         if inner.joins.is_empty() {
@@ -152035,6 +152117,7 @@ fn hoist_update_from_subqueries_to_ctes(
             join_type: join.join_type,
             table: hoist_update_from_source_to_cte(&join.table, position + 1, &mut hoisted_ctes),
             constraint: join.constraint.clone(),
+            omitted_using: join.omitted_using.clone(),
         });
     }
 
@@ -202223,6 +202306,7 @@ fn row_value_set_scope(
         },
         table,
         constraint: None,
+        omitted_using: Vec::new(),
     };
     let mut from = FromClause {
         source: target,

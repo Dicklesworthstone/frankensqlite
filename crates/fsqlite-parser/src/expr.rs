@@ -3620,6 +3620,7 @@ impl<'a> ParseMachine<'a> {
             join_type,
             table,
             constraint,
+            omitted_using: Vec::new(),
         });
         self.continue_from(build)
     }

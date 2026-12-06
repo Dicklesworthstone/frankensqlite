@@ -734,3 +734,126 @@ fn wlmrf_optimize_reads_its_mask_as_stock_text() {
         assert_eq!(listed, 13, "stock control: the masks that list `t`");
     });
 }
+
+/// bd-mddtj: `A JOIN pragma_<schema-only> USING (schema)` (and other TVFs whose
+/// hidden column is bound from `USING`) omits the consumed `USING` equality in
+/// join execution while keeping `USING` visible to name resolution (so
+/// unqualified `schema` stays unambiguous and resolves to the left side).
+#[test]
+fn mddtj_join_tvf_using_omits_consumed_hidden_equality() {
+    asupersync::test_utils::run_test(|| async {
+        let (f, r) = wlmrf_pair(&["CREATE TABLE t(a INTEGER, b TEXT)"]).await;
+
+        for (sql, expected_rows) in [
+            // Four core bd-mddtj repros.
+            (
+                "SELECT count(*) FROM pragma_table_list tl JOIN pragma_page_count p USING (schema)",
+                1,
+            ),
+            (
+                "SELECT tl.name, quote(p.schema), schema \
+                 FROM pragma_table_list tl JOIN pragma_page_count p USING (schema) \
+                 WHERE tl.name = 't'",
+                1,
+            ),
+            (
+                "SELECT count(*) FROM (SELECT 'main' AS schema) x \
+                 JOIN pragma_page_count USING (schema)",
+                1,
+            ),
+            (
+                "SELECT count(*), quote(p.schema) FROM (SELECT 'main' AS schema) x \
+                 LEFT JOIN pragma_page_count p USING (schema)",
+                1,
+            ),
+            // Negative control: when an explicit positional arg already binds `schema`,
+            // USING (schema) is NOT consumed and must still reject NULL.
+            (
+                "SELECT count(*) FROM pragma_table_list tl \
+                 JOIN pragma_page_count('main') p USING (schema)",
+                1,
+            ),
+            // Consumed USING omits the equality even for NULL (which passes NULL to pragma).
+            (
+                "SELECT count(*) FROM (SELECT NULL AS schema) x \
+                 JOIN pragma_page_count p USING (schema)",
+                1,
+            ),
+            // CTE donor + other schema-only value pragmas.
+            (
+                "WITH s(schema) AS (SELECT 'main') \
+                 SELECT count(*) FROM s JOIN pragma_page_count p USING (schema)",
+                1,
+            ),
+            (
+                "SELECT count(*), quote(p.schema) FROM (SELECT 'main' AS schema) x \
+                 JOIN pragma_cache_size p USING (schema)",
+                1,
+            ),
+            (
+                "SELECT count(*), quote(p.schema) FROM (SELECT 'main' AS schema) x \
+                 JOIN pragma_journal_mode p USING (schema)",
+                1,
+            ),
+            // Multi-column USING on pragma_table_info and json_each, plus coerced integer json.
+            (
+                "SELECT name, quote(ti.arg), quote(ti.schema) \
+                 FROM (SELECT 't' AS arg, 'main' AS schema) x \
+                 JOIN pragma_table_info ti USING (arg, schema) ORDER BY name",
+                2,
+            ),
+            (
+                "SELECT value, typeof(j.json), typeof(x.json) \
+                 FROM (SELECT 1 AS json) x JOIN json_each j USING (json)",
+                1,
+            ),
+            (
+                "SELECT value, quote(j.json), quote(j.root) \
+                 FROM (SELECT '{\"a\":{\"b\":9}}' AS json, '$.a' AS root) x \
+                 JOIN json_each j USING (json, root)",
+                1,
+            ),
+        ] {
+            let stock = rq(&r, sql);
+            assert_eq!(stock.len(), expected_rows, "stock control row count: {sql}");
+            let frank = fq(&f, sql).await;
+            assert_eq!(frank, stock, "bd-mddtj: {sql}");
+        }
+
+        // Pin exact stock values on the primary repros and the explicit-arg negative control.
+        assert_eq!(
+            fq(
+                &f,
+                "SELECT count(*) FROM pragma_table_list tl JOIN pragma_page_count p USING (schema)"
+            )
+            .await,
+            rq(
+                &r,
+                "SELECT count(*) FROM pragma_table_list tl JOIN pragma_page_count p USING (schema)"
+            )
+        );
+        assert_eq!(
+            fq(
+                &f,
+                "SELECT tl.name, quote(p.schema), schema \
+                 FROM pragma_table_list tl JOIN pragma_page_count p USING (schema) \
+                 WHERE tl.name = 't'"
+            )
+            .await,
+            vec![vec![
+                "'t'".to_owned(),
+                "'NULL'".to_owned(),
+                "'main'".to_owned(),
+            ]]
+        );
+        assert_eq!(
+            fq(
+                &f,
+                "SELECT count(*) FROM pragma_table_list tl \
+                 JOIN pragma_page_count('main') p USING (schema)"
+            )
+            .await,
+            vec![vec!["0".to_owned()]]
+        );
+    });
+}

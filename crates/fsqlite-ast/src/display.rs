@@ -2820,6 +2820,7 @@ mod expr_display_tests {
                 },
                 table: TableOrSubquery::ParenJoin(Box::new(nested_from(height))),
                 constraint: None,
+                omitted_using: Vec::new(),
             };
             let select_core_root = SelectCore::Select {
                 distinct: Distinctness::All,
@@ -2969,6 +2970,7 @@ mod expr_display_tests {
                     BinaryOp::Eq,
                     column("b_id"),
                 ))),
+                omitted_using: Vec::new(),
             }],
         };
         assert_eq!(joined.to_string(), "a INNER JOIN b ON a_id = b_id");
@@ -3118,6 +3120,7 @@ mod expr_display_tests {
                                 BinaryOp::Eq,
                                 column("b_id"),
                             ))),
+                            omitted_using: Vec::new(),
                         }],
                     }),
                     where_clause: Some(Box::new(binary(column("a_id"), BinaryOp::Gt, integer(0)))),
