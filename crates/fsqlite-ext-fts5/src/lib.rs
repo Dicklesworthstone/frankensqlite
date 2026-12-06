@@ -11621,6 +11621,8 @@ impl VirtualTable for Fts5Table {
             index: self.index.clone(),
             documents: self.documents.clone(),
             shadow_rows: self.shadow_rows.clone(),
+            rank_spec: self.config_metadata.rank.clone(),
+            rank_state: Fts5CursorRank::Unranked,
         })
     }
 
@@ -11786,6 +11788,115 @@ impl VirtualTable for Fts5Table {
     }
 }
 
+/// Parse the literal-only argument grammar used by a saved BM25 rank mapping.
+/// This is deliberately separate from the MATCH grammar and never executes SQL.
+fn cursor_bm25_rank_weights(spec: &str) -> std::result::Result<Vec<f64>, String> {
+    fn quoted(input: &str) -> Option<(String, &str)> {
+        let mut offset = 1;
+        loop {
+            let end = offset + input.get(offset..)?.find('\'')?;
+            if input.as_bytes().get(end + 1) == Some(&b'\'') {
+                offset = end + 2;
+            } else {
+                return Some((input.get(1..end)?.replace("''", "'"), input.get(end + 1..)?));
+            }
+        }
+    }
+
+    fn literal(input: &str) -> Option<(SqliteValue, &str)> {
+        let bytes = input.as_bytes();
+        if bytes.first() == Some(&b'\'') {
+            let (text, remaining) = quoted(input)?;
+            return Some((SqliteValue::Text(text.into()), remaining));
+        }
+        if matches!(bytes.first(), Some(b'x' | b'X')) && bytes.get(1) == Some(&b'\'') {
+            let (hex, remaining) = quoted(input.get(1..)?)?;
+            if !hex.len().is_multiple_of(2) || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return None;
+            }
+            let blob = (0..hex.len())
+                .step_by(2)
+                .map(|index| u8::from_str_radix(&hex[index..index + 2], 16))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .ok()?;
+            return Some((SqliteValue::Blob(blob.into()), remaining));
+        }
+        if input
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("null"))
+        {
+            return Some((SqliteValue::Null, input.get(4..)?));
+        }
+        let mut end = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
+        let integer_start = end;
+        while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        }
+        let has_integer = end > integer_start;
+        if bytes.get(end) == Some(&b'.') {
+            end += 1;
+            let fraction_start = end;
+            while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+                end += 1;
+            }
+            if end == fraction_start {
+                return None;
+            }
+        } else if !has_integer {
+            return None;
+        }
+        Some((
+            SqliteValue::Text(input.get(..end)?.into()),
+            input.get(end..)?,
+        ))
+    }
+
+    let invalid = || format!("parse error in FTS5 rank function: {spec}");
+    let spec = spec.trim_ascii();
+    let open = spec.find('(').ok_or_else(invalid)?;
+    let name = spec[..open].trim_ascii();
+    if !name
+        .as_bytes()
+        .first()
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return Err(invalid());
+    }
+    if !name.eq_ignore_ascii_case("bm25") {
+        return Err(format!("unsupported FTS5 rank function: {name}"));
+    }
+    let mut remaining = spec[open + 1..].trim_ascii_start();
+    let mut weights = Vec::new();
+    if remaining.starts_with(')') {
+        return Ok(weights);
+    }
+    loop {
+        let (value, rest) = literal(remaining).ok_or_else(invalid)?;
+        weights.push(value.to_float());
+        remaining = rest.trim_ascii_start();
+        if remaining.starts_with(')') {
+            // SQLite consumes this prefix and ignores text after the ')'.
+            return Ok(weights);
+        }
+        remaining = remaining
+            .strip_prefix(',')
+            .ok_or_else(invalid)?
+            .trim_ascii_start();
+    }
+}
+
+#[derive(Debug)]
+enum Fts5CursorRank {
+    /// A full scan has no MATCH ranking context.
+    Unranked,
+    Scored,
+    /// An unavailable/malformed mapping must not break raw MATCH scans.
+    Invalid(String),
+}
+
 /// FTS5 cursor for scanning query results.
 #[derive(Debug)]
 pub struct Fts5Cursor {
@@ -11805,6 +11916,9 @@ pub struct Fts5Cursor {
     documents: HashMap<i64, Vec<String>>,
     /// Shadow-table rows copied from an opened stock FTS5 table.
     shadow_rows: Option<Fts5ShadowRows>,
+    /// Saved mapping copied with the cursor's index/content snapshot.
+    rank_spec: Option<String>,
+    rank_state: Fts5CursorRank,
 }
 
 impl VirtualTableCursor for Fts5Cursor {
@@ -11817,12 +11931,27 @@ impl VirtualTableCursor for Fts5Cursor {
     ) -> Result<()> {
         self.results.clear();
         self.position = 0;
+        self.rank_state = Fts5CursorRank::Unranked;
 
         if idx_num == 1 {
             // MATCH query: every filter arg is an additional MATCH expression
             // on the same table, combined with AND like SQLite does.
             if !args.is_empty() {
-                let weights: Vec<f64> = self.columns.iter().map(|_| 1.0).collect();
+                let weights = match self
+                    .rank_spec
+                    .as_deref()
+                    .map(cursor_bm25_rank_weights)
+                    .transpose()
+                {
+                    Ok(weights) => {
+                        self.rank_state = Fts5CursorRank::Scored;
+                        weights.unwrap_or_default()
+                    }
+                    Err(error) => {
+                        self.rank_state = Fts5CursorRank::Invalid(error);
+                        Vec::new()
+                    }
+                };
                 let queries: Vec<String> = args.iter().map(SqliteValue::to_text).collect();
                 let query_refs: Vec<&str> = queries.iter().map(String::as_str).collect();
                 let tokenizer = create_capped_tokenizer(&self.tokenizer_name);
@@ -11884,7 +12013,13 @@ impl VirtualTableCursor for Fts5Cursor {
 
         // Column -1 or column == num_columns is the rank.
         if is_rank_column {
-            ctx.set_value(SqliteValue::Float(*score));
+            match &self.rank_state {
+                Fts5CursorRank::Unranked => ctx.set_value(SqliteValue::Null),
+                Fts5CursorRank::Scored => ctx.set_value(SqliteValue::Float(*score)),
+                Fts5CursorRank::Invalid(error) => {
+                    return Err(FrankenError::function_error(error.clone()));
+                }
+            }
         } else if let Some(cols) = self.documents.get(rowid)
             && let Some(val) = cols.get(col_idx)
         {
@@ -11910,6 +12045,8 @@ impl VirtualTableCursor for Fts5Cursor {
 impl Fts5Cursor {
     /// Set the query results for this cursor (used in integrated search).
     pub fn set_results(&mut self, results: Vec<(i64, f64, Vec<String>)>) {
+        // The host has already resolved any query-specific rank override.
+        self.rank_state = Fts5CursorRank::Scored;
         self.documents = results
             .iter()
             .map(|(rowid, _, columns)| (*rowid, columns.clone()))
@@ -13978,7 +14115,10 @@ mod tests {
         materialized.apply_shadow_rows(&rows).unwrap();
         assert_eq!(materialized.config_metadata(), metadata);
         materialized.insert_document(2, &["gamma delta".to_owned()]);
-        assert_eq!(materialized.encode_shadow_rows().unwrap().config, config_rows);
+        assert_eq!(
+            materialized.encode_shadow_rows().unwrap().config,
+            config_rows
+        );
     }
 
     #[test]
@@ -14019,6 +14159,302 @@ mod tests {
             table.rollback(&cx).unwrap();
             assert_eq!(table.config_metadata(), second);
         }
+    }
+
+    fn cursor_rank_rows(cursor: &mut Fts5Cursor, column_count: usize) -> Vec<(i64, f64)> {
+        let cx = Cx::new();
+        let mut rows = Vec::new();
+        while !cursor.eof() {
+            let mut value = ColumnContext::new();
+            cursor
+                .column(&mut value, i32::try_from(column_count).unwrap())
+                .unwrap();
+            let Some(SqliteValue::Float(score)) = value.take_value() else {
+                panic!("MATCH rank must be numeric");
+            };
+            rows.push((cursor.rowid().unwrap(), score));
+            cursor.next(&cx).unwrap();
+        }
+        rows.sort_unstable_by_key(|row| row.0);
+        rows
+    }
+
+    fn assert_cursor_rank_matches_stock(
+        table: &Fts5Table,
+        stock: &rusqlite::Connection,
+        label: &str,
+    ) {
+        let expected: Vec<(i64, f64)> = stock
+            .prepare("SELECT rowid, rank FROM ft WHERE ft MATCH 'quick' ORDER BY rowid")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let mut cursor = table.open().unwrap();
+        cursor
+            .filter(&Cx::new(), 1, None, &[SqliteValue::Text("quick".into())])
+            .unwrap();
+        let actual = cursor_rank_rows(&mut cursor, table.columns().len());
+        assert_eq!(actual.len(), expected.len(), "{label}");
+        for ((actual_id, actual_score), (expected_id, expected_score)) in
+            actual.into_iter().zip(expected)
+        {
+            assert_eq!(actual_id, expected_id, "{label}");
+            assert!(
+                (actual_score - expected_score).abs() < 1e-12,
+                "{label}: row {actual_id}, actual={actual_score}, expected={expected_score}"
+            );
+        }
+    }
+
+    #[test]
+    fn cursor_saved_bm25_rank_matches_stock() {
+        let cx = Cx::new();
+        for mode in ["", "content='docs'", "content=''"] {
+            let stock = rusqlite::Connection::open_in_memory().unwrap();
+            stock.execute_batch("CREATE TABLE docs(title, body); INSERT INTO docs VALUES ('quick', 'nothing here at all just filler text'), ('irrelevant heading', 'quick quick quick brown fox jumps quick')").unwrap();
+            let option = if mode.is_empty() {
+                String::new()
+            } else {
+                format!(", {mode}")
+            };
+            stock.execute_batch(&format!("CREATE VIRTUAL TABLE ft USING fts5(title, body{option}); INSERT INTO ft(rowid, title, body) SELECT rowid, title, body FROM docs")).unwrap();
+            let mut args = vec!["fts5", "main", "ft", "title", "body"];
+            if !mode.is_empty() {
+                args.push(mode);
+            }
+            let mut table = Fts5Table::connect(&cx, &args).unwrap();
+            table.insert_document(
+                1,
+                &[
+                    "quick".to_owned(),
+                    "nothing here at all just filler text".to_owned(),
+                ],
+            );
+            table.insert_document(
+                2,
+                &[
+                    "irrelevant heading".to_owned(),
+                    "quick quick quick brown fox jumps quick".to_owned(),
+                ],
+            );
+            for spec in [
+                "bm25(10.0,0.1)",
+                "bm25(0.1,10.0)",
+                "bm25()",
+                "bm25(10)",
+                "bm25(NULL,2)",
+                "bm25('2junk','1e2')",
+                "bm25(X'3130',X'302e31')",
+                "bm25(+.5,2) ignored",
+            ] {
+                stock
+                    .execute("INSERT INTO ft(ft, rank) VALUES ('rank', ?1)", [spec])
+                    .unwrap();
+                let metadata = Fts5ConfigMetadata {
+                    rank: Some(spec.to_owned()),
+                    ..Fts5ConfigMetadata::default()
+                };
+                table.apply_config_rows(&metadata.encode_rows()).unwrap();
+                assert_cursor_rank_matches_stock(&table, &stock, &format!("memory {mode} {spec}"));
+                let rows = table.encode_shadow_rows().unwrap();
+                let reopened = Fts5Table::open_shadow_rows(&cx, &args, &rows)
+                    .unwrap()
+                    .table;
+                assert_cursor_rank_matches_stock(
+                    &reopened,
+                    &stock,
+                    &format!("reopen {mode} {spec}"),
+                );
+            }
+            stock.execute_batch("BEGIN; INSERT INTO ft(ft, rank) VALUES ('rank', 'bm25(10,0.1)'); SAVEPOINT one; INSERT INTO ft(ft, rank) VALUES ('rank', 'bm25(0.1,10)')").unwrap();
+            table.begin(&cx).unwrap();
+            table
+                .apply_config_rows(
+                    &Fts5ConfigMetadata {
+                        rank: Some("bm25(10,0.1)".to_owned()),
+                        ..Fts5ConfigMetadata::default()
+                    }
+                    .encode_rows(),
+                )
+                .unwrap();
+            table.savepoint(&cx, 0).unwrap();
+            table
+                .apply_config_rows(
+                    &Fts5ConfigMetadata {
+                        rank: Some("bm25(0.1,10)".to_owned()),
+                        ..Fts5ConfigMetadata::default()
+                    }
+                    .encode_rows(),
+                )
+                .unwrap();
+            assert_cursor_rank_matches_stock(&table, &stock, "inside savepoint");
+            stock.execute_batch("ROLLBACK TO one").unwrap();
+            table.rollback_to(&cx, 0).unwrap();
+            assert_cursor_rank_matches_stock(&table, &stock, "rollback to savepoint");
+            stock.execute_batch("ROLLBACK").unwrap();
+            table.rollback(&cx).unwrap();
+            assert_cursor_rank_matches_stock(&table, &stock, "transaction rollback");
+        }
+    }
+
+    #[test]
+    fn cursor_saved_rank_defers_errors_and_preserves_supplied_scores() {
+        let cx = Cx::new();
+        let stock = rusqlite::Connection::open_in_memory().unwrap();
+        stock.execute_batch("CREATE VIRTUAL TABLE ft USING fts5(body); INSERT INTO ft VALUES ('quick'); INSERT INTO ft(ft, rank) VALUES ('rank', 'missing_rank(1)')").unwrap();
+        assert_eq!(
+            stock
+                .query_row("SELECT rowid FROM ft WHERE ft MATCH 'quick'", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert!(
+            stock
+                .query_row("SELECT rank FROM ft WHERE ft MATCH 'quick'", [], |row| row
+                    .get::<_, f64>(
+                    0
+                ))
+                .is_err()
+        );
+        let mut table = Fts5Table::with_columns(vec!["body".to_owned()]);
+        table.insert_document(1, &["quick".to_owned()]);
+        table
+            .apply_config_rows(
+                &Fts5ConfigMetadata {
+                    rank: Some("missing_rank(1)".to_owned()),
+                    ..Fts5ConfigMetadata::default()
+                }
+                .encode_rows(),
+            )
+            .unwrap();
+        let mut cursor = table.open().unwrap();
+        let query = [SqliteValue::Text("quick".into())];
+        cursor.filter(&cx, 1, None, &query).unwrap();
+        assert_eq!(cursor.rowid().unwrap(), 1);
+        let mut value = ColumnContext::new();
+        cursor.column(&mut value, 0).unwrap();
+        assert_eq!(value.take_value(), Some(SqliteValue::Text("quick".into())));
+        assert!(cursor.column(&mut value, 1).is_err());
+        cursor.filter(&cx, 0, None, &[]).unwrap();
+        cursor.column(&mut value, 1).unwrap();
+        assert_eq!(value.take_value(), Some(SqliteValue::Null));
+        assert_eq!(
+            stock
+                .query_row("SELECT rank FROM ft", [], |row| row
+                    .get::<_, Option<f64>>(0))
+                .unwrap(),
+            None
+        );
+        cursor.filter(&cx, 1, None, &query).unwrap();
+        assert!(cursor.column(&mut value, -1).is_err());
+        let supplied = table
+            .search_rows_for_queries_with_weights(&["quick"], &[10.0])
+            .unwrap();
+        let expected = stock
+            .query_row(
+                "SELECT rank FROM ft WHERE ft MATCH 'quick' AND rank MATCH 'bm25(10)'",
+                [],
+                |row| row.get::<_, f64>(0),
+            )
+            .unwrap();
+        let supplied_score = supplied[0].1;
+        assert!((supplied_score - expected).abs() < 1e-12);
+        cursor.set_results(supplied);
+        cursor.column(&mut value, 1).unwrap();
+        assert_eq!(value.take_value(), Some(SqliteValue::Float(supplied_score)));
+        cursor.next(&cx).unwrap();
+        cursor.column(&mut value, 1).unwrap();
+        assert_eq!(value.take_value(), Some(SqliteValue::Null));
+        cursor
+            .filter(&cx, 1, None, &[SqliteValue::Text("absent".into())])
+            .unwrap();
+        assert!(cursor.eof());
+        cursor.column(&mut value, 1).unwrap();
+        assert_eq!(value.take_value(), Some(SqliteValue::Null));
+        cursor.filter(&cx, 1, None, &[]).unwrap();
+        assert!(cursor.eof());
+        cursor.column(&mut value, 1).unwrap();
+        assert_eq!(value.take_value(), Some(SqliteValue::Null));
+        cursor.filter(&cx, 1, None, &query).unwrap();
+        assert!(cursor.column(&mut value, 1).is_err());
+    }
+
+    #[test]
+    fn cursor_saved_rank_rejects_malformed_literals_when_read() {
+        let cx = Cx::new();
+        let stock = rusqlite::Connection::open_in_memory().unwrap();
+        stock
+            .execute_batch(
+                "CREATE VIRTUAL TABLE ft USING fts5(body); INSERT INTO ft VALUES ('quick')",
+            )
+            .unwrap();
+        let mut table = Fts5Table::with_columns(vec!["body".to_owned()]);
+        table.insert_document(1, &["quick".to_owned()]);
+        for spec in [
+            "bm25(1e1)",
+            "bm25(0x10)",
+            "bm25(+ 1)",
+            "bm25(1.)",
+            "bm25(DISTINCT 1)",
+            "bm25(/*comment*/1)",
+            "bm25(1,)",
+            "bm25(,1)",
+            "bm25(x'0')",
+            "bm25('unclosed)",
+        ] {
+            assert!(
+                stock
+                    .execute("INSERT INTO ft(ft, rank) VALUES ('rank', ?1)", [spec])
+                    .is_err(),
+                "stock accepts {spec}"
+            );
+            table
+                .apply_config_rows(
+                    &Fts5ConfigMetadata {
+                        rank: Some(spec.to_owned()),
+                        ..Fts5ConfigMetadata::default()
+                    }
+                    .encode_rows(),
+                )
+                .unwrap();
+            let mut cursor = table.open().unwrap();
+            cursor
+                .filter(&cx, 1, None, &[SqliteValue::Text("quick".into())])
+                .unwrap();
+            assert_eq!(cursor.rowid().unwrap(), 1);
+            assert!(
+                cursor.column(&mut ColumnContext::new(), 1).is_err(),
+                "accepted corrupt rank {spec}"
+            );
+        }
+        let spec = "highlight(0,'[',']')";
+        stock
+            .execute("INSERT INTO ft(ft, rank) VALUES ('rank', ?1)", [spec])
+            .unwrap();
+        table
+            .apply_config_rows(
+                &Fts5ConfigMetadata {
+                    rank: Some(spec.to_owned()),
+                    ..Fts5ConfigMetadata::default()
+                }
+                .encode_rows(),
+            )
+            .unwrap();
+        let mut cursor = table.open().unwrap();
+        cursor
+            .filter(&cx, 1, None, &[SqliteValue::Text("quick".into())])
+            .unwrap();
+        assert_eq!(cursor.rowid().unwrap(), 1);
+        let error = cursor.column(&mut ColumnContext::new(), 1).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported FTS5 rank function: highlight")
+        );
+        assert_eq!(table.config_metadata().rank.as_deref(), Some(spec));
     }
 
     /// The pre-cass#301 reference: one full posting rescan per document via
@@ -24364,16 +24800,9 @@ mod tests {
 
     #[test]
     fn test_fts5_cursor_set_results() {
-        let mut cursor = Fts5Cursor {
-            results: Vec::new(),
-            position: 0,
-            columns: vec!["content".to_owned()],
-            tokenizer_name: "unicode61".to_owned(),
-            detail: DetailMode::Full,
-            index: InvertedIndex::new(),
-            documents: HashMap::new(),
-            shadow_rows: None,
-        };
+        let mut cursor = Fts5Table::with_columns(vec!["content".to_owned()])
+            .open()
+            .unwrap();
 
         assert!(cursor.eof());
 
@@ -24397,16 +24826,9 @@ mod tests {
 
     #[test]
     fn test_fts5_cursor_column() {
-        let mut cursor = Fts5Cursor {
-            results: Vec::new(),
-            position: 0,
-            columns: vec!["content".to_owned()],
-            tokenizer_name: "unicode61".to_owned(),
-            detail: DetailMode::Full,
-            index: InvertedIndex::new(),
-            documents: HashMap::new(),
-            shadow_rows: None,
-        };
+        let mut cursor = Fts5Table::with_columns(vec!["content".to_owned()])
+            .open()
+            .unwrap();
 
         cursor.set_results(vec![(1, -1.0, vec!["hello world".to_owned()])]);
 
@@ -24425,16 +24847,9 @@ mod tests {
 
     #[test]
     fn test_fts5_cursor_column_past_end_returns_null() {
-        let mut cursor = Fts5Cursor {
-            results: Vec::new(),
-            position: 0,
-            columns: vec!["content".to_owned()],
-            tokenizer_name: "unicode61".to_owned(),
-            detail: DetailMode::Full,
-            index: InvertedIndex::new(),
-            documents: HashMap::new(),
-            shadow_rows: None,
-        };
+        let mut cursor = Fts5Table::with_columns(vec!["content".to_owned()])
+            .open()
+            .unwrap();
 
         cursor.set_results(vec![(1, -1.0, vec!["hello world".to_owned()])]);
 
@@ -24449,16 +24864,9 @@ mod tests {
 
     #[test]
     fn test_fts5_cursor_column_out_of_range_returns_null() {
-        let mut cursor = Fts5Cursor {
-            results: Vec::new(),
-            position: 0,
-            columns: vec!["content".to_owned()],
-            tokenizer_name: "unicode61".to_owned(),
-            detail: DetailMode::Full,
-            index: InvertedIndex::new(),
-            documents: HashMap::new(),
-            shadow_rows: None,
-        };
+        let mut cursor = Fts5Table::with_columns(vec!["content".to_owned()])
+            .open()
+            .unwrap();
 
         cursor.set_results(vec![(1, -1.0, vec!["hello world".to_owned()])]);
 
@@ -24469,16 +24877,9 @@ mod tests {
 
     #[test]
     fn test_fts5_cursor_column_negative_out_of_range_returns_null() {
-        let mut cursor = Fts5Cursor {
-            results: Vec::new(),
-            position: 0,
-            columns: vec!["content".to_owned()],
-            tokenizer_name: "unicode61".to_owned(),
-            detail: DetailMode::Full,
-            index: InvertedIndex::new(),
-            documents: HashMap::new(),
-            shadow_rows: None,
-        };
+        let mut cursor = Fts5Table::with_columns(vec!["content".to_owned()])
+            .open()
+            .unwrap();
 
         cursor.set_results(vec![(1, -1.0, vec!["hello world".to_owned()])]);
 
