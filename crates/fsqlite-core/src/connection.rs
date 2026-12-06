@@ -95461,9 +95461,11 @@ impl Connection {
                     .map(|c| c.expr.clone())
                     .collect();
                 // A generated NOT NULL column's existing rows are checked once
-                // it is added, as its CHECK constraints are (bd-b2dsq).
+                // it is added, as its CHECK constraints are (bd-b2dsq), and so
+                // is a generated column of a STRICT table, whose type the
+                // table's strictness decides after the lookup below (bd-922s5).
                 let generated_not_null = notnull && is_generated;
-                let validates_rows = generated_not_null || !added_check_exprs.is_empty();
+                let validates_rows = is_generated || !added_check_exprs.is_empty();
                 let op_cx = self.op_cx()?;
                 if validates_rows {
                     // Settle any pending active-transaction or pager refresh
@@ -95529,6 +95531,10 @@ impl Connection {
                 };
                 let default_for_existing_rows =
                     raw_default_for_existing_rows.apply_affinity(affinity_char_to_type(affinity));
+                // A STRICT table's quick_check computes a VIRTUAL column with
+                // OP_TypeCheck in every row; an ANY column admits every value.
+                let type_checks_rows = is_generated
+                    && strict_type.is_some_and(|strict| strict != StrictColumnType::Any);
                 // Stock's post-ALTER quick_check of a STRICT table finds every
                 // existing row holding the converted default, so a value the
                 // column's type does not admit fails the ALTER on a non-empty
@@ -95620,26 +95626,35 @@ impl Connection {
                     std::mem::replace(&mut self.schema.borrow_mut()[table_index], table.clone());
                 // bd-whs71: stock SQLite runs a nested quick_check after adding
                 // a column with a CHECK constraint or a generated NOT NULL
-                // column (`sqlite3AlterFinishAddColumn`) and aborts on the
-                // first existing row that violates one, leaving the schema
-                // unchanged; within a row, NOT NULL is checked before CHECK
-                // (bd-b2dsq). Under `PRAGMA ignore_check_constraints = ON`,
-                // that quick_check skips the CHECK constraints (bd-hja9y).
+                // column, or to a STRICT table (`sqlite3AlterFinishAddColumn`),
+                // and aborts on the first existing row that violates one,
+                // leaving the schema unchanged; within a row, NOT NULL is
+                // checked before CHECK (bd-b2dsq), and a STRICT generated
+                // column's type before both, as quick_check computes the
+                // column first (bd-922s5). Under `PRAGMA
+                // ignore_check_constraints = ON`, that quick_check skips the
+                // CHECK constraints (bd-hja9y) but not the type.
                 let check_exprs: &[String] = if self.pragma_state.borrow().ignore_check_constraints
                 {
                     &[]
                 } else {
                     &added_check_exprs
                 };
+                // Reading the new column type-checks it (OP_TypeCheck, the
+                // DatatypeViolation mapped below); this never-true term reads
+                // it first in each row.
+                let type_read = type_checks_rows
+                    .then(|| format!("typeof({}) IS NULL", quote_identifier(&col_def.name)));
                 let null_predicate = generated_not_null
                     .then(|| format!("{} IS NULL", quote_identifier(&col_def.name)));
-                if null_predicate.is_some() || !check_exprs.is_empty() {
+                if type_read.is_some() || null_predicate.is_some() || !check_exprs.is_empty() {
                     self.rebuild_schema_indices();
                     self.clear_compilation_reuse_caches();
                     self.table_execution_metadata_cache.borrow_mut().take();
                     let schema_prefix = if alters_temp_table { "temp" } else { "main" };
-                    let violation_predicates = null_predicate
+                    let violation_predicates = type_read
                         .iter()
+                        .chain(null_predicate.iter())
                         .cloned()
                         .chain(
                             check_exprs
@@ -95675,7 +95690,21 @@ impl Connection {
                         self.rebuild_schema_indices();
                         self.clear_compilation_reuse_caches();
                         self.table_execution_metadata_cache.borrow_mut().take();
-                        let null_row = validation?
+                        // Stock runs that check in the pragma_quick_check
+                        // vtab, which keeps an error's code but not its text:
+                        // a STRICT type error reads "constraint failed"
+                        // (bd-922s5).
+                        let rows = match validation {
+                            Ok(rows) => rows,
+                            Err(err) if err.error_code() == ErrorCode::Constraint => {
+                                tracing::debug!(error = %err, "ALTER ADD COLUMN row check raised");
+                                return Err(FrankenError::FunctionError(
+                                    "constraint failed".to_owned(),
+                                ));
+                            }
+                            Err(err) => return Err(err),
+                        };
+                        let null_row = rows
                             .first()
                             .and_then(|row| row.get(0))
                             .is_some_and(|value| matches!(value, SqliteValue::Integer(1)));

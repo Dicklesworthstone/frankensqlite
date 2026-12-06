@@ -116,7 +116,8 @@ fn add_not_null_without_default_empty_table() {
 /// default checks for a generated column, and after adding the column checks
 /// the existing rows when it has a CHECK, is a generated NOT NULL column, or
 /// the table is STRICT: the first offending row in table order decides
-/// between NOT NULL, a STRICT default its type does not admit, and CHECK.
+/// between NOT NULL, a STRICT default or generated value its type does not
+/// admit (bd-922s5), and CHECK.
 const BD_B2DSQ_STEPS: &[&str] = &[
     "PRAGMA foreign_keys = ON",
     "CREATE TABLE e (id INTEGER PRIMARY KEY)",
@@ -192,14 +193,52 @@ const BD_B2DSQ_STEPS: &[&str] = &[
     "SELECT 'h1', * FROM h",
     "SELECT 'h2', typeof(s2), typeof(s3), typeof(s4), typeof(s10), typeof(s12), \
      typeof(s14), typeof(s15), typeof(s17), typeof(g2) FROM h",
+    // bd-922s5: that quick_check computes a STRICT table's new VIRTUAL column
+    // in every row with OP_TypeCheck, so a value its type does not admit
+    // (after the column's affinity) fails the ALTER with the bare "constraint
+    // failed", ahead of the row's NOT NULL and CHECK tests; the first
+    // offending row in key order still decides, and ignore_check_constraints
+    // does not skip the type.
+    "CREATE TABLE sg (id INTEGER PRIMARY KEY, a INT) STRICT",
+    "INSERT INTO sg VALUES (1, 5), (2, 6)",
+    "ALTER TABLE sg ADD COLUMN g1 INT AS ('abc')",
+    "ALTER TABLE sg ADD COLUMN g3 INT AS (a || 'x')",
+    "ALTER TABLE sg ADD COLUMN g4 INT AS (CASE WHEN a = 5 THEN NULL ELSE 'abc' END) NOT NULL",
+    "ALTER TABLE sg ADD COLUMN g5 INT AS (CASE WHEN a = 6 THEN NULL ELSE 'abc' END) NOT NULL",
+    "ALTER TABLE sg ADD COLUMN g6 INT AS ('abc') CHECK (a > 100)",
+    "ALTER TABLE sg ADD COLUMN g7 INT AS (CASE WHEN a = 6 THEN 'abc' ELSE 1 END) CHECK (a > 5)",
+    "ALTER TABLE sg ADD COLUMN g8 INT AS (CASE WHEN a = 6 THEN 'abc' END)",
+    "ALTER TABLE sg ADD COLUMN g9 INT AS (1.5)",
+    "ALTER TABLE sg ADD COLUMN g10 BLOB AS (a)",
+    "ALTER TABLE sg ADD COLUMN g11 INTEGER AS ('abc') NOT NULL",
+    "PRAGMA ignore_check_constraints = ON",
+    "ALTER TABLE sg ADD COLUMN g12 INT AS ('abc') CHECK (a > 100)",
+    "PRAGMA ignore_check_constraints = OFF",
+    "ALTER TABLE sg ADD COLUMN t1 TEXT AS (a)",
+    "ALTER TABLE sg ADD COLUMN t2 INT AS ('7')",
+    "ALTER TABLE sg ADD COLUMN t3 INT AS (2.0)",
+    "ALTER TABLE sg ADD COLUMN t4 ANY AS ('abc')",
+    "ALTER TABLE sg ADD COLUMN t5 REAL AS (a)",
+    "SELECT 's1', group_concat(name, ',') FROM pragma_table_xinfo('sg')",
+    "SELECT 's2', id, a, t1, typeof(t1), t2, typeof(t2), t3, typeof(t3), t4, typeof(t4), \
+     t5, typeof(t5) FROM sg ORDER BY id",
+    "CREATE TABLE sgw (k TEXT PRIMARY KEY, a INT) STRICT, WITHOUT ROWID",
+    "INSERT INTO sgw VALUES ('b', 5), ('a', 6)",
+    "ALTER TABLE sgw ADD COLUMN g INT AS (CASE WHEN a = 5 THEN NULL ELSE 'abc' END) NOT NULL",
+    "ALTER TABLE sgw ADD COLUMN h INT AS (CASE WHEN a = 6 THEN NULL ELSE 'abc' END) NOT NULL",
     // Controls: a non-STRICT table never type-checks a default, and an empty
     // table accepts every default and generated NOT NULL column.
     "CREATE TABLE ns (a INT)",
     "INSERT INTO ns VALUES (1)",
     "ALTER TABLE ns ADD COLUMN b INT DEFAULT 'abc'",
     "SELECT 'n1', typeof(b), b FROM ns",
+    "ALTER TABLE ns ADD COLUMN g INT AS ('abc')",
     "CREATE TABLE se (id INTEGER PRIMARY KEY, a INT) STRICT",
     "ALTER TABLE se ADD COLUMN s1 INT DEFAULT 'abc'",
+    "CREATE TABLE sge (id INTEGER PRIMARY KEY, a INT) STRICT",
+    "ALTER TABLE sge ADD COLUMN g1 INT AS ('abc')",
+    "ALTER TABLE sge ADD COLUMN g3 INT AS (a || 'x')",
+    "SELECT 's3', group_concat(name, ',') FROM pragma_table_xinfo('sge')",
     "CREATE TABLE fe (id INTEGER PRIMARY KEY)",
     "ALTER TABLE fe ADD COLUMN g AS (NULL) NOT NULL",
     "ALTER TABLE fe ADD COLUMN r INT REFERENCES fe(id) DEFAULT 1",
@@ -239,6 +278,39 @@ const BD_B2DSQ_PINNED: &[(&str, &str)] = &[
     (
         "SELECT 'e2', group_concat(name, ',') FROM pragma_table_xinfo('fe')",
         "[[\"'e2'\", \"'id,g,r'\"]]",
+    ),
+    (
+        "ALTER TABLE sg ADD COLUMN g1 INT AS ('abc')",
+        "ERR constraint failed",
+    ),
+    (
+        "ALTER TABLE sg ADD COLUMN g4 INT AS (CASE WHEN a = 5 THEN NULL ELSE 'abc' END) NOT NULL",
+        "ERR NOT NULL constraint failed",
+    ),
+    (
+        "ALTER TABLE sg ADD COLUMN g6 INT AS ('abc') CHECK (a > 100)",
+        "ERR constraint failed",
+    ),
+    (
+        "ALTER TABLE sg ADD COLUMN g7 INT AS (CASE WHEN a = 6 THEN 'abc' ELSE 1 END) CHECK (a > 5)",
+        "ERR CHECK constraint failed",
+    ),
+    (
+        "ALTER TABLE sg ADD COLUMN g12 INT AS ('abc') CHECK (a > 100)",
+        "ERR constraint failed",
+    ),
+    (
+        "SELECT 's1', group_concat(name, ',') FROM pragma_table_xinfo('sg')",
+        "[[\"'s1'\", \"'id,a,t1,t2,t3,t4,t5'\"]]",
+    ),
+    (
+        "ALTER TABLE sgw ADD COLUMN g INT AS (CASE WHEN a = 5 THEN NULL ELSE 'abc' END) NOT NULL",
+        "ERR constraint failed",
+    ),
+    ("ALTER TABLE ns ADD COLUMN g INT AS ('abc')", "OK"),
+    (
+        "SELECT 's3', group_concat(name, ',') FROM pragma_table_xinfo('sge')",
+        "[[\"'s3'\", \"'id,a,g1,g3'\"]]",
     ),
 ];
 
@@ -332,8 +404,13 @@ fn add_column_row_gated_checks_like_stock_bd_b2dsq() {
             for sql in BD_B2DSQ_STEPS {
                 let expected = bd_b2dsq_stock_outcome(&stock, sql);
                 let actual = bd_b2dsq_frank_outcome(&frank, sql).await;
-                // An error matches when frank's message carries stock's.
+                // An error matches when frank's message carries stock's. The
+                // bare "constraint failed" (bd-922s5) ends the NOT NULL and
+                // CHECK messages too, so it must match exactly.
                 let agrees = match (expected.strip_prefix("ERR "), actual.strip_prefix("ERR ")) {
+                    (Some("constraint failed"), Some(frank_msg)) => {
+                        frank_msg == "constraint failed"
+                    }
                     (Some(stock_msg), Some(frank_msg)) => frank_msg.contains(stock_msg),
                     (None, None) => expected == actual,
                     _ => false,
