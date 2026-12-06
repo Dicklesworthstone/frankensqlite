@@ -9738,79 +9738,6 @@ struct TopCategoryCteJoinPlan {
     limit: usize,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct TopCategorySumAccumulator {
-    int_sum: i64,
-    float_sum: f64,
-    float_compensation: f64,
-    all_integer: bool,
-    has_values: bool,
-    int_overflowed: bool,
-}
-
-impl Default for TopCategorySumAccumulator {
-    fn default() -> Self {
-        Self {
-            int_sum: 0,
-            float_sum: 0.0,
-            float_compensation: 0.0,
-            all_integer: true,
-            has_values: false,
-            int_overflowed: false,
-        }
-    }
-}
-
-impl TopCategorySumAccumulator {
-    #[allow(clippy::cast_precision_loss)]
-    fn add(&mut self, value: &SqliteValue) {
-        let value = value.to_sum_numeric_value();
-        if value.is_null() {
-            return;
-        }
-        self.has_values = true;
-        match value {
-            SqliteValue::Integer(integer) => {
-                if self.all_integer && !self.int_overflowed {
-                    match self.int_sum.checked_add(integer) {
-                        Some(sum) => self.int_sum = sum,
-                        None => self.int_overflowed = true,
-                    }
-                }
-                self.add_float(integer as f64);
-            }
-            SqliteValue::Float(f) => {
-                self.all_integer = false;
-                self.add_float(f);
-            }
-            SqliteValue::Null | SqliteValue::Text(_) | SqliteValue::Blob(_) => {}
-        }
-    }
-
-    fn finish(self) -> Result<SqliteValue> {
-        if !self.has_values {
-            Ok(SqliteValue::Null)
-        } else if self.all_integer && self.int_overflowed {
-            Err(FrankenError::IntegerOverflow)
-        } else if self.all_integer {
-            Ok(SqliteValue::Integer(self.int_sum))
-        } else {
-            Ok(SqliteValue::Float(self.float_sum + self.float_compensation))
-        }
-    }
-
-    fn add_float(&mut self, value: f64) {
-        let sum = self.float_sum;
-        let next = sum + value;
-        if sum.abs() > value.abs() {
-            self.float_compensation += (sum - next) + value;
-        } else {
-            self.float_compensation += (value - next) + sum;
-        }
-        self.float_sum = next;
-    }
-}
-
 #[derive(Debug, Clone)]
 enum PreparedDirectSimpleInsertExpr {
     Literal(SqliteValue),
@@ -42793,12 +42720,7 @@ impl Connection {
         let mut cursor = Self::new_pager_btree_cursor(cx, txn, root, true).await?;
         let mut count = 0_i64;
         let mut sum_non_null_count = 0_i64;
-        let mut int_sum: i64 = 0;
-        let mut float_sum: f64 = 0.0;
-        let mut float_err = 0.0;
-        let mut all_int = true;
-        let mut int_overflowed = false;
-        let mut has_any_non_null = false;
+        let mut sum_state = SumState::new();
         let mut needs_fallback = false;
 
         if cursor.first(cx).await? {
@@ -42823,24 +42745,11 @@ impl Connection {
                     NumericColumnValue::Null => {}
                     NumericColumnValue::Integer(n) => {
                         sum_non_null_count += 1;
-                        has_any_non_null = true;
-                        if all_int && !int_overflowed {
-                            if let Some(sum) = int_sum.checked_add(n) {
-                                int_sum = sum;
-                            } else {
-                                int_overflowed = true;
-                            }
-                        }
-                        #[allow(clippy::cast_precision_loss)]
-                        {
-                            kbn_step(&mut float_sum, &mut float_err, n as f64);
-                        }
+                        sum_state.add_integer(n);
                     }
                     NumericColumnValue::Float(f) => {
                         sum_non_null_count += 1;
-                        has_any_non_null = true;
-                        all_int = false;
-                        kbn_step(&mut float_sum, &mut float_err, f);
+                        sum_state.add_float(f);
                     }
                     NumericColumnValue::NonNumeric => {
                         sum_non_null_count += 1;
@@ -42880,14 +42789,8 @@ impl Connection {
             }
             let sum_refs = sum_values.iter().collect::<Vec<_>>();
             self.compute_sum_aggregate_with_registry(&sum_refs)?
-        } else if !has_any_non_null {
-            SqliteValue::Null
-        } else if all_int && int_overflowed {
-            return Err(FrankenError::IntegerOverflow);
-        } else if all_int {
-            SqliteValue::Integer(int_sum)
         } else {
-            SqliteValue::Float(float_sum + float_err)
+            sum_state.sum_result()?
         };
 
         Ok((
@@ -43565,11 +43468,11 @@ impl Connection {
         if !self.memdb_storage_count_shortcuts_safe.get() {
             return Ok(None);
         }
-        // bd-wwqen.4: Inline NULL/Integer/Float SUM accumulation to avoid
-        // per-row dynamic dispatch through the aggregate function registry.
-        // Falls back to the registered sum aggregate for Text/Blob values so
-        // their numeric coercion remains centralized. SUM only reports integer
-        // overflow if the final aggregate stayed all-integer.
+        // bd-wwqen.4: accumulate SUM inline, without per-row dynamic dispatch
+        // through the aggregate function registry, in the built-in SUM state
+        // itself (bd-k303k: the same exact-integer prefix, large-integer split,
+        // infinite-sum handling and TEXT / BLOB coercion). A result that summed
+        // TEXT or BLOB is not cached.
         let (row, sum_non_null_count, cacheable) = {
             let db = self.db.borrow();
             let Some(table) = db.get_table(root_page) else {
@@ -43577,13 +43480,8 @@ impl Connection {
             };
             let mut count = 0_i64;
             let mut sum_non_null_count = 0_i64;
-            let mut int_sum: i64 = 0;
-            let mut float_sum: f64 = 0.0;
-            let mut float_err: f64 = 0.0;
-            let mut all_int = true;
-            let mut int_overflowed = false;
-            let mut has_any_non_null = false;
-            let mut needs_fallback = false;
+            let mut sum_state = SumState::new();
+            let mut summed_text_or_blob = false;
             for (rowid, row_values) in table.iter_rows() {
                 count = count.checked_add(1).ok_or_else(|| {
                     FrankenError::Internal(format!(
@@ -43600,72 +43498,29 @@ impl Connection {
                     SqliteValue::Null => {}
                     SqliteValue::Integer(n) => {
                         sum_non_null_count += 1;
-                        has_any_non_null = true;
-                        if all_int && !int_overflowed {
-                            match int_sum.checked_add(*n) {
-                                Some(s) => int_sum = s,
-                                None => int_overflowed = true,
-                            }
-                        }
-                        #[allow(clippy::cast_precision_loss)]
-                        {
-                            kbn_step(&mut float_sum, &mut float_err, *n as f64);
-                        }
+                        sum_state.add_integer(*n);
                     }
                     SqliteValue::Float(f) => {
                         sum_non_null_count += 1;
-                        has_any_non_null = true;
-                        all_int = false;
-                        kbn_step(&mut float_sum, &mut float_err, *f);
+                        sum_state.add_float(*f);
                     }
                     SqliteValue::Text(_) | SqliteValue::Blob(_) => {
-                        // Text/Blob: fall back to registered aggregate for
-                        // correct coercion semantics (text→numeric parsing).
-                        needs_fallback = true;
-                        break;
+                        // Keep scanning: every row still counts toward
+                        // count(*). This arm used to stop the scan and re-sum
+                        // through the registry, which left count(*) at the
+                        // rows up to the first TEXT / BLOB value.
+                        sum_non_null_count += 1;
+                        summed_text_or_blob = true;
+                        sum_state.add_value(&value);
                     }
                 }
             }
-            let (sum, cacheable) = if needs_fallback {
-                // Rare path: Text/Blob values present. Use registered aggregate.
-                drop(db);
-                let sum_func = {
-                    let registry = self.func_registry.borrow();
-                    registry.find_aggregate("sum", 1)
-                }
-                .ok_or_else(|| FrankenError::internal("missing built-in aggregate: sum/1"))?;
-                let mut sum_state = sum_func.initial_state();
-                let db = self.db.borrow();
-                let Some(table) = db.get_table(root_page) else {
-                    return Ok(None);
-                };
-                for (rowid, row_values) in table.iter_rows() {
-                    let value = memdb_row_value_with_rowid_alias(
-                        rowid,
-                        row_values,
-                        sum_column_index,
-                        rowid_alias_column_index,
-                    );
-                    if !value.is_null() {
-                        sum_func.step(&mut sum_state, std::slice::from_ref(&value))?;
-                    }
-                }
-                (sum_func.finalize(sum_state)?, false)
-            } else if !has_any_non_null {
-                (SqliteValue::Null, true)
-            } else if all_int && int_overflowed {
-                return Err(FrankenError::IntegerOverflow);
-            } else if all_int {
-                (SqliteValue::Integer(int_sum), true)
-            } else {
-                (SqliteValue::Float(float_sum + float_err), true)
-            };
             (
                 Row {
-                    values: vec![SqliteValue::Integer(count), sum],
+                    values: vec![SqliteValue::Integer(count), sum_state.sum_result()?],
                 },
                 sum_non_null_count,
-                cacheable,
+                !summed_text_or_blob,
             )
         };
         if cacheable && self.pager.is_memory() {
@@ -43980,7 +43835,7 @@ impl Connection {
         struct PreparedJoinGroupState {
             group_key: SqliteValue,
             count: i64,
-            sum: TopCategorySumAccumulator,
+            sum: SumState,
         }
 
         let Some(rows) = self.with_prepared_indexed_equality_cache(
@@ -44018,7 +43873,7 @@ impl Connection {
                             groups.push(PreparedJoinGroupState {
                                 group_key,
                                 count: 0,
-                                sum: TopCategorySumAccumulator::default(),
+                                sum: SumState::new(),
                             });
                             group_key_to_index.insert(group_hash, next);
                             next
@@ -44063,7 +43918,7 @@ impl Connection {
                                     sum_source,
                                     right_sum_rowid_alias_column_index,
                                 );
-                                group.sum.add(&value);
+                                group.sum.add_value(&value);
                             }
                         }
                     }
@@ -44080,7 +43935,7 @@ impl Connection {
                     }
                     let mut values = vec![group.group_key, SqliteValue::Integer(group.count)];
                     if sum_source.is_some() {
-                        values.push(group.sum.finish()?);
+                        values.push(group.sum.sum_result()?);
                     }
                     rows.push(Row { values });
                 }
@@ -44146,7 +44001,7 @@ impl Connection {
         struct PreparedJoinGroupState {
             group_key: SqliteValue,
             count: i64,
-            sum: TopCategorySumAccumulator,
+            sum: SumState,
         }
 
         let groups = {
@@ -44177,7 +44032,7 @@ impl Connection {
                     groups.push(PreparedJoinGroupState {
                         group_key,
                         count: 0,
-                        sum: TopCategorySumAccumulator::default(),
+                        sum: SumState::new(),
                     });
                     group_key_to_index.insert(group_hash, next);
                     next
@@ -44228,7 +44083,7 @@ impl Connection {
                         )
                     })?;
                     if let Some(value) = sum_value.as_ref() {
-                        group.sum.add(value);
+                        group.sum.add_value(value);
                     }
                 }
             }
@@ -44244,7 +44099,7 @@ impl Connection {
             }
             let mut values = vec![group.group_key, SqliteValue::Integer(group.count)];
             if sum_source.is_some() {
-                values.push(group.sum.finish()?);
+                values.push(group.sum.sum_result()?);
             }
             rows.push(Row { values });
         }
@@ -128509,7 +128364,7 @@ impl Connection {
         }
         #[derive(Default)]
         struct TopCategoryRows {
-            total: TopCategorySumAccumulator,
+            total: SumState,
             rowids: Vec<i64>,
         }
 
@@ -128532,7 +128387,7 @@ impl Connection {
             };
 
             let dense_category_slot_limit = table.row_count().saturating_mul(2).max(plan.limit);
-            let mut dense_category_totals: Vec<Option<TopCategorySumAccumulator>> = Vec::new();
+            let mut dense_category_totals: Vec<Option<SumState>> = Vec::new();
             let mut dense_categories_possible = true;
             for (_, values) in table.iter_rows() {
                 let Some(SqliteValue::Integer(category)) = values.get(plan.category_column_index)
@@ -128557,7 +128412,7 @@ impl Connection {
                 let total =
                     dense_category_totals[category_index].get_or_insert_with(Default::default);
                 if let Some(price) = values.get(plan.price_column_index) {
-                    total.add(price);
+                    total.add_value(price);
                 }
             }
 
@@ -128575,7 +128430,7 @@ impl Connection {
                                 "dense CTE category index exceeds SQLite integer range",
                             )
                         })?;
-                        top_categories.push((category, total.finish()?));
+                        top_categories.push((category, total.sum_result()?));
                     }
                 }
                 top_categories.sort_by(|(left_key, left_total), (right_key, right_total)| {
@@ -128634,7 +128489,7 @@ impl Connection {
                     let Some(price) = values.get(plan.price_column_index) else {
                         continue;
                     };
-                    category_rows.total.add(price);
+                    category_rows.total.add_value(price);
                 }
 
                 let category_count = categories.len();
@@ -128643,7 +128498,7 @@ impl Connection {
                     .map(|(category, category_rows)| {
                         category_rows
                             .total
-                            .finish()
+                            .sum_result()
                             .map(|value| (category, value, category_rows.rowids))
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -171373,69 +171228,6 @@ struct RowidBucketSumGroupByMemScanPlan {
     sum_col_idx: usize,
 }
 
-#[derive(Debug, Clone)]
-struct RowidBucketSumAccumulator {
-    sum: f64,
-    err: f64,
-    int_sum: i64,
-    has_int: bool,
-    all_int: bool,
-    int_overflowed: bool,
-    saw_value: bool,
-}
-
-impl Default for RowidBucketSumAccumulator {
-    fn default() -> Self {
-        Self {
-            sum: 0.0,
-            err: 0.0,
-            int_sum: 0,
-            has_int: false,
-            all_int: true,
-            int_overflowed: false,
-            saw_value: false,
-        }
-    }
-}
-
-impl RowidBucketSumAccumulator {
-    fn add(&mut self, value: &SqliteValue) {
-        if matches!(value, SqliteValue::Null) {
-            return;
-        }
-        self.saw_value = true;
-        match value.to_sum_numeric_value() {
-            SqliteValue::Integer(n) => {
-                self.has_int = true;
-                if self.all_int && !self.int_overflowed {
-                    match self.int_sum.checked_add(n) {
-                        Some(next) => self.int_sum = next,
-                        None => self.int_overflowed = true,
-                    }
-                }
-                kbn_step(&mut self.sum, &mut self.err, n as f64);
-            }
-            SqliteValue::Float(f) => {
-                self.all_int = false;
-                kbn_step(&mut self.sum, &mut self.err, f);
-            }
-            SqliteValue::Null | SqliteValue::Text(_) | SqliteValue::Blob(_) => {}
-        }
-    }
-
-    fn finish(&self) -> Result<SqliteValue> {
-        if !self.saw_value {
-            Ok(SqliteValue::Null)
-        } else if self.all_int && self.int_overflowed {
-            Err(FrankenError::IntegerOverflow)
-        } else if self.has_int && self.all_int {
-            Ok(SqliteValue::Integer(self.int_sum))
-        } else {
-            Ok(SqliteValue::Float(self.sum + self.err))
-        }
-    }
-}
-
 fn rowid_bucket_sum_group_by_mem_scan_plan(
     table: &TableSchema,
     table_label: &str,
@@ -171532,7 +171324,7 @@ fn execute_rowid_bucket_sum_group_by_mem_rows<'a>(
 ) -> Result<Vec<Row>> {
     let mut result = Vec::new();
     let mut current_group = None;
-    let mut accumulator = RowidBucketSumAccumulator::default();
+    let mut accumulator = SumState::new();
 
     for (rowid, values) in rows {
         let group = rowid / group_divisor;
@@ -171546,13 +171338,13 @@ fn execute_rowid_bucket_sum_group_by_mem_rows<'a>(
                 group_out_idx,
                 sum_out_idx,
             )?;
-            accumulator = RowidBucketSumAccumulator::default();
+            accumulator = SumState::new();
         }
         current_group = Some(group);
         if Some(sum_col_idx) == rowid_alias_col_idx {
-            accumulator.add(&SqliteValue::Integer(rowid));
+            accumulator.add_integer(rowid);
         } else if let Some(value) = values.get(sum_col_idx) {
-            accumulator.add(value);
+            accumulator.add_value(value);
         }
     }
 
@@ -171571,13 +171363,13 @@ fn execute_rowid_bucket_sum_group_by_mem_rows<'a>(
 fn push_rowid_bucket_sum_group_by_row(
     rows: &mut Vec<Row>,
     group: i64,
-    accumulator: &RowidBucketSumAccumulator,
+    accumulator: &SumState,
     group_out_idx: usize,
     sum_out_idx: usize,
 ) -> Result<()> {
     let mut values = vec![SqliteValue::Null; 2];
     values[group_out_idx] = SqliteValue::Integer(group);
-    values[sum_out_idx] = accumulator.finish()?;
+    values[sum_out_idx] = accumulator.sum_result()?;
     rows.push(Row { values });
     Ok(())
 }
@@ -171859,7 +171651,7 @@ fn finalize_simple_streaming_group_by_row(
             (
                 SimpleStreamingGroupByOutput::SumValue { .. },
                 SimpleStreamingGroupByAccumulator::Sum(sum),
-            ) => SumFunc.finalize(sum.clone()),
+            ) => SumFunc.finalize(*sum),
             (
                 SimpleStreamingGroupByOutput::AvgValue { .. },
                 SimpleStreamingGroupByAccumulator::Avg(avg),
@@ -171888,7 +171680,7 @@ fn finalize_simple_streaming_group_by_aggregates(
             SimpleStreamingGroupByAccumulator::Sum(sum),
         ) = (output, accumulator)
         {
-            SumFunc.finalize(sum.clone())?;
+            SumFunc.finalize(*sum)?;
         }
     }
     Ok(())
@@ -183120,18 +182912,19 @@ fn empty_aggregate_default(name: &str) -> SqliteValue {
     }
 }
 
-/// Kahan-Babuska-Neumaier compensated summation step matching upstream
-/// aggregate precision behavior.
-#[inline]
-fn kbn_step(sum: &mut f64, err: &mut f64, value: f64) {
-    let s = *sum;
-    let t = s + value;
-    if s.abs() > value.abs() {
-        *err += (s - t) + value;
-    } else {
-        *err += (value - t) + s;
+/// Accumulate `values` with the built-in SUM / TOTAL / AVG state, returning it
+/// with the number of inputs it accepted (AVG's divisor). The shared state
+/// keeps stock's exact-integer prefix, its split of large integers and its
+/// infinite-sum handling (bd-k303k).
+fn sum_state_of(values: &[&SqliteValue]) -> (SumState, i64) {
+    let mut sum = SumState::new();
+    let mut count = 0_i64;
+    for value in values {
+        if sum.add_value(value) {
+            count += 1;
+        }
     }
-    *sum = t;
+    (sum, count)
 }
 
 /// Compute the aggregate value for a group of values.
@@ -183139,81 +182932,11 @@ fn kbn_step(sum: &mut f64, err: &mut f64, value: f64) {
 fn compute_aggregate(name: &str, values: &[&SqliteValue]) -> Result<SqliteValue> {
     match name {
         "count" => Ok(SqliteValue::Integer(values.len() as i64)),
-        "sum" | "total" => {
-            // SQLite: total() always returns 0.0 for empty input;
-            // sum() returns NULL when all values are NULL (empty after pre-filter).
-            if values.is_empty() {
-                return Ok(if name == "total" {
-                    SqliteValue::Float(0.0)
-                } else {
-                    SqliteValue::Null
-                });
-            }
-            let mut sum = 0.0_f64;
-            let mut err = 0.0_f64;
-            let mut has_int = false;
-            let mut all_int = true;
-            let mut int_sum = 0_i64;
-            let mut int_overflowed = false;
-            for v in values {
-                match v.to_sum_numeric_value() {
-                    SqliteValue::Integer(n) => {
-                        has_int = true;
-                        if all_int && !int_overflowed {
-                            match int_sum.checked_add(n) {
-                                Some(s) => int_sum = s,
-                                None => int_overflowed = true,
-                            }
-                        }
-                        kbn_step(&mut sum, &mut err, n as f64);
-                    }
-                    SqliteValue::Float(f) => {
-                        all_int = false;
-                        kbn_step(&mut sum, &mut err, f);
-                    }
-                    SqliteValue::Null | SqliteValue::Text(_) | SqliteValue::Blob(_) => {}
-                }
-            }
-            if name == "total" {
-                Ok(SqliteValue::Float(sum + err))
-            } else if all_int && int_overflowed {
-                Err(FrankenError::IntegerOverflow)
-            } else if has_int && all_int {
-                Ok(SqliteValue::Integer(int_sum))
-            } else {
-                Ok(SqliteValue::Float(sum + err))
-            }
-        }
+        "sum" => sum_state_of(values).0.sum_result(),
+        "total" => Ok(sum_state_of(values).0.total_result()),
         "avg" => {
-            if values.is_empty() {
-                return Ok(SqliteValue::Null);
-            }
-            let mut sum = 0.0_f64;
-            let mut err = 0.0_f64;
-            let mut count = 0_u64;
-            for v in values {
-                match v {
-                    SqliteValue::Null => {}
-                    SqliteValue::Integer(n) => {
-                        kbn_step(&mut sum, &mut err, *n as f64);
-                        count += 1;
-                    }
-                    SqliteValue::Float(f) => {
-                        kbn_step(&mut sum, &mut err, *f);
-                        count += 1;
-                    }
-                    other => {
-                        // Text/Blob: coerce to float (C SQLite's sqlite3_value_double).
-                        kbn_step(&mut sum, &mut err, other.to_float());
-                        count += 1;
-                    }
-                }
-            }
-            if count == 0 {
-                Ok(SqliteValue::Null)
-            } else {
-                Ok(SqliteValue::Float((sum + err) / count as f64))
-            }
+            let (sum, count) = sum_state_of(values);
+            Ok(sum.avg_result(count))
         }
         // Stock's minmaxStep keeps the first of equal extrema (8 before 8.0)
         // and replaces only on a strictly smaller / greater value.

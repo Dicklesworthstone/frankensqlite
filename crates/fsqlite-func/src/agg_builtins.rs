@@ -157,11 +157,7 @@ impl AggregateFunction for AvgFunc {
     }
 
     fn finalize(&self, state: Self::State) -> Result<SqliteValue> {
-        if state.count == 0 {
-            Ok(SqliteValue::Null)
-        } else {
-            Ok(aggregate_float(state.sum.real_total() / state.count as f64))
-        }
+        Ok(state.sum.avg_result(state.count))
     }
 
     fn num_args(&self) -> i32 {
@@ -433,7 +429,12 @@ impl AggregateFunction for AggMinFunc {
 /// State for `sum()`: tracks whether all values are integers, the running
 /// integer sum, and the float sum as fallback.  Uses Kahan compensated
 /// summation for the float path to match C SQLite's precision.
-#[derive(Debug, Clone)]
+///
+/// This is the one SUM / TOTAL / AVG accumulator: an evaluator outside the
+/// aggregate registry (a specialized plan, a fallback evaluator) sums through
+/// it too, so every path keeps stock's exact-integer prefix, its split of
+/// large integers and its handling of an infinite running sum (bd-k303k).
+#[derive(Debug, Clone, Copy)]
 pub struct SumState {
     int_sum: i64,
     float_sum: f64,
@@ -443,7 +444,26 @@ pub struct SumState {
     overflowed: bool,
 }
 
+impl Default for SumState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SumState {
+    /// An empty sum: SUM gives NULL, TOTAL 0.0, AVG NULL.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            int_sum: 0,
+            float_sum: 0.0,
+            float_compensation: 0.0,
+            all_integer: true,
+            has_values: false,
+            overflowed: false,
+        }
+    }
+
     /// Return whether a non-NULL input was accumulated. SUM, TOTAL and AVG
     /// share both numeric coercion and the exact-integer prefix; AVG alone
     /// counts inputs, and SUM alone reports an all-integer overflow.
@@ -452,7 +472,7 @@ impl SumState {
     /// them unchanged); only TEXT and BLOB go through that coercion, which
     /// builds an owned value.
     #[inline]
-    pub(crate) fn add_value(&mut self, value: &SqliteValue) -> bool {
+    pub fn add_value(&mut self, value: &SqliteValue) -> bool {
         match *value {
             SqliteValue::Integer(value) => self.add_integer(value),
             SqliteValue::Float(value) => self.add_float(value),
@@ -466,8 +486,9 @@ impl SumState {
         }
     }
 
+    /// Add an INTEGER input (always accumulated; returns `true`).
     #[inline]
-    fn add_integer(&mut self, value: i64) -> bool {
+    pub fn add_integer(&mut self, value: i64) -> bool {
         self.has_values = true;
         if self.all_integer && !self.overflowed {
             if let Some(total) = self.int_sum.checked_add(value) {
@@ -481,8 +502,9 @@ impl SumState {
         true
     }
 
+    /// Add a REAL input; a NaN (which no SQL value holds) is not accumulated.
     #[inline]
-    fn add_float(&mut self, value: f64) -> bool {
+    pub fn add_float(&mut self, value: f64) -> bool {
         if value.is_nan() {
             return false;
         }
@@ -523,7 +545,14 @@ impl SumState {
         }
     }
 
-    pub(crate) fn sum_result(&self) -> Result<SqliteValue> {
+    /// SUM's answer: NULL for no input, the INTEGER while every input was an
+    /// integer (an error if that overflowed), else the REAL, NULL for NaN.
+    ///
+    /// # Errors
+    ///
+    /// `FrankenError::IntegerOverflow` when only integers were added and
+    /// their sum left the i64 range.
+    pub fn sum_result(&self) -> Result<SqliteValue> {
         if !self.has_values {
             return Ok(SqliteValue::Null);
         }
@@ -534,6 +563,23 @@ impl SumState {
             Ok(SqliteValue::Integer(self.int_sum))
         } else {
             Ok(aggregate_float(self.real_total()))
+        }
+    }
+
+    /// TOTAL's answer: the REAL sum (0.0 for no input), NULL for NaN.
+    #[must_use]
+    pub fn total_result(&self) -> SqliteValue {
+        aggregate_float(self.real_total())
+    }
+
+    /// AVG's answer over the `count` inputs `add_value` accepted: NULL for
+    /// none, else the REAL mean, NULL for NaN.
+    #[must_use]
+    pub fn avg_result(&self, count: i64) -> SqliteValue {
+        if count == 0 {
+            SqliteValue::Null
+        } else {
+            aggregate_float(self.real_total() / count as f64)
         }
     }
 
@@ -552,14 +598,7 @@ impl AggregateFunction for SumFunc {
     type State = SumState;
 
     fn initial_state(&self) -> Self::State {
-        SumState {
-            int_sum: 0,
-            float_sum: 0.0,
-            float_compensation: 0.0,
-            all_integer: true,
-            has_values: false,
-            overflowed: false,
-        }
+        SumState::new()
     }
 
     fn step(&self, state: &mut Self::State, args: &[SqliteValue]) -> Result<()> {
@@ -621,7 +660,7 @@ impl AggregateFunction for TotalFunc {
     }
 
     fn finalize(&self, state: Self::State) -> Result<SqliteValue> {
-        Ok(aggregate_float(state.sum.real_total()))
+        Ok(state.sum.total_result())
     }
 
     fn num_args(&self) -> i32 {
