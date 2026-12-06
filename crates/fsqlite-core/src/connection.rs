@@ -87029,6 +87029,26 @@ impl Connection {
                         }
                     )
                 });
+                // Stock's default checks apply only to a column that is not
+                // generated: a generated NOT NULL column has no default to be
+                // NULL, and its rows are checked once it is added (bd-b2dsq).
+                let is_generated = col_def
+                    .constraints
+                    .iter()
+                    .any(|c| matches!(c.kind, ColumnConstraintKind::Generated { .. }));
+                let null_backfill_not_null =
+                    notnull && !is_generated && (default_dv.is_none() || default_is_null_literal);
+                // With foreign keys enabled, a REFERENCES column may back-fill
+                // existing rows only with NULL: on a non-empty table stock
+                // refuses any default but the bare NULL literal (bd-b2dsq).
+                let references_non_null_default = !is_generated
+                    && !default_is_null_literal
+                    && default_dv.is_some()
+                    && self.pragma_state.borrow().foreign_keys
+                    && col_def
+                        .constraints
+                        .iter()
+                        .any(|c| matches!(c.kind, ColumnConstraintKind::ForeignKey(_)));
                 let add_column_table_has_rows = if default_dv.is_some_and(|dv| !add_column_default_is_literal_constant(dv))
                         // A NOT NULL column that back-fills existing rows with NULL
                         // — no default, or a default that is the bare NULL literal —
@@ -87036,7 +87056,8 @@ impl Connection {
                         // NOT NULL column with default value NULL"). Without this
                         // clause the row-presence gate below is dead: it needs the
                         // count even when there is no usable (non-NULL) default.
-                        || (notnull && (default_dv.is_none() || default_is_null_literal))
+                        || null_backfill_not_null
+                        || references_non_null_default
                         || has_stored_generated
                 {
                     self.alter_add_column_table_has_rows(table_name).await?
@@ -87046,6 +87067,15 @@ impl Connection {
                 let default_value = default_dv
                     .map(|dv| -> Result<String> {
                         self.validate_default_value_is_constant(&col_def.name, dv)?;
+                        // Stock checks a REFERENCES default before the
+                        // non-constant one: DEFAULT CURRENT_TIME REFERENCES
+                        // fails with this message (bd-b2dsq).
+                        if references_non_null_default && add_column_table_has_rows {
+                            return Err(FrankenError::FunctionError(
+                                "Cannot add a REFERENCES column with non-NULL default value"
+                                    .to_owned(),
+                            ));
+                        }
                         // On a non-empty table the back-filled default must be a
                         // literal constant, not an expression/function/CURRENT_*
                         // (bd-gh-alter-add-column-defaults).
@@ -87107,10 +87137,7 @@ impl Connection {
                 // SQLite only forbids adding a NOT NULL column without a default
                 // when there are existing rows to back-fill with NULL; on an
                 // empty table the column may be added (bd-nmt6h).
-                if notnull
-                    && (default_value.is_none() || default_is_null_literal)
-                    && add_column_table_has_rows
-                {
+                if null_backfill_not_null && add_column_table_has_rows {
                     // FunctionError renders the message verbatim (ErrorCode::Error,
                     // i.e. SQLITE_ERROR) rather than Internal's "internal error:"
                     // prefix / SQLITE_INTERNAL code. An explicit `DEFAULT NULL`
@@ -87135,8 +87162,12 @@ impl Connection {
                     .iter()
                     .map(|c| c.expr.clone())
                     .collect();
+                // A generated NOT NULL column's existing rows are checked once
+                // it is added, as its CHECK constraints are (bd-b2dsq).
+                let generated_not_null = notnull && is_generated;
+                let validates_rows = generated_not_null || !added_check_exprs.is_empty();
                 let op_cx = self.op_cx()?;
-                if !added_check_exprs.is_empty() {
+                if validates_rows {
                     // Settle any pending active-transaction or pager refresh
                     // BEFORE mutating `self.schema` so the nested validation
                     // query below does not reload the pre-ALTER `sqlite_master`
@@ -87191,6 +87222,19 @@ impl Connection {
                 };
                 let default_for_existing_rows =
                     raw_default_for_existing_rows.apply_affinity(affinity_char_to_type(affinity));
+                // Stock's post-ALTER quick_check of a STRICT table finds every
+                // existing row holding the converted default, so a value the
+                // column's type does not admit fails the ALTER on a non-empty
+                // table, ahead of any CHECK (bd-b2dsq).
+                if strict_type.is_some_and(|strict| {
+                    !strict_quick_check_admits(strict, &default_for_existing_rows)
+                }) && (add_column_table_has_rows
+                    || self.alter_add_column_table_has_rows(table_name).await?)
+                {
+                    return Err(FrankenError::FunctionError(
+                        "type mismatch on DEFAULT".to_owned(),
+                    ));
+                }
                 let new_column_index = table.columns.len();
                 // ALTER ADD COLUMN cannot add an IPK/UNIQUE; only a column-level
                 // NOT NULL ON CONFLICT clause is meaningful here.
@@ -87257,7 +87301,7 @@ impl Connection {
                             table.columns.len(),
                             &default_for_existing_rows,
                         )?;
-                        let previous = (!added_check_exprs.is_empty()).then(|| current.clone());
+                        let previous = validates_rows.then(|| current.clone());
                         let replaced = db.replace_table(root_page, updated);
                         debug_assert!(replaced);
                         previous
@@ -87267,26 +87311,41 @@ impl Connection {
                 };
                 let previous_table_schema =
                     std::mem::replace(&mut self.schema.borrow_mut()[table_index], table.clone());
-                // bd-whs71: stock SQLite runs a nested check after adding a
-                // column with a CHECK constraint (`sqlite3AlterFinishAddColumn`)
-                // and aborts with "CHECK constraint failed" if any existing row
-                // violates the new constraint, leaving the schema unchanged.
-                // Under `PRAGMA ignore_check_constraints = ON`, stock's nested
-                // `pragma_quick_check` skips CHECK constraints (bd-hja9y).
-                if !added_check_exprs.is_empty()
-                    && !self.pragma_state.borrow().ignore_check_constraints
+                // bd-whs71: stock SQLite runs a nested quick_check after adding
+                // a column with a CHECK constraint or a generated NOT NULL
+                // column (`sqlite3AlterFinishAddColumn`) and aborts on the
+                // first existing row that violates one, leaving the schema
+                // unchanged; within a row, NOT NULL is checked before CHECK
+                // (bd-b2dsq). Under `PRAGMA ignore_check_constraints = ON`,
+                // that quick_check skips the CHECK constraints (bd-hja9y).
+                let check_exprs: &[String] = if self.pragma_state.borrow().ignore_check_constraints
                 {
+                    &[]
+                } else {
+                    &added_check_exprs
+                };
+                let null_predicate = generated_not_null
+                    .then(|| format!("{} IS NULL", quote_identifier(&col_def.name)));
+                if null_predicate.is_some() || !check_exprs.is_empty() {
                     self.rebuild_schema_indices();
                     self.clear_compilation_reuse_caches();
                     self.table_execution_metadata_cache.borrow_mut().take();
                     let schema_prefix = if alters_temp_table { "temp" } else { "main" };
-                    let violation_predicates = added_check_exprs
+                    let violation_predicates = null_predicate
                         .iter()
-                        .map(|expr_sql| format!("NOT ({expr_sql})"))
+                        .cloned()
+                        .chain(
+                            check_exprs
+                                .iter()
+                                .map(|expr_sql| format!("NOT ({expr_sql})")),
+                        )
                         .collect::<Vec<_>>()
                         .join(" OR ");
+                    // NOT INDEXED walks the table in key order, as quick_check
+                    // does, so the first offending row is stock's.
                     let check_sql = format!(
-                        "SELECT 1 FROM {}.{} WHERE {} LIMIT 1",
+                        "SELECT {} FROM {}.{} NOT INDEXED WHERE {} LIMIT 1",
+                        null_predicate.as_deref().unwrap_or("0"),
                         schema_prefix,
                         quote_identifier(&table.name),
                         violation_predicates
@@ -87309,9 +87368,17 @@ impl Connection {
                         self.rebuild_schema_indices();
                         self.clear_compilation_reuse_caches();
                         self.table_execution_metadata_cache.borrow_mut().take();
-                        validation?;
+                        let null_row = validation?
+                            .first()
+                            .and_then(|row| row.get(0))
+                            .is_some_and(|value| matches!(value, SqliteValue::Integer(1)));
                         return Err(FrankenError::FunctionError(
-                            "CHECK constraint failed".to_owned(),
+                            if null_row {
+                                "NOT NULL constraint failed"
+                            } else {
+                                "CHECK constraint failed"
+                            }
+                            .to_owned(),
                         ));
                     }
                 }
@@ -178930,6 +178997,25 @@ fn add_column_default_is_null_literal(dv: &DefaultValue) -> bool {
         DefaultValue::Expr(expr) | DefaultValue::ParenExpr(expr) => expr,
     };
     matches!(expr, Expr::Literal(Literal::Null, _))
+}
+
+/// Whether stock's quick_check admits `value` in a STRICT column of type
+/// `strict` (its aStdTypeMask: every type admits NULL, and REAL also admits an
+/// integer), as ALTER TABLE ADD COLUMN applies it to a back-filled default
+/// (bd-b2dsq).
+fn strict_quick_check_admits(strict: StrictColumnType, value: &SqliteValue) -> bool {
+    matches!(
+        (strict, value),
+        (_, SqliteValue::Null)
+            | (StrictColumnType::Any, _)
+            | (StrictColumnType::Integer, SqliteValue::Integer(_))
+            | (
+                StrictColumnType::Real,
+                SqliteValue::Integer(_) | SqliteValue::Float(_)
+            )
+            | (StrictColumnType::Text, SqliteValue::Text(_))
+            | (StrictColumnType::Blob, SqliteValue::Blob(_))
+    )
 }
 
 fn default_expr_is_self_contained(expr: &Expr) -> bool {
