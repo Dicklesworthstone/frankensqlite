@@ -138,35 +138,19 @@ fn strict_refusal_reason(error: &str) -> Option<&str> {
 /// bd-2p6wk: every shape of `inner_where_keeps_its_result_alias_scope` that
 /// `PRAGMA fsqlite.parity_cert_strict = ON` refuses today, as (file-backed,
 /// decision reason, statement) in the order the test runs them, taken from
-/// one collect-all run of every strict-mode shape. Strict mode runs a CTE
-/// through the in-memory materialization fallback and, in memory, a derived
-/// table with an ORDER BY through the join/subquery fallback, and refuses
-/// both; that gap is bd-3kwf5. Every other shape answers stock's rows (or
-/// stock's error) under strict mode too. Pinned exactly: a shape bd-3kwf5
-/// compiles leaves this set and a new refusal joins it, and either one fails
-/// the test until the set is updated.
-const STRICT_REFUSED: &[(bool, &str, &str)] = &[
-    (
-        false,
-        "with_clause_materialization",
-        "WITH w AS (SELECT p AS x, q AS y FROM s WHERE x > 5) SELECT y FROM w LIMIT 1",
-    ),
-    (
-        false,
-        "join_or_subquery_fallback",
-        "SELECT y FROM (SELECT p AS x, q AS y FROM s WHERE x > 5 ORDER BY y)",
-    ),
-    (
-        false,
-        "join_or_subquery_fallback",
-        "SELECT q FROM (SELECT *, p AS q FROM s) ORDER BY q",
-    ),
-    (
-        true,
-        "with_clause_materialization",
-        "WITH w AS (SELECT p AS x, q AS y FROM s WHERE x > 5) SELECT y FROM w LIMIT 1",
-    ),
-];
+/// one collect-all run of every strict-mode shape. Since bd-3kwf5's
+/// a7c27dac5 a single-use CTE and a derived table's ORDER BY flatten, so
+/// strict mode compiles them; in memory it still refuses a derived table
+/// that mixes `*` with an alias under an outer ORDER BY (the flattener's
+/// projection map does not expand `*`). Every other shape answers stock's
+/// rows (or stock's error) under strict mode too. Pinned exactly: a shape
+/// strict mode learns to compile leaves this set and a new refusal joins it,
+/// and either one fails the test until the set is updated.
+const STRICT_REFUSED: &[(bool, &str, &str)] = &[(
+    false,
+    "join_or_subquery_fallback",
+    "SELECT q FROM (SELECT *, p AS q FROM s) ORDER BY q",
+)];
 
 #[test]
 fn inner_where_keeps_its_result_alias_scope() {
