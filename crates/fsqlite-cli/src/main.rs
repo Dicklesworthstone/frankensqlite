@@ -425,6 +425,11 @@ fn quote_shell_identifier(name: &[u8]) -> Vec<u8> {
     quoted
 }
 
+fn quote_shell_identifier_str(name: &str) -> String {
+    String::from_utf8(quote_shell_identifier(name.as_bytes()))
+        .expect("quoting a valid UTF-8 identifier produces valid UTF-8")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShellFlow {
     Continue,
@@ -3412,6 +3417,151 @@ where
     Ok(())
 }
 
+/// Mirror SQLite 3.46.1 `shell.c`'s rule that rewrites `CREATE TABLE "` into
+/// `CREATE TABLE IF NOT EXISTS "` in both `.dump` and `.schema` output.
+fn format_shell_create_table_ddl(sql: &str) -> Cow<'_, str> {
+    let bytes = sql.as_bytes();
+    if bytes.len() > 13 && bytes[..13].eq_ignore_ascii_case(b"CREATE TABLE ") && bytes[13] == b'"' {
+        return Cow::Owned(format!("CREATE TABLE IF NOT EXISTS {}", &sql[13..]));
+    }
+    Cow::Borrowed(sql)
+}
+
+/// Insert `<db>.` before the object name in DDL stored inside a non-`main`
+/// schema (`temp` or an `ATTACH`ed database), matching SQLite 3.46.1's
+/// `.schema` output.
+fn qualify_schema_ddl(db: &str, raw_sql: &str) -> String {
+    if db.eq_ignore_ascii_case("main") {
+        return raw_sql.to_owned();
+    }
+    let tokens = Lexer::tokenize(raw_sql);
+    let mut idx = 0;
+    if !matches!(tokens.get(idx).map(|t| &t.kind), Some(TokenKind::KwCreate)) {
+        return raw_sql.to_owned();
+    }
+    idx += 1;
+    let mut temp_kw_span: Option<(usize, usize)> = None;
+    while let Some(tok) = tokens.get(idx) {
+        match tok.kind {
+            TokenKind::KwTemp | TokenKind::KwTemporary => {
+                temp_kw_span = Some((tok.span.start as usize, tok.span.end as usize));
+                idx += 1;
+            }
+            TokenKind::KwUnique | TokenKind::KwVirtual => {
+                idx += 1;
+            }
+            _ => break,
+        }
+    }
+    if !matches!(
+        tokens.get(idx).map(|t| &t.kind),
+        Some(TokenKind::KwTable | TokenKind::KwIndex | TokenKind::KwTrigger | TokenKind::KwView)
+    ) {
+        return raw_sql.to_owned();
+    }
+    idx += 1;
+    if matches!(tokens.get(idx).map(|t| &t.kind), Some(TokenKind::KwIf))
+        && matches!(tokens.get(idx + 1).map(|t| &t.kind), Some(TokenKind::KwNot))
+        && matches!(
+            tokens.get(idx + 2).map(|t| &t.kind),
+            Some(TokenKind::KwExists)
+        )
+    {
+        idx += 3;
+    }
+    let Some(name_tok) = tokens.get(idx) else {
+        return raw_sql.to_owned();
+    };
+    if matches!(tokens.get(idx + 1).map(|t| &t.kind), Some(TokenKind::Dot)) {
+        return raw_sql.to_owned();
+    }
+    let name_start = name_tok.span.start as usize;
+    let db_prefix = format!("{}.", quote_shell_identifier_str(db));
+    let mut out = String::with_capacity(raw_sql.len() + db_prefix.len());
+    if let Some((temp_start, temp_end)) = temp_kw_span
+        && db.eq_ignore_ascii_case("temp")
+        && temp_end < name_start
+    {
+        let mut after_temp = temp_end;
+        while raw_sql
+            .as_bytes()
+            .get(after_temp)
+            .is_some_and(u8::is_ascii_whitespace)
+        {
+            after_temp += 1;
+        }
+        out.push_str(&raw_sql[..temp_start]);
+        out.push_str(&raw_sql[after_temp..name_start]);
+    } else {
+        out.push_str(&raw_sql[..name_start]);
+    }
+    out.push_str(&db_prefix);
+    out.push_str(&raw_sql[name_start..]);
+    out
+}
+
+fn unquote_shell_arg(arg: &str) -> String {
+    let trimmed = arg.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        return trimmed[1..trimmed.len() - 1].replace("\"\"", "\"");
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        return trimmed[1..trimmed.len() - 1].replace("''", "'");
+    }
+    trimmed.to_owned()
+}
+
+fn parse_schema_filter(filter: &str) -> (Option<String>, String) {
+    let bytes = filter.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if let Some(q) = quote {
+            if byte == q {
+                if bytes.get(i + 1) == Some(&q) {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+        } else if byte == b'"' || byte == b'\'' {
+            quote = Some(byte);
+        } else if byte == b'.' {
+            return (
+                Some(unquote_shell_arg(&filter[..i])),
+                unquote_shell_arg(&filter[i + 1..]),
+            );
+        }
+        i += 1;
+    }
+    (None, unquote_shell_arg(filter))
+}
+
+fn sqlite_like_match(text: &str, pattern: &str) -> bool {
+    let t: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let p: Vec<char> = pattern.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let mut dp = vec![false; p.len() + 1];
+    dp[0] = true;
+    for j in 1..=p.len() {
+        if p[j - 1] == '%' {
+            dp[j] = dp[j - 1];
+        }
+    }
+    for &tc in &t {
+        let mut next = vec![false; p.len() + 1];
+        for j in 1..=p.len() {
+            next[j] = match p[j - 1] {
+                '%' => next[j - 1] || dp[j],
+                '_' => dp[j - 1],
+                pc => dp[j - 1] && tc == pc,
+            };
+        }
+        dp = next;
+    }
+    dp[p.len()]
+}
+
 async fn write_schema<W>(
     connection: &Connection,
     filter: Option<&str>,
@@ -3421,49 +3571,102 @@ async fn write_schema<W>(
 where
     W: Write,
 {
-    let sql = "\
-        SELECT sql \
-        FROM sqlite_schema \
-        WHERE sql IS NOT NULL \
-          AND type IN ('table', 'index', 'trigger', 'view') \
-          AND lower(name) NOT GLOB 'sqlite_*' \
-        ORDER BY CASE type \
-            WHEN 'table' THEN 0 \
-            WHEN 'index' THEN 1 \
-            WHEN 'trigger' THEN 2 \
-            WHEN 'view' THEN 3 \
-            ELSE 4 \
-        END, name";
-    let filtered_sql = "\
-        SELECT sql \
-        FROM sqlite_schema \
-        WHERE sql IS NOT NULL \
-          AND type IN ('table', 'index', 'trigger', 'view') \
-          AND lower(name) NOT GLOB 'sqlite_*' \
-          AND (name LIKE ?1 OR tbl_name LIKE ?1) \
-        ORDER BY CASE type \
-            WHEN 'table' THEN 0 \
-            WHEN 'index' THEN 1 \
-            WHEN 'trigger' THEN 2 \
-            WHEN 'view' THEN 3 \
-            ELSE 4 \
-        END, name";
+    let parsed_filter = filter.map(parse_schema_filter);
+    let databases = connection
+        .query("PRAGMA database_list")
+        .await
+        .map_err(|error| error.to_string())?;
+    let db_names: Vec<String> = databases
+        .iter()
+        .filter_map(|row| row.get(1))
+        .filter_map(SqliteValue::as_text)
+        .map(str::to_owned)
+        .collect();
 
-    let rows = match filter {
-        Some(filter) => {
-            connection
-                .query_with_params(filtered_sql, &[SqliteValue::from(filter.to_owned())])
-                .await
-        }
-        None => connection.query(sql).await,
-    }
-    .map_err(|error| error.to_string())?;
-
-    for row in rows {
-        let Some(SqliteValue::Text(statement)) = row.get(0) else {
+    for db in db_names {
+        if let Some((Some(db_pat), _)) = parsed_filter.as_ref()
+            && !sqlite_like_match(&db, db_pat)
+        {
             continue;
-        };
-        write_sql_statement(out, statement, colorize_sql).map_err(|error| error.to_string())?;
+        }
+        let quoted_db = quote_identifier(&db);
+        let rows = if let Some((_, obj_pat)) = parsed_filter.as_ref() {
+            let query = format!(
+                "SELECT type, name, sql \
+                 FROM {quoted_db}.sqlite_schema \
+                 WHERE sql IS NOT NULL \
+                   AND type IN ('table', 'index', 'trigger', 'view') \
+                   AND lower(name) NOT GLOB 'sqlite_*' \
+                   AND (name LIKE ?1 OR tbl_name LIKE ?1)"
+            );
+            connection
+                .query_with_params(&query, &[SqliteValue::from(obj_pat.clone())])
+                .await
+        } else {
+            let query = format!(
+                "SELECT type, name, sql \
+                 FROM {quoted_db}.sqlite_schema \
+                 WHERE sql IS NOT NULL \
+                   AND type IN ('table', 'index', 'trigger', 'view') \
+                   AND lower(name) NOT GLOB 'sqlite_*'"
+            );
+            connection.query(&query).await
+        }
+        .map_err(|error| error.to_string())?;
+
+        for row in rows {
+            let (
+                Some(SqliteValue::Text(obj_type)),
+                Some(SqliteValue::Text(obj_name)),
+                Some(SqliteValue::Text(raw_sql)),
+            ) = (row.get(0), row.get(1), row.get(2))
+            else {
+                continue;
+            };
+            let qualified = qualify_schema_ddl(&db, raw_sql);
+            let ddl = if obj_type.eq_ignore_ascii_case("table") {
+                format_shell_create_table_ddl(&qualified)
+            } else {
+                Cow::Borrowed(qualified.as_str())
+            };
+            if obj_type.eq_ignore_ascii_case("view") {
+                let pragma_sql = format!(
+                    "PRAGMA {quoted_db}.table_info({})",
+                    quote_identifier(obj_name)
+                );
+                let view_cols: Vec<String> = connection
+                    .query(&pragma_sql)
+                    .await
+                    .ok()
+                    .map(|info_rows| {
+                        info_rows
+                            .iter()
+                            .filter_map(|info_row| info_row.get(1))
+                            .filter_map(SqliteValue::as_text)
+                            .map(quote_shell_identifier_str)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !view_cols.is_empty() {
+                    let display_view = if db.eq_ignore_ascii_case("main") {
+                        quote_shell_identifier_str(obj_name)
+                    } else {
+                        format!(
+                            "{}.{}",
+                            quote_shell_identifier_str(&db),
+                            quote_shell_identifier_str(obj_name)
+                        )
+                    };
+                    let body = ddl.trim().trim_end_matches(';').trim_end();
+                    let statement =
+                        format!("{body}\n/* {display_view}({}) */;", view_cols.join(","));
+                    write_sql_statement(out, &statement, colorize_sql)
+                        .map_err(|error| error.to_string())?;
+                    continue;
+                }
+            }
+            write_sql_statement(out, &ddl, colorize_sql).map_err(|error| error.to_string())?;
+        }
     }
 
     Ok(())
@@ -3572,33 +3775,20 @@ async fn write_dump_contents<W: Write>(
         FROM main.sqlite_schema \
         WHERE type = 'table' \
           AND sql IS NOT NULL \
-          AND lower(name) NOT GLOB 'sqlite_*' \
-        ORDER BY name";
+          AND lower(name) NOT GLOB 'sqlite_*'";
     let object_sql = "\
         SELECT sql \
         FROM main.sqlite_schema \
         WHERE sql IS NOT NULL \
           AND type IN ('index', 'trigger', 'view') \
-          AND lower(name) NOT GLOB 'sqlite_*' \
-        ORDER BY CASE type \
-            WHEN 'index' THEN 0 \
-            WHEN 'trigger' THEN 1 \
-            WHEN 'view' THEN 2 \
-            ELSE 3 \
-        END, name";
+          AND lower(name) NOT GLOB 'sqlite_*'";
     let filtered_object_sql = "\
         SELECT sql \
         FROM main.sqlite_schema \
         WHERE sql IS NOT NULL \
           AND type IN ('index', 'trigger', 'view') \
           AND lower(name) NOT GLOB 'sqlite_*' \
-          AND (name LIKE ?1 OR tbl_name LIKE ?1) \
-        ORDER BY CASE type \
-            WHEN 'index' THEN 0 \
-            WHEN 'trigger' THEN 1 \
-            WHEN 'view' THEN 2 \
-            ELSE 3 \
-        END, name";
+          AND (name LIKE ?1 OR tbl_name LIKE ?1)";
 
     let pattern = filter.map_or(SqliteValue::Null, |name| SqliteValue::from(name.to_owned()));
     let catalog = connection
@@ -3607,37 +3797,35 @@ async fn write_dump_contents<W: Write>(
         .map_err(|error| error.to_string())?;
     let tables = dump_tables(&catalog);
 
-    // Match sqlite3's .dump preamble: tables are emitted in name order, not
-    // FK-dependency order, so the reload must run with FK enforcement off.
+    // Match sqlite3's .dump preamble: FK enforcement is disabled during reload.
     write_sql_statement(out, "PRAGMA foreign_keys=OFF;", colorize_sql)
         .map_err(|error| error.to_string())?;
     write_sql_statement(out, "BEGIN TRANSACTION;", colorize_sql)
         .map_err(|error| error.to_string())?;
 
     for table in tables.iter().filter(|table| !table.virtual_table) {
-        write_sql_statement(out, table.ddl, colorize_sql).map_err(|error| error.to_string())?;
-    }
-
-    for table in tables.iter().filter(|table| !table.virtual_table) {
-        let quoted_table = quote_identifier(table.name);
+        let ddl = format_shell_create_table_ddl(table.ddl);
+        write_sql_statement(out, &ddl, colorize_sql).map_err(|error| error.to_string())?;
+        let query_table = quote_identifier(table.name);
+        let dump_table = quote_shell_identifier_str(table.name);
         let writable_columns = dump_generated_table_columns(table.ddl);
         let projection = writable_columns.as_deref().unwrap_or("*");
         let insert_columns = writable_columns
             .as_ref()
             .map_or_else(String::new, |columns| format!(" ({columns})"));
         let rows = connection
-            .query(&format!("SELECT {projection} FROM main.{quoted_table};"))
+            .query(&format!("SELECT {projection} FROM main.{query_table};"))
             .await
             .map_err(|error| error.to_string())?;
         for row in rows {
             writeln!(
                 out,
-                "INSERT INTO {quoted_table}{insert_columns} VALUES({});",
+                "INSERT INTO {dump_table}{insert_columns} VALUES({});",
                 row.values()
                     .iter()
                     .map(sql_literal)
                     .collect::<Vec<_>>()
-                    .join(", ")
+                    .join(",")
             )
             .map_err(|error| error.to_string())?;
         }
@@ -3759,7 +3947,7 @@ where
         write_sql_statement(out, "DELETE FROM sqlite_sequence;", colorize_sql)
             .map_err(|error| error.to_string())?;
     }
-    let quoted_table = quote_identifier("sqlite_sequence");
+    let dump_table = quote_shell_identifier_str("sqlite_sequence");
     for row in rows {
         if scoped_reset {
             let Some(sequence_name) = row.get(0) else {
@@ -3774,12 +3962,12 @@ where
         }
         writeln!(
             out,
-            "INSERT INTO {quoted_table} VALUES({});",
+            "INSERT INTO {dump_table} VALUES({});",
             row.values()
                 .iter()
                 .map(sql_literal)
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(",")
         )
         .map_err(|error| error.to_string())?;
     }
@@ -3815,17 +4003,20 @@ fn sql_literal(value: &SqliteValue) -> String {
         SqliteValue::Text(text) if !text.is_valid_utf8() => {
             format!("CAST({} AS TEXT)", blob_sql_literal(text.as_bytes_direct()))
         }
-        // A NUL terminates SQL input, and line-oriented shells can normalize CRLF.
-        SqliteValue::Text(text) if text.contains(['\0', '\r']) => dump_control_text(text),
+        // A NUL terminates SQL input in C shells; preserve NUL losslessly.
+        SqliteValue::Text(text) if text.contains('\0') => dump_control_text(text),
+        SqliteValue::Text(text) if text.contains(['\n', '\r']) => {
+            String::from_utf8(render_escaped_sql_text_literal(text.as_bytes()))
+                .expect("escaped valid UTF-8 SQL literal stays valid UTF-8")
+        }
         SqliteValue::Text(text) => format!("'{}'", text.replace('\'', "''")),
         SqliteValue::Blob(bytes) => blob_sql_literal(bytes),
         // Non-finite REALs have no SQL literal form; sqlite3's .dump emits
         // 9.0e+999 / -9.0e+999 (which parse back as infinities) and NULL
-        // for NaN. `Display` would render `Inf`, a syntax error on reload.
+        // for NaN. Finite REALs match shell.c's INSERT renderer (`1.0`, `2.5`).
         SqliteValue::Float(f) if f.is_nan() => "NULL".to_owned(),
-        SqliteValue::Float(f) if f.is_infinite() => {
-            if *f < 0.0 { "-9.0e+999" } else { "9.0e+999" }.to_owned()
-        }
+        SqliteValue::Float(_) => String::from_utf8(render_insert_value(value))
+            .expect("rendered SQL float literal is valid ASCII"),
         _ => value.to_string(),
     }
 }
@@ -3851,7 +4042,7 @@ fn dump_control_text(text: &str) -> String {
 fn blob_sql_literal(bytes: &[u8]) -> String {
     let mut rendered = String::from("X'");
     for byte in bytes {
-        let _ = write!(rendered, "{byte:02X}");
+        let _ = write!(rendered, "{byte:02x}");
     }
     rendered.push('\'');
     rendered
@@ -7110,7 +7301,7 @@ INSERT INTO notes VALUES(1, 'O''Malley', x'0102', NULL);\n\
                 "expected table DDL in dump, got: {stdout}",
             );
             assert!(
-                stdout.contains("INSERT INTO \"notes\" VALUES(1, 'O''Malley', X'0102', NULL);"),
+                stdout.contains("INSERT INTO notes VALUES(1,'O''Malley',X'0102',NULL);"),
                 "expected escaped INSERT in dump, got: {stdout}",
             );
             assert!(
@@ -7663,7 +7854,7 @@ INSERT INTO notes VALUES(1, 'O''Malley', x'0102', NULL);\n\
         impl io::Write for DumpOutput {
             fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
                 self.sql.extend_from_slice(buf);
-                if self.sql.ends_with(b"INSERT INTO \"a_head\" VALUES(0);\n")
+                if self.sql.ends_with(b"INSERT INTO a_head VALUES(0);\n")
                     && let Some(writer) = self.writer.take()
                 {
                     writer
@@ -7956,7 +8147,7 @@ DELETE FROM ai WHERE id = 2;\n\
                 "expected dump to reset sqlite_sequence before restoring AUTOINCREMENT state: {dump}",
             );
             assert!(
-                dump.contains("INSERT INTO \"sqlite_sequence\" VALUES('ai', 2);"),
+                dump.contains("INSERT INTO sqlite_sequence VALUES('ai',2);"),
                 "expected dump to preserve AUTOINCREMENT high-water mark: {dump}",
             );
 
@@ -8686,6 +8877,123 @@ SELECT id FROM keep WHERE name = 'k3';\n"
                 stderr.contains("proof verification failed"),
                 "expected failure summary in stderr, got: {stderr}",
             );
+        });
+    }
+
+    #[test]
+    fn bd_ekfrv_dump_bytes_match_sqlite3_346_shell() {
+        // Exact byte-for-byte oracle captured from /usr/bin/sqlite3 3.46.1:
+        // plain table unquoted, spaced/keyword/embedded-quote/leading-digit
+        // tables kept quoted, zero space after VALUES commas, and all 5
+        // storage classes (NULL, INTEGER, REAL, TEXT, BLOB).
+        asupersync::test_utils::run_test(|| async {
+            let script = concat!(
+                "CREATE TABLE t(a, b, c, d, e);\n",
+                "INSERT INTO t VALUES(1, 'x', 2.5, X'DEADBEEF', NULL);\n",
+                "INSERT INTO t VALUES(0, 'it''s', 1.0, X'', 'line1'||char(10)||'line2');\n",
+                "CREATE TABLE \"my t\"(x);\n",
+                "INSERT INTO \"my t\" VALUES(10);\n",
+                "CREATE TABLE \"select\"(x);\n",
+                "INSERT INTO \"select\" VALUES(20);\n",
+                "CREATE TABLE \"a\"\"b\"(x);\n",
+                "INSERT INTO \"a\"\"b\" VALUES(30);\n",
+                "CREATE TABLE \"1num\"(x);\n",
+                "INSERT INTO \"1num\" VALUES(40);\n",
+                "CREATE VIEW v AS SELECT a FROM t;\n",
+                ".dump\n",
+            );
+            let mut input = Cursor::new(script.as_bytes().to_vec());
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let exit_code = run_with_shell_options(
+                vec![OsString::from("fsqlite")],
+                &mut input,
+                &mut out,
+                &mut err,
+                ShellOptions::batch(),
+            )
+            .await;
+
+            assert_eq!(exit_code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+            assert!(err.is_empty(), "unexpected stderr: {:?}", err);
+            let expected = concat!(
+                "PRAGMA foreign_keys=OFF;\n",
+                "BEGIN TRANSACTION;\n",
+                "CREATE TABLE t(a, b, c, d, e);\n",
+                "INSERT INTO t VALUES(1,'x',2.5,X'deadbeef',NULL);\n",
+                "INSERT INTO t VALUES(0,'it''s',1.0,X'',replace('line1\\nline2','\\n',char(10)));\n",
+                "CREATE TABLE IF NOT EXISTS \"my t\"(x);\n",
+                "INSERT INTO \"my t\" VALUES(10);\n",
+                "CREATE TABLE IF NOT EXISTS \"select\"(x);\n",
+                "INSERT INTO \"select\" VALUES(20);\n",
+                "CREATE TABLE IF NOT EXISTS \"a\"\"b\"(x);\n",
+                "INSERT INTO \"a\"\"b\" VALUES(30);\n",
+                "CREATE TABLE IF NOT EXISTS \"1num\"(x);\n",
+                "INSERT INTO \"1num\" VALUES(40);\n",
+                "CREATE VIEW v AS SELECT a FROM t;\n",
+                "COMMIT;\n",
+            );
+            let stdout = String::from_utf8(out).expect("stdout must be utf-8");
+            assert_eq!(stdout, expected);
+        });
+    }
+
+    #[test]
+    fn bd_ekfrv_schema_view_comments_and_attached_match_sqlite3_346_shell() {
+        // Exact byte-for-byte oracle captured from /usr/bin/sqlite3 3.46.1:
+        // plain views, views with unaliased & aliased expressions, quoted view
+        // names, broken views (omitting comment), attached database tables &
+        // views (both unfiltered and filtered), and negative check that tables
+        // get no /* ... */ comment.
+        asupersync::test_utils::run_test(|| async {
+            let script = concat!(
+                "CREATE TABLE t(a, b);\n",
+                "CREATE TABLE \"my t\"(x);\n",
+                "CREATE VIEW v_plain AS SELECT a, b FROM t;\n",
+                "CREATE VIEW v_expr AS SELECT a, a+1, b AS \"my col\" FROM t;\n",
+                "CREATE VIEW \"my v\" AS SELECT a FROM t;\n",
+                "CREATE VIEW v_broken AS SELECT * FROM missing_tbl;\n",
+                "ATTACH ':memory:' AS aux;\n",
+                "CREATE TABLE aux.at(p);\n",
+                "CREATE VIEW aux.av AS SELECT p, p + 1, p + 1 AS \"p plus 1\" FROM at;\n",
+                ".schema\n",
+                ".schema v_plain\n",
+                ".schema aux.av\n",
+            );
+            let mut input = Cursor::new(script.as_bytes().to_vec());
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let exit_code = run_with_shell_options(
+                vec![OsString::from("fsqlite")],
+                &mut input,
+                &mut out,
+                &mut err,
+                ShellOptions::batch(),
+            )
+            .await;
+
+            assert_eq!(exit_code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+            assert!(err.is_empty(), "unexpected stderr: {:?}", err);
+            let expected = concat!(
+                "CREATE TABLE t(a, b);\n",
+                "CREATE TABLE IF NOT EXISTS \"my t\"(x);\n",
+                "CREATE VIEW v_plain AS SELECT a, b FROM t\n",
+                "/* v_plain(a,b) */;\n",
+                "CREATE VIEW v_expr AS SELECT a, a+1, b AS \"my col\" FROM t\n",
+                "/* v_expr(a,\"a+1\",\"my col\") */;\n",
+                "CREATE VIEW \"my v\" AS SELECT a FROM t\n",
+                "/* \"my v\"(a) */;\n",
+                "CREATE VIEW v_broken AS SELECT * FROM missing_tbl;\n",
+                "CREATE TABLE aux.at(p);\n",
+                "CREATE VIEW aux.av AS SELECT p, p + 1, p + 1 AS \"p plus 1\" FROM at\n",
+                "/* aux.av(p,\"p + 1\",\"p plus 1\") */;\n",
+                "CREATE VIEW v_plain AS SELECT a, b FROM t\n",
+                "/* v_plain(a,b) */;\n",
+                "CREATE VIEW aux.av AS SELECT p, p + 1, p + 1 AS \"p plus 1\" FROM at\n",
+                "/* aux.av(p,\"p + 1\",\"p plus 1\") */;\n",
+            );
+            let stdout = String::from_utf8(out).expect("stdout must be utf-8");
+            assert_eq!(stdout, expected);
         });
     }
 }
