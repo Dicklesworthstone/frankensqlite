@@ -9469,6 +9469,8 @@ pub struct Fts5Table {
     indexed_columns: Vec<bool>,
     /// Configuration.
     config: Fts5Config,
+    /// Persisted settings that are not part of the CREATE TABLE options.
+    config_metadata: Fts5ConfigMetadata,
     /// Tokenizer.
     tokenizer_name: String,
     /// Configured prefix index lengths.
@@ -9500,6 +9502,7 @@ pub struct Fts5Table {
 #[derive(Debug, Clone)]
 struct Fts5TableSnapshot {
     config: Fts5Config,
+    config_metadata: Fts5ConfigMetadata,
     tokenizer_name: String,
     prefix_lengths: Vec<usize>,
     indexed_columns: Vec<bool>,
@@ -9541,6 +9544,7 @@ struct PreviousDocument {
 #[derive(Clone)]
 struct Fts5TableHeader {
     config: Fts5Config,
+    config_metadata: Fts5ConfigMetadata,
     tokenizer_name: String,
     prefix_lengths: Vec<usize>,
     indexed_columns: Vec<bool>,
@@ -9683,6 +9687,7 @@ impl Fts5Table {
             columns,
             indexed_columns,
             config: Fts5Config::default(),
+            config_metadata: Fts5ConfigMetadata::default(),
             tokenizer_name: "unicode61".to_owned(),
             prefix_lengths: Vec::new(),
             index: InvertedIndex::with_options(true, &[], DetailMode::Full),
@@ -9700,6 +9705,7 @@ impl Fts5Table {
     fn snapshot_state(&self) -> Fts5TableSnapshot {
         Fts5TableSnapshot {
             config: self.config,
+            config_metadata: self.config_metadata.clone(),
             tokenizer_name: self.tokenizer_name.clone(),
             prefix_lengths: self.prefix_lengths.clone(),
             indexed_columns: self.indexed_columns.clone(),
@@ -9715,6 +9721,7 @@ impl Fts5Table {
 
     fn restore_state(&mut self, snapshot: Fts5TableSnapshot) {
         self.config = snapshot.config;
+        self.config_metadata = snapshot.config_metadata;
         self.tokenizer_name = snapshot.tokenizer_name;
         self.prefix_lengths = snapshot.prefix_lengths;
         self.indexed_columns = snapshot.indexed_columns;
@@ -9730,6 +9737,7 @@ impl Fts5Table {
     fn header_for_undo(&self) -> Fts5TableHeader {
         Fts5TableHeader {
             config: self.config,
+            config_metadata: self.config_metadata.clone(),
             tokenizer_name: self.tokenizer_name.clone(),
             prefix_lengths: self.prefix_lengths.clone(),
             indexed_columns: self.indexed_columns.clone(),
@@ -9741,6 +9749,7 @@ impl Fts5Table {
 
     fn restore_header(&mut self, header: Fts5TableHeader) {
         self.config = header.config;
+        self.config_metadata = header.config_metadata;
         self.tokenizer_name = header.tokenizer_name;
         self.prefix_lengths = header.prefix_lengths;
         self.indexed_columns = header.indexed_columns;
@@ -9963,6 +9972,33 @@ impl Fts5Table {
         create_capped_tokenizer(&self.tokenizer_name)
     }
 
+    /// Compile the MATCH expressions used by text auxiliary functions. This
+    /// retains the table's tokenizer and column restrictions without copying
+    /// its index, including when the table is backed by lazy shadow readers.
+    pub fn auxiliary_text_query(
+        &self,
+        queries: &[&str],
+    ) -> std::result::Result<Fts5AuxiliaryQuery, Fts5QueryError> {
+        let tokenizer = self.create_tokenizer_instance();
+        let queries = queries
+            .iter()
+            .map(|query| {
+                let tokens = parse_fts5_query(query)?;
+                let expr =
+                    normalize_query_expr_with_tokenizer(build_expr(&tokens)?, tokenizer.as_ref());
+                validate_detail_mode(&expr, self.config.detail_mode())?;
+                validate_column_filters(&expr, &self.columns)?;
+                Ok(expr)
+            })
+            .collect::<std::result::Result<Vec<_>, Fts5QueryError>>()?;
+        Ok(Fts5AuxiliaryQuery {
+            columns: self.columns.clone(),
+            indexed_columns: self.indexed_columns.clone(),
+            tokenizer_name: self.tokenizer_name.clone(),
+            queries,
+        })
+    }
+
     pub fn open_shadow_rows(
         cx: &Cx,
         args: &[&str],
@@ -9971,6 +10007,7 @@ impl Fts5Table {
         let mut table = Self::connect(cx, args)?;
         let report = rows.validate_for_open(table.columns.len())?;
         report.metadata.apply_to_runtime_config(&mut table.config);
+        table.config_metadata = report.metadata.clone();
         table.index = InvertedIndex::with_options_and_tokendata(
             table.config.columnsize_enabled(),
             &table.prefix_lengths,
@@ -9999,6 +10036,7 @@ impl Fts5Table {
     fn bind_validated_shadow_rows(&mut self, rows: Fts5ShadowRows, report: &Fts5ShadowOpenReport) {
         self.record_bulk_mutation_for_undo();
         report.metadata.apply_to_runtime_config(&mut self.config);
+        self.config_metadata = report.metadata.clone();
         self.index = InvertedIndex::with_options_and_tokendata(
             self.config.columnsize_enabled(),
             &self.prefix_lengths,
@@ -10667,16 +10705,23 @@ impl Fts5Table {
 
     #[must_use]
     pub fn config_metadata(&self) -> Fts5ConfigMetadata {
-        self.config.config_metadata()
+        Fts5ConfigMetadata {
+            secure_delete: self.config.secure_delete,
+            insttoken: self.config.insttoken,
+            page_size: self.config.page_size,
+            ..self.config_metadata.clone()
+        }
     }
 
     #[must_use]
     pub fn encode_config_rows(&self) -> Vec<Fts5ConfigRecord> {
-        self.config.encode_config_rows()
+        self.config_metadata().encode_rows()
     }
 
     pub fn apply_config_rows(&mut self, rows: &[Fts5ConfigRecord]) -> Result<Fts5ConfigMetadata> {
-        self.config.apply_config_rows(rows)
+        let metadata = self.config.apply_config_rows(rows)?;
+        self.config_metadata = metadata.clone();
+        Ok(metadata)
     }
 
     #[must_use]
@@ -12244,6 +12289,459 @@ pub fn fts5vocab_module_factory() -> impl VtabModuleFactory {
 // Highlight / Snippet helpers
 // ---------------------------------------------------------------------------
 
+/// A table-aware MATCH expression for `highlight()` and `snippet()`.
+///
+/// Text auxiliaries must use the same tokenizer, phrases, column filters and
+/// boolean branches as MATCH. Flattening the query into strings both marks
+/// text that did not match and makes automatic snippets choose the wrong
+/// column (for example, repeated `alphabet` substrings instead of `alpha`).
+#[derive(Debug, Clone)]
+pub struct Fts5AuxiliaryQuery {
+    columns: Vec<String>,
+    indexed_columns: Vec<bool>,
+    tokenizer_name: String,
+    queries: Vec<Fts5Expr>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Fts5AuxiliaryMatch {
+    phrase: usize,
+    column: usize,
+    first: usize,
+    last_exclusive: usize,
+}
+
+#[derive(Debug, Default)]
+struct Fts5AuxiliaryWindowMatches {
+    phrases: BTreeMap<usize, usize>,
+    starts: BTreeMap<usize, usize>,
+    ends: BTreeMap<usize, usize>,
+    total: usize,
+}
+
+impl Fts5AuxiliaryWindowMatches {
+    fn insert(&mut self, matched: &Fts5AuxiliaryMatch) {
+        *self.phrases.entry(matched.phrase).or_default() += 1;
+        *self.starts.entry(matched.first).or_default() += 1;
+        *self.ends.entry(matched.last_exclusive).or_default() += 1;
+        self.total += 1;
+    }
+
+    fn remove(&mut self, matched: &Fts5AuxiliaryMatch) {
+        fn decrement(counts: &mut BTreeMap<usize, usize>, key: usize) {
+            if let Some(count) = counts.get_mut(&key) {
+                *count -= 1;
+                if *count == 0 {
+                    counts.remove(&key);
+                }
+            }
+        }
+        decrement(&mut self.phrases, matched.phrase);
+        decrement(&mut self.starts, matched.first);
+        decrement(&mut self.ends, matched.last_exclusive);
+        self.total -= 1;
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Fts5AuxiliaryWindow {
+    column: usize,
+    first: usize,
+    last_exclusive: usize,
+    score: (usize, bool, usize),
+    first_hit: usize,
+    balance: usize,
+}
+
+impl Fts5AuxiliaryWindow {
+    fn is_better_than(self, other: Self) -> bool {
+        if self.score != other.score {
+            return self.score > other.score;
+        }
+        if self.column != other.column {
+            return self.column < other.column;
+        }
+        if self.first_hit != other.first_hit {
+            return self.first_hit < other.first_hit;
+        }
+        if self.balance != other.balance {
+            return self.balance < other.balance;
+        }
+        self.first > other.first
+    }
+}
+
+impl Fts5AuxiliaryQuery {
+    fn pattern_matches(
+        &self,
+        pattern: &Fts5HighlightPattern,
+        tokens: &[Vec<Fts5Token>],
+        allowed: Option<&[u32]>,
+        initial: bool,
+        next_phrase: &mut usize,
+    ) -> Vec<Fts5AuxiliaryMatch> {
+        let phrase = *next_phrase;
+        *next_phrase += 1;
+        let mut matches = Vec::new();
+        for (column, column_tokens) in tokens.iter().enumerate() {
+            if !self.indexed_columns.get(column).copied().unwrap_or(false)
+                || !u32::try_from(column)
+                    .is_ok_and(|column| posting_matches_allowed_columns(column, allowed))
+            {
+                continue;
+            }
+            let starts = if initial {
+                column_tokens.len().min(1)
+            } else {
+                column_tokens.len()
+            };
+            for first in 0..starts {
+                if let Some(last_exclusive) = pattern.matches_at(column_tokens, first) {
+                    matches.push(Fts5AuxiliaryMatch {
+                        phrase,
+                        column,
+                        first,
+                        last_exclusive,
+                    });
+                }
+            }
+        }
+        matches
+    }
+
+    fn expression_matches(
+        &self,
+        expr: &Fts5Expr,
+        tokens: &[Vec<Fts5Token>],
+        allowed: Option<&[u32]>,
+        initial: bool,
+        next_phrase: &mut usize,
+    ) -> Vec<Fts5AuxiliaryMatch> {
+        // These terms have already been normalized by the table tokenizer.
+        // Do not lowercase them again: a case-sensitive trigram tokenizer
+        // deliberately preserves case.
+        let term = |text: &String, prefix| Fts5HighlightTerm {
+            term: text.clone(),
+            prefix,
+        };
+        let pattern = match expr {
+            Fts5Expr::Term(text) => Some(Fts5HighlightPattern::singleton(term(text, false))),
+            Fts5Expr::Prefix(text) => Some(Fts5HighlightPattern::singleton(term(text, true))),
+            Fts5Expr::Phrase(words) => Some(Fts5HighlightPattern {
+                parts: words.iter().map(|word| term(word, false)).collect(),
+            }),
+            Fts5Expr::PhrasePrefix(words, prefix) => Some(Fts5HighlightPattern {
+                parts: words
+                    .iter()
+                    .map(|word| term(word, false))
+                    .chain(std::iter::once(term(prefix, true)))
+                    .collect(),
+            }),
+            _ => None,
+        };
+        if let Some(pattern) = pattern {
+            return self.pattern_matches(&pattern, tokens, allowed, initial, next_phrase);
+        }
+
+        match expr {
+            Fts5Expr::And(left, right) | Fts5Expr::Or(left, right) | Fts5Expr::Not(left, right) => {
+                let mut left_matches =
+                    self.expression_matches(left, tokens, allowed, initial, next_phrase);
+                let right_matches =
+                    self.expression_matches(right, tokens, allowed, initial, next_phrase);
+                match expr {
+                    Fts5Expr::And(_, _) if left_matches.is_empty() || right_matches.is_empty() => {
+                        Vec::new()
+                    }
+                    Fts5Expr::Not(_, _) if !right_matches.is_empty() => Vec::new(),
+                    Fts5Expr::Not(_, _) => left_matches,
+                    _ => {
+                        left_matches.extend(right_matches);
+                        left_matches
+                    }
+                }
+            }
+            Fts5Expr::ColumnFilter(filter, inner) => {
+                let Some(resolved) = parse_column_filter_spec(filter)
+                    .and_then(|spec| resolve_column_filter_columns(&self.columns, &spec))
+                else {
+                    return Vec::new();
+                };
+                let allowed = combine_allowed_columns(allowed, &resolved);
+                self.expression_matches(inner, tokens, Some(&allowed), initial, next_phrase)
+            }
+            Fts5Expr::InitialToken(inner) => {
+                self.expression_matches(inner, tokens, allowed, true, next_phrase)
+            }
+            Fts5Expr::Near(operands, distance) => {
+                let matches: Vec<Vec<Fts5AuxiliaryMatch>> = operands
+                    .iter()
+                    .map(|operand| {
+                        let expr = match operand {
+                            Fts5NearOperand::Term(text) => Fts5Expr::Term(text.clone()),
+                            Fts5NearOperand::Prefix(text) => Fts5Expr::Prefix(text.clone()),
+                            Fts5NearOperand::Phrase(words) => Fts5Expr::Phrase(words.clone()),
+                            Fts5NearOperand::PhrasePrefix(words, prefix) => {
+                                Fts5Expr::PhrasePrefix(words.clone(), prefix.clone())
+                            }
+                        };
+                        self.expression_matches(&expr, tokens, allowed, initial, next_phrase)
+                    })
+                    .collect();
+                let spans: Vec<Vec<Fts5NearSpan>> = matches
+                    .iter()
+                    .map(|matches| {
+                        matches
+                            .iter()
+                            .filter_map(|matched| {
+                                Some(Fts5NearSpan {
+                                    docid: 0,
+                                    column: u32::try_from(matched.column).ok()?,
+                                    start: u32::try_from(matched.first).ok()?,
+                                    end: u32::try_from(matched.last_exclusive.checked_sub(1)?)
+                                        .ok()?,
+                                })
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let mut result = Vec::new();
+                for (operand, matches) in matches.iter().enumerate() {
+                    let mut order: Vec<usize> =
+                        (0..spans.len()).filter(|index| *index != operand).collect();
+                    order.sort_by_key(|index| spans[*index].len());
+                    for (matched, span) in matches.iter().zip(&spans[operand]) {
+                        let mut selected = SmallVec::new();
+                        selected.push(*span);
+                        if find_near_clump(&spans, &order, 0, &mut selected, *distance) {
+                            result.push(*matched);
+                        }
+                    }
+                }
+                result
+            }
+            Fts5Expr::Term(_)
+            | Fts5Expr::Prefix(_)
+            | Fts5Expr::Phrase(_)
+            | Fts5Expr::PhrasePrefix(_, _) => unreachable!("handled above"),
+        }
+    }
+
+    fn row_matches(
+        &self,
+        columns: &[Option<&str>],
+    ) -> (Vec<Vec<Fts5Token>>, Vec<Fts5AuxiliaryMatch>) {
+        let tokenizer = create_capped_tokenizer(&self.tokenizer_name);
+        let tokens: Vec<Vec<Fts5Token>> = columns
+            .iter()
+            .map(|text| text.map_or_else(Vec::new, |text| tokenizer.tokenize(text)))
+            .collect();
+        let mut matches = Vec::new();
+        let mut next_phrase = 0;
+        for query in &self.queries {
+            let query_matches =
+                self.expression_matches(query, &tokens, None, false, &mut next_phrase);
+            if query_matches.is_empty() {
+                return (tokens, Vec::new());
+            }
+            matches.extend(query_matches);
+        }
+        (tokens, matches)
+    }
+
+    /// Highlight the matched phrase instances in one projected column.
+    #[must_use]
+    pub fn highlight(
+        &self,
+        columns: &[Option<&str>],
+        column: usize,
+        open: &str,
+        close: &str,
+    ) -> Option<String> {
+        let text = columns.get(column).copied().flatten()?;
+        let (tokens, matches) = self.row_matches(columns);
+        Some(render_auxiliary_matches(
+            text,
+            &tokens[column],
+            &matches,
+            column,
+            0,
+            text.len(),
+            open,
+            close,
+        ))
+    }
+
+    /// Select a matching fragment, optionally choosing the column as well.
+    /// Distinct query phrases outrank repeated occurrences. Column and
+    /// sentence starts break ties before centering context around the hits.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn snippet(
+        &self,
+        columns: &[Option<&str>],
+        column: Option<usize>,
+        open: &str,
+        close: &str,
+        ellipsis: &str,
+        max_tokens: usize,
+    ) -> Option<String> {
+        if max_tokens == 0 {
+            return None;
+        }
+        let (tokens, matches) = self.row_matches(columns);
+        let candidates = column.map_or(0..columns.len(), |column| column..column.saturating_add(1));
+        let mut best: Option<Fts5AuxiliaryWindow> = None;
+        for column in candidates {
+            let text = columns.get(column).copied().flatten().unwrap_or_default();
+            let column_tokens = tokens.get(column)?;
+            let mut by_start: Vec<_> = matches
+                .iter()
+                .filter(|matched| matched.column == column)
+                .collect();
+            by_start.sort_unstable_by_key(|matched| matched.first);
+            let mut by_end = by_start.clone();
+            by_end.sort_unstable_by_key(|matched| matched.last_exclusive);
+            let mut next_start = 0;
+            let mut next_end = 0;
+            let mut active = Fts5AuxiliaryWindowMatches::default();
+            for first in 0..column_tokens.len().max(1) {
+                let last = first.saturating_add(max_tokens).min(column_tokens.len());
+                // Each phrase instance enters and leaves the window once.
+                // Re-scanning every match for every token is quadratic for
+                // large documents containing a frequently queried term.
+                while next_start < by_start.len() && by_start[next_start].first < last {
+                    active.insert(by_start[next_start]);
+                    next_start += 1;
+                }
+                while next_end < by_end.len() && by_end[next_end].last_exclusive <= first {
+                    active.remove(by_end[next_end]);
+                    next_end += 1;
+                }
+                if active.total == 0 && first > 0 {
+                    continue;
+                }
+                let sentence_start = first == 0
+                    || column_tokens.get(first).is_some_and(|token| {
+                        let previous_end = column_tokens[first - 1].end;
+                        text.get(previous_end..token.start)
+                            .is_some_and(|gap| gap.contains(['.', ':']))
+                    });
+                // Retain the requested context at the end of a column. A
+                // sentence boundary may deliberately yield a shorter fragment.
+                if first > column_tokens.len().saturating_sub(max_tokens) && !sentence_start {
+                    continue;
+                }
+                let first_hit = active
+                    .starts
+                    .first_key_value()
+                    .map_or(usize::MAX, |(position, _)| *position);
+                let last_hit = active
+                    .ends
+                    .last_key_value()
+                    .map_or(first, |(position, _)| *position);
+                let balance = first_hit
+                    .saturating_sub(first)
+                    .abs_diff(last.saturating_sub(last_hit));
+                let candidate = Fts5AuxiliaryWindow {
+                    column,
+                    first,
+                    last_exclusive: last,
+                    score: (active.phrases.len(), sentence_start, active.total),
+                    first_hit,
+                    balance,
+                };
+                if best.is_none_or(|best| candidate.is_better_than(best)) {
+                    best = Some(candidate);
+                }
+            }
+        }
+        let Fts5AuxiliaryWindow {
+            column,
+            first,
+            last_exclusive: last,
+            ..
+        } = best?;
+        let text = columns.get(column).copied().flatten()?;
+        let column_tokens = &tokens[column];
+        let start = if first == 0 {
+            0
+        } else {
+            column_tokens[first].start
+        };
+        let end = if last == column_tokens.len() {
+            text.len()
+        } else {
+            column_tokens[last.saturating_sub(1)].end
+        };
+        let mut result = String::new();
+        if first > 0 {
+            result.push_str(ellipsis);
+        }
+        result.push_str(&render_auxiliary_matches(
+            text,
+            column_tokens,
+            &matches,
+            column,
+            start,
+            end,
+            open,
+            close,
+        ));
+        if last < column_tokens.len() {
+            result.push_str(ellipsis);
+        }
+        Some(result)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_auxiliary_matches(
+    text: &str,
+    tokens: &[Fts5Token],
+    matches: &[Fts5AuxiliaryMatch],
+    column: usize,
+    start: usize,
+    end: usize,
+    open: &str,
+    close: &str,
+) -> String {
+    let mut spans: Vec<(usize, usize)> = matches
+        .iter()
+        .filter(|matched| matched.column == column)
+        .filter_map(|matched| {
+            let first = tokens.get(matched.first)?.start.max(start);
+            let last = tokens
+                .get(matched.last_exclusive.checked_sub(1)?)?
+                .end
+                .min(end);
+            (first < last).then_some((first, last))
+        })
+        .collect();
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (first, last) in spans {
+        if let Some((_, previous_end)) = merged.last_mut()
+            && first < *previous_end
+        {
+            *previous_end = (*previous_end).max(last);
+        } else {
+            merged.push((first, last));
+        }
+    }
+    let mut result = String::new();
+    let mut offset = start;
+    for (first, last) in merged {
+        result.push_str(&text[offset..first]);
+        result.push_str(open);
+        result.push_str(&text[first..last]);
+        result.push_str(close);
+        offset = last;
+    }
+    result.push_str(&text[offset..end]);
+    result
+}
+
 /// Generate a highlighted version of text with matching terms wrapped in
 /// markers.
 #[must_use]
@@ -13424,6 +13922,8 @@ mod tests {
         let mut table = Fts5Table::with_columns(vec!["body".to_owned()]);
         let metadata = table
             .apply_config_rows(&[
+                Fts5ConfigRecord::integer("automerge", 8),
+                Fts5ConfigRecord::text("rank", "bm25(10.0, 0.1)"),
                 Fts5ConfigRecord::integer("secure-delete", 1),
                 Fts5ConfigRecord::integer("insttoken", 1),
                 Fts5ConfigRecord::integer("version", 5),
@@ -13436,11 +13936,89 @@ mod tests {
         assert_eq!(
             table.encode_config_rows(),
             vec![
+                Fts5ConfigRecord::integer("automerge", 8),
                 Fts5ConfigRecord::integer("insttoken", 1),
+                Fts5ConfigRecord::text("rank", "bm25(10.0, 0.1)"),
                 Fts5ConfigRecord::integer("secure-delete", 1),
-                Fts5ConfigRecord::integer("version", 4),
+                Fts5ConfigRecord::integer("version", 5),
             ]
         );
+    }
+
+    #[test]
+    fn test_fts5_config_metadata_survives_shadow_open_and_reencoding() {
+        let cx = Cx::new();
+        let args = ["fts5", "main", "docs", "body"];
+        let mut table = Fts5Table::connect(&cx, &args).unwrap();
+        table.insert_document(1, &["alpha beta".to_owned()]);
+        let metadata = Fts5ConfigMetadata {
+            rank: Some("bm25(3.0)".to_owned()),
+            automerge: 8,
+            usermerge: 4,
+            crisismerge: 32,
+            hash_size: 4096,
+            delete_merge: 20,
+            ..Fts5ConfigMetadata::default()
+        };
+        let config_rows = metadata.encode_rows();
+        table.apply_config_rows(&config_rows).unwrap();
+        let rows = table.encode_shadow_rows().unwrap();
+        assert_eq!(rows.config, config_rows);
+
+        let opened = Fts5Table::open_shadow_rows(&cx, &args, &rows).unwrap();
+        assert_eq!(opened.table.config_metadata(), metadata);
+        assert_eq!(opened.table.encode_config_rows(), config_rows);
+
+        let mut rebound = Fts5Table::connect(&cx, &args).unwrap();
+        rebound.bind_shadow_rows(rows.clone()).unwrap();
+        assert_eq!(rebound.config_metadata(), metadata);
+        assert_eq!(rebound.encode_config_rows(), config_rows);
+
+        let mut materialized = Fts5Table::connect(&cx, &args).unwrap();
+        materialized.apply_shadow_rows(&rows).unwrap();
+        assert_eq!(materialized.config_metadata(), metadata);
+        materialized.insert_document(2, &["gamma delta".to_owned()]);
+        assert_eq!(materialized.encode_shadow_rows().unwrap().config, config_rows);
+    }
+
+    #[test]
+    fn test_fts5_config_metadata_savepoints_and_rollback() {
+        let cx = Cx::new();
+        for lazy in [false, true] {
+            let mut table = Fts5Table::with_columns(vec!["body".to_owned()]);
+            if lazy {
+                table.mark_lazy_on_disk(3);
+            }
+            let original = table.config_metadata();
+            table.begin(&cx).unwrap();
+            let first = Fts5ConfigMetadata {
+                rank: Some("bm25(2.0)".to_owned()),
+                automerge: 8,
+                ..original.clone()
+            };
+            table.apply_config_rows(&first.encode_rows()).unwrap();
+            table.savepoint(&cx, 0).unwrap();
+            let second = Fts5ConfigMetadata {
+                rank: Some("bm25(5.0)".to_owned()),
+                ..first.clone()
+            };
+            table.apply_config_rows(&second.encode_rows()).unwrap();
+            assert_eq!(table.config_metadata(), second);
+            table.rollback_to(&cx, 0).unwrap();
+            assert_eq!(table.config_metadata(), first);
+            table.release(&cx, 0).unwrap();
+            table.rollback(&cx).unwrap();
+            assert_eq!(table.config_metadata(), original);
+            assert_eq!(table.is_lazy_on_disk(), lazy);
+
+            table.begin(&cx).unwrap();
+            table.apply_config_rows(&second.encode_rows()).unwrap();
+            table.commit(&cx).unwrap();
+            table.begin(&cx).unwrap();
+            table.apply_config_rows(&first.encode_rows()).unwrap();
+            table.rollback(&cx).unwrap();
+            assert_eq!(table.config_metadata(), second);
+        }
     }
 
     /// The pre-cass#301 reference: one full posting rescan per document via
@@ -21030,6 +21608,247 @@ mod tests {
     }
 
     // -- Highlight/Snippet tests --
+
+    #[test]
+    fn auxiliary_text_query_matches_stock() {
+        // (column declaration, tokenizer, title, body, query, token limit).
+        // The live oracle checks token boundaries, phrase instances and window
+        // choice independently of the matcher and snippet implementation.
+        let cases = [
+            (
+                "title",
+                "",
+                "alphabet alphabet alphabet",
+                "alpha",
+                "alpha",
+                12,
+            ),
+            (
+                "title",
+                "",
+                "alpha alpha alpha alpha",
+                "beta gamma",
+                "alpha OR beta OR gamma",
+                4,
+            ),
+            (
+                "title",
+                "",
+                "alpha elsewhere beta",
+                "alpha beta",
+                "\"alpha beta\"",
+                12,
+            ),
+            ("title", "", "unrelated", "quickly querying", "quick*", 12),
+            ("title", "", "alpha alpha alpha", "alpha", "body:alpha", 12),
+            (
+                "title",
+                "",
+                "alpha alpha",
+                "beta",
+                "alpha AND absent OR beta",
+                12,
+            ),
+            ("title", "", "a b c d e", "plain", "a+b+c AND c+d+e", 12),
+            (
+                "title",
+                "",
+                "zero zero alpha zero zero zero zero zero zero beta gamma",
+                "alpha beta gamma",
+                "alpha OR beta OR gamma",
+                3,
+            ),
+            ("title", "", "-- alpha!  ", "nothing", "alpha", 12),
+            (
+                "title",
+                "",
+                "alpha alpha",
+                "beta alpha",
+                "^alpha OR beta",
+                12,
+            ),
+            (
+                "title",
+                "",
+                "alpha remote remote beta",
+                "alpha beta",
+                "NEAR(alpha beta, 0)",
+                12,
+            ),
+            (
+                "title",
+                "",
+                "a b c alpha d e f g h i",
+                "nothing",
+                "alpha",
+                3,
+            ),
+            (
+                "title",
+                "",
+                "a b c alpha d e f g h i",
+                "nothing",
+                "alpha",
+                2,
+            ),
+            (
+                "title",
+                "",
+                "alpha zero zero zero. alpha alpha",
+                "nothing",
+                "alpha",
+                3,
+            ),
+            (
+                "title",
+                "",
+                "alpha zero zero zero alpha alpha alpha",
+                "nothing",
+                "alpha",
+                3,
+            ),
+            (
+                "title",
+                "",
+                "zero alpha beta gamma delta zero",
+                "nothing",
+                "\"alpha beta gamma delta\"",
+                2,
+            ),
+            ("title", "", "a b c x c d e", "plain", "a+b+c AND c+d+e", 12),
+            ("title", "", "a b c c d e", "plain", "a+b+c AND c+d+e", 12),
+            (
+                "title UNINDEXED",
+                "",
+                "alpha alpha alpha",
+                "alpha",
+                "alpha",
+                12,
+            ),
+            (
+                "title",
+                "tokenize='porter'",
+                "running swiftly",
+                "runner",
+                "run",
+                12,
+            ),
+            (
+                "title",
+                "tokenize='unicode61 remove_diacritics 0'",
+                "café cafe",
+                "cafe",
+                "café",
+                12,
+            ),
+            (
+                "title",
+                "tokenize='unicode61 tokenchars _'",
+                "foo_bar foo",
+                "foo bar",
+                "\"foo_bar\"",
+                12,
+            ),
+            ("title", "tokenize='ascii'", "CAFÉ café", "café", "café", 12),
+            (
+                "title",
+                "tokenize='trigram case_sensitive 1'",
+                "abc ABC abcd",
+                "ABCD",
+                "ABC",
+                12,
+            ),
+        ];
+        for (declaration, tokenizer, title, body, query, limit) in cases {
+            let stock = rusqlite::Connection::open_in_memory().unwrap();
+            let option = if tokenizer.is_empty() {
+                String::new()
+            } else {
+                format!(", {tokenizer}")
+            };
+            stock
+                .execute_batch(&format!(
+                    "CREATE VIRTUAL TABLE ft USING fts5({declaration}, body{option})"
+                ))
+                .unwrap();
+            stock
+                .execute(
+                    "INSERT INTO ft(title, body) VALUES (?1, ?2)",
+                    rusqlite::params![title, body],
+                )
+                .unwrap();
+            let expected = stock.query_row(
+                "SELECT snippet(ft, -1, '[', ']', '...', ?2), snippet(ft, 0, '[', ']', '...', ?2), snippet(ft, 1, '[', ']', '...', ?2), highlight(ft, 0, '[', ']'), highlight(ft, 1, '[', ']') FROM ft WHERE ft MATCH ?1",
+                rusqlite::params![query, i64::from(limit)],
+                |row| (0..5).map(|column| row.get::<_, Option<String>>(column)).collect::<rusqlite::Result<Vec<_>>>(),
+            ).unwrap();
+            let mut arguments = vec!["fts5", "main", "ft", declaration, "body"];
+            if !tokenizer.is_empty() {
+                arguments.push(tokenizer);
+            }
+            let table = Fts5Table::connect(&Cx::new(), &arguments).unwrap();
+            let auxiliary = table.auxiliary_text_query(&[query]).unwrap();
+            let columns = [Some(title), Some(body)];
+            let limit = usize::try_from(limit).unwrap();
+            let actual = vec![
+                auxiliary.snippet(&columns, None, "[", "]", "...", limit),
+                auxiliary.snippet(&columns, Some(0), "[", "]", "...", limit),
+                auxiliary.snippet(&columns, Some(1), "[", "]", "...", limit),
+                auxiliary.highlight(&columns, 0, "[", "]"),
+                auxiliary.highlight(&columns, 1, "[", "]"),
+            ];
+            assert_eq!(
+                actual, expected,
+                "{declaration}; {tokenizer}; {query}; limit={limit}; {columns:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn auxiliary_text_query_null_and_unmatched_columns_match_stock() {
+        for (title, body, contentless) in [
+            (None, Some("alpha"), false),
+            (Some(""), Some("alpha"), false),
+            (Some("!!!"), Some("alpha"), false),
+            (Some("zero zero zero zero"), Some("alpha"), false),
+            (Some("alpha"), Some("beta"), true),
+        ] {
+            let stock = rusqlite::Connection::open_in_memory().unwrap();
+            let option = if contentless { ", content=''" } else { "" };
+            stock
+                .execute_batch(&format!(
+                    "CREATE VIRTUAL TABLE ft USING fts5(title, body{option})"
+                ))
+                .unwrap();
+            stock
+                .execute(
+                    "INSERT INTO ft(title, body) VALUES (?1, ?2)",
+                    rusqlite::params![title, body],
+                )
+                .unwrap();
+            let expected = stock.query_row(
+                "SELECT snippet(ft, -1, '[', ']', '...', 2), snippet(ft, 0, '[', ']', '...', 2), snippet(ft, 1, '[', ']', '...', 2), highlight(ft, 0, '[', ']'), highlight(ft, 1, '[', ']') FROM ft WHERE ft MATCH 'alpha'",
+                [],
+                |row| (0..5).map(|column| row.get::<_, Option<String>>(column)).collect::<rusqlite::Result<Vec<_>>>(),
+            ).unwrap();
+            let table =
+                Fts5Table::connect(&Cx::new(), &["fts5", "main", "ft", "title", "body"]).unwrap();
+            let auxiliary = table.auxiliary_text_query(&["alpha"]).unwrap();
+            let columns = if contentless {
+                [None, None]
+            } else {
+                [title, body]
+            };
+            let actual = vec![
+                auxiliary.snippet(&columns, None, "[", "]", "...", 2),
+                auxiliary.snippet(&columns, Some(0), "[", "]", "...", 2),
+                auxiliary.snippet(&columns, Some(1), "[", "]", "...", 2),
+                auxiliary.highlight(&columns, 0, "[", "]"),
+                auxiliary.highlight(&columns, 1, "[", "]"),
+            ];
+            assert_eq!(actual, expected, "contentless={contentless}; {columns:?}");
+        }
+    }
 
     #[test]
     fn test_highlight_basic() {
