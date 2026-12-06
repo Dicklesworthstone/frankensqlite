@@ -1172,7 +1172,7 @@ fn format_strftime(
     let mut literal_start = 0;
 
     while i < bytes.len() {
-        if bytes[i] != b'%' || i + 1 >= bytes.len() {
+        if bytes[i] != b'%' {
             i += 1;
             continue;
         }
@@ -1180,9 +1180,10 @@ fn format_strftime(
         result.push_str(&fmt[literal_start..i]);
 
         let spec_suffix = &fmt[i + 1..];
-        let Some(spec) = spec_suffix.chars().next() else {
-            break;
-        };
+        // A '%' that ends the format: date.c's strftime reads the
+        // terminating NUL as its specifier, which is unknown, so the whole
+        // result is NULL (bd-2ewv4).
+        let spec = spec_suffix.chars().next()?;
         i += 1 + spec.len_utf8();
         literal_start = i;
 
@@ -1348,59 +1349,99 @@ fn iso_week(y: i64, m: i64, d: i64) -> (i64, i64) {
 
 // ── timediff ──────────────────────────────────────────────────────────────
 
-/// timediff() of two valid instants.
-fn timediff_impl(ijd1: i64, ijd2: i64) -> String {
-    let (sign, start, end) = if ijd1 >= ijd2 {
-        ('+', ijd2, ijd1)
-    } else {
-        ('-', ijd1, ijd2)
+/// `iJD` of 0000-01-01 00:00:00. timediffFunc adds the remainder left after
+/// its whole years and months to it, so the date computeYMD_HMS spells is a
+/// day count (`D - 1`) and a time.
+const TIMEDIFF_ZERO_IJD: i64 = 1_486_995_408 * 100_000;
+
+/// One timediff() argument as date.c's computeYMD_HMS leaves it: the instant,
+/// and the year, month, day and time of day that timediffFunc reads. Those
+/// stay as written while the input had no timezone offset (`2023-02-31`
+/// keeps day 31), as in stock.
+struct TimediffInstant {
+    ijd: i64,
+    ymd: (i64, i64, i64),
+    time_of_day_ms: i64,
+}
+
+impl TimediffInstant {
+    fn new(parsed: &ParsedTimeValue, ijd: i64) -> Self {
+        Self {
+            ijd,
+            ymd: parsed.ymd.unwrap_or_else(|| ijd_to_ymd(ijd)),
+            time_of_day_ms: parsed
+                .hms
+                .map_or_else(|| (ijd + MS_PER_DAY / 2) % MS_PER_DAY, time_of_day_ms),
+        }
+    }
+}
+
+/// date.c timediffFunc: the `±YYYY-MM-DD HH:MM:SS.SSS` to add to `d2` to
+/// reach `d1` (bd-2ewv4). It does not subtract field by field. It moves
+/// `d2` to `d1`'s year and then month, keeping `d2`'s day and time (a day
+/// past the month's end rolls forward, as computeJD does). It then steps
+/// `d2` one month toward `d1` while `d2` is past it, and spells what remains
+/// as a date counted from 0000-01-01.
+fn timediff_impl(d1: &TimediffInstant, d2: &TimediffInstant) -> String {
+    let (y1, m1, _) = d1.ymd;
+    let (mut y2, mut m2, d2_day) = d2.ymd;
+    // computeJD of d2's day and time in year `y`, month `m`.
+    let moved = |y: i64, m: i64| {
+        ymd_to_day_number(y, m, d2_day) * MS_PER_DAY - MS_PER_DAY / 2 + d2.time_of_day_ms
     };
-
-    let (start_y, start_mo, start_d) = ijd_to_ymd(start);
-    let start_hms = ijd_to_hms(start);
-    let (end_y, end_mo, end_d) = ijd_to_ymd(end);
-    let end_hms = ijd_to_hms(end);
-
-    let mut years = end_y - start_y;
-    let mut months = end_mo - start_mo;
-    let mut days = end_d - start_d;
-    let mut hours = end_hms.hour - start_hms.hour;
-    let mut minutes = end_hms.minute - start_hms.minute;
-    let mut seconds = end_hms.second - start_hms.second;
-    let mut millis = end % 1000 - start % 1000;
-
-    if millis < 0 {
-        millis += 1000;
-        seconds -= 1;
+    let mut d2_ijd = d2.ijd;
+    let forward = d1.ijd >= d2.ijd;
+    let mut years = if forward { y1 - y2 } else { y2 - y1 };
+    if years != 0 {
+        y2 = y1;
+        d2_ijd = moved(y2, m2);
     }
-    if seconds < 0 {
-        seconds += 60;
-        minutes -= 1;
-    }
-    if minutes < 0 {
-        minutes += 60;
-        hours -= 1;
-    }
-    if hours < 0 {
-        hours += 24;
-        days -= 1;
-    }
-    if days < 0 {
-        months -= 1;
-        let (borrow_y, borrow_mo) = if end_mo == 1 {
-            (end_y - 1, 12)
-        } else {
-            (end_y, end_mo - 1)
-        };
-        days += days_in_month(borrow_y, borrow_mo);
-    }
+    let mut months = if forward { m1 - m2 } else { m2 - m1 };
     if months < 0 {
-        months += 12;
         years -= 1;
+        months += 12;
     }
-
+    if months != 0 {
+        m2 = m1;
+        d2_ijd = moved(y2, m2);
+    }
+    while (forward && d1.ijd < d2_ijd) || (!forward && d1.ijd > d2_ijd) {
+        months -= 1;
+        if months < 0 {
+            months = 11;
+            years -= 1;
+        }
+        if forward {
+            m2 -= 1;
+            if m2 < 1 {
+                m2 = 12;
+                y2 -= 1;
+            }
+        } else {
+            m2 += 1;
+            if m2 > 12 {
+                m2 = 1;
+                y2 += 1;
+            }
+        }
+        d2_ijd = moved(y2, m2);
+    }
+    let remainder = if forward {
+        d1.ijd - d2_ijd
+    } else {
+        d2_ijd - d1.ijd
+    };
+    let rest = TIMEDIFF_ZERO_IJD + remainder;
+    let (_, _, day) = ijd_to_ymd(rest);
+    let day_ms = (rest + MS_PER_DAY / 2) % MS_PER_DAY;
+    let sign = if forward { '+' } else { '-' };
     format!(
-        "{sign}{years:04}-{months:02}-{days:02} {hours:02}:{minutes:02}:{seconds:02}.{millis:03}"
+        "{sign}{years:04}-{months:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+        day - 1,
+        day_ms / 3_600_000,
+        day_ms / 60_000 % 60,
+        day_ms / 1000 % 60,
+        day_ms % 1000,
     )
 }
 
@@ -1803,12 +1844,12 @@ impl ScalarFunction for TimediffFunc {
         // date.c isDate with no modifiers: a raw number must be a Julian day,
         // and the instant must be representable.
         let instant = |value: &SqliteValue| {
-            parse_time_value(value)
-                .and_then(|parsed| parsed.ijd)
-                .filter(|&ijd| is_valid_ijd(ijd))
+            let parsed = parse_time_value(value)?;
+            let ijd = parsed.ijd.filter(|&ijd| is_valid_ijd(ijd))?;
+            Some(TimediffInstant::new(&parsed, ijd))
         };
         match (instant(&args[0]), instant(&args[1])) {
-            (Some(j1), Some(j2)) => Ok(SqliteValue::Text(timediff_impl(j1, j2).into())),
+            (Some(d1), Some(d2)) => Ok(SqliteValue::Text(timediff_impl(&d1, &d2).into())),
             _ => Ok(SqliteValue::Null),
         }
     }
@@ -3500,6 +3541,91 @@ mod tests {
             .invoke(&[text("2024-01-01 01:00:00"), text("2023-12-31 23:00:00")])
             .unwrap();
         assert_text(&r, "+0000-00-00 02:00:00.000");
+    }
+
+    #[test]
+    fn test_timediff_steps_months_like_stock_bd_2ewv4() {
+        // timediff(A, B) from SQLite 3.54.1.
+        let cases = [
+            ("2024-03-01", "2024-01-31", "+0000-00-30 00:00:00.000"),
+            ("2024-01-31", "2024-03-01", "-0000-01-01 00:00:00.000"),
+            ("2024-02-29", "2025-02-28", "-0000-11-28 00:00:00.000"),
+            (
+                "9999-12-31 23:59:59.999",
+                "-4713-11-24 12:00:00",
+                "+14712-01-07 11:59:59.999",
+            ),
+            (
+                "-4713-11-24 12:00:00",
+                "9999-12-31 23:59:59.999",
+                "-14712-01-07 11:59:59.999",
+            ),
+            // Cases the field-by-field subtraction already got right.
+            ("2024-03-31", "2024-02-29", "+0000-01-02 00:00:00.000"),
+            ("2024-02-29", "2024-03-31", "-0000-01-02 00:00:00.000"),
+            ("2025-02-28", "2024-02-29", "+0000-11-30 00:00:00.000"),
+            ("2024-03-31", "2023-04-30", "+0000-11-01 00:00:00.000"),
+            ("2024-05-31", "2024-04-30 23:00", "+0000-01-00 01:00:00.000"),
+            (
+                "2024-07-31 01:00",
+                "2024-06-30 02:00",
+                "+0000-01-00 23:00:00.000",
+            ),
+            (
+                "2024-01-01 00:00:00",
+                "2023-12-31 23:59:59.999",
+                "+0000-00-00 00:00:00.001",
+            ),
+            (
+                "2023-12-31 23:59:59.999",
+                "2024-01-01 00:00:00",
+                "-0000-00-00 00:00:00.001",
+            ),
+            // February 31 is read as written, not as March 3.
+            ("2023-03-05", "2023-02-31", "+0000-00-02 00:00:00.000"),
+            ("2023-02-31", "2023-03-05", "-0000-00-02 00:00:00.000"),
+            // A timezone offset normalizes the fields first.
+            (
+                "2024-01-01 10:00+05:30",
+                "2024-01-01 00:00Z",
+                "+0000-00-00 04:30:00.000",
+            ),
+            ("12:00", "11:59:30.5", "+0000-00-00 00:00:29.500"),
+        ];
+        for (a, b, expected) in cases {
+            let r = TimediffFunc.invoke(&[text(a), text(b)]).unwrap();
+            assert_eq!(r, text(expected), "timediff('{a}', '{b}')");
+        }
+        let r = TimediffFunc
+            .invoke(&[
+                SqliteValue::Float(2_460_000.5),
+                SqliteValue::Float(2_459_000.25),
+            ])
+            .unwrap();
+        assert_eq!(r, text("+0002-08-25 06:00:00.000"), "Julian day numbers");
+        // An invalid time value stays NULL.
+        let r = TimediffFunc
+            .invoke(&[text("2000-03-01"), text("1999-12-31 23:59:60")])
+            .unwrap();
+        assert_eq!(r, SqliteValue::Null);
+    }
+
+    #[test]
+    fn test_strftime_trailing_percent_is_null_bd_2ewv4() {
+        // SQLite 3.54.1: a '%' that ends the format makes the result NULL,
+        // while '%%' is a literal percent sign at the end too.
+        for fmt in ["%", "a%", "%Y%"] {
+            let r = StrftimeFunc
+                .invoke(&[text(fmt), text("2024-01-01")])
+                .unwrap();
+            assert_eq!(r, SqliteValue::Null, "strftime('{fmt}')");
+        }
+        for (fmt, expected) in [("a%%", "a%"), ("%Y%%", "2024%"), ("", "")] {
+            let r = StrftimeFunc
+                .invoke(&[text(fmt), text("2024-01-01")])
+                .unwrap();
+            assert_eq!(r, text(expected), "strftime('{fmt}')");
+        }
     }
 
     // ── Subsec modifier ───────────────────────────────────────────────

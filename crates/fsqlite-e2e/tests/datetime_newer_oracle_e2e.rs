@@ -100,6 +100,13 @@ fn timediff_function() {
                 "SELECT timediff('2023-01-01 00:00:00', '2023-01-02 00:00:00')", // negative
                 "SELECT timediff('2024-03-01', '2024-02-01')",                   // leap-Feb month
                 "SELECT timediff('2023-06-15 00:00:00.500', '2023-06-15 00:00:00.000')", // subsec
+                // Month ends: stock steps whole months, it does not borrow
+                // field by field (bd-2ewv4).
+                "SELECT timediff('2024-03-01', '2024-01-31'), timediff('2024-01-31', '2024-03-01')",
+                "SELECT timediff('2024-02-29', '2025-02-28'), timediff('2025-02-28', '2024-02-29')",
+                "SELECT timediff('2024-03-31', '2024-02-29'), timediff('2024-05-31', '2024-04-30 23:00')",
+                "SELECT timediff('2023-03-05', '2023-02-31'), timediff('2023-02-31', '2023-03-05')",
+                "SELECT timediff('9999-12-31 23:59:59.999', '-4713-11-24 12:00:00')",
             ],
             "timediff_function",
         )
