@@ -135,6 +135,90 @@ fn drop_column_used_by_trigger_or_view_is_refused_like_stock() {
     });
 }
 
+/// bd-sm90t: before it edits anything, stock's `DROP COLUMN` runs the schema
+/// test `RENAME` runs (`renameTestSchema(.., "", 0)`): a view or trigger that
+/// already fails to resolve, in the altered database or in TEMP, refuses the
+/// drop and leaves the schema as it was, even when it has nothing to do with
+/// the table. Once the broken object is gone the same drop goes through in
+/// both, which shows the refusal came from that object.
+#[test]
+fn drop_column_refuses_while_any_view_or_trigger_is_broken_like_stock() {
+    const BROKEN_TEMP_TRIGGER: &str = "CREATE TEMP TABLE tt(a, b);\
+         CREATE TEMP TRIGGER ttr AFTER INSERT ON tt BEGIN INSERT INTO tt VALUES (old.a, 1); END;\
+         CREATE TABLE y(a, b, c);";
+    const TEMP_TRIGGER_ERROR: &str = "error in trigger ttr: no such column: old.a";
+    let cases = [
+        (
+            "CREATE TABLE y(a, b, c); CREATE TABLE log(x);\
+             CREATE TRIGGER broken AFTER INSERT ON y BEGIN INSERT INTO log VALUES (old.b); END;",
+            "ALTER TABLE y DROP COLUMN c",
+            "error in trigger broken: no such column: old.b",
+            "DROP TRIGGER broken",
+        ),
+        (
+            "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t; DROP TABLE t;\
+             CREATE TABLE y(a, b, c);",
+            "ALTER TABLE y DROP COLUMN c",
+            "error in view v: no such table: main.t",
+            "DROP VIEW v",
+        ),
+        (
+            BROKEN_TEMP_TRIGGER,
+            "ALTER TABLE y DROP COLUMN c",
+            TEMP_TRIGGER_ERROR,
+            "DROP TRIGGER ttr",
+        ),
+        (
+            BROKEN_TEMP_TRIGGER,
+            "ALTER TABLE tt DROP COLUMN b",
+            TEMP_TRIGGER_ERROR,
+            "DROP TRIGGER ttr",
+        ),
+    ];
+    let compared = [
+        "SELECT type, name, sql FROM sqlite_schema ORDER BY name",
+        "SELECT type, name, sql FROM sqlite_temp_schema ORDER BY name",
+        "SELECT name FROM pragma_table_info('y')",
+        "SELECT name FROM pragma_table_info('tt')",
+    ];
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        for (n, (schema, drop, message, repair)) in cases.iter().enumerate() {
+            let file = dir.path().join(format!("broken-{n}.db"));
+            for target in [":memory:", file.to_str().unwrap()] {
+                let frank = Connection::open(target).await.unwrap();
+                frank.execute_batch(schema).await.unwrap();
+                let stock = rusqlite::Connection::open_in_memory().unwrap();
+                stock.execute_batch(schema).unwrap();
+
+                let stock_error =
+                    stock_error_message(stock.execute_batch(drop).expect_err("stock refuses"));
+                assert_eq!(stock_error, *message, "stock `{drop}` over `{schema}`");
+                let frank_error = frank.execute(drop).await.err().map(|e| e.to_string());
+                assert_eq!(
+                    frank_error.as_deref(),
+                    Some(*message),
+                    "`{drop}` over `{schema}` ({target})"
+                );
+                for sql in compared {
+                    assert_same_rows(&frank, &stock, sql).await;
+                }
+
+                frank.execute(repair).await.unwrap();
+                stock.execute_batch(repair).unwrap();
+                frank
+                    .execute(drop)
+                    .await
+                    .unwrap_or_else(|e| panic!("`{drop}` after `{repair}` ({target}): {e}"));
+                stock.execute_batch(drop).unwrap();
+                for sql in compared {
+                    assert_same_rows(&frank, &stock, sql).await;
+                }
+            }
+        }
+    });
+}
+
 #[test]
 fn rename_keeps_dependents_working_like_stock() {
     asupersync::test_utils::run_test(|| async {

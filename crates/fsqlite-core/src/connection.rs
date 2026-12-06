@@ -88120,6 +88120,25 @@ impl Connection {
                 table
             }
             AlterTableAction::DropColumn(col_name) => {
+                let col_idx = {
+                    let schema = self.schema.borrow();
+                    let table = schema
+                        .iter()
+                        .find(|t| t.name.eq_ignore_ascii_case(table_name))
+                        .ok_or_else(|| FrankenError::NoSuchTable {
+                            name: table_name.clone(),
+                        })?;
+                    Self::drop_column_check(table, col_name)?
+                };
+                // bd-sm90t: after its missing / PRIMARY KEY / UNIQUE /
+                // last-column checks and before it edits anything, SQLite's
+                // sqlite3AlterDropColumn runs renameTestSchema(.., "", 0), the
+                // check RENAME runs: every view and trigger in the altered
+                // database (and in TEMP when the table is not TEMP) must
+                // resolve, or the drop is refused and the schema left as it
+                // was, even for an object that has nothing to do with this
+                // table.
+                self.validate_schema_objects_for_alter_rename(alters_temp_table, &owner_schema)?;
                 let mut schema = self.schema.borrow_mut();
                 let table = schema
                     .iter_mut()
@@ -88127,7 +88146,6 @@ impl Connection {
                     .ok_or_else(|| FrankenError::NoSuchTable {
                         name: table_name.clone(),
                     })?;
-                let col_idx = Self::drop_column_check(table, col_name)?;
 
                 let index_references_dropped_column = |index: &IndexSchema| -> Result<bool> {
                     let key_expression_references_column =
