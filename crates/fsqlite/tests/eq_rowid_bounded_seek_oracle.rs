@@ -746,6 +746,26 @@ async fn assert_eq_rowid_bounded_covering_aggregates(path: &str) {
             );
         }
     }
+    // A WHERE that does not imply c = 3 cannot use p_a: its rows are not all
+    // in the index. Stock searches the table by rowid, and so must fsqlite.
+    for not_implied in [
+        "SELECT count(*) FROM p WHERE a = 7 AND id > 105 AND c = 7",
+        "SELECT count(*) FROM p WHERE a = 7 AND id > 105 AND (c = 3 OR c = 7)",
+    ] {
+        assert_eq!(
+            frank_rows(&f, not_implied).await,
+            sqlite_rows(&r, not_implied),
+            "`{not_implied}`"
+        );
+        assert!(
+            !stock_plan_is_covering(&r, not_implied),
+            "stock 3.54.1 cannot read `{not_implied}` from p_a"
+        );
+        assert!(
+            !opens_index(&f, not_implied, "p_a").await,
+            "`{not_implied}` does not imply p_a's predicate, so it must not read p_a"
+        );
+    }
 
     // An exclusive maximum bound cannot be implemented by incrementing
     // the integer: it must reject the last representable rowid as well.
