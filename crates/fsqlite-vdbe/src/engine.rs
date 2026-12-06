@@ -5968,11 +5968,13 @@ impl PageWriter for SharedTxnPageIo {
                     )));
                 }
                 drop(handle);
-                match self
+                // bd-1vq1j: bind before `match` so the `RefMut` drops before
+                // `clear_stale_synthetic_pending_commit_surface` borrows `self.txn`.
+                let write_result = self
                     .txn
                     .borrow_mut()
-                    .try_write_page_data_sync(cx, page_no, data)
-                {
+                    .try_write_page_data_sync(cx, page_no, data);
+                match write_result {
                     Ok(None) => {
                         self.clear_stale_synthetic_pending_commit_surface(cx, "write_page_fast")?;
                         Ok(None)
@@ -6081,23 +6083,29 @@ impl PageWriter for SharedTxnPageIo {
                     if let Err(stage_error) =
                         concurrent_stage_prepared_write_marker(&mut handle, page_no)
                     {
-                        Self::restore_concurrent_page_state(
-                            &ctx,
+                        // bd-1vq1j: restore directly using the already-held `handle`
+                        // guard instead of re-locking `ctx.handle`.
+                        if let Err(restore_error) = concurrent_restore_page_state(
+                            &mut handle,
+                            &ctx.lock_table,
                             &prior_page_state,
-                            &format!(
-                                "MVCC write staging failed: {stage_error}; MVCC state restore failed"
-                            ),
-                        )?;
+                        ) {
+                            return Err(FrankenError::Internal(format!(
+                                "MVCC write staging failed: {stage_error}; MVCC state restore failed: {restore_error}"
+                            )));
+                        }
                         return Err(FrankenError::Internal(format!(
                             "MVCC write staging failed: {stage_error}"
                         )));
                     }
                 }
-                match self
+                // bd-1vq1j: bind before `match` so the `RefMut` drops before
+                // `clear_stale_synthetic_pending_commit_surface` borrows `self.txn`.
+                let write_result = self
                     .txn
                     .borrow_mut()
-                    .try_write_page_data_sync(cx, page_no, data)
-                {
+                    .try_write_page_data_sync(cx, page_no, data);
+                match write_result {
                     Ok(None) => {
                         self.clear_stale_synthetic_pending_commit_surface(cx, "write_page_tier1")?;
                         Ok(None)
@@ -56532,6 +56540,138 @@ mod tests {
         assert!(
             writer.held_locks().contains(&page_no),
             "in-place mutation must preserve the page lock"
+        );
+    }
+
+    #[test]
+    fn test_shared_txn_page_io_try_write_page_sync_clears_synthetic_page_one_without_double_borrow()
+    {
+        // bd-1vq1j: both Tier1FirstTouch and Tier0AlreadyOwned arms of
+        // SharedTxnPageIo::try_write_page_sync must release the `self.txn`
+        // RefMut before calling `clear_stale_synthetic_pending_commit_surface`,
+        // which calls `self.txn.borrow()` whenever page 1 has synthetic
+        // conflict-only tracking.
+        use std::path::PathBuf;
+
+        use fsqlite_pager::{MvccPager as _, SimplePager, TransactionMode};
+        use fsqlite_types::Snapshot;
+        use fsqlite_vfs::MemoryVfs;
+
+        let _guard = VDBE_OBSERVABILITY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let vfs = MemoryVfs::new();
+        let path = PathBuf::from("/shared_txn_page_io_try_write_page_sync_bd_1vq1j.db");
+        let cx = Cx::new();
+        let pager = run_async(SimplePager::open_with_cx(&cx, vfs, &path, PageSize::MIN)).unwrap();
+        let page_no = {
+            // Allocate and commit page 2 so writing page 2 does not grow the
+            // database and `page_one_in_pending_commit_surface()` returns false.
+            let mut setup = run_async(pager.begin(&cx, TransactionMode::Immediate)).unwrap();
+            let allocated = run_async(setup.allocate_page(&cx)).unwrap();
+            run_async(setup.write_page(&cx, allocated, &vec![0x02; PageSize::MIN.as_usize()]))
+                .unwrap();
+            run_async(setup.commit(&cx)).unwrap();
+            allocated
+        };
+        let txn = run_async(pager.begin(&cx, TransactionMode::Concurrent)).unwrap();
+
+        let registry = Arc::new(Mutex::new(ConcurrentRegistry::new()));
+        let lock_table = Arc::new(InProcessPageLockTable::new());
+        let commit_index = Arc::new(CommitIndex::new());
+        let snapshot = Snapshot::new(CommitSeq::new(7), SchemaEpoch::new(1));
+
+        let (_session_id, handle) = {
+            let mut guard = registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let session_id = guard
+                .begin_concurrent(snapshot)
+                .expect("session should register");
+            let handle = guard
+                .handle(session_id)
+                .expect("session handle must be present");
+            (session_id, handle)
+        };
+
+        let mut page_io = SharedTxnPageIo::with_concurrent(
+            txn,
+            Arc::clone(&handle),
+            Arc::clone(&lock_table),
+            Arc::clone(&commit_index),
+            0,
+        );
+
+        // Arm synthetic conflict-only tracking on page 1 and run Tier1FirstTouch.
+        {
+            let mut h = handle.lock();
+            concurrent_track_write_conflict_page(&mut h, &lock_table, PageNumber::ONE)
+                .expect("synthetic page 1 conflict tracking should arm");
+            assert!(concurrent_page_is_synthetic_conflict_only(
+                &h,
+                PageNumber::ONE
+            ));
+        }
+        let tier1_bytes = vec![0x22; PageSize::MIN.as_usize()];
+        let tier1_res = page_io
+            .try_write_page_data_sync(&cx, page_no, PageData::from_vec(tier1_bytes.clone()))
+            .expect("Tier1FirstTouch try_write_page_data_sync must not double-borrow RefCell");
+        assert!(
+            tier1_res.is_none(),
+            "Tier1FirstTouch sync write should complete synchronously"
+        );
+        let page_one_needed_after_tier1 = page_io
+            .txn
+            .borrow()
+            .page_one_in_pending_commit_surface()
+            .unwrap();
+        assert_eq!(
+            concurrent_page_is_synthetic_conflict_only(&handle.lock(), PageNumber::ONE),
+            page_one_needed_after_tier1,
+            "Tier1FirstTouch synthetic page 1 tracking must match pending commit surface"
+        );
+        assert_eq!(
+            run_async(page_io.read_page_data(&cx, page_no))
+                .unwrap()
+                .as_bytes(),
+            tier1_bytes.as_slice()
+        );
+
+        // Re-arm synthetic conflict-only tracking on page 1 (if cleared) and run Tier0AlreadyOwned.
+        {
+            let mut h = handle.lock();
+            if !concurrent_page_is_synthetic_conflict_only(&h, PageNumber::ONE) {
+                concurrent_track_write_conflict_page(&mut h, &lock_table, PageNumber::ONE)
+                    .expect("synthetic page 1 conflict tracking should re-arm");
+            }
+            assert!(concurrent_page_is_synthetic_conflict_only(
+                &h,
+                PageNumber::ONE
+            ));
+        }
+        let tier0_bytes = vec![0x33; PageSize::MIN.as_usize()];
+        let tier0_res = page_io
+            .try_write_page_data_sync(&cx, page_no, PageData::from_vec(tier0_bytes.clone()))
+            .expect("Tier0AlreadyOwned try_write_page_data_sync must not double-borrow RefCell");
+        assert!(
+            tier0_res.is_none(),
+            "Tier0AlreadyOwned sync write should complete synchronously"
+        );
+        let page_one_needed_after_tier0 = page_io
+            .txn
+            .borrow()
+            .page_one_in_pending_commit_surface()
+            .unwrap();
+        assert_eq!(
+            concurrent_page_is_synthetic_conflict_only(&handle.lock(), PageNumber::ONE),
+            page_one_needed_after_tier0,
+            "Tier0AlreadyOwned synthetic page 1 tracking must match pending commit surface"
+        );
+        assert_eq!(
+            run_async(page_io.read_page_data(&cx, page_no))
+                .unwrap()
+                .as_bytes(),
+            tier0_bytes.as_slice()
         );
     }
 
