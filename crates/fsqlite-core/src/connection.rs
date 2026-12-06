@@ -117016,11 +117016,13 @@ impl Connection {
                     let mut found = false;
                     let mut saw_null = false;
 
+                    // A plain left column defines BINARY before the right
+                    // side's declared collation is consulted (bd-gmrcg).
                     let (left_explicit_collation, left_effective_collation) = {
                         let schema = self.schema.borrow();
                         (
                             operand_explicit_collation(e).map(str::to_owned),
-                            resolve_operand_collation(e, &schema),
+                            resolve_operand_defining_collation(e, &schema),
                         )
                     };
                     let subquery_collation = {
@@ -178308,6 +178310,31 @@ fn resolve_operand_collation(expr: &Expr, schemas: &[TableSchema]) -> Option<Str
         }
     }
     None
+}
+
+/// The collation an operand defines in a comparison, as stock's
+/// sqlite3ExprCollSeq computes it. This is `resolve_operand_collation`, except
+/// that a table column with no declared collation still defines BINARY:
+/// stock falls back to db->pDfltColl for any column. A comparison that tries
+/// the left operand's collation before the right's needs this, so that a
+/// plain left column decides with BINARY before a NOCASE right side is
+/// consulted (bd-gmrcg).
+fn resolve_operand_defining_collation(expr: &Expr, schemas: &[TableSchema]) -> Option<String> {
+    if let Some(collation) = resolve_operand_collation(expr, schemas) {
+        return Some(collation);
+    }
+    let Expr::Column(cr, _) = index_declared_collation_source_expr(expr) else {
+        return None;
+    };
+    schemas
+        .iter()
+        .any(|schema| {
+            cr.table
+                .as_ref()
+                .is_none_or(|t| t.eq_ignore_ascii_case(&schema.name))
+                && schema.column_index(&cr.column).is_some()
+        })
+        .then(|| "BINARY".to_owned())
 }
 
 fn operand_explicit_collation(expr: &Expr) -> Option<&str> {

@@ -51526,11 +51526,39 @@ fn in_probe_comparison_collation(
     probe_source: &InProbeSource<'_>,
     probe_scan: &ScanCtx<'_>,
 ) -> Option<String> {
-    extract_collation(operand)
-        .map(str::to_owned)
-        .or_else(|| in_probe_value_explicit_collation(probe_source))
-        .or_else(|| effective_collation_ctx(operand, Some(operand_ctx)).map(str::to_owned))
-        .or_else(|| in_probe_value_effective_collation(probe_source, probe_scan))
+    in_comparison_collation(
+        operand,
+        operand_ctx,
+        in_probe_value_explicit_collation(probe_source),
+        || in_probe_value_effective_collation(probe_source, probe_scan),
+    )
+}
+
+/// sqlite3BinaryCompareCollSeq for an IN probe: an explicit COLLATE on the
+/// operand, then one on the probe value (`probe_explicit`), then the
+/// operand's own collation, and only when the operand has none, the probe
+/// value's (`probe_implicit`). A column always has a collation, its declared
+/// one or BINARY (sqlite3ExprCollSeq falls back to db->pDfltColl). So a plain
+/// column on the left decides with BINARY before a NOCASE probe column is
+/// consulted, as `b = a` does (bd-gmrcg). BINARY is returned as `None`, the
+/// comparison's default.
+fn in_comparison_collation(
+    operand: &Expr,
+    operand_ctx: &ScanCtx<'_>,
+    probe_explicit: Option<String>,
+    probe_implicit: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if let Some(explicit) = extract_collation(operand) {
+        return Some(explicit.to_owned());
+    }
+    if probe_explicit.is_some() {
+        return probe_explicit;
+    }
+    match declared_collation_ctx(operand, Some(operand_ctx)) {
+        Some(declared) if declared.eq_ignore_ascii_case("BINARY") => None,
+        Some(declared) => Some(declared.to_owned()),
+        None => probe_implicit(),
+    }
 }
 
 fn probe_source_value_is_unique(probe_source: &InProbeSource<'_>) -> bool {
@@ -52912,11 +52940,11 @@ fn emit_in_probe_expr(
         )
     };
     let comparison_collation = if is_correlated {
-        extract_collation(operand)
-            .map(str::to_owned)
-            .or_else(|| in_probe_value_explicit_collation(&probe_source))
-            .or_else(|| effective_collation_ctx(operand, Some(scan_ctx)).map(str::to_owned))
-            .or_else(|| match probe_source.value {
+        in_comparison_collation(
+            operand,
+            scan_ctx,
+            in_probe_value_explicit_collation(&probe_source),
+            || match probe_source.value {
                 InProbeValue::Rowid => None,
                 InProbeValue::FirstColumn => probe_source
                     .table
@@ -52926,7 +52954,8 @@ fn emit_in_probe_expr(
                 InProbeValue::Expr(expr) => {
                     fallback_effective_collation(expr, &probe_scan, Some(scan_ctx))
                 }
-            })
+            },
+        )
     } else {
         in_probe_comparison_collation(operand, scan_ctx, &probe_source, &probe_scan)
     }
@@ -67870,8 +67899,23 @@ mod tests {
             .expect("complex IN should materialize its selected membership set");
         assert_eq!(
             membership_open.p4,
+            P4::None,
+            "the plain left column `a` keeps its BINARY before the RHS output's NOCASE (bd-gmrcg)"
+        );
+        // An expression on the left has no collation of its own, so the RHS
+        // output collation governs the membership probe.
+        let expr_ops = in_subquery_program_ops(
+            "SELECT (a || '') IN (SELECT v AS k FROM s ORDER BY k LIMIT 1) FROM t",
+            &schema,
+        );
+        let expr_membership_open = expr_ops
+            .iter()
+            .find(|op| op.opcode == Opcode::OpenAutoindex)
+            .expect("complex IN should materialize its selected membership set");
+        assert_eq!(
+            expr_membership_open.p4,
             P4::Collation("NOCASE".to_owned()),
-            "the RHS output collation must govern the final membership probe"
+            "the RHS output collation must govern a collation-free left operand"
         );
     }
 
