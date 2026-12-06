@@ -305,11 +305,12 @@ use fsqlite_wal::{WalFile, WalSalts};
 #[cfg(feature = "diagnostic-pragmas")]
 use fsqlite_mvcc::SsiReadSetSummary;
 use fsqlite_mvcc::{
-    ActiveSessionCount, CommitIndex, ConcurrentHandle, ConcurrentRegistry,
+    ActiveSessionCount, AllocatorKey, CommitIndex, ConcurrentHandle, ConcurrentRegistry,
     ConcurrentRowIdAllocator,
     ConcurrentSavepoint, FcwResult, FlatCombiningMetrics, GcScheduler, GcTickResult, GcTodo,
     InProcessPageLockTable, MvccError, PreparedConcurrentCommit, PublicationPendingLease,
-    RowidAllocSavepointMark, SharedConcurrentHandle, SsiDecisionCard, SsiDecisionCardDraft,
+    RowidAllocSavepointMark, SharedConcurrentHandle, SharedSessionRowIdCache, SsiDecisionCard,
+    SsiDecisionCardDraft,
     SsiDecisionQuery,
     SsiDecisionType, SsiEProcessConfig, SsiEProcessGate, SsiEProcessSnapshot, SsiEvidenceLedger,
     VersionStore, concurrent_abort, concurrent_clear_page_state, concurrent_commit_read_only,
@@ -17485,6 +17486,12 @@ pub struct Connection {
     /// way `ROLLBACK TO` rewinds to its savepoint's mark, so the next
     /// transaction does not continue from rolled-back AUTOINCREMENT values.
     concurrent_txn_rowid_mark: RefCell<Option<RowidAllocSavepointMark>>,
+    /// bd-w4pr1.9: per-connection session-scoped cache of reserved rowid ranges
+    /// drawn from `_shared_mvcc_state.rowid_allocator`. Lazily initialized on
+    /// first concurrent VDBE execution and shared with `VdbeEngine` via `Rc` so
+    /// direct-insert-only and 1-row autocommit paths pay zero heap allocation
+    /// and zero `RefCell` borrow overhead.
+    concurrent_rowid_cache: std::cell::OnceCell<Rc<SharedSessionRowIdCache>>,
     /// Private `:memory:` direct-DML roots already registered with the
     /// concurrent write surface for the current session. Direct mutation
     /// fast paths can update transaction-local state before any page bytes are
@@ -19769,6 +19776,7 @@ impl Connection {
             wal_fec_pipeline: RefCell::new(None),
             concurrent_session_id: RefCell::new(None),
             concurrent_txn_rowid_mark: RefCell::new(None),
+            concurrent_rowid_cache: std::cell::OnceCell::new(),
             memory_concurrent_synced_write_roots: RefCell::new(SmallVec::new()),
             cached_concurrent_handle: RefCell::new(None),
             concurrent_lock_table: Arc::clone(&shared_mvcc_state.lock_table),
@@ -20525,6 +20533,7 @@ impl Connection {
             wal_fec_pipeline: RefCell::new(None),
             concurrent_session_id: RefCell::new(None),
             concurrent_txn_rowid_mark: RefCell::new(None),
+            concurrent_rowid_cache: std::cell::OnceCell::new(),
             memory_concurrent_synced_write_roots: RefCell::new(SmallVec::new()),
             cached_concurrent_handle: RefCell::new(None),
             concurrent_lock_table: Arc::clone(&shared_mvcc_state.lock_table),
@@ -32679,8 +32688,12 @@ impl Connection {
                         &self.concurrent_commit_index,
                         busy_timeout_ms,
                     );
-                    engine.set_concurrent_rowid_allocator_ref(
+                    let rowid_cache = self
+                        .concurrent_rowid_cache
+                        .get_or_init(|| Rc::new(SharedSessionRowIdCache::new()));
+                    engine.set_concurrent_rowid_allocator_and_cache_ref(
                         &self._shared_mvcc_state.rowid_allocator,
+                        rowid_cache,
                         SchemaEpoch::new((*self.schema_cookie.borrow()).into()),
                         session_id,
                         self.concurrent_rowid_statement.get(),
@@ -32692,8 +32705,11 @@ impl Connection {
             } else {
                 engine.set_transaction(txn);
             }
-        } else if enable_storage_reads_when_no_txn {
-            engine.enable_storage_read_cursors(true);
+        } else {
+            engine.clear_concurrent_rowid_bindings();
+            if enable_storage_reads_when_no_txn {
+                engine.enable_storage_read_cursors(true);
+            }
         }
     }
 
@@ -34927,11 +34943,14 @@ impl Connection {
                 }
                 self.clear_cached_concurrent_handle();
                 registry.remove_and_recycle(session_id);
-                // bd-elcjy: release this session's rowid reservations.
+                // bd-elcjy / bd-w4pr1.9: flush any unused local rowid range tail
+                // and release this session's rowid reservations.
+                self.flush_concurrent_rowid_cache(session_id);
                 self._shared_mvcc_state
                     .rowid_allocator
                     .clear_session(session_id);
             }
+            self.clear_concurrent_rowid_cache();
             *self.concurrent_session_id.get_mut() = None;
             *self.in_transaction.get_mut() = false;
             *self.implicit_txn.get_mut() = false;
@@ -43371,6 +43390,7 @@ impl Connection {
         // for this root page yet (it will be seeded from the live B-tree
         // at first consultation, which already reflects the insert).
         self.qf_record_insert(direct.root_page, rowid);
+        self.note_direct_insert_rowid_for_concurrent_cache(direct.root_page, rowid);
         Ok(rowid)
     }
 
@@ -47684,9 +47704,17 @@ impl Connection {
                     && rowid_statement != 0
                     && let Some(session_id) = *self.concurrent_session_id.borrow()
                 {
-                    self._shared_mvcc_state
-                        .rowid_allocator
-                        .rewind_statement(session_id, rowid_statement);
+                    if let Some(cache) = self.concurrent_rowid_cache.get() {
+                        cache.rewind_statement(
+                            &self._shared_mvcc_state.rowid_allocator,
+                            session_id,
+                            rowid_statement,
+                        );
+                    } else {
+                        self._shared_mvcc_state
+                            .rowid_allocator
+                            .rewind_statement(session_id, rowid_statement);
+                    }
                 }
 
                 if concurrent_rollback_succeeded && pager_rollback_succeeded {
@@ -76339,6 +76367,7 @@ impl Connection {
             *self.active_txn.borrow_mut() = Some(txn);
             self.note_autocommit_txn_started();
             *self.concurrent_session_id.borrow_mut() = concurrent_session;
+            self.clear_concurrent_rowid_cache();
             // :memory: fast path uses serialized mode internally — set
             // concurrent_txn=false so VDBE dispatch skips ConcurrentExecContext
             // setup (which would try to access the registry we bypassed).
@@ -76487,6 +76516,7 @@ impl Connection {
             self.clear_cached_concurrent_handle();
         }
         *self.concurrent_session_id.borrow_mut() = concurrent_session;
+        self.clear_concurrent_rowid_cache();
         // bd-gh-147: a recycled session id must begin with no stale rowid
         // reservation tracking left over from a prior transaction.
         if let Some(session_id) = concurrent_session {
@@ -76505,6 +76535,70 @@ impl Connection {
         Ok(true)
     }
 
+    /// bd-w4pr1.9: drop all locally cached rowid ranges without touching the
+    /// shared allocator (safe before a fresh transaction or `rewind_to_mark`).
+    #[inline]
+    fn clear_concurrent_rowid_cache(&self) {
+        if let Some(cache) = self.concurrent_rowid_cache.get() {
+            cache.clear();
+        }
+    }
+
+    /// bd-w4pr1.9: flush any unused locally cached rowid range tails for
+    /// `session_id` back to the shared allocator and clear the local cache.
+    #[inline]
+    fn flush_concurrent_rowid_cache(&self, session_id: u64) {
+        if let Some(cache) = self.concurrent_rowid_cache.get() {
+            cache.flush_all_to(&self._shared_mvcc_state.rowid_allocator, session_id);
+        }
+    }
+
+    /// bd-w4pr1.9: keep mixed VDBE + direct-simple-insert transactions
+    /// consistent if a prior VDBE insert in the same concurrent transaction
+    /// cached an unused rowid range for `root_page`. Zero-borrow fast path when
+    /// no VDBE batch ranges exist.
+    #[inline]
+    fn note_direct_insert_rowid_for_concurrent_cache(&self, root_page: i32, rowid: i64) {
+        if let Some(cache) = self.concurrent_rowid_cache.get()
+            && cache.has_ranges()
+        {
+            self.note_direct_insert_rowid_for_concurrent_cache_slow(cache, root_page, rowid);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn note_direct_insert_rowid_for_concurrent_cache_slow(
+        &self,
+        cache: &SharedSessionRowIdCache,
+        root_page: i32,
+        rowid: i64,
+    ) {
+        let Some(session_id) = *self.concurrent_session_id.borrow() else {
+            return;
+        };
+        let Ok(root_page_u32) = u32::try_from(root_page) else {
+            return;
+        };
+        let key = AllocatorKey {
+            schema_epoch: SchemaEpoch::new((*self.schema_cookie.borrow()).into()),
+            table_id: fsqlite_types::TableId::new(root_page_u32),
+        };
+        if cache.flush_key_to(&self._shared_mvcc_state.rowid_allocator, session_id, key) {
+            self._shared_mvcc_state
+                .rowid_allocator
+                .bump_explicit_floor_for_statement(
+                    key,
+                    (rowid > 0).then(|| fsqlite_types::RowId::new(rowid)),
+                    0,
+                    fsqlite_types::RowIdMode::Normal,
+                    session_id,
+                    self.concurrent_rowid_statement.get(),
+                    rowid,
+                );
+        }
+    }
+
     /// End the current concurrent session id and release its shared
     /// rowid-allocator reservation tracking.
     ///
@@ -76514,12 +76608,16 @@ impl Connection {
     /// transactions. This teardown clear — called wherever a concurrent session
     /// ends (`concurrent_session_id` returns to `None`) — is what actually frees
     /// the entries. A no-op when there is no active concurrent session.
+    #[inline]
     fn end_concurrent_rowid_session(&self) {
         *self.concurrent_txn_rowid_mark.borrow_mut() = None;
         if let Some(session_id) = self.concurrent_session_id.borrow_mut().take() {
+            self.flush_concurrent_rowid_cache(session_id);
             self._shared_mvcc_state
                 .rowid_allocator
                 .clear_session(session_id);
+        } else {
+            self.clear_concurrent_rowid_cache();
         }
     }
 
@@ -76535,7 +76633,10 @@ impl Connection {
         if let Some(mark) = self.concurrent_txn_rowid_mark.borrow_mut().take()
             && mark.session_id() == session_id
         {
+            self.clear_concurrent_rowid_cache();
             self._shared_mvcc_state.rowid_allocator.rewind_to_mark(&mark);
+        } else {
+            self.flush_concurrent_rowid_cache(session_id);
         }
     }
 
@@ -79119,7 +79220,9 @@ impl Connection {
                             self.clear_cached_concurrent_handle();
                             lock_unpoisoned(&self.concurrent_registry)
                                 .remove_and_recycle(session_id);
-                            // bd-elcjy: release this session's rowid reservations.
+                            // bd-elcjy / bd-w4pr1.9: flush any unused local rowid
+                            // tail and release this session's rowid reservations.
+                            self.flush_concurrent_rowid_cache(session_id);
                             self._shared_mvcc_state
                                 .rowid_allocator
                                 .clear_session(session_id);
@@ -82074,7 +82177,7 @@ impl Connection {
         self.cached_vdbe_engine
             .borrow()
             .as_ref()
-            .and_then(|engine| engine.autoinc_alloc_high_water().get(&root_page).copied())
+            .and_then(|engine| engine.autoinc_alloc_high_water_for(root_page))
             .unwrap_or(0)
     }
 
@@ -82146,7 +82249,7 @@ impl Connection {
             .cached_vdbe_engine
             .borrow()
             .as_ref()
-            .and_then(|engine| engine.autoinc_alloc_high_water().get(&root_page).copied())
+            .and_then(|engine| engine.autoinc_alloc_high_water_for(root_page))
             .unwrap_or(0);
         let high_water = max_rowid
             .max(allocated_hw)
@@ -82201,7 +82304,7 @@ impl Connection {
                 .cached_vdbe_engine
                 .borrow()
                 .as_ref()
-                .and_then(|engine| engine.autoinc_alloc_high_water().get(&root_page).copied())
+                .and_then(|engine| engine.autoinc_alloc_high_water_for(root_page))
                 .unwrap_or(0);
             let max_rowid = self.table_max_rowid_in_txn(cx, txn, root_page).await?;
             let key = table_name.to_ascii_lowercase();
@@ -97090,6 +97193,7 @@ impl Connection {
             self.clear_cached_concurrent_handle();
         }
         *self.concurrent_session_id.borrow_mut() = concurrent_session;
+        self.clear_concurrent_rowid_cache();
         // bd-gwoit: remember the shared rowid allocator at BEGIN so an aborted
         // transaction can give back the rowids it reserved.
         *self.concurrent_txn_rowid_mark.borrow_mut() = concurrent_session.map(|session_id| {
@@ -99219,6 +99323,7 @@ impl Connection {
             // connection-local sqlite_sequence_cache is restored above; the
             // shared allocator's CAS is the authoritative concurrency guard.
             if let Some(mark) = &rowid_alloc_mark {
+                self.clear_concurrent_rowid_cache();
                 self._shared_mvcc_state.rowid_allocator.rewind_to_mark(mark);
             }
             // MVCC GC (bd-3bql / 5E.5): After savepoint rollback, trigger GC if scheduler permits.
@@ -99527,6 +99632,7 @@ impl Connection {
                 self.clear_cached_concurrent_handle();
             }
             *self.concurrent_session_id.borrow_mut() = concurrent_session;
+            self.clear_concurrent_rowid_cache();
             // bd-gwoit: as at BEGIN, so a full ROLLBACK of this implicit
             // transaction gives back the rowids it reserved.
             *self.concurrent_txn_rowid_mark.borrow_mut() = concurrent_session.map(|session_id| {
@@ -99600,9 +99706,12 @@ impl Connection {
         } else {
             None
         };
-        // bd-gh-147: snapshot the shared rowid allocator for this session so a
-        // later ROLLBACK TO can reclaim this session's contiguous reservations.
+        // bd-gh-147 / bd-w4pr1.9: flush any unused local rowid range tail before
+        // snapshotting the shared allocator so the savepoint mark matches the
+        // exact last consumed rowid and a later ROLLBACK TO reclaims everything
+        // allocated after this savepoint.
         let rowid_alloc_mark = self.concurrent_session_id.borrow().map(|session_id| {
+            self.flush_concurrent_rowid_cache(session_id);
             self._shared_mvcc_state
                 .rowid_allocator
                 .mark_savepoint(session_id)
@@ -135699,6 +135808,10 @@ impl Drop for Connection {
                 }
                 self.clear_cached_concurrent_handle();
                 registry.remove_and_recycle(session_id);
+                self.flush_concurrent_rowid_cache(session_id);
+                self._shared_mvcc_state
+                    .rowid_allocator
+                    .clear_session(session_id);
             }
 
             self._shared_mvcc_state

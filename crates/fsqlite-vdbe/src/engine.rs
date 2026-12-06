@@ -334,13 +334,12 @@ use fsqlite_func::{
 use fsqlite_mvcc::ConcurrentPageState;
 use fsqlite_mvcc::{
     AllocatorKey, CommitIndex, CommitLog, ConcurrentRowIdAllocator, InProcessPageLockTable,
-    MvccError, RowIdAllocError, SharedConcurrentHandle, TimeTravelSnapshot, TimeTravelTarget,
-    VersionStore,
-    concurrent_clear_page_state, concurrent_free_page, concurrent_has_page_state,
-    concurrent_page_is_synthetic_conflict_only, concurrent_page_read_status, concurrent_page_state,
-    concurrent_prepare_write_page, concurrent_restore_page_state,
-    concurrent_stage_prepared_write_marker, concurrent_track_write_conflict_page,
-    create_time_travel_snapshot,
+    MvccError, RowIdAllocError, SharedConcurrentHandle, SharedSessionRowIdCache, TimeTravelSnapshot,
+    TimeTravelTarget, VersionStore, concurrent_clear_page_state, concurrent_free_page,
+    concurrent_has_page_state, concurrent_page_is_synthetic_conflict_only,
+    concurrent_page_read_status, concurrent_page_state, concurrent_prepare_write_page,
+    concurrent_restore_page_state, concurrent_stage_prepared_write_marker,
+    concurrent_track_write_conflict_page, create_time_travel_snapshot,
 };
 #[cfg(test)]
 use fsqlite_mvcc::{concurrent_read_page, concurrent_write_page};
@@ -12069,6 +12068,9 @@ pub struct VdbeEngine {
     /// `INSERT OR IGNORE` conflict discards. `sqlite_sequence` must advance to
     /// this high-water (stock sqlite3 burns the allocated rowid), which the
     /// inserted-row scan alone cannot observe.
+    /// Inline fast slot `(root_page, high_water)` avoids allocating a `BTreeMap`
+    /// node for single-table `AUTOINCREMENT` statements (`root_page == 0` when empty).
+    autoinc_alloc_hot: (i32, i64),
     autoinc_alloc_high_water: BTreeMap<i32, i64>,
     /// Cursor ID used by the last Insert opcode (for conflict resolution in
     /// `IdxInsert`: allows the index handler to undo or replace the table row).
@@ -12085,6 +12087,8 @@ pub struct VdbeEngine {
     autoincrement_seq_by_root_page: HashMap<i32, i64>,
     /// Shared allocator used for implicit rowid assignment in concurrent mode.
     concurrent_rowid_allocator: Option<Arc<ConcurrentRowIdAllocator>>,
+    /// Per-connection session-scoped range cache backed by `LocalRowIdCache` (bd-w4pr1.9).
+    concurrent_rowid_cache: Option<Rc<SharedSessionRowIdCache>>,
     /// Schema epoch namespace for concurrent rowid reservations.
     concurrent_rowid_schema_epoch: SchemaEpoch,
     /// Concurrent session id owning implicit rowid reservations (bd-gh-147), so
@@ -13428,12 +13432,14 @@ impl VdbeEngine {
             insert_rollback_flags: 0,
             last_insert_rowid: 0,
             last_insert_rowid_valid: false,
+            autoinc_alloc_hot: (0, 0),
             autoinc_alloc_high_water: BTreeMap::new(),
             last_insert_cursor_id: None,
             fk_counter: 0,
             constraint_failure_action: None,
             autoincrement_seq_by_root_page: HashMap::new(),
             concurrent_rowid_allocator: None,
+            concurrent_rowid_cache: None,
             concurrent_rowid_schema_epoch: SchemaEpoch::ZERO,
             concurrent_rowid_session_id: 0,
             concurrent_rowid_statement: 0,
@@ -13919,14 +13925,18 @@ impl VdbeEngine {
         self.insert_rollback_flags = 0;
         self.last_insert_rowid = 0;
         self.last_insert_rowid_valid = false;
-        self.autoinc_alloc_high_water.clear();
+        self.autoinc_alloc_hot = (0, 0);
+        if !self.autoinc_alloc_high_water.is_empty() {
+            self.autoinc_alloc_high_water.clear();
+        }
         self.last_insert_cursor_id = None;
         self.fk_counter = 0;
         self.constraint_failure_action = None;
         if !preserve_runtime_setup {
             self.autoincrement_seq_by_root_page.clear();
+            self.concurrent_rowid_allocator = None;
+            self.concurrent_rowid_cache = None;
         }
-        self.concurrent_rowid_allocator = None;
         self.concurrent_rowid_schema_epoch = SchemaEpoch::ZERO;
         self.concurrent_rowid_session_id = 0;
         self.concurrent_rowid_statement = 0;
@@ -13998,6 +14008,7 @@ impl VdbeEngine {
         self.insert_rollback_flags = 0;
         self.last_insert_rowid = 0;
         self.last_insert_rowid_valid = false;
+        self.autoinc_alloc_hot = (0, 0);
         if !self.autoinc_alloc_high_water.is_empty() {
             self.autoinc_alloc_high_water.clear();
         }
@@ -14278,35 +14289,63 @@ impl VdbeEngine {
     /// An AUTOINCREMENT table keeps it (stock's `sqlite_sequence` records a
     /// burned value) unless `statement_failed`: a failed statement never runs
     /// stock's `sqlite_sequence` update, so its rowids are not burned.
+    #[inline]
     fn reclaim_unlanded_storage_cursor_rowid_with_allocator(
         allocator: Option<&ConcurrentRowIdAllocator>,
+        rowid_cache: Option<&SharedSessionRowIdCache>,
         schema_epoch: SchemaEpoch,
         session_id: u64,
         sc: &mut StorageCursor,
         statement_failed: bool,
     ) {
-        if sc.last_alloc_rowid > 0
-            && !sc.last_alloc_landed
-            && (statement_failed || matches!(sc.rowid_mode, RowIdMode::Normal))
+        if sc.last_alloc_rowid > 0 && !sc.last_alloc_landed {
+            Self::reclaim_unlanded_storage_cursor_rowid_slow(
+                allocator,
+                rowid_cache,
+                schema_epoch,
+                session_id,
+                sc,
+                statement_failed,
+            );
+        }
+        Self::clear_storage_cursor_statement_state(sc);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reclaim_unlanded_storage_cursor_rowid_slow(
+        allocator: Option<&ConcurrentRowIdAllocator>,
+        rowid_cache: Option<&SharedSessionRowIdCache>,
+        schema_epoch: SchemaEpoch,
+        session_id: u64,
+        sc: &StorageCursor,
+        statement_failed: bool,
+    ) {
+        if (statement_failed || matches!(sc.rowid_mode, RowIdMode::Normal))
             && sc
                 .last_successful_insert_rowid
                 .is_none_or(|landed| landed < sc.last_alloc_rowid)
             && let Some(allocator) = allocator
             && let Ok(key) = Self::concurrent_rowid_key(schema_epoch, sc.root_page)
         {
-            allocator.rewind_unlanded_one(session_id, key, sc.last_alloc_rowid);
+            if let Some(cache) = rowid_cache {
+                cache.rewind_unlanded_one(allocator, session_id, key, sc.last_alloc_rowid);
+            } else {
+                allocator.rewind_unlanded_one(session_id, key, sc.last_alloc_rowid);
+            }
         }
-        Self::clear_storage_cursor_statement_state(sc);
     }
 
     #[inline(never)]
     fn reclaim_all_unlanded_storage_cursor_rowids(&mut self, statement_failed: bool) {
         let allocator = self.concurrent_rowid_allocator.as_deref();
+        let rowid_cache = self.concurrent_rowid_cache.as_deref();
         let schema_epoch = self.concurrent_rowid_schema_epoch;
         let session_id = self.concurrent_rowid_session_id;
         for sc in self.storage_cursors.values_mut() {
             Self::reclaim_unlanded_storage_cursor_rowid_with_allocator(
                 allocator,
+                rowid_cache,
                 schema_epoch,
                 session_id,
                 sc,
@@ -14545,6 +14584,7 @@ impl VdbeEngine {
         }
         Self::reclaim_unlanded_storage_cursor_rowid_with_allocator(
             self.concurrent_rowid_allocator.as_deref(),
+            self.concurrent_rowid_cache.as_deref(),
             self.concurrent_rowid_schema_epoch,
             self.concurrent_rowid_session_id,
             displaced,
@@ -15383,6 +15423,7 @@ impl VdbeEngine {
                 }
 
                 let concurrent_allocator = self.concurrent_rowid_allocator.clone();
+                let concurrent_rowid_cache = self.concurrent_rowid_cache.clone();
                 let concurrent_schema_epoch = self.concurrent_rowid_schema_epoch;
                 let session_id = self.concurrent_rowid_session_id;
                 let statement = self.concurrent_rowid_statement;
@@ -15406,6 +15447,7 @@ impl VdbeEngine {
                         let autoinc_max = tsc.autoincrement_high_water;
                         Self::bump_concurrent_storage_rowid_floor(
                             allocator,
+                            concurrent_rowid_cache.as_deref(),
                             concurrent_schema_epoch,
                             session_id,
                             statement,
@@ -15555,6 +15597,45 @@ impl VdbeEngine {
     #[must_use]
     pub fn autoinc_alloc_high_water(&self) -> &BTreeMap<i32, i64> {
         &self.autoinc_alloc_high_water
+    }
+
+    /// Lookup the highest AUTOINCREMENT rowid allocated for `root_page` during
+    /// this execution, consulting the inline single-table hot slot before the
+    /// multi-table `BTreeMap` overflow (bd-w4pr1.9).
+    #[inline]
+    #[must_use]
+    pub fn autoinc_alloc_high_water_for(&self, root_page: i32) -> Option<i64> {
+        if self.autoinc_alloc_hot.0 == root_page {
+            Some(self.autoinc_alloc_hot.1)
+        } else {
+            self.autoinc_alloc_high_water.get(&root_page).copied()
+        }
+    }
+
+    #[inline]
+    fn record_autoinc_alloc_high_water(&mut self, root_page: i32, rowid: i64) {
+        if self.autoinc_alloc_hot.0 == root_page {
+            if rowid > self.autoinc_alloc_hot.1 {
+                self.autoinc_alloc_hot.1 = rowid;
+            }
+        } else if self.autoinc_alloc_hot.0 == 0 && self.autoinc_alloc_high_water.is_empty() {
+            self.autoinc_alloc_hot = (root_page, rowid);
+        } else {
+            self.record_autoinc_alloc_high_water_slow(root_page, rowid);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_autoinc_alloc_high_water_slow(&mut self, root_page: i32, rowid: i64) {
+        if self.autoinc_alloc_hot.0 != 0 {
+            let (hot_root, hot_val) = self.autoinc_alloc_hot;
+            let entry = self.autoinc_alloc_high_water.entry(hot_root).or_insert(0);
+            *entry = (*entry).max(hot_val);
+            self.autoinc_alloc_hot = (0, 0);
+        }
+        let entry = self.autoinc_alloc_high_water.entry(root_page).or_insert(0);
+        *entry = (*entry).max(rowid);
     }
 
     /// Enable or disable `OP_ResultRow` materialization.
@@ -16540,11 +16621,8 @@ impl VdbeEngine {
         if !matches!(sc.rowid_mode, RowIdMode::AutoIncrement) {
             return;
         }
-        let entry = self
-            .autoinc_alloc_high_water
-            .entry(sc.root_page)
-            .or_insert(0);
-        *entry = (*entry).max(rowid);
+        let root_page = sc.root_page;
+        self.record_autoinc_alloc_high_water(root_page, rowid);
     }
 
     /// Undo the current row's provisional table insert and index entries after
@@ -16972,6 +17050,7 @@ impl VdbeEngine {
         }
         self.storage_cursors_enabled = true;
         self.concurrent_rowid_allocator = None;
+        self.concurrent_rowid_cache = None;
         self.concurrent_rowid_schema_epoch = SchemaEpoch::ZERO;
         self.concurrent_rowid_session_id = 0;
         self.concurrent_rowid_statement = 0;
@@ -17075,6 +17154,7 @@ impl VdbeEngine {
         begin_generation: u64,
     ) {
         self.concurrent_rowid_allocator = Some(allocator);
+        self.concurrent_rowid_cache = None;
         self.concurrent_rowid_schema_epoch = schema_epoch;
         self.concurrent_rowid_session_id = session_id;
         self.concurrent_rowid_statement = statement;
@@ -17099,10 +17179,55 @@ impl VdbeEngine {
         {
             self.concurrent_rowid_allocator = Some(Arc::clone(allocator));
         }
+        self.concurrent_rowid_cache = None;
         self.concurrent_rowid_schema_epoch = schema_epoch;
         self.concurrent_rowid_session_id = session_id;
         self.concurrent_rowid_statement = statement;
         self.concurrent_rowid_begin_generation = begin_generation;
+    }
+
+    /// Bind both the shared concurrent rowid allocator and the connection's
+    /// session-scoped [`SharedSessionRowIdCache`] (bd-w4pr1.9), cloning either handle
+    /// only when its pointer identity changes.
+    pub fn set_concurrent_rowid_allocator_and_cache_ref(
+        &mut self,
+        allocator: &Arc<ConcurrentRowIdAllocator>,
+        cache: &Rc<SharedSessionRowIdCache>,
+        schema_epoch: SchemaEpoch,
+        session_id: u64,
+        statement: u64,
+        begin_generation: u64,
+    ) {
+        if self
+            .concurrent_rowid_allocator
+            .as_ref()
+            .is_none_or(|current| !Arc::ptr_eq(current, allocator))
+        {
+            self.concurrent_rowid_allocator = Some(Arc::clone(allocator));
+        }
+        if self
+            .concurrent_rowid_cache
+            .as_ref()
+            .is_none_or(|current| !Rc::ptr_eq(current, cache))
+        {
+            self.concurrent_rowid_cache = Some(Rc::clone(cache));
+        }
+        self.concurrent_rowid_schema_epoch = schema_epoch;
+        self.concurrent_rowid_session_id = session_id;
+        self.concurrent_rowid_statement = statement;
+        self.concurrent_rowid_begin_generation = begin_generation;
+    }
+
+    /// Clear concurrent rowid allocator/cache bindings when attaching a
+    /// non-concurrent or transactionless execution to a reused engine.
+    #[inline]
+    pub fn clear_concurrent_rowid_bindings(&mut self) {
+        self.concurrent_rowid_allocator = None;
+        self.concurrent_rowid_cache = None;
+        self.concurrent_rowid_schema_epoch = SchemaEpoch::ZERO;
+        self.concurrent_rowid_session_id = 0;
+        self.concurrent_rowid_statement = 0;
+        self.concurrent_rowid_begin_generation = 0;
     }
 
     /// Allocate a rowid on a MemDatabase (TEMP) table. bd-nb49a: an ordinary
@@ -17271,6 +17396,7 @@ impl VdbeEngine {
     #[allow(clippy::too_many_arguments)]
     async fn allocate_concurrent_storage_rowid(
         allocator: &ConcurrentRowIdAllocator,
+        rowid_cache: Option<&SharedSessionRowIdCache>,
         schema_epoch: SchemaEpoch,
         session_id: u64,
         statement: u64,
@@ -17311,19 +17437,31 @@ impl VdbeEngine {
             return Self::allocate_random_storage_rowid(sc).await;
         }
         let key = Self::concurrent_rowid_key(schema_epoch, root_page)?;
-        // bd-hi7qg: a table no live session holds a claim on, read by a
-        // transaction that has seen every committed row, gets stock's
-        // `max(rowid) + 1` back even after its maximum was deleted. The
-        // allocation leaves the session holding a claim, exhausted or not.
-        let allocated = allocator.allocate_one_above_visible_max(
-            key,
-            visible_max,
-            autoinc_max,
-            mode,
-            session_id,
-            statement,
-            begin_generation,
-        );
+        // bd-hi7qg / bd-w4pr1.9: allocate through the per-session LocalRowIdCache
+        // range reservation when bound (0 mutexes for 63/64 rows), falling back to
+        // direct single-id allocation for standalone VdbeEngine callers.
+        let allocated = if let Some(cache) = rowid_cache {
+            cache.allocate_above_visible_max(
+                allocator,
+                key,
+                visible_max,
+                autoinc_max,
+                mode,
+                session_id,
+                statement,
+                begin_generation,
+            )
+        } else {
+            allocator.allocate_one_above_visible_max(
+                key,
+                visible_max,
+                autoinc_max,
+                mode,
+                session_id,
+                statement,
+                begin_generation,
+            )
+        };
         sc.rowid_claimed = true;
         let rowid = match allocated {
             Ok(rowid) => rowid.get(),
@@ -17359,6 +17497,7 @@ impl VdbeEngine {
     #[allow(clippy::too_many_arguments)]
     async fn bump_concurrent_storage_rowid_floor(
         allocator: &ConcurrentRowIdAllocator,
+        rowid_cache: Option<&SharedSessionRowIdCache>,
         schema_epoch: SchemaEpoch,
         session_id: u64,
         statement: u64,
@@ -17371,6 +17510,7 @@ impl VdbeEngine {
     ) -> Result<()> {
         if Self::try_raise_concurrent_storage_rowid_floor_with_cached_max(
             allocator,
+            rowid_cache,
             schema_epoch,
             session_id,
             statement,
@@ -17395,6 +17535,7 @@ impl VdbeEngine {
         let post_epoch = sc.cursor.pager_write_epoch();
         Self::raise_concurrent_storage_rowid_floor(
             allocator,
+            rowid_cache,
             schema_epoch,
             session_id,
             statement,
@@ -17457,6 +17598,7 @@ impl VdbeEngine {
     #[allow(clippy::too_many_arguments)]
     fn try_raise_concurrent_storage_rowid_floor_after_append(
         allocator: &ConcurrentRowIdAllocator,
+        rowid_cache: Option<&SharedSessionRowIdCache>,
         schema_epoch: SchemaEpoch,
         session_id: u64,
         statement: u64,
@@ -17471,6 +17613,7 @@ impl VdbeEngine {
         }
         Self::raise_concurrent_storage_rowid_floor(
             allocator,
+            rowid_cache,
             schema_epoch,
             session_id,
             statement,
@@ -17491,6 +17634,7 @@ impl VdbeEngine {
     #[allow(clippy::too_many_arguments)]
     fn try_raise_concurrent_storage_rowid_floor_with_cached_max(
         allocator: &ConcurrentRowIdAllocator,
+        rowid_cache: Option<&SharedSessionRowIdCache>,
         schema_epoch: SchemaEpoch,
         session_id: u64,
         statement: u64,
@@ -17514,6 +17658,7 @@ impl VdbeEngine {
             let new_max = entry.visible_max.max(rowid);
             Self::raise_concurrent_storage_rowid_floor(
                 allocator,
+                rowid_cache,
                 schema_epoch,
                 session_id,
                 statement,
@@ -17542,6 +17687,7 @@ impl VdbeEngine {
     #[allow(clippy::too_many_arguments)]
     fn raise_concurrent_storage_rowid_floor(
         allocator: &ConcurrentRowIdAllocator,
+        rowid_cache: Option<&SharedSessionRowIdCache>,
         schema_epoch: SchemaEpoch,
         session_id: u64,
         statement: u64,
@@ -17554,6 +17700,11 @@ impl VdbeEngine {
     ) -> Result<()> {
         let visible_max = table_max.max(autoinc_max).max(rowid);
         let key = Self::concurrent_rowid_key(schema_epoch, root_page)?;
+        // bd-w4pr1.9: flush any unused locally cached range for `key` before an
+        // explicit-rowid bump so explicit-floor rewind targets the exact used tip.
+        if let Some(cache) = rowid_cache {
+            cache.flush_key_to(allocator, session_id, key);
+        }
         // bd-i3csr.4 / bd-u65rh / bd-failed-insert-rowid-floor-l53w4: attribute
         // the explicit-rowid floor bump to `(session_id, statement)` so a
         // statement rollback, savepoint rollback, full rollback, or
@@ -20232,12 +20383,17 @@ impl VdbeEngine {
                         // written. Fold it into the floor so a re-probe after a
                         // discarded row still allocates above it (stock: 5
                         // after 1,2,3 when the ignored row took 4).
-                        let autoinc_max = sc.autoincrement_high_water.max(
+                        let autoinc_hot = if self.autoinc_alloc_hot.0 == root_page {
+                            self.autoinc_alloc_hot.1
+                        } else if self.autoinc_alloc_high_water.is_empty() {
+                            0
+                        } else {
                             self.autoinc_alloc_high_water
                                 .get(&root_page)
                                 .copied()
-                                .unwrap_or(0),
-                        );
+                                .unwrap_or(0)
+                        };
+                        let autoinc_max = sc.autoincrement_high_water.max(autoinc_hot);
                         let rowid_mode = sc.rowid_mode;
                         if matches!(rowid_mode, RowIdMode::AutoIncrement) {
                             new_autoinc_root = Some(root_page);
@@ -20249,9 +20405,11 @@ impl VdbeEngine {
                         self.pending_next_after_delete.remove(cursor_id);
                         if concurrent_mode {
                             if let Some(allocator) = concurrent_allocator.as_ref() {
+                                let rowid_cache = self.concurrent_rowid_cache.as_deref();
                                 lean_future(|| {
                                     Self::allocate_concurrent_storage_rowid(
                                         allocator,
+                                        rowid_cache,
                                         concurrent_schema_epoch,
                                         concurrent_rowid_session_id,
                                         concurrent_rowid_statement,
@@ -20286,8 +20444,7 @@ impl VdbeEngine {
                     // program-scoped high-water so sqlite_sequence advances to it
                     // even if the ensuing insert is discarded by OR IGNORE.
                     if let Some(root) = new_autoinc_root {
-                        let entry = self.autoinc_alloc_high_water.entry(root).or_insert(0);
-                        *entry = (*entry).max(rowid);
+                        self.record_autoinc_alloc_high_water(root, rowid);
                     }
                     pc += 1;
                 }
@@ -20537,11 +20694,13 @@ impl VdbeEngine {
                                             DecodeCacheInvalidationReason::WriteMutation,
                                         );
                                         if let Some(allocator) = concurrent_allocator.as_ref() {
+                                            let rowid_cache = self.concurrent_rowid_cache.as_deref();
                                             let session_id = self.concurrent_rowid_session_id;
                                             let statement = self.concurrent_rowid_statement;
                                             lean_future(|| {
                                                 Self::bump_concurrent_storage_rowid_floor(
                                                     allocator,
+                                                    rowid_cache,
                                                     concurrent_schema_epoch,
                                                     session_id,
                                                     statement,
@@ -20682,10 +20841,12 @@ impl VdbeEngine {
                                     if !is_implicit_alloc
                                         && let Some(allocator) = concurrent_allocator.as_ref()
                                     {
+                                        let rowid_cache = self.concurrent_rowid_cache.as_deref();
                                         let session_id = self.concurrent_rowid_session_id;
                                         let statement = self.concurrent_rowid_statement;
                                         if !Self::try_raise_concurrent_storage_rowid_floor_after_append(
                                             allocator,
+                                            rowid_cache,
                                             concurrent_schema_epoch,
                                             session_id,
                                             statement,
@@ -20698,6 +20859,7 @@ impl VdbeEngine {
                                             lean_future(|| {
                                                 Self::bump_concurrent_storage_rowid_floor(
                                                     allocator,
+                                                    rowid_cache,
                                                     concurrent_schema_epoch,
                                                     session_id,
                                                     statement,
@@ -25840,11 +26002,13 @@ impl VdbeEngine {
         }
         if self.retain_storage_cursors_on_close {
             let allocator = self.concurrent_rowid_allocator.as_deref();
+            let rowid_cache = self.concurrent_rowid_cache.as_deref();
             let schema_epoch = self.concurrent_rowid_schema_epoch;
             let session_id = self.concurrent_rowid_session_id;
             if let Some(sc) = self.storage_cursors.get_mut(&cursor_id) {
                 Self::reclaim_unlanded_storage_cursor_rowid_with_allocator(
                     allocator,
+                    rowid_cache,
                     schema_epoch,
                     session_id,
                     sc,
@@ -25865,11 +26029,13 @@ impl VdbeEngine {
             }
         } else if self.storage_cursors.contains_key(&cursor_id) {
             let allocator = self.concurrent_rowid_allocator.as_deref();
+            let rowid_cache = self.concurrent_rowid_cache.as_deref();
             let schema_epoch = self.concurrent_rowid_schema_epoch;
             let session_id = self.concurrent_rowid_session_id;
             if let Some(sc) = self.storage_cursors.get_mut(&cursor_id) {
                 Self::reclaim_unlanded_storage_cursor_rowid_with_allocator(
                     allocator,
+                    rowid_cache,
                     schema_epoch,
                     session_id,
                     sc,
@@ -25964,9 +26130,11 @@ impl VdbeEngine {
         true
     }
 
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     fn try_allocate_storage_rowid_sync(
         allocator: Option<&ConcurrentRowIdAllocator>,
+        rowid_cache: Option<&SharedSessionRowIdCache>,
         schema_epoch: SchemaEpoch,
         session_id: u64,
         statement: u64,
@@ -25977,12 +26145,10 @@ impl VdbeEngine {
         sc: &mut StorageCursor,
         overflow_detail: &'static str,
     ) -> Result<Option<i64>> {
-        if !matches!(mode, RowIdMode::Normal) {
-            return Ok(None);
-        }
         if let Some(allocator) = allocator {
             if sc.last_alloc_rowid > 0
                 && !sc.last_alloc_landed
+                && matches!(mode, RowIdMode::Normal)
                 && sc
                     .last_successful_insert_rowid
                     .is_none_or(|landed| landed < sc.last_alloc_rowid)
@@ -25997,15 +26163,28 @@ impl VdbeEngine {
                 return Ok(None);
             }
             let key = Self::concurrent_rowid_key(schema_epoch, root_page)?;
-            let allocated = allocator.allocate_one_above_visible_max(
-                key,
-                visible_max,
-                autoinc_max,
-                mode,
-                session_id,
-                statement,
-                begin_generation,
-            );
+            let allocated = if let Some(cache) = rowid_cache {
+                cache.allocate_above_visible_max(
+                    allocator,
+                    key,
+                    visible_max,
+                    autoinc_max,
+                    mode,
+                    session_id,
+                    statement,
+                    begin_generation,
+                )
+            } else {
+                allocator.allocate_one_above_visible_max(
+                    key,
+                    visible_max,
+                    autoinc_max,
+                    mode,
+                    session_id,
+                    statement,
+                    begin_generation,
+                )
+            };
             sc.rowid_claimed = true;
             let rowid = match allocated {
                 Ok(rowid) => rowid.get(),
@@ -26108,6 +26287,11 @@ impl VdbeEngine {
         } else {
             None
         };
+        let rowid_cache = if concurrent_mode {
+            self.concurrent_rowid_cache.as_deref()
+        } else {
+            None
+        };
         let schema_epoch = self.concurrent_rowid_schema_epoch;
         let session_id = self.concurrent_rowid_session_id;
         let statement = self.concurrent_rowid_statement;
@@ -26116,10 +26300,25 @@ impl VdbeEngine {
             return Ok(false);
         };
         let root_page = sc.root_page;
-        let autoinc_max = sc.autoincrement_high_water;
         let rowid_mode = sc.rowid_mode;
+        let autoinc_max = if matches!(rowid_mode, RowIdMode::AutoIncrement) {
+            let hot_hw = if self.autoinc_alloc_hot.0 == root_page {
+                self.autoinc_alloc_hot.1
+            } else if self.autoinc_alloc_high_water.is_empty() {
+                0
+            } else {
+                self.autoinc_alloc_high_water
+                    .get(&root_page)
+                    .copied()
+                    .unwrap_or(0)
+            };
+            sc.autoincrement_high_water.max(hot_hw)
+        } else {
+            sc.autoincrement_high_water
+        };
         let Some(rowid) = Self::try_allocate_storage_rowid_sync(
             allocator,
+            rowid_cache,
             schema_epoch,
             session_id,
             statement,
@@ -26135,6 +26334,9 @@ impl VdbeEngine {
         };
         self.pending_next_after_delete.remove(cursor_id);
         self.set_reg_int(op.p2, rowid);
+        if matches!(rowid_mode, RowIdMode::AutoIncrement) {
+            self.record_autoinc_alloc_high_water(root_page, rowid);
+        }
         Ok(true)
     }
 
@@ -26144,6 +26346,7 @@ impl VdbeEngine {
         let first_reg = op.p2;
         let num_cols = usize::try_from(op.p3).unwrap_or(0);
         let allocator = self.concurrent_rowid_allocator.as_deref();
+        let rowid_cache = self.concurrent_rowid_cache.as_deref();
         let schema_epoch = self.concurrent_rowid_schema_epoch;
         let session_id = self.concurrent_rowid_session_id;
         let statement = self.concurrent_rowid_statement;
@@ -26161,8 +26364,12 @@ impl VdbeEngine {
             let root_page = sc.root_page;
             let autoinc_max = sc.autoincrement_high_water;
             let rowid_mode = sc.rowid_mode;
+            if !matches!(rowid_mode, RowIdMode::Normal) {
+                return Ok(false);
+            }
             let Some(rowid) = Self::try_allocate_storage_rowid_sync(
                 allocator,
+                rowid_cache,
                 schema_epoch,
                 session_id,
                 statement,
@@ -26378,6 +26585,7 @@ impl VdbeEngine {
         {
             let raised = Self::try_raise_concurrent_storage_rowid_floor_after_append(
                 allocator,
+                self.concurrent_rowid_cache.as_deref(),
                 self.concurrent_rowid_schema_epoch,
                 self.concurrent_rowid_session_id,
                 self.concurrent_rowid_statement,
@@ -26593,6 +26801,7 @@ impl VdbeEngine {
                         let rowid = if let Some(allocator) = concurrent_allocator.as_ref() {
                             Self::allocate_concurrent_storage_rowid(
                                 allocator,
+                                self.concurrent_rowid_cache.as_deref(),
                                 concurrent_schema_epoch,
                                 concurrent_rowid_session_id,
                                 concurrent_rowid_statement,
@@ -27198,6 +27407,7 @@ impl VdbeEngine {
             let rowid = if let Some(allocator) = concurrent_allocator.as_ref() {
                 Self::allocate_concurrent_storage_rowid(
                     allocator,
+                    self.concurrent_rowid_cache.as_deref(),
                     concurrent_schema_epoch,
                     concurrent_rowid_session_id,
                     concurrent_rowid_statement,

@@ -561,8 +561,9 @@ pub use retry_policy::{
     gittins_threshold,
 };
 pub use rowid_alloc::{
-    AllocatorKey, ConcurrentRowIdAllocator, DEFAULT_RANGE_SIZE, LocalRowIdCache, RangeReservation,
-    RowIdAllocError, RowidAllocSavepointMark, SQLITE_FULL, SQLITE_SCHEMA,
+    AllocatedRange, AllocatorKey, ConcurrentRowIdAllocator, DEFAULT_RANGE_SIZE, LocalRowIdCache,
+    RangeReservation, RowIdAllocError, RowidAllocSavepointMark, SQLITE_FULL, SQLITE_SCHEMA,
+    SessionRowIdCache, SharedSessionRowIdCache,
 };
 pub use seqlock::{
     SeqLock, SeqLockPair, SeqLockTriple, SeqlockMetrics, reset_seqlock_metrics, seqlock_metrics,

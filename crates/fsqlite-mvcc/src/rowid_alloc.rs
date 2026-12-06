@@ -13,6 +13,7 @@
 //! no write commit became visible since the allocating transaction's snapshot
 //! (see [`ConcurrentRowIdAllocator::allocate_one_above_visible_max`]).
 
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -371,6 +372,16 @@ impl LocalRowIdCache {
         }
     }
 
+    /// Create an exhausted local cache for `key`.
+    #[must_use]
+    pub const fn empty(key: AllocatorKey) -> Self {
+        Self {
+            next: 1,
+            remaining: 0,
+            key,
+        }
+    }
+
     /// Allocate the next rowid from the local cache.
     ///
     /// Returns `None` if the cache is exhausted (caller should reserve a new range).
@@ -385,6 +396,20 @@ impl LocalRowIdCache {
         }
     }
 
+    /// Peek the next rowid that [`Self::allocate`] will return without consuming it.
+    #[must_use]
+    pub const fn peek_next(&self) -> i64 {
+        self.next
+    }
+
+    /// Return an immediately-prior unlanded rowid back to the front of the cache.
+    #[inline]
+    pub fn put_back(&mut self, rowid: i64) {
+        debug_assert_eq!(self.next, rowid.wrapping_add(1));
+        self.next = rowid;
+        self.remaining = self.remaining.saturating_add(1);
+    }
+
     /// Number of remaining rowids in the cache.
     #[must_use]
     pub const fn remaining(&self) -> u32 {
@@ -395,6 +420,648 @@ impl LocalRowIdCache {
     #[must_use]
     pub const fn key(&self) -> AllocatorKey {
         self.key
+    }
+}
+
+/// Result of [`ConcurrentRowIdAllocator::allocate_range_above_visible_max`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AllocatedRange {
+    /// Reserved half-open range `[start_rowid, start_rowid + count)`.
+    pub reservation: RangeReservation,
+    /// Table's `autoincrement_high_water` immediately before this reservation.
+    pub prior_high_water: i64,
+    /// Table's operation `depth` immediately after this reservation.
+    pub range_depth: u64,
+}
+
+/// Controls whether [`SessionRowIdCache::flush_all_to`] and
+/// [`SessionRowIdCache::flush_key_to`] return unused tail rowids to the shared
+/// allocator at transaction/savepoint/explicit-bump boundaries. Always `true`
+/// in production so solo transactions never leave spurious gaps.
+const FLUSH_UNUSED_TAIL_ON_RELEASE: bool = true;
+
+#[derive(Debug, Clone, Copy)]
+struct CachedStatementMark {
+    statement: u64,
+    prior_next: i64,
+    prior_remaining: u32,
+    prior_range_start: i64,
+    prior_range_end: i64,
+    prior_high_water: i64,
+    prior_range_depth: u64,
+    prior_from_batch_range: bool,
+    refilled_in_statement: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CachedTableSlot {
+    session_id: u64,
+    mode: RowIdMode,
+    cache: LocalRowIdCache,
+    range_start: i64,
+    range_end: i64,
+    prior_high_water: i64,
+    range_depth: u64,
+    from_batch_range: bool,
+    stmt_mark_statement: u64,
+    stmt_mark: Option<CachedStatementMark>,
+}
+
+impl CachedTableSlot {
+    #[cold]
+    #[inline(never)]
+    fn record_stmt_mark(&mut self, statement: u64) {
+        self.stmt_mark_statement = statement;
+        self.stmt_mark = Some(CachedStatementMark {
+            statement,
+            prior_next: self.cache.peek_next(),
+            prior_remaining: self.cache.remaining(),
+            prior_range_start: self.range_start,
+            prior_range_end: self.range_end,
+            prior_high_water: self.prior_high_water,
+            prior_range_depth: self.range_depth,
+            prior_from_batch_range: self.from_batch_range,
+            refilled_in_statement: false,
+        });
+    }
+
+    fn flush_unused_to(&mut self, allocator: &ConcurrentRowIdAllocator) {
+        let remaining = self.cache.remaining();
+        if remaining == 0 {
+            return;
+        }
+        let unused_start = self.cache.peek_next();
+        if FLUSH_UNUSED_TAIL_ON_RELEASE {
+            allocator.release_unused_tail(
+                self.session_id,
+                self.cache.key(),
+                self.range_start,
+                RangeReservation {
+                    start_rowid: RowId::new(unused_start),
+                    count: remaining,
+                },
+                self.prior_high_water,
+                self.range_depth,
+            );
+        }
+        if let Some(mark) = self.stmt_mark.as_mut()
+            && !mark.refilled_in_statement
+        {
+            // Keep the exact slice this statement already consumed before the
+            // flush so a later statement rollback can still return those ids.
+            let consumed = unused_start.wrapping_sub(mark.prior_next);
+            mark.prior_remaining = u32::try_from(consumed.max(0)).unwrap_or(0);
+            mark.prior_range_end = unused_start;
+            mark.refilled_in_statement = true;
+        }
+        self.cache = LocalRowIdCache::empty(self.cache.key());
+        self.range_end = unused_start;
+    }
+}
+
+/// Per-connection session-scoped cache of [`LocalRowIdCache`] ranges (bd-w4pr1.9).
+///
+/// Eliminates the 3-mutex-per-row tax (`session_reservations + tables + claims`)
+/// on bulk implicit-rowid inserts across both single multi-row statements
+/// (`INSERT ... SELECT`, multi-row `VALUES`) and multi-statement `BEGIN CONCURRENT`
+/// transactions, while keeping 1-row autocommit and 1-row explicit transactions
+/// at zero extra commit-lock overhead and zero slot setup (row 1 delegates
+/// directly to `allocate_one_above_visible_max` without populating `hot`, and
+/// row 2+ reserves `DEFAULT_RANGE_SIZE`).
+///
+/// Unused tail rowids are returned cleanly via
+/// [`ConcurrentRowIdAllocator::release_unused_tail`] before `SAVEPOINT`, `COMMIT`,
+/// and interleaved explicit-rowid bumps, preserving 100% stock `max(rowid) + 1`
+/// and `AUTOINCREMENT` parity.
+#[derive(Debug, Default)]
+pub struct SessionRowIdCache {
+    /// Session ID of the most recent single-row allocation (adaptive `1 -> 64`
+    /// trigger without constructing a `CachedTableSlot` for 1-row txns).
+    last_single_session: u64,
+    /// Inline fast slot for the most recently touched `(session, table)`.
+    /// Single-table transactions never allocate on the heap.
+    hot: Option<CachedTableSlot>,
+    /// Additional tables touched in the same concurrent transaction.
+    overflow: Vec<CachedTableSlot>,
+}
+
+impl SessionRowIdCache {
+    /// Create an empty session cache.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            last_single_session: 0,
+            hot: None,
+            overflow: Vec::new(),
+        }
+    }
+
+    /// Returns `true` when no reserved-range table slots are currently tracked
+    /// in this session cache (always `true` for 0-row and 1-row transactions).
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.hot.is_none()
+    }
+
+    /// Drop all locally cached ranges without touching the shared allocator
+    /// (used right before `rewind_to_mark` / `ROLLBACK` where the shared
+    /// allocator rewinds the entire reserved range via its depth proof).
+    pub fn clear(&mut self) {
+        self.last_single_session = 0;
+        self.hot = None;
+        self.overflow.clear();
+    }
+
+    fn slot_mut(&mut self, session_id: u64, key: AllocatorKey) -> Option<&mut CachedTableSlot> {
+        if let Some(hot) = self.hot.as_mut()
+            && hot.session_id == session_id
+            && hot.cache.key() == key
+        {
+            return Some(hot);
+        }
+        self.overflow
+            .iter_mut()
+            .find(|slot| slot.session_id == session_id && slot.cache.key() == key)
+    }
+
+    /// Allocate one implicit rowid for `(session_id, statement, key)`, serving
+    /// from the local [`LocalRowIdCache`] without taking any mutex whenever a
+    /// valid cached rowid above `visible_max` (and `sqlite_sequence_seq` for
+    /// `AUTOINCREMENT`) is available.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn allocate_above_visible_max(
+        &mut self,
+        allocator: &ConcurrentRowIdAllocator,
+        key: AllocatorKey,
+        visible_max: i64,
+        sqlite_sequence_seq: i64,
+        mode: RowIdMode,
+        session_id: u64,
+        statement: u64,
+        begin_generation: u64,
+    ) -> Result<RowId, RowIdAllocError> {
+        // Inline hot-slot cache hit: zero mutexes, zero hash lookups, ~12 instructions.
+        if let Some(hot) = self.hot.as_mut()
+            && hot.session_id == session_id
+            && hot.cache.key() == key
+            && hot.mode == mode
+            && hot.cache.remaining() > 0
+        {
+            let floor_max = if mode == RowIdMode::AutoIncrement {
+                visible_max.max(sqlite_sequence_seq)
+            } else {
+                visible_max
+            };
+            if hot.cache.peek_next() > floor_max {
+                if statement != 0 && hot.stmt_mark_statement != statement {
+                    hot.record_stmt_mark(statement);
+                }
+                if let Some(rowid) = hot.cache.allocate() {
+                    return Ok(rowid);
+                }
+            }
+        }
+        self.allocate_above_visible_max_slow(
+            allocator,
+            key,
+            visible_max,
+            sqlite_sequence_seq,
+            mode,
+            session_id,
+            statement,
+            begin_generation,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn allocate_above_visible_max_slow(
+        &mut self,
+        allocator: &ConcurrentRowIdAllocator,
+        key: AllocatorKey,
+        visible_max: i64,
+        sqlite_sequence_seq: i64,
+        mode: RowIdMode,
+        session_id: u64,
+        statement: u64,
+        begin_generation: u64,
+    ) -> Result<RowId, RowIdAllocError> {
+        let floor_max = if mode == RowIdMode::AutoIncrement {
+            visible_max.max(sqlite_sequence_seq)
+        } else {
+            visible_max
+        };
+
+        // Discard stale entries if a new session started without explicit clear.
+        if let Some(hot) = self.hot.as_ref()
+            && hot.session_id != session_id
+        {
+            self.clear();
+        }
+
+        // Zero-slot row-1 fast path: 1-row autocommit and 1-row explicit txns
+        // delegate directly to `allocate_one_above_visible_max` without
+        // populating `self.hot`, so COMMIT pays zero flush/RefCell overhead.
+        if self.hot.is_none() && self.last_single_session != session_id {
+            let rowid = allocator.allocate_one_above_visible_max(
+                key,
+                visible_max,
+                sqlite_sequence_seq,
+                mode,
+                session_id,
+                statement,
+                begin_generation,
+            )?;
+            self.last_single_session = session_id;
+            return Ok(rowid);
+        }
+
+        // Check overflow slot for multi-table transactions and promote it to `hot`.
+        if let Some(idx) = self
+            .overflow
+            .iter()
+            .position(|slot| slot.session_id == session_id && slot.cache.key() == key)
+        {
+            let matched = self.overflow.swap_remove(idx);
+            if let Some(prev_hot) = self.hot.replace(matched) {
+                self.overflow.push(prev_hot);
+            }
+            if let Some(hot) = self.hot.as_mut()
+                && hot.mode == mode
+                && hot.cache.remaining() > 0
+                && hot.cache.peek_next() > floor_max
+            {
+                if statement != 0 && hot.stmt_mark_statement != statement {
+                    hot.record_stmt_mark(statement);
+                }
+                if let Some(rowid) = hot.cache.allocate() {
+                    return Ok(rowid);
+                }
+            }
+        }
+
+        // Ensure `self.hot` holds the slot for `(session_id, key)`.
+        let is_hot = self
+            .hot
+            .as_ref()
+            .is_some_and(|hot| hot.session_id == session_id && hot.cache.key() == key);
+        if !is_hot {
+            let fresh = CachedTableSlot {
+                session_id,
+                mode,
+                cache: LocalRowIdCache::empty(key),
+                range_start: 0,
+                range_end: 0,
+                prior_high_water: 0,
+                range_depth: 0,
+                from_batch_range: false,
+                stmt_mark_statement: 0,
+                stmt_mark: None,
+            };
+            if let Some(prev_hot) = self.hot.replace(fresh) {
+                self.overflow.push(prev_hot);
+            }
+        }
+
+        let slot = self.hot.as_mut().expect("hot slot populated");
+        if slot.cache.remaining() > 0 {
+            // Visible floor or mode advanced past cached tail; return unused tail first.
+            slot.flush_unused_to(allocator);
+        }
+
+        let allocated = allocator.allocate_range_above_visible_max(
+            key,
+            visible_max,
+            sqlite_sequence_seq,
+            mode,
+            session_id,
+            statement,
+            begin_generation,
+            DEFAULT_RANGE_SIZE,
+        )?;
+
+        if statement != 0 {
+            if let Some(mark) = slot.stmt_mark.as_mut()
+                && mark.statement == statement
+            {
+                mark.refilled_in_statement = true;
+            } else {
+                slot.stmt_mark_statement = statement;
+                slot.stmt_mark = Some(CachedStatementMark {
+                    statement,
+                    prior_next: 0,
+                    prior_remaining: 0,
+                    prior_range_start: 0,
+                    prior_range_end: 0,
+                    prior_high_water: 0,
+                    prior_range_depth: 0,
+                    prior_from_batch_range: false,
+                    refilled_in_statement: true,
+                });
+            }
+        } else {
+            slot.stmt_mark_statement = 0;
+            slot.stmt_mark = None;
+        }
+
+        let mut cache = LocalRowIdCache::new(allocated.reservation, key);
+        let rowid = cache.allocate().ok_or(RowIdAllocError::Exhausted)?;
+        let range_start = allocated.reservation.start_rowid.get();
+        let range_end = range_start.wrapping_add(i64::from(allocated.reservation.count));
+        slot.mode = mode;
+        slot.cache = cache;
+        slot.range_start = range_start;
+        slot.range_end = range_end;
+        slot.prior_high_water = allocated.prior_high_water;
+        slot.range_depth = allocated.range_depth;
+        slot.from_batch_range = allocated.reservation.count > 1;
+        Ok(rowid)
+    }
+
+    /// Reclaim a single unlanded implicit rowid (`OR IGNORE`, `ON CONFLICT DO NOTHING`,
+    /// `OR FAIL`). Returns it directly into the local cache without taking any mutex
+    /// when it was the most recent rowid drawn from a batch reservation; otherwise
+    /// delegates to [`ConcurrentRowIdAllocator::rewind_unlanded_one`].
+    pub fn rewind_unlanded_one(
+        &mut self,
+        allocator: &ConcurrentRowIdAllocator,
+        session_id: u64,
+        key: AllocatorKey,
+        unlanded_rowid: i64,
+    ) {
+        if unlanded_rowid <= 0 {
+            return;
+        }
+        if let Some(slot) = self.slot_mut(session_id, key)
+            && slot.from_batch_range
+            && slot.cache.peek_next() == unlanded_rowid.wrapping_add(1)
+            && unlanded_rowid >= slot.range_start
+        {
+            slot.cache.put_back(unlanded_rowid);
+            return;
+        }
+        allocator.rewind_unlanded_one(session_id, key, unlanded_rowid);
+    }
+
+    /// Rewind all allocations made by `statement` in `session_id`, restoring
+    /// locally cached rowids (including any pre-refill tail) and delegating to
+    /// [`ConcurrentRowIdAllocator::rewind_statement`].
+    pub fn rewind_statement(
+        &mut self,
+        allocator: &ConcurrentRowIdAllocator,
+        session_id: u64,
+        statement: u64,
+    ) {
+        if statement == 0 {
+            return;
+        }
+        for slot in self.hot.iter_mut().chain(self.overflow.iter_mut()) {
+            if slot.session_id != session_id {
+                continue;
+            }
+            let Some(mark) = slot.stmt_mark else {
+                continue;
+            };
+            if mark.statement != statement {
+                continue;
+            }
+            let key = slot.cache.key();
+            slot.cache = if mark.prior_remaining > 0 {
+                LocalRowIdCache::new(
+                    RangeReservation {
+                        start_rowid: RowId::new(mark.prior_next),
+                        count: mark.prior_remaining,
+                    },
+                    key,
+                )
+            } else {
+                LocalRowIdCache::empty(key)
+            };
+            if mark.refilled_in_statement {
+                slot.range_start = mark.prior_range_start;
+                slot.range_end = mark.prior_range_end;
+                slot.prior_high_water = mark.prior_high_water;
+                slot.range_depth = mark.prior_range_depth;
+                slot.from_batch_range = mark.prior_from_batch_range;
+            }
+            slot.stmt_mark_statement = 0;
+            slot.stmt_mark = None;
+        }
+        allocator.rewind_statement(session_id, statement);
+    }
+
+    /// Return any unused cached tail for `(session_id, key)` back to `allocator`.
+    /// Fast no-op when this session has no tracked slot for `key`. Returns
+    /// `true` when a matching slot existed in this session cache.
+    #[inline]
+    pub fn flush_key_to(
+        &mut self,
+        allocator: &ConcurrentRowIdAllocator,
+        session_id: u64,
+        key: AllocatorKey,
+    ) -> bool {
+        if self.hot.is_none() {
+            return false;
+        }
+        if let Some(slot) = self.slot_mut(session_id, key) {
+            slot.flush_unused_to(allocator);
+            return true;
+        }
+        false
+    }
+
+    /// Return all unused cached tails for `session_id` back to `allocator` and
+    /// clear the cache (called before `SAVEPOINT` and before `COMMIT` session teardown).
+    #[inline]
+    pub fn flush_all_to(&mut self, allocator: &ConcurrentRowIdAllocator, session_id: u64) {
+        if self.hot.is_none() {
+            self.last_single_session = 0;
+            return;
+        }
+        if let Some(hot) = self.hot.as_mut()
+            && hot.session_id == session_id
+        {
+            hot.flush_unused_to(allocator);
+        }
+        for slot in &mut self.overflow {
+            if slot.session_id == session_id {
+                slot.flush_unused_to(allocator);
+            }
+        }
+        self.clear();
+    }
+}
+
+/// Single-threaded connection-scoped cell wrapping [`SessionRowIdCache`] with
+/// zero-borrow `has_ranges` + `last_single_session` fast gates (bd-w4pr1.9).
+///
+/// 1-row autocommit and 1-row explicit transactions bypass `RefCell` completely
+/// on both allocation (`allocate_one_above_visible_max`) and commit teardown
+/// (`has_ranges() == false`), paying zero `RefCell` borrows and zero slot setup.
+#[derive(Debug, Default)]
+pub struct SharedSessionRowIdCache {
+    has_ranges: Cell<bool>,
+    last_single_session: Cell<u64>,
+    inner: RefCell<SessionRowIdCache>,
+}
+
+impl SharedSessionRowIdCache {
+    /// Create an empty shared session rowid cache.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            has_ranges: Cell::new(false),
+            last_single_session: Cell::new(0),
+            inner: RefCell::new(SessionRowIdCache::new()),
+        }
+    }
+
+    /// Returns `true` iff at least one reserved-range slot (`count > 1`) is
+    /// currently cached (always `false` for 0-row and 1-row transactions).
+    #[inline]
+    #[must_use]
+    pub fn has_ranges(&self) -> bool {
+        self.has_ranges.get()
+    }
+
+    /// Allocate one implicit rowid through the zero-borrow row-1 fast path or
+    /// cached 64-rowid range path.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn allocate_above_visible_max(
+        &self,
+        allocator: &ConcurrentRowIdAllocator,
+        key: AllocatorKey,
+        visible_max: i64,
+        sqlite_sequence_seq: i64,
+        mode: RowIdMode,
+        session_id: u64,
+        statement: u64,
+        begin_generation: u64,
+    ) -> Result<RowId, RowIdAllocError> {
+        if !self.has_ranges.get() && self.last_single_session.get() != session_id {
+            let rowid = allocator.allocate_one_above_visible_max(
+                key,
+                visible_max,
+                sqlite_sequence_seq,
+                mode,
+                session_id,
+                statement,
+                begin_generation,
+            )?;
+            self.last_single_session.set(session_id);
+            return Ok(rowid);
+        }
+        let mut inner = self.inner.borrow_mut();
+        if !self.has_ranges.get() {
+            inner.last_single_session = self.last_single_session.get();
+        }
+        let res = inner.allocate_above_visible_max(
+            allocator,
+            key,
+            visible_max,
+            sqlite_sequence_seq,
+            mode,
+            session_id,
+            statement,
+            begin_generation,
+        );
+        if !self.has_ranges.get() && !inner.is_empty() {
+            self.has_ranges.set(true);
+        }
+        res
+    }
+
+    /// Reclaim an unlanded implicit rowid, skipping the `RefCell` completely
+    /// when no batch ranges are active.
+    #[inline]
+    pub fn rewind_unlanded_one(
+        &self,
+        allocator: &ConcurrentRowIdAllocator,
+        session_id: u64,
+        key: AllocatorKey,
+        unlanded_rowid: i64,
+    ) {
+        if !self.has_ranges.get() {
+            allocator.rewind_unlanded_one(session_id, key, unlanded_rowid);
+            return;
+        }
+        self.inner
+            .borrow_mut()
+            .rewind_unlanded_one(allocator, session_id, key, unlanded_rowid);
+    }
+
+    /// Rewind all allocations for `statement`, skipping the `RefCell` when no
+    /// batch ranges are active.
+    #[inline]
+    pub fn rewind_statement(
+        &self,
+        allocator: &ConcurrentRowIdAllocator,
+        session_id: u64,
+        statement: u64,
+    ) {
+        if !self.has_ranges.get() {
+            allocator.rewind_statement(session_id, statement);
+            return;
+        }
+        self.inner
+            .borrow_mut()
+            .rewind_statement(allocator, session_id, statement);
+    }
+
+    /// Flush any unused cached tail for `(session_id, key)`. Returns `true` if
+    /// a matching batch slot existed in this cache.
+    #[inline]
+    pub fn flush_key_to(
+        &self,
+        allocator: &ConcurrentRowIdAllocator,
+        session_id: u64,
+        key: AllocatorKey,
+    ) -> bool {
+        if !self.has_ranges.get() {
+            return false;
+        }
+        self.inner
+            .borrow_mut()
+            .flush_key_to(allocator, session_id, key)
+    }
+
+    /// Flush all unused cached tails for `session_id` and clear the cache.
+    /// Zero-cost no-op when `has_ranges()` is `false`.
+    #[inline]
+    pub fn flush_all_to(&self, allocator: &ConcurrentRowIdAllocator, session_id: u64) {
+        if !self.has_ranges.get() {
+            return;
+        }
+        self.flush_all_to_slow(allocator, session_id);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_all_to_slow(&self, allocator: &ConcurrentRowIdAllocator, session_id: u64) {
+        self.inner.borrow_mut().flush_all_to(allocator, session_id);
+        self.last_single_session.set(0);
+        self.has_ranges.set(false);
+    }
+
+    /// Drop all locally cached ranges without touching the shared allocator.
+    #[inline]
+    pub fn clear(&self) {
+        if !self.has_ranges.get() {
+            return;
+        }
+        self.clear_slow();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_slow(&self) {
+        self.inner.borrow_mut().clear();
+        self.last_single_session.set(0);
+        self.has_ranges.set(false);
     }
 }
 
@@ -1095,22 +1762,15 @@ impl ConcurrentRowIdAllocator {
         self.record_claim_locked(&mut self.claims.lock(), key, session_id);
     }
 
-    /// Allocate one rowid for an implicit-rowid insert by `session_id`
-    /// (statement `statement`, as [`Self::allocate_one_for_statement`]),
-    /// whose view shows `visible_max` as the table's largest rowid (its own
-    /// writes included; 0 for an empty table), after raising the floor to it
-    /// as [`Self::ensure_table_floor`] does.
+    /// Reserve up to `requested_count` contiguous rowids for an implicit-rowid
+    /// insert by `session_id` (statement `statement`), clamping `requested_count`
+    /// to the remaining positive rowid capacity before `RowId::MAX` so near-`MAX`
+    /// allocations never fail spuriously (bd-w4pr1.9, bd-6i9c5).
     ///
-    /// bd-hi7qg: stock takes `max(rowid) + 1`, so a deleted maximum is
-    /// reused. On a table without AUTOINCREMENT the tip falls back to
-    /// `visible_max + 1` when every rowid between is provably free: no live
-    /// session holds a claim on the table (their rows are invisible here),
-    /// and the database's write generation still equals `begin_generation`,
-    /// the transaction's sample taken before its snapshot bound (so no row
-    /// committed since is missing from `visible_max`). Otherwise the tip
-    /// stays and the gap is kept, as before. AUTOINCREMENT never reuses.
+    /// Preserves bd-hi7qg quiescent lowering (`max(rowid) + 1` when no live
+    /// session holds a claim and `write_generation == begin_generation`).
     #[allow(clippy::too_many_arguments)]
-    pub fn allocate_one_above_visible_max(
+    fn allocate_above_visible_max_inner<const SINGLE: bool>(
         &self,
         key: AllocatorKey,
         visible_max: i64,
@@ -1119,7 +1779,8 @@ impl ConcurrentRowIdAllocator {
         session_id: u64,
         statement: u64,
         begin_generation: u64,
-    ) -> Result<RowId, RowIdAllocError> {
+        requested_count: u32,
+    ) -> Result<AllocatedRange, RowIdAllocError> {
         let max_rowid = (visible_max > 0).then(|| RowId::new(visible_max));
         let derived = TableAllocatorState::new(max_rowid, sqlite_sequence_seq, mode);
         let floor = derived.next_rowid;
@@ -1157,26 +1818,148 @@ impl ConcurrentRowIdAllocator {
         }
         self.record_claim_locked(&mut claims, key, session_id);
         drop(claims);
-        let (reservation, prior_high_water, prior_depth) = state.reserve(key, 1)?;
+        let effective_count = if SINGLE {
+            1
+        } else {
+            let requested_count = requested_count.max(1);
+            if state.next_rowid >= 1 {
+                let remaining_capacity = RowId::MAX.get() - state.next_rowid + 1;
+                u32::try_from(remaining_capacity.min(i64::from(requested_count))).unwrap_or(1)
+            } else {
+                1
+            }
+        };
+        let (reservation, prior_high_water, prior_depth) = state.reserve(key, effective_count)?;
+        let range_depth = state.depth;
         drop(tables);
         let prior = PriorTableState::Present {
             next_rowid: reservation.start_rowid.get(),
             high_water: prior_high_water,
             depth: prior_depth,
         };
+        let last_op = if SINGLE || reservation.count == 1 {
+            Some(LastSessionOp {
+                rowid: reservation.start_rowid.get(),
+                is_explicit: false,
+                prior,
+            })
+        } else {
+            None
+        };
         self.note_session_op_locked(
             &mut session_reservations,
             session_id,
             key,
             prior,
-            Some(LastSessionOp {
-                rowid: reservation.start_rowid.get(),
-                is_explicit: false,
-                prior,
-            }),
+            last_op,
             statement,
         );
-        Ok(reservation.start_rowid)
+        Ok(AllocatedRange {
+            reservation,
+            prior_high_water,
+            range_depth,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn allocate_range_above_visible_max(
+        &self,
+        key: AllocatorKey,
+        visible_max: i64,
+        sqlite_sequence_seq: i64,
+        mode: RowIdMode,
+        session_id: u64,
+        statement: u64,
+        begin_generation: u64,
+        requested_count: u32,
+    ) -> Result<AllocatedRange, RowIdAllocError> {
+        self.allocate_above_visible_max_inner::<false>(
+            key,
+            visible_max,
+            sqlite_sequence_seq,
+            mode,
+            session_id,
+            statement,
+            begin_generation,
+            requested_count,
+        )
+    }
+
+    /// Return the unused tail `[unused_range.start_rowid, unused_range.start_rowid + count)`
+    /// of a range reservation previously handed to `session_id` on `key` (bd-w4pr1.9).
+    ///
+    /// Shrinks `next_rowid` and `autoincrement_high_water` in place without altering
+    /// `TableAllocatorState::depth` ONLY when `state.depth == range_depth` and
+    /// `state.next_rowid == unused_end` (proving no peer or subsequent operation
+    /// intervened after this range reservation). Keeping `depth` unchanged preserves
+    /// every existing savepoint and statement rewind proof.
+    pub fn release_unused_tail(
+        &self,
+        _session_id: u64,
+        key: AllocatorKey,
+        range_start: i64,
+        unused_range: RangeReservation,
+        prior_high_water: i64,
+        range_depth: u64,
+    ) {
+        if unused_range.count == 0 {
+            return;
+        }
+        let unused_start = unused_range.start_rowid.get();
+        let unused_end = unused_start.wrapping_add(i64::from(unused_range.count));
+        let mut tables = self.tables.lock();
+        if let Some(state) = tables.get_mut(&key)
+            && state.depth == range_depth
+            && state.next_rowid == unused_end
+        {
+            state.next_rowid = unused_start;
+            if state.mode == RowIdMode::AutoIncrement {
+                let restored_hw = if unused_start > range_start {
+                    prior_high_water.max(unused_start.wrapping_sub(1))
+                } else {
+                    prior_high_water
+                };
+                state.autoincrement_high_water = restored_hw;
+            }
+        }
+    }
+
+    /// Allocate one rowid for an implicit-rowid insert by `session_id`
+    /// (statement `statement`, as [`Self::allocate_one_for_statement`]),
+    /// whose view shows `visible_max` as the table's largest rowid (its own
+    /// writes included; 0 for an empty table), after raising the floor to it
+    /// as [`Self::ensure_table_floor`] does.
+    ///
+    /// bd-hi7qg: stock takes `max(rowid) + 1`, so a deleted maximum is
+    /// reused. On a table without AUTOINCREMENT the tip falls back to
+    /// `visible_max + 1` when every rowid between is provably free: no live
+    /// session holds a claim on the table (their rows are invisible here),
+    /// and the database's write generation still equals `begin_generation`,
+    /// the transaction's sample taken before its snapshot bound (so no row
+    /// committed since is missing from `visible_max`). Otherwise the tip
+    /// stays and the gap is kept, as before. AUTOINCREMENT never reuses.
+    #[allow(clippy::too_many_arguments)]
+    pub fn allocate_one_above_visible_max(
+        &self,
+        key: AllocatorKey,
+        visible_max: i64,
+        sqlite_sequence_seq: i64,
+        mode: RowIdMode,
+        session_id: u64,
+        statement: u64,
+        begin_generation: u64,
+    ) -> Result<RowId, RowIdAllocError> {
+        self.allocate_above_visible_max_inner::<true>(
+            key,
+            visible_max,
+            sqlite_sequence_seq,
+            mode,
+            session_id,
+            statement,
+            begin_generation,
+            1,
+        )
+        .map(|allocated| allocated.reservation.start_rowid)
     }
 
     /// Raise the current epoch to the key's if it is newer: one load when it
@@ -3166,5 +3949,372 @@ mod tests {
         assert!(!alloc.claims_nonempty.load(Ordering::Acquire));
         assert!(alloc.claims.lock().is_empty());
         assert!(alloc.tables.lock().get(&k).unwrap().run.is_none());
+    }
+
+    #[test]
+    fn bd_w4pr1_9_session_rowid_cache_range_reservation_and_exact_rewinds() {
+        let k = key(1, 42);
+        let s1 = 101_u64;
+        let s2 = 102_u64;
+
+        // 1 & 2: Adaptive 1 -> DEFAULT_RANGE_SIZE (64) + exact unused-tail flush
+        // on COMMIT for both Normal and AutoIncrement.
+        for mode in [RowIdMode::Normal, RowIdMode::AutoIncrement] {
+            let alloc = ConcurrentRowIdAllocator::new(epoch(1));
+            let mut cache = SessionRowIdCache::new();
+
+            // Row 1 reserves exactly 1 (zero unused tail for 1-row autocommit/txns).
+            let r1 = cache
+                .allocate_above_visible_max(&alloc, k, 0, 0, mode, s1, 1, 0)
+                .unwrap();
+            assert_eq!(r1.get(), 1);
+            assert_eq!(alloc.next_rowid(&k), Some(2));
+
+            // Row 2 reserves DEFAULT_RANGE_SIZE (64): [2..=65], leaving tip at 66.
+            let r2 = cache
+                .allocate_above_visible_max(&alloc, k, 1, 1, mode, s1, 1, 0)
+                .unwrap();
+            assert_eq!(r2.get(), 2);
+            assert_eq!(
+                alloc.next_rowid(&k),
+                Some(2 + i64::from(DEFAULT_RANGE_SIZE))
+            );
+            let depth_after_refill = alloc.tables.lock().get(&k).unwrap().depth;
+
+            // Rows 3 and 4 come strictly from LocalRowIdCache without advancing depth.
+            let r3 = cache
+                .allocate_above_visible_max(&alloc, k, 2, 2, mode, s1, 1, 0)
+                .unwrap();
+            let r4 = cache
+                .allocate_above_visible_max(&alloc, k, 3, 3, mode, s1, 1, 0)
+                .unwrap();
+            assert_eq!((r3.get(), r4.get()), (3, 4));
+            assert_eq!(
+                alloc.tables.lock().get(&k).unwrap().depth,
+                depth_after_refill,
+                "cached allocations must not touch shared table state"
+            );
+
+            // COMMIT flush returns unused [5..=65] so next solo txn starts at 5.
+            cache.flush_all_to(&alloc, s1);
+            alloc.clear_session(s1);
+            assert_eq!(
+                alloc.next_rowid(&k),
+                Some(5),
+                "bead_id=bd-w4pr1.9 partial range flush must return unused tail (mode={mode:?})"
+            );
+            if mode == RowIdMode::AutoIncrement {
+                assert_eq!(
+                    alloc.autoincrement_high_water(&k),
+                    Some(4),
+                    "AUTOINCREMENT high-water must rewind to highest used rowid"
+                );
+            }
+        }
+
+        // 3 & 4: Statement rewind within a cached range AND across a 64-boundary refill.
+        {
+            let alloc = ConcurrentRowIdAllocator::new(epoch(1));
+            let mut cache = SessionRowIdCache::new();
+            // Stmt 1 allocates 1 (count=1) and 2 (reserves [2..=65]).
+            assert_eq!(
+                cache
+                    .allocate_above_visible_max(&alloc, k, 0, 0, RowIdMode::Normal, s1, 1, 0)
+                    .unwrap()
+                    .get(),
+                1
+            );
+            assert_eq!(
+                cache
+                    .allocate_above_visible_max(&alloc, k, 1, 0, RowIdMode::Normal, s1, 1, 0)
+                    .unwrap()
+                    .get(),
+                2
+            );
+            // Stmt 2 consumes 3, 4, 5 purely from local cache, then rolls back.
+            for expected in 3..=5 {
+                let got = cache
+                    .allocate_above_visible_max(
+                        &alloc,
+                        k,
+                        expected - 1,
+                        0,
+                        RowIdMode::Normal,
+                        s1,
+                        2,
+                        0,
+                    )
+                    .unwrap()
+                    .get();
+                assert_eq!(got, expected);
+            }
+            cache.rewind_statement(&alloc, s1, 2);
+            // Stmt 3 consumes 3..=63 (leaving [64..=65] in range 1).
+            for expected in 3..=63 {
+                let got = cache
+                    .allocate_above_visible_max(
+                        &alloc,
+                        k,
+                        expected - 1,
+                        0,
+                        RowIdMode::Normal,
+                        s1,
+                        3,
+                        0,
+                    )
+                    .unwrap()
+                    .get();
+                assert_eq!(got, expected);
+            }
+            // Stmt 4 consumes 64, 65 (exhausting range 1), refills [66..=129],
+            // consumes 66, 67, then fails and rolls back across the boundary.
+            for expected in 64..=67 {
+                let got = cache
+                    .allocate_above_visible_max(
+                        &alloc,
+                        k,
+                        expected - 1,
+                        0,
+                        RowIdMode::Normal,
+                        s1,
+                        4,
+                        0,
+                    )
+                    .unwrap()
+                    .get();
+                assert_eq!(got, expected);
+            }
+            assert_eq!(
+                alloc.next_rowid(&k),
+                Some(66 + i64::from(DEFAULT_RANGE_SIZE))
+            );
+            cache.rewind_statement(&alloc, s1, 4);
+            assert_eq!(alloc.next_rowid(&k), Some(66));
+            // Stmt 5 MUST recover 64, 65 (pre-refill tail) AND 66, 67 (rewound range 2).
+            for expected in 64..=67 {
+                let got = cache
+                    .allocate_above_visible_max(
+                        &alloc,
+                        k,
+                        expected - 1,
+                        0,
+                        RowIdMode::Normal,
+                        s1,
+                        5,
+                        0,
+                    )
+                    .unwrap()
+                    .get();
+                assert_eq!(got, expected);
+            }
+        }
+
+        // 5: rewind_unlanded_one (including discarding the very first row of a batch range).
+        {
+            let alloc = ConcurrentRowIdAllocator::new(epoch(1));
+            let mut cache = SessionRowIdCache::new();
+            assert_eq!(
+                cache
+                    .allocate_above_visible_max(&alloc, k, 0, 0, RowIdMode::AutoIncrement, s1, 1, 0)
+                    .unwrap()
+                    .get(),
+                1
+            );
+            let r2 = cache
+                .allocate_above_visible_max(&alloc, k, 1, 1, RowIdMode::AutoIncrement, s1, 2, 0)
+                .unwrap()
+                .get();
+            assert_eq!(r2, 2);
+            // Discard row 2 (failed statement) -> put back in cache -> flush restores hw=1, next=2.
+            cache.rewind_unlanded_one(&alloc, s1, k, 2);
+            cache.flush_all_to(&alloc, s1);
+            alloc.clear_session(s1);
+            assert_eq!(alloc.next_rowid(&k), Some(2));
+            assert_eq!(alloc.autoincrement_high_water(&k), Some(1));
+        }
+
+        // 6: Interleaved explicit bump flushes unused tail first and rewinds cleanly.
+        {
+            let alloc = ConcurrentRowIdAllocator::new(epoch(1));
+            let mut cache = SessionRowIdCache::new();
+            for expected in 1..=3 {
+                assert_eq!(
+                    cache
+                        .allocate_above_visible_max(
+                            &alloc,
+                            k,
+                            expected - 1,
+                            0,
+                            RowIdMode::Normal,
+                            s1,
+                            1,
+                            0,
+                        )
+                        .unwrap()
+                        .get(),
+                    expected
+                );
+            }
+            cache.flush_key_to(&alloc, s1, k);
+            assert_eq!(alloc.next_rowid(&k), Some(4));
+            alloc.bump_explicit_floor_for_statement(
+                k,
+                Some(RowId::new(10)),
+                0,
+                RowIdMode::Normal,
+                s1,
+                2,
+                10,
+            );
+            assert_eq!(alloc.next_rowid(&k), Some(11));
+            cache.rewind_statement(&alloc, s1, 2);
+            assert_eq!(alloc.next_rowid(&k), Some(4));
+        }
+
+        // 7: Clamping near RowId::MAX (bd-6i9c5) + unused tail return across i64::MAX wrap.
+        {
+            let alloc = ConcurrentRowIdAllocator::new(epoch(1));
+            let mut cache = SessionRowIdCache::new();
+            let start_max = RowId::MAX.get() - 5;
+            assert_eq!(
+                cache
+                    .allocate_above_visible_max(
+                        &alloc,
+                        k,
+                        start_max,
+                        0,
+                        RowIdMode::Normal,
+                        s1,
+                        1,
+                        0,
+                    )
+                    .unwrap()
+                    .get(),
+                RowId::MAX.get() - 4
+            );
+            // Second call requests 64, clamps cleanly to remaining 4 [MAX-3 ..= MAX].
+            assert_eq!(
+                cache
+                    .allocate_above_visible_max(
+                        &alloc,
+                        k,
+                        RowId::MAX.get() - 4,
+                        0,
+                        RowIdMode::Normal,
+                        s1,
+                        1,
+                        0,
+                    )
+                    .unwrap()
+                    .get(),
+                RowId::MAX.get() - 3
+            );
+            assert_eq!(
+                cache
+                    .allocate_above_visible_max(
+                        &alloc,
+                        k,
+                        RowId::MAX.get() - 3,
+                        0,
+                        RowIdMode::Normal,
+                        s1,
+                        1,
+                        0,
+                    )
+                    .unwrap()
+                    .get(),
+                RowId::MAX.get() - 2
+            );
+            // Returning unused [MAX-1, MAX] must restore next_rowid from EXHAUSTED back to MAX-1.
+            cache.flush_all_to(&alloc, s1);
+            alloc.clear_session(s1);
+            assert_eq!(alloc.next_rowid(&k), Some(RowId::MAX.get() - 1));
+            // Draining the last two succeeds and only the next overflows.
+            let mut c2 = SessionRowIdCache::new();
+            assert_eq!(
+                c2.allocate_above_visible_max(
+                    &alloc,
+                    k,
+                    RowId::MAX.get() - 2,
+                    0,
+                    RowIdMode::Normal,
+                    s2,
+                    1,
+                    0,
+                )
+                .unwrap()
+                .get(),
+                RowId::MAX.get() - 1
+            );
+            assert_eq!(
+                c2.allocate_above_visible_max(
+                    &alloc,
+                    k,
+                    RowId::MAX.get() - 1,
+                    0,
+                    RowIdMode::Normal,
+                    s2,
+                    1,
+                    0,
+                )
+                .unwrap()
+                .get(),
+                RowId::MAX.get()
+            );
+            assert_eq!(
+                c2.allocate_above_visible_max(
+                    &alloc,
+                    k,
+                    RowId::MAX.get(),
+                    0,
+                    RowIdMode::Normal,
+                    s2,
+                    1,
+                    0,
+                ),
+                Err(RowIdAllocError::Exhausted)
+            );
+        }
+
+        // 8: Concurrent peer gets a disjoint 64-rowid range; s1 flush never overwrites s2.
+        {
+            let alloc = ConcurrentRowIdAllocator::new(epoch(1));
+            let mut c1 = SessionRowIdCache::new();
+            let mut c2 = SessionRowIdCache::new();
+            assert_eq!(
+                c1.allocate_above_visible_max(&alloc, k, 0, 0, RowIdMode::Normal, s1, 1, 0)
+                    .unwrap()
+                    .get(),
+                1
+            );
+            assert_eq!(
+                c2.allocate_above_visible_max(&alloc, k, 0, 0, RowIdMode::Normal, s2, 1, 0)
+                    .unwrap()
+                    .get(),
+                2
+            );
+            // s1 refills [3..=66], s2 refills [67..=130] — completely disjoint!
+            let s1_b = c1
+                .allocate_above_visible_max(&alloc, k, 1, 0, RowIdMode::Normal, s1, 1, 0)
+                .unwrap()
+                .get();
+            let s2_b = c2
+                .allocate_above_visible_max(&alloc, k, 2, 0, RowIdMode::Normal, s2, 1, 0)
+                .unwrap()
+                .get();
+            assert_eq!(s1_b, 3);
+            assert_eq!(s2_b, 3 + i64::from(DEFAULT_RANGE_SIZE));
+            // s1 commits first; its unused [4..=66] cannot rewind past s2's reservation.
+            c1.flush_all_to(&alloc, s1);
+            alloc.clear_session(s1);
+            assert_eq!(
+                alloc.next_rowid(&k),
+                Some(3 + 2 * i64::from(DEFAULT_RANGE_SIZE))
+            );
+            // s2 commits next; its unused [68..=130] sits at the tail and rewinds cleanly to 68.
+            c2.flush_all_to(&alloc, s2);
+            alloc.clear_session(s2);
+            assert_eq!(alloc.next_rowid(&k), Some(s2_b + 1));
+        }
     }
 }

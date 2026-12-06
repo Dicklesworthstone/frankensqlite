@@ -733,3 +733,358 @@ fn bd_ocljy_wal_prepared_batch_recovered_and_read_by_stock_sqlite3() {
         "bead_id=bd-ocljy stock SQLite WAL recovery value sum mismatch"
     );
 }
+
+fn bd_w4pr1_9_query_rows_fsqlite(
+    conn: &fsqlite::blocking::Connection,
+    sql: &str,
+) -> Vec<(i64, String)> {
+    let rows = fsqlite::blocking::block_on(conn.as_async().query(sql)).expect("fsqlite query");
+    rows.into_iter()
+        .map(|row| {
+            let id = match row.get(0) {
+                Some(fsqlite::SqliteValue::Integer(v)) => *v,
+                other => panic!("expected integer col 0, got {other:?}"),
+            };
+            let tag = match row.get(1) {
+                Some(fsqlite::SqliteValue::Text(s)) => s.to_string(),
+                other => panic!("expected text col 1, got {other:?}"),
+            };
+            (id, tag)
+        })
+        .collect()
+}
+
+fn bd_w4pr1_9_query_rows_stock(conn: &rusqlite::Connection, sql: &str) -> Vec<(i64, String)> {
+    let mut stmt = conn.prepare(sql).expect("stock prepare");
+    stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+        .expect("stock query_map")
+        .map(|r| r.expect("stock row"))
+        .collect()
+}
+
+/// Keeper for bd-w4pr1.9: verifies per-writer `SessionRowIdCache` range
+/// reservation + sync hot `AUTOINCREMENT` `NewRowid` achieve 100% rowid and
+/// `sqlite_sequence` parity with live stock C SQLite (`rusqlite` 3.54.1) across
+/// partial-range commits, 64-boundary failed statements, `OR IGNORE`,
+/// `SAVEPOINT`/`ROLLBACK TO`, interleaved explicit rowids, mixed VDBE+direct
+/// inserts, and 8 concurrent writers sharing indexed tables.
+#[test]
+fn bd_w4pr1_9_concurrent_implicit_rowid_range_parity_and_multiwriter() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fsqlite_path = dir.path().join("bd_w4pr1_9_fsqlite.db");
+    let stock_path = dir.path().join("bd_w4pr1_9_stock.db");
+    let fsqlite_str = fsqlite_path.to_str().expect("utf-8 path").to_owned();
+
+    let fconn = fsqlite::blocking::Connection::open(&fsqlite_str).expect("open fsqlite");
+    assert!(
+        fconn.as_async().is_concurrent_mode_default(),
+        "concurrent_mode_default must stay ON"
+    );
+    let sconn = rusqlite::Connection::open(&stock_path).expect("open stock");
+
+    let setup_sql: &[&str] = &[
+        "PRAGMA journal_mode=WAL;",
+        "PRAGMA synchronous=NORMAL;",
+        "PRAGMA busy_timeout=15000;",
+        "CREATE TABLE t_norm (id INTEGER PRIMARY KEY, tag TEXT UNIQUE NOT NULL);",
+        "CREATE INDEX idx_t_norm_tag ON t_norm(tag);",
+        "CREATE TABLE t_auto (id INTEGER PRIMARY KEY AUTOINCREMENT, tag TEXT UNIQUE NOT NULL);",
+        "CREATE INDEX idx_t_auto_tag ON t_auto(tag);",
+        "CREATE TABLE t_plain (id INTEGER PRIMARY KEY, tag TEXT NOT NULL);",
+        "CREATE TABLE src63 (n INTEGER PRIMARY KEY);",
+        "WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM cnt WHERE x < 63) INSERT INTO src63 SELECT x FROM cnt;",
+        "CREATE TABLE src_fail (ord INTEGER PRIMARY KEY, tag TEXT NOT NULL);",
+        "INSERT INTO src_fail(ord, tag) VALUES (1,'f1'),(2,'f2'),(3,'f3'),(4,'f4'),(5,'f5'),(6,'f6'),(7,'f7'),(8,'f8'),(9,'p1-2'),(10,'f10');",
+    ];
+    for sql in setup_sql {
+        bd_qlc7z_retry_exec(&fconn, sql, &[]).unwrap();
+        sconn.execute_batch(sql).expect("stock setup");
+    }
+
+    // Scripted steps: `(sql, expect_err)`. Every statement runs identically on
+    // both engines (with FrankenSQLite promoting BEGIN -> BEGIN CONCURRENT).
+    let steps: &[(&str, bool)] = &[
+        // Phase 1: partial-range commit (4 rows -> reserves 1 then 64, must flush unused tail).
+        ("BEGIN;", false),
+        (
+            "INSERT INTO t_norm(tag) VALUES ('p1-1'),('p1-2'),('p1-3'),('p1-4');",
+            false,
+        ),
+        (
+            "INSERT INTO t_auto(tag) VALUES ('p1-1'),('p1-2'),('p1-3'),('p1-4');",
+            false,
+        ),
+        ("COMMIT;", false),
+        // Solo follow-up insert MUST get id = 5 (not 66!).
+        ("BEGIN;", false),
+        ("INSERT INTO t_norm(tag) VALUES ('p1-5');", false),
+        ("INSERT INTO t_auto(tag) VALUES ('p1-5');", false),
+        ("COMMIT;", false),
+        // Phase 2: 64-boundary statement rollback inside a transaction.
+        ("BEGIN;", false),
+        (
+            "INSERT INTO t_norm(tag) SELECT 'b-' || n FROM src63;",
+            false,
+        ),
+        (
+            "INSERT INTO t_auto(tag) SELECT 'b-' || n FROM src63;",
+            false,
+        ),
+        // Inserts 8 rows (crossing the 64-row refill boundary) then fails on 'p1-2' UNIQUE.
+        (
+            "INSERT INTO t_norm(tag) SELECT tag FROM src_fail ORDER BY ord;",
+            true,
+        ),
+        (
+            "INSERT INTO t_auto(tag) SELECT tag FROM src_fail ORDER BY ord;",
+            true,
+        ),
+        ("INSERT INTO t_norm(tag) VALUES ('after-fail');", false),
+        ("INSERT INTO t_auto(tag) VALUES ('after-fail');", false),
+        ("COMMIT;", false),
+        // Phase 3: OR IGNORE (Normal reuses unlanded rowid; AUTOINCREMENT burns it).
+        ("BEGIN;", false),
+        (
+            "INSERT OR IGNORE INTO t_norm(tag) VALUES ('ig-1'),('p1-1'),('ig-2');",
+            false,
+        ),
+        (
+            "INSERT OR IGNORE INTO t_auto(tag) VALUES ('ig-1'),('p1-1'),('ig-2');",
+            false,
+        ),
+        ("COMMIT;", false),
+        // Phase 4: SAVEPOINT + ROLLBACK TO with cached range active before SAVEPOINT.
+        ("BEGIN;", false),
+        (
+            "INSERT INTO t_norm(tag) VALUES ('sp-pre-1'),('sp-pre-2'),('sp-pre-3');",
+            false,
+        ),
+        (
+            "INSERT INTO t_auto(tag) VALUES ('sp-pre-1'),('sp-pre-2'),('sp-pre-3');",
+            false,
+        ),
+        ("SAVEPOINT sp1;", false),
+        (
+            "INSERT INTO t_norm(tag) VALUES ('sp-drop-1'),('sp-drop-2'),('sp-drop-3');",
+            false,
+        ),
+        (
+            "INSERT INTO t_auto(tag) VALUES ('sp-drop-1'),('sp-drop-2'),('sp-drop-3');",
+            false,
+        ),
+        ("ROLLBACK TO sp1;", false),
+        (
+            "INSERT INTO t_norm(tag) VALUES ('sp-keep-1'),('sp-keep-2');",
+            false,
+        ),
+        (
+            "INSERT INTO t_auto(tag) VALUES ('sp-keep-1'),('sp-keep-2');",
+            false,
+        ),
+        ("RELEASE sp1;", false),
+        ("COMMIT;", false),
+        // Phase 5: Interleaved explicit rowid inside active cached-range transaction.
+        ("BEGIN;", false),
+        (
+            "INSERT INTO t_norm(tag) VALUES ('exp-pre-1'),('exp-pre-2');",
+            false,
+        ),
+        (
+            "INSERT INTO t_auto(tag) VALUES ('exp-pre-1'),('exp-pre-2');",
+            false,
+        ),
+        (
+            "INSERT INTO t_norm(id, tag) VALUES (500, 'exp-500');",
+            false,
+        ),
+        (
+            "INSERT INTO t_auto(id, tag) VALUES (500, 'exp-500');",
+            false,
+        ),
+        (
+            "INSERT INTO t_norm(tag) VALUES ('exp-post-1'),('exp-post-2');",
+            false,
+        ),
+        (
+            "INSERT INTO t_auto(tag) VALUES ('exp-post-1'),('exp-post-2');",
+            false,
+        ),
+        ("COMMIT;", false),
+        // Phase 6: Mixed VDBE multi-row + single-row prepared direct explicit insert.
+        ("BEGIN;", false),
+        (
+            "INSERT INTO t_plain(tag) VALUES ('pl-1'),('pl-2'),('pl-3'),('pl-4');",
+            false,
+        ),
+        ("INSERT INTO t_plain(id, tag) VALUES (20, 'pl-20');", false),
+        (
+            "INSERT INTO t_plain(tag) VALUES ('pl-after-1'),('pl-after-2');",
+            false,
+        ),
+        ("COMMIT;", false),
+    ];
+
+    for (idx, &(sql, expect_err)) in steps.iter().enumerate() {
+        let fres = bd_qlc7z_retry_exec(&fconn, sql, &[]);
+        let sres = sconn.execute(sql, []);
+        assert_eq!(
+            fres.is_err(),
+            expect_err,
+            "step {idx} ({sql}) fsqlite err mismatch: {fres:?}"
+        );
+        assert_eq!(
+            sres.is_err(),
+            expect_err,
+            "step {idx} ({sql}) stock err mismatch: {sres:?}"
+        );
+    }
+
+    for (label, query) in [
+        ("t_norm", "SELECT id, tag FROM t_norm ORDER BY id;"),
+        ("t_auto", "SELECT id, tag FROM t_auto ORDER BY id;"),
+        ("t_plain", "SELECT id, tag FROM t_plain ORDER BY id;"),
+        (
+            "sqlite_sequence",
+            "SELECT seq, name FROM sqlite_sequence ORDER BY name;",
+        ),
+    ] {
+        let frows = bd_w4pr1_9_query_rows_fsqlite(&fconn, query);
+        let srows = bd_w4pr1_9_query_rows_stock(&sconn, query);
+        assert_eq!(
+            frows, srows,
+            "bead_id=bd-w4pr1.9 parity mismatch on {label} vs stock SQLite 3.54.1"
+        );
+    }
+    drop(fconn);
+    drop(sconn);
+
+    // Part B: 8 concurrent writers sharing an indexed table (both Normal & AUTOINCREMENT).
+    let shared_path = dir.path().join("bd_w4pr1_9_shared.db");
+    let shared_str = shared_path.to_str().expect("utf-8 path").to_owned();
+    {
+        let init = fsqlite::blocking::Connection::open(&shared_str).expect("open shared init");
+        for sql in [
+            "PRAGMA journal_mode=WAL;",
+            "PRAGMA synchronous=NORMAL;",
+            "PRAGMA busy_timeout=15000;",
+            "CREATE TABLE shared_norm (id INTEGER PRIMARY KEY, w INTEGER NOT NULL, b INTEGER NOT NULL, r INTEGER NOT NULL);",
+            "CREATE INDEX idx_shared_norm_w ON shared_norm(w, b);",
+            "CREATE TABLE shared_auto (id INTEGER PRIMARY KEY AUTOINCREMENT, w INTEGER NOT NULL, b INTEGER NOT NULL, r INTEGER NOT NULL);",
+            "CREATE INDEX idx_shared_auto_w ON shared_auto(w, b);",
+        ] {
+            bd_qlc7z_retry_exec(&init, sql, &[]).unwrap();
+        }
+    }
+
+    let threads = 8_usize;
+    let batches = 4_i64;
+    let rows_per_batch = 50_i64;
+    let barrier = Arc::new(Barrier::new(threads));
+    let handles: Vec<_> = (0..threads)
+        .map(|tid| {
+            let path = shared_str.clone();
+            let bar = Arc::clone(&barrier);
+            thread::spawn(move || {
+                let conn = fsqlite::blocking::Connection::open(&path).expect("open writer");
+                assert!(
+                    conn.as_async().is_concurrent_mode_default(),
+                    "writer concurrent_mode_default must remain ON"
+                );
+                bd_qlc7z_retry_exec(&conn, "PRAGMA synchronous=NORMAL;", &[]).unwrap();
+                bd_qlc7z_retry_exec(&conn, "PRAGMA busy_timeout=15000;", &[]).unwrap();
+                let stmt_norm = fsqlite::blocking::block_on(
+                    conn.as_async()
+                        .prepare("INSERT INTO shared_norm(w, b, r) VALUES (?1, ?2, ?3);"),
+                )
+                .expect("prepare norm");
+                let stmt_auto = fsqlite::blocking::block_on(
+                    conn.as_async()
+                        .prepare("INSERT INTO shared_auto(w, b, r) VALUES (?1, ?2, ?3);"),
+                )
+                .expect("prepare auto");
+                let tid_i64 = i64::try_from(tid).expect("tid fits i64");
+                bar.wait();
+                for batch in 0..batches {
+                    let mut attempt = 0_u32;
+                    loop {
+                        let res: Result<(), fsqlite_error::FrankenError> = (|| {
+                            bd_qlc7z_retry_exec(&conn, "BEGIN CONCURRENT;", &[])?;
+                            for r in 0..rows_per_batch {
+                                let params = [
+                                    fsqlite_types::value::SqliteValue::Integer(tid_i64),
+                                    fsqlite_types::value::SqliteValue::Integer(batch),
+                                    fsqlite_types::value::SqliteValue::Integer(r),
+                                ];
+                                fsqlite::blocking::block_on(
+                                    stmt_norm.execute_with_params(&params),
+                                )?;
+                                fsqlite::blocking::block_on(
+                                    stmt_auto.execute_with_params(&params),
+                                )?;
+                            }
+                            bd_qlc7z_retry_exec(&conn, "COMMIT;", &[])?;
+                            Ok(())
+                        })(
+                        );
+                        match res {
+                            Ok(()) => break,
+                            Err(err) if err.is_transient() => {
+                                let _ = bd_qlc7z_retry_exec(&conn, "ROLLBACK;", &[]);
+                                attempt = attempt.saturating_add(1);
+                                assert!(
+                                    attempt < 2048,
+                                    "writer {tid} exhausted retries on batch {batch}: {err}"
+                                );
+                                let sleep_us = (50_u64 << attempt.min(8)).min(10_000);
+                                thread::sleep(std::time::Duration::from_micros(sleep_us));
+                            }
+                            Err(err) => {
+                                let _ = bd_qlc7z_retry_exec(&conn, "ROLLBACK;", &[]);
+                                panic!("writer {tid} non-transient error on batch {batch}: {err}");
+                            }
+                        }
+                    }
+                }
+            })
+        })
+        .collect();
+
+    for h in handles {
+        h.join().expect("writer panicked");
+    }
+
+    let expected = i64::try_from(threads).expect("threads") * batches * rows_per_batch;
+    let stock_verify = rusqlite::Connection::open(&shared_path).expect("stock verify open");
+    let integrity: String = stock_verify
+        .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+        .expect("integrity_check");
+    assert_eq!(integrity, "ok", "integrity_check failed: {integrity}");
+    for tbl in ["shared_norm", "shared_auto"] {
+        let query = if tbl == "shared_norm" {
+            "SELECT count(*), count(DISTINCT id), min(id), max(id) FROM shared_norm;"
+        } else {
+            "SELECT count(*), count(DISTINCT id), min(id), max(id) FROM shared_auto;"
+        };
+        let (cnt, distinct_ids, min_id, max_id): (i64, i64, i64, i64) = stock_verify
+            .query_row(query, [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .expect("verify counts");
+        assert_eq!(cnt, expected, "{tbl} row count mismatch");
+        assert_eq!(distinct_ids, expected, "{tbl} distinct id count mismatch");
+        assert!(min_id >= 1, "{tbl} min_id={min_id} must be >= 1");
+        if tbl == "shared_auto" {
+            let seq: i64 = stock_verify
+                .query_row(
+                    "SELECT seq FROM sqlite_sequence WHERE name = 'shared_auto';",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("sqlite_sequence shared_auto");
+            assert!(
+                seq >= max_id,
+                "shared_auto sqlite_sequence.seq={seq} < max(id)={max_id}"
+            );
+        }
+    }
+}
