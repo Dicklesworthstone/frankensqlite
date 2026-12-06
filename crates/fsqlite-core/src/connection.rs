@@ -217673,6 +217673,43 @@ mod tests {
         assert_eq!(rows.len(), 1);
     }
 
+    /// Runs `helper_io_uring_engagement_receipt` in a process of its own
+    /// (bd-3mfin). The receipt reads process-global state: the io_uring sample
+    /// counters every `IoUringFile` records into, and the forced-ring flag that
+    /// sends every newly opened `IoUringFile` through the ring. In the shared
+    /// lib-test process any concurrently running test that read a file moved
+    /// them, so the `:memory:` control saw 744 -> 752 read samples, and another
+    /// test's reads could satisfy the positive check. Alone in its process, the
+    /// deltas belong to the connections under test. The helper writes the
+    /// branch it reached to the file named here, so a filter that matches no
+    /// test cannot pass.
+    #[cfg(all(target_os = "linux", feature = "linux-asupersync-uring"))]
+    #[test]
+    fn test_default_open_inside_consumer_runtime_engages_io_uring_data_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let receipt = dir.path().join("io-uring-engagement-receipt");
+        let status = std::process::Command::new(
+            std::env::current_exe().expect("test binary path should be available"),
+        )
+        .arg("connection::tests::helper_io_uring_engagement_receipt")
+        .arg("--exact")
+        .arg("--nocapture")
+        .env("FSQLITE_IO_URING_ENGAGEMENT_RECEIPT", &receipt)
+        .status()
+        .expect("io_uring engagement helper process should launch");
+        assert!(
+            status.success(),
+            "the io_uring engagement receipt failed in its helper process: {status}"
+        );
+        let reached = std::fs::read_to_string(&receipt)
+            .expect("the helper process must record the branch it reached");
+        eprintln!("io_uring engagement receipt: {reached}");
+        assert!(
+            matches!(reached.as_str(), "ring" | "ring unavailable"),
+            "unexpected io_uring engagement receipt: {reached:?}"
+        );
+    }
+
     /// bd-q8501 / bd-bv4re engagement receipt: on Linux with the uring feature,
     /// a DEFAULT `Connection::open` inside a consumer-built multithreaded
     /// runtime must reach the real kernel `io_uring` backend for page I/O.
@@ -217685,9 +217722,13 @@ mod tests {
     /// forced-ring guard: `:memory:` and a file-backed default open outside any
     /// consumer runtime (`attached_native_cx().is_none()`) record zero ring
     /// samples, with the non-ring file open taking the Unix read fallback.
+    ///
+    /// It runs only in the helper process the test above starts, which names
+    /// the receipt file in `FSQLITE_IO_URING_ENGAGEMENT_RECEIPT`; in the
+    /// ordinary test run it returns at once.
     #[cfg(all(target_os = "linux", feature = "linux-asupersync-uring"))]
     #[test]
-    fn test_default_open_inside_consumer_runtime_engages_io_uring_data_path() {
+    fn helper_io_uring_engagement_receipt() {
         use asupersync::runtime::RuntimeBuilder;
         use std::task::{Context, Poll, Waker};
         use std::time::{Duration, Instant};
@@ -217730,6 +217771,9 @@ mod tests {
                 .collect()
         }
 
+        let Some(receipt) = std::env::var_os("FSQLITE_IO_URING_ENGAGEMENT_RECEIPT") else {
+            return;
+        };
         let _serial = super::fsqlite_core_test_serializer();
         // Held inside `_serial` so the guard drops before the serializer unlocks.
         let _force_ring = fsqlite_vfs::uring::force_ring_reads_for_test();
@@ -217846,6 +217890,7 @@ mod tests {
         });
 
         if !ring_available {
+            std::fs::write(&receipt, "ring unavailable").expect("write the engagement receipt");
             return;
         }
 
@@ -217885,6 +217930,7 @@ mod tests {
             before_non_ring.read_unix_fallbacks_total,
             after_non_ring.read_unix_fallbacks_total,
         );
+        std::fs::write(&receipt, "ring").expect("write the engagement receipt");
     }
 
     #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
