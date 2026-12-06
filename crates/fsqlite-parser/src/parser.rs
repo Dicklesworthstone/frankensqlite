@@ -11378,18 +11378,17 @@ mod tests {
     fn test_transaction_name_refusals_point_where_stock_does() {
         // Each is a syntax error in SQLite 3.54.1, near the same token.
         for (sql, near) in [
-            ("BEGIN TRANSACTION foo bar", "\"bar\""),
-            ("BEGIN TRANSACTION select", "\"select\""),
-            ("BEGIN foo", "\"foo\""),
-            ("COMMIT foo", "\"foo\""),
+            ("BEGIN TRANSACTION foo bar", "bar"),
+            ("BEGIN TRANSACTION select", "select"),
+            ("BEGIN foo", "foo"),
+            ("COMMIT foo", "foo"),
         ] {
             let mut p = Parser::from_sql(sql);
             let (_stmts, errs) = p.parse_all();
-            let first = errs.first().map(ToString::to_string).unwrap_or_default();
-            assert!(
-                first.contains(near),
-                "{sql}: expected an error near {near}, got {errs:?}"
-            );
+            let at = errs
+                .first()
+                .map(|err| &sql[err.span.start as usize..err.span.end as usize]);
+            assert_eq!(at, Some(near), "{sql}: {errs:?}");
         }
         let mut p = Parser::from_sql("ROLLBACK TRANSACTION foo TO");
         let (_stmts, errs) = p.parse_all();

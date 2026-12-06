@@ -2013,33 +2013,11 @@ pub(super) fn qualify_persistent_view_from_iter(
     qualify_persistent_view_walk(MutAstTask::From(from), scopes);
 }
 
-/// Iterative replacement for `expr_folds_to_integer_zero_via_and`.
-pub(super) fn expr_folds_to_integer_zero_via_and_iter(root: &Expr) -> bool {
-    let mut stack: SmallVec<[&Expr; 16]> = SmallVec::new();
-    stack.push(root);
-    while let Some(expr) = stack.pop() {
-        match expr {
-            Expr::Literal(Literal::Integer(0), _) => return true,
-            Expr::BinaryOp {
-                left,
-                op: BinaryOp::And,
-                right,
-                ..
-            } => {
-                stack.push(right);
-                stack.push(left);
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
 /// Iterative replacement for `connection_order_by_integer_ordinal`.
 pub(super) fn connection_order_by_integer_ordinal_iter(mut expr: &Expr) -> Option<i64> {
     let mut negate_count = 0_usize;
     loop {
-        if expr_folds_to_integer_zero_via_and_iter(expr) {
+        if expr_folds_to_integer_zero_via_and(expr) {
             return Some(0);
         }
         match expr {
@@ -3682,6 +3660,9 @@ pub(super) async fn rewrite_expr_bottom_up(
                                     JoinKind::Inner | JoinKind::Cross
                                 );
                                 fold_never_true_and_in_filter(on_expr, inner_join);
+                                if !inner_join {
+                                    fold_outer_join_on_unreachable_subqueries(on_expr, conn);
+                                }
                                 if !has_guarded_subquery_iter(on_expr) {
                                     join_on_slots.push(idx);
                                     child_tasks.push(Task::EvalExpr(

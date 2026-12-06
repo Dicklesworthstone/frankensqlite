@@ -143421,6 +143421,39 @@ impl Connection {
                 }
                 Expr::BinaryOp {
                     left,
+                    op: op @ (BinaryOp::And | BinaryOp::Or),
+                    right,
+                    span,
+                } if !std::ptr::eq(expr.simplified_and_or(), expr) => {
+                    // bd-ihfr0: stock codes only what sqlite3ExprSimplifiedAndOr
+                    // keeps of an AND / OR (bd-5pdwm), so a subquery in a dropped
+                    // operand never runs: `abs(g.a) AND 0 AND (SELECT ...)` in a
+                    // join ON, which the rewrite stage no longer folds to 0
+                    // because stock resolves `abs(g.a)` first. Resolve the side
+                    // that holds the kept operand and leave the other as it is,
+                    // as inline_subqueries_in_expr_with_using does per row.
+                    let kept_left =
+                        std::ptr::eq(expr.simplified_and_or(), left.simplified_and_or());
+                    let (l, r) = if kept_left {
+                        let l = self
+                            .pre_resolve_non_correlated_subqueries_in_expr(left, params)
+                            .await?;
+                        (l, right.as_ref().clone())
+                    } else {
+                        let r = self
+                            .pre_resolve_non_correlated_subqueries_in_expr(right, params)
+                            .await?;
+                        (left.as_ref().clone(), r)
+                    };
+                    Ok(Expr::BinaryOp {
+                        left: Box::new(l),
+                        op: *op,
+                        right: Box::new(r),
+                        span: *span,
+                    })
+                }
+                Expr::BinaryOp {
+                    left,
                     op,
                     right,
                     span,
@@ -143934,6 +143967,48 @@ impl Connection {
                     let exists = !rows.is_empty();
                     let truth = if *not { !exists } else { exists };
                     Ok(Expr::Literal(Literal::Integer(i64::from(truth)), *span))
+                }
+                Expr::BinaryOp {
+                    left,
+                    op: op @ (BinaryOp::And | BinaryOp::Or),
+                    right,
+                    span,
+                } if !std::ptr::eq(expr.simplified_and_or(), expr) => {
+                    // bd-ihfr0: stock codes only what sqlite3ExprSimplifiedAndOr
+                    // keeps of an AND / OR (bd-5pdwm), so a subquery in a dropped
+                    // operand never runs: `abs(g.a) AND 0 AND (SELECT ...)` in a
+                    // join ON. Inline the side that holds the kept operand and
+                    // leave the other as it is: the evaluator drops it again, and
+                    // the AND / OR still yields a truth value.
+                    let kept_left =
+                        std::ptr::eq(expr.simplified_and_or(), left.simplified_and_or());
+                    let (l, r) = if kept_left {
+                        let l = self
+                            .inline_subqueries_in_expr_with_using(
+                                left,
+                                row,
+                                outer_col_map,
+                                using_skip,
+                            )
+                            .await?;
+                        (l, right.as_ref().clone())
+                    } else {
+                        let r = self
+                            .inline_subqueries_in_expr_with_using(
+                                right,
+                                row,
+                                outer_col_map,
+                                using_skip,
+                            )
+                            .await?;
+                        (left.as_ref().clone(), r)
+                    };
+                    Ok(Expr::BinaryOp {
+                        left: Box::new(l),
+                        op: *op,
+                        right: Box::new(r),
+                        span: *span,
+                    })
                 }
                 Expr::BinaryOp {
                     left,
@@ -165051,8 +165126,18 @@ async fn rewrite_in_select_core(
         if let Some(from) = from.as_mut() {
             for join in from.joins.iter_mut() {
                 if let Some(JoinConstraint::On(on_expr)) = join.constraint.as_mut() {
+                    // bd-815xj: a JOIN always runs over a scan, so an inner join's ON
+                    // is planner cost-reordered — fold `(subquery) AND never-true`
+                    // (even under OR) without materializing the subquery, like a
+                    // table WHERE (rusqlite oracle). bd-ihfr0: an outer join's ON is
+                    // unsimplified and coded term by term, the terms with a
+                    // correlated subquery last, so there `(SELECT ...) AND FALSE`
+                    // runs an uncorrelated subquery and raises, as in stock.
                     let inner = matches!(join.join_type.kind, JoinKind::Inner | JoinKind::Cross);
                     fold_never_true_and_in_filter(on_expr, inner);
+                    if !inner {
+                        fold_outer_join_on_unreachable_subqueries(on_expr, conn);
+                    }
                     if !has_guarded_subquery(on_expr) {
                         rewrite_in_expr(on_expr, conn, rewrite_in, params).await?;
                     }
@@ -197663,22 +197748,14 @@ fn filter_has_never_true_constant_conjunct(expr: &Expr) -> bool {
     conjuncts.into_iter().any(and_operand_is_constant_never_true)
 }
 
-/// True ONLY for the bare integer literal `0` — the single never-true constant
-/// stock SQLite folds BEFORE name/aggregate resolution of the other AND operand.
-/// Every other never-true constant (`NULL`, `0.0`, `FALSE`, `'x'`, `+0`, `0*1`,
-/// …) is name/aggregate-resolved first by stock, so a `no such column` /
-/// `misuse of aggregate` in the dead branch is still raised at prepare — matched
-/// empirically vs sqlite3 3.46.1 (bd-kcvra). Deliberately does NOT descend
-/// through unary `+`/`-`, `COLLATE`, or arithmetic: stock errors on
-/// `+0 AND nosuchcol` / `0*1 AND nosuchcol`, so those must not fold here.
-fn and_operand_is_literal_integer_zero(expr: &Expr) -> bool {
-    matches!(expr, Expr::Literal(Literal::Integer(0), _))
-}
-
-/// Whether a filter-context `left AND right` conjunction folds to constant-false
-/// PRE-execution, matching stock SQLite exactly (bd-pgqsk M6 / bd-kcvra):
-///  - either operand is the bare literal integer `0` — stock's one unconditional
-///    pre-resolution fold (so even `0 AND nosuchcol` is silent); OR
+/// Whether a filter-context `left AND right` conjunction folds to constant-false,
+/// matching stock SQLite (bd-pgqsk M6 / bd-kcvra / bd-ihfr0):
+///  - an operand stock's parser folds to integer 0
+///    ([`expr_folds_to_integer_zero_via_and`]) while neither operand calls a
+///    function (sqlite3ExprAnd's `EP_HasFunc` test), so the pair folds before
+///    resolution: `0 AND nosuchcol` is silent, while the misuse, unknown
+///    function and argument count errors in `0 AND f(...)` still surface and an
+///    aggregate there still makes the query an aggregate; OR
 ///  - one operand is a never-true constant (NULL / 0.0 / FALSE / falsy text / +0)
 ///    AND its sibling CONTAINS A SUBQUERY. The subquery is dropped so it is not
 ///    eagerly materialized (an erroring uncorrelated subquery in a dead branch
@@ -197690,12 +197767,9 @@ fn and_pair_folds_never_true(left: &Expr, right: &Expr, table_where: bool) -> bo
     fn never_true_beside_subquery(dead: &Expr, sibling: &Expr) -> bool {
         and_operand_is_constant_never_true(dead) && expr_has_any_subquery(sibling)
     }
-    let raise_with_func = (left.contains_raise() || right.contains_raise())
-        && (left.calls_function() || right.calls_function());
-    let literal_zero_folds = !raise_with_func
-        && (and_operand_is_literal_integer_zero(left)
-            || and_operand_is_literal_integer_zero(right));
-    literal_zero_folds
+    ((expr_folds_to_integer_zero_via_and(left) || expr_folds_to_integer_zero_via_and(right))
+        && !left.calls_function()
+        && !right.calls_function())
         // A never-true constant on the LEFT short-circuits before the right operand
         // is evaluated, matching stock's left-to-right evaluation in every filter
         // context, so `<never-true> AND (subquery)` always folds (dropping the dead
@@ -197706,6 +197780,143 @@ fn and_pair_folds_never_true(left: &Expr, right: &Expr, table_where: bool) -> bo
         // HAVING, or JOIN-ON, stock evaluates the LEFT subquery FIRST and raises its
         // error, so folding it away silently swallowed that divergence.
         || (table_where && never_true_beside_subquery(right, left))
+}
+
+/// bd-ihfr0: the ON of a `LEFT`, `RIGHT` or `FULL` join as stock codes it. No
+/// literal decides an `AND` / `OR` there ([`Expr::mark_outer_join_on`]:
+/// ExprAlwaysTrue and ExprAlwaysFalse reject EP_OuterON), so:
+///  - the top-level `AND` chain is split into terms (whereSplit), which the inner
+///    loop codes in two passes (wherecode.c, `iLoop`): the terms without a
+///    correlated subquery in text order, then the `TERM_VARSELECT` ones
+///    ([`outer_join_on_term_is_varselect`]). A never-true constant term jumps out
+///    of the row before any term coded after it runs;
+///  - below that, `X AND Y` is a jump on `X`, then one on `Y`, except that `Y` goes
+///    first when only `X` holds a subquery (exprEvalRhsFirst).
+///
+/// So `t LEFT JOIN u ON abs(u.a) AND 0 AND (SELECT ...)`, `ON (SELECT ... u.b ...)
+/// AND FALSE` and `ON ((SELECT ...) AND FALSE) OR u.a = 1` never run their
+/// subquery, while `ON (SELECT json_extract('x','$')) AND FALSE` runs it first and
+/// raises. The parser keeps `abs(u.a) AND 0` (it calls a function), so
+/// [`fold_never_true_and_in_filter`] sees no constant beside the subquery there.
+/// Drop each subquery-holding term or operand that stock never reaches, so it is
+/// not materialized: what is dropped follows a never-true jump, so the ON keeps
+/// the same rows, and every kept term resolves and runs as in stock.
+fn fold_outer_join_on_unreachable_subqueries(on: &mut Expr, conn: &Connection) {
+    fn never_true_conjunction(expr: &Expr) -> bool {
+        and_operand_is_constant_never_true(expr)
+            || matches!(
+                expr,
+                Expr::BinaryOp { left, op: BinaryOp::And, right, .. }
+                    if never_true_conjunction(left) || never_true_conjunction(right)
+            )
+    }
+    fn fold_nested(expr: &mut Expr) {
+        if let Expr::BinaryOp {
+            left,
+            op: op @ (BinaryOp::And | BinaryOp::Or),
+            right,
+            span,
+        } = expr
+        {
+            fold_nested(left);
+            fold_nested(right);
+            if *op != BinaryOp::And {
+                return;
+            }
+            let span = *span;
+            if expr_has_any_subquery(left) && !expr_has_any_subquery(right) {
+                if never_true_conjunction(right) {
+                    *expr = std::mem::replace(&mut **right, Expr::Literal(Literal::Null, span));
+                }
+            } else if never_true_conjunction(left) && expr_has_any_subquery(right) {
+                *expr = std::mem::replace(&mut **left, Expr::Literal(Literal::Null, span));
+            }
+        }
+    }
+    fn fold_terms(expr: &mut Expr) {
+        if let Expr::BinaryOp {
+            left,
+            op: BinaryOp::And,
+            right,
+            ..
+        } = expr
+        {
+            fold_terms(left);
+            fold_terms(right);
+        } else {
+            fold_nested(expr);
+        }
+    }
+
+    fold_terms(on);
+    let unreached = {
+        let mut terms = Vec::new();
+        collect_and_conjuncts(on, &mut terms);
+        let varselect: Vec<bool> = terms
+            .iter()
+            .map(|term| outer_join_on_term_is_varselect(term, conn))
+            .collect();
+        let coded = (0..terms.len())
+            .filter(|&i| !varselect[i])
+            .chain((0..terms.len()).filter(|&i| varselect[i]));
+        let mut unreached = vec![false; terms.len()];
+        let mut jumped = false;
+        for i in coded {
+            if jumped {
+                unreached[i] = expr_has_any_subquery(terms[i]);
+            } else {
+                jumped = and_operand_is_constant_never_true(terms[i]);
+            }
+        }
+        unreached
+    };
+    if !unreached.contains(&true) {
+        return;
+    }
+    let span = on.span();
+    let mut terms = Vec::with_capacity(unreached.len());
+    split_owned_and_conjuncts(
+        std::mem::replace(on, Expr::Literal(Literal::Null, span)),
+        &mut terms,
+    );
+    let kept = terms
+        .into_iter()
+        .zip(unreached)
+        .filter(|(_, unreached)| !unreached)
+        .fold(None, |chain, (term, _)| Some(and_conjunct(chain, term)));
+    // The never-true term is always kept, so `kept` is never `None`.
+    if let Some(kept) = kept {
+        *on = kept;
+    }
+}
+
+/// bd-ihfr0: whether stock marks the outer-join ON term `term` `TERM_VARSELECT`
+/// (whereexpr.c exprAnalyze), coding it after the other terms: a subquery it
+/// reaches, at any depth, references a column outside itself (EP_VarSelect). A
+/// top-level `x IN (SELECT ...)` is the exception: exprAnalyze takes that
+/// SELECT's usage from exprSelectUsage, which does not test the SELECT's own
+/// EP_VarSelect, so only a correlated subquery in `x` or nested inside the SELECT
+/// marks it. `x NOT IN (SELECT ...)` is a `NOT` over the `IN` in stock's tree, so
+/// its SELECT does mark it.
+fn outer_join_on_term_is_varselect(term: &Expr, conn: &Connection) -> bool {
+    fn correlated(subquery: SubqueryExprRef<'_>, conn: &Connection) -> bool {
+        let (SubqueryExprRef::Scalar(select)
+        | SubqueryExprRef::Exists(select)
+        | SubqueryExprRef::In(select)) = subquery;
+        rewrite_probe_is_correlated(conn, select)
+    }
+    match term {
+        Expr::In {
+            expr,
+            set: InSet::Subquery(select),
+            not: false,
+            ..
+        } => {
+            expr_contains_subquery_matching_deep(expr, conn, &correlated)
+                || select_contains_subquery_matching(select, conn, &correlated)
+        }
+        _ => expr_contains_subquery_matching_deep(term, conn, &correlated),
+    }
 }
 
 /// In a FILTER context (WHERE / HAVING / JOIN-ON), fold every `X AND Y`
@@ -197802,8 +198013,10 @@ fn fold_select_core_filters_never_true(core: &mut SelectCore) {
         if let Some(from) = from.as_mut() {
             for join in from.joins.iter_mut() {
                 if let Some(JoinConstraint::On(on)) = join.constraint.as_mut() {
-                    // A constant term in an outer ON is tested at the join,
-                    // in order with other non-correlated terms.
+                    // bd-815xj: a JOIN always runs over a scan, so an inner join's
+                    // ON is cost-reordered like a table WHERE; bd-ihfr0: an outer
+                    // join's ON is coded term by term at the join
+                    // ([`fold_outer_join_on_unreachable_subqueries`]).
                     let inner = matches!(join.join_type.kind, JoinKind::Inner | JoinKind::Cross);
                     fold_never_true_and_in_filter(on, inner);
                 }
@@ -197994,11 +198207,15 @@ fn fold_select_filters_absorbing_true_or(select: &mut SelectStatement) {
 
 /// Return whether SQLite's parser folds this exact expression to integer zero.
 ///
-/// SQLite performs this special fold only for a literal integer `0` and for
-/// recursively nested `AND` expressions containing such a zero. Keywords such
-/// as `FALSE`, numeric `0.0`, unary `+0`, and COLLATE-wrapped zero remain live.
+/// SQLite performs this special fold (`sqlite3ExprAnd`) only for a literal
+/// integer `0` and for an `AND` with such an operand (or a nested `AND` that
+/// folded already) when neither operand calls a function (`EP_HasFunc`, see
+/// [`Expr::and_folds_to_zero`]). Keywords such as `FALSE`, numeric `0.0`,
+/// unary `+0`, and COLLATE-wrapped zero remain live, and so does `0 AND f(x)`:
+/// stock resolves `f(x)`, reports its misuse or argument errors, and counts an
+/// aggregate in it (bd-ihfr0).
 fn expr_folds_to_integer_zero_via_and(expr: &Expr) -> bool {
-    expr_folds_to_integer_zero_via_and_iter(expr)
+    matches!(expr, Expr::Literal(Literal::Integer(0), _)) || expr.and_folds_to_zero()
 }
 
 /// bd-0ivvf / bd-vi8lh: the truth of a literal SQLite marks always-true or
@@ -229492,6 +229709,15 @@ mod tests {
                      OVER () LIMIT 0;",
                     "invaluesbad",
                 ),
+                // A 0 AND drops the window function from the coded
+                // expression, but stock still resolves the window's ORDER
+                // BY collation as it prepares (bd-ihfr0).
+                (
+                    "SELECT row_number() OVER () + \
+                     (0 AND sum(1) OVER (ORDER BY 1 COLLATE deadwindowbad)) \
+                     LIMIT 0;",
+                    "deadwindowbad",
+                ),
             ] {
                 let expected = format!("no such collation sequence: {expected_collation}");
                 let direct_error = conn
@@ -229599,9 +229825,6 @@ mod tests {
                  OVER () LIMIT 0;",
                 "SELECT sum((SELECT 1 UNION SELECT 2, 3) AND 0) \
                  OVER () LIMIT 0;",
-                "SELECT row_number() OVER () + \
-                 (0 AND sum(1) OVER (ORDER BY 1 COLLATE deadwindowbad)) \
-                 LIMIT 0;",
                 "SELECT sum(1) OVER (ROWS \
                  (0 AND ((1 COLLATE deadframebad) = 1)) PRECEDING) LIMIT 0;",
             ] {

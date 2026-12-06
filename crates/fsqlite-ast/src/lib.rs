@@ -1401,13 +1401,18 @@ impl Expr {
     }
 
     /// The first column this expression names, in text order, outside its
-    /// subqueries.
+    /// subqueries and outside an `AND` the parser replaces with `0`
+    /// ([`Self::and_folds_to_zero`]), whose names SQLite never resolves:
+    /// `(0 AND nosuch) AND abs(1)` names no column.
     #[must_use]
     pub fn first_column_ref(&self) -> Option<&ColumnRef> {
         let mut pending = vec![self];
         while let Some(expr) = pending.pop() {
             if let Self::Column(column, _) = expr {
                 return Some(column);
+            }
+            if expr.and_folds_to_zero() {
+                continue;
             }
             // Operands come in text order; the first is popped first.
             let first = pending.len();
@@ -5298,6 +5303,40 @@ mod tests {
         assert!(!exists_abs.calls_function());
         assert!(Expr::Literal(Literal::CurrentTimestamp, Span::ZERO).calls_function());
         assert!(!raise_abort().calls_function());
+    }
+
+    #[test]
+    fn first_column_ref_skips_an_and_the_parser_folds() {
+        let abs = |arg: Expr| Expr::FunctionCall {
+            name: "abs".to_owned(),
+            args: FunctionArgs::List(vec![arg]),
+            distinct: false,
+            order_by: Vec::new(),
+            filter: None,
+            over: None,
+            span: Span::ZERO,
+        };
+        let name = |expr: &Expr| expr.first_column_ref().map(|c| c.column.clone());
+        // bd-ihfr0, pinned against SQLite 3.54.1: `SELECT 0 AND nosuch AND
+        // abs(1)` is 0, because `0 AND nosuch` became 0 before resolution.
+        let folded_inner = binary(
+            binary(int(0), BinaryOp::And, col("nosuch")),
+            BinaryOp::And,
+            abs(int(1)),
+        );
+        assert_eq!(name(&folded_inner), None);
+        assert_eq!(name(&binary(int(0), BinaryOp::And, col("nosuch"))), None);
+        // A function call keeps the AND, so its names are resolved:
+        // `SELECT 0 AND abs(nosuch)` fails on `nosuch`.
+        let kept = binary(int(0), BinaryOp::And, abs(col("nosuch")));
+        assert_eq!(name(&kept).as_deref(), Some("nosuch"));
+        // The first name in text order wins, past a folded AND.
+        let after_folded = binary(
+            binary(int(0), BinaryOp::And, col("gone")),
+            BinaryOp::Or,
+            binary(col("kept"), BinaryOp::And, abs(col("later"))),
+        );
+        assert_eq!(name(&after_folded).as_deref(), Some("kept"));
     }
 
     #[test]
