@@ -533,7 +533,51 @@ impl<E: Write, W: Write> Write for ErrorsAfterOutput<'_, E, W> {
     }
 }
 
+/// Stack of the thread the shell runs on (see [`run_on_shell_thread`]).
+///
+/// Since v0.6.0, fsqlite-core polls each top-level SELECT on the running stack
+/// while at least 1 MiB of it is left, and otherwise on a freshly mapped 8 MiB
+/// segment. It reads what is left from the thread's reported stack bounds. A
+/// spawned thread reports the size it was created with. A main thread may not:
+/// the static musl release build's `pthread_getattr_np` reports only the part
+/// of the main stack mapped so far (a few hundred KiB, though the stack can
+/// grow to `RLIMIT_STACK`), and a Windows main thread has whatever the linker
+/// reserved (1 MiB by default with MSVC). There, every SELECT moved to a new
+/// segment: on the Linux release binary an 8 MiB `mmap`, an `mprotect` and a
+/// `munmap` per statement, which doubled the system time of point SELECTs
+/// against v0.5.1 (GH#507). 8 MiB is what a glibc main thread reports under
+/// the usual `RLIMIT_STACK`, so the shell sees the same stack on every
+/// platform. Pages are committed only as they are touched.
+const SHELL_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 fn main() {
+    let exit_code = run_on_shell_thread(shell_process);
+    if exit_code != 0 {
+        std::process::exit(exit_code);
+    }
+}
+
+/// Run `shell` on a thread with [`SHELL_THREAD_STACK_BYTES`] of stack and
+/// return what it returns. If that thread cannot be started, `shell` runs on
+/// the calling thread instead.
+fn run_on_shell_thread<R: Send + 'static>(shell: fn() -> R) -> R {
+    match std::thread::Builder::new()
+        .name("shell".to_owned())
+        .stack_size(SHELL_THREAD_STACK_BYTES)
+        .spawn(shell)
+    {
+        Ok(thread) => match thread.join() {
+            Ok(result) => result,
+            // The shell thread has already reported its panic; carry it on.
+            Err(panic) => std::panic::resume_unwind(panic),
+        },
+        Err(_) => shell(),
+    }
+}
+
+/// The whole shell process: read options from the environment, run the
+/// session, and return its exit code.
+fn shell_process() -> i32 {
     let stdin = io::stdin();
     let interactive_input = stdin.is_terminal();
     let stdout = io::stdout();
@@ -559,7 +603,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let exit_code = if interactive_output {
+    if interactive_output {
         // A terminal keeps line buffering: each row shows as it is printed.
         let mut input = stdin.lock();
         let mut stdout = stdout;
@@ -591,7 +635,7 @@ fn main() {
             &mut errors,
             shell_options,
         ));
-        // `process::exit` below runs no destructors, so nothing else would
+        // `process::exit` in `main` runs no destructors, so nothing else would
         // write the last block out.
         if pending.borrow_mut().flush().is_err() {
             let _ = writeln!(stderr, "error: failed writing query results");
@@ -599,9 +643,6 @@ fn main() {
         } else {
             exit_code
         }
-    };
-    if exit_code != 0 {
-        std::process::exit(exit_code);
     }
 }
 
@@ -5432,6 +5473,30 @@ INSERT INTO r VALUES(9e999), (-9e999), (1.5);\n\
                 format!("fsqlite {}", env!("CARGO_PKG_VERSION"))
             );
         });
+    }
+
+    /// GH#507: the shell runs on its own stack, whatever stack its caller has.
+    ///
+    /// fsqlite-core moves a SELECT to a freshly mapped 8 MiB segment when its
+    /// stack probe (`stacker::remaining_stack`) reports less than 1 MiB left. A
+    /// static musl main thread reports only a few hundred KiB, so on the Linux
+    /// release binary every statement paid an mmap, an mprotect and a munmap.
+    /// A caller thread created with 256 KiB stands in for such a main thread.
+    #[test]
+    fn test_shell_thread_has_its_own_stack_whatever_the_caller_has() {
+        let remaining = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| super::run_on_shell_thread(stacker::remaining_stack))
+            .expect("spawn a caller thread with a short stack")
+            .join()
+            .expect("caller thread");
+        let remaining = remaining.expect("the shell thread's stack bounds are known");
+        assert!(
+            remaining >= super::SHELL_THREAD_STACK_BYTES / 2,
+            "the shell ran with {remaining} bytes of stack left, under half of the \
+             {} it is meant to have, so fsqlite-core would switch stacks on every SELECT",
+            super::SHELL_THREAD_STACK_BYTES
+        );
     }
 
     #[test]
