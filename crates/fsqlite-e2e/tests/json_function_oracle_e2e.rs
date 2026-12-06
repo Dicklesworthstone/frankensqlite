@@ -364,3 +364,23 @@ fn json5_lexemes_and_real_infinity_arguments() {
         .await;
     });
 }
+
+/// bd-9vz1e: json_valid checks JSONB only for a BLOB. A TEXT or numeric
+/// argument is read as JSON text, so under the JSONB flags alone (4, 8, 12) it
+/// is never valid, even when its bytes are JSONB: char(1) is the one-byte
+/// JSONB `true`. A BLOB keeps every flag.
+#[test]
+fn json_valid_jsonb_flags_apply_to_blobs_only() {
+    asupersync::test_utils::run_test(|| async {
+        scenario(
+            &[],
+            &[
+                "SELECT json_valid(char(1), 8), json_valid(char(1), 4), json_valid(char(2), 12), json_valid(char(1), 9)",
+                "SELECT json_valid(x'01', 8), json_valid(x'01', 4), json_valid(x'01', 1), json_valid(CAST(char(1) AS BLOB), 8)",
+                "SELECT json_valid('[1]', 9), json_valid('[1]', 4), json_valid(1, 12), json_valid(1.5, 6)",
+            ],
+            "json_valid_jsonb_flags_apply_to_blobs_only",
+        )
+        .await;
+    });
+}

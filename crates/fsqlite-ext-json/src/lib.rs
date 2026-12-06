@@ -643,16 +643,22 @@ fn json5_text_to_json(input: &str) -> Result<String> {
     Ok(out)
 }
 
-/// Validate JSON text under flags compatible with SQLite `json_valid`.
+/// Validate a TEXT (or numeric text) argument under SQLite `json_valid` flags.
 ///
-/// Supported flags:
+/// Stock reads every argument that is not a BLOB as JSON text, so only the
+/// text flags apply:
 /// - `0x01`: strict RFC-8259 JSON text
 /// - `0x02`: JSON5 text
-/// - `0x04`: superficial JSONB check
-/// - `0x08`: strict JSONB parse
+///
+/// The JSONB flags (`0x04` superficial, `0x08` strict) check BLOBs alone
+/// ([`json_valid_blob`]); a TEXT under them is never valid, even when its
+/// bytes happen to be JSONB, e.g. `char(1)`, the one-byte JSONB `true`
+/// (bd-9vz1e).
 #[must_use]
 pub fn json_valid(input: &str, flags: Option<u8>) -> i64 {
-    json_valid_blob(input.as_bytes(), flags)
+    let text_flags = flags.unwrap_or(JSON_VALID_DEFAULT_FLAGS)
+        & (JSON_VALID_RFC_8259_FLAG | JSON_VALID_JSON5_FLAG);
+    json_valid_blob(input.as_bytes(), Some(text_flags))
 }
 
 /// Validate binary JSONB payloads and/or JSON text (when UTF-8).
@@ -8832,6 +8838,45 @@ mod tests {
         ] {
             assert_matches_stock(&stock, &registry, name, &args);
         }
+    }
+
+    /// bd-9vz1e: stock checks JSONB only for a BLOB. A TEXT or numeric argument
+    /// is read as JSON text, so the JSONB flags alone never accept it.
+    #[test]
+    // The JSON5 object literal ('{a:1}') looks like a format arg to clippy.
+    #[allow(clippy::literal_string_with_formatting_args)]
+    fn json_valid_jsonb_flags_apply_to_blobs_only_like_live_sqlite() {
+        let stock = rusqlite::Connection::open_in_memory().unwrap();
+        let mut registry = FunctionRegistry::new();
+        register_json_scalars(&mut registry);
+        for flags in 1..=15 {
+            for argument in [
+                // The one-byte JSONB encodings of `true` and `false`.
+                text("\u{1}"),
+                text("\u{2}"),
+                text("[1]"),
+                text("{a:1}"),
+                SqliteValue::Blob(Arc::from([1_u8].as_slice())),
+                SqliteValue::Blob(Arc::from(b"[1]".as_slice())),
+                SqliteValue::Integer(1),
+                SqliteValue::Float(1.5),
+                SqliteValue::Float(f64::INFINITY),
+            ] {
+                assert_matches_stock(
+                    &stock,
+                    &registry,
+                    "json_valid",
+                    &[argument, SqliteValue::Integer(flags)],
+                );
+            }
+        }
+        assert_eq!(json_valid("\u{1}", Some(JSON_VALID_JSONB_STRICT_FLAG)), 0);
+        assert_eq!(
+            json_valid("\u{1}", Some(JSON_VALID_JSONB_SUPERFICIAL_FLAG)),
+            0
+        );
+        assert_eq!(json_valid_blob(&[1], Some(JSON_VALID_JSONB_STRICT_FLAG)), 1);
+        assert_eq!(json_valid("[1]", Some(0x09)), 1);
     }
 
     #[test]
