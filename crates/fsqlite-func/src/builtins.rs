@@ -298,17 +298,41 @@ impl ScalarFunction for AbsFunc {
 pub struct CharFunc;
 
 impl ScalarFunction for CharFunc {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
-        let mut result = String::new();
+        // func.c charFunc: each argument is read with sqlite3_value_int64
+        // (NULL reads as 0, so it yields U+0000); a value outside
+        // 0..=0x10FFFF becomes U+FFFD; the code point is written in the
+        // 1-4 byte UTF-8 pattern without a surrogate check, so 0xD800 is
+        // the bytes ED A0 80 (bd-9edwu). TEXT keeps those bytes as they are.
+        let mut bytes = Vec::with_capacity(args.len() * 4);
         for arg in args {
-            // C SQLite: sqlite3_value_int(NULL) returns 0, so NULL → U+0000.
-            let ch = u32::try_from(arg.to_integer())
-                .ok()
-                .and_then(char::from_u32)
-                .unwrap_or(char::REPLACEMENT_CHARACTER);
-            result.push(ch);
+            let x = arg.to_integer();
+            let c = if (0..=0x10_FFFF).contains(&x) {
+                x as u32
+            } else {
+                0xFFFD
+            };
+            if c < 0x80 {
+                bytes.push(c as u8);
+            } else if c < 0x800 {
+                bytes.extend_from_slice(&[0xC0 | (c >> 6) as u8, 0x80 | (c & 0x3F) as u8]);
+            } else if c < 0x1_0000 {
+                bytes.extend_from_slice(&[
+                    0xE0 | (c >> 12) as u8,
+                    0x80 | ((c >> 6) & 0x3F) as u8,
+                    0x80 | (c & 0x3F) as u8,
+                ]);
+            } else {
+                bytes.extend_from_slice(&[
+                    0xF0 | (c >> 18) as u8,
+                    0x80 | ((c >> 12) & 0x3F) as u8,
+                    0x80 | ((c >> 6) & 0x3F) as u8,
+                    0x80 | (c & 0x3F) as u8,
+                ]);
+            }
         }
-        Ok(SqliteValue::Text(SmallText::from_string(result)))
+        Ok(SqliteValue::Text(SmallText::from_bytes(&bytes)))
     }
 
     fn is_deterministic(&self) -> bool {
@@ -4381,6 +4405,39 @@ mod tests {
             result,
             SqliteValue::Text(SmallText::from_string("\u{fffd}A\u{fffd}"))
         );
+    }
+
+    #[test]
+    fn test_char_writes_surrogates_and_boundaries_like_stock_bd_9edwu() {
+        // hex(char(X)) from rusqlite's bundled SQLite 3.54.1.
+        let bytes = |codes: &[i64]| -> Vec<u8> {
+            let args: Vec<SqliteValue> = codes.iter().copied().map(SqliteValue::Integer).collect();
+            match CharFunc.invoke(&args).unwrap() {
+                SqliteValue::Text(text) => text.as_bytes_direct().to_vec(),
+                other => unreachable!("char() returned {other:?}"),
+            }
+        };
+        assert_eq!(bytes(&[0xD800]), [0xED, 0xA0, 0x80]);
+        assert_eq!(bytes(&[0xDFFF]), [0xED, 0xBF, 0xBF]);
+        assert_eq!(bytes(&[0xDC00]), [0xED, 0xB0, 0x80]);
+        // A surrogate pair stays two three-byte sequences.
+        assert_eq!(
+            bytes(&[0xD83D, 0xDE00]),
+            [0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80]
+        );
+        assert_eq!(bytes(&[0x7F, 0x80]), [0x7F, 0xC2, 0x80]);
+        assert_eq!(bytes(&[0x7FF, 0x800]), [0xDF, 0xBF, 0xE0, 0xA0, 0x80]);
+        assert_eq!(
+            bytes(&[0xFFFF, 0x1_0000]),
+            [0xEF, 0xBF, 0xBF, 0xF0, 0x90, 0x80, 0x80]
+        );
+        assert_eq!(bytes(&[0x10_FFFF]), [0xF4, 0x8F, 0xBF, 0xBF]);
+        assert_eq!(
+            bytes(&[-1, 0x11_0000]),
+            [0xEF, 0xBF, 0xBD, 0xEF, 0xBF, 0xBD]
+        );
+        // A surrogate is not U+FFFD, so the two TEXT values differ.
+        assert_ne!(bytes(&[0xD800]), bytes(&[0xFFFD]));
     }
 
     // ── coalesce ─────────────────────────────────────────────────────────
