@@ -1085,3 +1085,190 @@ fn simplified_and_or_in_dml_upsert_and_triggers_bd_5pdwm() {
         }
     });
 }
+
+/// bd-kpelv: SQLite codes HAVING as a jump (`sqlite3ExprIfFalse`), so an AND /
+/// OR there stops at the operand that decides it, NOT and IS [NOT] TRUE / FALSE
+/// pass the test to their operand, `x BETWEEN lo AND hi` tests `lo` first, and
+/// a searched CASE WHEN condition is a jump as well. With a subquery, the
+/// operand that holds one goes second (`exprEvalRhsFirst`). The call
+/// `json_extract(b, '$.a')` raises on the malformed 'x' and 'y' rows, so each
+/// query returns rows in stock only because the call is skipped. The bare `b`
+/// keeps a file-backed GROUP BY in the row interpreter, where every `:memory:`
+/// GROUP BY runs.
+const HAVING_JUMP_DDL: [&str; 6] = [
+    "CREATE TABLE h(a, b)",
+    "INSERT INTO h VALUES (1, 'x'), (2, 'x'), (2, 'y'), (3, '{\"a\":1}')",
+    "CREATE TABLE k(c)",
+    "INSERT INTO k VALUES (1), (3)",
+    "CREATE TABLE big(a, b)",
+    "INSERT INTO big VALUES (1, 9223372036854775807), (1, 1), (2, 5)",
+];
+
+const HAVING_JUMP_ROWS: &[&str] = &[
+    "SELECT a, count(*) FROM h GROUP BY a HAVING count(*) OR json_extract(b,'$.a')",
+    "SELECT a FROM h GROUP BY a HAVING max(a) > 0 OR json_extract(b,'$.a')",
+    "SELECT a FROM h GROUP BY a HAVING count(*) = 0 AND json_extract(b,'$.a')",
+    "SELECT a FROM h GROUP BY a HAVING NOT (count(*) = 0 AND json_extract(b,'$.a'))",
+    "SELECT a FROM h GROUP BY a HAVING NOT (count(*) OR json_extract(b,'$.a'))",
+    "SELECT a FROM h GROUP BY a HAVING (count(*) OR json_extract(b,'$.a')) IS TRUE",
+    "SELECT a FROM h GROUP BY a HAVING (count(*) = 0 AND json_extract(b,'$.a')) IS NOT TRUE",
+    "SELECT a FROM h GROUP BY a HAVING (count(*) = 0 AND json_extract(b,'$.a')) IS FALSE",
+    "SELECT a FROM h GROUP BY a HAVING (count(*) OR json_extract(b,'$.a')) IS NOT FALSE",
+    "SELECT a FROM h GROUP BY a HAVING a BETWEEN 5 AND json_extract(b,'$.a')",
+    "SELECT a FROM h GROUP BY a HAVING a NOT BETWEEN 5 AND json_extract(b,'$.a')",
+    "SELECT a FROM h GROUP BY a HAVING CASE WHEN count(*) OR json_extract(b,'$.a') THEN 1 END",
+    "SELECT a FROM h GROUP BY a HAVING a > 1 AND (count(*) = 2 OR json_extract(b,'$.a'))",
+    "SELECT a FROM h GROUP BY a HAVING (SELECT json_extract(h.b,'$.a')) OR count(*) >= 1",
+    "SELECT a FROM h GROUP BY a HAVING (SELECT json_extract(h.b,'$.a')) AND count(*) = 0",
+    "SELECT a FROM h GROUP BY a \
+     HAVING NOT ((SELECT json_extract(h.b,'$.a')) OR count(*) >= 1)",
+    "SELECT a FROM h GROUP BY a \
+     HAVING count(*) BETWEEN 5 AND (SELECT json_extract(h.b,'$.a'))",
+    "SELECT a FROM h GROUP BY a HAVING (SELECT json_extract(h.b,'$.a')) IS NULL OR count(*)",
+    "SELECT a FROM h GROUP BY a \
+     HAVING CASE WHEN count(*) OR (SELECT json_extract(h.b,'$.a')) THEN 1 END",
+    "SELECT a FROM h GROUP BY a \
+     HAVING CASE WHEN 1 THEN count(*) = 0 AND (SELECT json_extract(h.b,'$.a')) END",
+    "SELECT a FROM h GROUP BY a HAVING CASE WHEN (SELECT 0) THEN 1 ELSE count(*) END",
+    "SELECT count(*) HAVING count(*) OR json_extract('x','$.a')",
+    "SELECT count(*) HAVING (SELECT json_extract('x','$.a')) OR count(*) = 1",
+    "SELECT count(*) HAVING NOT (count(*) = 0 AND (SELECT json_extract('x','$.a')))",
+    "SELECT count(*) HAVING 0 AND (SELECT json_extract('x','$.a'))",
+    "SELECT a FROM big WHERE a = 2 GROUP BY a HAVING count(*) OR sum(b)",
+];
+
+/// The left operand does not decide, the call is coded first, or the context
+/// is a value (a CASE result, a result column): stock runs the call and
+/// raises, and fsqlite raises with stock's message.
+const HAVING_JUMP_RAISES: &[&str] = &[
+    "SELECT a FROM h GROUP BY a HAVING count(*) = 5 OR json_extract(b,'$.a')",
+    "SELECT a, (count(*) OR json_extract(b,'$.a')) FROM h GROUP BY a",
+    "SELECT a FROM h GROUP BY a HAVING json_extract(b,'$.a') OR count(*)",
+    "SELECT a FROM h GROUP BY a \
+     HAVING CASE WHEN count(*) = 5 OR json_extract(b,'$.a') THEN 1 END",
+    "SELECT a FROM h GROUP BY a HAVING CASE WHEN 1 THEN count(*) OR json_extract(b,'$.a') END",
+    "SELECT a FROM h GROUP BY a HAVING (SELECT json_extract(h.b,'$.a')) OR count(*) = 5",
+];
+
+/// An operand the jump skips still steps its aggregates, as stock finalizes
+/// every aggregate of the group first: group 1's sum() overflows.
+const SKIPPED_AGGREGATE_RAISES: &[&str] = &[
+    "SELECT a FROM big GROUP BY a HAVING count(*) OR sum(b)",
+    "SELECT a FROM big GROUP BY a HAVING a BETWEEN 5 AND sum(b)",
+    "SELECT a FROM big GROUP BY a HAVING (SELECT 1) OR (sum(b) + (SELECT 0))",
+    "SELECT a FROM big GROUP BY a HAVING NOT (count(*) = 0 AND sum(b))",
+    "SELECT a, CASE WHEN count(*) OR sum(b) THEN 'y' END FROM big GROUP BY a",
+];
+
+async fn open_having_jump_pair(
+    dir: Option<&std::path::Path>,
+) -> (Connection, rusqlite::Connection) {
+    let (f, r) = open_simplify_pair(dir).await;
+    for s in HAVING_JUMP_DDL {
+        f.execute(s)
+            .await
+            .unwrap_or_else(|e| panic!("frank `{s}`: {e}"));
+        r.execute_batch(s)
+            .unwrap_or_else(|e| panic!("rusqlite `{s}`: {e}"));
+    }
+    (f, r)
+}
+
+#[test]
+fn having_is_a_jump_that_skips_the_deciding_operand_bd_kpelv() {
+    asupersync::test_utils::run_test(|| async {
+        for file_backed in [false, true] {
+            let label = if file_backed { "file" } else { ":memory:" };
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (f, r) = open_having_jump_pair(file_backed.then(|| dir.path())).await;
+            // Stock's answers, pinned so the comparison cannot pass on two
+            // empty results.
+            assert_eq!(
+                sqlite_rows(&r, HAVING_JUMP_ROWS[0]).expect("stock"),
+                [["1", "1"], ["2", "2"], ["3", "1"]],
+                "{label}"
+            );
+            assert_eq!(
+                sqlite_rows(&r, HAVING_JUMP_ROWS[12]).expect("stock"),
+                [["2"], ["3"]],
+                "{label}"
+            );
+            expect_stock_rows(&f, &r, HAVING_JUMP_ROWS, label).await;
+            expect_stock_error(&f, &r, HAVING_JUMP_RAISES, label).await;
+            expect_stock_error(&f, &r, SKIPPED_AGGREGATE_RAISES, label).await;
+        }
+    });
+}
+
+/// bd-4me7a: `x IN table` in a GROUP BY's HAVING reads the table, as stock
+/// does. It used to read NULL, so no group passed `IN` or `NOT IN`.
+const HAVING_IN_TABLE_ROWS: &[&str] = &[
+    "SELECT a FROM h GROUP BY a HAVING a IN k",
+    "SELECT a FROM h GROUP BY a HAVING a NOT IN k",
+    "SELECT a FROM h GROUP BY a HAVING a IN k AND count(*) = 1",
+    "SELECT a, b FROM h GROUP BY a HAVING a IN k",
+    "SELECT a FROM h GROUP BY a HAVING count(*) = 2 OR a IN k",
+    "SELECT a FROM h GROUP BY a HAVING a IN (SELECT c FROM k)",
+];
+
+#[test]
+fn having_reads_an_in_table_bd_4me7a() {
+    asupersync::test_utils::run_test(|| async {
+        for file_backed in [false, true] {
+            let label = if file_backed { "file" } else { ":memory:" };
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (f, r) = open_having_jump_pair(file_backed.then(|| dir.path())).await;
+            assert_eq!(
+                sqlite_rows(&r, HAVING_IN_TABLE_ROWS[0]).expect("stock"),
+                [["1"], ["3"]],
+                "{label}"
+            );
+            assert_eq!(
+                sqlite_rows(&r, HAVING_IN_TABLE_ROWS[1]).expect("stock"),
+                [["2"]],
+                "{label}"
+            );
+            expect_stock_rows(&f, &r, HAVING_IN_TABLE_ROWS, label).await;
+        }
+    });
+}
+
+/// bd-7r80j: a searched CASE WHEN condition that reads an aggregate, in a
+/// grouped result column or ORDER BY term, is a jump too (`iif()` is a CASE),
+/// while the CASE result stays a value. (A condition without an aggregate
+/// runs in the per-row evaluator: its BETWEEN is bd-lexzp.)
+const GROUP_CASE_JUMP_ROWS: &[&str] = &[
+    "SELECT a, CASE WHEN count(*) >= 1 OR json_extract(b,'$.a') THEN 'y' END FROM h GROUP BY a",
+    "SELECT a, iif(count(*) >= 1 OR json_extract(b,'$.a'), 'y', 'n') FROM h GROUP BY a",
+    "SELECT a FROM h GROUP BY a \
+     ORDER BY CASE WHEN count(*) >= 1 OR json_extract(b,'$.a') THEN a END",
+    "SELECT a, CASE WHEN NOT (count(*) = 0 AND json_extract(b,'$.a')) THEN 'y' END \
+     FROM h GROUP BY a",
+    "SELECT a, CASE WHEN count(*) BETWEEN 5 AND json_extract(b,'$.a') THEN 'in' ELSE 'out' END \
+     FROM h GROUP BY a",
+    "SELECT a, CASE WHEN (count(*) OR json_extract(b,'$.a')) IS TRUE THEN 'y' END \
+     FROM h GROUP BY a",
+];
+
+const GROUP_CASE_JUMP_RAISES: &[&str] = &[
+    "SELECT a, CASE WHEN count(*) = 5 OR json_extract(b,'$.a') THEN 'y' END FROM h GROUP BY a",
+    "SELECT a, CASE WHEN 1 THEN count(*) OR json_extract(b,'$.a') END FROM h GROUP BY a",
+];
+
+#[test]
+fn grouped_case_when_condition_is_a_jump_bd_7r80j() {
+    asupersync::test_utils::run_test(|| async {
+        for file_backed in [false, true] {
+            let label = if file_backed { "file" } else { ":memory:" };
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (f, r) = open_having_jump_pair(file_backed.then(|| dir.path())).await;
+            assert_eq!(
+                sqlite_rows(&r, GROUP_CASE_JUMP_ROWS[0]).expect("stock"),
+                [["1", "'y'"], ["2", "'y'"], ["3", "'y'"]],
+                "{label}"
+            );
+            expect_stock_rows(&f, &r, GROUP_CASE_JUMP_ROWS, label).await;
+            expect_stock_error(&f, &r, GROUP_CASE_JUMP_RAISES, label).await;
+        }
+    });
+}

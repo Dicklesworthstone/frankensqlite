@@ -127029,33 +127029,20 @@ impl Connection {
             }
         }
         let having_matches = if let Some(having) = having {
-            // Stock folds an exact `0 AND E` to the literal 0 at parse time,
-            // discarding — and never evaluating — E (bd-uobkz). The grouped
-            // FROM-less HAVING path pre-inlines subqueries via
-            // inline_subqueries_in_expr, which (unlike eval_expr_with_subqueries)
-            // has no such fold, so a dead subquery under an integer-zero AND
-            // would be materialized and could error. Short-circuit to FALSE here
-            // instead, matching the value-context fold at line ~72943.
-            if expr_folds_to_integer_zero_via_and(having) {
-                false
-            } else {
-                let inlined_having;
-                let effective_having = if expr_has_any_subquery(having) {
-                    inlined_having = self
-                        .inline_subqueries_in_expr(having, &empty_row, &empty_col_map)
-                        .await?;
-                    &inlined_having
-                } else {
-                    having
-                };
-                self.evaluate_having_predicate_with_registry(
-                    effective_having,
-                    &values,
-                    columns,
-                    &GroupRows::new(&included_rows),
-                    &empty_col_map,
-                )?
-            }
+            // As a grouped HAVING (bd-kpelv): a jump that reaches each
+            // subquery only when it decides the result. `0 AND E` stops at
+            // the 0 without running E (bd-uobkz); E's aggregates still step,
+            // as stock's, unless the parser folded it away (then it has none).
+            self.eval_having_predicate_with_subqueries(
+                having,
+                &values,
+                columns,
+                &GroupRows::new(&included_rows),
+                &empty_row,
+                &empty_col_map,
+                None,
+            )
+            .await?
         } else {
             true
         };
@@ -144411,12 +144398,50 @@ impl Connection {
         Ok(bound)
     }
 
-    /// Evaluate a HAVING predicate that contains subqueries with short-circuit
-    /// semantics on `AND`, `OR`, `CASE`, and `iif`/`if` (bd-93im7).
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    fn eval_having_predicate_with_subqueries<'a>(
+    /// Whether one group passes `having`, which may hold a subquery or an
+    /// `IN table`: SQLite codes HAVING as `sqlite3ExprIfFalse(having,
+    /// JUMPIFNULL)`, a jump that skips the group (bd-kpelv), and runs each
+    /// subquery only when that code reaches it (bd-93im7).
+    #[allow(clippy::too_many_arguments)]
+    async fn eval_having_predicate_with_subqueries(
+        &self,
+        having: &Expr,
+        values: &[SqliteValue],
+        columns: &[ResultColumn],
+        rows: &GroupRows<'_>,
+        representative_row: &[SqliteValue],
+        col_map: &[(String, String, bool)],
+        using_skip: Option<&HashSet<usize>>,
+    ) -> Result<bool> {
+        let skips_group = self
+            .having_jumps_with_subqueries(
+                having,
+                false,
+                true,
+                values,
+                columns,
+                rows,
+                representative_row,
+                col_map,
+                using_skip,
+            )
+            .await?;
+        Ok(!skips_group)
+    }
+
+    /// bd-kpelv: [`group_expr_jumps`] for a HAVING expression that may hold a
+    /// subquery or an `IN table` (SQLite's `EP_Subquery`), running each
+    /// subquery only when the jump coder reaches it: an `AND` / `OR` whose
+    /// left operand alone holds one tests its right operand first
+    /// (`exprEvalRhsFirst`), `x BETWEEN lo AND hi` reaches `hi` only when `lo`
+    /// does not decide, and [`Self::having_value_with_subqueries`] evaluates
+    /// anything else.
+    #[allow(clippy::too_many_arguments)]
+    fn having_jumps_with_subqueries<'a>(
         &'a self,
-        having: &'a Expr,
+        expr: &'a Expr,
+        when_true: bool,
+        jump_if_null: bool,
         values: &'a [SqliteValue],
         columns: &'a [ResultColumn],
         rows: &'a GroupRows<'a>,
@@ -144425,53 +144450,119 @@ impl Connection {
         using_skip: Option<&'a HashSet<usize>>,
     ) -> Pin<Box<dyn Future<Output = Result<bool>> + 'a>> {
         Box::pin(async move {
-            if !expr_has_any_subquery(having) {
-                return self.evaluate_having_predicate_with_registry(
-                    having, values, columns, rows, col_map,
-                );
+            if !expr_has_subquery_or_in_table(expr) {
+                return self.with_fallback_function_registry(|| {
+                    let eval = |e: &Expr| evaluate_having_value(e, values, columns, rows, col_map);
+                    group_expr_jumps(expr, when_true, jump_if_null, &eval, rows, col_map)
+                });
             }
-            match having {
+            let jumps = |operand: &'a Expr, when_true: bool, jump_if_null: bool| {
+                self.having_jumps_with_subqueries(
+                    operand,
+                    when_true,
+                    jump_if_null,
+                    values,
+                    columns,
+                    rows,
+                    representative_row,
+                    col_map,
+                    using_skip,
+                )
+            };
+            let resolve = |operand: &'a Expr| {
+                self.inline_subqueries_in_expr_with_using(
+                    operand,
+                    representative_row,
+                    col_map,
+                    using_skip,
+                )
+            };
+            let step = |operand: &Expr| {
+                self.with_fallback_function_registry(|| {
+                    step_group_aggregate_calls(operand, rows, col_map)
+                })
+            };
+            match expr {
                 Expr::BinaryOp {
                     left,
-                    op: BinaryOp::And,
+                    op: op @ (BinaryOp::And | BinaryOp::Or),
                     right,
                     ..
                 } => {
-                    if !self
-                        .eval_having_predicate_with_subqueries(
-                            left,
-                            values,
-                            columns,
-                            rows,
-                            representative_row,
-                            col_map,
-                            using_skip,
-                        )
-                        .await?
-                    {
-                        return Ok(false);
+                    let kept = expr.simplified_and_or();
+                    if !std::ptr::eq(kept, expr) {
+                        self.with_fallback_function_registry(|| {
+                            step_group_aggregates_outside(expr, kept, rows, col_map)
+                        })?;
+                        return jumps(kept, when_true, jump_if_null).await;
                     }
-                    self.eval_having_predicate_with_subqueries(
-                        right,
-                        values,
-                        columns,
-                        rows,
-                        representative_row,
-                        col_map,
-                        using_skip,
-                    )
-                    .await
+                    let (first, second) = boolean_operand_order(left, right);
+                    let (first_when_true, first_jump_if_null, jumps_if_first) =
+                        and_or_first_operand_test(*op == BinaryOp::And, when_true, jump_if_null);
+                    if jumps(first, first_when_true, first_jump_if_null).await? {
+                        step(second)?;
+                        return Ok(jumps_if_first);
+                    }
+                    jumps(second, when_true, jump_if_null).await
                 }
+                Expr::UnaryOp {
+                    op: UnaryOp::Not,
+                    expr: inner,
+                    ..
+                } => jumps(inner, !when_true, jump_if_null).await,
                 Expr::BinaryOp {
                     left,
-                    op: BinaryOp::Or,
+                    op: op @ (BinaryOp::Is | BinaryOp::IsNot),
                     right,
                     ..
-                } => {
-                    let (left, right) = boolean_operand_order(left, right);
-                    if self
-                        .eval_having_predicate_with_subqueries(
-                            left,
+                } if op.truth_test(right).is_some() => {
+                    let is_true = op.truth_test(right) == Some(true);
+                    let is_not = *op == BinaryOp::IsNot;
+                    jumps(left, when_true == (is_true != is_not), when_true == is_not).await
+                }
+                // An operand with its own AND / OR over a subquery goes to
+                // the value evaluator below, which keeps that one lazy too.
+                Expr::Between {
+                    expr: inner,
+                    low,
+                    high,
+                    not,
+                    ..
+                } if !has_guarded_subquery(expr) => {
+                    let when_true = when_true != *not;
+                    let (first_when_true, first_jump_if_null, jumps_if_first) =
+                        and_or_first_operand_test(true, when_true, jump_if_null);
+                    let value_of = |operand: &Expr| {
+                        self.with_fallback_function_registry(|| {
+                            evaluate_having_value(operand, values, columns, rows, col_map)
+                        })
+                    };
+                    let x_expr = resolve(inner).await?;
+                    let x = value_of(&x_expr)?;
+                    let low_expr = resolve(low).await?;
+                    if between_bound_jumps(
+                        (&x_expr, &x),
+                        (&low_expr, &value_of(&low_expr)?),
+                        std::cmp::Ordering::Less,
+                        (first_when_true, first_jump_if_null),
+                        col_map,
+                    ) {
+                        step(high)?;
+                        return Ok(jumps_if_first);
+                    }
+                    let high_expr = resolve(high).await?;
+                    Ok(between_bound_jumps(
+                        (&x_expr, &x),
+                        (&high_expr, &value_of(&high_expr)?),
+                        std::cmp::Ordering::Greater,
+                        (when_true, jump_if_null),
+                        col_map,
+                    ))
+                }
+                _ => {
+                    let value = self
+                        .having_value_with_subqueries(
+                            expr,
                             values,
                             columns,
                             rows,
@@ -144479,20 +144570,81 @@ impl Connection {
                             col_map,
                             using_skip,
                         )
-                        .await?
-                    {
-                        return Ok(true);
+                        .await?;
+                    Ok(if value.is_null() {
+                        jump_if_null
+                    } else {
+                        is_sqlite_truthy(&value) == when_true
+                    })
+                }
+            }
+        })
+    }
+
+    /// bd-kpelv: the value of a HAVING operand that may hold a subquery or an
+    /// `IN table`. As SQLite codes them, an `AND` / `OR` skips the operand
+    /// holding a subquery when the other one decides (`exprCodeTargetAndOr`),
+    /// and a searched CASE tests its conditions as jumps and evaluates only
+    /// the branch it takes (bd-93im7). A skipped operand still steps its
+    /// aggregates (bd-5caej). Anything else has its subqueries resolved
+    /// before it is evaluated.
+    #[allow(clippy::too_many_arguments)]
+    fn having_value_with_subqueries<'a>(
+        &'a self,
+        expr: &'a Expr,
+        values: &'a [SqliteValue],
+        columns: &'a [ResultColumn],
+        rows: &'a GroupRows<'a>,
+        representative_row: &'a [SqliteValue],
+        col_map: &'a [(String, String, bool)],
+        using_skip: Option<&'a HashSet<usize>>,
+    ) -> Pin<Box<dyn Future<Output = Result<SqliteValue>> + 'a>> {
+        Box::pin(async move {
+            if !expr_has_subquery_or_in_table(expr) {
+                return self.with_fallback_function_registry(|| {
+                    evaluate_having_value(expr, values, columns, rows, col_map)
+                });
+            }
+            let value_of = |operand: &'a Expr| {
+                self.having_value_with_subqueries(
+                    operand,
+                    values,
+                    columns,
+                    rows,
+                    representative_row,
+                    col_map,
+                    using_skip,
+                )
+            };
+            match expr {
+                Expr::BinaryOp {
+                    left,
+                    op: op @ (BinaryOp::And | BinaryOp::Or),
+                    right,
+                    ..
+                } => {
+                    let kept = expr.simplified_and_or();
+                    if !std::ptr::eq(kept, expr) {
+                        self.with_fallback_function_registry(|| {
+                            step_group_aggregates_outside(expr, kept, rows, col_map)
+                        })?;
+                        let value = value_of(kept).await?;
+                        return Ok(eval_binary_op(&value, BinaryOp::And, &value));
                     }
-                    self.eval_having_predicate_with_subqueries(
-                        right,
-                        values,
-                        columns,
-                        rows,
-                        representative_row,
-                        col_map,
-                        using_skip,
-                    )
-                    .await
+                    // The operand coded second holds a subquery, so stock
+                    // skips it once the first decides the result.
+                    let (first, second) = boolean_operand_order(left, right);
+                    let first_value = value_of(first).await?;
+                    if !first_value.is_null()
+                        && is_sqlite_truthy(&first_value) == (*op == BinaryOp::Or)
+                    {
+                        self.with_fallback_function_registry(|| {
+                            step_group_aggregate_calls(second, rows, col_map)
+                        })?;
+                        return Ok(eval_binary_op(&first_value, BinaryOp::Or, &first_value));
+                    }
+                    let second_value = value_of(second).await?;
+                    Ok(eval_binary_op(&first_value, *op, &second_value))
                 }
                 Expr::Case {
                     operand: None,
@@ -144500,10 +144652,23 @@ impl Connection {
                     else_expr,
                     ..
                 } => {
-                    for (when_expr, then_expr) in whens {
-                        if self
-                            .eval_having_predicate_with_subqueries(
+                    let step_untaken = |taken: Option<usize>| {
+                        self.with_fallback_function_registry(|| {
+                            step_untaken_case_aggregates(
+                                whens,
+                                else_expr.as_deref(),
+                                taken,
+                                rows,
+                                col_map,
+                            )
+                        })
+                    };
+                    for (index, (when_expr, then_expr)) in whens.iter().enumerate() {
+                        let skips_branch = self
+                            .having_jumps_with_subqueries(
                                 when_expr,
+                                false,
+                                true,
                                 values,
                                 columns,
                                 rows,
@@ -144511,89 +144676,41 @@ impl Connection {
                                 col_map,
                                 using_skip,
                             )
-                            .await?
-                        {
-                            return self
-                                .eval_having_predicate_with_subqueries(
-                                    then_expr,
-                                    values,
-                                    columns,
-                                    rows,
-                                    representative_row,
-                                    col_map,
-                                    using_skip,
-                                )
-                                .await;
+                            .await?;
+                        if !skips_branch {
+                            let value = value_of(then_expr).await?;
+                            step_untaken(Some(index))?;
+                            return Ok(value);
                         }
                     }
-                    if let Some(else_expr) = else_expr {
-                        self.eval_having_predicate_with_subqueries(
-                            else_expr,
-                            values,
-                            columns,
-                            rows,
-                            representative_row,
-                            col_map,
-                            using_skip,
-                        )
-                        .await
-                    } else {
-                        Ok(false)
+                    step_untaken(None)?;
+                    match else_expr.as_deref() {
+                        Some(else_expr) => value_of(else_expr).await,
+                        None => Ok(SqliteValue::Null),
                     }
                 }
-                Expr::FunctionCall {
-                    name,
-                    args: FunctionArgs::List(arg_exprs),
-                    filter: None,
-                    over: None,
-                    ..
-                } if (name.eq_ignore_ascii_case("iif") || name.eq_ignore_ascii_case("if"))
-                    && arg_exprs.len() == 3 =>
+                // A subquery that an AND / OR guards inside this value, or
+                // that sits in a branch of a simple CASE, is still run only
+                // when it is reached. The aggregates are finalized first.
+                _ if has_guarded_subquery(expr)
+                    || matches!(expr, Expr::Case { operand: Some(_), .. }) =>
                 {
-                    let cond = self
-                        .eval_having_predicate_with_subqueries(
-                            &arg_exprs[0],
-                            values,
-                            columns,
-                            rows,
-                            representative_row,
-                            col_map,
-                            using_skip,
-                        )
-                        .await?;
-                    let branch = if cond { &arg_exprs[1] } else { &arg_exprs[2] };
-                    self.eval_having_predicate_with_subqueries(
-                        branch,
-                        values,
-                        columns,
-                        rows,
-                        representative_row,
-                        col_map,
-                        using_skip,
-                    )
-                    .await
-                }
-                _ if has_guarded_subquery(having)
-                    || matches!(having, Expr::Case { operand: Some(_), .. }) =>
-                {
-                    let bound = self.bind_group_values(having, values, columns, rows, col_map)?;
-                    let value = self
-                        .eval_expr_with_subqueries(&bound, representative_row, col_map, None)
-                        .await?;
-                    Ok(is_sqlite_truthy(&value))
+                    let bound = self.bind_group_values(expr, values, columns, rows, col_map)?;
+                    self.eval_expr_with_subqueries(&bound, representative_row, col_map, None)
+                        .await
                 }
                 _ => {
                     let resolved = self
                         .inline_subqueries_in_expr_with_using(
-                            having,
+                            expr,
                             representative_row,
                             col_map,
                             using_skip,
                         )
                         .await?;
-                    self.evaluate_having_predicate_with_registry(
-                        &resolved, values, columns, rows, col_map,
-                    )
+                    self.with_fallback_function_registry(|| {
+                        evaluate_having_value(&resolved, values, columns, rows, col_map)
+                    })
                 }
             }
         })
@@ -144611,7 +144728,7 @@ impl Connection {
         representative_row: &[SqliteValue],
         col_map: &[(String, String, bool)],
     ) -> Result<bool> {
-        if expr_has_any_subquery(having) {
+        if expr_has_subquery_or_in_table(having) {
             return self
                 .eval_having_predicate_with_subqueries(
                     having,
@@ -144658,7 +144775,7 @@ impl Connection {
                 .await?;
             &owned_having
         };
-        if expr_has_any_subquery(having) {
+        if expr_has_subquery_or_in_table(having) {
             return self
                 .eval_having_predicate_with_subqueries(
                     having,
@@ -177689,37 +177806,30 @@ fn eval_group_agg_join_expr(
             // evaluates a CASE, so an aggregate in a branch the CASE does not
             // take still raises its error (a sum() overflow). The branches
             // not taken step their aggregates once the taken one is known.
-            let step_untaken = |taken: Option<usize>| -> Result<()> {
-                for (index, (when_expr, then_expr)) in whens.iter().enumerate() {
-                    if taken.is_some_and(|taken| index > taken) {
-                        step_group_aggregate_calls(when_expr, group_rows, col_map)?;
-                    }
-                    if taken != Some(index) {
-                        step_group_aggregate_calls(then_expr, group_rows, col_map)?;
-                    }
-                }
-                match (taken, else_expr.as_deref()) {
-                    (Some(_), Some(else_e)) => {
-                        step_group_aggregate_calls(else_e, group_rows, col_map)
-                    }
-                    _ => Ok(()),
-                }
+            let step_untaken = |taken: Option<usize>| {
+                step_untaken_case_aggregates(
+                    whens,
+                    else_expr.as_deref(),
+                    taken,
+                    group_rows,
+                    col_map,
+                )
             };
-            let base = operand
-                .as_ref()
-                .map(|e| eval_group_agg_join_expr(e, group_rows, col_map))
-                .transpose()?;
+            let eval = |e: &Expr| eval_group_agg_join_expr(e, group_rows, col_map);
+            let base = operand.as_deref().map(eval).transpose()?;
             for (index, (when_expr, then_expr)) in whens.iter().enumerate() {
-                let when_val = eval_group_agg_join_expr(when_expr, group_rows, col_map)?;
                 let matches = if let (Some(operand_expr), Some(b)) =
                     (operand.as_deref(), base.as_ref())
                 {
+                    let when_val = eval(when_expr)?;
                     !b.is_null()
                         && !when_val.is_null()
                         && compare_join_expr_values(operand_expr, b, when_expr, &when_val, col_map)
                             == std::cmp::Ordering::Equal
                 } else {
-                    is_sqlite_truthy(&when_val)
+                    // Searched CASE: stock codes each condition as a jump,
+                    // sqlite3ExprIfFalse(cond, next, JUMPIFNULL) (bd-7r80j).
+                    !group_expr_jumps(when_expr, false, true, &eval, group_rows, col_map)?
                 };
                 if matches {
                     let value = eval_group_agg_join_expr(then_expr, group_rows, col_map)?;
@@ -186964,14 +187074,184 @@ fn evaluate_having_predicate(
     group_rows: &GroupRows<'_>,
     col_map: &[(String, String, bool)],
 ) -> Result<bool> {
-    Ok(is_sqlite_truthy(&evaluate_having_value(
-        expr, values, columns, group_rows, col_map,
-    )?))
+    // SQLite codes HAVING as `sqlite3ExprIfFalse(having, JUMPIFNULL)`: a
+    // jump skips the group (bd-kpelv).
+    let eval = |e: &Expr| evaluate_having_value(e, values, columns, group_rows, col_map);
+    Ok(!group_expr_jumps(
+        expr, false, true, &eval, group_rows, col_map,
+    )?)
+}
+
+/// How SQLite's jump coder tests the first operand of an `AND` (`is_and`) or
+/// `OR` coded as `sqlite3ExprIfTrue` (`when_true`) or `sqlite3ExprIfFalse`,
+/// jumping on NULL when `jump_if_null`: the `(when_true, jump_if_null)` of
+/// that test, and whether the whole jumps when it does, skipping the second
+/// operand. When the first operand's test does not jump, the second operand
+/// is tested as the whole is. `IfTrue(AND)` and `IfFalse(OR)` jump only
+/// through the second operand: the first, tested the other way with the NULL
+/// rule flipped, jumps past it. `IfTrue(OR)` and `IfFalse(AND)` jump through
+/// either operand.
+const fn and_or_first_operand_test(
+    is_and: bool,
+    when_true: bool,
+    jump_if_null: bool,
+) -> (bool, bool, bool) {
+    if is_and == when_true {
+        (!when_true, !jump_if_null, false)
+    } else {
+        (when_true, jump_if_null, true)
+    }
+}
+
+/// bd-kpelv / bd-7r80j: whether SQLite's jump coder for `expr`, a condition
+/// over one group, jumps, as `sqlite3ExprIfTrue` (`when_true`) or
+/// `sqlite3ExprIfFalse` codes it, taking a NULL as a jump when
+/// `jump_if_null`. HAVING and each searched CASE WHEN condition are coded this
+/// way, so an `AND` / `OR` there stops at the operand that decides it (after
+/// `sqlite3ExprSimplifiedAndOr`), `NOT` and `IS [NOT] TRUE / FALSE` pass the
+/// test to their operand, and `x BETWEEN lo AND hi` is `x >= lo AND x <= hi`
+/// over one evaluation of `x`. `eval` computes anything else as a value
+/// (`evaluate_having_value` for HAVING, `eval_group_agg_join_expr` for a
+/// result column or ORDER BY term). An operand the jump skips still steps its
+/// aggregates: stock finalizes them all first (bd-5caej). The expression
+/// holds no subquery (`Connection::having_jumps_with_subqueries` codes those),
+/// so the left operand of an `AND` / `OR` goes first.
+fn group_expr_jumps(
+    expr: &Expr,
+    when_true: bool,
+    jump_if_null: bool,
+    eval: &dyn Fn(&Expr) -> Result<SqliteValue>,
+    group_rows: &GroupRows<'_>,
+    col_map: &[(String, String, bool)],
+) -> Result<bool> {
+    let jumps = |operand: &Expr, when_true: bool, jump_if_null: bool| {
+        group_expr_jumps(operand, when_true, jump_if_null, eval, group_rows, col_map)
+    };
+    match expr {
+        Expr::BinaryOp {
+            left,
+            op: op @ (BinaryOp::And | BinaryOp::Or),
+            right,
+            ..
+        } => {
+            let kept = expr.simplified_and_or();
+            if !std::ptr::eq(kept, expr) {
+                step_group_aggregates_outside(expr, kept, group_rows, col_map)?;
+                return jumps(kept, when_true, jump_if_null);
+            }
+            let (first_when_true, first_jump_if_null, jumps_if_first) =
+                and_or_first_operand_test(*op == BinaryOp::And, when_true, jump_if_null);
+            if jumps(left, first_when_true, first_jump_if_null)? {
+                step_group_aggregate_calls(right, group_rows, col_map)?;
+                return Ok(jumps_if_first);
+            }
+            jumps(right, when_true, jump_if_null)
+        }
+        Expr::UnaryOp {
+            op: UnaryOp::Not,
+            expr: inner,
+            ..
+        } => jumps(inner, !when_true, jump_if_null),
+        Expr::BinaryOp {
+            left,
+            op: op @ (BinaryOp::Is | BinaryOp::IsNot),
+            right,
+            ..
+        } if op.truth_test(right).is_some() => {
+            let is_true = op.truth_test(right) == Some(true);
+            let is_not = *op == BinaryOp::IsNot;
+            jumps(left, when_true == (is_true != is_not), when_true == is_not)
+        }
+        Expr::Between {
+            expr: inner,
+            low,
+            high,
+            not,
+            ..
+        } => {
+            let when_true = when_true != *not;
+            let (first_when_true, first_jump_if_null, jumps_if_first) =
+                and_or_first_operand_test(true, when_true, jump_if_null);
+            let x = eval(inner)?;
+            let low_value = eval(low)?;
+            if between_bound_jumps(
+                (inner, &x),
+                (low, &low_value),
+                std::cmp::Ordering::Less,
+                (first_when_true, first_jump_if_null),
+                col_map,
+            ) {
+                step_group_aggregate_calls(high, group_rows, col_map)?;
+                return Ok(jumps_if_first);
+            }
+            let high_value = eval(high)?;
+            Ok(between_bound_jumps(
+                (inner, &x),
+                (high, &high_value),
+                std::cmp::Ordering::Greater,
+                (when_true, jump_if_null),
+                col_map,
+            ))
+        }
+        _ => {
+            let value = eval(expr)?;
+            Ok(if value.is_null() {
+                jump_if_null
+            } else {
+                is_sqlite_truthy(&value) == when_true
+            })
+        }
+    }
 }
 
 fn sqlite_truth_test_result(value: &SqliteValue, expected: bool, op: BinaryOp) -> SqliteValue {
     let matches = !value.is_null() && is_sqlite_truthy(value) == expected;
     SqliteValue::Integer(i64::from(matches != (op == BinaryOp::IsNot)))
+}
+
+/// Whether the jump coder's test of one bound of `x BETWEEN lo AND hi`
+/// jumps: `x >= lo` when `failing` is `Less`, `x <= hi` when it is
+/// `Greater`, compared with the affinity and collation of `x`. `test` is the
+/// `(when_true, jump_if_null)` of [`group_expr_jumps`]; a NULL jumps when
+/// `jump_if_null`.
+fn between_bound_jumps(
+    (x_expr, x): (&Expr, &SqliteValue),
+    (bound_expr, bound): (&Expr, &SqliteValue),
+    failing: std::cmp::Ordering,
+    (when_true, jump_if_null): (bool, bool),
+    col_map: &[(String, String, bool)],
+) -> bool {
+    if x.is_null() || bound.is_null() {
+        jump_if_null
+    } else {
+        (compare_join_expr_values(x_expr, x, bound_expr, bound, col_map) != failing) == when_true
+    }
+}
+
+/// bd-5caej: steps the aggregates of the parts of a CASE that took branch
+/// `taken` (or none) and so never evaluated: the conditions after the taken
+/// one, every other result, and ELSE when a branch was taken. Stock
+/// finalizes every aggregate of the group before HAVING, so an aggregate
+/// there still raises its error.
+fn step_untaken_case_aggregates(
+    whens: &[(Expr, Expr)],
+    else_expr: Option<&Expr>,
+    taken: Option<usize>,
+    group_rows: &GroupRows<'_>,
+    col_map: &[(String, String, bool)],
+) -> Result<()> {
+    for (index, (when_expr, then_expr)) in whens.iter().enumerate() {
+        if taken.is_some_and(|taken| index > taken) {
+            step_group_aggregate_calls(when_expr, group_rows, col_map)?;
+        }
+        if taken != Some(index) {
+            step_group_aggregate_calls(then_expr, group_rows, col_map)?;
+        }
+    }
+    match (taken, else_expr) {
+        (Some(_), Some(else_expr)) => step_group_aggregate_calls(else_expr, group_rows, col_map),
+        _ => Ok(()),
+    }
 }
 
 /// Evaluate a HAVING expression to a `SqliteValue`.
@@ -187414,41 +187694,33 @@ fn evaluate_having_value(
             else_expr,
             ..
         } => {
-            let eval = |e| evaluate_having_value(e, values, columns, group_rows, col_map);
-            // bd-5caej: stock finalizes every aggregate of the group before
-            // HAVING, so an aggregate in a branch the CASE does not take
-            // still raises its error; those branches step their aggregates
+            let eval = |e: &Expr| evaluate_having_value(e, values, columns, group_rows, col_map);
+            // bd-5caej: a branch the CASE does not take steps its aggregates
             // once the taken one is known.
-            let step_untaken = |taken: Option<usize>| -> Result<()> {
-                for (index, (when_expr, then_expr)) in whens.iter().enumerate() {
-                    if taken.is_some_and(|taken| index > taken) {
-                        step_group_aggregate_calls(when_expr, group_rows, col_map)?;
-                    }
-                    if taken != Some(index) {
-                        step_group_aggregate_calls(then_expr, group_rows, col_map)?;
-                    }
-                }
-                match (taken, else_expr.as_deref()) {
-                    (Some(_), Some(else_e)) => {
-                        step_group_aggregate_calls(else_e, group_rows, col_map)
-                    }
-                    _ => Ok(()),
-                }
+            let step_untaken = |taken: Option<usize>| {
+                step_untaken_case_aggregates(
+                    whens,
+                    else_expr.as_deref(),
+                    taken,
+                    group_rows,
+                    col_map,
+                )
             };
             let base = operand.as_deref().map(eval).transpose()?;
             for (index, (when_expr, then_expr)) in whens.iter().enumerate() {
-                let when_val = eval(when_expr)?;
                 let matches = if let (Some(operand_expr), Some(b)) =
                     (operand.as_deref(), base.as_ref())
                 {
                     // Simple CASE: NULL base never matches (NULL = x is NULL).
+                    let when_val = eval(when_expr)?;
                     !b.is_null()
                         && !when_val.is_null()
                         && compare_join_expr_values(operand_expr, b, when_expr, &when_val, col_map)
                             == std::cmp::Ordering::Equal
                 } else {
-                    // Searched CASE: evaluate condition truthiness.
-                    is_sqlite_truthy(&when_val)
+                    // Searched CASE: stock codes each condition as a jump,
+                    // sqlite3ExprIfFalse(cond, next, JUMPIFNULL) (bd-kpelv).
+                    !group_expr_jumps(when_expr, false, true, &eval, group_rows, col_map)?
                 };
                 if matches {
                     let value = eval(then_expr)?;
