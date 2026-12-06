@@ -26281,12 +26281,14 @@ impl Connection {
                                 })
                                 .await?;
                             match result {
-                                Ok(affected) => {
+                                Ok(outcome) => {
                                     self.apply_attached_insert_tracking(
-                                        affected,
+                                        outcome.changes,
                                         last_insert_rowid,
                                     );
-                                    Ok(Some(Vec::new()))
+                                    // bd-npx27: the replay's RETURNING rows
+                                    // are the statement's result rows.
+                                    Ok(Some(outcome.returning_rows))
                                 }
                                 Err(error) => {
                                     if self.statement_failure_keeps_rows(
@@ -54661,12 +54663,14 @@ impl Connection {
         Ok(Some(outcome))
     }
 
+    /// Replay materialized INSERT ... SELECT source rows as one statement.
+    /// The outcome carries the change count and any RETURNING rows.
     async fn execute_materialized_insert_select_statement(
         &self,
         insert: &fsqlite_ast::InsertStatement,
         source_rows: &[Row],
         source_may_abort: bool,
-    ) -> Result<usize> {
+    ) -> Result<InsertSelectReplayOutcome> {
         let was_auto = self.ensure_autocommit_txn().await?;
         let preserve_prior_changes_on_constraint_violation =
             insert.or_conflict == Some(fsqlite_ast::ConflictAction::Fail);
@@ -54690,13 +54694,13 @@ impl Connection {
                 preserve_prior_changes_on_constraint_violation,
                 false,
                 async || {
-                    self.execute_insert_select_materialized_rows(insert, source_rows)
+                    self.execute_insert_select_materialized_rows_outcome(insert, source_rows)
                         .await
                 },
             )
             .await
         } else {
-            self.execute_insert_select_materialized_rows(insert, source_rows)
+            self.execute_insert_select_materialized_rows_outcome(insert, source_rows)
                 .await
         };
         // bd-nn29x: the failure's recorded algorithm decides when there is
@@ -55185,17 +55189,6 @@ impl Connection {
             });
         }
         Ok(out)
-    }
-
-    async fn execute_insert_select_materialized_rows(
-        &self,
-        insert: &fsqlite_ast::InsertStatement,
-        source_rows: &[Row],
-    ) -> Result<usize> {
-        Ok(self
-            .execute_insert_select_materialized_rows_outcome(insert, source_rows)
-            .await?
-            .changes)
     }
 
     // Row emission re-enters statement execution (per-row INSERT), which can
