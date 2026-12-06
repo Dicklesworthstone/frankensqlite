@@ -59823,6 +59823,24 @@ impl Connection {
         {
             return Ok(Cow::Borrowed(statement));
         }
+        // bd-1bque: stock numbers each `?` and named placeholder as it parses,
+        // so an operand that sqlite3ExprSimplifiedAndOr drops, or a filter
+        // fold reduces to `0`, keeps its number: `SELECT (? OR 1), ?` bound to
+        // [5, 7] returns 1|7. Codegen numbers a placeholder when it reaches
+        // it, so the dropped `?` took no number and the second `?` read 5.
+        // Number them in text order before anything drops an operand. The
+        // re-check stops the recursion if a placeholder stays unnumbered.
+        if statement_contains_expr_leaf(statement, ExprLeaf::ConstantAndOrOperand)
+            && statement_contains_expr_leaf(statement, ExprLeaf::UnnumberedPlaceholder)
+        {
+            let numbered = number_statement_placeholders(statement)?;
+            if !statement_contains_expr_leaf(&numbered, ExprLeaf::UnnumberedPlaceholder) {
+                let rewritten = Box::pin(self.rewrite_subquery_statement(&numbered, params))
+                    .await?
+                    .into_owned();
+                return Ok(Cow::Owned(rewritten));
+            }
+        }
         // bd-s7gqh: codegen and the connection's evaluators compare single
         // values, and codegen reads a row value as NULL, so `(a, n) IS (NULL,
         // 1)` matched every row and `(a, n) = ('abc', 1)` none. Every
@@ -83358,13 +83376,13 @@ impl Connection {
                 if excluded_is_pseudo {
                     substitute_excluded_columns_in_expr(&mut where_expr, &column_names, attempted);
                 }
-                let Ok(value) = self
-                    .eval_upsert_row_expr(&where_expr, &old_values, &col_map, &eval_context)
+                let Ok(holds) = self
+                    .eval_upsert_row_condition(&where_expr, &old_values, &col_map, &eval_context)
                     .await
                 else {
                     return Ok(None);
                 };
-                !value.is_null() && is_sqlite_truthy(&value)
+                holds
             }
             None => true,
         };
@@ -83453,6 +83471,32 @@ impl Connection {
             Self::fill_generated_columns(table, rowid, rowid_alias, &mut row, true)
         })?;
         Ok(row)
+    }
+
+    /// Whether the UPSERT's DO UPDATE WHERE `expr` holds for the existing row,
+    /// evaluated as [`Self::eval_upsert_row_expr`] is but as a jump
+    /// (`sqlite3ExprIfFalse`), so an operand it does not reach never runs
+    /// (bd-lexzp).
+    async fn eval_upsert_row_condition(
+        &self,
+        expr: &Expr,
+        row: &[SqliteValue],
+        col_map: &[(String, String, bool)],
+        context: &Arc<JoinEvalCollationContext>,
+    ) -> Result<bool> {
+        if let Ok(inlined) = self.inline_subqueries_in_expr(expr, row, col_map).await {
+            let _join_eval_collation_guard =
+                JoinEvalCollationContextGuard::push_shared(Arc::clone(context));
+            if let Ok(holds) =
+                self.with_fallback_function_registry(|| eval_join_predicate(&inlined, row, col_map))
+            {
+                return Ok(holds);
+            }
+        }
+        let truth = self
+            .eval_expr_truthiness(expr, true, row, col_map, None)
+            .await?;
+        Ok(truth == Some(true))
     }
 
     /// bd-bwm0x: Route a (single-row) upsert to the ON CONFLICT clause the VDBE
@@ -128983,6 +129027,63 @@ impl Connection {
                 self.try_eval_expr_truthiness_sync(inner, !seeking_true, row, col_map)?
                     .map(|truth| truth.map(|truthy| !truthy)),
             ),
+            // bd-lexzp: as in eval_expr_truthiness, a truth test passes its
+            // own polarity to its operand, and BETWEEN reaches `hi` only when
+            // `x >= lo` does not decide.
+            Expr::BinaryOp {
+                left,
+                op: op @ (BinaryOp::Is | BinaryOp::IsNot),
+                right,
+                ..
+            } if op.truth_test(right).is_some() => {
+                let is_true = op.truth_test(right) == Some(true);
+                Some(
+                    self.try_eval_expr_truthiness_sync(left, is_true, row, col_map)?
+                        .map(|truth| (truth == Some(is_true)) != (*op == BinaryOp::IsNot))
+                        .map(Some),
+                )
+            }
+            Expr::Between {
+                expr: operand,
+                low,
+                high,
+                not,
+                ..
+            } => {
+                let x = match self.try_eval_expr_with_subqueries_sync(operand, row, col_map)? {
+                    Ok(value) => value,
+                    Err(err) => return Some(Err(err)),
+                };
+                let low_value = match self.try_eval_expr_with_subqueries_sync(low, row, col_map)? {
+                    Ok(value) => value,
+                    Err(err) => return Some(Err(err)),
+                };
+                let low_truth = between_bound_truth(
+                    (operand, &x),
+                    (low, &low_value),
+                    std::cmp::Ordering::Less,
+                    col_map,
+                );
+                let truth = if between_low_decides(low_truth, seeking_true != *not) {
+                    low_truth
+                } else {
+                    let high_value =
+                        match self.try_eval_expr_with_subqueries_sync(high, row, col_map)? {
+                            Ok(value) => value,
+                            Err(err) => return Some(Err(err)),
+                        };
+                    between_and(
+                        low_truth,
+                        between_bound_truth(
+                            (operand, &x),
+                            (high, &high_value),
+                            std::cmp::Ordering::Greater,
+                            col_map,
+                        ),
+                    )
+                };
+                Some(Ok(truth.map(|holds| holds != *not)))
+            }
             _ => Some(
                 self.try_eval_expr_with_subqueries_sync(expr, row, col_map)?
                     .map(|value| {
@@ -144429,7 +144530,7 @@ impl Connection {
         Ok(!skips_group)
     }
 
-    /// bd-kpelv: [`group_expr_jumps`] for a HAVING expression that may hold a
+    /// bd-kpelv: [`expr_jumps`] for a HAVING expression that may hold a
     /// subquery or an `IN table` (SQLite's `EP_Subquery`), running each
     /// subquery only when the jump coder reaches it: an `AND` / `OR` whose
     /// left operand alone holds one tests its right operand first
@@ -144453,7 +144554,7 @@ impl Connection {
             if !expr_has_subquery_or_in_table(expr) {
                 return self.with_fallback_function_registry(|| {
                     let eval = |e: &Expr| evaluate_having_value(e, values, columns, rows, col_map);
-                    group_expr_jumps(expr, when_true, jump_if_null, &eval, rows, col_map)
+                    expr_jumps(expr, when_true, jump_if_null, &eval, Some(rows), col_map)
                 });
             }
             let jumps = |operand: &'a Expr, when_true: bool, jump_if_null: bool| {
@@ -166880,6 +166981,12 @@ enum ExprLeaf {
     Placeholder,
     BoundOuterValue,
     DmlStateFunction,
+    /// An anonymous (`?`) or named (`:a`, `@a`, `$a`) placeholder: one the
+    /// coders number when they reach it (bd-1bque).
+    UnnumberedPlaceholder,
+    /// An `AND` / `OR` with a constant operand, which a coder or a filter fold
+    /// may reduce to one operand (bd-1bque).
+    ConstantAndOrOperand,
 }
 
 fn select_contains_expr_leaf(select: &SelectStatement, leaf: ExprLeaf) -> bool {
@@ -177829,7 +177936,7 @@ fn eval_group_agg_join_expr(
                 } else {
                     // Searched CASE: stock codes each condition as a jump,
                     // sqlite3ExprIfFalse(cond, next, JUMPIFNULL) (bd-7r80j).
-                    !group_expr_jumps(when_expr, false, true, &eval, group_rows, col_map)?
+                    !expr_jumps(when_expr, false, true, &eval, Some(group_rows), col_map)?
                 };
                 if matches {
                     let value = eval_group_agg_join_expr(then_expr, group_rows, col_map)?;
@@ -187077,8 +187184,13 @@ fn evaluate_having_predicate(
     // SQLite codes HAVING as `sqlite3ExprIfFalse(having, JUMPIFNULL)`: a
     // jump skips the group (bd-kpelv).
     let eval = |e: &Expr| evaluate_having_value(e, values, columns, group_rows, col_map);
-    Ok(!group_expr_jumps(
-        expr, false, true, &eval, group_rows, col_map,
+    Ok(!expr_jumps(
+        expr,
+        false,
+        true,
+        &eval,
+        Some(group_rows),
+        col_map,
     )?)
 }
 
@@ -187103,29 +187215,36 @@ const fn and_or_first_operand_test(
     }
 }
 
-/// bd-kpelv / bd-7r80j: whether SQLite's jump coder for `expr`, a condition
-/// over one group, jumps, as `sqlite3ExprIfTrue` (`when_true`) or
+/// bd-kpelv / bd-7r80j / bd-lexzp: whether SQLite's jump coder for the
+/// condition `expr` jumps, as `sqlite3ExprIfTrue` (`when_true`) or
 /// `sqlite3ExprIfFalse` codes it, taking a NULL as a jump when
-/// `jump_if_null`. HAVING and each searched CASE WHEN condition are coded this
-/// way, so an `AND` / `OR` there stops at the operand that decides it (after
-/// `sqlite3ExprSimplifiedAndOr`), `NOT` and `IS [NOT] TRUE / FALSE` pass the
-/// test to their operand, and `x BETWEEN lo AND hi` is `x >= lo AND x <= hi`
-/// over one evaluation of `x`. `eval` computes anything else as a value
-/// (`evaluate_having_value` for HAVING, `eval_group_agg_join_expr` for a
-/// result column or ORDER BY term). An operand the jump skips still steps its
-/// aggregates: stock finalizes them all first (bd-5caej). The expression
-/// holds no subquery (`Connection::having_jumps_with_subqueries` codes those),
-/// so the left operand of an `AND` / `OR` goes first.
-fn group_expr_jumps(
+/// `jump_if_null`. WHERE, ON, HAVING and each searched CASE WHEN condition
+/// are coded this way, so an `AND` / `OR` there stops at the operand that
+/// decides it (after `sqlite3ExprSimplifiedAndOr`), `NOT` and `IS [NOT] TRUE
+/// / FALSE` pass the test to their operand, and `x BETWEEN lo AND hi` is
+/// `x >= lo AND x <= hi` over one evaluation of `x`. `eval` computes anything
+/// else as a value (`evaluate_having_value` for HAVING,
+/// `eval_group_agg_join_expr` for a grouped result column or ORDER BY term,
+/// `eval_join_expr` for a row). Over a group (`group_rows`), an operand the
+/// jump skips still steps its aggregates: stock finalizes them all first
+/// (bd-5caej). The expression holds no subquery
+/// (`Connection::having_jumps_with_subqueries` codes those), so the left
+/// operand of an `AND` / `OR` goes first.
+fn expr_jumps(
     expr: &Expr,
     when_true: bool,
     jump_if_null: bool,
     eval: &dyn Fn(&Expr) -> Result<SqliteValue>,
-    group_rows: &GroupRows<'_>,
+    group_rows: Option<&GroupRows<'_>>,
     col_map: &[(String, String, bool)],
 ) -> Result<bool> {
     let jumps = |operand: &Expr, when_true: bool, jump_if_null: bool| {
-        group_expr_jumps(operand, when_true, jump_if_null, eval, group_rows, col_map)
+        expr_jumps(operand, when_true, jump_if_null, eval, group_rows, col_map)
+    };
+    let step_skipped = |operand: &Expr| {
+        group_rows.map_or(Ok(()), |rows| {
+            step_group_aggregate_calls(operand, rows, col_map)
+        })
     };
     match expr {
         Expr::BinaryOp {
@@ -187136,13 +187255,15 @@ fn group_expr_jumps(
         } => {
             let kept = expr.simplified_and_or();
             if !std::ptr::eq(kept, expr) {
-                step_group_aggregates_outside(expr, kept, group_rows, col_map)?;
+                if let Some(rows) = group_rows {
+                    step_group_aggregates_outside(expr, kept, rows, col_map)?;
+                }
                 return jumps(kept, when_true, jump_if_null);
             }
             let (first_when_true, first_jump_if_null, jumps_if_first) =
                 and_or_first_operand_test(*op == BinaryOp::And, when_true, jump_if_null);
             if jumps(left, first_when_true, first_jump_if_null)? {
-                step_group_aggregate_calls(right, group_rows, col_map)?;
+                step_skipped(right)?;
                 return Ok(jumps_if_first);
             }
             jumps(right, when_true, jump_if_null)
@@ -187181,7 +187302,7 @@ fn group_expr_jumps(
                 (first_when_true, first_jump_if_null),
                 col_map,
             ) {
-                step_group_aggregate_calls(high, group_rows, col_map)?;
+                step_skipped(high)?;
                 return Ok(jumps_if_first);
             }
             let high_value = eval(high)?;
@@ -187212,7 +187333,7 @@ fn sqlite_truth_test_result(value: &SqliteValue, expected: bool, op: BinaryOp) -
 /// Whether the jump coder's test of one bound of `x BETWEEN lo AND hi`
 /// jumps: `x >= lo` when `failing` is `Less`, `x <= hi` when it is
 /// `Greater`, compared with the affinity and collation of `x`. `test` is the
-/// `(when_true, jump_if_null)` of [`group_expr_jumps`]; a NULL jumps when
+/// `(when_true, jump_if_null)` of [`expr_jumps`]; a NULL jumps when
 /// `jump_if_null`.
 fn between_bound_jumps(
     (x_expr, x): (&Expr, &SqliteValue),
@@ -187221,10 +187342,46 @@ fn between_bound_jumps(
     (when_true, jump_if_null): (bool, bool),
     col_map: &[(String, String, bool)],
 ) -> bool {
-    if x.is_null() || bound.is_null() {
-        jump_if_null
-    } else {
-        (compare_join_expr_values(x_expr, x, bound_expr, bound, col_map) != failing) == when_true
+    between_bound_truth((x_expr, x), (bound_expr, bound), failing, col_map)
+        .map_or(jump_if_null, |holds| holds == when_true)
+}
+
+/// The truth of one bound of `x BETWEEN lo AND hi` (`x >= lo` when `failing`
+/// is `Less`, `x <= hi` when it is `Greater`), compared with the affinity
+/// and collation of `x`; `None` when either side is NULL.
+fn between_bound_truth(
+    (x_expr, x): (&Expr, &SqliteValue),
+    (bound_expr, bound): (&Expr, &SqliteValue),
+    failing: std::cmp::Ordering,
+    col_map: &[(String, String, bool)],
+) -> Option<bool> {
+    (!x.is_null() && !bound.is_null())
+        .then(|| compare_join_expr_values(x_expr, x, bound_expr, bound, col_map) != failing)
+}
+
+/// bd-lexzp: the truth-seeking evaluators (`Connection::eval_expr_truthiness`
+/// and its sync twin) walk `x BETWEEN lo AND hi` as the AND `x >= lo AND
+/// x <= hi`: whether `x >= lo` (`low_truth`) decides the BETWEEN, so `hi`
+/// never runs and `low_truth` is its truth. `seeking_true` is the polarity
+/// for the BETWEEN itself (flipped under `NOT BETWEEN`): a NULL `x >= lo`
+/// decides when it seeks true, as stock's jump stops there.
+const fn between_low_decides(low_truth: Option<bool>, seeking_true: bool) -> bool {
+    match low_truth {
+        Some(false) => true,
+        None => seeking_true,
+        Some(true) => false,
+    }
+}
+
+/// The three-valued `x >= lo AND x <= hi` from the truths of its bounds.
+const fn between_and(low_truth: Option<bool>, high_truth: Option<bool>) -> Option<bool> {
+    match high_truth {
+        Some(false) => Some(false),
+        Some(true) => low_truth,
+        None => match low_truth {
+            Some(false) => Some(false),
+            _ => None,
+        },
     }
 }
 
@@ -187720,7 +187877,7 @@ fn evaluate_having_value(
                 } else {
                     // Searched CASE: stock codes each condition as a jump,
                     // sqlite3ExprIfFalse(cond, next, JUMPIFNULL) (bd-kpelv).
-                    !group_expr_jumps(when_expr, false, true, &eval, group_rows, col_map)?
+                    !expr_jumps(when_expr, false, true, &eval, Some(group_rows), col_map)?
                 };
                 if matches {
                     let value = eval(then_expr)?;
@@ -218008,8 +218165,11 @@ fn eval_join_predicate(
     row: &[SqliteValue],
     col_map: &[(String, String, bool)],
 ) -> Result<bool> {
-    let val = eval_join_expr(expr, row, col_map)?;
-    Ok(is_sqlite_truthy(&val))
+    // SQLite codes a WHERE / ON term as sqlite3ExprIfFalse(term, skip,
+    // JUMPIFNULL), so an operand the jump does not reach never runs
+    // (bd-lexzp).
+    let eval = |e: &Expr| eval_join_expr(e, row, col_map);
+    Ok(!expr_jumps(expr, false, true, &eval, None, col_map)?)
 }
 
 #[cfg(feature = "ext-fts5")]
@@ -219549,8 +219709,8 @@ pub(crate) fn eval_join_expr(
                 .map(|e| eval_join_expr(e, row, col_map))
                 .transpose()?;
             for (when_expr, then_expr) in whens {
-                let when_val = eval_join_expr(when_expr, row, col_map)?;
                 let matches = if let Some(ref b) = base {
+                    let when_val = eval_join_expr(when_expr, row, col_map)?;
                     // Simple CASE: NULL base never matches (NULL = x is UNKNOWN).
                     !b.is_null()
                         && !when_val.is_null()
@@ -219559,7 +219719,10 @@ pub(crate) fn eval_join_expr(
                                 == std::cmp::Ordering::Equal
                         })
                 } else {
-                    is_sqlite_truthy(&when_val)
+                    // Searched CASE: stock codes each condition as a jump,
+                    // sqlite3ExprIfFalse(cond, next, JUMPIFNULL) (bd-lexzp).
+                    let eval = |e: &Expr| eval_join_expr(e, row, col_map);
+                    !expr_jumps(when_expr, false, true, &eval, None, col_map)?
                 };
                 if matches {
                     return eval_join_expr(then_expr, row, col_map);

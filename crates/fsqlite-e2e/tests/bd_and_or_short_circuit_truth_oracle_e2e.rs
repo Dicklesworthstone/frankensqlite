@@ -1272,3 +1272,644 @@ fn grouped_case_when_condition_is_a_jump_bd_7r80j() {
         }
     });
 }
+
+/// bd-lexzp: a row's condition is a jump as well (WHERE, ON, a searched CASE
+/// WHEN condition and `iif()`, an UPDATE / DELETE WHERE), so `x BETWEEN lo
+/// AND hi` reaches `hi` only when `x >= lo` does not decide, `NOT` passes the
+/// flipped test to its operand, and `e IS [NOT] TRUE / FALSE` passes a test
+/// to `e`. `json_extract(b, '$.a')` raises on the malformed 'x' and 'y' rows,
+/// so each query returns rows in stock only because the call is skipped.
+const ROW_JUMP_ROWS: &[&str] = &[
+    "SELECT a FROM h WHERE a BETWEEN 5 AND json_extract(b,'$.a')",
+    "SELECT a FROM h WHERE a NOT BETWEEN 5 AND json_extract(b,'$.a')",
+    "SELECT count(*) FROM h WHERE a BETWEEN 5 AND json_extract(b,'$.a')",
+    "SELECT a, c FROM h JOIN k ON a BETWEEN 5 AND json_extract(b,'$.a')",
+    "SELECT a, c FROM h LEFT JOIN k ON a BETWEEN 5 AND json_extract(b,'$.a')",
+    "SELECT a, c FROM h, k WHERE c = 1 AND a BETWEEN 5 AND json_extract(b,'$.a')",
+    "SELECT CASE WHEN a BETWEEN 5 AND json_extract(b,'$.a') THEN 'in' ELSE 'out' END FROM h",
+    "SELECT iif(a BETWEEN 5 AND json_extract(b,'$.a'), 'in', 'out') FROM h",
+    "SELECT a FROM h ORDER BY CASE WHEN a BETWEEN 5 AND json_extract(b,'$.a') THEN 0 ELSE a END",
+    "SELECT a, CASE WHEN a BETWEEN 5 AND json_extract(b,'$.a') THEN 'in' ELSE 'out' END \
+     FROM h GROUP BY a",
+    "SELECT a FROM h WHERE a BETWEEN 5 AND json_extract(b,'$.a') OR a = 1",
+    "SELECT a FROM h WHERE NULL BETWEEN 1 AND json_extract(b,'$.a')",
+    "SELECT a FROM h WHERE a BETWEEN NULL AND json_extract(b,'$.a')",
+    "SELECT a FROM h WHERE EXISTS (SELECT 1 FROM k WHERE c = a) \
+     AND a BETWEEN 5 AND json_extract(b,'$.a')",
+    "SELECT a FROM (SELECT a, b FROM h) WHERE a BETWEEN 5 AND json_extract(b,'$.a')",
+    "SELECT a FROM h WHERE NOT (a > 5 AND json_extract(b,'$.a'))",
+    "SELECT CASE WHEN NOT (a > 5 AND json_extract(b,'$.a')) THEN 1 ELSE 0 END FROM h",
+    "SELECT a FROM h WHERE NOT NOT (a < 5 OR json_extract(b,'$.a'))",
+    "SELECT a FROM h WHERE (a > 5 AND json_extract(b,'$.a')) IS NOT TRUE",
+    "SELECT a FROM h WHERE (a > 5 AND json_extract(b,'$.a')) IS FALSE",
+    "SELECT CASE WHEN (a < 5 OR json_extract(b,'$.a')) IS TRUE THEN 1 ELSE 0 END FROM h",
+    "SELECT a FROM h WHERE (a < 5 OR json_extract(b,'$.a')) IS NOT FALSE",
+    "SELECT a FROM h WHERE (NULL AND json_extract(b,'$.a')) IS NOT TRUE",
+    "SELECT a FROM h WHERE (NULL OR json_extract(b,'$.a')) IS FALSE",
+    "SELECT a, c FROM h JOIN k ON NOT (a > 5 AND json_extract(b,'$.a'))",
+    "SELECT a, c FROM h JOIN k ON (a < 5 OR json_extract(b,'$.a')) IS TRUE",
+    // The jump coder keeps the value semantics of the shapes it now codes.
+    "SELECT a FROM h WHERE a NOT BETWEEN 1 AND 2",
+    "SELECT a FROM h WHERE b COLLATE nocase BETWEEN 'X' AND 'Y'",
+    "SELECT a FROM h WHERE a BETWEEN '1' AND '2'",
+    "SELECT a FROM h WHERE NOT ((a, b) BETWEEN (1, 'y') AND (2, 'x'))",
+    "SELECT a FROM h WHERE NOT ((a, b) = (SELECT 2, 'y'))",
+    "SELECT a FROM h WHERE NOT b",
+    "SELECT a FROM h WHERE b IS TRUE",
+    "SELECT a FROM h WHERE NOT EXISTS (SELECT 1 FROM k WHERE c = a)",
+];
+
+/// The call is reached (`x >= lo` does not decide, the call is the lower
+/// bound, or the context is a value): stock raises, and fsqlite raises with
+/// stock's message.
+const ROW_JUMP_RAISES: &[&str] = &[
+    "SELECT a BETWEEN 5 AND json_extract(b,'$.a') FROM h",
+    "SELECT a FROM h WHERE a BETWEEN json_extract(b,'$.a') AND 0",
+    "SELECT a FROM h WHERE a NOT BETWEEN 0 AND json_extract(b,'$.a')",
+    "SELECT a FROM h WHERE NOT (a < 5 AND json_extract(b,'$.a'))",
+    "SELECT a FROM h WHERE (a < 5 AND json_extract(b,'$.a')) IS TRUE",
+    "SELECT a, c FROM h JOIN k ON a BETWEEN 0 AND json_extract(b,'$.a')",
+    "SELECT CASE WHEN a BETWEEN 0 AND json_extract(b,'$.a') THEN 1 END FROM h",
+];
+
+/// UPDATE / DELETE WHERE: the same jumps, the same change counts.
+const ROW_JUMP_DML: &[&str] = &[
+    "UPDATE h SET a = a WHERE a BETWEEN 5 AND json_extract(b,'$.a')",
+    "DELETE FROM h WHERE a BETWEEN 5 AND json_extract(b,'$.a')",
+    "UPDATE h SET a = a WHERE NOT (a > 5 AND json_extract(b,'$.a'))",
+    "UPDATE h SET a = a WHERE (a > 5 AND json_extract(b,'$.a')) IS NOT TRUE",
+];
+
+#[test]
+fn row_conditions_are_jumps_bd_lexzp() {
+    asupersync::test_utils::run_test(|| async {
+        for file_backed in [false, true] {
+            let label = if file_backed { "file" } else { ":memory:" };
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (f, r) = open_having_jump_pair(file_backed.then(|| dir.path())).await;
+            assert_eq!(
+                sqlite_rows(&r, ROW_JUMP_ROWS[1]).expect("stock"),
+                [["1"], ["2"], ["2"], ["3"]],
+                "{label}"
+            );
+            assert_eq!(
+                sqlite_rows(&r, ROW_JUMP_ROWS[4]).expect("stock"),
+                [["1", "NULL"], ["2", "NULL"], ["2", "NULL"], ["3", "NULL"]],
+                "{label}"
+            );
+            expect_stock_rows(&f, &r, ROW_JUMP_ROWS, label).await;
+            expect_stock_error(&f, &r, ROW_JUMP_RAISES, label).await;
+            for sql in ROW_JUMP_DML {
+                let stock = r
+                    .execute(sql, [])
+                    .unwrap_or_else(|e| panic!("{label}: stock raised `{sql}`: {e}"));
+                let frank = f
+                    .execute(sql)
+                    .await
+                    .unwrap_or_else(|e| panic!("{label}: fsqlite raised `{sql}`: {e}"));
+                assert_eq!(frank, stock, "{label}: changes of `{sql}`");
+            }
+        }
+    });
+}
+
+/// bd-1bque: `(query, bound integers)`: SQLite numbers each `?` and named
+/// placeholder as it parses, so an operand that `sqlite3ExprSimplifiedAndOr`
+/// drops, or a jump skips, keeps its number, and every later `?` reads the
+/// value bound at its position.
+const PLACEHOLDER_DROPS: &[(&str, &[i64])] = &[
+    ("SELECT (? OR 1), ?", &[5, 7]),
+    ("SELECT (? AND 0), ?", &[5, 7]),
+    ("SELECT (? OR 1), ? FROM h", &[5, 7]),
+    ("SELECT (?5 OR 1), ?", &[1, 2, 3, 4, 5, 6]),
+    ("SELECT (:a AND 0), ?, :a", &[5, 7]),
+    (
+        "SELECT a FROM h WHERE NULL AND (SELECT ?) OR a = ?",
+        &[1, 2],
+    ),
+    // No operand drops here: numbering first changes nothing.
+    ("SELECT (? OR a = 1), ? FROM h", &[0, 7]),
+    ("SELECT a FROM h WHERE (? AND 0) OR a = ?", &[1, 2]),
+    (
+        "SELECT a FROM h WHERE a = ? OR (? AND 0) OR a = ?",
+        &[1, 9, 3],
+    ),
+    ("SELECT CASE WHEN ? OR 1 THEN ? END", &[0, 8]),
+    (
+        "SELECT CASE WHEN a = 1 OR (? AND 0) THEN ? ELSE ? END FROM h",
+        &[1, 10, 20],
+    ),
+    (
+        "SELECT a FROM h GROUP BY a HAVING (? AND 0) OR a = ?",
+        &[1, 2],
+    ),
+    ("SELECT a FROM h WHERE NOT ((? AND 0) OR a = ?)", &[1, 2]),
+    (
+        "SELECT a FROM h WHERE a BETWEEN ? AND ? AND a <> ?",
+        &[1, 2, 1],
+    ),
+    (
+        "SELECT a, c FROM h JOIN k ON (? AND 0) OR a = c + ?",
+        &[1, 0],
+    ),
+];
+
+/// The same through DML, applied in order to both connections: a `?` read
+/// with a shifted number changes which rows match.
+const PLACEHOLDER_DROP_DML: &[(&str, &[i64])] = &[
+    ("UPDATE h SET b = ? WHERE (? AND 0) OR a = ?", &[7, 1, 2]),
+    (
+        "UPDATE h SET b = ? WHERE (? OR 1) AND a BETWEEN ? AND ?",
+        &[8, 0, 2, 2],
+    ),
+    (
+        "INSERT INTO k SELECT ? WHERE (? AND 0) OR ? = 1",
+        &[5, 9, 1],
+    ),
+    ("DELETE FROM h WHERE (? AND 0) OR a = ?", &[1, 3]),
+    ("UPDATE h SET b = (? OR 1), a = ? WHERE a = 2", &[0, 5]),
+];
+
+fn sqlite_rows_with_params(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    params: &[i64],
+) -> Result<Vec<Vec<String>>, String> {
+    let mut stmt = conn.prepare(sql).map_err(stock_error_message)?;
+    let n = stmt.column_count();
+    stmt.query_map(rusqlite::params_from_iter(params), |row| {
+        (0..n)
+            .map(|i| {
+                let v: rusqlite::types::Value = row.get(i)?;
+                Ok(match v {
+                    rusqlite::types::Value::Null => "NULL".to_owned(),
+                    rusqlite::types::Value::Integer(x) => x.to_string(),
+                    rusqlite::types::Value::Real(f) => format!("{f}"),
+                    rusqlite::types::Value::Text(s) => format!("'{s}'"),
+                    rusqlite::types::Value::Blob(b) => format!(
+                        "X'{}'",
+                        b.iter().map(|x| format!("{x:02X}")).collect::<String>()
+                    ),
+                })
+            })
+            .collect()
+    })
+    .map_err(stock_error_message)?
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(stock_error_message)
+}
+
+#[test]
+fn dropped_operand_keeps_placeholder_numbers_bd_1bque() {
+    asupersync::test_utils::run_test(|| async {
+        for file_backed in [false, true] {
+            let label = if file_backed { "file" } else { ":memory:" };
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (f, r) = open_having_jump_pair(file_backed.then(|| dir.path())).await;
+            assert_eq!(
+                sqlite_rows_with_params(&r, PLACEHOLDER_DROPS[0].0, PLACEHOLDER_DROPS[0].1)
+                    .expect("stock"),
+                [["1", "7"]],
+                "{label}"
+            );
+            let mut mismatches = Vec::new();
+            for &(sql, ints) in PLACEHOLDER_DROPS {
+                let stock = sqlite_rows_with_params(&r, sql, ints)
+                    .unwrap_or_else(|e| panic!("{label}: stock raised `{sql}`: {e}"));
+                let params: Vec<SqliteValue> =
+                    ints.iter().copied().map(SqliteValue::Integer).collect();
+                let render = |rows: Vec<fsqlite::Row>| -> Vec<Vec<String>> {
+                    rows.iter()
+                        .map(|row| row.values().iter().map(render_frank).collect())
+                        .collect()
+                };
+                let direct = f.query_with_params(sql, &params).await.map(render);
+                let prepared = match f.prepare(sql).await {
+                    Ok(stmt) => stmt.query_with_params(&params).await.map(render),
+                    Err(e) => Err(e),
+                };
+                for (mode, outcome) in [("direct", direct), ("prepared", prepared)] {
+                    match outcome {
+                        Ok(rows) if rows == stock => {}
+                        outcome => mismatches.push(format!(
+                            "{mode} {sql} {ints:?}\n  frank: {outcome:?}\n  csql:  {stock:?}"
+                        )),
+                    }
+                }
+            }
+            for &(sql, ints) in PLACEHOLDER_DROP_DML {
+                let stock = r
+                    .execute(sql, rusqlite::params_from_iter(ints))
+                    .unwrap_or_else(|e| panic!("{label}: stock raised `{sql}`: {e}"));
+                let params: Vec<SqliteValue> =
+                    ints.iter().copied().map(SqliteValue::Integer).collect();
+                let frank = f.execute_with_params(sql, &params).await;
+                if frank.as_ref().ok() != Some(&stock) {
+                    mismatches.push(format!(
+                        "{sql} {ints:?}\n  frank: {frank:?}\n  csql:  {stock} change(s)"
+                    ));
+                }
+            }
+            for table in [
+                "SELECT a, b FROM h ORDER BY rowid",
+                "SELECT c FROM k ORDER BY rowid",
+            ] {
+                let stock = sqlite_rows(&r, table).expect("stock");
+                let frank = frank_rows(&f, table).await;
+                if frank.as_ref() != Ok(&stock) {
+                    mismatches.push(format!(
+                        "after DML: {table}\n  frank: {frank:?}\n  csql:  {stock:?}"
+                    ));
+                }
+            }
+            assert!(
+                mismatches.is_empty(),
+                "{label}: {} mismatch(es)\n{}",
+                mismatches.len(),
+                mismatches.join("\n")
+            );
+        }
+    });
+}
+
+/// bd-lexzp: the other conditions SQLite codes with its jump coder: an
+/// aggregate's FILTER, a FROM-less or column-free WHERE, INSERT ... SELECT,
+/// UPDATE ... FROM, a CHECK constraint, a partial index's predicate, an
+/// UPSERT's DO UPDATE WHERE, a trigger's WHEN, and the WHERE of index,
+/// DISTINCT, rowid and correlated scans. `(statements, query)`: on a fresh
+/// pair the statements run (stock accepts each), then the query's rows must
+/// be stock's.
+const CONDITION_SITE_SCRIPTS: &[(&[&str], &str)] = &[
+    (
+        &[],
+        "SELECT count(*) FILTER (WHERE a BETWEEN 5 AND json_extract(b,'$.a')) FROM h",
+    ),
+    (
+        &[],
+        "SELECT sum(a) FILTER (WHERE NOT (a > 5 AND json_extract(b,'$.a'))) FROM h",
+    ),
+    (
+        &[],
+        "SELECT count(*) FILTER (WHERE a > 5 AND json_extract(b,'$.a')) FROM h",
+    ),
+    (
+        &[],
+        "SELECT 1 WHERE 5 BETWEEN 6 AND json_extract('x','$.a')",
+    ),
+    (
+        &[],
+        "SELECT count(*) FROM h WHERE 5 BETWEEN 6 AND json_extract('x','$.a')",
+    ),
+    (
+        &[],
+        "SELECT a FROM h WHERE 5 BETWEEN 6 AND json_extract('x','$.a') AND a > 0",
+    ),
+    (
+        &[
+            "CREATE TABLE tv(v)",
+            "INSERT INTO tv SELECT a FROM h \
+             WHERE a BETWEEN 5 AND json_extract(b,'$.a') OR a = 1",
+        ],
+        "SELECT v FROM tv",
+    ),
+    (
+        &[
+            "CREATE TABLE tv(v)",
+            "INSERT INTO tv SELECT 7 WHERE 5 BETWEEN 6 AND json_extract('x','$.a')",
+        ],
+        "SELECT count(*) FROM tv",
+    ),
+    (
+        &[
+            "CREATE TABLE wr(c PRIMARY KEY, d) WITHOUT ROWID",
+            "INSERT INTO wr SELECT a, b FROM h \
+             WHERE a = 1 AND NOT (a > 5 AND json_extract(b,'$.a'))",
+        ],
+        "SELECT c, d FROM wr",
+    ),
+    (
+        &["UPDATE h SET a = a + 10 FROM k \
+           WHERE h.a = k.c AND NOT (h.a > 5 AND json_extract(h.b,'$.a'))"],
+        "SELECT a FROM h ORDER BY a",
+    ),
+    (
+        &[
+            "CREATE TABLE ck(a, b, CHECK (NOT (a > 5 AND json_extract(b,'$.a'))))",
+            "INSERT INTO ck VALUES (1, 'x')",
+        ],
+        "SELECT a, b FROM ck",
+    ),
+    (
+        &[
+            "CREATE TABLE ck(a, b, CHECK (a < 5 OR json_extract(b,'$.a')))",
+            "INSERT INTO ck VALUES (1, 'x')",
+        ],
+        "SELECT a, b FROM ck",
+    ),
+    (
+        &[
+            "CREATE TABLE ck(a, b, CHECK (a BETWEEN 5 AND json_extract(b,'$.a') OR a = 1))",
+            "INSERT INTO ck VALUES (1, 'x')",
+        ],
+        "SELECT a, b FROM ck",
+    ),
+    (
+        &[
+            "CREATE INDEX hp ON h(a) WHERE a BETWEEN 5 AND json_extract(b,'$.a')",
+            "INSERT INTO h VALUES (4, 'z')",
+        ],
+        "SELECT a FROM h ORDER BY a",
+    ),
+    (
+        &[
+            "CREATE TABLE up(c UNIQUE, d)",
+            "INSERT INTO up VALUES (1, 'x'), (3, 'y')",
+            "INSERT INTO up VALUES (1, 'n') ON CONFLICT(c) DO UPDATE SET d = 'z' \
+             WHERE c < 5 OR json_extract(d,'$.a')",
+        ],
+        "SELECT c, d FROM up ORDER BY c",
+    ),
+    (
+        &[
+            "CREATE TABLE up(c UNIQUE, d)",
+            "INSERT INTO up VALUES (1, 'x'), (3, 'y')",
+            "INSERT INTO up VALUES (1, 'n') ON CONFLICT(c) DO UPDATE SET d = 'z' \
+             WHERE c > 5 AND json_extract(d,'$.a')",
+        ],
+        "SELECT c, d FROM up ORDER BY c",
+    ),
+    (
+        &[
+            "CREATE TABLE up(c UNIQUE, d)",
+            "INSERT INTO up VALUES (1, 'x'), (3, 'y')",
+            "INSERT INTO up VALUES (1, 'n') ON CONFLICT(c) DO UPDATE SET d = 'z' \
+             WHERE NOT (c < 5 AND excluded.c > 5 AND json_extract(excluded.d,'$.a'))",
+        ],
+        "SELECT c, d FROM up ORDER BY c",
+    ),
+    (
+        &[
+            "CREATE TABLE up(c UNIQUE, d)",
+            "INSERT INTO up VALUES (1, 'x'), (3, 'y')",
+            "INSERT INTO up VALUES (1, 'n') ON CONFLICT(c) DO UPDATE SET d = 'z' \
+             WHERE c BETWEEN 5 AND json_extract(d,'$.a')",
+        ],
+        "SELECT c, d FROM up ORDER BY c",
+    ),
+    (
+        &[
+            "CREATE TABLE wr(c PRIMARY KEY, d) WITHOUT ROWID",
+            "INSERT INTO wr VALUES (1, 'x')",
+            "INSERT INTO wr VALUES (1, 'n') ON CONFLICT(c) DO UPDATE SET d = 'z' \
+             WHERE c < 5 OR json_extract(d,'$.a')",
+        ],
+        "SELECT c, d FROM wr",
+    ),
+    (
+        &[
+            "CREATE TABLE wr(c PRIMARY KEY, d) WITHOUT ROWID",
+            "INSERT INTO wr VALUES (1, 'x')",
+            "INSERT INTO wr VALUES (1, 'n') ON CONFLICT(c) DO UPDATE SET d = 'z' \
+             WHERE c BETWEEN 5 AND json_extract(d,'$.a')",
+        ],
+        "SELECT c, d FROM wr",
+    ),
+    (
+        &[
+            "CREATE TABLE lg(v)",
+            "CREATE TRIGGER tr AFTER INSERT ON h \
+             WHEN NEW.a BETWEEN 5 AND json_extract(NEW.b,'$.a') \
+             BEGIN INSERT INTO lg VALUES (NEW.a); END",
+            "INSERT INTO h VALUES (1, 'z')",
+        ],
+        "SELECT count(*) FROM lg",
+    ),
+    (
+        &["CREATE INDEX hab ON h(a, b)"],
+        "SELECT a FROM h WHERE a BETWEEN 5 AND json_extract(b,'$.a')",
+    ),
+    (
+        &["CREATE INDEX hab ON h(a, b)"],
+        "SELECT a, b FROM h WHERE NOT (a > 5 AND json_extract(b,'$.a'))",
+    ),
+    (
+        &["CREATE INDEX hab ON h(a, b)"],
+        "SELECT count(*) FROM h WHERE b BETWEEN 'z' AND json_extract(b,'$.a')",
+    ),
+    (
+        &["CREATE INDEX hab ON h(a, b)"],
+        "SELECT DISTINCT a FROM h WHERE a BETWEEN 5 AND json_extract(b,'$.a')",
+    ),
+    (
+        &[],
+        "SELECT a FROM h WHERE a IN (1, 2) AND a BETWEEN 5 AND json_extract(b,'$.a')",
+    ),
+    (
+        &[],
+        "SELECT a FROM h WHERE rowid = 1 AND a BETWEEN 5 AND json_extract(b,'$.a')",
+    ),
+    (
+        &[],
+        "SELECT a FROM h WHERE rowid BETWEEN 1 AND 2 AND NOT (a > 5 AND json_extract(b,'$.a'))",
+    ),
+    (
+        &[],
+        "SELECT h.a, (SELECT count(*) FROM k \
+         WHERE k.c = h.a AND h.a BETWEEN 5 AND json_extract(h.b,'$.a')) FROM h",
+    ),
+    (
+        &[],
+        "SELECT a FROM h WHERE EXISTS (SELECT 1 FROM k \
+         WHERE k.c = h.a AND NOT (h.a > 5 AND json_extract(h.b,'$.a')))",
+    ),
+    // The jump keeps the comparison's collation, affinity and NULL rules.
+    (
+        &[],
+        "SELECT count(*) FILTER (WHERE b COLLATE nocase BETWEEN 'X' AND 'Y') FROM h",
+    ),
+    (
+        &[],
+        "SELECT count(*) FILTER (WHERE a BETWEEN '1' AND '2') FROM h",
+    ),
+    (&[], "SELECT count(*) FILTER (WHERE NOT (a = NULL)) FROM h"),
+    (
+        &[
+            "CREATE TABLE ck(a TEXT, CHECK (a BETWEEN 1 AND 5))",
+            "INSERT INTO ck VALUES ('3')",
+        ],
+        "SELECT a, typeof(a) FROM ck",
+    ),
+    (
+        &[
+            "CREATE TABLE ck(a, CHECK (NOT (a > 5)))",
+            "INSERT INTO ck VALUES (NULL)",
+        ],
+        "SELECT count(*) FROM ck",
+    ),
+    (
+        &["CREATE INDEX hab ON h(b COLLATE nocase, a)"],
+        "SELECT a FROM h WHERE b BETWEEN 'X' AND 'Y'",
+    ),
+];
+
+/// The call is reached, so the last statement raises, in stock and in fsqlite
+/// with stock's message: `(statements, raising statement)`.
+const CONDITION_SITE_RAISES: &[(&[&str], &str)] = &[
+    (
+        &["CREATE TABLE ck(a, b, CHECK (a < 5 AND json_extract(b,'$.a')))"],
+        "INSERT INTO ck VALUES (1, 'x')",
+    ),
+    (
+        &["CREATE TABLE ck(a, CHECK (a BETWEEN 0 AND json_extract('x','$.a')))"],
+        "INSERT INTO ck VALUES (1)",
+    ),
+    (
+        &[
+            "CREATE TABLE up(c UNIQUE, d)",
+            "INSERT INTO up VALUES (1, 'x')",
+        ],
+        "INSERT INTO up VALUES (1, 'n') ON CONFLICT(c) DO UPDATE SET d = 'z' \
+         WHERE c < 5 AND json_extract(d,'$.a')",
+    ),
+    (
+        &[],
+        "SELECT count(*) FILTER (WHERE a BETWEEN 0 AND json_extract(b,'$.a')) FROM h",
+    ),
+    (
+        &["CREATE INDEX hab ON h(a, b)"],
+        "SELECT a FROM h WHERE a BETWEEN 0 AND json_extract(b,'$.a')",
+    ),
+    (
+        &[],
+        "CREATE INDEX hp ON h(a) WHERE a BETWEEN 0 AND json_extract(b,'$.a')",
+    ),
+];
+
+#[test]
+fn condition_sites_are_jumps_bd_lexzp() {
+    asupersync::test_utils::run_test(|| async {
+        for file_backed in [false, true] {
+            let label = if file_backed { "file" } else { ":memory:" };
+            let mut mismatches = Vec::new();
+            for &(statements, query) in CONDITION_SITE_SCRIPTS {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let (f, r) = open_having_jump_pair(file_backed.then(|| dir.path())).await;
+                let mut frank_error = None;
+                for s in statements {
+                    r.execute_batch(s)
+                        .unwrap_or_else(|e| panic!("{label}: stock raised `{s}`: {e}"));
+                    if frank_error.is_none()
+                        && let Err(e) = f.execute(s).await
+                    {
+                        frank_error = Some(format!("`{s}`: {e}"));
+                    }
+                }
+                let stock = sqlite_rows(&r, query)
+                    .unwrap_or_else(|e| panic!("{label}: stock raised `{query}`: {e}"));
+                let frank = match frank_error {
+                    Some(e) => Err(e),
+                    None => frank_rows(&f, query).await,
+                };
+                if frank.as_ref() != Ok(&stock) {
+                    mismatches.push(format!(
+                        "{statements:?} {query}\n  frank: {frank:?}\n  csql:  {stock:?}"
+                    ));
+                }
+            }
+            for &(statements, raising) in CONDITION_SITE_RAISES {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let (f, r) = open_having_jump_pair(file_backed.then(|| dir.path())).await;
+                for s in statements {
+                    r.execute_batch(s)
+                        .unwrap_or_else(|e| panic!("{label}: stock raised `{s}`: {e}"));
+                    f.execute(s)
+                        .await
+                        .unwrap_or_else(|e| panic!("{label}: fsqlite raised `{s}`: {e}"));
+                }
+                let stock = match r.execute_batch(raising) {
+                    Err(e) => stock_error_message(e),
+                    Ok(()) => panic!("{label}: stock must raise `{raising}`"),
+                };
+                match f.execute(raising).await {
+                    Err(e) if e.to_string().contains(&stock) => {}
+                    outcome => mismatches.push(format!(
+                        "{statements:?} {raising}\n  frank: {outcome:?}\n  csql:  ERROR({stock})"
+                    )),
+                }
+            }
+            assert!(
+                mismatches.is_empty(),
+                "{label}: {} mismatch(es)\n{}",
+                mismatches.len(),
+                mismatches.join("\n")
+            );
+        }
+    });
+}
+
+/// Counts its calls and returns its argument.
+struct LexzpCalls(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl fsqlite_func::ScalarFunction for LexzpCalls {
+    fn invoke(&self, args: &[SqliteValue]) -> fsqlite_error::Result<SqliteValue> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(args[0].clone())
+    }
+
+    fn num_args(&self) -> i32 {
+        1
+    }
+
+    fn name(&self) -> &'static str {
+        "lexzp_calls"
+    }
+}
+
+/// `(query, calls)`: stock codes the `x` of a BETWEEN once per row
+/// (exprCodeBetween) and reaches `hi` only on the rows where `x >= lo` does
+/// not decide, so `lexzp_calls` runs `calls` times over the four rows of `h`
+/// (in the third query, on the three rows with `a >= 2`). A BETWEEN rewritten
+/// as `x >= lo AND x <= hi` over two copies of `x` calls it more often.
+const COUNTED_BETWEEN: &[(&str, usize)] = &[
+    ("SELECT a FROM h WHERE lexzp_calls(a) BETWEEN 1 AND 2", 4),
+    ("SELECT a FROM h WHERE a BETWEEN 5 AND lexzp_calls(a)", 0),
+    (
+        "SELECT a FROM h WHERE a NOT BETWEEN 2 AND lexzp_calls(a)",
+        3,
+    ),
+    (
+        "SELECT CASE WHEN lexzp_calls(a) BETWEEN 2 AND 3 THEN 'in' ELSE 'out' END FROM h",
+        4,
+    ),
+    (
+        "SELECT iif(a BETWEEN 2 AND lexzp_calls(a), 'in', 'out') FROM h",
+        3,
+    ),
+];
+
+#[test]
+fn between_codes_x_once_and_reaches_hi_only_when_needed_bd_lexzp() {
+    asupersync::test_utils::run_test(|| async {
+        for file_backed in [false, true] {
+            let label = if file_backed { "file" } else { ":memory:" };
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (f, r) = open_having_jump_pair(file_backed.then(|| dir.path())).await;
+            let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            f.register_nondeterministic_scalar_function(LexzpCalls(std::sync::Arc::clone(&calls)));
+            for &(sql, stock_calls) in COUNTED_BETWEEN {
+                let stock = sqlite_rows(&r, &sql.replace("lexzp_calls(a)", "a"))
+                    .unwrap_or_else(|e| panic!("{label}: stock raised `{sql}`: {e}"));
+                calls.store(0, std::sync::atomic::Ordering::Relaxed);
+                let frank = frank_rows(&f, sql)
+                    .await
+                    .unwrap_or_else(|e| panic!("{label}: fsqlite raised `{sql}`: {e}"));
+                assert_eq!(frank, stock, "{label}: rows of `{sql}`");
+                assert_eq!(
+                    calls.load(std::sync::atomic::Ordering::Relaxed),
+                    stock_calls,
+                    "{label}: calls of `{sql}`"
+                );
+            }
+        }
+    });
+}

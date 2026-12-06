@@ -455,7 +455,93 @@ fn subquery_matching_deep_walk(
 
 /// Iterative replacement for `select_contains_expr_leaf`.
 pub(super) fn select_contains_expr_leaf_iter(select: &SelectStatement, leaf: ExprLeaf) -> bool {
-    let mut stack = vec![DeepSubqueryItem::Select(select)];
+    contains_expr_leaf_walk(vec![DeepSubqueryItem::Select(select)], leaf)
+}
+
+/// [`select_contains_expr_leaf_iter`] over every expression of a SELECT,
+/// INSERT, UPDATE or DELETE, or of the one an EXPLAIN shows; `false` for any
+/// other statement (bd-1bque).
+pub(super) fn statement_contains_expr_leaf(mut statement: &Statement, leaf: ExprLeaf) -> bool {
+    while let Statement::Explain { stmt, .. } = statement {
+        statement = stmt;
+    }
+    let mut stack: Vec<DeepSubqueryItem<'_>> = Vec::new();
+    let (with, returning) = match statement {
+        Statement::Select(select) => return select_contains_expr_leaf_iter(select, leaf),
+        Statement::Insert(insert) => {
+            match &insert.source {
+                InsertSource::Values(rows) => {
+                    stack.extend(rows.iter().flatten().map(DeepSubqueryItem::Expr));
+                }
+                InsertSource::Select(select) => stack.push(DeepSubqueryItem::Select(select)),
+                InsertSource::DefaultValues => {}
+            }
+            for upsert in &insert.upsert {
+                if let Some(target) = &upsert.target {
+                    stack.extend(target.where_clause.as_ref().map(DeepSubqueryItem::Expr));
+                }
+                if let fsqlite_ast::UpsertAction::Update {
+                    assignments,
+                    where_clause,
+                } = &upsert.action
+                {
+                    stack.extend(
+                        assignments
+                            .iter()
+                            .map(|assignment| DeepSubqueryItem::Expr(&assignment.value)),
+                    );
+                    stack.extend(where_clause.as_deref().map(DeepSubqueryItem::Expr));
+                }
+            }
+            (&insert.with, &insert.returning)
+        }
+        Statement::Update(update) => {
+            stack.extend(
+                update
+                    .assignments
+                    .iter()
+                    .map(|assignment| DeepSubqueryItem::Expr(&assignment.value)),
+            );
+            stack.extend(update.from.as_ref().map(DeepSubqueryItem::From));
+            stack.extend(update.where_clause.as_ref().map(DeepSubqueryItem::Expr));
+            push_order_and_limit_exprs(&update.order_by, update.limit.as_ref(), &mut stack);
+            (&update.with, &update.returning)
+        }
+        Statement::Delete(delete) => {
+            stack.extend(delete.where_clause.as_ref().map(DeepSubqueryItem::Expr));
+            push_order_and_limit_exprs(&delete.order_by, delete.limit.as_ref(), &mut stack);
+            (&delete.with, &delete.returning)
+        }
+        _ => return false,
+    };
+    if let Some(with) = with {
+        stack.extend(with.ctes.iter().map(|cte| DeepSubqueryItem::Select(&cte.query)));
+    }
+    for column in returning {
+        if let ResultColumn::Expr { expr, .. } = column {
+            stack.push(DeepSubqueryItem::Expr(expr));
+        }
+    }
+    contains_expr_leaf_walk(stack, leaf)
+}
+
+fn push_order_and_limit_exprs<'a>(
+    order_by: &'a [OrderingTerm],
+    limit: Option<&'a LimitClause>,
+    stack: &mut Vec<DeepSubqueryItem<'a>>,
+) {
+    stack.extend(
+        order_by
+            .iter()
+            .map(|term| DeepSubqueryItem::Expr(&term.expr)),
+    );
+    if let Some(limit) = limit {
+        stack.push(DeepSubqueryItem::Expr(&limit.limit));
+        stack.extend(limit.offset.as_ref().map(DeepSubqueryItem::Expr));
+    }
+}
+
+fn contains_expr_leaf_walk(mut stack: Vec<DeepSubqueryItem<'_>>, leaf: ExprLeaf) -> bool {
     while let Some(item) = stack.pop() {
         match item {
             DeepSubqueryItem::Select(sel) => {
@@ -540,8 +626,25 @@ pub(super) fn select_contains_expr_leaf_iter(select: &SelectStatement, leaf: Exp
                 push_window_spec_exprs(window, &mut stack, DeepSubqueryItem::Expr);
             }
             DeepSubqueryItem::Expr(expr) => match expr {
-                Expr::Placeholder(_, _) if leaf == ExprLeaf::Placeholder => return true,
+                Expr::Placeholder(kind, _)
+                    if leaf == ExprLeaf::Placeholder
+                        || (leaf == ExprLeaf::UnnumberedPlaceholder
+                            && !matches!(kind, PlaceholderType::Numbered(_))) =>
+                {
+                    return true;
+                }
                 Expr::BoundOuterValue { .. } if leaf == ExprLeaf::BoundOuterValue => return true,
+                Expr::BinaryOp {
+                    left,
+                    op: BinaryOp::And | BinaryOp::Or,
+                    right,
+                    ..
+                } if leaf == ExprLeaf::ConstantAndOrOperand
+                    && (try_fold_constant_value(left).is_some()
+                        || try_fold_constant_value(right).is_some()) =>
+                {
+                    return true;
+                }
                 Expr::FunctionCall {
                     name,
                     args,

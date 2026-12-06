@@ -8763,10 +8763,7 @@ fn codegen_select_covering_index_full_scan(
             secondaries: &[],
         };
         if let Some(where_expr) = per_row_where.as_deref() {
-            let cond = b.alloc_temp();
-            emit_expr(b, where_expr, cond, Some(&scan));
-            b.emit_jump_to_label(Opcode::IfNot, cond, 1, skip_label, P4::None, 0);
-            b.free_temp(cond);
+            emit_cond_jump(b, where_expr, false, true, skip_label, Some(&scan));
         }
         if let Some(off_r) = offset_reg {
             b.emit_jump_to_label(Opcode::IfPos, off_r, 1, skip_label, P4::None, 0);
@@ -12936,10 +12933,7 @@ fn codegen_select_distinct_scan(
             secondaries: &[],
         };
         if let Some(where_expr) = where_clause {
-            let cond = b.alloc_temp();
-            emit_expr(b, where_expr, cond, Some(&scan));
-            b.emit_jump_to_label(Opcode::IfNot, cond, 1, skip_label, P4::None, 0);
-            b.free_temp(cond);
+            emit_cond_jump(b, where_expr, false, true, skip_label, Some(&scan));
         }
         let mut reg = out_regs;
         for col in columns {
@@ -21923,10 +21917,7 @@ fn codegen_select_without_from(
 
     // WHERE clause: if present and false/NULL, skip to Halt.
     if let Some(where_expr) = where_clause {
-        let cond_reg = b.alloc_temp();
-        emit_expr(b, where_expr, cond_reg, None);
-        b.emit_jump_to_label(Opcode::IfNot, cond_reg, 1, halt_label, P4::None, 0);
-        b.free_temp(cond_reg);
+        emit_cond_jump(b, where_expr, false, true, halt_label, None);
     }
 
     // Evaluate each result column expression into consecutive output registers.
@@ -24853,11 +24844,9 @@ fn emit_aggregate_accumulate_body_with_ctx(
                 b.emit_op(Opcode::Copy, first_row_flag, skip_reg, 0, P4::None, 0);
             }
             let skip_lbl = b.emit_label();
-            let filter_reg = b.alloc_temp();
-            emit_expr(b, filter_expr, filter_reg, Some(scan_ctx));
-            // p3=1: treat NULL as false (skip AggStep).
-            b.emit_jump_to_label(Opcode::IfNot, filter_reg, 1, skip_lbl, P4::None, 0);
-            b.free_temp(filter_reg);
+            // A NULL FILTER skips the AggStep, and an operand the jump does
+            // not reach never runs: sqlite3ExprIfFalse(filter, JUMPIFNULL).
+            emit_cond_jump(b, filter_expr, false, true, skip_lbl, Some(scan_ctx));
             Some(skip_lbl)
         } else {
             None
@@ -25884,10 +25873,7 @@ fn emit_lone_minmax_index_block(
                                 skip_row,
                             );
                         } else {
-                            let cond = b.alloc_temp();
-                            emit_expr(b, term, cond, Some(scan_ctx));
-                            b.emit_jump_to_label(Opcode::IfNot, cond, 1, skip_row, P4::None, 0);
-                            b.free_temp(cond);
+                            emit_cond_jump(b, term, false, true, skip_row, Some(scan_ctx));
                         }
                     }
                     anon_offset += count_anon_placeholders(term);
@@ -25906,10 +25892,7 @@ fn emit_lone_minmax_index_block(
                         skip_row,
                     );
                 } else {
-                    let cond = b.alloc_temp();
-                    emit_expr(b, where_expr, cond, Some(scan_ctx));
-                    b.emit_jump_to_label(Opcode::IfNot, cond, 1, skip_row, P4::None, 0);
-                    b.free_temp(cond);
+                    emit_cond_jump(b, where_expr, false, true, skip_row, Some(scan_ctx));
                 }
             }
         };
@@ -26582,10 +26565,7 @@ fn emit_lone_minmax_plan(
                 };
                 if let Some(where_expr) = where_clause {
                     b.set_next_anon_placeholder(where_placeholder_base);
-                    let cond = b.alloc_temp();
-                    emit_expr(b, where_expr, cond, Some(&scan_ctx));
-                    b.emit_jump_to_label(Opcode::IfNot, cond, 1, skip_row, P4::None, 0);
-                    b.free_temp(cond);
+                    emit_cond_jump(b, where_expr, false, true, skip_row, Some(&scan_ctx));
                 }
                 emit_aggregate_accumulate_body_with_ctx(
                     b,
@@ -32705,10 +32685,7 @@ fn codegen_select_aggregate(
             secondaries: &[],
         };
         if let Some(where_expr) = per_row_where.as_deref() {
-            let cond = b.alloc_temp();
-            emit_expr(b, where_expr, cond, Some(&scan_ctx));
-            b.emit_jump_to_label(Opcode::IfNot, cond, 1, idx_skip_label, P4::None, 0);
-            b.free_temp(cond);
+            emit_cond_jump(b, where_expr, false, true, idx_skip_label, Some(&scan_ctx));
         }
         emit_aggregate_accumulate_body_with_ctx(b, &scan_ctx, &agg_columns, accum_base, bare_capture);
         if lone_minmax_const_pinned {
@@ -37317,19 +37294,16 @@ fn emit_upsert_do_update_apply(
     // Optional WHERE clause on the DO UPDATE action.
     let skip_update_label = if let Some(where_expr) = where_clause {
         let label = b.emit_label();
-        let where_reg = b.alloc_reg();
-        emit_upsert_expr(
-            b,
-            where_expr,
-            where_reg,
-            &existing_ctx,
-            &excluded_ctx,
+        // If WHERE is false/NULL, skip the update (jump to done); an operand
+        // the jump does not reach never runs (sqlite3ExprIfFalse).
+        let ops = UpsertOperands {
+            existing_ctx: &existing_ctx,
+            excluded_ctx: &excluded_ctx,
             table,
             existing_hidden_rowid_reg,
             excluded_hidden_rowid_reg,
-        );
-        // If WHERE is false/NULL, skip the update (jump to done).
-        b.emit_jump_to_label(Opcode::IfNot, where_reg, 1, label, P4::None, 0);
+        };
+        emit_cond_jump_with(b, where_expr, false, true, label, &ops);
         Some(label)
     } else {
         None
@@ -38746,10 +38720,7 @@ fn codegen_insert_select(
             secondaries: &[],
         };
         if let Some(where_expr) = where_clause {
-            let cond_reg = b.alloc_temp();
-            emit_expr(b, where_expr, cond_reg, Some(&row_scan));
-            b.emit_jump_to_label(Opcode::IfNot, cond_reg, 1, skip_label, P4::None, 0);
-            b.free_temp(cond_reg);
+            emit_cond_jump(b, where_expr, false, true, skip_label, Some(&row_scan));
         }
         for (position, column) in columns.iter().enumerate() {
             if let ResultColumn::Expr { expr, .. } = column {
@@ -39093,11 +39064,8 @@ fn codegen_insert_select_without_from(
     let done_label = b.emit_label();
 
     if let Some(where_expr) = where_clause {
-        let filter_reg = b.alloc_temp();
-        emit_expr(b, where_expr, filter_reg, None);
         // Treat NULL WHERE results as false (skip insert).
-        b.emit_jump_to_label(Opcode::IfNot, filter_reg, 1, done_label, P4::None, 0);
-        b.free_temp(filter_reg);
+        emit_cond_jump(b, where_expr, false, true, done_label, None);
     }
 
     emit_projection_without_from(b, columns, val_regs)?;
@@ -40943,10 +40911,7 @@ fn codegen_update_from(
         // Placeholders in ON/WHERE follow the SET placeholders textually.
         b.set_next_anon_placeholder(set_placeholder_count + 1);
         for cond in &filter_conditions {
-            let cond_reg = b.alloc_temp();
-            emit_expr(b, cond, cond_reg, Some(&scan));
-            b.emit_jump_to_label(Opcode::IfNot, cond_reg, 1, skip_label, P4::None, 0);
-            b.free_temp(cond_reg);
+            emit_cond_jump(b, cond, false, true, skip_label, Some(&scan));
         }
     }
 
@@ -43730,18 +43695,14 @@ fn emit_without_rowid_upsert_do_update_apply(
     // the chain's done label, so the row is neither updated nor inserted.
     let skip_update_label = if let Some(where_expr) = where_clause {
         let label = b.emit_label();
-        let where_reg = b.alloc_reg();
-        emit_upsert_expr(
-            b,
-            where_expr,
-            where_reg,
-            &existing_ctx,
-            &excluded_ctx,
+        let ops = UpsertOperands {
+            existing_ctx: &existing_ctx,
+            excluded_ctx: &excluded_ctx,
             table,
-            None,
+            existing_hidden_rowid_reg: None,
             excluded_hidden_rowid_reg,
-        );
-        b.emit_jump_to_label(Opcode::IfNot, where_reg, 1, label, P4::None, 0);
+        };
+        emit_cond_jump_with(b, where_expr, false, true, label, &ops);
         Some(label)
     } else {
         None
@@ -44257,10 +44218,7 @@ fn emit_without_rowid_insert_select(
         }
         let skip_label = b.emit_label();
         if let Some(where_expr) = where_clause {
-            let pred = b.alloc_temp();
-            emit_expr(b, where_expr, pred, None);
-            b.emit_jump_to_label(Opcode::IfNot, pred, 1, skip_label, P4::None, 0);
-            b.free_temp(pred);
+            emit_cond_jump(b, where_expr, false, true, skip_label, None);
         }
         let sel_regs = b.alloc_regs(n_sel);
         emit_projection_without_from(b, columns, sel_regs)?;
@@ -45019,10 +44977,7 @@ fn codegen_update_from_without_rowid(
     if !filter_conditions.is_empty() {
         b.set_next_anon_placeholder(set_ph + 1);
         for cond in &filter_conditions {
-            let cond_reg = b.alloc_temp();
-            emit_expr(b, cond, cond_reg, Some(&scan));
-            b.emit_jump_to_label(Opcode::IfNot, cond_reg, 1, skip_label, P4::None, 0);
-            b.free_temp(cond_reg);
+            emit_cond_jump(b, cond, false, true, skip_label, Some(&scan));
         }
     }
 
@@ -45436,12 +45391,11 @@ fn emit_index_predicate_guard(
         b.emit_jump_to_label(Opcode::Goto, 0, 0, skip_label, P4::None, 0);
         return;
     };
-    let result_reg = b.alloc_reg();
+    // Partial indexes include only rows where the predicate is true
+    // (sqlite3ExprIfFalseDup(pPartIdxWhere, iSkip, SQLITE_JUMPIFNULL)).
     b.with_schema_evaluation_context(SchemaEvaluationContext::Index, |b| {
-        emit_expr(b, &predicate, result_reg, Some(scan_ctx));
+        emit_cond_jump(b, &predicate, false, true, skip_label, Some(scan_ctx));
     });
-    // Partial indexes include only rows where the predicate is true.
-    b.emit_jump_to_label(Opcode::IfNot, result_reg, 1, skip_label, P4::None, 0);
 }
 
 fn emit_index_key_term(
@@ -45893,7 +45847,6 @@ fn emit_check_constraints(
             return;
         };
 
-        let result_reg = b.alloc_reg();
         let ok_label = b.emit_label();
 
         let check_ctx = ScanCtx {
@@ -45905,15 +45858,11 @@ fn emit_check_constraints(
             secondaries: &[],
         };
 
+        // A true or NULL CHECK passes, and an operand the jump does not
+        // reach never runs: sqlite3ExprIfTrue(check, allOk, JUMPIFNULL).
         b.with_schema_evaluation_context(SchemaEvaluationContext::CheckConstraint, |b| {
-            emit_expr(b, &expr, result_reg, Some(&check_ctx));
+            emit_cond_jump(b, &expr, true, true, ok_label, Some(&check_ctx));
         });
-
-        // NULL result: CHECK passes (SQLite semantics).
-        b.emit_jump_to_label(Opcode::IsNull, result_reg, 0, ok_label, P4::None, 0);
-
-        // Non-zero (truthy): CHECK passes.
-        b.emit_jump_to_label(Opcode::If, result_reg, 0, ok_label, P4::None, 0);
 
         // False (0): CHECK fails.
         if let Some(skip) = ignore_label {
@@ -48026,6 +47975,19 @@ fn emit_having_condition_jump(
         } => {
             emit_or_filter(b, left, right, ctx, skip_label, emit_having_condition_jump);
         }
+        // bd-lexzp: NOT, the truth tests and BETWEEN are jumps as well.
+        Expr::UnaryOp {
+            op: fsqlite_ast::UnaryOp::Not,
+            ..
+        }
+        | Expr::Between { .. } => emit_cond_jump(b, expr, false, true, skip_label, Some(ctx)),
+        Expr::BinaryOp {
+            op: op @ (BinaryOp::Is | BinaryOp::IsNot),
+            right,
+            ..
+        } if op.truth_test(right).is_some() => {
+            emit_cond_jump(b, expr, false, true, skip_label, Some(ctx));
+        }
         _ => {
             let result_reg = b.alloc_temp();
             emit_expr(b, expr, result_reg, Some(ctx));
@@ -48177,16 +48139,10 @@ fn emit_loop_invariant_where_terms<'e>(
     let mut per_row: Option<Expr> = None;
     for term in terms {
         if where_term_is_loop_invariant(term) {
-            let cond_reg = b.alloc_temp();
-            // A hoisted OR is still a filter. Computing its scalar value
-            // would run both operands before the first row, even in EXISTS.
-            if matches!(term, Expr::BinaryOp { op: BinaryOp::Or, .. }) {
-                emit_truth_condition(b, term.simplified_and_or(), cond_reg, no_rows_label, None);
-            } else {
-                emit_expr(b, term, cond_reg, None);
-                b.emit_jump_to_label(Opcode::IfNot, cond_reg, 1, no_rows_label, P4::None, 0);
-            }
-            b.free_temp(cond_reg);
+            // A NULL term is false. A hoisted OR is still a filter: computing
+            // its scalar value would run both operands before the first row,
+            // even in EXISTS.
+            emit_cond_jump(b, term, false, true, no_rows_label, None);
         } else {
             per_row = Some(match per_row.take() {
                 None => term.clone(),
@@ -48678,6 +48634,22 @@ fn emit_where_filter_with_ctx(
         } => {
             emit_or_filter(b, left, right, scan, skip_label, emit_where_filter_with_ctx);
         }
+        // bd-lexzp: NOT, the truth tests and BETWEEN are jumps as well, so an
+        // operand they do not reach never runs.
+        Expr::UnaryOp {
+            op: fsqlite_ast::UnaryOp::Not,
+            ..
+        }
+        | Expr::Between { .. } => {
+            emit_cond_jump(b, where_expr, false, true, skip_label, Some(scan));
+        }
+        Expr::BinaryOp {
+            op: op @ (BinaryOp::Is | BinaryOp::IsNot),
+            right,
+            ..
+        } if op.truth_test(right).is_some() => {
+            emit_cond_jump(b, where_expr, false, true, skip_label, Some(scan));
+        }
         _ => {
             // Generic WHERE: evaluate expression with cursor context and test truthiness.
             let cond_reg = b.alloc_temp();
@@ -48749,6 +48721,278 @@ fn emit_where_comparison_jump(
     if left_hoisted.is_none() {
         b.free_temp(r_left);
     }
+}
+
+/// bd-lexzp: SQLite's jump coder, `sqlite3ExprIfTrue` (`when_true`) or
+/// `sqlite3ExprIfFalse`: jump to `dest` when `expr` is true (false), and when
+/// it is NULL only if `jump_if_null`. An `AND` / `OR` stops at the operand
+/// that decides it, after `sqlite3ExprSimplifiedAndOr`; `NOT` passes the
+/// flipped test to its operand; `e IS [NOT] TRUE / FALSE` passes a test to
+/// `e`; `x BETWEEN lo AND hi` is `x >= lo AND x <= hi` over one evaluation of
+/// `x` (exprCodeBetween), so `hi` runs only when `x >= lo` does not decide; a
+/// comparison is one jump on its operator or the inverse one. Anything else
+/// is coded as a value and tested with `If` / `IfNot`.
+///
+/// Every condition SQLite codes with that coder uses this: a scan's WHERE /
+/// ON filter, an aggregate's FILTER, a CHECK constraint, a partial index's
+/// predicate, a FROM-less SELECT's WHERE, an UPSERT's DO UPDATE WHERE
+/// ([`emit_cond_jump_with`]). The WHERE, HAVING and searched CASE WHEN coders
+/// keep their own `AND` / `OR` / comparison arms, whose bytecode other plans
+/// pin, and hand this the shapes they used to code as a value: `NOT`, the
+/// truth tests and `BETWEEN`.
+fn emit_cond_jump(
+    b: &mut ProgramBuilder,
+    expr: &Expr,
+    when_true: bool,
+    jump_if_null: bool,
+    dest: crate::Label,
+    ctx: Option<&ScanCtx<'_>>,
+) {
+    emit_cond_jump_with(b, expr, when_true, jump_if_null, dest, &ctx);
+}
+
+/// How [`emit_cond_jump_with`] codes an operand and compares two: a scan's
+/// row (`Option<&ScanCtx>`, through `emit_expr`), or an UPSERT's existing
+/// row and its `excluded.*` row ([`UpsertOperands`]).
+trait CondOperands {
+    /// Code `expr` as a value into `reg`.
+    fn emit(&self, b: &mut ProgramBuilder, expr: &Expr, reg: i32);
+    /// The collation (P4) and affinity (P5) `left op right` compares with.
+    fn comparison(&self, left: &Expr, right: &Expr) -> (P4, u16);
+}
+
+impl CondOperands for Option<&ScanCtx<'_>> {
+    fn emit(&self, b: &mut ProgramBuilder, expr: &Expr, reg: i32) {
+        emit_expr(b, expr, reg, *self);
+    }
+
+    fn comparison(&self, left: &Expr, right: &Expr) -> (P4, u16) {
+        (
+            comparison_collation_ctx(left, right, *self).map_or(P4::None, P4::Collation),
+            comparison_affinity_p5(left, right, *self),
+        )
+    }
+}
+
+/// The operands of an UPSERT's DO UPDATE WHERE, coded by `emit_upsert_expr`.
+struct UpsertOperands<'s, 'c> {
+    existing_ctx: &'s ScanCtx<'c>,
+    excluded_ctx: &'s ScanCtx<'c>,
+    table: &'s TableSchema,
+    existing_hidden_rowid_reg: Option<i32>,
+    excluded_hidden_rowid_reg: i32,
+}
+
+impl CondOperands for UpsertOperands<'_, '_> {
+    fn emit(&self, b: &mut ProgramBuilder, expr: &Expr, reg: i32) {
+        emit_upsert_expr(
+            b,
+            expr,
+            reg,
+            self.existing_ctx,
+            self.excluded_ctx,
+            self.table,
+            self.existing_hidden_rowid_reg,
+            self.excluded_hidden_rowid_reg,
+        );
+    }
+
+    fn comparison(&self, left: &Expr, right: &Expr) -> (P4, u16) {
+        let (existing, excluded) = (self.existing_ctx, self.excluded_ctx);
+        (
+            upsert_comparison_collation(left, right, existing, excluded, self.table)
+                .map_or(P4::None, P4::Collation),
+            upsert_comparison_affinity(left, right, existing, excluded, self.table),
+        )
+    }
+}
+
+/// [`emit_cond_jump`] over any operand coder.
+fn emit_cond_jump_with(
+    b: &mut ProgramBuilder,
+    expr: &Expr,
+    when_true: bool,
+    jump_if_null: bool,
+    dest: crate::Label,
+    ops: &dyn CondOperands,
+) {
+    let kept = expr.simplified_and_or();
+    if !std::ptr::eq(kept, expr) {
+        emit_cond_jump_with(b, kept, when_true, jump_if_null, dest, ops);
+        return;
+    }
+    match expr {
+        Expr::BinaryOp {
+            left,
+            op: op @ (BinaryOp::And | BinaryOp::Or),
+            right,
+            ..
+        } => {
+            if left.contains_subquery() && !right.contains_subquery() {
+                // Only the left operand holds a subquery, so the right one is
+                // tested first (exprEvalRhsFirst). As in
+                // `try_emit_subquery_boolean_value`, emission stays in text
+                // order, so bind-parameter assignment is unchanged, and the
+                // right block is entered first at run time.
+                let left_block = b.emit_label();
+                let right_block = b.emit_label();
+                let done = b.emit_label();
+                b.emit_jump_to_label(Opcode::Goto, 0, 0, right_block, P4::None, 0);
+                b.resolve_label(left_block);
+                emit_cond_jump_with(b, left, when_true, jump_if_null, dest, ops);
+                b.emit_jump_to_label(Opcode::Goto, 0, 0, done, P4::None, 0);
+                b.resolve_label(right_block);
+                if (*op == BinaryOp::And) == when_true {
+                    emit_cond_jump_with(b, right, !when_true, !jump_if_null, done, ops);
+                } else {
+                    emit_cond_jump_with(b, right, when_true, jump_if_null, dest, ops);
+                }
+                b.emit_jump_to_label(Opcode::Goto, 0, 0, left_block, P4::None, 0);
+                b.resolve_label(done);
+            } else if (*op == BinaryOp::And) == when_true {
+                // IfTrue(AND) / IfFalse(OR): the first operand failing the
+                // test decides, and skips the second.
+                let decided = b.emit_label();
+                emit_cond_jump_with(b, left, !when_true, !jump_if_null, decided, ops);
+                emit_cond_jump_with(b, right, when_true, jump_if_null, dest, ops);
+                b.resolve_label(decided);
+            } else {
+                emit_cond_jump_with(b, left, when_true, jump_if_null, dest, ops);
+                emit_cond_jump_with(b, right, when_true, jump_if_null, dest, ops);
+            }
+        }
+        Expr::UnaryOp {
+            op: fsqlite_ast::UnaryOp::Not,
+            expr: inner,
+            ..
+        } => emit_cond_jump_with(b, inner, !when_true, jump_if_null, dest, ops),
+        Expr::BinaryOp {
+            left,
+            op: op @ (BinaryOp::Is | BinaryOp::IsNot),
+            right,
+            ..
+        } if op.truth_test(right).is_some() => {
+            // TK_TRUTH: `IS TRUE` / `IS NOT FALSE` keep the test, `IS FALSE`
+            // / `IS NOT TRUE` flip it; a NULL jumps only for `IS NOT` under
+            // IfTrue and only for `IS` under IfFalse.
+            let is_true = op.truth_test(right) == Some(true);
+            let is_not = *op == BinaryOp::IsNot;
+            emit_cond_jump_with(
+                b,
+                left,
+                when_true == (is_true != is_not),
+                when_true == is_not,
+                dest,
+                ops,
+            );
+        }
+        Expr::Between {
+            expr: operand,
+            low,
+            high,
+            not,
+            ..
+        } if [operand, low, high]
+            .into_iter()
+            .all(|e| cond_jump_scalar_operand(e)) =>
+        {
+            // `x NOT BETWEEN lo AND hi` is NOT over the BETWEEN.
+            let when_true = when_true != *not;
+            let r_operand = b.alloc_temp();
+            ops.emit(b, operand, r_operand);
+            let x = (&**operand, r_operand);
+            if when_true {
+                let decided = b.emit_label();
+                emit_bound_jump(b, x, low, BinaryOp::Ge, false, !jump_if_null, decided, ops);
+                emit_bound_jump(b, x, high, BinaryOp::Le, true, jump_if_null, dest, ops);
+                b.resolve_label(decided);
+            } else {
+                emit_bound_jump(b, x, low, BinaryOp::Ge, false, jump_if_null, dest, ops);
+                emit_bound_jump(b, x, high, BinaryOp::Le, false, jump_if_null, dest, ops);
+            }
+            b.free_temp(r_operand);
+        }
+        Expr::BinaryOp {
+            left,
+            op:
+                op @ (BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge),
+            right,
+            ..
+        } if cond_jump_scalar_operand(left) && cond_jump_scalar_operand(right) => {
+            let r_left = b.alloc_temp();
+            ops.emit(b, left, r_left);
+            emit_bound_jump(
+                b,
+                (left, r_left),
+                right,
+                *op,
+                when_true,
+                jump_if_null,
+                dest,
+                ops,
+            );
+            b.free_temp(r_left);
+        }
+        _ => {
+            let r_value = b.alloc_temp();
+            ops.emit(b, expr, r_value);
+            let opcode = if when_true { Opcode::If } else { Opcode::IfNot };
+            b.emit_jump_to_label(opcode, r_value, i32::from(jump_if_null), dest, P4::None, 0);
+            b.free_temp(r_value);
+        }
+    }
+}
+
+/// Whether [`emit_cond_jump`] may code `e` as one comparison operand in a
+/// register: not a row value, nor a subquery that is not known to return one
+/// column. A vector comparison is coded as a value, as before.
+fn cond_jump_scalar_operand(e: &Expr) -> bool {
+    match e {
+        Expr::RowValue(..) => false,
+        Expr::Subquery(select, _) => row_value_subquery_arity(select) == Some(1),
+        Expr::Collate { expr, .. } => cond_jump_scalar_operand(expr),
+        _ => true,
+    }
+}
+
+/// One comparison of [`emit_cond_jump_with`] whose left operand is already in
+/// a register: `left op right`, or the inverse operator when `!when_true`,
+/// jumping to `dest`; a NULL operand jumps only if `jump_if_null`. The
+/// comparison takes the collation and affinity of the expressions, so a
+/// BETWEEN bound compares as `x` does.
+#[allow(clippy::too_many_arguments)]
+fn emit_bound_jump(
+    b: &mut ProgramBuilder,
+    (left, r_left): (&Expr, i32),
+    right: &Expr,
+    op: BinaryOp,
+    when_true: bool,
+    jump_if_null: bool,
+    dest: crate::Label,
+    ops: &dyn CondOperands,
+) {
+    const JUMPIFNULL: u16 = 0x10;
+    let opcode = match (op, when_true) {
+        (BinaryOp::Eq, true) | (BinaryOp::Ne, false) => Opcode::Eq,
+        (BinaryOp::Ne, true) | (BinaryOp::Eq, false) => Opcode::Ne,
+        (BinaryOp::Lt, true) | (BinaryOp::Ge, false) => Opcode::Lt,
+        (BinaryOp::Le, true) | (BinaryOp::Gt, false) => Opcode::Le,
+        (BinaryOp::Gt, true) | (BinaryOp::Le, false) => Opcode::Gt,
+        (BinaryOp::Ge, true) | (BinaryOp::Lt, false) => Opcode::Ge,
+        _ => unreachable!("emit_bound_jump takes a comparison operator"),
+    };
+    let r_right = b.alloc_temp();
+    ops.emit(b, right, r_right);
+    let (p4, affinity) = ops.comparison(left, right);
+    let p5 = affinity | if jump_if_null { JUMPIFNULL } else { 0 };
+    // Comparison: p1 = right, p3 = left; jumps when left `opcode` right.
+    b.emit_jump_to_label(opcode, r_right, r_left, dest, p4, p5);
+    b.free_temp(r_right);
 }
 
 struct ResolvedComparisonInfo {
@@ -50864,10 +51108,7 @@ fn emit_index_entry_where_filter(
         register_base: Some(RegisterRow::with_rowid(image, rowid_reg)),
         secondaries: &[],
     };
-    let condition = b.alloc_temp();
-    emit_expr(b, where_expr, condition, Some(&scan));
-    b.emit_jump_to_label(Opcode::IfNot, condition, 1, skip_label, P4::None, 0);
-    b.free_temp(condition);
+    emit_cond_jump(b, where_expr, false, true, skip_label, Some(&scan));
 }
 
 fn resolve_order_by_rowid_direction(
@@ -60776,6 +61017,19 @@ fn emit_truth_condition(
             emit_truth_condition(b, right, scratch, false_label, ctx);
             b.resolve_label(pass);
         }
+        // bd-lexzp: NOT, the truth tests and BETWEEN are jumps as well.
+        Expr::UnaryOp {
+            op: fsqlite_ast::UnaryOp::Not,
+            ..
+        }
+        | Expr::Between { .. } => emit_cond_jump(b, cond, false, true, false_label, ctx),
+        Expr::BinaryOp {
+            op: op @ (BinaryOp::Is | BinaryOp::IsNot),
+            right,
+            ..
+        } if op.truth_test(right).is_some() => {
+            emit_cond_jump(b, cond, false, true, false_label, ctx);
+        }
         Expr::BinaryOp {
             left,
             op:
@@ -61531,10 +61785,7 @@ pub fn emit_scan_filter(
         register_base: None,
         secondaries: &[],
     };
-    let filter_reg = b.alloc_temp();
-    emit_expr(b, where_expr, filter_reg, Some(&scan));
-    b.emit_jump_to_label(Opcode::IfNot, filter_reg, 1, skip_label, P4::None, 0);
-    b.free_temp(filter_reg);
+    emit_cond_jump(b, where_expr, false, true, skip_label, Some(&scan));
 }
 
 /// Emit opcodes that evaluate `expr` and store the result in `target_reg`,
@@ -74489,6 +74740,35 @@ mod tests {
         (rewind, next)
     }
 
+    /// Whether `opcode` is one of the jumps SQLite's `sqlite3ExprIfTrue` /
+    /// `sqlite3ExprIfFalse` code a condition as (bd-lexzp): a comparison jump
+    /// (`x = 1` is one `Ne`), `IsNull` / `NotNull`, or `If` / `IfNot` on a
+    /// value.
+    const fn is_truth_test_jump(opcode: Opcode) -> bool {
+        matches!(
+            opcode,
+            Opcode::Eq
+                | Opcode::Ne
+                | Opcode::Lt
+                | Opcode::Le
+                | Opcode::Gt
+                | Opcode::Ge
+                | Opcode::IsNull
+                | Opcode::NotNull
+                | Opcode::If
+                | Opcode::IfNot
+        )
+    }
+
+    /// Whether one of `ops` is a truth-test jump past `addr`: a condition
+    /// that, when it fails, skips everything up to and including `addr`.
+    fn tests_and_skips_past(ops: &[VdbeOp], addr: usize) -> bool {
+        ops.iter().any(|op| {
+            is_truth_test_jump(op.opcode)
+                && usize::try_from(op.p2).is_ok_and(|target| target > addr)
+        })
+    }
+
     /// bd-w4pr1.13.22: a WHERE term that reads no column is tested once, before
     /// the scan's `Rewind`, and never inside the loop.
     #[test]
@@ -74504,13 +74784,13 @@ mod tests {
             let (rewind, next) = scan_loop_bounds(&prog, sql);
             let ops = prog.ops();
             assert!(
-                ops[..rewind].iter().any(|op| op.opcode == Opcode::IfNot),
-                "{sql}: the constant term must be tested before the scan"
+                tests_and_skips_past(&ops[..rewind], next),
+                "{sql}: the constant term must be tested before the scan, skipping it"
             );
             assert!(
                 !ops[rewind..next]
                     .iter()
-                    .any(|op| matches!(op.opcode, Opcode::IfNot | Opcode::PureFunc)),
+                    .any(|op| is_truth_test_jump(op.opcode) || op.opcode == Opcode::PureFunc),
                 "{sql}: a constant term must not be evaluated per row"
             );
         }
@@ -74551,11 +74831,13 @@ mod tests {
                     .position(|op| op.opcode == Opcode::Next)
                     .unwrap_or_else(|| panic!("{sql}: expected the scan's Next"));
             assert!(
-                ops[..rewind].iter().any(|op| op.opcode == Opcode::IfNot),
-                "{sql}: the constant term must be tested before the scan"
+                tests_and_skips_past(&ops[..rewind], next),
+                "{sql}: the constant term must be tested before the scan, skipping it"
             );
             assert!(
-                !ops[rewind..next].iter().any(|op| op.opcode == Opcode::IfNot),
+                !ops[rewind..next]
+                    .iter()
+                    .any(|op| is_truth_test_jump(op.opcode)),
                 "{sql}: a constant term must not be evaluated per row"
             );
         }
@@ -74569,7 +74851,10 @@ mod tests {
         let prog = compile_select_with_builtins(sql);
         let (rewind, next) = scan_loop_bounds(&prog, sql);
         let ops = prog.ops();
-        assert!(ops[..rewind].iter().any(|op| op.opcode == Opcode::IfNot));
+        assert!(
+            tests_and_skips_past(&ops[..rewind], next),
+            "{sql}: the constant term must be tested before the scan, skipping it"
+        );
         assert!(
             ops[rewind..next]
                 .iter()
@@ -82682,18 +82967,15 @@ mod tests {
         )
         .expect("matching partial UNIQUE target should compile");
         let program = builder.finish().expect("UPSERT program should finish");
-        let predicate_guard = program
-            .ops()
-            .iter()
-            .position(|op| op.opcode == Opcode::IfNot)
-            .expect("partial UNIQUE probe should be guarded by its predicate");
         let conflict_probe = program
             .ops()
             .iter()
             .position(|op| op.opcode == Opcode::NoConflict && op.p1 == 1)
             .expect("matching partial UNIQUE index should supply the conflict probe");
+        // The predicate is a jump past the probe when it fails (bd-lexzp:
+        // sqlite3ExprIfFalseDup(pPartIdxWhere, addrUniqueOk, SQLITE_JUMPIFNULL)).
         assert!(
-            predicate_guard < conflict_probe,
+            tests_and_skips_past(&program.ops()[..conflict_probe], conflict_probe),
             "the attempted row must satisfy the partial predicate before probing the index"
         );
         let old_row_delete = program
@@ -83689,9 +83971,17 @@ mod tests {
                 .finish()
                 .expect("index maintenance program should build");
             let ops = program.ops();
-            let guard = ops
+            let insert = ops
                 .iter()
-                .position(|op| op.opcode == Opcode::IfNot)
+                .position(|op| op.opcode == Opcode::IdxInsert)
+                .expect("index maintenance inserts the entry");
+            // The predicate is a jump past the entry when it fails (bd-lexzp).
+            let guard = ops[..insert]
+                .iter()
+                .position(|op| {
+                    is_truth_test_jump(op.opcode)
+                        && usize::try_from(op.p2).is_ok_and(|target| target > insert)
+                })
                 .expect("a partial index emits its predicate guard");
             (ops[..guard].to_vec(), col_regs, rowid_reg)
         }

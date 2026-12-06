@@ -400,6 +400,7 @@ enum EvalCont<'a> {
     Raise(RaiseAction),
 
     // --- Between ---
+    // `truth_sought` is the truth a condition seeks, or `None` for a value.
     BetweenAfterVal {
         e_meta: Expr,
         low: ExprNode<'a>,
@@ -407,6 +408,7 @@ enum EvalCont<'a> {
         high: ExprNode<'a>,
         high_meta: Expr,
         not: bool,
+        truth_sought: Option<bool>,
     },
     BetweenAfterLow {
         e_meta: Expr,
@@ -415,6 +417,7 @@ enum EvalCont<'a> {
         high: ExprNode<'a>,
         high_meta: Expr,
         not: bool,
+        truth_sought: Option<bool>,
     },
     BetweenApply {
         e_meta: Expr,
@@ -423,6 +426,7 @@ enum EvalCont<'a> {
         lo: SqliteValue,
         high_meta: Expr,
         not: bool,
+        truth_sought: Option<bool>,
     },
 
     // --- Case ---
@@ -516,6 +520,11 @@ enum EvalCont<'a> {
         saw_null: bool,
     },
     TruthNot,
+    /// The truth of `e IS [NOT] TRUE / FALSE` from the truth of `e`.
+    TruthOfTruthTest {
+        is_true: bool,
+        is_not: bool,
+    },
     TruthFromValue,
 
     // --- Scalar IN continuations ---
@@ -558,6 +567,51 @@ enum EvalCont<'a> {
         remaining: VecDeque<ExprNode<'a>>,
         saw_null: bool,
     },
+}
+
+/// The continuation and the first operand to evaluate of a BETWEEN node, as a
+/// value or, with `truth_sought`, as a condition that seeks that truth.
+fn enter_between(
+    node: ExprNode<'_>,
+    truth_sought: Option<bool>,
+) -> (EvalCont<'_>, ExprNode<'_>) {
+    let (x, low, high, not) = match node {
+        ExprNode::Borrowed(Expr::Between {
+            expr,
+            low,
+            high,
+            not,
+            ..
+        }) => (
+            ExprNode::Borrowed(expr),
+            ExprNode::Borrowed(low),
+            ExprNode::Borrowed(high),
+            *not,
+        ),
+        ExprNode::Owned(Expr::Between {
+            expr,
+            low,
+            high,
+            not,
+            ..
+        }) => (
+            ExprNode::Owned(*expr),
+            ExprNode::Owned(*low),
+            ExprNode::Owned(*high),
+            not,
+        ),
+        _ => unreachable!("only a BETWEEN node is entered as one"),
+    };
+    let cont = EvalCont::BetweenAfterVal {
+        e_meta: shallow_expr_meta(x.as_expr()),
+        low_meta: shallow_expr_meta(low.as_expr()),
+        high_meta: shallow_expr_meta(high.as_expr()),
+        low,
+        high,
+        not,
+        truth_sought,
+    };
+    (cont, x)
 }
 
 /// Collects a same-operator `AND`/`OR` binary chain without cloning owned nodes.
@@ -1602,45 +1656,9 @@ impl Connection {
                             None => return Err(fsqlite_vdbe::raise_error(action, String::new())),
                         },
                         node if matches!(node.as_expr(), Expr::Between { .. }) => {
-                            let (e_node, low_node, high_node, not) = match node {
-                                ExprNode::Borrowed(Expr::Between {
-                                    expr,
-                                    low,
-                                    high,
-                                    not,
-                                    ..
-                                }) => (
-                                    ExprNode::Borrowed(expr),
-                                    ExprNode::Borrowed(low),
-                                    ExprNode::Borrowed(high),
-                                    *not,
-                                ),
-                                ExprNode::Owned(Expr::Between {
-                                    expr,
-                                    low,
-                                    high,
-                                    not,
-                                    ..
-                                }) => (
-                                    ExprNode::Owned(*expr),
-                                    ExprNode::Owned(*low),
-                                    ExprNode::Owned(*high),
-                                    not,
-                                ),
-                                _ => unreachable!(),
-                            };
-                            let e_meta = shallow_expr_meta(e_node.as_expr());
-                            let low_meta = shallow_expr_meta(low_node.as_expr());
-                            let high_meta = shallow_expr_meta(high_node.as_expr());
-                            conts.push(EvalCont::BetweenAfterVal {
-                                e_meta,
-                                low: low_node,
-                                low_meta,
-                                high: high_node,
-                                high_meta,
-                                not,
-                            });
-                            work = EvalWork::EvalExpr(e_node);
+                            let (cont, x) = enter_between(node, None);
+                            conts.push(cont);
+                            work = EvalWork::EvalExpr(x);
                         }
                         node if matches!(node.as_expr(), Expr::Case { .. }) => {
                             let (operand_opt, whens, else_opt) = match node {
@@ -2276,6 +2294,37 @@ impl Connection {
                             seeking_true: !seeking_true,
                         };
                     }
+                    // bd-lexzp: `e IS [NOT] TRUE / FALSE` passes a test to `e`
+                    // (TK_TRUTH): `IS [NOT] TRUE` seeks true and `IS [NOT] FALSE`
+                    // seeks false, whatever the outer test, so an AND / OR in `e`
+                    // stops where stock's jump does. The result is never NULL.
+                    Expr::BinaryOp {
+                        op: op @ (BinaryOp::Is | BinaryOp::IsNot),
+                        right,
+                        ..
+                    } if op.truth_test(right).is_some() => {
+                        let is_true = op.truth_test(right) == Some(true);
+                        let is_not = *op == BinaryOp::IsNot;
+                        let left = match expr {
+                            ExprNode::Borrowed(Expr::BinaryOp { left, .. }) => {
+                                ExprNode::Borrowed(left)
+                            }
+                            ExprNode::Owned(Expr::BinaryOp { left, .. }) => ExprNode::Owned(*left),
+                            _ => unreachable!(),
+                        };
+                        conts.push(EvalCont::TruthOfTruthTest { is_true, is_not });
+                        work = EvalWork::EvalTruth {
+                            expr: left,
+                            seeking_true: is_true,
+                        };
+                    }
+                    // bd-lexzp: `x BETWEEN lo AND hi` is `x >= lo AND x <= hi`
+                    // over one `x`; `hi` runs only when `x >= lo` does not decide.
+                    Expr::Between { .. } => {
+                        let (cont, x) = enter_between(expr, Some(seeking_true));
+                        conts.push(cont);
+                        work = EvalWork::EvalExpr(x);
+                    }
                     _ => {
                         conts.push(EvalCont::TruthFromValue);
                         work = EvalWork::EvalExpr(expr);
@@ -2692,6 +2741,7 @@ impl Connection {
                             high,
                             high_meta,
                             not,
+                            truth_sought,
                         } => {
                             conts.push(EvalCont::BetweenAfterLow {
                                 e_meta,
@@ -2700,6 +2750,7 @@ impl Connection {
                                 high,
                                 high_meta,
                                 not,
+                                truth_sought,
                             });
                             work = EvalWork::EvalExpr(low);
                         }
@@ -2710,7 +2761,22 @@ impl Connection {
                             high,
                             high_meta,
                             not,
+                            truth_sought,
                         } => {
+                            if let Some(seeking_true) = truth_sought {
+                                let low_truth = between_bound_truth(
+                                    (&e_meta, &target_val),
+                                    (&low_meta, &val),
+                                    std::cmp::Ordering::Less,
+                                    active_col_map,
+                                );
+                                if between_low_decides(low_truth, seeking_true != not) {
+                                    work = EvalWork::DeliverTruth(
+                                        low_truth.map(|holds| holds != not),
+                                    );
+                                    continue;
+                                }
+                            }
                             conts.push(EvalCont::BetweenApply {
                                 e_meta,
                                 val: target_val,
@@ -2718,6 +2784,7 @@ impl Connection {
                                 lo: val,
                                 high_meta,
                                 not,
+                                truth_sought,
                             });
                             work = EvalWork::EvalExpr(high);
                         }
@@ -2728,33 +2795,26 @@ impl Connection {
                             lo,
                             high_meta,
                             not,
+                            truth_sought,
                         } => {
-                            let ge_low = if target_val.is_null() || lo.is_null() {
-                                None
-                            } else {
-                                Some(
-                                    compare_join_expr_values(
-                                        &e_meta,
-                                        &target_val,
-                                        &low_meta,
-                                        &lo,
-                                        active_col_map,
-                                    ) != std::cmp::Ordering::Less,
-                                )
-                            };
-                            let le_high = if target_val.is_null() || val.is_null() {
-                                None
-                            } else {
-                                Some(
-                                    compare_join_expr_values(
-                                        &e_meta,
-                                        &target_val,
-                                        &high_meta,
-                                        &val,
-                                        active_col_map,
-                                    ) != std::cmp::Ordering::Greater,
-                                )
-                            };
+                            let ge_low = between_bound_truth(
+                                (&e_meta, &target_val),
+                                (&low_meta, &lo),
+                                std::cmp::Ordering::Less,
+                                active_col_map,
+                            );
+                            let le_high = between_bound_truth(
+                                (&e_meta, &target_val),
+                                (&high_meta, &val),
+                                std::cmp::Ordering::Greater,
+                                active_col_map,
+                            );
+                            if truth_sought.is_some() {
+                                work = EvalWork::DeliverTruth(
+                                    between_and(ge_low, le_high).map(|holds| holds != not),
+                                );
+                                continue;
+                            }
                             let out = match (ge_low, le_high) {
                                 (Some(false), _) | (_, Some(false)) => {
                                     SqliteValue::Integer(i64::from(not))
@@ -3208,6 +3268,11 @@ impl Connection {
                     match cont {
                         EvalCont::TruthNot => {
                             work = EvalWork::DeliverTruth(truth.map(|b| !b));
+                        }
+                        EvalCont::TruthOfTruthTest { is_true, is_not } => {
+                            work = EvalWork::DeliverTruth(Some(
+                                (truth == Some(is_true)) != is_not,
+                            ));
                         }
                         EvalCont::TruthChain {
                             is_and,
