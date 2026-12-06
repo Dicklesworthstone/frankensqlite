@@ -120264,7 +120264,12 @@ impl Connection {
             columns.clone()
         };
 
-        for col in &expanded_columns {
+        // As in execute_window_select, an ORDER BY window that is not a result
+        // column is computed as a hidden trailing column (bd-fqo6y).
+        let visible_column_count = expanded_columns.len();
+        let sort_columns = with_hidden_order_window_columns(&expanded_columns, &select.order_by);
+
+        for col in &sort_columns {
             match col {
                 ResultColumn::Expr {
                     expr:
@@ -120472,7 +120477,7 @@ impl Connection {
         // already exists; observable expressions must not be evaluated twice.
         let mut hidden_order_expr_indices = Vec::new();
         for term in &select.order_by {
-            if resolve_order_term_idx(&term.expr, &expanded_columns).is_some() {
+            if resolve_order_term_idx(&term.expr, &sort_columns).is_some() {
                 continue;
             }
             let extra_index = if let Some(index) = extra_window_exprs
@@ -121138,11 +121143,18 @@ impl Connection {
 
         // Apply ORDER BY from the original select.
         if !select.order_by.is_empty() {
-            let visible_column_count = expanded_columns.len();
-            let mut result_columns: Vec<ResultColumn> = expanded_columns.clone();
+            let mut result_columns: Vec<ResultColumn> = sort_columns.clone();
             let schema_snapshot = self.schema.borrow().clone();
             let mut result_col_collations =
                 self.select_result_collations_for_connection(select, &schema_snapshot);
+            // Each row holds the visible values, then the hidden ORDER BY
+            // window values, then the hidden ORDER BY expression values.
+            result_col_collations.resize(visible_column_count, None);
+            for column in &sort_columns[visible_column_count..] {
+                if let ResultColumn::Expr { expr, .. } = column {
+                    result_col_collations.push(resolve_expr_collation(expr));
+                }
+            }
             for &extra_index in &hidden_order_expr_indices {
                 let (alias, expr) = &extra_window_exprs[extra_index];
                 let grouped_value_index = grouped_columns.len() + extra_index;
@@ -121408,7 +121420,14 @@ impl Connection {
         let mut win_frame_specs: Vec<Option<FrameSpec>> = Vec::new();
         let mut win_filters: Vec<Option<Expr>> = Vec::new();
 
-        for col in &expanded_columns {
+        // An ORDER BY term that holds a window call and is not a result column
+        // is computed like one, as a hidden trailing column that the final
+        // sort reads and then drops: evaluating it from a scanned row cannot
+        // run the window (bd-fqo6y).
+        let visible_column_count = expanded_columns.len();
+        let sort_columns = with_hidden_order_window_columns(&expanded_columns, &select.order_by);
+
+        for col in &sort_columns {
             match col {
                 ResultColumn::Expr {
                     expr:
@@ -122349,7 +122368,7 @@ impl Connection {
             || select
                 .order_by
                 .iter()
-                .any(|term| resolve_order_term_idx(&term.expr, &expanded_columns).is_none());
+                .any(|term| resolve_order_term_idx(&term.expr, &sort_columns).is_none());
         if !output_reads_rows {
             row_values = WindowScanRows::Rows(Vec::new());
         }
@@ -122484,7 +122503,7 @@ impl Connection {
         // Apply outer ORDER BY if present.
         // s79i: build per-result-column collation so a `COLLATE NOCASE` column
         // declaration propagates to the outer ORDER BY (post-window).
-        let result_col_collations: Vec<Option<String>> = expanded_columns
+        let result_col_collations: Vec<Option<String>> = sort_columns
             .iter()
             .map(|col| match col {
                 ResultColumn::Expr { expr, .. } => select_expr_effective_collation(
@@ -122500,7 +122519,7 @@ impl Connection {
                 .order_by
                 .iter()
                 .enumerate()
-                .filter(|(_, term)| resolve_order_term_idx(&term.expr, &expanded_columns).is_none())
+                .filter(|(_, term)| resolve_order_term_idx(&term.expr, &sort_columns).is_none())
                 .map(|(i, term)| (i, &term.expr))
                 .collect();
 
@@ -122508,7 +122527,7 @@ impl Connection {
                 sort_rows_by_order_terms(
                     &mut result,
                     &select.order_by,
-                    &expanded_columns,
+                    &sort_columns,
                     &result_col_collations,
                     self.collation_registry.as_ref(),
                 )?;
@@ -122530,8 +122549,7 @@ impl Connection {
                     }
                 }
 
-                let orig_col_count = expanded_columns.len();
-                let mut ext_columns = expanded_columns.clone();
+                let mut ext_columns = sort_columns.clone();
                 for (_, expr) in &extra_order_terms {
                     ext_columns.push(ResultColumn::Expr {
                         expr: (*expr).clone(),
@@ -122553,10 +122571,10 @@ impl Connection {
                     &ext_collations,
                     self.collation_registry.as_ref(),
                 )?;
-
-                for row in &mut result {
-                    row.values.truncate(orig_col_count);
-                }
+            }
+            // Drop the hidden ORDER BY window values and the extra sort values.
+            for row in &mut result {
+                row.values.truncate(visible_column_count);
             }
         }
 
@@ -142243,17 +142261,43 @@ fn collect_agg_window_calls_ordered(expr: &Expr, out: &mut Vec<(String, Span, bo
 /// Check whether any result column in a SELECT contains a window function
 /// (a function call with an OVER clause).
 fn has_window_functions(select: &SelectStatement) -> bool {
-    if let SelectCore::Select { columns, .. } = &select.body.select {
-        columns.iter().any(|col| {
-            if let ResultColumn::Expr { expr, .. } = col {
-                expr_has_window_function(expr)
-            } else {
-                false
-            }
-        })
-    } else {
-        false
+    let SelectCore::Select { columns, .. } = &select.body.select else {
+        return false;
+    };
+    let in_columns = columns.iter().any(|col| {
+        matches!(col, ResultColumn::Expr { expr, .. } if expr_has_window_function(expr))
+    });
+    // A simple SELECT's ORDER BY runs in that SELECT's scope, so a window call
+    // there is one of its windows (bd-fqo6y). A compound's ORDER BY can name
+    // only its output columns.
+    in_columns
+        || (select.body.compounds.is_empty()
+            && select
+                .order_by
+                .iter()
+                .any(|term| expr_has_window_function(&term.expr)))
+}
+
+/// `columns`, followed by each ORDER BY term that holds a window call and is
+/// not already one of them, as a trailing result column, in ORDER BY order and
+/// without repeats. A window pipeline computes these hidden columns with the
+/// visible ones, sorts on them and then truncates them away (bd-fqo6y).
+fn with_hidden_order_window_columns(
+    columns: &[ResultColumn],
+    order_by: &[OrderingTerm],
+) -> Vec<ResultColumn> {
+    let mut sort_columns = columns.to_vec();
+    for term in order_by {
+        if expr_has_window_function(&term.expr)
+            && resolve_order_term_idx(&term.expr, &sort_columns).is_none()
+        {
+            sort_columns.push(ResultColumn::Expr {
+                expr: term.expr.clone(),
+                alias: None,
+            });
+        }
     }
+    sort_columns
 }
 
 /// Return whether an expression-only SELECT owns a window call in the current
@@ -166718,15 +166762,25 @@ fn exprs_match(a: &Expr, b: &Expr) -> bool {
                 name: na,
                 args: aa,
                 distinct: da,
+                order_by: oa,
+                filter: fa,
+                over: wa,
                 ..
             },
             Expr::FunctionCall {
                 name: nb,
                 args: ab,
                 distinct: db,
+                order_by: ob,
+                filter: fb,
+                over: wb,
                 ..
             },
         ) => {
+            // FILTER, the in-aggregate ORDER BY and OVER belong to the call:
+            // `sum(v)` is not `sum(v) FILTER (WHERE v < 50)`, and
+            // `row_number() OVER (ORDER BY v)` is not the window ordered by
+            // `v DESC` (bd-fqo6y).
             na.eq_ignore_ascii_case(nb)
                 && da == db
                 && match (aa, ab) {
@@ -166735,6 +166789,17 @@ fn exprs_match(a: &Expr, b: &Expr) -> bool {
                         la.len() == lb.len()
                             && la.iter().zip(lb.iter()).all(|(x, y)| exprs_match(x, y))
                     }
+                    _ => false,
+                }
+                && ordering_terms_match(oa, ob)
+                && match (fa, fb) {
+                    (None, None) => true,
+                    (Some(fa), Some(fb)) => exprs_match(fa, fb),
+                    _ => false,
+                }
+                && match (wa, wb) {
+                    (None, None) => true,
+                    (Some(wa), Some(wb)) => window_specs_match(wa, wb),
                     _ => false,
                 }
         }
@@ -166762,6 +166827,46 @@ fn exprs_match(a: &Expr, b: &Expr) -> bool {
         // above (Subquery, Exists, In, Between, Case, etc.).
         _ => a == b,
     }
+}
+
+/// [`exprs_match`] for two ORDER BY lists: the same terms in the same order,
+/// with the same direction and NULLS placement as written.
+fn ordering_terms_match(a: &[OrderingTerm], b: &[OrderingTerm]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.direction == y.direction && x.nulls == y.nulls && exprs_match(&x.expr, &y.expr)
+        })
+}
+
+/// Whether two OVER clauses, as written, define the same window: the same
+/// named-window reference and the same PARTITION BY, ORDER BY and frame (an
+/// omitted frame meaning SQLite's default). Two spellings of one window that
+/// differ here (`OVER w` and the spec `w` names) compare unequal, which only
+/// costs computing that window twice.
+fn window_specs_match(a: &WindowSpec, b: &WindowSpec) -> bool {
+    let same_reference = match (&a.window_ref, &b.window_ref) {
+        (None, None) => true,
+        (Some(WindowReference::Direct(x)), Some(WindowReference::Direct(y)))
+        | (Some(WindowReference::Base(x)), Some(WindowReference::Base(y))) => {
+            x.eq_ignore_ascii_case(y)
+        }
+        _ => false,
+    };
+    same_reference
+        && window_specs_share_outer_stage(
+            WindowOuterStageSpec {
+                partition_by: &a.partition_by,
+                order_by_exprs: None,
+                order_by_terms: &a.order_by,
+                frame: a.frame.as_ref(),
+            },
+            WindowOuterStageSpec {
+                partition_by: &b.partition_by,
+                order_by_exprs: None,
+                order_by_terms: &b.order_by,
+                frame: b.frame.as_ref(),
+            },
+        )
 }
 
 /// Resolve a column name from an expression (simple Expr::Column case).
