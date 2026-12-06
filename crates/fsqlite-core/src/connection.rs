@@ -111498,12 +111498,15 @@ impl Connection {
                                     "aggregate {name}(*) is not registered"
                                 )));
                             }
-                        } else if !order_by.is_empty()
+                        } else if (!order_by.is_empty() || separator_expr.is_some())
                             && (name == "group_concat" || name == "string_agg")
                         {
-                            // In-aggregate ORDER BY for GROUP_CONCAT/STRING_AGG:
-                            // collect (value, separator, sort_key) per row, sort,
-                            // then concatenate in sorted order.
+                            // GROUP_CONCAT/STRING_AGG with an in-aggregate ORDER BY
+                            // or a separator that is not a string literal: collect
+                            // (value, separator, sort_key) per row, sort, then
+                            // concatenate. Stock's groupConcatStep puts each value's
+                            // own row separator before it, and a NULL separator adds
+                            // nothing (bd-s4967).
                             let mut entries: Vec<(SqliteValue, Option<String>, Vec<SqliteValue>)> =
                                 Vec::new();
                             for row in &filtered_rows {
@@ -111669,25 +111672,12 @@ impl Connection {
                                     .collect(),
                                 None => owned_values.iter().collect(),
                             };
-                            let evaluated_separator = match separator.clone() {
-                                Some(sep) => Some(sep),
-                                None => match (separator_expr.as_ref(), group_rows.first()) {
-                                    (Some(expr), Some(r)) => {
-                                        let value = self
-                                            .eval_row_expr_allowing_subqueries_with_using(
-                                                expr, r, &col_map, using_skip,
-                                            )
-                                            .await?;
-                                        (!matches!(value, SqliteValue::Null))
-                                            .then(|| sqlite_value_to_text(&value))
-                                    }
-                                    _ => None,
-                                },
-                            };
+                            // A separator other than a string literal took the
+                            // per-row branch above.
                             values.push(compute_aggregate_ext_collated(
                                 name,
                                 &agg_values,
-                                evaluated_separator.as_deref(),
+                                separator.as_deref(),
                                 collation.as_deref(),
                                 &self.collation_registry,
                             )?);
@@ -118830,10 +118820,13 @@ impl Connection {
                                     "aggregate {name}(*) is not registered"
                                 )));
                             }
-                        } else if !order_by.is_empty()
+                        } else if (!order_by.is_empty() || separator_expr.is_some())
                             && (name == "group_concat" || name == "string_agg")
                         {
-                            // In-aggregate ORDER BY for GROUP_CONCAT/STRING_AGG.
+                            // GROUP_CONCAT/STRING_AGG with an in-aggregate ORDER BY
+                            // or a separator that is not a string literal: each value
+                            // takes its own row's separator, NULL adding nothing
+                            // (bd-s4967).
                             let mut entries: Vec<(SqliteValue, Option<String>, Vec<SqliteValue>)> =
                                 Vec::new();
                             for row in &filtered_rows {
@@ -118969,25 +118962,12 @@ impl Connection {
                             } else {
                                 owned_values.retain(|value| !value.is_null());
                                 let agg_values: Vec<&SqliteValue> = owned_values.iter().collect();
-                                let evaluated_separator = match separator.clone() {
-                                    Some(sep) => Some(sep),
-                                    None => match (separator_expr.as_ref(), group_rows.first()) {
-                                        (Some(expr), Some(r)) => {
-                                            let value = self
-                                                .eval_row_expr_allowing_subqueries(
-                                                    expr, r, &col_map,
-                                                )
-                                                .await?;
-                                            (!matches!(value, SqliteValue::Null))
-                                                .then(|| sqlite_value_to_text(&value))
-                                        }
-                                        _ => None,
-                                    },
-                                };
+                                // A separator other than a string literal took the
+                                // per-row branch above.
                                 values.push(compute_aggregate_ext_collated(
                                     name,
                                     &agg_values,
-                                    evaluated_separator.as_deref(),
+                                    separator.as_deref(),
                                     collation.as_deref(),
                                     &self.collation_registry,
                                 )?);
