@@ -8422,8 +8422,71 @@ fn pragma_table_function_columns(name: &str) -> Option<&'static [&'static str]> 
         // `PRAGMA table_list[(t)]` row generator (bd-reality-check-1022-llk6g.28).
         Some(&PRAGMA_TABLE_LIST_COLUMNS)
     } else {
-        None
+        pragma_value_table_function(pragma).map(|&(_, columns, _)| columns)
     }
+}
+
+/// A value pragma's `pragma_<name>` table: the pragma, the column stock names
+/// its result with, and its hidden input columns in stock's order.
+type PragmaValueTableFunction = (
+    &'static str,
+    &'static [&'static str],
+    &'static [&'static str],
+);
+
+/// The single-value and check pragmas that stock also serves as a
+/// `pragma_<name>` table (bd-wlmrf). sqlite3PragmaVtabRegister registers
+/// every pragma that has a result. The columns are those of SQLite 3.46.1's
+/// `pragma_table_xinfo('pragma_<name>')`: `arg` is hidden when the pragma
+/// takes an argument (PragFlg_Result1) and `schema` when it takes a schema
+/// (PragFlg_SchemaOpt/SchemaReq). Only pragmas whose PRAGMA statement
+/// answers with rows here are listed. A table over a pragma that answers
+/// nothing would be empty where stock's has a row, so such a name stays
+/// "no such table".
+const PRAGMA_VALUE_TABLE_FUNCTIONS: &[PragmaValueTableFunction] = &[
+    ("application_id", &["application_id"], &[]),
+    ("auto_vacuum", &["auto_vacuum"], &["schema"]),
+    ("automatic_index", &["automatic_index"], &[]),
+    ("busy_timeout", &["timeout"], &[]),
+    ("cache_size", &["cache_size"], &["schema"]),
+    ("cache_spill", &["cache_spill"], &["schema"]),
+    ("cell_size_check", &["cell_size_check"], &[]),
+    ("checkpoint_fullfsync", &["checkpoint_fullfsync"], &[]),
+    ("data_version", &["data_version"], &[]),
+    ("default_cache_size", &["cache_size"], &["schema"]),
+    ("defer_foreign_keys", &["defer_foreign_keys"], &[]),
+    ("encoding", &["encoding"], &[]),
+    ("foreign_keys", &["foreign_keys"], &[]),
+    ("freelist_count", &["freelist_count"], &[]),
+    ("hard_heap_limit", &["hard_heap_limit"], &[]),
+    ("ignore_check_constraints", &["ignore_check_constraints"], &[]),
+    ("integrity_check", &["integrity_check"], &["arg", "schema"]),
+    ("journal_mode", &["journal_mode"], &["schema"]),
+    ("journal_size_limit", &["journal_size_limit"], &["schema"]),
+    ("locking_mode", &["locking_mode"], &["schema"]),
+    ("optimize", &["optimize"], &["arg"]),
+    ("page_count", &["page_count"], &["schema"]),
+    ("page_size", &["page_size"], &["schema"]),
+    ("query_only", &["query_only"], &[]),
+    ("quick_check", &["quick_check"], &["arg", "schema"]),
+    ("read_uncommitted", &["read_uncommitted"], &[]),
+    ("recursive_triggers", &["recursive_triggers"], &[]),
+    ("reverse_unordered_selects", &["reverse_unordered_selects"], &[]),
+    ("schema_version", &["schema_version"], &[]),
+    ("secure_delete", &["secure_delete"], &[]),
+    ("soft_heap_limit", &["soft_heap_limit"], &[]),
+    ("synchronous", &["synchronous"], &["schema"]),
+    ("temp_store", &["temp_store"], &[]),
+    ("threads", &["threads"], &[]),
+    ("trusted_schema", &["trusted_schema"], &[]),
+    ("user_version", &["user_version"], &[]),
+    ("writable_schema", &["writable_schema"], &[]),
+];
+
+fn pragma_value_table_function(pragma: &str) -> Option<&'static PragmaValueTableFunction> {
+    PRAGMA_VALUE_TABLE_FUNCTIONS
+        .iter()
+        .find(|(name, _, _)| pragma.eq_ignore_ascii_case(name))
 }
 
 /// Hidden input columns exposed by a built-in `pragma_<name>` table-valued
@@ -8434,6 +8497,11 @@ fn pragma_table_function_columns(name: &str) -> Option<&'static [&'static str]> 
 ///   is `arg`.
 /// - No-arg pragmas (`database_list`, `compile_options`, `function_list`,
 ///   `collation_list`) declare no hidden columns.
+/// - Value pragmas declare theirs in [`PRAGMA_VALUE_TABLE_FUNCTIONS`].
+///
+/// A call's positional arguments fill these columns in order, as stock's
+/// pragmaVtabFilter does, so the first argument of a function whose only
+/// hidden column is `schema` names the schema.
 fn pragma_table_function_hidden_columns(name: &str) -> &'static [&'static str] {
     let Some(pragma) = name
         .get(..7)
@@ -8458,36 +8526,17 @@ fn pragma_table_function_hidden_columns(name: &str) -> &'static [&'static str] {
     .any(|known| pragma.eq_ignore_ascii_case(known));
     if has_arg_and_schema {
         &["arg", "schema"]
+    } else if let Some(&(_, _, hidden)) = pragma_value_table_function(pragma) {
+        hidden
     } else {
         &[]
     }
 }
 
-/// Whether a `pragma_<name>` table-valued function is one of the NO-ARGUMENT
-/// introspection pragmas that accept zero positional arguments.
-fn pragma_table_function_is_no_arg(name: &str) -> bool {
-    let Some(prefix) = name.get(..7) else {
-        return false;
-    };
-    if !prefix.eq_ignore_ascii_case("pragma_") {
-        return false;
-    }
-    let pragma = &name[7..];
-    pragma.eq_ignore_ascii_case("database_list")
-        || pragma.eq_ignore_ascii_case("compile_options")
-        || pragma.eq_ignore_ascii_case("function_list")
-        || pragma.eq_ignore_ascii_case("collation_list")
-        || pragma.eq_ignore_ascii_case("table_list")
-}
-
+/// A pragma table function takes one positional argument per hidden column,
+/// as in stock: `too many arguments on pragma_page_count() - max 1`.
 fn pragma_table_function_max_args(name: &str) -> usize {
-    if name.eq_ignore_ascii_case("pragma_table_list") {
-        1
-    } else if pragma_table_function_is_no_arg(name) {
-        0
-    } else {
-        2
-    }
+    pragma_table_function_hidden_columns(name).len()
 }
 
 // Call only after the source has resolved to a built-in PRAGMA table function.
@@ -96085,7 +96134,8 @@ impl Connection {
     /// Rewrite bare eponymous `pragma_<name>` references (when not shadowed by a
     /// real table, view, or in-scope CTE) into `TableOrSubquery::TableFunction`,
     /// and bind missing hidden `arg`/`schema` arguments from top-level `WHERE`,
-    /// `JOIN ON`, and `JOIN USING` equalities (matching SQLite's
+    /// `JOIN ON`, and `JOIN USING` equalities, dropping each WHERE or ON
+    /// equality that became an argument (matching SQLite's
     /// `pragmaVtabBestIndex`). Returns a borrowed statement when no pragma TVF
     /// appears, so the common path pays only a cheap scan with zero clones.
     fn rewrite_statement_bare_pragma_table_functions<'a>(
@@ -96275,7 +96325,7 @@ impl Connection {
                 if let Some(from) = from {
                     self.bind_pragma_hidden_args_in_from_clause(
                         from,
-                        where_clause.as_deref(),
+                        where_clause.as_deref_mut(),
                         cte_names,
                     );
                 }
@@ -96486,13 +96536,18 @@ impl Connection {
 
     /// Bind missing hidden `arg` and `schema` arguments of `pragma_*` TVFs in
     /// `from` from top-level `AND` equalities in `where_clause`, `JOIN ON`, and
-    /// `JOIN USING` (matching SQLite's `pragmaVtabBestIndex`). Original
-    /// predicates remain in place so conflicting or residual filters still run.
+    /// `JOIN USING`, as SQLite's `pragmaVtabBestIndex` does. It takes the last
+    /// equality on each hidden column and sets `omit` on it, so the WHERE or
+    /// ON term a binding came from becomes the literal 1. Every other equality
+    /// stays as a filter on the column's value: `arg = 'u' AND arg = 't'`
+    /// reads table `t` and then rejects its rows. When the function declares
+    /// `arg` and only `schema` is constrained, stock binds nothing and the
+    /// schema equality stays a filter.
     #[allow(clippy::too_many_lines)]
     fn bind_pragma_hidden_args_in_from_clause(
         &self,
         from: &mut FromClause,
-        where_clause: Option<&Expr>,
+        where_clause: Option<&mut Expr>,
         cte_names: &[String],
     ) {
         if let TableOrSubquery::ParenJoin(nested) = unwrap_single_item_source_mut(&mut from.source)
@@ -96576,12 +96631,23 @@ impl Connection {
             .iter()
             .any(|join| matches!(join.join_type.kind, JoinKind::Right | JoinKind::Full));
 
-        let mut bound_args: Vec<(Option<Expr>, Option<Expr>)> = vec![(None, None); source_count];
+        /// The term a binding came from: the `term`-th top-level AND term of
+        /// the WHERE clause or of a join's ON clause, or a USING column.
+        #[derive(Clone, Copy)]
+        enum BindingSite {
+            Where(usize),
+            On { join: usize, term: usize },
+            Using,
+        }
+        type Binding = Option<(Expr, BindingSite)>;
+
+        let mut bound_args: Vec<(Binding, Binding)> = vec![(None, None); source_count];
 
         let try_bind_equality = |col_ref: &ColumnRef,
                                  rhs: &Expr,
                                  allowed_range: std::ops::RangeInclusive<usize>,
-                                 bound_args: &mut [(Option<Expr>, Option<Expr>)]| {
+                                 site: BindingSite,
+                                 bound_args: &mut [(Binding, Binding)]| {
             if col_ref.schema.is_some() || expr_contains_anonymous_placeholder(rhs) {
                 return;
             }
@@ -96657,23 +96723,28 @@ impl Connection {
             if refs_self {
                 return;
             }
+            // Stock appends ON terms after the WHERE terms, join by join, and
+            // keeps the last equality on each hidden column.
             let entry = &mut bound_args[i];
-            if is_schema {
-                if entry.1.is_none() {
-                    entry.1 = Some(rhs.clone());
-                }
-            } else if entry.0.is_none() {
-                entry.0 = Some(rhs.clone());
-            }
+            let bound = if is_schema {
+                &mut entry.1
+            } else {
+                &mut entry.0
+            };
+            *bound = Some((rhs.clone(), site));
         };
 
-        if let Some(predicate) = where_clause
+        if let Some(predicate) = where_clause.as_deref()
             && !any_right_or_full_join
         {
-            let mut equalities = Vec::new();
-            collect_top_level_and_equalities(predicate, &mut equalities);
-            for (col_ref, rhs) in equalities {
-                try_bind_equality(col_ref, rhs, 0..=(source_count - 1), &mut bound_args);
+            for (term, col_ref, rhs) in collect_indexed_and_equalities(predicate) {
+                try_bind_equality(
+                    col_ref,
+                    rhs,
+                    0..=(source_count - 1),
+                    BindingSite::Where(term),
+                    &mut bound_args,
+                );
             }
         }
 
@@ -96681,17 +96752,25 @@ impl Connection {
             let right_idx = j + 1;
             match (&join.join_type.kind, &join.constraint) {
                 (JoinKind::Inner | JoinKind::Cross, Some(JoinConstraint::On(on_expr))) => {
-                    let mut equalities = Vec::new();
-                    collect_top_level_and_equalities(on_expr, &mut equalities);
-                    for (col_ref, rhs) in equalities {
-                        try_bind_equality(col_ref, rhs, 0..=right_idx, &mut bound_args);
+                    for (term, col_ref, rhs) in collect_indexed_and_equalities(on_expr) {
+                        try_bind_equality(
+                            col_ref,
+                            rhs,
+                            0..=right_idx,
+                            BindingSite::On { join: j, term },
+                            &mut bound_args,
+                        );
                     }
                 }
                 (JoinKind::Left, Some(JoinConstraint::On(on_expr))) => {
-                    let mut equalities = Vec::new();
-                    collect_top_level_and_equalities(on_expr, &mut equalities);
-                    for (col_ref, rhs) in equalities {
-                        try_bind_equality(col_ref, rhs, right_idx..=right_idx, &mut bound_args);
+                    for (term, col_ref, rhs) in collect_indexed_and_equalities(on_expr) {
+                        try_bind_equality(
+                            col_ref,
+                            rhs,
+                            right_idx..=right_idx,
+                            BindingSite::On { join: j, term },
+                            &mut bound_args,
+                        );
                     }
                 }
                 (
@@ -96728,13 +96807,17 @@ impl Connection {
                                     },
                                     Span::ZERO,
                                 );
+                                // The USING column stays in the join, so its
+                                // equality is never consumed (bd-mddtj) and it
+                                // binds only a column nothing else bound.
                                 let entry = &mut bound_args[right_idx];
-                                if is_schema {
-                                    if entry.1.is_none() {
-                                        entry.1 = Some(rhs);
-                                    }
-                                } else if entry.0.is_none() {
-                                    entry.0 = Some(rhs);
+                                let bound = if is_schema {
+                                    &mut entry.1
+                                } else {
+                                    &mut entry.0
+                                };
+                                if bound.is_none() {
+                                    *bound = Some((rhs, BindingSite::Using));
                                 }
                             }
                         }
@@ -96744,8 +96827,15 @@ impl Connection {
             }
         }
 
-        for (i, (arg_expr, schema_expr)) in bound_args.into_iter().enumerate() {
-            if arg_expr.is_none() && schema_expr.is_none() {
+        let mut consumed_where = Vec::new();
+        let mut consumed_on = vec![Vec::new(); from.joins.len()];
+        let mut consume = |site: BindingSite| match site {
+            BindingSite::Where(term) => consumed_where.push(term),
+            BindingSite::On { join, term } => consumed_on[join].push(term),
+            BindingSite::Using => {}
+        };
+        for (i, (arg_binding, schema_binding)) in bound_args.into_iter().enumerate() {
+            if arg_binding.is_none() && schema_binding.is_none() {
                 continue;
             }
             let source = if i == 0 {
@@ -96759,20 +96849,42 @@ impl Connection {
                 continue;
             };
             let slot = &slots[i];
-            if args.is_empty() {
-                if slot.has_schema_hidden
-                    && let Some(schema) = schema_expr
-                {
-                    args.push(arg_expr.unwrap_or_else(|| Expr::Literal(Literal::Null, Span::ZERO)));
-                    args.push(schema);
-                } else if let Some(arg) = arg_expr {
-                    args.push(arg);
+            let given_args = args.len();
+            let mut push = |(expr, site): (Expr, BindingSite)| {
+                args.push(expr);
+                consume(site);
+            };
+            // Arguments fill the hidden columns in order, so `schema` takes
+            // the slot after `arg` only when the function declares an `arg`
+            // (`pragma_page_count` declares just `schema`). A function that
+            // declares `arg` takes no constraint while `arg` has none:
+            // pragmaVtabBestIndex returns before it reads the `schema` one.
+            if given_args == 0 {
+                if slot.has_arg_hidden {
+                    if let Some(arg) = arg_binding {
+                        push(arg);
+                        if let Some(schema) = schema_binding {
+                            push(schema);
+                        }
+                    }
+                } else if let Some(schema) = schema_binding {
+                    push(schema);
                 }
-            } else if args.len() == 1
+            } else if given_args == 1
+                && slot.has_arg_hidden
                 && slot.has_schema_hidden
-                && let Some(schema) = schema_expr
+                && let Some(schema) = schema_binding
             {
-                args.push(schema);
+                push(schema);
+            }
+        }
+        // Stock sets `omit` on each constraint it passes as an argument.
+        if let Some(predicate) = where_clause {
+            replace_and_conjuncts_with_true(predicate, &consumed_where);
+        }
+        for (join, terms) in from.joins.iter_mut().zip(&consumed_on) {
+            if let Some(JoinConstraint::On(on_expr)) = &mut join.constraint {
+                replace_and_conjuncts_with_true(on_expr, terms);
             }
         }
     }
@@ -117343,30 +117455,30 @@ impl Connection {
     ) -> Result<Vec<Vec<SqliteValue>>> {
         validate_pragma_table_function_arity(name, args.len())?;
         let pragma_name = name[7..].to_ascii_lowercase();
+        let hidden_names = pragma_table_function_hidden_columns(name);
         let empty_row = [];
         let empty_col_map = [];
-        let arg_text = if let Some(arg) = args.first() {
-            let arg_value = self
+        // Positional arguments fill the hidden columns in order (stock's
+        // pragmaVtabFilter): `pragma_page_count('aux')` names the schema.
+        let mut arg_text = None;
+        let mut schema_text = None;
+        for (arg, hidden_col) in args.iter().zip(hidden_names) {
+            let value = self
                 .eval_expr_with_subqueries(arg, &empty_row, &empty_col_map, params)
                 .await?;
-            pragma_table_function_text(&arg_value)
-        } else {
-            None
-        };
+            let text = pragma_table_function_text(&value);
+            if hidden_col.eq_ignore_ascii_case("arg") {
+                arg_text = text;
+            } else if hidden_col.eq_ignore_ascii_case("schema") {
+                schema_text = text;
+            }
+        }
         let value = arg_text.as_ref().map(|text| {
             fsqlite_ast::PragmaValue::Call(Expr::Literal(
                 Literal::String(text.clone()),
                 fsqlite_ast::Span::ZERO,
             ))
         });
-        let schema_text = if let Some(arg) = args.get(1) {
-            let value = self
-                .eval_expr_with_subqueries(arg, &empty_row, &empty_col_map, params)
-                .await?;
-            pragma_table_function_text(&value)
-        } else {
-            None
-        };
         let stmt = fsqlite_ast::PragmaStatement {
             name: fsqlite_ast::QualifiedName {
                 schema: schema_text.clone(),
@@ -117388,7 +117500,11 @@ impl Connection {
         } else {
             self.execute_pragma(&stmt).await?
         };
-        let hidden_names = pragma_table_function_hidden_columns(name);
+        // pragmaVtabFilter stores the `arg` constraint in azArg[0] and the
+        // `schema` one in azArg[1], even when the function declares no `arg`,
+        // but pragmaVtabColumn reads the k-th hidden column from azArg[k]. So
+        // the hidden values go by position: a function whose only hidden
+        // column is `schema` reports it as NULL (bd-wlmrf).
         let hidden_arg_val = arg_text
             .as_deref()
             .map_or(SqliteValue::Null, |text| SqliteValue::Text(text.into()));
@@ -117399,14 +117515,12 @@ impl Connection {
         for (i, row) in rows.into_iter().enumerate() {
             let mut values = row.values;
             values.resize(column_count, SqliteValue::Null);
-            for &hidden_col in hidden_names {
-                if hidden_col.eq_ignore_ascii_case("arg") {
-                    values.push(hidden_arg_val.clone());
-                } else if hidden_col.eq_ignore_ascii_case("schema") {
-                    values.push(hidden_schema_val.clone());
-                } else {
-                    values.push(SqliteValue::Null);
-                }
+            for position in 0..hidden_names.len() {
+                values.push(match position {
+                    0 => hidden_arg_val.clone(),
+                    1 => hidden_schema_val.clone(),
+                    _ => SqliteValue::Null,
+                });
             }
             if include_hidden_rowid {
                 values.push(SqliteValue::Integer(i64::try_from(i + 1).unwrap_or(0)));
@@ -146431,6 +146545,50 @@ fn collect_top_level_and_equalities<'a>(
             }
         }
         _ => {}
+    }
+}
+
+/// The equalities [`collect_top_level_and_equalities`] finds, each with the
+/// index of its top-level AND term as [`collect_and_conjuncts`] numbers them.
+fn collect_indexed_and_equalities(expr: &Expr) -> Vec<(usize, &ColumnRef, &Expr)> {
+    let mut terms = Vec::new();
+    collect_and_conjuncts(expr, &mut terms);
+    let mut out = Vec::new();
+    for (index, term) in terms.into_iter().enumerate() {
+        let mut equalities = Vec::new();
+        collect_top_level_and_equalities(term, &mut equalities);
+        out.extend(
+            equalities
+                .into_iter()
+                .map(|(col_ref, rhs)| (index, col_ref, rhs)),
+        );
+    }
+    out
+}
+
+/// Replace the top-level AND terms of `expr` whose index (as
+/// [`collect_and_conjuncts`] numbers them) is in `indices` with the literal 1.
+fn replace_and_conjuncts_with_true(expr: &mut Expr, indices: &[usize]) {
+    fn walk(expr: &mut Expr, indices: &[usize], next: &mut usize) {
+        if let Expr::BinaryOp {
+            left,
+            op: BinaryOp::And,
+            right,
+            ..
+        } = expr
+        {
+            walk(left, indices, next);
+            walk(right, indices, next);
+        } else {
+            if indices.contains(next) {
+                let span = expr.span();
+                *expr = Expr::Literal(Literal::Integer(1), span);
+            }
+            *next += 1;
+        }
+    }
+    if !indices.is_empty() {
+        walk(expr, indices, &mut 0);
     }
 }
 
@@ -197015,33 +197173,92 @@ fn parse_pragma_bool(value: &fsqlite_ast::PragmaValue) -> Result<bool> {
     }
 }
 
-/// Parse the integer bitmask argument of `PRAGMA optimize(MASK)` (GH #251).
-/// Accepts a decimal or hex integer literal, optionally with a unary `+`/`-`
-/// (e.g. `PRAGMA optimize(-1)` selects every optimization).
+/// Parse the bitmask argument of `PRAGMA optimize(MASK)` (GH #251) as stock
+/// does, `opMask = (u32)sqlite3Atoi(zRight)` over the argument's text, so
+/// `PRAGMA optimize(-1)` selects every optimization. A quoted mask works:
+/// `pragma_optimize(N)` passes its argument as a string. Text that is not a
+/// number, and a number outside the `i32` range, read as 0, which runs
+/// nothing.
 fn parse_pragma_optimize_mask(value: &fsqlite_ast::PragmaValue) -> Result<i64> {
     let expr = match value {
         fsqlite_ast::PragmaValue::Assign(e) | fsqlite_ast::PragmaValue::Call(e) => e,
     };
-    optimize_mask_from_expr(expr).ok_or_else(|| {
+    let text = pragma_numeric_value_text(expr).ok_or_else(|| {
         FrankenError::Internal("PRAGMA optimize argument must be an integer bitmask".to_owned())
-    })
+    })?;
+    Ok(i64::from(sqlite_atoi(&text).cast_unsigned()))
 }
 
-fn optimize_mask_from_expr(expr: &Expr) -> Option<i64> {
+/// The text stock hands a pragma handler as `zRight` for a number with an
+/// optional sign, a string, or a bare name. A number is spelled from its
+/// value, so `-0x10` reads as `-16` and `2e3` as `2000`, where stock's text
+/// gives 0 and 2.
+fn pragma_numeric_value_text(expr: &Expr) -> Option<String> {
     match expr {
-        Expr::Literal(Literal::Integer(n), _) => Some(*n),
+        Expr::Literal(Literal::Integer(n), _) => Some(n.to_string()),
+        Expr::Literal(Literal::Float(f), _) => Some(f.to_string()),
+        Expr::Literal(Literal::String(s), _) => Some(s.clone()),
+        Expr::Column(col_ref, _) if col_ref.table.is_none() => Some(col_ref.column.to_string()),
         Expr::UnaryOp {
             op: fsqlite_ast::UnaryOp::Negate,
             expr,
             ..
-        } => optimize_mask_from_expr(expr).map(i64::wrapping_neg),
+        } => pragma_numeric_value_text(expr).map(|text| format!("-{text}")),
         Expr::UnaryOp {
             op: fsqlite_ast::UnaryOp::Plus,
             expr,
             ..
-        } => optimize_mask_from_expr(expr),
+        } => pragma_numeric_value_text(expr).map(|text| format!("+{text}")),
         _ => None,
     }
+}
+
+/// Stock's `sqlite3Atoi`: the value `sqlite3GetInt32` reads from the start of
+/// `text`, or 0 when it reads none. That is an optional sign and a decimal
+/// number of at most 10 digits within `i32`, or, with no sign, `0x` and at
+/// most 8 hex digits below `0x80000000`. Reading stops at the first other
+/// character, so `12abc` reads 12.
+fn sqlite_atoi(text: &str) -> i32 {
+    let bytes = text.as_bytes();
+    let (negative, number) = match bytes {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        [b'0', b'x' | b'X', hex @ ..] if hex.first().is_some_and(u8::is_ascii_hexdigit) => {
+            let hex = &hex[hex.iter().take_while(|&&c| c == b'0').count()..];
+            let width = hex
+                .iter()
+                .take(8)
+                .take_while(|c| c.is_ascii_hexdigit())
+                .count();
+            let value = hex[..width].iter().fold(0_u32, |value, &c| {
+                value * 16 + char::from(c).to_digit(16).unwrap_or(0)
+            });
+            let more = hex.get(width).is_some_and(u8::is_ascii_hexdigit);
+            return if more {
+                0
+            } else {
+                i32::try_from(value).unwrap_or(0)
+            };
+        }
+        _ => (false, bytes),
+    };
+    if !number.first().is_some_and(u8::is_ascii_digit) {
+        return 0;
+    }
+    let digits = &number[number.iter().take_while(|&&c| c == b'0').count()..];
+    let width = digits
+        .iter()
+        .take(11)
+        .take_while(|c| c.is_ascii_digit())
+        .count();
+    if width > 10 {
+        return 0;
+    }
+    let magnitude = digits[..width]
+        .iter()
+        .fold(0_i64, |value, &c| value * 10 + i64::from(c - b'0'));
+    let value = if negative { -magnitude } else { magnitude };
+    i32::try_from(value).unwrap_or(0)
 }
 
 /// Parse a PRAGMA value as a `FusedEntryControlMode`.
