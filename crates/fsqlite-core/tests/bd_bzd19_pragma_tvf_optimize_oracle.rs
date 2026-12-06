@@ -857,3 +857,202 @@ fn mddtj_join_tvf_using_omits_consumed_hidden_equality() {
         );
     });
 }
+
+/// bd-xlwk3: hidden table-valued-function columns (`arg`/`schema` on
+/// `pragma_*`, `json`/`root` on `json_each`/`json_tree`, `start`/`stop`/`step`
+/// on `generate_series`) inherit SQLite's NUMERIC affinity from their bare
+/// `HIDDEN` declaration, while visible TVF columns keep declared BLOB affinity.
+#[test]
+fn xlwk3_hidden_tvf_columns_use_numeric_affinity() {
+    asupersync::test_utils::run_test(|| async {
+        let f = Connection::open(":memory:").await.unwrap();
+        let r = rusqlite::Connection::open_in_memory().unwrap();
+
+        let setup = [
+            "CREATE TABLE \"07\"(y)",
+            "CREATE TABLE \"08\"(y)",
+            "CREATE TABLE \"8\"(y)",
+            "CREATE TABLE \"5\"(z)",
+            "CREATE TABLE x(a)",
+            "CREATE TABLE txt(s TEXT)",
+            "INSERT INTO txt VALUES ('0'), ('1'), ('07'), ('7')",
+            "CREATE TABLE num(n INT)",
+            "INSERT INTO num VALUES (0), (1), (7)",
+            "ATTACH ':memory:' AS \"07\"",
+            "CREATE TABLE \"07\".z(a)",
+        ];
+        for sql in setup {
+            f.execute(sql).await.unwrap();
+            r.execute_batch(sql).unwrap();
+        }
+
+        for (sql, expected_rows) in [
+            // Primary repros from bd-xlwk3.
+            (
+                "SELECT arg = 7, arg = '7', arg > 6, typeof(arg) FROM pragma_table_info('07')",
+                1,
+            ),
+            (
+                "SELECT count(*) FROM pragma_table_info('07') WHERE arg = 7",
+                1,
+            ),
+            (
+                "SELECT count(*) FROM pragma_table_info WHERE arg = 5 AND arg = '5'",
+                1,
+            ),
+            // Reversed equality orders and IN / BETWEEN / float comparisons.
+            (
+                "SELECT count(*) FROM pragma_table_info WHERE arg = '5' AND arg = 5",
+                1,
+            ),
+            (
+                "SELECT count(*) FROM pragma_table_info WHERE arg = 7 AND arg = '07'",
+                1,
+            ),
+            (
+                "SELECT count(*) FROM pragma_table_info WHERE arg = '07' AND arg = 7",
+                1,
+            ),
+            (
+                "SELECT arg IN (7), arg BETWEEN 6 AND 8, arg = 7.0, arg = '7.0' \
+                 FROM pragma_table_info('07')",
+                1,
+            ),
+            // Non-numeric table-name control.
+            (
+                "SELECT arg = 'x', arg = 0 FROM pragma_table_info('x')",
+                1,
+            ),
+            // Visible pragma columns keep declared BLOB affinity (no conversion against TEXT).
+            (
+                "SELECT cid = '0', cid = 0, name = 0 FROM pragma_table_info('07')",
+                1,
+            ),
+            (
+                "SELECT s, cid = s, name = s, arg = s \
+                 FROM pragma_table_info('07') JOIN txt ORDER BY s",
+                4,
+            ),
+            (
+                "SELECT n, cid = n, name = n, arg = n \
+                 FROM pragma_table_info('07') JOIN num ORDER BY n",
+                3,
+            ),
+            (
+                "SELECT count(*) FROM pragma_table_info('08') a \
+                 JOIN pragma_table_info('8') b ON a.arg = b.arg",
+                1,
+            ),
+            (
+                "SELECT count(*) FROM pragma_table_info('07') a JOIN num ON a.arg = num.n",
+                1,
+            ),
+            (
+                "SELECT x = n FROM (SELECT arg AS x FROM pragma_table_info('07')) \
+                 JOIN num WHERE n = 7",
+                1,
+            ),
+            (
+                "SELECT cid = CAST('0' AS TEXT), cid = CAST('0' AS INT), \
+                        arg = CAST(7 AS TEXT), arg = CAST('7' AS BLOB) \
+                 FROM pragma_table_info('07')",
+                1,
+            ),
+            // Visible `schema` (pragma_table_list) vs hidden `schema` (pragma_table_info).
+            (
+                "SELECT schema = 7, schema = '7', schema = '07' \
+                 FROM pragma_table_list WHERE name = 'z'",
+                1,
+            ),
+            (
+                "SELECT schema = 7, schema = '7', schema = '07' \
+                 FROM pragma_table_info('z', '07')",
+                1,
+            ),
+            // json_each / json_tree hidden `json`/`root` (NUMERIC) vs visible columns (BLOB).
+            (
+                "SELECT json = 1, json = '1', root = 1, typeof(json) FROM json_each('1')",
+                1,
+            ),
+            (
+                "SELECT json = 1, json = '1', root = 1, typeof(json) FROM json_tree('1')",
+                1,
+            ),
+            (
+                "SELECT s, json = s FROM json_each('7') JOIN txt WHERE s IN ('7', '07') ORDER BY s",
+                2,
+            ),
+            (
+                "SELECT key = CAST('0' AS TEXT), value = CAST('1' AS TEXT) FROM json_each('[1]')",
+                1,
+            ),
+            (
+                "SELECT value = s FROM json_each('[1]') JOIN txt WHERE s = '1'",
+                1,
+            ),
+            (
+                "SELECT value = n FROM json_each('[\"1\"]') JOIN num WHERE n = 1",
+                1,
+            ),
+            // CTE, derived subquery, compound UNION, and IN/scalar subquery propagation.
+            (
+                "WITH c AS (SELECT arg FROM pragma_table_info('07')) \
+                 SELECT arg = 7, arg = '7' FROM c",
+                1,
+            ),
+            (
+                "SELECT arg = 7, arg = '7' FROM (SELECT arg FROM pragma_table_info('07'))",
+                1,
+            ),
+            (
+                "WITH c AS (SELECT json FROM json_each('1')) \
+                 SELECT json = 1, json = '1' FROM c",
+                1,
+            ),
+            (
+                "SELECT x = '0' FROM (SELECT cid AS x FROM pragma_table_info('07') \
+                 UNION ALL SELECT n FROM num)",
+                4,
+            ),
+            (
+                "SELECT 7 IN (SELECT arg FROM pragma_table_info('07')), \
+                        '7' IN (SELECT arg FROM pragma_table_info('07')), \
+                        7 = (SELECT arg FROM pragma_table_info('07')), \
+                        '0' IN (SELECT cid FROM pragma_table_info('07')), \
+                        CAST('0' AS TEXT) IN (SELECT cid FROM pragma_table_info('07'))",
+                1,
+            ),
+        ] {
+            let stock = rq(&r, sql);
+            assert_eq!(stock.len(), expected_rows, "stock control row count: {sql}");
+            let frank = fq(&f, sql).await;
+            assert_eq!(frank, stock, "bd-xlwk3: {sql}");
+        }
+
+        // Pin the exact stock results for the primary repros.
+        assert_eq!(
+            fq(
+                &f,
+                "SELECT arg = 7, arg = '7', arg > 6 FROM pragma_table_info('07')"
+            )
+            .await,
+            vec![vec!["1".to_owned(), "1".to_owned(), "1".to_owned()]]
+        );
+        assert_eq!(
+            fq(
+                &f,
+                "SELECT count(*) FROM pragma_table_info('07') WHERE arg = 7"
+            )
+            .await,
+            vec![vec!["1".to_owned()]]
+        );
+        assert_eq!(
+            fq(
+                &f,
+                "SELECT count(*) FROM pragma_table_info WHERE arg = 5 AND arg = '5'"
+            )
+            .await,
+            vec![vec!["1".to_owned()]]
+        );
+    });
+}

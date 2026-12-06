@@ -555,6 +555,9 @@ fn bd_u2mfd_eponymous_generate_series_matches_system_sqlite3() {
                 "SELECT g.value FROM generate_series AS g, (SELECT 1 AS a, 3 AS b) t WHERE g.start = t.a AND g.stop = t.b",
                 "SELECT value FROM generate_series WHERE start = NULL AND stop = 6",
                 "WITH generate_series(value) AS (SELECT 77) SELECT value FROM generate_series",
+                // bd-xlwk3: hidden start/stop/step have NUMERIC affinity; visible value has declared BLOB affinity.
+                "SELECT start = '2', stop = '4', step = '1', value = '2' FROM generate_series(2, 4, 1)",
+                "SELECT value = CAST('2' AS TEXT), start = CAST('2' AS TEXT) FROM generate_series(2, 2, 1)",
             ];
 
             for sql in queries {

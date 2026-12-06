@@ -68373,16 +68373,35 @@ impl Connection {
         &self,
         name: &str,
     ) -> Option<(Vec<String>, HashSet<String>)> {
+        self.table_function_column_metadata_with_affinities(name)
+            .map(|(columns, hidden, _)| (columns, hidden))
+    }
+
+    /// Resolve declared columns, their visibility, and their declared SQLite
+    /// affinities from one live factory snapshot. Hidden declarations keep
+    /// their xColumn indices; unlike the synthetic rowid slot, they remain
+    /// ordinary bindable column names, and bare `HIDDEN` declarations inherit
+    /// NUMERIC affinity just like SQLite's `sqlite3AddColumn("HIDDEN")`.
+    fn table_function_column_metadata_with_affinities(
+        &self,
+        name: &str,
+    ) -> Option<(Vec<String>, HashSet<String>, Vec<TypeAffinity>)> {
         if let Some(columns) = pragma_table_function_columns(name) {
             let hidden_names = pragma_table_function_hidden_columns(name);
-            let mut all_columns: Vec<String> =
-                columns.iter().map(|column| (*column).to_owned()).collect();
+            let total = columns.len() + hidden_names.len();
+            let mut all_columns = Vec::with_capacity(total);
+            let mut affinities = Vec::with_capacity(total);
+            for &column in columns {
+                all_columns.push(column.to_owned());
+                affinities.push(TypeAffinity::Blob);
+            }
             let mut hidden = HashSet::with_capacity(hidden_names.len());
             for &hidden_col in hidden_names {
                 all_columns.push(hidden_col.to_owned());
+                affinities.push(TypeAffinity::Numeric);
                 hidden.insert(hidden_col.to_ascii_lowercase());
             }
-            return Some((all_columns, hidden));
+            return Some((all_columns, hidden, affinities));
         }
         let module_key = name.to_ascii_uppercase();
         let factory_args = [name.to_owned(), "main".to_owned(), name.to_owned()];
@@ -68397,7 +68416,7 @@ impl Connection {
             };
             let Some(factory) = factory else {
                 return table_function_column_names(name).map(|columns| {
-                    let hidden = table_function_hidden_columns(name)
+                    let hidden: HashSet<String> = table_function_hidden_columns(name)
                         .iter()
                         .filter(|hidden| {
                             columns
@@ -68406,13 +68425,24 @@ impl Connection {
                         })
                         .map(|hidden| hidden.to_ascii_lowercase())
                         .collect();
+                    let affinities = columns
+                        .iter()
+                        .map(|column| {
+                            if hidden.contains(&column.to_ascii_lowercase()) {
+                                TypeAffinity::Numeric
+                            } else {
+                                TypeAffinity::Blob
+                            }
+                        })
+                        .collect();
                     (
                         columns.iter().map(|column| (*column).to_owned()).collect(),
                         hidden,
+                        affinities,
                     )
                 });
             };
-            let (columns, hidden) = self
+            let (raw_columns, hidden) = self
                 .invoke_live_vtab_callback("xColumnInfo", || {
                     Ok((
                         factory.column_info(&factory_arg_refs),
@@ -68420,10 +68450,6 @@ impl Connection {
                     ))
                 })
                 .ok()?;
-            let columns = columns
-                .into_iter()
-                .map(|(column_name, _)| column_name)
-                .collect::<Vec<_>>();
             let factory_is_still_current = {
                 let modules = self.vtab_modules.borrow();
                 modules
@@ -68433,20 +68459,38 @@ impl Connection {
             if !factory_is_still_current {
                 continue;
             }
-            let columns = if columns.is_empty() {
+            let column_entries: Vec<(String, char)> = if raw_columns.is_empty() {
                 table_function_column_names(name)?
                     .iter()
-                    .map(|column| (*column).to_owned())
+                    .map(|column| ((*column).to_owned(), 'A'))
                     .collect()
             } else {
-                columns
+                raw_columns
             };
-            let hidden = hidden
+            let hidden: HashSet<String> = hidden
                 .into_iter()
-                .filter(|col| columns.iter().any(|column| column.eq_ignore_ascii_case(col)))
+                .filter(|col| {
+                    column_entries
+                        .iter()
+                        .any(|(column, _)| column.eq_ignore_ascii_case(col))
+                })
                 .map(|col| col.to_ascii_lowercase())
                 .collect();
-            return Some((columns, hidden));
+            let mut columns = Vec::with_capacity(column_entries.len());
+            let mut affinities = Vec::with_capacity(column_entries.len());
+            for (col_name, aff_char) in column_entries {
+                let is_hidden = hidden.contains(&col_name.to_ascii_lowercase());
+                let affinity = if !matches!(aff_char, 'A' | 'a') {
+                    affinity_char_to_type(aff_char)
+                } else if is_hidden {
+                    TypeAffinity::Numeric
+                } else {
+                    TypeAffinity::Blob
+                };
+                columns.push(col_name);
+                affinities.push(affinity);
+            }
+            return Some((columns, hidden, affinities));
         }
         None
     }
@@ -113285,14 +113329,19 @@ impl Connection {
         schemas: &[TableSchema],
     ) -> (Vec<Option<String>>, Vec<TypeAffinity>, HashSet<usize>) {
         if let TableOrSubquery::TableFunction { name, .. } = source {
-            let len = self
-                .table_function_result_column_names(name)
-                .map_or(1, |cols| cols.len());
-            return (
-                vec![None; len],
-                vec![TypeAffinity::Blob; len],
-                HashSet::new(),
-            );
+            if let Some((all_names, _, affinities)) =
+                self.table_function_column_metadata_with_affinities(name)
+            {
+                let declared_blob = affinities
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, affinity)| {
+                        (*affinity == TypeAffinity::Blob).then_some(index)
+                    })
+                    .collect();
+                return (vec![None; all_names.len()], affinities, declared_blob);
+            }
+            return (vec![None], vec![TypeAffinity::Blob], HashSet::new());
         }
         let mut resolver = CteResultMetadataResolver::new(self, schemas);
         if !visible_ctes.is_empty() {
@@ -139206,10 +139255,10 @@ impl<'a> CteResultMetadataResolver<'a> {
         }
 
         if let TableOrSubquery::TableFunction { name, .. } = source {
-            let (all_names, hidden_names) = self
+            let (all_names, hidden_names, affinities) = self
                 .connection
-                .table_function_column_metadata(name)
-                .unwrap_or_else(|| (vec![name.clone()], HashSet::new()));
+                .table_function_column_metadata_with_affinities(name)
+                .unwrap_or_else(|| (vec![name.clone()], HashSet::new(), vec![TypeAffinity::Blob]));
             let base_index = lookup.columns.len();
             let label = source_projection_label(source).unwrap_or_default();
             let mut all_indices = Vec::with_capacity(all_names.len());
@@ -139219,7 +139268,11 @@ impl<'a> CteResultMetadataResolver<'a> {
             for (offset, col_name) in all_names.iter().enumerate() {
                 let slot = base_index + offset;
                 lookup.col_map.push((label.clone(), col_name.clone(), false));
-                lookup.columns.push(MaterializedResultColumnMetadata::default());
+                let affinity = affinities.get(offset).copied().unwrap_or(TypeAffinity::Blob);
+                lookup.columns.push(MaterializedResultColumnMetadata {
+                    affinity: Some(affinity),
+                    collation: None,
+                });
                 all_indices.push(slot);
                 if hidden_names.contains(&col_name.to_ascii_lowercase()) {
                     hidden_indices.insert(slot);
@@ -139375,13 +139428,27 @@ impl<'a> CteResultMetadataResolver<'a> {
             }
             TableOrSubquery::Subquery { query, .. } => self.resolve_select(query, None),
             TableOrSubquery::TableFunction { name, .. } => {
-                let names = self
+                if let Some((all_names, hidden_names, affinities)) = self
                     .connection
-                    .table_function_visible_column_names(name)
-                    .unwrap_or_else(|| vec![name.clone()]);
-                MaterializedCteResultMetadata {
-                    columns: vec![MaterializedResultColumnMetadata::default(); names.len()],
-                    names,
+                    .table_function_column_metadata_with_affinities(name)
+                {
+                    let mut names = Vec::with_capacity(all_names.len());
+                    let mut columns = Vec::with_capacity(all_names.len());
+                    for (col_name, affinity) in all_names.into_iter().zip(affinities) {
+                        if !hidden_names.contains(&col_name.to_ascii_lowercase()) {
+                            names.push(col_name);
+                            columns.push(MaterializedResultColumnMetadata {
+                                affinity: Some(affinity),
+                                collation: None,
+                            });
+                        }
+                    }
+                    MaterializedCteResultMetadata { names, columns }
+                } else {
+                    MaterializedCteResultMetadata {
+                        columns: vec![MaterializedResultColumnMetadata::default()],
+                        names: vec![name.clone()],
+                    }
                 }
             }
             TableOrSubquery::ParenJoin(from) => {
@@ -139931,6 +139998,49 @@ fn collect_table_or_subquery_affinity_lookup(
 ) -> SourceProjectionMeta {
     if let TableOrSubquery::ParenJoin(from) = source {
         return collect_from_clause_affinity_lookup(from, schemas, lookup);
+    }
+
+    if let TableOrSubquery::TableFunction { name, .. } = source {
+        let label = source_projection_label(source).unwrap_or_default();
+        let (all_names, hidden_names): (Vec<String>, &'static [&'static str]) =
+            if let Some(columns) = pragma_table_function_columns(name) {
+                let hidden = pragma_table_function_hidden_columns(name);
+                let all = columns
+                    .iter()
+                    .chain(hidden)
+                    .map(|column| (*column).to_owned())
+                    .collect();
+                (all, hidden)
+            } else {
+                let all = table_function_column_names(name)
+                    .map(|columns| columns.iter().map(|column| (*column).to_owned()).collect())
+                    .unwrap_or_default();
+                (all, table_function_hidden_columns(name))
+            };
+        let base_idx = lookup.col_map.len();
+        let mut visible_names = Vec::with_capacity(all_names.len());
+        let mut visible_indices = Vec::with_capacity(all_names.len());
+        for (offset, column_name) in all_names.iter().enumerate() {
+            let is_hidden = hidden_names
+                .iter()
+                .any(|hidden| hidden.eq_ignore_ascii_case(column_name));
+            lookup
+                .col_map
+                .push((label.clone(), column_name.clone(), false));
+            lookup.affinities.push(if is_hidden {
+                TypeAffinity::Numeric
+            } else {
+                TypeAffinity::Blob
+            });
+            if !is_hidden {
+                visible_names.push(column_name.clone());
+                visible_indices.push(base_idx + offset);
+            }
+        }
+        return SourceProjectionMeta {
+            visible_names,
+            visible_indices,
+        };
     }
 
     let column_names = expand_table_or_subquery_column_names(source, schemas);
@@ -176409,7 +176519,7 @@ impl CompiledScanBuilder<'_> {
                 )
         };
         let affinity = if !declared_blob_operand(sub_left) && !declared_blob_operand(sub_right) {
-            TypeAffinity::comparison_affinity(
+            numeric_aware_comparison_affinity(
                 join_expr_affinity(sub_left, col_map, context),
                 join_expr_affinity(sub_right, col_map, context),
             )
@@ -177266,7 +177376,7 @@ fn exists_probe_mode(
     inner_affinity: TypeAffinity,
     outer_affinity: TypeAffinity,
 ) -> ExistsProbeMode {
-    match TypeAffinity::comparison_affinity(inner_affinity, outer_affinity) {
+    match numeric_aware_comparison_affinity(inner_affinity, outer_affinity) {
         Some(TypeAffinity::Text) => ExistsProbeMode::Text,
         Some(TypeAffinity::Integer | TypeAffinity::Real | TypeAffinity::Numeric) => {
             ExistsProbeMode::Numeric
@@ -200013,7 +200123,7 @@ fn extract_collation(expr: &Expr) -> Option<&str> {
 
 fn fromless_comparison_metadata(left: &Expr, right: &Expr) -> (P4, u16) {
     let collation = join_comparison_collation(left, right, &[]).map_or(P4::None, P4::Collation);
-    let affinity = TypeAffinity::comparison_affinity(
+    let affinity = numeric_aware_comparison_affinity(
         resolve_operand_affinity(left, &[]),
         resolve_operand_affinity(right, &[]),
     )
@@ -207467,7 +207577,7 @@ fn hash_join_pairs_with_modes(
                         mode: HashJoinKeyMode::Raw,
                     });
                 }
-                let mode = match TypeAffinity::comparison_affinity(left_affinity, right_affinity) {
+                let mode = match numeric_aware_comparison_affinity(left_affinity, right_affinity) {
                     None => HashJoinKeyMode::Raw,
                     Some(TypeAffinity::Text) => HashJoinKeyMode::Text,
                     Some(TypeAffinity::Integer | TypeAffinity::Real | TypeAffinity::Numeric) => {
@@ -209857,6 +209967,33 @@ fn coerce_values_for_comparison_affinity<'a>(
 static ROW_VALUE_BUILTIN_COLLATIONS: std::sync::LazyLock<CollationRegistry> =
     std::sync::LazyLock::new(CollationRegistry::new);
 
+/// SQLite `sqlite3CompareAffinity` treats any comparison with at least one
+/// numeric-class affinity (`INTEGER`/`REAL`/`NUMERIC`) — including two numeric
+/// operands such as a NUMERIC hidden TVF column (`'07'`) compared against an
+/// `INTEGER` column (`7`) or another NUMERIC TVF column (`'7'`) — as using
+/// `NUMERIC` comparison affinity so runtime `TEXT` storage values coerce to
+/// numbers before comparison.
+const fn numeric_aware_comparison_affinity(
+    left: TypeAffinity,
+    right: TypeAffinity,
+) -> Option<TypeAffinity> {
+    if matches!(
+        left,
+        TypeAffinity::Integer | TypeAffinity::Real | TypeAffinity::Numeric
+    ) || matches!(
+        right,
+        TypeAffinity::Integer | TypeAffinity::Real | TypeAffinity::Numeric
+    ) {
+        Some(TypeAffinity::Numeric)
+    } else if (matches!(left, TypeAffinity::Text) && matches!(right, TypeAffinity::Blob))
+        || (matches!(left, TypeAffinity::Blob) && matches!(right, TypeAffinity::Text))
+    {
+        Some(TypeAffinity::Text)
+    } else {
+        None
+    }
+}
+
 fn cmp_values_with_comparison_affinity(
     left: &SqliteValue,
     right: &SqliteValue,
@@ -209868,7 +210005,7 @@ fn cmp_values_with_comparison_affinity(
     cmp_values_with_affinity(
         left,
         right,
-        TypeAffinity::comparison_affinity(left_affinity, right_affinity),
+        numeric_aware_comparison_affinity(left_affinity, right_affinity),
         collation,
         registry,
     )
