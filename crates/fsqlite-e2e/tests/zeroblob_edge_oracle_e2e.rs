@@ -95,6 +95,29 @@ fn zeroblob_zero_size() {
     });
 }
 
+/// bd-btsuz: a blob over SQLITE_MAX_LENGTH fails with stock's TOOBIG text.
+/// `assert_scalar` accepts any pair of errors, so this compares the text.
+#[test]
+fn blob_over_the_length_limit_reports_stock_text() {
+    asupersync::test_utils::run_test(|| async {
+        let f = Connection::open(":memory:").await.expect("open frank");
+        let r = rusqlite::Connection::open_in_memory().expect("open rusqlite");
+        for q in ["SELECT zeroblob(1e10)", "SELECT randomblob(2000000000)"] {
+            let frank = frank_rows(&f, q).await;
+            let stock = sqlite_rows(&r, q);
+            assert_eq!(
+                stock,
+                Err("string or blob too big".to_owned()),
+                "{q}: stock"
+            );
+            assert_eq!(frank, stock, "{q}");
+        }
+        // Control: a blob under the limit is no error in either engine.
+        let q = "SELECT length(zeroblob(1000))";
+        assert_eq!(frank_rows(&f, q).await, sqlite_rows(&r, q), "{q}");
+    });
+}
+
 #[test]
 fn zeroblob_negative_size() {
     asupersync::test_utils::run_test(|| async {
