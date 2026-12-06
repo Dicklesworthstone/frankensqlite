@@ -308,6 +308,7 @@ impl Connection {
         let index = self.view_index_for_scope(name, scope)?;
         let view = self.views.borrow().get(index)?.clone();
         let columns = view_output_column_names(&view).or_else(|| {
+            let _view_sql = self.enter_source_sql(Rc::clone(&view.create_sql));
             let resolved = Self::deduplicate_relation_column_names(
                 self.select_result_column_names(&view.query, &[], &mut Vec::new()),
             );

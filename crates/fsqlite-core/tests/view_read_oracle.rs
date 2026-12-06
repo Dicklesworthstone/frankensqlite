@@ -166,3 +166,347 @@ fn nested_joined_subquery_views() {
         agree("SELECT vsimple.id, vsimple.v, u.label FROM vsimple JOIN u ON u.id=vsimple.id ORDER BY vsimple.id", "join a view to a table").await;
     });
 }
+
+async fn f_cols_and_rows(f: &Connection, sql: &str) -> (Vec<String>, Vec<Vec<String>>) {
+    let stmt = f
+        .prepare(sql)
+        .await
+        .unwrap_or_else(|e| panic!("fsqlite prepare failed for `{sql}`: {e:?}"));
+    let cols = stmt.column_names();
+    let prepared_rows: Vec<Vec<String>> = stmt
+        .query()
+        .await
+        .unwrap_or_else(|e| panic!("fsqlite prepared query failed for `{sql}`: {e:?}"))
+        .iter()
+        .map(|r| r.values().iter().map(tag_f).collect())
+        .collect();
+    let direct_rows: Vec<Vec<String>> = f
+        .query(sql)
+        .await
+        .unwrap_or_else(|e| panic!("fsqlite direct query failed for `{sql}`: {e:?}"))
+        .iter()
+        .map(|r| r.values().iter().map(tag_f).collect())
+        .collect();
+    assert_eq!(
+        prepared_rows, direct_rows,
+        "fsqlite prepared vs direct row mismatch for `{sql}`"
+    );
+    (cols, prepared_rows)
+}
+
+fn r_cols_and_rows(r: &rusqlite::Connection, sql: &str) -> (Vec<String>, Vec<Vec<String>>) {
+    let mut stmt = r
+        .prepare(sql)
+        .unwrap_or_else(|e| panic!("rusqlite prepare failed for `{sql}`: {e}"));
+    let cols: Vec<String> = stmt.column_names().map(str::to_owned).collect();
+    let n = cols.len();
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((0..n)
+                .map(|i| tag_r(&row.get_unwrap::<_, rusqlite::types::Value>(i)))
+                .collect())
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    (cols, rows)
+}
+
+async fn agree_cols_and_rows(f: &Connection, r: &rusqlite::Connection, sql: &str, msg: &str) {
+    let (fc, fr) = f_cols_and_rows(f, sql).await;
+    let (rc, rr) = r_cols_and_rows(r, sql);
+    assert_eq!(
+        fc, rc,
+        "{msg}: column names differ\n  sql   ={sql}\n  frank ={fc:?}\n  sqlite={rc:?}"
+    );
+    assert_eq!(
+        fr, rr,
+        "{msg}: rows differ\n  sql   ={sql}\n  frank ={fr:?}\n  sqlite={rr:?}"
+    );
+}
+
+#[test]
+fn bd_onefg_derived_table_column_names_and_quoted_refs_match_stock() {
+    asupersync::test_utils::run_test(|| async {
+        let f = Connection::open(":memory:").await.unwrap();
+        let r = rusqlite::Connection::open_in_memory().unwrap();
+
+        let ddl = [
+            "CREATE TABLE t(x, y)",
+            "INSERT INTO t VALUES(5, 6)",
+            "CREATE TABLE u(x)",
+            "INSERT INTO u VALUES(2), (1)",
+            "CREATE VIEW v2 AS SELECT 1+1, abs(-3), 'lit', x, NULL, -x, (x), (1+1), x COLLATE NOCASE, 1+1, true, (true), false FROM t",
+            "CREATE VIEW v_nested AS SELECT *, 2+2 FROM v2",
+            "CREATE VIEW v_cte AS WITH inner_c AS (SELECT x+10, (x) FROM t) SELECT *, y+20 FROM inner_c, t",
+            "CREATE VIEW v_cte_ref AS WITH inner_c AS (SELECT x+10 FROM t) SELECT \"x+10\" + 1 FROM inner_c",
+            "CREATE VIEW v_alias AS SELECT 1+1 AS two, abs(-3) AS three FROM t",
+            "CREATE VIEW v_cols(a, b) AS SELECT 1+1, abs(-3) FROM t",
+            "CREATE VIEW v_dup AS SELECT 1+1, 1+1, 1+1, x, (x) FROM t",
+            "CREATE VIEW v_union AS SELECT 1+1, x FROM t UNION ALL SELECT 2+2, y FROM t",
+            "CREATE VIEW v_sub_expr AS SELECT (SELECT count(*) FROM t) FROM t",
+            "CREATE VIEW v_ord AS SELECT x+1 FROM u ORDER BY \"x+1\"",
+            "CREATE TEMP VIEW tv AS SELECT 1+1, abs(-3), -x FROM t",
+        ];
+        for sql in ddl {
+            f.execute(sql).await.unwrap();
+            r.execute_batch(sql).unwrap();
+        }
+
+        let cases = [
+            (
+                "SELECT cid, name FROM pragma_table_info('v2') ORDER BY cid",
+                "pragma_table_info(v2)",
+            ),
+            (
+                "SELECT cid, name FROM pragma_table_xinfo('v2') ORDER BY cid",
+                "pragma_table_xinfo(v2)",
+            ),
+            (
+                "SELECT cid, name FROM pragma_table_info('v_nested') ORDER BY cid",
+                "pragma_table_info(v_nested)",
+            ),
+            (
+                "SELECT cid, name FROM pragma_table_info('v_cte') ORDER BY cid",
+                "pragma_table_info(v_cte)",
+            ),
+            (
+                "SELECT cid, name FROM pragma_table_info('v_alias') ORDER BY cid",
+                "pragma_table_info(v_alias) negative: explicit alias preserved",
+            ),
+            (
+                "SELECT cid, name FROM pragma_table_info('v_cols') ORDER BY cid",
+                "pragma_table_info(v_cols) negative: explicit column list preserved",
+            ),
+            (
+                "SELECT cid, name FROM pragma_table_info('v_dup') ORDER BY cid",
+                "pragma_table_info(v_dup) negative: repeated expression :N suffix",
+            ),
+            (
+                "SELECT cid, name FROM pragma_table_info('v_union') ORDER BY cid",
+                "pragma_table_info(v_union)",
+            ),
+            (
+                "SELECT cid, name FROM pragma_table_info('v_sub_expr') ORDER BY cid",
+                "pragma_table_info(v_sub_expr) scalar subquery column",
+            ),
+            (
+                "SELECT cid, name FROM pragma_table_info('tv') ORDER BY cid",
+                "pragma_table_info(tv) TEMP view",
+            ),
+            ("SELECT * FROM v2", "SELECT * FROM v2 header & rows"),
+            (
+                "SELECT \"1+1\", \"abs(-3)\", \"'lit'\", \"NULL\", \"-x\", \"(1+1)\", \"1+1:1\" FROM v2",
+                "quoted references on v2 must resolve to values, not string literals",
+            ),
+            (
+                "SELECT * FROM (SELECT 1+1, abs(-3), 'lit', x, NULL, -x, (x), (1+1), 1+1 FROM t)",
+                "SELECT * FROM subquery header & rows",
+            ),
+            (
+                "SELECT \"1+1\", \"abs(-3)\", \"(1+1)\", \"1+1:1\" FROM (SELECT 1+1, abs(-3), (1+1), 1+1 FROM t)",
+                "quoted references on FROM-subquery",
+            ),
+            (
+                "WITH c AS (SELECT 1+1, y*10, (y), 1+1 FROM t) SELECT * FROM c",
+                "SELECT * FROM CTE header & rows",
+            ),
+            (
+                "WITH c AS (SELECT y*10 FROM t) SELECT \"y*10\" + 1 FROM c",
+                "quoted reference on CTE (bead repro: 61, not 1)",
+            ),
+            (
+                "WITH RECURSIVE r AS (SELECT 1+1 UNION ALL SELECT \"1+1\"+1 FROM r WHERE \"1+1\" < 4) SELECT * FROM r",
+                "recursive CTE unaliased expression name",
+            ),
+            (
+                "SELECT * FROM v_nested",
+                "nested view in view SELECT * header & rows",
+            ),
+            (
+                "SELECT \"1+1\", \"2+2\" FROM v_nested",
+                "quoted references on nested view",
+            ),
+            (
+                "SELECT * FROM v_cte",
+                "CTE inside view SELECT * header & rows",
+            ),
+            (
+                "SELECT \"x+10\", \"y+20\" FROM v_cte",
+                "quoted references on CTE inside view",
+            ),
+            (
+                "SELECT * FROM v_cte_ref",
+                "view referencing its own inner CTE expression by quoted name",
+            ),
+            (
+                "WITH c AS (SELECT *, 3+3 FROM v2) SELECT * FROM c",
+                "view inside CTE SELECT * header & rows",
+            ),
+            (
+                "WITH c AS (SELECT *, 3+3 FROM v2) SELECT \"1+1\", \"3+3\" FROM c",
+                "quoted references on view inside CTE",
+            ),
+            (
+                "SELECT * FROM (SELECT 1+1 FROM t) a JOIN (SELECT 2+2 FROM t) b",
+                "JOIN of FROM-subqueries header & rows",
+            ),
+            (
+                "SELECT \"1+1\", \"2+2\" FROM (SELECT 1+1 FROM t) a JOIN (SELECT 2+2 FROM t) b",
+                "quoted references across JOIN of FROM-subqueries",
+            ),
+            (
+                "SELECT \"1+1\", \"abs(-3)\", \"-x\" FROM tv",
+                "quoted references on TEMP view",
+            ),
+            (
+                "SELECT * FROM (SELECT x+1 FROM u ORDER BY \"x+1\")",
+                "negative: ORDER BY \"x+1\" inside derived table stays DQS literal, not alias",
+            ),
+            (
+                "SELECT * FROM (SELECT x+1 AS \"x+1\" FROM u ORDER BY \"x+1\")",
+                "explicit alias \"x+1\" DOES sort in ORDER BY",
+            ),
+            (
+                "WITH cv AS (VALUES(1+1, 2+2)) SELECT * FROM cv",
+                "negative: VALUES CTE keeps column1/column2",
+            ),
+            (
+                "SELECT * FROM (VALUES(1+1, 2+2))",
+                "negative: VALUES subquery keeps column1/column2",
+            ),
+            (
+                "SELECT \"(SELECT count(*) FROM t)\" FROM v_sub_expr",
+                "quoted reference on persistent view scalar subquery column",
+            ),
+        ];
+        for (sql, msg) in cases {
+            agree_cols_and_rows(&f, &r, sql, msg).await;
+        }
+
+        // Verify CTAS over a view inherits stock's expression column names.
+        f.execute("CREATE TABLE ctas_v2 AS SELECT * FROM v2")
+            .await
+            .unwrap();
+        r.execute_batch("CREATE TABLE ctas_v2 AS SELECT * FROM v2")
+            .unwrap();
+        agree_cols_and_rows(
+            &f,
+            &r,
+            "SELECT cid, name FROM pragma_table_info('ctas_v2') ORDER BY cid",
+            "CTAS from view inherits expression column names",
+        )
+        .await;
+
+        // Multi-statement batch: spans index full batch text, not sliced statement.
+        let batch_rows = f
+            .query("CREATE TABLE b(k); INSERT INTO b VALUES(9); SELECT \"k+1\" FROM (SELECT k+1 FROM b);")
+            .await
+            .unwrap();
+        assert_eq!(batch_rows.len(), 1);
+        assert_eq!(batch_rows[0].values(), &[SqliteValue::Integer(10)]);
+
+        // Negative: with DQS off, ORDER BY "x+1" inside a view body must NOT
+        // resolve to an unaliased expression's ENAME_SPAN name (proves the
+        // source name is not stored in `ResultColumn::Expr::alias`).
+        f.execute("PRAGMA fsqlite.dqs = OFF").await.unwrap();
+        let ord_err = f.query("SELECT * FROM v_ord").await;
+        assert!(
+            ord_err.is_err(),
+            "ORDER BY \"x+1\" inside view must not bind unaliased expression as alias: {ord_err:?}"
+        );
+        f.execute("PRAGMA fsqlite.dqs = ON").await.unwrap();
+    });
+}
+
+#[test]
+fn bd_onefg_file_backed_reopen_temp_and_alter_rename_match_stock() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let f_path = dir.path().join("frank_bd_onefg.db");
+        let r_path = dir.path().join("stock_bd_onefg.db");
+        let f_str = f_path.to_str().unwrap();
+
+        let setup_sql = [
+            "CREATE TABLE t(x, y)",
+            "INSERT INTO t VALUES(5, 6)",
+            "CREATE VIEW v2 AS SELECT 1+1, abs(-3), 'lit', x, NULL, -x, (x), (1+1), 1+1 FROM t",
+            "CREATE VIEW v_nested AS SELECT *, 2+2 FROM v2",
+            "CREATE VIEW v_cte AS WITH inner_c AS (SELECT x+10, (x) FROM t) SELECT *, y+20 FROM inner_c, t",
+            "CREATE VIEW vr AS SELECT x+1, y*2 FROM t",
+        ];
+
+        let check_queries = [
+            (
+                "SELECT cid, name FROM pragma_table_info('v2') ORDER BY cid",
+                "pragma_table_info(v2)",
+            ),
+            ("SELECT * FROM v2", "SELECT * FROM v2"),
+            (
+                "SELECT \"1+1\", \"abs(-3)\", \"'lit'\", \"NULL\", \"-x\", \"(1+1)\", \"1+1:1\" FROM v2",
+                "quoted refs on v2",
+            ),
+            (
+                "SELECT cid, name FROM pragma_table_info('v_nested') ORDER BY cid",
+                "pragma_table_info(v_nested)",
+            ),
+            ("SELECT \"1+1\", \"2+2\" FROM v_nested", "quoted refs v_nested"),
+            (
+                "SELECT cid, name FROM pragma_table_info('v_cte') ORDER BY cid",
+                "pragma_table_info(v_cte)",
+            ),
+            ("SELECT \"x+10\", \"y+20\" FROM v_cte", "quoted refs v_cte"),
+        ];
+
+        // Creating connection: capture names & rows and compare against stock.
+        let mut created_snapshots = Vec::new();
+        {
+            let f = Connection::open(f_str).await.unwrap();
+            let r = rusqlite::Connection::open(&r_path).unwrap();
+            for sql in setup_sql {
+                f.execute(sql).await.unwrap();
+                r.execute_batch(sql).unwrap();
+            }
+            for (sql, msg) in check_queries {
+                agree_cols_and_rows(&f, &r, sql, &format!("creating conn: {msg}")).await;
+                created_snapshots.push(f_cols_and_rows(&f, sql).await);
+            }
+        }
+
+        // Reopened file-backed connection (views reloaded from sqlite_master):
+        // must match BOTH creating connection AND reopened stock SQLite 3.54.1.
+        {
+            let f = Connection::open(f_str).await.unwrap();
+            let r = rusqlite::Connection::open(&r_path).unwrap();
+            for ((sql, msg), expected) in check_queries.into_iter().zip(created_snapshots) {
+                agree_cols_and_rows(&f, &r, sql, &format!("reopened conn: {msg}")).await;
+                let reopened = f_cols_and_rows(&f, sql).await;
+                assert_eq!(
+                    reopened, expected,
+                    "reopened view diverged from creating connection on `{sql}`"
+                );
+            }
+
+            // ALTER TABLE RENAME COLUMN keeps view expression names synced.
+            f.execute("ALTER TABLE t RENAME COLUMN x TO z")
+                .await
+                .unwrap();
+            r.execute_batch("ALTER TABLE t RENAME COLUMN x TO z")
+                .unwrap();
+            agree_cols_and_rows(
+                &f,
+                &r,
+                "SELECT cid, name FROM pragma_table_info('vr') ORDER BY cid",
+                "pragma_table_info(vr) after ALTER RENAME COLUMN",
+            )
+            .await;
+            agree_cols_and_rows(
+                &f,
+                &r,
+                "SELECT \"z+1\", \"y*2\" FROM vr",
+                "quoted ref after ALTER RENAME COLUMN",
+            )
+            .await;
+        }
+    });
+}

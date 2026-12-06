@@ -12420,9 +12420,10 @@ struct ViewDef {
     /// connection's persistent MAIN catalog. Attached databases use their own
     /// child `Connection`, so they do not need a third durable scope here.
     temporary: bool,
-    /// The `sqlite_temp_master.sql` text of a TEMP view, as stored at CREATE
-    /// (bd-i95tk). MAIN views keep theirs in `sqlite_master`.
-    temp_create_sql: Option<String>,
+    /// The canonical `CREATE VIEW ...` SQL text (as stored in `sqlite_master` /
+    /// `sqlite_temp_master`) whose bytes `query`'s AST spans index (`bd-onefg`,
+    /// `bd-i95tk`).
+    create_sql: Rc<str>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -15571,6 +15572,18 @@ impl Drop for TopLevelStatementGuard<'_> {
     }
 }
 
+/// Pushes one SQL text onto `Connection::source_sql_stack` for the lifetime of
+/// a derived-table column-name resolution or view expansion scope (`bd-onefg`).
+struct SourceSqlGuard<'a> {
+    stack: &'a RefCell<Vec<Rc<str>>>,
+}
+
+impl Drop for SourceSqlGuard<'_> {
+    fn drop(&mut self) {
+        self.stack.borrow_mut().pop();
+    }
+}
+
 fn validated_statement_cache_capacity() -> NonZeroUsize {
     match NonZeroUsize::new(64) {
         Some(capacity) => capacity,
@@ -17859,6 +17872,11 @@ pub struct Connection {
     /// bd-5310l: the parse-cache `Arc` of the statement a text entry point is
     /// running (set by `enter_top_level_statement` for exactly that call).
     top_level_statement: RefCell<Option<Arc<Statement>>>,
+    /// bd-onefg: stack of SQL source strings whose ASTs are currently having
+    /// derived-table (view, FROM-subquery, CTE) expression column names
+    /// resolved. The top entry is the innermost active scope: a view's
+    /// `create_sql` while inside a view body, or the active statement's SQL.
+    source_sql_stack: RefCell<Vec<Rc<str>>>,
     /// bd-5310l: validated-statement cache lookups that hit / missed.
     validated_statement_hits: Cell<u64>,
     validated_statement_misses: Cell<u64>,
@@ -19911,6 +19929,7 @@ impl Connection {
             compiled_cache_mutation_epoch: Cell::new(0),
             validated_statements: RefCell::new(LruCache::new(validated_statement_cache_capacity())),
             top_level_statement: RefCell::new(None),
+            source_sql_stack: RefCell::new(Vec::new()),
             validated_statement_hits: Cell::new(0),
             validated_statement_misses: Cell::new(0),
             compiled_cache_write_commit_epoch: Cell::new(std::num::NonZeroU32::MIN),
@@ -20684,6 +20703,7 @@ impl Connection {
             compiled_cache_mutation_epoch: Cell::new(0),
             validated_statements: RefCell::new(LruCache::new(validated_statement_cache_capacity())),
             top_level_statement: RefCell::new(None),
+            source_sql_stack: RefCell::new(Vec::new()),
             validated_statement_hits: Cell::new(0),
             validated_statement_misses: Cell::new(0),
             compiled_cache_write_commit_epoch: Cell::new(std::num::NonZeroU32::MIN),
@@ -26668,6 +26688,7 @@ impl Connection {
     /// of its SELECT rather than 0.
     fn pragma_table_list_view_column_count(&self, view: &ViewDef) -> usize {
         if view.columns.is_empty() {
+            let _view_sql = self.enter_source_sql(Rc::clone(&view.create_sql));
             self.select_result_column_names(&view.query, &[], &mut Vec::new())
                 .len()
         } else {
@@ -36256,6 +36277,7 @@ impl Connection {
     }
 
     async fn prepare_uncached(&self, sql: &str, original_sql: &str) -> Result<PreparedStatement<'_>> {
+        let _source_sql = self.enter_source_sql(Rc::from(sql));
         let name_source = if sql == original_sql {
             None
         } else {
@@ -36519,6 +36541,7 @@ impl Connection {
         if let Ok(statement) = self.cached_parse_single(sql)
             && let Statement::Select(select) = statement.as_ref()
         {
+            let _source_sql = self.enter_source_sql(Rc::from(sql));
             let mut resolver = SelectColumnReferenceResolver::new(self);
             let result = self.with_fallback_function_registry(|| resolver.validate_select(select));
             if let Err(FrankenError::NoSuchColumn { name }) = result {
@@ -36765,6 +36788,7 @@ impl Connection {
         // A lone statement's tree is the parse cache's own; a batch is parsed
         // afresh on every call.
         let from_parse_cache = statements.len() == 1;
+        let _source_sql = self.enter_source_sql_for_batch_if_needed(sql, &statements);
         let mut rows = Vec::new();
         for (statement, source) in statements_with_verbatim_sources(sql, statements) {
             rows = self
@@ -37674,6 +37698,7 @@ impl Connection {
                 .await;
         }
 
+        let _source_sql = self.enter_source_sql_for_batch_if_needed(sql, &statements);
         let mut rows = Vec::new();
         for statement in statements {
             rows = self
@@ -37745,6 +37770,7 @@ impl Connection {
                 )
                 .await;
         }
+        let _source_sql = self.enter_source_sql_for_batch_if_needed(sql, &statements);
         let mut rows = Vec::new();
         for statement in statements {
             rows = self
@@ -37804,6 +37830,7 @@ impl Connection {
                 .await;
         }
 
+        let _source_sql = self.enter_source_sql_for_batch_if_needed(sql, &statements);
         let mut rows = Vec::new();
         for statement in statements {
             rows = self
@@ -37866,6 +37893,7 @@ impl Connection {
                 })
                 .await;
         }
+        let _source_sql = self.enter_source_sql_for_batch_if_needed(sql, &statements);
         let mut rows = Vec::new();
         for statement in statements {
             rows = self
@@ -38086,6 +38114,7 @@ impl Connection {
         // to sqlite_master, which still must begin at the first CREATE token.
         let mut last_count = 0;
         let from_parse_cache = statements.len() == 1;
+        let _source_sql = self.enter_source_sql_for_batch_if_needed(sql, &statements);
         for (statement, source) in statements_with_verbatim_sources(sql, statements) {
             let is_dml = matches!(
                 statement.as_ref(),
@@ -38396,6 +38425,7 @@ impl Connection {
                 })
                 .await;
         }
+        let _source_sql = self.enter_source_sql_for_batch_if_needed(sql, &statements);
         let mut last_count = 0;
         for statement in statements {
             let is_dml = matches!(
@@ -38892,6 +38922,7 @@ impl Connection {
                         if hot_path_profile_enabled() {
                             FSQLITE_SLOW_PATH_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
                         }
+                        let _source_sql = self.enter_source_sql_rc_if_needed(&stmt.original_sql, dml);
                         let rows = self
                             .execute_statement_impl_after_background_status(dml, p, None, false)
                             .await?;
@@ -38949,6 +38980,7 @@ impl Connection {
                         reason = "deferred_dml",
                     );
                 }
+                let _source_sql = self.enter_source_sql_rc_if_needed(&stmt.original_sql, dml);
                 let rows = self
                     .execute_statement_impl_after_background_status(
                         dml,
@@ -39042,6 +39074,7 @@ impl Connection {
                     let dml = stmt
                         .deferred_dml_statement()
                         .expect("checked RETURNING DML statement above");
+                    let _source_sql = self.enter_source_sql_rc_if_needed(&stmt.original_sql, dml);
                     let rows_result = lean_future(|| {
                         self.execute_statement_impl_after_background_status(
                             dml,
@@ -39292,6 +39325,8 @@ impl Connection {
                         reason = "deferred_query_statement",
                     );
                 }
+                let _source_sql =
+                    self.enter_source_sql_rc_if_needed(&stmt.original_sql, statement.as_ref());
                 let rows_result = lean_future(|| {
                     self.execute_statement_after_background_status(
                         statement.as_ref(),
@@ -39682,6 +39717,8 @@ impl Connection {
                         reason = "deferred_query_statement",
                     );
                 }
+                let _source_sql =
+                    self.enter_source_sql_rc_if_needed(&stmt.original_sql, statement.as_ref());
                 let rows_result = self
                     .execute_statement_after_background_status(statement.as_ref(), params)
                     .await;
@@ -46973,6 +47010,100 @@ impl Connection {
             slot: &self.top_level_statement,
             previous: self.top_level_statement.replace(Some(Arc::clone(statement))),
         }
+    }
+
+    /// Push `sql` onto `self.source_sql_stack` for the lifetime of the returned
+    /// guard so derived-table column names (views, FROM-subqueries, CTEs) can
+    /// recover unaliased expression source text with span provenance (`bd-onefg`).
+    fn enter_source_sql(&self, sql: Rc<str>) -> SourceSqlGuard<'_> {
+        self.source_sql_stack.borrow_mut().push(sql);
+        SourceSqlGuard {
+            stack: &self.source_sql_stack,
+        }
+    }
+
+    fn enter_source_sql_for_batch_if_needed(
+        &self,
+        sql: &str,
+        statements: &[Arc<Statement>],
+    ) -> Option<SourceSqlGuard<'_>> {
+        statements
+            .iter()
+            .any(|statement| statement_may_need_derived_column_source_sql(statement.as_ref()))
+            .then(|| self.enter_source_sql(Rc::from(sql)))
+    }
+
+    fn enter_source_sql_rc_if_needed(
+        &self,
+        sql: &Rc<str>,
+        statement: &Statement,
+    ) -> Option<SourceSqlGuard<'_>> {
+        statement_may_need_derived_column_source_sql(statement)
+            .then(|| self.enter_source_sql(Rc::clone(sql)))
+    }
+
+    /// Re-parse a view's canonical stored `CREATE VIEW ...` SQL and freeze its
+    /// `VALUES` donors so `ViewDef::query` spans always index `ViewDef::create_sql`
+    /// identically between creation, `ALTER TABLE RENAME`, and schema reload (`bd-onefg`).
+    fn parse_canonical_view_query(
+        &self,
+        create_sql: &str,
+        fallback: &SelectStatement,
+    ) -> SelectStatement {
+        let Ok(mut parsed) = parse_single_statement(create_sql) else {
+            return fallback.clone();
+        };
+        self.freeze_stored_schema_values(&mut parsed);
+        match parsed {
+            Statement::CreateView(view_stmt) => view_stmt.query,
+            _ => fallback.clone(),
+        }
+    }
+
+    /// Extract and validate the source text of an unaliased non-column result
+    /// expression against the active SQL on top of `self.source_sql_stack` (`bd-onefg`).
+    ///
+    /// Fail-closed: the sliced text is re-parsed and must match `expr`'s rendered
+    /// AST (with `qualify_persistent_view_expr` tolerance for scalar subqueries
+    /// inside persistent views), so a foreign span can never produce a wrong name.
+    fn validated_expression_source_name(
+        &self,
+        expr: &Expr,
+        visible_ctes: &[&[fsqlite_ast::Cte]],
+        cached_tokens: &mut Option<(Rc<str>, Vec<fsqlite_parser::Token>)>,
+    ) -> Option<String> {
+        let sql = self.source_sql_stack.borrow().last().cloned()?;
+        let tokens = match cached_tokens {
+            Some((cached_sql, tokens)) if Rc::ptr_eq(cached_sql, &sql) => tokens.as_slice(),
+            slot => {
+                let tokenized = Lexer::tokenize(&sql);
+                &slot.insert((Rc::clone(&sql), tokenized)).1
+            }
+        };
+        let text = result_expression_source_text(expr, &sql, tokens)?;
+        let Ok(mut parsed) = fsqlite_parser::expr::parse_expr(text) else {
+            return None;
+        };
+        let expected = expr.to_string();
+        if parsed.to_string() == expected {
+            return Some(text.to_owned());
+        }
+        if expr_has_any_subquery(expr) {
+            let mut scopes: Vec<HashSet<String>> = visible_ctes
+                .iter()
+                .map(|scope| {
+                    scope
+                        .iter()
+                        .map(|cte| cte.name.to_ascii_lowercase())
+                        .collect()
+                })
+                .collect();
+            qualify_persistent_view_expr(&mut parsed, &mut scopes);
+            if parsed.to_string() == expected {
+                return Some(text.to_owned());
+            }
+        }
+        None
     }
 
     /// The validated-statement cache serves only a SELECT, INSERT, UPDATE or
@@ -60604,6 +60735,7 @@ impl Connection {
             &result_column_widths,
             prepared_column_names.len(),
         ) {
+            let _orig_sql = name_source.map(|_| self.enter_source_sql(Rc::from(original_sql)));
             result_column_widths = self.prepared_statement_column_names(source_statement).1;
         }
         overlay_result_expression_source_names(
@@ -66148,6 +66280,7 @@ impl Connection {
 
         let mut resolved = Vec::with_capacity(columns.len());
         let mut widths = Vec::with_capacity(columns.len());
+        let mut cached_tokens: Option<(Rc<str>, Vec<fsqlite_parser::Token>)> = None;
         for (i, column) in columns.iter().enumerate() {
             let start = resolved.len();
             match column {
@@ -66188,9 +66321,23 @@ impl Connection {
                 } => resolved.push(alias.clone()),
                 ResultColumn::Expr { expr, .. } => match strip_collate_wrappers(expr) {
                     Expr::Column(col_ref, _) => resolved.push(col_ref.column.to_string()),
-                    Expr::Literal(Literal::True, _) => resolved.push("true".to_owned()),
-                    Expr::Literal(Literal::False, _) => resolved.push("false".to_owned()),
-                    _ => resolved.push(format!("_c{i}")),
+                    _ => {
+                        if let Some(source_name) = self.validated_expression_source_name(
+                            expr,
+                            &visible_ctes,
+                            &mut cached_tokens,
+                        ) {
+                            resolved.push(source_name);
+                        } else {
+                            match strip_collate_wrappers(expr) {
+                                Expr::Literal(Literal::True, _) => resolved.push("true".to_owned()),
+                                Expr::Literal(Literal::False, _) => {
+                                    resolved.push("false".to_owned());
+                                }
+                                _ => resolved.push(format!("_c{i}")),
+                            }
+                        }
+                    }
                 },
             }
             widths.push(resolved.len() - start);
@@ -66507,6 +66654,7 @@ impl Connection {
 
     fn view_metadata_names(&self, view: &ViewDef, query: &SelectStatement) -> Vec<String> {
         let columns = if view.columns.is_empty() {
+            let _view_sql = self.enter_source_sql(Rc::clone(&view.create_sql));
             self.select_result_column_names(query, &[], &mut Vec::new())
         } else {
             view.columns.clone()
@@ -68320,6 +68468,7 @@ impl Connection {
         }
         let mut query = view.query.clone();
         let temporary = view.temporary;
+        let create_sql = Rc::clone(&view.create_sql);
         drop(views);
         // A stored view starts a new CTE scope and a persistent view uses
         // its owning catalog even when it has a same-named TEMP source.
@@ -68333,6 +68482,7 @@ impl Connection {
                 infer_select_column_names(&query),
             ));
         };
+        let _view_sql = self.enter_source_sql(create_sql);
         Some(Self::deduplicate_relation_column_names(
             with_view_expansion_stack(|| self.select_result_column_names(&query, &[], active_ctes)),
         ))
@@ -87541,12 +87691,13 @@ impl Connection {
     /// bd-bjtl4: a view's stored text, before an ALTER rewrites it.
     fn view_stored_sql(&self, view: &ViewDef) -> Option<String> {
         if view.temporary {
-            view.temp_create_sql.clone()
+            Some(view.create_sql.to_string())
         } else {
             self.original_ddl_sql
                 .borrow()
                 .get(&view.name.to_ascii_lowercase())
                 .cloned()
+                .or_else(|| Some(view.create_sql.to_string()))
         }
     }
 
@@ -87568,9 +87719,9 @@ impl Connection {
             if rename_table_refs_in_select(&mut view.query, &target, new_name) {
                 let stored = self.view_stored_sql(view);
                 let sql = rename.apply(stored.as_deref(), render_create_view_sql(view));
-                if view.temporary {
-                    view.temp_create_sql = Some(sql);
-                } else {
+                view.query = self.parse_canonical_view_query(&sql, &view.query);
+                view.create_sql = Rc::from(sql.as_str());
+                if !view.temporary {
                     updates.push((view.name.clone(), sql));
                 }
             }
@@ -87808,9 +87959,9 @@ impl Connection {
                 continue;
             }
             let sql = rename.apply(stored.as_deref(), render_create_view_sql(view));
-            if view.temporary {
-                view.temp_create_sql = Some(sql);
-            } else {
+            view.query = self.parse_canonical_view_query(&sql, &view.query);
+            view.create_sql = Rc::from(sql.as_str());
+            if !view.temporary {
                 updates.push((view.name.clone(), sql));
             }
         }
@@ -89855,12 +90006,13 @@ impl Connection {
                 stored_stmt.temporary = false;
                 stored_stmt.to_string()
             });
+        let canonical_query = self.parse_canonical_view_query(&create_sql, &stmt.query);
         self.views.borrow_mut().push(ViewDef {
             name: view_name.clone(),
             columns: stmt.columns.clone(),
-            query: stmt.query.clone(),
+            query: canonical_query,
             temporary: target_is_temp,
-            temp_create_sql: target_is_temp.then(|| create_sql.clone()),
+            create_sql: Rc::from(create_sql.as_str()),
         });
         self.rebuild_schema_indices();
 
@@ -95138,7 +95290,7 @@ impl Connection {
     /// INSTEAD OF trigger frame: the explicit `CREATE VIEW v(cols)` list when
     /// present, otherwise the column names inferred from the view's SELECT.
     fn view_trigger_column_names(&self, view_name: &str) -> Result<Vec<String>> {
-        let query = {
+        let (query, create_sql) = {
             let views = self.views.borrow();
             let view = views
                 .iter()
@@ -95149,8 +95301,9 @@ impl Connection {
             if !view.columns.is_empty() {
                 return Ok(view.columns.clone());
             }
-            view.query.clone()
+            (view.query.clone(), Rc::clone(&view.create_sql))
         };
+        let _view_sql = self.enter_source_sql(create_sql);
         Ok(self.select_result_column_names(&query, &[], &mut Vec::new()))
     }
 
@@ -97130,16 +97283,22 @@ impl Connection {
                     // connection-local TEMP table silently replace a MAIN table
                     // while expanding `*`, yielding column metadata that does
                     // not match the rows produced below.
-                    let inferred_col_names = view.columns.is_empty().then(|| {
-                        Self::deduplicate_relation_column_names(self.select_result_column_names(
-                            &executable_view_query,
-                            &[],
-                            &mut Vec::new(),
-                        ))
-                    });
-                    let view_rows = self
-                        .execute_statement(&Statement::Select(executable_view_query), None)
-                        .await?;
+                    let (inferred_col_names, view_rows) = {
+                        let _view_sql = self.enter_source_sql(Rc::clone(&view.create_sql));
+                        let inferred_col_names = view.columns.is_empty().then(|| {
+                            Self::deduplicate_relation_column_names(
+                                self.select_result_column_names(
+                                    &executable_view_query,
+                                    &[],
+                                    &mut Vec::new(),
+                                ),
+                            )
+                        });
+                        let view_rows = self
+                            .execute_statement(&Statement::Select(executable_view_query), None)
+                            .await?;
+                        (inferred_col_names, view_rows)
+                    };
                     // bd-ws183: an explicit `CREATE VIEW v(c1, c2, ...)` column
                     // list renames the view's output columns; only fall back to
                     // the SELECT's own result names when no list was declared.
@@ -97643,16 +97802,12 @@ impl Connection {
         }
 
         for view in views.iter().filter(|view| view.temporary) {
-            let view_sql = view
-                .temp_create_sql
-                .clone()
-                .unwrap_or_else(|| format!("CREATE VIEW {}", view.name));
             rows.push(vec![
                 SqliteValue::Text("view".into()),
                 SqliteValue::Text(view.name.clone().into()),
                 SqliteValue::Text(view.name.clone().into()),
                 SqliteValue::Integer(0),
-                SqliteValue::Text(view_sql.into()),
+                SqliteValue::Text(view.create_sql.as_ref().into()),
             ]);
         }
 
@@ -135866,7 +136021,7 @@ impl Connection {
                         columns: stmt.columns.clone(),
                         query: stmt.query.clone(),
                         temporary: false,
-                        temp_create_sql: None,
+                        create_sql: Rc::from(create_sql.as_str()),
                     });
                     continue;
                 }
@@ -137820,15 +137975,18 @@ impl<'a> CteResultMetadataResolver<'a> {
         // the statement that references the view must not leak into its body.
         // Use a short-lived resolver for the cloned query while sharing only
         // the view cache/cycle state needed by nested views.
-        let mut metadata = with_view_expansion_stack(|| {
-            resolve_select_metadata_with_view_state(
-                self.connection,
-                self.schemas,
-                &query,
-                Rc::clone(&self.view_cache),
-                Rc::clone(&self.active_views),
-            )
-        });
+        let mut metadata = {
+            let _view_sql = self.connection.enter_source_sql(Rc::clone(&view.create_sql));
+            with_view_expansion_stack(|| {
+                resolve_select_metadata_with_view_state(
+                    self.connection,
+                    self.schemas,
+                    &query,
+                    Rc::clone(&self.view_cache),
+                    Rc::clone(&self.active_views),
+                )
+            })
+        };
         if !view.columns.is_empty() {
             metadata.names = Connection::deduplicate_relation_column_names(view.columns);
         } else {
@@ -137990,12 +138148,26 @@ impl<'a> CteResultMetadataResolver<'a> {
         let mut collations = Vec::new();
         let mut affinity_terms = Vec::new();
 
+        let mut cached_tokens: Option<(Rc<str>, Vec<fsqlite_parser::Token>)> = None;
         for (result_index, column) in columns.iter().enumerate() {
             match column {
                 ResultColumn::Expr { expr, alias } => {
-                    names.push(alias.clone().unwrap_or_else(|| match expr {
-                        Expr::Column(column, _) => column.column.to_string(),
-                        _ => format!("_c{result_index}"),
+                    names.push(alias.clone().unwrap_or_else(|| {
+                        match strip_collate_wrappers(expr) {
+                            Expr::Column(column, _) => column.column.to_string(),
+                            _ => self
+                                .connection
+                                .validated_expression_source_name(
+                                    expr,
+                                    &self.scopes,
+                                    &mut cached_tokens,
+                                )
+                                .unwrap_or_else(|| match strip_collate_wrappers(expr) {
+                                    Expr::Literal(Literal::True, _) => "true".to_owned(),
+                                    Expr::Literal(Literal::False, _) => "false".to_owned(),
+                                    _ => format!("_c{result_index}"),
+                                }),
+                        }
                     }));
                     collations.push(Self::resolve_expr_collation(
                         expr,
@@ -150397,6 +150569,128 @@ fn result_column_widths_fit(original: &Statement, widths: &[usize], name_count: 
         .iter()
         .any(|column| matches!(column, ResultColumn::Star | ResultColumn::TableStar(_)))
         || (widths.len() == columns.len() && widths.iter().sum::<usize>() == name_count)
+}
+
+/// Fast AST check for whether `statement` contains any CTE (`WITH`), FROM-
+/// subquery, or nested subquery expression that could resolve unaliased
+/// expression column names against the statement's own SQL text (`bd-onefg`).
+///
+/// Plain single-table `SELECT`/`INSERT`/`UPDATE`/`DELETE` statements return
+/// `false` in O(1) without allocating an `Rc<str>` on `Connection::source_sql_stack`.
+fn statement_may_need_derived_column_source_sql(statement: &Statement) -> bool {
+    match statement {
+        Statement::Select(select) => select_may_need_derived_column_source_sql(select),
+        Statement::Insert(insert) => {
+            insert.with.is_some()
+                || match &insert.source {
+                    InsertSource::Select(select) => {
+                        select_may_need_derived_column_source_sql(select)
+                    }
+                    InsertSource::Values(rows) => {
+                        rows.iter().any(|row| row.iter().any(expr_has_any_subquery))
+                    }
+                    InsertSource::DefaultValues => false,
+                }
+                || insert.returning.iter().any(|col| {
+                    matches!(col, ResultColumn::Expr { expr, .. } if expr_has_any_subquery(expr))
+                })
+                || insert.upsert.iter().any(|clause| match &clause.action {
+                    fsqlite_ast::UpsertAction::Nothing => false,
+                    fsqlite_ast::UpsertAction::Update {
+                        assignments,
+                        where_clause,
+                    } => {
+                        assignments
+                            .iter()
+                            .any(|assignment| expr_has_any_subquery(&assignment.value))
+                            || where_clause.as_deref().is_some_and(expr_has_any_subquery)
+                    }
+                })
+        }
+        Statement::Update(update) => {
+            update.with.is_some()
+                || update.from.as_ref().is_some_and(from_has_derived_table)
+                || update
+                    .where_clause
+                    .as_ref()
+                    .is_some_and(expr_has_any_subquery)
+                || update
+                    .assignments
+                    .iter()
+                    .any(|assignment| expr_has_any_subquery(&assignment.value))
+                || update.returning.iter().any(|col| {
+                    matches!(col, ResultColumn::Expr { expr, .. } if expr_has_any_subquery(expr))
+                })
+        }
+        Statement::Delete(delete) => {
+            delete.with.is_some()
+                || delete
+                    .where_clause
+                    .as_ref()
+                    .is_some_and(expr_has_any_subquery)
+                || delete.returning.iter().any(|col| {
+                    matches!(col, ResultColumn::Expr { expr, .. } if expr_has_any_subquery(expr))
+                })
+        }
+        Statement::CreateTable(create_table) => matches!(
+            &create_table.body,
+            CreateTableBody::AsSelect(select) if select_may_need_derived_column_source_sql(select)
+        ),
+        Statement::Explain { stmt, .. } => statement_may_need_derived_column_source_sql(stmt),
+        _ => false,
+    }
+}
+
+fn select_may_need_derived_column_source_sql(select: &SelectStatement) -> bool {
+    if select.with.is_some() {
+        return true;
+    }
+    let core_needs = |core: &SelectCore| match core {
+        SelectCore::Select {
+            columns,
+            from,
+            where_clause,
+            group_by,
+            having,
+            ..
+        } => {
+            from.as_ref().is_some_and(from_has_derived_table)
+                || where_clause.as_deref().is_some_and(expr_has_any_subquery)
+                || having.as_deref().is_some_and(expr_has_any_subquery)
+                || columns.iter().any(|col| {
+                    matches!(col, ResultColumn::Expr { expr, .. } if expr_has_any_subquery(expr))
+                })
+                || group_by.iter().any(expr_has_any_subquery)
+        }
+        SelectCore::Values(rows) => rows.iter().any(|row| row.iter().any(expr_has_any_subquery)),
+    };
+    core_needs(&select.body.select)
+        || select
+            .body
+            .compounds
+            .iter()
+            .any(|(_, core)| core_needs(core))
+        || select
+            .order_by
+            .iter()
+            .any(|term| expr_has_any_subquery(&term.expr))
+}
+
+fn from_has_derived_table(from: &FromClause) -> bool {
+    let source_has = |source: &TableOrSubquery| match source {
+        TableOrSubquery::Subquery { .. } => true,
+        TableOrSubquery::ParenJoin(inner) => from_has_derived_table(inner),
+        TableOrSubquery::Table { .. } => false,
+        TableOrSubquery::TableFunction { args, .. } => args.iter().any(expr_has_any_subquery),
+    };
+    source_has(&from.source)
+        || from.joins.iter().any(|join| {
+            source_has(&join.table)
+                || matches!(
+                    &join.constraint,
+                    Some(JoinConstraint::On(expr)) if expr_has_any_subquery(expr)
+                )
+        })
 }
 
 /// [`overlay_result_expression_source_names`] for a SELECT parsed from `sql`
@@ -191489,12 +191783,15 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
             qualify_persistent_view_relations(&mut query);
         }
         let view_state = Rc::clone(&self.view_state);
-        let result = with_view_expansion_stack(|| {
-            self.connection.with_fallback_function_registry(|| {
-                SelectColumnReferenceResolver::with_view_state(self.connection, view_state)
-                    .validate_select(&query)
+        let result = {
+            let _view_sql = self.connection.enter_source_sql(Rc::clone(&view.create_sql));
+            with_view_expansion_stack(|| {
+                self.connection.with_fallback_function_registry(|| {
+                    SelectColumnReferenceResolver::with_view_state(self.connection, view_state)
+                        .validate_select(&query)
+                })
             })
-        });
+        };
         let mut state = self.view_state.borrow_mut();
         state.active.remove(&view_key);
         if result.is_ok() {
@@ -191705,10 +192002,13 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
             qualify_persistent_view_relations(&mut query);
         }
         let view_state = Rc::clone(&self.view_state);
-        let result = with_view_expansion_stack(|| {
-            SelectColumnReferenceResolver::with_view_state(self.connection, view_state)
-                .metadata_select_column_names(&query)
-        });
+        let result = {
+            let _view_sql = self.connection.enter_source_sql(Rc::clone(&view.create_sql));
+            with_view_expansion_stack(|| {
+                SelectColumnReferenceResolver::with_view_state(self.connection, view_state)
+                    .metadata_select_column_names(&query)
+            })
+        };
         let mut state = self.view_state.borrow_mut();
         state.metadata_active.remove(&metadata_key);
         if let Ok(metadata) = &result {
@@ -191933,6 +192233,7 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
                 let mut approximate_names = Vec::with_capacity(columns.len());
                 let mut generated_suffix_upper_bounds = Vec::with_capacity(columns.len());
                 let mut width_is_exact = true;
+                let mut cached_tokens: Option<(Rc<str>, Vec<fsqlite_parser::Token>)> = None;
                 for column in columns {
                     match column {
                         ResultColumn::Star => {
@@ -191996,8 +192297,19 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
                                 generated_suffix_upper_bounds.push(None);
                             }
                             _ => {
-                                names.push(expr.to_string());
-                                approximate_names.push(true);
+                                if let Some(source_name) =
+                                    self.connection.validated_expression_source_name(
+                                        expr,
+                                        &self.cte_scopes,
+                                        &mut cached_tokens,
+                                    )
+                                {
+                                    names.push(source_name);
+                                    approximate_names.push(false);
+                                } else {
+                                    names.push(expr.to_string());
+                                    approximate_names.push(true);
+                                }
                                 generated_suffix_upper_bounds.push(None);
                             }
                         },
