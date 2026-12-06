@@ -74585,6 +74585,12 @@ impl Connection {
             {
                 return Ok(value);
             }
+            // bd-zmt2x: a lone `DEFAULT id` operand is the string it spells;
+            // read as an expression, a keyword (`cast`, `Key`) would not
+            // parse or would lose its spelling.
+            if let Some(spelling) = fsqlite_parser::default_id_spelling(trimmed) {
+                return Ok(SqliteValue::Text(spelling.into()));
+            }
 
             let sql = format!("SELECT {trimmed}");
             let mut statement = parse_single_statement(&sql)?;
@@ -91924,6 +91930,10 @@ impl Connection {
         }
         if let Ok(i) = literal_sql.parse::<i64>() {
             return Some(SqliteValue::Integer(i));
+        }
+        // bd-zmt2x: a lone `DEFAULT id` operand is the string it spells.
+        if let Some(spelling) = fsqlite_parser::default_id_spelling(trimmed) {
+            return Some(SqliteValue::Text(spelling.into()));
         }
         let sql = format!("SELECT {trimmed}");
         let Ok(Statement::Select(select)) = parse_single_statement(&sql) else {
@@ -134851,6 +134861,12 @@ impl Connection {
         {
             return value.apply_affinity(affinity);
         }
+        // bd-zmt2x: a lone `DEFAULT id` operand is the string it spells, as
+        // the INSERT path reads it; read as an expression, a keyword (`cast`,
+        // `indexed`) would not parse and `Key` would lose its case.
+        if let Some(spelling) = fsqlite_parser::default_id_spelling(trimmed) {
+            return SqliteValue::Text(spelling.into()).apply_affinity(affinity);
+        }
         let select_sql = format!("SELECT {trimmed}");
         if let Ok(Statement::Select(select)) = parse_single_statement(&select_sql)
             && let SelectCore::Select { columns, .. } = &select.body.select
@@ -134889,8 +134905,13 @@ impl Connection {
     }
 
     #[cfg(test)]
-    fn parse_column_default_value(dv: &str) -> SqliteValue {
-        let dv = Self::strip_wrapping_default_parens(dv);
+    fn parse_column_default_value(default_sql: &str) -> SqliteValue {
+        // bd-zmt2x: a lone `DEFAULT id` operand (`[br]`, `Key`) is the string
+        // it spells, not its bracketed or reparsed text.
+        if let Some(spelling) = fsqlite_parser::default_id_spelling(default_sql) {
+            return SqliteValue::Text(spelling.into());
+        }
+        let dv = Self::strip_wrapping_default_parens(default_sql);
         if dv.eq_ignore_ascii_case("NULL") {
             SqliteValue::Null
         } else if let Ok(i) = dv.parse::<i64>() {
@@ -311275,6 +311296,14 @@ mod pager_routing_tests {
             ("'q'", SqliteValue::Text("q".into())),
             ("('a)b')", SqliteValue::Text("a)b".into())),
             ("fallback", SqliteValue::Text("fallback".into())),
+            // bd-zmt2x: a keyword stock reads as an ID is its spelling, as
+            // written; a quoted ID is dequoted. NULL, TRUE and CURRENT_* in
+            // this table stay values.
+            ("Key", SqliteValue::Text("Key".into())),
+            ("indexed", SqliteValue::Text("indexed".into())),
+            ("cast", SqliteValue::Text("cast".into())),
+            ("raise", SqliteValue::Text("raise".into())),
+            ("[b r]", SqliteValue::Text("b r".into())),
             ("x'ab'", SqliteValue::Blob(Arc::from(&[0xab_u8][..]))),
             ("TRUE", SqliteValue::Integer(1)),
             ("NULL", SqliteValue::Null),

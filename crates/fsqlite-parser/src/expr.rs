@@ -3720,11 +3720,12 @@ impl Parser {
         ParseMachine::for_expr(self).run_expr()
     }
 
-    /// Parse the operand of an unparenthesized column `DEFAULT`.
-    ///
-    /// Stock accepts only `DEFAULT [PLUS|MINUS] term` here, so in
-    /// `DEFAULT 0 NOT NULL` or `DEFAULT 'x' COLLATE NOCASE` the trailing words
-    /// are the next column constraints, not postfix operators on the default.
+    /// Parse the operand of an unparenthesized column `DEFAULT` the way older
+    /// fsqlite did, for a stored schema it wrote: any prefix expression
+    /// (`CAST(...)`, `NOT 1`, `-abs(1)`), stopping before binary operators so
+    /// that in `DEFAULT 0 NOT NULL` or `DEFAULT 'x' COLLATE NOCASE` the
+    /// trailing words stay the next column constraints. New statements take
+    /// stock's grammar (`Parser::parse_default_operand`, bd-zmt2x).
     pub(crate) fn parse_default_term(&mut self) -> Result<Expr, ParseError> {
         ParseMachine::for_expr_with_min_bp(self, bp::DEFAULT_TERM)
             .run_expr()

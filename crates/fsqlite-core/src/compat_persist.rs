@@ -3868,10 +3868,11 @@ pub(crate) fn format_default_value(dv: &DefaultValue) -> String {
 /// grouping parentheses, so a slice that does not reparse to the same
 /// expression falls back to the AST rendering. The stored text is also
 /// re-parsed to evaluate INSERT defaults, so it must read back as the same
-/// value: an unparenthesized identifier spelling of a string default
-/// (`DEFAULT "dq"`, `DEFAULT dq`, `DEFAULT [dq]`) is kept as written, as stock
-/// reports it, because every DEFAULT evaluator reads a lone identifier as that
-/// string (stock's `DEFAULT id` production).
+/// value: an unparenthesized identifier or keyword spelling of a string
+/// default (`DEFAULT "dq"`, `DEFAULT dq`, `DEFAULT [dq]`, `DEFAULT Key`) is
+/// kept as written, as stock reports it, because every DEFAULT evaluator reads
+/// such a lone operand as that string through
+/// `fsqlite_parser::default_id_spelling` (stock's `DEFAULT id` production).
 pub(crate) fn default_value_source_text(dv: &DefaultValue, sql: &str) -> String {
     let (DefaultValue::Expr(expr) | DefaultValue::ParenExpr(expr)) = dv;
     let span = expr.span();
@@ -3887,26 +3888,14 @@ pub(crate) fn default_value_source_text(dv: &DefaultValue, sql: &str) -> String 
     format_default_value(dv)
 }
 
-/// Whether `text` is a single identifier token (bare, `"..."`, `[...]` or
-/// `` `...` ``) naming exactly the string literal `expr`.
+/// Whether `text` is one `DEFAULT id` operand (an identifier, bare, `"..."`,
+/// `[...]` or `` `...` ``, or a keyword stock reads as an ID, such as `abort`
+/// or `Key`) spelling exactly the string literal `expr` (bd-zmt2x).
 fn is_identifier_spelling_of(text: &str, expr: &Expr) -> bool {
     let Expr::Literal(Literal::String(value), _) = expr else {
         return false;
     };
-    let tokens = fsqlite_parser::Lexer::tokenize(text);
-    match tokens.as_slice() {
-        [token, rest @ ..] => {
-            rest.iter()
-                .all(|token| matches!(token.kind, fsqlite_parser::TokenKind::Eof))
-                && matches!(
-                    &token.kind,
-                    fsqlite_parser::TokenKind::Id(name)
-                        | fsqlite_parser::TokenKind::QuotedId(name, _)
-                        if **name == **value
-                )
-        }
-        [] => false,
-    }
+    fsqlite_parser::default_id_spelling(text).is_some_and(|spelling| spelling == **value)
 }
 
 fn indexed_column_name(indexed_column: &fsqlite_ast::IndexedColumn) -> Option<&str> {

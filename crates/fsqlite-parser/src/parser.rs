@@ -18,14 +18,14 @@ use fsqlite_ast::{
     NullsOrder, OrderingTerm, PragmaStatement, PragmaValue, QualifiedName, QualifiedTableRef,
     ResultColumn, RollbackStatement, SelectCore, SelectStatement, SortDirection, Span, Statement,
     TableConstraint, TableConstraintKind, TimeTravelClause, TimeTravelTarget, TransactionMode,
-    TriggerEvent, TriggerTiming, TypeName, UpdateStatement, UpsertAction, UpsertClause,
+    TriggerEvent, TriggerTiming, TypeName, UnaryOp, UpdateStatement, UpsertAction, UpsertClause,
     UpsertTarget, VacuumStatement, ValuesClause, WithClause,
 };
 #[cfg(test)]
 use fsqlite_ast::{
     CompoundOp, CteMaterialized, Distinctness, FrameBound, FrameExclude, FrameSpec, FrameType,
-    FromClause, JoinClause, JoinConstraint, SelectBody, TableOrSubquery, UnaryOp,
-    ValuesRepresentation, WindowDef, WindowReference, WindowSpec,
+    FromClause, JoinClause, JoinConstraint, SelectBody, TableOrSubquery, ValuesRepresentation,
+    WindowDef, WindowReference, WindowSpec,
 };
 
 #[cfg(test)]
@@ -298,7 +298,8 @@ pub struct Parser {
     reading_stored_schema: bool,
     // The source text, kept only where token spelling matters: cache PRAGMAs
     // interpret a number's spelling, virtual table modules receive their
-    // argument text, and ATTACH retains the case of keyword aliases. Only
+    // argument text, ATTACH retains the case of keyword aliases, and a
+    // keyword used as a bare DEFAULT stores its spelling. Only
     // from_sql can retain it; caller-built token streams have already lost
     // e.g. the distinction between 1e3 and 1000.0.
     source_sql: Option<String>,
@@ -403,13 +404,21 @@ impl Parser {
     }
 
     fn preserve_source_where_needed(&mut self, sql: &str) {
-        // Ordinary SQL does not need a second copy of its source text.
-        if self.tokens.iter().any(|token| {
-            matches!(
-                token.kind,
-                TokenKind::KwPragma | TokenKind::KwVirtual | TokenKind::KwAttach
-            )
-        }) {
+        // Ordinary SQL does not need a second copy of its source text. A
+        // keyword used as a bare DEFAULT stores its spelling (bd-zmt2x).
+        let needs_source = self
+            .tokens
+            .iter()
+            .enumerate()
+            .any(|(index, token)| match token.kind {
+                TokenKind::KwPragma | TokenKind::KwVirtual | TokenKind::KwAttach => true,
+                TokenKind::KwDefault => self
+                    .tokens
+                    .get(index + 1)
+                    .is_some_and(|next| is_default_id_keyword(&next.kind)),
+                _ => false,
+            });
+        if needs_source {
             self.source_sql = Some(sql.to_owned());
         }
     }
@@ -2195,28 +2204,8 @@ impl Parser {
                 let expr = self.parse_expr()?;
                 self.expect_token(&TokenKind::RightParen)?;
                 ColumnConstraintKind::Default(DefaultValue::ParenExpr(expr))
-            } else if let TokenKind::Id(name) | TokenKind::QuotedId(name, _) = self.peek().clone() {
-                // SQLite quirk: a BARE (unparenthesized) identifier after DEFAULT is
-                // treated as a STRING LITERAL, not a column reference — a column
-                // DEFAULT cannot reference other columns. Stock's grammar
-                // (`ccons ::= DEFAULT scantok id`) takes any identifier token, so
-                // `DEFAULT abc`, `DEFAULT "abc"`, `DEFAULT [abc]` and
-                // ``DEFAULT `abc` `` all yield the string 'abc'; `DEFAULT (abc)`
-                // stays an expression and is later rejected as non-constant.
-                // Keyword constants (TRUE/FALSE/NULL/CURRENT_*) lex as keywords
-                // (not Id), so they fall through to the term parse below and
-                // keep their literal meaning.
-                let span = self.current_span();
-                self.advance();
-                ColumnConstraintKind::Default(DefaultValue::Expr(Expr::Literal(
-                    Literal::String(name.to_string()),
-                    span,
-                )))
             } else {
-                // A full expression parse would read `DEFAULT 0 NOT NULL` as
-                // the default `0 IS NOT NULL` (= 1) and drop the constraint.
-                let expr = self.parse_default_term()?;
-                ColumnConstraintKind::Default(DefaultValue::Expr(expr))
+                ColumnConstraintKind::Default(DefaultValue::Expr(self.parse_default_operand()?))
             }
         } else if self.eat_kw(&TokenKind::KwCollate) {
             ColumnConstraintKind::Collate(self.parse_identifier()?)
@@ -2244,6 +2233,106 @@ impl Parser {
             return Ok(None);
         };
         Ok(Some(ColumnConstraint { name, kind }))
+    }
+
+    /// The operand of an unparenthesized column `DEFAULT`.
+    ///
+    /// Stock's grammar admits only `DEFAULT [PLUS|MINUS] term`, where `term`
+    /// is one NULL, number, string, blob or CURRENT_* keyword, and
+    /// `DEFAULT ID|INDEXED`. So in `DEFAULT 0 NOT NULL` or
+    /// `DEFAULT 'x' COLLATE NOCASE` the words after the term are the next
+    /// column constraints, and anything else (`CAST(1 AS INT)`, `NOT 1`,
+    /// `-abs(1)`, `+-1`, `CASE ...`, `?`) is a syntax error at the first token
+    /// that does not fit. Accepting more would persist a schema stock cannot
+    /// parse, leaving the whole file unreadable to it (bd-zmt2x).
+    fn parse_default_operand(&mut self) -> Result<Expr, ParseError> {
+        let start = self.pos;
+        let operand = self.parse_stock_default_operand();
+        // An older fsqlite stored prefix expressions here: `NOT 1`, `-abs(1)`,
+        // and calls such as `CAST(1 AS INT)` or `replace('a', 'b', 'c')`,
+        // whose name the stock grammar reads as an ID before failing at `(`
+        // (nothing in it follows the operand with `(`). Its schemas stay
+        // readable, as with the historical table-constraint order.
+        if self.reading_stored_schema
+            && (operand.is_err() || matches!(self.peek(), TokenKind::LeftParen))
+        {
+            self.pos = start;
+            return self.parse_default_term();
+        }
+        operand
+    }
+
+    fn parse_stock_default_operand(&mut self) -> Result<Expr, ParseError> {
+        let sign_span = self.current_span();
+        let sign = match self.peek() {
+            TokenKind::Plus => Some(UnaryOp::Plus),
+            TokenKind::Minus => Some(UnaryOp::Negate),
+            _ => None,
+        };
+        if sign.is_some() {
+            self.advance();
+        }
+        let span = self.current_span();
+        let literal = match self.peek().clone() {
+            TokenKind::Integer(value) => Literal::Integer(value),
+            TokenKind::OversizedInt(digits) => {
+                if sign == Some(UnaryOp::Negate) && digits == "9223372036854775808" {
+                    self.advance();
+                    return Ok(Expr::Literal(
+                        Literal::Integer(i64::MIN),
+                        sign_span.merge(span),
+                    ));
+                }
+                Literal::Float(
+                    digits
+                        .parse::<f64>()
+                        .map_err(|_| self.err_msg("integer out of range"))?,
+                )
+            }
+            TokenKind::Float(value) => Literal::Float(value),
+            TokenKind::String(value) => Literal::String(value),
+            TokenKind::Blob(value) => Literal::Blob(value),
+            TokenKind::KwNull => Literal::Null,
+            TokenKind::KwCurrentTime => Literal::CurrentTime,
+            TokenKind::KwCurrentDate => Literal::CurrentDate,
+            TokenKind::KwCurrentTimestamp => Literal::CurrentTimestamp,
+            // `DEFAULT ID|INDEXED` takes no sign. Stock turns the identifiers
+            // TRUE and FALSE into booleans and every other ID into the string
+            // it spells, never a column reference: `DEFAULT abc`, `"abc"`,
+            // `[abc]` and `abc` in backquotes all give 'abc', and `DEFAULT
+            // abort` gives 'abort'. `DEFAULT (abc)` stays an expression and is
+            // later rejected as non-constant.
+            TokenKind::KwTrue if sign.is_none() => Literal::True,
+            TokenKind::KwFalse if sign.is_none() => Literal::False,
+            TokenKind::Id(name) | TokenKind::QuotedId(name, _) if sign.is_none() => {
+                Literal::String(name.to_string())
+            }
+            keyword if sign.is_none() && is_default_id_keyword(&keyword) => {
+                Literal::String(self.keyword_spelling(&keyword, span))
+            }
+            _ => return Err(self.err_expected("a DEFAULT term")),
+        };
+        self.advance();
+        let expr = Expr::Literal(literal, span);
+        Ok(match sign {
+            Some(op) => Expr::UnaryOp {
+                op,
+                expr: Box::new(expr),
+                span: sign_span.merge(span),
+            },
+            None => expr,
+        })
+    }
+
+    /// A keyword token as written. Without the source (a caller-built token
+    /// stream) its canonical spelling stands in.
+    fn keyword_spelling(&self, keyword: &TokenKind, span: Span) -> String {
+        self.source_sql
+            .as_deref()
+            .and_then(|sql| sql.get(span.start as usize..span.end as usize))
+            .or_else(|| keyword.keyword_str())
+            .unwrap_or_default()
+            .to_owned()
     }
 
     fn parse_on_conflict(&mut self) -> Result<Option<ConflictAction>, ParseError> {
@@ -3241,6 +3330,62 @@ pub(crate) fn starts_post_dot_identifier(k: &TokenKind) -> bool {
                 | TokenKind::KwWhen
                 | TokenKind::KwWhere
         ))
+}
+
+/// Whether stock reads keyword `k` as the `ID|INDEXED` of an unparenthesized
+/// `DEFAULT`, storing its spelling as a string: `INDEXED` and every keyword
+/// that falls back to ID (or that stock does not reserve at all). That is the
+/// keyword part of the post-dot name set (`nm ::= ID|INDEXED|STRING|JOIN_KW`)
+/// without the join keywords. TRUE, FALSE, NULL and CURRENT_* are matched as
+/// terms before this is asked (bd-zmt2x).
+fn is_default_id_keyword(k: &TokenKind) -> bool {
+    k.keyword_str().is_some()
+        && starts_post_dot_identifier(k)
+        && !matches!(
+            k,
+            TokenKind::KwCross
+                | TokenKind::KwFull
+                | TokenKind::KwInner
+                | TokenKind::KwLeft
+                | TokenKind::KwNatural
+                | TokenKind::KwOuter
+                | TokenKind::KwRight
+        )
+}
+
+/// The string a column DEFAULT's text spells when the text is one operand of
+/// stock's `DEFAULT id` production.
+///
+/// That operand is an identifier, dequoted (`dq`, `"dq"`, `[dq]`), or a
+/// keyword stock reads as an ID, kept as written (`abort`, `Key`, `cast`).
+/// This is the text fsqlite stores for such a default and `PRAGMA table_info`
+/// reports, so every reader of the stored text takes the string from here
+/// rather than reparsing the text as an expression, where a keyword is a
+/// syntax error or loses its spelling (bd-zmt2x). `None` for any other text,
+/// including TRUE, FALSE and CURRENT_*, which are values.
+#[must_use]
+pub fn default_id_spelling(text: &str) -> Option<String> {
+    let text = text.trim();
+    let tokens = Lexer::tokenize(text);
+    let [token, rest @ ..] = tokens.as_slice() else {
+        return None;
+    };
+    if !rest
+        .iter()
+        .all(|token| matches!(token.kind, TokenKind::Eof))
+    {
+        return None;
+    }
+    match &token.kind {
+        TokenKind::Id(name) | TokenKind::QuotedId(name, _) => Some(name.to_string()),
+        TokenKind::KwTrue
+        | TokenKind::KwFalse
+        | TokenKind::KwCurrentTime
+        | TokenKind::KwCurrentDate
+        | TokenKind::KwCurrentTimestamp => None,
+        keyword if is_default_id_keyword(keyword) => Some(text.to_owned()),
+        _ => None,
+    }
 }
 
 pub(crate) fn starts_table_star_qualifier(k: &TokenKind) -> bool {
@@ -8446,12 +8591,231 @@ mod tests {
             "CREATE TABLE t (a INTEGER DEFAULT 1 + 2)",
             "CREATE TABLE t (a TEXT DEFAULT 'a' || 'b')",
             "CREATE TABLE t (a INTEGER DEFAULT 0 IS NOT NULL)",
+            // bd-zmt2x: only one signed term or a bare ID, never a prefix
+            // expression stock's grammar cannot reparse.
+            "CREATE TABLE t (a INTEGER DEFAULT CAST(1 AS INT))",
+            "CREATE TABLE t (a INTEGER DEFAULT abs(1))",
+            "CREATE TABLE t (a INTEGER DEFAULT -abs(1))",
+            "CREATE TABLE t (a INTEGER DEFAULT NOT 1)",
+            "CREATE TABLE t (a INTEGER DEFAULT -true)",
+            "CREATE TABLE t (a INTEGER DEFAULT +-1)",
+            "CREATE TABLE t (a INTEGER DEFAULT - -1)",
+            "CREATE TABLE t (a INTEGER DEFAULT +abc)",
+            "CREATE TABLE t (a INTEGER DEFAULT CASE WHEN 1 THEN 2 END)",
+            "CREATE TABLE t (a INTEGER DEFAULT EXISTS (SELECT 1))",
+            "CREATE TABLE t (a INTEGER DEFAULT ?)",
+            "CREATE TABLE t (a INTEGER DEFAULT left)",
+            "ALTER TABLE t ADD COLUMN a INTEGER DEFAULT CAST(1 AS INT)",
         ] {
             let mut p = Parser::from_sql(sql);
             let (_, errs) = p.parse_all();
             assert!(!errs.is_empty(), "expected a syntax error for `{sql}`");
         }
         parse_one("CREATE TABLE t (a INTEGER DEFAULT (1 + 2) NOT NULL)");
+    }
+
+    fn only_column_default(sql: &str) -> Expr {
+        let Statement::CreateTable(ct) = parse_one(sql) else {
+            unreachable!("expected CreateTable for `{sql}`");
+        };
+        let CreateTableBody::Columns { columns, .. } = &ct.body else {
+            unreachable!("expected Columns body for `{sql}`");
+        };
+        match columns[0].constraints.as_slice() {
+            [
+                ColumnConstraint {
+                    kind: ColumnConstraintKind::Default(DefaultValue::Expr(expr)),
+                    ..
+                },
+            ] => expr.clone(),
+            other => panic!("`{sql}`: expected one unparenthesized DEFAULT, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_column_default_keyword_ids_match_stock() {
+        // bd-zmt2x: SQLite 3.54.1, `CREATE TABLE t(a DEFAULT <kw>, b)` for every
+        // fsqlite keyword. These are stored as the string they spell (stock's
+        // `DEFAULT ID|INDEXED` with the keyword falling back to ID) ...
+        const STRING: &str = "ABORT ACTION AFTER ALWAYS ANALYZE ASC ATTACH BEFORE BEGIN BY \
+            CASCADE CAST COLUMN COMMITSEQ CONCURRENT CONFLICT DATABASE DEFERRED DESC DETACH DO \
+            EACH END EXCLUDE EXCLUSIVE EXPLAIN FAIL FILTER FIRST FOLLOWING FOR GENERATED GLOB \
+            GROUPS IF IGNORE IMMEDIATE INDEXED INITIALLY INSTEAD KEY LAST LIKE MATCH MATERIALIZED \
+            NO NULLS OF OFFSET OTHERS OVER PARTITION PLAN PRAGMA PRECEDING QUERY RAISE RANGE \
+            RECURSIVE REGEXP REINDEX RELEASE RENAME REPLACE RESTRICT ROLLBACK ROW ROWS SAVEPOINT \
+            STORED STRICT TEMP TEMPORARY TIES TRIGGER UNBOUNDED VACUUM VIEW VIRTUAL WINDOW WITH \
+            WITHOUT";
+        // ... and these are syntax errors.
+        const REJECTED: &str = "ADD ALL ALTER AND AS AUTOINCREMENT BETWEEN CASE CHECK COLLATE \
+            COMMIT CONSTRAINT CREATE CROSS DEFAULT DEFERRABLE DELETE DISTINCT DROP ELSE ESCAPE \
+            EXCEPT EXISTS FOREIGN FROM FULL GROUP HAVING IN INDEX INNER INSERT INTERSECT INTO IS \
+            ISNULL JOIN LEFT LIMIT NATURAL NOT NOTHING NOTNULL ON OR ORDER OUTER PRIMARY \
+            REFERENCES RETURNING RIGHT SELECT SET TABLE THEN TO TRANSACTION UNION UNIQUE UPDATE \
+            USING VALUES WHEN WHERE";
+        assert_eq!(
+            (
+                STRING.split_whitespace().count(),
+                REJECTED.split_whitespace().count()
+            ),
+            (82, 64)
+        );
+        for keyword in STRING.split_whitespace() {
+            // Stock keeps the spelling as written.
+            let spelled = keyword.to_ascii_lowercase();
+            let sql = format!("CREATE TABLE t (a DEFAULT {spelled}, b)");
+            assert!(
+                matches!(
+                    only_column_default(&sql),
+                    Expr::Literal(Literal::String(s), _) if s == spelled
+                ),
+                "`{sql}` must store the string '{spelled}'"
+            );
+            // The stored text reads back as the same string.
+            assert_eq!(
+                default_id_spelling(&spelled).as_deref(),
+                Some(spelled.as_str())
+            );
+        }
+        for keyword in REJECTED.split_whitespace() {
+            let sql = format!("CREATE TABLE t (a DEFAULT {keyword}, b)");
+            let (_, errs) = Parser::from_sql(&sql).parse_all();
+            assert!(!errs.is_empty(), "expected a syntax error for `{sql}`");
+            assert_eq!(
+                default_id_spelling(keyword),
+                None,
+                "`{keyword}` spells no DEFAULT id"
+            );
+        }
+        // TRUE and FALSE are booleans, NULL and CURRENT_* their terms; a sign
+        // takes only a term.
+        assert!(matches!(
+            only_column_default("CREATE TABLE t (a DEFAULT true)"),
+            Expr::Literal(Literal::True, _)
+        ));
+        assert!(matches!(
+            only_column_default("CREATE TABLE t (a DEFAULT -NULL)"),
+            Expr::UnaryOp {
+                op: UnaryOp::Negate,
+                ..
+            }
+        ));
+        assert!(matches!(
+            only_column_default("CREATE TABLE t (a DEFAULT -x'01')"),
+            Expr::UnaryOp {
+                op: UnaryOp::Negate,
+                ..
+            }
+        ));
+        assert!(matches!(
+            only_column_default("CREATE TABLE t (a DEFAULT -9223372036854775808)"),
+            Expr::Literal(Literal::Integer(i64::MIN), _)
+        ));
+        assert!(matches!(
+            only_column_default("CREATE TABLE t (a DEFAULT [br])"),
+            Expr::Literal(Literal::String(s), _) if s == "br"
+        ));
+    }
+
+    #[test]
+    fn test_default_id_spelling_reads_one_id_operand() {
+        // bd-zmt2x: the string a stored `DEFAULT id` text spells, as the
+        // DEFAULT production stores it.
+        for (text, spelled) in [
+            ("dq", "dq"),
+            ("\"dq\"", "dq"),
+            ("[d q]", "d q"),
+            ("`dq`", "dq"),
+            ("  Key ", "Key"),
+            ("CaSt", "CaSt"),
+            ("rowid", "rowid"),
+        ] {
+            assert_eq!(
+                default_id_spelling(text).as_deref(),
+                Some(spelled),
+                "{text}"
+            );
+        }
+        // Values, literals, signed terms, expressions and anything that is not
+        // exactly one operand spell no string.
+        for text in [
+            "",
+            "true",
+            "FALSE",
+            "NULL",
+            "current_time",
+            "CURRENT_DATE",
+            "current_timestamp",
+            "'dq'",
+            "x'01'",
+            "1",
+            "-1",
+            "+dq",
+            "(dq)",
+            "dq dq",
+            "a.b",
+            "abs(1)",
+            "left",
+        ] {
+            assert_eq!(default_id_spelling(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn test_stored_schema_keeps_a_legacy_default_readable() {
+        // bd-zmt2x: an older fsqlite persisted unparenthesized defaults stock's
+        // grammar rejects. A new statement refuses them; its stored schema
+        // still loads, with the following constraints and columns intact.
+        let sql = "CREATE TABLE t (a DEFAULT CAST(1 AS INT) NOT NULL, b DEFAULT NOT 1, \
+                   c DEFAULT replace('a', 'b', 'c'), d DEFAULT abort, e)";
+        assert!(!Parser::from_sql(sql).parse_all().1.is_empty());
+        let Ok(Statement::CreateTable(ct)) = Parser::parse_stored_schema_statement(sql) else {
+            panic!("stored schema `{sql}` must stay readable");
+        };
+        let CreateTableBody::Columns { columns, .. } = &ct.body else {
+            unreachable!("expected Columns body");
+        };
+        assert_eq!(columns.len(), 5);
+        assert!(matches!(
+            columns[0].constraints.as_slice(),
+            [
+                ColumnConstraint {
+                    kind: ColumnConstraintKind::Default(DefaultValue::Expr(Expr::Cast { .. })),
+                    ..
+                },
+                ColumnConstraint {
+                    kind: ColumnConstraintKind::NotNull { .. },
+                    ..
+                },
+            ]
+        ));
+        assert!(matches!(
+            columns[1].constraints.as_slice(),
+            [ColumnConstraint {
+                kind: ColumnConstraintKind::Default(DefaultValue::Expr(Expr::UnaryOp {
+                    op: UnaryOp::Not,
+                    ..
+                })),
+                ..
+            }]
+        ));
+        assert!(matches!(
+            columns[2].constraints.as_slice(),
+            [ColumnConstraint {
+                kind: ColumnConstraintKind::Default(DefaultValue::Expr(Expr::FunctionCall { .. })),
+                ..
+            }]
+        ));
+        // A stock-grammar keyword default is unchanged in a stored schema.
+        assert!(matches!(
+            columns[3].constraints.as_slice(),
+            [ColumnConstraint {
+                kind: ColumnConstraintKind::Default(DefaultValue::Expr(Expr::Literal(
+                    Literal::String(s),
+                    _
+                ))),
+                ..
+            }] if s == "abort"
+        ));
     }
 
     #[test]

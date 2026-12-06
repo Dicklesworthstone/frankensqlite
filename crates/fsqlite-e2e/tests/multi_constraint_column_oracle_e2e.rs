@@ -262,3 +262,231 @@ fn default_term_on_stock_created_file() {
         );
     });
 }
+
+/// bd-zmt2x: stock's grammar for an unparenthesized DEFAULT is one term
+/// (NULL, number, string, blob, CURRENT_*) with an optional sign, or a bare
+/// identifier, `INDEXED` or keyword that falls back to ID, which it stores as
+/// the string it spells. These are syntax errors there ...
+const BD_ZMT2X_REJECTED: &[&str] = &[
+    "CAST(1 AS INT)",
+    "abs(1)",
+    "-abs(1)",
+    "NOT 1",
+    "-true",
+    "+-1",
+    "- -1",
+    "+abc",
+    "CASE WHEN 1 THEN 2 END",
+    "EXISTS (SELECT 1)",
+    "?",
+    "left",
+    "select",
+    "1 + 2",
+    "'a' || 'b'",
+];
+
+/// ... and these are defaults stock stores.
+const BD_ZMT2X_ACCEPTED: &[&str] = &[
+    "abort",
+    "Key",
+    "replace",
+    "indexed",
+    "glob",
+    "like",
+    "raise",
+    "cast",
+    "match",
+    "window",
+    "stored",
+    "concurrent",
+    "with",
+    "true",
+    "FALSE",
+    "-NULL",
+    "-x'01'",
+    "-'abc'",
+    "+'x'",
+    "1_000",
+    "0x10",
+    "-0x10",
+    "1e5",
+    ".5",
+    "\"dq\"",
+    "[br]",
+    "rowid",
+    "-9223372036854775808",
+    "9223372036854775808",
+    "(abs(-3))",
+];
+
+async fn bd_zmt2x_frank(conn: &Connection, sql: &str) -> String {
+    if sql.starts_with("SELECT") {
+        match frank_rows(conn, sql).await {
+            Ok(rows) => format!("{rows:?}"),
+            Err(e) => format!("ERR {e}"),
+        }
+    } else {
+        match conn.execute(sql).await {
+            Ok(_) => "OK".to_owned(),
+            Err(e) => format!("ERR {e}"),
+        }
+    }
+}
+
+fn bd_zmt2x_stock(conn: &rusqlite::Connection, sql: &str) -> String {
+    // rusqlite's Display appends " in <sql> at offset <n>" to a prepare
+    // error; fsqlite must carry the engine's message itself.
+    let message = |error: rusqlite::Error| match error {
+        rusqlite::Error::SqlInputError { msg, .. } => msg,
+        other => other.to_string(),
+    };
+    if sql.starts_with("SELECT") {
+        if let Err(error) = conn.prepare(sql) {
+            return format!("ERR {}", message(error));
+        }
+        match sqlite_rows(conn, sql) {
+            Ok(rows) => format!("{rows:?}"),
+            Err(e) => format!("ERR {e}"),
+        }
+    } else {
+        match conn.execute_batch(sql) {
+            Ok(()) => "OK".to_owned(),
+            Err(e) => format!("ERR {}", message(e)),
+        }
+    }
+}
+
+#[test]
+fn unparenthesized_default_grammar_like_stock_bd_zmt2x() {
+    asupersync::test_utils::run_test(|| async {
+        let frank = Connection::open(":memory:").await.expect("open frank");
+        let stock = rusqlite::Connection::open_in_memory().expect("open stock");
+        frank
+            .execute("CREATE TABLE base (id INTEGER PRIMARY KEY)")
+            .await
+            .expect("frank base");
+        stock
+            .execute_batch(
+                "CREATE TABLE base (id INTEGER PRIMARY KEY); INSERT INTO base VALUES (1)",
+            )
+            .expect("stock base");
+        frank
+            .execute("INSERT INTO base VALUES (1)")
+            .await
+            .expect("frank base row");
+        let mut steps = Vec::new();
+        for (i, form) in BD_ZMT2X_REJECTED
+            .iter()
+            .chain(BD_ZMT2X_ACCEPTED)
+            .enumerate()
+        {
+            steps.push(format!("CREATE TABLE d{i} (a DEFAULT {form}, b)"));
+            steps.push(format!("INSERT INTO d{i}(b) VALUES (0)"));
+            steps.push(format!("SELECT quote(a), typeof(a) FROM d{i}"));
+            steps.push(format!(
+                "SELECT dflt_value FROM pragma_table_info('d{i}') WHERE name = 'a'"
+            ));
+            steps.push(format!("ALTER TABLE base ADD COLUMN c{i} DEFAULT {form}"));
+        }
+        steps.push("SELECT * FROM base".to_owned());
+        let mut mismatches = Vec::new();
+        for sql in &steps {
+            let expected = bd_zmt2x_stock(&stock, sql);
+            let actual = bd_zmt2x_frank(&frank, sql).await;
+            // An error matches when frank's message carries stock's.
+            let agrees = match (expected.strip_prefix("ERR "), actual.strip_prefix("ERR ")) {
+                (Some(stock_msg), Some(frank_msg)) => frank_msg.contains(stock_msg),
+                (None, None) => expected == actual,
+                _ => false,
+            };
+            if !agrees {
+                mismatches.push(format!("{sql}\n  frank: {actual}\n  stock: {expected}"));
+            }
+        }
+        // Pinned stock answers, so the scenario cannot pass vacuously.
+        for (sql, pinned) in [
+            (
+                "CREATE TABLE p1 (a DEFAULT CAST(1 AS INT), b)",
+                "ERR near \"(\": syntax error",
+            ),
+            (
+                "CREATE TABLE p2 (a DEFAULT NOT 1, b)",
+                "ERR near \"NOT\": syntax error",
+            ),
+            ("CREATE TABLE p3 (a DEFAULT abort, b)", "OK"),
+        ] {
+            let expected = bd_zmt2x_stock(&stock, sql);
+            if expected != pinned {
+                mismatches.push(format!(
+                    "stock changed: {sql}\n  stock:  {expected}\n  pinned: {pinned}"
+                ));
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "{} mismatch(es)\n{}",
+            mismatches.len(),
+            mismatches.join("\n")
+        );
+    });
+}
+
+/// bd-zmt2x: a file fsqlite writes must stay readable by stock. fsqlite used
+/// to persist `DEFAULT CAST(1 AS INT)`, after which stock refused the whole
+/// file ("malformed database schema").
+#[test]
+fn unparenthesized_default_file_stays_stock_readable_bd_zmt2x() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("zmt2x.db");
+        let frank = Connection::open(path.to_str().expect("utf-8 path"))
+            .await
+            .expect("frank open");
+        for form in BD_ZMT2X_REJECTED {
+            assert!(
+                frank
+                    .execute(&format!("CREATE TABLE bad (a DEFAULT {form}, b)"))
+                    .await
+                    .is_err(),
+                "fsqlite must refuse DEFAULT {form}, which stock cannot parse"
+            );
+        }
+        let mut written = Vec::new();
+        for (i, form) in BD_ZMT2X_ACCEPTED.iter().enumerate() {
+            frank
+                .execute(&format!("CREATE TABLE d{i} (a DEFAULT {form}, b)"))
+                .await
+                .unwrap_or_else(|e| panic!("DEFAULT {form}: {e}"));
+            frank
+                .execute(&format!("INSERT INTO d{i}(b) VALUES (0)"))
+                .await
+                .expect("frank default row");
+            written.push(
+                frank_rows(&frank, &format!("SELECT quote(a) FROM d{i}"))
+                    .await
+                    .expect("frank rows"),
+            );
+        }
+        frank.close().await.expect("frank close");
+
+        let stock = rusqlite::Connection::open(&path).expect("stock open");
+        assert_eq!(
+            sqlite_rows(&stock, "PRAGMA integrity_check").expect("stock reads the schema"),
+            vec![vec!["'ok'".to_owned()]]
+        );
+        for (i, rows) in written.iter().enumerate() {
+            stock
+                .execute_batch(&format!("INSERT INTO d{i}(b) VALUES (1)"))
+                .expect("stock default row");
+            let mut expected = rows.clone();
+            expected.extend(rows.iter().cloned());
+            assert_eq!(
+                sqlite_rows(&stock, &format!("SELECT quote(a) FROM d{i} ORDER BY b"))
+                    .expect("rows"),
+                expected,
+                "DEFAULT {}",
+                BD_ZMT2X_ACCEPTED[i]
+            );
+        }
+    });
+}

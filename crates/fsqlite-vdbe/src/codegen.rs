@@ -43030,10 +43030,11 @@ fn parse_table_expr(expr_sql: &str, table: &TableSchema) -> Option<Expr> {
 
 /// A column DEFAULT's text as the value expression INSERT evaluates. The text
 /// is the DEFAULT as written: an unparenthesized lone identifier (`fallback`,
-/// `"fallback"`, `[fallback]`) can only come from stock's `DEFAULT id`
-/// production, which makes it the string 'fallback' (read as an expression it
-/// would be a column reference); a parenthesized one (`DEFAULT ("x")`) stays an
-/// expression. `Ok(None)` when the text does not parse.
+/// `"fallback"`, `[fallback]`) or ID keyword (`abort`, `Key`, `cast`) can only
+/// come from stock's `DEFAULT id` production, which makes it the string it
+/// spells (read as an expression it would be a column reference, a syntax
+/// error, or lose its case); a parenthesized one (`DEFAULT ("x")`) stays an
+/// expression (bd-zmt2x). `Ok(None)` when the text does not parse.
 ///
 /// # Errors
 ///
@@ -43047,6 +43048,13 @@ fn parse_column_default_value_expr(
     let trimmed = default_sql.trim();
     if trimmed.is_empty() {
         return Ok(None);
+    }
+    if let Some(spelling) = fsqlite_parser::default_id_spelling(trimmed) {
+        let end = u32::try_from(trimmed.len()).unwrap_or(u32::MAX);
+        return Ok(Some(Expr::Literal(
+            Literal::String(spelling),
+            Span::new(0, end),
+        )));
     }
     let Ok(mut expr) = parse_sql_expr(trimmed) else {
         return Ok(None);
