@@ -37,6 +37,21 @@ mod cte_cursor_budget;
 mod hole_reclaim_tests;
 mod insert_batch;
 mod literal_params;
+
+/// Admission classification for recognized literal statements
+/// (`bd-5310l` / `bd-w4pr1.13.35`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiteralParamAdmission {
+    /// Leave the statement on the original text path.
+    Rejected,
+    /// Rewrite literals to `?N` parameters and run through the general
+    /// parameterized statement path.
+    General,
+    /// Eligible single-row literal `INSERT` on a plain rowid table: route
+    /// through the cached `PreparedDirectSimpleInsert` lane (falling back to
+    /// `General` if prepare declines direct dispatch).
+    DirectSimpleInsertCandidate,
+}
 mod pragma_maintenance;
 mod qualified_column_binding;
 mod txn_replay;
@@ -15182,6 +15197,7 @@ impl ConnectionPoolLiveMetrics {
         self.note_activity(now_ms);
     }
 
+    #[inline]
     fn note_statement_execution_count_should_refresh_activity(&self, count: usize) -> bool {
         if count == 0 {
             return false;
@@ -36841,32 +36857,58 @@ impl Connection {
                 return Ok(None);
             }
         };
-        if !self.literal_statement_may_run_parameterized(&parameterized) {
+        let admission = self.literal_statement_may_run_parameterized(&parameterized);
+        if admission == LiteralParamAdmission::Rejected {
             self.return_literal_params_sql_scratch(std::mem::take(&mut parameterized.sql));
             return Ok(None);
         }
-        let parsed = self.cached_parse_multi(&parameterized.sql);
-        // `parameterized.sql` is only needed for the parse-cache lookup; return
-        // its buffer immediately so steady-state literal statements reuse one
-        // warm `String` allocation with zero per-statement malloc/free (bd-ih8ak).
-        self.return_literal_params_sql_scratch(std::mem::take(&mut parameterized.sql));
-        let Ok(statements) = parsed else {
-            return Ok(None);
-        };
-        let [statement] = statements.as_slice() else {
-            return Ok(None);
-        };
-        let top_level = self.enter_top_level_statement(statement);
-        let outcome = self
-            .execute_statement_after_background_status(
-                statement.as_ref(),
-                Some(&parameterized.params),
-            )
-            .await;
+        // Keep `query_literal_statement_parameterized` to a single `.await`
+        // point of concrete type `FallbackStatementFuture<Result<Vec<Row>>>`
+        // so `query_impl`/`query` suffer zero future-frame growth on SELECT
+        // and non-direct statements (bd-w4pr1.13.35).
+        let statement_keepalive: Option<Arc<Statement>>;
+        let (top_level, outcome_future, count_execution) =
+            if admission == LiteralParamAdmission::DirectSimpleInsertCandidate {
+                statement_keepalive = None;
+                (
+                    None,
+                    self.query_literal_insert_via_prepared_direct_future(&parameterized),
+                    false,
+                )
+            } else {
+                let parsed = self.cached_parse_multi(&parameterized.sql);
+                // `parameterized.sql` is only needed for the parse-cache lookup; return
+                // its buffer immediately so steady-state literal statements reuse one
+                // warm `String` allocation with zero per-statement malloc/free (bd-ih8ak).
+                self.return_literal_params_sql_scratch(std::mem::take(&mut parameterized.sql));
+                let Ok(mut statements) = parsed else {
+                    return Ok(None);
+                };
+                if statements.len() != 1 {
+                    return Ok(None);
+                }
+                statement_keepalive = statements.pop();
+                let Some(statement) = statement_keepalive.as_ref() else {
+                    return Ok(None);
+                };
+                let top_level = self.enter_top_level_statement(statement);
+                let future = self.execute_statement_after_background_status(
+                    statement.as_ref(),
+                    Some(&parameterized.params),
+                );
+                (Some(top_level), future, true)
+            };
+        let outcome = outcome_future.await;
         drop(top_level);
+        drop(statement_keepalive);
+        if !parameterized.sql.is_empty() {
+            self.return_literal_params_sql_scratch(std::mem::take(&mut parameterized.sql));
+        }
         match outcome {
             Ok(rows) => {
-                self.note_connection_statement_execution_count(1);
+                if count_execution {
+                    self.note_connection_statement_execution_count(1);
+                }
                 Ok(Some(rows))
             }
             Err(error) => {
@@ -36906,10 +36948,483 @@ impl Connection {
     /// rowid alias or its distinct non-IPK keys all have INTEGER affinity and
     /// form an exact ascending plain-column prefix of one index whose key
     /// collations match the columns' collations.
+    /// Synchronously inspect whether `cached_entry` is eligible for zero-instantiate
+    /// direct-simple INSERT execution (`bd-w4pr1.13.35`).
+    #[inline]
+    fn cached_entry_direct_simple_insert_dispatch(
+        &self,
+        cached_entry: &PreparedCacheEntry,
+    ) -> Option<Rc<PreparedPrecompiledDml>> {
+        if cached_entry.template.may_observe_change_tracking
+            || self.readonly_shm
+            || self.pager.is_readonly()
+            || self.pragma_state.borrow().query_only
+            || !self.db_text_encoding.get().is_write_supported()
+            || self.fused_entry_control_mode.get() == FusedEntryControlMode::ForcedFallback
+            || tracing::enabled!(target: "fsqlite.statement", tracing::Level::DEBUG)
+            || tracing::enabled!(target: "fsqlite.statement_reuse", tracing::Level::INFO)
+            || self.trace_registration.borrow().is_some()
+        {
+            return None;
+        }
+        let Some(PreparedDmlDispatch::Precompiled(dispatch)) =
+            cached_entry.template.dml_dispatch.as_ref()
+        else {
+            return None;
+        };
+        if dispatch.kind == PreparedDmlKind::Insert
+            && matches!(
+                dispatch.post_write_action,
+                PreparedInsertPostWriteAction::None
+            )
+            && dispatch.skip_statement_savepoint_in_explicit_txn
+            && !dispatch.rollback_on_constraint_violation
+            && dispatch
+                .direct_simple_insert
+                .as_ref()
+                .is_some_and(|direct| !Self::direct_simple_insert_prefers_reusable_table_program(direct))
+        {
+            Some(Rc::clone(dispatch))
+        } else {
+            None
+        }
+    }
+
+    /// Execute a recognized single-row literal `INSERT` through the cached
+    /// `PreparedDirectSimpleInsert` lane for `query_literal_statement_parameterized`,
+    /// returning the same concrete `FallbackStatementFuture<Result<Vec<Row>>>`
+    /// type as the general path so `query_impl` stays single-`.await` (`bd-w4pr1.13.35`).
+    #[inline(never)]
+    fn query_literal_insert_via_prepared_direct_future<'a>(
+        &'a self,
+        parameterized: &'a literal_params::ParameterizedLiteralStatement<'a>,
+    ) -> FallbackStatementFuture<'a, Result<Vec<Row>>> {
+        let sql = parameterized.sql.as_str();
+        self.refresh_parse_cache_if_needed(sql);
+        let key = self.prepared_cache_key(sql);
+        let cached = self.lookup_prepared_cache(key, sql);
+        if let Some(cached_entry) = cached {
+            if let Some(dispatch) = self.cached_entry_direct_simple_insert_dispatch(&cached_entry) {
+                if self.in_transaction.get() && self.active_txn.borrow().is_some() {
+                    drop(cached_entry);
+                    return self.with_fallback_statement(Box::pin(async move {
+                        if let Some(_affected) = self
+                            .execute_cached_literal_direct_insert_in_txn(&dispatch, parameterized)
+                            .await?
+                        {
+                            return Ok(Vec::new());
+                        }
+                        self.execute_literal_insert_general_query_fallback(parameterized)
+                            .await
+                    }));
+                }
+                if !self.in_transaction.get()
+                    && !self.implicit_txn.get()
+                    && self.active_txn.borrow().is_none()
+                {
+                    return self.with_fallback_statement(Box::pin(async move {
+                        if let Some(_affected) = self
+                            .execute_cached_literal_direct_insert_autocommit(
+                                cached_entry,
+                                &dispatch,
+                                parameterized,
+                            )
+                            .await?
+                        {
+                            return Ok(Vec::new());
+                        }
+                        self.execute_literal_insert_general_query_fallback(parameterized)
+                            .await
+                    }));
+                }
+            }
+            return self.with_fallback_statement(Box::pin(async move {
+                if let Some(_affected) = self
+                    .try_execute_literal_insert_via_prepared_stmt_slow(
+                        Some(cached_entry),
+                        parameterized,
+                    )
+                    .await?
+                {
+                    return Ok(Vec::new());
+                }
+                self.execute_literal_insert_general_query_fallback(parameterized)
+                    .await
+            }));
+        }
+        self.with_fallback_statement(Box::pin(async move {
+            if let Some(_affected) = self
+                .try_execute_literal_insert_via_prepared_stmt_slow(None, parameterized)
+                .await?
+            {
+                return Ok(Vec::new());
+            }
+            self.execute_literal_insert_general_query_fallback(parameterized)
+                .await
+        }))
+    }
+
+    #[inline(never)]
+    async fn execute_literal_insert_general_query_fallback(
+        &self,
+        parameterized: &literal_params::ParameterizedLiteralStatement<'_>,
+    ) -> Result<Vec<Row>> {
+        let statements = self.cached_parse_multi(&parameterized.sql)?;
+        let [statement] = statements.as_slice() else {
+            return Err(FrankenError::internal(
+                "literal parameterized statement did not parse as a single statement",
+            ));
+        };
+        let top_level = self.enter_top_level_statement(statement);
+        let rows = self
+            .execute_statement_after_background_status(
+                statement.as_ref(),
+                Some(&parameterized.params),
+            )
+            .await;
+        drop(top_level);
+        if rows.is_ok() {
+            self.note_connection_statement_execution_count(1);
+        }
+        rows
+    }
+
+    /// Execute a cached direct-simple literal `INSERT` inside an active explicit
+    /// transaction without instantiating `PreparedStatement` or nesting an inner
+    /// `FallbackStatementFuture` (`bd-w4pr1.13.35`).
+    async fn execute_cached_literal_direct_insert_in_txn(
+        &self,
+        dispatch: &PreparedPrecompiledDml,
+        parameterized: &literal_params::ParameterizedLiteralStatement<'_>,
+    ) -> Result<Option<usize>> {
+        let Some(direct) = dispatch.direct_simple_insert.as_ref() else {
+            return Ok(None);
+        };
+        if hot_path_profile_enabled() {
+            FSQLITE_FAST_PATH_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
+            FSQLITE_PREPARED_INSERT_FAST_LANE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        self.clear_table_program_error_state();
+        if dispatch.insert_may_invalidate_fk_parent_cache {
+            self.clear_fk_parent_validation_cache();
+        }
+        self.txn_metrics_note_write();
+        let op_cx = self.op_cx_after_background_status();
+        let execute_body_start = hot_path_profile_enabled().then(Instant::now);
+        match self
+            .execute_prepared_direct_simple_insert(
+                &op_cx,
+                &dispatch.table_name,
+                direct,
+                Some(&parameterized.params),
+            )
+            .await
+        {
+            Ok(last_insert_rowid) => {
+                record_hot_path_duration(&FSQLITE_EXECUTE_BODY_TIME_NS, execute_body_start);
+                let affected = usize::from(last_insert_rowid.is_some());
+                let change_tracking_start = hot_path_profile_enabled().then(Instant::now);
+                if let Some(rowid) = last_insert_rowid {
+                    self.set_last_insert_rowid_without_sync(rowid);
+                }
+                self.record_statement_changes_without_sync(affected);
+                record_hot_path_duration(
+                    &FSQLITE_PREPARED_DIRECT_INSERT_CHANGE_TRACKING_TIME_NS,
+                    change_tracking_start,
+                );
+                self.note_connection_statement_execution_count(1);
+                Ok(Some(affected))
+            }
+            Err(FrankenError::NotImplemented(_)) => {
+                Box::pin(self.try_execute_literal_insert_via_prepared_stmt_slow(None, parameterized))
+                    .await
+            }
+            Err(error) => {
+                record_hot_path_duration(&FSQLITE_EXECUTE_BODY_TIME_NS, execute_body_start);
+                self.reset_statement_change_count();
+                self.stmt_microbatch_flush();
+                Err(error)
+            }
+        }
+    }
+
+    /// Execute a cached direct-simple literal `INSERT` in autocommit mode
+    /// without instantiating `PreparedStatement` or nesting an inner
+    /// `FallbackStatementFuture` (`bd-w4pr1.13.35`). Falls back to the full
+    /// prepared retry/re-prepare path on external schema changes or retryable
+    /// lock/busy conflicts.
+    #[allow(clippy::too_many_lines)]
+    async fn execute_cached_literal_direct_insert_autocommit(
+        &self,
+        cached_entry: Arc<PreparedCacheEntry>,
+        dispatch: &PreparedPrecompiledDml,
+        parameterized: &literal_params::ParameterizedLiteralStatement<'_>,
+    ) -> Result<Option<usize>> {
+        let Some(direct) = dispatch.direct_simple_insert.as_ref() else {
+            return Ok(None);
+        };
+        let _busy_budget_scope = self.arm_busy_budget_scope();
+        let op_cx = self.op_cx_after_background_status();
+        let prebound_publication = if !self.pager.is_memory() {
+            self.refresh_prepared_schema_state(&op_cx, true).await?
+        } else {
+            None
+        };
+        if self.schema_cookie() != cached_entry.template.schema_cookie
+            || self.schema_generation() != cached_entry.template.schema_generation
+            || self.function_registry_generation()
+                != cached_entry.template.function_registry_generation
+        {
+            return Box::pin(
+                self.try_execute_literal_insert_via_prepared_stmt_slow(
+                    Some(cached_entry),
+                    parameterized,
+                ),
+            )
+            .await;
+        }
+        let was_auto = match Box::pin(
+            self.ensure_autocommit_txn_with_publication_hint(&op_cx, prebound_publication),
+        )
+        .await
+        {
+            Ok(was_auto) => was_auto,
+            Err(error)
+                if autocommit_statement_conflict_is_retryable(&error)
+                    && self.autocommit_conflict_retry_boundary() =>
+            {
+                return Box::pin(
+                    self.try_execute_literal_insert_via_prepared_stmt_slow(
+                        Some(cached_entry),
+                        parameterized,
+                    ),
+                )
+                .await;
+            }
+            Err(error) => return Err(error),
+        };
+        if !was_auto {
+            return Box::pin(
+                self.try_execute_literal_insert_via_prepared_stmt_slow(
+                    Some(cached_entry),
+                    parameterized,
+                ),
+            )
+            .await;
+        }
+        if hot_path_profile_enabled() {
+            FSQLITE_FAST_PATH_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
+            FSQLITE_PREPARED_INSERT_FAST_LANE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+            FSQLITE_PREPARED_DIRECT_INSERT_AUTOCOMMIT_EXECUTIONS
+                .fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        self.clear_table_program_error_state();
+        if dispatch.insert_may_invalidate_fk_parent_cache {
+            self.clear_fk_parent_validation_cache();
+        }
+        self.txn_metrics_note_write();
+        let execute_body_start = hot_path_profile_enabled().then(Instant::now);
+        let result = match self
+            .execute_prepared_direct_simple_insert(
+                &op_cx,
+                &dispatch.table_name,
+                direct,
+                Some(&parameterized.params),
+            )
+            .await
+        {
+            Ok(last_insert_rowid) => {
+                record_hot_path_duration(&FSQLITE_EXECUTE_BODY_TIME_NS, execute_body_start);
+                let affected = usize::from(last_insert_rowid.is_some());
+                if let Some(rowid) = last_insert_rowid {
+                    self.set_last_insert_rowid_without_sync(rowid);
+                }
+                let change_tracking_start = hot_path_profile_enabled().then(Instant::now);
+                self.record_statement_changes_without_sync(affected);
+                record_hot_path_duration(
+                    &FSQLITE_PREPARED_DIRECT_INSERT_CHANGE_TRACKING_TIME_NS,
+                    change_tracking_start,
+                );
+                Ok(affected)
+            }
+            Err(error) => {
+                record_hot_path_duration(&FSQLITE_EXECUTE_BODY_TIME_NS, execute_body_start);
+                self.reset_statement_change_count();
+                match Box::pin(self.maybe_rollback_transaction_for_conflict_action(
+                    dispatch.rollback_on_constraint_violation,
+                    was_auto,
+                    &error,
+                ))
+                .await
+                {
+                    Ok(()) => Err(error),
+                    Err(rollback_error) => Err(rollback_error),
+                }
+            }
+        };
+        let commit_autocommit_on_error = result.as_ref().is_err_and(|error| {
+            self.statement_failure_keeps_rows(
+                dispatch.preserve_prior_changes_on_constraint_violation,
+                error,
+            )
+        });
+        let ok = result.is_ok() || commit_autocommit_on_error;
+        if matches!(result.as_ref(), Ok(0)) {
+            self.preserve_retained_autocommit_count_sum_cache_for_noop_write();
+        }
+        let resolve_result = Box::pin(self.resolve_autocommit_txn_with_dirty_table_and_capture_and_cx(
+            was_auto,
+            ok,
+            Some(&dispatch.table_name),
+            false,
+            false,
+            &op_cx,
+        ))
+        .await;
+        let outcome = match resolve_result {
+            Ok(()) => result,
+            Err(error) => Err(error),
+        };
+        match outcome {
+            Ok(affected) => {
+                self.note_connection_statement_execution_count(1);
+                Ok(Some(affected))
+            }
+            Err(FrankenError::NotImplemented(_)) => {
+                Box::pin(
+                    self.try_execute_literal_insert_via_prepared_stmt_slow(
+                        Some(cached_entry),
+                        parameterized,
+                    ),
+                )
+                .await
+            }
+            Err(error)
+                if autocommit_statement_conflict_is_retryable(&error)
+                    && self.autocommit_conflict_retry_boundary() =>
+            {
+                Box::pin(
+                    self.try_execute_literal_insert_via_prepared_stmt_slow(
+                        Some(cached_entry),
+                        parameterized,
+                    ),
+                )
+                .await
+            }
+            Err(error) => {
+                self.stmt_microbatch_flush();
+                Err(error)
+            }
+        }
+    }
+
+    /// Execute a recognized single-row literal `INSERT` through the cached
+    /// `PreparedDirectSimpleInsert` lane for `execute_impl` (`bd-w4pr1.13.35`).
+    async fn try_execute_literal_insert_via_prepared_direct(
+        &self,
+        parameterized: &literal_params::ParameterizedLiteralStatement<'_>,
+    ) -> Result<Option<usize>> {
+        let sql = parameterized.sql.as_str();
+        self.refresh_parse_cache_if_needed(sql);
+        let key = self.prepared_cache_key(sql);
+        let cached = self.lookup_prepared_cache(key, sql);
+        let outcome = if let Some(cached_entry) = cached {
+            if let Some(dispatch) = self.cached_entry_direct_simple_insert_dispatch(&cached_entry) {
+                if self.in_transaction.get() && self.active_txn.borrow().is_some() {
+                    drop(cached_entry);
+                    self.execute_cached_literal_direct_insert_in_txn(&dispatch, parameterized)
+                        .await
+                } else if !self.in_transaction.get()
+                    && !self.implicit_txn.get()
+                    && self.active_txn.borrow().is_none()
+                {
+                    self.execute_cached_literal_direct_insert_autocommit(
+                        cached_entry,
+                        &dispatch,
+                        parameterized,
+                    )
+                    .await
+                } else {
+                    Box::pin(self.try_execute_literal_insert_via_prepared_stmt_slow(
+                        Some(cached_entry),
+                        parameterized,
+                    ))
+                    .await
+                }
+            } else {
+                Box::pin(self.try_execute_literal_insert_via_prepared_stmt_slow(
+                    Some(cached_entry),
+                    parameterized,
+                ))
+                .await
+            }
+        } else {
+            Box::pin(self.try_execute_literal_insert_via_prepared_stmt_slow(None, parameterized))
+                .await
+        };
+        if let Err(error) = outcome {
+            if let Some(offset) = take_error_byte_offset() {
+                set_error_byte_offset(parameterized.original_offset(offset));
+            }
+            return Err(error);
+        }
+        outcome
+    }
+
+    #[inline(never)]
+    async fn try_execute_literal_insert_via_prepared_stmt_slow(
+        &self,
+        cached: Option<Arc<PreparedCacheEntry>>,
+        parameterized: &literal_params::ParameterizedLiteralStatement<'_>,
+    ) -> Result<Option<usize>> {
+        let sql = parameterized.sql.as_str();
+        let prepared = if let Some(cached) = cached {
+            cached.template.instantiate(self)
+        } else {
+            let Ok(prepared) = Box::pin(self.prepare_uncached(sql, sql)).await else {
+                return Ok(None);
+            };
+            if prepared.prepared_schema_statement().is_none() {
+                let insert_key = self.prepared_cache_key(sql);
+                self.insert_prepared_cache(insert_key, sql, &prepared);
+            }
+            prepared
+        };
+        let is_direct_simple_insert = prepared.precompiled_dml().is_some_and(|dispatch| {
+            dispatch.kind == PreparedDmlKind::Insert
+                && dispatch.direct_simple_insert.as_ref().is_some_and(|direct| {
+                    !Self::direct_simple_insert_prefers_reusable_table_program(direct)
+                })
+        });
+        if !is_direct_simple_insert {
+            return Ok(None);
+        }
+        let outcome = match self
+            .execute_prepared_autocommit_with_conflict_retry(&prepared, &parameterized.params)
+            .await
+        {
+            Err(FrankenError::SchemaChanged) if prepared.schema_change_is_reprepareable() => {
+                boxed_future(|| {
+                    prepared.with_same_connection_schema_reprepare(async |stmt| {
+                        stmt.conn
+                            .execute_prepared_autocommit_with_conflict_retry(
+                                stmt,
+                                &parameterized.params,
+                            )
+                            .await
+                    })
+                })
+                .await
+            }
+            other => other,
+        };
+        outcome.map(Some)
+    }
+
     fn literal_statement_may_run_parameterized(
         &self,
         statement: &literal_params::ParameterizedLiteralStatement<'_>,
-    ) -> bool {
+    ) -> LiteralParamAdmission {
         let table = statement.table;
         if table
             .as_bytes()
@@ -36918,35 +37433,82 @@ impl Connection {
             || self.table_name_is_virtual(table)
             || self.view_index_of(table).is_some()
         {
-            return false;
+            return LiteralParamAdmission::Rejected;
         }
         let schema = self.schema.borrow();
         let Some(table_schema) = schema
             .iter()
             .find(|candidate| candidate.name.eq_ignore_ascii_case(table))
         else {
-            return false;
+            return LiteralParamAdmission::Rejected;
         };
         let Some(key) = statement.key_column.as_deref() else {
-            return true;
+            if statement.kind == literal_params::LiteralStatementKind::Insert
+                && table_schema.indexes.is_empty()
+                && !self.is_autoincrement_table(table)
+                && !table_schema.without_rowid
+                && table_schema.check_constraints.is_empty()
+                && table_schema.foreign_keys.is_empty()
+                && table_schema.columns.iter().all(|column| {
+                    column.generated_expr.is_none() && column.conflict_action.is_none()
+                })
+                && (self.triggers.borrow().is_empty() || !self.table_has_insert_trigger(table))
+                && {
+                    let temp_names = self.temp_table_names.borrow();
+                    temp_names.is_empty()
+                        || if table.bytes().all(|byte| !byte.is_ascii_uppercase()) {
+                            !temp_names.contains(table)
+                        } else {
+                            !temp_names.contains(&table.to_ascii_lowercase())
+                        }
+                }
+                && self.attached_connections.borrow().is_empty()
+                && self.attached_schemas.borrow().count() == 0
+                && self
+                    ._shared_mvcc_state
+                    .open_connection_count
+                    .load(AtomicOrdering::Relaxed)
+                    <= 1
+            {
+                return LiteralParamAdmission::DirectSimpleInsertCandidate;
+            }
+            return LiteralParamAdmission::General;
         };
         if statement.kind == literal_params::LiteralStatementKind::AggregateSelect {
-            return Self::aggregate_select_may_run_parameterized(table_schema, key);
+            return if Self::aggregate_select_may_run_parameterized(table_schema, key) {
+                LiteralParamAdmission::General
+            } else {
+                LiteralParamAdmission::Rejected
+            };
         }
         let Some(key_column) = table_schema
             .columns
             .iter()
             .find(|column| column.name.eq_ignore_ascii_case(key))
         else {
-            return false;
+            return LiteralParamAdmission::Rejected;
         };
-        key_column.is_ipk
+        if key_column.is_ipk
             || (statement.kind == literal_params::LiteralStatementKind::Select
                 && !table_schema.without_rowid
                 && table_schema
                     .indexes
                     .iter()
                     .all(|index| index.where_clause.is_none()))
+        {
+            LiteralParamAdmission::General
+        } else {
+            LiteralParamAdmission::Rejected
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn table_has_insert_trigger(&self, table: &str) -> bool {
+        self.triggers.borrow().iter().any(|trigger| {
+            trigger.table_name.eq_ignore_ascii_case(table)
+                && matches!(trigger.event, fsqlite_ast::TriggerEvent::Insert)
+        })
     }
 
     #[cold]
@@ -37421,6 +37983,30 @@ impl Connection {
         clear_error_byte_offset();
         self.background_status()?;
         self.settle_pending_transaction_cleanup().await?;
+        if !self.is_encryption_locked() && !self.parse_cache_holds(sql) {
+            let scratch = self.take_literal_params_sql_scratch();
+            match literal_params::parameterize_literal_statement_with_buf(sql, scratch) {
+                Ok(mut parameterized) => {
+                    let result = if self.literal_statement_may_run_parameterized(&parameterized)
+                        == LiteralParamAdmission::DirectSimpleInsertCandidate
+                    {
+                        Box::pin(
+                            self.try_execute_literal_insert_via_prepared_direct(&parameterized),
+                        )
+                        .await
+                    } else {
+                        Ok(None)
+                    };
+                    self.return_literal_params_sql_scratch(std::mem::take(&mut parameterized.sql));
+                    if let Some(affected) = result? {
+                        return Ok(affected);
+                    }
+                }
+                Err(buf) => {
+                    self.return_literal_params_sql_scratch(buf);
+                }
+            }
+        }
         let statements = {
             let parse_span = tracing::enabled!(target: "fsqlite.parse", tracing::Level::TRACE)
                 .then(|| {
@@ -43639,15 +44225,18 @@ impl Connection {
             mem_row_values.clear();
             let retained_autocommit_direct_batch = self.retained_autocommit_batch_active()
                 && self.retained_autocommit_stmt_count.get() < self.adaptive_flush_threshold();
-            let can_try_preserialized_record = self.pager.is_memory()
-                && (self.in_transaction.get() || retained_autocommit_direct_batch)
-                && (!track_memdb_delta || defer_lazy_memdb_materialization)
-                && !direct_insert_requires_fk_check
-                && !matches!(
-                    direct.or_conflict,
-                    Some(fsqlite_ast::ConflictAction::Replace)
-                )
-                && self.retained_autocommit_count_sum_cache.borrow().is_none();
+            let can_try_preserialized_record =
+                matches!(self.db_text_encoding.get(), TextEncoding::Utf8)
+                    && (self.in_transaction.get()
+                        || retained_autocommit_direct_batch
+                        || !self.pager.is_memory())
+                    && (!track_memdb_delta || defer_lazy_memdb_materialization)
+                    && !direct_insert_requires_fk_check
+                    && !matches!(
+                        direct.or_conflict,
+                        Some(fsqlite_ast::ConflictAction::Replace)
+                    )
+                    && self.retained_autocommit_count_sum_cache.borrow().is_none();
             if can_try_preserialized_record {
                 let maybe_record_scratch = {
                     let mut record_scratch =
@@ -74722,6 +75311,7 @@ impl Connection {
         }
     }
 
+    #[inline]
     fn note_connection_statement_execution_count(&self, count: usize) {
         if count == 0 {
             return;
@@ -81599,6 +82189,11 @@ impl Connection {
             if temp_autoinc.is_empty() {
                 return false;
             }
+            if temp_autoinc.len() <= 4 {
+                return temp_autoinc
+                    .keys()
+                    .any(|name| name.eq_ignore_ascii_case(table_name));
+            }
             if table_name.bytes().all(|b| !b.is_ascii_uppercase()) {
                 temp_autoinc.contains_key(table_name)
             } else {
@@ -81607,6 +82202,11 @@ impl Connection {
         } else {
             if main_autoinc.is_empty() {
                 return false;
+            }
+            if main_autoinc.len() <= 4 {
+                return main_autoinc
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(table_name));
             }
             if table_name.bytes().all(|b| !b.is_ascii_uppercase()) {
                 main_autoinc.contains(table_name)
@@ -157681,6 +158281,7 @@ impl SharedMvccState {
         metrics.note_prepare(self.connection_pool_registry.now_ms());
     }
 
+    #[inline]
     fn note_connection_statement_execution_count(
         &self,
         metrics: &ConnectionPoolLiveMetrics,

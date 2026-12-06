@@ -249,8 +249,15 @@ async fn distinct_statement_parses(
     misses
 }
 
+use std::sync::Mutex;
+
+static HOT_PATH_PROFILE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[test]
 fn literal_statements_run_identically_parameterized_as_text_and_on_stock() {
+    let _guard = HOT_PATH_PROFILE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     asupersync::test_utils::run_test(|| async {
         let dir = tempfile::tempdir().expect("tempdir");
         let path_of = |name: &str| {
@@ -641,6 +648,7 @@ fn literal_statements_run_identically_parameterized_as_text_and_on_stock() {
         }
         set_hot_path_profile_enabled(true);
         let mut misses = Vec::new();
+        let mut direct_execs = Vec::new();
         for (conn, target) in [(&recognized, "e"), (&text, "main.e")] {
             reset_hot_path_profile();
             for row in 0..60 {
@@ -653,9 +661,22 @@ fn literal_statements_run_identically_parameterized_as_text_and_on_stock() {
                     .await
                     .expect("select");
             }
-            let parser = hot_path_profile_snapshot().parser;
-            misses.push((parser.parse_cache_misses, parser.compiled_cache_misses));
+            let snap = hot_path_profile_snapshot();
+            misses.push((snap.parser.parse_cache_misses, snap.parser.compiled_cache_misses));
+            direct_execs.push(snap.prepared_direct_insert_executions);
         }
+        // bd-w4pr1.13.35: verify explicit-txn & autocommit literal INSERTs via
+        // both `query()` and `execute()` engage `PreparedDirectSimpleInsert`.
+        reset_hot_path_profile();
+        recognized.execute("BEGIN").await.expect("begin");
+        for row in 60..80 {
+            recognized
+                .execute(&format!("INSERT INTO e(w, s) VALUES ({row}, 'exec-{row}')"))
+                .await
+                .expect("execute insert");
+        }
+        recognized.execute("COMMIT").await.expect("commit");
+        let execute_direct_hits = hot_path_profile_snapshot().prepared_direct_insert_executions;
         set_hot_path_profile_enabled(false);
         let (recognized_misses, text_misses) = (misses[0], misses[1]);
         assert!(
@@ -663,9 +684,26 @@ fn literal_statements_run_identically_parameterized_as_text_and_on_stock() {
             "120 literal statements of two shapes parse and compile a handful of times, got {recognized_misses:?}"
         );
         assert!(
+            direct_execs[0] >= 60,
+            "recognized literal INSERTs must engage prepared direct-simple insert lane, got {}",
+            direct_execs[0]
+        );
+        assert!(
+            execute_direct_hits >= 20,
+            "explicit-txn Connection::execute literal INSERTs must engage prepared direct-simple insert lane, got {execute_direct_hits}"
+        );
+        assert!(
             text_misses.0 >= 120,
             "the text path parses each distinct statement, got {text_misses:?}"
         );
+        // Bring `text` to the same 80 rows before the equality check.
+        text.execute("BEGIN").await.expect("begin text");
+        for row in 60..80 {
+            text.execute(&format!("INSERT INTO main.e(w, s) VALUES ({row}, 'exec-{row}')"))
+                .await
+                .expect("execute text insert");
+        }
+        text.execute("COMMIT").await.expect("commit text");
         assert_eq!(
             run(&recognized, "SELECT count(*), sum(w), sum(length(s)) FROM e").await,
             run(&text, "SELECT count(*), sum(w), sum(length(s)) FROM e").await,
@@ -1247,4 +1285,258 @@ async fn access_path(conn: &Connection, sql: &str, params: &[SqliteValue]) -> Ve
             Some(step)
         })
         .collect()
+}
+
+/// bd-w4pr1.13.35: stock-SQLite differential and negative-control keeper for
+/// routing single-row literal `INSERT`s through the cached
+/// `PreparedDirectSimpleInsert` lane in both `Connection::query()` and
+/// `Connection::execute()`, across explicit transactions, autocommit,
+/// SmallText inline/heap/escaped string scans, mid-connection DDL/triggers,
+/// `query_only`, `SAVEPOINT`/`ROLLBACK`, `AUTOINCREMENT` (>4 tables too), and
+/// multi-connection shared rowid-allocator visibility.
+#[test]
+fn bd_w4pr1_13_35_literal_direct_insert_parity_and_negative_controls() {
+    let _guard = HOT_PATH_PROFILE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path_of = |name: &str| {
+            dir.path()
+                .join(name)
+                .to_str()
+                .expect("utf-8 path")
+                .to_owned()
+        };
+        let f_path = path_of("direct_lit.db");
+        let s_path = path_of("stock_lit.db");
+        let conn = open(&f_path).await;
+        let stock = rusqlite::Connection::open(&s_path).expect("stock open");
+        stock
+            .execute_batch("PRAGMA journal_mode=WAL;")
+            .expect("stock wal");
+
+        let ddl = "CREATE TABLE e(id INTEGER PRIMARY KEY, w INTEGER, s TEXT);";
+        conn.execute(ddl).await.expect("ddl");
+        stock.execute_batch(ddl).expect("stock ddl");
+
+        // 1. Explicit-txn & autocommit literal INSERTs via BOTH query() and
+        // execute(): short (<=23B SmallText inline), long (>23B heap), empty
+        // '', escaped 'o''brien' / '''', negative ints, floats, NULL, explicit
+        // PK, and implicit PK.
+        let batch_stmts: &[(&str, bool)] = &[
+            ("BEGIN;", false),
+            ("INSERT INTO e(w, s) VALUES (1, 'short');", true),
+            ("INSERT INTO e(w, s) VALUES (-2, 'o''brien');", false),
+            ("INSERT INTO e(w, s) VALUES (3, '''');", true),
+            ("INSERT INTO e(w, s) VALUES (4, '');", false),
+            (
+                "INSERT INTO e(w, s) VALUES (5, 'this-string-exceeds-23-bytes-smalltext-inline-cap');",
+                true,
+            ),
+            (
+                "INSERT INTO e(w, s) VALUES (6, 'escaped ''long'' string exceeding twenty-three bytes!');",
+                false,
+            ),
+            ("INSERT INTO e(w, s) VALUES (7, NULL);", true),
+            ("INSERT INTO e(id, w, s) VALUES (50, 50, 'explicit-50');", false),
+            ("INSERT INTO e(w, s) VALUES (51, 'after-50');", true),
+            ("COMMIT;", false),
+            // Autocommit via both query() and execute()
+            ("INSERT INTO e(w, s) VALUES (52, 'auto-q');", true),
+            ("INSERT INTO e(w, s) VALUES (53, 'auto-e-''escaped''');", false),
+            ("INSERT INTO e(id, w, s) VALUES (60, 60, 'auto-id-60');", true),
+            // Duplicate PK in autocommit must fail without mutating table
+            ("INSERT INTO e(id, w, s) VALUES (60, 999, 'dup-fail');", false),
+            // SAVEPOINT + ROLLBACK TO + RELEASE
+            ("BEGIN;", false),
+            ("INSERT INTO e(w, s) VALUES (61, 'kept-in-txn');", true),
+            ("SAVEPOINT sp1;", false),
+            ("INSERT INTO e(w, s) VALUES (62, 'rolled-back-sp');", false),
+            ("ROLLBACK TO sp1;", false),
+            ("RELEASE sp1;", false),
+            ("COMMIT;", false),
+            // Full transaction ROLLBACK
+            ("BEGIN;", false),
+            ("INSERT INTO e(w, s) VALUES (63, 'rolled-back-txn');", true),
+            ("ROLLBACK;", false),
+        ];
+
+        for &(sql, use_query) in batch_stmts {
+            let f_res = if use_query {
+                conn.query(sql)
+                    .await
+                    .map(|_| 0usize)
+                    .map_err(|e| e.to_string())
+            } else {
+                conn.execute(sql).await.map_err(|e| e.to_string())
+            };
+            let s_res = run_stock(&stock, sql);
+            assert_eq!(
+                f_res.is_ok(),
+                s_res.is_ok(),
+                "parity mismatch on `{sql}`: fsqlite={f_res:?} stock={s_res:?}"
+            );
+            if f_res.is_ok() && sql.starts_with("INSERT") {
+                assert_eq!(
+                    run(&conn, "SELECT changes(), last_insert_rowid(), total_changes()").await,
+                    run_stock(
+                        &stock,
+                        "SELECT changes(), last_insert_rowid(), total_changes()"
+                    ),
+                    "change/rowid counters diverged after `{sql}`"
+                );
+            }
+        }
+        assert_eq!(
+            run(&conn, "SELECT id, typeof(w), w, typeof(s), s FROM e ORDER BY id").await,
+            run_stock(
+                &stock,
+                "SELECT id, typeof(w), w, typeof(s), s FROM e ORDER BY id"
+            ),
+            "table contents diverged after explicit-txn/autocommit/savepoint/rollback literal inserts"
+        );
+
+        // 2. Negative control: PRAGMA query_only = ON must reject cached literal
+        // direct INSERTs in both query() and execute().
+        conn.execute("PRAGMA query_only = ON;").await.expect("qo on");
+        stock
+            .execute_batch("PRAGMA query_only = ON;")
+            .expect("stock qo on");
+        for sql in [
+            "INSERT INTO e(w, s) VALUES (70, 'blocked-q');",
+            "INSERT INTO e(w, s) VALUES (71, 'blocked-e');",
+        ] {
+            assert!(
+                conn.query(sql).await.is_err(),
+                "query_only must reject literal query INSERT: {sql}"
+            );
+            assert!(
+                conn.execute(sql).await.is_err(),
+                "query_only must reject literal execute INSERT: {sql}"
+            );
+            assert!(run_stock(&stock, sql).is_err());
+        }
+        conn.execute("PRAGMA query_only = OFF;")
+            .await
+            .expect("qo off");
+        stock
+            .execute_batch("PRAGMA query_only = OFF;")
+            .expect("stock qo off");
+
+        // 3. Negative control: mid-connection CREATE UNIQUE INDEX invalidates
+        // cached direct-insert plan so duplicate keys are caught & indexed.
+        conn.execute("CREATE UNIQUE INDEX idx_e_w ON e(w);")
+            .await
+            .expect("create unique index");
+        stock
+            .execute_batch("CREATE UNIQUE INDEX idx_e_w ON e(w);")
+            .expect("stock create unique index");
+        for sql in [
+            "INSERT INTO e(w, s) VALUES (100, 'indexed-ok');",
+            "INSERT INTO e(w, s) VALUES (100, 'indexed-dup');",
+        ] {
+            let f_ok = conn.execute(sql).await.is_ok();
+            let s_ok = run_stock(&stock, sql).is_ok();
+            assert_eq!(f_ok, s_ok, "post-CREATE-INDEX parity mismatch on `{sql}`");
+        }
+        assert_eq!(
+            run(&conn, "SELECT id, w, s FROM e WHERE w = 100").await,
+            run_stock(&stock, "SELECT id, w, s FROM e WHERE w = 100"),
+            "post-CREATE-INDEX lookup diverged from stock"
+        );
+
+        // 4. Negative control: mid-connection CREATE TRIGGER on a plain table
+        // whose literal INSERT was already warmed on the direct lane MUST fire!
+        let tr_setup =
+            "CREATE TABLE tlog(v TEXT); CREATE TABLE tplain(id INTEGER PRIMARY KEY, v TEXT);";
+        conn.execute_batch(tr_setup).await.expect("tr setup");
+        stock.execute_batch(tr_setup).expect("stock tr setup");
+        // Warm cached direct-insert plan on `tplain` first:
+        for sql in [
+            "INSERT INTO tplain(v) VALUES ('before-tr-1');",
+            "INSERT INTO tplain(v) VALUES ('before-tr-2');",
+        ] {
+            conn.query(sql).await.expect("warm query");
+            run_stock(&stock, sql).expect("stock warm");
+        }
+        let tr_ddl = "CREATE TRIGGER tplain_ai AFTER INSERT ON tplain BEGIN INSERT INTO tlog(v) VALUES (new.v); END;";
+        conn.execute(tr_ddl).await.expect("create trigger");
+        stock.execute_batch(tr_ddl).expect("stock create trigger");
+        conn.execute("BEGIN;").await.expect("begin tr");
+        stock.execute_batch("BEGIN;").expect("stock begin tr");
+        for (sql, use_query) in [
+            ("INSERT INTO tplain(v) VALUES ('after-tr-q');", true),
+            ("INSERT INTO tplain(v) VALUES ('after-tr-e');", false),
+        ] {
+            if use_query {
+                conn.query(sql).await.expect("after trigger query");
+            } else {
+                conn.execute(sql).await.expect("after trigger execute");
+            }
+            run_stock(&stock, sql).expect("stock after trigger");
+        }
+        conn.execute("COMMIT;").await.expect("commit tr");
+        stock.execute_batch("COMMIT;").expect("stock commit tr");
+        assert_eq!(
+            run(&conn, "SELECT v FROM tlog ORDER BY rowid").await,
+            run_stock(&stock, "SELECT v FROM tlog ORDER BY rowid"),
+            "trigger created after direct-insert warm-up must fire for subsequent literal INSERTs"
+        );
+
+        // 5. Negative control: >4 AUTOINCREMENT tables (exercises both len<=4
+        // linear scan and len>4 HashSet fallback in is_autoincrement_target).
+        for idx in 1..=6 {
+            let ddl_ai = format!(
+                "CREATE TABLE ai_{idx}(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT);"
+            );
+            conn.execute(&ddl_ai).await.expect("ai ddl");
+            stock.execute_batch(&ddl_ai).expect("stock ai ddl");
+            let ins1 = format!("INSERT INTO ai_{idx}(v) VALUES ('a{idx}');");
+            let del1 = format!("DELETE FROM ai_{idx};");
+            let ins2 = format!("INSERT INTO ai_{idx}(v) VALUES ('b{idx}');");
+            for sql in [&ins1, &del1, &ins2] {
+                conn.query(sql).await.expect("ai op");
+                run_stock(&stock, sql).expect("stock ai op");
+            }
+        }
+        assert_eq!(
+            run(&conn, "SELECT name, seq FROM sqlite_sequence ORDER BY name").await,
+            run_stock(&stock, "SELECT name, seq FROM sqlite_sequence ORDER BY name"),
+            "sqlite_sequence diverged across 6 AUTOINCREMENT tables"
+        );
+
+        // 6. Negative control: multi-connection (`open_connection_count > 1`)
+        // explicit-rowid literal INSERT on conn1 must remain visible to conn2's
+        // implicit-rowid allocation (guarding ConcurrentRowIdAllocator).
+        let mc_path = path_of("multi_conn_lit.db");
+        let mc1 = open(&mc_path).await;
+        mc1.execute("CREATE TABLE mc(id INTEGER PRIMARY KEY, v TEXT);")
+            .await
+            .expect("mc ddl");
+        // Warm mc1 while solo so its prepared_cache holds the direct template:
+        mc1.query("INSERT INTO mc(id, v) VALUES (1, 'solo');")
+            .await
+            .expect("solo insert");
+        let mc2 = open(&mc_path).await;
+        // Now 2 connections share the same DB handle (`open_connection_count == 2`):
+        mc1.query("INSERT INTO mc(id, v) VALUES (100, 'explicit-100');")
+            .await
+            .expect("mc1 explicit 100");
+        mc2.query("INSERT INTO mc(v) VALUES ('from-mc2');")
+            .await
+            .expect("mc2 implicit");
+        let rows = run(&mc1, "SELECT id, v FROM mc ORDER BY id")
+            .await
+            .expect("mc dump");
+        assert_eq!(
+            rows,
+            vec![
+                "1|solo".to_owned(),
+                "100|explicit-100".to_owned(),
+                "101|from-mc2".to_owned(),
+            ],
+            "multi-connection explicit-rowid literal INSERT must advance peer implicit rowid allocation"
+        );
+    });
 }
