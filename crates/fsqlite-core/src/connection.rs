@@ -179388,12 +179388,10 @@ mod exists_value_set_tests {
 
     #[test]
     fn no_comparison_affinity_keeps_runtime_storage_classes_raw() {
+        // SQLite's sqlite3CompareAffinity gives two TEXT operands BLOB
+        // comparison affinity: no conversion on either side.
         assert_eq!(
             exists_probe_mode(TypeAffinity::Text, TypeAffinity::Text),
-            ExistsProbeMode::Raw
-        );
-        assert_eq!(
-            exists_probe_mode(TypeAffinity::Numeric, TypeAffinity::Numeric),
             ExistsProbeMode::Raw
         );
 
@@ -179407,6 +179405,41 @@ mod exists_value_set_tests {
             !set.contains(&SqliteValue::Integer(1)),
             "a no-affinity memo probe must not coerce an INTEGER runtime value to TEXT"
         );
+    }
+
+    #[test]
+    fn numeric_comparison_affinity_coerces_text_like_sqlite() {
+        // Two operands that both carry an affinity, one of them numeric, compare
+        // under NUMERIC affinity in SQLite's sqlite3CompareAffinity, so a NUMERIC
+        // hidden TVF column holding the text '07' equals a NUMERIC column's 7:
+        // stock 3.54.1 answers 1 for `EXISTS (SELECT 1 FROM
+        // pragma_table_info('07') p WHERE p.arg = o.n)` with n = 7, and 0 with
+        // n = 8. ed825c379 (bd-xlwk3) made the memo follow; this pinned Raw
+        // until bd-f0ws0.
+        assert_eq!(
+            exists_probe_mode(TypeAffinity::Numeric, TypeAffinity::Numeric),
+            ExistsProbeMode::Numeric
+        );
+        assert_eq!(
+            exists_probe_mode(TypeAffinity::Integer, TypeAffinity::Numeric),
+            ExistsProbeMode::Numeric
+        );
+
+        let mut set = ExistsValueSet::new(
+            exists_probe_mode(TypeAffinity::Numeric, TypeAffinity::Numeric),
+            ExistsProbeCollation::Binary,
+        );
+        set.add(&SqliteValue::Text("07".into()));
+        set.add(&SqliteValue::Text("x".into()));
+        assert!(set.contains(&SqliteValue::Integer(7)));
+        assert!(set.contains(&SqliteValue::Text("7".into())));
+        assert!(set.contains(&SqliteValue::Text("x".into())));
+        assert!(!set.contains(&SqliteValue::Integer(8)));
+
+        // A Raw memo, which the old pin implied, would miss the match.
+        let mut raw = ExistsValueSet::new(ExistsProbeMode::Raw, ExistsProbeCollation::Binary);
+        raw.add(&SqliteValue::Text("07".into()));
+        assert!(!raw.contains(&SqliteValue::Integer(7)));
     }
 }
 
