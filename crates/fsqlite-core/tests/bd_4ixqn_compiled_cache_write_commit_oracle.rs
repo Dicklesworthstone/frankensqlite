@@ -15,6 +15,13 @@
 //! 4. Peer DDL, `TEMP` shadowing, `PRAGMA reverse_unordered_selects`,
 //!    `PRAGMA ignore_check_constraints`, `PRAGMA foreign_keys`, and
 //!    `ATTACH`/`DETACH` across explicit write COMMITs match stock SQLite 3.54.1.
+//!
+//! The statements whose cache hits and misses 1-3 count are shapes that
+//! compile a program: `INSERT ... SELECT` and an UPDATE keyed on a non-rowid
+//! column. A one-row `INSERT ... VALUES` and an `UPDATE ... WHERE id = <int>`
+//! take the literal parameterizer (bd-5310l) and the prepared direct lanes
+//! (bd-w4pr1.23), which compile none, so the cache would never see them
+//! (bd-mbnvi).
 
 use fsqlite_core::connection::{
     Connection, Row, hot_path_profile_enabled, hot_path_profile_snapshot, reset_hot_path_profile,
@@ -146,7 +153,7 @@ fn compiled_program_survives_explicit_write_commit_and_matches_stock() {
             stk.execute_batch(setup).unwrap();
 
             // Warm the compiled-program cache with an explicit write txn.
-            let insert_sql = "INSERT INTO t(v) VALUES ('alpha');";
+            let insert_sql = "INSERT INTO t(v) SELECT 'alpha';";
             fsq_in_txn(&fsq, insert_sql).await.unwrap();
             stock_in_txn(&stk, insert_sql).unwrap();
 
@@ -162,7 +169,7 @@ fn compiled_program_survives_explicit_write_commit_and_matches_stock() {
             );
 
             // Repeated UPDATE and DELETE across write COMMITs also reuse compiled bytecode.
-            let update_sql = "UPDATE t SET v = 'beta' WHERE id = 1;";
+            let update_sql = "UPDATE t SET v = 'beta' WHERE v = 'alpha';";
             fsq_in_txn(&fsq, update_sql).await.unwrap();
             stock_in_txn(&stk, update_sql).unwrap();
             reset_hot_path_profile();
@@ -230,7 +237,7 @@ fn schema_changing_commit_invalidates_cached_programs_and_matches_stock() {
             fsq.execute(ddl0).await.unwrap();
             stk.execute_batch(ddl0).unwrap();
 
-            let ins_a = "INSERT INTO t(v) VALUES ('a');";
+            let ins_a = "INSERT INTO t(v) SELECT 'a';";
             let sel_all = "SELECT * FROM t ORDER BY id;";
             fsq_in_txn(&fsq, ins_a).await.unwrap();
             stock_in_txn(&stk, ins_a).unwrap();
@@ -261,7 +268,7 @@ fn schema_changing_commit_invalidates_cached_programs_and_matches_stock() {
             );
 
             // 2) ALTER TABLE ADD COLUMN DEFAULT inside BEGIN..COMMIT must invalidate cached INSERT & SELECT *.
-            let ins_b = "INSERT INTO t(v) VALUES ('b');";
+            let ins_b = "INSERT INTO t(v) SELECT 'b';";
             fsq_in_txn(&fsq, ins_b).await.unwrap();
             stock_in_txn(&stk, ins_b).unwrap();
             let _ = fsq.query(sel_all).await.unwrap();
@@ -275,7 +282,7 @@ fn schema_changing_commit_invalidates_cached_programs_and_matches_stock() {
                 .unwrap();
 
             reset_hot_path_profile();
-            let ins_c = "INSERT INTO t(v) VALUES ('c');";
+            let ins_c = "INSERT INTO t(v) SELECT 'c';";
             fsq_in_txn(&fsq, ins_c).await.unwrap();
             stock_in_txn(&stk, ins_c).unwrap();
             let fsq_after_alter = fmt_rows_fsq(&fsq.query(sel_all).await.unwrap());
@@ -374,7 +381,7 @@ fn statistics_planned_query_expires_after_write_commit_while_plain_dml_survives(
 
         // Prime a plain INSERT (reads no row statistics) and a two-table join
         // (reads sqlite_stat1 / join row estimates).
-        let ins_sql = "INSERT INTO a(k) VALUES (10);";
+        let ins_sql = "INSERT INTO a(k) SELECT 10;";
         let join_sql = "SELECT a.id, b.id FROM a JOIN b ON a.k = b.k ORDER BY a.id, b.id;";
 
         fsq_in_txn(&fsq, ins_sql).await.unwrap();

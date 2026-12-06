@@ -304975,7 +304975,12 @@ mod pager_routing_tests {
             ] {
                 conn.execute(sql).await.unwrap();
             }
-            let insert = |v: &str| format!("INSERT INTO t(v) VALUES ('{v}');");
+            // INSERT ... SELECT, not a one-row VALUES: that shape takes the
+            // literal parameterizer (bd-5310l) and the prepared direct-insert
+            // lane (bd-w4pr1.23), which compile no program, so the cache
+            // these steps exercise would never see it (bd-mbnvi). The direct
+            // lane declines any source but one VALUES row.
+            let insert = |v: &str| format!("INSERT INTO t(v) SELECT '{v}';");
             let text = |v: &str| [SqliteValue::Text(v.into())];
             let first = |rows: Vec<Row>| rows[0].values()[0].clone();
             let in_txn = async |sql: &str| -> Result<()> {
@@ -305048,12 +305053,19 @@ mod pager_routing_tests {
             peer.execute("CREATE UNIQUE INDEX t_v ON t(v);")
                 .await
                 .unwrap();
+            reset_hot_path_profile();
             let duplicate = in_txn(&insert("a")).await;
+            let profile = hot_path_profile_snapshot();
             assert!(
                 duplicate
                     .as_ref()
                     .is_err_and(|error| error.to_string().contains("UNIQUE")),
                 "the peer's unique index is enforced: {duplicate:?}"
+            );
+            assert!(
+                profile.parser.compiled_cache_hits == 0
+                    && profile.parser.compiled_cache_misses >= 1,
+                "the peer's schema change makes the INSERT recompile: {profile:?}"
             );
             in_txn(&insert("c")).await.unwrap();
             assert_eq!(
