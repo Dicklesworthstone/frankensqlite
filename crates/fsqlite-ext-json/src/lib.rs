@@ -36,13 +36,58 @@ use serde_json::Number;
 /// for virtually all JSON object keys, float literals, and short string values.
 const INLINE_STR_CAP: usize = 22;
 
+/// A JSON string (a value or an object label) is decoded text, and a string
+/// whose source wrote escapes is `Spelled`: the decoded text, which every
+/// comparison, label lookup, hash and SQL value uses, plus the source spelling,
+/// which output repeats as stock does (bd-vnxnx).
 #[derive(Clone)]
 enum InlineStr {
     Inline { len: u8, buf: [u8; INLINE_STR_CAP] },
     Heap(Box<str>),
+    Spelled(Box<SpelledStr>),
+}
+
+/// The spelling of a string stock keeps as a `TEXTJ` or `TEXT5` node. Stock
+/// copies such a node's payload into JSONB unchanged and renders it through
+/// `jsonTranslateBlobToText`: `TEXTJ` verbatim, `TEXT5` with its JSON5 escapes
+/// rewritten to RFC 8259. `json` holds that rendering (without quotes) when it
+/// differs from `payload`, so writing the string never fails.
+#[derive(Clone)]
+struct SpelledStr {
+    text: Box<str>,
+    node_type: u8,
+    payload: Box<str>,
+    json: Option<Box<str>>,
 }
 
 impl InlineStr {
+    /// A string read from a `TEXTJ` or `TEXT5` node (or from strict JSON text
+    /// that wrote escapes, which stock stores as `TEXTJ`).
+    fn spelled(text: String, node_type: u8, payload: &str) -> Result<Self> {
+        debug_assert!(matches!(node_type, JSONB_TEXT_JSON_TYPE | JSONB_TEXT5_TYPE));
+        let json = if node_type == JSONB_TEXT5_TYPE {
+            let mut rendered = String::with_capacity(payload.len() + 8);
+            append_text5_as_json(payload, &mut rendered)?;
+            (rendered != payload).then(|| rendered.into_boxed_str())
+        } else {
+            None
+        };
+        Ok(Self::Spelled(Box::new(SpelledStr {
+            text: text.into_boxed_str(),
+            node_type,
+            payload: Box::from(payload),
+            json,
+        })))
+    }
+
+    /// The JSONB node type and payload a spelled string came from.
+    fn spelling(&self) -> Option<(u8, &str)> {
+        match self {
+            Self::Spelled(spelled) => Some((spelled.node_type, spelled.payload.as_ref())),
+            _ => None,
+        }
+    }
+
     #[inline]
     fn new(s: &str) -> Self {
         if s.len() <= INLINE_STR_CAP {
@@ -71,6 +116,7 @@ impl InlineStr {
         match self {
             Self::Inline { len, buf } => &buf[..usize::from(*len)],
             Self::Heap(text) => text.as_bytes(),
+            Self::Spelled(spelled) => spelled.text.as_bytes(),
         }
     }
 
@@ -80,6 +126,7 @@ impl InlineStr {
             Self::Inline { len, buf } => std::str::from_utf8(&buf[..usize::from(*len)])
                 .expect("InlineStr invariant: valid UTF-8"),
             Self::Heap(text) => text,
+            Self::Spelled(spelled) => &spelled.text,
         }
     }
 }
@@ -504,12 +551,6 @@ fn number_text_value(raw: &str) -> Value {
     Value::FloatText(InlineStr::new(raw))
 }
 
-/// Construct a genuine JSON string value.
-#[inline]
-fn json_string_value(text: String) -> Value {
-    Value::String(InlineStr::from_string(text))
-}
-
 /// Decimal integer tokens that cannot round-trip through `serde_json::Number`'s
 /// `i64`/`u64` representation (including `-0`).
 fn integer_needs_text(raw: &str) -> bool {
@@ -797,6 +838,19 @@ fn write_json_escaped_string(text: &str, out: &mut String) {
     out.push('"');
 }
 
+/// Write a JSON string value or object label. A spelled string repeats its
+/// source escapes as stock's `jsonTranslateBlobToText` does (bd-vnxnx); any
+/// other string is escaped as JSON requires.
+fn write_json_string(text: &InlineStr, out: &mut String) {
+    if let InlineStr::Spelled(spelled) = text {
+        out.push('"');
+        out.push_str(spelled.json.as_deref().unwrap_or(&spelled.payload));
+        out.push('"');
+    } else {
+        write_json_escaped_string(text, out);
+    }
+}
+
 /// Minified JSON writer with stock-SQLite-canonical float text: `{:?}` is
 /// Rust's shortest round-trip form ("1e300", "-0.0", "0.1"), whereas
 /// `serde_json::to_string` renders exponents with a non-canonical '+'
@@ -823,7 +877,7 @@ fn write_canonical_json_text(value: &Value, out: &mut String) {
             }
         }
         Value::String(text) => {
-            write_json_escaped_string(text, out);
+            write_json_string(text, out);
         }
         Value::Array(items) => {
             out.push('[');
@@ -841,7 +895,7 @@ fn write_canonical_json_text(value: &Value, out: &mut String) {
                 if index > 0 {
                     out.push(',');
                 }
-                write_json_escaped_string(key, out);
+                write_json_string(key, out);
                 out.push(':');
                 write_canonical_json_text(item, out);
             }
@@ -2760,12 +2814,17 @@ impl<'a> StrictJsonParser<'a> {
 
     fn parse_string(&mut self) -> Result<InlineStr> {
         let (start, end, has_escapes) = self.scan_string_span()?;
-        if !has_escapes {
-            Ok(InlineStr::new(&self.input[start..end]))
+        let content = &self.input[start..end];
+        if has_escapes {
+            // Stock stores an escaped strict string as TEXTJ and copies its
+            // escapes into every output (bd-vnxnx).
+            InlineStr::spelled(
+                decode_validated_json_string(content),
+                JSONB_TEXT_JSON_TYPE,
+                content,
+            )
         } else {
-            Ok(InlineStr::from_string(decode_validated_json_string(
-                &self.input[start..end],
-            )))
+            Ok(InlineStr::new(content))
         }
     }
 
@@ -3453,7 +3512,7 @@ fn encode_jsonb_value(value: &Value, out: &mut Vec<u8>) -> Result<()> {
                 append_jsonb_node(JSONB_FLOAT_TYPE, number.to_string().as_bytes(), out)
             }
         }
-        Value::String(text) => append_jsonb_string(text, out),
+        Value::String(text) => append_jsonb_json_string(text, out),
         Value::Array(array) => {
             let mut payload = Vec::new();
             for item in array {
@@ -3464,11 +3523,21 @@ fn encode_jsonb_value(value: &Value, out: &mut Vec<u8>) -> Result<()> {
         Value::Object(object) => {
             let mut payload = Vec::new();
             for (key, item) in object {
-                append_jsonb_string(key, &mut payload)?;
+                append_jsonb_json_string(key, &mut payload)?;
                 encode_jsonb_value(item, &mut payload)?;
             }
             append_jsonb_node(JSONB_OBJECT_TYPE, &payload, out)
         }
+    }
+}
+
+/// Encode a JSON string value or object label. A spelled string keeps the
+/// `TEXTJ` / `TEXT5` node it was read from, payload unchanged, as stock copies
+/// it (bd-vnxnx); any other string is encoded by [`append_jsonb_string`].
+fn append_jsonb_json_string(text: &InlineStr, out: &mut Vec<u8>) -> Result<()> {
+    match text.spelling() {
+        Some((node_type, payload)) => append_jsonb_node(node_type, payload.as_bytes(), out),
+        None => append_jsonb_string(text, out),
     }
 }
 
@@ -3628,7 +3697,7 @@ fn decode_jsonb_value(input: &[u8]) -> Result<(Value, usize)> {
             }
         }
         JSONB_TEXT_TYPE | JSONB_TEXTRAW_TYPE | JSONB_TEXT_JSON_TYPE | JSONB_TEXT5_TYPE => {
-            json_string_value(decode_jsonb_text(node_type, payload)?)
+            Value::String(decode_jsonb_string(node_type, payload)?)
         }
         JSONB_ARRAY_TYPE => {
             let mut cursor = 0usize;
@@ -3646,10 +3715,9 @@ fn decode_jsonb_value(input: &[u8]) -> Result<(Value, usize)> {
             while cursor < payload.len() {
                 let (key_type, key_payload, key_used) = decode_jsonb_node(&payload[cursor..])?;
                 cursor += key_used;
-                // Labels are raw strings, not escaped string values. Decode
-                // their wire type directly: a numeric carrier must never
-                // make a non-text key look like a valid Value::String.
-                let key = decode_jsonb_text(key_type, key_payload)?;
+                // Decode the label's wire type directly: a numeric carrier
+                // must never make a non-text key look like a valid label.
+                let key = decode_jsonb_string(key_type, key_payload)?;
                 if cursor >= payload.len() {
                     return Err(FrankenError::function_error(
                         "invalid JSONB object missing value",
@@ -3669,8 +3737,22 @@ fn decode_jsonb_value(input: &[u8]) -> Result<(Value, usize)> {
     Ok((value, consumed))
 }
 
-/// Decode raw text for either a JSONB string value or an object label. Only
-/// values subsequently enter the escaped internal string representation.
+/// Decode a JSONB string value or object label. A `TEXTJ` or `TEXT5` node
+/// keeps its spelling for output (bd-vnxnx).
+fn decode_jsonb_string(node_type: u8, payload: &[u8]) -> Result<InlineStr> {
+    let text = decode_jsonb_text(node_type, payload)?;
+    match node_type {
+        JSONB_TEXT_JSON_TYPE | JSONB_TEXT5_TYPE => {
+            let spelling = std::str::from_utf8(payload).map_err(|error| {
+                FrankenError::function_error(format!("invalid JSONB text payload: {error}"))
+            })?;
+            InlineStr::spelled(text, node_type, spelling)
+        }
+        _ => Ok(InlineStr::from_string(text)),
+    }
+}
+
+/// Decode the text of a JSONB string value or object label.
 fn decode_jsonb_text(node_type: u8, payload: &[u8]) -> Result<String> {
     match node_type {
         JSONB_TEXT_TYPE | JSONB_TEXTRAW_TYPE => {
@@ -5680,6 +5762,96 @@ fn jsonb_node_to_sqlite_scalar(blob: &[u8], offset: usize) -> Result<SqliteValue
 /// Render a JSONB node directly into canonical JSON text preserving raw source
 /// spellings (`sqlite3.c`: `jsonTranslateBlobToText`).
 #[allow(clippy::too_many_lines)]
+/// Render a `TEXT5` payload as the body of an RFC 8259 string, as stock's
+/// `jsonTranslateBlobToText` does: JSON5 escapes become JSON escapes, `"` and
+/// raw control characters are escaped, and line continuations vanish.
+///
+/// The payload may come from a JSONB blob the caller supplied, so every step
+/// advances by whole characters and a crafted payload cannot split one.
+/// After `\x` stock copies the next two bytes as they are; this writes `\u00`
+/// and lets the following run copy them, the same output whenever they are
+/// not `"`, `\` or control bytes (always, for a payload stock wrote). After a
+/// backslash and a non-ASCII character it copies both, which is the byte
+/// sequence stock's two-byte copy and next run produce.
+fn append_text5_as_json(text: &str, out: &mut String) -> Result<()> {
+    let bytes = text.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        let run_start = idx;
+        while idx < bytes.len() && (is_json_ok_byte(bytes[idx]) || bytes[idx] == b'\'') {
+            idx += 1;
+        }
+        if idx > run_start {
+            out.push_str(&text[run_start..idx]);
+            if idx >= bytes.len() {
+                break;
+            }
+        }
+        // `idx` is on an ASCII byte: `"`, a control character or `\`.
+        let b = bytes[idx];
+        if b == b'"' {
+            out.push_str("\\\"");
+            idx += 1;
+            continue;
+        }
+        if b <= 0x1f {
+            match b {
+                0x08 => out.push_str("\\b"),
+                0x0c => out.push_str("\\f"),
+                b'\n' => out.push_str("\\n"),
+                b'\r' => out.push_str("\\r"),
+                b'\t' => out.push_str("\\t"),
+                other => {
+                    let _ = std::fmt::Write::write_fmt(out, format_args!("\\u{other:04x}"));
+                }
+            }
+            idx += 1;
+            continue;
+        }
+        let Some(escaped) = text[idx + 1..].chars().next() else {
+            return Err(malformed_json());
+        };
+        match escaped {
+            '\'' => {
+                out.push('\'');
+                idx += 2;
+            }
+            'v' => {
+                out.push_str("\\u000b");
+                idx += 2;
+            }
+            'x' => {
+                if idx + 3 >= bytes.len() {
+                    return Err(malformed_json());
+                }
+                out.push_str("\\u00");
+                idx += 2;
+            }
+            '0' => {
+                out.push_str("\\u0000");
+                idx += 2;
+            }
+            '\r' => {
+                idx += if bytes.get(idx + 2) == Some(&b'\n') {
+                    3
+                } else {
+                    2
+                };
+            }
+            '\n' | '\u{2028}' | '\u{2029}' => idx += 1 + escaped.len_utf8(),
+            // Of the characters whose UTF-8 starts with 0xE2, only U+2028 and
+            // U+2029 may follow a backslash.
+            _ if bytes[idx + 1] == 0xe2 => return Err(malformed_json()),
+            other => {
+                out.push('\\');
+                out.push(other);
+                idx += 1 + other.len_utf8();
+            }
+        }
+    }
+    Ok(())
+}
+
 fn jsonb_translate_node_to_json_text(
     blob: &[u8],
     offset: usize,
@@ -5788,85 +5960,8 @@ fn jsonb_translate_node_to_json_text(
         }
         JSONB_TEXT5_TYPE => {
             let text = std::str::from_utf8(payload).map_err(|_| malformed_json())?;
-            let pbytes = text.as_bytes();
             out.push('"');
-            let mut idx = 0usize;
-            while idx < pbytes.len() {
-                let run_start = idx;
-                while idx < pbytes.len() && (is_json_ok_byte(pbytes[idx]) || pbytes[idx] == b'\'') {
-                    idx += 1;
-                }
-                if idx > run_start {
-                    out.push_str(&text[run_start..idx]);
-                    if idx >= pbytes.len() {
-                        break;
-                    }
-                }
-                let b = pbytes[idx];
-                if b == b'"' {
-                    out.push_str("\\\"");
-                    idx += 1;
-                } else if b <= 0x1f {
-                    match b {
-                        0x08 => out.push_str("\\b"),
-                        0x0c => out.push_str("\\f"),
-                        b'\n' => out.push_str("\\n"),
-                        b'\r' => out.push_str("\\r"),
-                        b'\t' => out.push_str("\\t"),
-                        other => {
-                            let _ = std::fmt::Write::write_fmt(out, format_args!("\\u{other:04x}"));
-                        }
-                    }
-                    idx += 1;
-                } else {
-                    if idx + 1 >= pbytes.len() {
-                        return Err(malformed_json());
-                    }
-                    match pbytes[idx + 1] {
-                        b'\'' => {
-                            out.push('\'');
-                            idx += 2;
-                        }
-                        b'v' => {
-                            out.push_str("\\u000b");
-                            idx += 2;
-                        }
-                        b'x' => {
-                            if idx + 3 >= pbytes.len() {
-                                return Err(malformed_json());
-                            }
-                            out.push_str("\\u00");
-                            out.push_str(&text[idx + 2..idx + 4]);
-                            idx += 4;
-                        }
-                        b'0' => {
-                            out.push_str("\\u0000");
-                            idx += 2;
-                        }
-                        b'\r' => {
-                            idx += if pbytes.get(idx + 2) == Some(&b'\n') {
-                                3
-                            } else {
-                                2
-                            };
-                        }
-                        b'\n' => idx += 2,
-                        0xe2 => {
-                            if idx + 3 >= pbytes.len()
-                                || pbytes[idx + 2] != 0x80
-                                || !matches!(pbytes[idx + 3], 0xa8 | 0xa9)
-                            {
-                                return Err(malformed_json());
-                            }
-                            idx += 4;
-                        }
-                        _ => {
-                            out.push_str(&text[idx..idx + 2]);
-                            idx += 2;
-                        }
-                    }
-                }
-            }
+            append_text5_as_json(text, out)?;
             out.push('"');
         }
         JSONB_TEXTRAW_TYPE => {
@@ -6480,7 +6575,7 @@ fn write_pretty_value(value: &Value, indent: &str, depth: usize, out: &mut Strin
             out.push('\n');
             for (idx, (key, item)) in object.iter().enumerate() {
                 out.push_str(&indent.repeat(depth + 1));
-                write_json_escaped_string(key, out);
+                write_json_string(key, out);
                 out.push_str(": ");
                 write_pretty_value(item, indent, depth + 1, out);
                 if idx + 1 < object.len() {
@@ -8877,6 +8972,177 @@ mod tests {
         );
         assert_eq!(json_valid_blob(&[1], Some(JSON_VALID_JSONB_STRICT_FLAG)), 1);
         assert_eq!(json_valid("[1]", Some(0x09)), 1);
+    }
+
+    /// bd-vnxnx: a string value or object label whose source wrote escapes
+    /// keeps that spelling in every output, as stock's TEXTJ / TEXT5 nodes do,
+    /// while SQL values and path lookups use the decoded text. Each row is
+    /// checked against the bundled SQLite, JSONB byte for byte.
+    #[test]
+    fn json_escape_spellings_survive_every_output_like_live_sqlite() {
+        let stock = rusqlite::Connection::open_in_memory().unwrap();
+        let mut registry = FunctionRegistry::new();
+        register_json_scalars(&mut registry);
+        let call = |name: &str, args: &[SqliteValue]| {
+            registry
+                .find_scalar(name, i32::try_from(args.len()).unwrap())
+                .unwrap()
+                .invoke(args)
+                .unwrap()
+        };
+        // Written with `~` for each backslash, so every escape below is
+        // exactly the six characters the document holds.
+        let backslashed = |spelling: &str| spelling.replace('~', "\\");
+        let strict =
+            backslashed(r#"["~u0041", "a~/b", "~u000a", "x~ty", {"~u0042": "~"q~""}, 1E+2]"#);
+        let json5 = backslashed("['~x41', 'it~'s', {'~x43': 'a~\nb', \"e\": '~u0044~v'}]");
+        let object = backslashed(r#"{"~u0041": {"~u0042": 1}, "c": "~u0063"}"#);
+        let patch = backslashed(r#"{"~u0041": {"z": 2}, "~u0064": "~u0065"}"#);
+        // Controls: strings written without escapes stay unescaped.
+        let plain = "[\"A\", \"\u{e9}\", {\"B\": \"q\"}]".to_owned();
+
+        // Non-vacuity: stock keeps each spelling, so a decoded rendering differs.
+        for (document, spelled) in [
+            (&strict, backslashed(r#"["~u0041","a~/b","~u000a""#)),
+            (
+                &json5,
+                backslashed(r#"["~u0041","it's",{"~u0043":"ab","e":"~u0044~u000b"}]"#),
+            ),
+            (
+                &object,
+                backslashed(r#"{"~u0041":{"~u0042":1},"c":"~u0063"}"#),
+            ),
+        ] {
+            let SqliteValue::Text(rendered) =
+                stock_json_scalar(&stock, "SELECT json_extract(?1, '$')", &[text(document)])
+            else {
+                panic!("stock json_extract({document:?}) is not text");
+            };
+            assert!(
+                rendered.contains(spelled.as_str()),
+                "stock rendered {document:?} as {rendered}"
+            );
+        }
+
+        for document in [&strict, &json5, &object, &plain] {
+            let doc = text(document);
+            for (name, args) in [
+                ("json_extract", vec![doc.clone(), text("$")]),
+                ("->", vec![doc.clone(), text("$")]),
+                (
+                    "json_set",
+                    vec![doc.clone(), text("$[#]"), SqliteValue::Integer(1)],
+                ),
+                (
+                    "json_insert",
+                    vec![doc.clone(), text("$.zz"), SqliteValue::Integer(1)],
+                ),
+                (
+                    "json_replace",
+                    vec![doc.clone(), text("$[1]"), SqliteValue::Integer(2)],
+                ),
+                ("json_remove", vec![doc.clone(), text("$[1]")]),
+                (
+                    "json_array_insert",
+                    vec![doc.clone(), text("$[0]"), SqliteValue::Integer(0)],
+                ),
+                ("json_pretty", vec![doc.clone()]),
+                ("json_patch", vec![doc.clone(), text(&patch)]),
+                ("jsonb_extract", vec![doc.clone(), text("$")]),
+                (
+                    "jsonb_set",
+                    vec![doc.clone(), text("$[#]"), SqliteValue::Integer(1)],
+                ),
+                ("jsonb_patch", vec![doc.clone(), text(&patch)]),
+            ] {
+                assert_matches_stock(&stock, &registry, name, &args);
+            }
+            // JSONB bytes match exactly, labels included.
+            for name in ["jsonb", "jsonb_extract", "jsonb_patch"] {
+                let args = match name {
+                    "jsonb" => vec![doc.clone()],
+                    "jsonb_extract" => vec![doc.clone(), text("$")],
+                    _ => vec![doc.clone(), text(&patch)],
+                };
+                let parameters: Vec<_> =
+                    (1..=args.len()).map(|index| format!("?{index}")).collect();
+                let sql = format!("SELECT {name}({})", parameters.join(","));
+                assert_eq!(
+                    call(name, &args),
+                    stock_json_scalar(&stock, &sql, &args),
+                    "{sql}: {document:?}"
+                );
+            }
+            // json() of stock's JSONB renders the same text.
+            let blob = stock_json_scalar(&stock, "SELECT jsonb(?1)", &[doc.clone()]);
+            assert_matches_stock(&stock, &registry, "json", &[blob]);
+        }
+
+        // SQL values, path lookups and labels use the decoded text.
+        let strict_doc = text(&strict);
+        assert_eq!(
+            call("json_extract", &[strict_doc.clone(), text("$[0]")]),
+            text("A")
+        );
+        assert_eq!(call("->>", &[strict_doc.clone(), text("$[2]")]), text("\n"));
+        assert_eq!(
+            call("json_extract", &[strict_doc.clone(), text("$[4].B")]),
+            text("\"q\"")
+        );
+        assert_eq!(
+            call("json_extract", &[text(&json5), text("$[2].C")]),
+            text("ab")
+        );
+        assert_eq!(
+            call(
+                "json_set",
+                &[text(&object), text("$.A.B"), SqliteValue::Integer(7)]
+            ),
+            text(&backslashed(r#"{"~u0041":{"~u0042":7},"c":"~u0063"}"#))
+        );
+        assert_eq!(
+            call(
+                "json_set",
+                &[text(&plain), text("$[#]"), SqliteValue::Integer(1)]
+            ),
+            text("[\"A\",\"\u{e9}\",{\"B\":\"q\"},1]")
+        );
+        for (name, path) in [
+            ("json_extract", "$[0]"),
+            ("json_extract", "$[4].B"),
+            ("->>", "$[2]"),
+        ] {
+            assert_matches_stock(&stock, &registry, name, &[strict_doc.clone(), text(path)]);
+        }
+
+        // Crafted TEXT5 payloads: a backslash before a multi-byte character,
+        // and `\x` whose second byte starts one. The renderer (json_each's
+        // value column) sliced through the character and panicked; it now
+        // writes what stock's json() writes for the same blob.
+        let backslash_e_acute = [0x4b, 0x39, b'\\', 0xc3, 0xa9];
+        let hex_escape_e_acute = [0x6b, 0x59, b'\\', b'x', b'a', 0xc3, 0xa9];
+        for (blob, expected) in [
+            (&backslash_e_acute[..], "[\"\\\u{e9}\"]"),
+            (&hex_escape_e_acute[..], "[\"\\u00a\u{e9}\"]"),
+        ] {
+            let SqliteValue::Text(stock_text) = stock_json_scalar(
+                &stock,
+                "SELECT json(?1)",
+                &[SqliteValue::Blob(Arc::from(blob))],
+            ) else {
+                panic!("stock json({blob:02x?}) is not text");
+            };
+            assert_eq!(&*stock_text, expected);
+            let mut rendered = String::new();
+            jsonb_translate_node_to_json_text(blob, 0, &mut rendered, 0).unwrap();
+            assert_eq!(rendered, expected, "{blob:02x?}");
+        }
+        assert_matches_stock(
+            &stock,
+            &registry,
+            "json",
+            &[SqliteValue::Blob(Arc::from(&backslash_e_acute[..]))],
+        );
     }
 
     #[test]

@@ -384,3 +384,39 @@ fn json_valid_jsonb_flags_apply_to_blobs_only() {
         .await;
     });
 }
+
+/// bd-vnxnx: a string value or object label whose source wrote escapes keeps
+/// that spelling in every output, as stock copies TEXTJ / TEXT5 nodes: extract,
+/// ->, the editors, json_patch, json_pretty, json() of JSONB and the JSONB
+/// bytes themselves. SQL values and path lookups use the decoded text. The
+/// documents are built with `~` for each backslash. The last row is a crafted
+/// TEXT5 payload (a backslash before a two-byte character) that json() renders.
+#[test]
+fn json_escape_spellings_survive_every_output() {
+    asupersync::test_utils::run_test(|| async {
+        scenario(
+            &[
+                "CREATE TABLE d(k, v)",
+                r#"INSERT INTO d VALUES ('1strict', replace('["~u0041", "a~/b", "~u000a", "x~ty", {"~u0042": "~"q~""}, 1E+2]', '~', char(92)))"#,
+                r#"INSERT INTO d VALUES ('2json5', replace('[''~x41'', ''it~''s'', {''~x43'': ''a~' || char(10) || 'b'', "e": ''~u0044~v''}]', '~', char(92)))"#,
+                r#"INSERT INTO d VALUES ('3object', replace('{"~u0041": {"~u0042": 1}, "c": "~u0063"}', '~', char(92)))"#,
+                r#"INSERT INTO d VALUES ('4plain', '["A", "' || char(233) || '", {"B": "q"}]')"#,
+                "CREATE TABLE p(pv)",
+                r#"INSERT INTO p VALUES (replace('{"~u0041": {"z": 2}, "~u0064": "~u0065"}', '~', char(92)))"#,
+            ],
+            &[
+                "SELECT k, json_extract(v, '$'), v -> '$', json_set(v, '$[#]', 1), json_insert(v, '$.zz', 1) FROM d ORDER BY k",
+                "SELECT k, json_replace(v, '$[1]', 2), json_remove(v, '$[1]'), json_array_insert(v, '$[0]', 0), json_pretty(v) FROM d ORDER BY k",
+                "SELECT k, json_patch(v, (SELECT pv FROM p)), hex(jsonb_patch(v, (SELECT pv FROM p))) FROM d ORDER BY k",
+                "SELECT k, json(jsonb(v)), hex(jsonb(v)), hex(jsonb_extract(v, '$')), hex(jsonb_set(v, '$[#]', 1)) FROM d ORDER BY k",
+                "SELECT k, key, value, type FROM d, json_each(d.v) ORDER BY k, key",
+                "SELECT json_extract(v, '$[0]'), v ->> '$[2]', json_extract(v, '$[4].B') FROM d WHERE k = '1strict'",
+                "SELECT json_extract(v, '$[2].C') FROM d WHERE k = '2json5'",
+                "SELECT json_extract(v, '$.A.B'), json_set(v, '$.A.B', 7) FROM d WHERE k = '3object'",
+                "SELECT json(x'4B395CC3A9')",
+            ],
+            "json_escape_spellings_survive_every_output",
+        )
+        .await;
+    });
+}
