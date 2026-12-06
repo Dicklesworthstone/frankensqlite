@@ -373,6 +373,10 @@ pub(crate) fn opcode_register_spans(op: &VdbeOp) -> OpcodeRegisterSpans {
             let (read_start, read_len) = register_range(op.p3, 1);
             (read_start, read_len, -1, 0)
         }
+        Opcode::Halt if op.p5 == OPFLAG_HALT_RAISE && op.p3 > 0 => {
+            let (read_start, read_len) = register_range(op.p3, 1);
+            (read_start, read_len, -1, 0)
+        }
         Opcode::MakeRecord => {
             let (read_start, read_len) = register_range(op.p1, op.p2);
             let (write_start, write_len) = register_range(op.p3, 1);
@@ -598,12 +602,25 @@ pub fn raise_error(action: fsqlite_ast::RaiseAction, message: String) -> Franken
     }
 }
 
-/// The error a coded RAISE's halt (P2 action, P4 message) raises.
-pub(crate) fn raise_halt_error(action_oe: i32, message: &P4) -> FrankenError {
-    let message = match message {
-        P4::Str(message) => message.clone(),
-        _ => String::new(),
-    };
+/// Convert a dynamically evaluated `RAISE(action, expr)` message value to text.
+///
+/// Matches SQLite's `OP_Halt` + `sqlite3_errmsg` conversion: NULL produces an
+/// empty string, integers/floats use SQLite's canonical text formatting, and
+/// TEXT/BLOB values truncate at the first NUL byte.
+#[must_use]
+pub fn raise_message_from_value(value: &fsqlite_types::SqliteValue) -> String {
+    match value {
+        fsqlite_types::SqliteValue::Blob(bytes) => {
+            let prefix = bytes.split(|&byte| byte == 0).next().unwrap_or(&[]);
+            String::from_utf8_lossy(prefix).into_owned()
+        }
+        fsqlite_types::SqliteValue::Text(text) => text.split('\0').next().unwrap_or("").to_owned(),
+        other => other.to_text(),
+    }
+}
+
+/// The error a coded RAISE's halt (P2 action, resolved message) raises.
+pub(crate) fn raise_halt_error_with_message(action_oe: i32, message: String) -> FrankenError {
     let action = match action_oe {
         1 => fsqlite_ast::RaiseAction::Rollback,
         3 => fsqlite_ast::RaiseAction::Fail,
@@ -611,6 +628,15 @@ pub(crate) fn raise_halt_error(action_oe: i32, message: &P4) -> FrankenError {
         _ => fsqlite_ast::RaiseAction::Abort,
     };
     raise_error(action, message)
+}
+
+/// The error a coded RAISE's halt (P2 action, P4 message) raises.
+pub(crate) fn raise_halt_error(action_oe: i32, message: &P4) -> FrankenError {
+    let message = match message {
+        P4::Str(message) => message.clone(),
+        _ => String::new(),
+    };
+    raise_halt_error_with_message(action_oe, message)
 }
 
 #[derive(Debug, Default)]
@@ -722,6 +748,13 @@ impl ProgramBuilder {
         }
     }
 
+    /// Whether this builder is currently compiling a trigger program (where
+    /// `RAISE(...)` is permitted).
+    #[must_use]
+    pub fn is_trigger_program(&self) -> bool {
+        self.raise_scope == RaiseScope::TriggerProgram
+    }
+
     /// Code `RAISE(action, message)` in the position whose value goes to
     /// `reg`. Inside a trigger program it is a halt the engine turns into the
     /// raise's error, as stock's `OP_Halt P2=OE_<action>`; anywhere else stock
@@ -747,6 +780,31 @@ impl ProgramBuilder {
             raise_action_oe(action),
             0,
             message,
+            OPFLAG_HALT_RAISE,
+        );
+    }
+
+    /// Code `RAISE(action, expr)` using a message value already evaluated into `msg_reg`.
+    ///
+    /// `P3` carries `msg_reg` (> 0) so the VDBE engine converts `regs[P3]` to
+    /// text via [`raise_message_from_value`] when the halt executes.
+    pub fn emit_raise_from_reg(
+        &mut self,
+        action: fsqlite_ast::RaiseAction,
+        msg_reg: i32,
+        reg: i32,
+    ) {
+        self.emit_op(Opcode::Null, 0, reg, 0, P4::None, 0);
+        if self.raise_scope != RaiseScope::TriggerProgram {
+            self.raise_scope = RaiseScope::CodedOutsideTrigger;
+            return;
+        }
+        self.emit_op(
+            Opcode::Halt,
+            0x13 | (7 << 8),
+            raise_action_oe(action),
+            msg_reg,
+            P4::None,
             OPFLAG_HALT_RAISE,
         );
     }

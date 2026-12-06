@@ -475,12 +475,14 @@ pub fn resolve_table_true_false_columns_in_expr(
             }
             changed
         }
+        Expr::Raise { message, .. } => message
+            .as_deref_mut()
+            .is_some_and(|msg| resolve_table_true_false_columns_in_expr(msg, has_true, has_false)),
         Expr::Literal(..)
         | Expr::BoundOuterValue { .. }
         | Expr::Column(..)
         | Expr::Exists { .. }
         | Expr::Subquery(..)
-        | Expr::Raise { .. }
         | Expr::Placeholder(..) => false,
     }
 }
@@ -757,7 +759,7 @@ pub enum Expr {
     /// `RAISE(action, message)` — used inside trigger bodies.
     Raise {
         action: RaiseAction,
-        message: Option<String>,
+        message: Option<Box<Self>>,
         span: Span,
     },
 
@@ -1241,8 +1243,8 @@ impl Expr {
             }
             Self::JsonAccess { expr, path, .. } => test(expr) || test(path),
             Self::RowValue(values, _) => values.iter().any(test),
-            Self::Raise { .. }
-            | Self::Exists { .. }
+            Self::Raise { message, .. } => message.as_deref().is_some_and(test),
+            Self::Exists { .. }
             | Self::Subquery(..)
             | Self::BoundOuterValue { .. }
             | Self::Literal(..)
@@ -3254,7 +3256,10 @@ mod tests {
             },
             Expr::Raise {
                 action: RaiseAction::Abort,
-                message: Some("error".to_owned()),
+                message: Some(Box::new(Expr::Literal(
+                    Literal::String("error".to_owned()),
+                    span,
+                ))),
                 span,
             },
             // Ensure we still cover at least one boxed expression path for spans.
@@ -4495,7 +4500,10 @@ mod tests {
     fn raise_abort() -> Expr {
         Expr::Raise {
             action: RaiseAction::Abort,
-            message: Some("boom".to_owned()),
+            message: Some(Box::new(Expr::Literal(
+                Literal::String("boom".to_owned()),
+                Span::ZERO,
+            ))),
             span: Span::ZERO,
         }
     }
@@ -4802,5 +4810,30 @@ mod tests {
         for expr in &dropped {
             assert!(!expr.codes_raise(), "{expr:?} codes no RAISE");
         }
+        // bd-rurdt: a function call inside RAISE's dynamic message expression
+        // sets EP_HasFunc in SQLite, preventing `0 AND RAISE(ABORT, abs(1))`
+        // from folding in WHERE (`and_folds_to_zero()` is false), while value
+        // context (`codes_raise()` / `simplified_and_or()`) still drops it.
+        let raise_with_func_msg = Expr::Raise {
+            action: RaiseAction::Abort,
+            message: Some(Box::new(call("abs", vec![int(1)]))),
+            span: Span::ZERO,
+        };
+        let zero_and_func_raise = binary(int(0), BinaryOp::And, raise_with_func_msg);
+        assert!(zero_and_func_raise.calls_function());
+        assert!(!zero_and_func_raise.and_folds_to_zero());
+        assert!(!zero_and_func_raise.codes_raise());
+
+        // Dynamic RAISE message renders back as SQL expression via Display.
+        let dyn_raise = Expr::Raise {
+            action: RaiseAction::Abort,
+            message: Some(Box::new(binary(
+                Expr::Literal(Literal::String("neg ".to_owned()), Span::ZERO),
+                BinaryOp::Concat,
+                Expr::Column(ColumnRef::qualified("new", "v"), Span::ZERO),
+            ))),
+            span: Span::ZERO,
+        };
+        assert_eq!(dyn_raise.to_string(), "RAISE(ABORT, 'neg ' || new.v)");
     }
 }

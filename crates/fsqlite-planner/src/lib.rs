@@ -5963,11 +5963,13 @@ fn collect_table_refs(expr: &Expr, out: &mut HashSet<String>) {
                 }
             }
         }
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                collect_table_refs(message, out);
+            }
+        }
         // Constant leaves and parser placeholders contain no column refs.
-        Expr::Literal(..)
-        | Expr::BoundOuterValue { .. }
-        | Expr::Placeholder(..)
-        | Expr::Raise { .. } => {}
+        Expr::Literal(..) | Expr::BoundOuterValue { .. } | Expr::Placeholder(..) => {}
     }
 }
 

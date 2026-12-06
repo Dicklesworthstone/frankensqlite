@@ -1309,11 +1309,13 @@ fn write_expr_tasks(f: &mut fmt::Formatter<'_>, root: ExprWriteTask<'_>) -> fmt:
                 Expr::Raise {
                     action, message, ..
                 } => {
-                    write!(f, "RAISE({action}")?;
                     if let Some(message) = message {
-                        write!(f, ", '{}'", message.replace('\'', "''"))?;
+                        tasks.push(ExprWriteTask::Text(")"));
+                        tasks.push(ExprWriteTask::Expr(message));
+                        write!(f, "RAISE({action}, ")?;
+                    } else {
+                        write!(f, "RAISE({action})")?;
                     }
-                    f.write_str(")")?;
                 }
                 Expr::JsonAccess {
                     expr, path, arrow, ..

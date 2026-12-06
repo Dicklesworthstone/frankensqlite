@@ -708,3 +708,316 @@ fn coded_raise_matches_stock_bd_6potf() {
         }
     });
 }
+
+#[test]
+fn dynamic_raise_message_exprs_match_stock_bd_rurdt() {
+    asupersync::test_utils::run_test(|| async {
+        const RAISE_OUTSIDE: &str = "RAISE() may only be used within a trigger-program";
+        #[derive(Debug, Clone, Copy)]
+        enum Expect {
+            Rows(&'static [&'static [&'static str]]),
+            Error(&'static str),
+            SyntaxError,
+        }
+
+        let steps: &[(&str, Expect)] = &[
+            // Setup tables for dynamic RAISE message trigger tests.
+            ("CREATE TABLE t(v)", Expect::Rows(&[])),
+            (
+                "CREATE TABLE u(id INTEGER PRIMARY KEY, k INTEGER, v INTEGER)",
+                Expect::Rows(&[]),
+            ),
+            ("INSERT INTO u VALUES (42, 100, 9)", Expect::Rows(&[])),
+            // 1. String concatenation with NEW.v.
+            (
+                "CREATE TRIGGER tr_neg BEFORE INSERT ON t WHEN new.v < 0 \
+                 BEGIN SELECT RAISE(ABORT, 'neg ' || new.v); END",
+                Expect::Rows(&[]),
+            ),
+            ("INSERT INTO t VALUES (-5)", Expect::Error("neg -5")),
+            // 2. printf() function call in RAISE(FAIL, ...).
+            (
+                "CREATE TRIGGER tr_printf BEFORE INSERT ON t WHEN new.v = 7 \
+                 BEGIN SELECT RAISE(FAIL, printf('bad %d', new.v)); END",
+                Expect::Rows(&[]),
+            ),
+            ("INSERT INTO t VALUES (1), (7), (2)", Expect::Error("bad 7")),
+            ("SELECT v FROM t ORDER BY v", Expect::Rows(&[&["1"]])),
+            // 3. NULL message -> empty error message (exact SQLite 3.54.1 behavior).
+            (
+                "CREATE TRIGGER tr_null BEFORE INSERT ON t WHEN new.v = 8 \
+                 BEGIN SELECT RAISE(ABORT, NULL); END",
+                Expect::Rows(&[]),
+            ),
+            ("INSERT INTO t VALUES (8)", Expect::Error("")),
+            // 4. Arithmetic expression 3 + 4 -> "7".
+            (
+                "CREATE TRIGGER tr_arith BEFORE INSERT ON t WHEN new.v = 9 \
+                 BEGIN SELECT RAISE(ABORT, 3 + 4); END",
+                Expect::Rows(&[]),
+            ),
+            ("INSERT INTO t VALUES (9)", Expect::Error("7")),
+            // 5. Double-quoted identifier in RAISE message: DQS string literal when no column
+            //    named `v` is in scope, vs column value when `FROM u` brings `v` into scope.
+            (
+                "CREATE TRIGGER tr_dqs_str BEFORE INSERT ON t WHEN new.v = 10 \
+                 BEGIN SELECT RAISE(ABORT, \"v\"); END",
+                Expect::Rows(&[]),
+            ),
+            ("INSERT INTO t VALUES (10)", Expect::Error("v")),
+            (
+                "CREATE TRIGGER tr_dqs_col BEFORE INSERT ON t WHEN new.v = 11 \
+                 BEGIN SELECT RAISE(ABORT, \"v\") FROM u WHERE u.id = 42; END",
+                Expect::Rows(&[]),
+            ),
+            ("INSERT INTO t VALUES (11)", Expect::Error("9")),
+            // 6. ROLLBACK with dynamic expression ends active transaction.
+            (
+                "CREATE TRIGGER tr_rb BEFORE INSERT ON t WHEN new.v = 13 \
+                 BEGIN SELECT RAISE(ROLLBACK, 'rb ' || (new.v * 2)); END",
+                Expect::Rows(&[]),
+            ),
+            ("BEGIN", Expect::Rows(&[])),
+            ("INSERT INTO t VALUES (12)", Expect::Rows(&[])),
+            ("INSERT INTO t VALUES (13)", Expect::Error("rb 26")),
+            (
+                "COMMIT",
+                Expect::Error("cannot commit - no transaction is active"),
+            ),
+            ("SELECT v FROM t ORDER BY v", Expect::Rows(&[&["1"]])),
+            // 7. BLOB, NUL-truncated BLOB, and REAL value conversions.
+            (
+                "CREATE TRIGGER tr_blob BEFORE INSERT ON t WHEN new.v = 14 \
+                 BEGIN SELECT RAISE(ABORT, X'6162'); END",
+                Expect::Rows(&[]),
+            ),
+            ("INSERT INTO t VALUES (14)", Expect::Error("ab")),
+            (
+                "CREATE TRIGGER tr_blob_nul BEFORE INSERT ON t WHEN new.v = 15 \
+                 BEGIN SELECT RAISE(ABORT, X'610062'); END",
+                Expect::Rows(&[]),
+            ),
+            ("INSERT INTO t VALUES (15)", Expect::Error("a")),
+            (
+                "CREATE TRIGGER tr_float1 BEFORE INSERT ON t WHEN new.v = 16 \
+                 BEGIN SELECT RAISE(ABORT, 1.0); END",
+                Expect::Rows(&[]),
+            ),
+            ("INSERT INTO t VALUES (16)", Expect::Error("1.0")),
+            (
+                "CREATE TRIGGER tr_float2 BEFORE INSERT ON t WHEN new.v = 17 \
+                 BEGIN SELECT RAISE(ABORT, 1.5); END",
+                Expect::Rows(&[]),
+            ),
+            ("INSERT INTO t VALUES (17)", Expect::Error("1.5")),
+            // 8. Scalar subquery inside dynamic RAISE message.
+            (
+                "CREATE TRIGGER tr_subq BEFORE INSERT ON t WHEN new.v = 18 \
+                 BEGIN SELECT RAISE(ABORT, (SELECT 'sub-' || new.v)); END",
+                Expect::Rows(&[]),
+            ),
+            ("INSERT INTO t VALUES (18)", Expect::Error("sub-18")),
+            // 9. Lazy evaluation: erroring message expression only evaluates when RAISE fires.
+            (
+                "CREATE TRIGGER tr_lazy BEFORE INSERT ON t WHEN new.v BETWEEN 19 AND 20 \
+                 BEGIN SELECT RAISE(ABORT, json_extract('x', '$.a')) WHERE new.v = 20; END",
+                Expect::Rows(&[]),
+            ),
+            ("INSERT INTO t VALUES (19)", Expect::Rows(&[])),
+            ("INSERT INTO t VALUES (20)", Expect::Error("malformed JSON")),
+            // 10. SELECT ... FROM u with dynamic RAISE referencing both FROM table and NEW.
+            (
+                "CREATE TRIGGER tr_from_u BEFORE INSERT ON t WHEN new.v = 100 \
+                 BEGIN SELECT RAISE(ABORT, 'dup ' || u.id) FROM u WHERE u.k = new.v; END",
+                Expect::Rows(&[]),
+            ),
+            ("INSERT INTO t VALUES (100)", Expect::Error("dup 42")),
+            // 11. UPDATE statement inside trigger with dynamic RAISE referencing target and NEW.
+            (
+                "CREATE TRIGGER tr_upd BEFORE INSERT ON t WHEN new.v = 21 \
+                 BEGIN UPDATE u SET v = RAISE(ABORT, 'upd ' || u.v || '/' || new.v) WHERE u.v = 9; END",
+                Expect::Rows(&[]),
+            ),
+            ("INSERT INTO t VALUES (21)", Expect::Error("upd 9/21")),
+            // 12. WHEN clause and CASE expression containing dynamic RAISE.
+            (
+                "CREATE TRIGGER tr_when BEFORE INSERT ON t \
+                 WHEN new.v = 22 AND RAISE(ABORT, 'when ' || new.v) BEGIN SELECT 1; END",
+                Expect::Rows(&[]),
+            ),
+            ("INSERT INTO t VALUES (22)", Expect::Error("when 22")),
+            (
+                "CREATE TRIGGER tr_case BEFORE INSERT ON t WHEN new.v BETWEEN 23 AND 24 \
+                 BEGIN SELECT CASE WHEN new.v = 24 THEN RAISE(ABORT, 'case ' || new.v) END; END",
+                Expect::Rows(&[]),
+            ),
+            ("INSERT INTO t VALUES (23)", Expect::Rows(&[])),
+            ("INSERT INTO t VALUES (24)", Expect::Error("case 24")),
+            // 13. Controls: static string literal, RAISE(IGNORE), syntax errors, outside-trigger.
+            (
+                "CREATE TRIGGER tr_static BEFORE INSERT ON t WHEN new.v = 25 \
+                 BEGIN SELECT RAISE(ABORT, 'static literal'); END",
+                Expect::Rows(&[]),
+            ),
+            ("INSERT INTO t VALUES (25)", Expect::Error("static literal")),
+            (
+                "CREATE TRIGGER tr_ignore BEFORE INSERT ON t WHEN new.v = 26 \
+                 BEGIN SELECT RAISE(IGNORE); END",
+                Expect::Rows(&[]),
+            ),
+            ("INSERT INTO t VALUES (26)", Expect::Rows(&[])),
+            (
+                "CREATE TRIGGER tr_bad_ignore BEFORE INSERT ON t BEGIN SELECT RAISE(IGNORE, 'x'); END",
+                Expect::SyntaxError,
+            ),
+            (
+                "CREATE TRIGGER tr_bad_abort BEFORE INSERT ON t BEGIN SELECT RAISE(ABORT); END",
+                Expect::SyntaxError,
+            ),
+            // Outside-trigger controls: folded literal RAISE vs function-bearing RAISE vs missing column.
+            ("SELECT 1 WHERE 0 AND RAISE(ABORT, 'x')", Expect::Rows(&[])),
+            ("SELECT 0 AND RAISE(ABORT, abs(1))", Expect::Rows(&[&["0"]])),
+            (
+                "SELECT 1 WHERE 1 OR RAISE(ABORT, abs(1))",
+                Expect::Rows(&[&["1"]]),
+            ),
+            (
+                "SELECT 1 WHERE 0 AND RAISE(ABORT, abs(1))",
+                Expect::Error(RAISE_OUTSIDE),
+            ),
+            (
+                "SELECT 1 FROM t WHERE 0 AND RAISE(ABORT, 'x')",
+                Expect::Rows(&[]),
+            ),
+            (
+                "SELECT 1 FROM t WHERE 0 AND RAISE(ABORT, abs(1))",
+                Expect::Error(RAISE_OUTSIDE),
+            ),
+            (
+                "SELECT RAISE(ABORT, nosuchcol)",
+                Expect::Error("no such column: nosuchcol"),
+            ),
+            ("SELECT RAISE(ABORT, 3 + 4)", Expect::Error(RAISE_OUTSIDE)),
+            // Verify final surviving rows and sqlite_master.sql preservation.
+            (
+                "SELECT v FROM t ORDER BY v",
+                Expect::Rows(&[&["1"], &["19"], &["23"]]),
+            ),
+            (
+                "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name IN ('tr_neg', 'tr_printf') ORDER BY name",
+                Expect::Rows(&[
+                    &[
+                        "'tr_neg'",
+                        "'CREATE TRIGGER tr_neg BEFORE INSERT ON t WHEN new.v < 0 BEGIN SELECT RAISE(ABORT, 'neg ' || new.v); END'",
+                    ],
+                    &[
+                        "'tr_printf'",
+                        "'CREATE TRIGGER tr_printf BEFORE INSERT ON t WHEN new.v = 7 BEGIN SELECT RAISE(FAIL, printf('bad %d', new.v)); END'",
+                    ],
+                ]),
+            ),
+        ];
+
+        for file_backed in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let frank_path = dir.path().join("f_rurdt.db").to_string_lossy().into_owned();
+            let stock_path = dir.path().join("r_rurdt.db");
+            let (fconn, rconn) = if file_backed {
+                (
+                    Connection::open(&frank_path).await.expect("open frank"),
+                    rusqlite::Connection::open(&stock_path).expect("open rusqlite"),
+                )
+            } else {
+                (
+                    Connection::open(":memory:").await.expect("open frank"),
+                    rusqlite::Connection::open_in_memory().expect("open rusqlite"),
+                )
+            };
+
+            let mut mismatches = Vec::new();
+            for (sql, expect) in steps {
+                let is_query = sql.starts_with("SELECT");
+                let stock = if is_query {
+                    sqlite_rows(&rconn, sql)
+                } else {
+                    rconn
+                        .execute_batch(sql)
+                        .map(|()| Vec::new())
+                        .map_err(|e| match e {
+                            rusqlite::Error::SqliteFailure(_, Some(msg)) => msg,
+                            rusqlite::Error::SqliteFailure(_, None) => String::new(),
+                            other => sqlite_message(other),
+                        })
+                };
+                let pinned_holds = match (expect, &stock) {
+                    (Expect::Rows(rows), Ok(got)) => {
+                        got.len() == rows.len()
+                            && got.iter().zip(rows.iter()).all(|(got, row)| {
+                                got.len() == row.len()
+                                    && got.iter().zip(row.iter()).all(|(g, r)| g == r)
+                            })
+                    }
+                    (Expect::Error(message), Err(err)) => err == message,
+                    (Expect::SyntaxError, Err(err)) => err.contains("syntax error"),
+                    _ => false,
+                };
+                assert!(
+                    pinned_holds,
+                    "(file_backed={file_backed}) stock answer changed for `{sql}`: {stock:?}, expected {expect:?}"
+                );
+
+                let frank = if is_query {
+                    frank_rows(&fconn, sql).await
+                } else {
+                    fconn
+                        .execute(sql)
+                        .await
+                        .map(|_| Vec::new())
+                        .map_err(|e| e.to_string())
+                };
+                let matches = match (expect, &frank, &stock) {
+                    (Expect::SyntaxError, Err(fe), Err(_)) => fe.contains("syntax error"),
+                    _ => frank == stock,
+                };
+                if !matches {
+                    mismatches.push(format!(
+                        "(file_backed={file_backed}) `{sql}`\n  frank: {frank:?}\n  stock: {stock:?}"
+                    ));
+                }
+            }
+
+            // On file-backed DB, reopen both connections to verify persisted trigger SQL
+            // re-parses and fires dynamically after schema reload.
+            if file_backed {
+                drop(fconn);
+                drop(rconn);
+                let fconn2 = Connection::open(&frank_path).await.expect("reopen frank");
+                let rconn2 = rusqlite::Connection::open(&stock_path).expect("reopen rusqlite");
+                let reopen_sql = "INSERT INTO t VALUES (-99)";
+                let stock2 = rconn2.execute_batch(reopen_sql).map_err(|e| match e {
+                    rusqlite::Error::SqliteFailure(_, Some(msg)) => msg,
+                    rusqlite::Error::SqliteFailure(_, None) => String::new(),
+                    other => sqlite_message(other),
+                });
+                let frank2 = fconn2
+                    .execute(reopen_sql)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string());
+                assert_eq!(stock2, Err("neg -99".to_owned()));
+                if frank2 != stock2 {
+                    mismatches.push(format!(
+                        "(file_backed=true reopen) `{reopen_sql}`\n  frank: {frank2:?}\n  stock: {stock2:?}"
+                    ));
+                }
+            }
+
+            assert!(
+                mismatches.is_empty(),
+                "bd-rurdt (file_backed={file_backed}): {} mismatch(es)\n{}",
+                mismatches.len(),
+                mismatches.join("\n")
+            );
+        }
+    });
+}

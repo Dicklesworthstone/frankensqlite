@@ -374,6 +374,11 @@ enum ParseControl {
         outer_min_bp: u8,
         start: Span,
     },
+    RaiseDone {
+        outer_min_bp: u8,
+        start: Span,
+        action: RaiseAction,
+    },
     GroupFirstDone {
         outer_min_bp: u8,
         start: Span,
@@ -661,6 +666,7 @@ enum CachedFinish {
     Function { args: usize },
     Select { expressions: usize },
     Limit { expressions: usize },
+    Raise,
 }
 
 #[cfg(test)]
@@ -860,7 +866,14 @@ fn cached_facts_from_tasks(mut pending: Vec<CachedHeightTask<'_>>) -> CachedFact
                         root: CachedRoot::Other,
                     });
                 }
-                Expr::Column(..) | Expr::Raise { .. } | Expr::Placeholder(..) => {
+                Expr::Raise {
+                    message: Some(message),
+                    ..
+                } => {
+                    pending.push(CachedHeightTask::Finish(CachedFinish::Raise));
+                    pending.push(CachedHeightTask::Expr(message));
+                }
+                Expr::Column(..) | Expr::Raise { message: None, .. } | Expr::Placeholder(..) => {
                     values.push(CachedFacts::leaf(false, false));
                 }
             },
@@ -942,6 +955,13 @@ fn cached_facts_from_tasks(mut pending: Vec<CachedHeightTask<'_>>) -> CachedFact
                 CachedFinish::Generic(children) => {
                     let mut facts = aggregate_cached_facts(&mut values, children);
                     facts.height = facts.height.saturating_add(1);
+                    facts.root = CachedRoot::Other;
+                    values.push(facts);
+                }
+                CachedFinish::Raise => {
+                    let mut facts = aggregate_cached_facts(&mut values, 1);
+                    facts.height = facts.height.saturating_add(1);
+                    facts.is_constant = false;
                     facts.root = CachedRoot::Other;
                     values.push(facts);
                 }
@@ -1342,6 +1362,28 @@ impl<'a> ParseMachine<'a> {
                     },
                     height,
                     is_constant,
+                    has_function,
+                )?;
+                self.push_expr_tail(parsed, outer_min_bp);
+                Ok(())
+            }
+            ParseControl::RaiseDone {
+                outer_min_bp,
+                start,
+                action,
+            } => {
+                let msg = self.pop_expr()?;
+                let end = self.parser.expect_kind(&TokenKind::RightParen)?;
+                let height = msg.height;
+                let has_function = msg.has_function;
+                let parsed = self.parser.checked_expr(
+                    Expr::Raise {
+                        action,
+                        message: Some(Box::new(msg.expr)),
+                        span: start.merge(end),
+                    },
+                    height,
+                    false,
                     has_function,
                 )?;
                 self.push_expr_tail(parsed, outer_min_bp);
@@ -2217,13 +2259,24 @@ impl<'a> ParseMachine<'a> {
             }
             TokenKind::KwRaise => {
                 self.parser.expect_kind(&TokenKind::LeftParen)?;
-                let (action, message) = self.parser.parse_raise_args()?;
-                let end = self.parser.expect_kind(&TokenKind::RightParen)?;
-                ParsedExpr::leaf(Expr::Raise {
-                    action,
-                    message,
-                    span: token_span.merge(end),
-                })
+                let action = self.parser.parse_raise_action()?;
+                if matches!(action, RaiseAction::Ignore) {
+                    let end = self.parser.expect_kind(&TokenKind::RightParen)?;
+                    ParsedExpr::leaf(Expr::Raise {
+                        action,
+                        message: None,
+                        span: token_span.merge(end),
+                    })
+                } else {
+                    self.parser.expect_kind(&TokenKind::Comma)?;
+                    self.controls.push(ParseControl::RaiseDone {
+                        outer_min_bp: min_bp,
+                        start: token_span,
+                        action,
+                    });
+                    self.controls.push(ParseControl::ExprStart { min_bp: 0 });
+                    return Ok(());
+                }
             }
             TokenKind::LeftParen => {
                 if matches!(
@@ -4247,17 +4300,34 @@ impl Parser {
             // ── CASE [operand] WHEN ... THEN ... [ELSE ...] END ────────
             TokenKind::KwCase => self.parse_case_expr(token_span),
 
-            // ── RAISE(action, message) ──────────────────────────────────
+            // ── RAISE(action [, message]) ───────────────────────────────
             TokenKind::KwRaise => {
                 self.expect_kind(&TokenKind::LeftParen)?;
-                let (action, message) = self.parse_raise_args()?;
-                let end = self.expect_kind(&TokenKind::RightParen)?;
-                let span = token_span.merge(end);
-                Ok(ParsedExpr::leaf(Expr::Raise {
-                    action,
-                    message,
-                    span,
-                }))
+                let action = self.parse_raise_action()?;
+                if matches!(action, RaiseAction::Ignore) {
+                    let end = self.expect_kind(&TokenKind::RightParen)?;
+                    Ok(ParsedExpr::leaf(Expr::Raise {
+                        action,
+                        message: None,
+                        span: token_span.merge(end),
+                    }))
+                } else {
+                    self.expect_kind(&TokenKind::Comma)?;
+                    let msg = self.parse_expr_bp(0)?;
+                    let end = self.expect_kind(&TokenKind::RightParen)?;
+                    let height = msg.height;
+                    let has_function = msg.has_function;
+                    self.checked_expr(
+                        Expr::Raise {
+                            action,
+                            message: Some(Box::new(msg.expr)),
+                            span: token_span.merge(end),
+                        },
+                        height,
+                        false,
+                        has_function,
+                    )
+                }
             }
 
             // ── Parenthesized expr / subquery / row-value ───────────────
@@ -5132,35 +5202,18 @@ impl Parser {
         )
     }
 
-    fn parse_raise_args(&mut self) -> Result<(RaiseAction, Option<String>), ParseError> {
+    fn parse_raise_action(&mut self) -> Result<RaiseAction, ParseError> {
         let action_tok = self.advance_token();
-        let action = match &action_tok.kind {
-            TokenKind::KwIgnore => RaiseAction::Ignore,
-            TokenKind::KwRollback => RaiseAction::Rollback,
-            TokenKind::KwAbort => RaiseAction::Abort,
-            TokenKind::KwFail => RaiseAction::Fail,
-            _ => {
-                return Err(ParseError::unexpected_at(
-                    "expected IGNORE, ROLLBACK, ABORT, or FAIL in RAISE",
-                    Some(&action_tok),
-                ));
-            }
-        };
-        if matches!(action, RaiseAction::Ignore) {
-            return Ok((action, None));
+        match &action_tok.kind {
+            TokenKind::KwIgnore => Ok(RaiseAction::Ignore),
+            TokenKind::KwRollback => Ok(RaiseAction::Rollback),
+            TokenKind::KwAbort => Ok(RaiseAction::Abort),
+            TokenKind::KwFail => Ok(RaiseAction::Fail),
+            _ => Err(ParseError::unexpected_at(
+                "expected IGNORE, ROLLBACK, ABORT, or FAIL in RAISE",
+                Some(&action_tok),
+            )),
         }
-        self.expect_kind(&TokenKind::Comma)?;
-        let msg_tok = self.advance_token();
-        let message = match &msg_tok.kind {
-            TokenKind::String(s) => s.clone(),
-            _ => {
-                return Err(ParseError::unexpected_at(
-                    "expected string message in RAISE",
-                    Some(&msg_tok),
-                ));
-            }
-        };
-        Ok((action, Some(message)))
     }
 
     /// Parse the type name of a `CAST(expr AS <type>)`, permitting an EMPTY
@@ -8053,5 +8106,74 @@ mod tests {
             ),
             "double-arrow should parse as JsonAccess at the same precedence level as concat"
         );
+    }
+
+    #[test]
+    fn test_raise_dynamic_message_expressions_bd_rurdt() {
+        // String concat expression with qualified trigger column.
+        let concat_raise = parse("RAISE(ABORT, 'neg ' || new.v)");
+        match concat_raise {
+            Expr::Raise {
+                action: RaiseAction::Abort,
+                message: Some(msg),
+                ..
+            } => assert!(
+                matches!(
+                    *msg,
+                    Expr::BinaryOp {
+                        op: BinaryOp::Concat,
+                        ..
+                    }
+                ),
+                "expected concat message expr, got {msg:?}"
+            ),
+            other => unreachable!("expected Raise(Abort, concat), got {other:?}"),
+        }
+
+        // Function call expression.
+        let fn_raise = parse("RAISE(FAIL, printf('bad %d', new.v))");
+        assert!(matches!(
+            fn_raise,
+            Expr::Raise {
+                action: RaiseAction::Fail,
+                message: Some(msg),
+                ..
+            } if matches!(*msg, Expr::FunctionCall { ref name, .. } if name == "printf")
+        ));
+
+        // NULL literal and arithmetic expression.
+        let null_raise = parse("RAISE(ABORT, NULL)");
+        assert!(matches!(
+            null_raise,
+            Expr::Raise {
+                action: RaiseAction::Abort,
+                message: Some(msg),
+                ..
+            } if matches!(*msg, Expr::Literal(Literal::Null, _))
+        ));
+        let arith_raise = parse("RAISE(ROLLBACK, 3 + 4)");
+        assert!(matches!(
+            arith_raise,
+            Expr::Raise {
+                action: RaiseAction::Rollback,
+                message: Some(msg),
+                ..
+            } if matches!(*msg, Expr::BinaryOp { op: BinaryOp::Add, .. })
+        ));
+
+        // RAISE(IGNORE) has no message; extra arg or missing arg is rejected.
+        let ignore_raise = parse("RAISE(IGNORE)");
+        assert!(matches!(
+            ignore_raise,
+            Expr::Raise {
+                action: RaiseAction::Ignore,
+                message: None,
+                ..
+            }
+        ));
+        assert!(parse_expr("RAISE(IGNORE, 'x')").is_err());
+        assert!(parse_expr("RAISE(ABORT)").is_err());
+        assert!(parse_expr("RAISE(FAIL)").is_err());
+        assert!(parse_expr("RAISE(ROLLBACK)").is_err());
     }
 }

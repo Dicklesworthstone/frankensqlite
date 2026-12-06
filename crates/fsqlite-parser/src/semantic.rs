@@ -1386,11 +1386,13 @@ impl<'a> Resolver<'a> {
                     self.resolve_expr(e, scope);
                 }
             }
-            // Constants, placeholders, and RAISE don't need resolution.
-            Expr::Literal(_, _)
-            | Expr::BoundOuterValue { .. }
-            | Expr::Placeholder(_, _)
-            | Expr::Raise { .. } => {}
+            Expr::Raise { message, .. } => {
+                if let Some(message) = message {
+                    self.resolve_expr(message, scope);
+                }
+            }
+            // Constants and placeholders don't need resolution.
+            Expr::Literal(_, _) | Expr::BoundOuterValue { .. } | Expr::Placeholder(_, _) => {}
         }
     }
 

@@ -333,10 +333,10 @@ fn check_scalar(expr: &Expr) -> Check {
             Ok(changed)
         }
         Expr::Exists { subquery, .. } | Expr::Subquery(subquery, _) => check_select(subquery),
+        Expr::Raise { message, .. } => message.as_deref().map_or(Ok(false), check_scalar),
         Expr::Literal(..)
         | Expr::BoundOuterValue { .. }
         | Expr::Column(..)
-        | Expr::Raise { .. }
         | Expr::Placeholder(..) => Ok(false),
     }
 }
@@ -920,10 +920,14 @@ fn lower_expr(expr: &mut Expr) {
         }
         Expr::RowValue(items, _) => items.iter_mut().for_each(lower_expr),
         Expr::Exists { subquery, .. } | Expr::Subquery(subquery, _) => lower_select(subquery),
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                lower_expr(message);
+            }
+        }
         Expr::Literal(..)
         | Expr::BoundOuterValue { .. }
         | Expr::Column(..)
-        | Expr::Raise { .. }
         | Expr::Placeholder(..) => {}
     }
 }

@@ -19017,7 +19017,13 @@ impl VdbeEngine {
                 Opcode::Halt => {
                     if op.p5 == crate::OPFLAG_HALT_RAISE {
                         // A RAISE coded into a trigger program's statement:
-                        // the trigger runner takes its action.
+                        // the trigger runner takes its action. When P3 > 0,
+                        // the message expression was evaluated into register P3.
+                        if op.p3 > 0 {
+                            let val = self.get_reg(op.p3);
+                            let msg = crate::raise_message_from_value(val);
+                            return Err(crate::raise_halt_error_with_message(op.p2, msg));
+                        }
                         return Err(crate::raise_halt_error(op.p2, &op.p4));
                     }
                     if op.p1 != 0 {
@@ -39581,6 +39587,70 @@ mod tests {
             .finish()
             .expect_err("the RAISE coded outside a trigger program stays refused");
         assert_eq!(error.to_string(), crate::RAISE_OUTSIDE_TRIGGER_PROGRAM);
+    }
+
+    #[test]
+    fn test_raise_from_reg_converts_dynamic_message_values() {
+        use fsqlite_ast::RaiseAction;
+
+        let cases = [
+            (
+                RaiseAction::Abort,
+                SqliteValue::Text("neg -5".into()),
+                FrankenError::TriggerRaise("neg -5".to_owned()),
+            ),
+            (
+                RaiseAction::Fail,
+                SqliteValue::Integer(7),
+                FrankenError::RaiseFail("7".to_owned()),
+            ),
+            (
+                RaiseAction::Abort,
+                SqliteValue::Null,
+                FrankenError::TriggerRaise(String::new()),
+            ),
+            (
+                RaiseAction::Rollback,
+                SqliteValue::Blob(vec![b'a', 0, b'b'].into()),
+                FrankenError::RaiseRollback("a".to_owned()),
+            ),
+        ];
+        for (action, value, expected) in cases {
+            let mut b = ProgramBuilder::new();
+            b.set_trigger_program(true);
+            let msg_reg = b.alloc_reg();
+            match value {
+                SqliteValue::Null => {
+                    b.emit_op(Opcode::Null, 0, msg_reg, 0, P4::None, 0);
+                }
+                SqliteValue::Integer(i) => {
+                    let i_val = i32::try_from(i).expect("test int fits in i32");
+                    b.emit_op(Opcode::Integer, i_val, msg_reg, 0, P4::None, 0);
+                }
+                SqliteValue::Text(text) => {
+                    b.emit_op(
+                        Opcode::String8,
+                        0,
+                        msg_reg,
+                        0,
+                        P4::Str(text.to_string()),
+                        0,
+                    );
+                }
+                SqliteValue::Blob(bytes) => {
+                    let len = i32::try_from(bytes.len()).expect("test blob len fits in i32");
+                    b.emit_op(Opcode::Blob, len, msg_reg, 0, P4::Blob(bytes.to_vec()), 0);
+                }
+                SqliteValue::Float(_) => unreachable!(),
+            }
+            let reg = b.alloc_reg();
+            b.emit_raise_from_reg(action, msg_reg, reg);
+            b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+            let prog = b.finish().expect("trigger program allows dynamic RAISE");
+            let mut engine = VdbeEngine::new(prog.register_count());
+            let error = run_async(engine.execute(&prog)).expect_err("RAISE halts program");
+            assert_eq!(format!("{error:?}"), format!("{expected:?}"));
+        }
     }
 
     // ── test_vdbe_halt_with_error ───────────────────────────────────────

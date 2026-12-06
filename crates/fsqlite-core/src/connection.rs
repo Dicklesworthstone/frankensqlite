@@ -13553,6 +13553,19 @@ enum FkUpdateAction {
 
 /// Detect a trigger-body `SELECT RAISE(...) [WHERE <predicate>]` statement.
 ///
+/// Unevaluated `RAISE(action [, message_expr])` extracted from a FROM-less trigger `SELECT`.
+///
+/// Covers `SELECT RAISE(...) [WHERE p]` and `SELECT CASE WHEN p THEN RAISE(...) END`;
+/// the message expression is evaluated lazily only when the predicate fires (bd-rurdt).
+struct DirectTriggerRaise {
+    action: fsqlite_ast::RaiseAction,
+    message: Option<Expr>,
+}
+
+/// Extract a direct `SELECT RAISE(...)` (with or without `WHERE` predicate)
+/// or `SELECT CASE WHEN <cond> THEN RAISE(...) END` from a bound trigger body
+/// statement.
+///
 /// Returns the RAISE directive together with the (unevaluated) WHERE
 /// predicate. GH#305: the predicate must be evaluated by the caller through
 /// the connection-aware evaluator (`eval_expr_with_subqueries`), exactly like
@@ -13562,7 +13575,7 @@ enum FkUpdateAction {
 /// `SELECT RAISE(ABORT, '...') WHERE (SELECT COUNT(*) FROM t ...) <> 1;`.
 fn trigger_statement_raise_directive(
     statement: &Statement,
-) -> Option<(TriggerRaiseDirective, Option<Expr>)> {
+) -> Option<(DirectTriggerRaise, Option<Expr>)> {
     let Statement::Select(select) = statement else {
         return None;
     };
@@ -13602,9 +13615,9 @@ fn trigger_statement_raise_directive(
     } = col_expr
     {
         return Some((
-            TriggerRaiseDirective {
+            DirectTriggerRaise {
                 action: *action,
-                message: message.clone(),
+                message: message.as_deref().cloned(),
             },
             where_clause.as_deref().cloned(),
         ));
@@ -13619,7 +13632,7 @@ fn trigger_statement_raise_directive(
         && let Some((action, message, cond)) = case_wrapped_raise_directive(col_expr)
     {
         return Some((
-            TriggerRaiseDirective { action, message },
+            DirectTriggerRaise { action, message },
             Some(cond.clone()),
         ));
     }
@@ -13629,12 +13642,12 @@ fn trigger_statement_raise_directive(
 
 /// Recognize `CASE WHEN <cond> THEN RAISE(<action>, <msg>) END` — a searched
 /// CASE with a single WHEN whose result is a RAISE and an absent/NULL ELSE.
-/// Returns `(action, message, when-condition)`. This is the other canonical
+/// Returns `(action, message_expr, when-condition)`. This is the other canonical
 /// conditional-RAISE trigger idiom alongside `SELECT RAISE(...) WHERE <cond>`;
 /// SQLite evaluates the WHEN and fires the RAISE only when it is true.
 fn case_wrapped_raise_directive(
     expr: &Expr,
-) -> Option<(fsqlite_ast::RaiseAction, Option<String>, &Expr)> {
+) -> Option<(fsqlite_ast::RaiseAction, Option<Expr>, &Expr)> {
     let Expr::Case {
         operand: None,
         whens,
@@ -13661,7 +13674,7 @@ fn case_wrapped_raise_directive(
     if !else_ok {
         return None;
     }
-    Some((*action, message.clone(), cond))
+    Some((*action, message.as_deref().cloned(), cond))
 }
 
 /// Returns true if the statement is a `SELECT RAISE(...)` (with or without a
@@ -13699,9 +13712,18 @@ fn map_trigger_raise_tails(
         Expr::Raise {
             action, message, ..
         } => {
+            // Only static string-literal / message-less RAISEs can be mapped
+            // to a detached integer marker; dynamic message expressions may
+            // reference scanned FROM columns and run directly inside the
+            // trigger execution path (bd-rurdt).
+            let literal_message = match message.as_deref() {
+                None => None,
+                Some(Expr::Literal(Literal::String(s), _)) => Some(s.clone()),
+                Some(_) => return None,
+            };
             directives.push(TriggerRaiseDirective {
                 action: *action,
-                message: message.clone(),
+                message: literal_message,
             });
             let marker = i64::try_from(directives.len()).ok()?;
             Some(RaiseTails::Mapped(Box::new(Expr::Literal(
@@ -29557,11 +29579,13 @@ impl Connection {
                 action: fsqlite_ast::RaiseAction::Abort,
                 ..
             } => true,
+            Expr::Raise { message, .. } => message
+                .as_deref()
+                .is_some_and(|msg| self.expr_may_abort(msg, visited_views)),
             Expr::Literal(_, _)
             | Expr::BoundOuterValue { .. }
             | Expr::Column(_, _)
-            | Expr::Placeholder(_, _)
-            | Expr::Raise { .. } => false,
+            | Expr::Placeholder(_, _) => false,
             Expr::BinaryOp { left, right, .. } => {
                 self.expr_may_abort(left, visited_views)
                     || self.expr_may_abort(right, visited_views)
@@ -57440,7 +57464,7 @@ fn first_unsupported_bounded_ast(
                     }
                 }
                 Expr::Column(_, _) => {}
-                Expr::Raise { .. } => {
+                Expr::Raise { message, .. } => {
                     // GH #340 follow-up: a terminal action, admitted in roles
                     // the bounded pass never evaluates. Still refused inside an
                     // evaluated expression.
@@ -57448,6 +57472,9 @@ fn first_unsupported_bounded_ast(
                         return Ok(Some(BoundedAstUnsupported::Shape(
                             "RAISE expression in persisted schema expression",
                         )));
+                    }
+                    if let Some(message) = message {
+                        pending.push((BoundedCollationAstNode::Expr(message), child_depth));
                     }
                 }
                 Expr::Placeholder(_, _) => {
@@ -95275,20 +95302,32 @@ impl Connection {
             // GH#305: evaluate the RAISE predicate with the connection-aware
             // evaluator (parity with trigger WHEN predicates in
             // `trigger_when_matches`) so scalar subqueries work.
+            let row: [SqliteValue; 0] = [];
+            let col_map: [(String, String, bool); 0] = [];
             let fire = match &predicate {
                 None => true,
-                Some(expr) => {
-                    let row: [SqliteValue; 0] = [];
-                    let col_map: [(String, String, bool); 0] = [];
-                    is_sqlite_truthy(
-                        &self
-                            .eval_expr_with_subqueries(expr, &row, &col_map, None)
-                            .await?,
-                    )
-                }
+                Some(expr) => is_sqlite_truthy(
+                    &self
+                        .eval_expr_with_subqueries(expr, &row, &col_map, None)
+                        .await?,
+                ),
             };
             if fire {
-                return self.apply_trigger_raise(directive).await;
+                let message = match &directive.message {
+                    Some(msg_expr) => {
+                        let val = self
+                            .eval_expr_with_subqueries(msg_expr, &row, &col_map, None)
+                            .await?;
+                        Some(fsqlite_vdbe::raise_message_from_value(&val))
+                    }
+                    None => None,
+                };
+                return self
+                    .apply_trigger_raise(TriggerRaiseDirective {
+                        action: directive.action,
+                        message,
+                    })
+                    .await;
             }
         }
         // Reaching here with a RAISE-bearing SELECT means either the WHERE
@@ -96928,7 +96967,12 @@ impl Connection {
     fn rewrite_bare_pragma_in_expr(&self, expr: &mut Expr, cte_names: &[String]) {
         match expr {
             Expr::BoundOuterValue { .. } | Expr::Literal(_, _) | Expr::Column(_, _)
-            | Expr::Raise { .. } | Expr::Placeholder(_, _) => {}
+            | Expr::Placeholder(_, _) => {}
+            Expr::Raise { message, .. } => {
+                if let Some(message) = message {
+                    self.rewrite_bare_pragma_in_expr(message, cte_names);
+                }
+            }
             Expr::BinaryOp { left, right, .. } => {
                 self.rewrite_bare_pragma_in_expr(left, cte_names);
                 self.rewrite_bare_pragma_in_expr(right, cte_names);
@@ -114542,6 +114586,15 @@ impl Connection {
             }
             | SelectCore::Values(_) => None,
         };
+        if !self.in_trigger_program()
+            && resolved_where_clause
+                .as_ref()
+                .is_some_and(where_expr_codes_raise)
+        {
+            return Err(FrankenError::FunctionError(
+                fsqlite_vdbe::RAISE_OUTSIDE_TRIGGER_PROGRAM.to_owned(),
+            ));
+        }
         let resolved_limit = self.resolve_expression_only_limit(select, params).await?;
         self.validate_expression_only_order_shape(
             select,
@@ -117760,6 +117813,20 @@ impl Connection {
                 Expr::Collate { expr: inner, .. } => {
                     self.eval_expr_with_subqueries(inner, row, col_map, params)
                         .await
+                }
+                Expr::Raise {
+                    action, message, ..
+                } => {
+                    let msg = match message.as_deref() {
+                        Some(msg_expr) => {
+                            let val = self
+                                .eval_expr_with_subqueries(msg_expr, row, col_map, params)
+                                .await?;
+                            fsqlite_vdbe::raise_message_from_value(&val)
+                        }
+                        None => String::new(),
+                    };
+                    Err(fsqlite_vdbe::raise_error(*action, msg))
                 }
                 Expr::Like {
                     expr: inner,
@@ -132145,10 +132212,33 @@ impl Connection {
                     }
                     Ok(Expr::RowValue(inlined_values, *span))
                 }
+                Expr::Raise {
+                    action,
+                    message,
+                    span,
+                } => {
+                    let message = if let Some(msg) = message {
+                        Some(Box::new(
+                            self.inline_subqueries_in_expr_with_using(
+                                msg,
+                                row,
+                                outer_col_map,
+                                using_skip,
+                            )
+                            .await?,
+                        ))
+                    } else {
+                        None
+                    };
+                    Ok(Expr::Raise {
+                        action: *action,
+                        message,
+                        span: *span,
+                    })
+                }
                 Expr::BoundOuterValue { .. }
                 | Expr::Literal(_, _)
                 | Expr::Column(_, _)
-                | Expr::Raise { .. }
                 | Expr::Placeholder(_, _) => Ok(expr.clone()),
             }
         })
@@ -140499,10 +140589,10 @@ fn expr_has_ordered_aggregate(expr: &Expr) -> bool {
             expr: inner, path, ..
         } => expr_has_ordered_aggregate(inner) || expr_has_ordered_aggregate(path),
         Expr::RowValue(values, _) => values.iter().any(expr_has_ordered_aggregate),
+        Expr::Raise { message, .. } => message.as_deref().is_some_and(expr_has_ordered_aggregate),
         Expr::BoundOuterValue { .. }
         | Expr::Literal(_, _)
         | Expr::Column(_, _)
-        | Expr::Raise { .. }
         | Expr::Placeholder(_, _) => false,
     }
 }
@@ -140576,12 +140666,12 @@ fn expr_has_aggregate(expr: &Expr) -> bool {
         }
         Expr::JsonAccess { expr, path, .. } => expr_has_aggregate(expr) || expr_has_aggregate(path),
         Expr::RowValue(values, _) => values.iter().any(expr_has_aggregate),
+        Expr::Raise { message, .. } => message.as_deref().is_some_and(expr_has_aggregate),
         Expr::BoundOuterValue { .. }
         | Expr::Literal(_, _)
         | Expr::Column(_, _)
         | Expr::Exists { .. }
         | Expr::Subquery(_, _)
-        | Expr::Raise { .. }
         | Expr::Placeholder(_, _) => false,
     }
 }
@@ -141091,12 +141181,12 @@ fn expr_has_nested_aggregate(expr: &Expr) -> bool {
             expr_has_nested_aggregate(expr) || expr_has_nested_aggregate(path)
         }
         Expr::RowValue(values, _) => values.iter().any(expr_has_nested_aggregate),
+        Expr::Raise { message, .. } => message.as_deref().is_some_and(expr_has_nested_aggregate),
         Expr::BoundOuterValue { .. }
         | Expr::Literal(_, _)
         | Expr::Column(_, _)
         | Expr::Exists { .. }
         | Expr::Subquery(_, _)
-        | Expr::Raise { .. }
         | Expr::Placeholder(_, _) => false,
     }
 }
@@ -141381,8 +141471,10 @@ fn validate_used_window_specs_in_expr(
         Expr::BoundOuterValue { .. }
         | Expr::Literal(_, _)
         | Expr::Column(_, _)
-        | Expr::Raise { .. }
         | Expr::Placeholder(_, _) => Ok(()),
+        Expr::Raise { message, .. } => message
+            .as_deref()
+            .map_or(Ok(()), |m| validate_used_window_specs_in_expr(m, named_windows)),
         Expr::BinaryOp { left, right, .. } => {
             validate_used_window_specs_in_expr(left, named_windows)?;
             validate_used_window_specs_in_expr(right, named_windows)
@@ -142165,8 +142257,10 @@ fn validate_function_call_modifiers_in_expr(expr: &Expr) -> Result<()> {
         Expr::BoundOuterValue { .. }
         | Expr::Literal(_, _)
         | Expr::Column(_, _)
-        | Expr::Raise { .. }
         | Expr::Placeholder(_, _) => Ok(()),
+        Expr::Raise { message, .. } => message
+            .as_deref()
+            .map_or(Ok(()), validate_function_call_modifiers_in_expr),
         Expr::BinaryOp { left, right, .. } => {
             validate_function_call_modifiers_in_expr(left)?;
             validate_function_call_modifiers_in_expr(right)
@@ -143027,10 +143121,10 @@ fn expr_has_window_function(expr: &Expr) -> bool {
             expr_has_window_function(expr) || expr_has_window_function(path)
         }
         Expr::RowValue(values, _) => values.iter().any(expr_has_window_function),
+        Expr::Raise { message, .. } => message.as_deref().is_some_and(expr_has_window_function),
         Expr::BoundOuterValue { .. }
         | Expr::Literal(_, _)
         | Expr::Column(_, _)
-        | Expr::Raise { .. }
         | Expr::Placeholder(_, _)
         | Expr::Subquery(_, _)
         | Expr::Exists { .. } => false,
@@ -145207,10 +145301,14 @@ fn qualify_persistent_view_source(source: &mut TableOrSubquery, scopes: &mut Vec
 
 fn qualify_persistent_view_expr(expr: &mut Expr, scopes: &mut Vec<HashSet<String>>) {
     match expr {
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                qualify_persistent_view_expr(message, scopes);
+            }
+        }
         Expr::BoundOuterValue { .. }
         | Expr::Literal(_, _)
         | Expr::Column(_, _)
-        | Expr::Raise { .. }
         | Expr::Placeholder(_, _) => {}
         Expr::BinaryOp { left, right, .. }
         | Expr::JsonAccess {
@@ -145550,8 +145648,10 @@ fn visit_expr_qualified_names(
         Expr::BoundOuterValue { .. }
         | Expr::Literal(_, _)
         | Expr::Column(_, _)
-        | Expr::Raise { .. }
         | Expr::Placeholder(_, _) => Ok(()),
+        Expr::Raise { message, .. } => message
+            .as_deref()
+            .map_or(Ok(()), |m| visit_expr_qualified_names(m, f)),
         Expr::BinaryOp { left, right, .. } => {
             visit_expr_qualified_names(left, f)?;
             visit_expr_qualified_names(right, f)
@@ -145856,10 +145956,12 @@ fn any_function_call_in_expr(
     pred: &mut impl FnMut(&str, &FunctionArgs) -> bool,
 ) -> bool {
     match expr {
+        Expr::Raise { message, .. } => message
+            .as_deref()
+            .is_some_and(|msg| any_function_call_in_expr(msg, pred)),
         Expr::BoundOuterValue { .. }
         | Expr::Literal(_, _)
         | Expr::Column(_, _)
-        | Expr::Raise { .. }
         | Expr::Placeholder(_, _) => false,
         Expr::BinaryOp { left, right, .. } => {
             any_function_call_in_expr(left, pred) || any_function_call_in_expr(right, pred)
@@ -146331,10 +146433,14 @@ fn visit_expr_qualified_name_sites_mut(
     f: &mut impl FnMut(&mut QualifiedName, QualifiedNameSite<'_>),
 ) {
     match expr {
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                visit_expr_qualified_name_sites_mut(message, f);
+            }
+        }
         Expr::BoundOuterValue { .. }
         | Expr::Literal(_, _)
         | Expr::Column(_, _)
-        | Expr::Raise { .. }
         | Expr::Placeholder(_, _) => {}
         Expr::BinaryOp { left, right, .. } => {
             visit_expr_qualified_name_sites_mut(left, f);
@@ -147008,11 +147114,15 @@ fn rewrite_qualified_local_sqlite_schema_tables_in_expr(expr: &mut Expr) {
                 rewrite_qualified_local_sqlite_schema_tables_in_expr(item);
             }
         }
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message.as_deref_mut() {
+                rewrite_qualified_local_sqlite_schema_tables_in_expr(message);
+            }
+        }
         Expr::Column(..)
         | Expr::Literal(..)
         | Expr::Placeholder(..)
-        | Expr::BoundOuterValue { .. }
-        | Expr::Raise { .. } => {}
+        | Expr::BoundOuterValue { .. } => {}
     }
 }
 
@@ -147178,8 +147288,10 @@ fn expr_may_need_pragma_tvf_rewrite(expr: &Expr) -> bool {
         Expr::BoundOuterValue { .. }
         | Expr::Literal(_, _)
         | Expr::Column(_, _)
-        | Expr::Placeholder(_, _)
-        | Expr::Raise { .. } => false,
+        | Expr::Placeholder(_, _) => false,
+        Expr::Raise { message, .. } => message
+            .as_deref()
+            .is_some_and(expr_may_need_pragma_tvf_rewrite),
         Expr::BinaryOp { left, right, .. } => {
             expr_may_need_pragma_tvf_rewrite(left) || expr_may_need_pragma_tvf_rewrite(right)
         }
@@ -147262,8 +147374,10 @@ fn expr_contains_anonymous_placeholder(expr: &Expr) -> bool {
         Expr::Placeholder(_, _)
         | Expr::BoundOuterValue { .. }
         | Expr::Literal(_, _)
-        | Expr::Column(_, _)
-        | Expr::Raise { .. } => false,
+        | Expr::Column(_, _) => false,
+        Expr::Raise { message, .. } => message
+            .as_deref()
+            .is_some_and(expr_contains_anonymous_placeholder),
         Expr::BinaryOp { left, right, .. } => {
             expr_contains_anonymous_placeholder(left) || expr_contains_anonymous_placeholder(right)
         }
@@ -151426,10 +151540,14 @@ fn subst_cte_refs_in_expr(
                 subst_cte_refs_in_expr(item, name, body, inlined);
             }
         }
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message.as_deref_mut() {
+                subst_cte_refs_in_expr(message, name, body, inlined);
+            }
+        }
         Expr::Literal(_, _)
         | Expr::Column(_, _)
         | Expr::BoundOuterValue { .. }
-        | Expr::Raise { .. }
         | Expr::Placeholder(_, _) => {}
     }
 }
@@ -152973,8 +153091,12 @@ fn qualify_column_refs_with_alias(expr: &mut Expr, alias: &Arc<str>) {
     match expr {
         Expr::BoundOuterValue { .. }
         | Expr::Literal(_, _)
-        | Expr::Placeholder(_, _)
-        | Expr::Raise { .. } => {}
+        | Expr::Placeholder(_, _) => {}
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message.as_deref_mut() {
+                qualify_column_refs_with_alias(message, alias);
+            }
+        }
         Expr::Column(col_ref, _) => {
             col_ref.table = Some(alias.clone());
         }
@@ -154202,7 +154324,8 @@ fn select_contains_expr_leaf(select: &SelectStatement, leaf: ExprLeaf) -> bool {
         match e {
             Expr::Placeholder(_, _) => leaf == ExprLeaf::Placeholder,
             Expr::BoundOuterValue { .. } => leaf == ExprLeaf::BoundOuterValue,
-            Expr::Literal(_, _) | Expr::Column(_, _) | Expr::Raise { .. } => false,
+            Expr::Raise { message, .. } => message.as_deref().is_some_and(|m| expr(m, leaf)),
+            Expr::Literal(_, _) | Expr::Column(_, _) => false,
             Expr::BinaryOp { left, right, .. } => expr(left, leaf) || expr(right, leaf),
             Expr::UnaryOp { expr: inner, .. }
             | Expr::IsNull { expr: inner, .. }
@@ -155016,10 +155139,14 @@ fn walk_expr_mut(
         return;
     }
     match expr {
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                walk_expr_mut(message, site, into_subqueries, visit);
+            }
+        }
         Expr::BoundOuterValue { .. }
         | Expr::Literal(_, _)
         | Expr::Column(_, _)
-        | Expr::Raise { .. }
         | Expr::Placeholder(_, _) => {}
         Expr::BinaryOp { left, right, .. } => {
             walk_expr_mut(left, site, into_subqueries, visit);
@@ -156918,10 +157045,12 @@ fn expr_contains_subquery_match(
     matcher: &mut impl FnMut(SubqueryExprRef<'_>) -> bool,
 ) -> bool {
     match expr {
+        Expr::Raise { message, .. } => message
+            .as_deref()
+            .is_some_and(|msg| expr_contains_subquery_match(msg, matcher)),
         Expr::BoundOuterValue { .. }
         | Expr::Literal(_, _)
         | Expr::Column(_, _)
-        | Expr::Raise { .. }
         | Expr::Placeholder(_, _) => false,
         Expr::BinaryOp { left, right, .. } => {
             expr_contains_subquery_match(left, matcher)
@@ -157024,9 +157153,14 @@ fn visit_expr_column_refs(
 ) -> Result<()> {
     match expr {
         Expr::Column(col_ref, _) => visitor(col_ref),
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                visit_expr_column_refs(message, visitor)?;
+            }
+            Ok(())
+        }
         Expr::BoundOuterValue { .. }
         | Expr::Literal(_, _)
-        | Expr::Raise { .. }
         | Expr::Placeholder(_, _)
         | Expr::Subquery(_, _)
         | Expr::Exists { .. } => Ok(()),
@@ -159134,8 +159268,10 @@ fn expr_contains_relation_reference(
         Expr::BoundOuterValue { .. }
         | Expr::Literal(_, _)
         | Expr::Column(_, _)
-        | Expr::Raise { .. }
         | Expr::Placeholder(_, _) => false,
+        Expr::Raise { message, .. } => message
+            .as_deref()
+            .is_some_and(|m| expr_contains_relation_reference(m, predicate)),
         Expr::BinaryOp { left, right, .. } => {
             expr_contains_relation_reference(left, predicate)
                 || expr_contains_relation_reference(right, predicate)
@@ -161352,10 +161488,14 @@ fn collect_main_qualified_table_or_subquery(source: &TableOrSubquery, out: &mut 
 
 fn collect_main_qualified_expr(expr: &Expr, out: &mut HashSet<String>) {
     match expr {
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                collect_main_qualified_expr(message, out);
+            }
+        }
         Expr::BoundOuterValue { .. }
         | Expr::Literal(_, _)
         | Expr::Column(_, _)
-        | Expr::Raise { .. }
         | Expr::Placeholder(_, _) => {}
         Expr::BinaryOp { left, right, .. } => {
             collect_main_qualified_expr(left, out);
@@ -161984,10 +162124,12 @@ fn expr_has_subquery_or_in_table(expr: &Expr) -> bool {
                 })
         }
         Expr::RowValue(values, _) => values.iter().any(expr_has_subquery_or_in_table),
+        Expr::Raise { message, .. } => message
+            .as_deref()
+            .is_some_and(expr_has_subquery_or_in_table),
         Expr::BoundOuterValue { .. }
         | Expr::Literal(_, _)
         | Expr::Column(_, _)
-        | Expr::Raise { .. }
         | Expr::Placeholder(_, _) => false,
     }
 }
@@ -163304,10 +163446,19 @@ fn substitute_outer_refs_in_expr_mut(
                 );
             }
         }
-        Expr::Literal(_, _)
-        | Expr::BoundOuterValue { .. }
-        | Expr::Raise { .. }
-        | Expr::Placeholder(_, _) => {}
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                substitute_outer_refs_in_expr_mut(
+                    message,
+                    lookup,
+                    protected_tables,
+                    protected_unqualified_columns,
+                    local_output_names,
+                    cte_scopes,
+                );
+            }
+        }
+        Expr::Literal(_, _) | Expr::BoundOuterValue { .. } | Expr::Placeholder(_, _) => {}
     }
 }
 
@@ -163935,8 +164086,11 @@ fn rewrite_in_expr<'a>(
             span,
         } = &*expr
         {
-            if matches!(left.as_ref(), Expr::Literal(Literal::Integer(0), _))
-                || matches!(right.as_ref(), Expr::Literal(Literal::Integer(0), _))
+            let raise_with_func = (left.contains_raise() || right.contains_raise())
+                && (left.calls_function() || right.calls_function());
+            if !raise_with_func
+                && (matches!(left.as_ref(), Expr::Literal(Literal::Integer(0), _))
+                    || matches!(right.as_ref(), Expr::Literal(Literal::Integer(0), _)))
             {
                 Some(*span)
             } else {
@@ -164672,10 +164826,12 @@ fn substitute_excluded_columns_in_expr(
                 *expr = value_to_literal_expr(value.clone());
             }
         }
-        Expr::BoundOuterValue { .. }
-        | Expr::Literal(_, _)
-        | Expr::Raise { .. }
-        | Expr::Placeholder(_, _) => {}
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                substitute_excluded_columns_in_expr(message, column_names, attempted);
+            }
+        }
+        Expr::BoundOuterValue { .. } | Expr::Literal(_, _) | Expr::Placeholder(_, _) => {}
         Expr::Exists { subquery, .. } => {
             substitute_excluded_columns_in_select(subquery, column_names, attempted);
         }
@@ -165883,11 +166039,13 @@ fn expr_may_observe_change_tracking(expr: &Expr) -> bool {
             expr_may_observe_change_tracking(expr) || expr_may_observe_change_tracking(path)
         }
         Expr::RowValue(values, _) => values.iter().any(expr_may_observe_change_tracking),
+        Expr::Raise { message, .. } => message
+            .as_deref()
+            .is_some_and(expr_may_observe_change_tracking),
         Expr::BoundOuterValue { .. }
         | Expr::Literal(_, _)
         | Expr::Column(_, _)
-        | Expr::Placeholder(_, _)
-        | Expr::Raise { .. } => false,
+        | Expr::Placeholder(_, _) => false,
     }
 }
 
@@ -168631,10 +168789,10 @@ fn rename_table_refs_in_expr(
     rename_qualifiers: bool,
 ) -> bool {
     match expr {
-        Expr::BoundOuterValue { .. }
-        | Expr::Literal(_, _)
-        | Expr::Placeholder(_, _)
-        | Expr::Raise { .. } => false,
+        Expr::Raise { message, .. } => message.as_deref_mut().is_some_and(|msg| {
+            rename_table_refs_in_expr(msg, old, new, hidden_tables, rename_qualifiers)
+        }),
+        Expr::BoundOuterValue { .. } | Expr::Literal(_, _) | Expr::Placeholder(_, _) => false,
         Expr::Column(col_ref, _) => {
             if rename_qualifiers
                 && old.matches_schema(col_ref.schema.as_deref())
@@ -170571,10 +170729,21 @@ fn rename_column_refs_in_expr_for_table_with_outer(
     source_catalog: &ColumnRenameSourceCatalog,
 ) -> bool {
     match expr {
-        Expr::BoundOuterValue { .. }
-        | Expr::Literal(_, _)
-        | Expr::Placeholder(_, _)
-        | Expr::Raise { .. } => false,
+        Expr::Raise { message, .. } => message.as_deref_mut().is_some_and(|msg| {
+            rename_column_refs_in_expr_for_table_with_outer(
+                msg,
+                table_name,
+                old_column,
+                new_column,
+                bindings,
+                allow_unqualified,
+                hidden_tables,
+                outer_bindings,
+                outer_allow_unqualified,
+                source_catalog,
+            )
+        }),
+        Expr::BoundOuterValue { .. } | Expr::Literal(_, _) | Expr::Placeholder(_, _) => false,
         Expr::Column(col_ref, _) => {
             if !col_ref.column.eq_ignore_ascii_case(old_column) {
                 return false;
@@ -171973,10 +172142,17 @@ fn rename_trigger_row_column_refs_in_expr_with_scope(
     scope: &TriggerRowRenameScope,
 ) -> bool {
     match expr {
-        Expr::BoundOuterValue { .. }
-        | Expr::Literal(_, _)
-        | Expr::Placeholder(_, _)
-        | Expr::Raise { .. } => false,
+        Expr::Raise { message, .. } => message.as_deref_mut().is_some_and(|msg| {
+            rename_trigger_row_column_refs_in_expr_with_scope(
+                msg,
+                old,
+                new,
+                source_catalog,
+                hidden_tables,
+                scope,
+            )
+        }),
+        Expr::BoundOuterValue { .. } | Expr::Literal(_, _) | Expr::Placeholder(_, _) => false,
         Expr::Column(col_ref, _) => match col_ref.table.as_deref() {
             Some(table)
                 if is_trigger_row_name(table)
@@ -172358,10 +172534,10 @@ fn rename_trigger_row_column_refs_in_frame_bound_with_scope(
 
 fn rename_column_refs_in_expr(expr: &mut Expr, old: &str, new: &str) -> bool {
     match expr {
-        Expr::BoundOuterValue { .. }
-        | Expr::Literal(_, _)
-        | Expr::Placeholder(_, _)
-        | Expr::Raise { .. } => false,
+        Expr::Raise { message, .. } => message
+            .as_deref_mut()
+            .is_some_and(|msg| rename_column_refs_in_expr(msg, old, new)),
+        Expr::BoundOuterValue { .. } | Expr::Literal(_, _) | Expr::Placeholder(_, _) => false,
         Expr::Column(col_ref, _) => {
             if col_ref.column.eq_ignore_ascii_case(old) {
                 col_ref.column = Arc::from(new);
@@ -172472,9 +172648,9 @@ fn substitute_result_aliases_in_expr(
         Expr::BoundOuterValue { .. }
         | Expr::Literal(_, _)
         | Expr::Placeholder(_, _)
-        | Expr::Raise { .. }
         | Expr::Exists { .. }
         | Expr::Subquery(..) => false,
+        Expr::Raise { message, .. } => message.as_deref_mut().is_some_and(substitute),
         Expr::Column(col_ref, _) => {
             if col_ref.table.is_some()
                 || from_columns.contains(&col_ref.column.to_ascii_lowercase())
@@ -180693,10 +180869,14 @@ fn collect_direct_expr_subqueries<'a>(expr: &'a Expr, out: &mut Vec<EqpSubqueryE
                 collect_direct_expr_subqueries(item, out);
             }
         }
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message.as_deref() {
+                collect_direct_expr_subqueries(message, out);
+            }
+        }
         Expr::Literal(..)
         | Expr::BoundOuterValue { .. }
         | Expr::Column(..)
-        | Expr::Raise { .. }
         | Expr::Placeholder(..) => {}
     }
 }
@@ -182366,10 +182546,12 @@ fn expr_contains_explicit_collate(expr: &Expr) -> bool {
             expr_contains_explicit_collate(expr) || expr_contains_explicit_collate(path)
         }
         Expr::RowValue(values, _) => values.iter().any(expr_contains_explicit_collate),
+        Expr::Raise { message, .. } => message
+            .as_deref()
+            .is_some_and(expr_contains_explicit_collate),
         Expr::BoundOuterValue { .. }
         | Expr::Literal(_, _)
         | Expr::Column(_, _)
-        | Expr::Raise { .. }
         | Expr::Placeholder(_, _)
         | Expr::Subquery(_, _)
         | Expr::Exists { .. } => false,
@@ -182430,11 +182612,11 @@ fn expr_contains_function_call(expr: &Expr) -> bool {
         Expr::JsonAccess { .. } => true,
         Expr::RowValue(values, _) => values.iter().any(expr_contains_function_call),
         Expr::Exists { .. } | Expr::Subquery(..) => true,
+        Expr::Raise { message, .. } => message.as_deref().is_some_and(expr_contains_function_call),
         Expr::BoundOuterValue { .. }
         | Expr::Literal(_, _)
         | Expr::Column(_, _)
-        | Expr::Placeholder(_, _)
-        | Expr::Raise { .. } => false,
+        | Expr::Placeholder(_, _) => false,
     }
 }
 
@@ -182513,10 +182695,8 @@ fn expr_references_any_column(expr: &Expr) -> bool {
         }
         Expr::RowValue(values, _) => values.iter().any(expr_references_any_column),
         Expr::Exists { .. } | Expr::Subquery(..) => true,
-        Expr::BoundOuterValue { .. }
-        | Expr::Literal(_, _)
-        | Expr::Placeholder(_, _)
-        | Expr::Raise { .. } => false,
+        Expr::Raise { message, .. } => message.as_deref().is_some_and(expr_references_any_column),
+        Expr::BoundOuterValue { .. } | Expr::Literal(_, _) | Expr::Placeholder(_, _) => false,
     }
 }
 
@@ -184747,8 +184927,12 @@ fn and_pair_folds_never_true(left: &Expr, right: &Expr, table_where: bool) -> bo
     fn never_true_beside_subquery(dead: &Expr, sibling: &Expr) -> bool {
         and_operand_is_constant_never_true(dead) && expr_has_any_subquery(sibling)
     }
-    and_operand_is_literal_integer_zero(left)
-        || and_operand_is_literal_integer_zero(right)
+    let raise_with_func = (left.contains_raise() || right.contains_raise())
+        && (left.calls_function() || right.calls_function());
+    let literal_zero_folds = !raise_with_func
+        && (and_operand_is_literal_integer_zero(left)
+            || and_operand_is_literal_integer_zero(right));
+    literal_zero_folds
         // A never-true constant on the LEFT short-circuits before the right operand
         // is evaluated, matching stock's left-to-right evaluation in every filter
         // context, so `<never-true> AND (subquery)` always folds (dropping the dead
@@ -185358,8 +185542,10 @@ fn expr_contains_deferred_values(expr: &Expr) -> bool {
         Expr::BoundOuterValue { .. }
         | Expr::Literal(_, _)
         | Expr::Column(_, _)
-        | Expr::Raise { .. }
         | Expr::Placeholder(_, _) => false,
+        Expr::Raise { message, .. } => message
+            .as_deref()
+            .is_some_and(expr_contains_deferred_values),
         Expr::BinaryOp { left, right, .. }
         | Expr::JsonAccess {
             expr: left,
@@ -185829,10 +186015,14 @@ fn freeze_values_donors_in_expr(
     context: ValuesFreezeContext,
 ) {
     match expr {
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                freeze_values_donors_in_expr(message, function_registry, context);
+            }
+        }
         Expr::BoundOuterValue { .. }
         | Expr::Literal(_, _)
         | Expr::Column(_, _)
-        | Expr::Raise { .. }
         | Expr::Placeholder(_, _) => {}
         Expr::BinaryOp { left, right, .. }
         | Expr::JsonAccess {
@@ -188659,10 +188849,14 @@ fn collect_direct_subqueries<'e>(expr: &'e Expr, out: &mut Vec<&'e SelectStateme
                 collect_direct_subqueries(item, out);
             }
         }
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                collect_direct_subqueries(message, out);
+            }
+        }
         Expr::Literal(..)
         | Expr::BoundOuterValue { .. }
         | Expr::Column(..)
-        | Expr::Raise { .. }
         | Expr::Placeholder(..) => {}
     }
 }
@@ -189476,8 +189670,10 @@ fn validate_expr_collation_consumers_cached(
         Expr::BoundOuterValue { .. }
         | Expr::Literal(_, _)
         | Expr::Column(_, _)
-        | Expr::Raise { .. }
         | Expr::Placeholder(_, _) => Ok(()),
+        Expr::Raise { message, .. } => message.as_deref().map_or(Ok(()), |m| {
+            validate_expr_collation_consumers_cached(connection, m, registry, cache)
+        }),
         Expr::BinaryOp {
             left, op, right, ..
         } => {
@@ -191036,10 +191232,15 @@ impl<'connection, 'select> SelectRelationResolver<'connection, 'select> {
             return Ok(());
         }
         match expr {
+            Expr::Raise { message, .. } => {
+                if let Some(message) = message {
+                    self.validate_expr(message)?;
+                }
+                Ok(())
+            }
             Expr::BoundOuterValue { .. }
             | Expr::Literal(_, _)
             | Expr::Column(_, _)
-            | Expr::Raise { .. }
             | Expr::Placeholder(_, _) => Ok(()),
             Expr::BinaryOp { left, right, .. }
             | Expr::JsonAccess {
@@ -193817,10 +194018,15 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
             return Ok(());
         }
         match expr {
+            Expr::Raise { message, .. } => {
+                if let Some(message) = message {
+                    self.validate_dml_expr_subqueries(message)?;
+                }
+                Ok(())
+            }
             Expr::BoundOuterValue { .. }
             | Expr::Literal(_, _)
             | Expr::Column(_, _)
-            | Expr::Raise { .. }
             | Expr::Placeholder(_, _) => Ok(()),
             Expr::Subquery(select, _)
             | Expr::Exists {
@@ -193959,9 +194165,14 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
             return Ok(());
         }
         match expr {
+            Expr::Raise { message, .. } => {
+                if let Some(message) = message {
+                    self.validate_expr(message, scope, alias_use)?;
+                }
+                Ok(())
+            }
             Expr::BoundOuterValue { .. }
             | Expr::Literal(_, _)
-            | Expr::Raise { .. }
             | Expr::Placeholder(_, _) => Ok(()),
             Expr::Column(column, span) => {
                 let result = self.validate_column(column, scope, alias_use);
@@ -194805,9 +195016,20 @@ impl<'a> SelectStructureResolver<'a> {
             return Ok(());
         }
         match expr {
+            Expr::Raise { message, .. } => {
+                if let Some(message) = message {
+                    self.validate_order_expr(
+                        message,
+                        named_windows,
+                        col_map,
+                        using_skip,
+                        output_aliases,
+                    )?;
+                }
+                Ok(())
+            }
             Expr::BoundOuterValue { .. }
             | Expr::Literal(_, _)
-            | Expr::Raise { .. }
             | Expr::Placeholder(_, _) => Ok(()),
             Expr::Column(column, _) => {
                 match validate_join_column_references(expr, col_map, using_skip, &[], &[]) {
@@ -195210,10 +195432,15 @@ impl<'a> SelectStructureResolver<'a> {
             return Ok(());
         }
         match expr {
+            Expr::Raise { message, .. } => {
+                if let Some(message) = message {
+                    self.validate_expr(message, named_windows)?;
+                }
+                Ok(())
+            }
             Expr::BoundOuterValue { .. }
             | Expr::Literal(_, _)
             | Expr::Column(_, _)
-            | Expr::Raise { .. }
             | Expr::Placeholder(_, _) => Ok(()),
             Expr::BinaryOp {
                 op, left, right, ..
@@ -195715,10 +195942,15 @@ impl<'a, 'r, 'c> CteCollationResolver<'a, 'r, 'c> {
             return Ok(());
         }
         match expr {
+            Expr::Raise { message, .. } => {
+                if let Some(message) = message {
+                    self.validate_expr(message)?;
+                }
+                Ok(())
+            }
             Expr::BoundOuterValue { .. }
             | Expr::Literal(_, _)
             | Expr::Column(_, _)
-            | Expr::Raise { .. }
             | Expr::Placeholder(_, _) => Ok(()),
             Expr::BinaryOp { left, right, .. }
             | Expr::JsonAccess {
@@ -199815,19 +200047,9 @@ fn compile_expression_select(
             if is_count_star_only {
                 let out_first_reg = builder.alloc_regs(1);
                 if let Some(predicate) = where_clause.as_ref() {
-                    let predicate_reg = builder.alloc_temp();
-                    emit_expr(&mut builder, predicate, predicate_reg, &mut bind_state)?;
                     let false_label = builder.emit_label();
                     let done_label = builder.emit_label();
-                    builder.emit_jump_to_label(
-                        Opcode::IfNot,
-                        predicate_reg,
-                        1,
-                        false_label,
-                        P4::None,
-                        0,
-                    );
-                    builder.free_temp(predicate_reg);
+                    emit_fromless_where_filter(&mut builder, predicate, false_label, &mut bind_state)?;
                     builder.emit_op(Opcode::Integer, 1, out_first_reg, 0, P4::None, 0);
                     builder.emit_jump_to_label(Opcode::Goto, 0, 0, done_label, P4::None, 0);
                     builder.resolve_label(false_label);
@@ -199845,18 +200067,8 @@ fn compile_expression_select(
                     })?;
                 let out_first_reg = builder.alloc_regs(out_count);
                 let skip_row_label = if let Some(predicate) = where_clause.as_ref() {
-                    let predicate_reg = builder.alloc_temp();
-                    emit_expr(&mut builder, predicate, predicate_reg, &mut bind_state)?;
                     let skip_label = builder.emit_label();
-                    builder.emit_jump_to_label(
-                        Opcode::IfNot,
-                        predicate_reg,
-                        1,
-                        skip_label,
-                        P4::None,
-                        0,
-                    );
-                    builder.free_temp(predicate_reg);
+                    emit_fromless_where_filter(&mut builder, predicate, skip_label, &mut bind_state)?;
                     Some(skip_label)
                 } else {
                     None
@@ -199934,6 +200146,59 @@ fn compile_expression_select(
     builder.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
     builder.resolve_label(init_target);
     builder.finish()
+}
+
+fn where_expr_codes_raise(expr: &Expr) -> bool {
+    if !expr.contains_raise() || expr.and_folds_to_zero() {
+        return false;
+    }
+    if let Expr::BinaryOp {
+        left,
+        op: BinaryOp::And,
+        right,
+        ..
+    } = expr
+    {
+        return where_expr_codes_raise(left) || where_expr_codes_raise(right);
+    }
+    expr.codes_raise()
+}
+
+fn emit_fromless_where_filter(
+    builder: &mut ProgramBuilder,
+    predicate: &Expr,
+    skip_label: fsqlite_vdbe::Label,
+    bind_state: &mut BindParamState,
+) -> Result<()> {
+    // Mirror SQLite's WHERE-clause coding (and `emit_where_filter_with_ctx` in
+    // `fsqlite-vdbe`): an AND tree folds to 0 only when `and_folds_to_zero()`
+    // (no operand calls a function, EP_HasFunc). Otherwise each top-level AND
+    // term is coded separately as a jump so `WHERE 0 AND RAISE(ABORT, abs(1))`
+    // codes the RAISE and refuses it outside a trigger, while
+    // `WHERE 0 AND RAISE(ABORT, 'x')` and `WHERE 1 OR RAISE(ABORT, abs(1))`
+    // fold away cleanly.
+    if predicate.contains_raise() {
+        if predicate.and_folds_to_zero() {
+            builder.emit_jump_to_label(Opcode::Goto, 0, 0, skip_label, P4::None, 0);
+            return Ok(());
+        }
+        if let Expr::BinaryOp {
+            left,
+            op: BinaryOp::And,
+            right,
+            ..
+        } = predicate
+        {
+            emit_fromless_where_filter(builder, left, skip_label, bind_state)?;
+            emit_fromless_where_filter(builder, right, skip_label, bind_state)?;
+            return Ok(());
+        }
+    }
+    let predicate_reg = builder.alloc_temp();
+    emit_expr(builder, predicate, predicate_reg, bind_state)?;
+    builder.emit_jump_to_label(Opcode::IfNot, predicate_reg, 1, skip_label, P4::None, 0);
+    builder.free_temp(predicate_reg);
+    Ok(())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -200099,7 +200364,21 @@ fn emit_expr(
         Expr::Raise {
             action, message, ..
         } => {
-            builder.emit_raise(*action, message.as_deref(), target_reg);
+            match message.as_deref() {
+                None => builder.emit_raise(*action, None, target_reg),
+                Some(Expr::Literal(Literal::String(s), _)) => {
+                    builder.emit_raise(*action, Some(s), target_reg);
+                }
+                Some(msg_expr) => {
+                    let msg_reg = builder.alloc_reg();
+                    emit_expr(builder, msg_expr, msg_reg, bind_state)?;
+                    if builder.is_trigger_program() {
+                        builder.emit_raise_from_reg(*action, msg_reg, target_reg);
+                    } else {
+                        builder.emit_raise(*action, None, target_reg);
+                    }
+                }
+            }
             Ok(())
         }
 
@@ -200835,11 +201114,13 @@ fn insert_is_plain(insert: &InsertStatement) -> bool {
 /// subquery or window that might hold one.
 fn expr_has_unnumbered_placeholder(expr: &Expr) -> bool {
     match expr {
+        Expr::Raise { message, .. } => message
+            .as_deref()
+            .is_some_and(expr_has_unnumbered_placeholder),
         Expr::Placeholder(PlaceholderType::Numbered(_), _)
         | Expr::BoundOuterValue { .. }
         | Expr::Literal(_, _)
-        | Expr::Column(_, _)
-        | Expr::Raise { .. } => false,
+        | Expr::Column(_, _) => false,
         Expr::Placeholder(_, _) | Expr::Subquery(_, _) | Expr::Exists { .. } => true,
         Expr::BinaryOp { left, right, .. } => {
             expr_has_unnumbered_placeholder(left) || expr_has_unnumbered_placeholder(right)
@@ -201408,10 +201689,12 @@ fn canonicalize_expr_placeholders(expr: &mut Expr, bind_state: &mut BindParamSta
             })?;
             *expr = Expr::Placeholder(PlaceholderType::Numbered(numbered), *span);
         }
-        Expr::BoundOuterValue { .. }
-        | Expr::Literal(_, _)
-        | Expr::Column(_, _)
-        | Expr::Raise { .. } => {}
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                canonicalize_expr_placeholders(message, bind_state)?;
+            }
+        }
+        Expr::BoundOuterValue { .. } | Expr::Literal(_, _) | Expr::Column(_, _) => {}
     }
     Ok(())
 }
@@ -203924,10 +204207,22 @@ fn bind_trigger_columns_in_expr_inner(
 ) {
     wrap_trigger_operand_collations(expr, frame, prefix_only, trigger_table_name_shadowed);
     match expr {
-        Expr::BoundOuterValue { .. }
-        | Expr::Literal(_, _)
-        | Expr::Raise { .. }
-        | Expr::Placeholder(_, _) => {}
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                // Inside RAISE(action, <expr>), SQLite never binds bare or
+                // table-qualified trigger columns (only explicit NEW.col /
+                // OLD.col). Keeping prefix_only=true preserves DQS string
+                // fallback for `SELECT RAISE(ABORT, "v")` and FROM-table scope
+                // for `SELECT RAISE(ABORT, "v") FROM u`.
+                bind_trigger_columns_in_expr_inner(
+                    message,
+                    frame,
+                    true,
+                    trigger_table_name_shadowed,
+                );
+            }
+        }
+        Expr::BoundOuterValue { .. } | Expr::Literal(_, _) | Expr::Placeholder(_, _) => {}
         Expr::Column(col_ref, _) => {
             let table_prefix = col_ref.table.as_deref();
             if !trigger_binder_may_bind_prefix(
@@ -204171,10 +204466,12 @@ fn bind_placeholders_in_expr(
     params: &[SqliteValue],
 ) -> Result<()> {
     match expr {
-        Expr::BoundOuterValue { .. }
-        | Expr::Literal(_, _)
-        | Expr::Column(_, _)
-        | Expr::Raise { .. } => {}
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                bind_placeholders_in_expr(message, bind_state, params)?;
+            }
+        }
+        Expr::BoundOuterValue { .. } | Expr::Literal(_, _) | Expr::Column(_, _) => {}
         Expr::BinaryOp { left, right, .. } => {
             bind_placeholders_in_expr(left, bind_state, params)?;
             bind_placeholders_in_expr(right, bind_state, params)?;
@@ -209273,10 +209570,10 @@ fn join_primary_rowid_point(
 
 fn expr_references_only_col_map(expr: &Expr, col_map: &[(String, String, bool)]) -> bool {
     match expr {
-        Expr::BoundOuterValue { .. }
-        | Expr::Literal(_, _)
-        | Expr::Placeholder(_, _)
-        | Expr::Raise { .. } => true,
+        Expr::Raise { message, .. } => message
+            .as_deref()
+            .is_none_or(|msg| expr_references_only_col_map(msg, col_map)),
+        Expr::BoundOuterValue { .. } | Expr::Literal(_, _) | Expr::Placeholder(_, _) => true,
         Expr::Column(col_ref, _) => {
             find_col_in_map(col_map, col_ref.table.as_deref(), &col_ref.column, None).is_ok()
         }
@@ -211097,10 +211394,16 @@ pub(crate) fn eval_join_expr(
         // (`refuse_raise_outside_trigger_program`).
         Expr::Raise {
             action, message, ..
-        } => Err(fsqlite_vdbe::raise_error(
-            *action,
-            message.clone().unwrap_or_default(),
-        )),
+        } => {
+            let msg = match message.as_deref() {
+                Some(msg_expr) => {
+                    let val = eval_join_expr(msg_expr, row, col_map)?;
+                    fsqlite_vdbe::raise_message_from_value(&val)
+                }
+                None => String::new(),
+            };
+            Err(fsqlite_vdbe::raise_error(*action, msg))
+        }
         other => Err(FrankenError::NotImplemented(format!(
             "eval_join_expr: unsupported expression type: {other:?}"
         ))),
@@ -211322,11 +211625,15 @@ fn for_each_column_ref_in_expr(expr: &Expr, visit: &mut impl FnMut(&ColumnRef)) 
                 for_each_column_ref_in_expr(item, visit);
             }
         }
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                for_each_column_ref_in_expr(message, visit);
+            }
+        }
         Expr::BoundOuterValue { .. }
         | Expr::Literal(_, _)
         | Expr::Exists { .. }
         | Expr::Subquery(_, _)
-        | Expr::Raise { .. }
         | Expr::Placeholder(_, _) => {}
     }
 }
@@ -213203,10 +213510,19 @@ fn validate_join_column_references(
     fts5_rank_table_names: &[&str],
 ) -> Result<()> {
     match expr {
-        Expr::BoundOuterValue { .. }
-        | Expr::Literal(_, _)
-        | Expr::Placeholder(_, _)
-        | Expr::Raise { .. } => Ok(()),
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                validate_join_column_references(
+                    message,
+                    col_map,
+                    using_skip,
+                    match_table_names,
+                    fts5_rank_table_names,
+                )?;
+            }
+            Ok(())
+        }
+        Expr::BoundOuterValue { .. } | Expr::Literal(_, _) | Expr::Placeholder(_, _) => Ok(()),
         Expr::Column(col_ref, _) => {
             if find_col_in_map(
                 col_map,

@@ -1422,12 +1422,12 @@ fn expr_contains_row_value(expr: &Expr) -> bool {
             matches!(args, FunctionArgs::List(items) if items.iter().any(expr_contains_row_value))
                 || filter.as_deref().is_some_and(expr_contains_row_value)
         }
+        Expr::Raise { message, .. } => message.as_deref().is_some_and(expr_contains_row_value),
         Expr::Subquery(..)
         | Expr::Exists { .. }
         | Expr::Literal(..)
         | Expr::BoundOuterValue { .. }
         | Expr::Column(..)
-        | Expr::Raise { .. }
         | Expr::Placeholder(..) => false,
     }
 }
@@ -1436,7 +1436,13 @@ fn validate_explicit_index_expr_shape(expr: &Expr, context: &str) -> Result<(), 
     match expr {
         // A RAISE is refused once every term has this shape, and only where it
         // is coded (`bind_explicit_index`).
-        Expr::Literal(..) | Expr::Column(..) | Expr::Raise { .. } => Ok(()),
+        Expr::Literal(..) | Expr::Column(..) => Ok(()),
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                validate_explicit_index_expr_shape(message, context)?;
+            }
+            Ok(())
+        }
         Expr::BoundOuterValue { .. } => Err(malformed_explicit_index_expr(
             context,
             "bound outer-query values are internal and are not allowed",
@@ -2783,6 +2789,30 @@ fn emit_upsert_expr(
             };
             b.emit_op(Opcode::PureFunc, 0, arg_base, reg, function_p4, 2);
         }
+        Expr::Raise {
+            action, message, ..
+        } => match message.as_deref() {
+            None => b.emit_raise(*action, None, reg),
+            Some(Expr::Literal(Literal::String(s), _)) => b.emit_raise(*action, Some(s), reg),
+            Some(msg_expr) => {
+                if b.is_trigger_program() {
+                    let msg_reg = b.alloc_reg();
+                    emit_upsert_expr(
+                        b,
+                        msg_expr,
+                        msg_reg,
+                        existing_ctx,
+                        excluded_ctx,
+                        _table,
+                        existing_hidden_rowid_reg,
+                        excluded_hidden_rowid_reg,
+                    );
+                    b.emit_raise_from_reg(*action, msg_reg, reg);
+                } else {
+                    b.emit_raise(*action, None, reg);
+                }
+            }
+        },
 
         // ── Fallback: subqueries, EXISTS, aggregates, etc. ─────────────
         _ => {
@@ -3007,11 +3037,11 @@ fn emit_set_snapshot(b: &mut ProgramBuilder, cursor: i32, tt: Option<&TimeTravel
 fn count_anon_placeholders(expr: &Expr) -> u32 {
     match expr {
         Expr::Placeholder(fsqlite_ast::PlaceholderType::Anonymous, _) => 1,
+        Expr::Raise { message, .. } => message.as_deref().map_or(0, count_anon_placeholders),
         Expr::Placeholder(_, _)
         | Expr::Literal(_, _)
         | Expr::BoundOuterValue { .. }
-        | Expr::Column(_, _)
-        | Expr::Raise { .. } => 0,
+        | Expr::Column(_, _) => 0,
         Expr::Subquery(subquery, _) | Expr::Exists { subquery, .. } => {
             count_anon_placeholders_in_select(subquery)
         }
@@ -3227,11 +3257,13 @@ fn count_anon_placeholders_in_frame_bound(bound: &fsqlite_ast::FrameBound) -> u3
 /// reorder the expression.
 fn expr_contains_non_numbered_placeholder(expr: &Expr) -> bool {
     match expr {
+        Expr::Raise { message, .. } => message
+            .as_deref()
+            .is_some_and(expr_contains_non_numbered_placeholder),
         Expr::Placeholder(fsqlite_ast::PlaceholderType::Numbered(_), _)
         | Expr::Literal(_, _)
         | Expr::BoundOuterValue { .. }
-        | Expr::Column(_, _)
-        | Expr::Raise { .. } => false,
+        | Expr::Column(_, _) => false,
         Expr::Placeholder(_, _) => true,
         Expr::Subquery(select, _)
         | Expr::Exists {
@@ -3322,10 +3354,8 @@ fn expr_contains_non_numbered_placeholder(expr: &Expr) -> bool {
 fn expr_contains_placeholder(expr: &Expr) -> bool {
     match expr {
         Expr::Placeholder(_, _) | Expr::Subquery(_, _) | Expr::Exists { .. } => true,
-        Expr::Literal(_, _)
-        | Expr::BoundOuterValue { .. }
-        | Expr::Column(_, _)
-        | Expr::Raise { .. } => false,
+        Expr::Raise { message, .. } => message.as_deref().is_some_and(expr_contains_placeholder),
+        Expr::Literal(_, _) | Expr::BoundOuterValue { .. } | Expr::Column(_, _) => false,
         Expr::BinaryOp { left, right, .. } => {
             expr_contains_placeholder(left) || expr_contains_placeholder(right)
         }
@@ -27651,10 +27681,10 @@ fn expr_calls_function<const INCLUDE_PATTERN_OPERATORS: bool>(expr: &Expr) -> bo
                 || else_expr.as_deref().is_some_and(contains)
         }
         Expr::RowValue(items, _) => items.iter().any(contains),
+        Expr::Raise { message, .. } => message.as_deref().is_some_and(contains),
         Expr::Literal(_, _)
         | Expr::BoundOuterValue { .. }
         | Expr::Column(_, _)
-        | Expr::Raise { .. }
         | Expr::Placeholder(_, _) => false,
     }
 }
@@ -47158,12 +47188,17 @@ where
             }
             Ok(())
         }
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                validate_expr_columns_with(message, validate_column)?;
+            }
+            Ok(())
+        }
         Expr::Exists { .. }
         | Expr::Subquery(_, _)
         | Expr::Literal(_, _)
         | Expr::BoundOuterValue { .. }
-        | Expr::Placeholder(_, _)
-        | Expr::Raise { .. } => Ok(()),
+        | Expr::Placeholder(_, _) => Ok(()),
     }
 }
 
@@ -48952,12 +48987,14 @@ fn expr_contains_bound_outer_value(expr: &Expr) -> bool {
         Expr::RowValue(values, _) => values.iter().any(expr_contains_bound_outer_value),
         // Nested SELECT scopes are rejected separately by the rowid-probe
         // admission gate.  They are opaque here by design.
+        Expr::Raise { message, .. } => message
+            .as_deref()
+            .is_some_and(expr_contains_bound_outer_value),
         Expr::Exists { .. }
         | Expr::Subquery(..)
         | Expr::Literal(..)
         | Expr::Column(..)
-        | Expr::Placeholder(..)
-        | Expr::Raise { .. } => false,
+        | Expr::Placeholder(..) => false,
     }
 }
 
@@ -53797,7 +53834,19 @@ fn emit_expr(b: &mut ProgramBuilder, expr: &Expr, reg: i32, ctx: Option<&ScanCtx
         }
         Expr::Raise {
             action, message, ..
-        } => b.emit_raise(*action, message.as_deref(), reg),
+        } => match message.as_deref() {
+            None => b.emit_raise(*action, None, reg),
+            Some(Expr::Literal(Literal::String(s), _)) => b.emit_raise(*action, Some(s), reg),
+            Some(msg_expr) => {
+                if b.is_trigger_program() {
+                    let msg_reg = b.alloc_reg();
+                    emit_expr(b, msg_expr, msg_reg, ctx);
+                    b.emit_raise_from_reg(*action, msg_reg, reg);
+                } else {
+                    b.emit_raise(*action, None, reg);
+                }
+            }
+        },
         _ => {
             // Column refs without scan context and other unhandled expressions: Null.
             b.emit_op(Opcode::Null, 0, reg, 0, P4::None, 0);
@@ -54232,10 +54281,10 @@ fn probe_expr_references_outer_scan(
             .any(|item| probe_expr_references_outer_scan(item, probe_source, scan_ctx)),
         // As above, nested SELECT scoping is deliberately unsupported here.
         Expr::Exists { .. } | Expr::Subquery(_, _) => true,
-        Expr::Literal(_, _)
-        | Expr::BoundOuterValue { .. }
-        | Expr::Placeholder(_, _)
-        | Expr::Raise { .. } => false,
+        Expr::Raise { message, .. } => message
+            .as_deref()
+            .is_some_and(|msg| probe_expr_references_outer_scan(msg, probe_source, scan_ctx)),
+        Expr::Literal(_, _) | Expr::BoundOuterValue { .. } | Expr::Placeholder(_, _) => false,
     }
 }
 
@@ -57026,6 +57075,21 @@ fn emit_expr_with_fallback(
         Expr::Collate { expr: inner, .. } => {
             emit_expr_with_fallback(b, inner, reg, inner_ctx, outer_ctx);
         }
+        Expr::Raise {
+            action, message, ..
+        } => match message.as_deref() {
+            None => b.emit_raise(*action, None, reg),
+            Some(Expr::Literal(Literal::String(s), _)) => b.emit_raise(*action, Some(s), reg),
+            Some(msg_expr) => {
+                if b.is_trigger_program() {
+                    let msg_reg = b.alloc_reg();
+                    emit_expr_with_fallback(b, msg_expr, msg_reg, inner_ctx, outer_ctx);
+                    b.emit_raise_from_reg(*action, msg_reg, reg);
+                } else {
+                    b.emit_raise(*action, None, reg);
+                }
+            }
+        },
         // ── Remaining types: delegate to inner context ─────────────────
         _ => {
             emit_expr(b, expr, reg, Some(inner_ctx));

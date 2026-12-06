@@ -1487,9 +1487,13 @@ impl<'a> QualifiedColumnBinder<'a> {
                     TrueFalseLookup::Literal => {}
                 }
             }
+            Expr::Raise { message, .. } => {
+                if let Some(message) = message {
+                    self.expr(message);
+                }
+            }
             Expr::Literal(..)
             | Expr::BoundOuterValue { .. }
-            | Expr::Raise { .. }
             | Expr::Placeholder(..) => {}
         }
     }
@@ -2293,10 +2297,8 @@ fn expr_needs_binding(expr: &Expr) -> bool {
         }
         Expr::JsonAccess { expr, path, .. } => expr_needs_binding(expr) || expr_needs_binding(path),
         Expr::RowValue(items, _) => items.iter().any(expr_needs_binding),
-        Expr::Literal(..)
-        | Expr::BoundOuterValue { .. }
-        | Expr::Raise { .. }
-        | Expr::Placeholder(..) => false,
+        Expr::Raise { message, .. } => message.as_deref().is_some_and(expr_needs_binding),
+        Expr::Literal(..) | Expr::BoundOuterValue { .. } | Expr::Placeholder(..) => false,
     }
 }
 
