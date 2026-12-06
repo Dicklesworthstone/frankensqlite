@@ -10,7 +10,7 @@ This crate bundles three independent extension families that do not warrant thei
 
 2. **Decimal arithmetic**: Exact string-based decimal operations that avoid floating-point precision loss. Functions include `decimal` (normalize), `decimal_add`, `decimal_sub`, `decimal_mul`, and `decimal_cmp`.
 
-3. **UUID generation**: `uuid()` generates random UUID v4 strings, `uuid_str` converts a 16-byte blob to a UUID string, and `uuid_blob` converts a UUID string to a 16-byte blob.
+3. **UUID generation**: `uuid()` generates random UUID v4 strings. `uuid_str` and `uuid_blob` take a UUID given either as text or as a 16-byte blob and return its canonical string or its 16-byte blob. As in SQLite's `ext/misc/uuid.c`, the text may be wrapped in braces and may have a `-` before any byte pair, and any other input returns NULL rather than an error.
 
 This crate depends on `fsqlite-types`, `fsqlite-error`, `fsqlite-func` (for scalar function and virtual table traits), and `tracing`.
 

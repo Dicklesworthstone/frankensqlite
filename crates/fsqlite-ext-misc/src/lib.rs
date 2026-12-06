@@ -9,8 +9,9 @@
 //!    floating-point precision loss. Functions: `decimal`, `decimal_add`,
 //!    `decimal_sub`, `decimal_mul`, `decimal_cmp`, `decimal_exp`, `decimal_pow2`.
 //!
-//! 3. **UUID generation**: `uuid()` generates random UUID v4 strings,
-//!    `uuid_str` converts blob to string, `uuid_blob` converts string to blob.
+//! 3. **UUID generation**: `uuid()` generates random UUID v4 strings;
+//!    `uuid_str` and `uuid_blob` turn a UUID given as text or as a 16-byte
+//!    blob into its string or blob form, and return NULL for anything else.
 
 mod decimal_ext;
 mod series_scan;
@@ -660,108 +661,66 @@ fn generate_uuid_v4() -> String {
     bytes[6] = (bytes[6] & 0x0F) | 0x40; // version 4
     bytes[8] = (bytes[8] & 0x3F) | 0x80; // variant 10xx
 
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0],
-        bytes[1],
-        bytes[2],
-        bytes[3],
-        bytes[4],
-        bytes[5],
-        bytes[6],
-        bytes[7],
-        bytes[8],
-        bytes[9],
-        bytes[10],
-        bytes[11],
-        bytes[12],
-        bytes[13],
-        bytes[14],
-        bytes[15],
-    )
+    blob_to_uuid_str(&bytes)
 }
 
-fn decode_uuid_nibble(byte: u8, position: usize) -> Result<u8> {
+const fn uuid_hex_nibble(byte: u8) -> Option<u8> {
     match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err(FrankenError::internal(format!(
-            "invalid UUID character at position {position}: {byte:?}",
-        ))),
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
     }
 }
 
-fn decode_uuid_hex_pair(bytes: &[u8], index: usize) -> Result<u8> {
-    let high = decode_uuid_nibble(bytes[index], index)?;
-    let low = decode_uuid_nibble(bytes[index + 1], index + 1)?;
-    Ok((high << 4) | low)
+/// Parse UUID text as stock `sqlite3UuidStrToBlob` does: an optional `{`,
+/// sixteen hex pairs each optionally preceded by one `-`, an optional `}`,
+/// then the end. The text ends at its first NUL, as stock reads it through
+/// a C string. Anything else is `None`.
+fn uuid_str_to_blob(text: &[u8]) -> Option<[u8; 16]> {
+    let end = text
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(text.len());
+    let mut rest = &text[..end];
+    rest = rest.strip_prefix(b"{").unwrap_or(rest);
+    let mut blob = [0u8; 16];
+    for slot in &mut blob {
+        rest = rest.strip_prefix(b"-").unwrap_or(rest);
+        let [high, low, tail @ ..] = rest else {
+            return None;
+        };
+        *slot = (uuid_hex_nibble(*high)? << 4) | uuid_hex_nibble(*low)?;
+        rest = tail;
+    }
+    rest = rest.strip_prefix(b"}").unwrap_or(rest);
+    rest.is_empty().then_some(blob)
 }
 
-/// Parse a UUID string into 16 bytes.
-fn uuid_str_to_blob(s: &str) -> Result<Vec<u8>> {
-    let ascii = s.as_bytes();
-    let hex_digits: Vec<u8> = match ascii.len() {
-        32 => ascii.to_vec(),
-        36 => {
-            for hyphen_index in [8usize, 13, 18, 23] {
-                if ascii[hyphen_index] != b'-' {
-                    return Err(FrankenError::internal(format!(
-                        "invalid UUID string: expected '-' at position {hyphen_index}",
-                    )));
-                }
-            }
+/// The UUID `value` stands for, as stock `sqlite3UuidInputToBlob` reads it:
+/// TEXT through [`uuid_str_to_blob`], or a BLOB of exactly 16 bytes. Any
+/// other value, NULL included, is `None`, and `uuid_str()` and `uuid_blob()`
+/// return NULL for it.
+fn uuid_input_to_blob(value: &SqliteValue) -> Option<[u8; 16]> {
+    match value {
+        SqliteValue::Text(text) => uuid_str_to_blob(text.as_bytes_direct()),
+        SqliteValue::Blob(bytes) => <[u8; 16]>::try_from(&bytes[..]).ok(),
+        _ => None,
+    }
+}
 
-            let mut digits = Vec::with_capacity(32);
-            for (index, byte) in ascii.iter().copied().enumerate() {
-                if matches!(index, 8 | 13 | 18 | 23) {
-                    continue;
-                }
-                digits.push(byte);
-            }
-            digits
+/// Format 16 bytes as a lowercase 8-4-4-4-12 UUID string.
+fn blob_to_uuid_str(bytes: &[u8; 16]) -> String {
+    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut uuid = String::with_capacity(36);
+    for (index, byte) in bytes.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            uuid.push('-');
         }
-        len => {
-            return Err(FrankenError::internal(format!(
-                "invalid UUID string length {len}: expected 32 or 36 characters",
-            )));
-        }
-    };
-
-    let mut bytes = Vec::with_capacity(16);
-    for i in (0..hex_digits.len()).step_by(2) {
-        bytes.push(decode_uuid_hex_pair(&hex_digits, i)?);
+        uuid.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
+        uuid.push(char::from(HEX_DIGITS[usize::from(byte & 0x0F)]));
     }
-    Ok(bytes)
-}
-
-/// Format 16 bytes as a UUID string.
-fn blob_to_uuid_str(bytes: &[u8]) -> Result<String> {
-    if bytes.len() != 16 {
-        return Err(FrankenError::internal(format!(
-            "uuid_str: expected 16-byte blob, got {} bytes",
-            bytes.len()
-        )));
-    }
-    Ok(format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0],
-        bytes[1],
-        bytes[2],
-        bytes[3],
-        bytes[4],
-        bytes[5],
-        bytes[6],
-        bytes[7],
-        bytes[8],
-        bytes[9],
-        bytes[10],
-        bytes[11],
-        bytes[12],
-        bytes[13],
-        bytes[14],
-        bytes[15],
-    ))
+    uuid
 }
 
 // ── UUID scalar functions ────────────────────────────────────────────
@@ -792,7 +751,9 @@ impl ScalarFunction for UuidFunc {
     }
 }
 
-/// `uuid_str(X)` — convert a 16-byte UUID blob to its string representation.
+/// `uuid_str(X)` — the canonical string form of a UUID given as a 16-byte
+/// blob or as text, or NULL when `X` is neither a well-formed UUID text nor
+/// a 16-byte blob.
 pub struct UuidStrFunc;
 
 impl ScalarFunction for UuidStrFunc {
@@ -802,24 +763,12 @@ impl ScalarFunction for UuidStrFunc {
                 "uuid_str requires exactly 1 argument",
             ));
         }
-        if args[0].is_null() {
+        let Some(blob) = uuid_input_to_blob(&args[0]) else {
             return Ok(SqliteValue::Null);
-        }
-        match &args[0] {
-            SqliteValue::Blob(b) => {
-                let s = blob_to_uuid_str(b)?;
-                Ok(SqliteValue::Text(SmallText::from_string(s)))
-            }
-            SqliteValue::Text(s) => {
-                // If already a string, normalize it
-                let blob = uuid_str_to_blob(s)?;
-                let normalized = blob_to_uuid_str(&blob)?;
-                Ok(SqliteValue::Text(SmallText::from_string(normalized)))
-            }
-            _ => Err(FrankenError::internal(
-                "uuid_str: argument must be a blob or text",
-            )),
-        }
+        };
+        Ok(SqliteValue::Text(SmallText::from_string(blob_to_uuid_str(
+            &blob,
+        ))))
     }
 
     fn num_args(&self) -> i32 {
@@ -831,7 +780,8 @@ impl ScalarFunction for UuidStrFunc {
     }
 }
 
-/// `uuid_blob(X)` — convert a UUID string to a 16-byte blob.
+/// `uuid_blob(X)` — the 16-byte blob form of a UUID given as text or as a
+/// 16-byte blob, or NULL when `X` is neither.
 pub struct UuidBlobFunc;
 
 impl ScalarFunction for UuidBlobFunc {
@@ -841,13 +791,9 @@ impl ScalarFunction for UuidBlobFunc {
                 "uuid_blob requires exactly 1 argument",
             ));
         }
-        if args[0].is_null() {
+        let Some(blob) = uuid_input_to_blob(&args[0]) else {
             return Ok(SqliteValue::Null);
-        }
-        let Some(s) = args[0].as_text() else {
-            return Err(FrankenError::internal("uuid_blob: argument must be text"));
         };
-        let blob = uuid_str_to_blob(s)?;
         Ok(SqliteValue::Blob(Arc::from(blob.as_slice())))
     }
 
@@ -1258,9 +1204,8 @@ mod tests {
     #[test]
     fn test_uuid_str_blob_roundtrip() {
         let uuid_str = generate_uuid_v4();
-        let blob = uuid_str_to_blob(&uuid_str).unwrap();
-        assert_eq!(blob.len(), 16);
-        let back = blob_to_uuid_str(&blob).unwrap();
+        let blob = uuid_str_to_blob(uuid_str.as_bytes()).unwrap();
+        let back = blob_to_uuid_str(&blob);
         assert_eq!(back, uuid_str, "uuid_str(uuid_blob(X)) should roundtrip");
     }
 
@@ -1281,7 +1226,7 @@ mod tests {
     #[test]
     fn test_uuid_str_func() {
         let uuid = generate_uuid_v4();
-        let blob = uuid_str_to_blob(&uuid).unwrap();
+        let blob = uuid_str_to_blob(uuid.as_bytes()).unwrap();
         let result = UuidStrFunc
             .invoke(&[SqliteValue::Blob(Arc::from(blob.as_slice()))])
             .unwrap();
@@ -1604,43 +1549,113 @@ mod tests {
         assert_eq!(result, SqliteValue::Null);
     }
 
-    // ── UUID: error cases ────────────────────────────────────────────────
+    // ── UUID: malformed input ────────────────────────────────────────────
 
     #[test]
     fn test_uuid_str_to_blob_invalid_length() {
         // Too short
-        assert!(uuid_str_to_blob("abc").is_err());
+        assert!(uuid_str_to_blob(b"abc").is_none());
     }
 
     #[test]
     fn test_uuid_str_to_blob_invalid_hex() {
-        assert!(uuid_str_to_blob("ZZZZZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZZZZZZZZZ").is_err());
+        assert!(uuid_str_to_blob(b"ZZZZZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZZZZZZZZZ").is_none());
     }
 
     #[test]
     fn test_uuid_str_to_blob_accepts_compact_hex() {
-        let uuid = "1234567812344abc8def1234567890ab";
-        let blob = uuid_str_to_blob(uuid).unwrap();
+        let blob = uuid_str_to_blob(b"1234567812344abc8def1234567890ab").unwrap();
         assert_eq!(
-            blob_to_uuid_str(&blob).unwrap(),
+            blob_to_uuid_str(&blob),
             "12345678-1234-4abc-8def-1234567890ab"
         );
     }
 
     #[test]
     fn test_uuid_str_to_blob_rejects_trailing_garbage() {
-        assert!(uuid_str_to_blob("12345678-1234-4abc-8def-1234567890ab!!").is_err());
+        assert!(uuid_str_to_blob(b"12345678-1234-4abc-8def-1234567890ab!!").is_none());
     }
 
     #[test]
     fn test_uuid_str_to_blob_rejects_misplaced_hyphen() {
-        assert!(uuid_str_to_blob("1234567-81234-4abc-8def-1234567890ab").is_err());
+        assert!(uuid_str_to_blob(b"1234567-81234-4abc-8def-1234567890ab").is_none());
     }
 
+    /// bd-qyqir: `uuid_str()` and `uuid_blob()` answer every input as
+    /// stock's ext/misc/uuid.c does (expected values captured from it,
+    /// loaded into sqlite3 3.46.1). Well-formed UUID text in any of the
+    /// forms its parser takes, or a 16-byte blob, maps to the UUID;
+    /// everything else is NULL, never an error.
     #[test]
-    fn test_blob_to_uuid_str_wrong_length() {
-        assert!(blob_to_uuid_str(&[0u8; 15]).is_err());
-        assert!(blob_to_uuid_str(&[0u8; 17]).is_err());
+    fn test_uuid_str_and_uuid_blob_match_stock_uuid_c_bd_qyqir() {
+        const CANONICAL: &str = "01234567-89ab-cdef-0123-456789abcdef";
+        const BYTES: [u8; 16] = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+            0xcd, 0xef,
+        ];
+        let text = |s: &str| SqliteValue::Text(SmallText::from_string(s));
+        let blob = |bytes: &[u8]| SqliteValue::Blob(Arc::from(bytes));
+        let canonical_text = text(CANONICAL);
+        let canonical_blob = blob(&BYTES);
+        let mut seventeen_bytes = BYTES.to_vec();
+        seventeen_bytes.push(0x01);
+
+        let accepted = [
+            text("{01234567-89ab-cdef-0123-456789ABCDEF}"),
+            text("0123456789abcdef0123456789abcdef}"),
+            text("{0123456789abcdef0123456789abcdef"),
+            text("-01-23-45-67-89-ab-cd-ef-01-23-45-67-89-ab-cd-ef"),
+            text("{-0123456789abcdef0123456789abcdef}"),
+            // stock reads the text as a C string, so it ends at the NUL.
+            text("0123456789abcdef0123456789abcdef\0zz"),
+            blob(&BYTES),
+        ];
+        for input in &accepted {
+            assert_eq!(
+                UuidStrFunc.invoke(std::slice::from_ref(input)).unwrap(),
+                canonical_text,
+                "uuid_str({input:?})"
+            );
+            assert_eq!(
+                UuidBlobFunc.invoke(std::slice::from_ref(input)).unwrap(),
+                canonical_blob,
+                "uuid_blob({input:?})"
+            );
+        }
+
+        let rejected = [
+            text("xyz"),
+            SqliteValue::Integer(123),
+            SqliteValue::Float(1.5),
+            blob(&[0]),
+            blob(&BYTES[..15]),
+            blob(&seventeen_bytes),
+            text("01234567-89ab-cdef-0123-456789abcdef "),
+            text(" 01234567-89ab-cdef-0123-456789abcdef"),
+            text("01234567--89ab-cdef-0123-456789abcdef"),
+            text("0123456789abcdef0123456789abcdef-"),
+            text("{{0123456789abcdef0123456789abcdef}"),
+            text("0123456789abcdef0123456789abcdef}}"),
+            text("0123456789abcdef0123456789abcde"),
+            text("0123456789abcdef0123456789abcdefab"),
+            text("g123456789abcdef0123456789abcdef"),
+            text(""),
+            text("\u{0}0123456789abcdef0123456789abcdef"),
+            text("1234567-81234-4abc-8def-1234567890ab"),
+            SqliteValue::Null,
+        ];
+        for input in &rejected {
+            assert_eq!(
+                UuidStrFunc.invoke(std::slice::from_ref(input)).unwrap(),
+                SqliteValue::Null,
+                "uuid_str({input:?})"
+            );
+            assert_eq!(
+                UuidBlobFunc.invoke(std::slice::from_ref(input)).unwrap(),
+                SqliteValue::Null,
+                "uuid_blob({input:?})"
+            );
+        }
     }
 
     #[test]
@@ -1662,9 +1677,11 @@ mod tests {
     }
 
     #[test]
-    fn test_uuid_blob_func_non_text_errors() {
-        let result = UuidBlobFunc.invoke(&[SqliteValue::Integer(42)]);
-        assert!(result.is_err());
+    fn test_uuid_blob_func_integer_returns_null() {
+        // Neither TEXT nor a BLOB: stock's sqlite3UuidInputToBlob yields no
+        // UUID, so the result is NULL, not an error.
+        let result = UuidBlobFunc.invoke(&[SqliteValue::Integer(42)]).unwrap();
+        assert_eq!(result, SqliteValue::Null);
     }
 
     #[test]
@@ -1681,9 +1698,9 @@ mod tests {
     }
 
     #[test]
-    fn test_uuid_str_func_non_blob_non_text_errors() {
-        let result = UuidStrFunc.invoke(&[SqliteValue::Integer(42)]);
-        assert!(result.is_err());
+    fn test_uuid_str_func_integer_returns_null() {
+        let result = UuidStrFunc.invoke(&[SqliteValue::Integer(42)]).unwrap();
+        assert_eq!(result, SqliteValue::Null);
     }
 
     // ── UUID: format validation ──────────────────────────────────────────
