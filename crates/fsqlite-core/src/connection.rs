@@ -60385,65 +60385,113 @@ impl Connection {
         }
     }
 
-    /// bd-nnnd8: ALTER TABLE's prepare-time errors on an unqualified MAIN
-    /// table that is neither a view nor internal: column DDL on a virtual
-    /// table, the table is missing, the column checks the executor makes
-    /// first (`alter_table_column_check`, and `drop_column_check` for DROP
-    /// COLUMN), or RENAME TO takes the name of a table, index or view. The
-    /// messages are the ones `execute_alter_table_impl` raises for the same
-    /// lookups.
+    /// bd-nnnd8: ALTER TABLE's prepare-time errors on a table in the local
+    /// catalog (unqualified, `main.` or `temp.`; attached databases check
+    /// their own when the statement runs). First the errors
+    /// `alter_reserved_name_error` describes: an internal (`sqlite_`) table
+    /// or schema table, or RENAME TO a reserved name. Then, for a table that
+    /// is neither a view nor internal: the table is missing (an unqualified
+    /// name with nothing attached), column DDL on a virtual table, the column
+    /// checks the executor makes first (`alter_table_column_check`, and
+    /// `drop_column_check` for DROP COLUMN), or RENAME TO takes the name of a
+    /// table, index or view in the table's own schema. The messages are the
+    /// ones `execute_alter_table_impl` raises for the same lookups.
     fn validate_prepared_alter(&self, alter: &fsqlite_ast::AlterTableStatement) -> Result<()> {
         let name = &alter.table.name;
         // bd-tk186: ALTER TABLE on a view is refused at prepare, as stock
         // refuses it, unless an unqualified name meets a TEMP table first.
         let view_scope = match alter.table.schema.as_deref() {
-            None if !self.temp_table_names.borrow().contains(&name.to_ascii_lowercase()) => {
+            None if !self
+                .temp_table_names
+                .borrow()
+                .contains(&name.to_ascii_lowercase()) =>
+            {
                 Some(PragmaSchemaScope::Unqualified)
             }
-            Some(schema) if schema.eq_ignore_ascii_case("main") => {
-                        Some(PragmaSchemaScope::Main)
-                    }
-            Some(schema) if schema.eq_ignore_ascii_case("temp") => {
-                        Some(PragmaSchemaScope::Temp)
-                    }
+            Some(schema) if schema.eq_ignore_ascii_case("main") => Some(PragmaSchemaScope::Main),
+            Some(schema) if schema.eq_ignore_ascii_case("temp") => Some(PragmaSchemaScope::Temp),
             _ => None,
         };
         if let Some(view) = view_scope.and_then(|scope| self.view_index_for_scope(name, scope)) {
-            let view_name = self.views.borrow()[view].name.clone();
-            return Err(alter_view_error(&view_name, &alter.action));
+            return Err(self.alter_view_target_error(view, &alter.action));
         }
-        if alter.table.schema.is_some()
-            || !self.prepared_names_resolve_locally()
-            || (name.len() >= 7 && name.as_bytes()[..7].eq_ignore_ascii_case(b"sqlite_"))
-            || self.view_index_of(name).is_some()
+        if self.alter_qualified_target_missing(alter) {
+            return Err(FrankenError::NoSuchTable { name: name.clone() });
+        }
+        // A schema table, or a table found in the local catalog the target
+        // names, resolves here even with databases attached (they come after
+        // TEMP and MAIN), so its reserved-name errors are stock's prepare-time
+        // ones. A virtual table cannot have a reserved name, so its own
+        // errors cannot come first.
+        let target_scope = match alter.table.schema.as_deref() {
+            None => Some(PragmaSchemaScope::Unqualified),
+            Some(schema) if schema.eq_ignore_ascii_case("main") => Some(PragmaSchemaScope::Main),
+            Some(schema) if schema.eq_ignore_ascii_case("temp") => Some(PragmaSchemaScope::Temp),
+            Some(_) => None,
+        };
+        let stored_target = alter_target_schema_table_name(alter.table.schema.as_deref(), name)
+            .map(|schema_table| {
+                (
+                    schema_table.to_owned(),
+                    schema_table == "sqlite_temp_master",
+                )
+            })
+            .or_else(|| {
+                let scope = target_scope?;
+                let stored_name =
+                    self.with_local_table_schema(name, scope, |table| table.name.clone())?;
+                let in_temp_schema = match scope {
+                    PragmaSchemaScope::Unqualified => self
+                        .temp_table_names
+                        .borrow()
+                        .contains(&name.to_ascii_lowercase()),
+                    PragmaSchemaScope::Main => false,
+                    PragmaSchemaScope::Temp => true,
+                };
+                Some((stored_name, in_temp_schema))
+            });
+        if let Some(error) = stored_target
+            .as_ref()
+            .and_then(|(stored_name, in_temp_schema)| {
+                self.alter_reserved_name_error(stored_name, &alter.action, *in_temp_schema)
+            })
         {
+            return Err(error);
+        }
+        if has_reserved_sqlite_prefix(name) {
             return Ok(());
         }
-        if self.table_name_is_virtual(name) {
-            return Self::alter_virtual_table_column_check(name, &alter.action);
-        }
-        let schema = self.schema.borrow();
-        let Some(table) = schema
-            .iter()
-            .find(|table| table.name.eq_ignore_ascii_case(name))
-        else {
-            return Err(FrankenError::NoSuchTable { name: name.clone() });
+        // The rest needs the table itself, from the same local lookup.
+        let (Some(scope), Some((_, in_temp_schema))) = (target_scope, stored_target) else {
+            // With no database attached, an unqualified name that is neither
+            // TEMP nor MAIN (nor a view) is missing. Otherwise the statement
+            // reports it when it runs.
+            if alter.table.schema.is_none()
+                && self.attached_schemas.borrow().count() == 0
+                && self.view_index_of(name).is_none()
+            {
+                return Err(FrankenError::NoSuchTable { name: name.clone() });
+            }
+            return Ok(());
         };
-        Self::alter_table_column_check(table, &alter.action)?;
-        if let AlterTableAction::DropColumn(column) = &alter.action {
-            Self::drop_column_check(table, column)?;
+        if self.table_name_is_virtual(name) {
+            Self::alter_virtual_table_column_check(name, &alter.action)?;
+        } else {
+            self.with_local_table_schema(name, scope, |table| -> Result<()> {
+                Self::alter_table_column_check(table, &alter.action)?;
+                if let AlterTableAction::DropColumn(column) = &alter.action {
+                    Self::drop_column_check(table, column)?;
+                }
+                Ok(())
+            })
+            .unwrap_or(Ok(()))?;
         }
         match &alter.action {
+            // Looked for in the table's own schema, as the executor does.
             AlterTableAction::RenameTo(new_name)
-                if schema_table_index_or_view_name_exists(
-                    &schema,
-                    &self.views.borrow(),
-                    new_name,
-                ) =>
+                if self.alter_rename_target_conflicts(in_temp_schema, new_name) =>
             {
-                Err(FrankenError::FunctionError(format!(
-                    "there is already another table or index with this name: {new_name}"
-                )))
+                Err(alter_rename_conflict_error(new_name))
             }
             AlterTableAction::RenameTo(_)
             | AlterTableAction::RenameColumn { .. }
@@ -85472,10 +85520,98 @@ impl Connection {
         }
 
         if !matches!(alter.action, AlterTableAction::DropColumn(_)) {
-            return self.execute_alter_table_impl(alter).await;
+            let Some((main_root, new_key)) = self.main_rename_behind_temp(alter) else {
+                return self.execute_alter_table_impl(alter).await;
+            };
+            let temp_rowid_alias = self.rowid_alias_columns.borrow().get(&new_key).copied();
+            self.execute_alter_table_impl(alter).await?;
+            return self.park_renamed_main_behind_temp(main_root, new_key, temp_rowid_alias);
         }
 
         self.execute_visible_alter_drop_column(alter).await
+    }
+
+    /// `(root page, lowercase new name)` when `alter` renames a visible MAIN
+    /// table to a name that a TEMP table holds. Stock looks for a RENAME TO
+    /// conflict in the renamed table's own schema alone, so the rename
+    /// succeeds and the TEMP table goes on shadowing the name. (A virtual
+    /// table's rename refuses such a name before anything changes.)
+    fn main_rename_behind_temp(
+        &self,
+        alter: &fsqlite_ast::AlterTableStatement,
+    ) -> Option<(i32, String)> {
+        let AlterTableAction::RenameTo(new_name) = &alter.action else {
+            return None;
+        };
+        if alter
+            .table
+            .schema
+            .as_deref()
+            .is_some_and(|schema| !schema.eq_ignore_ascii_case("main"))
+            || self.table_name_is_virtual(&alter.table.name)
+        {
+            return None;
+        }
+        let new_key = new_name.to_ascii_lowercase();
+        {
+            let temp_names = self.temp_table_names.borrow();
+            if temp_names.contains(&alter.table.name.to_ascii_lowercase())
+                || !temp_names.contains(&new_key)
+            {
+                return None;
+            }
+        }
+        let root_page = self
+            .schema
+            .borrow()
+            .iter()
+            .find(|table| table.name.eq_ignore_ascii_case(&alter.table.name))?
+            .root_page;
+        Some((root_page, new_key))
+    }
+
+    /// Park the MAIN table at `root_page`, just renamed to `new_key`, behind
+    /// the TEMP table of that name, as CREATE TABLE parks a new MAIN table
+    /// (bd-wjrs0): unqualified references keep resolving to the TEMP table,
+    /// and `main.<name>` reaches the renamed one. The rename moved its rowid
+    /// alias to the new name over the TEMP table's, which `temp_rowid_alias`
+    /// restores. Without this both tables stayed visible under one name, both
+    /// listed as TEMP, and the main catalog read as malformed (bd-zowdu).
+    fn park_renamed_main_behind_temp(
+        &self,
+        root_page: i32,
+        new_key: String,
+        temp_rowid_alias: Option<usize>,
+    ) -> Result<()> {
+        {
+            let mut schema = self.schema.borrow_mut();
+            // TEMP roots come from their own descending namespace, so the
+            // root page singles out the MAIN table.
+            let position = schema
+                .iter()
+                .position(|table| {
+                    table.root_page == root_page && table.name.eq_ignore_ascii_case(&new_key)
+                })
+                .ok_or_else(|| {
+                    FrankenError::internal(format!(
+                        "renamed table {new_key} (root {root_page}) is missing from the catalog"
+                    ))
+                })?;
+            let renamed = schema.remove(position);
+            self.shadowed_main_tables
+                .borrow_mut()
+                .insert(new_key.clone(), renamed);
+        }
+        {
+            let mut aliases = self.rowid_alias_columns.borrow_mut();
+            aliases.remove(&new_key);
+            if let Some(alias) = temp_rowid_alias {
+                aliases.insert(new_key, alias);
+            }
+        }
+        self.rebuild_schema_indices();
+        self.validate_schema_index();
+        Ok(())
     }
 
     async fn execute_visible_alter_drop_column(
@@ -85538,6 +85674,9 @@ impl Connection {
             visible_slot: usize,
             temp_table: Option<TableSchema>,
             temp_rowid_alias: Option<usize>,
+            /// The rowid alias registered under a RENAME TO's new name before
+            /// the rename: another TEMP table's, if one holds that name.
+            new_name_rowid_alias: Option<usize>,
         }
 
         impl Drop for ShadowedMainRestore<'_> {
@@ -85558,11 +85697,31 @@ impl Connection {
                         .borrow_mut()
                         .insert(self.table_name_lc.clone(), updated_main);
                 } else {
-                    // RENAME TO moved the main table out from behind the TEMP
-                    // table's name. Both are now ordinary visible entries: the
-                    // TEMP table keeps the old name and the renamed main table
-                    // occupies its new, non-conflicting name.
-                    self.connection.schema.borrow_mut().push(updated_main);
+                    let new_key = updated_main.name.to_ascii_lowercase();
+                    if self.connection.temp_table_names.borrow().contains(&new_key) {
+                        // RENAME TO a name another TEMP table holds (allowed,
+                        // as stock looks for a conflict in MAIN alone): the
+                        // main table stays parked, behind that TEMP table, which
+                        // gets back the rowid alias the rename moved over its
+                        // own (bd-zowdu).
+                        {
+                            let mut aliases = self.connection.rowid_alias_columns.borrow_mut();
+                            aliases.remove(&new_key);
+                            if let Some(alias) = self.new_name_rowid_alias {
+                                aliases.insert(new_key.clone(), alias);
+                            }
+                        }
+                        self.connection
+                            .shadowed_main_tables
+                            .borrow_mut()
+                            .insert(new_key, updated_main);
+                    } else {
+                        // RENAME TO moved the main table out from behind the
+                        // TEMP table's name. Both are now ordinary visible
+                        // entries: the TEMP table keeps the old name and the
+                        // renamed main table occupies its new name.
+                        self.connection.schema.borrow_mut().push(updated_main);
+                    }
                 }
                 self.connection
                     .rowid_alias_columns
@@ -85616,6 +85775,14 @@ impl Connection {
         }
         self.temp_table_names.borrow_mut().remove(&table_name_lc);
         self.rebuild_schema_indices();
+        let new_name_rowid_alias = match &alter.action {
+            AlterTableAction::RenameTo(new_name) => self
+                .rowid_alias_columns
+                .borrow()
+                .get(&new_name.to_ascii_lowercase())
+                .copied(),
+            _ => None,
+        };
 
         let _restore = ShadowedMainRestore {
             connection: self,
@@ -85623,8 +85790,100 @@ impl Connection {
             visible_slot,
             temp_table: Some(temp_table),
             temp_rowid_alias,
+            new_name_rowid_alias,
         };
         self.execute_visible_alter_drop_column(alter).await
+    }
+
+    /// Stock's `sqlite3LocateTableItem` for an ALTER TABLE target qualified
+    /// with `main.` or `temp.`: unless a table, view or schema table of the
+    /// name lives in that database, the statement fails with "no such table:
+    /// <schema>.<name>" before any other check (`qualify_missing_target_table`
+    /// adds the qualifier). Without this, a TEMP-only table altered as `main.t`
+    /// failed with an internal error, and a MAIN-only one altered as `temp.t`
+    /// with "attempt to write a readonly database".
+    fn alter_qualified_target_missing(&self, alter: &fsqlite_ast::AlterTableStatement) -> bool {
+        let scope = match alter.table.schema.as_deref() {
+            Some(schema) if schema.eq_ignore_ascii_case("main") => PragmaSchemaScope::Main,
+            Some(schema) if schema.eq_ignore_ascii_case("temp") => PragmaSchemaScope::Temp,
+            _ => return false,
+        };
+        let name = &alter.table.name;
+        alter_target_schema_table_name(alter.table.schema.as_deref(), name).is_none()
+            && !self.table_exists_for_scope(name, scope)
+            && self.view_index_for_scope(name, scope).is_none()
+    }
+
+    /// Whether RENAME TO `new_name` collides with a table, index or view in
+    /// the renamed object's own schema (TEMP for a TEMP object, MAIN
+    /// otherwise), as stock's `sqlite3FindTable`/`sqlite3FindIndex` lookups in
+    /// that one database decide it: a TEMP table does not block a MAIN
+    /// table's new name, nor the reverse. Case-insensitive, so the object's
+    /// own name collides too.
+    fn alter_rename_target_conflicts(&self, in_temp_schema: bool, new_name: &str) -> bool {
+        let scope = if in_temp_schema {
+            PragmaSchemaScope::Temp
+        } else {
+            PragmaSchemaScope::Main
+        };
+        self.table_exists_for_scope(new_name, scope)
+            || self.index_exists_for_scope(new_name, scope)
+            || self.view_index_for_scope(new_name, scope).is_some()
+    }
+
+    /// Stock's `isAlterableTable` and `sqlite3CheckObjectName` for ALTER TABLE
+    /// on the table stored as `table_name`. No ALTER action may change a table
+    /// whose name begins with `sqlite_` ("table X may not be altered"), and
+    /// RENAME TO may not take such a name ("object name reserved for internal
+    /// use: X"). Before either, stock reports a RENAME TO onto an existing
+    /// name. Altering `sqlite_sequence` would break AUTOINCREMENT, and
+    /// dropping one of its columns leaves rows the schema cannot hold.
+    fn alter_reserved_name_error(
+        &self,
+        table_name: &str,
+        action: &AlterTableAction,
+        alters_temp_table: bool,
+    ) -> Option<FrankenError> {
+        let new_name = if let AlterTableAction::RenameTo(new_name) = action {
+            Some(new_name.as_str())
+        } else {
+            None
+        };
+        let internal_table = has_reserved_sqlite_prefix(table_name);
+        if !internal_table && !new_name.is_some_and(has_reserved_sqlite_prefix) {
+            return None;
+        }
+        if let Some(new_name) = new_name
+            && self.alter_rename_target_conflicts(alters_temp_table, new_name)
+        {
+            return Some(alter_rename_conflict_error(new_name));
+        }
+        Some(FrankenError::FunctionError(match new_name {
+            Some(new_name) if !internal_table => {
+                format!("object name reserved for internal use: {new_name}")
+            }
+            _ => format!("table {table_name} may not be altered"),
+        }))
+    }
+
+    /// The error ALTER TABLE raises on the view at `view` in `self.views`. As
+    /// in stock, RENAME TO first reports a name the view's schema already
+    /// holds, then a reserved (`sqlite_`) new name, and only then that a view
+    /// may not be altered.
+    fn alter_view_target_error(&self, view: usize, action: &AlterTableAction) -> FrankenError {
+        let (view_name, temporary) = {
+            let views = self.views.borrow();
+            (views[view].name.clone(), views[view].temporary)
+        };
+        if let AlterTableAction::RenameTo(new_name) = action {
+            if self.alter_rename_target_conflicts(temporary, new_name) {
+                return alter_rename_conflict_error(new_name);
+            }
+            if let Some(error) = self.alter_reserved_name_error(&view_name, action, temporary) {
+                return error;
+            }
+        }
+        alter_view_error(&view_name, action)
     }
 
     /// The errors ALTER TABLE raises from `table`'s columns before it rewrites
@@ -85769,6 +86028,11 @@ impl Connection {
                 .as_deref()
                 .is_some_and(alter_rename_new_name_is_quoted);
         let table_name = &alter.table.name;
+        if self.alter_qualified_target_missing(alter) {
+            return Err(FrankenError::NoSuchTable {
+                name: table_name.clone(),
+            });
+        }
         if matches!(alter.action, AlterTableAction::RenameTo(_))
             && self.has_live_vtab_instance(table_name)
         {
@@ -85779,7 +86043,17 @@ impl Connection {
             // and runs FK/autoindex machinery irrelevant to a rootpage-zero
             // vtab. Route a live FTS5 instance to the dedicated path; other live
             // vtab modules (rtree, custom modules) stay rejected — scoping this
-            // change to FTS5 bounds the risk.
+            // change to FTS5 bounds the risk. Stock refuses a reserved
+            // (`sqlite_`) new name before it reaches the module.
+            let in_temp_schema = self
+                .temp_table_names
+                .borrow()
+                .contains(&table_name.to_ascii_lowercase());
+            if let Some(error) =
+                self.alter_reserved_name_error(table_name, &alter.action, in_temp_schema)
+            {
+                return Err(error);
+            }
             #[cfg(feature = "ext-fts5")]
             if self.is_live_fts5_instance(table_name)
                 && let AlterTableAction::RenameTo(new_name) = &alter.action
@@ -85810,8 +86084,7 @@ impl Connection {
         // (`alter_view_error`; FunctionError == SQLITE_ERROR, per the bd-3nppp
         // verbatim-message discipline), and prepare raises them too.
         if let Some(view) = self.view_index_for_scope(table_name, PragmaSchemaScope::Unqualified) {
-            let view_name = self.views.borrow()[view].name.clone();
-            return Err(alter_view_error(&view_name, &alter.action));
+            return Err(self.alter_view_target_error(view, &alter.action));
         }
         let old_name = table_name.clone();
         let targets_main_explicit = alter
@@ -85831,12 +86104,31 @@ impl Connection {
         // failure merely because there is no CREATE TABLE text to rewrite.
         {
             let schema = self.schema.borrow();
-            let table = schema
+            let Some(table) = schema
                 .iter()
                 .find(|table| table.name.eq_ignore_ascii_case(&old_name))
-                .ok_or_else(|| FrankenError::NoSuchTable {
-                    name: old_name.clone(),
-                })?;
+            else {
+                // Stock resolves the schema table's spellings to the schema
+                // table itself, which no ALTER action may change.
+                let schema_table =
+                    alter_target_schema_table_name(alter.table.schema.as_deref(), &old_name);
+                return Err(schema_table
+                    .and_then(|schema_table| {
+                        self.alter_reserved_name_error(
+                            schema_table,
+                            &alter.action,
+                            schema_table == "sqlite_temp_master",
+                        )
+                    })
+                    .unwrap_or_else(|| FrankenError::NoSuchTable {
+                        name: old_name.clone(),
+                    }));
+            };
+            if let Some(error) =
+                self.alter_reserved_name_error(&table.name, &alter.action, alters_temp_table)
+            {
+                return Err(error);
+            }
             Self::alter_table_column_check(table, &alter.action)?;
         }
 
@@ -85952,46 +86244,20 @@ impl Connection {
         let mut renamed_autoindex_master_rows = Vec::new();
         let new_schema = match &alter.action {
             AlterTableAction::RenameTo(new_name) => {
-                let table_idx = {
-                    let schema = self.schema.borrow();
-                    let table_idx = schema
-                        .iter()
-                        .position(|t| t.name.eq_ignore_ascii_case(table_name))
-                        .ok_or_else(|| FrankenError::NoSuchTable {
-                            name: table_name.clone(),
-                        })?;
-                    let views = self.views.borrow();
-                    let name_conflicts = if alters_temp_table {
-                        let temp = self.temp_table_names.borrow();
-                        schema
-                            .iter()
-                            .filter(|t| temp.contains(&t.name.to_ascii_lowercase()))
-                            .any(|t| {
-                                t.name.eq_ignore_ascii_case(new_name)
-                                    || t.indexes
-                                        .iter()
-                                        .any(|i| i.name.eq_ignore_ascii_case(new_name))
-                            })
-                            || views
-                                .iter()
-                                .any(|v| v.temporary && v.name.eq_ignore_ascii_case(new_name))
-                    } else {
-                        schema_table_index_or_view_name_exists(&schema, &views, new_name)
-                    };
-                    if name_conflicts {
-                        // Stock sqlite3 reports SQLITE_ERROR with this exact message
-                        // for any rename onto an existing table/index/view name,
-                        // including a case-only (`t` -> `T`) or identical rename
-                        // (`name_conflicts` is computed case-insensitively). Verified
-                        // vs 3.46.1 CLI and bundled 3.53.2. `FunctionError` renders it
-                        // verbatim under SQLITE_ERROR; `Internal` would prefix
-                        // "internal error:" under SQLITE_INTERNAL. bd-3nppp.
-                        return Err(FrankenError::FunctionError(format!(
-                            "there is already another table or index with this name: {new_name}"
-                        )));
-                    }
-                    table_idx
-                };
+                let table_idx = self
+                    .schema
+                    .borrow()
+                    .iter()
+                    .position(|t| t.name.eq_ignore_ascii_case(table_name))
+                    .ok_or_else(|| FrankenError::NoSuchTable {
+                        name: table_name.clone(),
+                    })?;
+                // Stock reports any rename onto a name the table's schema
+                // already holds, including a case-only (`t` -> `T`) or an
+                // identical rename. Verified vs 3.46.1 CLI and bundled 3.53.2.
+                if self.alter_rename_target_conflicts(alters_temp_table, new_name) {
+                    return Err(alter_rename_conflict_error(new_name));
+                }
                 // SQLite reparses TEMP triggers during a rename and rejects a
                 // same-named target explicitly pinned to a different database.
                 if alters_temp_table && let Some(trigger) = self.triggers.borrow().iter().find(|t|
@@ -87049,14 +87315,18 @@ impl Connection {
         // `FunctionError` renders the message verbatim under ErrorCode::Error
         // (SQLITE_ERROR), matching stock; `Internal` would prefix "internal
         // error:" under SQLITE_INTERNAL. bd-3nppp.
+        let in_temp_schema = self
+            .temp_table_names
+            .borrow()
+            .contains(&old_name.to_ascii_lowercase());
+        // Stock also lets a MAIN virtual table take a name a TEMP table
+        // holds, but the catalog cannot yet park a virtual table and its
+        // shadow tables behind a TEMP table, so that rename is still refused
+        // (as every cross-schema name was before bd-zowdu).
+        if self.alter_rename_target_conflicts(in_temp_schema, new_name)
+            || (!in_temp_schema && self.table_exists_for_scope(new_name, PragmaSchemaScope::Temp))
         {
-            let schema = self.schema.borrow();
-            let views = self.views.borrow();
-            if schema_table_index_or_view_name_exists(&schema, &views, new_name) {
-                return Err(FrankenError::FunctionError(format!(
-                    "there is already another table or index with this name: {new_name}"
-                )));
-            }
+            return Err(alter_rename_conflict_error(new_name));
         }
         self.validate_schema_objects_for_alter_rename(false, owner_schema)?;
 
@@ -147181,6 +147451,14 @@ fn is_prepared_schema_statement(statement: &Statement) -> bool {
     )
 }
 
+/// Stock's error for ALTER TABLE RENAME TO onto a name its schema already
+/// holds (SQLITE_ERROR, verbatim; bd-3nppp).
+fn alter_rename_conflict_error(new_name: &str) -> FrankenError {
+    FrankenError::FunctionError(format!(
+        "there is already another table or index with this name: {new_name}"
+    ))
+}
+
 /// bd-tk186: stock 3.54.1's error for ALTER TABLE on the view `view` (its
 /// stored name), raised at prepare: RENAME COLUMN `cannot rename columns of
 /// view "v"`, DROP COLUMN `cannot drop column from view "v"`, ADD COLUMN
@@ -166270,20 +166548,34 @@ fn rename_fk_parent_columns(fk: &mut FkDef, parent_table: &str, old: &str, new: 
     })
 }
 
-fn schema_table_index_or_view_name_exists(
-    schema: &[TableSchema],
-    views: &[ViewDef],
-    name: &str,
-) -> bool {
-    schema.iter().any(|table| {
-        table.name.eq_ignore_ascii_case(name)
-            || table
-                .indexes
-                .iter()
-                .any(|index| index.name.eq_ignore_ascii_case(name))
-    }) || views
-        .iter()
-        .any(|view| view.name.eq_ignore_ascii_case(name))
+/// Whether `name` begins with `sqlite_` (ASCII case-insensitively), the prefix
+/// SQLite reserves for its internal objects.
+fn has_reserved_sqlite_prefix(name: &str) -> bool {
+    name.len() >= 7 && name.as_bytes()[..7].eq_ignore_ascii_case(b"sqlite_")
+}
+
+/// The stored name of the schema table that an ALTER TABLE target names, as
+/// stock's `sqlite3FindTable` resolves it: `sqlite_schema` is `sqlite_master`,
+/// and in TEMP every schema-table spelling is `sqlite_temp_master`. `None` for
+/// any other name, and for a target in an attached database.
+fn alter_target_schema_table_name(schema: Option<&str>, name: &str) -> Option<&'static str> {
+    let names_main_table =
+        name.eq_ignore_ascii_case("sqlite_master") || name.eq_ignore_ascii_case("sqlite_schema");
+    let names_temp_table = name.eq_ignore_ascii_case("sqlite_temp_master")
+        || name.eq_ignore_ascii_case("sqlite_temp_schema");
+    match schema {
+        None if names_main_table => Some("sqlite_master"),
+        None if names_temp_table => Some("sqlite_temp_master"),
+        Some(schema) if schema.eq_ignore_ascii_case("main") && names_main_table => {
+            Some("sqlite_master")
+        }
+        Some(schema)
+            if schema.eq_ignore_ascii_case("temp") && (names_main_table || names_temp_table) =>
+        {
+            Some("sqlite_temp_master")
+        }
+        _ => None,
+    }
 }
 
 fn render_create_view_sql(view: &ViewDef) -> String {
@@ -177770,7 +178062,7 @@ fn empty_column_defaults_arc() -> Arc<HbHashMap<i32, Vec<Option<SqliteValue>>>> 
     Arc::clone(empty_column_defaults_arc_ref())
 }
 
-/// bd-u608s: the table `statement` writes or drops, as written.
+/// bd-u608s: the table `statement` writes, drops or alters, as written.
 fn statement_target_table(statement: &Statement) -> Option<&QualifiedName> {
     match statement {
         Statement::Insert(insert) => Some(&insert.table),
@@ -177779,6 +178071,7 @@ fn statement_target_table(statement: &Statement) -> Option<&QualifiedName> {
         Statement::Drop(drop_stmt) if matches!(drop_stmt.object_type, DropObjectType::Table) => {
             Some(&drop_stmt.name)
         }
+        Statement::AlterTable(alter) => Some(&alter.table),
         _ => None,
     }
 }
