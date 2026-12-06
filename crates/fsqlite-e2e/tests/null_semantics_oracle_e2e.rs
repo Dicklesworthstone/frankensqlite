@@ -7,6 +7,9 @@
 //! "not matched", NULL propagates through arithmetic/concat, `AND`/`OR` follow
 //! Kleene logic (`0 AND NULL = 0`, `1 OR NULL = 1`), and aggregates/DISTINCT/
 //! GROUP BY each have specific NULL rules. All inputs are fixed.
+//!
+//! bd-iypxw adds the evaluation order of builtin `coalesce` / `ifnull`: an
+//! argument past the first non-NULL one is never evaluated.
 
 use fsqlite::Connection;
 use fsqlite_types::SqliteValue;
@@ -203,6 +206,368 @@ fn coalesce_ifnull_nullif() {
             "coalesce_ifnull_nullif",
         )
         .await;
+    });
+}
+
+/// Stock's pinned answer to one step of the bd-iypxw keeper.
+#[derive(Debug)]
+enum Stock {
+    Rows(&'static [&'static [&'static str]]),
+    Error(&'static str),
+}
+
+/// `abs(i64::MIN)` raises "integer overflow" whenever it is evaluated.
+const OVERFLOW: &str = "integer overflow";
+
+/// bd-iypxw: stock codes builtin `coalesce` / `ifnull` inline
+/// (INLINEFUNC_coalesce): each argument is evaluated only when the call
+/// reaches it, so an argument past the first non-NULL one never raises.
+/// fsqlite evaluated every argument first on almost every path (VDBE
+/// codegen, the FROM-less compiler, the row / grouped / HAVING
+/// interpreters), so `coalesce(a, abs(-9223372036854775807 - 1))` raised
+/// "integer overflow" for a non-NULL `a` in a SELECT list, WHERE, ORDER BY,
+/// LIMIT, GROUP BY, HAVING, a join, a subquery, a CTE, a view, VALUES, a
+/// generated column, a CHECK, an index key, INSERT ... SELECT, UPDATE,
+/// DELETE, an upsert and a trigger body.
+///
+/// Negative cases: a reached argument still raises (`coalesce(NULL, ...)`),
+/// and an aggregate in an unreached argument still raises its error,
+/// because stock finalizes every aggregate of a group before any output
+/// expression runs (`coalesce(1, sum(a))` over an overflowing sum).
+///
+/// Every step pins stock's rows or exact message (live rusqlite 3.54.1),
+/// so a comparison cannot pass vacuously. It runs in memory and
+/// file-backed and reports every mismatch at once.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn coalesce_ifnull_evaluate_lazily_like_stock_bd_iypxw() {
+    asupersync::test_utils::run_test(|| async {
+        let steps: &[(&str, Stock)] = &[
+            ("CREATE TABLE x(g, a)", Stock::Rows(&[])),
+            ("INSERT INTO x VALUES (1, 5), (1, 1)", Stock::Rows(&[])),
+            ("CREATE TABLE big(g, a)", Stock::Rows(&[])),
+            (
+                "INSERT INTO big VALUES (1, 9223372036854775807), (1, 1)",
+                Stock::Rows(&[]),
+            ),
+            ("CREATE TABLE y(b)", Stock::Rows(&[])),
+            ("INSERT INTO y VALUES (1)", Stock::Rows(&[])),
+            (
+                "SELECT coalesce(1, abs(-9223372036854775807 - 1)), \
+                 ifnull(1, abs(-9223372036854775807 - 1)), \
+                 coalesce(NULL, 2, abs(-9223372036854775807 - 1)), \
+                 coalesce(NULL, coalesce(NULL, 3), abs(-9223372036854775807 - 1))",
+                Stock::Rows(&[&["1", "1", "2", "3"]]),
+            ),
+            (
+                "SELECT coalesce(NULL, abs(-9223372036854775807 - 1))",
+                Stock::Error(OVERFLOW),
+            ),
+            (
+                "SELECT ifnull(NULL, NULL) IS NULL, coalesce(NULL, NULL, NULL) IS NULL, \
+                 typeof(coalesce(NULL, 1.5)), typeof(ifnull(NULL, x'01'))",
+                Stock::Rows(&[&["1", "1", "'real'", "'blob'"]]),
+            ),
+            (
+                "SELECT g, coalesce(a, abs(-9223372036854775807 - 1)) FROM x ORDER BY a",
+                Stock::Rows(&[&["1", "1"], &["1", "5"]]),
+            ),
+            (
+                "SELECT a FROM x WHERE coalesce(a, abs(-9223372036854775807 - 1)) = 5",
+                Stock::Rows(&[&["5"]]),
+            ),
+            (
+                "SELECT g, coalesce(max(a), abs(-9223372036854775807 - 1)) FROM x GROUP BY g",
+                Stock::Rows(&[&["1", "5"]]),
+            ),
+            (
+                "SELECT g FROM x GROUP BY g \
+                 HAVING coalesce(max(a), abs(-9223372036854775807 - 1))",
+                Stock::Rows(&[&["1"]]),
+            ),
+            (
+                "SELECT x.g, coalesce(max(x.a), abs(-9223372036854775807 - 1)) \
+                 FROM x JOIN y ON y.b = x.g GROUP BY x.g",
+                Stock::Rows(&[&["1", "5"]]),
+            ),
+            (
+                "SELECT (SELECT coalesce(x.a, abs(-9223372036854775807 - 1)) FROM y) \
+                 FROM x ORDER BY 1",
+                Stock::Rows(&[&["1"], &["5"]]),
+            ),
+            (
+                "SELECT a FROM x ORDER BY coalesce(a, abs(-9223372036854775807 - 1))",
+                Stock::Rows(&[&["1"], &["5"]]),
+            ),
+            (
+                "SELECT coalesce(a, abs(-9223372036854775807 - 1)), \
+                 row_number() OVER (ORDER BY a) FROM x ORDER BY a",
+                Stock::Rows(&[&["1", "1"], &["5", "2"]]),
+            ),
+            // An unreached aggregate is still finalized, and raises.
+            (
+                "SELECT coalesce(1, sum(a)) FROM big",
+                Stock::Error(OVERFLOW),
+            ),
+            (
+                "SELECT g, coalesce(1, sum(a)) FROM big GROUP BY g",
+                Stock::Error(OVERFLOW),
+            ),
+            (
+                "SELECT g FROM big GROUP BY g HAVING coalesce(1, sum(a))",
+                Stock::Error(OVERFLOW),
+            ),
+            (
+                "SELECT coalesce(max(a), 7) FROM x WHERE 0",
+                Stock::Rows(&[&["7"]]),
+            ),
+            (
+                "SELECT 1 LIMIT coalesce(1, abs(-9223372036854775807 - 1))",
+                Stock::Rows(&[&["1"]]),
+            ),
+            (
+                "SELECT v FROM (WITH c AS \
+                 (SELECT coalesce(1, abs(-9223372036854775807 - 1)) AS v) SELECT v FROM c)",
+                Stock::Rows(&[&["1"]]),
+            ),
+            (
+                "SELECT * FROM (VALUES (coalesce(1, abs(-9223372036854775807 - 1))), (2))",
+                Stock::Rows(&[&["1"], &["2"]]),
+            ),
+            (
+                "CREATE VIEW vw AS SELECT coalesce(1, abs(-9223372036854775807 - 1)) AS v",
+                Stock::Rows(&[]),
+            ),
+            ("SELECT v FROM vw", Stock::Rows(&[&["1"]])),
+            (
+                "CREATE TABLE z(a, b AS (coalesce(a, abs(-9223372036854775807 - 1))), \
+                 c AS (coalesce(a, abs(-9223372036854775807 - 1))) STORED, \
+                 CHECK (coalesce(a, abs(-9223372036854775807 - 1))))",
+                Stock::Rows(&[]),
+            ),
+            (
+                "CREATE INDEX zi ON z(coalesce(a, abs(-9223372036854775807 - 1)))",
+                Stock::Rows(&[]),
+            ),
+            ("INSERT INTO z(a) VALUES (1)", Stock::Rows(&[])),
+            (
+                "INSERT INTO z(a) SELECT coalesce(2, abs(-9223372036854775807 - 1))",
+                Stock::Rows(&[]),
+            ),
+            (
+                "UPDATE z SET a = coalesce(a, abs(-9223372036854775807 - 1)) + 10",
+                Stock::Rows(&[]),
+            ),
+            (
+                "SELECT a, b, c FROM z ORDER BY a",
+                Stock::Rows(&[&["11", "11", "11"], &["12", "12", "12"]]),
+            ),
+            ("CREATE TABLE u(a PRIMARY KEY, b)", Stock::Rows(&[])),
+            ("INSERT INTO u VALUES (1, 1)", Stock::Rows(&[])),
+            (
+                "INSERT INTO u VALUES (1, 2) ON CONFLICT(a) DO UPDATE \
+                 SET b = coalesce(excluded.b, abs(-9223372036854775807 - 1))",
+                Stock::Rows(&[]),
+            ),
+            (
+                "CREATE TRIGGER tg AFTER INSERT ON y BEGIN \
+                 UPDATE u SET b = b + coalesce(new.b, abs(-9223372036854775807 - 1)); END",
+                Stock::Rows(&[]),
+            ),
+            ("INSERT INTO y VALUES (4)", Stock::Rows(&[])),
+            ("SELECT b FROM u", Stock::Rows(&[&["6"]])),
+            (
+                "DELETE FROM x WHERE coalesce(a, abs(-9223372036854775807 - 1)) = 1",
+                Stock::Rows(&[]),
+            ),
+            ("SELECT a FROM x", Stock::Rows(&[&["5"]])),
+            // The SET terms read the old row while each writes its column.
+            ("CREATE TABLE s(a, b)", Stock::Rows(&[])),
+            ("INSERT INTO s VALUES (1, NULL)", Stock::Rows(&[])),
+            (
+                "UPDATE s SET a = coalesce(b, a), b = coalesce(a, 9)",
+                Stock::Rows(&[]),
+            ),
+            ("SELECT a, b FROM s", Stock::Rows(&[&["1", "1"]])),
+            (
+                "CREATE TABLE w(id INTEGER PRIMARY KEY, a, b) WITHOUT ROWID",
+                Stock::Rows(&[]),
+            ),
+            ("INSERT INTO w VALUES (1, 1, NULL)", Stock::Rows(&[])),
+            (
+                "UPDATE w SET a = coalesce(b, a), b = coalesce(a, 9)",
+                Stock::Rows(&[]),
+            ),
+            ("SELECT a, b FROM w", Stock::Rows(&[&["1", "1"]])),
+            // The result carries the chosen argument's JSON subtype, on the
+            // coded and the interpreted paths; a plain string argument stays
+            // a string, and an unreached json() argument lends none.
+            (
+                "SELECT json_array(coalesce(NULL, json('[1]'))), \
+                 json_array(ifnull(json('[1]'), 2))",
+                Stock::Rows(&[&["'[[1]]'", "'[[1]]'"]]),
+            ),
+            (
+                "SELECT json_array(ifnull(nullif(a, 5), json('{\"k\":2}'))), \
+                 json_object('x', coalesce(nullif(a, 5), NULL, json('[3]'))) FROM x",
+                Stock::Rows(&[&["'[{\"k\":2}]'", "'{\"x\":[3]}'"]]),
+            ),
+            (
+                "SELECT json_array(coalesce(a, json('[1]'))) FROM (SELECT NULL AS a)",
+                Stock::Rows(&[&["'[[1]]'"]]),
+            ),
+            (
+                "SELECT json_array(coalesce(max(a), json('[1]'))) FROM (SELECT NULL AS a)",
+                Stock::Rows(&[&["'[[1]]'"]]),
+            ),
+            (
+                "SELECT json_array(coalesce(a, json('[1]'))) FROM (SELECT NULL AS a) \
+                 GROUP BY a HAVING json_array(coalesce(a, json('[1]'))) IS NOT NULL",
+                Stock::Rows(&[&["'[[1]]'"]]),
+            ),
+            (
+                "SELECT json_array(coalesce(json_extract('{\"k\":[5]}', '$.k'), 1)) \
+                 FROM (SELECT 1 AS a)",
+                Stock::Rows(&[&["'[[5]]'"]]),
+            ),
+            (
+                "SELECT json_group_array(coalesce(a, json('[1]'))) \
+                 FROM (SELECT NULL AS a UNION ALL SELECT '[2]')",
+                Stock::Rows(&[&["'[[1],\"[2]\"]'"]]),
+            ),
+            (
+                "SELECT json_array(coalesce(coalesce(NULL, json('[1]')), 2)), \
+                 json_array(ifnull(a, json('{}'))) FROM (SELECT NULL AS a)",
+                Stock::Rows(&[&["'[[1]]'", "'[{}]'"]]),
+            ),
+            (
+                "SELECT json_array(coalesce(a, '[1]')) FROM (SELECT NULL AS a)",
+                Stock::Rows(&[&["'[\"[1]\"]'"]]),
+            ),
+            (
+                "SELECT json_array(coalesce('[2]', json('[1]'))), \
+                 json_array(coalesce(a, '[2]', json('[1]'))) FROM (SELECT NULL AS a)",
+                Stock::Rows(&[&["'[\"[2]\"]'", "'[\"[2]\"]'"]]),
+            ),
+        ];
+        for file_backed in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (fconn, rconn) = if file_backed {
+                let frank_path = dir.path().join("f.db").to_string_lossy().into_owned();
+                (
+                    Connection::open(&frank_path).await.expect("open frank"),
+                    rusqlite::Connection::open(dir.path().join("r.db")).expect("open rusqlite"),
+                )
+            } else {
+                (
+                    Connection::open(":memory:").await.expect("open frank"),
+                    rusqlite::Connection::open_in_memory().expect("open rusqlite"),
+                )
+            };
+            let mut mismatches = Vec::new();
+            for (sql, pinned) in steps {
+                let is_query = sql.starts_with("SELECT");
+                let stock = if is_query {
+                    sqlite_rows(&rconn, sql)
+                } else {
+                    rconn
+                        .execute_batch(sql)
+                        .map(|()| Vec::new())
+                        .map_err(|e| e.to_string())
+                };
+                let pinned_holds = match (pinned, &stock) {
+                    (Stock::Rows(rows), Ok(got)) => {
+                        got.len() == rows.len()
+                            && got.iter().zip(rows.iter()).all(|(got, row)| {
+                                got.len() == row.len()
+                                    && got.iter().zip(row.iter()).all(|(g, r)| g == r)
+                            })
+                    }
+                    (Stock::Error(message), Err(err)) => err == message,
+                    _ => false,
+                };
+                assert!(
+                    pinned_holds,
+                    "stock answer changed for `{sql}`: {stock:?}, pinned {pinned:?}"
+                );
+                let frank = if is_query {
+                    frank_rows(&fconn, sql).await
+                } else {
+                    fconn
+                        .execute(sql)
+                        .await
+                        .map(|_| Vec::new())
+                        .map_err(|e| e.to_string())
+                };
+                if frank != stock {
+                    mismatches.push(format!(
+                        "(file_backed={file_backed}) `{sql}`\n  frank: {frank:?}\n  stock: {stock:?}"
+                    ));
+                }
+            }
+            assert!(
+                mismatches.is_empty(),
+                "bd-iypxw: {} mismatch(es)\n{}",
+                mismatches.len(),
+                mismatches.join("\n")
+            );
+        }
+    });
+}
+
+/// An application `coalesce` that answers 42, to show that it replaced the
+/// builtin.
+struct AppCoalesce;
+
+impl fsqlite_func::ScalarFunction for AppCoalesce {
+    fn invoke(&self, _args: &[SqliteValue]) -> fsqlite_error::Result<SqliteValue> {
+        Ok(SqliteValue::Integer(42))
+    }
+
+    fn num_args(&self) -> i32 {
+        -1
+    }
+
+    fn name(&self) -> &str {
+        "coalesce"
+    }
+}
+
+/// bd-iypxw control: a `coalesce` the application registers replaces the
+/// builtin (stock's sqlite3FindFunction prefers the connection's function)
+/// and is an ordinary call, whose every argument is evaluated before it
+/// runs. So an erroring argument raises even past a non-NULL one: the lazy
+/// form belongs to the builtin only. fsqlite only: rusqlite here is built
+/// without its `functions` feature, so this one is not a live comparison.
+#[test]
+fn application_coalesce_stays_an_ordinary_call_bd_iypxw() {
+    asupersync::test_utils::run_test(|| async {
+        let conn = Connection::open(":memory:").await.expect("open frank");
+        conn.execute("CREATE TABLE x(a)").await.expect("create");
+        conn.execute("INSERT INTO x VALUES (1)")
+            .await
+            .expect("insert");
+        // Before registration the builtin is lazy.
+        assert_eq!(
+            frank_rows(&conn, "SELECT coalesce(1, abs(-9223372036854775807 - 1))").await,
+            Ok(vec![vec!["1".to_owned()]])
+        );
+        conn.register_deterministic_scalar_function(AppCoalesce);
+        assert_eq!(
+            frank_rows(&conn, "SELECT coalesce(1, 2), coalesce(a, 3) FROM x").await,
+            Ok(vec![vec!["42".to_owned(), "42".to_owned()]])
+        );
+        for sql in [
+            "SELECT coalesce(1, abs(-9223372036854775807 - 1))",
+            "SELECT coalesce(a, abs(-9223372036854775807 - 1)) FROM x",
+            "SELECT a FROM x WHERE coalesce(a, abs(-9223372036854775807 - 1))",
+        ] {
+            assert_eq!(
+                frank_rows(&conn, sql).await,
+                Err(OVERFLOW.to_owned()),
+                "`{sql}`"
+            );
+        }
     });
 }
 

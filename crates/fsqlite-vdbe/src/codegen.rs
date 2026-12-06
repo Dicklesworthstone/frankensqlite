@@ -2276,6 +2276,22 @@ fn emit_upsert_expr(
                     b.emit_op(Opcode::PureFunc, 0, 0, reg, P4::FuncName(canon), 0);
                 }
                 fsqlite_ast::FunctionArgs::List(arg_list) => {
+                    let Ok(lazy) = try_emit_lazy_coalesce(b, name, arg_list, reg, |b, arg, arg_reg| {
+                        emit_upsert_expr(
+                            b,
+                            arg,
+                            arg_reg,
+                            existing_ctx,
+                            excluded_ctx,
+                            _table,
+                            existing_hidden_rowid_reg,
+                            excluded_hidden_rowid_reg,
+                        );
+                        Ok::<(), std::convert::Infallible>(())
+                    });
+                    if lazy {
+                        return;
+                    }
                     let Ok(nargs) = u16::try_from(arg_list.len()) else {
                         b.emit_op(Opcode::Null, 0, reg, 0, P4::None, 0);
                         return;
@@ -20052,6 +20068,11 @@ fn emit_join_expr(
             let unsupported =
                 || CodegenError::Unsupported(format!("{name}() call in JOIN codegen"));
             let arg_list = join_scalar_call_args(name, args).ok_or_else(unsupported)?;
+            if try_emit_lazy_coalesce(b, name, arg_list, target, |b, arg, arg_reg| {
+                emit_join_expr(b, arg, arg_reg, tables, _ctx, outer_row)
+            })? {
+                return Ok(());
+            }
             let nargs = u16::try_from(arg_list.len()).map_err(|_| unsupported())?;
             let arg_base = b.alloc_regs(i32::from(nargs));
             for (arg_reg, arg) in (arg_base..).zip(arg_list) {
@@ -53585,9 +53606,11 @@ fn emit_expr(b: &mut ProgramBuilder, expr: &Expr, reg: i32, ctx: Option<&ScanCtx
                     {
                         return;
                     }
-                    if arg_list.iter().any(Expr::contains_raise)
-                        && try_emit_lazy_raise_call(b, name, arg_list, reg, ctx)
-                    {
+                    let Ok(lazy) = try_emit_lazy_coalesce(b, name, arg_list, reg, |b, arg, arg_reg| {
+                        emit_expr(b, arg, arg_reg, ctx);
+                        Ok::<(), std::convert::Infallible>(())
+                    });
+                    if lazy {
                         return;
                     }
                     let Ok(nargs) = u16::try_from(arg_list.len()) else {
@@ -53774,53 +53797,42 @@ fn emit_expr(b: &mut ProgramBuilder, expr: &Expr, reg: i32, ctx: Option<&ScanCtx
     }
 }
 
-/// Code a `coalesce`, `ifnull`, `iif` or `if` call with a `RAISE(...)` in its
-/// arguments as stock does (`INLINEFUNC_coalesce`, `INLINEFUNC_iif`): each
-/// argument is evaluated only when the call reaches it, so a RAISE fires only
-/// where stock's does. False, leaving the call to the ordinary path, for any
-/// other function, an argument count stock refuses, or a function the
-/// application registered over the built-in.
-fn try_emit_lazy_raise_call(
+/// Code a builtin `coalesce` or `ifnull` call as stock does
+/// (`INLINEFUNC_coalesce`): each argument is evaluated only when the call
+/// reaches it, so an argument past the first non-NULL one neither raises its
+/// error or RAISE nor costs its evaluation (bd-6potf, bd-iypxw). `emit_arg`
+/// codes one argument into a register, as the calling emitter codes
+/// expressions; its error ends the call. `Ok(false)`, leaving the call to the
+/// ordinary path, for any other function, an argument count stock refuses,
+/// or a function the application registered over the built-in. (`iif` / `if`
+/// never reach codegen as calls: the parser rewrites them to CASE.)
+fn try_emit_lazy_coalesce<E>(
     b: &mut ProgramBuilder,
     name: &str,
     args: &[Expr],
     reg: i32,
-    ctx: Option<&ScanCtx<'_>>,
-) -> bool {
+    mut emit_arg: impl FnMut(&mut ProgramBuilder, &Expr, i32) -> Result<(), E>,
+) -> Result<bool, E> {
+    let builtin_arity = (name.eq_ignore_ascii_case("coalesce") && args.len() >= 2)
+        || (name.eq_ignore_ascii_case("ifnull") && args.len() == 2);
+    if !builtin_arity {
+        return Ok(false);
+    }
     let num_args = i32::try_from(args.len()).unwrap_or(i32::MAX);
     if !use_builtin_scalar_implementation_for_codegen(name, num_args) {
-        return false;
+        return Ok(false);
     }
-    if (name.eq_ignore_ascii_case("coalesce") && args.len() >= 2)
-        || (name.eq_ignore_ascii_case("ifnull") && args.len() == 2)
-    {
-        let Some((last, leading)) = args.split_last() else {
-            return false;
-        };
-        let done = b.emit_label();
-        for arg in leading {
-            emit_expr(b, arg, reg, ctx);
-            b.emit_jump_to_label(Opcode::NotNull, reg, 0, done, P4::None, 0);
-        }
-        emit_expr(b, last, reg, ctx);
-        b.resolve_label(done);
-        return true;
+    let Some((last, leading)) = args.split_last() else {
+        return Ok(false);
+    };
+    let done = b.emit_label();
+    for arg in leading {
+        emit_arg(b, arg, reg)?;
+        b.emit_jump_to_label(Opcode::NotNull, reg, 0, done, P4::None, 0);
     }
-    if (name.eq_ignore_ascii_case("iif") || name.eq_ignore_ascii_case("if")) && args.len() >= 2 {
-        // iif(c1, v1, c2, v2, ..., [else]) is CASE WHEN c1 THEN v1 ... [ELSE else] END.
-        let (pairs, else_expr) = if args.len() % 2 == 0 {
-            (args, None)
-        } else {
-            (&args[..args.len() - 1], args.last())
-        };
-        let whens: Vec<(Expr, Expr)> = pairs
-            .chunks_exact(2)
-            .map(|pair| (pair[0].clone(), pair[1].clone()))
-            .collect();
-        emit_case_expr(b, None, &whens, else_expr, reg, ctx);
-        return true;
-    }
-    false
+    emit_arg(b, last, reg)?;
+    b.resolve_label(done);
+    Ok(true)
 }
 
 fn current_time_literal_text(literal: &Literal) -> Option<String> {
@@ -56803,6 +56815,13 @@ fn emit_expr_with_fallback(
                                 || try_emit_column_octet_length(b, name, arg_list, reg, outer)
                         })
                     {
+                        return;
+                    }
+                    let Ok(lazy) = try_emit_lazy_coalesce(b, name, arg_list, reg, |b, arg, arg_reg| {
+                        emit_expr_with_fallback(b, arg, arg_reg, inner_ctx, outer_ctx);
+                        Ok::<(), std::convert::Infallible>(())
+                    });
+                    if lazy {
                         return;
                     }
                     let Ok(nargs) = u16::try_from(arg_list.len()) else {

@@ -116979,52 +116979,28 @@ impl Connection {
                 Expr::FunctionCall { name, args, .. } => {
                     let application_kind =
                         self.application_function_kind(name, aggregate_args_len_for_lookup(args));
-                    // bd-6potf: a builtin coalesce / ifnull / iif with a RAISE
-                    // argument evaluates an argument only when it reaches it,
-                    // as stock codes them (INLINEFUNC_coalesce, INLINEFUNC_iif),
-                    // so the RAISE fires only where stock's does.
+                    // bd-6potf, bd-iypxw: a builtin coalesce / ifnull evaluates an
+                    // argument only when it reaches it, as stock codes it
+                    // (INLINEFUNC_coalesce): an argument past the first non-NULL
+                    // one neither raises its error or RAISE nor costs its
+                    // evaluation. The result carries the chosen argument's JSON
+                    // subtype (see `record_inline_coalesce_subtype`).
                     if application_kind.is_none()
                         && let FunctionArgs::List(exprs) = args
-                        && exprs.iter().any(Expr::contains_raise)
+                        && is_inline_coalesce_call(name, exprs.len())
                     {
-                        if (name.eq_ignore_ascii_case("coalesce") && exprs.len() >= 2)
-                            || (name.eq_ignore_ascii_case("ifnull") && exprs.len() == 2)
-                        {
-                            for e in exprs {
-                                let value = self
-                                    .eval_expr_with_subqueries(e, row, col_map, params)
-                                    .await?;
-                                if !value.is_null() {
-                                    return Ok(value);
-                                }
+                        for e in exprs {
+                            LAST_VARYING_RESULT_SUBTYPE.with(|cell| cell.set(0));
+                            let value = self
+                                .eval_expr_with_subqueries(e, row, col_map, params)
+                                .await?;
+                            if !value.is_null() {
+                                record_inline_coalesce_subtype(evaluated_arg_json_subtype(e));
+                                return Ok(value);
                             }
-                            return Ok(SqliteValue::Null);
                         }
-                        if (name.eq_ignore_ascii_case("iif") || name.eq_ignore_ascii_case("if"))
-                            && exprs.len() >= 2
-                        {
-                            // iif(c1, v1, c2, v2, ..., [else]) is
-                            // CASE WHEN c1 THEN v1 ... [ELSE else] END.
-                            let mut pairs = exprs.chunks_exact(2);
-                            for pair in pairs.by_ref() {
-                                if self
-                                    .eval_expr_truthiness(&pair[0], true, row, col_map, params)
-                                    .await?
-                                    == Some(true)
-                                {
-                                    return self
-                                        .eval_expr_with_subqueries(&pair[1], row, col_map, params)
-                                        .await;
-                                }
-                            }
-                            return match pairs.remainder() {
-                                [otherwise] => {
-                                    self.eval_expr_with_subqueries(otherwise, row, col_map, params)
-                                        .await
-                                }
-                                _ => Ok(SqliteValue::Null),
-                            };
-                        }
+                        record_inline_coalesce_subtype(0);
+                        return Ok(SqliteValue::Null);
                     }
                     if application_kind.is_none() {
                         if let Some(result) = try_eval_fts5_aux_function(name, args, row, col_map) {
@@ -165872,6 +165848,14 @@ fn fixed_json_aggregate_arg_subtype(expr: &Expr) -> Option<u32> {
         {
             return None;
         }
+        // A builtin coalesce / ifnull takes the subtype of the argument it
+        // chooses, which depends on the row (bd-iypxw).
+        if let FunctionArgs::List(list) = args
+            && is_inline_coalesce_call(name, list.len())
+            && current_application_function_kind(name, arity).is_none()
+        {
+            return None;
+        }
     }
     Some(evaluated_arg_json_subtype(expr))
 }
@@ -166285,6 +166269,16 @@ fn eval_group_agg_join_expr(
                 return Err(FrankenError::function_error(format!(
                     "unable to use function {name} in the requested context",
                 )));
+            }
+            if application_kind.is_none()
+                && let FunctionArgs::List(exprs) = args
+                && is_inline_coalesce_call(name, exprs.len())
+            {
+                return eval_group_inline_coalesce(
+                    exprs,
+                    |e| eval_group_agg_join_expr(e, group_rows, col_map),
+                    |e| step_group_aggregate_calls(e, group_rows, col_map),
+                );
             }
             let (arg_vals, arg_subtypes) =
                 eval_scalar_call_args(args, |e| eval_group_agg_join_expr(e, group_rows, col_map))?;
@@ -175902,12 +175896,23 @@ fn evaluate_having_value(
 
         // Non-aggregate scalar function call — evaluate arguments and delegate.
         Expr::FunctionCall { name, args, .. } => {
+            let application_kind =
+                current_application_function_kind(name, aggregate_args_len_for_lookup(args));
+            if application_kind.is_none()
+                && let FunctionArgs::List(exprs) = args
+                && is_inline_coalesce_call(name, exprs.len())
+            {
+                return eval_group_inline_coalesce(
+                    exprs,
+                    |e| evaluate_having_value(e, values, columns, group_rows, col_map),
+                    |e| step_group_aggregate_calls(e, group_rows, col_map),
+                );
+            }
             let (arg_values, arg_subtypes) = eval_scalar_call_args(args, |e| {
                 evaluate_having_value(e, values, columns, group_rows, col_map)
             })?;
             #[cfg(feature = "ext-fts5")]
-            if current_application_function_kind(name, aggregate_args_len_for_lookup(args))
-                .is_none()
+            if application_kind.is_none()
                 && let Some(value) = eval_fts5_scalar_fallback(name, &arg_values)?
             {
                 return Ok(value);
@@ -199959,19 +199964,23 @@ fn emit_expr(
     }
 }
 
-/// Code a `coalesce`, `ifnull`, `iif` or `if` call with a `RAISE(...)` in its
-/// arguments as stock does (`INLINEFUNC_coalesce`, `INLINEFUNC_iif`): each
-/// argument is evaluated only when the call reaches it, so a RAISE fires only
-/// where stock's does. `Ok(false)`, leaving the call to the ordinary path, for
-/// any other function, an argument count stock refuses, or a function the
-/// application registered over the built-in.
-fn emit_lazy_raise_call(
+/// Code a builtin `coalesce` or `ifnull` call as stock does
+/// (`INLINEFUNC_coalesce`): each argument is evaluated only when the call
+/// reaches it, so an argument past the first non-NULL one neither raises its
+/// error or RAISE nor costs its evaluation (bd-6potf, bd-iypxw). `Ok(false)`,
+/// leaving the call to the ordinary path, for any other function, an
+/// argument count stock refuses, or a function the application registered
+/// over the built-in.
+fn emit_lazy_coalesce(
     builder: &mut ProgramBuilder,
     name: &str,
     arguments: &[Expr],
     target_reg: i32,
     bind_state: &mut BindParamState,
 ) -> Result<bool> {
+    if !is_inline_coalesce_call(name, arguments.len()) {
+        return Ok(false);
+    }
     let num_args = i32::try_from(arguments.len()).unwrap_or(i32::MAX);
     if bind_state
         .function_registry
@@ -199984,37 +199993,17 @@ fn emit_lazy_raise_call(
     {
         return Ok(false);
     }
-    if (name.eq_ignore_ascii_case("coalesce") && arguments.len() >= 2)
-        || (name.eq_ignore_ascii_case("ifnull") && arguments.len() == 2)
-    {
-        let Some((last, leading)) = arguments.split_last() else {
-            return Ok(false);
-        };
-        let done = builder.emit_label();
-        for argument in leading {
-            emit_expr(builder, argument, target_reg, bind_state)?;
-            builder.emit_jump_to_label(Opcode::NotNull, target_reg, 0, done, P4::None, 0);
-        }
-        emit_expr(builder, last, target_reg, bind_state)?;
-        builder.resolve_label(done);
-        return Ok(true);
+    let Some((last, leading)) = arguments.split_last() else {
+        return Ok(false);
+    };
+    let done = builder.emit_label();
+    for argument in leading {
+        emit_expr(builder, argument, target_reg, bind_state)?;
+        builder.emit_jump_to_label(Opcode::NotNull, target_reg, 0, done, P4::None, 0);
     }
-    if (name.eq_ignore_ascii_case("iif") || name.eq_ignore_ascii_case("if")) && arguments.len() >= 2
-    {
-        // iif(c1, v1, c2, v2, ..., [else]) is CASE WHEN c1 THEN v1 ... [ELSE else] END.
-        let (pairs, else_expr) = if arguments.len() % 2 == 0 {
-            (arguments, None)
-        } else {
-            (&arguments[..arguments.len() - 1], arguments.last())
-        };
-        let whens: Vec<(Expr, Expr)> = pairs
-            .chunks_exact(2)
-            .map(|pair| (pair[0].clone(), pair[1].clone()))
-            .collect();
-        emit_case_expr(builder, None, &whens, else_expr, target_reg, bind_state)?;
-        return Ok(true);
-    }
-    Ok(false)
+    emit_expr(builder, last, target_reg, bind_state)?;
+    builder.resolve_label(done);
+    Ok(true)
 }
 
 /// Extract the collation name from a COLLATE expression wrapper, if any.
@@ -200309,9 +200298,7 @@ fn emit_function_call(
         FunctionArgs::Star => &[],
     };
 
-    if arguments.iter().any(Expr::contains_raise)
-        && emit_lazy_raise_call(builder, name, arguments, target_reg, bind_state)?
-    {
+    if emit_lazy_coalesce(builder, name, arguments, target_reg, bind_state)? {
         return Ok(());
     }
 
@@ -206419,6 +206406,18 @@ fn evaluated_arg_json_subtype(expr: &Expr) -> u32 {
         return fsqlite_func::JSON_SUBTYPE;
     }
     let (name, arity) = match expr {
+        // A builtin coalesce / ifnull carries the subtype of the argument it
+        // chose, which its evaluator recorded (bd-iypxw).
+        Expr::FunctionCall {
+            name,
+            args: FunctionArgs::List(list),
+            ..
+        } if is_inline_coalesce_call(name, list.len())
+            && current_application_function_kind(name, i32::try_from(list.len()).unwrap_or(-1))
+                .is_none() =>
+        {
+            return LAST_VARYING_RESULT_SUBTYPE.with(Cell::get);
+        }
         Expr::FunctionCall { name, args, .. } => {
             let arity = match args {
                 FunctionArgs::List(list) => i32::try_from(list.len()).unwrap_or(-1),
@@ -206449,6 +206448,54 @@ fn evaluated_arg_json_subtype(expr: &Expr) -> u32 {
     } else {
         0
     }
+}
+
+/// Whether a call by this name and argument count is the builtin `coalesce`
+/// or `ifnull` stock codes inline (`INLINEFUNC_coalesce`), evaluating each
+/// argument only when it reaches it. The caller checks that no application
+/// function replaces the builtin. (`iif` / `if` arrive as CASE: the parser
+/// rewrites them.)
+fn is_inline_coalesce_call(name: &str, arg_count: usize) -> bool {
+    (name.eq_ignore_ascii_case("coalesce") && arg_count >= 2)
+        || (name.eq_ignore_ascii_case("ifnull") && arg_count == 2)
+}
+
+/// bd-iypxw: a builtin `coalesce` / `ifnull` over a group's rows, as stock
+/// codes it: the first non-NULL argument, evaluating each one only when the
+/// call reaches it. Stock has finalized every aggregate of the group before
+/// any output expression runs, so the arguments past the chosen one still
+/// step their aggregates (a `sum()` overflow there raises), as CASE's
+/// untaken branches do (bd-5caej). The result carries the chosen argument's
+/// JSON subtype (see `record_inline_coalesce_subtype`).
+fn eval_group_inline_coalesce(
+    arguments: &[Expr],
+    mut eval: impl FnMut(&Expr) -> Result<SqliteValue>,
+    mut step_aggregates: impl FnMut(&Expr) -> Result<()>,
+) -> Result<SqliteValue> {
+    for (index, argument) in arguments.iter().enumerate() {
+        LAST_VARYING_RESULT_SUBTYPE.with(|cell| cell.set(0));
+        let value = eval(argument)?;
+        if !value.is_null() {
+            let subtype = evaluated_arg_json_subtype(argument);
+            for unreached in &arguments[index + 1..] {
+                step_aggregates(unreached)?;
+            }
+            record_inline_coalesce_subtype(subtype);
+            return Ok(value);
+        }
+    }
+    record_inline_coalesce_subtype(0);
+    Ok(SqliteValue::Null)
+}
+
+/// Stock's inline coalesce leaves the chosen argument's value, subtype and
+/// all, in its result register, so `json_array(coalesce(a, json('[1]')))`
+/// embeds `[1]` rather than quoting it. The compatibility evaluators record
+/// that subtype where a value-dependent call (json_extract) records its own,
+/// for `evaluated_arg_json_subtype` to read back for the coalesce call
+/// (bd-iypxw).
+fn record_inline_coalesce_subtype(subtype: u32) {
+    LAST_VARYING_RESULT_SUBTYPE.with(|cell| cell.set(subtype));
 }
 
 /// Evaluate a scalar call's arguments with `eval`, together with the subtype
@@ -210699,15 +210746,17 @@ pub(crate) fn eval_join_expr(
             // Application replacements are ordinary eager scalar calls.
             if application_kind_is_none
                 && let FunctionArgs::List(values) = args
-                && ((name.eq_ignore_ascii_case("coalesce") && values.len() >= 2)
-                    || (name.eq_ignore_ascii_case("ifnull") && values.len() == 2))
+                && is_inline_coalesce_call(name, values.len())
             {
-                for value in values {
-                    let value = eval_join_expr(value, row, col_map)?;
+                for argument in values {
+                    LAST_VARYING_RESULT_SUBTYPE.with(|cell| cell.set(0));
+                    let value = eval_join_expr(argument, row, col_map)?;
                     if !value.is_null() {
+                        record_inline_coalesce_subtype(evaluated_arg_json_subtype(argument));
                         return Ok(value);
                     }
                 }
+                record_inline_coalesce_subtype(0);
                 return Ok(SqliteValue::Null);
             }
             if application_kind_is_none && fts5_candidate {
