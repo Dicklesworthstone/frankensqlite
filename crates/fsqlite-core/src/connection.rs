@@ -38062,6 +38062,150 @@ impl Connection {
         Ok(())
     }
 
+    /// bd-lmy1i: an upsert's DO UPDATE may not assign a generated column.
+    /// Stock compiles DO UPDATE through sqlite3Update while it prepares the
+    /// INSERT, conflict or not. It checks the INSERT column list, the width of
+    /// the rows and every ON CONFLICT target first. Then each SET item, in
+    /// order, has its value's names resolved and then its target looked up,
+    /// and a generated target fails with the declared column's name.
+    ///
+    /// This runs after the VALUES, subquery, function and aggregate checks, on
+    /// every lane, including the TEMP and dispatched lanes that never compile
+    /// DO UPDATE. When something stock reports first does not check out here,
+    /// it returns `Ok` and leaves that error to the layer that reports it.
+    /// That covers a column-list or width error, an unmatched target, and a
+    /// value naming something that neither the target (through its alias),
+    /// `excluded`, nor a rowid alias supplies. An attached, virtual or unknown
+    /// target is left alone: an attached one is checked by the connection it is
+    /// delegated to.
+    fn validate_upsert_generated_assignment_targets(
+        &self,
+        insert: &fsqlite_ast::InsertStatement,
+    ) -> Result<()> {
+        if !insert
+            .upsert
+            .iter()
+            .any(|clause| matches!(clause.action, fsqlite_ast::UpsertAction::Update { .. }))
+        {
+            return Ok(());
+        }
+        if insert
+            .table
+            .schema
+            .as_deref()
+            .is_some_and(|schema| !is_builtin_schema(schema))
+            || self.main_target_is_temp_only(&insert.table)
+            || self.table_name_is_virtual(&insert.table.name)
+        {
+            return Ok(());
+        }
+        let targets_shadowed_main = self.targets_shadowed_main(&insert.table);
+        let visible_schema = self.schema.borrow();
+        let shadowed_schema = self.shadowed_main_tables.borrow();
+        let table = if targets_shadowed_main {
+            shadowed_schema.get(&insert.table.name.to_ascii_lowercase())
+        } else {
+            visible_schema
+                .iter()
+                .find(|table| table.name.eq_ignore_ascii_case(&insert.table.name))
+        };
+        let Some(table) = table else {
+            return Ok(());
+        };
+        if Self::validate_insert_target_columns(table, &insert.table.name, &insert.columns).is_err()
+        {
+            return Ok(());
+        }
+        let width = if insert.columns.is_empty() {
+            table
+                .columns
+                .iter()
+                .filter(|column| {
+                    column.generated_expr.is_none() && column.generated_stored.is_none()
+                })
+                .count()
+        } else {
+            insert.columns.len()
+        };
+        let rows_fit = match &insert.source {
+            InsertSource::Values(rows) => rows.iter().all(|row| row.len() == width),
+            InsertSource::Select(select) => {
+                let outer_ctes = insert
+                    .with
+                    .as_ref()
+                    .map_or(&[][..], |with| with.ctes.as_slice());
+                self.select_result_column_count(select, outer_ctes, &mut Vec::new()) == width
+            }
+            InsertSource::DefaultValues => true,
+        };
+        if !rows_fit {
+            return Ok(());
+        }
+        let alias = insert.alias.as_deref();
+        for clause in &insert.upsert {
+            let Some(target) = clause.target.as_ref() else {
+                continue;
+            };
+            if fsqlite_vdbe::codegen::validate_upsert_target_columns(target, table, alias).is_err()
+                || (fsqlite_vdbe::codegen::find_upsert_target_index(table, Some(target)).is_none()
+                    && !fsqlite_vdbe::codegen::upsert_target_matches_rowid_primary_key(
+                        table, target,
+                    )
+                    && !fsqlite_vdbe::codegen::upsert_target_matches_without_rowid_primary_key(
+                        table, target,
+                    ))
+            {
+                return Ok(());
+            }
+        }
+        for clause in &insert.upsert {
+            let fsqlite_ast::UpsertAction::Update { assignments, .. } = &clause.action else {
+                continue;
+            };
+            for assignment in assignments {
+                let targets: &[String] = match &assignment.target {
+                    fsqlite_ast::AssignmentTarget::Column(column) => std::slice::from_ref(column),
+                    fsqlite_ast::AssignmentTarget::ColumnList(columns) => columns.as_slice(),
+                };
+                let value_resolves = match &assignment.value {
+                    // `SET (a, b) = (x, y)` is one SET item per column to
+                    // stock; a width mismatch is reported elsewhere.
+                    Expr::RowValue(values, _) if targets.len() > 1 => {
+                        values.len() == targets.len()
+                            && values
+                                .iter()
+                                .all(|value| upsert_value_names_resolve(value, table, alias))
+                    }
+                    Expr::Subquery(select, _) if targets.len() > 1 => {
+                        self.select_result_column_count(select, &[], &mut Vec::new())
+                            == targets.len()
+                    }
+                    value => upsert_value_names_resolve(value, table, alias),
+                };
+                if !value_resolves {
+                    return Ok(());
+                }
+                for name in targets {
+                    let Some(index) = table.column_index(name) else {
+                        if table.resolves_to_hidden_rowid(name) {
+                            continue;
+                        }
+                        // Stock's "no such column", reported later.
+                        return Ok(());
+                    };
+                    let column = &table.columns[index];
+                    if column.generated_expr.is_some() || column.generated_stored.is_some() {
+                        return Err(FrankenError::FunctionError(format!(
+                            "cannot UPDATE generated column \"{}\"",
+                            column.name
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn execute_impl(&self, sql: &str) -> Result<usize> {
         clear_error_byte_offset();
         self.background_status()?;
@@ -60019,8 +60163,11 @@ impl Connection {
                 };
                 let col = &table_schema.columns[idx];
                 if col.generated_expr.is_some() || col.generated_stored.is_some() {
+                    // Stock names the declared column ("g" for `SET G = 1`,
+                    // bd-lmy1i).
                     return Err(FrankenError::FunctionError(format!(
-                        "cannot UPDATE generated column \"{column}\""
+                        "cannot UPDATE generated column \"{}\"",
+                        col.name
                     )));
                 }
             }
@@ -65744,7 +65891,9 @@ impl Connection {
                 self.validate_insert_dml_expr_semantics(insert)?;
                 // bd-mqsc4: an aggregate or window call in a VALUES term or a
                 // DO UPDATE value or WHERE.
-                self.reject_dml_aggregate_misuse(statement)
+                self.reject_dml_aggregate_misuse(statement)?;
+                // bd-lmy1i: a DO UPDATE that assigns a generated column.
+                self.validate_upsert_generated_assignment_targets(insert)
             }
             Statement::CreateTable(create) => {
                 if let CreateTableBody::AsSelect(select) = &create.body {
@@ -94468,6 +94617,23 @@ impl Connection {
             }
         }
         if !insert.upsert.is_empty() {
+            // bd-lmy1i: the declared names of the target's generated columns,
+            // which a DO UPDATE may not assign.
+            let generated_columns = if target.is_some() {
+                self.with_dml_column_target_table(&insert.table, |table| {
+                    table
+                        .columns
+                        .iter()
+                        .filter(|column| {
+                            column.generated_expr.is_some() || column.generated_stored.is_some()
+                        })
+                        .map(|column| column.name.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let target_source = TableOrSubquery::Table {
                 name: insert.table.clone(),
                 alias: insert.alias.clone(),
@@ -94552,6 +94718,17 @@ impl Connection {
                                         None,
                                     ));
                                 }
+                                if let Some(declared) = generated_columns
+                                    .iter()
+                                    .find(|column| column.eq_ignore_ascii_case(&name))
+                                {
+                                    return Err((
+                                        FrankenError::FunctionError(format!(
+                                            "cannot UPDATE generated column \"{declared}\""
+                                        )),
+                                        None,
+                                    ));
+                                }
                             }
                         }
                     }
@@ -94606,6 +94783,30 @@ impl Connection {
     /// without a column list supplies (the ones not generated), as
     /// [`Self::dml_target_column_names`] finds them.
     fn dml_target_column_info(&self, name: &QualifiedName) -> Option<(Vec<String>, usize)> {
+        self.with_dml_column_target_table(name, |table| {
+            let insertable = table
+                .columns
+                .iter()
+                .filter(|column| column.generated_expr.is_none())
+                .count();
+            (
+                table
+                    .columns
+                    .iter()
+                    .map(|column| column.name.clone())
+                    .collect(),
+                insertable,
+            )
+        })
+    }
+
+    /// `f` applied to a DML target table, found as
+    /// [`Self::dml_target_column_names`] finds it; `None` where that is `None`.
+    fn with_dml_column_target_table<R>(
+        &self,
+        name: &QualifiedName,
+        f: impl FnOnce(&TableSchema) -> R,
+    ) -> Option<R> {
         if self.table_name_is_virtual(&name.name) {
             return None;
         }
@@ -94627,19 +94828,7 @@ impl Connection {
                 schema.get(index)?
             }
         };
-        let insertable = table
-            .columns
-            .iter()
-            .filter(|column| column.generated_expr.is_none())
-            .count();
-        Some((
-            table
-                .columns
-                .iter()
-                .map(|column| column.name.clone())
-                .collect(),
-            insertable,
-        ))
+        Some(f(table))
     }
 
     fn has_matching_triggers(
@@ -156444,6 +156633,32 @@ fn visit_expr_column_refs(
             Ok(())
         }
     }
+}
+
+/// bd-lmy1i: whether every plain column name in an upsert's DO UPDATE value
+/// (outside subqueries, which their own resolver checks) names a column of
+/// `table` or one of its rowid aliases. The name may be bare, qualified by the
+/// target's alias (its table name when it has none), or qualified by
+/// `excluded`. A three-part name is not judged here and counts as unresolved.
+fn upsert_value_names_resolve(expr: &Expr, table: &TableSchema, alias: Option<&str>) -> bool {
+    let target_name = alias.unwrap_or(table.name.as_str());
+    visit_expr_column_refs(expr, &mut |column| {
+        let source_ok = column.schema.is_none()
+            && column.table.as_deref().is_none_or(|qualifier| {
+                qualifier.eq_ignore_ascii_case("excluded")
+                    || qualifier.eq_ignore_ascii_case(target_name)
+            });
+        if source_ok
+            && (table.column_index(&column.column).is_some()
+                || table.resolves_to_hidden_rowid(&column.column))
+        {
+            Ok(())
+        } else {
+            // Stops the walk; the caller only asks whether it finished.
+            Err(FrankenError::Internal(String::new()))
+        }
+    })
+    .is_ok()
 }
 
 /// Validate column references in a GENERATED ALWAYS AS expression (`NC_GenCol`

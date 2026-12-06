@@ -318,3 +318,243 @@ fn generated_stored_indexed_lookup() {
         .await;
     });
 }
+
+/// bd-lmy1i: an upsert's DO UPDATE may not assign a generated column. Stock
+/// rejects the statement at prepare, conflict or not, naming the declared
+/// column. fsqlite inserted the row, or on a conflict dropped the assignment
+/// and applied the rest. That covered rowid, WITHOUT ROWID and TEMP tables,
+/// several ON CONFLICT clauses, INSERT ... SELECT and a trigger body. Stock
+/// checks the ON CONFLICT target first, then each SET item's value before its
+/// target, so the precedence cases keep stock's message. The final table
+/// states show that no rejected statement wrote anything. Every message and
+/// state is pinned to stock's. The controls must still succeed: reading
+/// `excluded.g`, `SET rowid`, and an ordinary DO UPDATE on each lane. Runs in
+/// memory and file-backed against live rusqlite.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn generated_upsert_do_update_rejected_like_stock_bd_lmy1i() {
+    asupersync::test_utils::run_test(|| async {
+        let setup = [
+            "CREATE TABLE k(id INTEGER PRIMARY KEY, u TEXT UNIQUE, n INT DEFAULT 0, \
+             g AS (n * 2), h INT GENERATED ALWAYS AS (length(u)) STORED)",
+            "INSERT INTO k(id, u, n) VALUES (1, 'a', 1)",
+            "CREATE TABLE wr(u TEXT PRIMARY KEY, n INT, g AS (n * 3)) WITHOUT ROWID",
+            "INSERT INTO wr(u, n) VALUES ('a', 1)",
+            "CREATE TEMP TABLE tk(id INTEGER PRIMARY KEY, u TEXT UNIQUE, n INT, g AS (n + 1))",
+            "INSERT INTO tk(id, u, n) VALUES (1, 'a', 1)",
+            "CREATE TABLE src(x)",
+            "CREATE TRIGGER tr AFTER INSERT ON src BEGIN INSERT INTO k(id, u, n) \
+             VALUES (new.x, 'a', 3) ON CONFLICT(u) DO UPDATE SET g = 7; END",
+        ];
+        let g = Some("cannot UPDATE generated column \"g\"");
+        let h = Some("cannot UPDATE generated column \"h\"");
+        let steps: [(&str, Option<&str>); 30] = [
+            (
+                "INSERT INTO k(id, u, n) VALUES (20, 'new', 1) ON CONFLICT(u) DO UPDATE SET g = 1",
+                g,
+            ),
+            (
+                "INSERT INTO k(id, u, n) VALUES (21, 'a', 4) ON CONFLICT(u) \
+                 DO UPDATE SET g = 1, n = 9",
+                g,
+            ),
+            (
+                "INSERT INTO k(id, u, n) VALUES (22, 'a', 4) ON CONFLICT(u) DO UPDATE SET h = 1",
+                h,
+            ),
+            (
+                "INSERT INTO k(id, u, n) VALUES (23, 'a', 4) ON CONFLICT(u) \
+                 DO UPDATE SET (n, g) = (5, 6)",
+                g,
+            ),
+            (
+                "INSERT INTO k(id, u, n) VALUES (24, 'a', 4) ON CONFLICT(u) DO UPDATE SET (G) = (1)",
+                g,
+            ),
+            (
+                "INSERT INTO k(id, u, n) VALUES (25, 'fc', 1) ON CONFLICT DO UPDATE SET g = 1",
+                g,
+            ),
+            (
+                "INSERT INTO k(id, u, n) SELECT 26, 'fb', 1 WHERE 1 ON CONFLICT(u) \
+                 DO UPDATE SET g = 1",
+                g,
+            ),
+            (
+                "INSERT INTO k(id, u, n) VALUES (27, 'q', 1) ON CONFLICT(id) DO NOTHING \
+                 ON CONFLICT(u) DO UPDATE SET h = 1",
+                h,
+            ),
+            (
+                "INSERT INTO wr(u, n) VALUES ('b', 1) ON CONFLICT(u) DO UPDATE SET g = 1",
+                g,
+            ),
+            (
+                "INSERT INTO wr(u, n) VALUES ('a', 5) ON CONFLICT(u) DO UPDATE SET n = 9, g = 1",
+                g,
+            ),
+            (
+                "INSERT INTO tk(id, u, n) VALUES (2, 'b', 1) ON CONFLICT(u) DO UPDATE SET g = 1",
+                g,
+            ),
+            (
+                "INSERT INTO tk(id, u, n) VALUES (3, 'a', 5) ON CONFLICT(u) \
+                 DO UPDATE SET n = 9, g = 1",
+                g,
+            ),
+            ("INSERT INTO src VALUES (60)", g),
+            (
+                "INSERT INTO k(id, u, n) VALUES (41, 'f2', 1) ON CONFLICT(u) \
+                 DO UPDATE SET g = 1, n = nosuch",
+                g,
+            ),
+            (
+                "INSERT INTO k(id, u, n) VALUES (42, 'f3', 1) ON CONFLICT(u) \
+                 DO UPDATE SET g = 1 WHERE nosuch = 1",
+                g,
+            ),
+            (
+                "INSERT INTO k(id, u, n) VALUES (43, 'f4', 1) ON CONFLICT(u) \
+                 DO UPDATE SET g = 1 RETURNING nosuch",
+                g,
+            ),
+            (
+                "INSERT INTO k AS t(id, u, n) VALUES (44, 'f5', 1) ON CONFLICT(u) \
+                 DO UPDATE SET n = t.n, g = 1",
+                g,
+            ),
+            (
+                "INSERT INTO k(id, u, n) VALUES (45, 'f6', 1) ON CONFLICT(u) \
+                 DO UPDATE SET n = excluded.rowid, g = 1",
+                g,
+            ),
+            (
+                "INSERT INTO k(id, u, n) VALUES (46, 'f7', 1) ON CONFLICT(u) \
+                 DO UPDATE SET n = main.k.n, g = 1",
+                g,
+            ),
+            (
+                "INSERT INTO k(id, u, n) VALUES (47, 'f8', 1) ON CONFLICT(u) \
+                 DO UPDATE SET g = excluded.nosuch",
+                Some("no such column: excluded.nosuch"),
+            ),
+            (
+                "INSERT INTO k(id, u, n) VALUES (48, 'f9', 1) ON CONFLICT(u) \
+                 DO UPDATE SET g = nofunc(1)",
+                Some("no such function: nofunc"),
+            ),
+            (
+                "INSERT INTO k(id, u, n) VALUES (49, 'fa', 1) ON CONFLICT(n) DO UPDATE SET g = 1",
+                Some("ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"),
+            ),
+            (
+                "INSERT INTO k AS t(id, u, n) VALUES (50, 'fb', 1) ON CONFLICT(u) \
+                 DO UPDATE SET n = k.n, g = 1",
+                Some("no such column: k.n"),
+            ),
+            (
+                "INSERT INTO k(id, u, n) VALUES (51, 'fc', 1) ON CONFLICT(u) \
+                 DO UPDATE SET nosuch = 1, g = 1",
+                Some("no such column: nosuch"),
+            ),
+            ("UPDATE k SET G = 1 WHERE id = 1", g),
+            (
+                "INSERT INTO k(id, u, n) VALUES (30, 'a', 5) ON CONFLICT(u) \
+                 DO UPDATE SET n = excluded.g",
+                None,
+            ),
+            (
+                "INSERT INTO k(id, u, n) VALUES (52, 'fd', 1) ON CONFLICT(u) \
+                 DO UPDATE SET rowid = 99",
+                None,
+            ),
+            (
+                "INSERT INTO wr(u, n) VALUES ('a', 7) ON CONFLICT(u) DO UPDATE SET n = excluded.n",
+                None,
+            ),
+            (
+                "INSERT INTO tk(id, u, n) VALUES (5, 'a', 2) ON CONFLICT(u) \
+                 DO UPDATE SET n = n + excluded.n",
+                None,
+            ),
+            ("UPDATE k SET n = 3 WHERE id = 52", None),
+        ];
+        let states: [(&str, &[&[&str]]); 4] = [
+            (
+                "SELECT * FROM k ORDER BY id",
+                &[
+                    &["1", "'a'", "10", "20", "1"],
+                    &["52", "'fd'", "3", "6", "2"],
+                ],
+            ),
+            ("SELECT * FROM wr ORDER BY u", &[&["'a'", "7", "21"]]),
+            ("SELECT * FROM tk ORDER BY id", &[&["1", "'a'", "3", "4"]]),
+            ("SELECT count(*) FROM src", &[&["0"]]),
+        ];
+        for file_backed in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (fconn, rconn) = if file_backed {
+                let frank_path = dir.path().join("f.db").to_string_lossy().into_owned();
+                (
+                    Connection::open(&frank_path).await.expect("open frank"),
+                    rusqlite::Connection::open(dir.path().join("r.db")).expect("open rusqlite"),
+                )
+            } else {
+                (
+                    Connection::open(":memory:").await.expect("open frank"),
+                    rusqlite::Connection::open_in_memory().expect("open rusqlite"),
+                )
+            };
+            for s in setup {
+                fconn
+                    .execute(s)
+                    .await
+                    .unwrap_or_else(|e| panic!("frank `{s}`: {e}"));
+                rconn
+                    .execute_batch(s)
+                    .unwrap_or_else(|e| panic!("rusqlite `{s}`: {e}"));
+            }
+            for (sql, stock_error) in steps {
+                let stock = rconn.execute_batch(sql).map_err(|e| e.to_string());
+                match (stock_error, &stock) {
+                    (Some(message), Err(err)) => {
+                        assert!(err.contains(message), "stock error `{sql}`: {err}");
+                    }
+                    (None, Ok(())) => {}
+                    _ => panic!("stock answer changed for `{sql}`: {stock:?}"),
+                }
+                let frank = fconn
+                    .execute(sql)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string());
+                match (stock_error, &frank) {
+                    (Some(message), Err(err)) => assert!(
+                        err.contains(message),
+                        "bd-lmy1i (file_backed={file_backed}) `{sql}`: frank {err}, stock {message}"
+                    ),
+                    (None, Ok(())) => {}
+                    _ => panic!(
+                        "bd-lmy1i (file_backed={file_backed}) `{sql}`: frank {frank:?}, \
+                         stock {stock:?}"
+                    ),
+                }
+            }
+            for (q, pinned) in states {
+                let pinned: Vec<Vec<String>> = pinned
+                    .iter()
+                    .map(|row| row.iter().map(|v| (*v).to_owned()).collect())
+                    .collect();
+                let stock = sqlite_rows(&rconn, q).unwrap_or_else(|e| panic!("stock `{q}`: {e}"));
+                assert_eq!(stock, pinned, "stock state: {q}");
+                let frank = frank_rows(&fconn, q)
+                    .await
+                    .unwrap_or_else(|e| panic!("frank `{q}`: {e}"));
+                assert_eq!(
+                    frank, stock,
+                    "bd-lmy1i (file_backed={file_backed}) state: {q}"
+                );
+            }
+        }
+    });
+}

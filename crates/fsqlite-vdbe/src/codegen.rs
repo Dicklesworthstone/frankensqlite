@@ -34909,9 +34909,11 @@ pub fn codegen_insert(
             where_clause,
         } = &clause.action
         {
+            // Stock's sqlite3Update order: each SET item's value, then its
+            // target (bd-lmy1i).
             for assign in assignments {
-                validate_assignment_target(table, &assign.target)?;
                 validate_upsert_expr_columns(&assign.value, table, target_alias)?;
+                validate_assignment_target(table, &assign.target)?;
             }
             if let Some(where_expr) = where_clause {
                 validate_upsert_expr_columns(where_expr, table, target_alias)?;
@@ -41613,9 +41615,11 @@ fn codegen_insert_without_rowid(
             where_clause,
         } = &clause.action
         {
+            // Stock's sqlite3Update order: each SET item's value, then its
+            // target (bd-lmy1i).
             for assign in assignments {
-                validate_assignment_target(table, &assign.target)?;
                 validate_upsert_expr_columns(&assign.value, table, target_alias)?;
+                validate_assignment_target(table, &assign.target)?;
             }
             if let Some(where_expr) = where_clause {
                 validate_upsert_expr_columns(where_expr, table, target_alias)?;
@@ -46961,22 +46965,32 @@ fn validate_upsert_expr_columns(
     })
 }
 
+/// An upsert DO UPDATE `SET` target: a column or rowid alias of `table`, and
+/// not a generated column, which stock reports by its declared name
+/// (bd-lmy1i).
 fn validate_assignment_target(
     table: &TableSchema,
     target: &AssignmentTarget,
 ) -> Result<(), CodegenError> {
-    match target {
-        AssignmentTarget::Column(name) => {
-            resolve_update_target(table, name)?;
-        }
+    let names: &[String] = match target {
+        AssignmentTarget::Column(name) => std::slice::from_ref(name),
         AssignmentTarget::ColumnList(columns) => {
             if columns.is_empty() {
                 return Err(CodegenError::Unsupported(
                     "multi-column SET requires at least one target column".to_owned(),
                 ));
             }
-            for name in columns {
-                resolve_update_target(table, name)?;
+            columns
+        }
+    };
+    for name in names {
+        if let UpdateTarget::Column(idx) = resolve_update_target(table, name)? {
+            let column = &table.columns[idx];
+            if column.generated_expr.is_some() || column.generated_stored.is_some() {
+                return Err(CodegenError::SqlError(format!(
+                    "cannot UPDATE generated column \"{}\"",
+                    column.name
+                )));
             }
         }
     }
