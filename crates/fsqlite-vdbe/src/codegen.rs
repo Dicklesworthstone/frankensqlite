@@ -60797,11 +60797,19 @@ mod tests {
             .filter(|op| op.opcode == Opcode::Variable)
             .map(|op| op.p1)
             .collect();
+        // bd-4hs1g / bd-vvh90: an exact equality seek (`k = 2` on INTEGER ASC
+        // index `idx_t_k`) omits the unreachable full-scan fallback, matching
+        // stock SQLite's zero-fallback bytecode, so the residual parameter
+        // emits once at slot 1 after LIMIT (?2) and OFFSET (?3).
+        assert!(
+            !ops.iter().any(|op| op.opcode == Opcode::Rewind),
+            "exact equality seek must omit the unreachable full-scan fallback"
+        );
         assert_eq!(
             variables,
-            vec![2, 3, 1, 1],
-            "LIMIT and OFFSET emit first, but must retain their second/third textual slots; \
-             the residual is emitted once per mutually-exclusive seek/fallback path at slot 1"
+            vec![2, 3, 1],
+            "LIMIT and OFFSET emit first, retaining their second/third textual slots; \
+             the residual emits once on the exact seek path at slot 1"
         );
 
         let limit_variable = ops
@@ -64890,10 +64898,10 @@ mod tests {
         codegen_select(&mut b, &stmt, &schema, &ctx).unwrap();
         let prog = b.finish().unwrap();
         let ops = prog.ops();
-        let seek_ge_idx = ops
-            .iter()
-            .position(|op| op.opcode == Opcode::SeekGE)
-            .expect("covering equality fast path should probe the chosen index");
+        assert!(
+            ops.iter().any(|op| op.opcode == Opcode::SeekGE),
+            "covering equality fast path should probe the chosen index"
+        );
 
         assert!(
             ops.iter().any(|op| {
@@ -64907,16 +64915,41 @@ mod tests {
             "covering planner directive should avoid table lookups in equality scans"
         );
         assert!(
-            !ops[..seek_ge_idx].iter().any(|op| {
+            !ops.iter().any(|op| {
                 op.opcode == Opcode::OpenRead && matches!(&op.p4, P4::Table(name) if name == "t")
             }),
-            "covering equality fast path should defer opening the table cursor until fallback"
+            "exact covering equality seek matches stock SQLite by omitting any table OpenRead \
+             (no unreachable full-scan fallback; bd-4hs1g / bd-j7m37 / bd-vvh90)"
         );
         assert!(
-            ops[seek_ge_idx + 1..].iter().any(|op| {
+            !ops.iter().any(|op| op.opcode == Opcode::Rewind),
+            "exact covering equality seek should omit the unreachable full-scan fallback"
+        );
+
+        // When exact_seek is false (e.g. leading DESC key), the covering path
+        // must still defer opening table `t` until after SeekGE in its lazy
+        // full-scan fallback.
+        let mut desc_schema = test_schema_with_index();
+        desc_schema[0].indexes[0].key_sort_directions = vec![SortDirection::Desc];
+        let mut b_desc = ProgramBuilder::new();
+        codegen_select(&mut b_desc, &stmt, &desc_schema, &ctx).unwrap();
+        let desc_prog = b_desc.finish().unwrap();
+        let desc_ops = desc_prog.ops();
+        let desc_seek_ge_idx = desc_ops
+            .iter()
+            .position(|op| op.opcode == Opcode::SeekGE)
+            .expect("non-exact covering equality fast path should still probe the chosen index");
+        assert!(
+            !desc_ops[..desc_seek_ge_idx].iter().any(|op| {
                 op.opcode == Opcode::OpenRead && matches!(&op.p4, P4::Table(name) if name == "t")
             }),
-            "covering equality fast path should retain a lazy table-open fallback"
+            "non-exact covering equality fast path should defer opening the table cursor until fallback"
+        );
+        assert!(
+            desc_ops[desc_seek_ge_idx + 1..].iter().any(|op| {
+                op.opcode == Opcode::OpenRead && matches!(&op.p4, P4::Table(name) if name == "t")
+            }),
+            "non-exact covering equality fast path should retain a lazy table-open fallback"
         );
     }
 
@@ -65592,15 +65625,22 @@ mod tests {
                 op.opcode == Opcode::Ne && op.p1 == make_record.p1 && op.p3 == boundary_column.p3
             })
             .expect("single-column duplicate-run boundary should compare against the probe value");
-        let if_addr = prog
-            .ops()
-            .iter()
-            .position(|op| op.opcode == Opcode::If)
-            .expect("normal duplicate-run exit should branch through a match gate");
-        assert_eq!(
-            usize::try_from(boundary_ne.p2).unwrap(),
-            if_addr,
-            "duplicate-run boundary must not jump directly into the full-scan fallback"
+        // bd-4hs1g / bd-vvh90: for an exact ASC equality seek (`idx_t_b` with
+        // index-capped Affinity before SeekGE), the unreachable full-scan
+        // fallback and its match-gate `If` are omitted so `boundary_ne` jumps
+        // straight to cursor teardown (`Close` of index cursor 1).
+        assert!(
+            !prog.ops().iter().any(|op| op.opcode == Opcode::Rewind),
+            "exact equality seek must omit the unreachable full-scan fallback"
+        );
+        let boundary_target = usize::try_from(boundary_ne.p2).unwrap();
+        assert!(
+            matches!(
+                prog.ops().get(boundary_target),
+                Some(op) if op.opcode == Opcode::Close && op.p1 == 1
+            ),
+            "exact duplicate-run boundary should jump directly to index teardown, got {:?}",
+            prog.ops().get(boundary_target)
         );
         assert_eq!(
             boundary_ne.p5 & 0x10,
@@ -65610,6 +65650,47 @@ mod tests {
         assert!(
             !prog.ops().iter().any(|op| op.opcode == Opcode::IdxGT),
             "single-column equality should not need the generic record-prefix boundary"
+        );
+
+        // When exact_seek is false (leading DESC key selected by planner),
+        // the full-scan fallback remains reachable and the duplicate-run
+        // boundary must still branch through the match-gate `If` rather than
+        // jumping into the fallback.
+        let mut desc_schema = test_schema_with_index();
+        desc_schema[0].indexes[0].key_sort_directions = vec![SortDirection::Desc];
+        let desc_ctx = CodegenContext {
+            planner_select_directive: Some(SelectPlannerDirective {
+                plan_id: "plan-desc-non-exact".to_owned(),
+                plan_generation: 1,
+                planner_surface: "single_table_access_path_v1".to_owned(),
+                table_name: "t".to_owned(),
+                index_name: Some("idx_t_b".to_owned()),
+                index_key_label: Some("b".to_owned()),
+                index_key_is_expression: false,
+                index_equality_target: None,
+                index_range_target: None,
+                covering: false,
+                access_kind: PlannerSelectAccessKind::IndexEquality,
+            }),
+            ..CodegenContext::default()
+        };
+        let mut b_desc = ProgramBuilder::new();
+        codegen_select(&mut b_desc, &stmt, &desc_schema, &desc_ctx).unwrap();
+        let desc_prog = b_desc.finish().unwrap();
+        let desc_boundary = desc_prog
+            .ops()
+            .iter()
+            .find(|op| op.opcode == Opcode::IdxGT)
+            .expect("DESC duplicate-run boundary should use IdxGT");
+        let desc_if_addr = desc_prog
+            .ops()
+            .iter()
+            .position(|op| op.opcode == Opcode::If)
+            .expect("non-exact duplicate-run exit should branch through a match gate");
+        assert_eq!(
+            usize::try_from(desc_boundary.p2).unwrap(),
+            desc_if_addr,
+            "non-exact duplicate-run boundary must not jump directly into the full-scan fallback"
         );
     }
 

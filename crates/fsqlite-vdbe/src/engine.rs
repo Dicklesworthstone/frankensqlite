@@ -7232,6 +7232,73 @@ impl SortedAutoindexCursor {
         !matches!(self.pos, SortedAutoindexPos::At(_))
     }
 
+    /// Decode the trailing integer rowid field from the current index record,
+    /// matching [`BtCursor::rowid`] on an index B-tree without allocating
+    /// (`bd-vvh90`).
+    fn rowid(&self) -> Result<i64> {
+        let record = self
+            .current_record()
+            .ok_or_else(|| FrankenError::internal("cursor at EOF"))?;
+        let Some((header_size_u64, mut hdr_pos)) = read_varint(record) else {
+            return Err(FrankenError::DatabaseCorrupt {
+                detail: "malformed index key record while extracting rowid".to_owned(),
+            });
+        };
+        let Ok(header_size) = usize::try_from(header_size_u64) else {
+            return Err(FrankenError::DatabaseCorrupt {
+                detail: "malformed index key record while extracting rowid".to_owned(),
+            });
+        };
+        if header_size < hdr_pos || header_size > record.len() {
+            return Err(FrankenError::DatabaseCorrupt {
+                detail: "malformed index key record while extracting rowid".to_owned(),
+            });
+        }
+        let mut body_offset = header_size;
+        let mut last_col: Option<(u64, usize, usize)> = None;
+        while hdr_pos < header_size {
+            let Some((serial_type, used)) = read_varint(&record[hdr_pos..header_size]) else {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: "malformed index key record while extracting rowid".to_owned(),
+                });
+            };
+            hdr_pos += used;
+            let Some(len_u64) = fsqlite_types::serial_type::serial_type_len(serial_type) else {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: "malformed index key record while extracting rowid".to_owned(),
+                });
+            };
+            let Ok(len) = usize::try_from(len_u64) else {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: "malformed index key record while extracting rowid".to_owned(),
+                });
+            };
+            let Some(end) = body_offset.checked_add(len) else {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: "malformed index key record while extracting rowid".to_owned(),
+                });
+            };
+            if end > record.len() {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: "malformed index key record while extracting rowid".to_owned(),
+                });
+            }
+            last_col = Some((serial_type, body_offset, end));
+            body_offset = end;
+        }
+        let Some((serial_type, start, end)) = last_col else {
+            return Err(FrankenError::DatabaseCorrupt {
+                detail: "index key record missing trailing integer rowid".to_owned(),
+            });
+        };
+        match fsqlite_types::record::decode_scalar_value(serial_type, &record[start..end]) {
+            Some(SqliteValue::Integer(rowid)) => Ok(rowid),
+            _ => Err(FrankenError::DatabaseCorrupt {
+                detail: "index key record missing trailing integer rowid".to_owned(),
+            }),
+        }
+    }
+
     #[inline]
     fn first(&mut self, cx: &Cx) -> Result<bool> {
         observe_execution_cancellation(cx)?;
@@ -7842,9 +7909,7 @@ impl CursorBackend {
             Self::Temp(c) => c.rowid(cx).await,
             Self::Txn(c) => c.rowid(cx).await,
             Self::TimeTravel(c) => c.rowid(cx).await,
-            Self::SortedAutoindex(_) => Err(FrankenError::internal(
-                "rowid() called on SortedAutoindex index cursor",
-            )),
+            Self::SortedAutoindex(s) => s.rowid(),
         }
     }
 
@@ -12402,20 +12467,12 @@ pub struct VdbeEngine {
     real_columns_by_root_page: Arc<HashMap<i32, Arc<[bool]>>>,
     /// Mapping from cursor_id to root_page for default value lookup.
     cursor_root_pages: HashMap<i32, i32>,
-    /// Virtual table instances keyed by cursor number (for transaction ops).
-    vtab_instances: SwissIndex<i32, Box<dyn VtabInstance>>,
-    /// Cursors with time-travel snapshots (SQL:2011 temporal queries).
-    /// Keyed by cursor ID; the integration layer uses this to resolve
-    /// historical page versions and enforce read-only semantics.
-    time_travel_cursors: HashMap<i32, TimeTravelMarker>,
-    /// MVCC version store for time-travel page resolution.
-    /// Set by the connection layer before execution when time-travel
-    /// queries may be present.
-    version_store: Option<Arc<VersionStore>>,
-    /// Commit log for time-travel timestamp resolution and commit validation.
-    time_travel_commit_log: Option<Arc<Mutex<CommitLog>>>,
-    /// GC horizon for time-travel snapshot validation.
-    time_travel_gc_horizon: Option<CommitSeq>,
+    /// Virtual table instances keyed by cursor number (boxed so non-vtab
+    /// statements keep [`VdbeEngine`] under `VDBE_ENGINE_INLINE_SIZE_BUDGET_BYTES`).
+    vtab_instances: Option<Box<SwissIndex<i32, Box<dyn VtabInstance>>>>,
+    /// SQL:2011 time-travel state (cursors, version store, commit log, GC
+    /// horizon), boxed so ordinary statements pay one pointer instead of 80 B.
+    time_travel: Option<Box<TimeTravelEngineState>>,
     /// Metadata mapping table cursor IDs to their associated index cursors
     /// and column indices. Used by `native_replace_row` to clean up secondary
     /// index entries during REPLACE conflict resolution.
@@ -12481,6 +12538,19 @@ pub enum TimeTravelMarker {
     /// Resolved from an ISO-8601 timestamp string.
     Timestamp(String),
 }
+
+/// Boxed SQL:2011 time-travel state held off the hot [`VdbeEngine`] footprint
+/// (`bd-vvh90`).
+#[derive(Default)]
+struct TimeTravelEngineState {
+    cursors: HashMap<i32, TimeTravelMarker>,
+    version_store: Option<Arc<VersionStore>>,
+    commit_log: Option<Arc<Mutex<CommitLog>>>,
+    gc_horizon: Option<CommitSeq>,
+}
+
+static EMPTY_TIME_TRAVEL_CURSORS: LazyLock<HashMap<i32, TimeTravelMarker>> =
+    LazyLock::new(HashMap::new);
 
 /// Type-erased virtual table instance for transaction and lifecycle ops.
 ///
@@ -13727,11 +13797,8 @@ impl VdbeEngine {
             record_slots_by_root_page: Arc::new(HashMap::new()),
             real_columns_by_root_page: Arc::new(HashMap::new()),
             cursor_root_pages: HashMap::new(),
-            vtab_instances: SwissIndex::new(),
-            time_travel_cursors: HashMap::new(),
-            version_store: None,
-            time_travel_commit_log: None,
-            time_travel_gc_horizon: None,
+            vtab_instances: None,
+            time_travel: None,
             table_index_meta: Arc::new(HashMap::new()),
             make_record_lookaside: MakeRecordStatementLookaside::default(),
             once_bits: smallvec::SmallVec::new(),
@@ -14199,14 +14266,21 @@ impl VdbeEngine {
             if !self.cursor_root_pages.is_empty() {
                 self.cursor_root_pages.clear();
             }
-            if !self.vtab_instances.is_empty() {
-                self.vtab_instances.clear();
+            if let Some(vtab_instances) = self.vtab_instances.as_mut()
+                && !vtab_instances.is_empty()
+            {
+                vtab_instances.clear();
             }
-            if !self.time_travel_cursors.is_empty() {
-                self.time_travel_cursors.clear();
+            if let Some(tt) = self.time_travel.as_mut() {
+                if !tt.cursors.is_empty() {
+                    tt.cursors.clear();
+                }
+                tt.commit_log = None;
+                tt.gc_horizon = None;
+                if tt.version_store.is_none() {
+                    self.time_travel = None;
+                }
             }
-            self.time_travel_commit_log = None;
-            self.time_travel_gc_horizon = None;
         }
         if !preserve_runtime_setup {
             self.func_registry = None;
@@ -14260,7 +14334,12 @@ impl VdbeEngine {
             self.reject_mem_fallback = true;
             self.memdb_rows_loaded = false;
             self.storage_cursor_memdb_count_shortcuts_safe = false;
-            self.version_store = None;
+            if let Some(tt) = self.time_travel.as_mut() {
+                tt.version_store = None;
+                if tt.cursors.is_empty() && tt.commit_log.is_none() && tt.gc_horizon.is_none() {
+                    self.time_travel = None;
+                }
+            }
             self.collect_result_rows = true;
             self.max_collected_result_rows = None;
         }
@@ -15145,13 +15224,28 @@ impl VdbeEngine {
         }
         note_rebind(storage_shortcuts_changed);
 
-        let version_store_changed = match (self.version_store.as_ref(), version_store) {
+        let current_vs = self
+            .time_travel
+            .as_ref()
+            .and_then(|tt| tt.version_store.as_ref());
+        let version_store_changed = match (current_vs, version_store) {
             (Some(current), Some(next)) => !Arc::ptr_eq(current, next),
             (None, None) => false,
             _ => true,
         };
         if version_store_changed {
-            self.version_store = version_store.cloned();
+            match version_store {
+                Some(next) => {
+                    self.time_travel
+                        .get_or_insert_with(|| Box::new(TimeTravelEngineState::default()))
+                        .version_store = Some(Arc::clone(next));
+                }
+                None => {
+                    if let Some(tt) = self.time_travel.as_mut() {
+                        tt.version_store = None;
+                    }
+                }
+            }
         }
         note_rebind(version_store_changed);
 
@@ -15202,7 +15296,10 @@ impl VdbeEngine {
         if schema_generation == 0
             || self.applied_metadata_schema_generation != schema_generation
             || !self.autoincrement_seq_by_root_page.is_empty()
-            || self.version_store.is_some()
+            || self
+                .time_travel
+                .as_ref()
+                .is_some_and(|tt| tt.version_store.is_some())
             || !Arc::ptr_eq(&self.collation_registry, collation_registry)
             || self
                 .func_registry
@@ -15373,13 +15470,28 @@ impl VdbeEngine {
         }
         note_rebind(storage_shortcuts_changed);
 
-        let version_store_changed = match (&self.version_store, &version_store) {
+        let current_vs = self
+            .time_travel
+            .as_ref()
+            .and_then(|tt| tt.version_store.as_ref());
+        let version_store_changed = match (current_vs, version_store.as_ref()) {
             (Some(current), Some(next)) => !Arc::ptr_eq(current, next),
             (None, None) => false,
             _ => true,
         };
         if version_store_changed {
-            self.version_store = version_store;
+            match version_store {
+                Some(next) => {
+                    self.time_travel
+                        .get_or_insert_with(|| Box::new(TimeTravelEngineState::default()))
+                        .version_store = Some(next);
+                }
+                None => {
+                    if let Some(tt) = self.time_travel.as_mut() {
+                        tt.version_store = None;
+                    }
+                }
+            }
         }
         note_rebind(version_store_changed);
 
@@ -15984,12 +16096,16 @@ impl VdbeEngine {
 
     /// Returns the time-travel marker for a cursor, if any.
     pub fn time_travel_marker(&self, cursor_id: i32) -> Option<&TimeTravelMarker> {
-        self.time_travel_cursors.get(&cursor_id)
+        self.time_travel
+            .as_ref()
+            .and_then(|tt| tt.cursors.get(&cursor_id))
     }
 
     /// Returns all time-travel cursor mappings.
     pub fn time_travel_cursors(&self) -> &HashMap<i32, TimeTravelMarker> {
-        &self.time_travel_cursors
+        self.time_travel
+            .as_ref()
+            .map_or(&*EMPTY_TIME_TRAVEL_CURSORS, |tt| &tt.cursors)
     }
 
     /// Set the MVCC version store for time-travel page resolution.
@@ -15998,17 +16114,23 @@ impl VdbeEngine {
     /// contain `SetSnapshot` opcodes so the engine can create
     /// `TimeTravelPageIo` cursors.
     pub fn set_version_store(&mut self, vs: Arc<VersionStore>) {
-        self.version_store = Some(vs);
+        self.time_travel
+            .get_or_insert_with(|| Box::new(TimeTravelEngineState::default()))
+            .version_store = Some(vs);
     }
 
     /// Set the commit log used for time-travel resolution and validation.
     pub fn set_time_travel_commit_log(&mut self, log: Arc<Mutex<CommitLog>>) {
-        self.time_travel_commit_log = Some(log);
+        self.time_travel
+            .get_or_insert_with(|| Box::new(TimeTravelEngineState::default()))
+            .commit_log = Some(log);
     }
 
     /// Set the GC horizon for time-travel snapshot validation.
     pub fn set_time_travel_gc_horizon(&mut self, horizon: CommitSeq) {
-        self.time_travel_gc_horizon = Some(horizon);
+        self.time_travel
+            .get_or_insert_with(|| Box::new(TimeTravelEngineState::default()))
+            .gc_horizon = Some(horizon);
     }
 
     /// Attach the root capability context for this execution.
@@ -17243,6 +17365,7 @@ impl VdbeEngine {
         instance: Box<dyn fsqlite_func::vtab::ErasedVtabInstance>,
     ) {
         self.vtab_instances
+            .get_or_insert_with(|| Box::new(SwissIndex::new()))
             .insert(cursor_id, Box::new(ErasedVtabBridge(instance)));
     }
 
@@ -23810,7 +23933,11 @@ impl VdbeEngine {
                         .cold_state()
                         .is_some_and(|cold_state| cold_state.vtab_cursors.contains_key(&cursor_id))
                     {
-                        if let Some(vtab) = self.vtab_instances.get(&cursor_id) {
+                        if let Some(vtab) = self
+                            .vtab_instances
+                            .as_ref()
+                            .and_then(|instances| instances.get(&cursor_id))
+                        {
                             match vtab.open_cursor() {
                                 Ok(cursor) => {
                                     self.register_vtab_cursor(cursor_id, cursor);
@@ -23975,8 +24102,11 @@ impl VdbeEngine {
                         })
                         .collect();
                     observe_execution_cancellation(&cx)?;
-                    let vtab_update_result =
-                        if let Some(vtab) = self.vtab_instances.get_mut(&cursor_id) {
+                    let vtab_update_result = if let Some(vtab) = self
+                        .vtab_instances
+                        .as_mut()
+                        .and_then(|instances| instances.get_mut(&cursor_id))
+                    {
                             match vtab.vtab_update(&cx, &args) {
                                 Ok(Some(rowid)) => SqliteValue::Integer(rowid),
                                 Ok(None) => SqliteValue::Null,
@@ -24001,7 +24131,11 @@ impl VdbeEngine {
                     let cursor_id = op.p1;
                     let cx = self.derive_execution_cx();
                     observe_execution_cancellation(&cx)?;
-                    if let Some(vtab) = self.vtab_instances.get_mut(&cursor_id) {
+                    if let Some(vtab) = self
+                        .vtab_instances
+                        .as_mut()
+                        .and_then(|instances| instances.get_mut(&cursor_id))
+                    {
                         if let Err(e) = vtab.begin(&cx) {
                             break vtab_exec_outcome("VBegin", e)?;
                         }
@@ -24061,7 +24195,11 @@ impl VdbeEngine {
                     let cursor_id = op.p1;
                     let cx = self.derive_execution_cx();
                     observe_execution_cancellation(&cx)?;
-                    if let Some(vtab) = self.vtab_instances.get_mut(&cursor_id) {
+                    if let Some(vtab) = self
+                        .vtab_instances
+                        .as_mut()
+                        .and_then(|instances| instances.get_mut(&cursor_id))
+                    {
                         let new_name = match &op.p4 {
                             P4::Str(s) => s.as_str(),
                             _ => "",
@@ -26243,6 +26381,19 @@ impl VdbeEngine {
         let Some(cursor) = self.storage_cursors.get_mut(&op.p1) else {
             return Ok(false);
         };
+        if let CursorBackend::SortedAutoindex(sorted) = &cursor.cursor {
+            if sorted.eof() {
+                return Ok(false);
+            }
+            let rowid = sorted.rowid()?;
+            #[allow(clippy::cast_sign_loss)]
+            if op.p2 >= 0 && (op.p2 as usize) < self.registers.len() {
+                self.set_reg_int(op.p2, rowid);
+            } else {
+                self.set_reg_fast(op.p2, SqliteValue::Integer(rowid));
+            }
+            return Ok(true);
+        }
         let Some(stamp) = cursor.cursor.position_stamp() else {
             return Ok(false);
         };
@@ -28422,19 +28573,22 @@ impl VdbeEngine {
                 ));
             }
         };
-        self.time_travel_cursors.insert(cursor_id, target.clone());
+        let tt = self
+            .time_travel
+            .get_or_insert_with(|| Box::new(TimeTravelEngineState::default()));
+        tt.cursors.insert(cursor_id, target.clone());
 
-        let version_store = self.version_store.as_ref().ok_or_else(|| {
+        let version_store = tt.version_store.clone().ok_or_else(|| {
             FrankenError::Internal(
                 "SetSnapshot: VersionStore not available for time-travel".to_owned(),
             )
         })?;
-        let commit_log = self.time_travel_commit_log.as_ref().ok_or_else(|| {
+        let commit_log = tt.commit_log.clone().ok_or_else(|| {
             FrankenError::Internal(
                 "SetSnapshot: CommitLog not available for time-travel".to_owned(),
             )
         })?;
-        let gc_horizon = self.time_travel_gc_horizon.ok_or_else(|| {
+        let gc_horizon = tt.gc_horizon.ok_or_else(|| {
             FrankenError::Internal(
                 "SetSnapshot: GC horizon not available for time-travel".to_owned(),
             )
@@ -28487,7 +28641,7 @@ impl VdbeEngine {
         let commit_seq = tt_snapshot.target_commit_seq().get();
         let tt_page_io = TimeTravelPageIo {
             inner: inner_page_io,
-            version_store: Arc::clone(version_store),
+            version_store,
             snapshot: tt_snapshot,
         };
         let is_table_btree = old_sc.cursor.is_table_btree();
@@ -58154,6 +58308,131 @@ mod tests {
             std::mem::size_of::<VdbeEngine>() <= VDBE_ENGINE_INLINE_SIZE_BUDGET_BYTES,
             "VdbeEngine inline size regressed to {} bytes",
             std::mem::size_of::<VdbeEngine>()
+        );
+    }
+
+    #[test]
+    fn test_sorted_autoindex_idx_rowid_sync_and_fallback() {
+        // bd-vvh90: an OpenAutoindex + IdxBulkLoad cursor backed by
+        // SortedAutoindex must serve Opcode::IdxRowid (trailing integer rowid
+        // in the index record) on both the synchronous hot lane and the
+        // fallback CursorBackend::rowid path (when metrics disable the hot
+        // lane), and return NULL at EOF.
+        let mut b = ProgramBuilder::new();
+        let end = b.emit_label();
+        let done = b.emit_label();
+        let loop_body = b.emit_label();
+        b.emit_jump_to_label(Opcode::Init, 0, 0, end, P4::None, 0);
+
+        let r_k = b.alloc_reg();
+        let r_rid = b.alloc_reg();
+        let r_rec = b.alloc_reg();
+        let r_out_k = b.alloc_reg();
+        let r_out_rid = b.alloc_reg();
+
+        b.emit_op(
+            Opcode::OpenAutoindex,
+            0,
+            2,
+            0,
+            P4::None,
+            OPFLAG_STAGED_BUILD,
+        );
+        for (k, rid) in [(20_i32, 200_i32), (10_i32, 100_i32), (30_i32, 300_i32)] {
+            b.emit_op(Opcode::Integer, k, r_k, 0, P4::None, 0);
+            b.emit_op(Opcode::Integer, rid, r_rid, 0, P4::None, 0);
+            b.emit_op(Opcode::MakeRecord, r_k, 2, r_rec, P4::None, 0);
+            b.emit_op(Opcode::IdxInsert, 0, r_rec, r_k, P4::None, 0);
+        }
+        b.emit_op(Opcode::IdxBulkLoad, 0, 0, 0, P4::None, 0);
+
+        b.emit_jump_to_label(Opcode::Rewind, 0, 0, done, P4::None, 0);
+        b.resolve_label(loop_body);
+        b.emit_op(Opcode::Column, 0, 0, r_out_k, P4::None, 0);
+        b.emit_op(Opcode::IdxRowid, 0, r_out_rid, 0, P4::None, 0);
+        b.emit_op(Opcode::ResultRow, r_out_k, 2, 0, P4::None, 0);
+        b.emit_jump_to_label(Opcode::Next, 0, 0, loop_body, P4::None, 0);
+        b.resolve_label(done);
+        // At EOF, IdxRowid must yield NULL rather than erroring.
+        b.emit_op(Opcode::IdxRowid, 0, r_out_rid, 0, P4::None, 0);
+        b.emit_op(Opcode::ResultRow, r_out_rid, 1, 0, P4::None, 0);
+        b.emit_op(Opcode::Close, 0, 0, 0, P4::None, 0);
+        b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+        b.resolve_label(end);
+        let program = b.finish().expect("program should build");
+
+        let expected = vec![
+            vec![SqliteValue::Integer(10), SqliteValue::Integer(100)],
+            vec![SqliteValue::Integer(20), SqliteValue::Integer(200)],
+            vec![SqliteValue::Integer(30), SqliteValue::Integer(300)],
+            vec![SqliteValue::Null],
+        ];
+
+        for metrics_enabled in [false, true] {
+            let mut engine = VdbeEngine::new(program.register_count());
+            engine.collect_vdbe_metrics = metrics_enabled;
+            engine.enable_storage_read_cursors(true);
+            engine.set_database(MemDatabase::new());
+            engine.set_reject_mem_fallback(false);
+            let outcome = run_async(engine.execute(&program))
+                .expect("SortedAutoindex IdxRowid execution should succeed");
+            assert_eq!(outcome, ExecOutcome::Done);
+            let rows: Vec<Vec<SqliteValue>> = engine
+                .take_results()
+                .into_iter()
+                .map(std::convert::Into::into)
+                .collect();
+            assert_eq!(
+                rows, expected,
+                "SortedAutoindex IdxRowid mismatch (metrics_enabled={metrics_enabled})"
+            );
+        }
+
+        // Negative: a SortedAutoindex record whose trailing field is non-integer
+        // must fail closed with DatabaseCorrupt, matching BtCursor::rowid.
+        let mut bad = ProgramBuilder::new();
+        let bad_end = bad.emit_label();
+        let bad_done = bad.emit_label();
+        bad.emit_jump_to_label(Opcode::Init, 0, 0, bad_end, P4::None, 0);
+        let r_txt = bad.alloc_reg();
+        let r_bad_rec = bad.alloc_reg();
+        let r_bad_out = bad.alloc_reg();
+        bad.emit_op(
+            Opcode::OpenAutoindex,
+            0,
+            1,
+            0,
+            P4::None,
+            OPFLAG_STAGED_BUILD,
+        );
+        bad.emit_op(
+            Opcode::String8,
+            0,
+            r_txt,
+            0,
+            P4::Str("not_a_rowid".to_owned()),
+            0,
+        );
+        bad.emit_op(Opcode::MakeRecord, r_txt, 1, r_bad_rec, P4::None, 0);
+        bad.emit_op(Opcode::IdxInsert, 0, r_bad_rec, r_txt, P4::None, 0);
+        bad.emit_op(Opcode::IdxBulkLoad, 0, 0, 0, P4::None, 0);
+        bad.emit_jump_to_label(Opcode::Rewind, 0, 0, bad_done, P4::None, 0);
+        bad.emit_op(Opcode::IdxRowid, 0, r_bad_out, 0, P4::None, 0);
+        bad.resolve_label(bad_done);
+        bad.emit_op(Opcode::Close, 0, 0, 0, P4::None, 0);
+        bad.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+        bad.resolve_label(bad_end);
+        let bad_program = bad.finish().expect("negative program should build");
+
+        let mut engine = VdbeEngine::new(bad_program.register_count());
+        engine.enable_storage_read_cursors(true);
+        engine.set_database(MemDatabase::new());
+        engine.set_reject_mem_fallback(false);
+        let err = run_async(engine.execute(&bad_program))
+            .expect_err("non-integer trailing index column must fail IdxRowid");
+        assert!(
+            matches!(err, FrankenError::DatabaseCorrupt { .. }),
+            "expected DatabaseCorrupt, got {err:?}"
         );
     }
 
