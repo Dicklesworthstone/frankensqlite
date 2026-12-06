@@ -398,16 +398,7 @@ pub fn shared_wal_index_header_matches_bytes(
     expected_bytes: &[u8; WAL_INDEX_HDR_BYTES],
 ) -> Result<bool> {
     validate_shared_segment(region)?;
-    let mut first = [0_u8; WAL_INDEX_HDR_BYTES];
-    let mut second = [0_u8; WAL_INDEX_HDR_BYTES];
-    region.atomic_copy_u32_pair_ne(
-        0,
-        &mut first,
-        WAL_INDEX_HDR_BYTES,
-        &mut second,
-        Ordering::Acquire,
-    )?;
-    Ok(first == *expected_bytes && second == *expected_bytes)
+    region.atomic_u32_pair_matches_ne(0, WAL_INDEX_HDR_BYTES, expected_bytes, Ordering::Acquire)
 }
 
 /// Whether the two live header copies differ.
@@ -1143,8 +1134,8 @@ fn validate_clean_tail_append(
     region_number: u32,
     entries: &[(u32, u32, bool)],
     hash_hints: &[(u32, u32, usize)],
-) -> Result<Vec<usize>> {
-    let mut claimed = Vec::<usize>::with_capacity(entries.len());
+) -> Result<smallvec::SmallVec<[usize; 8]>> {
+    let mut claimed = smallvec::SmallVec::<[usize; 8]>::with_capacity(entries.len());
     for (position, &(frame, page_number, _)) in entries.iter().enumerate() {
         let location = WalIndexFrameLocation::new(frame)?;
         if position == 0
@@ -1531,16 +1522,16 @@ pub struct SharedWalIndexAppendPlan {
     baseline: WalIndexHdr,
     baseline_bytes: [u8; WAL_INDEX_HDR_BYTES],
     generation: WalGenerationIdentity,
-    regions: Vec<(u32, ShmRegion)>,
-    entries: Vec<(u32, u32, bool)>,
+    regions: smallvec::SmallVec<[(u32, ShmRegion); 2]>,
+    entries: smallvec::SmallVec<[(u32, u32, bool); 8]>,
     /// Empty hash slots discovered for each entry during clean-tail
     /// `prepare` under held `WAL_WRITE_LOCK`, consumed once in `publish`
     /// without repeating the linear hash-table scan (bd-ih8ak Lever 3).
-    planned_slots: Option<Vec<usize>>,
+    planned_slots: Option<smallvec::SmallVec<[usize; 8]>>,
     /// `(region_number, page_number, slot)` installed by `publish`, allowing
     /// the writer to seed consecutive-write hints for the next commit on the
     /// exact published header.
-    installed_slots: Vec<(u32, u32, usize)>,
+    installed_slots: smallvec::SmallVec<[(u32, u32, usize); 8]>,
     target: Option<WalIndexHdr>,
     phase: SharedWalPublicationPhase,
 }
@@ -1566,10 +1557,12 @@ impl SharedWalIndexAppendPlan {
     pub fn prepare_with_hash_hints(
         baseline: WalIndexHdr,
         generation: WalGenerationIdentity,
-        regions: Vec<(u32, ShmRegion)>,
-        entries: Vec<(u32, u32, bool)>,
+        regions: impl Into<smallvec::SmallVec<[(u32, ShmRegion); 2]>>,
+        entries: impl Into<smallvec::SmallVec<[(u32, u32, bool); 8]>>,
         hash_hints: &[(u32, u32, usize)],
     ) -> Result<Self> {
+        let regions = regions.into();
+        let entries = entries.into();
         baseline.validate()?;
         // Stock SQLite's unindexed empty header (GH#431) has no salts yet; the
         // first append adopts this generation's, as stock's first frame does
@@ -1605,7 +1598,9 @@ impl SharedWalIndexAppendPlan {
             return Err(FrankenError::BusyRecovery);
         }
         let mut entry_cursor = 0;
-        let mut planned_slots = Some(Vec::with_capacity(entries.len()));
+        let mut planned_slots = Some(smallvec::SmallVec::<[usize; 8]>::with_capacity(
+            entries.len(),
+        ));
         for (number, region) in &regions {
             validate_shared_segment(region)?;
             let region_entries = entries[entry_cursor..]
@@ -1652,7 +1647,7 @@ impl SharedWalIndexAppendPlan {
             regions,
             entries,
             planned_slots,
-            installed_slots: Vec::new(),
+            installed_slots: smallvec::SmallVec::new(),
             target: None,
             phase: SharedWalPublicationPhase::Prepared,
         })
@@ -3097,7 +3092,7 @@ mod tests {
         assert_eq!(regions[1].lock().to_vec(), published[1]);
         assert!(plan.finish_private_publication());
         assert_eq!(plan.baseline(), target);
-        assert_eq!(plan.entries, vec![(4065, 9, false)]);
+        assert_eq!(plan.entries.as_slice(), &[(4065, 9, false)]);
         assert!(plan.can_extend());
     }
 

@@ -417,6 +417,9 @@ enum BusyBudgetScope {
     /// No statement retry is armed; every wait loop owns its own budget.
     #[default]
     Inactive,
+    /// Inactive, retaining an unused single-owner `BusyWaitBudget` from the
+    /// prior uncontended statement for zero-alloc reuse (`bd-ih8ak` Lever 4).
+    InactiveCached(BusyWaitBudget),
     /// A statement retry is armed with this budget. Its clock starts at the
     /// statement's first contention, in the pager or in the connection.
     Armed(BusyWaitBudget),
@@ -431,7 +434,13 @@ struct BusyBudgetScopeGuard<'a> {
 impl Drop for BusyBudgetScopeGuard<'_> {
     fn drop(&mut self) {
         if self.owner {
-            *self.scope.borrow_mut() = BusyBudgetScope::Inactive;
+            let mut scope = self.scope.borrow_mut();
+            let prev = std::mem::replace(&mut *scope, BusyBudgetScope::Inactive);
+            if let BusyBudgetScope::Armed(budget) = prev
+                && budget.is_unused_unique()
+            {
+                *scope = BusyBudgetScope::InactiveCached(budget);
+            }
         }
     }
 }
@@ -4062,7 +4071,7 @@ async fn capture_ambient_io_native_cx(root_cx: &Cx) -> Option<asupersync::runtim
         })
         .ok()?;
     let io_cx = rx.recv(&ambient).await.ok()?;
-    root_cx.set_native_cx(io_cx);
+    root_cx.set_owned_unbounded_native_cx(io_cx);
     Some(handle)
 }
 
@@ -15515,6 +15524,7 @@ struct ValidatedStatementGuard {
 struct ValidatedStatementDmlMeta {
     stmt_journal_abort_profile: StmtJournalAbortProfile,
     skip_statement_savepoint_in_explicit_txn: bool,
+    insert_source_is_memdb_read_free: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15554,6 +15564,11 @@ fn validated_statement_cache_capacity() -> NonZeroUsize {
 
 /// One statement tree and the canonical text it renders to.
 struct RenderedStatement<T> {
+    /// Optional owning parse-cache `Arc<Statement>` and interior address of `tree`
+    /// when `tree` was borrowed directly from `top_level_statement` (bd-ih8ak).
+    /// Holding the `Arc` keeps the allocation pinned at that address so an O(1)
+    /// address check cannot suffer ABA reuse and skips deep AST `PartialEq`.
+    source_guard: Option<(Arc<Statement>, usize)>,
     tree: T,
     text: Rc<str>,
     key: u64,
@@ -17841,6 +17856,9 @@ pub struct Connection {
     /// Text of the statement trees last dispatched with bound parameters, so
     /// an identical tree is not rendered again to find its compiled program.
     rendered_statements: RefCell<RenderedStatements>,
+    /// Reusable template-SQL buffer for `literal_params::parameterize_literal_statement_with_buf`
+    /// so ad-hoc literal parameterization does not malloc/free a `String` per statement (bd-ih8ak).
+    literal_params_sql_scratch: RefCell<String>,
     /// Temporary escape hatch for execution paths whose compiled programs must
     /// not be cached globally, such as CTE temp-table runs with dynamic root pages.
     bypass_compiled_cache: Cell<bool>,
@@ -19882,6 +19900,7 @@ impl Connection {
             compiled_cache_write_commit_epoch: Cell::new(std::num::NonZeroU32::MIN),
             compile_read_plan_statistics: Cell::new(false),
             rendered_statements: RefCell::new(RenderedStatements::default()),
+            literal_params_sql_scratch: RefCell::new(String::new()),
             bypass_compiled_cache: Cell::new(false),
             scalar_subquery_row_value_context: Cell::new(false),
             returning_first_row_columns: RefCell::new(None),
@@ -20654,6 +20673,7 @@ impl Connection {
             compiled_cache_write_commit_epoch: Cell::new(std::num::NonZeroU32::MIN),
             compile_read_plan_statistics: Cell::new(false),
             rendered_statements: RefCell::new(RenderedStatements::default()),
+            literal_params_sql_scratch: RefCell::new(String::new()),
             bypass_compiled_cache: Cell::new(false),
             scalar_subquery_row_value_context: Cell::new(false),
             returning_first_row_columns: RefCell::new(None),
@@ -34492,13 +34512,23 @@ impl Connection {
     /// Arm the shared busy budget for one statement (GH#423). A nested arming
     /// inside an already-armed statement leaves the outer scope in charge.
     fn arm_busy_budget_scope(&self) -> BusyBudgetScopeGuard<'_> {
-        let owner = matches!(*self.busy_budget_scope.borrow(), BusyBudgetScope::Inactive);
+        let mut scope = self.busy_budget_scope.borrow_mut();
+        let owner = !matches!(*scope, BusyBudgetScope::Armed(_));
         if owner {
-            let timeout_ms =
-                u64::try_from(self.pragma_state.borrow().busy_timeout_ms.max(0)).unwrap_or(0);
-            *self.busy_budget_scope.borrow_mut() =
-                BusyBudgetScope::Armed(BusyWaitBudget::new(Duration::from_millis(timeout_ms)));
+            let timeout = Duration::from_millis(
+                u64::try_from(self.pragma_state.borrow().busy_timeout_ms.max(0)).unwrap_or(0),
+            );
+            let budget = match std::mem::replace(&mut *scope, BusyBudgetScope::Inactive) {
+                BusyBudgetScope::InactiveCached(cached)
+                    if cached.timeout() == timeout && cached.is_unused_unique() =>
+                {
+                    cached
+                }
+                _ => BusyWaitBudget::new(timeout),
+            };
+            *scope = BusyBudgetScope::Armed(budget);
         }
+        drop(scope);
         BusyBudgetScopeGuard {
             scope: &self.busy_budget_scope,
             owner,
@@ -34510,7 +34540,7 @@ impl Connection {
     /// or here), otherwise now.
     fn busy_budget_start(&self) -> Instant {
         match &*self.busy_budget_scope.borrow() {
-            BusyBudgetScope::Inactive => Instant::now(),
+            BusyBudgetScope::Inactive | BusyBudgetScope::InactiveCached(_) => Instant::now(),
             BusyBudgetScope::Armed(budget) => budget.start(),
         }
     }
@@ -36626,8 +36656,9 @@ impl Connection {
         Some(out)
     }
 
+    #[inline]
     fn dqs_proactive_rewrite<'a>(&self, sql: &'a str) -> std::borrow::Cow<'a, str> {
-        if !self.dqs_enabled.get() || !sql.contains('"') {
+        if !self.dqs_enabled.get() || !sql.as_bytes().contains(&b'"') {
             return std::borrow::Cow::Borrowed(sql);
         }
         // A statement is either an INSERT or a CREATE/ALTER — try each; the
@@ -36777,6 +36808,21 @@ impl Connection {
     /// statement that ran here and failed is not run again; its error is
     /// returned, with any recorded byte offset moved back to the text the
     /// caller wrote.
+    fn take_literal_params_sql_scratch(&self) -> String {
+        std::mem::take(&mut *self.literal_params_sql_scratch.borrow_mut())
+    }
+
+    fn return_literal_params_sql_scratch(&self, mut buf: String) {
+        buf.clear();
+        if buf.capacity() > 4096 {
+            buf.shrink_to(4096);
+        }
+        let mut slot = self.literal_params_sql_scratch.borrow_mut();
+        if slot.capacity() < buf.capacity() {
+            *slot = buf;
+        }
+    }
+
     async fn query_literal_statement_parameterized(&self, sql: &str) -> Result<Option<Vec<Row>>> {
         // Text this connection has parsed before is served by the caches as
         // it stands: the same statement run again, or one already written
@@ -36785,13 +36831,26 @@ impl Connection {
         if self.parse_cache_holds(sql) {
             return Ok(None);
         }
-        let Some(parameterized) = literal_params::parameterize_literal_statement(sql) else {
-            return Ok(None);
+        let scratch = self.take_literal_params_sql_scratch();
+        let mut parameterized = match literal_params::parameterize_literal_statement_with_buf(
+            sql, scratch,
+        ) {
+            Ok(parameterized) => parameterized,
+            Err(buf) => {
+                self.return_literal_params_sql_scratch(buf);
+                return Ok(None);
+            }
         };
         if !self.literal_statement_may_run_parameterized(&parameterized) {
+            self.return_literal_params_sql_scratch(std::mem::take(&mut parameterized.sql));
             return Ok(None);
         }
-        let Ok(statements) = self.cached_parse_multi(&parameterized.sql) else {
+        let parsed = self.cached_parse_multi(&parameterized.sql);
+        // `parameterized.sql` is only needed for the parse-cache lookup; return
+        // its buffer immediately so steady-state literal statements reuse one
+        // warm `String` allocation with zero per-statement malloc/free (bd-ih8ak).
+        self.return_literal_params_sql_scratch(std::mem::take(&mut parameterized.sql));
+        let Ok(statements) = parsed else {
             return Ok(None);
         };
         let [statement] = statements.as_slice() else {
@@ -46185,7 +46244,10 @@ impl Connection {
     /// Return cached parsed multi-statement list, or parse fresh.
     /// Multi-statement SQL is less common and cache hit rate is lower,
     /// so we only cache single-statement SQL in this path.
-    fn cached_parse_multi(&self, sql: &str) -> Result<Vec<std::sync::Arc<Statement>>> {
+    fn cached_parse_multi(
+        &self,
+        sql: &str,
+    ) -> Result<smallvec::SmallVec<[std::sync::Arc<Statement>; 1]>> {
         let profile_enabled = hot_path_profile_enabled();
         if profile_enabled {
             FSQLITE_PARSE_MULTI_CALLS.fetch_add(1, AtomicOrdering::Relaxed);
@@ -46199,7 +46261,9 @@ impl Connection {
                 FSQLITE_PARSE_CACHE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
             }
             self.log_statement_reuse_event("parse", sql, true, "none", 0, 0, "none");
-            return Ok(vec![std::sync::Arc::clone(&cached.statement)]);
+            return Ok(smallvec::smallvec![std::sync::Arc::clone(
+                &cached.statement
+            )]);
         }
         #[cfg(not(test))]
         if let Some(cached) = Self::lookup_thread_parse_cache(key, sql) {
@@ -46208,7 +46272,9 @@ impl Connection {
             }
             self.insert_parse_cache_arc(key, sql, Arc::clone(&cached.statement));
             self.log_statement_reuse_event("parse", sql, true, "thread", 0, 0, "none");
-            return Ok(vec![std::sync::Arc::clone(&cached.statement)]);
+            return Ok(smallvec::smallvec![std::sync::Arc::clone(
+                &cached.statement
+            )]);
         }
 
         // For single-statement SQL, use the cache.
@@ -46254,7 +46320,7 @@ impl Connection {
             #[cfg(not(test))]
             Self::insert_thread_parse_cache(key, sql, Arc::clone(&entry.statement));
             self.log_statement_reuse_event("parse", sql, false, "none", 0, 0, "none");
-            return Ok(vec![Arc::clone(&entry.statement)]);
+            return Ok(smallvec::smallvec![Arc::clone(&entry.statement)]);
         }
         self.log_statement_reuse_event("parse", sql, false, "none", 0, 0, "none");
         Ok(stmts.into_iter().map(std::sync::Arc::new).collect())
@@ -46529,6 +46595,7 @@ impl Connection {
                 ),
                 skip_statement_savepoint_in_explicit_txn: self
                     .single_row_insert_can_skip_statement_savepoint_in_explicit_txn(insert),
+                insert_source_is_memdb_read_free: insert_source_is_memdb_read_free(&insert.source),
             }),
             Statement::Update(update) => Some(ValidatedStatementDmlMeta {
                 stmt_journal_abort_profile: self.update_stmt_journal_abort_profile(
@@ -46537,6 +46604,7 @@ impl Connection {
                     &mut HashSet::new(),
                 ),
                 skip_statement_savepoint_in_explicit_txn: false,
+                insert_source_is_memdb_read_free: false,
             }),
             Statement::Delete(delete) => Some(ValidatedStatementDmlMeta {
                 stmt_journal_abort_profile: self.delete_stmt_journal_abort_profile(
@@ -46545,6 +46613,7 @@ impl Connection {
                     &mut HashSet::new(),
                 ),
                 skip_statement_savepoint_in_explicit_txn: false,
+                insert_source_is_memdb_read_free: false,
             }),
             _ => None,
         }
@@ -47229,22 +47298,47 @@ impl Connection {
             let key = Self::sql_hash(&text);
             return (DispatchStatementText::Rendered(text), key);
         }
+        let tree_addr = std::ptr::from_ref(tree).addr();
         let mut rendered = self.rendered_statements.borrow_mut();
         let seen = kind(&mut rendered);
-        if let Some(position) = seen.iter().position(|entry| entry.tree == *tree) {
-            seen[..=position].rotate_right(1);
+        // Fast O(1) pointer-identity check against entries pinned by a live
+        // parse-cache `Arc<Statement>` before falling back to deep AST
+        // `PartialEq` (`bd-ih8ak`).
+        let found_pos = seen
+            .iter()
+            .position(|entry| {
+                entry
+                    .source_guard
+                    .as_ref()
+                    .is_some_and(|(_, addr)| *addr == tree_addr)
+            })
+            .or_else(|| seen.iter().position(|entry| entry.tree == *tree));
+        if let Some(position) = found_pos {
+            if position != 0 {
+                seen[..=position].rotate_right(1);
+            }
             let entry = &seen[0];
             return (
                 DispatchStatementText::Remembered(Rc::clone(&entry.text)),
                 entry.key,
             );
         }
+        let source_guard = self
+            .top_level_statement
+            .borrow()
+            .as_ref()
+            .and_then(|arc| {
+                let base = Arc::as_ptr(arc).addr();
+                let end = base.saturating_add(std::mem::size_of::<Statement>());
+                (tree_addr >= base && tree_addr < end).then(|| (Arc::clone(arc), tree_addr))
+            });
         let text: Rc<str> = Rc::from(tree.to_string());
         let key = Self::sql_hash(&text);
         seen.truncate(RENDERED_STATEMENTS_PER_KIND - 1);
         seen.insert(
             0,
             RenderedStatement {
+                source_guard,
                 tree: tree.clone(),
                 text: Rc::clone(&text),
                 key,
@@ -48551,6 +48645,24 @@ impl Connection {
         // is read before the schema refresh, as the rewrites would read it, and
         // again after, as binding and validation would.
         let source = statement;
+        // Pure transaction-control statements (`BEGIN`, `COMMIT`, `ROLLBACK`,
+        // `SAVEPOINT`, `RELEASE`) contain no expressions, relations, pragma
+        // TVFs, deferred VALUES, or schema-qualified columns; skip all six
+        // rewrite/binding/validation passes and their large `Option<Statement>`
+        // / `Cow<Statement>` stack copies (`bd-ih8ak`).
+        if matches!(
+            source,
+            Statement::Begin(_)
+                | Statement::Commit
+                | Statement::Rollback(_)
+                | Statement::Savepoint(_)
+                | Statement::Release(_)
+        ) {
+            return lean_future(|| {
+                self.execute_statement_impl_body(source, params, None, true, None)
+            })
+            .await;
+        }
         let guard_at_entry = self
             .validated_statement_eligible(source)
             .then(|| self.validated_statement_guard());
@@ -48880,13 +48992,6 @@ impl Connection {
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn plan_statement_execution(
-        &self,
-        statement: &Statement,
-    ) -> Result<StatementExecutionPlan> {
-        self.plan_statement_execution_inner(statement, false).await
-    }
-
     async fn plan_statement_execution_inner(
         &self,
         statement: &Statement,
@@ -48974,7 +49079,9 @@ impl Connection {
             // stale mirror from the transaction it opens, so its boundary
             // begins no separate read transaction for it either.
             if skip_active_txn_memdb_reload {
-                self.flush_pending_direct_write_runs(&op_cx).await?;
+                if self.has_pending_direct_write_runs() || hot_path_profile_enabled() {
+                    self.flush_pending_direct_write_runs(&op_cx).await?;
+                }
             } else {
                 let begin_reloads_in_own_txn = matches!(statement, Statement::Begin(begin)
                     if match begin.mode {
@@ -48987,7 +49094,9 @@ impl Connection {
                     || matches!(statement, Statement::Insert(ins)
                         if insert_source_is_memdb_read_free(&ins.source))
                 {
-                    self.flush_pending_direct_write_runs(&op_cx).await?;
+                    if self.has_pending_direct_write_runs() || hot_path_profile_enabled() {
+                        self.flush_pending_direct_write_runs(&op_cx).await?;
+                    }
                 } else {
                     self.refresh_memdb_from_active_txn_if_dirty(&op_cx).await?;
                 }
@@ -49258,7 +49367,9 @@ impl Connection {
                 }
             }
         }
-        let statement = {
+        let statement = if statement_skips_subquery_rewrite(statement) {
+            RewrittenStatement::Borrowed(statement)
+        } else {
             let parse_span = parse_trace_enabled.then(|| {
                 let span = tracing::span!(
                     target: "fsqlite.parse",
@@ -49277,6 +49388,8 @@ impl Connection {
                 Cow::Owned(owned) => RewrittenStatement::Owned(Box::new(owned)),
             }
         };
+        let skip_active_txn_memdb_reload = matches!(statement, RewrittenStatement::Borrowed(_))
+            && cached_dml_meta.is_some_and(|(_, meta)| meta.insert_source_is_memdb_read_free);
         // bd-7mnz8 Phase 1: the autocommit/memdb preparation (roughly eight
         // `.await` points) runs in `plan_statement_execution` so its
         // resume-state stack lives on a frame that returns before the
@@ -49290,7 +49403,9 @@ impl Connection {
             writable_schema_dml,
             schema_change_boundary,
             was_auto,
-        } = self.plan_statement_execution(statement.as_ref()).await?;
+        } = self
+            .plan_statement_execution_inner(statement.as_ref(), skip_active_txn_memdb_reload)
+            .await?;
         let previous_changes = self.last_changes.get();
         let previous_total_changes = self.total_changes.get();
         let previous_trigger_step_changes = self.trigger_step_changes.get();
@@ -82591,12 +82706,26 @@ impl Connection {
         let mut engine = if let Some(mut cached) = cached_engine {
             let can_retain =
                 allow_retained_cursor_reuse && txn.is_some() && cached.has_txn_page_io();
-            cached.reset_for_reuse_preserving_runtime_setup(
-                program.register_count(),
-                execution_cx,
-                page_size,
-                can_retain,
-            );
+            if can_retain
+                && concurrent_session_id.is_some_and(|session_id| {
+                    self.cached_concurrent_handle
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|(cached_id, _)| *cached_id == session_id)
+                })
+            {
+                cached.reset_for_reuse_same_txn_sync_with_cx(
+                    program.register_count(),
+                    execution_cx,
+                );
+            } else {
+                cached.reset_for_reuse_preserving_runtime_setup(
+                    program.register_count(),
+                    execution_cx,
+                    page_size,
+                    can_retain,
+                );
+            }
             cached
         } else {
             let mut engine = Box::new(VdbeEngine::new_with_execution_cx(
@@ -98197,7 +98326,9 @@ impl Connection {
         self.stmt_microbatch_flush();
         self.reset_cached_vdbe_engine_for_next_transaction();
         self.clear_prepared_direct_insert_append_hint();
-        self.flush_pending_direct_write_runs(cx).await?;
+        if self.has_pending_direct_write_runs() || hot_path_profile_enabled() {
+            self.flush_pending_direct_write_runs(cx).await?;
+        }
         // bd-do0d6: validate DEFERRABLE INITIALLY DEFERRED foreign keys that
         // were postponed during the transaction.  A surviving violation fails
         // the COMMIT but, matching SQLite, leaves the transaction ACTIVE (the
@@ -98462,7 +98593,9 @@ impl Connection {
             // Always record the commit start for conformal calibration so
             // that successful commits feed the latency ring buffer even
             // when hot-path profiling is off.
-            let conformal_commit_start = Instant::now();
+            let conformal_commit_start = unlocked_write
+                .as_ref()
+                .map_or_else(Instant::now, |unlocked| unlocked.released_at);
             let mut commit_res = {
                 let mut txn_guard = self.active_txn.borrow_mut();
                 if let Some(txn) = txn_guard.as_mut() {
@@ -132074,7 +132207,9 @@ impl Connection {
                 span
             });
         let _execution_guard = execution_span.as_ref().map(tracing::Span::enter);
-        self.flush_pending_direct_write_runs(execution_cx).await?;
+        if self.has_pending_direct_write_runs() || hot_path_profile_enabled() {
+            self.flush_pending_direct_write_runs(execution_cx).await?;
+        }
         let reject_mem = *self.reject_mem_fallback.borrow();
         let page_size = page_size_from_pragma_state(self.pragma_state.borrow().page_size)?;
 
@@ -146508,8 +146643,8 @@ fn statement_keeps_verbatim_source(statement: &Statement) -> bool {
 /// the AST rendering, as before.
 fn statements_with_verbatim_sources(
     sql: &str,
-    statements: Vec<Arc<Statement>>,
-) -> Vec<(Arc<Statement>, Option<&str>)> {
+    statements: smallvec::SmallVec<[Arc<Statement>; 1]>,
+) -> smallvec::SmallVec<[(Arc<Statement>, Option<&str>); 1]> {
     if statements.len() == 1 {
         return statements
             .into_iter()
@@ -158191,6 +158326,9 @@ struct TimedRegistryCommitGuard<'a> {
     /// ran unlocked, the validate hold and the unlocked write time; the drop
     /// records them with this guard's hold as the publish phase.
     split_phases: Option<(u64, u64)>,
+    /// True once `release_after_validation` already recorded the hold sample
+    /// from its single `Instant::now()` capture (`bd-ih8ak` Lever 4).
+    released_via_split: bool,
 }
 
 impl TimedRegistryCommitGuard<'_> {
@@ -158209,18 +158347,16 @@ impl TimedRegistryCommitGuard<'_> {
     /// bd-i0tn6: release the validation guard before an unlocked physical
     /// write; returns the validate hold in ns and the release instant, which
     /// [`lock_registry_for_publication`] turns into the decomposition.
-    fn release_after_validation(self) -> UnlockedCommitWrite {
-        let validate_ns = u64::try_from(
-            self.validate_done_at
-                .unwrap_or_else(Instant::now)
-                .duration_since(self.acquired_at)
-                .as_nanos(),
-        )
-        .unwrap_or(u64::MAX);
+    fn release_after_validation(mut self) -> UnlockedCommitWrite {
+        let now = self.validate_done_at.unwrap_or_else(Instant::now);
+        let validate_ns = u64::try_from(now.duration_since(self.acquired_at).as_nanos())
+            .unwrap_or(u64::MAX);
+        record_registry_commit_lock_hold(validate_ns);
+        self.released_via_split = true;
         drop(self);
         UnlockedCommitWrite {
             validate_ns,
-            released_at: Instant::now(),
+            released_at: now,
             io_ns: None,
         }
     }
@@ -158259,6 +158395,9 @@ impl std::ops::DerefMut for TimedRegistryCommitGuard<'_> {
 
 impl Drop for TimedRegistryCommitGuard<'_> {
     fn drop(&mut self) {
+        if self.released_via_split {
+            return;
+        }
         let dropped_at = Instant::now();
         let hold_ns = u64::try_from(dropped_at.duration_since(self.acquired_at).as_nanos())
             .unwrap_or(u64::MAX);
@@ -158286,16 +158425,17 @@ impl Drop for TimedRegistryCommitGuard<'_> {
 fn lock_registry_for_commit(registry: &Mutex<ConcurrentRegistry>) -> TimedRegistryCommitGuard<'_> {
     let wait_started = Instant::now();
     let guard = lock_unpoisoned(registry);
-    let wait_ns = u64::try_from(wait_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let acquired_at = Instant::now();
+    let wait_ns =
+        u64::try_from(acquired_at.duration_since(wait_started).as_nanos()).unwrap_or(u64::MAX);
     record_registry_commit_lock_wait(wait_ns);
     TimedRegistryCommitGuard {
         guard,
-        // Start the hold clock after publishing the wait sample so the two
-        // intervals remain disjoint.
-        acquired_at: Instant::now(),
+        acquired_at,
         validate_done_at: None,
         io_done_at: None,
         split_phases: None,
+        released_via_split: false,
     }
 }
 
@@ -158308,17 +158448,28 @@ fn lock_registry_for_publication(
     unlocked_write: UnlockedCommitWrite,
 ) -> TimedRegistryCommitGuard<'_> {
     let wait_started = Instant::now();
-    let mut guard = lock_registry_for_commit(registry);
-    record_registry_publish_reacquire_wait(
-        u64::try_from(wait_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-    );
-    guard.split_phases = Some((
-        unlocked_write.validate_ns,
-        unlocked_write.io_ns.unwrap_or_else(|| {
-            u64::try_from(unlocked_write.released_at.elapsed().as_nanos()).unwrap_or(u64::MAX)
-        }),
-    ));
-    guard
+    let guard = lock_unpoisoned(registry);
+    let acquired_at = Instant::now();
+    let wait_ns =
+        u64::try_from(acquired_at.duration_since(wait_started).as_nanos()).unwrap_or(u64::MAX);
+    record_registry_commit_lock_wait(wait_ns);
+    record_registry_publish_reacquire_wait(wait_ns);
+    let io_ns = unlocked_write.io_ns.unwrap_or_else(|| {
+        u64::try_from(
+            acquired_at
+                .duration_since(unlocked_write.released_at)
+                .as_nanos(),
+        )
+        .unwrap_or(u64::MAX)
+    });
+    TimedRegistryCommitGuard {
+        guard,
+        acquired_at,
+        validate_done_at: None,
+        io_done_at: None,
+        split_phases: Some((unlocked_write.validate_ns, io_ns)),
+        released_via_split: false,
+    }
 }
 
 #[cfg(test)]
@@ -177147,6 +177298,43 @@ fn stmt_kind_label(stmt: &Statement) -> &'static str {
 /// ingest into O(rows + statements). Conservative — anything not provably
 /// read-free (a `SELECT` source, a subquery/EXISTS/IN, a column or function
 /// reference) keeps the full refresh.
+/// Synchronous fast-path predicate proving [`Connection::rewrite_subquery_statement`]
+/// would return `Cow::Borrowed(statement)` unchanged, avoiding constructing its
+/// async future and copying the large `Result<Cow<Statement>>` return value on
+/// the stack twice per statement (`bd-ih8ak`).
+fn statement_skips_subquery_rewrite(statement: &Statement) -> bool {
+    match statement {
+        Statement::Begin(_)
+        | Statement::Commit
+        | Statement::Rollback(_)
+        | Statement::Savepoint(_)
+        | Statement::Release(_) => true,
+        Statement::Insert(insert) => {
+            insert.with.is_none()
+                && insert.upsert.is_empty()
+                && insert.returning.is_empty()
+                && matches!(
+                    &insert.source,
+                    fsqlite_ast::InsertSource::Values(rows)
+                        if rows.iter().flatten().all(|expr| {
+                            matches!(
+                                expr,
+                                Expr::Literal(_, _) | Expr::Placeholder(_, _)
+                            ) || matches!(
+                                expr,
+                                Expr::UnaryOp { expr: inner, .. }
+                                    if matches!(
+                                        inner.as_ref(),
+                                        Expr::Literal(_, _) | Expr::Placeholder(_, _)
+                                    )
+                            )
+                        })
+                )
+        }
+        _ => false,
+    }
+}
+
 fn insert_source_is_memdb_read_free(source: &fsqlite_ast::InsertSource) -> bool {
     match source {
         fsqlite_ast::InsertSource::DefaultValues => true,

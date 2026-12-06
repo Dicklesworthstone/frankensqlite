@@ -992,64 +992,80 @@ where
             });
         }
 
-        let line = line_buffer.trim_end_matches(['\n', '\r']);
-        let trimmed = line.trim();
+        let line = trim_trailing_line_endings(&line_buffer);
+        let trimmed = trim_fast(line);
+        let pending_was_empty = pending_sql.is_empty();
 
-        if pending_sql.trim().is_empty() {
-            if matches!(trimmed, ".exit" | ".quit") {
-                return Some(ShellOutcome {
-                    flow: ShellFlow::Exit,
-                    had_error,
-                });
-            }
-
-            if trimmed == ".help" {
-                if write_repl_help(out).is_err() {
-                    return None;
-                }
-                continue;
-            }
-
-            // Every dot command starts with '.'; for any other line
-            // `try_execute_dot_command` answers NotHandled, so a statement
-            // line does not build and poll its future (bd-w4pr1.13.35).
-            if trimmed.starts_with('.') {
-                match try_execute_dot_command(
-                    trimmed,
-                    connection,
-                    current_db_path,
-                    output_options,
-                    out,
-                    err,
-                    shell_options,
-                    &mut had_error,
-                )
-                .await
-                {
-                    DotCommandResult::NotHandled => {}
-                    DotCommandResult::Continue => continue,
-                    DotCommandResult::Exit => {
+        if pending_was_empty || trim_fast(&pending_sql).is_empty() {
+            if let Some(&first_byte) = trimmed.as_bytes().first() {
+                if first_byte == b'.' {
+                    if matches!(trimmed, ".exit" | ".quit") {
                         return Some(ShellOutcome {
                             flow: ShellFlow::Exit,
                             had_error,
                         });
                     }
-                }
-            }
 
-            if trimmed.is_empty() {
+                    if trimmed == ".help" {
+                        if write_repl_help(out).is_err() {
+                            return None;
+                        }
+                        continue;
+                    }
+
+                    match try_execute_dot_command(
+                        trimmed,
+                        connection,
+                        current_db_path,
+                        output_options,
+                        out,
+                        err,
+                        shell_options,
+                        &mut had_error,
+                    )
+                    .await
+                    {
+                        DotCommandResult::NotHandled => {}
+                        DotCommandResult::Continue => continue,
+                        DotCommandResult::Exit => {
+                            return Some(ShellOutcome {
+                                flow: ShellFlow::Exit,
+                                had_error,
+                            });
+                        }
+                    }
+                }
+            } else {
                 continue;
             }
         }
 
-        if !pending_sql.is_empty() {
-            pending_sql.push('\n');
+        if pending_was_empty {
+            let pending = scan_pending_input(line);
+            if pending.complete {
+                // Single-line statement fast path (bd-ih8ak): avoid copying
+                // `line` into `pending_sql`, re-trimming, and clearing.
+                let ran = if pending.lone_plain_statement
+                    && !output_uses_column_names(*output_options, false)
+                {
+                    execute_lone_statement(connection, trimmed, trimmed, *output_options, out, err)
+                        .await
+                } else {
+                    execute_sql(connection, trimmed, *output_options, out, err).await
+                };
+                had_error |= !ran;
+            } else {
+                pending_sql.push_str(line);
+            }
+            continue;
         }
+
+        pending_sql.push('\n');
         pending_sql.push_str(line);
 
         let pending = scan_pending_input(&pending_sql);
         if pending.complete {
-            let sql = pending_sql.trim();
+            let sql = trim_fast(&pending_sql);
             // The scan has already found what `execute_sql` would look for.
             let ran = if pending.lone_plain_statement
                 && !output_uses_column_names(*output_options, false)
@@ -1136,7 +1152,8 @@ where
     // it parses certain to be the text this parser would have checked first.
     if !output_uses_column_names(output_options, false)
         && !sql.contains('"')
-        && let Some(statement_sql) = lone_plain_statement(sql)
+        && let Some(statement_sql) =
+            lone_txn_control_statement(sql).or_else(|| lone_plain_statement(sql))
     {
         return execute_lone_statement(connection, sql, statement_sql, output_options, out, err)
             .await;
@@ -3234,22 +3251,103 @@ fn scan_pending_input(buffer: &str) -> PendingInput {
         .unwrap_or_else(|| scan_pending_input_by_states(buffer))
 }
 
+/// Strip trailing `\n` / `\r` bytes without Unicode pattern scanning.
+#[inline]
+fn trim_trailing_line_endings(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && matches!(bytes[end - 1], b'\n' | b'\r') {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Fast ASCII-first equivalent of [`str::trim`]: strips ASCII whitespace via
+/// [`str::trim_ascii`] and falls back to full Unicode [`str::trim`] only when
+/// the leading or trailing remaining byte is non-ASCII.
+#[inline]
+fn trim_fast(s: &str) -> &str {
+    let ascii_trimmed = s.trim_ascii();
+    let bytes = ascii_trimmed.as_bytes();
+    if bytes.first().is_some_and(|&b| b >= 0x80) || bytes.last().is_some_and(|&b| b >= 0x80) {
+        ascii_trimmed.trim()
+    } else {
+        ascii_trimmed
+    }
+}
+
+/// Plain single-statement transaction-control forms (`BEGIN`, `COMMIT`,
+/// `END`, `ROLLBACK`) that return no rows, cannot be `EXPLAIN QUERY PLAN`,
+/// and cannot contain an embedded semicolon, so [`execute_sql`] can dispatch
+/// them without building a shell-side AST (bd-ih8ak).
+fn lone_txn_control_statement(sql: &str) -> Option<&str> {
+    let trimmed = sql.trim_ascii();
+    let body = trimmed
+        .strip_suffix(';')
+        .unwrap_or(trimmed)
+        .trim_ascii_end();
+    if body.len() > 24 {
+        return None;
+    }
+    const FORMS: [&str; 12] = [
+        "BEGIN",
+        "BEGIN TRANSACTION",
+        "BEGIN DEFERRED",
+        "BEGIN IMMEDIATE",
+        "BEGIN EXCLUSIVE",
+        "BEGIN CONCURRENT",
+        "COMMIT",
+        "COMMIT TRANSACTION",
+        "END",
+        "END TRANSACTION",
+        "ROLLBACK",
+        "ROLLBACK TRANSACTION",
+    ];
+    FORMS
+        .iter()
+        .any(|form| body.eq_ignore_ascii_case(form))
+        .then(|| sql.trim_start())
+}
+
 /// The four verbs a lone plain statement starts with.
 const LONE_STATEMENT_VERBS: [&[u8]; 4] = [b"select", b"insert", b"update", b"delete"];
 
+/// Plain transaction-control verbs that [`lone_plain_statement_scan`] can also
+/// certify as complete in one pass (with `lone_plain_statement: false`,
+/// matching [`scan_pending_input_by_states`]).
+const LONE_TXN_CONTROL_VERBS: [&[u8]; 4] = [b"begin", b"commit", b"end", b"rollback"];
+
+const LONE_SCAN_OUTSIDE_LUT: [u8; 256] = {
+    let mut lut = [0_u8; 256];
+    lut[b'\'' as usize] = 1;
+    lut[b';' as usize] = 2;
+    lut[b'"' as usize] = 3;
+    lut[b'`' as usize] = 3;
+    lut[b'[' as usize] = 3;
+    lut[b'-' as usize] = 4;
+    lut[b'/' as usize] = 5;
+    lut
+};
+
+const LONE_SCAN_STRING_LUT: [u8; 256] = {
+    let mut lut = [0_u8; 256];
+    lut[b'\'' as usize] = 1;
+    lut[b'"' as usize] = 3;
+    lut[b'`' as usize] = 3;
+    lut[b'[' as usize] = 3;
+    lut[b'-' as usize] = 4;
+    lut[b'/' as usize] = 5;
+    lut
+};
+
 /// [`scan_pending_input`]'s answer for the line the shell reads most: one
-/// INSERT, UPDATE, DELETE or SELECT whose only semicolon outside a string is
-/// its last significant byte, made of plain text and single-quoted strings,
-/// with no `"`, backtick or `[` anywhere and no `--` or `/*` even inside a
-/// string. That input is complete and lone, as
+/// INSERT, UPDATE, DELETE or SELECT (or plain BEGIN/COMMIT/END/ROLLBACK)
+/// whose only semicolon outside a string is its last significant byte, made
+/// of plain text and single-quoted strings, with no `"`, backtick or `[`
+/// anywhere and no `--` or `/*` even inside a string. That input is complete
+/// (and lone for the four DML/SELECT verbs), exactly as
 /// [`scan_pending_input_by_states`] finds; `None` leaves every other input,
-/// complete or not, to that scan (bd-w4pr1.13.35).
-///
-/// With a verb first and nothing significant after the one semicolon, no
-/// trigger head can arise, and without the refused bytes there is no comment
-/// or quoted name to follow. Toggling on every `'` keeps the state scan's
-/// inside/outside answer, since the two halves of a doubled quote have
-/// nothing between them.
+/// complete or not, to that scan (bd-w4pr1.13.35, bd-ih8ak).
 fn lone_plain_statement_scan(bytes: &[u8]) -> Option<PendingInput> {
     let start = bytes.iter().position(|byte| !byte.is_ascii_whitespace())?;
     let word_end = bytes[start..]
@@ -3257,10 +3355,14 @@ fn lone_plain_statement_scan(bytes: &[u8]) -> Option<PendingInput> {
         .position(|byte| !(byte.is_ascii_alphanumeric() || *byte == b'_'))
         .map_or(bytes.len(), |length| start + length);
     let verb = &bytes[start..word_end];
-    if !LONE_STATEMENT_VERBS
+    let is_dml_or_select = LONE_STATEMENT_VERBS
         .iter()
-        .any(|candidate| verb.eq_ignore_ascii_case(candidate))
-    {
+        .any(|candidate| verb.eq_ignore_ascii_case(candidate));
+    let is_txn_control = !is_dml_or_select
+        && LONE_TXN_CONTROL_VERBS
+            .iter()
+            .any(|candidate| verb.eq_ignore_ascii_case(candidate));
+    if !is_dml_or_select && !is_txn_control {
         return None;
     }
     let rest = &bytes[word_end..];
@@ -3268,34 +3370,76 @@ fn lone_plain_statement_scan(bytes: &[u8]) -> Option<PendingInput> {
     if rest.first().is_some_and(|byte| !byte.is_ascii()) {
         return None;
     }
-    let mut in_string = false;
-    let mut semicolons = 0_u32;
-    let mut ends_with_semicolon = false;
-    let mut previous = 0_u8;
-    for &byte in rest {
-        match byte {
-            b'\'' => {
-                if !in_string {
-                    ends_with_semicolon = false;
-                }
-                in_string = !in_string;
-            }
-            b'"' | b'`' | b'[' => return None,
-            b'-' if previous == b'-' => return None,
-            b'*' if previous == b'/' => return None,
-            b';' if !in_string => {
-                semicolons += 1;
-                ends_with_semicolon = true;
-            }
-            _ if in_string || byte.is_ascii_whitespace() => {}
-            _ => ends_with_semicolon = false,
+    let len = rest.len();
+    let mut i = 0_usize;
+    while i < len {
+        while i < len && LONE_SCAN_OUTSIDE_LUT[usize::from(rest[i])] == 0 {
+            i += 1;
         }
-        previous = byte;
+        if i == len {
+            return None;
+        }
+        match LONE_SCAN_OUTSIDE_LUT[usize::from(rest[i])] {
+            1 => {
+                // Single-quoted string literal: scan until its closing quote,
+                // refusing `"`, backtick, `[`, `--`, and `/*` inside strings
+                // exactly as the state scan does for `plain`.
+                i += 1;
+                loop {
+                    while i < len && LONE_SCAN_STRING_LUT[usize::from(rest[i])] == 0 {
+                        i += 1;
+                    }
+                    if i == len {
+                        return None;
+                    }
+                    match LONE_SCAN_STRING_LUT[usize::from(rest[i])] {
+                        1 => {
+                            i += 1;
+                            break;
+                        }
+                        4 => {
+                            if rest.get(i + 1) == Some(&b'-') {
+                                return None;
+                            }
+                            i += 1;
+                        }
+                        5 => {
+                            if rest.get(i + 1) == Some(&b'*') {
+                                return None;
+                            }
+                            i += 1;
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            2 => {
+                // First semicolon outside a string: complete and single-statement
+                // iff only ASCII whitespace follows it.
+                return rest[i + 1..]
+                    .iter()
+                    .all(u8::is_ascii_whitespace)
+                    .then_some(PendingInput {
+                        complete: true,
+                        lone_plain_statement: is_dml_or_select,
+                    });
+            }
+            4 => {
+                if rest.get(i + 1) == Some(&b'-') {
+                    return None;
+                }
+                i += 1;
+            }
+            5 => {
+                if rest.get(i + 1) == Some(&b'*') {
+                    return None;
+                }
+                i += 1;
+            }
+            _ => return None,
+        }
     }
-    (!in_string && semicolons == 1 && ends_with_semicolon).then_some(PendingInput {
-        complete: true,
-        lone_plain_statement: true,
-    })
+    None
 }
 
 /// The state machine behind [`scan_pending_input`]: completeness as

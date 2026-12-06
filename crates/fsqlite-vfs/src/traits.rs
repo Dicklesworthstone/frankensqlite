@@ -989,6 +989,13 @@ struct VfsWriteCompletionShared {
     inner: Mutex<VfsWriteCompletionInner>,
 }
 
+#[derive(Clone, Debug)]
+enum VfsWriteCompletionRepr {
+    AlreadySucceeded,
+    AlreadyErrored,
+    Tracked(Arc<VfsWriteCompletionShared>),
+}
+
 /// Cloneable observation handle for one VFS write operation.
 ///
 /// Production VFS backends complete this token at the source that owns the
@@ -1000,7 +1007,7 @@ struct VfsWriteCompletionShared {
 /// A token is single-use. The first terminal transition wins.
 #[derive(Clone, Debug)]
 pub struct VfsWriteCompletion {
-    shared: Arc<VfsWriteCompletionShared>,
+    repr: VfsWriteCompletionRepr,
 }
 
 impl VfsWriteCompletion {
@@ -1008,7 +1015,7 @@ impl VfsWriteCompletion {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            shared: Arc::new(VfsWriteCompletionShared {
+            repr: VfsWriteCompletionRepr::Tracked(Arc::new(VfsWriteCompletionShared {
                 state: AtomicU8::new(VfsWriteCompletionState::PENDING_CODE),
                 has_listeners: AtomicBool::new(false),
                 inner: Mutex::new(VfsWriteCompletionInner {
@@ -1017,7 +1024,37 @@ impl VfsWriteCompletion {
                     waiters: Vec::new(),
                     terminal_relay: None,
                 }),
-            }),
+            })),
+        }
+    }
+
+    /// Create an already-succeeded completion token without heap allocation
+    /// (`bd-ih8ak` Lever 4: synchronous inline writes).
+    #[must_use]
+    #[inline]
+    pub const fn already_succeeded() -> Self {
+        Self {
+            repr: VfsWriteCompletionRepr::AlreadySucceeded,
+        }
+    }
+
+    /// Create an already-errored completion token without heap allocation
+    /// (`bd-ih8ak` Lever 4: synchronous inline writes).
+    #[must_use]
+    #[inline]
+    pub const fn already_errored() -> Self {
+        Self {
+            repr: VfsWriteCompletionRepr::AlreadyErrored,
+        }
+    }
+
+    #[cfg(test)]
+    fn shared_ref(&self) -> &Arc<VfsWriteCompletionShared> {
+        match &self.repr {
+            VfsWriteCompletionRepr::Tracked(shared) => shared,
+            VfsWriteCompletionRepr::AlreadySucceeded | VfsWriteCompletionRepr::AlreadyErrored => {
+                panic!("test expected tracked VfsWriteCompletion")
+            }
         }
     }
 
@@ -1025,7 +1062,13 @@ impl VfsWriteCompletion {
     #[must_use]
     #[inline]
     pub fn state(&self) -> VfsWriteCompletionState {
-        VfsWriteCompletionState::from_code(self.shared.state.load(Ordering::Acquire))
+        match &self.repr {
+            VfsWriteCompletionRepr::AlreadySucceeded => VfsWriteCompletionState::Success,
+            VfsWriteCompletionRepr::AlreadyErrored => VfsWriteCompletionState::Error,
+            VfsWriteCompletionRepr::Tracked(shared) => {
+                VfsWriteCompletionState::from_code(shared.state.load(Ordering::Acquire))
+            }
+        }
     }
 
     /// Wait until the write reaches `Success` or `Error`.
@@ -1064,17 +1107,22 @@ impl VfsWriteCompletion {
     #[doc(hidden)]
     #[must_use]
     pub fn error_mapped_child(&self) -> Self {
-        Self {
-            shared: Arc::new(VfsWriteCompletionShared {
-                state: AtomicU8::new(VfsWriteCompletionState::PENDING_CODE),
-                has_listeners: AtomicBool::new(true),
-                inner: Mutex::new(VfsWriteCompletionInner {
-                    state: VfsWriteCompletionState::Pending,
-                    next_waiter_id: 0,
-                    waiters: Vec::new(),
-                    terminal_relay: Some((self.clone(), VfsWriteCompletionState::Error)),
-                }),
-            }),
+        match &self.repr {
+            VfsWriteCompletionRepr::AlreadySucceeded | VfsWriteCompletionRepr::AlreadyErrored => {
+                Self::new()
+            }
+            VfsWriteCompletionRepr::Tracked(_) => Self {
+                repr: VfsWriteCompletionRepr::Tracked(Arc::new(VfsWriteCompletionShared {
+                    state: AtomicU8::new(VfsWriteCompletionState::PENDING_CODE),
+                    has_listeners: AtomicBool::new(true),
+                    inner: Mutex::new(VfsWriteCompletionInner {
+                        state: VfsWriteCompletionState::Pending,
+                        next_waiter_id: 0,
+                        waiters: Vec::new(),
+                        terminal_relay: Some((self.clone(), VfsWriteCompletionState::Error)),
+                    }),
+                })),
+            },
         }
     }
 
@@ -1095,12 +1143,14 @@ impl VfsWriteCompletion {
 
     fn complete(&self, terminal: VfsWriteCompletionState) -> bool {
         debug_assert_ne!(terminal, VfsWriteCompletionState::Pending);
+        let VfsWriteCompletionRepr::Tracked(shared) = &self.repr else {
+            return false;
+        };
         // Fast path (`bd-ih8ak`): atomically claim the single `Pending -> terminal`
         // transition. When no waiter or terminal relay was ever registered
         // (`has_listeners == false` under `SeqCst` Dekker pairing), we avoid
         // locking `inner`, cloning `Arc`, and constructing a wake queue.
-        if self
-            .shared
+        if shared
             .state
             .compare_exchange(
                 VfsWriteCompletionState::PENDING_CODE,
@@ -1112,7 +1162,7 @@ impl VfsWriteCompletion {
         {
             return false;
         }
-        if !self.shared.has_listeners.load(Ordering::SeqCst) {
+        if !shared.has_listeners.load(Ordering::SeqCst) {
             return true;
         }
         self.complete_listeners_slow(terminal);
@@ -1133,10 +1183,9 @@ impl VfsWriteCompletion {
         let mut already_claimed = true;
         let mut wake_queue = Vec::new();
 
-        loop {
+        while let VfsWriteCompletionRepr::Tracked(shared) = &completion.repr {
             if !already_claimed
-                && completion
-                    .shared
+                && shared
                     .state
                     .compare_exchange(
                         VfsWriteCompletionState::PENDING_CODE,
@@ -1150,8 +1199,7 @@ impl VfsWriteCompletion {
             }
             already_claimed = false;
             let (waiters, terminal_relay) = {
-                let mut inner = completion
-                    .shared
+                let mut inner = shared
                     .inner
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1217,20 +1265,19 @@ impl Drop for VfsWriteCompletionErrorRelay {
         let Some(target) = self.target.take() else {
             return;
         };
-        let mut source = self
-            .source
-            .shared
+        let VfsWriteCompletionRepr::Tracked(source_shared) = &self.source.repr else {
+            target.complete_error();
+            return;
+        };
+        let mut source = source_shared
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Dekker store-load pairing with `complete()`: publish `has_listeners`
         // (`SeqCst`) before reading `state` (`SeqCst`) while holding `inner`.
-        self.source
-            .shared
-            .has_listeners
-            .store(true, Ordering::SeqCst);
+        source_shared.has_listeners.store(true, Ordering::SeqCst);
         let atomic_state =
-            VfsWriteCompletionState::from_code(self.source.shared.state.load(Ordering::SeqCst));
+            VfsWriteCompletionState::from_code(source_shared.state.load(Ordering::SeqCst));
         if atomic_state == VfsWriteCompletionState::Pending
             && source.state == VfsWriteCompletionState::Pending
         {
@@ -1302,15 +1349,24 @@ impl std::future::Future for VfsWriteCompletionWait {
 
     fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.as_mut().get_mut();
-        if this.waiter_id.is_none() {
-            let current = VfsWriteCompletionState::from_code(
-                this.completion.shared.state.load(Ordering::Acquire),
-            );
-            if current != VfsWriteCompletionState::Pending {
-                return Poll::Ready(current);
+        let completion_shared = match &this.completion.repr {
+            VfsWriteCompletionRepr::AlreadySucceeded => {
+                return Poll::Ready(VfsWriteCompletionState::Success);
             }
-        }
-        let completion_shared = Arc::clone(&this.completion.shared);
+            VfsWriteCompletionRepr::AlreadyErrored => {
+                return Poll::Ready(VfsWriteCompletionState::Error);
+            }
+            VfsWriteCompletionRepr::Tracked(shared) => {
+                if this.waiter_id.is_none() {
+                    let current =
+                        VfsWriteCompletionState::from_code(shared.state.load(Ordering::Acquire));
+                    if current != VfsWriteCompletionState::Pending {
+                        return Poll::Ready(current);
+                    }
+                }
+                Arc::clone(shared)
+            }
+        };
         // Cloning and dropping a user-provided RawWaker can execute arbitrary
         // code. Clone before taking the mutex, then carry every replaced or
         // removed waker out of the critical section before destroying it.
@@ -1389,10 +1445,11 @@ impl Drop for VfsWriteCompletionWait {
         let Some(waiter_id) = self.waiter_id.take() else {
             return;
         };
+        let VfsWriteCompletionRepr::Tracked(shared) = &self.completion.repr else {
+            return;
+        };
         let retired_waker = {
-            let mut inner = self
-                .completion
-                .shared
+            let mut inner = shared
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1491,6 +1548,38 @@ pub trait VfsFile: Send + Sync {
         offset: u64,
     ) -> impl std::future::Future<Output = Result<usize>> + Send + 'a {
         self.read(cx, buf, offset)
+    }
+
+    /// Synchronous single-syscall fast path for [`Self::read_once_regular`]
+    /// (`bd-ih8ak` Lever 4).
+    ///
+    /// Returns `Some(result)` when the backend completed the bounded positional
+    /// read synchronously on the calling thread, or `None` when the caller
+    /// should fall back to `.read_once_regular(cx, buf, offset).await`.
+    fn try_read_once_regular_sync(
+        &self,
+        _cx: &Cx,
+        _buf: &mut [u8],
+        _offset: u64,
+    ) -> Option<Result<usize>> {
+        None
+    }
+
+    /// Maximum payload byte length for which [`Self::try_write_inline_sync`]
+    /// is guaranteed to execute synchronously (`Some(...)`) rather than
+    /// deferring to the async `write` path (`0` = unsupported).
+    fn inline_sync_write_max_bytes(&self) -> usize {
+        0
+    }
+
+    /// Synchronous inline fast path for [`Self::write`] / [`Self::write_tracked`]
+    /// (`bd-ih8ak` Lever 4).
+    ///
+    /// Returns `Some(result)` when the backend completed the bounded positional
+    /// write synchronously at the syscall site with no lingering background
+    /// side effect, or `None` when the caller must use the async write path.
+    fn try_write_inline_sync(&self, _cx: &Cx, _buf: &[u8], _offset: u64) -> Option<Result<()>> {
+        None
     }
 
     /// The descriptor this handle reads through, for positional reads by
@@ -3378,7 +3467,7 @@ mod tests {
         ));
         assert_eq!(
             completion
-                .shared
+                .shared_ref()
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3389,7 +3478,7 @@ mod tests {
         drop(first_waiter);
         assert!(
             completion
-                .shared
+                .shared_ref()
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3644,7 +3733,7 @@ mod tests {
     impl CompletionLockProbeWake {
         fn record_if_completion_locked(&self) {
             let completion_was_locked = matches!(
-                self.completion.shared.inner.try_lock(),
+                self.completion.shared_ref().inner.try_lock(),
                 Err(std::sync::TryLockError::WouldBlock)
             );
             self.dropped_while_completion_locked
@@ -3746,13 +3835,13 @@ mod tests {
         // both under one lock, but terminal polling remains defensive against a
         // stale registration and must preserve the same waker-drop rule.
         completion
-            .shared
+            .shared_ref()
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .state = VfsWriteCompletionState::Success;
         completion
-            .shared
+            .shared_ref()
             .state
             .store(VfsWriteCompletionState::SUCCESS_CODE, Ordering::Release);
         let mut terminal_cx = Context::from_waker(Waker::noop());
@@ -3794,8 +3883,28 @@ mod tests {
             Poll::Ready(VfsWriteCompletionState::Success)
         );
         assert!(
-            !fast.shared.has_listeners.load(Ordering::Acquire),
+            !fast.shared_ref().has_listeners.load(Ordering::Acquire),
             "already-terminal wait must resolve without arming listener slow path"
+        );
+
+        // Zero-allocation already-terminal tokens behave identically to
+        // completed tracked tokens.
+        let imm_ok = VfsWriteCompletion::already_succeeded();
+        assert_eq!(imm_ok.state(), VfsWriteCompletionState::Success);
+        assert!(!imm_ok.complete_error());
+        assert!(!imm_ok.complete_success());
+        let mut wait_imm_ok = std::pin::pin!(imm_ok.wait());
+        assert_eq!(
+            wait_imm_ok.as_mut().poll(&mut noop_cx),
+            Poll::Ready(VfsWriteCompletionState::Success)
+        );
+        let imm_err = VfsWriteCompletion::already_errored();
+        assert_eq!(imm_err.state(), VfsWriteCompletionState::Error);
+        assert!(!imm_err.complete_success());
+        let mut wait_imm_err = std::pin::pin!(imm_err.wait());
+        assert_eq!(
+            wait_imm_err.as_mut().poll(&mut noop_cx),
+            Poll::Ready(VfsWriteCompletionState::Error)
         );
 
         // Registered waiter + deferred error relay wake and propagate cleanly.
@@ -3824,7 +3933,7 @@ mod tests {
         let relay2 = parent2.deferred_error_child();
         let child2 = relay2.completion();
         assert!(child2.complete_success());
-        assert!(!child2.shared.has_listeners.load(Ordering::Acquire));
+        assert!(!child2.shared_ref().has_listeners.load(Ordering::Acquire));
         drop(relay2);
         assert_eq!(parent2.state(), VfsWriteCompletionState::Error);
     }

@@ -423,6 +423,20 @@ pub trait PageWriter: PageReader {
         async move { self.write_page(cx, page_no, data.as_bytes()).await }
     }
 
+    /// Synchronous fast path for [`Self::write_page_data`] (`bd-ih8ak` Lever 4 v2).
+    ///
+    /// Returns `Ok(None)` when the write succeeded synchronously, or
+    /// `Ok(Some(data))` without mutating state when the caller must fall back
+    /// to async [`Self::write_page_data`].
+    fn try_write_page_data_sync(
+        &mut self,
+        _cx: &Cx,
+        _page_no: PageNumber,
+        data: PageData,
+    ) -> Result<Option<PageData>> {
+        Ok(Some(data))
+    }
+
     /// Temporarily take ownership of an unpublished staged page image.
     ///
     /// Implementations that sit directly on top of a transaction write-set can
@@ -13456,6 +13470,158 @@ impl<P: PageWriter> BtCursor<P> {
         self.cached_leaf_image = CachedLeafImage::None;
         self.clear_seek_cache();
         self.clear_cell_slot_caches();
+        self.record_range_page_witness(cx, leaf_page_no);
+        self.note_page_visit(leaf_page_no);
+        instrumentation::record_operation(BtreeOpType::Insert);
+        self.bump_row_image_epoch();
+        Ok(true)
+    }
+
+    /// Synchronous first-touch rightmost-leaf append for a freshly opened table
+    /// cursor whose root-to-rightmost-leaf pages are already resident in the
+    /// pager cache (`bd-ih8ak` Lever 4 v2).
+    ///
+    /// Returns `Ok(true)` once the new cell is staged via
+    /// [`PageWriter::try_write_page_data_sync`] and cursor state (including
+    /// `rightmost_leaf_cache`) is updated. Returns `Ok(false)` with zero
+    /// persistent or cursor-state mutation on any cache miss, non-append rowid,
+    /// overflow payload, full/defragment-needed leaf, or contended page lock so
+    /// the caller falls back cleanly to async `table_insert`.
+    pub fn try_table_append_resident_first_touch_sync(
+        &mut self,
+        cx: &Cx,
+        rowid: i64,
+        payload: &[u8],
+    ) -> Result<bool> {
+        if !self.is_table || tracing::enabled!(target: "fsqlite.btree", Level::DEBUG) {
+            return Ok(false);
+        }
+        observe_cursor_cancellation(cx)?;
+
+        const MAX_DESCEND_DEPTH: usize = 20;
+        let mut pgno = self.root_page;
+        let mut parent_page: Option<PageNumber> = None;
+        let mut interior_pages = smallvec::SmallVec::<[PageNumber; 8]>::new();
+        let mut depth = 0_usize;
+
+        let (leaf_page_no, mut leaf_page_data, mut leaf_header) = loop {
+            depth += 1;
+            if depth > MAX_DESCEND_DEPTH {
+                return Ok(false);
+            }
+            let Some(page_res) = self.pager.read_resident_btree_page_data(cx, pgno) else {
+                return Ok(false);
+            };
+            let page_data = page_res?;
+            let header_offset = cell::header_offset_for_page(pgno);
+            let Ok(header) = BtreePageHeader::parse(page_data.as_bytes(), header_offset) else {
+                return Ok(false);
+            };
+            match header.page_type {
+                BtreePageType::InteriorTable => {
+                    let Some(right_child) = header.right_child else {
+                        return Ok(false);
+                    };
+                    interior_pages.push(pgno);
+                    parent_page = Some(pgno);
+                    pgno = right_child;
+                }
+                BtreePageType::LeafTable => break (pgno, page_data, header),
+                _ => return Ok(false),
+            }
+        };
+
+        let header_offset = cell::header_offset_for_page(leaf_page_no);
+        if leaf_header.cell_count == 0 {
+            if depth > 1 {
+                // An empty rightmost leaf below an interior parent could sit
+                // beside a higher separator key; let async `table_insert` decide.
+                return Ok(false);
+            }
+        } else {
+            let last_ptr_off = header_offset
+                + usize::from(leaf_header.page_type.header_size())
+                + (usize::from(leaf_header.cell_count) - 1) * 2;
+            let bytes = leaf_page_data.as_bytes();
+            let Some(ptr_slice) = bytes.get(last_ptr_off..last_ptr_off + 2) else {
+                return Ok(false);
+            };
+            let cell_off = usize::from(u16::from_be_bytes([ptr_slice[0], ptr_slice[1]]));
+            let Some(cell_tail) = bytes.get(cell_off..) else {
+                return Ok(false);
+            };
+            let Some((_, payload_vlen)) = read_varint(cell_tail) else {
+                return Ok(false);
+            };
+            let Some(rowid_tail) = cell_tail.get(payload_vlen..) else {
+                return Ok(false);
+            };
+            let Some((last_rowid_u64, _)) = read_varint(rowid_tail) else {
+                return Ok(false);
+            };
+            let last_rowid = i64::from_ne_bytes(last_rowid_u64.to_ne_bytes());
+            if rowid <= last_rowid {
+                return Ok(false);
+            }
+        }
+
+        let Some((insert_idx, _new_cell_offset)) =
+            Self::try_append_table_leaf_payload_in_place_no_overflow_mutate_only(
+                self.usable_size,
+                leaf_page_no,
+                &mut leaf_page_data,
+                &mut leaf_header,
+                rowid,
+                payload,
+            )?
+        else {
+            return Ok(false);
+        };
+
+        // Stage the updated leaf synchronously (non-blocking lock acquisition
+        // in concurrent mode). On decline, no persistent or cursor state changed.
+        if self
+            .pager
+            .try_write_page_data_sync(cx, leaf_page_no, leaf_page_data.clone_shared())?
+            .is_some()
+        {
+            return Ok(false);
+        }
+
+        let cell_pointers =
+            cell::read_cell_pointers(leaf_page_data.as_bytes(), &leaf_header, header_offset)?;
+        let mutation_counter = Self::page_mutation_counter(&leaf_page_data);
+        let stack_page_data = leaf_page_data.clone_shared();
+        let stack_cell_pointers = cell_pointers.clone();
+        self.last_insert_rowid = Some(rowid);
+        self.last_known_depth = Some(depth);
+        self.stack.clear();
+        self.stack.push(StackEntry {
+            page_no: leaf_page_no,
+            page_data: stack_page_data,
+            header: leaf_header,
+            cell_pointers: stack_cell_pointers,
+            mutation_counter,
+            usable_size: self.usable_size,
+            cell_idx: insert_idx,
+        });
+        self.at_eof = false;
+        self.rightmost_leaf_cache = Some(RightmostLeafCacheEntry {
+            page_no: leaf_page_no,
+            rowid,
+            tree_depth: depth,
+            parent_page,
+            page_data: leaf_page_data,
+            header: leaf_header,
+            cell_pointers,
+        });
+        self.cached_leaf_image = CachedLeafImage::None;
+        self.clear_seek_cache();
+        self.clear_cell_slot_caches();
+        for interior_pgno in interior_pages {
+            self.record_range_page_witness(cx, interior_pgno);
+            self.note_page_visit(interior_pgno);
+        }
         self.record_range_page_witness(cx, leaf_page_no);
         self.note_page_visit(leaf_page_no);
         instrumentation::record_operation(BtreeOpType::Insert);

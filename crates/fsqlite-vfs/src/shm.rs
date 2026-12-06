@@ -450,6 +450,7 @@ impl ShmRegion {
     ///
     /// Mmap-backed loads panic for `Release` or `AcqRel` ordering, like
     /// `AtomicU32::load`.
+    #[inline]
     pub fn atomic_load_u32_ne(&self, offset: usize, ordering: Ordering) -> Result<u32> {
         #[cfg(not(unix))]
         let _ = ordering;
@@ -630,6 +631,110 @@ impl ShmRegion {
             }
         }
         Ok(())
+    }
+
+    /// Compare two aligned native-endian `u32` ranges against `expected` bytes,
+    /// separated by a [`Ordering::SeqCst`] fence while holding the local backing
+    /// mutex once (`bd-ih8ak` Lever 4).
+    ///
+    /// Matches [`Self::atomic_copy_u32_pair_ne`] followed by byte equality
+    /// against `expected` for both copies, without stack buffer zeroing,
+    /// intermediate byte copies, or redundant range checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FrankenError::OutOfRange`] if either offset or `expected.len()`
+    /// is not a multiple of four or exceeds the visible or backing length.
+    #[inline]
+    pub fn atomic_u32_pair_matches_ne(
+        &self,
+        first_offset: usize,
+        second_offset: usize,
+        expected: &[u8],
+        ordering: Ordering,
+    ) -> Result<bool> {
+        let width = expected.len();
+        if !first_offset.is_multiple_of(4)
+            || !second_offset.is_multiple_of(4)
+            || !width.is_multiple_of(4)
+        {
+            return Err(Self::out_of_range_unaligned_pair(
+                first_offset,
+                second_offset,
+                width,
+            ));
+        }
+        #[cfg(not(unix))]
+        let _ = ordering;
+        match &self.backing {
+            ShmRegionBacking::Heap(data) => {
+                let guard = data
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let first_range = self.checked_range(
+                    first_offset,
+                    width,
+                    guard.len(),
+                    "SHM atomic u32 pair match",
+                )?;
+                let second_range = self.checked_range(
+                    second_offset,
+                    width,
+                    guard.len(),
+                    "SHM atomic u32 pair match",
+                )?;
+                if &guard[first_range] != expected {
+                    return Ok(false);
+                }
+                std::sync::atomic::fence(Ordering::SeqCst);
+                Ok(&guard[second_range] == expected)
+            }
+            #[cfg(unix)]
+            ShmRegionBacking::Mmap(m) => {
+                self.checked_range(first_offset, width, m.len, "SHM atomic u32 pair match")?;
+                self.checked_range(second_offset, width, m.len, "SHM atomic u32 pair match")?;
+                let (words, _) = expected.as_chunks::<4>();
+                let _guard = m
+                    .mutex
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for (index, &exp_bytes) in words.iter().enumerate() {
+                    let expected_word = u32::from_ne_bytes(exp_bytes);
+                    // SAFETY: The whole aligned range was checked above; the
+                    // mapping and its local exclusion lock remain live.
+                    let actual =
+                        unsafe { atomic_u32_at(m, first_offset + index * 4) }.load(ordering);
+                    if actual != expected_word {
+                        return Ok(false);
+                    }
+                }
+                std::sync::atomic::fence(Ordering::SeqCst);
+                for (index, &exp_bytes) in words.iter().enumerate() {
+                    let expected_word = u32::from_ne_bytes(exp_bytes);
+                    // SAFETY: The whole aligned range was checked above; the
+                    // mapping and its local exclusion lock remain live.
+                    let actual =
+                        unsafe { atomic_u32_at(m, second_offset + index * 4) }.load(ordering);
+                    if actual != expected_word {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn out_of_range_unaligned_pair(
+        first_offset: usize,
+        second_offset: usize,
+        width: usize,
+    ) -> FrankenError {
+        FrankenError::OutOfRange {
+            what: "SHM atomic u32 pair match".to_owned(),
+            value: format!("unaligned first={first_offset} second={second_offset} len={width}"),
+        }
     }
 
     /// Store native-endian `u32` words from `input` while holding the local
@@ -1311,6 +1416,7 @@ impl ShmRegion {
         }
     }
 
+    #[inline]
     fn checked_range(
         &self,
         offset: usize,
@@ -1321,55 +1427,73 @@ impl ShmRegion {
         Self::checked_range_for_len(offset, width, self.len.min(actual_len), what)
     }
 
+    #[inline]
     fn checked_aligned_u32_offset(&self, offset: usize, actual_len: usize) -> Result<Range<usize>> {
         if !offset.is_multiple_of(4) {
-            return Err(FrankenError::OutOfRange {
-                what: "SHM atomic u32 access".to_owned(),
-                value: format!("unaligned offset={offset}"),
-            });
+            return Err(Self::out_of_range_unaligned_offset(
+                "SHM atomic u32 access",
+                offset,
+            ));
         }
         self.checked_range(offset, 4, actual_len, "SHM atomic u32 access")
     }
 
+    #[inline]
     fn checked_aligned_u16_offset(&self, offset: usize, actual_len: usize) -> Result<Range<usize>> {
         if !offset.is_multiple_of(2) {
-            return Err(FrankenError::OutOfRange {
-                what: "SHM atomic u16 access".to_owned(),
-                value: format!("unaligned offset={offset}"),
-            });
+            return Err(Self::out_of_range_unaligned_offset(
+                "SHM atomic u16 access",
+                offset,
+            ));
         }
         self.checked_range(offset, 2, actual_len, "SHM atomic u16 access")
     }
 
+    #[inline]
     fn checked_aligned_u64_offset(&self, offset: usize, actual_len: usize) -> Result<Range<usize>> {
         if !offset.is_multiple_of(std::mem::align_of::<u64>()) {
-            return Err(FrankenError::OutOfRange {
-                what: "SHM atomic u64 access".to_owned(),
-                value: format!("unaligned offset={offset}"),
-            });
+            return Err(Self::out_of_range_unaligned_offset(
+                "SHM atomic u64 access",
+                offset,
+            ));
         }
         self.checked_range(offset, 8, actual_len, "SHM atomic u64 access")
     }
 
+    #[inline]
     fn checked_range_for_len(
         offset: usize,
         width: usize,
         len: usize,
         what: &'static str,
     ) -> Result<Range<usize>> {
-        let end = offset
-            .checked_add(width)
-            .ok_or_else(|| FrankenError::OutOfRange {
-                what: what.to_owned(),
-                value: format!("offset={offset} width={width} len={len}"),
-            })?;
-        if end > len {
-            return Err(FrankenError::OutOfRange {
-                what: what.to_owned(),
-                value: format!("offset={offset} width={width} len={len}"),
-            });
+        match offset.checked_add(width) {
+            Some(end) if end <= len => Ok(offset..end),
+            _ => Err(Self::out_of_range_bounds(what, offset, width, len)),
         }
-        Ok(offset..end)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn out_of_range_unaligned_offset(what: &'static str, offset: usize) -> FrankenError {
+        FrankenError::OutOfRange {
+            what: what.to_owned(),
+            value: format!("unaligned offset={offset}"),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn out_of_range_bounds(
+        what: &'static str,
+        offset: usize,
+        width: usize,
+        len: usize,
+    ) -> FrankenError {
+        FrankenError::OutOfRange {
+            what: what.to_owned(),
+            value: format!("offset={offset} width={width} len={len}"),
+        }
     }
 }
 

@@ -49,7 +49,7 @@
 use std::borrow::Cow;
 
 use fsqlite_parser::TokenKind;
-use fsqlite_types::value::SqliteValue;
+use fsqlite_types::value::{SmallText, SqliteValue};
 use smallvec::SmallVec;
 
 /// Most parameters one statement may be rewritten to. A wider row stays
@@ -128,35 +128,67 @@ impl ParameterizedLiteralStatement<'_> {
 
 /// Rewrite `sql` to its parameterized form when it is one of the shapes this
 /// module recognizes; `None` for everything else.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn parameterize_literal_statement(
     sql: &str,
 ) -> Option<ParameterizedLiteralStatement<'_>> {
+    parameterize_literal_statement_with_buf(sql, String::new()).ok()
+}
+
+/// Rewrite `sql` to its parameterized form while reusing `out`'s heap
+/// capacity when available (bd-ih8ak).
+///
+/// On recognition, returns `Ok(statement)` whose `statement.sql` owns `out`'s
+/// buffer (callers can reclaim it after cache lookup via `std::mem::take`).
+/// On rejection, returns `Err(out)` so the caller can keep the buffer warm.
+pub(super) fn parameterize_literal_statement_with_buf(
+    sql: &str,
+    mut out: String,
+) -> Result<ParameterizedLiteralStatement<'_>, String> {
+    out.clear();
     let mut scan = Scan {
         sql,
         bytes: sql.as_bytes(),
         pos: 0,
-        out: String::new(),
+        out,
         copied_to: 0,
         params: SmallVec::new(),
         slots: SmallVec::new(),
     };
-    let verb = scan.word()?;
+    let Some(verb) = scan.word() else {
+        return Err(scan.out);
+    };
     let (kind, table, key_column) = if verb.eq_ignore_ascii_case("insert") {
-        (LiteralStatementKind::Insert, scan.insert()?, None)
+        let Some(table) = scan.insert() else {
+            return Err(scan.out);
+        };
+        (LiteralStatementKind::Insert, table, None)
     } else if verb.eq_ignore_ascii_case("select") {
-        if scan.peek()? == b'*' {
+        let Some(first_byte) = scan.peek() else {
+            return Err(scan.out);
+        };
+        if first_byte == b'*' {
             scan.pos += 1;
         } else {
-            let first = scan.identifier()?;
-            let next = scan.peek()?;
+            let Some(first) = scan.identifier() else {
+                return Err(scan.out);
+            };
+            let Some(next) = scan.peek() else {
+                return Err(scan.out);
+            };
             if next == b'(' {
                 return scan.finish_aggregate_select(first);
             }
             if next == b',' {
                 scan.pos += 1;
                 loop {
-                    scan.identifier()?;
-                    if scan.peek()? == b',' {
+                    if scan.identifier().is_none() {
+                        return Err(scan.out);
+                    }
+                    let Some(sep) = scan.peek() else {
+                        return Err(scan.out);
+                    };
+                    if sep == b',' {
                         scan.pos += 1;
                     } else {
                         break;
@@ -164,21 +196,33 @@ pub(super) fn parameterize_literal_statement(
                 }
             }
         }
-        scan.keyword("from")?;
-        let table = scan.identifier()?;
-        let key = scan.key_filter()?;
+        if scan.keyword("from").is_none() {
+            return Err(scan.out);
+        }
+        let Some(table) = scan.identifier() else {
+            return Err(scan.out);
+        };
+        let Some(key) = scan.key_filter() else {
+            return Err(scan.out);
+        };
         (LiteralStatementKind::Select, table, Some(key))
     } else if verb.eq_ignore_ascii_case("update") {
-        let (table, key) = scan.update()?;
+        let Some((table, key)) = scan.update() else {
+            return Err(scan.out);
+        };
         (LiteralStatementKind::Update, table, Some(key))
     } else if verb.eq_ignore_ascii_case("delete") {
-        let (table, key) = scan.delete()?;
+        let Some((table, key)) = scan.delete() else {
+            return Err(scan.out);
+        };
         (LiteralStatementKind::Delete, table, Some(key))
     } else {
-        return None;
+        return Err(scan.out);
     };
-    scan.finish()?;
-    Some(ParameterizedLiteralStatement {
+    if scan.finish().is_none() {
+        return Err(scan.out);
+    }
+    Ok(ParameterizedLiteralStatement {
         kind,
         sql: scan.out,
         params: scan.params,
@@ -261,7 +305,9 @@ impl<'a> Scan<'a> {
     #[inline(always)]
     fn identifier(&mut self) -> Option<&'a str> {
         let word = self.word()?;
-        TokenKind::lookup_keyword(word).is_none().then_some(word)
+        // Shortest SQLite keyword is 2 bytes (`AS`, `BY`, `DO`, `IF`, `IN`,
+        // `IS`, `NO`, `OF`, `ON`, `OR`, `TO`); 1-byte words are always identifiers.
+        (word.len() == 1 || TokenKind::lookup_keyword(word).is_none()).then_some(word)
     }
 
     fn punctuation(&mut self, expected: u8) -> Option<()> {
@@ -279,15 +325,28 @@ impl<'a> Scan<'a> {
         if self.params.len() >= MAX_LITERAL_PARAMETERS {
             return None;
         }
-        if self.out.capacity() == 0 {
-            self.out.reserve(self.sql.len());
+        if self.out.capacity() < self.sql.len() {
+            self.out.reserve(self.sql.len() - self.out.len());
         }
         self.out.push_str(self.sql.get(self.copied_to..start)?);
         let rewritten_start = self.out.len();
         self.params.push(value);
+        let idx = self.params.len();
         self.out.push('?');
-        let mut digits = itoa::Buffer::new();
-        self.out.push_str(digits.format(self.params.len()));
+        // `idx` is bounded by `MAX_LITERAL_PARAMETERS` (256).
+        if idx < 10 {
+            #[allow(clippy::cast_possible_truncation)]
+            self.out.push((b'0' + idx as u8) as char);
+        } else if idx < 100 {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                self.out.push((b'0' + (idx / 10) as u8) as char);
+                self.out.push((b'0' + (idx % 10) as u8) as char);
+            }
+        } else {
+            let mut digits = itoa::Buffer::new();
+            self.out.push_str(digits.format(idx));
+        }
         self.slots.push(Slot {
             rewritten_start,
             rewritten_end: self.out.len(),
@@ -306,25 +365,59 @@ impl<'a> Scan<'a> {
     /// into a letter.
     fn unsigned_number(&mut self, negative: bool) -> Option<SqliteValue> {
         let start = self.pos;
+        let bytes = self.bytes;
+        let len = bytes.len();
         let mut end = start;
-        while self.bytes.get(end).is_some_and(u8::is_ascii_digit) {
+        let mut acc: u64 = 0;
+        while end < len {
+            let b = bytes[end];
+            if !b.is_ascii_digit() {
+                break;
+            }
+            acc = acc.wrapping_mul(10).wrapping_add(u64::from(b - b'0'));
             end += 1;
         }
         if end == start {
             return None;
         }
-        let mut is_float = false;
-        if self.bytes.get(end) == Some(&b'.') {
-            let fraction = end + 1;
-            let mut fraction_end = fraction;
-            while self.bytes.get(fraction_end).is_some_and(u8::is_ascii_digit) {
-                fraction_end += 1;
-            }
-            if fraction_end == fraction {
-                return None;
-            }
-            is_float = true;
-            end = fraction_end;
+        let next = bytes.get(end).copied();
+        if next == Some(b'.') {
+            return self.unsigned_float(start, end, negative);
+        }
+        if next.is_some_and(|byte| {
+            byte.is_ascii_alphabetic() || byte == b'_' || byte == b'.' || byte >= 0x80
+        }) {
+            return None;
+        }
+        // Any decimal digit sequence of <= 18 digits is strictly <= 10^18 - 1 < i64::MAX
+        // (even with leading zeros), so `acc` cannot overflow and matches `str::parse::<i64>()`.
+        // Longer sequences (19+ digits, including i64::MAX / overflow to REAL) fall back to
+        // `str::parse::<i64>()` to preserve exact SQLite overflow rejection.
+        let value = if end - start <= 18 {
+            #[allow(clippy::cast_possible_wrap)]
+            let value = acc as i64;
+            SqliteValue::Integer(if negative { -value } else { value })
+        } else {
+            let text = self.sql.get(start..end)?;
+            // Too large for i64 is a REAL to SQLite, except right after a
+            // minus sign: neither is what a bound integer would be.
+            let value = text.parse::<i64>().ok()?;
+            SqliteValue::Integer(if negative { -value } else { value })
+        };
+        self.pos = end;
+        Some(value)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unsigned_float(&mut self, start: usize, dot_pos: usize, negative: bool) -> Option<SqliteValue> {
+        let fraction = dot_pos + 1;
+        let mut end = fraction;
+        while self.bytes.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        }
+        if end == fraction {
+            return None;
         }
         if self
             .bytes
@@ -334,20 +427,12 @@ impl<'a> Scan<'a> {
             return None;
         }
         let text = self.sql.get(start..end)?;
-        let value = if is_float {
-            let value = text.parse::<f64>().ok()?;
-            if !value.is_finite() {
-                return None;
-            }
-            SqliteValue::Float(if negative { -value } else { value })
-        } else {
-            // Too large for i64 is a REAL to SQLite, except right after a
-            // minus sign: neither is what a bound integer would be.
-            let value = text.parse::<i64>().ok()?;
-            SqliteValue::Integer(if negative { -value } else { value })
-        };
+        let value = text.parse::<f64>().ok()?;
+        if !value.is_finite() {
+            return None;
+        }
         self.pos = end;
-        Some(value)
+        Some(SqliteValue::Float(if negative { -value } else { value }))
     }
 
     /// An optionally signed number, with the byte range it spans (sign
@@ -374,10 +459,32 @@ impl<'a> Scan<'a> {
     /// A single-quoted string at the current position: its value with
     /// doubled quotes undone, and the scan left just past the closing quote.
     fn string(&mut self) -> Option<SqliteValue> {
-        let mut cursor = self.pos + 1;
-        let mut value = String::new();
+        let start = self.pos + 1;
+        let rel = self.bytes.get(start..)?.iter().position(|&byte| byte == b'\'')?;
+        let quote = start + rel;
+        if self.bytes.get(quote + 1) != Some(&b'\'') {
+            self.pos = quote + 1;
+            return Some(SqliteValue::Text(SmallText::new(
+                self.sql.get(start..quote)?,
+            )));
+        }
+        self.string_escaped(start, quote)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn string_escaped(&mut self, start: usize, first_quote: usize) -> Option<SqliteValue> {
+        let mut value = String::with_capacity((first_quote - start).saturating_add(16));
+        value.push_str(self.sql.get(start..first_quote)?);
+        value.push('\'');
+        let mut cursor = first_quote + 2;
         loop {
-            let quote = cursor + self.bytes.get(cursor..)?.iter().position(|byte| *byte == b'\'')?;
+            let quote = cursor
+                + self
+                    .bytes
+                    .get(cursor..)?
+                    .iter()
+                    .position(|&byte| byte == b'\'')?;
             value.push_str(self.sql.get(cursor..quote)?);
             if self.bytes.get(quote + 1) == Some(&b'\'') {
                 value.push('\'');
@@ -467,21 +574,33 @@ impl<'a> Scan<'a> {
     fn finish_aggregate_select(
         mut self,
         first: &'a str,
-    ) -> Option<ParameterizedLiteralStatement<'a>> {
-        self.aggregate_args(first)?;
-        while self.peek()? == b',' {
+    ) -> Result<ParameterizedLiteralStatement<'a>, String> {
+        if self.aggregate_args(first).is_none() {
+            return Err(self.out);
+        }
+        while self.peek() == Some(b',') {
             self.pos += 1;
-            let name = self.identifier()?;
+            let Some(name) = self.identifier() else {
+                return Err(self.out);
+            };
             // A bare column beside an aggregate reports a row the plan
             // chooses, so any non-aggregate result item refuses the statement.
             if self.peek() != Some(b'(') {
-                return None;
+                return Err(self.out);
             }
-            self.aggregate_args(name)?;
+            if self.aggregate_args(name).is_none() {
+                return Err(self.out);
+            }
         }
-        self.keyword("from")?;
-        let table = self.identifier()?;
-        let first_key = self.key_filter()?;
+        if self.keyword("from").is_none() {
+            return Err(self.out);
+        }
+        let Some(table) = self.identifier() else {
+            return Err(self.out);
+        };
+        let Some(first_key) = self.key_filter() else {
+            return Err(self.out);
+        };
         let mut keys: Cow<'a, str> = Cow::Borrowed(first_key);
         // Further terms are `AND k = int`; any other word after a term
         // (OR, ORDER, LIMIT, GROUP, ...) refuses the statement.
@@ -489,8 +608,12 @@ impl<'a> Scan<'a> {
             .peek()
             .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
         {
-            self.keyword("and")?;
-            let next_key = self.key_term()?;
+            if self.keyword("and").is_none() {
+                return Err(self.out);
+            }
+            let Some(next_key) = self.key_term() else {
+                return Err(self.out);
+            };
             let owned = keys.to_mut();
             owned.push(',');
             owned.push_str(next_key);
@@ -500,10 +623,13 @@ impl<'a> Scan<'a> {
             self.pos += 1;
         }
         if self.peek().is_some() || self.params.is_empty() {
-            return None;
+            return Err(self.out);
         }
-        self.out.push_str(self.sql.get(self.copied_to..)?);
-        Some(ParameterizedLiteralStatement {
+        let Some(tail) = self.sql.get(self.copied_to..) else {
+            return Err(self.out);
+        };
+        self.out.push_str(tail);
+        Ok(ParameterizedLiteralStatement {
             kind: LiteralStatementKind::AggregateSelect,
             sql: self.out,
             params: self.params,

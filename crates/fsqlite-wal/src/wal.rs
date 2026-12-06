@@ -851,10 +851,17 @@ impl<F: VfsFile> WalFile<F> {
     fn record_written_frame_headers(
         &mut self,
         start_frame_index: usize,
-        headers: Vec<RecordedFrameHeader>,
+        headers: smallvec::SmallVec<[RecordedFrameHeader; 8]>,
     ) {
         if self.frame_headers.len() == start_frame_index {
-            self.extend_recorded_frame_headers(headers);
+            let room = self
+                .frame_header_cap
+                .saturating_sub(self.frame_headers.len());
+            if headers.len() <= room {
+                self.frame_headers.extend(headers);
+            } else {
+                self.frame_headers.extend(headers.into_iter().take(room));
+            }
         }
     }
 
@@ -871,10 +878,13 @@ impl<F: VfsFile> WalFile<F> {
     /// The frame headers in a prepared batch about to be written at the
     /// frame count, exactly as they will be on disk; empty when the
     /// remembered prefix does not reach the frame count.
-    fn prepared_batch_headers(&self, prepared_frame_bytes: &[u8]) -> Vec<RecordedFrameHeader> {
+    fn prepared_batch_headers(
+        &self,
+        prepared_frame_bytes: &[u8],
+    ) -> smallvec::SmallVec<[RecordedFrameHeader; 8]> {
         let frames = prepared_frame_bytes.chunks_exact(self.frame_size());
         let count = frames.len().min(self.remaining_frame_header_slots());
-        let mut headers = Vec::with_capacity(count);
+        let mut headers = smallvec::SmallVec::<[RecordedFrameHeader; 8]>::with_capacity(count);
         for frame in frames.take(count) {
             let Ok(header) = WalFrameHeader::from_bytes(&frame[..WAL_FRAME_HEADER_SIZE]) else {
                 break;
@@ -2357,7 +2367,7 @@ impl<F: VfsFile> WalFile<F> {
         frame_count: usize,
         final_running_checksum: SqliteWalChecksum,
         last_commit: Option<(usize, WalFrameHeader)>,
-        written_headers: Vec<RecordedFrameHeader>,
+        written_headers: smallvec::SmallVec<[RecordedFrameHeader; 8]>,
     ) -> Result<()> {
         self.advance_state_after_write(frame_count, final_running_checksum)?;
         if let Some(last_commit) = last_commit {
@@ -2375,23 +2385,25 @@ impl<F: VfsFile> WalFile<F> {
         )?;
 
         let bytes_per_frame = u64::try_from(self.frame_size()).unwrap_or(u64::MAX);
-        let bytes_written = u64::try_from(frame_count)
-            .unwrap_or(u64::MAX)
-            .saturating_mul(bytes_per_frame);
-        let span = tracing::span!(
-            tracing::Level::DEBUG,
-            "wal_batch_write",
-            start_frame_index = start_frame_index,
-            frames_written = frame_count,
-            bytes_written = bytes_written,
-        );
-        let _guard = span.enter();
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let bytes_written = u64::try_from(frame_count)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(bytes_per_frame);
+            let span = tracing::span!(
+                tracing::Level::DEBUG,
+                "wal_batch_write",
+                start_frame_index = start_frame_index,
+                frames_written = frame_count,
+                bytes_written = bytes_written,
+            );
+            let _guard = span.enter();
 
-        debug!(
-            end_frame_count = self.frame_count,
-            frames_written = frame_count,
-            "WAL frames appended in batch"
-        );
+            debug!(
+                end_frame_count = self.frame_count,
+                frames_written = frame_count,
+                "WAL frames appended in batch"
+            );
+        }
 
         for _ in 0..frame_count {
             crate::metrics::GLOBAL_WAL_METRICS.record_frame_write(bytes_per_frame);
@@ -2618,6 +2630,175 @@ impl<F: VfsFile> WalFile<F> {
     ) -> Result<()> {
         self.append_frame_iter_tracked(cx, frames.len(), frames.iter().copied(), completion)
             .await
+    }
+
+    /// Whether [`Self::try_append_frames_tracked_sync`] can execute a batch of
+    /// `frame_count` frames inline without falling back to the async path.
+    #[must_use]
+    pub fn can_try_append_frames_sync(&self, frame_count: usize) -> bool {
+        if frame_count == 0 {
+            return true;
+        }
+        let max_inline = self
+            .file
+            .inline_sync_write_max_bytes()
+            .min(WAL_APPEND_BUFFER_BYTES);
+        if max_inline == 0 {
+            return false;
+        }
+        frame_count
+            .checked_mul(self.frame_size())
+            .is_some_and(|total| total <= max_inline)
+    }
+
+    /// Synchronous inline fast path for [`Self::append_frames_tracked`]
+    /// (`bd-ih8ak` Lever 4).
+    ///
+    /// Returns `Some(Ok(VfsWriteCompletion::already_succeeded()))` when the
+    /// batch fits in a single inline VFS write (`VfsFile::try_write_inline_sync`)
+    /// and completes synchronously without heap-allocating a `VfsWriteCompletion`
+    /// or async future state machine. Returns `None` when the caller must fall
+    /// back to the async `append_frames_tracked` path (e.g., oversized batches
+    /// or backends without inline sync writes).
+    pub fn try_append_frames_tracked_sync(
+        &mut self,
+        cx: &Cx,
+        frames: &[WalAppendFrameRef<'_>],
+    ) -> Option<Result<VfsWriteCompletion>> {
+        let frame_count = frames.len();
+        if frame_count == 0 {
+            return Some(Ok(VfsWriteCompletion::already_succeeded()));
+        }
+
+        #[cfg(any(test, feature = "fault-injection"))]
+        if let Err(err) =
+            crate::fault_hooks::maybe_inject_append_busy(self.frame_count, frame_count)
+        {
+            return Some(Err(err));
+        }
+
+        let frame_size = self.frame_size();
+        let Some(total_bytes) = frame_count.checked_mul(frame_size) else {
+            return Some(Err(FrankenError::DatabaseFull));
+        };
+        if total_bytes > WAL_APPEND_BUFFER_BYTES {
+            return None;
+        }
+        if let Err(err) = self.refuse_append_while_headerless() {
+            return Some(Err(err));
+        }
+        let Some(new_count) = self.frame_count.checked_add(frame_count) else {
+            return Some(Err(FrankenError::DatabaseFull));
+        };
+        if new_count > usize::try_from(u32::MAX).unwrap_or(usize::MAX) {
+            return Some(Err(FrankenError::DatabaseFull));
+        }
+
+        let page_size = self.page_size;
+        let salts = self.header.salts;
+        let big_endian_checksum = self.big_endian_checksum;
+        #[cfg(any(test, feature = "fault-injection"))]
+        let frame_count_before = self.frame_count;
+
+        let mut frame_scratch = std::mem::take(&mut self.frame_scratch);
+        frame_scratch.clear();
+        if frame_scratch.capacity() < total_bytes {
+            let capacity = total_bytes
+                .max(frame_scratch.capacity().saturating_mul(2))
+                .min(WAL_APPEND_BUFFER_BYTES);
+            frame_scratch.reserve_exact(capacity);
+        }
+
+        let mut running_checksum = self.running_checksum;
+        let mut last_commit_offset: Option<usize> = None;
+        for (idx, &frame) in frames.iter().enumerate() {
+            if let Err(err) = validate_append_page_number(frame.page_number) {
+                self.frame_scratch = frame_scratch;
+                return Some(Err(err));
+            }
+            if frame.page_data.len() != page_size {
+                self.frame_scratch = frame_scratch;
+                return Some(Err(FrankenError::WalCorrupt {
+                    detail: format!(
+                        "page data size mismatch in batch frame {idx}: expected {page_size}, got {}",
+                        frame.page_data.len()
+                    ),
+                }));
+            }
+            let Some(buf_offset) = idx.checked_mul(frame_size) else {
+                self.frame_scratch = frame_scratch;
+                return Some(Err(FrankenError::DatabaseFull));
+            };
+            push_wal_frame_bytes(
+                &mut frame_scratch,
+                frame.page_number,
+                frame.db_size_if_commit,
+                salts,
+                frame.page_data,
+            );
+            let frame_slice = &mut frame_scratch[buf_offset..buf_offset + frame_size];
+            match write_wal_frame_checksum(
+                frame_slice,
+                page_size,
+                running_checksum,
+                big_endian_checksum,
+            ) {
+                Ok(next) => running_checksum = next,
+                Err(err) => {
+                    self.frame_scratch = frame_scratch;
+                    return Some(Err(err));
+                }
+            }
+            if frame.db_size_if_commit != 0 {
+                last_commit_offset = Some(idx);
+            }
+        }
+
+        let start_frame_index = self.frame_count;
+        let offset = self.frame_offset(start_frame_index);
+        let last_commit =
+            match self.validated_prepared_commit_header(&frame_scratch, last_commit_offset) {
+                Ok(commit) => commit,
+                Err(err) => {
+                    self.frame_scratch = frame_scratch;
+                    return Some(Err(err));
+                }
+            };
+        let written_headers = self.prepared_batch_headers(&frame_scratch);
+
+        #[cfg(any(test, feature = "fault-injection"))]
+        if let Err(err) = crate::fault_hooks::maybe_inject_crash_at(
+            crate::fault_hooks::CrashBoundary::BeforeWalFrameAppend,
+            &format!("start_frame={start_frame_index} frame_count={frame_count}"),
+        ) {
+            self.frame_scratch = frame_scratch;
+            return Some(Err(err));
+        }
+
+        let Some(write_res) = self.file.try_write_inline_sync(cx, &frame_scratch, offset) else {
+            self.frame_scratch = frame_scratch;
+            return None;
+        };
+        self.frame_scratch = frame_scratch;
+        if let Err(err) = write_res {
+            return Some(Err(err));
+        }
+        if let Err(err) = self.finish_frame_append(
+            start_frame_index,
+            frame_count,
+            running_checksum,
+            last_commit,
+            written_headers,
+        ) {
+            return Some(Err(err));
+        }
+        #[cfg(any(test, feature = "fault-injection"))]
+        if let Err(err) =
+            crate::fault_hooks::maybe_inject_after_append(frame_count_before, frame_count)
+        {
+            return Some(Err(err));
+        }
+        Some(Ok(VfsWriteCompletion::already_succeeded()))
     }
 
     /// Append a known-size iterator of frame references.
@@ -2873,7 +3054,7 @@ impl<F: VfsFile> WalFile<F> {
             let mut last_commit = None;
             let mut frames_written = 0usize;
             let header_room = self.remaining_frame_header_slots();
-            let mut written_headers = Vec::new();
+            let mut written_headers = smallvec::SmallVec::<[RecordedFrameHeader; 8]>::new();
 
             #[cfg(any(test, feature = "fault-injection"))]
             crate::fault_hooks::maybe_inject_crash_at(
@@ -7444,7 +7625,7 @@ mod tests {
             (0..3)
                 .map(|i| FrameSubmission {
                     page_number: page_nums[i],
-                    page_data: pages[i].clone(),
+                    page_data: pages[i].clone().into(),
                     db_size_if_commit: commit_sizes[i],
                 })
                 .collect(),
@@ -7453,7 +7634,7 @@ mod tests {
             (3..6)
                 .map(|i| FrameSubmission {
                     page_number: page_nums[i],
-                    page_data: pages[i].clone(),
+                    page_data: pages[i].clone().into(),
                     db_size_if_commit: commit_sizes[i],
                 })
                 .collect(),

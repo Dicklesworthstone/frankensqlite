@@ -125,7 +125,7 @@ pub use parallel_wal::{
     parallel_wal_lookup_mode_name, parallel_wal_mode_name, parallel_wal_shadow_verdict_name,
     parallel_wal_should_shadow_compare, read_segment, recover_and_apply_segments, recover_segments,
     remove_parallel_wal_coordinator, resolve_parallel_wal_control_surface_from_env, segment_path,
-    write_segment,
+    single_frame_xxh3_128_digest, write_segment,
 };
 pub use per_core_buffer::{
     AppendOutcome, BufferConfig, BufferState, DEFAULT_BUFFER_SLOT_COUNT, EpochConfig,

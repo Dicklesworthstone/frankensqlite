@@ -175,7 +175,7 @@ fn frame_batch_commit_detection() {
     // Non-commit batch: db_size_if_commit == 0 on all frames.
     let frames = vec![FrameSubmission {
         page_number: 1,
-        page_data: vec![0u8; 4096],
+        page_data: vec![0u8; 4096].into(),
         db_size_if_commit: 0,
     }];
     let batch = TransactionFrameBatch::new(frames);
@@ -186,12 +186,12 @@ fn frame_batch_commit_detection() {
     let frames = vec![
         FrameSubmission {
             page_number: 1,
-            page_data: vec![0u8; 4096],
+            page_data: vec![0u8; 4096].into(),
             db_size_if_commit: 0,
         },
         FrameSubmission {
             page_number: 2,
-            page_data: vec![0u8; 4096],
+            page_data: vec![0u8; 4096].into(),
             db_size_if_commit: 100,
         },
     ];
@@ -480,7 +480,7 @@ fn make_batch(num_frames: usize) -> TransactionFrameBatch {
     let frames: Vec<_> = (0..num_frames)
         .map(|i| FrameSubmission {
             page_number: (i + 1) as u32,
-            page_data: vec![0u8; 4096],
+            page_data: vec![0u8; 4096].into(),
             db_size_if_commit: if i == num_frames - 1 { 100 } else { 0 },
         })
         .collect();

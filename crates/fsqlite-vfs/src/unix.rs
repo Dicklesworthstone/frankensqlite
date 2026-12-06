@@ -2980,7 +2980,16 @@ impl UnixFile {
             .as_ref()
             .ok_or_else(|| FrankenError::internal("unix file is closed"))?;
         let total = read_once_at(|chunk, off| file.read_at(chunk, off), buf, offset, "read")?;
-        buf[total..].fill(0);
+        if total < buf.len() {
+            let tail = &mut buf[total..];
+            if tail.len() <= 8 {
+                for byte in tail {
+                    *byte = 0;
+                }
+            } else {
+                tail.fill(0);
+            }
+        }
         if buf.len() <= INLINE_IO_MAX_BYTES {
             checkpoint_or_abort_if_cancel_published(cx)?;
         } else {
@@ -2998,7 +3007,11 @@ impl UnixFile {
             .as_ref()
             .ok_or_else(|| FrankenError::internal("unix file is closed"))?;
         write_full_at(|chunk, off| file.write_at(chunk, off), buf, offset, "write")?;
-        checkpoint_or_abort(cx)
+        if buf.len() <= INLINE_IO_MAX_BYTES {
+            checkpoint_or_abort_if_cancel_published(cx)
+        } else {
+            checkpoint_or_abort(cx)
+        }
     }
 
     /// Attempt to satisfy a read directly from the active read-only database
@@ -4948,6 +4961,31 @@ impl VfsFile for UnixFile {
             return self.read_once_at_sync(cx, buf, offset);
         }
         <Self as VfsFile>::read(self, cx, buf, offset).await
+    }
+
+    fn try_read_once_regular_sync(
+        &self,
+        cx: &Cx,
+        buf: &mut [u8],
+        offset: u64,
+    ) -> Option<Result<usize>> {
+        if buf.len() <= INLINE_IO_MAX_BYTES {
+            Some(self.read_once_at_sync(cx, buf, offset))
+        } else {
+            None
+        }
+    }
+
+    fn inline_sync_write_max_bytes(&self) -> usize {
+        INLINE_IO_MAX_BYTES
+    }
+
+    fn try_write_inline_sync(&self, cx: &Cx, buf: &[u8], offset: u64) -> Option<Result<()>> {
+        if buf.len() <= INLINE_IO_MAX_BYTES {
+            Some(self.write_at_sync(cx, buf, offset))
+        } else {
+            None
+        }
     }
 
     async fn write(&self, cx: &Cx, buf: &[u8], offset: u64) -> Result<()> {

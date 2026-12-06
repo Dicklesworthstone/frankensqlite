@@ -152,7 +152,11 @@ pub struct FrameSubmission {
     /// Database page number this frame writes.
     pub page_number: u32,
     /// Page data (must be exactly `page_size` bytes).
-    pub page_data: Vec<u8>,
+    ///
+    /// Stored as [`fsqlite_types::PageData`] (`bd-ih8ak` Lever 4) so staged
+    /// shared page images pass zero-copy from the pager write set through
+    /// group commit and into `PublishedPages` without extra 4 KiB allocations.
+    pub page_data: fsqlite_types::PageData,
     /// Database size in pages for commit frames, or 0 for non-commit frames.
     pub db_size_if_commit: u32,
 }
@@ -1721,7 +1725,11 @@ impl GroupCommitConsolidator {
         self.promoted_epoch_flusher_vacant = false;
         self.epoch += 1;
 
-        let batches: Vec<_> = self.pending_batches.drain(..).collect();
+        // Drain rather than `mem::take` so `self.pending_batches` keeps its
+        // ring-buffer allocation across steady-state commits instead of hitting
+        // `RawVec::finish_grow` on every single `submit()` (`bd-ih8ak`).
+        let mut batches = Vec::with_capacity(self.pending_batches.len());
+        batches.extend(self.pending_batches.drain(..));
         GLOBAL_CONSOLIDATION_METRICS.record_flush_batch_size(batches.len());
         let frame_count = self.pending_frame_count;
         self.pending_frame_count = 0;
@@ -1958,7 +1966,7 @@ pub async fn write_consolidated_frames<F: VfsFile>(
     let frame_refs = batches.iter().flat_map(|batch| {
         batch.frames.iter().map(|frame| WalAppendFrameRef {
             page_number: frame.page_number,
-            page_data: &frame.page_data,
+            page_data: frame.page_data.as_slice(),
             db_size_if_commit: frame.db_size_if_commit,
         })
     });
@@ -2065,7 +2073,7 @@ mod tests {
         let mut c = GroupCommitConsolidator::new(GroupCommitConfig::default());
         let batch = TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 1,
-            page_data: sample_page(0x01),
+            page_data: sample_page(0x01).into(),
             db_size_if_commit: 0,
         }]);
         let receipt = c.submit_batch(batch).unwrap();
@@ -2081,7 +2089,7 @@ mod tests {
 
         let batch1 = TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 1,
-            page_data: sample_page(0x01),
+            page_data: sample_page(0x01).into(),
             db_size_if_commit: 0,
         }]);
         assert_eq!(
@@ -2091,7 +2099,7 @@ mod tests {
 
         let batch2 = TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 2,
-            page_data: sample_page(0x02),
+            page_data: sample_page(0x02).into(),
             db_size_if_commit: 0,
         }]);
         assert_eq!(
@@ -2109,7 +2117,7 @@ mod tests {
             let receipt = c
                 .submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
                     page_number,
-                    page_data: sample_page(u8::try_from(page_number).unwrap()),
+                    page_data: sample_page(u8::try_from(page_number).unwrap()).into(),
                     db_size_if_commit: page_number,
                 }]))
                 .unwrap();
@@ -2128,7 +2136,7 @@ mod tests {
         let replacement = c
             .submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 3,
-                page_data: sample_page(0x03),
+                page_data: sample_page(0x03).into(),
                 db_size_if_commit: 3,
             }]))
             .unwrap();
@@ -2145,7 +2153,7 @@ mod tests {
         let receipt = c
             .submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 1,
-                page_data: sample_page(0x01),
+                page_data: sample_page(0x01).into(),
                 db_size_if_commit: 1,
             }]))
             .unwrap();
@@ -2172,7 +2180,7 @@ mod tests {
         for i in 0..3u8 {
             let batch = TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: u32::from(i) + 1,
-                page_data: sample_page(i),
+                page_data: sample_page(i).into(),
                 db_size_if_commit: if i == 2 { 3 } else { 0 },
             }]);
             c.submit_batch(batch).unwrap();
@@ -2190,7 +2198,7 @@ mod tests {
         // Pipelined submissions during FLUSHING become waiters for the next epoch.
         let batch_extra = TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 10,
-            page_data: sample_page(0x10),
+            page_data: sample_page(0x10).into(),
             db_size_if_commit: 0,
         }]);
         let receipt = c.submit_batch(batch_extra).unwrap();
@@ -2271,7 +2279,7 @@ mod tests {
             for i in 0..40_u32 {
                 c.submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
                     page_number: i + 1,
-                    page_data: sample_page(0),
+                    page_data: sample_page(0).into(),
                     db_size_if_commit: if i == 39 { 40 } else { 0 },
                 }]))
                 .unwrap();
@@ -2299,7 +2307,7 @@ mod tests {
         // First cycle.
         let batch1 = TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 1,
-            page_data: sample_page(0x01),
+            page_data: sample_page(0x01).into(),
             db_size_if_commit: 1,
         }]);
         c.submit_batch(batch1).unwrap();
@@ -2310,7 +2318,7 @@ mod tests {
         // Second submission auto-transitions to FILLING.
         let batch2 = TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 2,
-            page_data: sample_page(0x02),
+            page_data: sample_page(0x02).into(),
             db_size_if_commit: 2,
         }]);
         let receipt = c.submit_batch(batch2).unwrap();
@@ -2331,7 +2339,7 @@ mod tests {
         for i in 0..2u8 {
             c.submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: u32::from(i) + 1,
-                page_data: sample_page(i),
+                page_data: sample_page(i).into(),
                 db_size_if_commit: 0,
             }]))
             .unwrap();
@@ -2342,7 +2350,7 @@ mod tests {
         assert!(!c.is_full());
         c.submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 3,
-            page_data: sample_page(2),
+            page_data: sample_page(2).into(),
             db_size_if_commit: 3,
         }]))
         .unwrap();
@@ -2358,7 +2366,7 @@ mod tests {
         });
         late.submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 1,
-            page_data: sample_page(0),
+            page_data: sample_page(0).into(),
             db_size_if_commit: 1,
         }]))
         .unwrap();
@@ -2373,7 +2381,7 @@ mod tests {
         // Submit and begin flush.
         c.submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 1,
-            page_data: sample_page(0x01),
+            page_data: sample_page(0x01).into(),
             db_size_if_commit: 1,
         }]))
         .unwrap();
@@ -2396,7 +2404,7 @@ mod tests {
 
         c.submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 1,
-            page_data: sample_page(0x01),
+            page_data: sample_page(0x01).into(),
             db_size_if_commit: 1,
         }]))
         .unwrap();
@@ -2408,7 +2416,7 @@ mod tests {
         let receipt = c
             .submit_batch(TransactionFrameBatch::new(vec![FrameSubmission {
                 page_number: 2,
-                page_data: sample_page(0x02),
+                page_data: sample_page(0x02).into(),
                 db_size_if_commit: 2,
             }]))
             .unwrap();
@@ -2425,7 +2433,7 @@ mod tests {
 
         let batch1 = TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 1,
-            page_data: sample_page(0x01),
+            page_data: sample_page(0x01).into(),
             db_size_if_commit: 1,
         }]);
         assert_eq!(
@@ -2439,7 +2447,7 @@ mod tests {
 
         let pipelined_batch = TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 2,
-            page_data: sample_page(0x02),
+            page_data: sample_page(0x02).into(),
             db_size_if_commit: 2,
         }]);
         let receipt = c.submit_batch(pipelined_batch).unwrap();
@@ -2460,7 +2468,7 @@ mod tests {
 
         let takeover_batch = TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 3,
-            page_data: sample_page(0x03),
+            page_data: sample_page(0x03).into(),
             db_size_if_commit: 3,
         }]);
         let receipt = c.submit_batch(takeover_batch).unwrap();
@@ -2492,17 +2500,17 @@ mod tests {
         let batches = vec![TransactionFrameBatch::new(vec![
             FrameSubmission {
                 page_number: 1,
-                page_data: sample_page(0x01),
+                page_data: sample_page(0x01).into(),
                 db_size_if_commit: 0,
             },
             FrameSubmission {
                 page_number: 2,
-                page_data: sample_page(0x02),
+                page_data: sample_page(0x02).into(),
                 db_size_if_commit: 0,
             },
             FrameSubmission {
                 page_number: 3,
-                page_data: sample_page(0x03),
+                page_data: sample_page(0x03).into(),
                 db_size_if_commit: 3,
             },
         ])];
@@ -2541,24 +2549,24 @@ mod tests {
             TransactionFrameBatch::new(vec![
                 FrameSubmission {
                     page_number: 10,
-                    page_data: sample_page(0x10),
+                    page_data: sample_page(0x10).into(),
                     db_size_if_commit: 0,
                 },
                 FrameSubmission {
                     page_number: 11,
-                    page_data: sample_page(0x11),
+                    page_data: sample_page(0x11).into(),
                     db_size_if_commit: 11,
                 },
             ]),
             TransactionFrameBatch::new(vec![
                 FrameSubmission {
                     page_number: 20,
-                    page_data: sample_page(0x20),
+                    page_data: sample_page(0x20).into(),
                     db_size_if_commit: 0,
                 },
                 FrameSubmission {
                     page_number: 21,
-                    page_data: sample_page(0x21),
+                    page_data: sample_page(0x21).into(),
                     db_size_if_commit: 21,
                 },
             ]),
@@ -2597,12 +2605,12 @@ mod tests {
         let batches = vec![TransactionFrameBatch::new(vec![
             FrameSubmission {
                 page_number: 3,
-                page_data: sample_page(0x03),
+                page_data: sample_page(0x03).into(),
                 db_size_if_commit: 0,
             },
             FrameSubmission {
                 page_number: 4,
-                page_data: sample_page(0x04),
+                page_data: sample_page(0x04).into(),
                 db_size_if_commit: 4,
             },
         ])];
@@ -2647,7 +2655,7 @@ mod tests {
 
         let batches = vec![TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 1,
-            page_data: vec![0u8; 100], // wrong size
+            page_data: vec![0u8; 100].into(), // wrong size
             db_size_if_commit: 0,
         }])];
 
@@ -2819,12 +2827,12 @@ mod tests {
         let batch_with_commit = TransactionFrameBatch::new(vec![
             FrameSubmission {
                 page_number: 1,
-                page_data: vec![],
+                page_data: vec![].into(),
                 db_size_if_commit: 0,
             },
             FrameSubmission {
                 page_number: 2,
-                page_data: vec![],
+                page_data: vec![].into(),
                 db_size_if_commit: 5,
             },
         ]);
@@ -2832,7 +2840,7 @@ mod tests {
 
         let batch_without = TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 1,
-            page_data: vec![],
+            page_data: vec![].into(),
             db_size_if_commit: 0,
         }]);
         assert!(!batch_without.has_commit_frame());
@@ -2856,12 +2864,12 @@ mod tests {
         let batch1 = TransactionFrameBatch::new(vec![
             FrameSubmission {
                 page_number: 1,
-                page_data: sample_page(0x01),
+                page_data: sample_page(0x01).into(),
                 db_size_if_commit: 0,
             },
             FrameSubmission {
                 page_number: 2,
-                page_data: sample_page(0x02),
+                page_data: sample_page(0x02).into(),
                 db_size_if_commit: 2,
             },
         ]);
@@ -2871,7 +2879,7 @@ mod tests {
 
         let batch2 = TransactionFrameBatch::new(vec![FrameSubmission {
             page_number: 3,
-            page_data: sample_page(0x03),
+            page_data: sample_page(0x03).into(),
             db_size_if_commit: 3,
         }]);
         let receipt2 = consolidator.submit_batch(batch2).unwrap();
@@ -2881,12 +2889,12 @@ mod tests {
         let batch3 = TransactionFrameBatch::new(vec![
             FrameSubmission {
                 page_number: 4,
-                page_data: sample_page(0x04),
+                page_data: sample_page(0x04).into(),
                 db_size_if_commit: 0,
             },
             FrameSubmission {
                 page_number: 5,
-                page_data: sample_page(0x05),
+                page_data: sample_page(0x05).into(),
                 db_size_if_commit: 5,
             },
         ]);
@@ -3149,7 +3157,7 @@ mod tests {
     fn transaction_frame_batch_builders() {
         let frame = FrameSubmission {
             page_number: 5,
-            page_data: vec![0u8; 16],
+            page_data: vec![0u8; 16].into(),
             db_size_if_commit: 0,
         };
         let batch = TransactionFrameBatch::new(vec![frame.clone()])
@@ -3183,7 +3191,7 @@ mod tests {
     fn frame_submission_debug_clone() {
         let fs = FrameSubmission {
             page_number: 42,
-            page_data: vec![0xAB; 8],
+            page_data: vec![0xAB; 8].into(),
             db_size_if_commit: 0,
         };
         let cloned = fs.clone();

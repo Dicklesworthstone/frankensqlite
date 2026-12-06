@@ -1774,6 +1774,33 @@ impl VfsFile for IoUringFile {
         self.read_data_path(cx, buf, offset).await
     }
 
+    fn try_read_once_regular_sync(
+        &self,
+        cx: &Cx,
+        buf: &mut [u8],
+        offset: u64,
+    ) -> Option<Result<usize>> {
+        if buf.is_empty() {
+            return Some(checkpoint_or_abort(cx).map(|()| 0));
+        }
+        if buf.len() <= INLINE_IO_MAX_BYTES && FORCE_RING_READS_DEPTH.load(Ordering::Acquire) == 0 {
+            Some(self.inner.read_once_at_sync(cx, buf, offset))
+        } else {
+            None
+        }
+    }
+
+    fn inline_sync_write_max_bytes(&self) -> usize {
+        self.inner.inline_sync_write_max_bytes()
+    }
+
+    fn try_write_inline_sync(&self, cx: &Cx, buf: &[u8], offset: u64) -> Option<Result<()>> {
+        if buf.is_empty() {
+            return Some(checkpoint_or_abort(cx));
+        }
+        self.inner.try_write_inline_sync(cx, buf, offset)
+    }
+
     fn positional_reader(&self) -> Option<Arc<std::fs::File>> {
         self.inner.positional_reader()
     }

@@ -1227,7 +1227,7 @@ fn rewind_table_to_prior(
 #[derive(Debug, Clone)]
 pub struct RowidAllocSavepointMark {
     session_id: u64,
-    entries: Vec<(AllocatorKey, PriorTableState, u64)>,
+    entries: smallvec::SmallVec<[(AllocatorKey, PriorTableState, u64); 4]>,
 }
 
 impl RowidAllocSavepointMark {

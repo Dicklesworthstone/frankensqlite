@@ -450,6 +450,61 @@ impl ParallelWalFramePayloadDigestBuilder {
     }
 }
 
+/// Fast one-shot XXH3-128 frame-payload digest for a single frame (`ordinal = 0`).
+///
+/// Produces the exact same 32-byte digest as [`ParallelWalFramePayloadDigestBuilder::new`]
+/// followed by one [`ParallelWalFramePayloadDigestBuilder::update`] and
+/// [`ParallelWalFramePayloadDigestBuilder::finalize`], while avoiding streaming
+/// `Xxh3Default` state initialization and 256-byte stripe re-buffering on the
+/// single-frame commit hot path (`bd-ih8ak` Lever 4 v3).
+#[must_use]
+pub fn single_frame_xxh3_128_digest(
+    page_number: PageNumber,
+    db_size_if_commit: u32,
+    payload: &[u8],
+) -> [u8; 32] {
+    const MAX_THREAD_LOCAL_PAYLOAD_BYTES: usize = 65_536;
+    if payload.len() <= MAX_THREAD_LOCAL_PAYLOAD_BYTES {
+        std::thread_local! {
+            static SINGLE_FRAME_DIGEST_BUF: std::cell::RefCell<Vec<u8>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let fast = SINGLE_FRAME_DIGEST_BUF.with(|cell| {
+            let Ok(mut buf) = cell.try_borrow_mut() else {
+                return None;
+            };
+            let domain_len = PARALLEL_WAL_FRAME_PAYLOAD_DIGEST_XXH3_DOMAIN.len();
+            let payload_len = u64::try_from(payload.len())
+                .expect("parallel WAL frame payload length exceeds u64");
+            let total_len = domain_len + FRAME_PAYLOAD_DIGEST_FIELD_BYTES + payload.len();
+            if buf.is_empty() {
+                buf.reserve(total_len.max(domain_len + FRAME_PAYLOAD_DIGEST_FIELD_BYTES + 4096));
+                buf.extend_from_slice(PARALLEL_WAL_FRAME_PAYLOAD_DIGEST_XXH3_DOMAIN);
+            } else {
+                buf.truncate(domain_len);
+                if buf.capacity() < total_len {
+                    buf.reserve(total_len - domain_len);
+                }
+            }
+            let mut fields = [0_u8; FRAME_PAYLOAD_DIGEST_FIELD_BYTES];
+            fields[8..12].copy_from_slice(&page_number.get().to_le_bytes());
+            fields[12..16].copy_from_slice(&db_size_if_commit.to_le_bytes());
+            fields[16..].copy_from_slice(&payload_len.to_le_bytes());
+            buf.extend_from_slice(&fields);
+            buf.extend_from_slice(payload);
+            let mut digest = [0_u8; PARALLEL_WAL_FRAME_PAYLOAD_DIGEST_SIZE];
+            digest[..16].copy_from_slice(&xxhash_rust::xxh3::xxh3_128(&buf).to_le_bytes());
+            Some(digest)
+        });
+        if let Some(digest) = fast {
+            return digest;
+        }
+    }
+    let mut builder = ParallelWalFramePayloadDigestBuilder::new();
+    builder.update(page_number, db_size_if_commit, payload);
+    builder.finalize()
+}
+
 impl Blake3FramePayloadDigest {
     /// Append `bytes` to the hashed stream, handing the hasher every whole
     /// block as soon as it is complete.
@@ -915,27 +970,61 @@ impl ParallelWalCommitCertificate {
     /// Append the exact canonical byte layout into `bytes` without allocating
     /// an intermediate buffer (bd-ih8ak Lever 3).
     pub fn write_canonical_bytes_into(&self, bytes: &mut Vec<u8>) {
-        bytes.extend_from_slice(&self.format_version.to_le_bytes());
-        bytes.push(match self.residue {
+        self.write_canonical_bytes_with(|slice| bytes.extend_from_slice(slice));
+    }
+
+    #[inline]
+    fn write_canonical_bytes_with(&self, mut push: impl FnMut(&[u8])) {
+        push(&self.format_version.to_le_bytes());
+        let residue_byte = [match self.residue {
             ParallelWalOrderedResidue::CommitCertificateThenPublish => 1,
-        });
-        bytes.extend_from_slice(&self.certificate_epoch.to_le_bytes());
-        bytes.extend_from_slice(&self.commit_seq_lo.get().to_le_bytes());
-        bytes.extend_from_slice(&self.commit_seq_hi.get().to_le_bytes());
-        bytes.extend_from_slice(&self.durable_segment_epoch.to_le_bytes());
-        bytes.extend_from_slice(&self.lane_count.to_le_bytes());
-        bytes.extend_from_slice(
+        }];
+        push(&residue_byte);
+        push(&self.certificate_epoch.to_le_bytes());
+        push(&self.commit_seq_lo.get().to_le_bytes());
+        push(&self.commit_seq_hi.get().to_le_bytes());
+        push(&self.durable_segment_epoch.to_le_bytes());
+        push(&self.lane_count.to_le_bytes());
+        push(
             &u32::try_from(self.lane_record_counts.len())
                 .unwrap_or(u32::MAX)
                 .to_le_bytes(),
         );
         for record_count in &self.lane_record_counts {
-            bytes.extend_from_slice(&record_count.to_le_bytes());
+            push(&record_count.to_le_bytes());
         }
-        bytes.extend_from_slice(&self.db_size_pages.to_le_bytes());
-        bytes.extend_from_slice(&self.page_set_size.to_le_bytes());
-        bytes.extend_from_slice(&self.wal_frame_payload_digest);
-        bytes.push(u8::from(self.fallback_active));
+        push(&self.db_size_pages.to_le_bytes());
+        push(&self.page_set_size.to_le_bytes());
+        push(&self.wal_frame_payload_digest);
+        let fallback_byte = [u8::from(self.fallback_active)];
+        push(&fallback_byte);
+    }
+
+    fn write_canonical_bytes_into_slice(&self, dst: &mut [u8]) {
+        debug_assert_eq!(dst.len(), self.canonical_byte_len());
+        dst[0..2].copy_from_slice(&self.format_version.to_le_bytes());
+        dst[2] = match self.residue {
+            ParallelWalOrderedResidue::CommitCertificateThenPublish => 1,
+        };
+        dst[3..11].copy_from_slice(&self.certificate_epoch.to_le_bytes());
+        dst[11..19].copy_from_slice(&self.commit_seq_lo.get().to_le_bytes());
+        dst[19..27].copy_from_slice(&self.commit_seq_hi.get().to_le_bytes());
+        dst[27..35].copy_from_slice(&self.durable_segment_epoch.to_le_bytes());
+        dst[35..37].copy_from_slice(&self.lane_count.to_le_bytes());
+        dst[37..41].copy_from_slice(
+            &u32::try_from(self.lane_record_counts.len())
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        );
+        let mut pos = 41_usize;
+        for &record_count in &self.lane_record_counts {
+            dst[pos..pos + 4].copy_from_slice(&record_count.to_le_bytes());
+            pos += 4;
+        }
+        dst[pos..pos + 4].copy_from_slice(&self.db_size_pages.to_le_bytes());
+        dst[pos + 4..pos + 8].copy_from_slice(&self.page_set_size.to_le_bytes());
+        dst[pos + 8..pos + 40].copy_from_slice(&self.wal_frame_payload_digest);
+        dst[pos + 40] = u8::from(self.fallback_active);
     }
 
     #[must_use]
@@ -1133,33 +1222,93 @@ impl ParallelWalDurableCertificateRecord {
             && self.certificate.wal_frame_payload_digest == actual_wal_frame_payload_digest
     }
 
-    /// Encode one self-delimiting sidecar record.
+    /// Construct a durable record and encode it into a stack-backed `SmallVec`
+    /// in a single canonical-serialization pass (`bd-ih8ak` Lever 4).
+    ///
+    /// Performs the exact same frame-interval and certificate CRC32C validation
+    /// as [`Self::new`] followed by [`Self::to_smallvec_bytes`], hashing the
+    /// encoded canonical certificate slice in place instead of serializing the
+    /// certificate into a separate stack buffer first.
+    pub fn new_encoded_smallvec(
+        wal_generation: WalGenerationIdentity,
+        wal_frame_start: u64,
+        wal_frame_end: u64,
+        db_file_id: [u8; 16],
+        certificate: ParallelWalCommitCertificate,
+    ) -> Result<(Self, smallvec::SmallVec<[u8; 256]>), String> {
+        if wal_frame_start == 0 || wal_frame_end < wal_frame_start {
+            return Err(format!(
+                "invalid durable certificate WAL frame interval {wal_frame_start}..={wal_frame_end}"
+            ));
+        }
+        let record = Self {
+            wal_generation,
+            wal_frame_start,
+            wal_frame_end,
+            db_file_id,
+            certificate,
+            frame_payload_digest_algorithm: ParallelWalFramePayloadDigestAlgorithm::Xxh3_128,
+        };
+        let bytes = record.encode_smallvec_inner(true)?;
+        Ok((record, bytes))
+    }
+
+    /// Encode one self-delimiting sidecar record into a stack-backed
+    /// `SmallVec` (`bd-ih8ak` Lever 4: single-pass fixed-offset write into a
+    /// pre-sized slice, avoiding 22 per-field `extend_from_slice` checks).
     #[must_use]
-    pub fn to_bytes(&self) -> Vec<u8> {
+    pub fn to_smallvec_bytes(&self) -> smallvec::SmallVec<[u8; 256]> {
+        self.encode_smallvec_inner(false)
+            .expect("unchecked certificate encoding cannot fail")
+    }
+
+    fn encode_smallvec_inner(
+        &self,
+        verify_certificate_crc: bool,
+    ) -> Result<smallvec::SmallVec<[u8; 256]>, String> {
         let certificate_len = self.certificate.canonical_byte_len();
         let total_len = Self::FIXED_PREFIX_SIZE
             .saturating_add(certificate_len)
             .saturating_add(4)
             .saturating_add(Self::ENVELOPE_CRC_SIZE)
             .saturating_add(Self::LENGTH_FOOTER_SIZE);
-        let mut bytes = Vec::with_capacity(total_len);
-        bytes.extend_from_slice(&PARALLEL_WAL_DURABLE_CERTIFICATE_MAGIC);
-        bytes.extend_from_slice(&self.record_version().to_le_bytes());
-        bytes.extend_from_slice(&u32::try_from(total_len).unwrap_or(u32::MAX).to_le_bytes());
-        bytes.extend_from_slice(&self.wal_generation.checkpoint_seq.to_le_bytes());
-        bytes.extend_from_slice(&self.wal_generation.salts.salt1.to_le_bytes());
-        bytes.extend_from_slice(&self.wal_generation.salts.salt2.to_le_bytes());
-        bytes.extend_from_slice(&self.wal_frame_start.to_le_bytes());
-        bytes.extend_from_slice(&self.wal_frame_end.to_le_bytes());
+        let mut bytes = smallvec::SmallVec::<[u8; 256]>::new();
+        bytes.resize(total_len, 0);
+        let dst = bytes.as_mut_slice();
+        let total_len_bytes = u32::try_from(total_len).unwrap_or(u32::MAX).to_le_bytes();
+        dst[0..8].copy_from_slice(&PARALLEL_WAL_DURABLE_CERTIFICATE_MAGIC);
+        dst[8..10].copy_from_slice(&self.record_version().to_le_bytes());
+        dst[10..14].copy_from_slice(&total_len_bytes);
+        dst[14..18].copy_from_slice(&self.wal_generation.checkpoint_seq.to_le_bytes());
+        dst[18..22].copy_from_slice(&self.wal_generation.salts.salt1.to_le_bytes());
+        dst[22..26].copy_from_slice(&self.wal_generation.salts.salt2.to_le_bytes());
+        dst[26..34].copy_from_slice(&self.wal_frame_start.to_le_bytes());
+        dst[34..42].copy_from_slice(&self.wal_frame_end.to_le_bytes());
         // bd-85x9y / GH#364: creation-stable db-file identity, fixed 16-byte
         // envelope field between the frame interval and the certificate payload.
-        bytes.extend_from_slice(&self.db_file_id);
-        self.certificate.write_canonical_bytes_into(&mut bytes);
-        bytes.extend_from_slice(&self.certificate.certificate_crc32c.to_le_bytes());
-        let envelope_crc32c = crc32c::crc32c(&bytes);
-        bytes.extend_from_slice(&envelope_crc32c.to_le_bytes());
-        bytes.extend_from_slice(&u32::try_from(total_len).unwrap_or(u32::MAX).to_le_bytes());
-        bytes
+        dst[42..58].copy_from_slice(&self.db_file_id);
+        let cert_start = Self::FIXED_PREFIX_SIZE;
+        let cert_end = cert_start + certificate_len;
+        self.certificate
+            .write_canonical_bytes_into_slice(&mut dst[cert_start..cert_end]);
+        if verify_certificate_crc
+            && crc32c::crc32c(&dst[cert_start..cert_end]) != self.certificate.certificate_crc32c
+        {
+            return Err("durable certificate has invalid certificate checksum".to_owned());
+        }
+        let crc_end = cert_end + 4;
+        dst[cert_end..crc_end].copy_from_slice(&self.certificate.certificate_crc32c.to_le_bytes());
+        let envelope_crc32c = crc32c::crc32c(&dst[..crc_end]);
+        let env_end = crc_end + Self::ENVELOPE_CRC_SIZE;
+        dst[crc_end..env_end].copy_from_slice(&envelope_crc32c.to_le_bytes());
+        dst[env_end..total_len].copy_from_slice(&total_len_bytes);
+        Ok(bytes)
+    }
+
+    /// Encode one self-delimiting sidecar record.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.to_smallvec_bytes().into_vec()
     }
 
     /// Strictly decode exactly one sidecar record.
@@ -5900,6 +6049,29 @@ mod tests {
         let mut digest = [0_u8; 32];
         digest[..16].copy_from_slice(&xxhash_rust::xxh3::xxh3_128(&prefixed).to_le_bytes());
         digest
+    }
+
+    #[test]
+    fn bd_ih8ak_single_frame_xxh3_128_digest_matches_builder() {
+        for (idx, len) in [0_usize, 1, 7, 512, 1024, 4096, 8192, 65_536, 70_000]
+            .into_iter()
+            .enumerate()
+        {
+            let payload: Vec<u8> = (0..len)
+                .map(|i| u8::try_from((i.wrapping_mul(31).wrapping_add(idx)) & 0xFF).unwrap())
+                .collect();
+            let page_no = PageNumber::new(u32::try_from(idx + 1).unwrap()).unwrap();
+            let db_size = if idx % 2 == 0 {
+                u32::try_from(idx + 5).unwrap()
+            } else {
+                0
+            };
+            let mut builder = ParallelWalFramePayloadDigestBuilder::new();
+            builder.update(page_no, db_size, &payload);
+            let expected = builder.finalize();
+            let actual = single_frame_xxh3_128_digest(page_no, db_size, &payload);
+            assert_eq!(actual, expected, "mismatch for payload length {len}");
+        }
     }
 
     #[test]

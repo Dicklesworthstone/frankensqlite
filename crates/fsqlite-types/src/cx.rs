@@ -1172,6 +1172,14 @@ impl BusyWaitBudget {
         self.started.get().copied()
     }
 
+    /// True when this budget's clock was never armed and no other handle shares
+    /// its `Arc<OnceLock<Instant>>`, so the connection may recycle the
+    /// allocation for the next statement (`bd-ih8ak` Lever 4).
+    #[must_use]
+    pub fn is_unused_unique(&self) -> bool {
+        self.started.get().is_none() && Arc::strong_count(&self.started) == 1
+    }
+
     #[must_use]
     pub fn remaining(&self) -> Duration {
         self.timeout.saturating_sub(self.start().elapsed())
@@ -1377,6 +1385,13 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
     #[must_use]
     pub fn busy_wait_budget(&self) -> Option<&BusyWaitBudget> {
         self.busy_wait_budget.as_ref()
+    }
+
+    /// Drop any attached admission budget in place so cached execution contexts
+    /// (such as a parked `VdbeEngine`) release their `BusyWaitBudget` reference
+    /// before the outer statement scope recycles it (`bd-ih8ak`).
+    pub fn clear_busy_wait_budget(&mut self) {
+        self.busy_wait_budget = None;
     }
 
     /// Remove admission timing while preserving cancellation and task lineage.
@@ -1779,6 +1794,23 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
         self.attach_native_cx(native_cx, true, is_infinite);
     }
 
+    /// Attach an owned runtime-root native I/O context minted by a short-lived
+    /// mint-and-exit task (`capture_ambient_io_native_cx`, bd-ih8ak Lever 4 v2).
+    ///
+    /// Unlike [`Self::set_shared_unbounded_native_cx`], cancelling this `Cx`
+    /// still cancels the owned native context (`shared = false`); when its
+    /// budget is [`NativeBudget::INFINITE`], hot checkpoints consult the
+    /// lock-free `OnceLock` slot without locking `attached_native_cx`.
+    #[cfg(feature = "native")]
+    #[doc(hidden)]
+    pub fn set_owned_unbounded_native_cx(&self, native_cx: NativeCx) {
+        let budget = native_cx.budget();
+        let is_infinite = budget.deadline.is_none()
+            && budget.poll_quota == u32::MAX
+            && budget.cost_quota.is_none();
+        self.attach_native_cx(native_cx, false, is_infinite);
+    }
+
     #[cfg(feature = "native")]
     fn attach_native_cx(&self, native_cx: NativeCx, shared: bool, unbounded_shared: bool) {
         let retired = {
@@ -1837,6 +1869,11 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
     #[cfg(not(feature = "native"))]
     #[doc(hidden)]
     pub fn set_shared_unbounded_native_cx<T>(&self, _native_cx: T) {}
+
+    /// Attach an owned unbounded native context shim in non-native builds.
+    #[cfg(not(feature = "native"))]
+    #[doc(hidden)]
+    pub fn set_owned_unbounded_native_cx<T>(&self, _native_cx: T) {}
 
     /// Return the attached native asupersync context, if one exists.
     #[cfg(feature = "native")]
@@ -1927,6 +1964,39 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
         Some((u64::from(priority) << 56) | state_generation)
     }
 
+    #[inline]
+    fn eprocess_debug_tracing_enabled() -> bool {
+        if tracing::level_filters::LevelFilter::current()
+            < tracing::level_filters::LevelFilter::DEBUG
+        {
+            return false;
+        }
+        Self::eprocess_debug_tracing_enabled_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn eprocess_debug_tracing_enabled_slow() -> bool {
+        tracing::enabled!(target: "fsqlite::cx", tracing::Level::DEBUG)
+    }
+
+    #[inline]
+    fn eprocess_fast_path_clear(&self) -> bool {
+        let Some(oracle) = self.inner.eprocess_oracle.get() else {
+            return true;
+        };
+        let Some(expected_stamp) =
+            Self::pack_eprocess_stamp(self.budget.priority, oracle.state_generation())
+        else {
+            return false;
+        };
+        self.inner
+            .last_eprocess_recorded_stamp
+            .load(Ordering::Acquire)
+            == expected_stamp
+            && !Self::eprocess_debug_tracing_enabled()
+    }
+
     #[must_use]
     fn maybe_cancel_via_eprocess(&self) -> bool {
         let Some(oracle) = self.inner.eprocess_oracle.get() else {
@@ -1945,7 +2015,7 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
                 .last_eprocess_recorded_stamp
                 .load(Ordering::Acquire)
                 == expected_stamp
-            && !tracing::enabled!(target: "fsqlite::cx", tracing::Level::DEBUG)
+            && !Self::eprocess_debug_tracing_enabled()
         {
             return false;
         }
@@ -2058,7 +2128,36 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
     /// the cheap atomic said "not cancelled". That showed up as 5.87%
     /// self-time on the 2026-04-23 post-bench-fix MT 8t capture
     /// (`fsqlite-bench-fix-validation-194151`).
+    #[inline]
     pub fn checkpoint(&self) -> Result<()> {
+        if !self.inner.cancel_requested.load(Ordering::Acquire) && self.eprocess_fast_path_clear() {
+            #[cfg(feature = "native")]
+            {
+                if self.inner.has_attached_native_cx.load(Ordering::Acquire) {
+                    if !self
+                        .inner
+                        .attached_native_cx_overridden
+                        .load(Ordering::Acquire)
+                        && let Some(native) = self.inner.shared_unbounded_native_cx.get()
+                        && !native.published_cancel_requested()
+                    {
+                        return Ok(());
+                    }
+                } else if self.inner.fallback_native_cx.get().is_none() {
+                    return Ok(());
+                }
+            }
+            #[cfg(not(feature = "native"))]
+            {
+                return Ok(());
+            }
+        }
+        self.checkpoint_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn checkpoint_slow(&self) -> Result<()> {
         let cancel_requested = self.inner.cancel_requested.load(Ordering::Acquire);
         if !cancel_requested {
             // Cheap path already proved we're not locally cancelled. Only
@@ -2317,7 +2416,11 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
                         .load(Ordering::Acquire)
                         && let Some(native) = self.inner.shared_unbounded_native_cx.get()
                     {
-                        return Some((native.clone(), true, true));
+                        let shared = self
+                            .inner
+                            .attached_native_cx_is_shared
+                            .load(Ordering::Acquire);
+                        return Some((native.clone(), shared, true));
                     }
                     let attached = self.inner.attached_native_cx.lock();
                     attached.clone().map(|native| {
@@ -5488,5 +5591,69 @@ fn feature_named_like_test() {
         fresh.set_cancel_requested(true);
         assert!(!cleared_cx.attached_native_cx_allows_uncontended_lock());
         assert!(cleared_cx.checkpoint().is_err());
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn bd_ih8ak_eprocess_and_owned_unbounded_checkpoint_fast_path() {
+        let oracle = Arc::new(EProcessOracle::new(
+            EProcessConfig {
+                p0: 0.1,
+                lambda: 5.0,
+                alpha: 0.05,
+                max_evalue: 1e12,
+            },
+            1,
+        ));
+        let parent = Cx::<FullCaps>::with_budget(Budget::INFINITE.with_priority(3));
+        parent.set_eprocess_oracle(Arc::clone(&oracle));
+        let owned_native = NativeCx::for_request_with_budget(NativeBudget::INFINITE);
+        parent.set_owned_unbounded_native_cx(owned_native.clone());
+
+        // First checkpoint records initial e-process decision; subsequent
+        // checkpoints take the inline fast path while oracle generation holds.
+        assert!(parent.checkpoint().is_ok());
+        let d1 = parent
+            .last_eprocess_decision()
+            .expect("first checkpoint records e-process decision");
+        assert!(!d1.should_shed);
+        assert!(parent.eprocess_fast_path_clear());
+        assert!(parent.checkpoint().is_ok());
+
+        // Child derived from an owned unbounded native Cx must preserve
+        // `shared = false` so cancelling the child propagates to the owned
+        // native context, while still inheriting the unbounded fast path.
+        let child = parent.create_child();
+        assert!(
+            !child
+                .inner
+                .attached_native_cx_is_shared
+                .load(Ordering::Acquire)
+        );
+        assert!(child.attached_native_cx_allows_uncontended_lock());
+        assert!(child.checkpoint().is_ok());
+        assert!(child.eprocess_fast_path_clear());
+        child.cancel();
+        assert!(owned_native.is_cancel_requested());
+        assert!(parent.checkpoint().is_err());
+
+        // Advancing the oracle past its shedding threshold invalidates the
+        // inline e-process fast path immediately on a fresh context.
+        let shed_cx = Cx::<FullCaps>::with_budget(Budget::INFINITE.with_priority(3));
+        shed_cx.set_eprocess_oracle(Arc::clone(&oracle));
+        let fresh_native = NativeCx::for_request_with_budget(NativeBudget::INFINITE);
+        shed_cx.set_shared_unbounded_native_cx(fresh_native);
+        assert!(shed_cx.checkpoint().is_ok());
+        assert!(shed_cx.eprocess_fast_path_clear());
+        oracle.observe_sample(true);
+        oracle.observe_sample(true);
+        assert!(!shed_cx.eprocess_fast_path_clear());
+        assert!(shed_cx.checkpoint().is_err());
+        assert!(
+            shed_cx
+                .last_eprocess_decision()
+                .expect("shedding checkpoint updates decision")
+                .should_shed
+        );
     }
 }

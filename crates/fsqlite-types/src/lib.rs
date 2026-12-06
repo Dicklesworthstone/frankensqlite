@@ -547,6 +547,12 @@ impl PageData {
         self.repr.as_bytes()
     }
 
+    /// Alias for [`Self::as_bytes`] matching `Vec<u8>::as_slice`.
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        self.repr.as_bytes()
+    }
+
     /// Cheap identity for this exact immutable page image.
     ///
     /// Clones preserve the token because they expose identical bytes. Any
@@ -570,6 +576,12 @@ impl PageData {
             PageDataRepr::Owned { bytes, .. } => bytes.as_mut_slice(),
             PageDataRepr::Shared(bytes) => Arc::make_mut(bytes),
         }
+    }
+
+    /// Alias for [`Self::as_bytes_mut`] matching `Vec<u8>::as_mut_slice`.
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.as_bytes_mut()
     }
 
     /// Returns `true` when this page is backed by single-owner `Owned` bytes
@@ -677,6 +689,13 @@ impl fmt::Debug for PageData {
         f.debug_struct("PageData")
             .field("len", &self.len())
             .finish()
+    }
+}
+
+impl From<Vec<u8>> for PageData {
+    #[inline]
+    fn from(data: Vec<u8>) -> Self {
+        Self::from_vec(data)
     }
 }
 

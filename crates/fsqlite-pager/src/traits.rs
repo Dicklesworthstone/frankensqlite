@@ -380,6 +380,13 @@ pub trait WalBackend: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Synchronous fast path for [`Self::prepare_certificate_append`]
+    /// (`bd-ih8ak` Lever 4: avoids boxing a `WalFuture` when the cached sidecar
+    /// tail probe runs inline). Returns `None` to fall back to the async path.
+    fn try_prepare_certificate_append_sync(&mut self, _cx: &Cx) -> Option<Result<()>> {
+        None
+    }
+
     /// The shared WAL-index header this backend last read as its append
     /// baseline, or last published, inside the append gate it currently holds
     /// (see [`Self::note_append_gate_held`]). No other writer can change the
@@ -402,6 +409,14 @@ pub trait WalBackend: Send + Sync {
             }
             self.refresh_published_snapshot(cx).await.map(|_| ())
         })
+    }
+
+    /// Synchronous fast path for [`Self::preflight_native_append`]
+    /// (`bd-ih8ak` Lever 4: avoids boxing a `WalFuture` when the append-gate
+    /// baseline and WAL path probe succeed without async I/O). Returns `None`
+    /// to fall back to the async path.
+    fn try_preflight_native_append_sync(&mut self, _cx: &Cx) -> Option<Result<()>> {
+        None
     }
 
     /// Report whether the native shared WAL-index header is invalid under the append gate.
@@ -441,6 +456,18 @@ pub trait WalBackend: Send + Sync {
         _binding: WalNativeReadBinding,
     ) -> WalFuture<'a, WalNativeReadOutcome> {
         Box::pin(async { Err(FrankenError::Unsupported) })
+    }
+
+    /// Synchronous fast path for [`Self::begin_native_read`] (`bd-ih8ak`
+    /// Lever 4: avoids boxing a `WalFuture` when the native read proof and
+    /// published snapshot already match). Returns `Err(binding)` to hand the
+    /// binding back for the async fallback with zero clones.
+    fn try_begin_native_read_sync(
+        &mut self,
+        _cx: &Cx,
+        binding: WalNativeReadBinding,
+    ) -> std::result::Result<Result<WalNativeReadOutcome>, WalNativeReadBinding> {
+        Err(binding)
     }
 
     /// The identity of the file at the pager's `<database path>-wal` as the
@@ -738,6 +765,18 @@ pub trait WalBackend: Send + Sync {
         })
     }
 
+    /// Synchronous fast path for [`Self::append_frames_tracked`] (`bd-ih8ak`
+    /// Lever 4: avoids boxing a `WalFuture` and heap-allocating a
+    /// `VfsWriteCompletion` when the batch fits in a single inline sync write).
+    /// Returns `None` to fall back to the async path.
+    fn try_append_frames_tracked_sync(
+        &mut self,
+        _cx: &Cx,
+        _frames: &[WalFrameRef<'_>],
+    ) -> Option<(Result<()>, VfsWriteCompletion)> {
+        None
+    }
+
     /// Prepare a batch of frames for a later append.
     ///
     /// Implementations may use this to move pure serialization and copy work
@@ -860,6 +899,21 @@ pub trait WalBackend: Send + Sync {
             }
             result
         })
+    }
+
+    /// Synchronous fast path for
+    /// [`Self::persist_parallel_wal_commit_certificate_tracked`] (`bd-ih8ak`
+    /// Lever 4: avoids boxing a `WalFuture`, allocating a `Vec` for the record
+    /// bytes, and heap-allocating a `VfsWriteCompletion` when the prepared
+    /// sidecar write executes inline). Returns `None` to fall back to async.
+    fn try_persist_parallel_wal_commit_certificate_tracked_sync(
+        &mut self,
+        _cx: &Cx,
+        _certificate: &ParallelWalCommitCertificate,
+        _wal_frame_start: u64,
+        _wal_frame_end: u64,
+    ) -> Option<(Result<()>, VfsWriteCompletion)> {
+        None
     }
 
     /// Reconcile one exact in-doubt certificate and WAL interval while the
@@ -1508,6 +1562,25 @@ pub trait TransactionHandle: sealed::Sealed + Send {
         None
     }
 
+    /// Synchronous read through the transaction's own resident state first,
+    /// then any already-published or in-memory cached snapshot page without
+    /// awaiting or performing storage I/O (`bd-ih8ak` Lever 4 v3).
+    ///
+    /// Unlike [`Self::get_resident_page`], which intentionally consults only
+    /// this transaction's own state, this helper may also answer from the
+    /// pager's lock-free published page plane, shared page cache, or pinned
+    /// in-memory WAL frame cache when snapshot invariants hold, populating
+    /// the transaction's local read cache just like [`Self::get_page`].
+    /// `None` means the caller must fall back to [`Self::get_nonresident_page`]
+    /// or [`Self::get_page`] (resident checks already passed).
+    fn try_get_published_or_cached_page_sync(
+        &self,
+        cx: &Cx,
+        page_no: PageNumber,
+    ) -> Option<Result<PageData>> {
+        self.get_resident_page(cx, page_no)
+    }
+
     /// [`Self::get_page`] for a caller that [`Self::get_resident_page`] has
     /// just answered `None` for the same page, with nothing run on this handle
     /// in between: an implementation may skip the checks that answer already
@@ -1558,6 +1631,21 @@ pub trait TransactionHandle: sealed::Sealed + Send {
         data: PageData,
     ) -> impl Future<Output = Result<()>> + 'a {
         async move { self.write_page(cx, page_no, data.as_bytes()).await }
+    }
+
+    /// Synchronous fast path for [`Self::write_page_data`] when the transaction
+    /// can upgrade/stage without awaiting (`bd-ih8ak` Lever 4 v2).
+    ///
+    /// Returns `Ok(None)` when the write was staged synchronously, or
+    /// `Ok(Some(data))` to decline cleanly without mutating transaction state
+    /// so the caller can fall back to async [`Self::write_page_data`].
+    fn try_write_page_data_sync(
+        &mut self,
+        _cx: &Cx,
+        _page_no: PageNumber,
+        data: PageData,
+    ) -> Result<Option<PageData>> {
+        Ok(Some(data))
     }
 
     /// Temporarily take ownership of an unpublished staged page image.
@@ -2802,6 +2890,14 @@ impl TransactionHandle for TransactionKind {
         dispatch_transaction_kind!(self, txn => txn.get_resident_page(cx, page_no))
     }
 
+    fn try_get_published_or_cached_page_sync(
+        &self,
+        cx: &Cx,
+        page_no: PageNumber,
+    ) -> Option<Result<PageData>> {
+        dispatch_transaction_kind!(self, txn => txn.try_get_published_or_cached_page_sync(cx, page_no))
+    }
+
     fn get_nonresident_page<'a>(
         &'a self,
         cx: &'a Cx,
@@ -2838,6 +2934,15 @@ impl TransactionHandle for TransactionKind {
         async move {
             dispatch_transaction_kind!(self, txn => txn.write_page_data(cx, page_no, data).await)
         }
+    }
+
+    fn try_write_page_data_sync(
+        &mut self,
+        cx: &Cx,
+        page_no: PageNumber,
+        data: PageData,
+    ) -> Result<Option<PageData>> {
+        dispatch_transaction_kind!(self, txn => txn.try_write_page_data_sync(cx, page_no, data))
     }
 
     fn try_mutate_staged_page_data(

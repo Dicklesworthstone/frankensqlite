@@ -2974,20 +2974,20 @@ impl Connection {
         // trigger — to decide whether the (potentially expensive) conflict
         // routing runs at all. Use the union of every DO-UPDATE clause's
         // SET columns; the precise taken-clause event is derived below.
-        let upsert_all_update_cols: Vec<String> = insert
-            .upsert
-            .iter()
-            .filter_map(|clause| match &clause.action {
-                fsqlite_ast::UpsertAction::Update { assignments, .. } => {
-                    Some(Self::assignment_target_column_names(assignments))
-                }
-                fsqlite_ast::UpsertAction::Nothing => None,
-            })
-            .flatten()
-            .collect();
-        let coarse_update_event = fsqlite_ast::TriggerEvent::Update(upsert_all_update_cols);
-        let table_has_upsert_update_trigger = is_do_update_upsert
-            && (self.has_matching_triggers(
+        let table_has_upsert_update_trigger = if is_do_update_upsert {
+            let upsert_all_update_cols: Vec<String> = insert
+                .upsert
+                .iter()
+                .filter_map(|clause| match &clause.action {
+                    fsqlite_ast::UpsertAction::Update { assignments, .. } => {
+                        Some(Self::assignment_target_column_names(assignments))
+                    }
+                    fsqlite_ast::UpsertAction::Nothing => None,
+                })
+                .flatten()
+                .collect();
+            let coarse_update_event = fsqlite_ast::TriggerEvent::Update(upsert_all_update_cols);
+            self.has_matching_triggers(
                 table_name,
                 fsqlite_ast::TriggerTiming::Before,
                 &coarse_update_event,
@@ -2995,7 +2995,10 @@ impl Connection {
                 table_name,
                 fsqlite_ast::TriggerTiming::After,
                 &coarse_update_event,
-            ));
+            )
+        } else {
+            false
+        };
         // bd-d8s37: a conflicting DO UPDATE on a foreign-key parent table must
         // enforce ON UPDATE RESTRICT / NO ACTION and execute ON UPDATE CASCADE /
         // SET NULL / SET DEFAULT before the parent's AFTER UPDATE triggers fire.
