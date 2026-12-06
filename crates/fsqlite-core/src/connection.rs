@@ -93706,30 +93706,16 @@ impl Connection {
                 if let Some(error) = resolution_error {
                     return Err(FrankenError::FunctionError(error));
                 }
-                // bd-6potf: stock's sqlite3EndTable ends a CREATE TABLE with
-                // generated columns by running `SELECT * FROM <t>`, which codes
-                // every VIRTUAL column (a STORED one is read from the record),
-                // so a VIRTUAL column that codes a RAISE fails the statement
-                // ("RAISE() may only be used within a trigger-program").
-                let virtual_column_codes_raise = columns.iter().any(|column| {
-                    column.constraints.iter().any(|constraint| {
-                        matches!(
-                            &constraint.kind,
-                            ColumnConstraintKind::Generated { expr, storage }
-                                if *storage != Some(GeneratedStorage::Stored)
-                                    && expr.codes_raise()
-                        )
-                    })
-                });
-                if virtual_column_codes_raise {
-                    return Err(FrankenError::FunctionError(
-                        fsqlite_vdbe::RAISE_OUTSIDE_TRIGGER_PROGRAM.to_owned(),
-                    ));
-                }
                 // bd-nnnd8: every check stock's parser makes has run; a
                 // prepare stops here, before anything changes.
                 if run == CreateTableRun::PrepareChecks {
                     return Ok(());
+                }
+                // bd-6potf, bd-j4lxw: the `SELECT * FROM <t>` stock's
+                // sqlite3EndTable runs as the statement steps codes the VIRTUAL
+                // columns; a loop among them or a RAISE they code fails it.
+                if let Some(error) = end_table_select_error(columns) {
+                    return Err(FrankenError::FunctionError(error));
                 }
                 if create.without_rowid {
                     self.without_rowid_pk_desc.borrow_mut().insert(
@@ -114181,7 +114167,17 @@ impl Connection {
                 }
             }
         }
-        if let Some(col_idx) = inputs.iter().position(|&count| count > 0) {
+        // A loop leaves columns uncomputed. For a row being written (a
+        // trigger's NEW) these are the columns stock's
+        // sqlite3ComputeGeneratedColumns cannot compute, and it names the last
+        // of them, its `pRedo` (bd-j4lxw).
+        let uncomputed = |&count: &usize| count > 0;
+        let loop_column = if recompute_stored {
+            inputs.iter().rposition(uncomputed)
+        } else {
+            inputs.iter().position(uncomputed)
+        };
+        if let Some(col_idx) = loop_column {
             return Err(FrankenError::function_error(format!(
                 "generated column loop on \"{}\"", table.columns[col_idx].name
             )));
@@ -219173,6 +219169,98 @@ impl<'a> TableExprCall<'a> {
             ordered: false,
         }
     }
+}
+
+/// The error stock's `sqlite3EndTable` ends a CREATE TABLE with when the
+/// table has a generated column: it runs `SELECT * FROM <t>` as the statement
+/// steps, which codes every VIRTUAL column in declared order (a STORED or
+/// ordinary one is read from the record) by coding its expression, and so
+/// each VIRTUAL column that expression names. Coding a VIRTUAL column that is
+/// being coded already sets "generated column loop on <it>", and coding a
+/// RAISE sets the refusal of a RAISE outside a trigger program (bd-6potf).
+/// Each error replaces the one before (`sqlite3ErrorMsg`) and coding goes on,
+/// so the statement fails with the last one (bd-j4lxw).
+///
+/// Walking in mirror order (columns, then operands, last first) meets that
+/// last error first. A VIRTUAL column whose coding sets no error sets none
+/// wherever it is coded, since nothing it codes can be in coding then without
+/// it looping, so it is skipped once known: the walk is linear where coding
+/// as stock does doubles with each column that names the one before twice.
+fn end_table_select_error(columns: &[fsqlite_ast::ColumnDef]) -> Option<String> {
+    enum Step<'a> {
+        Code(&'a Expr),
+        /// The VIRTUAL column has been coded, setting no error.
+        Done(usize),
+    }
+    let virtual_exprs: Vec<Option<&Expr>> = columns
+        .iter()
+        .map(|column| {
+            column
+                .constraints
+                .iter()
+                .find_map(|constraint| match &constraint.kind {
+                    ColumnConstraintKind::Generated { expr, storage }
+                        if *storage != Some(GeneratedStorage::Stored) =>
+                    {
+                        Some(expr)
+                    }
+                    _ => None,
+                })
+        })
+        .collect();
+    // Stock prohibits a qualified name in a generated column, so a VIRTUAL
+    // column is named bare.
+    let named_virtual = |expr: &Expr| match expr {
+        Expr::Column(column, _) if column.table.is_none() => columns
+            .iter()
+            .position(|def| def.name.eq_ignore_ascii_case(&column.column))
+            .filter(|&index| virtual_exprs[index].is_some()),
+        _ => None,
+    };
+    let mut in_coding = vec![false; columns.len()];
+    let mut coded_clean = vec![false; columns.len()];
+    let mut steps = Vec::new();
+    for (top, expr) in virtual_exprs.iter().copied().enumerate().rev() {
+        let Some(expr) = expr else { continue };
+        if coded_clean[top] {
+            continue;
+        }
+        in_coding[top] = true;
+        steps.push(Step::Done(top));
+        steps.push(Step::Code(expr));
+        while let Some(step) = steps.pop() {
+            let expr = match step {
+                Step::Done(index) => {
+                    in_coding[index] = false;
+                    coded_clean[index] = true;
+                    continue;
+                }
+                Step::Code(expr) => expr,
+            };
+            if matches!(expr, Expr::Raise { .. }) {
+                return Some(fsqlite_vdbe::RAISE_OUTSIDE_TRIGGER_PROGRAM.to_owned());
+            }
+            if let Some(index) = named_virtual(expr) {
+                if in_coding[index] {
+                    return Some(format!(
+                        "generated column loop on \"{}\"",
+                        columns[index].name
+                    ));
+                }
+                if !coded_clean[index]
+                    && let Some(named_expr) = virtual_exprs[index]
+                {
+                    in_coding[index] = true;
+                    steps.push(Step::Done(index));
+                    steps.push(Step::Code(named_expr));
+                }
+                continue;
+            }
+            // Pushed in coding order, so the last operand is walked first.
+            steps.extend(expr.coded_operands().into_iter().map(Step::Code));
+        }
+    }
+    None
 }
 
 #[cfg(feature = "ext-fts5")]

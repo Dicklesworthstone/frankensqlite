@@ -45467,8 +45467,22 @@ fn emit_stored_generated_columns(b: &mut ProgramBuilder, table: &TableSchema, va
         register_base: Some(RegisterRow::columns(val_regs)),
         secondaries: &[],
     };
+    let order = match generated_column_order(table, &generated_exprs) {
+        Ok(order) => order,
+        Err(loop_column) => {
+            // Stock fails the statement as it prepares it, whatever the rows
+            // (bd-j4lxw): a STORED column in the loop would store NULL.
+            b.generated_column_emission
+                .get_or_insert_with(Default::default)
+                .error = Some(format!(
+                "generated column loop on \"{}\"",
+                table.columns[loop_column].name
+            ));
+            return;
+        }
+    };
     let materializes_virtual = b.writes_mem_table(table.root_page);
-    for col_idx in generated_column_order(table, &generated_exprs) {
+    for col_idx in order {
         let col = &table.columns[col_idx];
         let dest_reg = val_regs + col_idx as i32;
         let expr = generated_exprs[col_idx].as_ref();
@@ -45562,8 +45576,15 @@ fn emit_ordinary_column_affinity(b: &mut ProgramBuilder, table: &TableSchema, va
 /// The order stock's `sqlite3ComputeGeneratedColumns` computes a table's
 /// generated columns in: passes over declared order, each computing every
 /// generated column whose referenced generated columns are already computed.
-/// A loop, which CREATE TABLE rejects, leaves the rest in declared order.
-fn generated_column_order(table: &TableSchema, generated_exprs: &[Option<Expr>]) -> Vec<usize> {
+/// A loop leaves columns no pass computes; stock then fails the statement
+/// with "generated column loop on" the last of them in declared order (its
+/// `pRedo`), the `Err` here (bd-j4lxw). CREATE TABLE rejects only the loops
+/// its closing `SELECT *` codes, through VIRTUAL columns, so a loop through
+/// a STORED column reaches INSERT and UPDATE.
+fn generated_column_order(
+    table: &TableSchema,
+    generated_exprs: &[Option<Expr>],
+) -> std::result::Result<Vec<usize>, usize> {
     let references: Vec<Vec<usize>> = generated_exprs
         .iter()
         .map(|expr| {
@@ -45597,8 +45618,10 @@ fn generated_column_order(table: &TableSchema, generated_exprs: &[Option<Expr>])
             break;
         }
     }
-    order.extend((0..ready.len()).filter(|&index| !ready[index]));
-    order
+    (0..ready.len())
+        .rev()
+        .find(|&index| !ready[index])
+        .map_or(Ok(order), Err)
 }
 
 /// The generated columns of `table` that `expr` references.

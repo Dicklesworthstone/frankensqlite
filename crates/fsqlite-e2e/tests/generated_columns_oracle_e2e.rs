@@ -608,6 +608,163 @@ fn table_expression_functions_resolved_like_stock_bd_hh8k2() {
     });
 }
 
+/// bd-j4lxw: generated columns that loop. CREATE TABLE ends by running
+/// `SELECT * FROM <t>` as it steps, which codes each VIRTUAL column in
+/// declared order and the VIRTUAL columns it names in turn; every column met
+/// again while it is coded, and every RAISE coded, sets an error that
+/// replaces the one before, so the statement fails with the last (the l and
+/// r rows; LIKE codes its pattern first, l6). A loop through a STORED column
+/// passes CREATE (a STORED column is read from the record) and fails every
+/// INSERT, REPLACE, upsert and UPDATE as it is prepared, naming the last
+/// column in declared order no pass can compute (s4 names z): fsqlite stored
+/// NULL there.
+const BD_J4LXW_STEPS: &[&str] = &[
+    "CREATE TABLE l1 (a, g AS (g + 1))",
+    "CREATE TABLE l2 (a, g AS (h), h AS (g))",
+    "CREATE TABLE l3 (a, g AS (h), h AS (k), k AS (g))",
+    "CREATE TABLE l4 (a, k AS (g), g AS (h), h AS (k))",
+    "CREATE TABLE l5 (a, g AS (h + k), h AS (g), k AS (g))",
+    "CREATE TABLE l6 (a, g AS (h LIKE k), h AS (g), k AS (g))",
+    "CREATE TABLE l7 (a, g AS (CASE h WHEN k THEN 1 END), h AS (g), k AS (g))",
+    "CREATE TABLE l8 (a, g AS (coalesce(h, k)), h AS (g), k AS (h))",
+    "CREATE TABLE l9 (a, g AS (h -> k), h AS (g), k AS (g))",
+    "CREATE TABLE r1 (a, r AS (raise(ignore)), g AS (h), h AS (g))",
+    "CREATE TABLE r2 (a, g AS (h), h AS (g), r AS (raise(ignore)))",
+    "CREATE TABLE r3 (a, g AS (raise(ignore) + h), h AS (g))",
+    "CREATE TABLE r4 (a, g AS (h + raise(ignore)), h AS (g))",
+    "CREATE TABLE ok1 (a, g AS (h AND 0), h AS (g))",
+    "CREATE TABLE ok2 (a, b AS (a) STORED, c AS (b) STORED, d AS (c))",
+    "CREATE TABLE ok3 (a, h AS (g), g AS (a + 1) STORED)",
+    "CREATE TABLE s1 (a, g AS (h) STORED, h AS (g))",
+    "CREATE TABLE s2 (a, g AS (h) STORED, h AS (g) STORED)",
+    "CREATE TABLE s3 (a, g AS (g + 1) STORED)",
+    "CREATE TABLE s4 (a, g AS (h) STORED, h AS (g), z AS (g) STORED)",
+    "CREATE TABLE s5 (a, z AS (a) STORED, g AS (h) STORED, h AS (g))",
+    "CREATE TABLE s6 (a, g AS (h) STORED, h AS (g))",
+    "CREATE TRIGGER s6t BEFORE INSERT ON s6 BEGIN SELECT NEW.a; END",
+    "CREATE TEMP TABLE s7 (a, g AS (h) STORED, h AS (g))",
+    "CREATE TABLE s8 (a PRIMARY KEY, g AS (h) STORED, h AS (g)) WITHOUT ROWID",
+    "INSERT INTO s1(a) VALUES (1)",
+    "INSERT INTO s2(a) VALUES (1)",
+    "INSERT INTO s3(a) VALUES (1)",
+    "INSERT INTO s4(a) VALUES (1)",
+    "INSERT INTO s5(a) VALUES (1)",
+    "INSERT INTO s6(a) VALUES (1)",
+    "INSERT INTO s7(a) VALUES (1)",
+    "INSERT INTO s8(a) VALUES (1)",
+    "INSERT INTO s1(a) SELECT 1 WHERE 0",
+    "REPLACE INTO s1(a) VALUES (1)",
+    "INSERT INTO s1(a) VALUES (1) ON CONFLICT DO NOTHING",
+    "UPDATE s1 SET a = 1 WHERE rowid = 1",
+    "UPDATE s2 SET a = 1 WHERE rowid = 1",
+    "DELETE FROM s1 WHERE rowid = 1",
+    "INSERT INTO ok2(a) VALUES (3)",
+    "INSERT INTO ok3(a) VALUES (1)",
+    "SELECT * FROM ok2",
+    "SELECT * FROM ok3",
+    "SELECT a, g, h FROM s1",
+    "SELECT (SELECT count(*) FROM s1) + (SELECT count(*) FROM s2) + (SELECT count(*) FROM s3) \
+     + (SELECT count(*) FROM s4) + (SELECT count(*) FROM s5) + (SELECT count(*) FROM s6) \
+     + (SELECT count(*) FROM s7) + (SELECT count(*) FROM s8)",
+];
+
+const LOOP_ON_H: &str = "ERR generated column loop on \"h\"";
+const RAISE_REFUSED: &str = "ERR RAISE() may only be used within a trigger-program";
+
+/// Stock outcomes the keeper pins, so it cannot pass by both engines
+/// accepting a statement or both naming another column.
+const BD_J4LXW_PINNED: &[(&str, &str)] = &[
+    ("CREATE TABLE l2 (a, g AS (h), h AS (g))", LOOP_ON_H),
+    (
+        "CREATE TABLE l5 (a, g AS (h + k), h AS (g), k AS (g))",
+        "ERR generated column loop on \"k\"",
+    ),
+    (
+        "CREATE TABLE l6 (a, g AS (h LIKE k), h AS (g), k AS (g))",
+        "ERR generated column loop on \"g\"",
+    ),
+    (
+        "CREATE TABLE r1 (a, r AS (raise(ignore)), g AS (h), h AS (g))",
+        LOOP_ON_H,
+    ),
+    (
+        "CREATE TABLE r2 (a, g AS (h), h AS (g), r AS (raise(ignore)))",
+        RAISE_REFUSED,
+    ),
+    ("CREATE TABLE ok1 (a, g AS (h AND 0), h AS (g))", "OK"),
+    ("CREATE TABLE s1 (a, g AS (h) STORED, h AS (g))", "OK"),
+    ("INSERT INTO s1(a) VALUES (1)", LOOP_ON_H),
+    (
+        "INSERT INTO s4(a) VALUES (1)",
+        "ERR generated column loop on \"z\"",
+    ),
+    ("INSERT INTO s6(a) VALUES (1)", LOOP_ON_H),
+    ("INSERT INTO s7(a) VALUES (1)", LOOP_ON_H),
+    ("UPDATE s2 SET a = 1 WHERE rowid = 1", LOOP_ON_H),
+    ("SELECT * FROM ok3", "[[\"1\", \"2\", \"2\"]]"),
+];
+
+#[test]
+fn generated_column_loops_rejected_like_stock_bd_j4lxw() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let frank_path = dir.path().join("frank.db");
+        let stock_path = dir.path().join("stock.db");
+        let mut mismatches = Vec::new();
+        for file_backed in [false, true] {
+            let (frank, stock) = if file_backed {
+                (
+                    Connection::open(frank_path.to_str().expect("utf-8 path"))
+                        .await
+                        .expect("open frank"),
+                    rusqlite::Connection::open(&stock_path).expect("open stock"),
+                )
+            } else {
+                (
+                    Connection::open(":memory:").await.expect("open frank"),
+                    rusqlite::Connection::open_in_memory().expect("open stock"),
+                )
+            };
+            let mode = if file_backed { "file" } else { "memory" };
+            for sql in BD_J4LXW_STEPS {
+                let expected = step_stock_outcome(&stock, sql);
+                let actual = step_frank_outcome(&frank, sql).await;
+                if actual != expected {
+                    mismatches.push(format!(
+                        "[{mode}] {sql}\n  frank: {actual}\n  stock: {expected}"
+                    ));
+                }
+                if let Some((_, pinned)) = BD_J4LXW_PINNED.iter().find(|(pin, _)| pin == sql)
+                    && expected != *pinned
+                {
+                    mismatches.push(format!(
+                        "[{mode}] stock changed: {sql}\n  stock:  {expected}\n  pinned: {pinned}"
+                    ));
+                }
+            }
+        }
+        // The schema fsqlite wrote names what stock's does when SQLite reads
+        // it (sorted: fsqlite orders sqlite_schema rows differently).
+        let stock = rusqlite::Connection::open(&stock_path).expect("reopen stock.db");
+        let reopened = rusqlite::Connection::open(&frank_path).expect("open frank.db in stock");
+        let names =
+            "SELECT group_concat(name, ',') FROM (SELECT name FROM sqlite_schema ORDER BY name)";
+        let expected = step_stock_outcome(&stock, names);
+        let actual = step_stock_outcome(&reopened, names);
+        if actual != expected || expected != "[[\"'ok1,ok2,ok3,s1,s2,s3,s4,s5,s6,s6t,s8'\"]]" {
+            mismatches.push(format!(
+                "schema read by stock\n  frank.db: {actual}\n  stock.db: {expected}"
+            ));
+        }
+        assert!(
+            mismatches.is_empty(),
+            "{} mismatch(es)\n{}",
+            mismatches.len(),
+            mismatches.join("\n")
+        );
+    });
+}
+
 #[test]
 fn generated_recomputes_on_update() {
     asupersync::test_utils::run_test(|| async {

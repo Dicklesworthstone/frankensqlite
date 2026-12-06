@@ -1390,6 +1390,45 @@ impl Expr {
         iterative_ast::expr_codes_raise(self)
     }
 
+    /// The operands SQLite codes when it codes this expression as a value, in
+    /// the order it codes them, subqueries left out: an `AND` / `OR` codes
+    /// only what [`Self::simplified_and_or`] keeps; a `LIKE`, `GLOB`, `MATCH`
+    /// or `REGEXP` codes its pattern before its operand, as the
+    /// `like(pattern, expr[, escape])` call it stands for does; and a
+    /// function codes its arguments, not its `FILTER` or `ORDER BY` terms.
+    #[must_use]
+    pub fn coded_operands(&self) -> Vec<&Self> {
+        match self {
+            Self::BinaryOp {
+                op: BinaryOp::And | BinaryOp::Or,
+                ..
+            } if !std::ptr::eq(self.simplified_and_or(), self) => {
+                vec![self.simplified_and_or()]
+            }
+            Self::Like {
+                expr,
+                pattern,
+                escape,
+                ..
+            } => [&**pattern, &**expr]
+                .into_iter()
+                .chain(escape.as_deref())
+                .collect(),
+            Self::FunctionCall { args, .. } => match args {
+                FunctionArgs::List(exprs) => exprs.iter().collect(),
+                FunctionArgs::Star => Vec::new(),
+            },
+            _ => {
+                let mut operands = Vec::new();
+                self.any_operand(|operand| {
+                    operands.push(operand);
+                    false
+                });
+                operands
+            }
+        }
+    }
+
     /// The part of an `AND` / `OR` tree that SQLite codes, after it drops the
     /// operands a `TRUE` / `FALSE` literal makes irrelevant
     /// (`sqlite3ExprSimplifiedAndOr`): `x AND 0` is `0`, `x AND 1` is `x`,
@@ -5528,5 +5567,84 @@ mod tests {
             span: Span::ZERO,
         };
         assert_eq!(dyn_raise.to_string(), "RAISE(ABORT, 'neg ' || new.v)");
+    }
+
+    #[test]
+    fn coded_operands_follow_stock_coding_order() {
+        // Pinned against SQLite 3.54.1: CREATE TABLE's closing SELECT * names
+        // the last generated column loop it codes, so the order shows
+        // (`g AS (h LIKE k)` with h and k each naming g fails on "g").
+        let names = |expr: &Expr| -> Vec<String> {
+            expr.coded_operands()
+                .into_iter()
+                .map(|operand| match operand {
+                    Expr::Column(column, _) => column.column.to_string(),
+                    other => format!("{other:?}"),
+                })
+                .collect()
+        };
+        for (op, escape) in [
+            (LikeOp::Like, Some(col("e"))),
+            (LikeOp::Glob, None),
+            (LikeOp::Match, None),
+            (LikeOp::Regexp, None),
+        ] {
+            let expected: &[&str] = if escape.is_some() {
+                &["p", "x", "e"]
+            } else {
+                &["p", "x"]
+            };
+            let like = Expr::Like {
+                expr: Box::new(col("x")),
+                pattern: Box::new(col("p")),
+                escape: escape.map(Box::new),
+                op,
+                not: false,
+                span: Span::ZERO,
+            };
+            assert_eq!(names(&like), expected, "{op:?}: the pattern is coded first");
+        }
+        // An AND / OR codes what its simplification keeps, and nothing for a
+        // dropped operand.
+        assert_eq!(
+            names(&binary(col("a"), BinaryOp::And, col("b"))),
+            ["a", "b"]
+        );
+        assert_eq!(names(&binary(col("a"), BinaryOp::Or, int(0))), ["a"]);
+        let folded = binary(col("a"), BinaryOp::And, int(0));
+        assert_eq!(folded.coded_operands(), [&int(0)]);
+        // A function codes its arguments in order, not its FILTER.
+        let call = Expr::FunctionCall {
+            name: "f".to_owned(),
+            args: FunctionArgs::List(vec![col("b"), col("a")]),
+            distinct: false,
+            order_by: Vec::new(),
+            filter: Some(Box::new(col("z"))),
+            over: None,
+            span: Span::ZERO,
+        };
+        assert_eq!(names(&call), ["b", "a"]);
+        // Everything else codes its operands in text order.
+        let case = Expr::Case {
+            operand: Some(Box::new(col("o"))),
+            whens: vec![(col("w"), col("t"))],
+            else_expr: Some(Box::new(col("e"))),
+            span: Span::ZERO,
+        };
+        assert_eq!(names(&case), ["o", "w", "t", "e"]);
+        // A RAISE codes its message, which is an expression; IGNORE has none.
+        assert_eq!(
+            raise_abort().coded_operands(),
+            [&Expr::Literal(
+                Literal::String("boom".to_owned()),
+                Span::ZERO
+            )]
+        );
+        let ignore = Expr::Raise {
+            action: RaiseAction::Ignore,
+            message: None,
+            span: Span::ZERO,
+        };
+        assert!(ignore.coded_operands().is_empty());
     }
 }
