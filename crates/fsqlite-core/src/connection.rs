@@ -15335,93 +15335,15 @@ fn direct_upper(value: &SqliteValue) -> SqliteValue {
     }
 }
 
-/// SQLite SUBSTR(str, start [, length]): 1-based indexing, negative start
-/// counts from end.  NULL input → NULL.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_possible_wrap
-)]
+/// SQLite SUBSTR(X, start [, length]) with integer-literal start / length:
+/// NULL X → NULL, otherwise the scalar function's own body, so a BLOB keeps
+/// its bytes, TEXT ends at its first NUL, and huge starts and lengths take
+/// stock's 64-bit window.
 fn direct_substr(value: &SqliteValue, start: i64, length: Option<i64>) -> SqliteValue {
     if value.is_null() {
         return SqliteValue::Null;
     }
-    match value {
-        SqliteValue::Text(text) => direct_substr_text(text, start, length),
-        _ => {
-            let text = sqlite_value_to_text(value);
-            direct_substr_text(&text, start, length)
-        }
-    }
-}
-
-fn direct_substr_text(text: &str, start: i64, length: Option<i64>) -> SqliteValue {
-    if text.is_ascii() {
-        return direct_substr_ascii(text, start, length);
-    }
-    let chars: Vec<char> = text.chars().collect();
-    let n = chars.len() as i64;
-    let p2 = match start.cmp(&0) {
-        std::cmp::Ordering::Less => n + 1 + start,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => start,
-    };
-    match length {
-        Some(length) => {
-            let (y, z) = if length < 0 {
-                (p2 + length, p2)
-            } else {
-                (p2, p2 + length)
-            };
-            let start = (y.max(1) - 1) as usize;
-            let end = ((z - 1).max(0) as usize).min(chars.len());
-            let start = start.min(chars.len());
-            if start < end {
-                SqliteValue::Text(chars[start..end].iter().collect::<String>().into())
-            } else {
-                SqliteValue::Text(String::new().into())
-            }
-        }
-        None => {
-            let idx = ((p2.max(1) - 1) as usize).min(chars.len());
-            SqliteValue::Text(chars[idx..].iter().collect::<String>().into())
-        }
-    }
-}
-
-fn direct_substr_ascii(text: &str, start: i64, length: Option<i64>) -> SqliteValue {
-    let n = text.len() as i64;
-    let p2 = match start.cmp(&0) {
-        std::cmp::Ordering::Less => n + 1 + start,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => start,
-    };
-    match length {
-        Some(length) => {
-            let (y, z) = if length < 0 {
-                (p2 + length, p2)
-            } else {
-                (p2, p2 + length)
-            };
-            let start = usize::try_from(y.max(1) - 1)
-                .unwrap_or(usize::MAX)
-                .min(text.len());
-            let end = usize::try_from((z - 1).max(0))
-                .unwrap_or(usize::MAX)
-                .min(text.len());
-            if start < end {
-                SqliteValue::Text(text[start..end].to_owned().into())
-            } else {
-                SqliteValue::Text(String::new().into())
-            }
-        }
-        None => {
-            let idx = usize::try_from(p2.max(1) - 1)
-                .unwrap_or(usize::MAX)
-                .min(text.len());
-            SqliteValue::Text(text[idx..].to_owned().into())
-        }
-    }
+    fsqlite_func::builtins::sqlite_substr(value, start, length)
 }
 
 fn simple_index_supports_prepared_text_equality_fast_path(index: &IndexSchema) -> bool {
@@ -182357,42 +182279,12 @@ impl CompiledScanProgram {
                     _ => None,
                 };
                 if let Some(s) = borrowed_ascii_str {
-                    let s_len = s.len() as i64;
-                    let mut p1 = i64::from(start_val.to_integer() as i32);
-                    let mut p2 = len_val
-                        .as_ref()
-                        .map_or(1_000_000_000_i64, |v| i64::from(v.to_integer() as i32));
-                    let neg_p2 = p2 < 0;
-                    if neg_p2 {
-                        p2 = p2.saturating_neg();
-                    }
-                    if p1 < 0 {
-                        p1 = p1.saturating_add(s_len);
-                        if p1 < 0 {
-                            p2 = p2.saturating_add(p1);
-                            p1 = 0;
-                        }
-                    } else if p1 > 0 {
-                        p1 -= 1;
-                    } else if p2 > 0 {
-                        p2 -= 1;
-                    }
-                    if neg_p2 {
-                        p1 = p1.saturating_sub(p2);
-                        if p1 < 0 {
-                            p2 = p2.saturating_add(p1);
-                            p1 = 0;
-                        }
-                    }
-                    if p1.saturating_add(p2) > s_len {
-                        p2 = s_len.saturating_sub(p1);
-                    }
-                    if p2 <= 0 {
-                        return Ok(ScanVal::TextSlice(""));
-                    }
-                    let start_idx = p1 as usize;
-                    let end_idx = (p1 + p2) as usize;
-                    return Ok(ScanVal::TextSlice(&s[start_idx..end_idx]));
+                    let (skip, take) = fsqlite_func::builtins::sqlite_substr_window(
+                        start_val.to_integer(),
+                        len_val.as_ref().map(ScanVal::to_integer),
+                        s.len(),
+                    );
+                    return Ok(ScanVal::TextSlice(&s[skip..skip + take]));
                 }
                 // Exact fallback for UTF-8 multibyte, embedded NUL, BLOB, or
                 // owned/non-text `src`.
@@ -218268,56 +218160,16 @@ fn eval_scalar_fn(name: &str, args: &[SqliteValue]) -> SqliteValue {
                 SqliteValue::Null
             }
         }
-        "substr" | "substring" => {
-            // Coerce any non-NULL value to text first (C SQLite does this).
-            // E.g., SUBSTR(12345, 2, 3) should return '234'.
-            let coerced_text = args.first().and_then(|v| {
-                if v.is_null() {
-                    None
-                } else {
-                    Some(sqlite_value_to_text(v))
-                }
-            });
-            if let Some(s) = coerced_text.as_deref() {
-                let chars: Vec<char> = s.chars().collect();
-                let n = chars.len() as i64;
-                let raw_start = args
-                    .get(1)
-                    .map_or(1, fsqlite_types::SqliteValue::to_integer);
-                // SQLite: negative start counts from right.
-                let p2 = match raw_start.cmp(&0) {
-                    std::cmp::Ordering::Less => n + 1 + raw_start,
-                    std::cmp::Ordering::Equal => 0, // range calculation handles this correctly
-                    std::cmp::Ordering::Greater => raw_start,
-                };
-                if let Some(len_val) = args.get(2) {
-                    let p3 = len_val.to_integer();
-                    // C SQLite range: [p2, p2+p3) in 1-based positions.
-                    // Characters before position 1 are ignored; negative length
-                    // means characters before the start position.
-                    let (y, z) = if p3 < 0 {
-                        // Negative length: range is [p2+p3, p2)
-                        (p2 + p3, p2)
-                    } else {
-                        (p2, p2 + p3)
-                    };
-                    // Clamp to valid 1-based range [1, n+1).
-                    let start = (y.max(1) - 1) as usize;
-                    let end = ((z - 1).max(0) as usize).min(chars.len());
-                    let start = start.min(chars.len());
-                    if start < end {
-                        SqliteValue::Text(chars[start..end].iter().collect::<String>().into())
-                    } else {
-                        SqliteValue::Text(String::new().into())
-                    }
-                } else {
-                    let idx = ((p2.max(1) - 1) as usize).min(chars.len());
-                    SqliteValue::Text(chars[idx..].iter().collect::<String>().into())
-                }
-            } else {
-                SqliteValue::Null
-            }
-        }
+        // NULL arguments returned NULL above; the arity was checked at prepare.
+        "substr" | "substring" => match args {
+            [value, start] => fsqlite_func::builtins::sqlite_substr(value, start.to_integer(), None),
+            [value, start, length] => fsqlite_func::builtins::sqlite_substr(
+                value,
+                start.to_integer(),
+                Some(length.to_integer()),
+            ),
+            _ => SqliteValue::Null,
+        },
         "instr" => {
             if args.len() >= 2 {
                 let haystack = sqlite_value_to_text(&args[0]);
@@ -233703,6 +233555,49 @@ mod tests {
                     ],
                 ]
             );
+        });
+    }
+
+    /// bd-d66uu: the prepared in-memory `substr(col, N, M)` projection answers
+    /// as stock's substrFunc (bundled 3.54.1): a BLOB keeps its bytes and an
+    /// empty BLOB is NULL, TEXT ends at its first NUL, and literals wider than
+    /// 32 bits take the 64-bit window instead of overflowing `start + length`.
+    #[test]
+    fn test_prepared_simple_string_projection_substr_matches_stock_substr() {
+        asupersync::test_utils::run_test(|| async {
+            let conn = Connection::open(":memory:").await.unwrap();
+            conn.execute("CREATE TABLE prep_substr (id INTEGER PRIMARY KEY, s, b BLOB);")
+                .await
+                .unwrap();
+            conn.execute(
+                "INSERT INTO prep_substr VALUES (1, 'abcdef', x'41424344'), \
+                 (2, 'a' || char(0) || 'bc', x''), (3, 12345, x'00ff');",
+            )
+            .await
+            .unwrap();
+            let stmt = conn
+                .prepare(
+                    "SELECT substr(s, 1, 9223372036854775807), substr(s, 9223372036854775807), \
+                     substr(b, 2, 2), substr(s, 2, 4294967297) FROM prep_substr;",
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                stmt.prepared_query_fast_path.as_ref(),
+                Some(&super::PreparedQueryFastPath::SimpleStringScalarProjection { .. })
+            ));
+            let text = |s: &str| SqliteValue::Text(s.into());
+            let blob = |b: &[u8]| SqliteValue::Blob(std::sync::Arc::from(b));
+            // Oracle: bundled SQLite 3.54.1 over the same rows.
+            let expected = vec![
+                vec![text("abcdef"), text(""), blob(b"BC"), text("bcdef")],
+                vec![text("a"), text(""), SqliteValue::Null, text("")],
+                vec![text("12345"), text(""), blob(&[0xFF]), text("2345")],
+            ];
+            for _ in 0..2 {
+                let rows = stmt.query().await.unwrap();
+                assert_eq!(rows.iter().map(row_values).collect::<Vec<_>>(), expected);
+            }
         });
     }
 

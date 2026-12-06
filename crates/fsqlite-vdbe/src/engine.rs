@@ -14072,7 +14072,10 @@ fn trim_rtrim_collation_text(text: &[u8]) -> &[u8] {
 
 fn sqlite_substr_prefix_value(value: &SqliteValue, prefix_len: usize) -> SqliteValue {
     match value {
+        // Stock's substr reads a BLOB through sqlite3_value_blob, which has no
+        // pointer for a zero-length BLOB, so substr() of it is NULL.
         SqliteValue::Null => SqliteValue::Null,
+        SqliteValue::Blob(bytes) if bytes.is_empty() => SqliteValue::Null,
         SqliteValue::Blob(bytes) => {
             let end = prefix_len.min(bytes.len());
             SqliteValue::Blob(Arc::from(&bytes[..end]))
@@ -14088,14 +14091,15 @@ fn sqlite_substr_prefix_value(value: &SqliteValue, prefix_len: usize) -> SqliteV
 
 /// Whether `substr(value, 1, prefix_len)` is `value` itself: valid-UTF-8 TEXT
 /// with no embedded NUL and at most `prefix_len` bytes (so at most
-/// `prefix_len` characters), or a BLOB of at most `prefix_len` bytes. On these
-/// inputs [`sqlite_substr_prefix_value`] returns an equal value.
+/// `prefix_len` characters), or a non-empty BLOB of at most `prefix_len`
+/// bytes (an empty BLOB's substr is NULL). On these inputs
+/// [`sqlite_substr_prefix_value`] returns an equal value.
 fn sqlite_substr_prefix_is_identity(value: &SqliteValue, prefix_len: usize) -> bool {
     match value {
         SqliteValue::Text(text) => {
             text.is_valid_utf8() && text.len() <= prefix_len && !text.as_bytes_direct().contains(&0)
         }
-        SqliteValue::Blob(bytes) => bytes.len() <= prefix_len,
+        SqliteValue::Blob(bytes) => !bytes.is_empty() && bytes.len() <= prefix_len,
         SqliteValue::Null | SqliteValue::Integer(_) | SqliteValue::Float(_) => false,
     }
 }
@@ -28232,16 +28236,15 @@ impl VdbeEngine {
 
         let prefix_len = if (op.p5 & COLUMN_SUBSTR_PREFIX_LEN_FROM_REGISTER) != 0 {
             // GH#400: the length is a bound parameter held in register P4. Coerce
-            // it like C SQLite's `substr` length argument (`sqlite3_value_int`):
-            // a NULL length yields NULL, and — because the start position is
-            // fixed at 1 — a length <= 0 yields the empty prefix.
+            // it like C SQLite's `substr` length argument (`sqlite3_value_int64`,
+            // no 32-bit truncation): a NULL length yields NULL, and — because the
+            // start position is fixed at 1 — a length <= 0 yields the empty prefix.
             let len_value = self.get_reg(*p4);
             if len_value.is_null() {
                 self.set_reg_fast(op.p3, SqliteValue::Null);
                 return Ok(());
             }
-            let len = len_value.to_integer() as i32;
-            if len <= 0 { 0 } else { len as usize }
+            usize::try_from(len_value.to_integer()).unwrap_or(0)
         } else {
             let Ok(prefix_len) = usize::try_from(*p4) else {
                 self.set_reg_fast(op.p3, SqliteValue::Null);
@@ -29815,6 +29818,9 @@ impl VdbeEngine {
                 };
                 Some(sqlite_substr_prefix_text(Cow::Borrowed(valid), prefix_len))
             }
+            // substr() of a zero-length BLOB is NULL in stock (see
+            // `sqlite_substr_prefix_value`).
+            SerialTypeClass::Blob if col_len == 0 => Some(SqliteValue::Null),
             SerialTypeClass::Blob => {
                 // `substr` on a blob is byte-oriented, so only the first
                 // `prefix_len` bytes are needed.
@@ -34388,7 +34394,8 @@ mod tests {
                             || text.as_bytes_direct().contains(&0)
                             || text.len() > prefix_len
                     }
-                    SqliteValue::Blob(bytes) => bytes.len() > prefix_len,
+                    // An empty BLOB's substr is NULL, not the BLOB itself.
+                    SqliteValue::Blob(bytes) => bytes.is_empty() || bytes.len() > prefix_len,
                     _ => true,
                 };
                 assert_eq!(
