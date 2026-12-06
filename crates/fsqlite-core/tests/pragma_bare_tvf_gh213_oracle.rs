@@ -329,3 +329,287 @@ fn controls_call_form_unknown_name_and_arg_pragma() {
         );
     });
 }
+
+fn format_frank_value(value: &SqliteValue) -> String {
+    match value {
+        SqliteValue::Null => "NULL".to_owned(),
+        SqliteValue::Integer(i) => i.to_string(),
+        SqliteValue::Float(f) => format!("{f}"),
+        SqliteValue::Text(s) => s.as_ref().to_owned(),
+        SqliteValue::Blob(b) => {
+            let mut out = String::from("X'");
+            for byte in b.as_ref() {
+                use std::fmt::Write as _;
+                let _ = write!(out, "{byte:02x}");
+            }
+            out.push('\'');
+            out
+        }
+    }
+}
+
+fn format_stock_value(value: rusqlite::types::ValueRef<'_>) -> String {
+    match value {
+        rusqlite::types::ValueRef::Null => "NULL".to_owned(),
+        rusqlite::types::ValueRef::Integer(i) => i.to_string(),
+        rusqlite::types::ValueRef::Real(f) => format!("{f}"),
+        rusqlite::types::ValueRef::Text(s) => String::from_utf8_lossy(s).into_owned(),
+        rusqlite::types::ValueRef::Blob(b) => {
+            let mut out = String::from("X'");
+            for byte in b {
+                use std::fmt::Write as _;
+                let _ = write!(out, "{byte:02x}");
+            }
+            out.push('\'');
+            out
+        }
+    }
+}
+
+async fn frank_matrix(conn: &Connection, sql: &str) -> Vec<Vec<String>> {
+    frank_rows(conn, sql)
+        .await
+        .into_iter()
+        .map(|row| row.values().iter().map(format_frank_value).collect())
+        .collect()
+}
+
+fn stock_matrix(conn: &rusqlite::Connection, sql: &str) -> Vec<Vec<String>> {
+    let mut stmt = conn
+        .prepare(sql)
+        .unwrap_or_else(|e| panic!("rusqlite prepare failed on `{sql}`: {e:?}"));
+    let col_count = stmt.column_count();
+    stmt.query_map([], |row| {
+        let mut vals = Vec::with_capacity(col_count);
+        for idx in 0..col_count {
+            vals.push(format_stock_value(row.get_ref(idx)?));
+        }
+        Ok(vals)
+    })
+    .unwrap_or_else(|e| panic!("rusqlite query failed on `{sql}`: {e:?}"))
+    .map(Result::unwrap)
+    .collect()
+}
+
+/// bd-u2mfd: eponymous `json_each` and `json_tree` with hidden-column equality
+/// constraints, bare scan, correlated forms, shadowing, and negative cases,
+/// verified against live bundled SQLite 3.54.1 on both `:memory:` and
+/// file-backed databases.
+#[test]
+fn bd_u2mfd_eponymous_json_tvfs_match_stock_memory_and_file() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let frank_path = dir.path().join("u2mfd_frank.db");
+        let stock_path = dir.path().join("u2mfd_stock.db");
+        let modes = [
+            (":memory:".to_owned(), None),
+            (
+                frank_path.to_string_lossy().into_owned(),
+                Some(stock_path.to_string_lossy().into_owned()),
+            ),
+        ];
+
+        for (frank_target, stock_target) in modes {
+            let f = Connection::open(&frank_target).await.unwrap();
+            let r = match stock_target.as_deref() {
+                Some(path) => rusqlite::Connection::open(path).unwrap(),
+                None => rusqlite::Connection::open_in_memory().unwrap(),
+            };
+
+            for setup in [
+                "CREATE TABLE docs(id INTEGER PRIMARY KEY, d TEXT)",
+                "INSERT INTO docs VALUES (1, '[10,20]'), (2, '{\"a\":3}'), (3, NULL)",
+            ] {
+                f.execute(setup).await.unwrap();
+                r.execute(setup, []).unwrap();
+            }
+
+            let queries = [
+                // Core bd-u2mfd repros
+                "SELECT key, value FROM json_each WHERE json = '[10,20]'",
+                "SELECT value FROM json_each WHERE json = '{\"a\":{\"b\":1}}' AND root = '$.a'",
+                "SELECT count(*) FROM json_tree WHERE json = '[1,[2,3]]'",
+                "SELECT value FROM json_each",
+                "SELECT j.value FROM (SELECT '[1,2]' AS d) t, json_each AS j WHERE j.json = t.d",
+                // Reversed join order, outer correlation, LEFT JOIN ON, positional + hidden
+                "SELECT j.value FROM json_each AS j, (SELECT '[1,2]' AS d) t WHERE j.json = t.d",
+                "SELECT id, (SELECT count(*) FROM json_each WHERE json = docs.d) FROM docs ORDER BY id",
+                "SELECT docs.id, j.key, j.value FROM docs LEFT JOIN json_each AS j ON j.json = docs.d ORDER BY docs.id, j.key",
+                "SELECT value FROM json_each('{\"a\":{\"b\":7}}') WHERE root = '$.a'",
+                "SELECT value FROM json_each WHERE root = '$.a'",
+                "SELECT value FROM main.json_each WHERE json = '[5]'",
+                "SELECT value FROM temp.json_each WHERE json = '[6]'",
+                "SELECT value FROM json_tree WHERE json = '{\"x\":[1,2]}' AND root = '$.x' ORDER BY id",
+                // Duplicate equalities: last binds, earlier stays residual
+                "SELECT value FROM json_each WHERE json = '[1]' AND json = '[2]'",
+                "SELECT value FROM json_each WHERE json = '[1]' AND json = '[1]'",
+                "SELECT value FROM json_each WHERE json = (SELECT '{bad') AND json = (SELECT '[1]')",
+                // Negatives: non-equality and OR-ed constraints must NOT bind
+                "SELECT value FROM json_each WHERE json > '[1]'",
+                "SELECT value FROM json_each WHERE json != '[1]'",
+                "SELECT value FROM json_each WHERE json IS '[1]'",
+                "SELECT value FROM json_each WHERE json = '[1]' OR 1 = 1",
+                "SELECT value FROM json_each WHERE json = '[1]' OR value = 1",
+                // Negatives: consumed term MUST be omitted so coercion/jsonb does not reject rows
+                "SELECT value FROM json_each WHERE json = jsonb('[10,20]')",
+                "SELECT value, typeof(json) FROM json_each WHERE json = 1",
+                "SELECT value, typeof(json) FROM json_each WHERE json = CAST('[1]' AS BLOB)",
+                // Positional arg already binds slot 0; WHERE json = '[1]' stays residual and rejects jsonb blob
+                "SELECT value FROM json_each(jsonb('[1]')) WHERE json = '[1]'",
+                // CTE shadowing rule (bd-xl98m)
+                "WITH json_each(value) AS (SELECT 77) SELECT value FROM json_each",
+                "WITH json_tree(value) AS (SELECT 88) SELECT value FROM json_tree",
+            ];
+
+            for sql in queries {
+                let stock = stock_matrix(&r, sql);
+                let frank = frank_matrix(&f, sql).await;
+                assert_eq!(frank, stock, "bd-u2mfd ({frank_target}): {sql}");
+            }
+
+            // View shadowing rule.
+            f.execute("CREATE VIEW json_tree AS SELECT 123 AS value")
+                .await
+                .unwrap();
+            r.execute("CREATE VIEW json_tree AS SELECT 123 AS value", [])
+                .unwrap();
+            let view_sql = "SELECT value FROM json_tree";
+            assert_eq!(
+                frank_matrix(&f, view_sql).await,
+                stock_matrix(&r, view_sql),
+                "bd-u2mfd view shadow ({frank_target})"
+            );
+            // Qualified temp.json_tree still resolves eponymously when main has a view.
+            let qual_sql = "SELECT count(*) FROM temp.json_tree WHERE json = '[1,2]'";
+            assert_eq!(
+                frank_matrix(&f, qual_sql).await,
+                stock_matrix(&r, qual_sql),
+                "bd-u2mfd temp bypasses main view ({frank_target})"
+            );
+
+            // Real table shadowing rule (temp shadows bare, main stays eponymous).
+            f.execute("CREATE TEMP TABLE json_each(value INT)")
+                .await
+                .unwrap();
+            f.execute("INSERT INTO temp.json_each VALUES (99)")
+                .await
+                .unwrap();
+            r.execute("CREATE TEMP TABLE json_each(value INT)", [])
+                .unwrap();
+            r.execute("INSERT INTO temp.json_each VALUES (99)", [])
+                .unwrap();
+            for sql in [
+                "SELECT value FROM json_each",
+                "SELECT value FROM temp.json_each",
+                "SELECT value FROM main.json_each WHERE json = '[42]'",
+            ] {
+                assert_eq!(
+                    frank_matrix(&f, sql).await,
+                    stock_matrix(&r, sql),
+                    "bd-u2mfd temp table shadow ({frank_target}): {sql}"
+                );
+            }
+        }
+    });
+}
+
+fn run_system_sqlite3(db_arg: &str, sql: &str) -> std::process::Output {
+    std::process::Command::new("sqlite3")
+        .arg("-batch")
+        .arg("-noheader")
+        .arg(db_arg)
+        .arg(sql)
+        .output()
+        .expect("system sqlite3 shell must be available for generate_series oracle")
+}
+
+/// bd-u2mfd: eponymous `generate_series` with hidden-column equality
+/// constraints (`start`, `stop`, `step`), correlated forms, shadowing, and
+/// missing-start error parity against the system `sqlite3` shell (whose
+/// built-in series extension is compiled in) on both `:memory:` and
+/// file-backed databases.
+#[test]
+fn bd_u2mfd_eponymous_generate_series_matches_system_sqlite3() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let frank_path = dir.path().join("u2mfd_series_frank.db");
+        let stock_path = dir.path().join("u2mfd_series_stock.db");
+        let modes = [
+            (":memory:".to_owned(), ":memory:".to_owned()),
+            (
+                frank_path.to_string_lossy().into_owned(),
+                stock_path.to_string_lossy().into_owned(),
+            ),
+        ];
+
+        for (frank_target, stock_target) in modes {
+            let f = Connection::open(&frank_target).await.unwrap();
+
+            let queries = [
+                "SELECT value FROM generate_series WHERE start = 2 AND stop = 6 AND step = 2",
+                "SELECT value FROM generate_series WHERE start = 2 AND step = 2 LIMIT 3",
+                "SELECT value FROM generate_series(1) WHERE stop = 3",
+                "SELECT value, typeof(start), start FROM generate_series WHERE start = '2' AND stop = '6' AND step = '2'",
+                "SELECT value, step FROM generate_series WHERE start = 2 AND stop = 4 AND step = 0",
+                "SELECT g.value FROM (SELECT 1 AS a, 3 AS b) t, generate_series AS g WHERE g.start = t.a AND g.stop = t.b",
+                "SELECT g.value FROM generate_series AS g, (SELECT 1 AS a, 3 AS b) t WHERE g.start = t.a AND g.stop = t.b",
+                "SELECT value FROM generate_series WHERE start = NULL AND stop = 6",
+                "WITH generate_series(value) AS (SELECT 77) SELECT value FROM generate_series",
+            ];
+
+            for sql in queries {
+                let stock_out = run_system_sqlite3(&stock_target, sql);
+                assert!(
+                    stock_out.status.success(),
+                    "system sqlite3 failed on `{sql}`: {}",
+                    String::from_utf8_lossy(&stock_out.stderr)
+                );
+                let stock_lines: Vec<String> = String::from_utf8(stock_out.stdout)
+                    .unwrap()
+                    .lines()
+                    .map(str::to_owned)
+                    .collect();
+                let frank_lines: Vec<String> = frank_matrix(&f, sql)
+                    .await
+                    .into_iter()
+                    .map(|row| row.join("|"))
+                    .collect();
+                assert_eq!(
+                    frank_lines, stock_lines,
+                    "bd-u2mfd generate_series ({frank_target}): {sql}"
+                );
+            }
+
+            // Missing / non-equality start must fail like system sqlite3.
+            for err_sql in [
+                "SELECT value FROM generate_series",
+                "SELECT value FROM generate_series WHERE stop = 6",
+                "SELECT value FROM generate_series WHERE start > 2 AND stop = 6",
+            ] {
+                let stock_out = run_system_sqlite3(&stock_target, err_sql);
+                assert!(
+                    !stock_out.status.success(),
+                    "system sqlite3 must reject `{err_sql}`"
+                );
+                let frank_res = f.query(err_sql).await;
+                assert!(
+                    frank_res.is_err(),
+                    "bd-u2mfd ({frank_target}) must reject `{err_sql}`, got: {frank_res:?}"
+                );
+            }
+
+            // Real table shadowing generate_series.
+            f.execute("CREATE TABLE generate_series(value INT)")
+                .await
+                .unwrap();
+            f.execute("INSERT INTO generate_series VALUES (555)")
+                .await
+                .unwrap();
+            assert_eq!(
+                frank_matrix(&f, "SELECT value FROM generate_series").await,
+                vec![vec!["555".to_owned()]],
+                "bd-u2mfd real table shadows generate_series ({frank_target})"
+            );
+        }
+    });
+}

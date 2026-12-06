@@ -96610,19 +96610,63 @@ impl Connection {
         scope
     }
 
-    /// A real table, view, or in-scope CTE with the same name shadows the
-    /// eponymous pragma TVF (matching SQLite), so the bare form must resolve to
-    /// that relation rather than the pragma.
+    /// A real table, view, live virtual table, attached table/view, or in-scope
+    /// CTE with the same name shadows an eponymous TVF (matching SQLite's
+    /// `sqlite3LocateTable`), so the bare form must resolve to that relation
+    /// rather than the TVF.
     fn bare_name_shadows_pragma_tvf(&self, name: &str, cte_names: &[String]) -> bool {
-        self.schema_index_of(name).is_some()
+        if self.schema_index_of(name).is_some()
             || self
                 .views
                 .borrow()
                 .iter()
                 .any(|view| view.name.eq_ignore_ascii_case(name))
+            || self.has_live_vtab_instance(name)
             || cte_names
                 .iter()
                 .any(|cte_name| cte_name.eq_ignore_ascii_case(name))
+        {
+            return true;
+        }
+        if self.attached_schemas.borrow().count() == 0 {
+            return false;
+        }
+        let attached_names: Vec<String> = self
+            .attached_schemas
+            .borrow()
+            .all_schemas()
+            .into_iter()
+            .skip(2)
+            .map(str::to_owned)
+            .collect();
+        for schema in attached_names {
+            let found = self
+                .with_attached_connection(&schema, |attached| {
+                    Ok(
+                        attached.table_exists_for_scope(name, PragmaSchemaScope::Main)
+                            || attached
+                                .view_index_for_scope(name, PragmaSchemaScope::Main)
+                                .is_some()
+                            || attached.has_live_vtab_instance(name),
+                    )
+                })
+                .unwrap_or(false);
+            if found {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_registered_eponymous_tvf(&self, name: &str) -> bool {
+        if pragma_table_function_columns(name).is_some() {
+            return true;
+        }
+        is_eponymous_builtin_table_function(name)
+            && self
+                .vtab_modules
+                .borrow()
+                .contains_key(&name.to_ascii_uppercase())
     }
 
     /// SQLite's `sqlite3LocateTable` checks the named schema first and only
@@ -96753,7 +96797,7 @@ impl Connection {
                 };
                 if index_hint.is_none()
                     && time_travel.is_none()
-                    && pragma_table_function_columns(&name.name).is_some()
+                    && self.is_registered_eponymous_tvf(&name.name)
                     && !shadowed
                 {
                     let tvf_schema = name.schema.take();
@@ -96916,15 +96960,19 @@ impl Connection {
         }
     }
 
-    /// Bind missing hidden `arg` and `schema` arguments of `pragma_*` TVFs in
-    /// `from` from top-level `AND` equalities in `where_clause`, `JOIN ON`, and
-    /// `JOIN USING`, as SQLite's `pragmaVtabBestIndex` does. It takes the last
-    /// equality on each hidden column and sets `omit` on it, so the WHERE or
-    /// ON term a binding came from becomes the literal 1. Every other equality
-    /// stays as a filter on the column's value: `arg = 'u' AND arg = 't'`
-    /// reads table `t` and then rejects its rows. When the function declares
-    /// `arg` and only `schema` is constrained, stock binds nothing and the
-    /// schema equality stays a filter.
+    /// Bind missing hidden arguments of eponymous built-in TVFs (`pragma_*`,
+    /// `json_each`, `json_tree`, `generate_series`) in `from` from top-level
+    /// `AND` equalities in `where_clause`, `JOIN ON`, and `JOIN USING`, as
+    /// SQLite's `xBestIndex` (`pragmaVtabBestIndex`, `jsonEachBestIndex`,
+    /// `seriesBestIndex`) does. It takes the last equality on each hidden
+    /// column and sets `omit` on it, so the WHERE or ON term a binding came
+    /// from becomes the literal 1. Every other equality stays as a filter on
+    /// the column's value: `arg = 'u' AND arg = 't'` reads table `t` and then
+    /// rejects its rows. Prefix-ordered TVFs (`pragma_*`, `json_each`,
+    /// `json_tree`) bind contiguous hidden slots starting at `args.len()` so
+    /// e.g. `WHERE schema = 'main'` without `arg` or `WHERE root = '$.a'`
+    /// without `json` binds nothing. `generate_series` requires `start` and
+    /// fills the default stop (`u32::MAX`) when `step` is bound without `stop`.
     #[allow(clippy::too_many_lines)]
     fn bind_pragma_hidden_args_in_from_clause(
         &self,
@@ -96944,13 +96992,11 @@ impl Connection {
             }
         }
 
-        struct PragmaSourceSlot {
+        struct TvfSourceSlot {
             label: String,
-            pragma_name: Option<String>,
+            hidden_columns: &'static [&'static str],
+            is_generate_series: bool,
             arg_count: usize,
-            max_args: usize,
-            has_arg_hidden: bool,
-            has_schema_hidden: bool,
             known_columns: Option<Vec<String>>,
         }
 
@@ -96973,37 +97019,32 @@ impl Connection {
                 TableOrSubquery::Subquery { alias, .. } => alias.clone().unwrap_or_default(),
                 TableOrSubquery::ParenJoin(_) => String::new(),
             };
-            let (pragma_name, arg_count, max_args, has_arg_hidden, has_schema_hidden) = match eff {
+            let (hidden_columns, is_generate_series, arg_count) = match eff {
                 TableOrSubquery::TableFunction { name, args, .. }
-                    if pragma_table_function_columns(name).is_some() =>
+                    if self.is_registered_eponymous_tvf(name) =>
                 {
-                    let hidden = pragma_table_function_hidden_columns(name);
-                    let max_args = pragma_table_function_max_args(name);
+                    let hidden = table_function_hidden_columns(name);
                     (
-                        (!hidden.is_empty()).then(|| name.clone()),
+                        hidden,
+                        name.eq_ignore_ascii_case("generate_series"),
                         args.len(),
-                        max_args,
-                        hidden.iter().any(|h| h.eq_ignore_ascii_case("arg")),
-                        hidden.iter().any(|h| h.eq_ignore_ascii_case("schema")),
                     )
                 }
-                _ => (None, 0, 0, false, false),
+                _ => (&[][..], false, 0),
             };
             let known_columns = self.pragma_source_known_columns(eff, cte_names);
-            slots.push(PragmaSourceSlot {
+            slots.push(TvfSourceSlot {
                 label,
-                pragma_name,
+                hidden_columns,
+                is_generate_series,
                 arg_count,
-                max_args,
-                has_arg_hidden,
-                has_schema_hidden,
                 known_columns,
             });
         }
 
         if !slots
             .iter()
-            .any(|slot| slot.pragma_name.is_some() && slot.arg_count < slot.max_args)
+            .any(|slot| slot.arg_count < slot.hidden_columns.len())
         {
             return;
         }
@@ -97023,24 +97064,26 @@ impl Connection {
         }
         type Binding = Option<(Expr, BindingSite)>;
 
-        let mut bound_args: Vec<(Binding, Binding)> = vec![(None, None); source_count];
+        let mut bound_args: Vec<[Binding; 3]> = vec![[None, None, None]; source_count];
 
         let try_bind_equality = |col_ref: &ColumnRef,
                                  rhs: &Expr,
                                  allowed_range: std::ops::RangeInclusive<usize>,
                                  site: BindingSite,
-                                 bound_args: &mut [(Binding, Binding)]| {
+                                 bound_args: &mut [[Binding; 3]]| {
             if col_ref.schema.is_some() || expr_contains_anonymous_placeholder(rhs) {
                 return;
             }
-            let is_schema = if col_ref.column.eq_ignore_ascii_case("arg") {
-                false
-            } else if col_ref.column.eq_ignore_ascii_case("schema") {
-                true
-            } else {
+            if !slots.iter().any(|slot| {
+                slot.arg_count < slot.hidden_columns.len()
+                    && slot
+                        .hidden_columns
+                        .iter()
+                        .any(|hidden| hidden.eq_ignore_ascii_case(&col_ref.column))
+            }) {
                 return;
-            };
-            let target_col = if is_schema { "schema" } else { "arg" };
+            }
+            let target_col = col_ref.column.as_ref();
             let target_idx = if let Some(tbl) = col_ref.table.as_deref() {
                 let mut matched = None;
                 for (i, slot) in slots.iter().enumerate() {
@@ -97074,19 +97117,17 @@ impl Connection {
                 return;
             }
             let slot = &slots[i];
-            if slot.pragma_name.is_none() || slot.arg_count >= slot.max_args {
+            let Some(hidden_pos) = slot
+                .hidden_columns
+                .iter()
+                .position(|hidden| hidden.eq_ignore_ascii_case(target_col))
+            else {
+                return;
+            };
+            if hidden_pos < slot.arg_count || hidden_pos >= 3 {
                 return;
             }
-            if is_schema && !slot.has_schema_hidden {
-                return;
-            }
-            if !is_schema && (!slot.has_arg_hidden || slot.arg_count >= 1) {
-                return;
-            }
-            if is_schema && slot.arg_count >= 2 {
-                return;
-            }
-            // Reject self-references to columns of the same pragma source.
+            // Reject self-references to columns of the same TVF source.
             let mut refs_self = false;
             for_each_column_ref_in_expr(rhs, &mut |rhs_col| {
                 if let Some(tbl) = rhs_col.table.as_deref() {
@@ -97107,13 +97148,7 @@ impl Connection {
             }
             // Stock appends ON terms after the WHERE terms, join by join, and
             // keeps the last equality on each hidden column.
-            let entry = &mut bound_args[i];
-            let bound = if is_schema {
-                &mut entry.1
-            } else {
-                &mut entry.0
-            };
-            *bound = Some((rhs.clone(), site));
+            bound_args[i][hidden_pos] = Some((rhs.clone(), site));
         };
 
         if let Some(predicate) = where_clause.as_deref()
@@ -97160,21 +97195,18 @@ impl Connection {
                     Some(JoinConstraint::Using(using_cols)),
                 ) => {
                     let slot = &slots[right_idx];
-                    if slot.pragma_name.is_some() && slot.arg_count < slot.max_args {
+                    if slot.arg_count < slot.hidden_columns.len() {
                         for col in using_cols {
-                            let is_schema = if col.eq_ignore_ascii_case("arg")
-                                && slot.has_arg_hidden
-                                && slot.arg_count == 0
-                            {
-                                false
-                            } else if col.eq_ignore_ascii_case("schema")
-                                && slot.has_schema_hidden
-                                && slot.arg_count < 2
-                            {
-                                true
-                            } else {
+                            let Some(hidden_pos) = slot
+                                .hidden_columns
+                                .iter()
+                                .position(|hidden| hidden.eq_ignore_ascii_case(col))
+                            else {
                                 continue;
                             };
+                            if hidden_pos < slot.arg_count || hidden_pos >= 3 {
+                                continue;
+                            }
                             if let Some(donor) = slots[..right_idx].iter().find(|left_slot| {
                                 left_slot.known_columns.as_ref().is_some_and(|cols| {
                                     cols.iter().any(|c| c.eq_ignore_ascii_case(col))
@@ -97192,14 +97224,9 @@ impl Connection {
                                 // The USING column stays in the join, so its
                                 // equality is never consumed (bd-mddtj) and it
                                 // binds only a column nothing else bound.
-                                let entry = &mut bound_args[right_idx];
-                                let bound = if is_schema {
-                                    &mut entry.1
-                                } else {
-                                    &mut entry.0
-                                };
-                                if bound.is_none() {
-                                    *bound = Some((rhs, BindingSite::Using));
+                                if bound_args[right_idx][hidden_pos].is_none() {
+                                    bound_args[right_idx][hidden_pos] =
+                                        Some((rhs, BindingSite::Using));
                                 }
                             }
                         }
@@ -97216,8 +97243,8 @@ impl Connection {
             BindingSite::On { join, term } => consumed_on[join].push(term),
             BindingSite::Using => {}
         };
-        for (i, (arg_binding, schema_binding)) in bound_args.into_iter().enumerate() {
-            if arg_binding.is_none() && schema_binding.is_none() {
+        for (i, mut bindings) in bound_args.into_iter().enumerate() {
+            if bindings.iter().all(Option::is_none) {
                 continue;
             }
             let source = if i == 0 {
@@ -97232,32 +97259,50 @@ impl Connection {
             };
             let slot = &slots[i];
             let given_args = args.len();
-            let mut push = |(expr, site): (Expr, BindingSite)| {
-                args.push(expr);
-                consume(site);
-            };
-            // Arguments fill the hidden columns in order, so `schema` takes
-            // the slot after `arg` only when the function declares an `arg`
-            // (`pragma_page_count` declares just `schema`). A function that
-            // declares `arg` takes no constraint while `arg` has none:
-            // pragmaVtabBestIndex returns before it reads the `schema` one.
-            if given_args == 0 {
-                if slot.has_arg_hidden {
-                    if let Some(arg) = arg_binding {
-                        push(arg);
-                        if let Some(schema) = schema_binding {
-                            push(schema);
-                        }
+            if slot.is_generate_series {
+                // `generate_series(start, stop, step)`: `start` is required;
+                // if `step` is bound without `stop`, fill stock's default stop
+                // (`u32::MAX`) so `step` lands in slot 2.
+                if given_args == 0 {
+                    if let Some((expr, site)) = bindings[0].take() {
+                        args.push(expr);
+                        consume(site);
+                    } else {
+                        continue;
                     }
-                } else if let Some(schema) = schema_binding {
-                    push(schema);
                 }
-            } else if given_args == 1
-                && slot.has_arg_hidden
-                && slot.has_schema_hidden
-                && let Some(schema) = schema_binding
-            {
-                push(schema);
+                if args.len() == 1 {
+                    if let Some((expr, site)) = bindings[1].take() {
+                        args.push(expr);
+                        consume(site);
+                    } else if bindings[2].is_some() {
+                        args.push(Expr::Literal(
+                            Literal::Integer(i64::from(u32::MAX)),
+                            Span::ZERO,
+                        ));
+                    }
+                }
+                if args.len() == 2
+                    && let Some((expr, site)) = bindings[2].take()
+                {
+                    args.push(expr);
+                    consume(site);
+                }
+            } else {
+                // Arguments fill the hidden columns in order (`pragma_*`:
+                // `[arg, schema]` or `[schema]`; `json_each` / `json_tree`:
+                // `[json, root]`). Stop at the first unbound slot so a
+                // constraint on `schema` without `arg` or `root` without `json`
+                // stays an ordinary filter.
+                let limit = slot.hidden_columns.len().min(bindings.len());
+                for binding in &mut bindings[given_args..limit] {
+                    if let Some((expr, site)) = binding.take() {
+                        args.push(expr);
+                        consume(site);
+                    } else {
+                        break;
+                    }
+                }
             }
         }
         // Stock sets `omit` on each constraint it passes as an argument.
@@ -117709,11 +117754,31 @@ impl Connection {
         params: Option<&[SqliteValue]>,
         include_hidden_rowid: bool,
     ) -> Result<Vec<Vec<SqliteValue>>> {
+        self.execute_table_function_rows_with_limit(name, args, params, include_hidden_rowid, None)
+            .await
+    }
+
+    async fn execute_table_function_rows_with_limit(
+        &self,
+        name: &str,
+        args: &[Expr],
+        params: Option<&[SqliteValue]>,
+        include_hidden_rowid: bool,
+        max_rows: Option<usize>,
+    ) -> Result<Vec<Vec<SqliteValue>>> {
         let mut rows = Vec::new();
-        self.scan_table_function_rows(name, args, params, include_hidden_rowid, None, &mut |row| {
-            rows.push(row);
-            Ok(())
-        })
+        self.scan_table_function_rows_with_limit(
+            name,
+            args,
+            params,
+            include_hidden_rowid,
+            None,
+            max_rows,
+            &mut |row| {
+                rows.push(row);
+                Ok(())
+            },
+        )
         .await?;
         Ok(rows)
     }
@@ -117731,6 +117796,29 @@ impl Connection {
         needed_columns: Option<&[bool]>,
         on_row: &mut dyn FnMut(Vec<SqliteValue>) -> Result<()>,
     ) -> Result<()> {
+        self.scan_table_function_rows_with_limit(
+            name,
+            args,
+            params,
+            include_hidden_rowid,
+            needed_columns,
+            None,
+            on_row,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn scan_table_function_rows_with_limit(
+        &self,
+        name: &str,
+        args: &[Expr],
+        params: Option<&[SqliteValue]>,
+        include_hidden_rowid: bool,
+        needed_columns: Option<&[bool]>,
+        max_rows: Option<usize>,
+        on_row: &mut dyn FnMut(Vec<SqliteValue>) -> Result<()>,
+    ) -> Result<()> {
         // bd-1hn48: `pragma_<name>(arg)` table-valued functions reuse the
         // existing PRAGMA row generators by synthesizing a PRAGMA statement.
         if let Some(columns) = pragma_table_function_columns(name) {
@@ -117743,7 +117831,10 @@ impl Connection {
                     include_hidden_rowid,
                 )
                 .await?;
-            return rows.into_iter().try_for_each(on_row);
+            return rows
+                .into_iter()
+                .take(max_rows.unwrap_or(usize::MAX))
+                .try_for_each(on_row);
         }
 
         let empty_row: Vec<SqliteValue> = Vec::new();
@@ -117802,6 +117893,7 @@ impl Connection {
             column_count,
             include_hidden_rowid,
             needed_columns,
+            max_rows,
             on_row,
         );
         let cleanup_result = pending_instance.cleanup();
@@ -117905,6 +117997,7 @@ impl Connection {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn scan_erased_table_function_vtab(
         &self,
         vtab: &dyn ErasedVtabInstance,
@@ -117912,6 +118005,7 @@ impl Connection {
         column_count: usize,
         include_hidden_rowid: bool,
         needed_columns: Option<&[bool]>,
+        max_rows: Option<usize>,
         on_row: &mut dyn FnMut(Vec<SqliteValue>) -> Result<()>,
     ) -> Result<()> {
         let cx = self.op_cx()?;
@@ -117922,7 +118016,11 @@ impl Connection {
         self.invoke_live_vtab_callback("xFilter", || cursor.erased_filter(&cx, 0, None, args))?;
 
         let needed = |slot: usize| needed_columns.is_none_or(|mask| mask.get(slot) == Some(&true));
+        let mut emitted = 0usize;
         while !self.invoke_live_vtab_callback("xEof", || Ok(cursor.erased_eof()))? {
+            if max_rows.is_some_and(|cap| emitted >= cap) {
+                break;
+            }
             let mut row = Vec::with_capacity(column_count + usize::from(include_hidden_rowid));
             for col in 0..column_count {
                 if !needed(col) {
@@ -117950,6 +118048,10 @@ impl Connection {
                 });
             }
             on_row(row)?;
+            emitted += 1;
+            if max_rows.is_some_and(|cap| emitted >= cap) {
+                break;
+            }
             self.invoke_live_vtab_callback("xNext", || cursor.erased_next(&cx))?;
         }
 
@@ -128464,6 +128566,9 @@ impl Connection {
             columns,
             from: Some(from),
             where_clause,
+            group_by,
+            having,
+            windows,
             ..
         } = &select.body.select
         else {
@@ -128838,15 +128943,28 @@ impl Connection {
                         if lateral_tvf[i] || pinned_tvf[i] {
                             continue;
                         }
+                        let single_source_tvf_budget = (i == 0
+                            && from.joins.is_empty()
+                            && select.order_by.is_empty()
+                            && !is_distinct
+                            && group_by.is_empty()
+                            && having.is_none()
+                            && windows.is_empty()
+                            && where_clause
+                                .as_deref()
+                                .is_none_or(expr_is_literal_one_conjunction))
+                        .then_some(row_budget)
+                        .flatten();
                         let include_hidden_rowid =
                             table_sources[i].hidden_rowid_projection.is_some();
                         *pre = Some(
                             lean_future(|| {
-                                self.execute_table_function_rows(
+                                self.execute_table_function_rows_with_limit(
                                     name,
                                     args,
                                     params,
                                     include_hidden_rowid,
+                                    single_source_tvf_budget,
                                 )
                             })
                             .await?,
@@ -146644,6 +146762,20 @@ fn table_function_column_names(name: &str) -> Option<&'static [&'static str]> {
     None
 }
 
+/// Built-in table-valued functions that SQLite exposes as eponymous virtual
+/// tables (usable without parentheses in `FROM`, binding hidden-column equality
+/// constraints as arguments).
+fn is_eponymous_builtin_table_function(name: &str) -> bool {
+    if pragma_table_function_columns(name).is_some() {
+        return true;
+    }
+    #[cfg(feature = "ext-json")]
+    if name.eq_ignore_ascii_case("json_each") || name.eq_ignore_ascii_case("json_tree") {
+        return true;
+    }
+    name.eq_ignore_ascii_case("generate_series")
+}
+
 /// The HIDDEN columns a built-in table-valued function declares, which a bare
 /// name in its scope binds to (bd-kj6tg) while `*`, `tbl.*`, and `NATURAL`
 /// omit them. Checked on SQLite 3.54.1: json_each and json_tree declare
@@ -146735,9 +146867,9 @@ fn from_may_need_pragma_tvf_rewrite(from: &FromClause) -> bool {
 
 fn source_may_need_pragma_tvf_rewrite(source: &TableOrSubquery) -> bool {
     match source {
-        TableOrSubquery::Table { name, .. } => pragma_table_function_columns(&name.name).is_some(),
+        TableOrSubquery::Table { name, .. } => is_eponymous_builtin_table_function(&name.name),
         TableOrSubquery::TableFunction { name, args, .. } => {
-            !pragma_table_function_hidden_columns(name).is_empty()
+            args.len() < table_function_hidden_columns(name).len()
                 || args.iter().any(expr_may_need_pragma_tvf_rewrite)
         }
         TableOrSubquery::Subquery { query, .. } => select_may_need_pragma_tvf_rewrite(query),
@@ -147008,6 +147140,22 @@ fn replace_and_conjuncts_with_true(expr: &mut Expr, indices: &[usize]) {
     }
     if !indices.is_empty() {
         walk(expr, indices, &mut 0);
+    }
+}
+
+/// True when `expr` is strictly a conjunction of `1` integer literals (for
+/// example the residual `WHERE 1 AND 1` left after `replace_and_conjuncts_with_true`
+/// consumes every predicate term), so it cannot reject rows or perform side effects.
+fn expr_is_literal_one_conjunction(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(Literal::Integer(1), _) => true,
+        Expr::BinaryOp {
+            left,
+            op: BinaryOp::And,
+            right,
+            ..
+        } => expr_is_literal_one_conjunction(left) && expr_is_literal_one_conjunction(right),
+        _ => false,
     }
 }
 
