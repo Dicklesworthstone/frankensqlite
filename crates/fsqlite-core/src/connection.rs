@@ -117461,12 +117461,20 @@ impl Connection {
 
                     // A plain left column defines BINARY before the right
                     // side's declared collation is consulted (bd-gmrcg).
+                    // Resolve through the active JoinEvalCollationContext so
+                    // alias-qualified columns (`x.b`), CTE/subquery/view
+                    // columns, and USING projections keep their declared
+                    // collation rather than failing schema-name matching
+                    // (bd-5m2jf).
                     let (left_explicit_collation, left_effective_collation) = {
-                        let schema = self.schema.borrow();
-                        (
-                            operand_explicit_collation(e).map(str::to_owned),
-                            resolve_operand_defining_collation(e, &schema),
-                        )
+                        let explicit = operand_explicit_collation(e).map(str::to_owned);
+                        let defining = if current_join_eval_collation_context_ptr() != 0 {
+                            join_expr_defining_collation(e, col_map)
+                        } else {
+                            let schema = self.schema.borrow();
+                            resolve_operand_defining_collation(e, &schema)
+                        };
+                        (explicit, defining)
                     };
                     let subquery_collation = {
                         let schema = self.schema.borrow().clone();
@@ -117629,29 +117637,35 @@ impl Connection {
                                         saw_null = true;
                                         continue;
                                     }
-                                    let list_collation = {
-                                        let schema = self.schema.borrow();
-                                        left_explicit_collation
-                                            .clone()
-                                            .or_else(|| {
-                                                singleton_comparison
-                                                    .then(|| {
-                                                        operand_explicit_collation(list_expr)
-                                                            .map(str::to_owned)
-                                                    })
-                                                    .flatten()
-                                            })
-                                            .or_else(|| left_effective_collation.clone())
-                                            .or_else(|| {
-                                                singleton_comparison
-                                                    .then(|| {
+                                    let list_collation = left_explicit_collation
+                                        .clone()
+                                        .or_else(|| {
+                                            singleton_comparison
+                                                .then(|| {
+                                                    operand_explicit_collation(list_expr)
+                                                        .map(str::to_owned)
+                                                })
+                                                .flatten()
+                                        })
+                                        .or_else(|| left_effective_collation.clone())
+                                        .or_else(|| {
+                                            singleton_comparison
+                                                .then(|| {
+                                                    if current_join_eval_collation_context_ptr()
+                                                        != 0
+                                                    {
+                                                        join_expr_defining_collation(
+                                                            list_expr, col_map,
+                                                        )
+                                                    } else {
+                                                        let schema = self.schema.borrow();
                                                         resolve_operand_collation(
                                                             list_expr, &schema,
                                                         )
-                                                    })
-                                                    .flatten()
-                                            })
-                                    };
+                                                    }
+                                                })
+                                                .flatten()
+                                        });
                                     // SQLite treats each RHS expression in an
                                     // explicit IN-list as having no affinity.
                                     let eq = cmp_values_with_comparison_affinity(
