@@ -617,6 +617,12 @@ impl Parser {
         self.current().map_or(Span::ZERO, |t| t.span)
     }
 
+    /// Whether this parse reads an existing sqlite_schema entry, where SQL an
+    /// older fsqlite stored stays readable.
+    pub(crate) const fn reads_stored_schema(&self) -> bool {
+        self.reading_stored_schema
+    }
+
     pub(crate) fn err_expected(&self, what: &str) -> ParseError {
         // Stock's grammar reports every "expected X" grammar failure as
         // `near "<offending-token>": syntax error` (or `incomplete input` at
@@ -8816,6 +8822,63 @@ mod tests {
                 ..
             }] if s == "abort"
         ));
+    }
+
+    #[test]
+    fn test_duplicate_cte_name_is_refused_like_stock() {
+        // bd-porol: stock's sqlite3WithAdd compares dequoted names ASCII
+        // case-insensitively within one WITH clause and names the later CTE.
+        for (sql, name) in [
+            ("WITH w AS (SELECT 1), W AS (SELECT 2) SELECT * FROM w", "W"),
+            (
+                "WITH \"w\" AS (SELECT 1), [W] AS (SELECT 2) SELECT * FROM w",
+                "W",
+            ),
+            (
+                "WITH a AS (SELECT 1), w AS (SELECT 2), w AS (SELECT 3) SELECT * FROM w",
+                "w",
+            ),
+            (
+                "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3), \
+                 r(n) AS (SELECT 9) SELECT * FROM r",
+                "r",
+            ),
+            (
+                "WITH w AS (SELECT 1), w AS (SELECT 2) INSERT INTO t SELECT * FROM w",
+                "w",
+            ),
+            ("WITH w AS (SELECT 1), w AS (SELECT 2) DELETE FROM t", "w"),
+            (
+                "CREATE VIEW v AS WITH w AS (SELECT 1), w AS (SELECT 2) SELECT * FROM w",
+                "w",
+            ),
+            (
+                "SELECT (WITH w AS (SELECT 1), w AS (SELECT 2) SELECT * FROM w)",
+                "w",
+            ),
+        ] {
+            let error = parse_first_statement_with_tail(sql).expect_err(sql);
+            assert_eq!(error.kind, ParseErrorKind::Semantic, "`{sql}`");
+            assert_eq!(
+                error.message,
+                format!("duplicate WITH table name: {name}"),
+                "`{sql}`"
+            );
+        }
+        // Distinct names, and a nested WITH shadowing an outer CTE, parse.
+        parse_one("WITH w AS (SELECT 1), w2 AS (SELECT 2) SELECT * FROM w, w2");
+        parse_one("WITH ww AS (SELECT 1), \"ww \" AS (SELECT 2) SELECT * FROM \"ww \"");
+        parse_one("WITH w AS (SELECT 1) SELECT * FROM (WITH w AS (SELECT 2) SELECT * FROM w)");
+        parse_one(
+            "WITH w AS (SELECT 1), v AS (WITH w AS (SELECT 3) SELECT * FROM w) SELECT * FROM v",
+        );
+        // A view an older fsqlite stored stays readable.
+        assert!(
+            Parser::parse_stored_schema_statement(
+                "CREATE VIEW v AS WITH w AS (SELECT 1), w AS (SELECT 2) SELECT * FROM w"
+            )
+            .is_ok()
+        );
     }
 
     #[test]

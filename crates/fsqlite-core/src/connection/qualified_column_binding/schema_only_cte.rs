@@ -544,7 +544,6 @@ mod tests {
             "WITH c AS (SELECT id FROM d), d AS (SELECT id FROM c) SELECT id FROM a",
             "WITH c AS (SELECT id FROM c) SELECT id FROM a",
             "WITH c AS (SELECT id FROM a), unused AS (SELECT broken FROM missing) SELECT id FROM c",
-            "WITH c AS (SELECT id FROM a), C AS (SELECT id FROM b) SELECT id FROM c",
             "WITH c AS MATERIALIZED (SELECT id FROM a), d AS (SELECT id FROM c) SELECT id FROM d",
             "WITH c AS (SELECT id FROM a), d AS MATERIALIZED (SELECT id FROM c) SELECT id FROM d",
             "WITH c AS (SELECT id FROM a WHERE random()>0), d AS (SELECT id FROM c) SELECT id FROM d",
@@ -559,6 +558,26 @@ mod tests {
         ] {
             assert!(lower(sql).is_none(), "must retain the whole original scope: {sql}");
         }
+        // Two CTEs whose names differ only in case: the parser refuses the
+        // SQL as stock does (bd-porol), and the lowering still declines the
+        // forest when an AST carries one.
+        let duplicate = "WITH c AS (SELECT id FROM a), C AS (SELECT id FROM b) SELECT id FROM c";
+        let error = parse_single_statement(duplicate).err().map(|error| format!("{error:?}"));
+        assert!(
+            error.as_deref().is_some_and(|error| error.contains("duplicate WITH table name: C")),
+            "the parser must refuse a duplicate CTE name: {error:?}"
+        );
+        let Statement::Select(mut select) = parse_single_statement(
+            "WITH c AS (SELECT id FROM a), renamed AS (SELECT id FROM b) SELECT id FROM c",
+        )
+        .unwrap() else {
+            panic!("expected SELECT");
+        };
+        select.with.as_mut().expect("WITH clause").ctes[1].name = "C".to_owned();
+        assert!(
+            lower_projection_cte(&select, table_named).is_none(),
+            "must retain the whole original scope for a duplicate CTE name"
+        );
     }
 
     #[test]

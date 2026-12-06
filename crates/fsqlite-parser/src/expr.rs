@@ -3289,6 +3289,18 @@ impl<'a> ParseMachine<'a> {
             } => {
                 let query = self.pop_select()?;
                 self.parser.expect_token(&TokenKind::RightParen)?;
+                // Stock's sqlite3WithAdd refuses a second CTE of the same
+                // name (ASCII case-insensitive) in one WITH clause, naming
+                // the later one; a nested WITH may still shadow (bd-porol).
+                if !self.parser.reads_stored_schema()
+                    && ctes
+                        .iter()
+                        .any(|earlier| earlier.name.eq_ignore_ascii_case(&name))
+                {
+                    return Err(self
+                        .parser
+                        .err_semantic(format!("duplicate WITH table name: {name}")));
+                }
                 ctes.push(Cte {
                     name,
                     columns,
