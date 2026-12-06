@@ -211,3 +211,161 @@ fn changes_after_insert_or_replace() {
         .await;
     });
 }
+
+/// bd-uvjmi: DML on a view changes none of the view's own rows. Stock's
+/// changes(), and sqlite3_changes() (which execute() returns), is 0 after an
+/// INSERT, UPDATE or DELETE on a view, with or without RETURNING and whether
+/// or not a row matched. The rows its INSTEAD OF triggers write still reach
+/// total_changes(). fsqlite reported a count left over from the trigger bodies
+/// or from the previous statement (3 for a view UPDATE that matched nothing).
+/// The plain-table statements in between must keep their own counts, the
+/// negative case for a fix that zeroes changes() everywhere. Every value is
+/// pinned to stock's. Runs in memory and file-backed against live rusqlite.
+#[test]
+fn changes_after_instead_of_view_dml_bd_uvjmi() {
+    asupersync::test_utils::run_test(|| async {
+        let setup = [
+            "CREATE TABLE base(id INTEGER PRIMARY KEY, a TEXT, b INT)",
+            "INSERT INTO base VALUES (1,'x',10),(2,'y',20),(3,'z',30)",
+            "CREATE TABLE log(ev TEXT)",
+            "CREATE VIEW v AS SELECT id, a, b FROM base",
+            "CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN \
+             INSERT INTO base VALUES (new.id, new.a, new.b); INSERT INTO log VALUES ('i'); END",
+            "CREATE TRIGGER vu INSTEAD OF UPDATE ON v BEGIN \
+             UPDATE base SET a = new.a WHERE id = old.id; END",
+            "CREATE TRIGGER vd INSTEAD OF DELETE ON v BEGIN \
+             DELETE FROM base WHERE id = old.id; END",
+        ];
+        // (DML, whether it returns rows, stock's changes(), stock's total_changes())
+        let steps: [(&str, bool, &str, &str); 8] = [
+            (
+                "INSERT INTO v VALUES (4, 'w', 40), (5, 'v', 50)",
+                false,
+                "0",
+                "7",
+            ),
+            ("UPDATE v SET a = 'u' WHERE id <= 3", false, "0", "10"),
+            ("INSERT INTO base VALUES (9, 'n', 90)", false, "1", "11"),
+            ("DELETE FROM v WHERE id >= 4", false, "0", "14"),
+            ("UPDATE base SET b = b + 1", false, "3", "17"),
+            ("UPDATE v SET a = 'q' WHERE id = 100", false, "0", "17"),
+            ("DELETE FROM v WHERE id = 2 RETURNING id", true, "0", "18"),
+            (
+                "INSERT INTO v VALUES (6, 't', 60) RETURNING a",
+                true,
+                "0",
+                "20",
+            ),
+        ];
+        for file_backed in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (fconn, rconn) = if file_backed {
+                let frank_path = dir.path().join("f.db").to_string_lossy().into_owned();
+                (
+                    Connection::open(&frank_path).await.expect("open frank"),
+                    rusqlite::Connection::open(dir.path().join("r.db")).expect("open rusqlite"),
+                )
+            } else {
+                (
+                    Connection::open(":memory:").await.expect("open frank"),
+                    rusqlite::Connection::open_in_memory().expect("open rusqlite"),
+                )
+            };
+            for s in setup {
+                fconn
+                    .execute(s)
+                    .await
+                    .unwrap_or_else(|e| panic!("frank `{s}`: {e}"));
+                rconn
+                    .execute_batch(s)
+                    .unwrap_or_else(|e| panic!("rusqlite `{s}`: {e}"));
+            }
+            let mut mismatches = Vec::new();
+            for (sql, returns_rows, changes, total) in steps {
+                if returns_rows {
+                    let stock =
+                        sqlite_rows(&rconn, sql).unwrap_or_else(|e| panic!("stock `{sql}`: {e}"));
+                    let frank = frank_rows(&fconn, sql)
+                        .await
+                        .unwrap_or_else(|e| panic!("frank `{sql}`: {e}"));
+                    if frank != stock {
+                        mismatches.push(format!("{sql}: rows frank {frank:?} stock {stock:?}"));
+                    }
+                } else {
+                    let stock = rconn
+                        .execute(sql, [])
+                        .unwrap_or_else(|e| panic!("stock `{sql}`: {e}"));
+                    let frank = fconn
+                        .execute(sql)
+                        .await
+                        .unwrap_or_else(|e| panic!("frank `{sql}`: {e}"));
+                    assert_eq!(stock.to_string(), changes, "stock execute() return: {sql}");
+                    if frank != stock {
+                        mismatches.push(format!("{sql}: execute() frank {frank} stock {stock}"));
+                    }
+                }
+                let q = "SELECT changes(), total_changes()";
+                let pinned = vec![vec![changes.to_owned(), total.to_owned()]];
+                let stock = sqlite_rows(&rconn, q).unwrap_or_else(|e| panic!("stock: {e}"));
+                assert_eq!(stock, pinned, "stock counters after `{sql}`");
+                let frank = frank_rows(&fconn, q)
+                    .await
+                    .unwrap_or_else(|e| panic!("frank: {e}"));
+                if frank != stock {
+                    mismatches.push(format!("{sql}: counters frank {frank:?} stock {stock:?}"));
+                }
+            }
+            // The prepared-statement lane routes view DML the same way.
+            let sql = "UPDATE v SET a = 'p' WHERE id = 1";
+            let stock = rconn
+                .prepare(sql)
+                .and_then(|mut stmt| stmt.execute([]))
+                .unwrap_or_else(|e| panic!("stock prepared `{sql}`: {e}"));
+            assert_eq!(stock, 0, "stock prepared execute() return: {sql}");
+            let frank = fconn
+                .prepare(sql)
+                .await
+                .unwrap_or_else(|e| panic!("frank prepare `{sql}`: {e}"))
+                .execute()
+                .await
+                .unwrap_or_else(|e| panic!("frank prepared `{sql}`: {e}"));
+            if frank != stock {
+                mismatches.push(format!(
+                    "prepared {sql}: execute() frank {frank} stock {stock}"
+                ));
+            }
+            let q = "SELECT changes(), total_changes()";
+            let stock = sqlite_rows(&rconn, q).unwrap_or_else(|e| panic!("stock: {e}"));
+            assert_eq!(
+                stock,
+                vec![vec!["0".to_owned(), "21".to_owned()]],
+                "stock counters after prepared `{sql}`"
+            );
+            let frank = frank_rows(&fconn, q)
+                .await
+                .unwrap_or_else(|e| panic!("frank: {e}"));
+            if frank != stock {
+                mismatches.push(format!(
+                    "prepared {sql}: counters frank {frank:?} stock {stock:?}"
+                ));
+            }
+            for q in [
+                "SELECT id, a, b FROM base ORDER BY id",
+                "SELECT count(*) FROM log",
+            ] {
+                let stock = sqlite_rows(&rconn, q).unwrap_or_else(|e| panic!("stock `{q}`: {e}"));
+                let frank = frank_rows(&fconn, q)
+                    .await
+                    .unwrap_or_else(|e| panic!("frank `{q}`: {e}"));
+                if frank != stock {
+                    mismatches.push(format!("{q}: frank {frank:?} stock {stock:?}"));
+                }
+            }
+            assert!(
+                mismatches.is_empty(),
+                "bd-uvjmi (file_backed={file_backed}):\n{}",
+                mismatches.join("\n")
+            );
+        }
+    });
+}

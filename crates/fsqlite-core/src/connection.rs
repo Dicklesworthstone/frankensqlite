@@ -57213,6 +57213,10 @@ impl Connection {
             && let Some(rows) =
                 boxed_future(|| self.maybe_execute_instead_of_view_dml(statement, params)).await?
         {
+            // A view has no rows of its own to change: stock's changes() is 0
+            // after DML on a view, and the rows its INSTEAD OF triggers write
+            // reach only total_changes() (bd-uvjmi).
+            self.set_statement_change_count(0);
             return Ok(rows);
         }
         // A view targeted by DML with no matching INSTEAD OF trigger cannot be
