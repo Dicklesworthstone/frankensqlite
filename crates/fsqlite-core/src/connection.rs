@@ -39952,6 +39952,31 @@ impl Connection {
         }
     }
 
+    /// The errors stock raises while it parses a column definition, in the
+    /// order its constraints are written: a DEFAULT that is not constant
+    /// (`sqlite3AddDefaultValue`) and a REFERENCES naming more than one
+    /// parent column (`sqlite3CreateForeignKey`, bd-muxzh). Both come before
+    /// anything checked once the statement is parsed. A schema keeping such a
+    /// REFERENCES would not open in SQLite, which raises it again while it
+    /// loads the schema.
+    fn validate_column_def_while_parsing(&self, column: &fsqlite_ast::ColumnDef) -> Result<()> {
+        for constraint in &column.constraints {
+            match &constraint.kind {
+                ColumnConstraintKind::Default(dv) => {
+                    self.validate_default_value_is_constant(&column.name, dv)?;
+                }
+                ColumnConstraintKind::ForeignKey(clause) if clause.columns.len() > 1 => {
+                    return Err(FrankenError::FunctionError(format!(
+                        "foreign key on {} should reference only one column of table {}",
+                        column.name, clause.table
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Render a column DEFAULT for `PRAGMA table_info`'s `dflt_value`. A
     /// parenthesized default `DEFAULT (<expr>)` reports the VERBATIM source of
     /// the inner expression: SQLite strips the outermost paren pair and trims
@@ -93323,6 +93348,7 @@ impl Connection {
                                 .constraints
                                 .iter()
                                 .any(|c| matches!(c.kind, ColumnConstraintKind::Unique { .. }));
+                        self.validate_column_def_while_parsing(col)?;
                         let default_value = col
                             .constraints
                             .iter()
@@ -93330,11 +93356,7 @@ impl Connection {
                                 ColumnConstraintKind::Default(dv) => Some(dv),
                                 _ => None,
                             })
-                            .map(|dv| -> Result<String> {
-                                self.validate_default_value_is_constant(&col.name, dv)?;
-                                Ok(self.format_default_value_verbatim(dv))
-                            })
-                            .transpose()?;
+                            .map(|dv| self.format_default_value_verbatim(dv));
                         let strict_type = if create.strict {
                             let type_decl = type_name.as_deref().ok_or_else(|| {
                                 // Stock text under SQLITE_ERROR, not "internal
@@ -96025,6 +96047,9 @@ impl Connection {
                 renamed_table
             }
             AlterTableAction::AddColumn(col_def) => {
+                // Stock parses the column before it checks what ADD COLUMN
+                // allows (bd-muxzh).
+                self.validate_column_def_while_parsing(col_def)?;
                 if col_def.constraints.iter().any(|constraint| {
                     matches!(constraint.kind, ColumnConstraintKind::PrimaryKey { .. })
                 }) {
@@ -96211,7 +96236,6 @@ impl Connection {
                 };
                 let default_value = default_dv
                     .map(|dv| -> Result<String> {
-                        self.validate_default_value_is_constant(&col_def.name, dv)?;
                         // Stock checks a REFERENCES default before the
                         // non-constant one: DEFAULT CURRENT_TIME REFERENCES
                         // fails with this message (bd-b2dsq).
@@ -179732,10 +179756,21 @@ where
             TableConstraintKind::PrimaryKey {
                 columns, conflict, ..
             } => (columns, true, *conflict),
+            // sqlite3CreateForeignKey: as many columns as the parent column
+            // list, when there is one, then each of them a column of this
+            // table. A schema keeping a mismatched count would not open in
+            // SQLite (bd-muxzh).
             TableConstraintKind::ForeignKey {
                 columns: fk_columns,
-                ..
+                clause,
             } if validate_fk_columns => {
+                if !clause.columns.is_empty() && clause.columns.len() != fk_columns.len() {
+                    return Err(FrankenError::FunctionError(
+                        "number of columns in foreign key does not match the number of columns \
+                         in the referenced table"
+                            .to_owned(),
+                    ));
+                }
                 if let Some(unknown) = fk_columns.iter().find(|fk_column| {
                     !columns
                         .iter()
