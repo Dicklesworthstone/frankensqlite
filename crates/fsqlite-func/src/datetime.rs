@@ -3,8 +3,9 @@
 //! Implements: date(), time(), datetime(), julianday(), unixepoch(),
 //! strftime(), timediff().
 //!
-//! Internal representation is Julian Day Number (f64).  All functions
-//! parse input to JDN, apply modifiers left-to-right, then format.
+//! Like date.c, a time value is `iJD`: an integer count of milliseconds since
+//! Julian day 0. All functions parse input to `iJD`, apply modifiers
+//! left-to-right, then format.
 //!
 //! Invalid inputs return NULL (never error).
 #![allow(
@@ -71,182 +72,194 @@ fn utc_offset_for_utc_datetime(_y: i32, _mo: u32, _d: u32, _h: u32, _mi: u32, _s
     0
 }
 
-/// First instant outside the range date.c trusts `localtime_r()` with:
-/// before 1970-01-01 or after 2038-01-18 00:00:00 UTC.
-const LOCALTIME_JDN_MIN: f64 = 2_440_587.5;
-const LOCALTIME_JDN_MAX: f64 = 2_465_441.5;
+/// The instants date.c trusts `localtime_r()` with, as `iJD`: 1970-01-01
+/// through 2038-01-18 00:00:00 UTC.
+const LOCALTIME_IJD_MIN: i64 = 210_866_760_000_000;
+const LOCALTIME_IJD_MAX: i64 = 213_014_145_600_000;
 
-/// Compute the UTC offset for the `localtime` modifier (UTC → local).
+/// Compute the UTC offset in seconds for the `localtime` modifier (UTC →
+/// local) at the valid instant `ijd`.
 ///
 /// date.c `toLocaltime`: outside 1970-01-01..2038-01-18 it asks
 /// `localtime_r()` about the same wall-clock date and time in year
 /// `2000 + Y%4` (same leap-ness), so ancient and far-future dates get that
 /// year's rules rather than the zone's history (LMT, wartime offsets).
-fn utc_offset_for_utc_jdn(jdn: f64) -> i64 {
-    let (y, mo, d) = jdn_to_ymd(jdn);
-    let (h, mi, s, _frac) = jdn_to_hms(jdn);
-    let y = if (LOCALTIME_JDN_MIN..=LOCALTIME_JDN_MAX).contains(&jdn) {
+fn utc_offset_for_utc_ijd(ijd: i64) -> i64 {
+    let (y, mo, d) = ijd_to_ymd(ijd);
+    let hms = ijd_to_hms(ijd);
+    let y = if (LOCALTIME_IJD_MIN..=LOCALTIME_IJD_MAX).contains(&ijd) {
         y
     } else {
         2000 + y % 4
     };
-    utc_offset_for_utc_datetime(y as i32, mo as u32, d as u32, h as u32, mi as u32, s as u32)
+    utc_offset_for_utc_datetime(
+        y as i32,
+        mo as u32,
+        d as u32,
+        hms.hour as u32,
+        hms.minute as u32,
+        hms.second as u32,
+    )
 }
 
-/// Convert a local-time JDN to UTC for the `utc` modifier, mirroring SQLite's
+/// The `localtime` modifier: the valid UTC instant `ijd` as local time, or
+/// `None` outside the representable range. (Stock asks `localtime_r()` about
+/// a zeroed date there and returns an arbitrary date; this returns NULL.)
+fn utc_ijd_to_local_ijd(ijd: i64) -> Option<i64> {
+    is_valid_ijd(ijd).then(|| ijd + utc_offset_for_utc_ijd(ijd) * 1000)
+}
+
+/// Convert a local-time `iJD` to UTC for the `utc` modifier, mirroring SQLite's
 /// iterative fixed-point solver (date.c, the `utc` modifier case): find the UTC
 /// instant whose localtime() reproduces the given local wall-clock, iterating up
 /// to 4 times. Unlike a single-offset lookup, this resolves DST-transition
 /// ambiguity to the pre-transition offset exactly as stock does — both the
 /// spring-forward GAP (a nonexistent local time) and the fall-back FOLD (a local
 /// time that occurs twice) — while staying exact for all unambiguous times.
-/// bd-tl6ly.
+/// bd-tl6ly. `None` when a guess leaves the representable range.
 #[cfg(not(target_arch = "wasm32"))]
-fn local_jdn_to_utc_jdn(local_jdn: f64) -> f64 {
-    let orig = local_jdn;
-    let mut guess = orig;
-    let mut err = 0.0_f64;
-    let mut cnt = 0u32;
+fn local_ijd_to_utc_ijd(local_ijd: i64) -> Option<i64> {
+    let mut guess = local_ijd;
+    let mut err = 0_i64;
+    let mut cnt = 0_u32;
     loop {
         guess -= err;
-        // localtime(guess-as-UTC), expressed as a JDN, is `guess` plus the local
-        // UTC offset in effect at that instant.
-        let off = utc_offset_for_utc_jdn(guess);
-        let localized = guess + off as f64 / 86400.0;
-        err = localized - orig;
-        // Mirror sqlite's `while( iErr && cnt++<3 )`: real-timezone offsets are
-        // whole minutes, so a sub-second residual is convergence; the 4-iteration
-        // cap makes the gap's ±1h oscillation terminate on the same UTC value
-        // stock lands on.
-        if err.abs() < 0.5 / 86400.0 || cnt >= 3 {
-            break;
+        err = utc_ijd_to_local_ijd(guess)? - local_ijd;
+        // sqlite's `while( iErr && cnt++<3 )`: the 4-iteration cap makes the
+        // gap's ±1h oscillation terminate on the same UTC value stock lands on.
+        if err == 0 || cnt >= 3 {
+            return Some(guess);
         }
         cnt += 1;
     }
-    guess
 }
 
 #[cfg(target_arch = "wasm32")]
-fn local_jdn_to_utc_jdn(local_jdn: f64) -> f64 {
+fn local_ijd_to_utc_ijd(local_ijd: i64) -> Option<i64> {
     // wasm has no host-local timezone provider through this path; `utc` is a no-op.
-    local_jdn
+    Some(local_ijd)
 }
 
-// ── Julian Day Number Conversions ─────────────────────────────────────────
+// ── Julian Day Conversions ────────────────────────────────────────────────
 //
-// Algorithms from Meeus, "Astronomical Algorithms" (1991).
+// date.c keeps a time value as `iJD`, whole milliseconds since Julian day 0
+// (-4713-11-24 12:00:00), and rounds to the millisecond at fixed points:
+// parsing seconds, taking a raw number, applying each modifier. Holding the
+// same integer reproduces its results exactly, where a floating Julian day
+// carried sub-millisecond residue into julianday(), '%J' and the printed
+// fields (bd-datetime-ms-quantization-6f6ca).
 
-/// Gregorian (y, m, d, h, min, sec, frac_sec) → Julian Day Number.
-///
-/// SQLite's computeJD (date.c) exactly: its century term `(Y+4800)/100` stays
-/// positive for every supported year, where Meeus's `Y/100` with truncating
-/// division put BCE dates a day late.
-fn ymd_to_jdn(y: i64, m: i64, d: i64) -> f64 {
-    let (y, m) = if m <= 2 {
-        (y.saturating_sub(1), m.saturating_add(12))
-    } else {
-        (y, m)
-    };
-    let a = y.saturating_add(4800) / 100;
-    let b = 38_i64.saturating_sub(a).saturating_add(a / 4);
-    let x1 = 36525_i64.saturating_mul(y.saturating_add(4716)) / 100;
-    let x2 = 306_001_i64.saturating_mul(m.saturating_add(1)) / 10000;
-    x1.saturating_add(x2).saturating_add(d).saturating_add(b) as f64 - 1524.5
-}
-
-/// Julian Day Number → Gregorian (year, month, day).
-///
-/// Uses saturating/wrapping-safe arithmetic so that extreme JDN values
-/// (from overflowed modifier chains) produce deterministic garbage rather
-/// than panicking.  Callers that care about validity should bounds-check
-/// the JDN before calling.
-fn jdn_to_ymd(jdn: f64) -> (i64, i64, i64) {
-    // Mirror SQLite's computeYMD (date.c): a proleptic-Gregorian conversion that
-    // ALWAYS applies the centurial leap correction, using C-style truncation
-    // toward zero (Rust `as i64` casts, not `floor`) so that extreme pre-historic
-    // JDN values near 0 agree with SQLite (JDN 0 → -4713-11-24 12:00) instead of
-    // diverging via a mixed Julian/Gregorian calendar split.
-    let z = (jdn + 0.5).floor() as i64;
-    let alpha = ((z as f64 - 1_867_216.25) / 36524.25) as i64;
-    let a = z
-        .saturating_add(1)
-        .saturating_add(alpha)
-        .saturating_sub(alpha / 4);
-    let b = a.saturating_add(1524);
-    let c = ((b as f64 - 122.1) / 365.25) as i64;
-    let d = (365.25 * c as f64) as i64;
-    let e = ((b.saturating_sub(d)) as f64 / 30.6001) as i64;
-
-    let day = b
-        .saturating_sub(d)
-        .saturating_sub((30.6001 * e as f64) as i64);
-    let month = if e < 14 {
-        e.saturating_sub(1)
-    } else {
-        e.saturating_sub(13)
-    };
-    let year = if month > 2 {
-        c.saturating_sub(4716)
-    } else {
-        c.saturating_sub(4715)
-    };
-    (year, month, day)
-}
-
-/// Julian Day Number → (hour, minute, second, fractional_sec).
-fn jdn_to_hms(jdn: f64) -> (i64, i64, i64, f64) {
-    let frac = jdn + 0.5 - (jdn + 0.5).floor();
-    // Round to nearest millisecond to avoid floating-point drift.
-    let total_ms = (frac * 86_400_000.0).round() as i64;
-    let h = total_ms / 3_600_000;
-    let rem = total_ms % 3_600_000;
-    let m = rem / 60_000;
-    let rem = rem % 60_000;
-    let s = rem / 1000;
-    let ms_frac = (rem % 1000) as f64 / 1000.0;
-    (h, m, s, ms_frac)
-}
-
-/// Build a JDN from date + time components.
-fn ymdhms_to_jdn(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64, frac: f64) -> f64 {
-    ymd_to_jdn(y, mo, d) + (h as f64 * 3600.0 + mi as f64 * 60.0 + s as f64 + frac) / 86400.0
-}
-
-/// Unix epoch as JDN.
-const UNIX_EPOCH_JDN: f64 = 2_440_587.5;
-/// 23:59:59.999 as a fraction of a day: the time 'end of ...' sets.
-const END_OF_DAY_DAYS: f64 = 86_399_999.0 / 86_400_000.0;
-/// Upper bound for values interpreted as Julian day by the `auto` modifier.
-const AUTO_JDN_MAX: f64 = 5_373_484.499_999;
+/// Milliseconds per day.
+const MS_PER_DAY: i64 = 86_400_000;
+/// 1970-01-01 00:00:00, the Unix epoch, as `iJD`.
+const UNIX_EPOCH_IJD: i64 = 210_866_760_000_000;
 /// date.c validJulianDay: the last representable instant,
-/// 9999-12-31 23:59:59.999, in milliseconds since Julian day 0.
-const MAX_VALID_JULIAN_DAY_MS: f64 = 464_269_060_799_999.0;
-
-/// date.c validJulianDay on the millisecond value stock computes from `jdn`.
-fn is_valid_julian_day(jdn: f64) -> bool {
-    (0.0..=MAX_VALID_JULIAN_DAY_MS).contains(&(jdn * 86_400_000.0).round())
-}
-/// Unix timestamp bounds used by SQLite's `auto` modifier.
+/// 9999-12-31 23:59:59.999, as `iJD`.
+const MAX_VALID_IJD: i64 = 464_269_060_799_999;
+/// 23:59:59.999, the time of day 'end of ...' sets.
+const END_OF_DAY_MS: i64 = MS_PER_DAY - 1;
+/// A raw number below this (and not negative) is a Julian day number (date.c
+/// setRawDateNumber); its `iJD` is then at most `MAX_VALID_IJD + 1`.
+const RAW_JULIAN_DAY_LIMIT: f64 = 5_373_484.5;
+/// The Unix timestamps 'auto' accepts, -4713-11-24 12:00:00 through
+/// 9999-12-31 23:59:59 (date.c autoAdjustDate).
 const AUTO_UNIX_MIN: f64 = -210_866_760_000.0;
 const AUTO_UNIX_MAX: f64 = 253_402_300_799.0;
 
-fn jdn_to_unix_millis(jdn: f64) -> i64 {
-    ((jdn - UNIX_EPOCH_JDN) * 86_400_000.0).round() as i64
+/// date.c validJulianDay.
+fn is_valid_ijd(ijd: i64) -> bool {
+    (0..=MAX_VALID_IJD).contains(&ijd)
 }
 
-fn jdn_to_unix(jdn: f64) -> i64 {
-    // SQLite first normalizes its internal Julian day to milliseconds, then
-    // floors to the containing Unix second. `div_euclid` is important before
-    // the epoch: -1ms belongs to Unix second -1, not 0.
-    jdn_to_unix_millis(jdn).div_euclid(1000)
+/// `iJD` as a Julian day number, as julianday() returns it
+/// (`iJD/86400000.0`).
+fn ijd_to_jdn(ijd: i64) -> f64 {
+    ijd as f64 / MS_PER_DAY as f64
 }
 
-fn jdn_to_unix_subsec(jdn: f64) -> f64 {
-    jdn_to_unix_millis(jdn) as f64 / 1000.0
+/// Gregorian (y, m, d) → its Julian day number, the day that starts at the
+/// preceding noon: SQLite's computeJD (date.c) without the half day,
+/// `X1 + X2 + D + B - 1524`. Its century term `(Y+4800)/100` stays positive
+/// for every supported year, where Meeus's `Y/100` with truncating division
+/// put BCE dates a day late. A day past the end of the month rolls into the
+/// next month (`2023-02-31` is March 3).
+fn ymd_to_day_number(y: i64, m: i64, d: i64) -> i64 {
+    let (y, m) = if m <= 2 { (y - 1, m + 12) } else { (y, m) };
+    let a = (y + 4800) / 100;
+    let b = 38 - a + a / 4;
+    let x1 = 36525 * (y + 4716) / 100;
+    let x2 = 306_001 * (m + 1) / 10000;
+    x1 + x2 + d + b - 1524
 }
 
-fn unix_to_jdn(ts: f64) -> f64 {
-    ts / 86400.0 + UNIX_EPOCH_JDN
+/// Gregorian (y, m, d) at midnight → `iJD`, or `None` for a year outside
+/// -4713..=9999 (stock computeJD's error).
+fn ymd_to_ijd(y: i64, m: i64, d: i64) -> Option<i64> {
+    (-4713..=9999)
+        .contains(&y)
+        .then(|| ymd_to_day_number(y, m, d) * MS_PER_DAY - MS_PER_DAY / 2)
+}
+
+/// The time of day `hms` describes in milliseconds, rounding the seconds
+/// as date.c computeJD does: `h*3600000 + m*60000 + (i64)(s*1000 + 0.5)`.
+fn time_of_day_ms(hms: UnmodifiedHms) -> i64 {
+    hms.hour * 3_600_000
+        + hms.minute * 60_000
+        + ((hms.second as f64 + hms.fraction) * 1000.0 + 0.5) as i64
+}
+
+/// A valid `iJD` → Gregorian (year, month, day).
+fn ijd_to_ymd(ijd: i64) -> (i64, i64, i64) {
+    day_number_to_ymd((ijd + MS_PER_DAY / 2) / MS_PER_DAY)
+}
+
+/// A Julian day number (as `ymd_to_day_number` gives it, 0 being
+/// -4713-11-24) → Gregorian (year, month, day): SQLite's computeYMD (date.c),
+/// whose proleptic-Gregorian conversion always applies the centurial leap
+/// correction.
+fn day_number_to_ymd(z: i64) -> (i64, i64, i64) {
+    let alpha = ((z as f64 + 32044.75) / 36524.25) as i64 - 52;
+    let a = z + 1 + alpha - (alpha + 100) / 4 + 25;
+    let b = a + 1524;
+    let c = ((b as f64 - 122.1) / 365.25) as i64;
+    let d = (36525 * (c & 32767)) / 100;
+    let e = ((b - d) as f64 / 30.6001) as i64;
+    let x1 = (30.6001 * e as f64) as i64;
+    let month = if e < 14 { e - 1 } else { e - 13 };
+    let year = if month > 2 { c - 4716 } else { c - 4715 };
+    (year, month, b - d - x1)
+}
+
+/// A valid `iJD` → its time of day: SQLite's computeHMS (date.c).
+fn ijd_to_hms(ijd: i64) -> UnmodifiedHms {
+    let day_ms = (ijd + MS_PER_DAY / 2) % MS_PER_DAY;
+    UnmodifiedHms {
+        hour: day_ms / 3_600_000,
+        minute: day_ms / 60_000 % 60,
+        second: day_ms / 1000 % 60,
+        fraction: (day_ms % 1000) as f64 / 1000.0,
+    }
+}
+
+/// A valid `iJD` → whole seconds since the Unix epoch, as unixepoch() and
+/// '%s' give it (date.c `iJD/1000 - 210866760000`).
+fn ijd_to_unix(ijd: i64) -> i64 {
+    ijd / 1000 - UNIX_EPOCH_IJD / 1000
+}
+
+/// A valid `iJD` → seconds since the Unix epoch with the milliseconds, as
+/// unixepoch() and '%s' give it under 'subsec'.
+fn ijd_to_unix_subsec(ijd: i64) -> f64 {
+    (ijd - UNIX_EPOCH_IJD) as f64 / 1000.0
+}
+
+/// The 'unixepoch' modifier: `seconds` since 1970 as `iJD`, or `None`
+/// outside the representable range (date.c parseModifier).
+fn unix_seconds_to_ijd(seconds: f64) -> Option<i64> {
+    let r = seconds * 1000.0 + UNIX_EPOCH_IJD as f64;
+    (0.0..(MAX_VALID_IJD + 1) as f64)
+        .contains(&r)
+        .then_some((r + 0.5) as i64)
 }
 
 fn is_leap_year(y: i64) -> bool {
@@ -278,15 +291,20 @@ fn day_of_year(y: i64, m: i64, d: i64) -> i64 {
 
 // ── Time String Parsing ───────────────────────────────────────────────────
 
-/// A time string parsed the way date.c's `parseDateOrTime` leaves its
-/// `DateTime`: the Julian day plus the state stock keeps beside it.
+/// A time value parsed the way date.c's `isDate` leaves its `DateTime`
+/// before the modifiers: `iJD` plus the state stock keeps beside it.
 #[derive(Clone, Copy)]
 struct ParsedTimeValue {
-    jdn: f64,
-    raw_numeric: bool,
+    /// `iJD`, or `None` while stock's `validJD` is unset: a raw number outside
+    /// the Julian-day range, which only an 'unixepoch' or 'auto' modifier
+    /// can turn into a time.
+    ijd: Option<i64>,
+    /// A numeric time value as written (date.c `rawS` with `s`), which the
+    /// first modifier may reinterpret.
+    raw_number: Option<f64>,
     /// Local clock on the default date for a time-only input. Period and weekday
     /// modifiers can use these fields before an offset has been materialized.
-    bare_local_jdn: Option<f64>,
+    bare_local_ijd: Option<i64>,
     /// Whether a later 'utc' modifier leaves the value alone. A nonzero
     /// offset on a time-only input is still pending at this point in SQLite.
     is_utc: bool,
@@ -301,11 +319,11 @@ struct ParsedTimeValue {
 }
 
 impl ParsedTimeValue {
-    fn julian_day(jdn: f64, is_utc: bool) -> Self {
+    fn instant(ijd: i64, is_utc: bool) -> Self {
         Self {
-            jdn,
-            raw_numeric: false,
-            bare_local_jdn: None,
+            ijd: Some(ijd),
+            raw_number: None,
+            bare_local_ijd: None,
             is_utc,
             ymd: None,
             hms: None,
@@ -313,15 +331,20 @@ impl ParsedTimeValue {
         }
     }
 
-    fn raw_number(jdn: f64) -> Self {
+    /// date.c setRawDateNumber: a number in `0 <= r < 5373484.5` is also a
+    /// Julian day, rounded to the millisecond.
+    fn raw_number(r: f64) -> Self {
         Self {
-            raw_numeric: true,
-            ..Self::julian_day(jdn, false)
+            ijd: (0.0..RAW_JULIAN_DAY_LIMIT)
+                .contains(&r)
+                .then_some((r * 86_400_000.0 + 0.5) as i64),
+            raw_number: Some(r),
+            ..Self::instant(0, false)
         }
     }
 }
 
-/// Parse a SQLite time string into a JDN.
+/// Parse a SQLite time string.
 fn parse_timestring(s: &str) -> Option<ParsedTimeValue> {
     // sqlite3_value_text() exposes a NUL-terminated C string to date.c. Bytes
     // after the first embedded NUL are therefore not part of the time value.
@@ -333,22 +356,22 @@ fn parse_timestring(s: &str) -> Option<ParsedTimeValue> {
         || s.eq_ignore_ascii_case("subsec")
         || s.eq_ignore_ascii_case("subsecond")
     {
-        return Some(ParsedTimeValue::julian_day(current_time_jdn(), true));
+        return Some(ParsedTimeValue::instant(current_time_ijd(), true));
     }
 
-    // Try as a Julian Day Number (bare float).
-    // Reject non-finite values (NaN/Inf) — sqlite3AtoF doesn't recognize them.
-    let numeric = s.trim_matches(|c: char| c.is_ascii_whitespace());
-    if let Ok(jdn) = numeric.parse::<f64>()
-        && jdn.is_finite()
-    {
-        return Some(ParsedTimeValue::raw_number(jdn));
+    // A bare number, possibly a Julian day, read as sqlite3AtoF reads it: the
+    // surrounding whitespace it skips includes `\v`, which
+    // `char::is_ascii_whitespace` does not.
+    if let Some(number) = parse_sqlite_number(s) {
+        return Some(ParsedTimeValue::raw_number(number));
     }
 
     parse_yyyy_mm_dd(s.as_bytes()).or_else(|| parse_bare_time(s.as_bytes()))
 }
 
-fn current_time_jdn() -> f64 {
+/// The current time as `iJD`, in whole milliseconds like the VFS clock stock
+/// reads (`xCurrentTimeInt64`).
+fn current_time_ijd() -> i64 {
     // GH #175: C SQLite reads the wall clock once per sqlite3_step() and reuses
     // it for every `'now'`/`CURRENT_*` within that statement. Capture lazily on
     // the first use this statement and cache it, so `julianday('now')` is stable
@@ -359,13 +382,13 @@ fn current_time_jdn() -> f64 {
     }
     use fsqlite_types::sync_primitives::SystemTime;
 
-    let secs = SystemTime::now()
+    let millis = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs_f64();
-    let jdn = UNIX_EPOCH_JDN + secs / 86_400.0;
-    crate::builtins::set_statement_now(jdn);
-    jdn
+        .as_millis();
+    let ijd = UNIX_EPOCH_IJD.saturating_add(i64::try_from(millis).unwrap_or(i64::MAX));
+    crate::builtins::set_statement_now(ijd);
+    ijd
 }
 
 fn sqlite_c_string_bytes(bytes: &[u8]) -> &[u8] {
@@ -411,37 +434,39 @@ fn parse_yyyy_mm_dd(s: &[u8]) -> Option<ParsedTimeValue> {
     let s = &s[separator..];
     let y = if negative { -year } else { year };
     let n_floor = compute_floor(y, m, d);
+    // A year before -4713 is stock's computeJD error, which no modifier undoes.
+    let date_ijd = ymd_to_ijd(y, m, d)?;
     if s.is_empty() {
         return Some(ParsedTimeValue {
             ymd: Some((y, m, d)),
             n_floor,
-            ..ParsedTimeValue::julian_day(ymd_to_jdn(y, m, d), false)
+            ..ParsedTimeValue::instant(date_ijd, false)
         });
     }
     let time = parse_hh_mm_ss(s)?;
     let hms = time.hms;
-    let offset = time.tz_minutes as f64 / 1440.0;
+    let offset_ms = time.tz_minutes * 60_000;
     if hms.hour == 24 {
         // Stock advances the written calendar before applying its year sign
         // and timezone. Thus -0001-12-31 24:00 becomes -0002-01-01.
-        let (next_year, month, day) = jdn_to_ymd(ymd_to_jdn(year, m, d) + 1.0);
+        let (next_year, month, day) = ijd_to_ymd(ymd_to_ijd(year, m, d)? + MS_PER_DAY);
         if next_year > 9999 {
             return None;
         }
         let year = if negative { -next_year } else { next_year };
-        return Some(ParsedTimeValue::julian_day(
-            ymd_to_jdn(year, month, day) - offset,
+        return Some(ParsedTimeValue::instant(
+            ymd_to_ijd(year, month, day)? - offset_ms,
             time.has_tz,
         ));
     }
-    let jdn = ymdhms_to_jdn(y, m, d, hms.hour, hms.minute, hms.second, hms.fraction) - offset;
-    // A non-zero offset makes stock recompute every field from the Julian day.
+    let ijd = date_ijd + time_of_day_ms(hms) - offset_ms;
+    // A non-zero offset makes stock recompute every field from `iJD`.
     let as_written = time.tz_minutes == 0;
     Some(ParsedTimeValue {
         ymd: as_written.then_some((y, m, d)),
         hms: as_written.then_some(hms),
         n_floor,
-        ..ParsedTimeValue::julian_day(jdn, time.has_tz)
+        ..ParsedTimeValue::instant(ijd, time.has_tz)
     })
 }
 
@@ -449,12 +474,12 @@ fn parse_yyyy_mm_dd(s: &[u8]) -> Option<ParsedTimeValue> {
 fn parse_bare_time(s: &[u8]) -> Option<ParsedTimeValue> {
     let time = parse_hh_mm_ss(s)?;
     let hms = time.hms;
-    let local_jdn = ymdhms_to_jdn(2000, 1, 1, hms.hour, hms.minute, hms.second, hms.fraction);
-    let jdn = local_jdn - time.tz_minutes as f64 / 1440.0;
+    let local_ijd = ymd_to_ijd(2000, 1, 1)? + time_of_day_ms(hms);
+    let ijd = local_ijd - time.tz_minutes * 60_000;
     Some(ParsedTimeValue {
-        bare_local_jdn: Some(local_jdn),
+        bare_local_ijd: Some(local_ijd),
         hms: (time.tz_minutes == 0 && hms.hour != 24).then_some(hms),
-        ..ParsedTimeValue::julian_day(jdn, time.has_tz && time.tz_minutes == 0)
+        ..ParsedTimeValue::instant(ijd, time.has_tz && time.tz_minutes == 0)
     })
 }
 
@@ -574,163 +599,229 @@ fn skip_sqlite_spaces(s: &[u8]) -> &[u8] {
 
 // ── Modifier Pipeline ─────────────────────────────────────────────────────
 
-/// Apply a single modifier string to a JDN.  Returns None if invalid.
-fn apply_modifier(jdn: f64, modifier: &str, written_ymd: Option<(i64, i64, i64)>) -> Option<f64> {
-    if has_outer_ascii_whitespace(modifier) {
-        return None;
-    }
-    let m = modifier.to_ascii_lowercase();
+/// The calendar date a field-based modifier reads (date.c computeYMD): the
+/// date as written while no modifier has recomputed it (`validYMD`, so
+/// `2023-02-31` stays February 31), otherwise the date of `ijd`, or `None`
+/// (stock's error) when `ijd` is out of range.
+fn calendar_fields(ijd: i64, written_ymd: Option<(i64, i64, i64)>) -> Option<(i64, i64, i64)> {
+    written_ymd.or_else(|| is_valid_ijd(ijd).then(|| ijd_to_ymd(ijd)))
+}
 
-    // 'start of month' / 'start of year' / 'start of day'
-    // Like date.c's computeYMD when validYMD is still set, take Y-M-D from the
-    // written fields when no prior modifier has recomputed them (bd-a20bp).
-    if m == "start of month" {
-        let (y, mo, _d) = written_ymd.unwrap_or_else(|| jdn_to_ymd(jdn));
-        return Some(ymd_to_jdn(y, mo, 1));
-    }
-    if m == "start of year" {
-        let (y, _mo, _d) = written_ymd.unwrap_or_else(|| jdn_to_ymd(jdn));
-        return Some(ymd_to_jdn(y, 1, 1));
-    }
-    if m == "start of day" {
-        let (y, mo, d) = written_ymd.unwrap_or_else(|| jdn_to_ymd(jdn));
-        return Some(ymd_to_jdn(y, mo, d));
-    }
+/// The calendar date a month or year shift recomposes (`calendar_fields`)
+/// and the time since that date's midnight, which the shift keeps (date.c
+/// computeYMD_HMS, then computeJD on the shifted fields).
+fn date_and_time(ijd: i64, written_ymd: Option<(i64, i64, i64)>) -> Option<((i64, i64, i64), i64)> {
+    let (y, mo, d) = calendar_fields(ijd, written_ymd)?;
+    Some(((y, mo, d), ijd - ymd_to_ijd(y, mo, d)?))
+}
 
-    // 'unixepoch' — reinterpret input as Unix timestamp.
-    if m == "unixepoch" {
-        return Some(unix_to_jdn(jdn));
-    }
+/// `(y, mo)` shifted by `months` calendar months, with the day of month
+/// kept (a day past the new month's end rolls over, as in date.c).
+fn shift_months(y: i64, mo: i64, months: i64) -> (i64, i64) {
+    let total = y * 12 + (mo - 1) + months;
+    (total.div_euclid(12), total.rem_euclid(12) + 1)
+}
 
-    // 'julianday' — input is already a JDN (no-op here, but the spec says
-    // it forces interpretation as JDN).
-    if m == "julianday" {
-        return Some(jdn);
-    }
+/// A number the way date.c's `sqlite3AtoF` reads it: surrounding whitespace
+/// allowed, nothing else around it, and no "inf" or "nan".
+fn parse_sqlite_number(s: &str) -> Option<f64> {
+    s.trim_matches(|c: char| c.is_ascii() && is_sqlite_space(c as u8))
+        .parse::<f64>()
+        .ok()
+        .filter(|r| r.is_finite())
+}
 
-    // 'auto' — apply SQLite numeric auto-detection:
-    //   0.0..=5373484.499999          => Julian day number
-    //   -210866760000..=253402300799  => Unix timestamp
-    //   otherwise                      => NULL
-    if m == "auto" {
-        if (0.0..=AUTO_JDN_MAX).contains(&jdn) {
-            return Some(jdn);
-        }
-        if (AUTO_UNIX_MIN..=AUTO_UNIX_MAX).contains(&jdn) {
-            return Some(unix_to_jdn(jdn));
-        }
-        return None;
+/// The modifiers spelled as words, on the valid or out-of-range `ijd`:
+/// 'start of day|month|year', 'end of day|month|year' and 'weekday N'
+/// (date.c parseModifier). `m` is lowercase; `None` is stock's NULL.
+/// `written_ymd` holds the date fields no modifier has recomputed yet, and
+/// `bare_local` the local clock of a time-only input whose timezone is
+/// still pending.
+fn apply_word_modifier(
+    ijd: i64,
+    m: &str,
+    written_ymd: Option<(i64, i64, i64)>,
+    bare_local: Option<i64>,
+) -> Option<i64> {
+    // Midnight at the start of the day, month or year (bd-a20bp).
+    if let Some(unit) = m.strip_prefix("start of ") {
+        let (y, mo, d) = calendar_fields(ijd, written_ymd)?;
+        return match unit {
+            "day" => ymd_to_ijd(y, mo, d),
+            "month" => ymd_to_ijd(y, mo, 1),
+            "year" => ymd_to_ijd(y, 1, 1),
+            _ => None,
+        };
     }
-
-    // 'localtime' — convert UTC to local time.  The input JDN is UTC, so we
-    // must compute the offset by interpreting the datetime as UTC (not local).
-    if m == "localtime" {
-        let offset = utc_offset_for_utc_jdn(jdn);
-        return Some(jdn + offset as f64 / 86400.0);
-    }
-    // 'utc' — convert local time to UTC via sqlite's iterative fixed-point
-    // solver, so a DST-transition-ambiguous local time resolves to the
-    // pre-transition offset exactly as stock does (bd-tl6ly).
-    if m == "utc" {
-        return Some(local_jdn_to_utc_jdn(jdn));
-    }
-
-    // 'subsec' / 'subsecond' — this is a flag that affects output formatting,
-    // not the JDN.  We pass it through unchanged.
-    if m == "subsec" || m == "subsecond" {
-        return Some(jdn);
-    }
-
-    // 'weekday N' advances to the next day that is weekday N (0=Sunday);
-    // 'weekday -N' (SQLite 3.54) goes back to the previous one, and '-0' is
-    // Sunday backwards. Either is a no-op on a date already on that weekday.
-    if let Some(rest) = m.strip_prefix("weekday ") {
-        let rest = rest.trim();
-        let wd = rest.parse::<i64>().ok()?;
-        if !(-6..=6).contains(&wd) {
-            return None;
-        }
-        let backwards = rest.starts_with('-');
-        let wd = wd.abs();
-        // Current day of week: 0=Monday in JDN, but SQLite uses 0=Sunday.
-        let current_jdn_int = (jdn + 0.5).floor() as i64;
-        let current_wd = (current_jdn_int + 1) % 7; // 0=Sunday
-        let mut diff = wd - current_wd;
-        if diff < 0 {
-            diff += 7;
-        }
-        if backwards && diff != 0 {
-            diff -= 7;
-        }
-        return Some(jdn + diff as f64);
-    }
-
-    // 'end of day' / 'end of month' / 'end of year' (SQLite 3.54): the last
-    // millisecond, 23:59:59.999, of the current day, month or year. Y-M-D
-    // come from the written fields like 'start of' (date.c computeYMD).
+    // The last millisecond, 23:59:59.999, of the day, month or year.
     if let Some(unit) = m.strip_prefix("end of ") {
-        let (y, mo, d) = written_ymd.unwrap_or_else(|| jdn_to_ymd(jdn));
+        let (y, mo, d) = calendar_fields(ijd, written_ymd)?;
         let midnight = match unit {
-            "day" => ymd_to_jdn(y, mo, d),
-            // The first of next month, one day back (date.c computeFloor path).
-            "month" if mo == 12 => ymd_to_jdn(y + 1, 1, 1) - 1.0,
-            "month" => ymd_to_jdn(y, mo + 1, 1) - 1.0,
-            "year" => ymd_to_jdn(y, 12, 31),
+            "day" => ymd_to_ijd(y, mo, d)?,
+            // The first of next month, one day back; past 9999 that is
+            // stock's error, not 9999-12-31.
+            "month" if mo == 12 => ymd_to_ijd(y + 1, 1, 1)? - MS_PER_DAY,
+            "month" => ymd_to_ijd(y, mo + 1, 1)? - MS_PER_DAY,
+            "year" => ymd_to_ijd(y, 12, 31)?,
             _ => return None,
         };
-        return Some(midnight + END_OF_DAY_DAYS);
+        return Some(midnight + END_OF_DAY_MS);
     }
-
-    // Arithmetic: '+NNN days', '-NNN hours', etc.
-    parse_arithmetic_modifier(&m).map(|delta| jdn + delta)
-}
-
-/// Parse "NNN unit" / "+NNN unit" / "-NNN unit" and return the JDN delta.
-/// SQLite's date grammar makes the sign optional: a bare `NNN units` modifier is
-/// positive (`date('now', '7 days')` == `date('now', '+7 days')`).
-fn parse_arithmetic_modifier(m: &str) -> Option<f64> {
-    let (sign, rest) = if let Some(r) = m.strip_prefix('+') {
-        (1.0, r.trim())
-    } else if let Some(r) = m.strip_prefix('-') {
-        (-1.0, r.trim())
-    } else {
-        (1.0, m.trim())
-    };
-
-    let mut parts = rest.splitn(2, ' ');
-    let num_str = parts.next()?;
-    let unit = parts.next()?.trim();
-
-    // Reject non-finite (NaN/Inf) — sqlite3AtoF doesn't recognize them.
-    let num = num_str.parse::<f64>().ok().filter(|f| f.is_finite())?;
-    let delta = num * sign;
-
-    match unit.trim_end_matches('s') {
-        "day" => Some(delta),
-        "hour" => Some(delta / 24.0),
-        "minute" => Some(delta / 1440.0),
-        "second" => Some(delta / 86400.0),
-        "month" => Some(apply_month_delta(delta)),
-        "year" => Some(apply_month_delta(delta * 12.0)),
-        _ => None,
+    // 'weekday N' advances to the next day that is weekday N (0=Sunday), or
+    // stays on a day that already is. N is a whole number in -6..=6 read by
+    // sqlite3AtoF (so '1.0' and ' 1 ' count); any '-' after "weekday " (as
+    // in '-0' or '1e-0') goes back to the previous such day instead.
+    if let Some(rest) = m.strip_prefix("weekday ") {
+        let n = parse_sqlite_number(rest)?;
+        if !(-6.0..=6.0).contains(&n) || n.trunc() != n {
+            return None;
+        }
+        // Stock recomputes `iJD` from the fields after dropping a pending
+        // timezone, so a time-only input counts from its local clock.
+        let base = bare_local.unwrap_or(ijd);
+        // date.c computeYMD: a value out of range is an error here too.
+        calendar_fields(base, written_ymd)?;
+        let weekday = (n as i64).abs();
+        let mut current = (base + 129_600_000).div_euclid(MS_PER_DAY).rem_euclid(7);
+        if current == weekday {
+            return Some(base);
+        }
+        if current > weekday {
+            current -= 7;
+        }
+        let forward = base + (weekday - current) * MS_PER_DAY;
+        return Some(if rest.contains('-') {
+            forward - 7 * MS_PER_DAY
+        } else {
+            forward
+        });
     }
+    None
 }
 
-/// For month/year arithmetic, we can't simply add a JDN delta because months
-/// have variable lengths.  This returns a JDN delta that is *approximately*
-/// correct.  A fully correct implementation requires decomposing and
-/// recomposing, which we handle in `apply_modifier_full` for month/year cases.
-fn apply_month_delta(months: f64) -> f64 {
-    // Average month ≈ 30.436875 days.
-    months * 30.436875
+/// date.c's `aXformType`: each `NNN units` unit, the bound on |NNN| (a C
+/// `float`, compared exclusively), and the unit in seconds.
+const XFORM_UNITS: [(&str, f32, f64); 6] = [
+    ("second", 4.6427e14, 1.0),
+    ("minute", 7.7379e12, 60.0),
+    ("hour", 1.2897e11, 3600.0),
+    ("day", 5_373_485.0, 86_400.0),
+    ("month", 176_546.0, 2_592_000.0),
+    ("year", 14_713.0, 31_536_000.0),
+];
+
+/// The year count of a `(+|-)YYYY-MM-DD` modifier: getDigits' 4 or 5
+/// digits, at most 14712.
+fn offset_year_count(digits: &[u8]) -> Option<i64> {
+    let count = digits.iter().try_fold(0_i64, |acc, &b| {
+        b.is_ascii_digit().then(|| acc * 10 + i64::from(b - b'0'))
+    })?;
+    (count <= 14_712).then_some(count)
 }
 
-fn has_outer_ascii_whitespace(value: &str) -> bool {
-    value
-        .as_bytes()
-        .first()
-        .is_some_and(u8::is_ascii_whitespace)
-        || value.as_bytes().last().is_some_and(u8::is_ascii_whitespace)
+/// The `HH:MM[:SS[.FFF]]` of an offset modifier in milliseconds, as date.c
+/// computes it: parsed like a time value (fraction truncated at .999, an
+/// optional timezone suffix that it subtracts), then taken modulo one day,
+/// so `+24:00` is a no-op.
+fn time_offset_ms(time: &[u8]) -> Option<i64> {
+    let parsed = parse_hh_mm_ss(time)?;
+    Some((time_of_day_ms(parsed.hms) - parsed.tz_minutes * 60_000).rem_euclid(MS_PER_DAY))
+}
+
+/// date.c parseModifier for a modifier starting with '+', '-' or a digit,
+/// on `ijd`. `m` is lowercase. Its number ends at a ':', a space, or the '-'
+/// after a 4- or 5-digit year, and selects the form:
+///
+/// * `(+|-)YYYY-MM-DD` shifts by years and months (MM 0..=11) by calendar
+///   recomposition, then by days (DD 0..=30) flat. A space and
+///   `HH:MM[:SS[.FFF]]` may follow, applied as below with the same sign.
+///   The day-of-month overflow is the new pending floor.
+/// * `[+|-]HH:MM[:SS[.FFF]]` shifts by that time, modulo one day.
+/// * `NNN units` (one optional trailing 's') shifts by NNN units, rounding
+///   to the millisecond away from zero. Whole months or years recompose
+///   the calendar date and a fraction counts 30 or 365 days; the overflow
+///   of that recomposition (otherwise 0) is the new pending floor.
+///
+/// Returns the new `iJD` and the new pending floor when the form sets one;
+/// `None` is stock's NULL. `written_ymd` holds the date fields no modifier
+/// has recomputed yet.
+fn apply_numeric_modifier(
+    ijd: i64,
+    m: &str,
+    written_ymd: Option<(i64, i64, i64)>,
+) -> Option<(i64, Option<i64>)> {
+    let bytes = m.as_bytes();
+    let signed = matches!(bytes.first(), Some(b'+' | b'-'));
+    let sign = if bytes.first() == Some(&b'-') { -1 } else { 1 };
+    let mut n = 1;
+    while let Some(&c) = bytes.get(n) {
+        if c == b':' || is_sqlite_space(c) {
+            break;
+        }
+        if c == b'-' && (n == 5 || n == 6) && offset_year_count(&bytes[1..n]).is_some() {
+            break;
+        }
+        n += 1;
+    }
+    let r = m[..n].parse::<f64>().ok().filter(|r| r.is_finite())?;
+    match bytes.get(n) {
+        Some(b'-') => {
+            if !signed {
+                return None;
+            }
+            let years = offset_year_count(&bytes[1..n])?;
+            let (months, rest) = get_digits(&bytes[n + 1..], 2, 0, 12, Some(b'-'))?;
+            let (days, rest) = get_digits(rest, 2, 0, 31, None)?;
+            if months >= 12 || days >= 31 {
+                return None;
+            }
+            let ((y, mo, d), time_ms) = date_and_time(ijd, written_ymd)?;
+            let (new_y, new_mo) = shift_months(y, mo, sign * (years * 12 + months));
+            let shifted = ymd_to_ijd(new_y, new_mo, d)? + time_ms + sign * days * MS_PER_DAY;
+            let shifted = match rest {
+                [] => shifted,
+                [space, time @ ..] if is_sqlite_space(*space) => {
+                    shifted.checked_add(sign * time_offset_ms(time)?)?
+                }
+                _ => return None,
+            };
+            Some((shifted, Some(compute_floor(new_y, new_mo, d))))
+        }
+        Some(b':') => {
+            let time = if signed { &bytes[1..] } else { bytes };
+            Some((ijd.checked_add(sign * time_offset_ms(time)?)?, None))
+        }
+        _ => {
+            let unit = skip_sqlite_spaces(&bytes[n..]);
+            if !(3..=10).contains(&unit.len()) {
+                return None;
+            }
+            let unit = match unit {
+                [name @ .., b's'] => name,
+                _ => unit,
+            };
+            let &(name, _, seconds) = XFORM_UNITS.iter().find(|(name, limit, _)| {
+                name.as_bytes() == unit && r > -f64::from(*limit) && r < f64::from(*limit)
+            })?;
+            let rounder = if r < 0.0 { -0.5 } else { 0.5 };
+            let (base, floor, r) = if name == "month" || name == "year" {
+                // C `(int)r`: the whole part, truncated toward zero.
+                let whole = r as i64;
+                let months = if name == "month" { whole } else { whole * 12 };
+                let ((y, mo, d), time_ms) = date_and_time(ijd, written_ymd)?;
+                let (new_y, new_mo) = shift_months(y, mo, months);
+                (
+                    ymd_to_ijd(new_y, new_mo, d)? + time_ms,
+                    compute_floor(new_y, new_mo, d),
+                    r - whole as f64,
+                )
+            } else {
+                (ijd, 0, r)
+            };
+            let delta = (r * 1000.0 * seconds + rounder) as i64;
+            Some((base.checked_add(delta)?, Some(floor)))
+        }
+    }
 }
 
 /// SQLite's `computeFloor` (date.c): given a (possibly day-of-month-overflowing)
@@ -754,10 +845,11 @@ fn compute_floor(y: i64, m: i64, d: i64) -> i64 {
 
 /// The time value after its modifiers.
 struct ModifiedTime {
-    jdn: f64,
+    ijd: i64,
     subsec: bool,
-    /// No modifier recomputed the fields as written: 'subsec' and a 'utc' on
-    /// a value already in UTC leave them alone.
+    /// No modifier recomputed the fields as written: 'subsec', 'auto' on a
+    /// value that is not a raw number, and a 'utc' on a value already in UTC
+    /// leave them alone.
     fields_kept: bool,
 }
 
@@ -765,10 +857,11 @@ struct ModifiedTime {
 ///
 /// Like date.c's `DateTime`, this carries `isUtc` and `isLocal` (so 'utc' on
 /// a value already in UTC, and a second 'localtime', change nothing) and
-/// `nFloor`, the day-of-month overflow a later 'floor' subtracts.
+/// `nFloor`, the day-of-month overflow a later 'floor' subtracts. A modifier
+/// is matched exactly (apart from ASCII case), so surrounding whitespace
+/// makes it invalid except where stock's own grammar reads past it.
 fn apply_modifiers(start: &ParsedTimeValue, modifiers: &[String]) -> Option<ModifiedTime> {
-    let mut j = start.jdn;
-    let mut raw_numeric = start.raw_numeric;
+    let mut ijd = start.ijd;
     let mut is_utc = start.is_utc;
     let mut is_local = false;
     let mut subsec = false;
@@ -777,324 +870,97 @@ fn apply_modifiers(start: &ParsedTimeValue, modifiers: &[String]) -> Option<Modi
     // recent month/year shift (SQLite's DateTime.nFloor).
     let mut n_floor = start.n_floor;
     for (index, m) in modifiers.iter().enumerate() {
-        if has_outer_ascii_whitespace(m) {
-            return None;
-        }
-        let m_lower = m.to_ascii_lowercase();
-        if matches!(m_lower.as_str(), "unixepoch" | "julianday" | "auto") {
-            // These reinterpretations are valid only as the first modifier of
-            // a raw numeric time value (date.c parseModifier's `idx>1` and
-            // `rawS` checks).
-            if index != 0 || !raw_numeric {
-                return None;
+        let m = m.to_ascii_lowercase();
+        match m.as_str() {
+            "subsec" | "subsecond" => {
+                subsec = true;
+                continue;
             }
-            raw_numeric = false;
-        } else if m_lower != "subsec" && m_lower != "subsecond" {
-            raw_numeric = false;
+            // These reinterpret a raw numeric time value and are valid only
+            // as the first modifier (date.c parseModifier's `idx>1` checks).
+            "unixepoch" | "julianday" | "auto" if index != 0 => return None,
+            "unixepoch" => {
+                ijd = Some(unix_seconds_to_ijd(start.raw_number?)?);
+                continue;
+            }
+            "julianday" => {
+                // Only a raw number already in the Julian-day range.
+                if start.raw_number.is_none() || ijd.is_none() {
+                    return None;
+                }
+                continue;
+            }
+            "auto" => {
+                // date.c autoAdjustDate: a raw number outside the Julian-day
+                // range is a Unix timestamp; any other value is left alone.
+                if let Some(raw) = start.raw_number
+                    && ijd.is_none()
+                    && (AUTO_UNIX_MIN..=AUTO_UNIX_MAX).contains(&raw)
+                {
+                    ijd = Some((raw * 1000.0 + UNIX_EPOCH_IJD as f64 + 0.5) as i64);
+                }
+                continue;
+            }
+            "utc" if is_utc => continue,
+            _ => {}
         }
-        if m_lower == "subsec" || m_lower == "subsecond" {
-            subsec = true;
-            continue;
-        }
-        if m_lower == "utc" && is_utc {
-            continue;
-        }
-        let bare_local = fields_kept.then_some(start.bare_local_jdn).flatten();
+        let bare_local = fields_kept.then_some(start.bare_local_ijd).flatten();
         let written_ymd = fields_kept
             .then_some(start.ymd)
             .flatten()
             .or_else(|| bare_local.map(|_| (2000, 1, 1)));
         fields_kept = false;
-        // 'ceiling' is the default day-of-month-overflow behavior (roll forward
-        // into the next month); it merely clears any pending floor adjustment.
-        // 'floor' rolls the date back to the last day of the prior month by
-        // subtracting the pending overflow days, which it leaves pending.
-        if m_lower == "ceiling" {
-            n_floor = 0;
-            continue;
-        }
-        if m_lower == "floor" {
-            j -= n_floor as f64;
-            continue;
-        }
-        if m_lower == "localtime" {
-            if !is_local {
-                j += utc_offset_for_utc_jdn(j) as f64 / 86400.0;
-            }
-            is_local = true;
-            is_utc = false;
-            continue;
-        }
-        if m_lower == "utc" {
-            // Stock rebuilds its DateTime from the solved Julian day (a
-            // memset), which also drops the pending floor and an earlier
-            // 'subsec'.
-            j = local_jdn_to_utc_jdn(j);
-            n_floor = 0;
-            subsec = false;
-            is_utc = true;
-            is_local = false;
-            continue;
-        }
-        // (+|-)YYYY-MM-DD[ HH:MM...] and [+|-]HH:MM[:SS[.FFF]] offsets.
-        match apply_signed_offset_modifier(j, &m_lower) {
-            Ok(Some((new_jdn, floor))) => {
-                j = new_jdn;
+        // Every other modifier works on `iJD`, which a raw number outside the
+        // Julian-day range lacks (date.c computeJD's `rawS` error).
+        let current = ijd?;
+        let next = match m.as_bytes().first() {
+            Some(b'+' | b'-' | b'0'..=b'9') => {
+                let (next, floor) = apply_numeric_modifier(current, &m, written_ymd)?;
                 if let Some(floor) = floor {
                     n_floor = floor;
                 }
-                continue;
+                next
             }
-            Ok(None) => return None,
-            Err(()) => {}
-        }
-        // Month/year modifiers need special handling for exact date math.
-        // If exact arithmetic overflows (returns None), the modifier is
-        // out of representable range — return NULL rather than falling
-        // through to the approximate path which would produce overflow
-        // panics in jdn_to_ymd.
-        if is_month_year_modifier(&m_lower) {
-            match apply_month_year_exact(j, &m_lower) {
-                Ok(Some((new_jdn, nf))) => {
-                    j = new_jdn;
-                    n_floor = nf;
-                    continue;
-                }
-                Ok(None) => return None,
-                Err(()) => {
-                    // Fall through to `apply_modifier` for fractional values
-                }
+            // 'ceiling' is the default day-of-month-overflow behavior (roll
+            // forward into the next month); it merely clears any pending
+            // floor adjustment.
+            _ if m == "ceiling" => {
+                n_floor = 0;
+                current
             }
-        }
-        // A `NNN units` shift clears the pending floor; the named modifiers
-        // ('start of ...', 'weekday N', ...) keep it, as in date.c.
-        if m_lower.starts_with(|c: char| c == '+' || c == '-' || c.is_ascii_digit()) {
-            n_floor = 0;
-        }
-        if m_lower.starts_with("weekday ") {
-            j = bare_local.unwrap_or(j);
-        }
-        j = apply_modifier(j, m, written_ymd)?;
+            // 'floor' rolls the date back to the last day of the prior month
+            // by subtracting the pending overflow days, which it leaves
+            // pending.
+            _ if m == "floor" => current - n_floor * MS_PER_DAY,
+            _ if m == "localtime" => {
+                let local = if is_local {
+                    current
+                } else {
+                    utc_ijd_to_local_ijd(current)?
+                };
+                is_local = true;
+                is_utc = false;
+                local
+            }
+            _ if m == "utc" => {
+                // Stock rebuilds its DateTime from the solved `iJD` (a
+                // memset), which also drops the pending floor and an earlier
+                // 'subsec'.
+                n_floor = 0;
+                subsec = false;
+                is_utc = true;
+                is_local = false;
+                local_ijd_to_utc_ijd(current)?
+            }
+            _ => apply_word_modifier(current, &m, written_ymd, bare_local)?,
+        };
+        ijd = Some(next);
     }
     Some(ModifiedTime {
-        jdn: j,
+        ijd: ijd?,
         subsec,
         fields_kept,
     })
-}
-
-fn is_month_year_modifier(m: &str) -> bool {
-    // A month/year arithmetic modifier, signed OR unsigned (SQLite treats a bare
-    // `NNN months` as positive). Named modifiers that merely contain the words
-    // ("start of month"/"start of year") reach `apply_month_year_exact`, fail its
-    // numeric parse, and fall through to `apply_modifier` unchanged.
-    m.contains("month") || m.contains("year")
-}
-
-/// Exact month/year arithmetic by decomposing to YMD.
-/// Returns Ok(Some((jdn, n_floor))) for exact application, where `n_floor` is
-/// the day-of-month overflow (days to subtract for a later `'floor'` modifier).
-/// Returns Ok(None) for overflow.
-/// Returns Err(()) if the modifier is not an integer, so it should fall back.
-fn apply_month_year_exact(jdn: f64, m: &str) -> std::result::Result<Option<(f64, i64)>, ()> {
-    let (sign, rest) = if let Some(r) = m.strip_prefix('+') {
-        (1_i64, r.trim())
-    } else if let Some(r) = m.strip_prefix('-') {
-        (-1_i64, r.trim())
-    } else {
-        // Unsigned `NNN months/years` is positive (SQLite grammar). A non-numeric
-        // leading token (e.g. "start of month") fails the parse below and the
-        // caller falls through to `apply_modifier`.
-        (1_i64, m.trim())
-    };
-
-    let mut parts = rest.splitn(2, ' ');
-    let num_str = parts.next().ok_or(())?;
-    let unit = parts.next().ok_or(())?.trim();
-
-    // SQLite splits a month/year modifier into an INTEGER count, applied by
-    // calendar month/year recomposition, plus a fractional remainder applied as
-    // FLAT days AFTER that recomposition: a fractional month adds `frac * 30`
-    // days, a fractional year adds `frac * 365` days, signed like the modifier
-    // (bd-datetime-fractional-month-year-ag5fo). So `+1.5 months` on 2020-01-15 is +1 month (→ 02-15) then +15
-    // days (→ 03-01), NOT `1.5 * average-month-length`. Integer-only values leave
-    // the fractional term at zero and take the pure calendar path unchanged.
-    let (int_num, num_frac) = if let Ok(n) = num_str.parse::<i64>() {
-        (n, 0.0_f64)
-    } else if let Ok(f) = num_str.parse::<f64>() {
-        let int_part = f.trunc();
-        if !f.is_finite() || int_part < i64::MIN as f64 || int_part > i64::MAX as f64 {
-            return Err(());
-        }
-        // `num_str` is the unsigned magnitude (the sign was stripped above), so
-        // `int_part >= 0` and `num_frac` is in [0, 1); the modifier `sign` gives
-        // both the recomposition direction and the fractional-day direction.
-        (int_part as i64, f - int_part)
-    } else {
-        return Err(());
-    };
-
-    let (y, mo, d) = jdn_to_ymd(jdn);
-    let (h, mi, s, frac) = jdn_to_hms(jdn);
-
-    let unit = unit.trim_end_matches('s');
-    let (total_months, frac_days) = match unit {
-        "month" => {
-            let Some(months) = int_num.checked_mul(sign) else {
-                return Ok(None);
-            };
-            (months, num_frac * sign as f64 * 30.0)
-        }
-        "year" => {
-            let Some(months) = int_num.checked_mul(sign).and_then(|v| v.checked_mul(12)) else {
-                return Ok(None);
-            };
-            (months, num_frac * sign as f64 * 365.0)
-        }
-        _ => return Err(()),
-    };
-
-    // (y * 12 + (mo - 1)) + total_months
-    let current_months = if let Some(val) = y.checked_mul(12).and_then(|v| v.checked_add(mo - 1)) {
-        val
-    } else {
-        return Ok(None);
-    };
-    let new_total = if let Some(val) = current_months.checked_add(total_months) {
-        val
-    } else {
-        return Ok(None);
-    };
-
-    let new_y = new_total.div_euclid(12);
-    let new_mo = new_total.rem_euclid(12) + 1;
-    // Do NOT clamp `d` to the target month's day count.  C SQLite lets
-    // out-of-range days overflow via JDN arithmetic (e.g. Feb 31 → Mar 3) for
-    // the default/`'ceiling'` behavior; the `'floor'` modifier later subtracts
-    // the reported `n_floor` overflow days to clamp back to end-of-month.
-    let n_floor = compute_floor(new_y, new_mo, d);
-    Ok(Some((
-        ymdhms_to_jdn(new_y, new_mo, d, h, mi, s, frac) + frac_days,
-        n_floor,
-    )))
-}
-
-/// Exactly `count` ASCII digits at the start of `s`, as a number.
-fn leading_digits(s: &str, count: usize) -> Option<i64> {
-    let digits = s.get(..count)?;
-    digits
-        .bytes()
-        .all(|b| b.is_ascii_digit())
-        .then(|| digits.parse().ok())
-        .flatten()
-}
-
-/// SQLite's signed date/time offset modifiers (date.c `parseModifier`):
-///
-/// * `(+|-)YYYY-MM-DD` (4 or 5 year digits) shifts by years, months (0..11) and
-///   days (0..30): years and months by calendar recomposition, days flat. It
-///   may be followed by ` HH:MM[:SS[.FFF]]`, applied as below with the same
-///   sign. The day-of-month overflow is reported for a later `'floor'`.
-/// * `[+|-]HH:MM[:SS[.FFF]]` shifts the time by that much, taken modulo one
-///   day as stock's computation does (`+24:00` is a no-op).
-///
-/// Returns `Err(())` when `m` has neither form, so the caller tries the
-/// `NNN units` grammar; `Ok(None)` when it has one but a field is invalid
-/// (stock's NULL). `Ok(Some((jdn, floor)))` carries the new pending floor
-/// for the date form and `None` (unchanged) for the time-only form.
-fn apply_signed_offset_modifier(
-    jdn: f64,
-    m: &str,
-) -> std::result::Result<Option<(f64, Option<i64>)>, ()> {
-    let sign = match m.as_bytes().first() {
-        Some(b'+') => Some(1_i64),
-        Some(b'-') => Some(-1_i64),
-        Some(b) if b.is_ascii_digit() => None,
-        _ => return Err(()),
-    };
-    let body = if sign.is_some() { &m[1..] } else { m };
-
-    // (+|-)YYYY-MM-DD[ HH:MM[:SS[.FFF]]]
-    let year_digits = [4_usize, 5]
-        .into_iter()
-        .find(|&n| body.as_bytes().get(n) == Some(&b'-') && leading_digits(body, n).is_some());
-    if let (Some(sign), Some(year_digits)) = (sign, year_digits) {
-        let years = leading_digits(body, year_digits).ok_or(())?;
-        let rest = &body[year_digits + 1..];
-        let (Some(months), Some(b'-'), Some(days)) = (
-            leading_digits(rest, 2),
-            rest.as_bytes().get(2),
-            rest.get(3..).and_then(|tail| leading_digits(tail, 2)),
-        ) else {
-            return Ok(None);
-        };
-        if months >= 12 || days >= 31 {
-            return Ok(None);
-        }
-        let (y, mo, d) = jdn_to_ymd(jdn);
-        let (h, mi, s, frac) = jdn_to_hms(jdn);
-        let shifted_months = (y * 12 + (mo - 1)) + sign * (years * 12 + months);
-        let new_y = shifted_months.div_euclid(12);
-        let new_mo = shifted_months.rem_euclid(12) + 1;
-        let n_floor = compute_floor(new_y, new_mo, d);
-        let shifted = ymdhms_to_jdn(new_y, new_mo, d, h, mi, s, frac) + (sign * days) as f64;
-        let time = &rest[5..];
-        if time.is_empty() {
-            return Ok(Some((shifted, Some(n_floor))));
-        }
-        let Some(time) = time.strip_prefix(' ') else {
-            return Ok(None);
-        };
-        return Ok(
-            time_of_day_offset(time).map(|delta| (shifted + sign as f64 * delta, Some(n_floor)))
-        );
-    }
-
-    // [+|-]HH:MM[:SS[.FFF]]: a numeric prefix ending at ':'.
-    let Some(colon) = body.find(':') else {
-        return Err(());
-    };
-    if colon == 0 || !body[..colon].bytes().all(|b| b.is_ascii_digit()) {
-        return Err(());
-    }
-    Ok(time_of_day_offset(body).map(|delta| (jdn + sign.unwrap_or(1) as f64 * delta, None)))
-}
-
-/// `HH:MM[:SS[.FFF]]` as a fraction of a day for the offset modifiers,
-/// following date.c: hours 0..24, minutes and seconds 0..59, fractional
-/// seconds truncated at .999, rounded to the millisecond, modulo one day.
-fn time_of_day_offset(time: &str) -> Option<f64> {
-    let hours = leading_digits(time, 2).filter(|&h| h <= 24)?;
-    if time.as_bytes().get(2) != Some(&b':') {
-        return None;
-    }
-    let minutes = leading_digits(&time[3..], 2).filter(|&m| m <= 59)?;
-    let mut rest = &time[5..];
-    let seconds = if let Some(after_colon) = rest.strip_prefix(':') {
-        let whole = leading_digits(after_colon, 2).filter(|&s| s <= 59)?;
-        rest = &after_colon[2..];
-        let mut fraction = 0.0_f64;
-        if let Some(digits) = rest.strip_prefix('.')
-            && digits.as_bytes().first().is_some_and(u8::is_ascii_digit)
-        {
-            let count = digits.bytes().take_while(u8::is_ascii_digit).count();
-            let mut scale = 1.0_f64;
-            for b in digits[..count].bytes() {
-                fraction = fraction * 10.0 + f64::from(b - b'0');
-                scale *= 10.0;
-            }
-            fraction = (fraction / scale).min(0.999);
-            rest = &digits[count..];
-        }
-        whole as f64 + fraction
-    } else {
-        0.0
-    };
-    if !rest.is_empty() {
-        return None;
-    }
-    let millis = hours * 3_600_000 + minutes * 60_000 + (seconds * 1000.0 + 0.5) as i64;
-    Some((millis % 86_400_000) as f64 / 86_400_000.0)
 }
 
 // ── Output Formatters ─────────────────────────────────────────────────────
@@ -1163,8 +1029,8 @@ fn write_year(w: &mut dyn core::fmt::Write, y: i64) -> core::fmt::Result {
     }
 }
 
-fn format_date(jdn: f64, unmodified: Option<(i64, i64, i64)>) -> SmallText {
-    let (y, m, d) = unmodified.unwrap_or_else(|| jdn_to_ymd(jdn));
+fn format_date(ijd: i64, unmodified: Option<(i64, i64, i64)>) -> SmallText {
+    let (y, m, d) = unmodified.unwrap_or_else(|| ijd_to_ymd(ijd));
     build_small_text(move |w| {
         write_year(w, y)?;
         write!(w, "-{m:02}-{d:02}")
@@ -1179,16 +1045,8 @@ struct UnmodifiedHms {
     fraction: f64,
 }
 
-fn hms_for_output(jdn: f64, unmodified: Option<UnmodifiedHms>) -> UnmodifiedHms {
-    unmodified.unwrap_or_else(|| {
-        let (hour, minute, second, fraction) = jdn_to_hms(jdn);
-        UnmodifiedHms {
-            hour,
-            minute,
-            second,
-            fraction,
-        }
-    })
+fn hms_for_output(ijd: i64, unmodified: Option<UnmodifiedHms>) -> UnmodifiedHms {
+    unmodified.unwrap_or_else(|| ijd_to_hms(ijd))
 }
 
 fn rounded_second_and_millis(hms: UnmodifiedHms) -> (i64, i64) {
@@ -1199,8 +1057,8 @@ fn rounded_second_and_millis(hms: UnmodifiedHms) -> (i64, i64) {
     (total_millis / 1000, total_millis % 1000)
 }
 
-fn format_time(jdn: f64, subsec: bool, unmodified: Option<UnmodifiedHms>) -> SmallText {
-    let hms = hms_for_output(jdn, unmodified);
+fn format_time(ijd: i64, subsec: bool, unmodified: Option<UnmodifiedHms>) -> SmallText {
+    let hms = hms_for_output(ijd, unmodified);
     let (h, m) = (hms.hour, hms.minute);
     if subsec {
         let (s, ms) = rounded_second_and_millis(hms);
@@ -1212,13 +1070,13 @@ fn format_time(jdn: f64, subsec: bool, unmodified: Option<UnmodifiedHms>) -> Sma
 }
 
 fn format_datetime(
-    jdn: f64,
+    ijd: i64,
     subsec: bool,
     unmodified_ymd: Option<(i64, i64, i64)>,
     unmodified: Option<UnmodifiedHms>,
 ) -> SmallText {
-    let (y, mo, d) = unmodified_ymd.unwrap_or_else(|| jdn_to_ymd(jdn));
-    let hms = hms_for_output(jdn, unmodified);
+    let (y, mo, d) = unmodified_ymd.unwrap_or_else(|| ijd_to_ymd(ijd));
+    let hms = hms_for_output(ijd, unmodified);
     let (h, mi) = (hms.hour, hms.minute);
     if subsec {
         let (s, ms) = rounded_second_and_millis(hms);
@@ -1294,20 +1152,19 @@ fn push_zero_padded_4(result: &mut String, value: i64) {
 /// strftime format engine.
 fn format_strftime(
     fmt: &str,
-    jdn: f64,
+    ijd: i64,
     subsec: bool,
     unmodified_ymd: Option<(i64, i64, i64)>,
     unmodified: Option<UnmodifiedHms>,
 ) -> Option<String> {
     // Like date.c, the calendar fields (and %j, counted from January 1 of the
     // written year) come from the fields as written; weekdays from the day.
-    let (y, mo, d) = unmodified_ymd.unwrap_or_else(|| jdn_to_ymd(jdn));
-    let hms = hms_for_output(jdn, unmodified);
+    let (y, mo, d) = unmodified_ymd.unwrap_or_else(|| ijd_to_ymd(ijd));
+    let hms = hms_for_output(ijd, unmodified);
     let (h, mi, s, frac) = (hms.hour, hms.minute, hms.second, hms.fraction);
     let doy = day_of_year(y, mo, d);
-    // Day of week: 0=Sunday.
-    let jdn_int = (jdn + 0.5).floor() as i64;
-    let dow = (jdn_int + 1) % 7; // 0=Sunday, 6=Saturday
+    // Day of week: 0=Sunday, 6=Saturday.
+    let dow = ((ijd + MS_PER_DAY / 2) / MS_PER_DAY + 1) % 7;
 
     let mut result = String::with_capacity(fmt.len().saturating_add(8));
     let bytes = fmt.as_bytes();
@@ -1341,9 +1198,14 @@ fn format_strftime(
                 push_zero_padded_2(&mut result, d);
             }
             'f' => {
-                // Seconds with fractional part.
+                // Seconds with fractional part: date.c's `%06.3f`, rounded as
+                // SQLite's printf rounds (an exact tie away from zero), not as
+                // Rust's round-half-even `{:06.3}`.
                 let total = (s as f64 + frac).min(59.999);
-                push_format(&mut result, format_args!("{total:06.3}"));
+                let seconds = crate::builtins::format_sqlite_fixed(total, 3);
+                let padding = 6_usize.saturating_sub(seconds.len());
+                result.extend(core::iter::repeat_n('0', padding));
+                result.push_str(&seconds);
             }
             'H' => push_zero_padded_2(&mut result, h),
             'I' => {
@@ -1365,7 +1227,13 @@ fn format_strftime(
                 // decimal *places* (≈22 significant digits); the general
                 // REAL->text form over-renders (17 figs) and keeps ".0".
                 // bd-565ji.
-                result.push_str(&crate::builtins::format_float_g(jdn, 16, false, false, 16));
+                result.push_str(&crate::builtins::format_float_g(
+                    ijd_to_jdn(ijd),
+                    16,
+                    false,
+                    false,
+                    16,
+                ));
             }
             'k' => {
                 // Space-padded 24-hour.
@@ -1397,10 +1265,10 @@ fn format_strftime(
             }
             's' => {
                 if subsec {
-                    let unix = jdn_to_unix_subsec(jdn);
+                    let unix = ijd_to_unix_subsec(ijd);
                     push_format(&mut result, format_args!("{unix:.3}"));
                 } else {
-                    let unix = jdn_to_unix(jdn);
+                    let unix = ijd_to_unix(ijd);
                     push_format(&mut result, format_args!("{unix}"));
                 }
             }
@@ -1459,18 +1327,17 @@ fn format_strftime(
 
 /// ISO 8601 week number and year.
 fn iso_week(y: i64, m: i64, d: i64) -> (i64, i64) {
-    let jdn = ymd_to_jdn(y, m, d);
-    let jdn_int = (jdn + 0.5).floor() as i64;
+    let day = ymd_to_day_number(y, m, d);
     // ISO day of week: 1=Monday, 7=Sunday.
-    let dow = (jdn_int + 1) % 7;
+    let dow = (day + 1) % 7;
     let iso_dow = if dow == 0 { 7 } else { dow };
 
     // Thursday of the same week determines the year.
-    let thu_jdn = jdn_int + (4 - iso_dow);
-    let (thu_y, _, _) = jdn_to_ymd(thu_jdn as f64);
+    let thu_jdn = day + (4 - iso_dow);
+    let (thu_y, _, _) = day_number_to_ymd(thu_jdn);
 
     // Jan 4 is always in week 1 (ISO 8601).
-    let jan4_jdn = (ymd_to_jdn(thu_y, 1, 4) + 0.5).floor() as i64;
+    let jan4_jdn = ymd_to_day_number(thu_y, 1, 4);
     let jan4_dow = (jan4_jdn + 1) % 7;
     let jan4_iso_dow = if jan4_dow == 0 { 7 } else { jan4_dow };
     let week1_start = jan4_jdn - (jan4_iso_dow - 1);
@@ -1481,36 +1348,26 @@ fn iso_week(y: i64, m: i64, d: i64) -> (i64, i64) {
 
 // ── timediff ──────────────────────────────────────────────────────────────
 
-fn timediff_impl(jdn1: f64, jdn2: f64) -> String {
-    let (sign, start_jdn, end_jdn) = if jdn1 >= jdn2 {
-        ('+', jdn2, jdn1)
+/// timediff() of two valid instants.
+fn timediff_impl(ijd1: i64, ijd2: i64) -> String {
+    let (sign, start, end) = if ijd1 >= ijd2 {
+        ('+', ijd2, ijd1)
     } else {
-        ('-', jdn1, jdn2)
+        ('-', ijd1, ijd2)
     };
 
-    let (start_y, start_mo, start_d) = jdn_to_ymd(start_jdn);
-    let (start_h, start_mi, mut start_s, start_frac) = jdn_to_hms(start_jdn);
-    let mut start_ms = (start_frac * 1000.0).round() as i64;
-    if start_ms >= 1000 {
-        start_ms = 0;
-        start_s += 1;
-    }
-
-    let (end_y, end_mo, end_d) = jdn_to_ymd(end_jdn);
-    let (end_h, end_mi, mut end_s, end_frac) = jdn_to_hms(end_jdn);
-    let mut end_ms = (end_frac * 1000.0).round() as i64;
-    if end_ms >= 1000 {
-        end_ms = 0;
-        end_s += 1;
-    }
+    let (start_y, start_mo, start_d) = ijd_to_ymd(start);
+    let start_hms = ijd_to_hms(start);
+    let (end_y, end_mo, end_d) = ijd_to_ymd(end);
+    let end_hms = ijd_to_hms(end);
 
     let mut years = end_y - start_y;
     let mut months = end_mo - start_mo;
     let mut days = end_d - start_d;
-    let mut hours = end_h - start_h;
-    let mut minutes = end_mi - start_mi;
-    let mut seconds = end_s - start_s;
-    let mut millis = end_ms - start_ms;
+    let mut hours = end_hms.hour - start_hms.hour;
+    let mut minutes = end_hms.minute - start_hms.minute;
+    let mut seconds = end_hms.second - start_hms.second;
+    let mut millis = end % 1000 - start % 1000;
 
     if millis < 0 {
         millis += 1000;
@@ -1697,7 +1554,7 @@ fn parse_time_value(value: &SqliteValue) -> Option<ParsedTimeValue> {
 }
 
 struct ParsedDateTimeArgs {
-    jdn: f64,
+    ijd: i64,
     subsec: bool,
     unmodified_ymd: Option<(i64, i64, i64)>,
     unmodified_hms: Option<UnmodifiedHms>,
@@ -1709,7 +1566,7 @@ fn parse_args(args: &[SqliteValue]) -> Option<ParsedDateTimeArgs> {
         sqlite_value_is_keyword(value, "subsec") || sqlite_value_is_keyword(value, "subsecond")
     });
     let parsed = match args.first() {
-        None => ParsedTimeValue::julian_day(current_time_jdn(), true),
+        None => ParsedTimeValue::instant(current_time_ijd(), true),
         Some(value) => parse_time_value(value)?,
     };
 
@@ -1718,34 +1575,21 @@ fn parse_args(args: &[SqliteValue]) -> Option<ParsedDateTimeArgs> {
         modifiers.push(sqlite_value_datetime_text(modifier)?.into_owned());
     }
 
-    // C SQLite rejects a numeric argument outside the representable
-    // Julian-day range (date.c validJulianDay), returning NULL rather than
-    // formatting a saturated garbage date — unless the first modifier
-    // reinterprets the raw number ('unixepoch', 'julianday', 'auto').
-    if parsed.raw_numeric {
-        let first = modifiers
-            .first()
-            .map(|modifier| modifier.to_ascii_lowercase());
-        let reinterprets_raw = matches!(first.as_deref(), Some("unixepoch" | "julianday" | "auto"));
-        if !reinterprets_raw && !(0.0..=AUTO_JDN_MAX).contains(&parsed.jdn) {
-            return None;
-        }
-    }
-
+    // A raw number outside the Julian-day range is NULL here unless its first
+    // modifier ('unixepoch' or 'auto') makes it a time.
     let ModifiedTime {
-        jdn,
+        ijd,
         subsec: modifier_subsec,
         fields_kept,
     } = apply_modifiers(&parsed, &modifiers)?;
     // C SQLite's date functions return NULL when the *computed* result (after
-    // every modifier) leaves the representable Julian-day range — not only when
-    // the raw numeric input does (checked above). Mirror date.c's validJulianDay
-    // on the final value so a modifier that overflows past 9999-12-31 23:59:59
-    // (or below Julian day 0) yields NULL rather than a malformed 5-digit-year
-    // string or an out-of-range julianday()/unixepoch() number. Verified against
-    // SQLite 3.53: e.g. datetime('9999-12-31 23:59:59','+1 second') is NULL,
-    // while datetime('9999-12-31 23:59:59.999','subsec') is still valid.
-    if !is_valid_julian_day(jdn) {
+    // every modifier) leaves the representable range (date.c isDate's
+    // validJulianDay), so a modifier that overflows past 9999-12-31
+    // 23:59:59.999 (or below Julian day 0) yields NULL rather than a
+    // malformed 5-digit-year string or an out-of-range julianday()/unixepoch()
+    // number: datetime('9999-12-31 23:59:59','+1 second') is NULL, while
+    // datetime('9999-12-31 23:59:59.999','subsec') is still valid.
+    if !is_valid_ijd(ijd) {
         return None;
     }
     // date.c isDate: with no modifier at all, a day of month past 28 is
@@ -1755,7 +1599,7 @@ fn parse_args(args: &[SqliteValue]) -> Option<ParsedDateTimeArgs> {
         .ymd
         .filter(|&(_, _, d)| fields_kept && (!modifiers.is_empty() || d <= 28));
     Some(ParsedDateTimeArgs {
-        jdn,
+        ijd,
         subsec: first_position_subsec || modifier_subsec,
         unmodified_ymd,
         unmodified_hms: parsed.hms.filter(|_| fields_kept),
@@ -1770,7 +1614,7 @@ impl ScalarFunction for DateFunc {
     fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
         match parse_args(args) {
             Some(parsed) => Ok(SqliteValue::Text(format_date(
-                parsed.jdn,
+                parsed.ijd,
                 parsed.unmodified_ymd,
             ))),
             None => Ok(SqliteValue::Null),
@@ -1798,7 +1642,7 @@ impl ScalarFunction for TimeFunc {
     fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
         match parse_args(args) {
             Some(parsed) => Ok(SqliteValue::Text(format_time(
-                parsed.jdn,
+                parsed.ijd,
                 parsed.subsec,
                 parsed.unmodified_hms,
             ))),
@@ -1827,7 +1671,7 @@ impl ScalarFunction for DateTimeFunc {
     fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
         match parse_args(args) {
             Some(parsed) => Ok(SqliteValue::Text(format_datetime(
-                parsed.jdn,
+                parsed.ijd,
                 parsed.subsec,
                 parsed.unmodified_ymd,
                 parsed.unmodified_hms,
@@ -1856,7 +1700,7 @@ pub struct JuliandayFunc;
 impl ScalarFunction for JuliandayFunc {
     fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
         match parse_args(args) {
-            Some(parsed) => Ok(SqliteValue::Float(parsed.jdn)),
+            Some(parsed) => Ok(SqliteValue::Float(ijd_to_jdn(parsed.ijd))),
             None => Ok(SqliteValue::Null),
         }
     }
@@ -1883,8 +1727,8 @@ impl ScalarFunction for UnixepochFunc {
         match parse_args(args) {
             // bd-855l7: the 'subsec'/'subsecond' modifier makes unixepoch return
             // a floating-point value carrying the fractional seconds.
-            Some(parsed) if parsed.subsec => Ok(SqliteValue::Float(jdn_to_unix_subsec(parsed.jdn))),
-            Some(parsed) => Ok(SqliteValue::Integer(jdn_to_unix(parsed.jdn))),
+            Some(parsed) if parsed.subsec => Ok(SqliteValue::Float(ijd_to_unix_subsec(parsed.ijd))),
+            Some(parsed) => Ok(SqliteValue::Integer(ijd_to_unix(parsed.ijd))),
             None => Ok(SqliteValue::Null),
         }
     }
@@ -1919,7 +1763,7 @@ impl ScalarFunction for StrftimeFunc {
             Some(parsed) => Ok(
                 match format_strftime(
                     fmt.as_ref(),
-                    parsed.jdn,
+                    parsed.ijd,
                     parsed.subsec,
                     parsed.unmodified_ymd,
                     parsed.unmodified_hms,
@@ -1956,14 +1800,14 @@ impl ScalarFunction for TimediffFunc {
             return Ok(SqliteValue::Null);
         }
 
-        let jdn1 = parse_time_value(&args[0])
-            .map(|parsed| parsed.jdn)
-            .filter(|jdn| (0.0..=AUTO_JDN_MAX).contains(jdn));
-        let jdn2 = parse_time_value(&args[1])
-            .map(|parsed| parsed.jdn)
-            .filter(|jdn| (0.0..=AUTO_JDN_MAX).contains(jdn));
-
-        match (jdn1, jdn2) {
+        // date.c isDate with no modifiers: a raw number must be a Julian day,
+        // and the instant must be representable.
+        let instant = |value: &SqliteValue| {
+            parse_time_value(value)
+                .and_then(|parsed| parsed.ijd)
+                .filter(|&ijd| is_valid_ijd(ijd))
+        };
+        match (instant(&args[0]), instant(&args[1])) {
             (Some(j1), Some(j2)) => Ok(SqliteValue::Text(timediff_impl(j1, j2).into())),
             _ => Ok(SqliteValue::Null),
         }
@@ -2001,6 +1845,17 @@ pub fn register_datetime_builtins(registry: &mut FunctionRegistry) {
 mod tests {
     use super::*;
 
+    /// `iJD` of a whole-second Gregorian date and time.
+    fn ijd_at(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> i64 {
+        ymd_to_ijd(y, mo, d).expect("supported year")
+            + time_of_day_ms(UnmodifiedHms {
+                hour: h,
+                minute: mi,
+                second: s,
+                fraction: 0.0,
+            })
+    }
+
     // bd-tl6ly: the `utc` modifier must resolve DST-transition ambiguity to the
     // pre-transition offset exactly as stock sqlite3 does. This is TZ-dependent,
     // so it is gated on TZ=America/New_York (set_var is unsafe / forbidden here,
@@ -2016,11 +1871,10 @@ mod tests {
             return;
         }
         let utc_of = |y, mo, d, h, mi, s| -> (i64, i64, i64, i64, i64, i64) {
-            let jdn = ymdhms_to_jdn(y, mo, d, h, mi, s, 0.0);
-            let out = apply_modifier(jdn, "utc", None).expect("utc modifier");
-            let (yy, mm, dd) = jdn_to_ymd(out);
-            let (hh, nn, ss, _f) = jdn_to_hms(out);
-            (yy, mm, dd, hh, nn, ss)
+            let out = local_ijd_to_utc_ijd(ijd_at(y, mo, d, h, mi, s)).expect("utc modifier");
+            let (yy, mm, dd) = ijd_to_ymd(out);
+            let hms = ijd_to_hms(out);
+            (yy, mm, dd, hms.hour, hms.minute, hms.second)
         };
         // normal winter EST(-5): 2024-01-15 12:00 local -> 17:00 UTC
         assert_eq!(utc_of(2024, 1, 15, 12, 0, 0), (2024, 1, 15, 17, 0, 0));
@@ -3029,8 +2883,8 @@ mod tests {
         for (y, mapped) in [(1800, 2000), (1945, 2001), (-100, 2000), (2050, 2002)] {
             for (mo, d) in [(1, 15), (7, 1)] {
                 assert_eq!(
-                    utc_offset_for_utc_jdn(ymdhms_to_jdn(y, mo, d, 12, 0, 0, 0.0)),
-                    utc_offset_for_utc_jdn(ymdhms_to_jdn(mapped, mo, d, 12, 0, 0, 0.0)),
+                    utc_offset_for_utc_ijd(ijd_at(y, mo, d, 12, 0, 0)),
+                    utc_offset_for_utc_ijd(ijd_at(mapped, mo, d, 12, 0, 0)),
                     "{y}-{mo:02}-{d:02}"
                 );
             }
@@ -3355,7 +3209,7 @@ mod tests {
     #[test]
     fn test_modifier_localtime_shifts_value() {
         // When system offset != 0, 'localtime' should actually shift the value.
-        let offset = utc_offset_for_utc_jdn(ymdhms_to_jdn(2024, 3, 15, 12, 0, 0, 0.0));
+        let offset = utc_offset_for_utc_ijd(ijd_at(2024, 3, 15, 12, 0, 0));
         if offset != 0 {
             let r = DateTimeFunc
                 .invoke(&[text("2024-03-15 12:00:00"), text("localtime")])
@@ -3839,7 +3693,7 @@ mod tests {
 
     #[test]
     fn test_jdn_roundtrip() {
-        // Test that ymd → jdn → ymd roundtrips correctly.
+        // Test that ymd → iJD → ymd roundtrips correctly.
         let dates = [
             (2024, 3, 15),
             (2000, 1, 1),
@@ -3847,26 +3701,35 @@ mod tests {
             (2024, 2, 29),
             (1900, 1, 1),
             (2099, 12, 31),
+            (-4713, 11, 24),
+            (9999, 12, 31),
         ];
         for (y, m, d) in dates {
-            let jdn = ymd_to_jdn(y, m, d);
-            let (y2, m2, d2) = jdn_to_ymd(jdn);
+            let ijd = ymd_to_ijd(y, m, d).expect("supported year");
             assert_eq!(
                 (y, m, d),
-                (y2, m2, d2),
-                "roundtrip failed for {y}-{m}-{d} (JDN={jdn})"
+                ijd_to_ymd(ijd),
+                "roundtrip failed for {y}-{m}-{d} (iJD={ijd})"
             );
         }
+        // -4713-11-24 12:00 is Julian day 0, and the last valid instant is
+        // 9999-12-31 23:59:59.999.
+        assert_eq!(ijd_at(-4713, 11, 24, 12, 0, 0), 0);
+        assert_eq!(ijd_at(9999, 12, 31, 23, 59, 59) + 999, MAX_VALID_IJD);
+        // Negative: computeJD rejects a year outside -4713..=9999.
+        assert_eq!(ymd_to_ijd(-4714, 12, 31), None);
+        assert_eq!(ymd_to_ijd(10000, 1, 1), None);
     }
 
     #[test]
     fn test_unix_epoch_roundtrip() {
-        let jdn = ymd_to_jdn(1970, 1, 1);
-        let unix = jdn_to_unix(jdn);
-        assert_eq!(unix, 0, "Unix epoch should be 0");
-
-        let jdn2 = unix_to_jdn(0.0);
-        assert!((jdn2 - UNIX_EPOCH_JDN).abs() < 1e-10, "roundtrip failed");
+        let epoch = ymd_to_ijd(1970, 1, 1).expect("supported year");
+        assert_eq!(epoch, UNIX_EPOCH_IJD);
+        assert_eq!(ijd_to_unix(epoch), 0, "Unix epoch should be 0");
+        assert_eq!(unix_seconds_to_ijd(0.0), Some(UNIX_EPOCH_IJD));
+        // One millisecond before the epoch belongs to Unix second -1.
+        assert_eq!(ijd_to_unix(epoch - 1), -1);
+        assert_eq!(ijd_to_unix_subsec(epoch - 1), -0.001);
     }
 
     #[test]
@@ -3996,6 +3859,358 @@ mod tests {
         assert_eq!(
             run(&DateTimeFunc, &["2026-11-11", "end of week"]),
             SqliteValue::Null
+        );
+    }
+
+    /// Times are integer milliseconds (date.c `iJD`): every input, modifier
+    /// and output rounds to a whole millisecond the way SQLite does, and the
+    /// modifier grammar and range limits are date.c's. Every expectation was
+    /// captured from SQLite 3.54.1 (bd-datetime-ms-quantization-6f6ca).
+    #[test]
+    fn test_millisecond_time_model_matches_sqlite_354() {
+        let call = |func: &dyn ScalarFunction, args: &[SqliteValue]| -> SqliteValue {
+            func.invoke(args).expect("date function should not error")
+        };
+        let run = |func: &dyn ScalarFunction, raw_args: &[&str]| -> SqliteValue {
+            let args: Vec<SqliteValue> = raw_args.iter().copied().map(text).collect();
+            call(func, &args)
+        };
+        // The real SQLite printed, parsed back (17 significant digits name
+        // exactly one double).
+        let real = |printed: &str| SqliteValue::Float(printed.parse().expect("printed real"));
+
+        // A raw Julian day and a text time are both rounded to a millisecond.
+        assert_eq!(
+            run(&JuliandayFunc, &["2024-01-01 00:00:00.0001"]),
+            real("2460310.5")
+        );
+        assert_eq!(
+            call(&JuliandayFunc, &[float(2_460_000.123_456_789)]),
+            real("2460000.1234567938")
+        );
+        assert_eq!(
+            call(&JuliandayFunc, &[float(5_373_484.499_999_9)]),
+            real("5373484.4999998957")
+        );
+        assert_eq!(
+            call(&JuliandayFunc, &[float(5_373_484.499_999_5), text("auto")]),
+            real("5373484.4999995027")
+        );
+        assert_eq!(
+            run(&JuliandayFunc, &["2024-01-01", "-0.0000001 days"]),
+            real("2460310.4999998957")
+        );
+        assert_eq!(
+            call(
+                &JuliandayFunc,
+                &[float(1_700_000_000.000_5), text("unixepoch")]
+            ),
+            real("2460263.4259259375")
+        );
+        assert_eq!(
+            call(&JuliandayFunc, &[float(100.000_000_005_8), text("auto")]),
+            real("100.00000001157407")
+        );
+        // Each modifier rounds half away from zero on its own.
+        assert_eq!(
+            run(
+                &DateTimeFunc,
+                &["2024-01-01 00:00:00", "+0.0005 seconds", "subsec"]
+            ),
+            text("2024-01-01 00:00:00.001")
+        );
+        assert_eq!(
+            run(&DateTimeFunc, &["2024-01-01", "-0.0005 seconds", "subsec"]),
+            text("2023-12-31 23:59:59.999")
+        );
+        assert_eq!(
+            run(
+                &DateTimeFunc,
+                &["2024-01-01", "+0.0004 seconds", "+0.0004 seconds", "subsec"]
+            ),
+            text("2024-01-01 00:00:00.000")
+        );
+        assert_eq!(
+            run(&TimeFunc, &["12:00", "+0.0006 seconds", "subsec"]),
+            text("12:00:00.001")
+        );
+        // Output is computed from the rounded instant.
+        assert_eq!(
+            run(
+                &StrftimeFunc,
+                &["%J %s %f", "2024-01-01 12:00:00.0004", "subsec"]
+            ),
+            text("2460311 1704110400.000 00.000")
+        );
+        for args in [
+            &["2024-01-01 00:00:00.0005", "subsec"][..],
+            &["2024-01-01 00:00:00.0005", "+0 seconds", "subsec"][..],
+        ] {
+            assert_eq!(
+                run(&DateTimeFunc, args),
+                text("2024-01-01 00:00:00.001"),
+                "{args:?}"
+            );
+        }
+        assert_eq!(
+            run(&UnixepochFunc, &["2024-01-01 00:00:00.0005", "subsec"]),
+            real("1704067200.001")
+        );
+        assert_eq!(
+            run(&TimediffFunc, &["2024-01-01 00:00:00.0006", "2024-01-01"]),
+            text("+0000-00-00 00:00:00.001")
+        );
+        assert_eq!(
+            call(
+                &TimediffFunc,
+                &[float(5_373_484.499_999_9), float(5_373_484.499_999_8)]
+            ),
+            text("+0000-00-00 00:00:00.008")
+        );
+        // Control: whole milliseconds pass through unchanged.
+        assert_eq!(
+            run(&DateTimeFunc, &["2024-01-01 12:34:56.789", "subsec"]),
+            text("2024-01-01 12:34:56.789")
+        );
+        assert_eq!(
+            run(&JuliandayFunc, &["2000-01-01 12:00"]),
+            real("2451545.0")
+        );
+
+        // 'auto' keeps a value that is already a time or a Julian day; only
+        // the first modifier may reinterpret a raw number.
+        assert_eq!(
+            run(&DateTimeFunc, &["2024-01-01", "auto"]),
+            text("2024-01-01 00:00:00")
+        );
+        assert_eq!(
+            run(&DateTimeFunc, &["2023-02-31", "auto"]),
+            text("2023-02-31 00:00:00")
+        );
+        assert_eq!(
+            call(&DateTimeFunc, &[int(-1), text("auto")]),
+            text("1969-12-31 23:59:59")
+        );
+        assert_eq!(
+            call(&DateTimeFunc, &[float(5_373_484.5), text("auto")]),
+            text("1970-03-04 04:38:04")
+        );
+        assert_eq!(
+            call(
+                &DateTimeFunc,
+                &[float(2_460_000.5), text("auto"), text("auto")]
+            ),
+            SqliteValue::Null
+        );
+        assert_eq!(
+            call(&JuliandayFunc, &[float(2_460_000.5), text("julianday")]),
+            real("2460000.5")
+        );
+        assert_eq!(
+            call(&JuliandayFunc, &[float(5_373_484.5), text("julianday")]),
+            SqliteValue::Null
+        );
+        assert_eq!(
+            run(&JuliandayFunc, &["2024-01-01", "julianday"]),
+            SqliteValue::Null
+        );
+        // 'unixepoch' range is exact.
+        assert_eq!(
+            call(
+                &DateTimeFunc,
+                &[
+                    float(253_402_300_799.999_4),
+                    text("unixepoch"),
+                    text("subsec")
+                ]
+            ),
+            text("9999-12-31 23:59:59.999")
+        );
+        assert_eq!(
+            call(
+                &DateTimeFunc,
+                &[int(253_402_300_800), text("unixepoch"), text("-1 second")]
+            ),
+            SqliteValue::Null
+        );
+        assert_eq!(
+            call(
+                &DateTimeFunc,
+                &[
+                    float(-210_866_760_000.5),
+                    text("unixepoch"),
+                    text("+1 second")
+                ]
+            ),
+            SqliteValue::Null
+        );
+
+        // 'NNN units': one or more spaces (or tabs) before the unit, one
+        // trailing 's', nothing after it, a sign or digit first.
+        for (modifier, expected) in [
+            ("+1  days", Some("2024-01-04 00:00:00")),
+            ("+1\tdays", Some("2024-01-04 00:00:00")),
+            ("+1 DAYS", Some("2024-01-04 00:00:00")),
+            ("+.5 days", Some("2024-01-03 12:00:00")),
+            ("5. days", Some("2024-01-08 00:00:00")),
+            ("+1e1 days", Some("2024-01-13 00:00:00")),
+            ("+1 dayss", None),
+            ("+1 secondss", None),
+            ("+1 s", None),
+            ("+ 1 days", None),
+            (".5 days", None),
+            ("+1 days ", None),
+            (" +1 days", None),
+            ("+0x10 days", None),
+            ("+1e days", None),
+            ("+inf days", None),
+        ] {
+            assert_eq!(
+                run(&DateTimeFunc, &["2024-01-03", modifier]),
+                expected.map_or(SqliteValue::Null, text),
+                "{modifier:?}"
+            );
+        }
+        // Unit magnitudes are bounded (exclusive), and an intermediate
+        // instant out of range fails even when a later modifier would undo it.
+        for (args, expected) in [
+            (
+                &["2000-01-01", "+5373484 days", "-5373484 days"][..],
+                Some("2000-01-01 00:00:00"),
+            ),
+            (&["2000-01-01", "+5373485 days", "-5373485 days"][..], None),
+            (
+                &["2000-01-01", "+176546 months", "-176546 months"][..],
+                None,
+            ),
+            (&["2000-01-01", "+14712 years", "-14712 years"][..], None),
+            (
+                &["2000-01-01", "+4000000 days", "-4000000 days"][..],
+                Some("2000-01-01 00:00:00"),
+            ),
+            (
+                &[
+                    "2000-01-01",
+                    "+4000000 days",
+                    "start of year",
+                    "-4000000 days",
+                ][..],
+                None,
+            ),
+            (
+                &["2000-01-01", "+4000000 days", "weekday 1", "-4000000 days"][..],
+                None,
+            ),
+            (
+                &["2000-01-01", "+4000000 days", "+1 month", "-4000000 days"][..],
+                None,
+            ),
+            (&["9999-12-15", "end of month"][..], None),
+            (
+                &["9999-11-15", "end of month"][..],
+                Some("9999-11-30 23:59:59"),
+            ),
+        ] {
+            assert_eq!(
+                run(&DateTimeFunc, args),
+                expected.map_or(SqliteValue::Null, text),
+                "{args:?}"
+            );
+        }
+
+        // 'weekday N': N is any spelling of an integer in -6..=6, and any '-'
+        // means backwards.
+        for (modifier, expected) in [
+            ("weekday 1.0", Some("2024-01-08 00:00:00")),
+            ("weekday 1 ", Some("2024-01-08 00:00:00")),
+            ("weekday 1e-0", Some("2024-01-01 00:00:00")),
+            ("weekday 1.5", None),
+            ("weekday1", None),
+        ] {
+            assert_eq!(
+                run(&DateTimeFunc, &["2024-01-03", modifier]),
+                expected.map_or(SqliteValue::Null, text),
+                "{modifier:?}"
+            );
+        }
+
+        // '±HH:MM' takes a time zone and trailing spaces; '±YYYY-MM-DD' takes
+        // one whitespace character before its time.
+        for (modifier, expected) in [
+            ("+01:00 ", "2000-01-01 01:00:00"),
+            ("+01:00+05:00", "2000-01-01 20:00:00"),
+            ("+0001-00-00\t01:00", "2001-01-01 01:00:00"),
+        ] {
+            assert_eq!(
+                run(&DateTimeFunc, &["2000-01-01", modifier]),
+                text(expected),
+                "{modifier:?}"
+            );
+        }
+
+        // Month and year arithmetic starts from the date as written.
+        for (args, expected) in [
+            (&["2023-02-31", "+1 month"][..], "2023-03-31 00:00:00"),
+            (&["2023-02-31", "+0000-01-00"][..], "2023-03-31 00:00:00"),
+            (&["2023-02-31", "+1 year"][..], "2024-03-02 00:00:00"),
+            (&["2023-02-31", "+1.5 months"][..], "2023-04-15 00:00:00"),
+            (&["-4713-01-01", "+1 year"][..], "-4712-01-01 00:00:00"),
+            (&["10:00-03:00", "+1 month"][..], "2000-02-01 13:00:00"),
+            (&["24:00", "+0000-01-00"][..], "2000-02-02 00:00:00"),
+        ] {
+            assert_eq!(run(&DateTimeFunc, args), text(expected), "{args:?}");
+        }
+    }
+
+    /// A bare-number time string is read as `sqlite3AtoF` reads it, so a `\v`
+    /// around it is whitespace like the other C spaces; text that is not
+    /// wholly a number is still no Julian day. Captured from SQLite 3.46.1 and
+    /// 3.54.1, which agree.
+    #[test]
+    fn test_numeric_time_string_skips_c_whitespace_like_sqlite() {
+        for input in [
+            "\u{b}2460311.5",
+            "2460311.5\u{b}",
+            "\u{b}\u{c} 2460311.5 \r",
+        ] {
+            assert_eq!(julianday_float(input), 2_460_311.5, "{input:?}");
+        }
+        for input in ["x2460311.5", "2460311.5x", ".", "1e5000"] {
+            assert_eq!(
+                JuliandayFunc.invoke(&[text(input)]).unwrap(),
+                SqliteValue::Null,
+                "{input:?}"
+            );
+        }
+    }
+
+    /// `%f` is date.c's `%06.3f`: seconds rounded as SQLite's printf rounds
+    /// them, an exact binary tie (5.0625) away from zero where Rust's
+    /// `{:06.3}` rounds it to even (05.062). Values beside a tie round to the
+    /// nearer side: 5.0635 is stored a hair above its tie, 5.0005 and 1.1235 a
+    /// hair below, so rounding every written `5` up would get those two wrong.
+    /// Captured from SQLite 3.46.1 and 3.54.1, which agree.
+    #[test]
+    fn test_strftime_fractional_seconds_round_like_sqlite_printf() {
+        for (time, expected) in [
+            ("2024-01-01 00:00:05.0625", "05.063"),
+            ("2024-01-01 00:00:05.0635", "05.064"),
+            ("2024-01-01 00:00:05.0005", "05.000"),
+            ("2024-01-01 00:00:01.1235", "01.123"),
+            ("2024-01-01 00:00:15.5", "15.500"),
+            ("00:00:59.9995", "59.999"),
+        ] {
+            assert_eq!(
+                StrftimeFunc.invoke(&[text("%f"), text(time)]).unwrap(),
+                text(expected),
+                "{time}"
+            );
+        }
+        assert_eq!(
+            StrftimeFunc
+                .invoke(&[text("%H:%M:%f"), text("12:00:01.1235")])
+                .unwrap(),
+            text("12:00:01.123")
         );
     }
 }

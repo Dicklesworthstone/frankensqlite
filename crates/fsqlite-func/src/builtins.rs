@@ -52,15 +52,16 @@ thread_local! {
     /// and other LIKE evaluation paths so the pragma never has to be threaded
     /// through every call site.
     static CASE_SENSITIVE_LIKE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The `'now'` Julian-day value captured once for the statement currently
-    /// executing on this thread. C SQLite reads the wall clock exactly once per
-    /// `sqlite3_step()` and reuses it for every `'now'`/`CURRENT_*` within that
-    /// statement, so `julianday('now')` is stable across the rows a single
-    /// statement produces. `None` means "not captured yet this statement"; the
+    /// The `'now'` instant captured once for the statement currently executing
+    /// on this thread, as date.c's `iJD` (whole milliseconds since Julian day
+    /// 0). C SQLite reads the wall clock exactly once per `sqlite3_step()` and
+    /// reuses it for every `'now'`/`CURRENT_*` within that statement, so
+    /// `julianday('now')` is stable across the rows a single statement
+    /// produces. `None` means "not captured yet this statement"; the
     /// Connection resets it to `None` at each statement start (see
     /// `sync_change_tracking_context`) and the datetime path captures it lazily
     /// on the first `'now'` use.
-    static STATEMENT_NOW: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+    static STATEMENT_NOW: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
     /// The database TEXT encoding for the connection whose statement is
     /// currently executing on this thread (bd-iubwb). `octet_length(X)` must
     /// report the byte length of X's TEXT representation *in the database
@@ -80,15 +81,17 @@ pub fn reset_statement_now() {
     STATEMENT_NOW.set(None);
 }
 
-/// The `'now'` value already captured for the current statement, if any.
+/// The `'now'` instant (`iJD` milliseconds) already captured for the current
+/// statement, if any.
 #[must_use]
-pub fn statement_now() -> Option<f64> {
+pub fn statement_now() -> Option<i64> {
     STATEMENT_NOW.with(std::cell::Cell::get)
 }
 
-/// Record the statement `'now'` captured on its first use this statement.
-pub fn set_statement_now(now_jdn: f64) {
-    STATEMENT_NOW.set(Some(now_jdn));
+/// Record the statement `'now'` (`iJD` milliseconds) captured on its first
+/// use this statement.
+pub fn set_statement_now(now_ijd: i64) {
+    STATEMENT_NOW.set(Some(now_ijd));
 }
 
 /// Set the active `case_sensitive_like` flag for LIKE evaluation on this thread
@@ -3612,6 +3615,16 @@ fn altform2_render_fixed(digits: &[u8], exp: i32, max_frac: usize) -> String {
         out.extend(digits[..take].iter().map(|&b| char::from(b)));
     }
     altform2_trim_float(&out)
+}
+
+/// `printf('%.<prec>f', val)` for a finite `val`, unsigned and unpadded, with
+/// the digits the `%f` conversion above writes: at most 16 significant
+/// digits, an exact binary tie such as `5.0625` rounded away from zero where
+/// Rust's `{:.3}` rounds it to even.
+pub(crate) fn format_sqlite_fixed(val: f64, prec: usize) -> String {
+    let (digits, exp) =
+        sqlite_float_printf_digits(val, SqliteFloatRounding::Fractional(prec), false);
+    pad_fixed_fraction(altform2_render_fixed(&digits, exp, prec), prec, false)
 }
 
 fn pad_fixed_fraction(mut body: String, precision: usize, force_decimal: bool) -> String {

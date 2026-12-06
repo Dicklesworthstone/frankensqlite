@@ -4007,7 +4007,7 @@ mod tests {
         );
         assert_eq!(overlay.scalar_accepts_arg_count("abs", 1), Some(true));
         assert_eq!(overlay.scalar_accepts_arg_count("abs", 2), Some(false));
-        assert!(overlay.scalar_is_deterministic("abs", 1) == Some(true));
+        assert_eq!(overlay.scalar_is_deterministic("abs", 1), Some(true));
 
         // Base exact wins over overlay variadic for arity 1; overlay variadic handles arity 3.
         let exact = overlay
