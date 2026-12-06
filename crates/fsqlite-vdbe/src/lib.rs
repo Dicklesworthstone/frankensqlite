@@ -1235,6 +1235,15 @@ fn collect_jump_targets(ops: &[VdbeOp]) -> smallvec::SmallVec<[bool; 64]> {
 
 /// bd-perf (V2.1): Peephole optimizer — fuse NewRowid+MakeRecord+Insert into
 /// FusedAppendInsert. Called from `ProgramBuilder::finish()` after label resolution.
+///
+/// FusedAppendInsert P1 is the cursor, P2 the first data register, P3 the
+/// column count, P4 MakeRecord's P4 and P5 Insert's flags. It allocates the
+/// rowid and stores it in register P2-1, appends the record, and does not
+/// materialize the record register. So the fusion applies only when
+/// NewRowid's register is exactly P2-1, the layout the INSERT codegen emits.
+/// Later instructions read the new rowid from that register: RETURNING
+/// re-reads the inserted row with `SeekRowid cursor, skip, rowid_reg`, which
+/// found NULL there and returned no row (bd-vpa87).
 fn peephole_fuse_append_insert(ops: &mut smallvec::SmallVec<[VdbeOp; 64]>) {
     let len = ops.len();
     if len < 3 {
@@ -1284,6 +1293,7 @@ fn peephole_fuse_append_insert(ops: &mut smallvec::SmallVec<[VdbeOp; 64]>) {
             if cursor == insert_cursor
                 && r_record == insert_record_reg
                 && r_rowid == insert_rowid_reg
+                && r_rowid.saturating_add(1) == r_start
                 && oe_flag == 2
                 && (insert_flags & 0x10) == 0
                 && !reg_read_elsewhere
@@ -4309,6 +4319,52 @@ mod tests {
             variants[10],
             P4::PrecomputedHeader(ref header) if header.template == vec![3, 0, 0]
         ));
+    }
+
+    // ── test_append_fusion_requires_the_rowid_register_before_the_data ──
+    #[test]
+    fn test_append_fusion_requires_the_rowid_register_before_the_data() {
+        // bd-vpa87: FusedAppendInsert stores the new rowid in register P2-1,
+        // so NewRowid+MakeRecord+Insert fuse only when NewRowid's register
+        // sits right before the data registers.
+        fn append(rowid_reg: i32) -> Vec<VdbeOp> {
+            let mut b = ProgramBuilder::new();
+            let end = b.emit_label();
+            b.emit_jump_to_label(Opcode::Init, 0, 0, end, P4::None, 0);
+            b.emit_op(Opcode::OpenWrite, 0, 2, 0, P4::Int(2), 0);
+            b.emit_op(Opcode::Integer, 7, 2, 0, P4::None, 0);
+            b.emit_op(Opcode::Integer, 8, 3, 0, P4::None, 0);
+            b.emit_op(Opcode::NewRowid, 0, rowid_reg, 0, P4::None, 0);
+            b.emit_op(Opcode::MakeRecord, 2, 2, 4, P4::None, 0);
+            b.emit_op(Opcode::Insert, 0, 4, rowid_reg, P4::None, 2);
+            b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+            b.resolve_label(end);
+            b.finish().unwrap().ops().to_vec()
+        }
+
+        let fused = append(1);
+        assert_eq!(
+            (fused[4].opcode, fused[4].p1, fused[4].p2, fused[4].p3),
+            (Opcode::FusedAppendInsert, 0, 2, 2),
+            "{fused:?}"
+        );
+        assert_eq!((fused[5].opcode, fused[6].opcode), (Opcode::Noop, Opcode::Noop));
+
+        // The rowid lives in register 5, not P2-1 = 1. Fusing would leave
+        // register 5 unwritten for anything that reads it later.
+        let unfused = append(5);
+        assert_eq!(
+            unfused[4..7]
+                .iter()
+                .map(|op| (op.opcode, op.p1, op.p2, op.p3))
+                .collect::<Vec<_>>(),
+            [
+                (Opcode::NewRowid, 0, 5, 0),
+                (Opcode::MakeRecord, 2, 2, 4),
+                (Opcode::Insert, 0, 4, 5),
+            ],
+            "{unfused:?}"
+        );
     }
 
     // ── test_hoisted_literals_load_once_in_the_init_prologue ────────────

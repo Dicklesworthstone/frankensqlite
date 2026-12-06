@@ -27059,6 +27059,8 @@ impl VdbeEngine {
         }
 
         self.clear_verified_rightmost_max_rowids_for_root(root_page, Some(cursor_id));
+        // The fused NewRowid's register, which the peephole fixes at P2-1.
+        self.set_reg_int(first_reg - 1, rowid);
         self.changes += 1;
         self.last_insert_rowid = rowid;
         self.last_insert_rowid_valid = true;
@@ -27431,7 +27433,8 @@ impl VdbeEngine {
             }
             // bd-perf (V2.1): Fused NewRowid + MakeRecord + Insert for
             // sequential append. Combines 3 opcodes into 1 dispatch.
-            // P1=cursor, P2=first_reg, P3=num_cols, P5=insert_flags.
+            // P1=cursor, P2=first_reg, P3=num_cols, P5=insert_flags; the new
+            // rowid goes to register P2-1, where the fused NewRowid put it.
             Opcode::FusedAppendInsert => {
                 let cursor_id = op.p1;
                 let first_reg = op.p2;
@@ -27510,7 +27513,9 @@ impl VdbeEngine {
                             Some(cursor_id),
                         );
 
-                        // 4. Bookkeeping (same as Insert opcode)
+                        // 4. Bookkeeping (same as NewRowid and Insert). The
+                        // peephole fused NewRowid's register at P2-1.
+                        self.set_reg_int(first_reg - 1, rowid);
                         self.changes += 1;
                         self.last_insert_rowid = rowid;
                         self.last_insert_rowid_valid = true;
@@ -27597,6 +27602,7 @@ impl VdbeEngine {
                     })?;
                     db.upsert_row_checked(&op_cx, root_page, rowid, values)?;
 
+                    self.set_reg_int(first_reg - 1, rowid);
                     self.changes += 1;
                     self.last_insert_rowid = rowid;
                     self.last_insert_rowid_valid = true;
@@ -44888,6 +44894,82 @@ mod tests {
             vec![vec![SqliteValue::Null, SqliteValue::Integer(7)]],
             "FusedAppendInsert must preserve MakeRecord precomputed-header placeholders",
         );
+    }
+
+    /// Two appends, each followed by RETURNING's re-read of the new row:
+    /// `SeekRowid` by NewRowid's register, then the columns and the rowid.
+    fn build_returning_shaped_appends(b: &mut ProgramBuilder, root: i32) {
+        let end = b.emit_label();
+        b.emit_jump_to_label(Opcode::Init, 0, 0, end, P4::None, 0);
+        b.emit_op(Opcode::OpenWrite, 0, root, 0, P4::Int(2), 0);
+        for value in [10, 20] {
+            let skip = b.emit_label();
+            b.emit_op(Opcode::Integer, value, 2, 0, P4::None, 0);
+            b.emit_op(Opcode::Integer, value + 1, 3, 0, P4::None, 0);
+            b.emit_op(Opcode::NewRowid, 0, 1, 0, P4::None, 0);
+            b.emit_op(Opcode::MakeRecord, 2, 2, 4, P4::None, 0);
+            // OE_ABORT, the only conflict mode the peephole fuses.
+            b.emit_op(Opcode::Insert, 0, 4, 1, P4::None, 2);
+            b.emit_jump_to_label(Opcode::SeekRowid, 0, 1, skip, P4::None, 0);
+            b.emit_op(Opcode::Column, 0, 0, 5, P4::None, 0);
+            b.emit_op(Opcode::Column, 0, 1, 6, P4::None, 0);
+            b.emit_op(Opcode::Rowid, 0, 7, 0, P4::None, 0);
+            b.emit_op(Opcode::ResultRow, 5, 3, 0, P4::None, 0);
+            b.resolve_label(skip);
+        }
+        b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+        b.resolve_label(end);
+    }
+
+    #[test]
+    fn test_fused_append_insert_stores_rowid_for_returning_seek_bd_vpa87() {
+        // bd-vpa87: FusedAppendInsert left NewRowid's register unwritten, so
+        // the SeekRowid found NULL there, skipped, and RETURNING returned no
+        // row. Storage cursors take the pager-backed arm; without them the
+        // cursor is a MemDatabase cursor and takes the TEMP arm.
+        for storage_cursors in [true, false] {
+            let mut db = MemDatabase::new();
+            let root = db.create_table(2);
+            let mut b = ProgramBuilder::new();
+            build_returning_shaped_appends(&mut b, root);
+            let prog = b.finish().expect("program should build");
+            assert_eq!(
+                prog.ops()
+                    .iter()
+                    .filter(|op| op.opcode == Opcode::FusedAppendInsert)
+                    .count(),
+                2,
+                "both appends must fuse, or this test does not reach the fused arms: {:?}",
+                prog.ops()
+            );
+            let mut engine = VdbeEngine::new(prog.register_count());
+            engine.enable_storage_cursors(storage_cursors);
+            engine.set_database(db);
+            engine.set_reject_mem_fallback(false);
+            let outcome = run_async(engine.execute(&prog)).expect("execution should succeed");
+            assert_eq!(outcome, ExecOutcome::Done);
+            let rows: Vec<_> = engine
+                .take_results()
+                .into_iter()
+                .map(|v| v.into_vec())
+                .collect();
+            assert_eq!(
+                rows,
+                vec![
+                    vec![
+                        SqliteValue::Integer(10),
+                        SqliteValue::Integer(11),
+                        SqliteValue::Integer(1),
+                    ],
+                    vec![
+                        SqliteValue::Integer(20),
+                        SqliteValue::Integer(21),
+                        SqliteValue::Integer(2),
+                    ],
+                ],
+                "storage_cursors={storage_cursors}"
+            );
+        }
     }
 
     #[test]

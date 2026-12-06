@@ -539,11 +539,13 @@ pub enum Opcode {
     /// P5 = Insert flags (OE_* conflict mode in low nibble)
     ///
     /// Combines three opcodes into one dispatch:
-    /// 1. Allocate next sequential rowid (using cached last_alloc_rowid)
+    /// 1. Allocate next sequential rowid (using cached last_alloc_rowid) and
+    ///    store it in register P2-1, the fused NewRowid's register
     /// 2. Serialize column registers into record blob
     /// 3. Append to B-tree via table_insert (prechecked absent, append mode)
     ///
     /// Guard conditions (codegen must verify before emitting):
+    /// - NewRowid's register is P2-1
     /// - No secondary indexes on the table
     /// - No triggers
     /// - No foreign keys
