@@ -13688,7 +13688,7 @@ mod tests {
         assert!(!source.wal_write_lock_is_free(&cx).expect("probe sees the in-process WRITE owner"));
         let mut lease = source.acquire_reader(&cx).expect("capture still-valid older shared horizon");
         let binding = lease.binding().unwrap();
-        let token = binding.token().clone();
+        let token = *binding.token();
         assert_eq!(adapter.begin_native_read(&cx, binding).expect("older reader remains valid"), WalNativeReadOutcome::Ready);
         assert!(adapter.native_read_proof.is_none(), "a live publisher's tail is looked at again by the next begin");
         assert!(live_writer.owns_external_wal_append_write(&cx).unwrap(), "the probe left the live owner's WRITE alone");
@@ -13740,7 +13740,7 @@ mod tests {
         // next begin.
         let mut lease = source.acquire_reader(&cx).expect("capture the older horizon once more");
         let binding = lease.binding().unwrap();
-        let token = binding.token().clone();
+        let token = *binding.token();
         let (terminal_index, terminal) = adapter.wal.last_commit_frame_header().expect("the tail's commit marker");
         let mut published = baseline;
         published.mx_frame = u32::try_from(terminal_index + 1).unwrap();
@@ -14375,8 +14375,8 @@ mod tests {
         let mut lease = source.acquire_reader(&cx).expect("capture old shared prefix");
         let mut sibling = source.acquire_reader(&cx).expect("different owner, same prefix");
         let binding = lease.binding().unwrap();
-        let token = binding.token().clone();
-        let sibling_token = sibling.binding().unwrap().token().clone();
+        let token = *binding.token();
+        let sibling_token = *sibling.binding().unwrap().token();
         assert!(!token.matches(&sibling_token));
 
         let flags = VfsOpenFlags::READWRITE | VfsOpenFlags::WAL;
@@ -14432,7 +14432,7 @@ mod tests {
         fixture.region.atomic_store_u32_ne(104, 3, Ordering::Release).unwrap();
         let mut next = source.acquire_reader(&cx).expect("capture newer publication");
         let next_binding = next.binding().unwrap();
-        let next_token = next_binding.token().clone();
+        let next_token = *next_binding.token();
         fixture.adapter.begin_native_read(&cx, next_binding).expect("bind next transaction");
         assert_eq!(fixture.adapter.pinned_read_snapshot().unwrap().last_commit_frame, Some(2));
         assert_eq!(
@@ -14460,7 +14460,7 @@ mod tests {
         let mut lease = source.acquire_reader(&cx).expect("database-only lease");
         assert!(lease.boundary().unwrap().database_only);
         let binding = lease.binding().unwrap();
-        let token = binding.token().clone();
+        let token = *binding.token();
         assert_eq!(
             fixture
                 .adapter
@@ -18823,7 +18823,7 @@ mod tests {
         backend.attach_wal_index_shm_source(Arc::clone(&source)).unwrap();
         let mut lease = source.acquire_reader(&cx).expect("synthetic claim metadata");
         let binding = lease.binding().unwrap();
-        let token = binding.token().clone();
+        let token = *binding.token();
         assert_eq!(backend.begin_native_read(&cx, binding).expect("bind exact fixture reader"), WalNativeReadOutcome::Ready);
         let pinned = backend.inner.pinned_read_snapshot();
         let wal_before = read_fault_injected_wal(&vfs, &cx);
