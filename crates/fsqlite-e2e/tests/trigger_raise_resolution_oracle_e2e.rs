@@ -39,8 +39,17 @@ async fn frank_rows(conn: &Connection, sql: &str) -> Result<Vec<Vec<String>>, St
         .collect())
 }
 
+/// SQLite's own message for a rusqlite error. rusqlite renders an error that
+/// names a token of the input as "<message> in <sql> at offset <n>".
+fn sqlite_message(error: rusqlite::Error) -> String {
+    match error {
+        rusqlite::Error::SqlInputError { msg, .. } => msg,
+        other => other.to_string(),
+    }
+}
+
 fn sqlite_rows(conn: &rusqlite::Connection, sql: &str) -> Result<Vec<Vec<String>>, String> {
-    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare(sql).map_err(sqlite_message)?;
     let n = stmt.column_count();
     stmt.query_map([], |row| {
         let mut out = Vec::with_capacity(n);
@@ -59,9 +68,9 @@ fn sqlite_rows(conn: &rusqlite::Connection, sql: &str) -> Result<Vec<Vec<String>
         }
         Ok(out)
     })
-    .map_err(|e| e.to_string())?
+    .map_err(sqlite_message)?
     .collect::<Result<Vec<_>, _>>()
-    .map_err(|e| e.to_string())
+    .map_err(sqlite_message)
 }
 
 /// Run setup statements asserting per-statement success/failure agreement, then
@@ -306,5 +315,396 @@ fn gh448_raise_fail_updates_changes_and_total_changes() {
             "gh448_after_delete_raise_fail_changes",
         )
         .await;
+    });
+}
+
+/// Stock's pinned answer to one step of the bd-6potf keeper.
+#[derive(Debug)]
+enum Stock {
+    Rows(&'static [&'static [&'static str]]),
+    Error(&'static str),
+}
+
+const RAISE_OUTSIDE: &str = "RAISE() may only be used within a trigger-program";
+
+/// bd-6potf: a RAISE in an expression that the trigger RAISE recognizer does
+/// not evaluate itself is coded into the statement's program, as stock codes
+/// it. In a trigger body that covers an UPDATE / INSERT / DELETE value or
+/// WHERE, INSERT ... SELECT, a multi-row VALUES, and a RAISE argument of
+/// coalesce / ifnull / iif. fsqlite coded it as NULL there, so it wrote NULL
+/// into the row or ignored the RAISE. The keeper checks the stock behaviour of
+/// each action:
+/// - IGNORE keeps the rows the statement already changed and abandons the
+///   rest of the trigger program.
+/// - FAIL keeps rows; ABORT undoes the statement; ROLLBACK ends the
+///   transaction.
+/// - coalesce / ifnull / iif evaluate an argument only when they reach it.
+///
+/// Outside a trigger program stock refuses every RAISE it codes, including a
+/// CHECK constraint's and CASE / iif / coalesce operands. It accepts a RAISE
+/// only where its AND / OR simplification drops it: `0 AND RAISE(...)` and
+/// `1 OR RAISE(...)`, in a value or a WHERE. fsqlite coded those RAISEs as
+/// NULL: the CHECK passed, UPDATE wrote NULL, DELETE matched nothing.
+///
+/// A RAISE that the row interpreter reaches (a WHEN clause, a scalar
+/// subquery, a FROM-less SELECT's WHERE) acts as a coded one; fsqlite failed
+/// with "not implemented". The DDL that codes an expression refuses a RAISE
+/// it keeps: CREATE TABLE for a VIRTUAL column (fsqlite accepted it), and
+/// CREATE INDEX for a key or a partial WHERE (fsqlite gave a "malformed
+/// CREATE INDEX" text, and refused `0 AND RAISE(...)` too).
+///
+/// Every step pins stock's rows or message (live rusqlite 3.54.1), so a
+/// comparison cannot pass vacuously. It runs in memory and file-backed and
+/// reports every mismatch at once.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn coded_raise_matches_stock_bd_6potf() {
+    asupersync::test_utils::run_test(|| async {
+        let steps: &[(&str, Stock)] = &[
+            (
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, v)",
+                Stock::Rows(&[]),
+            ),
+            ("CREATE TABLE x(a)", Stock::Rows(&[])),
+            ("CREATE TABLE ins(a)", Stock::Rows(&[])),
+            (
+                "CREATE TABLE c(a CHECK (RAISE(ABORT, 'chk')))",
+                Stock::Rows(&[]),
+            ),
+            ("INSERT INTO x VALUES (1), (5), (7)", Stock::Rows(&[])),
+            // Outside a trigger program.
+            ("SELECT RAISE(IGNORE)", Stock::Error(RAISE_OUTSIDE)),
+            (
+                "SELECT 0 AND RAISE(ABORT, 'x'), 1 OR RAISE(ABORT, 'x'), \
+                 RAISE(ABORT, 'x') OR 7, (0 OR 1) OR RAISE(ABORT, 'x')",
+                Stock::Rows(&[&["0", "1", "1", "1"]]),
+            ),
+            (
+                "SELECT a FROM x WHERE 0 AND RAISE(ABORT, 'x')",
+                Stock::Rows(&[]),
+            ),
+            (
+                "SELECT a FROM x WHERE a = 1 OR 1 OR RAISE(ABORT, 'x')",
+                Stock::Rows(&[&["1"], &["5"], &["7"]]),
+            ),
+            (
+                "SELECT a FROM x WHERE a = 1 AND RAISE(ABORT, 'x')",
+                Stock::Error(RAISE_OUTSIDE),
+            ),
+            (
+                "SELECT a, coalesce(a, RAISE(ABORT, 'x')) FROM x",
+                Stock::Error(RAISE_OUTSIDE),
+            ),
+            (
+                "SELECT CASE WHEN 0 THEN RAISE(ABORT, 'x') END",
+                Stock::Error(RAISE_OUTSIDE),
+            ),
+            (
+                "SELECT iif(0, RAISE(ABORT, 'x'), 1)",
+                Stock::Error(RAISE_OUTSIDE),
+            ),
+            (
+                "SELECT -1 OR RAISE(ABORT, 'x')",
+                Stock::Error(RAISE_OUTSIDE),
+            ),
+            (
+                "UPDATE x SET a = RAISE(FAIL, 'u') WHERE a = 1",
+                Stock::Error(RAISE_OUTSIDE),
+            ),
+            (
+                "UPDATE x SET a = a WHERE 0 AND RAISE(ABORT, 'x')",
+                Stock::Rows(&[]),
+            ),
+            (
+                "DELETE FROM x WHERE 0 AND RAISE(ABORT, 'x')",
+                Stock::Rows(&[]),
+            ),
+            (
+                "DELETE FROM x WHERE RAISE(ROLLBACK, 'd')",
+                Stock::Error(RAISE_OUTSIDE),
+            ),
+            (
+                "INSERT INTO x VALUES (RAISE(ABORT, 'i'))",
+                Stock::Error(RAISE_OUTSIDE),
+            ),
+            (
+                "INSERT INTO x SELECT RAISE(ABORT, 'is') FROM x WHERE 0",
+                Stock::Error(RAISE_OUTSIDE),
+            ),
+            ("INSERT INTO c VALUES (1)", Stock::Error(RAISE_OUTSIDE)),
+            (
+                "SELECT group_concat(a) FROM x",
+                Stock::Rows(&[&["'1,5,7'"]]),
+            ),
+            // IGNORE in an UPDATE keeps the row it already changed (1 -> 101)
+            // and abandons the rest of the program (no -1 row).
+            (
+                "CREATE TRIGGER r1 AFTER INSERT ON t WHEN new.v = 1 BEGIN \
+                 UPDATE x SET a = CASE WHEN a = 5 THEN RAISE(IGNORE) ELSE a + 100 END; \
+                 INSERT INTO x VALUES (-1); END",
+                Stock::Rows(&[]),
+            ),
+            ("INSERT INTO t VALUES (1, 1)", Stock::Rows(&[])),
+            (
+                "SELECT group_concat(a) FROM x",
+                Stock::Rows(&[&["'101,5,7'"]]),
+            ),
+            // IGNORE in INSERT ... SELECT keeps the row inserted before it.
+            (
+                "CREATE TRIGGER r2 AFTER INSERT ON t WHEN new.v = 2 BEGIN \
+                 INSERT INTO ins SELECT CASE WHEN a = 5 THEN RAISE(IGNORE) ELSE a END FROM x; \
+                 END",
+                Stock::Rows(&[]),
+            ),
+            ("INSERT INTO t VALUES (2, 2)", Stock::Rows(&[])),
+            (
+                "SELECT group_concat(a) FROM ins",
+                Stock::Rows(&[&["'101'"]]),
+            ),
+            // IGNORE in a multi-row VALUES keeps the first row, not the rest.
+            (
+                "CREATE TRIGGER r3 AFTER INSERT ON t WHEN new.v = 3 BEGIN \
+                 INSERT INTO ins VALUES (1), (RAISE(IGNORE)), (3); \
+                 INSERT INTO ins VALUES (4); END",
+                Stock::Rows(&[]),
+            ),
+            ("INSERT INTO t VALUES (3, 3)", Stock::Rows(&[])),
+            (
+                "SELECT group_concat(a) FROM ins",
+                Stock::Rows(&[&["'101,1'"]]),
+            ),
+            // ABORT undoes the firing statement.
+            (
+                "CREATE TRIGGER r4 AFTER INSERT ON t WHEN new.v = 4 BEGIN \
+                 UPDATE x SET a = RAISE(ABORT, 'upd') WHERE a = 7; END",
+                Stock::Rows(&[]),
+            ),
+            ("INSERT INTO t VALUES (4, 4)", Stock::Error("upd")),
+            // FAIL keeps the rows changed before it (t's row 5, 101 -> 1101).
+            (
+                "CREATE TRIGGER r5 AFTER INSERT ON t WHEN new.v = 5 BEGIN \
+                 UPDATE x SET a = CASE WHEN a = 5 THEN RAISE(FAIL, 'f5') ELSE a + 1000 END; \
+                 END",
+                Stock::Rows(&[]),
+            ),
+            ("INSERT INTO t VALUES (5, 5)", Stock::Error("f5")),
+            (
+                "SELECT (SELECT group_concat(id) FROM t), (SELECT group_concat(a) FROM x)",
+                Stock::Rows(&[&["'1,2,3,5'", "'1101,5,7'"]]),
+            ),
+            // coalesce / ifnull / iif reach a RAISE argument only when stock
+            // does: never for a non-NULL v, so row 62 is inserted.
+            (
+                "CREATE TRIGGER r6 BEFORE INSERT ON t BEGIN \
+                 SELECT coalesce(new.v, RAISE(ABORT, 'null v')); \
+                 SELECT ifnull(new.v, RAISE(ABORT, 'null v2')); \
+                 SELECT 1 + iif(new.v = 61, RAISE(ABORT, 'iif'), 1); END",
+                Stock::Rows(&[]),
+            ),
+            ("INSERT INTO t VALUES (60, NULL)", Stock::Error("null v")),
+            ("INSERT INTO t VALUES (61, 61)", Stock::Error("iif")),
+            ("INSERT INTO t VALUES (62, 62)", Stock::Rows(&[])),
+            // A RAISE that is never reached, or that AND / OR drops.
+            (
+                "CREATE TRIGGER r7 BEFORE INSERT ON t WHEN new.v = 7 BEGIN \
+                 SELECT 0 AND RAISE(ABORT, 'folded'); \
+                 SELECT RAISE(ABORT, 'never') FROM x WHERE 0; \
+                 UPDATE x SET a = a WHERE 0 AND RAISE(ABORT, 'w'); END",
+                Stock::Rows(&[]),
+            ),
+            ("INSERT INTO t VALUES (7, 7)", Stock::Rows(&[])),
+            // ROLLBACK ends the explicit transaction (row 80 is gone).
+            (
+                "CREATE TRIGGER r8 AFTER INSERT ON t WHEN new.v = 8 BEGIN \
+                 DELETE FROM x WHERE RAISE(ROLLBACK, 'rb') IS NULL; END",
+                Stock::Rows(&[]),
+            ),
+            ("BEGIN", Stock::Rows(&[])),
+            ("INSERT INTO ins VALUES (80)", Stock::Rows(&[])),
+            ("INSERT INTO t VALUES (8, 8)", Stock::Error("rb")),
+            (
+                "COMMIT",
+                Stock::Error("cannot commit - no transaction is active"),
+            ),
+            (
+                "SELECT (SELECT group_concat(id) FROM t), (SELECT group_concat(a) FROM ins), \
+                 (SELECT group_concat(a) FROM x)",
+                Stock::Rows(&[&["'1,2,3,5,7,62'", "'101,1'", "'1101,5,7'"]]),
+            ),
+            // The row interpreter reaches a RAISE as a coded program does: in
+            // a WHEN clause (IGNORE skips a BEFORE trigger's row, 2 and 7), a
+            // scalar subquery (IGNORE abandons an AFTER trigger's program, so
+            // 4 is not logged) and a FROM-less SELECT's WHERE.
+            (
+                "CREATE TABLE w(id INTEGER PRIMARY KEY, v)",
+                Stock::Rows(&[]),
+            ),
+            ("CREATE TABLE wl(a)", Stock::Rows(&[])),
+            (
+                "CREATE TRIGGER w1 BEFORE INSERT ON w \
+                 WHEN new.v = 1 AND RAISE(ABORT, 'when') BEGIN SELECT 1; END",
+                Stock::Rows(&[]),
+            ),
+            ("INSERT INTO w VALUES (1, 1)", Stock::Error("when")),
+            (
+                "CREATE TRIGGER w2 BEFORE INSERT ON w WHEN new.v BETWEEN 2 AND 3 \
+                 AND (new.v = 3 OR coalesce(NULL, RAISE(IGNORE))) BEGIN \
+                 INSERT INTO wl VALUES (new.v); END",
+                Stock::Rows(&[]),
+            ),
+            ("INSERT INTO w VALUES (2, 2), (3, 3)", Stock::Rows(&[])),
+            (
+                "CREATE TRIGGER w3 AFTER INSERT ON w WHEN new.v BETWEEN 4 AND 5 BEGIN \
+                 SELECT (SELECT RAISE(IGNORE) WHERE new.v = 4); \
+                 INSERT INTO wl VALUES (new.v); END",
+                Stock::Rows(&[]),
+            ),
+            ("INSERT INTO w VALUES (4, 4), (5, 5)", Stock::Rows(&[])),
+            (
+                "CREATE TRIGGER w4 BEFORE INSERT ON w WHEN new.v = 6 BEGIN \
+                 SELECT (SELECT RAISE(ABORT, 'sub')); END",
+                Stock::Rows(&[]),
+            ),
+            ("INSERT INTO w VALUES (6, 6)", Stock::Error("sub")),
+            (
+                "CREATE TRIGGER w5 BEFORE INSERT ON w WHEN new.v BETWEEN 7 AND 8 BEGIN \
+                 SELECT iif(new.v = 7, RAISE(IGNORE), 1) WHERE new.v > 0; END",
+                Stock::Rows(&[]),
+            ),
+            ("INSERT INTO w VALUES (7, 7), (8, 8)", Stock::Rows(&[])),
+            (
+                "CREATE TRIGGER w6 BEFORE INSERT ON w WHEN new.v BETWEEN 9 AND 10 BEGIN \
+                 SELECT coalesce(new.v, RAISE(ABORT, 'coal')) WHERE new.v = 9; \
+                 SELECT coalesce(NULL, RAISE(ABORT, 'coal2')) WHERE new.v = 10; END",
+                Stock::Rows(&[]),
+            ),
+            ("INSERT INTO w VALUES (9, 9)", Stock::Rows(&[])),
+            ("INSERT INTO w VALUES (10, 10)", Stock::Error("coal2")),
+            (
+                "SELECT (SELECT group_concat(id) FROM w), (SELECT group_concat(a) FROM wl)",
+                Stock::Rows(&[&["'3,4,5,8,9'", "'3,5'"]]),
+            ),
+            (
+                "SELECT 1 WHERE RAISE(ABORT, 'x')",
+                Stock::Error(RAISE_OUTSIDE),
+            ),
+            (
+                "SELECT (SELECT RAISE(ABORT, 'x'))",
+                Stock::Error(RAISE_OUTSIDE),
+            ),
+            // An EXISTS subquery's result columns are never coded.
+            (
+                "SELECT 1 WHERE EXISTS (SELECT RAISE(ABORT, 'x'))",
+                Stock::Rows(&[&["1"]]),
+            ),
+            // CREATE TABLE codes every VIRTUAL column (its closing
+            // `SELECT * FROM <t>`); a STORED one is coded when a row is written.
+            (
+                "CREATE TABLE g1(a, b AS (coalesce(a, RAISE(IGNORE))))",
+                Stock::Error(RAISE_OUTSIDE),
+            ),
+            (
+                "CREATE TABLE g2(a, b AS ((a = 1 AND 0) AND RAISE(ABORT, 'y')), \
+                 c AS (RAISE(FAIL, 'z')) STORED)",
+                Stock::Rows(&[]),
+            ),
+            ("INSERT INTO g2(a) VALUES (1)", Stock::Error(RAISE_OUTSIDE)),
+            ("SELECT * FROM g2", Stock::Rows(&[])),
+            // CREATE INDEX refuses a RAISE that it codes, after every other
+            // check.
+            (
+                "CREATE INDEX gi ON g2(0 AND RAISE(ABORT, 'i'))",
+                Stock::Rows(&[]),
+            ),
+            (
+                "CREATE INDEX gj ON g2(a) WHERE NOT (1 OR RAISE(ABORT, 'i'))",
+                Stock::Rows(&[]),
+            ),
+            (
+                "CREATE INDEX gk ON g2(coalesce(a, RAISE(ABORT, 'i')))",
+                Stock::Error(RAISE_OUTSIDE),
+            ),
+            (
+                "CREATE INDEX gl ON g2(a) WHERE a IN (1, RAISE(ABORT, 'i'))",
+                Stock::Error(RAISE_OUTSIDE),
+            ),
+            ("CREATE TABLE h(a)", Stock::Rows(&[])),
+            (
+                "CREATE INDEX hi ON h(a) WHERE RAISE(ABORT, 'i') AND 0",
+                Stock::Rows(&[]),
+            ),
+            (
+                "CREATE INDEX hj ON h(RAISE(ABORT, 'j') AND 0, a)",
+                Stock::Rows(&[]),
+            ),
+            ("INSERT INTO h VALUES (1), (2)", Stock::Rows(&[])),
+            ("SELECT a FROM h WHERE a = 2", Stock::Rows(&[&["2"]])),
+            (
+                "SELECT a FROM h INDEXED BY hj WHERE (RAISE(ABORT, 'j') AND 0) = 0 AND a = 1",
+                Stock::Rows(&[&["1"]]),
+            ),
+        ];
+        for file_backed in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (fconn, rconn) = if file_backed {
+                let frank_path = dir.path().join("f.db").to_string_lossy().into_owned();
+                (
+                    Connection::open(&frank_path).await.expect("open frank"),
+                    rusqlite::Connection::open(dir.path().join("r.db")).expect("open rusqlite"),
+                )
+            } else {
+                (
+                    Connection::open(":memory:").await.expect("open frank"),
+                    rusqlite::Connection::open_in_memory().expect("open rusqlite"),
+                )
+            };
+            let mut mismatches = Vec::new();
+            for (sql, pinned) in steps {
+                let is_query = sql.starts_with("SELECT");
+                let stock = if is_query {
+                    sqlite_rows(&rconn, sql)
+                } else {
+                    rconn
+                        .execute_batch(sql)
+                        .map(|()| Vec::new())
+                        .map_err(sqlite_message)
+                };
+                let pinned_holds = match (pinned, &stock) {
+                    (Stock::Rows(rows), Ok(got)) => {
+                        got.len() == rows.len()
+                            && got.iter().zip(rows.iter()).all(|(got, row)| {
+                                got.len() == row.len()
+                                    && got.iter().zip(row.iter()).all(|(g, r)| g == r)
+                            })
+                    }
+                    (Stock::Error(message), Err(err)) => err == message,
+                    _ => false,
+                };
+                assert!(
+                    pinned_holds,
+                    "stock answer changed for `{sql}`: {stock:?}, pinned {pinned:?}"
+                );
+                let frank = if is_query {
+                    frank_rows(&fconn, sql).await
+                } else {
+                    fconn
+                        .execute(sql)
+                        .await
+                        .map(|_| Vec::new())
+                        .map_err(|e| e.to_string())
+                };
+                if frank != stock {
+                    mismatches.push(format!(
+                        "(file_backed={file_backed}) `{sql}`\n  frank: {frank:?}\n  stock: {stock:?}"
+                    ));
+                }
+            }
+            assert!(
+                mismatches.is_empty(),
+                "bd-6potf: {} mismatch(es)\n{}",
+                mismatches.len(),
+                mismatches.join("\n")
+            );
+        }
     });
 }

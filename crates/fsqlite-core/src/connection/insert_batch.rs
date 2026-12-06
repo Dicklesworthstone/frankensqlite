@@ -2426,7 +2426,7 @@ impl Connection {
         };
         if was_auto {
             let commit_autocommit_on_error = preserved_constraint_failure_rows
-                || matches!(result.as_ref(), Err(FrankenError::RaiseFail(_)));
+                || result.as_ref().is_err_and(raise_keeps_statement_rows);
             let ok = result.is_ok() || commit_autocommit_on_error;
             Box::pin(
                 self.resolve_autocommit_txn_with_dirty_table_and_capture_and_cx(

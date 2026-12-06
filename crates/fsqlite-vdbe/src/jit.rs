@@ -123,6 +123,11 @@ pub struct SimpleInsertTemplate {
 
 /// Attempt to compile a VDBE program into a specialized template.
 pub fn try_compile_program(ops: &[VdbeOp]) -> Option<CompiledProgram> {
+    // Every template reads a `Halt` as the program's successful end. One that
+    // fails the program (a coded RAISE, a constraint halt) must run.
+    if ops.iter().any(|op| op.opcode == Opcode::Halt && op.p1 != 0) {
+        return None;
+    }
     try_compile_constant_result_row(ops)
         .map(CompiledProgram::ConstantResultRow)
         .or_else(|| try_compile_insert(ops).map(CompiledProgram::SimpleInsert))
@@ -1018,5 +1023,23 @@ mod tests {
         let mut temp_ops = ops;
         temp_ops[2].p3 = 1;
         assert!(try_compile_program(&temp_ops).is_none());
+
+        // bd-6potf: the same scan with a RAISE coded ahead of its final Halt
+        // stays interpreted. The template would read that Halt as success.
+        let mut raise_ops = temp_ops;
+        raise_ops[2].p3 = 0;
+        let final_halt = raise_ops.len() - 1;
+        raise_ops.insert(
+            final_halt,
+            VdbeOp {
+                opcode: Opcode::Halt,
+                p1: 0x13 | (7 << 8),
+                p2: 2,
+                p3: 0,
+                p4: P4::Str("boom".to_owned()),
+                p5: crate::OPFLAG_HALT_RAISE,
+            },
+        );
+        assert!(try_compile_program(&raise_ops).is_none());
     }
 }

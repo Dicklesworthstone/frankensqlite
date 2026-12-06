@@ -1198,6 +1198,178 @@ pub struct SqlFunctionCallRef<'a> {
 }
 
 impl Expr {
+    /// Whether `test` holds for one of this expression's direct operands,
+    /// leaving its subqueries out.
+    fn any_operand(&self, test: fn(&Self) -> bool) -> bool {
+        match self {
+            Self::BinaryOp { left, right, .. } => test(left) || test(right),
+            Self::UnaryOp { expr, .. }
+            | Self::Cast { expr, .. }
+            | Self::Collate { expr, .. }
+            | Self::IsNull { expr, .. } => test(expr),
+            Self::Between {
+                expr, low, high, ..
+            } => test(expr) || test(low) || test(high),
+            Self::In { expr, set, .. } => {
+                test(expr) || matches!(set, InSet::List(values) if values.iter().any(test))
+            }
+            Self::Like {
+                expr,
+                pattern,
+                escape,
+                ..
+            } => test(expr) || test(pattern) || escape.as_deref().is_some_and(test),
+            Self::Case {
+                operand,
+                whens,
+                else_expr,
+                ..
+            } => {
+                operand.as_deref().is_some_and(test)
+                    || whens.iter().any(|(when, then)| test(when) || test(then))
+                    || else_expr.as_deref().is_some_and(test)
+            }
+            Self::FunctionCall {
+                args,
+                order_by,
+                filter,
+                ..
+            } => {
+                matches!(args, FunctionArgs::List(exprs) if exprs.iter().any(test))
+                    || order_by.iter().any(|term| test(&term.expr))
+                    || filter.as_deref().is_some_and(test)
+            }
+            Self::JsonAccess { expr, path, .. } => test(expr) || test(path),
+            Self::RowValue(values, _) => values.iter().any(test),
+            Self::Raise { .. }
+            | Self::Exists { .. }
+            | Self::Subquery(..)
+            | Self::BoundOuterValue { .. }
+            | Self::Literal(..)
+            | Self::Column(..)
+            | Self::Placeholder(..) => false,
+        }
+    }
+
+    /// Whether this expression contains a `RAISE(...)` outside its subqueries.
+    #[must_use]
+    pub fn contains_raise(&self) -> bool {
+        matches!(self, Self::Raise { .. }) || self.any_operand(Self::contains_raise)
+    }
+
+    /// Whether coding this expression as a value codes a `RAISE(...)`: one
+    /// outside its subqueries that no `AND` / `OR` simplification drops
+    /// ([`Self::simplified_and_or`]). Stock refuses such an expression outside
+    /// a trigger program.
+    #[must_use]
+    pub fn codes_raise(&self) -> bool {
+        fn coded(expr: &Expr) -> bool {
+            match expr {
+                Expr::Raise { .. } => true,
+                Expr::BinaryOp {
+                    op: BinaryOp::And | BinaryOp::Or,
+                    ..
+                } => {
+                    let kept = expr.simplified_and_or();
+                    if std::ptr::eq(kept, expr) {
+                        expr.any_operand(coded)
+                    } else {
+                        coded(kept)
+                    }
+                }
+                _ => expr.any_operand(coded),
+            }
+        }
+        self.contains_raise() && coded(self)
+    }
+
+    /// The part of an `AND` / `OR` tree that SQLite codes, after it drops the
+    /// operands a `TRUE` / `FALSE` literal makes irrelevant
+    /// (`sqlite3ExprSimplifiedAndOr`): `x AND 0` is `0`, `x AND 1` is `x`,
+    /// `1 OR x` is `1`, `0 OR x` is `x`, children first. Any other expression,
+    /// or an `AND` / `OR` with nothing to drop, is returned as it is.
+    #[must_use]
+    pub fn simplified_and_or(&self) -> &Self {
+        let Self::BinaryOp {
+            left, op, right, ..
+        } = self
+        else {
+            return self;
+        };
+        if !matches!(op, BinaryOp::And | BinaryOp::Or) {
+            return self;
+        }
+        let is_and = matches!(op, BinaryOp::And);
+        let left = left.simplified_and_or();
+        let right = right.simplified_and_or();
+        if left.is_true_literal() || right.is_false_literal() {
+            if is_and { right } else { left }
+        } else if right.is_true_literal() || left.is_false_literal() {
+            if is_and { left } else { right }
+        } else {
+            self
+        }
+    }
+
+    /// `TRUE`, or an integer literal SQLite marks always-true: nonzero and
+    /// within 32 bits (`EP_IsTrue`).
+    fn is_true_literal(&self) -> bool {
+        match self {
+            Self::Literal(Literal::True, _) => true,
+            Self::Literal(Literal::Integer(value), _) => {
+                *value != 0 && i32::try_from(*value).is_ok()
+            }
+            _ => false,
+        }
+    }
+
+    /// `FALSE`, or the integer literal `0` (`EP_IsFalse`).
+    const fn is_false_literal(&self) -> bool {
+        matches!(self, Self::Literal(Literal::False | Literal::Integer(0), _))
+    }
+
+    /// Whether SQLite's parser replaces this `AND` with the integer `0`
+    /// (`sqlite3ExprAnd`): one operand is the integer literal `0` (or an `AND`
+    /// that folded already, children first) and neither operand calls a
+    /// function. This happens before a WHERE clause is split into its AND
+    /// terms, so unlike [`Self::simplified_and_or`] it decides whether a
+    /// WHERE term is coded at all. `FALSE` does not fold here: the parser has
+    /// not made it a literal yet.
+    #[must_use]
+    pub fn and_folds_to_zero(&self) -> bool {
+        let Self::BinaryOp {
+            left,
+            op: BinaryOp::And,
+            right,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let zero = |operand: &Self| {
+            matches!(operand, Self::Literal(Literal::Integer(0), _)) || operand.and_folds_to_zero()
+        };
+        (zero(left) || zero(right)) && !left.calls_function() && !right.calls_function()
+    }
+
+    /// Whether this expression calls a function outside its subqueries, as
+    /// SQLite's `EP_HasFunc` marks it: a function call, `LIKE` / `GLOB` /
+    /// `REGEXP` / `MATCH`, `->` / `->>`, or `CURRENT_TIME` / `CURRENT_DATE` /
+    /// `CURRENT_TIMESTAMP`, each of which SQLite's parser builds as a function.
+    #[must_use]
+    pub fn calls_function(&self) -> bool {
+        matches!(
+            self,
+            Self::FunctionCall { .. }
+                | Self::Like { .. }
+                | Self::JsonAccess { .. }
+                | Self::Literal(
+                    Literal::CurrentTime | Literal::CurrentDate | Literal::CurrentTimestamp,
+                    _,
+                )
+        ) || self.any_operand(Self::calls_function)
+    }
+
     /// View this expression as a semantic SQL function call, when applicable.
     ///
     /// JSON access operators are exposed as two-argument calls named `->` or
@@ -4318,5 +4490,317 @@ mod tests {
             Span::ZERO,
         );
         assert_ne!(integer, numeric);
+    }
+
+    fn raise_abort() -> Expr {
+        Expr::Raise {
+            action: RaiseAction::Abort,
+            message: Some("boom".to_owned()),
+            span: Span::ZERO,
+        }
+    }
+
+    fn int(value: i64) -> Expr {
+        Expr::Literal(Literal::Integer(value), Span::ZERO)
+    }
+
+    fn col(name: &str) -> Expr {
+        Expr::Column(ColumnRef::bare(name), Span::ZERO)
+    }
+
+    fn binary(left: Expr, op: BinaryOp, right: Expr) -> Expr {
+        Expr::BinaryOp {
+            left: Box::new(left),
+            op,
+            right: Box::new(right),
+            span: Span::ZERO,
+        }
+    }
+
+    #[test]
+    fn contains_raise_finds_a_raise_in_any_operand_but_not_in_a_subquery() {
+        assert!(raise_abort().contains_raise());
+        assert!(binary(col("a"), BinaryOp::And, raise_abort()).contains_raise());
+        let in_case = Expr::Case {
+            operand: None,
+            whens: vec![(col("a"), raise_abort())],
+            else_expr: None,
+            span: Span::ZERO,
+        };
+        assert!(in_case.contains_raise());
+        let in_call = Expr::FunctionCall {
+            name: "coalesce".to_owned(),
+            args: FunctionArgs::List(vec![col("a"), raise_abort()]),
+            distinct: false,
+            order_by: vec![],
+            filter: None,
+            over: None,
+            span: Span::ZERO,
+        };
+        assert!(in_call.contains_raise());
+
+        assert!(!binary(col("a"), BinaryOp::Add, int(1)).contains_raise());
+        let subquery = Expr::Subquery(
+            Box::new(SelectStatement {
+                with: None,
+                body: SelectBody {
+                    select: SelectCore::Values(vec![vec![raise_abort()]].into()),
+                    compounds: vec![],
+                },
+                order_by: vec![],
+                limit: None,
+            }),
+            Span::ZERO,
+        );
+        assert!(!subquery.contains_raise());
+    }
+
+    #[test]
+    fn simplified_and_or_drops_only_what_a_true_or_false_literal_decides() {
+        // Pinned against SQLite 3.54.1: outside a trigger each of these is
+        // accepted only because the RAISE operand is never coded.
+        let and_zero = binary(raise_abort(), BinaryOp::And, int(0));
+        assert_eq!(and_zero.simplified_and_or(), &int(0));
+        let zero_and = binary(int(0), BinaryOp::And, raise_abort());
+        assert_eq!(zero_and.simplified_and_or(), &int(0));
+        let true_or = binary(
+            Expr::Literal(Literal::True, Span::ZERO),
+            BinaryOp::Or,
+            raise_abort(),
+        );
+        assert_eq!(
+            true_or.simplified_and_or(),
+            &Expr::Literal(Literal::True, Span::ZERO)
+        );
+        let or_seven = binary(raise_abort(), BinaryOp::Or, int(7));
+        assert_eq!(or_seven.simplified_and_or(), &int(7));
+        // The other operand is kept: `x AND 1` is x, `0 OR x` is x.
+        assert_eq!(
+            binary(col("a"), BinaryOp::And, int(1)).simplified_and_or(),
+            &col("a")
+        );
+        assert_eq!(
+            binary(int(0), BinaryOp::Or, col("a")).simplified_and_or(),
+            &col("a")
+        );
+        // Children first: (0 OR 1) simplifies to 1, which decides the OR.
+        let nested = binary(
+            binary(int(0), BinaryOp::Or, int(1)),
+            BinaryOp::Or,
+            raise_abort(),
+        );
+        assert_eq!(nested.simplified_and_or(), &int(1));
+        // (1 OR 0) simplifies to 1, which keeps the RAISE of the AND.
+        let keeps_raise = binary(
+            binary(int(1), BinaryOp::Or, int(0)),
+            BinaryOp::And,
+            raise_abort(),
+        );
+        assert_eq!(keeps_raise.simplified_and_or(), &raise_abort());
+
+        // Nothing to drop: the expression itself. SQLite marks neither `-1`
+        // (a negation) nor 5000000000 (wider than 32 bits) always-true, nor a
+        // REAL or TEXT operand, and it simplifies only AND / OR.
+        let unchanged = [
+            binary(col("a"), BinaryOp::And, raise_abort()),
+            binary(
+                Expr::UnaryOp {
+                    op: UnaryOp::Negate,
+                    expr: Box::new(int(1)),
+                    span: Span::ZERO,
+                },
+                BinaryOp::Or,
+                raise_abort(),
+            ),
+            binary(int(5_000_000_000), BinaryOp::Or, raise_abort()),
+            binary(
+                Expr::Literal(Literal::Float(1.0), Span::ZERO),
+                BinaryOp::Or,
+                raise_abort(),
+            ),
+            binary(
+                Expr::Literal(Literal::String("1".to_owned()), Span::ZERO),
+                BinaryOp::Or,
+                raise_abort(),
+            ),
+            binary(int(0), BinaryOp::Add, raise_abort()),
+        ];
+        for expr in &unchanged {
+            assert!(
+                std::ptr::eq(expr.simplified_and_or(), expr),
+                "{expr:?} must not simplify"
+            );
+        }
+        let not_and_or = raise_abort();
+        assert!(std::ptr::eq(
+            not_and_or.simplified_and_or(),
+            &raw const not_and_or
+        ));
+    }
+
+    #[test]
+    fn and_folds_to_zero_only_on_an_integer_zero_with_no_function_call() {
+        let call = |name: &str, args: Vec<Expr>| Expr::FunctionCall {
+            name: name.to_owned(),
+            args: FunctionArgs::List(args),
+            distinct: false,
+            order_by: Vec::new(),
+            filter: None,
+            over: None,
+            span: Span::ZERO,
+        };
+        // Pinned against SQLite 3.54.1 (UPDATE ... WHERE <expr> outside a
+        // trigger is accepted exactly when the AND folds).
+        let folds = [
+            binary(int(0), BinaryOp::And, raise_abort()),
+            binary(raise_abort(), BinaryOp::And, int(0)),
+            // (a = 1 AND 0) folds first, then the outer AND.
+            binary(
+                binary(
+                    binary(col("a"), BinaryOp::Eq, int(1)),
+                    BinaryOp::And,
+                    int(0),
+                ),
+                BinaryOp::And,
+                raise_abort(),
+            ),
+            binary(
+                int(0),
+                BinaryOp::And,
+                binary(col("a"), BinaryOp::And, raise_abort()),
+            ),
+        ];
+        for expr in &folds {
+            assert!(expr.and_folds_to_zero(), "{expr:?} must fold");
+        }
+        let stays = [
+            // FALSE is not a literal yet when the parser folds.
+            binary(
+                Expr::Literal(Literal::False, Span::ZERO),
+                BinaryOp::And,
+                raise_abort(),
+            ),
+            binary(int(1), BinaryOp::And, raise_abort()),
+            binary(
+                Expr::Literal(Literal::Float(0.0), Span::ZERO),
+                BinaryOp::And,
+                raise_abort(),
+            ),
+            // A function call anywhere in either operand blocks the fold.
+            binary(
+                int(0),
+                BinaryOp::And,
+                call(
+                    "coalesce",
+                    vec![Expr::Literal(Literal::Null, Span::ZERO), raise_abort()],
+                ),
+            ),
+            binary(
+                binary(
+                    binary(call("abs", vec![col("a")]), BinaryOp::Eq, int(1)),
+                    BinaryOp::And,
+                    int(0),
+                ),
+                BinaryOp::And,
+                raise_abort(),
+            ),
+            binary(
+                int(0),
+                BinaryOp::And,
+                Expr::Like {
+                    expr: Box::new(raise_abort()),
+                    pattern: Box::new(col("p")),
+                    escape: None,
+                    op: LikeOp::Like,
+                    not: false,
+                    span: Span::ZERO,
+                },
+            ),
+            binary(int(0), BinaryOp::Or, raise_abort()),
+        ];
+        for expr in &stays {
+            assert!(!expr.and_folds_to_zero(), "{expr:?} must not fold");
+        }
+        // A function inside a subquery is the subquery's own.
+        let exists_abs = Expr::Exists {
+            subquery: Box::new(SelectStatement {
+                with: None,
+                body: SelectBody {
+                    select: SelectCore::Select {
+                        distinct: Distinctness::All,
+                        columns: vec![ResultColumn::Expr {
+                            expr: call("abs", vec![int(1)]),
+                            alias: None,
+                        }],
+                        from: None,
+                        where_clause: None,
+                        group_by: Vec::new(),
+                        having: None,
+                        windows: Vec::new(),
+                    },
+                    compounds: Vec::new(),
+                },
+                order_by: Vec::new(),
+                limit: None,
+            }),
+            not: false,
+            span: Span::ZERO,
+        };
+        assert!(!exists_abs.calls_function());
+        assert!(Expr::Literal(Literal::CurrentTimestamp, Span::ZERO).calls_function());
+        assert!(!raise_abort().calls_function());
+    }
+
+    #[test]
+    fn codes_raise_skips_only_what_and_or_simplification_drops() {
+        let call = |name: &str, args: Vec<Expr>| Expr::FunctionCall {
+            name: name.to_owned(),
+            args: FunctionArgs::List(args),
+            distinct: false,
+            order_by: Vec::new(),
+            filter: None,
+            over: None,
+            span: Span::ZERO,
+        };
+        // Pinned against SQLite 3.54.1 (CREATE INDEX f(<expr>) and a VIRTUAL
+        // generated column refuse exactly these).
+        let coded = [
+            raise_abort(),
+            binary(col("a"), BinaryOp::Or, raise_abort()),
+            binary(
+                Expr::UnaryOp {
+                    op: UnaryOp::Negate,
+                    expr: Box::new(int(1)),
+                    span: Span::ZERO,
+                },
+                BinaryOp::Or,
+                raise_abort(),
+            ),
+            // A lazily evaluated argument is still coded.
+            call("coalesce", vec![col("a"), raise_abort()]),
+            Expr::Case {
+                operand: None,
+                whens: vec![(int(0), raise_abort())],
+                else_expr: None,
+                span: Span::ZERO,
+            },
+        ];
+        for expr in &coded {
+            assert!(expr.codes_raise(), "{expr:?} codes its RAISE");
+        }
+        let dropped = [
+            binary(int(0), BinaryOp::And, raise_abort()),
+            binary(
+                Expr::Literal(Literal::False, Span::ZERO),
+                BinaryOp::And,
+                raise_abort(),
+            ),
+            binary(int(1), BinaryOp::Or, raise_abort()),
+            call("abs", vec![binary(int(0), BinaryOp::And, raise_abort())]),
+            col("a"),
+        ];
+        for expr in &dropped {
+            assert!(!expr.codes_raise(), "{expr:?} codes no RAISE");
+        }
     }
 }

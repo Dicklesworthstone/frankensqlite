@@ -13678,68 +13678,9 @@ fn statement_is_raise_select(statement: &Statement) -> bool {
         return false;
     }
     columns.iter().any(|column| match column {
-        ResultColumn::Expr { expr, .. } => expr_contains_raise(expr),
+        ResultColumn::Expr { expr, .. } => expr.contains_raise(),
         ResultColumn::Star | ResultColumn::TableStar(_) => false,
     })
-}
-
-/// Whether `expr` contains a `RAISE(...)` outside its subqueries.
-fn expr_contains_raise(expr: &Expr) -> bool {
-    match expr {
-        Expr::Raise { .. } => true,
-        Expr::BinaryOp { left, right, .. } => expr_contains_raise(left) || expr_contains_raise(right),
-        Expr::UnaryOp { expr, .. }
-        | Expr::Cast { expr, .. }
-        | Expr::Collate { expr, .. }
-        | Expr::IsNull { expr, .. } => expr_contains_raise(expr),
-        Expr::Between {
-            expr, low, high, ..
-        } => expr_contains_raise(expr) || expr_contains_raise(low) || expr_contains_raise(high),
-        Expr::In { expr, set, .. } => {
-            expr_contains_raise(expr)
-                || matches!(set, InSet::List(values) if values.iter().any(expr_contains_raise))
-        }
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            expr_contains_raise(expr)
-                || expr_contains_raise(pattern)
-                || escape.as_deref().is_some_and(expr_contains_raise)
-        }
-        Expr::Case {
-            operand,
-            whens,
-            else_expr,
-            ..
-        } => {
-            operand.as_deref().is_some_and(expr_contains_raise)
-                || whens
-                    .iter()
-                    .any(|(when, then)| expr_contains_raise(when) || expr_contains_raise(then))
-                || else_expr.as_deref().is_some_and(expr_contains_raise)
-        }
-        Expr::FunctionCall {
-            args,
-            order_by,
-            filter,
-            ..
-        } => {
-            matches!(args, FunctionArgs::List(exprs) if exprs.iter().any(expr_contains_raise))
-                || order_by.iter().any(|term| expr_contains_raise(&term.expr))
-                || filter.as_deref().is_some_and(expr_contains_raise)
-        }
-        Expr::JsonAccess { expr, path, .. } => expr_contains_raise(expr) || expr_contains_raise(path),
-        Expr::RowValue(values, _) => values.iter().any(expr_contains_raise),
-        Expr::Exists { .. }
-        | Expr::Subquery(..)
-        | Expr::BoundOuterValue { .. }
-        | Expr::Literal(_, _)
-        | Expr::Column(_, _)
-        | Expr::Placeholder(_, _) => false,
-    }
 }
 
 /// Map the RAISEs of one trigger SELECT result column to markers: each
@@ -13774,8 +13715,8 @@ fn map_trigger_raise_tails(
             else_expr,
             span,
         } => {
-            if operand.as_deref().is_some_and(expr_contains_raise)
-                || whens.iter().any(|(when, _)| expr_contains_raise(when))
+            if operand.as_deref().is_some_and(Expr::contains_raise)
+                || whens.iter().any(|(when, _)| when.contains_raise())
             {
                 return None;
             }
@@ -13821,7 +13762,7 @@ fn map_trigger_raise_tails(
             span,
         } if name.eq_ignore_ascii_case("iif") && args.len() == 3 && order_by.is_empty() => {
             // iif(c, a, b) evaluates like CASE WHEN c THEN a ELSE b END.
-            if expr_contains_raise(&args[0]) {
+            if args[0].contains_raise() {
                 return None;
             }
             let then = map_trigger_raise_tails(&args[1], directives)?;
@@ -13837,7 +13778,7 @@ fn map_trigger_raise_tails(
                 span: *span,
             })))
         }
-        _ if expr_contains_raise(expr) => None,
+        _ if expr.contains_raise() => None,
         _ => Some(RaiseTails::Absent),
     }
 }
@@ -30859,7 +30800,7 @@ impl Connection {
                 recorded_action,
                 preserve_prior_changes_on_constraint_violation,
             )
-            && (matches!(error, FrankenError::RaiseFail(_))
+            && (raise_keeps_statement_rows(error)
                 || recorded_action.is_some()
                 || usable_state.is_some());
         if keeps_rows && let Some(state) = usable_state {
@@ -43048,7 +42989,7 @@ impl Connection {
         };
         let commit_autocommit_on_error = was_auto
             && (preserved_constraint_failure_rows
-                || matches!(result.as_ref(), Err(FrankenError::RaiseFail(_))));
+                || result.as_ref().is_err_and(raise_keeps_statement_rows));
         let execution_ok = result.is_ok() || commit_autocommit_on_error;
         let autocommit_resolve_start =
             (direct_insert_autocommit_candidate && was_auto).then(Instant::now);
@@ -48466,6 +48407,12 @@ impl Connection {
             FSQLITE_STATEMENT_FIRST_HIT_TIME_NS.fetch_add(compile_ns, AtomicOrdering::Relaxed);
         }
         self.log_statement_reuse_event("compiled", sql, false, "none", compile_ns, 0, "none");
+        if program.contains_raise() {
+            // A coded RAISE belongs to the trigger program it was compiled for
+            // (bd-6potf); the same SQL text outside a trigger must fail to
+            // compile, so the program is never shared through the cache.
+            return Ok(Arc::new(program));
+        }
         let entry = self.insert_compiled_cache(sql_key, sql, program, read_plan_statistics);
         Ok(Arc::clone(&entry.program))
     }
@@ -48695,7 +48642,7 @@ impl Connection {
                                 && self.constraint_error_state_can_preserve_rows()
                         }
                     };
-                if matches!(statement_error, FrankenError::RaiseFail(_))
+                if raise_keeps_statement_rows(&statement_error)
                     || preserve_constraint_failure
                     || self.statement_failure_keeps_rows_via_elided_stmt_journal(&statement_error)
                 {
@@ -50550,7 +50497,7 @@ impl Connection {
                     );
                     if let Some(guard) = memdb_stmt_guard {
                         let unwind = !preserved_constraint_failure_rows
-                            && !matches!(error, FrankenError::RaiseFail(_))
+                            && !raise_keeps_statement_rows(&error)
                             && !self.statement_failure_keeps_rows_via_elided_stmt_journal(&error);
                         guard.finish(unwind);
                     }
@@ -50572,7 +50519,7 @@ impl Connection {
             && (preserved_constraint_failure_rows
             // RAISE(FAIL) keeps the statement's already-applied rows, so an
             // autocommit statement must commit them rather than roll back.
-            || matches!(result.as_ref(), Err(FrankenError::RaiseFail(_))));
+            || result.as_ref().is_err_and(raise_keeps_statement_rows));
         let ok = result.is_ok() || commit_autocommit_on_error;
         let dirty_table_name = if is_write {
             Self::extract_written_table_name(statement.as_ref())
@@ -50805,6 +50752,34 @@ impl Connection {
         })
         .await
         .map_err(|error| Self::qualify_missing_target_table(error, statement))
+        .map_err(|error| self.refuse_raise_outside_trigger_program(error, statement))
+    }
+
+    /// bd-6potf: stock refuses a statement outside a trigger program that
+    /// codes a `RAISE(...)` ("RAISE() may only be used within a
+    /// trigger-program"); compiled programs refuse it in
+    /// `ProgramBuilder::finish`. A SELECT the interpreter runs reaches a RAISE
+    /// rather than compiling it, and a SELECT fires no trigger, so a raise
+    /// error out of a SELECT outside a trigger program is that refusal. Stock
+    /// also refuses a RAISE that no row reaches; the interpreter refuses only
+    /// one it reaches.
+    fn refuse_raise_outside_trigger_program(
+        &self,
+        error: FrankenError,
+        statement: &Statement,
+    ) -> FrankenError {
+        let raised = matches!(
+            error,
+            FrankenError::TriggerRaise(_)
+                | FrankenError::RaiseFail(_)
+                | FrankenError::RaiseRollback(_)
+                | FrankenError::RaiseIgnore
+        );
+        if raised && matches!(statement, Statement::Select(_)) && !self.in_trigger_program() {
+            FrankenError::FunctionError(fsqlite_vdbe::RAISE_OUTSIDE_TRIGGER_PROGRAM.to_owned())
+        } else {
+            error
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -51329,8 +51304,11 @@ impl Connection {
                     record_trace_span_created();
                     let _plan_guard = plan_span.enter();
                     let registry = self.func_registry.borrow().clone();
-                    let program =
-                        compile_expression_select(rewritten.as_ref(), Arc::clone(&registry))?;
+                    let program = compile_expression_select(
+                        rewritten.as_ref(),
+                        Arc::clone(&registry),
+                        self.in_trigger_program(),
+                    )?;
                     let op_cx = self.op_cx()?;
                     let page_size = page_size_from_pragma_state(self.pragma_state.borrow().page_size)?;
                     let postprocess = build_expression_postprocess(rewritten.as_ref());
@@ -54719,7 +54697,7 @@ impl Connection {
             && (preserved_constraint_failure_rows
                 // RAISE(FAIL) in a BEFORE trigger keeps the rows already inserted
                 // by this statement; commit them instead of rolling back.
-                || matches!(result.as_ref(), Err(FrankenError::RaiseFail(_))));
+                || result.as_ref().is_err_and(raise_keeps_statement_rows));
         let ok = result.is_ok() || commit_autocommit_on_error;
         self.resolve_autocommit_txn_with_capture(was_auto, ok, false)
             .await?;
@@ -61090,7 +61068,8 @@ impl Connection {
                     .as_ref()
                     .map(Arc::clone)
                     .expect("prepared statements always retain a function registry");
-                let program = Arc::new(compile_expression_select(select, compile_registry)?);
+                // A prepared statement is never part of a trigger program.
+                let program = Arc::new(compile_expression_select(select, compile_registry, false)?);
                 let expression_postprocess = Some(build_expression_postprocess(select));
                 let prep_distinct = is_distinct_select(select);
                 let prep_collations = if prep_distinct {
@@ -84746,6 +84725,26 @@ impl Connection {
                         )));
                     }
                 }
+                // bd-6potf: stock's sqlite3EndTable ends a CREATE TABLE with
+                // generated columns by running `SELECT * FROM <t>`, which codes
+                // every VIRTUAL column (a STORED one is read from the record),
+                // so a VIRTUAL column that codes a RAISE fails the statement
+                // ("RAISE() may only be used within a trigger-program").
+                let virtual_column_codes_raise = columns.iter().any(|column| {
+                    column.constraints.iter().any(|constraint| {
+                        matches!(
+                            &constraint.kind,
+                            ColumnConstraintKind::Generated { expr, storage }
+                                if *storage != Some(GeneratedStorage::Stored)
+                                    && expr.codes_raise()
+                        )
+                    })
+                });
+                if virtual_column_codes_raise {
+                    return Err(FrankenError::FunctionError(
+                        fsqlite_vdbe::RAISE_OUTSIDE_TRIGGER_PROGRAM.to_owned(),
+                    ));
+                }
                 // Derive SQLite's canonical declaration-slot layout once, then
                 // allocate roots only for materialized slots. A WITHOUT ROWID
                 // PRIMARY KEY still owns an ordinal even though its B-tree is
@@ -90974,6 +90973,15 @@ impl Connection {
             })
     }
 
+    /// Whether a statement compiled now belongs to a trigger program, the only
+    /// place stock codes a `RAISE(...)`: a trigger body is running on this
+    /// connection, or on the connection that delegated this attached-schema
+    /// statement to it (bd-wymdl.3).
+    fn in_trigger_program(&self) -> bool {
+        !self.trigger_frame_stack.borrow().is_empty()
+            || self.inherited_recursive_program_depth.get() > 0
+    }
+
     fn push_trigger_frame(&self, trigger_name: &str, temporary: bool) -> TriggerFrameGuard<'_> {
         #[cfg(test)]
         record_trigger_stack_probe(trigger_probe_site::FRAME_PUSH);
@@ -95052,6 +95060,27 @@ impl Connection {
         }
     }
 
+    /// bd-6potf: what a trigger program does with `error` from one of its
+    /// statements or its WHEN clause. A coded or interpreted `RAISE(...)`
+    /// raises its action's error ([`fsqlite_vdbe::raise_error`]): IGNORE
+    /// abandons the trigger program (and, in a BEFORE trigger, the row's
+    /// change), ROLLBACK also ends the explicit transaction
+    /// ([`Self::apply_trigger_raise`]). ABORT, FAIL and every other error
+    /// fail the statement unchanged.
+    async fn reached_trigger_raise(&self, error: FrankenError) -> Result<TriggerStatementOutcome> {
+        match error {
+            FrankenError::RaiseIgnore => Ok(TriggerStatementOutcome::SkipDml),
+            FrankenError::RaiseRollback(message) => {
+                self.apply_trigger_raise(TriggerRaiseDirective {
+                    action: fsqlite_ast::RaiseAction::Rollback,
+                    message: Some(message),
+                })
+                .await
+            }
+            error => Err(error),
+        }
+    }
+
     /// Body statement `index` of `trigger` bound for `frame`, with this row's
     /// parameter values.
     ///
@@ -95212,12 +95241,14 @@ impl Connection {
         // predicate of a directly evaluated RAISE was false, or the SELECT is
         // evaluated as a marker probe (a FROM clause, GROUP BY, a multi-branch
         // CASE, ...): the first row's leftmost marker names the RAISE stock
-        // reaches first. We must NOT fall through to execute_statement because
-        // the general execution path cannot evaluate Expr::Raise as a value.
+        // reaches first. A SELECT neither form covers runs as an ordinary
+        // statement below, where codegen codes its RAISE (bd-6potf).
         if statement_is_raise_select(statement) {
-            if trigger_statement_raise_directive(statement).is_none()
-                && let Some((mut directives, probe, marker_positions)) =
-                    trigger_raise_select_marker_probe(statement)
+            if trigger_statement_raise_directive(statement).is_some() {
+                return Ok(TriggerStatementOutcome::Continue);
+            }
+            if let Some((mut directives, probe, marker_positions)) =
+                trigger_raise_select_marker_probe(statement)
             {
                 let rows = self
                     .execute_statement(&Statement::Select(probe), None)
@@ -95238,8 +95269,8 @@ impl Connection {
                 {
                     return self.apply_trigger_raise(directives.swap_remove(index)).await;
                 }
+                return Ok(TriggerStatementOutcome::Continue);
             }
-            return Ok(TriggerStatementOutcome::Continue);
         }
         if matches!(
             statement,
@@ -95330,7 +95361,11 @@ impl Connection {
             self.trigger_step_changes
                 .set(previous_trigger_step_changes.saturating_add(step_total_delta));
         }
-        result?;
+        // A RAISE this statement reached: IGNORE keeps the rows it already
+        // changed and abandons the rest of the trigger program.
+        if let Err(error) = result {
+            return self.reached_trigger_raise(error).await;
+        }
         if let Some(template) = template {
             template.where_guards_armed.set(true);
         }
@@ -95464,7 +95499,7 @@ impl Connection {
                     &base_frame,
                     pin_main_relations,
                 ) {
-                    truth?
+                    truth
                 } else {
                     Box::pin(trigger_when_matches_slow(
                         self,
@@ -95473,10 +95508,15 @@ impl Connection {
                         Some(&base_frame),
                         pin_main_relations,
                     ))
-                    .await?
+                    .await
                 };
-                if !matched {
-                    continue;
+                match matched {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => match self.reached_trigger_raise(error).await? {
+                        TriggerStatementOutcome::Continue => continue,
+                        TriggerStatementOutcome::SkipDml => return Ok(true),
+                    },
                 }
             }
 
@@ -95604,7 +95644,7 @@ impl Connection {
                     base_frame,
                     pin_main_relations,
                 ) {
-                    truth?
+                    truth
                 } else {
                     Box::pin(trigger_when_matches_slow(
                         self,
@@ -95613,10 +95653,15 @@ impl Connection {
                         Some(base_frame),
                         pin_main_relations,
                     ))
-                    .await?
+                    .await
                 };
-                if !matched {
-                    continue;
+                match matched {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) => match self.reached_trigger_raise(error).await? {
+                        TriggerStatementOutcome::Continue => continue,
+                        TriggerStatementOutcome::SkipDml => return Ok(()),
+                    },
                 }
             }
 
@@ -96181,15 +96226,14 @@ impl Connection {
             self.ensure_trigger_admission_available()?;
             let _frame_guard = self.push_trigger_frame(&trigger.name, trigger.temporary);
             let pin_main_relations = self.trigger_pins_main_relations(&trigger);
-            if !trigger_when_matches(
-                self,
-                &trigger,
-                Some(&base_frame),
-                pin_main_relations,
-            )
-            .await?
+            match trigger_when_matches(self, &trigger, Some(&base_frame), pin_main_relations).await
             {
-                continue;
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => match self.reached_trigger_raise(error).await? {
+                    TriggerStatementOutcome::Continue => continue,
+                    TriggerStatementOutcome::SkipDml => return Ok(true),
+                },
             }
             // One change-tracking frame for the whole trigger body (see
             // TriggerChangeTrackingRestoreGuard).
@@ -110296,6 +110340,7 @@ impl Connection {
         // `self.schema`.
         let stat1_row_estimates = self.join_row_estimates(canonical_select, schema).await;
         let mut builder = ProgramBuilder::new();
+        builder.set_trigger_program(self.in_trigger_program());
         let ctx = CodegenContext {
             concurrent_mode: self.is_concurrent_transaction(),
             rowid_alias_col_idx: None,
@@ -116934,6 +116979,53 @@ impl Connection {
                 Expr::FunctionCall { name, args, .. } => {
                     let application_kind =
                         self.application_function_kind(name, aggregate_args_len_for_lookup(args));
+                    // bd-6potf: a builtin coalesce / ifnull / iif with a RAISE
+                    // argument evaluates an argument only when it reaches it,
+                    // as stock codes them (INLINEFUNC_coalesce, INLINEFUNC_iif),
+                    // so the RAISE fires only where stock's does.
+                    if application_kind.is_none()
+                        && let FunctionArgs::List(exprs) = args
+                        && exprs.iter().any(Expr::contains_raise)
+                    {
+                        if (name.eq_ignore_ascii_case("coalesce") && exprs.len() >= 2)
+                            || (name.eq_ignore_ascii_case("ifnull") && exprs.len() == 2)
+                        {
+                            for e in exprs {
+                                let value = self
+                                    .eval_expr_with_subqueries(e, row, col_map, params)
+                                    .await?;
+                                if !value.is_null() {
+                                    return Ok(value);
+                                }
+                            }
+                            return Ok(SqliteValue::Null);
+                        }
+                        if (name.eq_ignore_ascii_case("iif") || name.eq_ignore_ascii_case("if"))
+                            && exprs.len() >= 2
+                        {
+                            // iif(c1, v1, c2, v2, ..., [else]) is
+                            // CASE WHEN c1 THEN v1 ... [ELSE else] END.
+                            let mut pairs = exprs.chunks_exact(2);
+                            for pair in pairs.by_ref() {
+                                if self
+                                    .eval_expr_truthiness(&pair[0], true, row, col_map, params)
+                                    .await?
+                                    == Some(true)
+                                {
+                                    return self
+                                        .eval_expr_with_subqueries(&pair[1], row, col_map, params)
+                                        .await;
+                                }
+                            }
+                            return match pairs.remainder() {
+                                [otherwise] => {
+                                    self.eval_expr_with_subqueries(otherwise, row, col_map, params)
+                                        .await
+                                }
+                                _ => Ok(SqliteValue::Null),
+                            };
+                        }
+                    }
                     if application_kind.is_none() {
                         if let Some(result) = try_eval_fts5_aux_function(name, args, row, col_map) {
                             return result;
@@ -132450,6 +132542,7 @@ impl Connection {
             table_schema.columns.iter().position(|column| column.is_ipk)
         };
         let mut builder = ProgramBuilder::new();
+        builder.set_trigger_program(self.in_trigger_program());
         let ctx = CodegenContext {
             concurrent_mode: self.is_concurrent_transaction(),
             rowid_alias_col_idx,
@@ -132618,6 +132711,7 @@ impl Connection {
             table.columns.iter().position(|column| column.is_ipk)
         };
         let mut builder = ProgramBuilder::new();
+        builder.set_trigger_program(self.in_trigger_program());
         let ctx = CodegenContext {
             concurrent_mode: self.is_concurrent_transaction(),
             rowid_alias_col_idx,
@@ -132721,6 +132815,7 @@ impl Connection {
             self.validate_table_index_runtime_dependencies(table)?;
         }
         let mut builder = ProgramBuilder::new();
+        builder.set_trigger_program(self.in_trigger_program());
         let ctx = CodegenContext {
             concurrent_mode: self.is_concurrent_transaction(),
             rowid_alias_col_idx: None,
@@ -199444,6 +199539,7 @@ fn page_number_from_schema_root(
 fn compile_expression_select(
     select: &SelectStatement,
     function_registry: Arc<FunctionRegistry>,
+    trigger_program: bool,
 ) -> Result<VdbeProgram> {
     if !select.body.compounds.is_empty() {
         return Err(FrankenError::NotImplemented(
@@ -199462,6 +199558,7 @@ fn compile_expression_select(
     let select = &rewritten_select;
 
     let mut builder = ProgramBuilder::new();
+    builder.set_trigger_program(trigger_program);
     let mut bind_state = BindParamState {
         function_registry: Some(Arc::clone(&function_registry)),
         ..BindParamState::default()
@@ -199707,7 +199804,20 @@ fn emit_expr(
         }
         Expr::BinaryOp {
             left, op, right, ..
-        } => emit_binary_expr(builder, left, *op, right, target_reg, bind_state),
+        } => {
+            // Stock codes only what sqlite3ExprSimplifiedAndOr keeps of an AND /
+            // OR, then `OP_And r, r, r` for its truth value. Only a RAISE in a
+            // dropped operand makes that observable (`0 AND RAISE(...)` is 0).
+            if matches!(op, BinaryOp::And | BinaryOp::Or) && expr.contains_raise() {
+                let kept = expr.simplified_and_or();
+                if !std::ptr::eq(kept, expr) {
+                    emit_expr(builder, kept, target_reg, bind_state)?;
+                    builder.emit_op(Opcode::And, target_reg, target_reg, target_reg, P4::None, 0);
+                    return Ok(());
+                }
+            }
+            emit_binary_expr(builder, left, *op, right, target_reg, bind_state)
+        }
         Expr::UnaryOp { op, expr, .. } => {
             emit_unary_expr(builder, *op, expr, target_reg, bind_state)
         }
@@ -199836,10 +199946,75 @@ fn emit_expr(
             name: format_external_column_ref_name(col_ref),
         }),
 
+        Expr::Raise {
+            action, message, ..
+        } => {
+            builder.emit_raise(*action, message.as_deref(), target_reg);
+            Ok(())
+        }
+
         _ => Err(FrankenError::NotImplemented(format!(
             "expression form is not supported in this connection path: {expr:?}",
         ))),
     }
+}
+
+/// Code a `coalesce`, `ifnull`, `iif` or `if` call with a `RAISE(...)` in its
+/// arguments as stock does (`INLINEFUNC_coalesce`, `INLINEFUNC_iif`): each
+/// argument is evaluated only when the call reaches it, so a RAISE fires only
+/// where stock's does. `Ok(false)`, leaving the call to the ordinary path, for
+/// any other function, an argument count stock refuses, or a function the
+/// application registered over the built-in.
+fn emit_lazy_raise_call(
+    builder: &mut ProgramBuilder,
+    name: &str,
+    arguments: &[Expr],
+    target_reg: i32,
+    bind_state: &mut BindParamState,
+) -> Result<bool> {
+    let num_args = i32::try_from(arguments.len()).unwrap_or(i32::MAX);
+    if bind_state
+        .function_registry
+        .as_ref()
+        .is_some_and(|registry| {
+            registry
+                .resolve_application_function(name, num_args)
+                .is_some()
+        })
+    {
+        return Ok(false);
+    }
+    if (name.eq_ignore_ascii_case("coalesce") && arguments.len() >= 2)
+        || (name.eq_ignore_ascii_case("ifnull") && arguments.len() == 2)
+    {
+        let Some((last, leading)) = arguments.split_last() else {
+            return Ok(false);
+        };
+        let done = builder.emit_label();
+        for argument in leading {
+            emit_expr(builder, argument, target_reg, bind_state)?;
+            builder.emit_jump_to_label(Opcode::NotNull, target_reg, 0, done, P4::None, 0);
+        }
+        emit_expr(builder, last, target_reg, bind_state)?;
+        builder.resolve_label(done);
+        return Ok(true);
+    }
+    if (name.eq_ignore_ascii_case("iif") || name.eq_ignore_ascii_case("if")) && arguments.len() >= 2
+    {
+        // iif(c1, v1, c2, v2, ..., [else]) is CASE WHEN c1 THEN v1 ... [ELSE else] END.
+        let (pairs, else_expr) = if arguments.len() % 2 == 0 {
+            (arguments, None)
+        } else {
+            (&arguments[..arguments.len() - 1], arguments.last())
+        };
+        let whens: Vec<(Expr, Expr)> = pairs
+            .chunks_exact(2)
+            .map(|pair| (pair[0].clone(), pair[1].clone()))
+            .collect();
+        emit_case_expr(builder, None, &whens, else_expr, target_reg, bind_state)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Extract the collation name from a COLLATE expression wrapper, if any.
@@ -200133,6 +200308,12 @@ fn emit_function_call(
         FunctionArgs::List(arguments) => arguments,
         FunctionArgs::Star => &[],
     };
+
+    if arguments.iter().any(Expr::contains_raise)
+        && emit_lazy_raise_call(builder, name, arguments, target_reg, bind_state)?
+    {
+        return Ok(());
+    }
 
     let arg_count = arguments.len();
     let arg_count_u16 = u16::try_from(arg_count).map_err(|_| FrankenError::TooManyArguments {
@@ -208510,6 +208691,8 @@ fn error_is_conflict_resolvable(error: &FrankenError) -> bool {
             | FrankenError::DatatypeViolation { .. }
             | FrankenError::TriggerRaise(_)
             | FrankenError::RaiseFail(_)
+            | FrankenError::RaiseRollback(_)
+            | FrankenError::RaiseIgnore
     ) && error_is_constraint_violation(error)
 }
 
@@ -208600,17 +208783,26 @@ const fn error_keeps_rows_when_stmt_journal_elided(error: &FrankenError) -> bool
     )
 }
 
+/// Whether a statement stopped by `error` keeps the rows it already wrote
+/// whatever conflict algorithm applies: `RAISE(FAIL)`, and a `RAISE(IGNORE)`
+/// coded into a trigger program's statement, whose rows stock keeps when it
+/// abandons the rest of the program (bd-6potf).
+const fn raise_keeps_statement_rows(error: &FrankenError) -> bool {
+    matches!(error, FrankenError::RaiseFail(_) | FrankenError::RaiseIgnore)
+}
+
 /// bd-nn29x: does a statement that failed with `error` keep the rows it
-/// already wrote? It does for `RAISE(FAIL)`, and for a conflict-resolvable
-/// failure whose algorithm is FAIL. `resolved` is the algorithm the failing
-/// check recorded; when it recorded none, the statement's own `OR FAIL`
-/// (`statement_or_fail`) decides. Every other failure resolves with ABORT.
+/// already wrote? It does for `RAISE(FAIL)` and a coded `RAISE(IGNORE)`, and
+/// for a conflict-resolvable failure whose algorithm is FAIL. `resolved` is
+/// the algorithm the failing check recorded; when it recorded none, the
+/// statement's own `OR FAIL` (`statement_or_fail`) decides. Every other
+/// failure resolves with ABORT.
 fn constraint_failure_keeps_rows(
     error: &FrankenError,
     resolved: Option<ConstraintFailureAction>,
     statement_or_fail: bool,
 ) -> bool {
-    if matches!(error, FrankenError::RaiseFail(_)) {
+    if raise_keeps_statement_rows(error) {
         return true;
     }
     error_is_conflict_resolvable(error)
@@ -210678,6 +210870,16 @@ pub(crate) fn eval_join_expr(
             Ok(apply_cast(val, &type_name.name))
         }
         Expr::Collate { expr: inner, .. } => eval_join_expr(inner, row, col_map),
+        // bd-6potf: a RAISE raises its action's error when it is reached. A
+        // trigger program applies it (`reached_trigger_raise`); a SELECT
+        // outside one reports stock's refusal
+        // (`refuse_raise_outside_trigger_program`).
+        Expr::Raise {
+            action, message, ..
+        } => Err(fsqlite_vdbe::raise_error(
+            *action,
+            message.clone().unwrap_or_default(),
+        )),
         other => Err(FrankenError::NotImplemented(format!(
             "eval_join_expr: unsupported expression type: {other:?}"
         ))),

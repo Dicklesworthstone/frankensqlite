@@ -1207,12 +1207,14 @@ pub fn bind_explicit_index(
     let mut simple_columns = Vec::with_capacity(stmt.columns.len());
     let mut key_sort_directions = Vec::with_capacity(stmt.columns.len());
     let mut key_collations = Vec::with_capacity(stmt.columns.len());
+    let mut codes_raise = false;
 
     for (term_index, indexed) in stmt.columns.iter().enumerate() {
         let context = format!("key term {}", term_index + 1);
         let mut resolved_indexed = indexed.clone();
         resolve_table_true_false_columns(&mut resolved_indexed.expr, table);
         validate_explicit_index_term(&resolved_indexed, table, &context)?;
+        codes_raise |= resolved_indexed.expr.codes_raise();
 
         let simple_column = explicit_index_simple_column_name(&resolved_indexed.expr);
         if let Some(column_name) = simple_column {
@@ -1252,6 +1254,16 @@ pub fn bind_explicit_index(
         let mut resolved_predicate = predicate.clone();
         resolve_table_true_false_columns(&mut resolved_predicate, table);
         validate_partial_index_predicate(&resolved_predicate, table)?;
+        codes_raise |= resolved_predicate.codes_raise();
+    }
+    // bd-6potf: stock resolves every term first and refuses a RAISE only when
+    // it codes the index (sqlite3RefillIndex), so a RAISE that the AND / OR
+    // simplification drops is accepted: `f(0 AND RAISE(...))`, or
+    // `WHERE NOT (1 OR RAISE(...))`.
+    if codes_raise {
+        return Err(CodegenError::SqlError(
+            crate::RAISE_OUTSIDE_TRIGGER_PROGRAM.to_owned(),
+        ));
     }
 
     let all_terms_are_simple = simple_columns.len() == stmt.columns.len();
@@ -1422,7 +1434,9 @@ fn expr_contains_row_value(expr: &Expr) -> bool {
 
 fn validate_explicit_index_expr_shape(expr: &Expr, context: &str) -> Result<(), CodegenError> {
     match expr {
-        Expr::Literal(..) | Expr::Column(..) => Ok(()),
+        // A RAISE is refused once every term has this shape, and only where it
+        // is coded (`bind_explicit_index`).
+        Expr::Literal(..) | Expr::Column(..) | Expr::Raise { .. } => Ok(()),
         Expr::BoundOuterValue { .. } => Err(malformed_explicit_index_expr(
             context,
             "bound outer-query values are internal and are not allowed",
@@ -1534,10 +1548,6 @@ fn validate_explicit_index_expr_shape(expr: &Expr, context: &str) -> Result<(), 
         Expr::Exists { .. } | Expr::Subquery(..) => Err(malformed_explicit_index_expr(
             context,
             "subqueries are not allowed",
-        )),
-        Expr::Raise { .. } => Err(malformed_explicit_index_expr(
-            context,
-            "RAISE expressions are not allowed",
         )),
         Expr::RowValue(..) => Err(malformed_explicit_index_expr(
             context,
@@ -45620,6 +45630,10 @@ fn where_term_is_loop_invariant(term: &Expr) -> bool {
     constant_seek_key_operand(term)
 }
 
+/// The integer `0` that stock's parser makes of an AND for which
+/// [`Expr::and_folds_to_zero`] holds (sqlite3ExprAnd).
+static FOLDED_AND: Expr = Expr::Literal(Literal::Integer(0), Span::ZERO);
+
 /// Evaluate the loop-invariant AND-terms of a scan's WHERE once, before the
 /// scan starts, as stock does (sqlite3WhereBegin codes every constant term
 /// with `sqlite3ExprIfFalse` ahead of the loops). A term that is false or
@@ -45635,16 +45649,20 @@ fn emit_loop_invariant_where_terms<'e>(
     where_clause: Option<&'e Expr>,
     no_rows_label: crate::Label,
 ) -> Option<std::borrow::Cow<'e, Expr>> {
-    fn and_terms<'e>(expr: &'e Expr, terms: &mut Vec<&'e Expr>) {
-        if let Expr::BinaryOp {
+    // `fold`: the WHERE has a RAISE, so an AND stock's parser folds to 0
+    // (sqlite3ExprAnd) must not reach the coder as its separate terms.
+    fn and_terms<'e>(expr: &'e Expr, fold: bool, terms: &mut Vec<&'e Expr>) {
+        if fold && expr.and_folds_to_zero() {
+            terms.push(&FOLDED_AND);
+        } else if let Expr::BinaryOp {
             left,
             op: fsqlite_ast::BinaryOp::And,
             right,
             ..
         } = expr
         {
-            and_terms(left, terms);
-            and_terms(right, terms);
+            and_terms(left, fold, terms);
+            and_terms(right, fold, terms);
         } else {
             terms.push(expr);
         }
@@ -45652,7 +45670,7 @@ fn emit_loop_invariant_where_terms<'e>(
 
     let where_expr = where_clause?;
     let mut terms = Vec::new();
-    and_terms(where_expr, &mut terms);
+    and_terms(where_expr, where_expr.contains_raise(), &mut terms);
     if !terms.iter().any(|term| where_term_is_loop_invariant(term)) {
         return Some(std::borrow::Cow::Borrowed(where_expr));
     }
@@ -45960,6 +45978,30 @@ fn emit_where_filter_with_ctx(
     scan: &ScanCtx<'_>,
     skip_label: crate::Label,
 ) {
+    // Stock's parser folds an AND with an integer 0 operand and no function
+    // call to 0 (sqlite3ExprAnd) before the WHERE is split into its AND terms,
+    // and codes each term with sqlite3ExprIfFalse, which codes only what
+    // sqlite3ExprSimplifiedAndOr keeps of an OR. Only a RAISE in a dropped
+    // operand makes either observable: `WHERE 0 AND RAISE(...)` and
+    // `WHERE 1 OR RAISE(...)` are accepted outside a trigger, while
+    // `WHERE FALSE AND RAISE(...)` codes the RAISE as its own term.
+    if where_expr.contains_raise() {
+        if where_expr.and_folds_to_zero() {
+            emit_where_filter_with_ctx(b, &FOLDED_AND, scan, skip_label);
+            return;
+        }
+        if let Expr::BinaryOp {
+            op: fsqlite_ast::BinaryOp::Or,
+            ..
+        } = where_expr
+        {
+            let kept = where_expr.simplified_and_or();
+            if !std::ptr::eq(kept, where_expr) {
+                emit_where_filter_with_ctx(b, kept, scan, skip_label);
+                return;
+            }
+        }
+    }
     match where_expr {
         Expr::BinaryOp {
             left,
@@ -53223,6 +53265,19 @@ fn emit_expr(b: &mut ProgramBuilder, expr: &Expr, reg: i32, ctx: Option<&ScanCtx
         Expr::BinaryOp {
             left, op, right, ..
         } => {
+            // Stock codes only what sqlite3ExprSimplifiedAndOr keeps of an AND /
+            // OR, then `OP_And r, r, r` for its truth value. Only a RAISE in a
+            // dropped operand makes that observable (`0 AND RAISE(...)` is 0).
+            if matches!(op, fsqlite_ast::BinaryOp::And | fsqlite_ast::BinaryOp::Or)
+                && expr.contains_raise()
+            {
+                let kept = expr.simplified_and_or();
+                if !std::ptr::eq(kept, expr) {
+                    emit_expr(b, kept, reg, ctx);
+                    b.emit_op(Opcode::And, reg, reg, reg, P4::None, 0);
+                    return;
+                }
+            }
             emit_binary_op(b, left, *op, right, reg, ctx);
         }
         Expr::UnaryOp {
@@ -53530,6 +53585,11 @@ fn emit_expr(b: &mut ProgramBuilder, expr: &Expr, reg: i32, ctx: Option<&ScanCtx
                     {
                         return;
                     }
+                    if arg_list.iter().any(Expr::contains_raise)
+                        && try_emit_lazy_raise_call(b, name, arg_list, reg, ctx)
+                    {
+                        return;
+                    }
                     let Ok(nargs) = u16::try_from(arg_list.len()) else {
                         b.emit_op(Opcode::Null, 0, reg, 0, P4::None, 0);
                         return;
@@ -53704,11 +53764,63 @@ fn emit_expr(b: &mut ProgramBuilder, expr: &Expr, reg: i32, ctx: Option<&ScanCtx
             };
             b.emit_op(Opcode::PureFunc, 0, arg_base, reg, function_p4, 2);
         }
+        Expr::Raise {
+            action, message, ..
+        } => b.emit_raise(*action, message.as_deref(), reg),
         _ => {
             // Column refs without scan context and other unhandled expressions: Null.
             b.emit_op(Opcode::Null, 0, reg, 0, P4::None, 0);
         }
     }
+}
+
+/// Code a `coalesce`, `ifnull`, `iif` or `if` call with a `RAISE(...)` in its
+/// arguments as stock does (`INLINEFUNC_coalesce`, `INLINEFUNC_iif`): each
+/// argument is evaluated only when the call reaches it, so a RAISE fires only
+/// where stock's does. False, leaving the call to the ordinary path, for any
+/// other function, an argument count stock refuses, or a function the
+/// application registered over the built-in.
+fn try_emit_lazy_raise_call(
+    b: &mut ProgramBuilder,
+    name: &str,
+    args: &[Expr],
+    reg: i32,
+    ctx: Option<&ScanCtx<'_>>,
+) -> bool {
+    let num_args = i32::try_from(args.len()).unwrap_or(i32::MAX);
+    if !use_builtin_scalar_implementation_for_codegen(name, num_args) {
+        return false;
+    }
+    if (name.eq_ignore_ascii_case("coalesce") && args.len() >= 2)
+        || (name.eq_ignore_ascii_case("ifnull") && args.len() == 2)
+    {
+        let Some((last, leading)) = args.split_last() else {
+            return false;
+        };
+        let done = b.emit_label();
+        for arg in leading {
+            emit_expr(b, arg, reg, ctx);
+            b.emit_jump_to_label(Opcode::NotNull, reg, 0, done, P4::None, 0);
+        }
+        emit_expr(b, last, reg, ctx);
+        b.resolve_label(done);
+        return true;
+    }
+    if (name.eq_ignore_ascii_case("iif") || name.eq_ignore_ascii_case("if")) && args.len() >= 2 {
+        // iif(c1, v1, c2, v2, ..., [else]) is CASE WHEN c1 THEN v1 ... [ELSE else] END.
+        let (pairs, else_expr) = if args.len() % 2 == 0 {
+            (args, None)
+        } else {
+            (&args[..args.len() - 1], args.last())
+        };
+        let whens: Vec<(Expr, Expr)> = pairs
+            .chunks_exact(2)
+            .map(|pair| (pair[0].clone(), pair[1].clone()))
+            .collect();
+        emit_case_expr(b, None, &whens, else_expr, reg, ctx);
+        return true;
+    }
+    false
 }
 
 fn current_time_literal_text(literal: &Literal) -> Option<String> {

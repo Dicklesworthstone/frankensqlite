@@ -19015,6 +19015,11 @@ impl VdbeEngine {
                 }
 
                 Opcode::Halt => {
+                    if op.p5 == crate::OPFLAG_HALT_RAISE {
+                        // A RAISE coded into a trigger program's statement:
+                        // the trigger runner takes its action.
+                        return Err(crate::raise_halt_error(op.p2, &op.p4));
+                    }
                     if op.p1 != 0 {
                         // bd-nn29x: a constraint halt carries its resolved
                         // conflict algorithm in P2, as stock's OP_Halt does.
@@ -39511,6 +39516,73 @@ mod tests {
         assert_eq!(rows[2], vec![SqliteValue::Integer(30)]);
     }
 
+    // bd-6potf: a RAISE coded into a trigger program's statement halts with
+    // its action's typed error, which the trigger runner resolves; no row is
+    // produced past it.
+    #[test]
+    fn test_vdbe_raise_halt_returns_the_actions_error() {
+        use fsqlite_ast::RaiseAction;
+        let cases = [
+            (
+                RaiseAction::Abort,
+                Some("abort msg"),
+                FrankenError::TriggerRaise("abort msg".to_owned()),
+            ),
+            (
+                RaiseAction::Fail,
+                Some("fail msg"),
+                FrankenError::RaiseFail("fail msg".to_owned()),
+            ),
+            (
+                RaiseAction::Rollback,
+                Some("rollback msg"),
+                FrankenError::RaiseRollback("rollback msg".to_owned()),
+            ),
+            (RaiseAction::Ignore, None, FrankenError::RaiseIgnore),
+        ];
+        for (action, message, expected) in cases {
+            let mut b = ProgramBuilder::new();
+            b.set_trigger_program(true);
+            let reg = b.alloc_reg();
+            b.emit_raise(action, message, reg);
+            b.emit_op(Opcode::ResultRow, reg, 1, 0, P4::None, 0);
+            b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+            let prog = b.finish().expect("a trigger program may code a RAISE");
+            assert!(prog.contains_raise());
+            let mut engine = VdbeEngine::new(prog.register_count());
+            let error = run_async(engine.execute(&prog)).expect_err("the RAISE halts the program");
+            assert_eq!(format!("{error:?}"), format!("{expected:?}"));
+            assert!(engine.take_results().is_empty());
+        }
+    }
+
+    // bd-6potf: stock refuses a RAISE it codes outside a trigger program, as
+    // the statement compiles.
+    #[test]
+    fn test_raise_outside_trigger_program_refuses_the_compile() {
+        let mut b = ProgramBuilder::new();
+        let reg = b.alloc_reg();
+        b.emit_raise(fsqlite_ast::RaiseAction::Abort, Some("x"), reg);
+        b.emit_op(Opcode::ResultRow, reg, 1, 0, P4::None, 0);
+        b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+        let error = b
+            .finish()
+            .expect_err("a RAISE outside a trigger program is refused");
+        assert_eq!(error.to_string(), crate::RAISE_OUTSIDE_TRIGGER_PROGRAM);
+
+        // Marking the builder a trigger program after the RAISE was coded
+        // does not take the refusal back.
+        let mut b = ProgramBuilder::new();
+        let reg = b.alloc_reg();
+        b.emit_raise(fsqlite_ast::RaiseAction::Ignore, None, reg);
+        b.set_trigger_program(true);
+        b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+        let error = b
+            .finish()
+            .expect_err("the RAISE coded outside a trigger program stays refused");
+        assert_eq!(error.to_string(), crate::RAISE_OUTSIDE_TRIGGER_PROGRAM);
+    }
+
     // ── test_vdbe_halt_with_error ───────────────────────────────────────
     #[test]
     fn test_vdbe_halt_with_error() {
@@ -39524,6 +39596,8 @@ mod tests {
             0,
         );
         let prog = b.finish().unwrap();
+        // bd-6potf: a failing Halt without the raise flag is not a RAISE.
+        assert!(!prog.contains_raise());
         let mut engine = VdbeEngine::new(prog.register_count());
         let outcome = run_async(engine.execute(&prog)).unwrap();
         assert_eq!(

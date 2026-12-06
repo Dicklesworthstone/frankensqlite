@@ -567,6 +567,52 @@ impl Default for RegisterAllocator {
 
 // ── VDBE Program Builder ────────────────────────────────────────────────────
 
+/// Stock's refusal of a `RAISE(...)` it codes outside a trigger program
+/// (`sqlite3ExprCodeTarget`, `TK_RAISE`).
+pub const RAISE_OUTSIDE_TRIGGER_PROGRAM: &str = "RAISE() may only be used within a trigger-program";
+
+/// `OP_Halt` P5 flag of a coded `RAISE(...)`: P2 holds the action as stock's
+/// `OE_*` code and P4 the message.
+pub(crate) const OPFLAG_HALT_RAISE: u16 = 0x04;
+
+/// Stock's `OE_Rollback`, `OE_Abort`, `OE_Fail` and `OE_Ignore`: the action a
+/// coded RAISE's halt carries in P2.
+const fn raise_action_oe(action: fsqlite_ast::RaiseAction) -> i32 {
+    match action {
+        fsqlite_ast::RaiseAction::Rollback => 1,
+        fsqlite_ast::RaiseAction::Abort => 2,
+        fsqlite_ast::RaiseAction::Fail => 3,
+        fsqlite_ast::RaiseAction::Ignore => 4,
+    }
+}
+
+/// The error a `RAISE(action, message)` raises when a trigger program
+/// evaluates it: the trigger runner turns each into the action stock takes.
+#[must_use]
+pub fn raise_error(action: fsqlite_ast::RaiseAction, message: String) -> FrankenError {
+    match action {
+        fsqlite_ast::RaiseAction::Rollback => FrankenError::RaiseRollback(message),
+        fsqlite_ast::RaiseAction::Abort => FrankenError::TriggerRaise(message),
+        fsqlite_ast::RaiseAction::Fail => FrankenError::RaiseFail(message),
+        fsqlite_ast::RaiseAction::Ignore => FrankenError::RaiseIgnore,
+    }
+}
+
+/// The error a coded RAISE's halt (P2 action, P4 message) raises.
+pub(crate) fn raise_halt_error(action_oe: i32, message: &P4) -> FrankenError {
+    let message = match message {
+        P4::Str(message) => message.clone(),
+        _ => String::new(),
+    };
+    let action = match action_oe {
+        1 => fsqlite_ast::RaiseAction::Rollback,
+        3 => fsqlite_ast::RaiseAction::Fail,
+        4 => fsqlite_ast::RaiseAction::Ignore,
+        _ => fsqlite_ast::RaiseAction::Abort,
+    };
+    raise_error(action, message)
+}
+
 #[derive(Debug, Default)]
 struct GeneratedColumnEmission {
     active: Vec<(usize, usize)>,
@@ -614,6 +660,22 @@ pub struct ProgramBuilder {
     parallel_aggregate: Option<parallel_aggregate::ParallelAggregatePlan>,
     /// The top-level SELECT's remaining OFFSET, excluding nested subqueries.
     result_offset_register: Option<i32>,
+    /// Where a `RAISE(...)` this program codes stands.
+    raise_scope: RaiseScope,
+}
+
+/// Where a [`ProgramBuilder`] codes a `RAISE(...)`. Stock codes one only as
+/// part of a trigger program (`pParse->pTriggerTab`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RaiseScope {
+    /// Not part of a trigger program, and no `RAISE(...)` coded.
+    OutsideTrigger,
+    /// A `RAISE(...)` was coded outside a trigger program: stock refuses the
+    /// statement, which [`ProgramBuilder::finish`] reports whatever the
+    /// builder is told afterwards.
+    CodedOutsideTrigger,
+    /// Part of a trigger program, where a `RAISE(...)` is a halt.
+    TriggerProgram,
 }
 
 /// A literal a program loads once, before its first instruction after
@@ -644,7 +706,49 @@ impl ProgramBuilder {
             hoisted_literals: Vec::new(),
             parallel_aggregate: None,
             result_offset_register: None,
+            raise_scope: RaiseScope::OutsideTrigger,
         }
+    }
+
+    /// Mark this program as coded for a statement of a trigger program, where
+    /// `RAISE(...)` halts it instead of refusing the statement.
+    pub fn set_trigger_program(&mut self, trigger_program: bool) {
+        if self.raise_scope != RaiseScope::CodedOutsideTrigger {
+            self.raise_scope = if trigger_program {
+                RaiseScope::TriggerProgram
+            } else {
+                RaiseScope::OutsideTrigger
+            };
+        }
+    }
+
+    /// Code `RAISE(action, message)` in the position whose value goes to
+    /// `reg`. Inside a trigger program it is a halt the engine turns into the
+    /// raise's error, as stock's `OP_Halt P2=OE_<action>`; anywhere else stock
+    /// refuses the statement as it codes it, which [`Self::finish`] reports.
+    /// `reg` is set to NULL first, so it is written on every path that reads it.
+    pub fn emit_raise(
+        &mut self,
+        action: fsqlite_ast::RaiseAction,
+        message: Option<&str>,
+        reg: i32,
+    ) {
+        self.emit_op(Opcode::Null, 0, reg, 0, P4::None, 0);
+        if self.raise_scope != RaiseScope::TriggerProgram {
+            self.raise_scope = RaiseScope::CodedOutsideTrigger;
+            return;
+        }
+        let message = message.map_or(P4::None, |message| P4::Str(message.to_owned()));
+        // SQLITE_CONSTRAINT_TRIGGER in P1 keeps the halt off every fast path
+        // that ends a program at a `Halt` whose P1 is 0.
+        self.emit_op(
+            Opcode::Halt,
+            0x13 | (7 << 8),
+            raise_action_oe(action),
+            0,
+            message,
+            OPFLAG_HALT_RAISE,
+        );
     }
 
     /// Record the top-level SELECT's OFFSET counter.
@@ -1019,6 +1123,11 @@ impl ProgramBuilder {
             // Reject before execution, including for an empty table where a
             // runtime Halt inside the row loop would never be reached.
             return Err(FrankenError::FunctionError(message));
+        }
+        if self.raise_scope == RaiseScope::CodedOutsideTrigger {
+            return Err(FrankenError::FunctionError(
+                RAISE_OUTSIDE_TRIGGER_PROGRAM.to_owned(),
+            ));
         }
         // Check for unresolved labels.
         for (i, state) in self.labels.iter().enumerate() {
@@ -1819,6 +1928,15 @@ impl VdbeProgram {
     /// The instruction sequence.
     pub fn ops(&self) -> &[VdbeOp] {
         &self.ops
+    }
+
+    /// Whether the program codes a `RAISE(...)`, which only a program coded
+    /// for a trigger program does.
+    #[must_use]
+    pub fn contains_raise(&self) -> bool {
+        self.ops
+            .iter()
+            .any(|op| op.opcode == Opcode::Halt && op.p5 == OPFLAG_HALT_RAISE)
     }
 
     /// Number of instructions.
