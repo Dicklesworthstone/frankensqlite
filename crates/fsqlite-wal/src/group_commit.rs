@@ -296,6 +296,12 @@ pub struct TransactionFrameBatch {
     /// bd-emim5 (b) step 2: set by the flusher that renumbered this batch: the
     /// shift added to every frame above the snapshot size (0: not renumbered).
     pub relocated_by: u32,
+    /// bd-ssgi3: optional per-connection `PRAGMA max_page_count` ceiling active
+    /// for the submitting transaction (`None` when at the format limit
+    /// `MAX_PAGE_COUNT`). Enforced under the serialized WAL append gate after
+    /// any concurrent EOF-growth relocation so two racing writers can never
+    /// commit a database larger than a growing writer's limit.
+    pub max_page_count: Option<u32>,
 }
 
 /// WAL conflict horizon captured by a submitting transaction.
@@ -366,7 +372,16 @@ impl TransactionFrameBatch {
             eof_renumbered: false,
             relocatable_raw_pages: None,
             relocated_by: 0,
+            max_page_count: None,
         }
+    }
+
+    /// Attach the submitting transaction's `PRAGMA max_page_count` ceiling
+    /// when stricter than `MAX_PAGE_COUNT` (bd-ssgi3).
+    #[must_use]
+    pub const fn with_max_page_count(mut self, max_page_count: Option<u32>) -> Self {
+        self.max_page_count = max_page_count;
+        self
     }
 
     /// Attach the sorted list of freshly allocated EOF page numbers carried by

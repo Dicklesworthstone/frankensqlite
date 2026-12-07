@@ -1533,6 +1533,10 @@ pub trait TransactionHandle: sealed::Sealed + Send {
     /// Like SQLite's PRAGMA, this setting is not undone by a savepoint rollback.
     fn set_secure_delete_mode(&mut self, _mode: SecureDeleteMode) {}
 
+    /// Apply the connection-local `PRAGMA max_page_count` ceiling to this
+    /// transaction handle without mutating shared pager state (bd-ssgi3).
+    fn set_max_page_count(&mut self, _max_page_count: u32) {}
+
     /// Remember that a freed page's contents were already cleared by its
     /// B-tree owner. FAST preserves that clearing if the page becomes a
     /// freelist trunk, without writing it when it remains a freelist leaf.
@@ -2865,6 +2869,10 @@ impl TransactionHandle for TransactionKind {
 
     fn set_secure_delete_mode(&mut self, mode: SecureDeleteMode) {
         dispatch_transaction_kind!(self, txn => txn.set_secure_delete_mode(mode));
+    }
+
+    fn set_max_page_count(&mut self, max_page_count: u32) {
+        dispatch_transaction_kind!(self, txn => txn.set_max_page_count(max_page_count));
     }
 
     fn note_freed_page_zeroed(&mut self, page_no: PageNumber) {

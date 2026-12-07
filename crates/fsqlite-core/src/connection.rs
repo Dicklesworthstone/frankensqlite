@@ -7728,6 +7728,9 @@ fn pragma_result_columns(pragma: &fsqlite_ast::PragmaStatement) -> &'static [&'s
     if name_is("journal_size_limit") {
         return &["journal_size_limit"];
     }
+    if name_is("max_page_count") {
+        return &["max_page_count"];
+    }
     if name_is("soft_heap_limit") {
         return &["soft_heap_limit"];
     }
@@ -8464,6 +8467,7 @@ const PRAGMA_VALUE_TABLE_FUNCTIONS: &[PragmaValueTableFunction] = &[
     ("journal_mode", &["journal_mode"], &["schema"]),
     ("journal_size_limit", &["journal_size_limit"], &["schema"]),
     ("locking_mode", &["locking_mode"], &["schema"]),
+    ("max_page_count", &["max_page_count"], &["schema"]),
     ("optimize", &["optimize"], &["arg"]),
     ("page_count", &["page_count"], &["schema"]),
     ("page_size", &["page_size"], &["schema"]),
@@ -17457,6 +17461,11 @@ pub struct Connection {
     /// conclusion of each transaction, so it is reset wherever the transaction
     /// tears down.
     defer_foreign_keys: Cell<bool>,
+    /// `PRAGMA max_page_count` (bd-ssgi3): per-connection, non-persistent page
+    /// ceiling for `main` (and separate `temp` ceiling), defaulting to
+    /// `MAX_PAGE_COUNT`. Propagated to held and newly begun pager transactions.
+    max_page_count: Cell<u32>,
+    temp_max_page_count: Cell<u32>,
     /// Nesting depth of a logical statement whose row-replayed FK checks must
     /// observe the statement's final image.
     statement_fk_validation_depth: Cell<usize>,
@@ -19824,6 +19833,8 @@ impl Connection {
             deferred_fk_checks: RefCell::new(Vec::new()),
             fk_force_immediate_check: Cell::new(false),
             defer_foreign_keys: Cell::new(false),
+            max_page_count: Cell::new(fsqlite_types::limits::MAX_PAGE_COUNT),
+            temp_max_page_count: Cell::new(fsqlite_types::limits::MAX_PAGE_COUNT),
             statement_fk_validation_depth: Cell::new(0),
             statement_fk_validation_tables: RefCell::new(Vec::new()),
             statement_fk_validation_rows: RefCell::new(Vec::new()),
@@ -20580,6 +20591,8 @@ impl Connection {
             deferred_fk_checks: RefCell::new(Vec::new()),
             fk_force_immediate_check: Cell::new(false),
             defer_foreign_keys: Cell::new(false),
+            max_page_count: Cell::new(fsqlite_types::limits::MAX_PAGE_COUNT),
+            temp_max_page_count: Cell::new(fsqlite_types::limits::MAX_PAGE_COUNT),
             statement_fk_validation_depth: Cell::new(0),
             statement_fk_validation_tables: RefCell::new(Vec::new()),
             statement_fk_validation_rows: RefCell::new(Vec::new()),
@@ -29463,18 +29476,21 @@ impl Connection {
         )
     }
 
-    /// bd-axr5h / bd-nn29x: does the statement that failed with `error` end the
-    /// transaction? See [`constraint_failure_rolls_back_transaction`].
+    /// bd-axr5h / bd-nn29x / bd-ssgi3: does the statement that failed with
+    /// `error` end the transaction? `SQLITE_FULL` (`DatabaseFull`) always rolls
+    /// back the active transaction, matching SQLite's `sqlite3VdbeHalt`; other
+    /// errors defer to [`constraint_failure_rolls_back_transaction`].
     fn statement_failure_rolls_back_transaction(
         &self,
         statement_or_rollback: bool,
         error: &FrankenError,
     ) -> bool {
-        constraint_failure_rolls_back_transaction(
-            error,
-            self.recorded_constraint_failure_action(error),
-            statement_or_rollback,
-        )
+        matches!(error, FrankenError::DatabaseFull)
+            || constraint_failure_rolls_back_transaction(
+                error,
+                self.recorded_constraint_failure_action(error),
+                statement_or_rollback,
+            )
     }
 
     /// bd-7dris: inside an explicit transaction whose statement matches stock
@@ -34520,6 +34536,7 @@ impl Connection {
         let mut last_was_recovery = match pager.begin(cx, mode).await {
             Ok(mut txn) => {
                 self.apply_secure_delete_policy(&mut txn);
+                self.apply_max_page_count_policy(&mut txn);
                 return Ok(txn);
             }
             Err(FrankenError::BusyRecovery) => true,
@@ -34554,6 +34571,7 @@ impl Connection {
             match pager.begin(cx, mode).await {
                 Ok(mut txn) => {
                     self.apply_secure_delete_policy(&mut txn);
+                    self.apply_max_page_count_policy(&mut txn);
                     return Ok(txn);
                 }
                 Err(FrankenError::BusyRecovery) => last_was_recovery = true,
@@ -77503,6 +77521,7 @@ impl Connection {
     /// fast path) is retained unchanged.
     fn retained_autocommit_retention_safe(&self) -> bool {
         self.pager.is_memory()
+            && self.max_page_count.get() == fsqlite_types::limits::MAX_PAGE_COUNT
     }
 
     /// Ensure a pager transaction is active.  If the connection is NOT
@@ -105484,6 +105503,11 @@ impl Connection {
                 .execute_pragma_page_size(pragma, pragma_schema.as_deref(), result_columns)
                 .await;
         }
+        if pragma_name == "max_page_count" {
+            return self
+                .execute_pragma_max_page_count(pragma, pragma_schema.as_deref())
+                .await;
+        }
         if pragma_name == "incremental_vacuum" {
             return self
                 .execute_pragma_incremental_vacuum(pragma, pragma_schema.as_deref())
@@ -107714,7 +107738,48 @@ impl Connection {
                                 )?;
                                 Ok(self.build_view_table_info_rows(&view, is_xinfo))
                             }
-                            None => Ok(Vec::new()),
+                            None => {
+                                if let Some(columns) = pragma_table_function_columns(&table_name) {
+                                    let mut rows: Vec<Row> = columns
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(cid, name)| {
+                                            pragma_catalog_column_row(
+                                                cid,
+                                                (*name).to_owned(),
+                                                None,
+                                                is_xinfo,
+                                            )
+                                        })
+                                        .collect();
+                                    if is_xinfo {
+                                        let base_cid = columns.len();
+                                        for (offset, hidden_name) in
+                                            pragma_table_function_hidden_columns(&table_name)
+                                                .iter()
+                                                .enumerate()
+                                        {
+                                            rows.push(Row {
+                                                values: vec![
+                                                    SqliteValue::Integer(
+                                                        i64::try_from(base_cid + offset)
+                                                            .unwrap_or(0),
+                                                    ),
+                                                    SqliteValue::Text((*hidden_name).into()),
+                                                    SqliteValue::Text(String::new().into()),
+                                                    SqliteValue::Integer(0),
+                                                    SqliteValue::Null,
+                                                    SqliteValue::Integer(0),
+                                                    SqliteValue::Integer(1),
+                                                ],
+                                            });
+                                        }
+                                    }
+                                    Ok(rows)
+                                } else {
+                                    Ok(Vec::new())
+                                }
+                            }
                         }
                     }
                 }
@@ -109066,6 +109131,86 @@ impl Connection {
     /// The policy is per transaction handle, so the shared pager is untouched.
     fn apply_secure_delete_policy(&self, txn: &mut TransactionKind) {
         txn.set_secure_delete_mode(self.secure_delete_policy());
+    }
+
+    /// bd-ssgi3: hand the connection's `PRAGMA max_page_count` ceiling to a
+    /// transaction handle without mutating shared pager state.
+    fn apply_max_page_count_policy(&self, txn: &mut TransactionKind) {
+        txn.set_max_page_count(self.max_page_count.get());
+    }
+
+    /// bd-ssgi3: apply a changed `PRAGMA max_page_count` ceiling to every
+    /// transaction handle held by this connection (active, parked cached write,
+    /// and retained autocommit), mirroring `apply_secure_delete_policy_to_held_txns`.
+    fn apply_max_page_count_policy_to_held_txns(&self) {
+        let limit = self.max_page_count.get();
+        for slot in [
+            &self.active_txn,
+            &self.cached_write_txn,
+            &self.retained_autocommit_txn,
+        ] {
+            if let Some(txn) = slot.borrow_mut().as_mut() {
+                txn.set_max_page_count(limit);
+            }
+        }
+    }
+
+    async fn execute_pragma_max_page_count(
+        &self,
+        pragma: &fsqlite_ast::PragmaStatement,
+        pragma_schema: Option<&str>,
+    ) -> Result<Vec<Row>> {
+        if pragma_schema == Some("temp") {
+            let mut effective = self.temp_max_page_count.get();
+            if let Some(requested) = pragma
+                .value
+                .as_ref()
+                .and_then(parse_pragma_max_page_count_arg)
+            {
+                effective = requested.clamp(1, fsqlite_types::limits::MAX_PAGE_COUNT);
+                self.temp_max_page_count.set(effective);
+            }
+            return Ok(vec![Row {
+                values: vec![SqliteValue::Integer(i64::from(effective))],
+            }]);
+        }
+
+        let current_page_count = {
+            let active_size = self
+                .active_txn
+                .borrow()
+                .as_ref()
+                .filter(|txn| txn.is_writer())
+                .map(|txn| txn.live_db_size().max(1));
+            let retained_size = self
+                .retained_autocommit_txn
+                .borrow()
+                .as_ref()
+                .filter(|txn| txn.is_writer())
+                .map(|txn| txn.live_db_size().max(1));
+            if let Some(size) = active_size.or(retained_size) {
+                size
+            } else {
+                self.pragma_database_header()
+                    .await?
+                    .map_or(1, |hdr| hdr.page_count.max(1))
+            }
+        };
+
+        let effective = pragma
+            .value
+            .as_ref()
+            .and_then(parse_pragma_max_page_count_arg)
+            .unwrap_or_else(|| self.max_page_count.get())
+            .max(current_page_count)
+            .min(fsqlite_types::limits::MAX_PAGE_COUNT);
+        if effective != self.max_page_count.get() {
+            self.max_page_count.set(effective);
+            self.apply_max_page_count_policy_to_held_txns();
+        }
+        Ok(vec![Row {
+            values: vec![SqliteValue::Integer(i64::from(effective))],
+        }])
     }
 
     fn inherit_secure_delete(&self, parent: &Self) {
@@ -209792,6 +209937,57 @@ fn constraint_failure_keeps_rows(
 /// Only a conflict-resolvable failure whose algorithm is ROLLBACK does;
 /// `statement_or_rollback` (the statement's own `OR ROLLBACK`) decides when
 /// the failing check recorded no algorithm.
+fn parse_sqlite_pragma_i64(text: &str) -> Option<i64> {
+    let trimmed = text.trim_matches(|c: char| c.is_ascii_whitespace());
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        return i64::from_str_radix(hex, 16).ok();
+    }
+    let unsigned_digits = trimmed.strip_prefix('+').unwrap_or(trimmed);
+    if unsigned_digits.starts_with('-')
+        || unsigned_digits.is_empty()
+        || !unsigned_digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    unsigned_digits.parse::<i64>().ok()
+}
+
+fn parse_pragma_max_page_count_arg(value: &fsqlite_ast::PragmaValue) -> Option<u32> {
+    let expr = match value {
+        fsqlite_ast::PragmaValue::Assign(expr) | fsqlite_ast::PragmaValue::Call(expr) => expr,
+    };
+    let raw: i64 = match expr {
+        Expr::Literal(Literal::Integer(n), _) => *n,
+        Expr::UnaryOp {
+            op: UnaryOp::Plus,
+            expr: inner,
+            ..
+        } => match inner.as_ref() {
+            Expr::Literal(Literal::Integer(n), _) => *n,
+            _ => return None,
+        },
+        Expr::Literal(Literal::String(text), _) => parse_sqlite_pragma_i64(text)?,
+        _ => return None,
+    };
+    if raw <= 0 {
+        return None;
+    }
+    Some(
+        u32::try_from(raw)
+            .unwrap_or(fsqlite_types::limits::MAX_PAGE_COUNT)
+            .min(fsqlite_types::limits::MAX_PAGE_COUNT),
+    )
+}
+
 fn constraint_failure_rolls_back_transaction(
     error: &FrankenError,
     resolved: Option<ConstraintFailureAction>,

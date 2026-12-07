@@ -13183,12 +13183,20 @@ impl<F: VfsFile> PagerInner<F> {
 /// filters every durable load and every serialization, and `free_page`
 /// refuses it), but a corrupt in-memory list must still never produce it, so
 /// this discards it instead of allocating it.
-fn pop_allocatable_freelist_page<F: VfsFile>(inner: &mut PagerInner<F>) -> Option<PageNumber> {
+fn pop_allocatable_freelist_page_within<F: VfsFile>(
+    inner: &mut PagerInner<F>,
+    max_page_count: u32,
+) -> Option<PageNumber> {
     let reserved = crate::journal::lock_byte_page(inner.page_size);
     let check_ptrmap = inner.pointer_map.uses_pointer_map();
     let page_size = inner.page_size.get();
     let usable_size = inner.page_size.usable(inner.reserved_per_page);
-    while let Some(page) = inner.freelist.pop() {
+    while let Some(idx) = inner
+        .freelist
+        .iter()
+        .rposition(|page| page.get() <= max_page_count)
+    {
+        let page = inner.freelist.remove(idx);
         if page.get() == reserved {
             tracing::warn!(
                 page = page.get(),
@@ -13227,17 +13235,25 @@ fn pop_allocatable_freelist_page<F: VfsFile>(inner: &mut PagerInner<F>) -> Optio
 /// drops it when a peer wrote it, and publishes it free when it is a hole.
 /// A rollback-journal or private-memory pager has no fold and keeps the
 /// plain pop.
-fn pop_reusable_freelist_page<F: VfsFile>(inner: &mut PagerInner<F>) -> Option<PageNumber> {
+fn pop_reusable_freelist_page_within<F: VfsFile>(
+    inner: &mut PagerInner<F>,
+    max_page_count: u32,
+) -> Option<PageNumber> {
     if inner.journal_mode != JournalMode::Wal {
-        return pop_allocatable_freelist_page(inner);
+        return pop_allocatable_freelist_page_within(inner, max_page_count);
     }
-    while let Some(page) = pop_allocatable_freelist_page(inner) {
+    while let Some(page) = pop_allocatable_freelist_page_within(inner, max_page_count) {
         if page.get() > inner.db_size || inner.durable_freelist_view.contains(&page.get()) {
             return Some(page);
         }
         inner.abandoned_eof_reservations.push(page);
     }
     None
+}
+
+#[cfg(test)]
+fn pop_reusable_freelist_page<F: VfsFile>(inner: &mut PagerInner<F>) -> Option<PageNumber> {
+    pop_reusable_freelist_page_within(inner, fsqlite_types::limits::MAX_PAGE_COUNT)
 }
 
 fn normalize_freelist(pages: &[PageNumber], db_size: u32, page_size: PageSize) -> Vec<PageNumber> {
@@ -20405,6 +20421,7 @@ where
                     writes_observed: false,
                     secure_delete_mode: SecureDeleteMode::Off,
                     secure_delete_zero_page: None,
+                    max_page_count: fsqlite_types::limits::MAX_PAGE_COUNT,
                     mode,
                     is_writer: eager_writer,
                     committed: false,
@@ -20704,6 +20721,7 @@ where
                 writes_observed: false,
                 secure_delete_mode: SecureDeleteMode::Off,
                 secure_delete_zero_page: None,
+                max_page_count: fsqlite_types::limits::MAX_PAGE_COUNT,
                 mode,
                 is_writer: eager_writer,
                 committed: false,
@@ -29031,6 +29049,9 @@ where
     /// Pages without a reserved trailer share one immutable zero image. A large
     /// DROP must not retain a buffer-pool page for every freed overflow page.
     secure_delete_zero_page: Option<PageData>,
+    /// Connection-local `PRAGMA max_page_count` ceiling enforced on page
+    /// allocation and growth commits without mutating shared pager state (bd-ssgi3).
+    max_page_count: u32,
     mode: TransactionMode,
     is_writer: bool,
     committed: bool,
@@ -32071,6 +32092,7 @@ where
             Vec::new(),
             CommitPlannedFreelistInput::default(),
             None,
+            None,
             queue,
             &mut publication_authorization,
             None,
@@ -32131,6 +32153,10 @@ where
         // no pointer map or cipher, no vacuum override, no returned page above
         // its snapshot size); the batch adds its own conditions below.
         relocatable_raw_pages: Option<Vec<u32>>,
+        // bd-ssgi3: optional `PRAGMA max_page_count` ceiling (`Some` only when
+        // stricter than `MAX_PAGE_COUNT`), enforced under `HeldAppendGate`
+        // after any concurrent EOF-growth relocation.
+        max_page_count: Option<u32>,
         queue: &GroupCommitQueueRef,
         publication_authorization: &mut Option<ParallelWalPublicationAuthorization>,
         txn_attempt: Option<&Arc<PendingGroupCommitTxnAttempt<V::File>>>,
@@ -32300,8 +32326,11 @@ where
                     .zip(allocation_base_db_size + 1..)
                     .all(|(page, expected)| page.get() == expected)
         });
-        let batch = batch.with_relocatable_raw_pages(relocatable_raw_pages);
+        let batch = batch
+            .with_relocatable_raw_pages(relocatable_raw_pages)
+            .with_max_page_count(max_page_count);
         let carries_freelist_publication = published_durable_freelist.is_some();
+        let has_eof_allocated_pages = !eof_allocated_pages.is_empty();
         let batch = batch
             .with_whole_image_replace(whole_image_replace)
             .with_eof_allocated_pages(eof_allocated_pages)
@@ -32338,10 +32367,11 @@ where
         // `allocation_base_db_size == 0` means the base is untracked
         // (memory/test harness paths) — no coordination is possible or
         // needed there.
-        let commits_fresh_eof_pages = allocation_base_db_size > 0
+        let commits_fresh_eof_pages = (allocation_base_db_size > 0
             && write_pages_sorted
                 .last()
-                .is_some_and(|page| page.get() > allocation_base_db_size);
+                .is_some_and(|page| page.get() > allocation_base_db_size))
+            || (max_page_count.is_some() && has_eof_allocated_pages);
         let mut staging_fallback_reason = if matches!(
             parallel_wal_control.mode,
             ParallelWalOperatingMode::Conservative
@@ -34104,6 +34134,31 @@ where
                                     }
                                     frame_count = rebuilt_frame_refs.len();
                                     final_db_size = rebuilt_db_size;
+                                }
+                                // bd-ssgi3: enforce per-connection `PRAGMA max_page_count`
+                                // under `HeldAppendGate` AFTER any concurrent EOF-growth
+                                // renumbering and floor certification, BEFORE appending
+                                // WAL frames. A growing writer whose final page or grown
+                                // db_size exceeds its limit fails with `DatabaseFull`
+                                // while pure in-place updates on existing pages are not
+                                // penalized by an uncapped peer's earlier growth.
+                                for batch in batches.iter() {
+                                    if let Some(limit) = batch.max_page_count {
+                                        let batch_max_page = batch
+                                            .frames
+                                            .iter()
+                                            .map(|frame| frame.page_number)
+                                            .max()
+                                            .unwrap_or(0);
+                                        let grew_past_limit = batch_max_page > limit
+                                            || (!batch.eof_allocated_pages.is_empty()
+                                                && final_db_size > limit
+                                                && final_db_size
+                                                    > durable_db_size_floor.unwrap_or(0));
+                                        if grew_past_limit {
+                                            return Err(FrankenError::DatabaseFull);
+                                        }
+                                    }
                                 }
                                 frames_written_start = u64::try_from(wal.frame_count())
                                     .unwrap_or(u64::MAX)
@@ -36048,6 +36103,10 @@ where
         self.secure_delete_mode = mode;
     }
 
+    fn set_max_page_count(&mut self, max_page_count: u32) {
+        self.max_page_count = max_page_count.clamp(1, fsqlite_types::limits::MAX_PAGE_COUNT);
+    }
+
     fn note_freed_page_zeroed(&mut self, page_no: PageNumber) {
         if self.secure_delete_mode.scrubs_cells() && self.contains_freed_page(page_no) {
             self.journal_freed_pages_before_mutation();
@@ -36815,8 +36874,16 @@ where
 
             // ── Local lease fast path ──────────────────────────────────────
             // If we have pre-allocated pages from a previous batch, hand one
-            // out without touching the global `inner` mutex at all.
-            if let Some(page) = self.page_lease.pop() {
+            // out without touching the global `inner` mutex at all. Because
+            // `page_lease` is stored descending, `.last()` is the lowest leased
+            // page; if it exceeds `self.max_page_count`, leave the over-limit
+            // lease intact for rollback/commit tail return.
+            if self
+                .page_lease
+                .last()
+                .is_some_and(|page| page.get() <= self.max_page_count)
+                && let Some(page) = self.page_lease.pop()
+            {
                 self.allocated_from_eof.push(page);
                 alloc_ledger(
                     std::ptr::from_ref(self) as usize,
@@ -36830,7 +36897,12 @@ where
             // shared-state allocation. These are this transaction's own
             // rolled-back allocations; handing them back to the same
             // transaction is the only re-grant that cannot alias.
-            if let Some(page) = self.savepoint_quarantined_allocations.pop() {
+            if let Some(pos) = self
+                .savepoint_quarantined_allocations
+                .iter()
+                .rposition(|page| page.get() <= self.max_page_count)
+            {
+                let page = self.savepoint_quarantined_allocations.remove(pos);
                 if self.allocated_from_durable_freelist.contains(&page.get()) {
                     self.allocated_from_freelist.push(page);
                 } else {
@@ -36853,6 +36925,7 @@ where
             let inner_arc = Arc::clone(&self.inner);
             let mut first_page: Option<PageNumber> = None;
             let mut skipped_ptrmap_pages: SmallVec<[PageNumber; 2]> = SmallVec::new();
+            let mut hit_max_page_count = false;
             let dbg_alloc_db_size;
             {
                 let mut inner = inner_arc
@@ -36867,7 +36940,8 @@ where
                         .page_size
                         .usable(commit_reserved_per_page(&self.write_set, inner.reserved_per_page));
                     if let Some(pos) = override_fl.iter().rposition(|page| {
-                        page.get() != lock_byte
+                        page.get() <= self.max_page_count
+                            && page.get() != lock_byte
                             && (!check_ptrmap
                                 || !is_ptrmap_page(*page, ptrmap_usable_size, ptrmap_page_size))
                     }) {
@@ -36894,6 +36968,7 @@ where
                         if sole_current_snapshot
                             && let Some(idx) = inner.freelist.iter().rposition(|page| {
                                 page.get() > inner.db_size
+                                    && page.get() <= self.max_page_count
                                     && page.get() != crate::journal::lock_byte_page(inner.page_size)
                                     && (!check_ptrmap
                                         || !is_ptrmap_page(
@@ -36918,7 +36993,8 @@ where
                         }
 
                         if sole_current_snapshot
-                            && let Some(page) = pop_reusable_freelist_page(&mut inner)
+                            && let Some(page) =
+                                pop_reusable_freelist_page_within(&mut inner, self.max_page_count)
                         {
                             let durable_origin = inner.durable_freelist_view.contains(&page.get());
                             if durable_origin {
@@ -36941,7 +37017,9 @@ where
                             );
                             return Ok(page);
                         }
-                    } else if let Some(page) = pop_reusable_freelist_page(&mut inner) {
+                    } else if let Some(page) =
+                        pop_reusable_freelist_page_within(&mut inner, self.max_page_count)
+                    {
                         if inner.durable_freelist_view.contains(&page.get()) {
                             self.allocated_from_durable_freelist.insert(page.get());
                         }
@@ -36988,10 +37066,93 @@ where
                     } else {
                         inner.next_page
                     };
+                    // bd-ssgi3: if a prior rolled-back Concurrent WAL write
+                    // pushed `inner.next_page` above `self.max_page_count` and
+                    // parked its uncommitted EOF numbers in
+                    // `abandoned_eof_reservations`, safely rewind the unreferenced
+                    // tail when we are the sole active transaction (or reuse a
+                    // parked reservation within `self.max_page_count` if a peer
+                    // reader is active).
+                    if raw > self.max_page_count && self.truncated_db_size().is_none() {
+                        if inner.active_transactions == 1
+                            && self.published_visible_commit_seq.get() == inner.commit_seq
+                        {
+                            let live_top = inner
+                                .db_size
+                                .max(1)
+                                .max(
+                                    self.allocated_from_eof
+                                        .iter()
+                                        .map(|p| p.get())
+                                        .max()
+                                        .unwrap_or(0),
+                                )
+                                .max(self.page_lease.iter().map(|p| p.get()).max().unwrap_or(0))
+                                .max(
+                                    self.savepoint_quarantined_allocations
+                                        .iter()
+                                        .map(|p| p.get())
+                                        .max()
+                                        .unwrap_or(0),
+                                )
+                                .max(self.max_live_written_page().map_or(0, PageNumber::get))
+                                .max(
+                                    inner
+                                        .freelist
+                                        .iter()
+                                        .filter(|p| p.get() <= self.max_page_count)
+                                        .map(|p| p.get())
+                                        .max()
+                                        .unwrap_or(0),
+                                );
+                            let rewound = live_top.saturating_add(1).max(2);
+                            if rewound < inner.next_page {
+                                inner.next_page = rewound;
+                                inner
+                                    .abandoned_eof_reservations
+                                    .retain(|p| p.get() <= live_top);
+                                raw = rewound;
+                            }
+                        }
+                        if raw > self.max_page_count
+                            && let Some((idx, page)) = inner
+                                .abandoned_eof_reservations
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, p)| {
+                                    let n = p.get();
+                                    n > inner.db_size
+                                        && n <= self.max_page_count
+                                        && n != pending_byte_page
+                                        && (!check_ptrmap
+                                            || !is_ptrmap_page(
+                                                **p,
+                                                ptrmap_usable_size,
+                                                ptrmap_page_size,
+                                            ))
+                                        && !self.allocated_from_eof.contains(p)
+                                        && !self.page_lease.contains(p)
+                                        && !self.write_set.contains_key(p)
+                                })
+                                .min_by_key(|(_, p)| p.get())
+                                .map(|(idx, p)| (idx, *p))
+                        {
+                            inner.abandoned_eof_reservations.remove(idx);
+                            if first_page.is_none() {
+                                first_page = Some(page);
+                            } else {
+                                self.page_lease.push(page);
+                            }
+                            continue;
+                        }
+                    }
+                    let mut iter_skipped: SmallVec<[PageNumber; 2]> = SmallVec::new();
+                    let mut overflowed = false;
                     loop {
                         if raw == pending_byte_page {
                             let advanced = raw.saturating_add(1);
                             if advanced == raw {
+                                overflowed = true;
                                 break;
                             }
                             raw = advanced;
@@ -37001,9 +37162,14 @@ where
                             && let Some(pg) = PageNumber::new(raw)
                             && is_ptrmap_page(pg, ptrmap_usable_size, ptrmap_page_size)
                         {
-                            skipped_ptrmap_pages.push(pg);
+                            if raw > self.max_page_count {
+                                overflowed = true;
+                                break;
+                            }
+                            iter_skipped.push(pg);
                             let advanced = raw.saturating_add(1);
                             if advanced == raw {
+                                overflowed = true;
                                 break;
                             }
                             raw = advanced;
@@ -37011,10 +37177,16 @@ where
                         }
                         break;
                     }
-                    let next = raw.saturating_add(1);
-                    if next == raw {
+                    if overflowed || raw > self.max_page_count {
+                        hit_max_page_count = true;
                         break;
                     }
+                    let next = raw.saturating_add(1);
+                    if next == raw {
+                        hit_max_page_count = true;
+                        break;
+                    }
+                    skipped_ptrmap_pages.extend(iter_skipped);
                     if self.truncated_db_size().is_none() || next > inner.next_page {
                         inner.next_page = next;
                     }
@@ -37037,13 +37209,23 @@ where
                 dbg_alloc_db_size = inner.db_size;
             }
 
+            if first_page.is_none() && hit_max_page_count {
+                return Err(FrankenError::DatabaseFull);
+            }
+
             for pm_page in skipped_ptrmap_pages {
                 self.ensure_ptrmap_page_initialized(cx, pm_page).await?;
             }
 
-            let page = first_page.ok_or_else(|| FrankenError::OutOfRange {
-                what: "allocated page number".to_owned(),
-                value: "0".to_owned(),
+            let page = first_page.ok_or_else(|| {
+                if hit_max_page_count {
+                    FrankenError::DatabaseFull
+                } else {
+                    FrankenError::OutOfRange {
+                        what: "allocated page number".to_owned(),
+                        value: "0".to_owned(),
+                    }
+                }
             })?;
             if dk9ra_trace_enabled() {
                 eprintln!(
@@ -37419,6 +37601,12 @@ where
                 return Err(FrankenError::BusyRecovery);
             }
             let committed_db_size = self.committed_db_size_with_inner(&inner);
+            if self.max_page_count < fsqlite_types::limits::MAX_PAGE_COUNT
+                && committed_db_size > self.max_page_count
+                && committed_db_size > inner.db_size
+            {
+                return Err(FrankenError::DatabaseFull);
+            }
             self.return_unused_lease_tail_to_eof(&mut inner, committed_db_size);
             // Keep unused allocations and leases transaction-owned across the
             // fallible abandonment fold. Transfer them only once the pending WAL
@@ -37963,6 +38151,8 @@ where
                         reserved_per_page: commit_planned_reserved_per_page,
                     },
                     relocatable_raw_pages,
+                    (self.max_page_count < fsqlite_types::limits::MAX_PAGE_COUNT)
+                        .then_some(self.max_page_count),
                     &self.group_commit_queue,
                     &mut wal_publication_authorization,
                     wal_attempt.as_ref(),
@@ -38590,6 +38780,12 @@ where
                 return Err(FrankenError::BusyRecovery);
             }
             let mut committed_db_size = self.committed_db_size_with_inner(&inner);
+            if self.max_page_count < fsqlite_types::limits::MAX_PAGE_COUNT
+                && committed_db_size > self.max_page_count
+                && committed_db_size > inner.db_size
+            {
+                return Err(FrankenError::DatabaseFull);
+            }
             let mut pending_free_pages_for_retain = self.pending_free_pages_for_commit();
             let mut freelist_dirty_for_retain = self
                 .freelist_metadata_dirty_with_pending_free_pages(
@@ -38620,6 +38816,12 @@ where
                     return Err(FrankenError::BusyRecovery);
                 }
                 committed_db_size = self.committed_db_size_with_inner(&inner);
+                if self.max_page_count < fsqlite_types::limits::MAX_PAGE_COUNT
+                    && committed_db_size > self.max_page_count
+                    && committed_db_size > inner.db_size
+                {
+                    return Err(FrankenError::DatabaseFull);
+                }
                 pending_free_pages_for_retain = self.pending_free_pages_for_commit();
                 freelist_dirty_for_retain = self.freelist_metadata_dirty_with_pending_free_pages(
                     &inner,
@@ -38997,6 +39199,8 @@ where
                             reserved_per_page: commit_planned_reserved_per_page,
                         },
                         relocatable_raw_pages,
+                        (self.max_page_count < fsqlite_types::limits::MAX_PAGE_COUNT)
+                            .then_some(self.max_page_count),
                         &self.group_commit_queue,
                         &mut wal_publication_authorization,
                         wal_attempt.as_ref(),

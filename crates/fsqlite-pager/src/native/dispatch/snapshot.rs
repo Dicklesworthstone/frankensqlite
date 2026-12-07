@@ -246,6 +246,9 @@ impl ErasedNativeTransaction for NativeSnapshotTransaction {
     fn set_secure_delete_mode(&mut self, mode: SecureDeleteMode) {
         TransactionHandle::set_secure_delete_mode(self, mode);
     }
+    fn set_max_page_count(&mut self, max_page_count: u32) {
+        TransactionHandle::set_max_page_count(self, max_page_count);
+    }
     fn note_freed_page_zeroed(&mut self, page_no: PageNumber) {
         TransactionHandle::note_freed_page_zeroed(self, page_no);
     }

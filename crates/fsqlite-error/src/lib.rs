@@ -89,7 +89,7 @@ pub enum FrankenError {
     IncompatiblePeerEngine { path: PathBuf },
 
     /// Database is full (max page count reached).
-    #[error("database is full")]
+    #[error("database or disk is full")]
     DatabaseFull,
 
     /// Database schema has changed since the statement was prepared.
@@ -1133,7 +1133,10 @@ mod tests {
 
     #[test]
     fn display_database_full() {
-        assert_eq!(FrankenError::DatabaseFull.to_string(), "database is full");
+        assert_eq!(
+            FrankenError::DatabaseFull.to_string(),
+            "database or disk is full"
+        );
     }
 
     #[test]
