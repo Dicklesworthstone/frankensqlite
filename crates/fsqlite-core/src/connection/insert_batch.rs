@@ -4318,7 +4318,7 @@ impl Connection {
                     name: insert.table.name.clone(),
                 })?
         };
-        Self::validate_insert_target_columns(&table, &insert.table.name, &insert.columns)?;
+        Self::validate_insert_target_columns(&table, &insert.table, &insert.columns)?;
 
         let mut bind_state = BindParamState::default();
         let mut bound_insert =

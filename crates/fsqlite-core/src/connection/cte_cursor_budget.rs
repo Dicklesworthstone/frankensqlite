@@ -89,7 +89,7 @@ enum CursorTask<'a> {
 
 /// Push child expressions / subqueries of `expr` in reverse order onto `stack`
 /// using `make_expr` and `make_subquery`, matching `expr_contains_subquery_match`.
-fn push_expr_children_for_subquery_walk<'a, T>(
+pub(super) fn push_expr_children_for_subquery_walk<'a, T>(
     expr: &'a Expr,
     stack: &mut Vec<T>,
     mut make_expr: impl FnMut(&'a Expr) -> T,

@@ -2545,10 +2545,11 @@ impl Connection {
                                         work = EvalWork::EvalExpr(ExprNode::Owned(expr));
                                     }
                                     ResultColumn::Star | ResultColumn::TableStar(_) => {
-                                        return Err(FrankenError::ParseError {
-                                            offset: 0,
-                                            detail: "no tables specified".to_owned(),
-                                        });
+                                        remaining_cols.push_front(next_col);
+                                        return Err(fromless_star_error(
+                                            remaining_cols.make_contiguous(),
+                                        )
+                                        .unwrap_or_else(no_tables_specified_error));
                                     }
                                 }
                             } else {
@@ -3920,10 +3921,11 @@ async fn start_select_columns<'a>(
                 });
                 Ok(EvalWork::EvalExpr(ExprNode::Owned(expr)))
             }
-            ResultColumn::Star | ResultColumn::TableStar(_) => Err(FrankenError::ParseError {
-                offset: 0,
-                detail: "no tables specified".to_owned(),
-            }),
+            ResultColumn::Star | ResultColumn::TableStar(_) => {
+                remaining_cols.push_front(first_col);
+                Err(fromless_star_error(remaining_cols.make_contiguous())
+                    .unwrap_or_else(no_tables_specified_error))
+            }
         }
     } else {
         let mut rows = vec![Row { values: Vec::new() }];

@@ -43998,8 +43998,7 @@ impl Connection {
         let Some(table) = table else {
             return Ok(());
         };
-        if Self::validate_insert_target_columns(table, &insert.table.name, &insert.columns).is_err()
-        {
+        if Self::validate_insert_target_columns(table, &insert.table, &insert.columns).is_err() {
             return Ok(());
         }
         let width = if insert.columns.is_empty() {
@@ -57874,10 +57873,11 @@ impl Connection {
         // DML target including an attached-schema-qualified one. Match it
         // exactly rather than expanding `table.*` as `*`.
         if statement_returning_uses_table_star(statement) {
-            return Err(FrankenError::ParseError {
-                offset: 0,
-                detail: "RETURNING may not use \"TABLE.*\" wildcards".to_owned(),
-            });
+            // bd-cdcli: verbatim, without a ParseError's "SQL error at offset
+            // 0:" prefix.
+            return Err(FrankenError::FunctionError(
+                "RETURNING may not use \"TABLE.*\" wildcards".to_owned(),
+            ));
         }
         // A bare aggregate/window function in a RETURNING projection is a misuse
         // (RETURNING is per-row, not an aggregate context). SQLite rejects it at
@@ -67465,9 +67465,12 @@ impl Connection {
         Ok(true)
     }
 
+    /// Stock's check of an INSERT column list (`sqlite3Insert`'s IDLIST
+    /// loop), in its order. `target` is the table as written: the message
+    /// names its database when the statement does (stock's `%S`).
     fn validate_insert_target_columns(
         table_schema: &TableSchema,
-        table_name: &str,
+        target: &QualifiedName,
         insert_columns: &[String],
     ) -> Result<()> {
         if insert_columns.is_empty() {
@@ -67476,27 +67479,62 @@ impl Connection {
 
         for column in insert_columns {
             let Some(idx) = table_schema.column_index(column) else {
-                if is_hidden_rowid_alias_name(column) {
+                // Only a rowid table has a rowid to name (stock's
+                // `sqlite3IsRowid(zCName) && !withoutRowid`).
+                if is_hidden_rowid_alias_name(column) && !table_schema.without_rowid {
                     continue;
                 }
                 // Stock: "table T has no column named C" under SQLITE_ERROR.
                 // bd-ttof2.
+                let table = match &target.schema {
+                    Some(schema) => format!("{schema}.{}", target.name),
+                    None => target.name.clone(),
+                };
                 return Err(FrankenError::FunctionError(format!(
-                    "table {table_name} has no column named {column}"
+                    "table {table} has no column named {column}"
                 )));
             };
             // Generated (VIRTUAL/STORED) columns are read-only: SQLite rejects
             // any attempt to supply a value for one in an INSERT column list
-            // ("cannot INSERT into generated column"). (bd-txni0)
+            // ("cannot INSERT into generated column"), naming it as declared.
+            // (bd-txni0)
             let col = &table_schema.columns[idx];
             if col.generated_expr.is_some() || col.generated_stored.is_some() {
                 return Err(FrankenError::FunctionError(format!(
-                    "cannot INSERT into generated column \"{column}\""
+                    "cannot INSERT into generated column \"{}\"",
+                    col.name
                 )));
             }
         }
 
         Ok(())
+    }
+
+    /// bd-cdcli: stock finds an INSERT's target and checks its column list
+    /// before it prepares a SELECT source, so ahead of the SELECT's FROM
+    /// tables, stars, names and functions. `Some` with the column-list check
+    /// when the target is an ordinary table of MAIN or TEMP; `None` for any
+    /// other target (missing, a view, a virtual or attached table), whose own
+    /// errors also come first in stock and are raised when it executes.
+    fn insert_select_target_check(
+        &self,
+        insert: &fsqlite_ast::InsertStatement,
+    ) -> Option<Result<()>> {
+        let scope = match insert.table.schema.as_deref() {
+            None => PragmaSchemaScope::Unqualified,
+            Some(schema) if schema.eq_ignore_ascii_case("main") => PragmaSchemaScope::Main,
+            Some(schema) if schema.eq_ignore_ascii_case("temp") => PragmaSchemaScope::Temp,
+            Some(_) => return None,
+        };
+        // A TEMP view may shadow a MAIN table of the name.
+        if self.table_name_is_virtual(&insert.table.name)
+            || self.view_index_of(&insert.table.name).is_some()
+        {
+            return None;
+        }
+        self.with_local_table_schema(&insert.table.name, scope, |table| {
+            Self::validate_insert_target_columns(table, &insert.table, &insert.columns)
+        })
     }
 
     /// bd-p1h2r: the first `SET` target that addresses the hidden rowid of
@@ -67596,7 +67634,7 @@ impl Connection {
             .find(|t| t.name.eq_ignore_ascii_case(table_name))
             .ok_or_else(|| FrankenError::FunctionError(format!("no such table: {table_name}")))?
             .clone();
-        Self::validate_insert_target_columns(&table_schema, table_name, &insert.columns)?;
+        Self::validate_insert_target_columns(&table_schema, &insert.table, &insert.columns)?;
         let root_page = table_schema.root_page;
         let num_cols = table_schema.columns.len();
 
@@ -67890,7 +67928,7 @@ impl Connection {
         .ok_or_else(|| FrankenError::NoSuchTable {
             name: insert.table.name.clone(),
         })?;
-        Self::validate_insert_target_columns(table, &insert.table.name, &insert.columns)?;
+        Self::validate_insert_target_columns(table, &insert.table, &insert.columns)?;
 
         let table_column_count = table.columns.len();
         let default_sqls = table
@@ -73594,6 +73632,9 @@ impl Connection {
             }
             Statement::Insert(insert) => {
                 if let InsertSource::Select(select) = &insert.source {
+                    if let Some(columns) = self.insert_select_target_check(insert) {
+                        columns?;
+                    }
                     let scoped_select = insert_source_select_for_validation(insert, select);
                     self.validate_cte_cursor_budget_with_cx(&scoped_select)?;
                     SelectRelationResolver::new(self).validate_select(&scoped_select)?;
@@ -73626,16 +73667,7 @@ impl Connection {
             }
             Statement::CreateTable(create) => {
                 if let CreateTableBody::AsSelect(select) = &create.body {
-                    // bd-nnnd8: stock checks the new table's name before its
-                    // SELECT (sqlite3StartTable runs first), and a name IF
-                    // NOT EXISTS meets leaves the SELECT unchecked.
-                    if matches!(self.attached_target_schema(&create.name), Ok(None))
-                        && self.create_table_name_check(
-                            &create.name,
-                            create.temporary,
-                            create.if_not_exists,
-                        )?
-                    {
+                    if self.create_table_as_select_is_noop(create)? {
                         return Ok(());
                     }
                     self.validate_cte_cursor_budget_with_cx(select)?;
@@ -73663,6 +73695,10 @@ impl Connection {
     ) -> Result<()> {
         match statement {
             Statement::Select(select) => {
+                // bd-cdcli: every star expands before any name resolves.
+                if let Some(error) = select_star_expansion_error(select) {
+                    return Err(error);
+                }
                 // bd-k66zh: stock rejects an owned subquery aggregate call in
                 // some positions while preparing.
                 self.select_owned_subquery_aggregates(select)?;
@@ -73701,6 +73737,14 @@ impl Connection {
                 if let InsertSource::Select(select) = &insert.source {
                     let scoped_select = insert_source_select_for_validation(insert, select);
                     let select = scoped_select.as_ref();
+                    // bd-cdcli: the source's stars expand before its names
+                    // resolve and before its width is compared, once the
+                    // target is found (the relation pass checked its columns).
+                    if self.insert_select_target_check(insert).is_some()
+                        && let Some(error) = select_star_expansion_error(select)
+                    {
+                        return Err(error);
+                    }
                     let column_reference_preflight =
                         select_requires_column_reference_preflight(select, self);
                     if column_reference_preflight {
@@ -73741,6 +73785,13 @@ impl Connection {
             }
             Statement::CreateTable(create) => {
                 if let CreateTableBody::AsSelect(select) = &create.body {
+                    if self.create_table_as_select_is_noop(create)? {
+                        return Ok(());
+                    }
+                    // bd-cdcli: every star expands before any name resolves.
+                    if let Some(error) = select_star_expansion_error(select) {
+                        return Err(error);
+                    }
                     let column_reference_preflight =
                         select_requires_column_reference_preflight(select, self);
                     if column_reference_preflight {
@@ -93532,6 +93583,55 @@ impl Connection {
             return Err(reserved_object_name_error(name));
         }
         Ok(())
+    }
+
+    /// bd-nnnd8: stock checks a CREATE TABLE ... AS's name before its SELECT
+    /// (sqlite3StartTable runs first), and a name IF NOT EXISTS meets leaves
+    /// the SELECT unprepared: `Ok(true)` then, and nothing in it is checked.
+    fn create_table_as_select_is_noop(
+        &self,
+        create: &fsqlite_ast::CreateTableStatement,
+    ) -> Result<bool> {
+        if !matches!(self.attached_target_schema(&create.name), Ok(None)) {
+            return Ok(false);
+        }
+        self.create_table_name_check(&create.name, create.temporary, create.if_not_exists)
+    }
+
+    /// bd-cdcli: the checks stock makes on `statement` before it resolves any
+    /// name in it, for the column binder, which runs ahead of the validators
+    /// and must not pre-empt them: a CREATE TABLE ... AS's table name or an
+    /// INSERT ... SELECT's column list, then every star of the SELECT.
+    /// `Ok(true)` when the statement does nothing, as a CREATE TABLE ... AS
+    /// that IF NOT EXISTS meets never prepares its SELECT.
+    fn checks_before_name_resolution(&self, statement: &Statement) -> Result<bool> {
+        fn stars(select: &SelectStatement) -> Result<bool> {
+            select_star_expansion_error(select).map_or(Ok(false), Err)
+        }
+        match statement {
+            Statement::Select(select) => stars(select),
+            Statement::Insert(insert) => match &insert.source {
+                InsertSource::Select(select) => match self.insert_select_target_check(insert) {
+                    Some(columns) => {
+                        columns?;
+                        stars(&insert_source_select_for_validation(insert, select))
+                    }
+                    None => Ok(false),
+                },
+                _ => Ok(false),
+            },
+            Statement::CreateTable(create) => match &create.body {
+                CreateTableBody::AsSelect(select) => {
+                    if self.create_table_as_select_is_noop(create)? {
+                        return Ok(true);
+                    }
+                    stars(select)
+                }
+                CreateTableBody::Columns { .. } => Ok(false),
+            },
+            Statement::Explain { stmt, .. } => self.checks_before_name_resolution(stmt),
+            _ => Ok(false),
+        }
     }
 
     /// The checks stock's sqlite3StartTable makes on a CREATE TABLE's name
@@ -128298,10 +128398,9 @@ impl Connection {
                 let mut values = Vec::with_capacity(columns.len());
                 for column in columns {
                     let ResultColumn::Expr { expr, .. } = column else {
-                        return Err(FrankenError::ParseError {
-                            offset: 0,
-                            detail: "no tables specified".to_owned(),
-                        });
+                        return Err(
+                            fromless_star_error(columns).unwrap_or_else(no_tables_specified_error)
+                        );
                     };
                     values.push(
                         self.eval_fromless_window_expr(
@@ -128729,10 +128828,9 @@ impl Connection {
                     );
                 }
                 ResultColumn::Star | ResultColumn::TableStar(_) => {
-                    return Err(FrankenError::ParseError {
-                        offset: 0,
-                        detail: "no tables specified".to_owned(),
-                    });
+                    return Err(
+                        fromless_star_error(columns).unwrap_or_else(no_tables_specified_error)
+                    );
                 }
             }
         }
@@ -146915,11 +147013,7 @@ impl Connection {
             .ok_or_else(|| {
                 FrankenError::FunctionError(format!("no such table: {}", insert.table.name))
             })?;
-            Self::validate_insert_target_columns(
-                table_schema,
-                &insert.table.name,
-                &insert.columns,
-            )?;
+            Self::validate_insert_target_columns(table_schema, &insert.table, &insert.columns)?;
             self.validate_table_index_runtime_dependencies(table_schema)?;
             // bd-rwaxp: derive the rowid-alias (INTEGER PRIMARY KEY) column from
             // the resolved schema — the same source the SELECT read path and the
@@ -199757,6 +199851,241 @@ fn limit_clause_names_a_column(limit: &fsqlite_ast::LimitClause) -> bool {
     limit_clause_first_column_ref(limit).is_some()
 }
 
+/// Stock's verbatim SQLITE_ERROR for a `*` with no FROM source, without the
+/// "SQL error at offset N:" prefix a `ParseError` displays (bd-cdcli).
+fn no_tables_specified_error() -> FrankenError {
+    FrankenError::FunctionError("no tables specified".to_owned())
+}
+
+/// bd-cdcli: the error SQLite's `selectExpander` reports for the stars of one
+/// result-column list, or `None` when every star expands. A bare `*` with no
+/// FROM fails "no tables specified" and an `X.*` naming no FROM source fails
+/// "no such table: X"; every star is expanded and `sqlite3ErrorMsg` replaces
+/// the message, so the LAST failing star of the list is the one reported.
+/// Stars expand while the statement is prepared, before any name in it is
+/// resolved and before a compound or INSERT width is checked.
+fn star_expansion_error(
+    columns: &[ResultColumn],
+    from: Option<&FromClause>,
+) -> Option<FrankenError> {
+    columns.iter().rev().find_map(|column| match column {
+        ResultColumn::Expr { .. } => None,
+        ResultColumn::Star => from.is_none().then(no_tables_specified_error),
+        ResultColumn::TableStar(name) => from
+            .is_none_or(|from| !SelectColumnReferenceScope::from_contains_source(from, name))
+            .then(|| FrankenError::NoSuchTable {
+                name: name.name.clone(),
+            }),
+    })
+}
+
+/// [`star_expansion_error`] for a result-column list with no FROM source.
+fn fromless_star_error(columns: &[ResultColumn]) -> Option<FrankenError> {
+    star_expansion_error(columns, None)
+}
+
+/// bd-cdcli: the error SQLite's star expansion (`sqlite3SelectExpand`)
+/// reports for `select`, or `None`. Stock expands the whole statement,
+/// nested SELECTs included, before it resolves any name or function in it,
+/// so this error comes ahead of every name, function, misuse and width error
+/// of the statement; callers check the FROM relations first, as stock looks
+/// them up during the same walk ahead of any star. The walk follows
+/// `sqlite3WalkSelect`: a compound from its last arm (`pPrior`); in each arm
+/// the FROM subqueries and the bodies of the CTEs it names, then the arm's
+/// own stars, then the subqueries of its result columns, WHERE, JOIN ON,
+/// GROUP BY and HAVING, and for the last arm its ORDER BY and LIMIT. The
+/// first error ends the walk: `selectExpander` skips every later SELECT once
+/// one is recorded. A NATURAL or USING join ends it without an error, since
+/// stock checks those columns ahead of the arm's stars and the column
+/// resolver reports both in that order.
+///
+/// Pending steps live on an explicit stack, so statement nesting costs no
+/// native stack. A CTE body is walked at its first reference only: it holds
+/// the same stars at every other one, and a recursive CTE names itself.
+fn select_star_expansion_error(select: &SelectStatement) -> Option<FrankenError> {
+    enum Task<'a> {
+        Select(&'a SelectStatement),
+        Core(&'a SelectCore),
+        From(&'a FromClause),
+        Source(&'a TableOrSubquery),
+        /// The core's own stars and expressions, once its FROM is walked.
+        Stars(&'a SelectCore),
+        Expr(&'a Expr),
+        /// Leave a SELECT or a CTE body: keep the outermost `keep` WITH
+        /// clauses and put back the ones `hidden` from the body.
+        RestoreScopes {
+            keep: usize,
+            hidden: Vec<&'a [fsqlite_ast::Cte]>,
+        },
+    }
+
+    /// Queue `from`'s ON terms, in FROM order. A leading parenthesized join
+    /// belongs to the same list: stock's parser merges it.
+    fn push_on_terms<'a>(mut from: &'a FromClause, tasks: &mut Vec<Task<'a>>) {
+        loop {
+            for join in from.joins.iter().rev() {
+                if let Some(JoinConstraint::On(expr)) = &join.constraint {
+                    tasks.push(Task::Expr(expr));
+                }
+            }
+            let TableOrSubquery::ParenJoin(inner) = &from.source else {
+                return;
+            };
+            from = inner;
+        }
+    }
+
+    // The WITH clauses in scope, outermost first.
+    let mut scopes: Vec<&[fsqlite_ast::Cte]> = Vec::new();
+    let mut walked_ctes: HashSet<*const fsqlite_ast::Cte> = HashSet::new();
+    let mut tasks = vec![Task::Select(select)];
+    while let Some(task) = tasks.pop() {
+        match task {
+            Task::Select(select) => {
+                tasks.push(Task::RestoreScopes {
+                    keep: scopes.len(),
+                    hidden: Vec::new(),
+                });
+                if let Some(with) = &select.with {
+                    scopes.push(&with.ctes);
+                }
+                let last_arm = if let Some(((_, last), earlier)) =
+                    select.body.compounds.split_last()
+                {
+                    tasks.push(Task::Core(&select.body.select));
+                    tasks.extend(earlier.iter().map(|(_, core)| Task::Core(core)));
+                    last
+                } else {
+                    &select.body.select
+                };
+                if let Some(limit) = &select.limit {
+                    tasks.extend(limit.offset.as_ref().map(Task::Expr));
+                    tasks.push(Task::Expr(&limit.limit));
+                }
+                tasks.extend(
+                    select
+                        .order_by
+                        .iter()
+                        .rev()
+                        .map(|term| Task::Expr(&term.expr)),
+                );
+                tasks.push(Task::Core(last_arm));
+            }
+            Task::Core(core) => match core {
+                SelectCore::Select { from, .. } => {
+                    tasks.push(Task::Stars(core));
+                    tasks.extend(from.as_ref().map(Task::From));
+                }
+                SelectCore::Values(rows) => {
+                    tasks.extend(rows.iter().flatten().rev().map(Task::Expr));
+                }
+            },
+            Task::From(from) => {
+                tasks.extend(
+                    from.joins
+                        .iter()
+                        .rev()
+                        .map(|join| Task::Source(&join.table)),
+                );
+                tasks.push(match &from.source {
+                    TableOrSubquery::ParenJoin(inner) => Task::From(inner),
+                    source => Task::Source(source),
+                });
+            }
+            Task::Source(source) => match source {
+                TableOrSubquery::Subquery { query, .. } => tasks.push(Task::Select(query)),
+                TableOrSubquery::ParenJoin(inner) => {
+                    // Not leading, so stock makes it a subquery of its own.
+                    push_on_terms(inner, &mut tasks);
+                    tasks.push(Task::From(inner));
+                }
+                TableOrSubquery::Table { name, .. } if name.schema.is_none() => {
+                    let cte = scopes.iter().enumerate().rev().find_map(|(scope, ctes)| {
+                        ctes.iter()
+                            .find(|cte| cte.name.eq_ignore_ascii_case(&name.name))
+                            .map(|cte| (scope, cte))
+                    });
+                    if let Some((scope, cte)) = cte
+                        && walked_ctes.insert(std::ptr::from_ref(cte))
+                    {
+                        // The body sees its own WITH clause and the ones
+                        // around it, not those between it and this reference.
+                        let hidden = scopes.split_off(scope + 1);
+                        tasks.push(Task::RestoreScopes {
+                            keep: scopes.len(),
+                            hidden,
+                        });
+                        tasks.push(Task::Select(&cte.query));
+                    }
+                }
+                TableOrSubquery::Table { .. } | TableOrSubquery::TableFunction { .. } => {}
+            },
+            Task::Stars(core) => {
+                let SelectCore::Select {
+                    columns,
+                    from,
+                    where_clause,
+                    group_by,
+                    having,
+                    ..
+                } = core
+                else {
+                    continue;
+                };
+                if from.as_ref().is_some_and(from_has_natural_or_using_join) {
+                    return None;
+                }
+                if let Some(error) = star_expansion_error(columns, from.as_ref()) {
+                    return Some(error);
+                }
+                tasks.extend(having.as_deref().map(Task::Expr));
+                tasks.extend(group_by.iter().rev().map(Task::Expr));
+                // `sqlite3ProcessJoin` appends each ON term to the WHERE.
+                if let Some(from) = from {
+                    push_on_terms(from, &mut tasks);
+                }
+                tasks.extend(where_clause.as_deref().map(Task::Expr));
+                tasks.extend(columns.iter().rev().filter_map(|column| match column {
+                    ResultColumn::Expr { expr, .. } => Some(Task::Expr(expr)),
+                    ResultColumn::Star | ResultColumn::TableStar(_) => None,
+                }));
+            }
+            Task::Expr(expr) => cte_cursor_budget::push_expr_children_for_subquery_walk(
+                expr,
+                &mut tasks,
+                Task::Expr,
+                Task::Select,
+            ),
+            Task::RestoreScopes { keep, hidden } => {
+                scopes.truncate(keep);
+                scopes.extend(hidden);
+            }
+        }
+    }
+    None
+}
+
+/// Whether `from`, or a parenthesized join in it, has a NATURAL or USING join.
+fn from_has_natural_or_using_join(from: &FromClause) -> bool {
+    let mut pending = vec![from];
+    while let Some(from) = pending.pop() {
+        if from.joins.iter().any(|join| {
+            join.join_type.natural || matches!(join.constraint, Some(JoinConstraint::Using(_)))
+        }) {
+            return true;
+        }
+        pending.extend(
+            std::iter::once(&from.source)
+                .chain(from.joins.iter().map(|join| &join.table))
+                .filter_map(|source| match source {
+                    TableOrSubquery::ParenJoin(inner) => Some(&**inner),
+                    _ => None,
+                }),
+        );
+    }
+    false
+}
+
 /// Enforce the static projection rule for a SELECT without a FROM source.
 ///
 /// This must run before the LIMIT-zero short circuit: SQLite resolves `*`
@@ -199774,21 +200103,8 @@ fn validate_fromless_projection_shape(select: &SelectStatement) -> Result<()> {
     else {
         return Ok(());
     };
-    for column in columns {
-        match column {
-            ResultColumn::Expr { .. } => {}
-            ResultColumn::Star => {
-                return Err(FrankenError::ParseError {
-                    offset: 0,
-                    detail: "no tables specified".to_owned(),
-                });
-            }
-            ResultColumn::TableStar(name) => {
-                return Err(FrankenError::NoSuchTable {
-                    name: name.name.clone(),
-                });
-            }
-        }
+    if let Some(error) = fromless_star_error(columns) {
+        return Err(error);
     }
     if let Some(col_ref) = select.limit.as_ref().and_then(limit_clause_first_column_ref) {
         return Err(FrankenError::NoSuchColumn {
@@ -207089,27 +207405,8 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
                 }
             }
             SelectCore::Select { columns, from, .. } => {
-                for column in columns {
-                    match column {
-                        ResultColumn::Star if from.is_none() => {
-                            return Err(FrankenError::ParseError {
-                                offset: 0,
-                                detail: "no tables specified".to_owned(),
-                            });
-                        }
-                        ResultColumn::TableStar(name)
-                            if from.as_ref().is_none_or(|from| {
-                                !SelectColumnReferenceScope::from_contains_source(from, name)
-                            }) =>
-                        {
-                            return Err(FrankenError::NoSuchTable {
-                                name: name.name.clone(),
-                            });
-                        }
-                        ResultColumn::Expr { .. }
-                        | ResultColumn::Star
-                        | ResultColumn::TableStar(_) => {}
-                    }
+                if let Some(error) = star_expansion_error(columns, from.as_ref()) {
+                    return Err(error);
                 }
             }
         }
@@ -207406,10 +207703,7 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
                                 );
                                 width_is_exact &= from_column_names.width_is_exact;
                             } else {
-                                return Err(FrankenError::ParseError {
-                                    offset: 0,
-                                    detail: "no tables specified".to_owned(),
-                                });
+                                return Err(no_tables_specified_error());
                             }
                         }
                         ResultColumn::TableStar(name) => {
@@ -208650,10 +208944,9 @@ fn resolve_fromless_group_expr<'a>(
             })?;
         return match &columns[index] {
             ResultColumn::Expr { expr, .. } => Ok(expr),
-            ResultColumn::Star | ResultColumn::TableStar(_) => Err(FrankenError::ParseError {
-                offset: 0,
-                detail: "no tables specified".to_owned(),
-            }),
+            ResultColumn::Star | ResultColumn::TableStar(_) => {
+                Err(fromless_star_error(columns).unwrap_or_else(no_tables_specified_error))
+            }
         };
     }
     let Some(index) = resolve_order_term_idx(expr, columns) else {
@@ -208661,10 +208954,9 @@ fn resolve_fromless_group_expr<'a>(
     };
     match &columns[index] {
         ResultColumn::Expr { expr, .. } => Ok(expr),
-        ResultColumn::Star | ResultColumn::TableStar(_) => Err(FrankenError::ParseError {
-            offset: 0,
-            detail: "no tables specified".to_owned(),
-        }),
+        ResultColumn::Star | ResultColumn::TableStar(_) => {
+            Err(fromless_star_error(columns).unwrap_or_else(no_tables_specified_error))
+        }
     }
 }
 
@@ -211340,6 +211632,16 @@ fn compile_expression_select(
             "compound SELECT is not supported in this connection path".to_owned(),
         ));
     }
+    // bd-cdcli: the stars expand before any name or function is resolved.
+    if let SelectCore::Select {
+        columns,
+        from: None,
+        ..
+    } = &select.body.select
+        && let Some(error) = fromless_star_error(columns)
+    {
+        return Err(error);
+    }
 
     // bd-l2si0: expand row-value (tuple) comparisons (e.g. `SELECT (1,2) < (1,3)`
     // or `SELECT 1 WHERE (1,NULL) = (1,2)`) into scalar boolean expressions; the
@@ -211489,11 +211791,10 @@ fn compile_expression_select(
                 for (idx, column) in columns.iter().enumerate() {
                     let expr = match column {
                         ResultColumn::Expr { expr, .. } => expr,
+                        // The star check at the top already refused these.
                         ResultColumn::Star | ResultColumn::TableStar(_) => {
-                            return Err(FrankenError::NotImplemented(
-                                "star expansion requires name resolution and FROM sources"
-                                    .to_owned(),
-                            ));
+                            return Err(fromless_star_error(columns)
+                                .unwrap_or_else(no_tables_specified_error));
                         }
                     };
 
@@ -334234,8 +334535,10 @@ mod pager_routing_tests {
                 .query("INSERT INTO aux.t VALUES (1, 2) RETURNING aux.t.*;")
                 .await
                 .expect_err("RETURNING TABLE.* must be rejected (stock parity)");
-            assert!(
-                matches!(err, FrankenError::ParseError { .. }),
+            // bd-cdcli: stock's text verbatim, without "SQL error at offset 0:".
+            assert_eq!(
+                err.to_string(),
+                "RETURNING may not use \"TABLE.*\" wildcards",
                 "got {err:?}"
             );
         });
@@ -334261,8 +334564,10 @@ mod pager_routing_tests {
                 )
                 .await
                 .expect_err("RETURNING TABLE.* must be rejected (stock parity)");
-            assert!(
-                matches!(err, FrankenError::ParseError { .. }),
+            // bd-cdcli: stock's text verbatim, without "SQL error at offset 0:".
+            assert_eq!(
+                err.to_string(),
+                "RETURNING may not use \"TABLE.*\" wildcards",
                 "got {err:?}"
             );
         });
@@ -334373,8 +334678,10 @@ mod pager_routing_tests {
                 .query("UPDATE aux.t SET present = 2 WHERE id = 1 RETURNING aux.t.*;")
                 .await
                 .expect_err("RETURNING TABLE.* must be rejected (stock parity)");
-            assert!(
-                matches!(err, FrankenError::ParseError { .. }),
+            // bd-cdcli: stock's text verbatim, without "SQL error at offset 0:".
+            assert_eq!(
+                err.to_string(),
+                "RETURNING may not use \"TABLE.*\" wildcards",
                 "got {err:?}"
             );
         });
@@ -334400,8 +334707,10 @@ mod pager_routing_tests {
                 .query("DELETE FROM aux.t WHERE id = 1 RETURNING aux.t.*;")
                 .await
                 .expect_err("RETURNING TABLE.* must be rejected (stock parity)");
-            assert!(
-                matches!(err, FrankenError::ParseError { .. }),
+            // bd-cdcli: stock's text verbatim, without "SQL error at offset 0:".
+            assert_eq!(
+                err.to_string(),
+                "RETURNING may not use \"TABLE.*\" wildcards",
                 "got {err:?}"
             );
 

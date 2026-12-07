@@ -250,7 +250,8 @@ impl Connection {
     /// bd-at0bx: bind the statement's `schema.table.column` references as
     /// SQLite does (see the module docs). Returns the rewritten statement,
     /// `None` when there is nothing to rewrite, or stock's "no such column" /
-    /// "ambiguous column name" error.
+    /// "ambiguous column name" error, unless a check stock makes before any
+    /// name resolves fails first (`Connection::checks_before_name_resolution`).
     ///
     /// This is the shared pre-execution entry point for direct and prepared
     /// statements. After binding, schema-only SELECTs may also lower a
@@ -262,7 +263,18 @@ impl Connection {
         let bound = if statement_needs_binding(statement)
             || statement_shares_a_name_across_queries(statement)
         {
-            bind_schema_qualified_columns_with(self, statement)?
+            match bind_schema_qualified_columns_with(self, statement) {
+                Ok(bound) => bound,
+                // bd-cdcli: what stock checks before it resolves any name
+                // (a CREATE TABLE's name, an INSERT's column list, the
+                // stars) comes ahead of the binder's own error.
+                Err(error) => {
+                    if self.checks_before_name_resolution(statement)? {
+                        return Ok(None);
+                    }
+                    return Err(error);
+                }
+            }
         } else {
             None
         };

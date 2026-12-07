@@ -46558,20 +46558,26 @@ fn result_column_count_usize(columns: &[ResultColumn], table: &TableSchema) -> u
     count
 }
 
+/// bd-cdcli: the error SQLite reports for the stars of a FROM-less result
+/// list, or `None` when it has none. `*` fails "no tables specified" and `X.*`
+/// fails "no such table: X"; every star is expanded and sqlite3ErrorMsg
+/// replaces the message, so the last star of the list is the one reported.
+fn fromless_star_error(columns: &[ResultColumn]) -> Option<CodegenError> {
+    columns.iter().rev().find_map(|col| match col {
+        ResultColumn::Expr { .. } => None,
+        ResultColumn::Star => Some(CodegenError::SqlError("no tables specified".to_owned())),
+        ResultColumn::TableStar(name) => Some(CodegenError::TableNotFound(name.name.clone())),
+    })
+}
+
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 fn result_column_count_without_from(columns: &[ResultColumn]) -> Result<i32, CodegenError> {
-    let mut count = 0i32;
-    for col in columns {
-        match col {
-            ResultColumn::Expr { .. } => count += 1,
-            ResultColumn::Star | ResultColumn::TableStar(_) => {
-                return Err(CodegenError::Unsupported(
-                    "INSERT ... SELECT without FROM does not support `*` projections".to_owned(),
-                ));
-            }
-        }
+    // SQLite expands the source SELECT's stars before it checks the INSERT
+    // width, so a star error wins over a width mismatch.
+    if let Some(error) = fromless_star_error(columns) {
+        return Err(error);
     }
-    Ok(count)
+    Ok(columns.len() as i32)
 }
 
 /// Emit Column instructions to read result columns into registers.
@@ -46833,10 +46839,10 @@ fn emit_projection_without_from(
                 emit_expr(b, expr, reg, None);
                 reg += 1;
             }
+            // Its callers count the columns first, which refuses any star.
             ResultColumn::Star | ResultColumn::TableStar(_) => {
-                return Err(CodegenError::Unsupported(
-                    "INSERT ... SELECT without FROM does not support `*` projections".to_owned(),
-                ));
+                return Err(fromless_star_error(columns)
+                    .unwrap_or_else(|| CodegenError::SqlError("no tables specified".to_owned())));
             }
         }
     }
