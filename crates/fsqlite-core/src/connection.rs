@@ -28922,6 +28922,9 @@ impl Connection {
                     // DB, so it cannot see the real `main`). Materialize the
                     // uncorrelated subqueries here on the outer connection and
                     // retry, so the now single-schema write reaches the child.
+                    // bd-z9o9g: a main/temp target is inlined the same way and,
+                    // once it reads main/temp only, runs on this connection.
+                    let mut delegated_params = params;
                     let (target_schema, effective_update): (
                         String,
                         Cow<'_, fsqlite_ast::UpdateStatement>,
@@ -28929,13 +28932,17 @@ impl Connection {
                         Ok(None) => return Ok(None),
                         Ok(Some(schema)) => (schema, Cow::Borrowed(update)),
                         Err(mixed_error) => {
-                            let Some(target_schema) =
-                                self.attached_target_schema(&update.table.name)?
-                            else {
-                                return Err(mixed_error);
+                            let target_schema = self.attached_target_schema(&update.table.name)?;
+                            // bd-z9o9g: the inlined subqueries run without the
+                            // statement's parameters, so bind them first.
+                            let bound = match params {
+                                Some(values) => {
+                                    Cow::Owned(bind_update_statement_params(update, values)?)
+                                }
+                                None => Cow::Borrowed(update),
                             };
                             let Some(materialized) = self
-                                .materialize_attached_update_cross_schema_subqueries(update)
+                                .materialize_attached_update_cross_schema_subqueries(&bound)
                                 .await
                                 .ok()
                                 .flatten()
@@ -28946,8 +28953,21 @@ impl Connection {
                                 let registry = self.attached_schemas.borrow();
                                 determine_attached_update_schema(&materialized, &registry)
                             };
-                            match reresolved {
-                                Ok(Some(schema)) if schema.eq_ignore_ascii_case(&target_schema) => {
+                            match (target_schema, reresolved) {
+                                (None, Ok(None)) => {
+                                    let _compiled_cache_guard = BoolCellRestoreGuard::new(
+                                        &self.bypass_compiled_cache,
+                                        true,
+                                    );
+                                    return self
+                                        .execute_statement(&Statement::Update(materialized), None)
+                                        .await
+                                        .map(Some);
+                                }
+                                (Some(target_schema), Ok(Some(schema)))
+                                    if schema.eq_ignore_ascii_case(&target_schema) =>
+                                {
+                                    delegated_params = None;
                                     (schema, Cow::Owned(materialized))
                                 }
                                 _ => return Err(mixed_error),
@@ -28978,7 +28998,7 @@ impl Connection {
                         .with_attached_connection_async(&target_schema, async |conn| {
                             let previous_last_insert_rowid = conn.current_last_insert_rowid();
                             let result = conn
-                                .execute_statement(&Statement::Update(rewritten), params)
+                                .execute_statement(&Statement::Update(rewritten), delegated_params)
                                 .await;
                             let changes = conn.last_changes.get();
                             if let Err(error) = result.as_ref() {
@@ -29025,7 +29045,9 @@ impl Connection {
                     // `WHERE id NOT IN (SELECT id FROM main.t)`) is rejected by
                     // the resolver. Materialize the uncorrelated subqueries here
                     // and retry so the now single-schema delete reaches the
-                    // attached child.
+                    // attached child. bd-z9o9g: a main/temp target is inlined
+                    // the same way and then runs on this connection.
+                    let mut delegated_params = params;
                     let (target_schema, effective_delete): (
                         String,
                         Cow<'_, fsqlite_ast::DeleteStatement>,
@@ -29033,13 +29055,16 @@ impl Connection {
                         Ok(None) => return Ok(None),
                         Ok(Some(schema)) => (schema, Cow::Borrowed(delete)),
                         Err(mixed_error) => {
-                            let Some(target_schema) =
-                                self.attached_target_schema(&delete.table.name)?
-                            else {
-                                return Err(mixed_error);
+                            let target_schema = self.attached_target_schema(&delete.table.name)?;
+                            // bd-z9o9g: bind the parameters before inlining.
+                            let bound = match params {
+                                Some(values) => {
+                                    Cow::Owned(bind_delete_statement_params(delete, values)?)
+                                }
+                                None => Cow::Borrowed(delete),
                             };
                             let Some(materialized) = self
-                                .materialize_attached_delete_cross_schema_subqueries(delete)
+                                .materialize_attached_delete_cross_schema_subqueries(&bound)
                                 .await
                                 .ok()
                                 .flatten()
@@ -29050,8 +29075,21 @@ impl Connection {
                                 let registry = self.attached_schemas.borrow();
                                 determine_attached_delete_schema(&materialized, &registry)
                             };
-                            match reresolved {
-                                Ok(Some(schema)) if schema.eq_ignore_ascii_case(&target_schema) => {
+                            match (target_schema, reresolved) {
+                                (None, Ok(None)) => {
+                                    let _compiled_cache_guard = BoolCellRestoreGuard::new(
+                                        &self.bypass_compiled_cache,
+                                        true,
+                                    );
+                                    return self
+                                        .execute_statement(&Statement::Delete(materialized), None)
+                                        .await
+                                        .map(Some);
+                                }
+                                (Some(target_schema), Ok(Some(schema)))
+                                    if schema.eq_ignore_ascii_case(&target_schema) =>
+                                {
+                                    delegated_params = None;
                                     (schema, Cow::Owned(materialized))
                                 }
                                 _ => return Err(mixed_error),
@@ -29079,7 +29117,7 @@ impl Connection {
                     let (rows, changes) = self
                         .with_attached_connection_async(&target_schema, async |conn| {
                             let rows = conn
-                                .execute_statement(&Statement::Delete(rewritten), params)
+                                .execute_statement(&Statement::Delete(rewritten), delegated_params)
                                 .await?;
                             self.adopt_attached_count_changes(conn);
                             Ok((rows, conn.last_changes.get()))
@@ -69580,7 +69618,9 @@ impl Connection {
             || self.temp_target_is_missing(&update.table.name).is_some()
             || self.view_index_of(&update.table.name.name).is_some()
             || self.update_from_needs_select_path(update)
-            || determine_attached_update_schema(update, &registry)?.is_some())
+            || attached_dml_usage_requires_dispatch(determine_attached_update_schema(
+                update, &registry,
+            ))?)
     }
 
     /// The compiled UPDATE join opens named B-trees and supports only inner
@@ -69622,7 +69662,9 @@ impl Connection {
             || self.main_target_is_temp_only(&delete.table.name)
             || self.temp_target_is_missing(&delete.table.name).is_some()
             || self.view_index_of(&delete.table.name.name).is_some()
-            || determine_attached_delete_schema(delete, &registry)?.is_some())
+            || attached_dml_usage_requires_dispatch(determine_attached_delete_schema(
+                delete, &registry,
+            ))?)
     }
 
     fn prepared_update_supports_precompiled_program(update: &fsqlite_ast::UpdateStatement) -> bool {
@@ -158249,6 +158291,21 @@ fn resolve_attached_schema_usage(
     Ok(usage.attached_schemas.into_iter().next())
 }
 
+/// bd-z9o9g: whether a prepared UPDATE/DELETE must run through the dispatcher,
+/// given its attached-schema usage. An attached target must be delegated. So
+/// must a statement mixing an attached schema with main/temp (or two attached
+/// schemas): the dispatcher inlines its uncorrelated subqueries at each
+/// execution and refuses only what it cannot inline. Stock prepares these
+/// statements, so prepare does not refuse them. Other errors (an unknown
+/// schema) still fail prepare.
+fn attached_dml_usage_requires_dispatch(usage: Result<Option<String>>) -> Result<bool> {
+    match usage {
+        Ok(schema) => Ok(schema.is_some()),
+        Err(FrankenError::NotImplemented(_)) => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
 fn select_references_non_main_schema(select: &SelectStatement) -> bool {
     let mut found = false;
     let _ = visit_select_qualified_names(select, &mut |name| {
@@ -213517,6 +213574,27 @@ fn bind_placeholders_in_delete_statement(
         }
     }
     Ok(())
+}
+
+/// bd-z9o9g: a copy of `update` whose placeholders are replaced by the values
+/// `params` binds to them, numbered as stock numbers them.
+fn bind_update_statement_params(
+    update: &fsqlite_ast::UpdateStatement,
+    params: &[SqliteValue],
+) -> Result<fsqlite_ast::UpdateStatement> {
+    let mut bound = update.clone();
+    bind_placeholders_in_update_statement(&mut bound, &mut BindParamState::default(), params)?;
+    Ok(bound)
+}
+
+/// bd-z9o9g: DELETE counterpart of [`bind_update_statement_params`].
+fn bind_delete_statement_params(
+    delete: &fsqlite_ast::DeleteStatement,
+    params: &[SqliteValue],
+) -> Result<fsqlite_ast::DeleteStatement> {
+    let mut bound = delete.clone();
+    bind_placeholders_in_delete_statement(&mut bound, &mut BindParamState::default(), params)?;
+    Ok(bound)
 }
 
 fn emit_case_expr(
