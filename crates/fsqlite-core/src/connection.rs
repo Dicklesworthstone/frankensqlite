@@ -37708,7 +37708,7 @@ impl Connection {
             // max()" error that stock and frank's query()/execute() paths raise.
             // Mirror execute()'s fix so query_with_params matches. bd-w39k0.
             if let Statement::Select(select) = statements[0].as_ref() {
-                self.with_fallback_function_registry(|| validate_aggregate_window_misuse(select))?;
+                self.validate_select_aggregate_window_misuse(select)?;
             }
             let prepared = self.prepare_after_background_status(sql).await?;
             return prepared
@@ -37768,7 +37768,7 @@ impl Connection {
             // entry point also rejects e.g. `SELECT max(x) FROM t WHERE max(x)>0`
             // instead of silently accepting it. bd-w39k0.
             if let Statement::Select(select) = statements[0].as_ref() {
-                self.with_fallback_function_registry(|| validate_aggregate_window_misuse(select))?;
+                self.validate_select_aggregate_window_misuse(select)?;
             }
             let prepared = self.prepare_after_background_status(sql).await?;
             // As in `PreparedStatement::query_with_params_for_each`: re-prepare
@@ -37840,7 +37840,7 @@ impl Connection {
             // entry point also rejects e.g. `SELECT max(x) FROM t WHERE max(x)>0`
             // instead of silently accepting it. bd-w39k0.
             if let Statement::Select(select) = statements[0].as_ref() {
-                self.with_fallback_function_registry(|| validate_aggregate_window_misuse(select))?;
+                self.validate_select_aggregate_window_misuse(select)?;
             }
             let prepared = self.prepare_after_background_status(sql).await?;
             return prepared
@@ -37904,7 +37904,7 @@ impl Connection {
             // entry point also rejects e.g. `SELECT max(x) FROM t WHERE max(x)>0`
             // instead of silently accepting it. bd-w39k0.
             if let Statement::Select(select) = statements[0].as_ref() {
-                self.with_fallback_function_registry(|| validate_aggregate_window_misuse(select))?;
+                self.validate_select_aggregate_window_misuse(select)?;
             }
             let prepared = self.prepare_after_background_status(sql).await?;
             return prepared
@@ -38245,7 +38245,7 @@ impl Connection {
             // and frank's `query()` path raise. Run the SELECT misuse validation
             // here so `execute()` matches. bd-prepare-time-validation-bypass.
             if let Statement::Select(select) = statements[0].as_ref() {
-                self.with_fallback_function_registry(|| validate_aggregate_window_misuse(select))?;
+                self.validate_select_aggregate_window_misuse(select)?;
             }
             let prepared =
                 with_statement_stack_reserve(Box::pin(self.prepare_after_background_status(sql)))
@@ -38576,7 +38576,7 @@ impl Connection {
             // row-discarding parameterized path also rejects e.g. `SELECT max(x)
             // FROM t WHERE max(x)>0` instead of silently accepting it. bd-w39k0.
             if let Statement::Select(select) = statements[0].as_ref() {
-                self.with_fallback_function_registry(|| validate_aggregate_window_misuse(select))?;
+                self.validate_select_aggregate_window_misuse(select)?;
             }
             let prepared = self.prepare_after_background_status(sql).await?;
             return prepared
@@ -50995,11 +50995,12 @@ impl Connection {
                 // bd-c9v0f + bd-pw68x: reject out-of-range ORDER BY/GROUP BY
                 // ordinals and unknown INDEXED BY hints, matching SQLite.
                 self.validate_select_ordinals_and_hints(select)?;
-                // bd-fuxgg: reject aggregate-in-WHERE, nested aggregates,
+                // bd-fuxgg + bd-zki6v: reject aggregate-in-WHERE, nested aggregates,
                 // aggregate/window in GROUP BY, window in HAVING, and aggregates
                 // in a recursive-CTE recursive term, matching SQLite's "misuse"
-                // errors (frank was too permissive).
-                self.with_fallback_function_registry(|| validate_aggregate_window_misuse(select))?;
+                // errors while giving column/table name resolution precedence on
+                // the cold error path.
+                self.validate_select_aggregate_window_misuse(select)?;
                 // bd-k66zh: aggregate calls its subqueries hold for this core,
                 // with stock's misuse errors for the positions it rejects.
                 let owned_subquery_aggregates = self.select_owned_subquery_aggregates(select)?;
@@ -65928,10 +65929,17 @@ impl Connection {
                         select,
                         column_reference_preflight,
                     )?;
-                    // bd-h4lyw: reject aggregate/window misuse in CTAS sources.
-                    self.with_fallback_function_registry(|| {
+                    // bd-h4lyw + bd-zki6v: reject aggregate/window misuse in CTAS
+                    // sources, giving column/table resolution precedence on the
+                    // cold error path.
+                    if let Err(err) = self.with_fallback_function_registry(|| {
                         validate_aggregate_window_misuse(select)
-                    })?;
+                    }) {
+                        if !column_reference_preflight {
+                            self.validate_select_column_references(select)?;
+                        }
+                        return Err(err);
+                    }
                     let collation_registry =
                         lock_unpoisoned(self.collation_registry.as_ref()).clone();
                     validate_select_collation_consumers(
@@ -67906,6 +67914,23 @@ impl Connection {
     /// Runtime callers must first replace valid references to their current
     /// outer row with `BoundOuterValue`. The resolver still carries lexical
     /// scopes for subqueries nested inside that bound SELECT.
+    /// Validate aggregate/window placement and function calls on `select`.
+    ///
+    /// Resolves table and column names on the cold error path so missing-table
+    /// and missing-column errors take precedence over function-call/misuse
+    /// errors (bd-zki6v), matching SQLite 3.54.1 with zero overhead on valid
+    /// queries.
+    fn validate_select_aggregate_window_misuse(&self, select: &SelectStatement) -> Result<()> {
+        if let Err(err) =
+            self.with_fallback_function_registry(|| validate_aggregate_window_misuse(select))
+        {
+            SelectRelationResolver::new(self).validate_select(select)?;
+            self.validate_select_column_references(select)?;
+            return Err(err);
+        }
+        Ok(())
+    }
+
     fn validate_select_column_references(&self, select: &SelectStatement) -> Result<()> {
         self.validate_select_column_references_with_span(select)
             .map_err(|(err, _)| err)
@@ -142405,6 +142430,13 @@ fn validate_function_call_modifiers_in_expr(expr: &Expr) -> Result<()> {
             span,
             ..
         } => {
+            // bd-zki6v: SQLite resolves argument 0 before reporting the call's
+            // own unknown-function or wrong-arity error.
+            if let FunctionArgs::List(args) = args
+                && let Some(first) = args.first()
+            {
+                validate_function_call_modifiers_in_expr(first)?;
+            }
             validate_function_call_header(
                 name,
                 args,
@@ -142415,7 +142447,7 @@ fn validate_function_call_modifiers_in_expr(expr: &Expr) -> Result<()> {
                 *span,
             )?;
             if let FunctionArgs::List(args) = args {
-                for expr in args {
+                for expr in args.iter().skip(1) {
                     validate_function_call_modifiers_in_expr(expr)?;
                 }
             }
@@ -192968,6 +193000,8 @@ struct SelectColumnReferenceResolver<'connection, 'select> {
     view_state: Rc<RefCell<SelectViewValidationState>>,
     named_window_scopes: Vec<&'select [fsqlite_ast::WindowDef]>,
     missing_bare_column_span: Option<Span>,
+    deferred_function_error: Option<(FrankenError, Option<u32>)>,
+    deferred_function_error_seq: u64,
 }
 
 impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
@@ -192984,6 +193018,8 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
             view_state: Rc::new(RefCell::new(SelectViewValidationState::default())),
             named_window_scopes: Vec::new(),
             missing_bare_column_span: None,
+            deferred_function_error: None,
+            deferred_function_error_seq: 0,
         }
     }
 
@@ -193003,7 +193039,24 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
             view_state,
             named_window_scopes: Vec::new(),
             missing_bare_column_span: None,
+            deferred_function_error: None,
+            deferred_function_error_seq: 0,
         }
+    }
+
+    fn record_deferred_function_error(&mut self, err: FrankenError) {
+        self.deferred_function_error = Some((err, take_error_byte_offset()));
+        self.deferred_function_error_seq = self.deferred_function_error_seq.wrapping_add(1);
+    }
+
+    fn flush_deferred_function_error(&mut self) -> Result<()> {
+        if let Some((err, offset)) = self.deferred_function_error.take() {
+            if let Some(offset) = offset {
+                set_error_byte_offset(offset);
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn validate_select_layout(&mut self, select: &'select SelectStatement) -> Result<()> {
@@ -194480,8 +194533,23 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     fn validate_expr(
+        &mut self,
+        expr: &'select Expr,
+        scope: &SelectColumnReferenceScope,
+        alias_use: SelectOutputAliasUse,
+    ) -> Result<()> {
+        self.deferred_function_error = None;
+        let result = self.validate_expr_walk(expr, scope, alias_use);
+        if result.is_err() {
+            self.deferred_function_error = None;
+            return result;
+        }
+        self.flush_deferred_function_error()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn validate_expr_walk(
         &mut self,
         expr: &'select Expr,
         scope: &SelectColumnReferenceScope,
@@ -194493,7 +194561,7 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
         match expr {
             Expr::Raise { message, .. } => {
                 if let Some(message) = message {
-                    self.validate_expr(message, scope, alias_use)?;
+                    self.validate_expr_walk(message, scope, alias_use)?;
                 }
                 Ok(())
             }
@@ -194513,19 +194581,19 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
                 path: right,
                 ..
             } => {
-                self.validate_expr(left, scope, alias_use)?;
-                self.validate_expr(right, scope, alias_use)
+                self.validate_expr_walk(left, scope, alias_use)?;
+                self.validate_expr_walk(right, scope, alias_use)
             }
             Expr::UnaryOp { expr, .. }
             | Expr::IsNull { expr, .. }
             | Expr::Cast { expr, .. }
-            | Expr::Collate { expr, .. } => self.validate_expr(expr, scope, alias_use),
+            | Expr::Collate { expr, .. } => self.validate_expr_walk(expr, scope, alias_use),
             Expr::Between {
                 expr, low, high, ..
             } => {
-                self.validate_expr(expr, scope, alias_use)?;
-                self.validate_expr(low, scope, alias_use)?;
-                self.validate_expr(high, scope, alias_use)
+                self.validate_expr_walk(expr, scope, alias_use)?;
+                self.validate_expr_walk(low, scope, alias_use)?;
+                self.validate_expr_walk(high, scope, alias_use)
             }
             Expr::In { expr, set, .. } => {
                 if matches!(set, InSet::List(values) if values.is_empty()) {
@@ -194546,8 +194614,15 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
                 if let Some(select) = singleton_subquery {
                     // SQLite resolves an IN-subquery's SELECT before the LHS;
                     // an ordinary expression list retains LHS-first order.
-                    self.validate_nested_select(select, scope, alias_use)?;
-                    return self.validate_expr(expr, scope, alias_use);
+                    let saved = self.deferred_function_error.take();
+                    let saved_seq = self.deferred_function_error_seq;
+                    let nested = self.validate_nested_select(select, scope, alias_use);
+                    if nested.is_ok() {
+                        self.deferred_function_error = saved;
+                        self.deferred_function_error_seq = saved_seq;
+                    }
+                    nested?;
+                    return self.validate_expr_walk(expr, scope, alias_use);
                 }
                 if let (Expr::RowValue(lhs_values, _), InSet::List(values)) = (expr.as_ref(), set)
                     && values.len() > 1
@@ -194557,15 +194632,23 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
                     // SQLite materializes them: rightmost tuple first, each
                     // tuple's fields left-to-right, and only then the LHS.
                     for value in values.iter().rev() {
-                        self.validate_expr(value, scope, alias_use)?;
+                        self.validate_expr_walk(value, scope, alias_use)?;
                     }
-                    return self.validate_expr(expr, scope, alias_use);
+                    return self.validate_expr_walk(expr, scope, alias_use);
                 }
-                self.validate_expr(expr, scope, alias_use)?;
+                let lhs_seq = self.deferred_function_error_seq;
+                self.validate_expr_walk(expr, scope, alias_use)?;
+                // SQLite resolves an IN list with sqlite3ResolveExprListNames,
+                // which stops before the RHS list if resolving the LHS already
+                // set an error (e.g. `nosuchfn(1) IN (1, d)` -> `no such
+                // function: nosuchfn`).
+                if self.deferred_function_error_seq != lhs_seq {
+                    return self.flush_deferred_function_error();
+                }
                 match set {
                     InSet::List(values) => {
                         for value in values {
-                            self.validate_expr(value, scope, alias_use)?;
+                            self.validate_expr_walk(value, scope, alias_use)?;
                         }
                         Ok(())
                     }
@@ -194582,12 +194665,12 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
                 escape,
                 ..
             } => {
-                self.validate_expr(pattern, scope, alias_use)?;
+                self.validate_expr_walk(pattern, scope, alias_use)?;
                 if !matches!(op, LikeOp::Match) || !scope.is_match_table_operand(expr) {
-                    self.validate_expr(expr, scope, alias_use)?;
+                    self.validate_expr_walk(expr, scope, alias_use)?;
                 }
                 if let Some(escape) = escape {
-                    self.validate_expr(escape, scope, alias_use)?;
+                    self.validate_expr_walk(escape, scope, alias_use)?;
                 }
                 Ok(())
             }
@@ -194598,21 +194681,30 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
                 ..
             } => {
                 if let Some(operand) = operand {
-                    self.validate_expr(operand, scope, alias_use)?;
+                    self.validate_expr_walk(operand, scope, alias_use)?;
                 }
                 for (condition, value) in whens {
-                    self.validate_expr(condition, scope, alias_use)?;
-                    self.validate_expr(value, scope, alias_use)?;
+                    self.validate_expr_walk(condition, scope, alias_use)?;
+                    self.validate_expr_walk(value, scope, alias_use)?;
                 }
                 if let Some(else_expr) = else_expr {
-                    self.validate_expr(else_expr, scope, alias_use)?;
+                    self.validate_expr_walk(else_expr, scope, alias_use)?;
                 }
                 Ok(())
             }
             Expr::Subquery(select, _)
             | Expr::Exists {
                 subquery: select, ..
-            } => self.validate_nested_select(select, scope, alias_use),
+            } => {
+                let saved = self.deferred_function_error.take();
+                let saved_seq = self.deferred_function_error_seq;
+                let nested = self.validate_nested_select(select, scope, alias_use);
+                if nested.is_ok() {
+                    self.deferred_function_error = saved;
+                    self.deferred_function_error_seq = saved_seq;
+                }
+                nested
+            }
             Expr::FunctionCall {
                 name,
                 args,
@@ -194629,60 +194721,100 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
                         && ((is_current_aggregate_or_json_fn(name, args)
                             && !is_scalar_max_min(name, args))
                             || over.is_some());
-                if !resolved_aggregate_or_window {
-                    self.validate_function_arguments(name, args, scope, alias_use)?;
+                // bd-zki6v: SQLite's resolveExprStep resolves argument 0 first
+                // (for virtual-table function overloading) before validating
+                // the function name, arity, or modifiers. If arg 0 raises a
+                // missing-column error it aborts immediately; if arg 0 records
+                // an inner function error we skip the outer header check and
+                // still walk remaining args. If this call's own header fails,
+                // we defer the error and prune its remaining args/clauses
+                // (WRC_Prune) so sibling operands in the same expression can
+                // still surface a missing-column or later function error.
+                let seq_before = self.deferred_function_error_seq;
+                let first_arg_validated = if !resolved_aggregate_or_window
+                    && let FunctionArgs::List(arguments) = args
+                    && let Some(first_arg) = arguments.first()
+                {
+                    if !(is_fts5_aux_function_name(name) && scope.is_match_table_operand(first_arg))
+                    {
+                        self.validate_expr_walk(first_arg, scope, alias_use)?;
+                    }
+                    true
+                } else {
+                    false
+                };
+                if self.deferred_function_error_seq == seq_before
+                    && let Err(err) = validate_function_call_header(
+                        name,
+                        args,
+                        *distinct,
+                        order_by,
+                        filter.as_deref(),
+                        over.as_ref(),
+                        *span,
+                    )
+                {
+                    self.record_deferred_function_error(err);
+                    return Ok(());
                 }
-                validate_function_call_header(
-                    name,
-                    args,
-                    *distinct,
-                    order_by,
-                    filter.as_deref(),
-                    over.as_ref(),
-                    *span,
-                )?;
+                if !resolved_aggregate_or_window {
+                    self.validate_function_arguments_from(
+                        name,
+                        args,
+                        usize::from(first_arg_validated),
+                        scope,
+                        alias_use,
+                    )?;
+                }
                 if let Some(filter) = filter {
-                    self.validate_expr(filter, scope, alias_use)?;
+                    self.validate_expr_walk(filter, scope, alias_use)?;
                 }
                 if let Some(window) = over {
-                    self.validate_window(window, scope)?;
+                    let saved = self.deferred_function_error.take();
+                    let saved_seq = self.deferred_function_error_seq;
+                    let win_res = self.validate_window(window, scope);
+                    if win_res.is_ok() {
+                        self.deferred_function_error = saved;
+                        self.deferred_function_error_seq = saved_seq;
+                    }
+                    win_res?;
                 }
                 for term in order_by {
-                    self.validate_expr(&term.expr, scope, alias_use)?;
+                    self.validate_expr_walk(&term.expr, scope, alias_use)?;
                 }
                 if resolved_aggregate_or_window {
-                    self.validate_function_arguments(name, args, scope, alias_use)?;
+                    self.validate_function_arguments_from(name, args, 0, scope, alias_use)?;
                 }
                 Ok(())
             }
             Expr::RowValue(values, _) => {
                 for value in values {
-                    self.validate_expr(value, scope, alias_use)?;
+                    self.validate_expr_walk(value, scope, alias_use)?;
                 }
                 Ok(())
             }
         }
     }
 
-    fn validate_function_arguments(
+    fn validate_function_arguments_from(
         &mut self,
         name: &str,
         args: &'select FunctionArgs,
+        start_index: usize,
         scope: &SelectColumnReferenceScope,
         alias_use: SelectOutputAliasUse,
     ) -> Result<()> {
         let FunctionArgs::List(arguments) = args else {
             return Ok(());
         };
-        validate_likelihood_probability_arg(name, args)?;
-        for (index, argument) in arguments.iter().enumerate() {
+        for (index, argument) in arguments.iter().enumerate().skip(start_index) {
             if index == 0
                 && is_fts5_aux_function_name(name)
                 && scope.is_match_table_operand(argument)
             {
                 continue;
             }
-            self.validate_expr(argument, scope, alias_use)?;
+            self.validate_expr_walk(argument, scope, alias_use)?;
         }
         Ok(())
     }
@@ -195329,6 +195461,36 @@ impl<'a> SelectStructureResolver<'a> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn validate_function_call_header_with_name_precedence(
+        &self,
+        name: &str,
+        args: &FunctionArgs,
+        distinct: bool,
+        order_by: &[OrderingTerm],
+        filter: Option<&Expr>,
+        over: Option<&WindowSpec>,
+        span: Span,
+    ) -> Result<()> {
+        if let Err(err) =
+            validate_function_call_header(name, args, distinct, order_by, filter, over, span)
+        {
+            // bd-zki6v: when column-reference preflight was skipped for a
+            // simple SELECT, resolve table and column names on the cold error
+            // path before surfacing a function error so e.g. `SELECT nosuchfn(d)`
+            // and `SELECT abs(d, 1)` report `no such column: d`.
+            if !self.view_definition_mode
+                && !self.column_reference_preflight_completed
+                && let Some(root) = self.enclosing_selects.first()
+            {
+                SelectRelationResolver::new(self.connection).validate_select(root)?;
+                self.connection.validate_select_column_references(root)?;
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_lines)]
     fn validate_order_expr(
         &mut self,
@@ -195502,7 +195664,7 @@ impl<'a> SelectStructureResolver<'a> {
                 span,
                 ..
             } => {
-                validate_function_call_header(
+                self.validate_function_call_header_with_name_precedence(
                     name,
                     args,
                     *distinct,
@@ -195998,7 +196160,7 @@ impl<'a> SelectStructureResolver<'a> {
                 span,
                 ..
             } => {
-                validate_function_call_header(
+                self.validate_function_call_header_with_name_precedence(
                     name,
                     args,
                     *distinct,

@@ -851,3 +851,199 @@ fn tokenizer_error_surfaces_verbatim_end_to_end() {
         }
     });
 }
+
+fn stock_err_msg(err: &rusqlite::Error) -> String {
+    match err {
+        rusqlite::Error::SqlInputError { msg, .. }
+        | rusqlite::Error::SqliteFailure(_, Some(msg)) => msg.trim().to_owned(),
+        other => other.to_string().trim().to_owned(),
+    }
+}
+
+#[test]
+fn function_error_vs_missing_column_oracle_bd_zki6v() {
+    asupersync::test_utils::run_test(|| async {
+        // bd-zki6v: live SQLite 3.54.1 differential oracle covering function
+        // name/arity/modifier errors vs missing-column / missing-table errors
+        // across :memory: and file-backed connections for prepare(), query(),
+        // and execute().
+        let setup: &[&str] = &["CREATE TABLE t(a INT)"];
+        let select_cases: &[(&str, bool, &str)] = &[
+            // The four exact queries from bd-zki6v, FROM-less and FROM t:
+            ("fromless_nosuchfn_d", false, "SELECT nosuchfn(d)"),
+            ("from_nosuchfn_d", true, "SELECT nosuchfn(d) FROM t"),
+            ("fromless_abs_d_1", false, "SELECT abs(d, 1)"),
+            ("from_abs_d_1", true, "SELECT abs(d, 1) FROM t"),
+            ("fromless_1_or_nosuchfn_d", false, "SELECT 1 OR nosuchfn(d)"),
+            (
+                "from_1_or_nosuchfn_d",
+                true,
+                "SELECT 1 OR nosuchfn(d) FROM t",
+            ),
+            (
+                "fromless_1_or_d_or_nosuchfn_2",
+                false,
+                "SELECT 1 OR d OR nosuchfn(2)",
+            ),
+            (
+                "from_1_or_d_or_nosuchfn_2",
+                true,
+                "SELECT 1 OR d OR nosuchfn(2) FROM t",
+            ),
+            // Negative controls: valid args must still report function/arity errors:
+            ("fromless_nosuchfn_1", false, "SELECT nosuchfn(1)"),
+            ("from_nosuchfn_1", true, "SELECT nosuchfn(1) FROM t"),
+            ("fromless_abs_1_2", false, "SELECT abs(1, 2)"),
+            ("from_abs_1_2", true, "SELECT abs(1, 2) FROM t"),
+            ("fromless_alias_in_where", false, "SELECT 1 AS a WHERE nosuchfn(a)"),
+            // Text order and SQLite resolveExprStep WRC_Prune vs WRC_Abort rules:
+            ("text_order_missing_cols", false, "SELECT nosuch1 + nosuch2"),
+            ("arg1_missing_after_ok_arg0_nosuchfn", false, "SELECT nosuchfn(1, d)"),
+            ("arg1_missing_after_ok_arg0_abs", false, "SELECT abs(1, d)"),
+            ("from_arg1_missing_after_ok_arg0_abs", true, "SELECT abs(1, d) FROM t"),
+            ("prune_nosuchfn_or_d", false, "SELECT nosuchfn(2) OR d"),
+            ("prune_nosuchfn_plus_d", false, "SELECT nosuchfn(1) + d"),
+            ("abort_d_plus_nosuchfn", false, "SELECT d + nosuchfn(1)"),
+            ("prune_two_nosuchfn", false, "SELECT nosuchfn(1) + nosuchfn2(1)"),
+            ("col_list_boundary_fn_then_col", false, "SELECT nosuchfn(1), d"),
+            ("col_list_boundary_col_then_fn", false, "SELECT d, nosuchfn(1)"),
+            ("nested_arg0_fn_beats_outer_arity", false, "SELECT abs(nosuchfn(1), 2)"),
+            ("outer_arity_beats_arg1_fn", false, "SELECT abs(1, nosuchfn(1))"),
+            (
+                "chained_inner_fn_preserved",
+                false,
+                "SELECT nosuchfn1(1) + abs(nosuchfn2(1), 2)",
+            ),
+            ("inner_fn_then_arg1_col", false, "SELECT nosuchfn(nosuchfn2(1), d)"),
+            ("valid_outer_fn_then_arg1_col", false, "SELECT coalesce(nosuchfn(1), d)"),
+            (
+                "valid_outer_fn_two_inner_fns",
+                false,
+                "SELECT coalesce(nosuchfn(1), nosuchfn2(1))",
+            ),
+            ("in_lhs_fn_stops_before_rhs_col", false, "SELECT nosuchfn(1) IN (1, d)"),
+            ("in_lhs_col_aborts", false, "SELECT d IN (1, nosuchfn(1))"),
+            ("likelihood_arg0_col_wins", false, "SELECT likelihood(d, 2.0)"),
+            ("likelihood_arg1_prob_wins", false, "SELECT likelihood(1, d)"),
+            // Missing table beats function and column errors:
+            ("missing_table_nosuchfn_d", true, "SELECT nosuchfn(d) FROM nosuchtable"),
+            ("missing_table_abs_arity", true, "SELECT abs(1, 2) FROM nosuchtable"),
+            // Clauses (WHERE / ORDER BY / GROUP BY / HAVING / FILTER / OVER):
+            ("where_nosuchfn_d", true, "SELECT a FROM t WHERE nosuchfn(d)"),
+            ("where_abs_d_1", true, "SELECT a FROM t WHERE abs(d, 1)"),
+            ("order_by_nosuchfn_d", true, "SELECT a FROM t ORDER BY nosuchfn(d)"),
+            ("order_by_abs_d_1", true, "SELECT a FROM t ORDER BY abs(d, 1)"),
+            ("group_by_nosuchfn_d", true, "SELECT a FROM t GROUP BY nosuchfn(d)"),
+            (
+                "having_nosuchfn_d",
+                true,
+                "SELECT a FROM t GROUP BY a HAVING nosuchfn(d)",
+            ),
+            ("filter_arg0_col_wins", true, "SELECT abs(d) FILTER (WHERE 1) FROM t"),
+            (
+                "filter_non_agg_beats_filter_col",
+                true,
+                "SELECT abs(a) FILTER (WHERE d) FROM t",
+            ),
+            ("over_arg0_col_wins", true, "SELECT abs(d) OVER () FROM t"),
+            (
+                "over_scalar_beats_window_col",
+                true,
+                "SELECT abs(a) OVER (ORDER BY d) FROM t",
+            ),
+            ("sum_arity_arg0_col_wins", true, "SELECT sum(d, 1) FROM t"),
+            ("sum_arity_arg1_col_loses", true, "SELECT sum(1, d) FROM t"),
+        ];
+
+        let dml_cases: &[(&str, &str)] = &[
+            ("insert_select_nosuchfn_d", "INSERT INTO t SELECT nosuchfn(d) FROM t"),
+            ("ctas_nosuchfn_d", "CREATE TABLE t2 AS SELECT nosuchfn(d) FROM t"),
+        ];
+
+        let tmp = tempfile::tempdir().unwrap();
+        let modes: [(&str, Option<std::path::PathBuf>, Option<std::path::PathBuf>); 2] = [
+            ("memory", None, None),
+            (
+                "file",
+                Some(tmp.path().join("stock.db")),
+                Some(tmp.path().join("frank.db")),
+            ),
+        ];
+
+        for (mode, stock_path, frank_path) in modes {
+            let stock = match &stock_path {
+                Some(p) => rusqlite::Connection::open(p).unwrap(),
+                None => rusqlite::Connection::open_in_memory().unwrap(),
+            };
+            let frank = match &frank_path {
+                Some(p) => Connection::open(p.to_str().unwrap()).await.unwrap(),
+                None => Connection::open(":memory:").await.unwrap(),
+            };
+            for s in setup {
+                stock.execute(s, []).unwrap();
+                frank.execute(s).await.unwrap();
+            }
+
+            for &(label, _needs_table, sql) in select_cases {
+                let s_prep = stock.prepare(sql).map(|_| ()).map_err(|e| stock_err_msg(&e));
+                let f_prep = frank
+                    .prepare(sql)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string().trim().to_owned());
+                assert_eq!(
+                    f_prep, s_prep,
+                    "bd-zki6v mismatch ({label} [{mode} / prepare]): sql={sql}"
+                );
+                assert!(
+                    f_prep.is_err(),
+                    "bd-zki6v case must fail ({label} [{mode} / prepare]): sql={sql}"
+                );
+
+                let f_query = frank
+                    .query(sql)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string().trim().to_owned());
+                assert_eq!(
+                    f_query, s_prep,
+                    "bd-zki6v mismatch ({label} [{mode} / query]): sql={sql}"
+                );
+
+                let f_exec = frank
+                    .execute(sql)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string().trim().to_owned());
+                assert_eq!(
+                    f_exec, s_prep,
+                    "bd-zki6v mismatch ({label} [{mode} / execute]): sql={sql}"
+                );
+            }
+
+            for &(label, sql) in dml_cases {
+                let s_prep = stock.prepare(sql).map(|_| ()).map_err(|e| stock_err_msg(&e));
+                let f_prep = frank
+                    .prepare(sql)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string().trim().to_owned());
+                assert_eq!(
+                    f_prep, s_prep,
+                    "bd-zki6v mismatch ({label} [{mode} / prepare]): sql={sql}"
+                );
+                let f_exec = frank
+                    .execute(sql)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string().trim().to_owned());
+                assert_eq!(
+                    f_exec, s_prep,
+                    "bd-zki6v mismatch ({label} [{mode} / execute]): sql={sql}"
+                );
+            }
+
+            frank.close().await.unwrap();
+        }
+    });
+}
