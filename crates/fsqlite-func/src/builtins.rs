@@ -1621,7 +1621,10 @@ impl ScalarFunction for UnhexFunc {
 
         let mut bytes = Vec::with_capacity(input.len() / 2);
         let mut hi_nibble = None;
-        for c in input.as_ref().chars() {
+        // SQLite's unhexFunc walks the hex text as a C string, so it ends at
+        // its first NUL (a pending high nibble then makes the result NULL);
+        // the ignore set above is read whole (bd-lzng0).
+        for c in text_before_nul(input.as_ref()).chars() {
             if ignore_chars.contains(&c) {
                 if hi_nibble.is_some() {
                     return Ok(SqliteValue::Null);
@@ -6451,6 +6454,28 @@ mod tests {
             ])
             .unwrap();
         assert_eq!(result, SqliteValue::Blob(Arc::from(b"A".as_slice())));
+    }
+
+    #[test]
+    fn test_unhex_input_ends_at_first_nul() {
+        let text = |s: &str| SqliteValue::Text(SmallText::from_string(s));
+        let blob = |bytes: &[u8]| SqliteValue::Blob(Arc::from(bytes));
+        let unhex = |args: &[SqliteValue]| UnhexFunc.invoke(args).unwrap();
+        // bd-lzng0: the hex text ends at its first NUL.
+        assert_eq!(unhex(&[text("41\0")]), blob(b"A"));
+        assert_eq!(unhex(&[text("41\0zz")]), blob(b"A"));
+        assert_eq!(unhex(&[text("41\u{0}42"), text("\0")]), blob(b"A"));
+        assert_eq!(unhex(&[text("\0")]), blob(b""));
+        // A high nibble pending at the NUL is NULL.
+        assert_eq!(unhex(&[text("4\0")]), SqliteValue::Null);
+        assert_eq!(unhex(&[text("4\u{0}1"), text("\0")]), SqliteValue::Null);
+        // The ignore set is read whole: a character after its NUL counts.
+        assert_eq!(unhex(&[text("41x42"), text("\0x")]), blob(b"AB"));
+        // An ignored character inside a byte is still NULL.
+        assert_eq!(unhex(&[text("4x1"), text("\0x")]), SqliteValue::Null);
+        // Controls: no NUL.
+        assert_eq!(unhex(&[text("41zz")]), SqliteValue::Null);
+        assert_eq!(unhex(&[text("4142")]), blob(b"AB"));
     }
 
     #[test]

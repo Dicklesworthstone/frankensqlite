@@ -115,3 +115,24 @@ fn unhex_two_arg_invalid_and_null() {
         .await;
     });
 }
+
+/// bd-lzng0: SQLite walks the hex text as a C string, so it ends at its first
+/// NUL (a high nibble pending there is NULL), while the ignore set is read
+/// whole. The NUL-free statements are the controls.
+#[test]
+fn unhex_input_ends_at_first_nul() {
+    asupersync::test_utils::run_test(|| async {
+        assert_scalar(
+            &[
+                "SELECT hex(unhex('41'||char(0))), hex(unhex('41'||char(0)||'zz')), hex(unhex(char(0)))",
+                "SELECT hex(unhex('41'||char(0)||'42', char(0))), hex(unhex('41'||char(0)||'42', ' '||char(0)))",
+                "SELECT unhex('4'||char(0)) IS NULL, unhex('4'||char(0)||'1', char(0)) IS NULL",
+                "SELECT hex(unhex('41x42', char(0)||'x')), unhex('4x1', char(0)||'x') IS NULL",
+                "SELECT typeof(unhex('41'||char(0))), length(unhex('41'||char(0)||'4243'))",
+                "SELECT unhex('41zz') IS NULL, hex(unhex('4142')), hex(unhex('41 42', ' '))",
+            ],
+            "unhex_input_ends_at_first_nul",
+        )
+        .await;
+    });
+}
