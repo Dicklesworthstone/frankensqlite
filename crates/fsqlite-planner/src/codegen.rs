@@ -3266,6 +3266,7 @@ mod tests {
                     name: type_name.to_owned(),
                     arg1: None,
                     arg2: None,
+                    source: None,
                 },
                 span: Span::ZERO,
             };

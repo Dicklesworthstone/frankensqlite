@@ -5266,6 +5266,7 @@ impl Parser {
                 name: String::new(),
                 arg1: None,
                 arg2: None,
+                source: None,
             });
         }
         self.parse_type_name()
@@ -5308,7 +5309,12 @@ impl Parser {
             (None, None)
         };
 
-        Ok(TypeName { name, arg1, arg2 })
+        Ok(TypeName {
+            name,
+            arg1,
+            arg2,
+            source: None,
+        })
     }
 
     fn parse_type_arg(&mut self) -> Result<String, ParseError> {

@@ -636,6 +636,7 @@ mod tests {
                 name: "INTEGER".to_owned(),
                 arg1: None,
                 arg2: None,
+                source: None,
             },
             span: span(),
         };

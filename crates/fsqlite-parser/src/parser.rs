@@ -298,10 +298,11 @@ pub struct Parser {
     reading_stored_schema: bool,
     // The source text, kept only where token spelling matters: cache PRAGMAs
     // interpret a number's spelling, virtual table modules receive their
-    // argument text, ATTACH retains the case of keyword aliases, and a
-    // keyword used as a bare DEFAULT stores its spelling. Only
-    // from_sql can retain it; caller-built token streams have already lost
-    // e.g. the distinction between 1e3 and 1000.0.
+    // argument text, ATTACH retains the case of keyword aliases, a keyword
+    // used as a bare DEFAULT stores its spelling, and a column's declared
+    // type is its type's text as written. Only from_sql can retain it;
+    // caller-built token streams have already lost e.g. the distinction
+    // between 1e3 and 1000.0.
     source_sql: Option<String>,
     pub(crate) pos: usize,
     pub(crate) errors: Vec<ParseError>,
@@ -405,13 +406,17 @@ impl Parser {
 
     fn preserve_source_where_needed(&mut self, sql: &str) {
         // Ordinary SQL does not need a second copy of its source text. A
-        // keyword used as a bare DEFAULT stores its spelling (bd-zmt2x).
+        // keyword used as a bare DEFAULT stores its spelling (bd-zmt2x); a
+        // column's declared type is its type's source text (bd-v41ro).
         let needs_source = self
             .tokens
             .iter()
             .enumerate()
             .any(|(index, token)| match token.kind {
-                TokenKind::KwPragma | TokenKind::KwVirtual | TokenKind::KwAttach => true,
+                TokenKind::KwPragma
+                | TokenKind::KwVirtual
+                | TokenKind::KwAttach
+                | TokenKind::KwTable => true,
                 TokenKind::KwDefault => self
                     .tokens
                     .get(index + 1)
@@ -2075,7 +2080,7 @@ impl Parser {
 
     fn try_type_name(&mut self) -> Result<Option<TypeName>, ParseError> {
         // Type name is one or more identifiers, stopping at known boundaries.
-        if self.is_column_constraint_start()
+        if self.at_type_name_boundary()
             || matches!(
                 self.peek(),
                 TokenKind::Comma | TokenKind::RightParen | TokenKind::Eof
@@ -2083,19 +2088,26 @@ impl Parser {
         {
             return Ok(None);
         }
-        // Collect type name words.
+        let start = self.current_span().start;
+        // Collect type name words. A string is one too, as in SQLite's `ids`
+        // (bd-v41ro: `a 'text'` declares a TEXT column).
         let mut words = Vec::new();
+        // The first GENERATED word: its position and the words before it.
+        let mut generated_word = None;
         loop {
             match self.peek() {
-                TokenKind::Id(_) | TokenKind::QuotedId(_, _) => {
+                TokenKind::Id(_) | TokenKind::QuotedId(_, _) | TokenKind::String(_) => {
                     words.push(self.parse_identifier()?);
                 }
                 k if is_nonreserved_kw(k) => {
+                    if k == &TokenKind::KwGenerated && generated_word.is_none() {
+                        generated_word = Some((self.pos, words.len()));
+                    }
                     words.push(self.parse_identifier()?);
                 }
                 _ => break,
             }
-            if self.is_column_constraint_start()
+            if self.at_type_name_boundary()
                 || matches!(
                     self.peek(),
                     TokenKind::Comma | TokenKind::RightParen | TokenKind::LeftParen
@@ -2107,24 +2119,90 @@ impl Parser {
         if words.is_empty() {
             return Ok(None);
         }
-        let type_name = words.join(" ");
-        let (arg1, arg2) = if self.eat(&TokenKind::LeftParen) {
-            let a1 = self.parse_signed_number_str()?;
-            let a2 = if self.eat(&TokenKind::Comma) {
-                Some(self.parse_signed_number_str()?)
-            } else {
-                None
-            };
-            self.expect_token(&TokenKind::RightParen)?;
-            (Some(a1), a2)
+        let (arg1, arg2) = if self.check(&TokenKind::LeftParen) {
+            match self.parse_type_size_args() {
+                Ok(args) => args,
+                Err(error) => {
+                    // An older fsqlite took `GENERATED [ALWAYS] (expr)` for a
+                    // generated column and stored the text as written; read
+                    // a stored schema's that way when SQLite's reading, type
+                    // words with size arguments, does not parse.
+                    let Some((at, before)) = generated_word.filter(|_| self.reading_stored_schema)
+                    else {
+                        return Err(error);
+                    };
+                    self.pos = at;
+                    words.truncate(before);
+                    if words.is_empty() {
+                        return Ok(None);
+                    }
+                    (None, None)
+                }
+            }
         } else {
             (None, None)
         };
+        let source = self.type_name_source(start, arg1.is_none());
         Ok(Some(TypeName {
-            name: type_name,
+            name: words.join(" "),
             arg1,
             arg2,
+            source,
         }))
+    }
+
+    /// A type name's `(n)` or `(n, m)` size arguments: signed numbers.
+    fn parse_type_size_args(&mut self) -> Result<(Option<String>, Option<String>), ParseError> {
+        self.expect_token(&TokenKind::LeftParen)?;
+        let a1 = self.parse_signed_number_str()?;
+        let a2 = if self.eat(&TokenKind::Comma) {
+            Some(self.parse_signed_number_str()?)
+        } else {
+            None
+        };
+        self.expect_token(&TokenKind::RightParen)?;
+        Ok((Some(a1), a2))
+    }
+
+    /// Whether the next token ends a column's type name by starting a column
+    /// constraint. GENERATED does so only as `GENERATED ALWAYS AS`: SQLite's
+    /// grammar reads GENERATED and ALWAYS anywhere else in a type as more
+    /// type-name words (both fall back to identifiers), so `X GENERATED
+    /// ALWAYS` declares a plain column of type `X`, and `X GENERATED ALWAYS
+    /// (5)` one of that type text (bd-v41ro).
+    fn at_type_name_boundary(&self) -> bool {
+        if self.peek() == &TokenKind::KwGenerated {
+            self.peek_nth(1) == &TokenKind::KwAlways && self.peek_nth(2) == &TokenKind::KwAs
+        } else {
+            self.is_column_constraint_start()
+        }
+    }
+
+    /// SQLite's `typetoken` text for the type name that starts at byte
+    /// `start` and ends with the previous token (bd-v41ro). SQLite's grammar
+    /// reads a `GENERATED ALWAYS` after type-name words as two more words
+    /// (both fall back to identifiers) and then the `AS (...)` alone as the
+    /// generated-column constraint, so without size arguments the span runs
+    /// through them; this parser leaves `GENERATED ALWAYS AS` to the
+    /// constraint.
+    fn type_name_source(&self, start: u32, without_args: bool) -> Option<String> {
+        let sql = self.source_sql.as_deref()?;
+        let previous_end = self
+            .pos
+            .checked_sub(1)
+            .and_then(|index| self.tokens.get(index))?
+            .span
+            .end;
+        let end = if without_args
+            && self.peek() == &TokenKind::KwGenerated
+            && self.peek_nth(1) == &TokenKind::KwAlways
+            && let Some(always) = self.tokens.get(self.pos + 1)
+        {
+            always.span.end
+        } else {
+            previous_end
+        };
+        sql.get(start as usize..end as usize).map(str::to_owned)
     }
 
     fn parse_signed_number_str(&mut self) -> Result<String, ParseError> {
@@ -2219,8 +2297,16 @@ impl Parser {
             ColumnConstraintKind::ForeignKey(self.parse_fk_clause()?)
         } else if self.eat_kw(&TokenKind::KwGenerated) || self.eat_kw(&TokenKind::KwAs) {
             if self.tokens[self.pos.saturating_sub(1)].kind == TokenKind::KwGenerated {
-                let _ = self.eat_kw(&TokenKind::KwAlways);
-                let _ = self.eat_kw(&TokenKind::KwAs);
+                // SQLite's constraint is `GENERATED ALWAYS AS (expr)`; a
+                // stored schema keeps the looser forms an older fsqlite took
+                // (bd-v41ro).
+                if self.reading_stored_schema {
+                    let _ = self.eat_kw(&TokenKind::KwAlways);
+                    let _ = self.eat_kw(&TokenKind::KwAs);
+                } else {
+                    self.expect_kw(&TokenKind::KwAlways)?;
+                    self.expect_kw(&TokenKind::KwAs)?;
+                }
             }
             self.expect_token(&TokenKind::LeftParen)?;
             let expr = self.parse_expr()?;
@@ -8204,6 +8290,193 @@ mod tests {
         } else {
             unreachable!("expected CreateTable");
         }
+    }
+
+    fn first_column_type(stmt: &Statement) -> Option<&TypeName> {
+        match stmt {
+            Statement::CreateTable(ct) => match &ct.body {
+                CreateTableBody::Columns { columns, .. } => columns[0].type_name.as_ref(),
+                CreateTableBody::AsSelect(_) => None,
+            },
+            Statement::AlterTable(alter) => match &alter.action {
+                AlterTableAction::AddColumn(column) => column.type_name.as_ref(),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// bd-v41ro: a column's type keeps SQLite's `typetoken` text.
+    #[test]
+    fn test_column_type_keeps_typetoken_source() {
+        let cases = [
+            ("CREATE TABLE t(a VARCHAR ( 3 ) NOT NULL)", "VARCHAR ( 3 )"),
+            ("CREATE TABLE t(a INT/*c*/EGER, b INT)", "INT/*c*/EGER"),
+            ("CREATE TABLE t(a TEXT  /* c */ , b)", "TEXT"),
+            ("CREATE TABLE t(a NUMERIC(+1, -2))", "NUMERIC(+1, -2)"),
+            ("CREATE TABLE t(a 'text')", "'text'"),
+            ("CREATE TABLE t(a \"My Type\"(5))", "\"My Type\"(5)"),
+            (
+                "CREATE TABLE t(a X  GENERATED\tALWAYS AS (1))",
+                "X  GENERATED\tALWAYS",
+            ),
+            ("CREATE TABLE t(a INT(5) GENERATED ALWAYS AS (1))", "INT(5)"),
+            ("CREATE TABLE t(a INT AS (1))", "INT"),
+            (
+                "ALTER TABLE t ADD COLUMN a DECIMAL( 4 ,1 )",
+                "DECIMAL( 4 ,1 )",
+            ),
+        ];
+        for (sql, want) in cases {
+            let stmt = parse_one(sql);
+            let type_name = first_column_type(&stmt).expect(sql);
+            assert_eq!(type_name.source.as_deref(), Some(want), "{sql}");
+        }
+        // A string type word reads as its text.
+        let stmt = parse_one("CREATE TABLE t(a 'text')");
+        assert_eq!(
+            first_column_type(&stmt).map(|t| t.name.as_str()),
+            Some("text")
+        );
+        // A generated column with no type words has no type.
+        let stmt = parse_one("CREATE TABLE t(a GENERATED ALWAYS AS (1))");
+        assert!(first_column_type(&stmt).is_none());
+    }
+
+    fn first_column(stmt: &Statement) -> &ColumnDef {
+        match stmt {
+            Statement::CreateTable(ct) => match &ct.body {
+                CreateTableBody::Columns { columns, .. } => &columns[0],
+                CreateTableBody::AsSelect(_) => unreachable!("expected a column list"),
+            },
+            _ => unreachable!("expected CreateTable"),
+        }
+    }
+
+    fn is_generated(column: &ColumnDef) -> bool {
+        column
+            .constraints
+            .iter()
+            .any(|c| matches!(c.kind, ColumnConstraintKind::Generated { .. }))
+    }
+
+    /// bd-v41ro: SQLite 3.54.1 reads GENERATED and ALWAYS as type-name words
+    /// unless they open `GENERATED ALWAYS AS`, and its constraint is only
+    /// `GENERATED ALWAYS AS (expr)` or `AS (expr)`.
+    #[test]
+    fn test_generated_is_a_type_word_unless_generated_always_as() {
+        // (sql, type source, generated)
+        let cases = [
+            (
+                "CREATE TABLE t(a X GENERATED ALWAYS)",
+                "X GENERATED ALWAYS",
+                false,
+            ),
+            ("CREATE TABLE t(a X GENERATED, b)", "X GENERATED", false),
+            (
+                "CREATE TABLE t(a X GENERATED ALWAYS (5))",
+                "X GENERATED ALWAYS (5)",
+                false,
+            ),
+            ("CREATE TABLE t(a GENERATED (5))", "GENERATED (5)", false),
+            (
+                "CREATE TABLE t(a GENERATED ALWAYS)",
+                "GENERATED ALWAYS",
+                false,
+            ),
+            ("CREATE TABLE t(a GENERATED AS (7))", "GENERATED", true),
+            (
+                "CREATE TABLE t(a INT GENERATED ALWAYS AS (8) STORED)",
+                "INT GENERATED ALWAYS",
+                true,
+            ),
+            (
+                "CREATE TABLE t(a INT CONSTRAINT k GENERATED ALWAYS AS (1))",
+                "INT",
+                true,
+            ),
+        ];
+        for (sql, source, generated) in cases {
+            let stmt = parse_one(sql);
+            let column = first_column(&stmt);
+            let type_name = column.type_name.as_ref().expect(sql);
+            assert_eq!(type_name.source.as_deref(), Some(source), "{sql}");
+            assert_eq!(is_generated(column), generated, "{sql}");
+        }
+        // The looser forms an older parser took are syntax errors in SQLite.
+        for sql in [
+            "CREATE TABLE t(a X(5) GENERATED ALWAYS)",
+            "CREATE TABLE t(a INT NOT NULL GENERATED (1))",
+            "CREATE TABLE t(a INT NOT NULL GENERATED ALWAYS (1))",
+            "CREATE TABLE t(a INT, b GENERATED (a + 1))",
+            "CREATE TABLE t(a INT, b INT GENERATED ALWAYS (a + 1))",
+        ] {
+            let (_, errors) = Parser::from_sql(sql).parse_all();
+            assert!(!errors.is_empty(), "{sql} must not parse");
+        }
+    }
+
+    /// bd-v41ro: a stored schema an older fsqlite wrote with a looser
+    /// generated-column form stays readable, while text SQLite itself reads
+    /// keeps SQLite's meaning.
+    #[test]
+    fn test_stored_schema_reads_older_generated_forms() {
+        for sql in [
+            "CREATE TABLE t(b GENERATED (a + 1), a INT)",
+            "CREATE TABLE t(b INT GENERATED ALWAYS (a + 1), a INT)",
+            "CREATE TABLE t(b INT NOT NULL GENERATED (1), a INT)",
+            "CREATE TABLE t(b INT GENERATED AS (1), a INT)",
+        ] {
+            let stmt = Parser::parse_stored_schema_statement(sql).expect(sql);
+            assert!(is_generated(first_column(&stmt)), "{sql}");
+        }
+        let stmt = Parser::parse_stored_schema_statement(
+            "CREATE TABLE t(b INT GENERATED ALWAYS (a + 1), a INT)",
+        )
+        .expect("stored");
+        let type_name = first_column(&stmt).type_name.as_ref().expect("typed");
+        assert_eq!(type_name.name, "INT");
+        assert_eq!(type_name.declared_type().as_deref(), Some("INT"));
+        let stmt =
+            Parser::parse_stored_schema_statement("CREATE TABLE t(b X GENERATED ALWAYS (5))")
+                .expect("stored");
+        let column = first_column(&stmt);
+        assert!(!is_generated(column));
+        assert_eq!(
+            column
+                .type_name
+                .as_ref()
+                .and_then(TypeName::declared_type)
+                .as_deref(),
+            Some("X GENERATED ALWAYS (5)")
+        );
+    }
+
+    #[test]
+    fn test_type_source_absent_without_table_source() {
+        // CAST's type is not a column's declared type.
+        let stmt = parse_one("SELECT CAST(1 AS VARCHAR ( 3 ))");
+        let Statement::Select(select) = stmt else {
+            unreachable!("expected Select");
+        };
+        let SelectCore::Select { columns, .. } = &select.body.select else {
+            unreachable!("expected a SELECT core");
+        };
+        let ResultColumn::Expr {
+            expr: Expr::Cast { type_name, .. },
+            ..
+        } = &columns[0]
+        else {
+            unreachable!("expected a CAST column");
+        };
+        assert_eq!(type_name.source, None);
+        // A caller-built token stream has no source text to keep.
+        let (stmts, errors) =
+            Parser::new(Lexer::tokenize("CREATE TABLE t(a VARCHAR ( 3 ))")).parse_all();
+        assert!(errors.is_empty(), "{errors:?}");
+        let type_name = first_column_type(&stmts[0]).expect("typed column");
+        assert_eq!(type_name.source, None);
+        assert_eq!(type_name.declared_type().as_deref(), Some("VARCHAR(3)"));
     }
 
     #[test]

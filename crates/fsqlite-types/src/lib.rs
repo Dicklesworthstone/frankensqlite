@@ -731,14 +731,18 @@ pub enum TypeAffinity {
 }
 
 impl TypeAffinity {
-    /// Determine the type affinity for a declared column type name.
-    ///
-    /// Uses SQLite's first-match rule (§3.1 of datatype3.html):
+    /// The affinity of a type name: SQLite's `sqlite3AffinityType`, the first
+    /// of these rules its text matches, ASCII case-insensitively (§3.1 of
+    /// datatype3.html):
     /// 1. Contains "INT" → INTEGER
     /// 2. Contains "CHAR", "CLOB", or "TEXT" → TEXT
-    /// 3. Contains "BLOB" or is empty → BLOB
+    /// 3. Contains "BLOB" → BLOB
     /// 4. Contains "REAL", "FLOA", or "DOUB" → REAL
-    /// 5. Otherwise → NUMERIC
+    /// 5. Otherwise → NUMERIC, the empty name included (`CAST(x AS "")`, a
+    ///    column declared `""`)
+    ///
+    /// A column with no declared type at all has BLOB affinity; that is the
+    /// caller's case, not an empty name (`sqlite3AddColumn`, bd-v41ro).
     pub fn from_type_name(type_name: &str) -> Self {
         let upper = type_name.to_ascii_uppercase();
 
@@ -746,7 +750,7 @@ impl TypeAffinity {
             Self::Integer
         } else if upper.contains("CHAR") || upper.contains("CLOB") || upper.contains("TEXT") {
             Self::Text
-        } else if upper.is_empty() || upper.contains("BLOB") {
+        } else if upper.contains("BLOB") {
             Self::Blob
         } else if upper.contains("REAL") || upper.contains("FLOA") || upper.contains("DOUB") {
             Self::Real
@@ -4100,8 +4104,35 @@ mod tests {
     }
 
     #[test]
-    fn test_affinity_empty_type() {
-        assert_eq!(TypeAffinity::from_type_name(""), TypeAffinity::Blob);
+    fn test_affinity_empty_type_name_is_numeric() {
+        // sqlite3AffinityType("") keeps its NUMERIC default: SQLite 3.54.1
+        // stores '12' as an integer in a column declared `""` and gives
+        // CAST('12' AS "") the integer 12 (bd-v41ro). A column with no type
+        // at all is BLOB, decided by the caller.
+        assert_eq!(TypeAffinity::from_type_name(""), TypeAffinity::Numeric);
+    }
+
+    #[test]
+    fn test_affinity_folds_ascii_case_only() {
+        // `ı` (U+0131) upper-cases to `I` in Unicode, which would read
+        // `ınteger` as INTEGER; SQLite folds ASCII only and finds no INT.
+        assert_eq!(
+            TypeAffinity::from_type_name("\u{131}nteger"),
+            TypeAffinity::Numeric
+        );
+        assert_eq!(
+            TypeAffinity::from_type_name("\u{131}nt"),
+            TypeAffinity::Numeric
+        );
+        // Rule order, not position: INT wins over an earlier CHAR, TEXT over
+        // a later BLOB, BLOB over an earlier REAL.
+        assert_eq!(
+            TypeAffinity::from_type_name("CHARINT"),
+            TypeAffinity::Integer
+        );
+        assert_eq!(TypeAffinity::from_type_name("TEXTBLOB"), TypeAffinity::Text);
+        assert_eq!(TypeAffinity::from_type_name("REALBLOB"), TypeAffinity::Blob);
+        assert_eq!(TypeAffinity::from_type_name("x"), TypeAffinity::Numeric);
     }
 
     #[test]

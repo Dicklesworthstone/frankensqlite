@@ -182,6 +182,146 @@ pub struct TypeName {
     pub arg1: Option<String>,
     /// Optional second size parameter (e.g. `10` in `DECIMAL(10,2)`).
     pub arg2: Option<String>,
+    /// A column definition's type as written: SQLite's `typetoken` source
+    /// span (parse.y), from the first type-name token to the end of the last
+    /// one, or of the `)` closing the size arguments, comments and whitespace
+    /// included. Without size arguments a following `GENERATED ALWAYS` is
+    /// part of it, as SQLite's grammar reads those keywords as more type-name
+    /// words. `None` when the parser had no source text: CAST, and token
+    /// streams built by the caller. bd-v41ro.
+    pub source: Option<String>,
+}
+
+/// The type names `sqlite3AddColumn` records as a standard column type
+/// (`sqlite3StdType`), reported in this spelling whatever case was written.
+const STANDARD_TYPE_NAMES: [&str; 6] = ["ANY", "BLOB", "INT", "INTEGER", "REAL", "TEXT"];
+
+impl TypeName {
+    /// The declared type SQLite records for a column of this type
+    /// (`sqlite3AddColumn`), which `PRAGMA table_info`, a view's column types
+    /// and `sqlite3_column_decltype` report, and whose `sqlite3AffinityType`
+    /// is the column's affinity.
+    ///
+    /// From [`Self::source`]: a trailing `ALWAYS`, then `GENERATED`, is cut
+    /// from text of 16 or more bytes; a [standard type](Self::standard_type)
+    /// comes back in its canonical upper case; any other text, with one pair
+    /// of outer quotes stripped as for the standard-name match, is dequoted
+    /// as `sqlite3Dequote` does, so when it starts with a quote only the
+    /// quoted part is kept. `None` when the cut leaves nothing: the column
+    /// has no declared type. Without a source the structured form stands in.
+    #[must_use]
+    pub fn declared_type(&self) -> Option<String> {
+        let Some(source) = self.source.as_deref() else {
+            return Some(self.to_string());
+        };
+        let text = cut_generated_always(source.as_bytes())?;
+        if let Some(standard) = standard_type_of(text) {
+            return Some(standard.to_owned());
+        }
+        let text = if text.len() >= 3 {
+            dequote_type_token(text)
+        } else {
+            text
+        };
+        Some(String::from_utf8_lossy(&dequote_type_text(text)).into_owned())
+    }
+
+    /// The standard column type this type is, as `sqlite3AddColumn` matches
+    /// it to set `Column.eCType`: after the `GENERATED ALWAYS` cut, text of 3
+    /// or more bytes that, with one pair of outer quotes stripped
+    /// (`sqlite3DequoteToken`), is ANY, BLOB, INT, INTEGER, REAL or TEXT in
+    /// any case. Only these are a STRICT column's types, and only INTEGER
+    /// makes a PRIMARY KEY column the rowid. `"INTEGER"(5)` declares the type
+    /// `INTEGER` yet is not the standard type. Without a source: the name,
+    /// when there are no size arguments.
+    #[must_use]
+    pub fn standard_type(&self) -> Option<&'static str> {
+        match self.source.as_deref() {
+            Some(source) => standard_type_of(cut_generated_always(source.as_bytes())?),
+            None if self.arg1.is_none() => STANDARD_TYPE_NAMES
+                .into_iter()
+                .find(|name| self.name.eq_ignore_ascii_case(name)),
+            None => None,
+        }
+    }
+}
+
+/// `sqlite3AddColumn`'s cut: from typetoken text of 16 or more bytes, a
+/// trailing `ALWAYS`, then a `GENERATED` before it, with the spaces before
+/// each. `None` when nothing is left.
+fn cut_generated_always(mut text: &[u8]) -> Option<&[u8]> {
+    if text.len() >= 16 && ends_with_ignore_ascii_case(text, b"always") {
+        text = trim_trailing_sql_space(&text[..text.len() - 6]);
+        if text.len() >= 9 && ends_with_ignore_ascii_case(text, b"generated") {
+            text = trim_trailing_sql_space(&text[..text.len() - 9]);
+        }
+    }
+    (!text.is_empty()).then_some(text)
+}
+
+/// The standard type name typetoken text matches, once cut.
+fn standard_type_of(text: &[u8]) -> Option<&'static str> {
+    if text.len() < 3 {
+        return None;
+    }
+    let text = dequote_type_token(text);
+    STANDARD_TYPE_NAMES
+        .into_iter()
+        .find(|name| text.eq_ignore_ascii_case(name.as_bytes()))
+}
+
+const fn is_sql_quote(byte: u8) -> bool {
+    matches!(byte, b'"' | b'\'' | b'`' | b'[')
+}
+
+fn ends_with_ignore_ascii_case(text: &[u8], suffix: &[u8]) -> bool {
+    text.len() >= suffix.len() && text[text.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
+/// `sqlite3Isspace`: space and `\t` through `\r`.
+const fn trim_trailing_sql_space(mut text: &[u8]) -> &[u8] {
+    while let [rest @ .., b' ' | b'\t'..=b'\r'] = text {
+        text = rest;
+    }
+    text
+}
+
+/// `sqlite3DequoteToken`: drop the first and last byte when the first is a
+/// quote and no quote lies between them (the last need not close it).
+fn dequote_type_token(text: &[u8]) -> &[u8] {
+    match text {
+        [first, inner @ .., _]
+            if is_sql_quote(*first) && !inner.iter().any(|&b| is_sql_quote(b)) =>
+        {
+            inner
+        }
+        _ => text,
+    }
+}
+
+/// `sqlite3Dequote`: text starting with a quote keeps only the quoted part,
+/// a doubled closing quote standing for one; other text is unchanged.
+fn dequote_type_text(text: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let Some((&open, rest)) = text.split_first() else {
+        return std::borrow::Cow::Borrowed(text);
+    };
+    if !is_sql_quote(open) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let close = if open == b'[' { b']' } else { open };
+    let mut out = Vec::with_capacity(rest.len());
+    let mut index = 0;
+    while let Some(&byte) = rest.get(index) {
+        if byte == close {
+            if rest.get(index + 1) != Some(&close) {
+                break;
+            }
+            index += 1;
+        }
+        out.push(byte);
+        index += 1;
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -3242,6 +3382,7 @@ mod tests {
                     name: "INTEGER".to_owned(),
                     arg1: None,
                     arg2: None,
+                    source: None,
                 },
                 span,
             },
@@ -4364,6 +4505,7 @@ mod tests {
                 name: "INTEGER".to_owned(),
                 arg1: None,
                 arg2: None,
+                source: None,
             }),
             constraints: vec![],
         });
@@ -4419,19 +4561,170 @@ mod tests {
             name: "INTEGER".to_owned(),
             arg1: None,
             arg2: None,
+            source: None,
         };
         let varchar = TypeName {
             name: "VARCHAR".to_owned(),
             arg1: Some("255".to_owned()),
             arg2: None,
+            source: None,
         };
         let decimal = TypeName {
             name: "DECIMAL".to_owned(),
             arg1: Some("10".to_owned()),
             arg2: Some("2".to_owned()),
+            source: None,
         };
         assert_ne!(simple, varchar);
         assert_ne!(varchar, decimal);
+    }
+
+    fn declared(source: &str) -> Option<String> {
+        TypeName {
+            name: String::new(),
+            arg1: None,
+            arg2: None,
+            source: Some(source.to_owned()),
+        }
+        .declared_type()
+    }
+
+    /// bd-v41ro: each row is what SQLite 3.54.1 reports in `PRAGMA
+    /// table_xinfo` for a column declared with that `typetoken` span.
+    #[test]
+    fn test_declared_type_matches_sqlite_add_column() {
+        let rows: &[(&str, Option<&str>)] = &[
+            // Kept as written, inner spacing and comments included.
+            ("DECIMAL(10,2)", Some("DECIMAL(10,2)")),
+            ("VARCHAR ( 3 )", Some("VARCHAR ( 3 )")),
+            ("NUMERIC(+1, -2)", Some("NUMERIC(+1, -2)")),
+            ("DOUBLE   PRECISION", Some("DOUBLE   PRECISION")),
+            ("INT/*c*/EGER", Some("INT/*c*/EGER")),
+            ("INTEGER(5)", Some("INTEGER(5)")),
+            ("xINTEGER", Some("xINTEGER")),
+            // A standard name in any case or quoting is its canonical spelling.
+            ("integer", Some("INTEGER")),
+            ("'text'", Some("TEXT")),
+            ("[Real]", Some("REAL")),
+            ("\"TEXT\"", Some("TEXT")),
+            ("blob", Some("BLOB")),
+            ("Any", Some("ANY")),
+            ("int", Some("INT")),
+            // Quoted text keeps the quoted part, doubled quotes read as one.
+            ("\"My Type\"(5)", Some("My Type")),
+            ("'it''s'(3)", Some("it's")),
+            ("\"a\"b", Some("a")),
+            ("\"x\"\"y\"", Some("x\"y")),
+            ("`a``b`", Some("a`b")),
+            ("[x y](1,2)", Some("x y](1,2")),
+            ("[INTEGER](5)", Some("INTEGER](5")),
+            ("' INT'", Some(" INT")),
+            ("\"a\"", Some("a")),
+            ("\"\"", Some("")),
+            // A standard name once dequoted, though not the standard type.
+            ("\"INTEGER\"(5)", Some("INTEGER")),
+            ("'TEXT'x", Some("TEXT")),
+            // A trailing ALWAYS, then GENERATED, is cut from 16 or more bytes.
+            ("VERYLONGTYPEALWAYS", Some("VERYLONGTYPE")),
+            ("ABCDEFGHIJALWAYS", Some("ABCDEFGHIJ")),
+            ("ABCDEFGHIJ ALWAYS", Some("ABCDEFGHIJ")),
+            ("XYGENERATEDALWAYS", Some("XY")),
+            ("X GENERATEDALWAYS", Some("X")),
+            ("X  GENERATED\tALWAYS", Some("X")),
+            ("INT GENERATED/*c*/ALWAYS", Some("INT GENERATED/*c*/")),
+            ("INTEGER GENERATED ALWAYS", Some("INTEGER")),
+            ("GENERATED ALWAYS", None),
+            // Too short for the cut, or not ending in ALWAYS.
+            ("ABCDEFGHIALWAYS", Some("ABCDEFGHIALWAYS")),
+            ("INT always", Some("INT always")),
+            ("XGENERATED", Some("XGENERATED")),
+            ("X GENERATED", Some("X GENERATED")),
+            ("GENERATED", Some("GENERATED")),
+            ("GENERATED (5)", Some("GENERATED (5)")),
+            ("X GENERATED ALWAYS (5)", Some("X GENERATED ALWAYS (5)")),
+            // Not ASCII: kept byte for byte.
+            ("\u{131}nteger", Some("\u{131}nteger")),
+        ];
+        let mismatches: Vec<String> = rows
+            .iter()
+            .filter_map(|(source, want)| {
+                let got = declared(source);
+                (got.as_deref() != *want).then(|| format!("{source:?}: got {got:?}, want {want:?}"))
+            })
+            .collect();
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+
+    #[test]
+    fn test_declared_type_without_source_uses_structured_form() {
+        let varchar = TypeName {
+            name: "VARCHAR".to_owned(),
+            arg1: Some("255".to_owned()),
+            arg2: None,
+            source: None,
+        };
+        assert_eq!(varchar.declared_type().as_deref(), Some("VARCHAR(255)"));
+        // The source wins over the structured form when present.
+        let spaced = TypeName {
+            source: Some("VARCHAR ( 255 )".to_owned()),
+            ..varchar
+        };
+        assert_eq!(spaced.declared_type().as_deref(), Some("VARCHAR ( 255 )"));
+    }
+
+    /// bd-v41ro: the standard type is what SQLite 3.54.1 accepts in a STRICT
+    /// table and, for INTEGER, makes a PRIMARY KEY the rowid. The rows whose
+    /// declared type reads as a standard name but is `None` here are the ones
+    /// a match on the declared text gets wrong.
+    #[test]
+    fn test_standard_type_is_sqlite_add_column_match() {
+        let rows: &[(&str, Option<&str>)] = &[
+            ("INTEGER", Some("INTEGER")),
+            ("integer", Some("INTEGER")),
+            ("\"INTEGER\"", Some("INTEGER")),
+            ("[integer]", Some("INTEGER")),
+            ("'int'", Some("INT")),
+            ("`Text`", Some("TEXT")),
+            ("any", Some("ANY")),
+            ("INTEGER GENERATED ALWAYS", Some("INTEGER")),
+            ("INT  GENERATED\tALWAYS", Some("INT")),
+            ("INTEGER(5)", None),
+            ("\"INTEGER\"(5)", None),
+            ("'TEXT'x", None),
+            ("INT/*c*/EGER", None),
+            ("INTEGER GENERATED", None),
+            ("INT GENERATED ALWAYS (5)", None),
+            ("\"\"", None),
+            ("GENERATED ALWAYS", None),
+            ("\u{131}nt", None),
+        ];
+        let mismatches: Vec<String> = rows
+            .iter()
+            .filter_map(|(source, want)| {
+                let got = TypeName {
+                    name: String::new(),
+                    arg1: None,
+                    arg2: None,
+                    source: Some((*source).to_owned()),
+                }
+                .standard_type();
+                (got != *want).then(|| format!("{source:?}: got {got:?}, want {want:?}"))
+            })
+            .collect();
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+        // Without a source: the name, only when there are no size arguments.
+        let bare = TypeName {
+            name: "integer".to_owned(),
+            arg1: None,
+            arg2: None,
+            source: None,
+        };
+        assert_eq!(bare.standard_type(), Some("INTEGER"));
+        let sized = TypeName {
+            arg1: Some("5".to_owned()),
+            ..bare
+        };
+        assert_eq!(sized.standard_type(), None);
     }
 
     #[test]

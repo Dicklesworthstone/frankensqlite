@@ -55351,6 +55351,7 @@ fn emit_subquery_limit_gate(
                         name: "NUMERIC".to_owned(),
                         arg1: None,
                         arg2: None,
+                        source: None,
                     },
                     span: fsqlite_ast::Span::ZERO,
                 }),
@@ -68520,6 +68521,7 @@ mod tests {
                         name: "TEXT".to_owned(),
                         arg1: None,
                         arg2: None,
+                        source: None,
                     },
                     span: Span::ZERO,
                 };

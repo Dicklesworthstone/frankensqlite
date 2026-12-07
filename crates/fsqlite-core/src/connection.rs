@@ -8920,18 +8920,13 @@ fn type_name_to_affinity(name: &str) -> u8 {
     }
 }
 
-/// Type affinity of a `CAST(x AS <type>)` target expression. Unlike a column
-/// declaration — where an omitted/empty type has BLOB affinity — an EMPTY CAST
-/// type name (`CAST(x AS)`) takes SQLite's `sqlite3AffinityType` default of
-/// NUMERIC, so it behaves like `CAST(x AS NUMERIC)`. Use this (not the
-/// column-oriented `TypeAffinity::from_type_name`) for every `Expr::Cast`
-/// affinity computation. bd-errmsg-parity-batch4-deqcb.
+/// Type affinity of a `CAST(x AS <type>)` target expression, the one place
+/// every `Expr::Cast` affinity computation goes through: SQLite's
+/// `sqlite3AffinityType`, so an EMPTY type name (`CAST(x AS)`) is NUMERIC and
+/// behaves like `CAST(x AS NUMERIC)` (bd-errmsg-parity-batch4-deqcb;
+/// `TypeAffinity::from_type_name` gives NUMERIC for it since bd-v41ro).
 fn cast_type_affinity(type_name: &str) -> TypeAffinity {
-    if type_name.is_empty() {
-        TypeAffinity::Numeric
-    } else {
-        TypeAffinity::from_type_name(type_name)
-    }
+    TypeAffinity::from_type_name(type_name)
 }
 
 /// A database row produced by a query.
@@ -85140,12 +85135,14 @@ impl Connection {
                     .iter()
                     .enumerate()
                     .map(|(i, col)| {
-                        let affinity = col
+                        // The declared type as SQLite records it, and the
+                        // affinity it gives the column (bd-v41ro).
+                        let type_name = col
                             .type_name
                             .as_ref()
-                            .map_or('A', |tn| type_name_to_affinity_char(&tn.name));
-                        let type_name =
-                            col.type_name.as_ref().map(std::string::ToString::to_string);
+                            .and_then(fsqlite_ast::TypeName::declared_type);
+                        let affinity =
+                            crate::compat_persist::declared_type_affinity(type_name.as_deref());
                         let has_primary_key = col
                             .constraints
                             .iter()
@@ -85182,7 +85179,14 @@ impl Connection {
                                     table_name, col.name
                                 ))
                             })?;
-                            Some(StrictColumnType::from_type_name(type_decl).ok_or_else(|| {
+                            // Only a standard type, not text that dequotes to
+                            // one (`"INTEGER"(5)`), is a STRICT type (bd-v41ro).
+                            let strict = col
+                                .type_name
+                                .as_ref()
+                                .and_then(fsqlite_ast::TypeName::standard_type)
+                                .and_then(StrictColumnType::from_type_name);
+                            Some(strict.ok_or_else(|| {
                                 FrankenError::FunctionError(format!(
                                     "unknown datatype for {}.{}: \"{}\"",
                                     table_name, col.name, type_decl
@@ -87746,10 +87750,6 @@ impl Connection {
                         }
                     }
                 }
-                let affinity = col_def
-                    .type_name
-                    .as_ref()
-                    .map_or('A', |tn| type_name_to_affinity_char(&tn.name));
                 let notnull = col_def
                     .constraints
                     .iter()
@@ -87948,10 +87948,13 @@ impl Connection {
                     .ok_or_else(|| FrankenError::NoSuchTable {
                         name: table_name.clone(),
                     })?;
+                // The declared type as SQLite records it, and the affinity it
+                // gives the column (bd-v41ro).
                 let type_name = col_def
                     .type_name
                     .as_ref()
-                    .map(std::string::ToString::to_string);
+                    .and_then(fsqlite_ast::TypeName::declared_type);
+                let affinity = crate::compat_persist::declared_type_affinity(type_name.as_deref());
                 let strict_type = if table.strict {
                     let type_decl = type_name.as_deref().ok_or_else(|| {
                         // Stock wraps the CREATE-time datatype error in "error in
@@ -87961,7 +87964,13 @@ impl Connection {
                             table.name, table.name, col_def.name
                         ))
                     })?;
-                    Some(StrictColumnType::from_type_name(type_decl).ok_or_else(|| {
+                    // Only a standard type is a STRICT type (bd-v41ro).
+                    let strict = col_def
+                        .type_name
+                        .as_ref()
+                        .and_then(fsqlite_ast::TypeName::standard_type)
+                        .and_then(StrictColumnType::from_type_name);
+                    Some(strict.ok_or_else(|| {
                         FrankenError::FunctionError(format!(
                             "error in table {} after add column: unknown datatype for {}.{}: \"{}\"",
                             table.name, table.name, col_def.name, type_decl
@@ -98538,6 +98547,7 @@ impl Connection {
                             name: "NUMERIC".to_owned(),
                             arg1: None,
                             arg2: None,
+                            source: None,
                         },
                         span: Span::ZERO,
                     }),
@@ -150990,7 +151000,7 @@ where
             let mut part = maybe_quote_ident(&col.name);
             if let Some(type_decl) = col.type_name.as_deref() {
                 part.push(' ');
-                part.push_str(type_decl);
+                part.push_str(&crate::compat_persist::declared_type_sql(type_decl));
             }
             if col.is_ipk {
                 part.push_str(" PRIMARY KEY");
@@ -169137,12 +169147,16 @@ fn implicit_autoindex_slot(
     }
 }
 
+/// Whether a column's type is the standard type INTEGER, which alone makes a
+/// PRIMARY KEY column the rowid: `integer`, `"INTEGER"` and `INTEGER
+/// GENERATED ALWAYS` are; `INTEGER(5)` and `"INTEGER"(5)` are not
+/// (`sqlite3AddPrimaryKey` checks `eCType`, bd-v41ro).
 pub(crate) fn column_def_is_exact_integer(column: &fsqlite_ast::ColumnDef) -> bool {
-    column.type_name.as_ref().is_some_and(|type_name| {
-        type_name.name.eq_ignore_ascii_case("INTEGER")
-            && type_name.arg1.is_none()
-            && type_name.arg2.is_none()
-    })
+    column
+        .type_name
+        .as_ref()
+        .and_then(fsqlite_ast::TypeName::standard_type)
+        == Some("INTEGER")
 }
 
 /// Reconstruct SQLite's declaration-slot layout for implicit UNIQUE/PRIMARY
@@ -180767,22 +180781,6 @@ fn fk_clause_initially_deferred(clause: &fsqlite_ast::ForeignKeyClause) -> bool 
                 Some(fsqlite_ast::DeferrableInitially::Deferred)
             )
     })
-}
-
-/// Map an AST type name to a codegen affinity character.
-fn type_name_to_affinity_char(name: &str) -> char {
-    let upper = name.to_uppercase();
-    if upper.contains("INT") {
-        'D' // INTEGER affinity
-    } else if upper.contains("CHAR") || upper.contains("TEXT") || upper.contains("CLOB") {
-        'B' // TEXT affinity
-    } else if upper.contains("BLOB") || upper.is_empty() {
-        'A' // BLOB (none) affinity
-    } else if upper.contains("REAL") || upper.contains("FLOA") || upper.contains("DOUB") {
-        'E' // REAL affinity
-    } else {
-        'C' // NUMERIC affinity
-    }
 }
 
 pub(crate) fn affinity_char_to_type(ch: char) -> TypeAffinity {
@@ -205587,6 +205585,7 @@ fn bind_trigger_columns_in_expr_inner(
                             name: "INTEGER".to_owned(),
                             arg1: None,
                             arg2: None,
+                            source: None,
                         },
                         span,
                     }
