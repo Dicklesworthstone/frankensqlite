@@ -657,6 +657,7 @@ enum EditMode {
 ///
 /// Returns a canonical minified JSON string or a `FunctionError` if invalid.
 pub fn json(input: &str) -> Result<String> {
+    let input = c_string_prefix(input);
     // Strict RFC-8259 JSON: validate with zero allocations, then lexically
     // minify so every source token (number literals, string escapes, duplicate
     // keys) is preserved verbatim (bd-6b0pe / bd-p2xrc / bd-oahj7).
@@ -717,7 +718,7 @@ pub fn json_valid_blob(input: &[u8], flags: Option<u8>) -> i64 {
     let allow_jsonb_strict = effective_flags & JSON_VALID_JSONB_STRICT_FLAG != 0;
 
     if (allow_json || allow_json5)
-        && let Ok(text) = std::str::from_utf8(input)
+        && let Ok(text) = std::str::from_utf8(c_string_prefix_bytes(input))
     {
         if validate_json_text(text) {
             return 1;
@@ -739,7 +740,31 @@ pub fn json_valid_blob(input: &[u8], flags: Option<u8>) -> i64 {
 
 /// Convert JSON or JSON5 text into stock-compatible JSONB bytes.
 pub fn jsonb(input: &str) -> Result<Vec<u8>> {
-    translate_json_text_to_jsonb(input)
+    translate_json_text_to_jsonb(c_string_prefix(input))
+}
+
+/// bd-f69s7: the part of a JSON text, PATH or indent argument stock reads.
+/// It takes them with `sqlite3_value_text` and parses them as C strings, so
+/// they end at the first NUL: `json('[1]' || char(0) || 'x')` is `[1]`. JSON
+/// values (`json_quote`, `json_array`, `json_set`'s new values) keep every
+/// byte.
+fn c_string_prefix(text: &str) -> &str {
+    before_nul(text).unwrap_or(text)
+}
+
+/// The part of `text` before its first NUL, if it has one. Strict JSON holds
+/// no NUL, so the strict scanners look for one only when a scan fails, and
+/// then scan that part.
+fn before_nul(text: &str) -> Option<&str> {
+    text.split_once('\0').map(|(head, _)| head)
+}
+
+/// [`c_string_prefix`] for a BLOB read as JSON text.
+fn c_string_prefix_bytes(bytes: &[u8]) -> &[u8] {
+    bytes
+        .iter()
+        .position(|&byte| byte == 0)
+        .map_or(bytes, |end| &bytes[..end])
 }
 
 /// Convert JSONB bytes back into minified JSON text.
@@ -908,7 +933,7 @@ fn write_canonical_json_text(value: &Value, out: &mut String) {
 fn parse_json_input_blob(input: &[u8]) -> Result<Value> {
     match decode_jsonb_root(input) {
         Ok(value) => Ok(value),
-        Err(_) => match std::str::from_utf8(input) {
+        Err(_) => match std::str::from_utf8(c_string_prefix_bytes(input)) {
             Ok(text) => parse_json_value_lenient(text),
             Err(_) => Err(malformed_json()),
         },
@@ -1114,6 +1139,8 @@ fn try_lexical_json_extract_multi(input: &str, paths: &[&str]) -> Result<Option<
     let normalized;
     let source = if validate_json_text(input) {
         input
+    } else if let Some(text) = before_nul(input) {
+        return try_lexical_json_extract_multi(text, paths);
     } else {
         normalized = json5_text_to_json(input)?;
         normalized.as_str()
@@ -1186,6 +1213,9 @@ pub fn json_double_arrow(input: &str, path: &str) -> Result<SqliteValue> {
 /// Matches SQLite JSON1 semantics: a missing path returns SQL NULL, while an
 /// existing non-array target returns 0.
 pub fn json_array_length(input: &str, path: Option<&str>) -> Result<Option<usize>> {
+    // The connection's grouped evaluator calls this with the SQL argument.
+    let input = c_string_prefix(input);
+    let path = path.map(c_string_prefix);
     if let FastLookup::Resolved(result) = try_strict_json_array_length(input, path)? {
         return Ok(result);
     }
@@ -3371,6 +3401,9 @@ fn try_strict_json_extract_single(
     match strict_extract_single_with_subtype(input, path)? {
         StrictExtractOutcome::Matched(val) => Ok(Some(val)),
         StrictExtractOutcome::NotStrictJson => {
+            if let Some(text) = before_nul(input) {
+                return try_strict_json_extract_single(text, path);
+            }
             let root = parse_json5_text(input).map_err(|_| malformed_json())?;
             let selected = resolve_path(&root, path)?;
             let subtype = matches!(selected, Some(Value::Array(_) | Value::Object(_)))
@@ -3390,6 +3423,9 @@ fn try_strict_json_arrow(input: &str, path: &str) -> Result<Option<SqliteValue>>
     };
     let span = match extract_strict_json_span(input, fast_path.as_slice()) {
         StrictScanSpan::NotStrictJson => {
+            if let Some(text) = before_nul(input) {
+                return try_strict_json_arrow(text, path);
+            }
             let root = parse_json5_text(input).map_err(|_| malformed_json())?;
             return json_arrow_value(&root, path).map(Some);
         }
@@ -3427,6 +3463,9 @@ fn try_strict_json_type(input: &str, path: Option<&str>) -> Result<FastLookup<&'
     };
     match scan {
         StrictScanSpan::NotStrictJson => {
+            if let Some(text) = before_nul(input) {
+                return try_strict_json_type(text, path);
+            }
             let root = parse_json5_text(input).map_err(|_| malformed_json())?;
             Ok(FastLookup::Resolved(json_type_value(&root, path)?))
         }
@@ -3456,6 +3495,9 @@ fn try_strict_json_array_length(input: &str, path: Option<&str>) -> Result<FastL
     };
     match scan {
         StrictScanSpan::NotStrictJson => {
+            if let Some(text) = before_nul(input) {
+                return try_strict_json_array_length(text, path);
+            }
             let root = parse_json5_text(input).map_err(|_| malformed_json())?;
             Ok(FastLookup::Resolved(json_array_length_value(&root, path)?))
         }
@@ -6343,20 +6385,30 @@ fn parse_json_table_filter_args(
     };
     let (input_blob, json) = match input_arg {
         SqliteValue::Null => return Ok(None),
-        // JSON5 input accepted (bd-qear2); the hidden input retains the original text.
+        // JSON5 input accepted (bd-qear2); the hidden input retains the
+        // original text up to its first NUL, the C string stock returns.
         SqliteValue::Text(input_text) => {
-            (translate_json_text_to_jsonb(input_text)?, input_arg.clone())
+            let text = c_string_prefix(input_text);
+            let json = if text.len() == input_text.len() {
+                input_arg.clone()
+            } else {
+                SqliteValue::Text(SmallText::from(text))
+            };
+            (translate_json_text_to_jsonb(text)?, json)
         }
         SqliteValue::Blob(input_blob) => match decode_jsonb_root(input_blob) {
             Ok(_) => (input_blob.to_vec(), input_arg.clone()),
             Err(_) => {
                 // A text JSON blob is coerced to TEXT, while actual JSONB
                 // retains BLOB storage.
-                let text = std::str::from_utf8(input_blob).map_err(|_| malformed_json())?;
-                (
-                    translate_json_text_to_jsonb(text)?,
-                    SqliteValue::Text(SmallText::from_arc_bytes(Arc::clone(input_blob))),
-                )
+                let bytes = c_string_prefix_bytes(input_blob);
+                let text = std::str::from_utf8(bytes).map_err(|_| malformed_json())?;
+                let json = if bytes.len() == input_blob.len() {
+                    SqliteValue::Text(SmallText::from_arc_bytes(Arc::clone(input_blob)))
+                } else {
+                    SqliteValue::Text(SmallText::from(text))
+                };
+                (translate_json_text_to_jsonb(text)?, json)
             }
         },
         // A bare SQL numeric is a JSON number (C SQLite convention), mirroring
@@ -7122,8 +7174,9 @@ fn check_edit_arity(name: &str, args: &[SqliteValue]) -> Result<()> {
 /// `$` and so is a bad path.
 fn path_arg<'a>(name: &str, args: &'a [SqliteValue], index: usize) -> Result<&'a str> {
     match args.get(index) {
-        Some(SqliteValue::Text(text)) => Ok(&**text),
+        Some(SqliteValue::Text(text)) => Ok(c_string_prefix(text)),
         Some(SqliteValue::Blob(bytes)) => {
+            let bytes = c_string_prefix_bytes(bytes);
             std::str::from_utf8(bytes).map_err(|_| bad_json_path(&String::from_utf8_lossy(bytes)))
         }
         Some(other @ (SqliteValue::Integer(_) | SqliteValue::Float(_))) => {
@@ -7135,7 +7188,7 @@ fn path_arg<'a>(name: &str, args: &'a [SqliteValue], index: usize) -> Result<&'a
 
 fn text_arg<'a>(name: &str, args: &'a [SqliteValue], index: usize) -> Result<&'a str> {
     match args.get(index) {
-        Some(SqliteValue::Text(text)) => Ok(&**text),
+        Some(SqliteValue::Text(text)) => Ok(c_string_prefix(text)),
         Some(other) => Err(FrankenError::function_error(format!(
             "{name} argument {} must be TEXT, got {}",
             index + 1,
@@ -7154,7 +7207,7 @@ fn json_arg_value(name: &str, args: &[SqliteValue], index: usize) -> Result<Valu
         // value-consuming scalar json function (json_extract, json_type,
         // json_set, json_remove, json_patch, …) canonicalizes it via the parsed
         // tree. Strict JSON is unaffected (strict parse is tried first).
-        Some(SqliteValue::Text(text)) => parse_json_value_lenient(text),
+        Some(SqliteValue::Text(text)) => parse_json_value_lenient(c_string_prefix(text)),
         Some(SqliteValue::Blob(bytes)) => parse_json_input_blob(bytes),
         // A bare SQL numeric value is interpreted as a JSON number (C SQLite's
         // JSON-argument convention): e.g. json_type(123) -> 'integer',
@@ -7216,8 +7269,8 @@ fn normalize_arrow_path_arg(value: &SqliteValue) -> Cow<'_, str> {
         SqliteValue::Integer(index_value) => {
             return Cow::Owned(format!("$[#-{}]", index_value.unsigned_abs()));
         }
-        SqliteValue::Text(path) => Cow::Borrowed(&**path),
-        other => Cow::Owned(other.to_text()),
+        SqliteValue::Text(path) => Cow::Borrowed(c_string_prefix(path)),
+        other => Cow::Owned(c_string_prefix(&other.to_text()).to_owned()),
     };
     if path.starts_with('$') || path.is_empty() {
         return path;
