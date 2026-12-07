@@ -252,7 +252,7 @@ fn raw_trigger_worker() {
     eprintln!("STACK_GATE_PROGRESS scenario=raw_trigger phase=success");
     block_on_raw_trigger_success(&runtime, &conn, depth);
     eprintln!("STACK_GATE_PROGRESS scenario=raw_trigger phase=failure");
-    block_on_raw_trigger_failure(&runtime, conn);
+    block_on_raw_trigger_failure(&runtime, conn, depth);
 }
 
 #[inline(never)]
@@ -273,8 +273,12 @@ fn block_on_raw_trigger_success(
 }
 
 #[inline(never)]
-fn block_on_raw_trigger_failure(runtime: &asupersync::runtime::Runtime, conn: Connection) {
-    runtime.block_on(run_raw_trigger_failure(conn));
+fn block_on_raw_trigger_failure(
+    runtime: &asupersync::runtime::Runtime,
+    conn: Connection,
+    depth: usize,
+) {
+    runtime.block_on(run_raw_trigger_failure(conn, depth));
 }
 
 fn raw_trigger_fk_worker() {
@@ -421,9 +425,17 @@ async fn raw_txn_rollback_stats(conn: &Connection, context: &str) -> (i64, i64) 
     txn_rollback_stats(&rows, context)
 }
 
+/// Verify the post-rejection transaction, change-counter, and rollback state.
+///
+/// Per SQLite `OP_ResetCount` (`vdbe.c`) and `bd-c1vth` (`36b2bbf09`), each
+/// completed trigger-body DML step increments `total_changes()` when the step
+/// finishes and stays counted even when the enclosing statement later aborts
+/// (including on `SQLITE_LIMIT_TRIGGER_DEPTH`), while the aborted outer/nested
+/// statements themselves contribute 0 and `changes()` is reset to 0 (bd-7e0vo).
 async fn assert_raw_failure_envelope(
     conn: &Connection,
     before_changes: (i64, i64),
+    expected_total_changes_delta: i64,
     before_rollbacks: (i64, i64),
     context: &str,
 ) {
@@ -437,8 +449,9 @@ async fn assert_raw_failure_envelope(
         "{context}: failed statement must publish changes() = 0"
     );
     assert_eq!(
-        after_changes.1, before_changes.1,
-        "{context}: rolled-back work changed total_changes()"
+        after_changes.1,
+        before_changes.1 + expected_total_changes_delta,
+        "{context}: total_changes() must match SQLite OP_ResetCount completed trigger-step delta"
     );
     let after_rollbacks = raw_txn_rollback_stats(conn, context).await;
     assert_eq!(
@@ -539,7 +552,14 @@ async fn run_raw_fk_failure(conn: Connection, depth: usize) {
         matches!(&error, FrankenError::TriggerRecursionDepthExceeded),
         "raw FK returned wrong over-depth error: {error:?}"
     );
-    assert_raw_failure_envelope(&conn, before_failure, before_rollbacks, "raw FK over-depth").await;
+    assert_raw_failure_envelope(
+        &conn,
+        before_failure,
+        0,
+        before_rollbacks,
+        "raw FK over-depth",
+    )
+    .await;
     let rows = conn
         .query("SELECT id, parent_id FROM fk_bad ORDER BY id;")
         .await
@@ -630,7 +650,7 @@ async fn run_raw_trigger_success(conn: &Connection, depth: usize) {
     );
 }
 
-async fn run_raw_trigger_failure(conn: Connection) {
+async fn run_raw_trigger_failure(conn: Connection, depth: usize) {
     conn.execute("SAVEPOINT caller;")
         .await
         .expect("create raw pure-trigger caller savepoint");
@@ -647,9 +667,14 @@ async fn run_raw_trigger_failure(conn: Connection) {
         matches!(&error, FrankenError::TriggerRecursionDepthExceeded),
         "raw pure trigger returned wrong over-depth error: {error:?}"
     );
+    // Each of the `depth` nested trigger bodies completes its `INSERT INTO pure_audit`
+    // step before level `depth + 1` aborts; stock SQLite's `OP_ResetCount` retains
+    // those `depth` completed trigger-step changes in `total_changes()`.
+    let expected_delta = i64::try_from(depth).expect("trigger depth fits i64");
     assert_raw_failure_envelope(
         &conn,
         before_failure,
+        expected_delta,
         before_rollbacks,
         "raw pure trigger over-depth",
     )
@@ -776,9 +801,12 @@ async fn run_raw_trigger_fk() {
         matches!(&error, FrankenError::TriggerRecursionDepthExceeded),
         "raw trigger-FK returned wrong over-depth error: {error:?}"
     );
+    // `tf_driver_bad_ad` completes its `INSERT INTO tf_audit` step (+1) before
+    // `DELETE FROM tf_chain_bad` cascades past the depth limit.
     assert_raw_failure_envelope(
         &conn,
         before_failure,
+        1,
         before_rollbacks,
         "raw trigger-FK over-depth",
     )
@@ -939,9 +967,12 @@ async fn run_raw_fk_trigger_fk() {
         matches!(&error, FrankenError::TriggerRecursionDepthExceeded),
         "raw mixed returned wrong over-depth error: {error:?}"
     );
+    // `mixed_bridge_bad_ad` completes its `INSERT INTO mixed_audit` step (+1)
+    // before `DELETE FROM mixed_tail_bad` cascades past the depth limit.
     assert_raw_failure_envelope(
         &conn,
         before_failure,
+        1,
         before_rollbacks,
         "raw mixed over-depth",
     )
@@ -1249,9 +1280,14 @@ fn run_actor_mixed(conn: &AsyncConnection) {
         after_failure.0, 0,
         "actor failed statement changes mismatch"
     );
+    // `mixed_bridge_bad_ad` completes its `INSERT INTO mixed_audit` step (+1)
+    // before `DELETE FROM mixed_tail_bad` cascades past the depth limit; stock
+    // SQLite's `OP_ResetCount` keeps that completed trigger-step change in
+    // `total_changes()` (bd-c1vth / bd-7e0vo).
     assert_eq!(
-        after_failure.1, before_failure.1,
-        "actor rolled-back work changed total_changes"
+        after_failure.1,
+        before_failure.1 + 1,
+        "actor total_changes must match SQLite OP_ResetCount completed trigger-step delta"
     );
     let after_rollbacks = actor_txn_rollback_stats(conn, "actor mixed over-depth");
     assert_eq!(
@@ -1423,6 +1459,204 @@ fn run_actor_scenario() {
     run_actor_expr_subquery(&conn);
     conn.close_sync()
         .expect("actor stack-gate worker should close and join");
+}
+
+fn rusqlite_change_state(conn: &rusqlite::Connection) -> (i64, i64) {
+    conn.query_row("SELECT changes(), total_changes();", [], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+    })
+    .expect("query rusqlite change state")
+}
+
+/// bd-7e0vo: live differential oracle against bundled `rusqlite` (SQLite 3.5x)
+/// pinning the exact `changes()` and `total_changes()` deltas for every
+/// over-depth trigger/FK failure shape in `physical_stack_release_gate`:
+/// - pure FK cascade (`raw_fk`): delta `0`
+/// - recursive trigger with `INSERT INTO pure_audit` (`raw_trigger`): delta `+depth`
+///   (`1000` in stock SQLite at default `SQLITE_MAX_TRIGGER_DEPTH`; `MAX_TRIGGER_DEPTH` in fsqlite)
+/// - trigger with `INSERT INTO tf_audit` + FK cascade (`raw_trigger_fk`): delta `+1`
+/// - FK cascade -> trigger with `INSERT INTO mixed_audit` -> FK cascade (`raw_fk_trigger_fk`): delta `+1`
+#[test]
+fn over_depth_total_changes_matches_rusqlite_bd_7e0vo() {
+    const STOCK_DEFAULT_TRIGGER_DEPTH: usize = 1000;
+
+    // 1. Live rusqlite & FrankenSQLite parity on `raw_trigger` across both :memory: and file-backed.
+    let trigger_depth = native_trigger_depth_limit();
+    let trigger_depth_i64 = i64::try_from(trigger_depth).expect("trigger depth fits i64");
+    let stock_depth_i64 =
+        i64::try_from(STOCK_DEFAULT_TRIGGER_DEPTH).expect("stock trigger depth fits i64");
+    for file_backed in [false, true] {
+        let mode = if file_backed { "file" } else { "memory" };
+        let dir = file_backed.then(|| tempfile::tempdir().expect("temp dir"));
+        let r = match &dir {
+            Some(d) => rusqlite::Connection::open(d.path().join("stock.db")).unwrap(),
+            None => rusqlite::Connection::open_in_memory().unwrap(),
+        };
+        r.execute_batch(&pure_trigger_schema_sql(STOCK_DEFAULT_TRIGGER_DEPTH))
+            .expect("stock setup pure_trigger");
+        r.execute_batch(
+            "BEGIN;\
+             SAVEPOINT caller;\
+             INSERT INTO gate_marker VALUES ('before-failure');",
+        )
+        .expect("stock pure_trigger prologue");
+        let r_before = rusqlite_change_state(&r);
+        let r_err = r
+            .execute("UPDATE pure_bad SET n = 1;", [])
+            .expect_err("stock over-depth trigger must fail");
+        assert!(
+            r_err
+                .to_string()
+                .contains("too many levels of trigger recursion")
+                || r_err.to_string().contains("triggers nested too deep"),
+            "{mode}: unexpected stock trigger error: {r_err}"
+        );
+        let r_after = rusqlite_change_state(&r);
+        assert_eq!(r_after.0, 0, "{mode}: stock changes() must be 0");
+        assert_eq!(
+            r_after.1 - r_before.1,
+            stock_depth_i64,
+            "{mode}: stock total_changes() delta must equal completed audit trigger steps"
+        );
+        let r_bad_audit: i64 = r
+            .query_row(
+                "SELECT COUNT(*) FROM pure_audit WHERE lane = 'bad';",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(r_bad_audit, 0, "{mode}: stock rolled back audit rows");
+
+        let f_path = dir.as_ref().map_or_else(
+            || ":memory:".to_owned(),
+            |d| d.path().join("frank.db").to_string_lossy().into_owned(),
+        );
+        let (f_before, f_after, f_bad_audit) = std::thread::Builder::new()
+            .stack_size(TRIGGER_STACK_BYTES)
+            .spawn(move || {
+                let runtime = raw_runtime();
+                runtime.block_on(async {
+                    let f = Connection::open(&f_path).await.expect("open frank");
+                    f.execute_batch(&pure_trigger_schema_sql(trigger_depth))
+                        .await
+                        .expect("frank setup pure_trigger");
+                    f.execute("BEGIN;").await.unwrap();
+                    f.execute("UPDATE pure_ok SET n = 1;").await.unwrap();
+                    f.execute("SAVEPOINT caller;").await.unwrap();
+                    f.execute("INSERT INTO gate_marker VALUES ('before-failure');")
+                        .await
+                        .unwrap();
+                    let before = raw_change_state(&f, "bd-7e0vo frank before").await;
+                    let err = f
+                        .execute("UPDATE pure_bad SET n = 1;")
+                        .await
+                        .expect_err("frank over-depth trigger must fail");
+                    assert!(
+                        matches!(&err, FrankenError::TriggerRecursionDepthExceeded),
+                        "{mode}: wrong frank error: {err:?}"
+                    );
+                    let after = raw_change_state(&f, "bd-7e0vo frank after").await;
+                    let audit_rows = f
+                        .query("SELECT COUNT(*) FROM pure_audit WHERE lane = 'bad';")
+                        .await
+                        .unwrap();
+                    let bad_audit = only_integer(&audit_rows, 0, "bd-7e0vo frank audit");
+                    f.close().await.expect("close frank");
+                    (before, after, bad_audit)
+                })
+            })
+            .expect("spawn raw_trigger parity worker")
+            .join()
+            .expect("join raw_trigger parity worker");
+        assert_eq!(
+            f_after.0, r_after.0,
+            "{mode}: changes() must match stock (0)"
+        );
+        assert_eq!(
+            f_after.1 - f_before.1,
+            trigger_depth_i64,
+            "{mode}: frank total_changes() delta must match stock OP_ResetCount rule (+depth)"
+        );
+        assert_eq!(
+            f_bad_audit, r_bad_audit,
+            "{mode}: rolled-back audit count must match stock (0)"
+        );
+    }
+
+    // 2. Live rusqlite stock verification for raw_fk (delta 0), raw_trigger_fk (delta +1),
+    //    and raw_fk_trigger_fk / actor (delta +1) at stock's default trigger depth (1000).
+    let prog_depth = STOCK_DEFAULT_TRIGGER_DEPTH;
+
+    // 2a. Pure FK cascade over-depth -> delta 0.
+    {
+        let r = rusqlite::Connection::open_in_memory().unwrap();
+        r.execute_batch(&format!(
+            "PRAGMA foreign_keys = ON;\
+             CREATE TABLE fk_bad (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES fk_bad(id) ON DELETE CASCADE);\
+             {}",
+            chain_insert_sql("fk_bad", prog_depth)
+        ))
+        .unwrap();
+        let before = rusqlite_change_state(&r);
+        r.execute("DELETE FROM fk_bad WHERE id = 0;", [])
+            .expect_err("stock FK over-depth must fail");
+        let after = rusqlite_change_state(&r);
+        assert_eq!(after.0, 0, "stock raw_fk changes()");
+        assert_eq!(after.1 - before.1, 0, "stock raw_fk total_changes() delta");
+    }
+
+    // 2b. Trigger + FK cascade over-depth (`raw_trigger_fk`) -> delta +1.
+    {
+        let r = rusqlite::Connection::open_in_memory().unwrap();
+        r.execute_batch(&format!(
+            "PRAGMA foreign_keys = ON;\
+             PRAGMA recursive_triggers = ON;\
+             CREATE TABLE tf_chain_bad (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES tf_chain_bad(id) ON DELETE CASCADE);\
+             CREATE TABLE tf_driver_bad (id INTEGER PRIMARY KEY, start_id INTEGER NOT NULL);\
+             CREATE TABLE tf_audit (lane TEXT NOT NULL, start_id INTEGER NOT NULL);\
+             CREATE TRIGGER tf_driver_bad_ad AFTER DELETE ON tf_driver_bad BEGIN \
+                 INSERT INTO tf_audit VALUES ('bad', OLD.start_id); \
+                 DELETE FROM tf_chain_bad WHERE id = OLD.start_id; \
+             END;\
+             {}\
+             INSERT INTO tf_driver_bad VALUES (1, 0);",
+            chain_insert_sql("tf_chain_bad", prog_depth)
+        ))
+        .unwrap();
+        let before = rusqlite_change_state(&r);
+        r.execute("DELETE FROM tf_driver_bad WHERE id = 1;", [])
+            .expect_err("stock trigger-FK over-depth must fail");
+        let after = rusqlite_change_state(&r);
+        assert_eq!(after.0, 0, "stock raw_trigger_fk changes()");
+        assert_eq!(
+            after.1 - before.1,
+            1,
+            "stock raw_trigger_fk total_changes() delta"
+        );
+    }
+
+    // 2c. FK -> Trigger -> FK cascade over-depth (`raw_fk_trigger_fk` / `actor`) -> delta +1.
+    {
+        let r = rusqlite::Connection::open_in_memory().unwrap();
+        r.execute_batch(&format!(
+            "{MIXED_SCHEMA}\
+             {}\
+             INSERT INTO mixed_root_bad VALUES (1);\
+             INSERT INTO mixed_bridge_bad VALUES (20, 1, 0);",
+            chain_insert_sql("mixed_tail_bad", prog_depth - 1)
+        ))
+        .unwrap();
+        let before = rusqlite_change_state(&r);
+        r.execute("DELETE FROM mixed_root_bad WHERE id = 1;", [])
+            .expect_err("stock mixed over-depth must fail");
+        let after = rusqlite_change_state(&r);
+        assert_eq!(after.0, 0, "stock raw_fk_trigger_fk changes()");
+        assert_eq!(
+            after.1 - before.1,
+            1,
+            "stock raw_fk_trigger_fk total_changes() delta"
+        );
+    }
 }
 
 #[test]
