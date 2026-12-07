@@ -621,27 +621,33 @@ fn enter_between(
 }
 
 /// Collects a same-operator `AND`/`OR` binary chain without cloning owned nodes.
+///
+/// Top-level AND conjuncts are separate filter terms. OR is one jump
+/// expression, so an operand without a subquery runs before one that has it,
+/// as in `collect_same_binary_op_operands_small` (bd-wok1f).
 fn collect_same_binary_op_nodes(
     node: ExprNode<'_>,
     target_op: BinaryOp,
 ) -> VecDeque<ExprNode<'_>> {
+    let reorder_or =
+        target_op == BinaryOp::Or && expr_has_subquery_or_in_table(node.as_expr());
     let mut work = vec![node];
     let mut out = VecDeque::new();
     while let Some(current) = work.pop() {
-        match current {
-            ExprNode::Borrowed(Expr::BinaryOp {
-                left, op, right, ..
-            }) if *op == target_op => {
-                work.push(ExprNode::Borrowed(right));
-                work.push(ExprNode::Borrowed(left));
+        match split_same_binary_op(current, target_op) {
+            Ok((left, right)) => {
+                if reorder_or
+                    && !right.as_expr().contains_subquery()
+                    && left.as_expr().contains_subquery()
+                {
+                    work.push(left);
+                    work.push(right);
+                } else {
+                    work.push(right);
+                    work.push(left);
+                }
             }
-            ExprNode::Owned(Expr::BinaryOp {
-                left, op, right, ..
-            }) if op == target_op => {
-                work.push(ExprNode::Owned(*right));
-                work.push(ExprNode::Owned(*left));
-            }
-            other => out.push_back(other),
+            Err(leaf) => out.push_back(leaf),
         }
     }
     out
@@ -2611,7 +2617,7 @@ impl Connection {
                                 &val,
                                 BinaryOp::And,
                                 &val,
-                            ));
+                            )?);
                         }
                         EvalCont::BoolChain {
                             op,
@@ -2623,7 +2629,7 @@ impl Connection {
                             while let Some((second, first)) = pending.pop() {
                                 if let Some(first_val) = first {
                                     let current = value.take().expect("boolean chain value");
-                                    value = Some(eval_binary_op(&first_val, op, &current));
+                                    value = Some(eval_binary_op(&first_val, op, &current)?);
                                 } else if has_subqueries
                                     && let Some(decided) = decided_boolean_value(
                                         op,
@@ -2703,8 +2709,8 @@ impl Connection {
                                     rm,
                                     &val,
                                     active_col_map,
-                                ),
-                                _ => eval_binary_op(&left_val, op, &val),
+                                )?,
+                                _ => eval_binary_op(&left_val, op, &val)?,
                             };
                             work = EvalWork::DeliverValue(res);
                         }

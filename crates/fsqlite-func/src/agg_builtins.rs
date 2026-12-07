@@ -27,6 +27,7 @@ use std::cmp::Ordering;
 
 use fsqlite_error::{FrankenError, Result};
 use fsqlite_types::SqliteValue;
+use fsqlite_types::value::check_rendered_length;
 
 use crate::builtins::{statement_text_encoding, text_from_bytes};
 use crate::{AggregateFunction, FunctionRegistry, TypedAggregateStep, WindowFunction};
@@ -251,57 +252,104 @@ impl AggregateFunction for CountFunc {
 // group_concat(X [, SEP])
 // ═══════════════════════════════════════════════════════════════════════════
 
-pub struct GroupConcatState {
-    /// Incrementally built result.  C SQLite appends
-    /// `separator + value` at each step (separator only before 2nd+ value),
-    /// using the separator from *that row's* argument, not a single global one.
-    /// Kept as bytes so a BLOB or non-UTF-8 TEXT argument contributes its
-    /// exact bytes, as in stock (bd-w4pr1.18).
-    result: Vec<u8>,
+/// The text group_concat and string_agg build.
+///
+/// C SQLite appends `separator + value` for each non-NULL value (the separator
+/// only before the second and later ones), taking the separator from *that
+/// row's* argument, not a single global one. Kept as bytes, so a BLOB or
+/// non-UTF-8 TEXT value or separator contributes its exact bytes, as in stock
+/// (bd-w4pr1.18), and capped at the length limit as StrAccum is (bd-0f4rg).
+/// Shared by the aggregate, the window function and the connection's
+/// interpreted aggregate paths, so every group_concat builds the same bytes
+/// (bd-zzb7q).
+#[derive(Debug, Clone, Default)]
+pub struct GroupConcatText {
+    bytes: Vec<u8>,
     has_value: bool,
 }
 
-pub struct GroupConcatFunc;
+impl GroupConcatText {
+    /// Append `value` unless it is NULL, after the row's `separator` when it
+    /// is not the first value: `None` (no separator argument) is the default
+    /// `,`, and a NULL separator adds nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`FrankenError::TooBig`], appending nothing, when the grown text plus
+    /// StrAccum's terminator would be past the length limit.
+    pub fn push(&mut self, value: &SqliteValue, separator: Option<&SqliteValue>) -> Result<()> {
+        if value.is_null() {
+            return Ok(());
+        }
+        // `None` for the first value, `Some(None)` for the default separator.
+        let separator = self.has_value.then_some(separator);
+        let default_separator = u64::from(matches!(separator, Some(None)));
+        let parts = separator
+            .flatten()
+            .into_iter()
+            .chain(std::iter::once(value));
+        check_rendered_length(parts, self.bytes.len() as u64 + default_separator + 1)?;
+        match separator {
+            // A NULL separator's text bytes are empty.
+            Some(Some(separator)) => self.bytes.extend_from_slice(&separator.text_bytes()),
+            Some(None) => self.bytes.push(b','),
+            None => {}
+        }
+        self.bytes.extend_from_slice(&value.text_bytes());
+        self.has_value = true;
+        Ok(())
+    }
 
-#[inline]
-fn push_group_concat_text(result: &mut Vec<u8>, value: &SqliteValue) {
-    result.extend_from_slice(&value.text_bytes());
+    /// The aggregate's value: TEXT holding the bytes, or NULL when no value
+    /// was pushed.
+    #[must_use]
+    pub fn into_value(self) -> SqliteValue {
+        if self.has_value {
+            text_from_bytes(self.bytes)
+        } else {
+            SqliteValue::Null
+        }
+    }
 }
+
+pub struct GroupConcatState {
+    text: GroupConcatText,
+    /// The text grew past the length limit: SQLITE_TOOBIG at finalize, as
+    /// StrAccum keeps the error (having dropped its text) until it is read.
+    too_big: bool,
+}
+
+impl GroupConcatState {
+    fn new() -> Self {
+        Self {
+            text: GroupConcatText::default(),
+            too_big: false,
+        }
+    }
+}
+
+pub struct GroupConcatFunc;
 
 impl AggregateFunction for GroupConcatFunc {
     type State = GroupConcatState;
 
     fn initial_state(&self) -> Self::State {
-        GroupConcatState {
-            result: Vec::new(),
-            has_value: false,
-        }
+        GroupConcatState::new()
     }
 
     fn step(&self, state: &mut Self::State, args: &[SqliteValue]) -> Result<()> {
-        if args[0].is_null() {
-            return Ok(());
+        if !state.too_big && state.text.push(&args[0], args.get(1)).is_err() {
+            state.too_big = true;
+            state.text = GroupConcatText::default();
         }
-        if state.has_value {
-            match args.get(1) {
-                Some(separator) if !separator.is_null() => {
-                    push_group_concat_text(&mut state.result, separator);
-                }
-                Some(_) => {}
-                None => state.result.push(b','),
-            }
-        }
-        push_group_concat_text(&mut state.result, &args[0]);
-        state.has_value = true;
         Ok(())
     }
 
     fn finalize(&self, state: Self::State) -> Result<SqliteValue> {
-        if state.has_value {
-            Ok(text_from_bytes(state.result))
-        } else {
-            Ok(SqliteValue::Null)
+        if state.too_big {
+            return Err(FrankenError::TooBig);
         }
+        Ok(state.text.into_value())
     }
 
     fn num_args(&self) -> i32 {
@@ -1070,10 +1118,7 @@ pub fn register_aggregate_builtins(registry: &mut FunctionRegistry) {
         type State = GroupConcatState;
 
         fn initial_state(&self) -> Self::State {
-            GroupConcatState {
-                result: Vec::new(),
-                has_value: false,
-            }
+            GroupConcatState::new()
         }
 
         fn step(&self, state: &mut Self::State, args: &[SqliteValue]) -> Result<()> {

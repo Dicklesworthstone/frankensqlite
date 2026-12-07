@@ -153,18 +153,24 @@ where
         self.inner.inverse(concrete, args)
     }
 
+    // Every window result passes the length limit, as stock's
+    // sqlite3VdbeMemSetStr does (bd-0f4rg).
     fn value(&self, state: &Self::State) -> Result<SqliteValue> {
         let concrete = state
             .downcast_ref::<F::State>()
             .expect("window state type mismatch");
-        self.inner.value(concrete)
+        let value = self.inner.value(concrete)?;
+        value.check_max_length()?;
+        Ok(value)
     }
 
     fn finalize(&self, state: Self::State) -> Result<SqliteValue> {
         let concrete = *state
             .downcast::<F::State>()
             .expect("window state type mismatch");
-        self.inner.finalize(concrete)
+        let value = self.inner.finalize(concrete)?;
+        value.check_max_length()?;
+        Ok(value)
     }
 
     fn num_args(&self) -> i32 {

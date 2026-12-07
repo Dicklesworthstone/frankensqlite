@@ -210,7 +210,11 @@ where
         let concrete = *state
             .downcast::<F::State>()
             .expect("aggregate state type mismatch");
-        self.inner.finalize(concrete)
+        // Every aggregate result passes the length limit, as stock's
+        // sqlite3VdbeMemSetStr does (bd-0f4rg).
+        let value = self.inner.finalize(concrete)?;
+        value.check_max_length()?;
+        Ok(value)
     }
 
     fn result_subtype(&self) -> Option<u32> {

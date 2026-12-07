@@ -2,6 +2,27 @@
 /// Also limits the size of a row in a table or index.
 pub const MAX_LENGTH: u32 = 1_000_000_000;
 
+/// SQLITE_TOOBIG unless `needed` fits in [`MAX_LENGTH`].
+///
+/// `needed` is the byte count SQLite's own builder compares with
+/// SQLITE_LIMIT_LENGTH, which is not always the value's length: OP_Concat
+/// checks the summed operands, contextMalloc (hex, upper, lower) the buffer
+/// with its terminator, and a StrAccum (quote, group_concat) the text so far
+/// plus the bytes it appends plus one. Callers compute it in `u64` so the
+/// formula itself cannot overflow, and call this before allocating.
+///
+/// # Errors
+///
+/// [`FrankenError::TooBig`](fsqlite_error::FrankenError::TooBig) when
+/// `needed` exceeds [`MAX_LENGTH`].
+pub fn check_max_length(needed: u64) -> fsqlite_error::Result<()> {
+    if needed > u64::from(MAX_LENGTH) {
+        Err(fsqlite_error::FrankenError::TooBig)
+    } else {
+        Ok(())
+    }
+}
+
 /// Minimum allowed value for the length limit.
 pub const MIN_LENGTH: u32 = 30;
 
@@ -96,6 +117,17 @@ pub const WAL_HEADER_SIZE: u32 = 32;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_max_length_admits_the_limit_and_refuses_one_past_it() {
+        assert!(check_max_length(0).is_ok());
+        assert!(check_max_length(u64::from(MAX_LENGTH)).is_ok());
+        assert!(matches!(
+            check_max_length(u64::from(MAX_LENGTH) + 1),
+            Err(fsqlite_error::FrankenError::TooBig)
+        ));
+        assert!(check_max_length(u64::MAX).is_err());
+    }
 
     #[test]
     fn limit_values_match_sqlite() {

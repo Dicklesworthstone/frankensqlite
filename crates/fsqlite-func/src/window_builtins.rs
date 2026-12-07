@@ -36,8 +36,9 @@ use std::sync::Arc;
 use fsqlite_error::{FrankenError, Result};
 use fsqlite_types::SqliteValue;
 
-use crate::agg_builtins::{SumFunc, SumState, WindowPercentileFunc, aggregate_float};
-use crate::builtins::text_from_bytes;
+use crate::agg_builtins::{
+    GroupConcatText, SumFunc, SumState, WindowPercentileFunc, aggregate_float,
+};
 use crate::{AggregateFunction, FunctionRegistry, WindowFunction};
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1309,35 +1310,36 @@ impl WindowFunction for WindowAvgFunc {
 }
 
 pub struct WindowGroupConcatState {
-    /// Bytes, so a BLOB or non-UTF-8 TEXT argument keeps its exact bytes
-    /// (bd-w4pr1.18).
-    result: Vec<u8>,
-    has_value: bool,
+    text: GroupConcatText,
+    /// The frame's text grew past the length limit: SQLITE_TOOBIG when its
+    /// value is read, as groupConcatValue reports StrAccum's error.
+    too_big: bool,
+}
+
+impl WindowGroupConcatState {
+    fn new() -> Self {
+        Self {
+            text: GroupConcatText::default(),
+            too_big: false,
+        }
+    }
 }
 
 fn window_group_concat_step(state: &mut WindowGroupConcatState, args: &[SqliteValue]) {
-    if args.is_empty() || args[0].is_null() {
+    let Some(value) = args.first() else {
         return;
+    };
+    if !state.too_big && state.text.push(value, args.get(1)).is_err() {
+        state.too_big = true;
+        state.text = GroupConcatText::default();
     }
-    if state.has_value {
-        match args.get(1) {
-            Some(separator) if !separator.is_null() => {
-                state.result.extend_from_slice(&separator.text_bytes());
-            }
-            Some(_) => {}
-            None => state.result.push(b','),
-        }
-    }
-    state.result.extend_from_slice(&args[0].text_bytes());
-    state.has_value = true;
 }
 
-fn window_group_concat_value(state: &WindowGroupConcatState) -> SqliteValue {
-    if state.has_value {
-        text_from_bytes(state.result.clone())
-    } else {
-        SqliteValue::Null
+fn window_group_concat_value(state: &WindowGroupConcatState) -> Result<SqliteValue> {
+    if state.too_big {
+        return Err(FrankenError::TooBig);
     }
+    Ok(state.text.clone().into_value())
 }
 
 pub struct WindowGroupConcatFunc;
@@ -1346,10 +1348,7 @@ impl WindowFunction for WindowGroupConcatFunc {
     type State = WindowGroupConcatState;
 
     fn initial_state(&self) -> Self::State {
-        WindowGroupConcatState {
-            result: Vec::new(),
-            has_value: false,
-        }
+        WindowGroupConcatState::new()
     }
 
     fn step(&self, state: &mut Self::State, args: &[SqliteValue]) -> Result<()> {
@@ -1364,11 +1363,11 @@ impl WindowFunction for WindowGroupConcatFunc {
     }
 
     fn value(&self, state: &Self::State) -> Result<SqliteValue> {
-        Ok(window_group_concat_value(state))
+        window_group_concat_value(state)
     }
 
     fn finalize(&self, state: Self::State) -> Result<SqliteValue> {
-        Ok(window_group_concat_value(&state))
+        window_group_concat_value(&state)
     }
 
     fn num_args(&self) -> i32 {
@@ -1394,10 +1393,7 @@ impl WindowFunction for WindowStringAggFunc {
     type State = WindowGroupConcatState;
 
     fn initial_state(&self) -> Self::State {
-        WindowGroupConcatState {
-            result: Vec::new(),
-            has_value: false,
-        }
+        WindowGroupConcatState::new()
     }
 
     fn step(&self, state: &mut Self::State, args: &[SqliteValue]) -> Result<()> {
@@ -1410,11 +1406,11 @@ impl WindowFunction for WindowStringAggFunc {
     }
 
     fn value(&self, state: &Self::State) -> Result<SqliteValue> {
-        Ok(window_group_concat_value(state))
+        window_group_concat_value(state)
     }
 
     fn finalize(&self, state: Self::State) -> Result<SqliteValue> {
-        Ok(window_group_concat_value(&state))
+        window_group_concat_value(&state)
     }
 
     fn num_args(&self) -> i32 {

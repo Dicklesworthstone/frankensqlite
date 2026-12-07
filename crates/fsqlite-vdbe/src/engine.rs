@@ -21499,7 +21499,7 @@ impl VdbeEngine {
 
                 // ── String Concatenation ────────────────────────────────
                 Opcode::Concat => {
-                    self.execute_concat(op);
+                    self.execute_concat(op)?;
                     pc += 1;
                 }
 
@@ -27412,7 +27412,12 @@ impl VdbeEngine {
                 }
                 SqliteValue::Float(v) => self.set_reg_real(output_reg, v),
                 SqliteValue::Null => self.set_reg_null(output_reg),
-                other => self.set_reg_fast(output_reg, other),
+                other => {
+                    // A TEXT or BLOB result passes the length limit, as in
+                    // sqlite3VdbeMemSetStr (bd-0f4rg).
+                    other.check_max_length()?;
+                    self.set_reg_fast(output_reg, other);
+                }
             }
             return Ok(());
         }
@@ -27584,6 +27589,9 @@ impl VdbeEngine {
             fsqlite_func::set_last_insert_rowid(prev);
         }
         let result = invoke_result?;
+        // Every function result passes the length limit, as in
+        // sqlite3VdbeMemSetStr (bd-0f4rg).
+        result.check_max_length()?;
         observe_requested_execution_cancellation(&self.execution_cx)?;
 
         // Propagate this function's result subtype (e.g. JSON) to the
@@ -28658,7 +28666,7 @@ impl VdbeEngine {
                 // lane avoids leaving for the outer statement future on every row
                 // of INSERT ... SELECT bodies (bd-w4pr1.13, bd-h58i7).
                 Opcode::Concat => {
-                    self.execute_concat(op);
+                    self.execute_concat(op)?;
                     at += 1;
                 }
                 Opcode::Affinity => {
@@ -29249,14 +29257,16 @@ impl VdbeEngine {
     /// Out-of-line body for `Opcode::Concat`, shared by the synchronous lane
     /// and the main interpreter loop (bd-w4pr1.13, bd-h58i7).
     #[inline(never)]
-    fn execute_concat(&mut self, op: &VdbeOp) {
+    fn execute_concat(&mut self, op: &VdbeOp) -> Result<()> {
         // Concatenate p1 and p2 into p3.
         // SQLite concat order: result = b || a  (p2 first, then p1).
-        // BLOB operands contribute their raw bytes (no U+FFFD).
+        // BLOB operands contribute their raw bytes (no U+FFFD). A result past
+        // the length limit is SQLITE_TOOBIG before it is built (bd-0f4rg).
         let a = self.get_reg(op.p1);
         let b = self.get_reg(op.p2);
-        let result = b.sql_concat(a);
+        let result = b.sql_concat(a)?;
         self.set_reg_fast(op.p3, result);
+        Ok(())
     }
 
     /// Out-of-line body for `Opcode::Affinity`, shared by the synchronous lane

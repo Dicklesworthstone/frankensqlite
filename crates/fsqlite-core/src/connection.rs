@@ -153,7 +153,7 @@ use fsqlite_ext_json::{JSON_TABLE_COLUMN_NAMES, JsonEachVtab, JsonTreeVtab};
 use fsqlite_ext_misc::GenerateSeriesTable;
 #[cfg(feature = "ext-rtree")]
 use fsqlite_ext_rtree::{RtreeGeometry, RtreeVirtualTable};
-use fsqlite_func::agg_builtins::{AvgFunc, AvgState, SumFunc, SumState};
+use fsqlite_func::agg_builtins::{AvgFunc, AvgState, GroupConcatText, SumFunc, SumState};
 use fsqlite_func::builtins::{
     ChangeTrackingState, case_sensitive_like_active, get_change_tracking_state,
     reset_statement_now, set_case_sensitive_like, set_change_tracking_state,
@@ -16134,22 +16134,6 @@ fn memdb_row_integer_join_key_with_source(
 }
 
 #[inline]
-fn push_memdb_value_as_text(output: &mut String, value: &SqliteValue) {
-    if let Some(text) = value.as_text_str() {
-        output.push_str(text);
-        return;
-    }
-    match value {
-        SqliteValue::Null => {}
-        SqliteValue::Integer(integer) => {
-            let mut buffer = itoa::Buffer::new();
-            output.push_str(buffer.format(*integer));
-        }
-        SqliteValue::Float(_) | SqliteValue::Blob(_) => output.push_str(&value.to_text()),
-        SqliteValue::Text(_) => unreachable!("text values return from as_text_str"),
-    }
-}
-
 fn sqlite_value_matches_like_fast_path(
     value: &SqliteValue,
     matcher: &SqlLikeFastPathMatcher<'_>,
@@ -48349,7 +48333,11 @@ impl Connection {
                     let Some(table) = db.get_table(root_page) else {
                         return Ok(None);
                     };
-                    let mut groups: BTreeMap<SqliteValue, (bool, String)> = BTreeMap::new();
+                    // Each group's text is built as the group_concat builtin
+                    // builds it: exact bytes (bd-zzb7q), refused past the
+                    // length limit (bd-0f4rg).
+                    let separator = SqliteValue::Text(separator.as_ref().into());
+                    let mut groups: BTreeMap<SqliteValue, GroupConcatText> = BTreeMap::new();
                     for (rowid, row_values) in table.iter_rows() {
                         let group_key = memdb_row_value_with_rowid_alias(
                             rowid,
@@ -48363,29 +48351,16 @@ impl Connection {
                             value_column_index,
                             rowid_alias_column_index,
                         );
-                        let entry = groups
+                        // A group whose values are all NULL still yields a row.
+                        groups
                             .entry(group_key)
-                            .or_insert_with(|| (false, String::new()));
-                        if value.is_null() {
-                            continue;
-                        }
-                        if entry.0 {
-                            entry.1.push_str(separator.as_ref());
-                        }
-                        push_memdb_value_as_text(&mut entry.1, &value);
-                        entry.0 = true;
+                            .or_default()
+                            .push(&value, Some(&separator))?;
                     }
                     let mut rows: Vec<Row> = groups
                         .into_iter()
-                        .map(|(group_key, (saw_value, concat))| Row {
-                            values: vec![
-                                group_key,
-                                if saw_value {
-                                    SqliteValue::Text(concat.into())
-                                } else {
-                                    SqliteValue::Null
-                                },
-                            ],
+                        .map(|(group_key, text)| Row {
+                            values: vec![group_key, text.into_value()],
                         })
                         .collect();
                     // The map groups by value equality (encoding-independent)
@@ -52626,20 +52601,42 @@ impl Connection {
         Ok(())
     }
 
-    fn append_prepared_direct_simple_insert_text(text: &mut String, value: &SqliteValue) {
+    /// Append `value`'s text to the `||` chain that began at byte `start` of
+    /// `text`.
+    fn append_prepared_direct_simple_insert_text(
+        text: &mut String,
+        start: usize,
+        value: &SqliteValue,
+    ) -> Result<()> {
         match value {
-            SqliteValue::Null => {}
+            SqliteValue::Null => Ok(()),
             SqliteValue::Integer(integer) => {
                 let mut buffer = itoa::Buffer::new();
-                text.push_str(buffer.format(*integer));
+                Self::push_direct_insert_concat_piece(text, start, buffer.format(*integer))
             }
-            SqliteValue::Float(float) => text.push_str(&format_sqlite_float(*float)),
-            SqliteValue::Text(segment_text) => text.push_str(segment_text),
+            SqliteValue::Float(float) => {
+                Self::push_direct_insert_concat_piece(text, start, &format_sqlite_float(*float))
+            }
+            SqliteValue::Text(segment_text) => {
+                Self::push_direct_insert_concat_piece(text, start, segment_text)
+            }
             SqliteValue::Blob(bytes) => {
                 let blob_text = String::from_utf8_lossy(bytes);
-                text.push_str(&blob_text);
+                Self::push_direct_insert_concat_piece(text, start, &blob_text)
             }
         }
+    }
+
+    /// Append `piece` to the `||` chain that began at byte `start` of `text`.
+    /// A chain that would grow past the length limit is SQLITE_TOOBIG before
+    /// it grows, as OP_Concat checks every step of the left-associative chain
+    /// (bd-0f4rg). A NULL segment ends the chain's growth, so callers stop
+    /// appending (and checking) once they have seen one, as `NULL || x` is
+    /// NULL without a length test in SQLite.
+    fn push_direct_insert_concat_piece(text: &mut String, start: usize, piece: &str) -> Result<()> {
+        fsqlite_types::limits::check_max_length((text.len() - start) as u64 + piece.len() as u64)?;
+        text.push_str(piece);
+        Ok(())
     }
 
     fn prepared_direct_insert_text_scratch_value<'a>(
@@ -52773,19 +52770,29 @@ impl Connection {
                 }
                 PreparedDirectSimpleConcatSegment::TextLiteral(value) => {
                     if !saw_null {
-                        text_scratch.push_str(value);
+                        Self::push_direct_insert_concat_piece(text_scratch, start, value)?;
                     }
                 }
                 PreparedDirectSimpleConcatSegment::Literal(value) => {
                     if !saw_null {
-                        Self::append_prepared_direct_simple_insert_text(text_scratch, value);
+                        Self::append_prepared_direct_simple_insert_text(
+                            text_scratch,
+                            start,
+                            value,
+                        )?;
                     }
                 }
                 PreparedDirectSimpleConcatSegment::Placeholder(one_based) => {
                     if *one_based == 1
                         && let Some(cached_text) = cached_param_one_integer_text
                     {
-                        text_scratch.push_str(cached_text);
+                        if !saw_null {
+                            Self::push_direct_insert_concat_piece(
+                                text_scratch,
+                                start,
+                                cached_text,
+                            )?;
+                        }
                         continue;
                     }
                     let value = Self::prepared_direct_simple_insert_param(params, *one_based)?;
@@ -52794,7 +52801,11 @@ impl Connection {
                         continue;
                     }
                     if !saw_null {
-                        Self::append_prepared_direct_simple_insert_text(text_scratch, value);
+                        Self::append_prepared_direct_simple_insert_text(
+                            text_scratch,
+                            start,
+                            value,
+                        )?;
                     }
                 }
                 PreparedDirectSimpleConcatSegment::Expr(expr) => {
@@ -52804,7 +52815,11 @@ impl Connection {
                         continue;
                     }
                     if !saw_null {
-                        Self::append_prepared_direct_simple_insert_text(text_scratch, &value);
+                        Self::append_prepared_direct_simple_insert_text(
+                            text_scratch,
+                            start,
+                            &value,
+                        )?;
                     }
                 }
             }
@@ -53275,12 +53290,12 @@ impl Connection {
                 }
                 PreparedDirectSimpleConcatSegment::TextLiteral(value) => {
                     if !saw_null {
-                        text_scratch.push_str(value);
+                        Self::push_direct_insert_concat_piece(text_scratch, 0, value)?;
                     }
                 }
                 PreparedDirectSimpleConcatSegment::Literal(value) => {
                     if !saw_null {
-                        Self::append_prepared_direct_simple_insert_text(text_scratch, value);
+                        Self::append_prepared_direct_simple_insert_text(text_scratch, 0, value)?;
                     }
                 }
                 PreparedDirectSimpleConcatSegment::Placeholder(one_based) => {
@@ -53290,7 +53305,7 @@ impl Connection {
                         continue;
                     }
                     if !saw_null {
-                        Self::append_prepared_direct_simple_insert_text(text_scratch, value);
+                        Self::append_prepared_direct_simple_insert_text(text_scratch, 0, value)?;
                     }
                 }
                 PreparedDirectSimpleConcatSegment::Expr(expr) => {
@@ -53300,7 +53315,7 @@ impl Connection {
                         continue;
                     }
                     if !saw_null {
-                        Self::append_prepared_direct_simple_insert_text(text_scratch, &value);
+                        Self::append_prepared_direct_simple_insert_text(text_scratch, 0, &value)?;
                     }
                 }
             }
@@ -69631,11 +69646,7 @@ impl Connection {
                 let left_value = Self::eval_prepared_direct_simple_insert_expr(left, params, None)?;
                 let right_value =
                     Self::eval_prepared_direct_simple_insert_expr(right, params, None)?;
-                Ok(crate::connection::eval_binary_op(
-                    &left_value,
-                    *op,
-                    &right_value,
-                ))
+                crate::connection::eval_binary_op(&left_value, *op, &right_value)
             }
             PreparedDirectSimpleInsertExpr::UnaryOp { op, expr: inner } => {
                 let value = Self::eval_prepared_direct_simple_insert_expr(inner, params, None)?;
@@ -125485,9 +125496,13 @@ impl Connection {
                             // (value, separator, sort_key) per row, sort, then
                             // concatenate. Stock's groupConcatStep puts each value's
                             // own row separator before it, and a NULL separator adds
-                            // nothing (bd-s4967).
-                            let mut entries: Vec<(SqliteValue, Option<String>, Vec<SqliteValue>)> =
-                                Vec::new();
+                            // nothing (bd-s4967). A separator is kept as its value,
+                            // so its bytes reach the result exactly (bd-zzb7q).
+                            let mut entries: Vec<(
+                                SqliteValue,
+                                Option<SqliteValue>,
+                                Vec<SqliteValue>,
+                            )> = Vec::new();
                             for row in &filtered_rows {
                                 let val = if let Some(idx) = *arg_col {
                                     row.get(idx).cloned().unwrap_or(SqliteValue::Null)
@@ -125502,22 +125517,15 @@ impl Connection {
                                 if matches!(val, SqliteValue::Null) {
                                     continue;
                                 }
-                                let sep = match separator.clone() {
-                                    Some(sep) => Some(sep),
+                                let sep = match separator.as_deref() {
+                                    Some(sep) => Some(SqliteValue::Text(sep.into())),
                                     None => match separator_expr.as_ref() {
-                                        Some(expr) => {
-                                            let sv = self
-                                                .eval_row_expr_allowing_subqueries_with_using(
-                                                    expr, row, &col_map, using_skip,
-                                                )
-                                                .await?;
-                                            Some(if sv.is_null() {
-                                                // C SQLite: NULL separator → no separator (empty).
-                                                String::new()
-                                            } else {
-                                                sqlite_value_to_text(&sv)
-                                            })
-                                        }
+                                        Some(expr) => Some(
+                                            self.eval_row_expr_allowing_subqueries_with_using(
+                                                expr, row, &col_map, using_skip,
+                                            )
+                                            .await?,
+                                        ),
                                         None => None,
                                     },
                                 };
@@ -125554,19 +125562,11 @@ impl Connection {
                                 )
                             });
                             // Concatenate with per-row separators in sorted order.
-                            let default_sep = ",";
-                            let mut result = String::new();
-                            for (i, (val, sep, _)) in entries.iter().enumerate() {
-                                if i > 0 {
-                                    result.push_str(sep.as_deref().unwrap_or(default_sep));
-                                }
-                                result.push_str(&val.to_text());
+                            let mut text = GroupConcatText::default();
+                            for (val, sep, _) in &entries {
+                                text.push(val, sep.as_ref())?;
                             }
-                            values.push(if entries.is_empty() {
-                                SqliteValue::Null
-                            } else {
-                                SqliteValue::Text(result.into())
-                            });
+                            values.push(text.into_value());
                         } else {
                             // bd-w4pr1.12 (lever GB1): a built-in aggregate of a
                             // plain column, with no DISTINCT and no ORDER BY,
@@ -130190,7 +130190,7 @@ impl Connection {
                     Ok(v) => v,
                     Err(err) => return Some(Err(err)),
                 };
-                Some(Ok(eval_join_binary_op(left, &lv, *op, right, &rv, col_map)))
+                Some(eval_join_binary_op(left, &lv, *op, right, &rv, col_map))
             }
             Expr::In {
                 expr: inner,
@@ -131778,9 +131778,13 @@ impl Connection {
                             // GROUP_CONCAT/STRING_AGG with an in-aggregate ORDER BY
                             // or a separator that is not a string literal: each value
                             // takes its own row's separator, NULL adding nothing
-                            // (bd-s4967).
-                            let mut entries: Vec<(SqliteValue, Option<String>, Vec<SqliteValue>)> =
-                                Vec::new();
+                            // (bd-s4967). A separator is kept as its value, so its
+                            // bytes reach the result exactly (bd-zzb7q).
+                            let mut entries: Vec<(
+                                SqliteValue,
+                                Option<SqliteValue>,
+                                Vec<SqliteValue>,
+                            )> = Vec::new();
                             for row in &filtered_rows {
                                 let val = if let Some(idx) = *arg_col {
                                     row.get(idx).cloned().unwrap_or(SqliteValue::Null)
@@ -131793,22 +131797,15 @@ impl Connection {
                                 if matches!(val, SqliteValue::Null) {
                                     continue;
                                 }
-                                let sep = match separator.clone() {
-                                    Some(sep) => Some(sep),
+                                let sep = match separator.as_deref() {
+                                    Some(sep) => Some(SqliteValue::Text(sep.into())),
                                     None => match separator_expr.as_ref() {
-                                        Some(expr) => {
-                                            let sv = self
-                                                .eval_row_expr_allowing_subqueries(
-                                                    expr, row, &col_map,
-                                                )
-                                                .await?;
-                                            Some(if sv.is_null() {
-                                                // C SQLite: NULL separator → no separator (empty).
-                                                String::new()
-                                            } else {
-                                                sqlite_value_to_text(&sv)
-                                            })
-                                        }
+                                        Some(expr) => Some(
+                                            self.eval_row_expr_allowing_subqueries(
+                                                expr, row, &col_map,
+                                            )
+                                            .await?,
+                                        ),
                                         None => None,
                                     },
                                 };
@@ -131844,19 +131841,11 @@ impl Connection {
                                     &coll_snap,
                                 )
                             });
-                            let default_sep = ",";
-                            let mut result = String::new();
-                            for (i, (val, sep, _)) in entries.iter().enumerate() {
-                                if i > 0 {
-                                    result.push_str(sep.as_deref().unwrap_or(default_sep));
-                                }
-                                result.push_str(&val.to_text());
+                            let mut text = GroupConcatText::default();
+                            for (val, sep, _) in &entries {
+                                text.push(val, sep.as_ref())?;
                             }
-                            values.push(if entries.is_empty() {
-                                SqliteValue::Null
-                            } else {
-                                SqliteValue::Text(result.into())
-                            });
+                            values.push(text.into_value());
                         } else {
                             let mut entries: Vec<(SqliteValue, Vec<SqliteValue>)> =
                                 Vec::with_capacity(filtered_rows.len());
@@ -145888,7 +145877,7 @@ impl Connection {
                             step_group_aggregates_outside(expr, kept, rows, col_map)
                         })?;
                         let value = value_of(kept).await?;
-                        return Ok(eval_binary_op(&value, BinaryOp::And, &value));
+                        return eval_binary_op(&value, BinaryOp::And, &value);
                     }
                     // The operand coded second holds a subquery, so stock
                     // skips it once the first decides the result.
@@ -145900,10 +145889,10 @@ impl Connection {
                         self.with_fallback_function_registry(|| {
                             step_group_aggregate_calls(second, rows, col_map)
                         })?;
-                        return Ok(eval_binary_op(&first_value, BinaryOp::Or, &first_value));
+                        return eval_binary_op(&first_value, BinaryOp::Or, &first_value);
                     }
                     let second_value = value_of(second).await?;
-                    Ok(eval_binary_op(&first_value, *op, &second_value))
+                    eval_binary_op(&first_value, *op, &second_value)
                 }
                 Expr::Case {
                     operand: None,
@@ -179110,7 +179099,7 @@ fn eval_group_agg_join_expr(
         } => {
             let lv = eval_group_agg_join_expr(left, group_rows, col_map)?;
             let rv = eval_group_agg_join_expr(right, group_rows, col_map)?;
-            Ok(eval_join_binary_op(left, &lv, *op, right, &rv, col_map))
+            eval_join_binary_op(left, &lv, *op, right, &rv, col_map)
         }
         Expr::Case {
             operand,
@@ -188739,7 +188728,7 @@ fn evaluate_having_value(
                 if !std::ptr::eq(kept, expr) {
                     step_group_aggregates_outside(expr, kept, group_rows, col_map)?;
                     let value = evaluate_having_value(kept, values, columns, group_rows, col_map)?;
-                    return Ok(eval_binary_op(&value, BinaryOp::And, &value));
+                    return eval_binary_op(&value, BinaryOp::And, &value);
                 }
             }
             let lv = evaluate_having_value(left, values, columns, group_rows, col_map)?;
@@ -188837,7 +188826,7 @@ fn evaluate_having_value(
                 fsqlite_ast::BinaryOp::Multiply => lv.sql_mul(&rv),
                 fsqlite_ast::BinaryOp::Divide => lv.sql_div(&rv),
                 fsqlite_ast::BinaryOp::Modulo => lv.sql_rem(&rv),
-                fsqlite_ast::BinaryOp::Concat => lv.sql_concat(&rv),
+                fsqlite_ast::BinaryOp::Concat => lv.sql_concat(&rv)?,
                 fsqlite_ast::BinaryOp::BitAnd => {
                     if is_null_op {
                         SqliteValue::Null
@@ -192232,19 +192221,8 @@ fn compute_aggregate(name: &str, values: &[&SqliteValue]) -> Result<SqliteValue>
                 }
             })
             .map_or(SqliteValue::Null, |v| (*v).clone())),
-        "group_concat" | "string_agg" => {
-            let parts: Vec<String> = values
-                .iter()
-                .filter(|v| !matches!(v, SqliteValue::Null))
-                .map(|v| v.to_text())
-                .collect();
-            // SQLite: GROUP_CONCAT returns NULL when all values are NULL.
-            if parts.is_empty() {
-                Ok(SqliteValue::Null)
-            } else {
-                Ok(SqliteValue::Text(parts.join(",").into()))
-            }
-        }
+        // NULL when every value is NULL.
+        "group_concat" | "string_agg" => group_concat_values(values, None),
         // bd-9nhpg: this arm used to be `Ok(SqliteValue::Null)`, which
         // silently corrupted results for any aggregate that reached the
         // builtin fallback without an implementation — bd-a8ygy's
@@ -192266,20 +192244,24 @@ fn compute_aggregate_ext(
     separator: Option<&str>,
 ) -> Result<SqliteValue> {
     if (name == "group_concat" || name == "string_agg") && separator.is_some() {
-        let sep = separator.unwrap_or(",");
-        let parts: Vec<String> = values
-            .iter()
-            .filter(|v| !matches!(v, SqliteValue::Null))
-            .map(|v| v.to_text())
-            .collect();
-        Ok(if parts.is_empty() {
-            SqliteValue::Null
-        } else {
-            SqliteValue::Text(parts.join(sep).into())
-        })
+        group_concat_values(values, separator)
     } else {
         compute_aggregate(name, values)
     }
+}
+
+/// group_concat / string_agg of `values`, with the same `separator` before
+/// each value after the first (`None` is the default `,`). Built by the
+/// builtin's [`GroupConcatText`], so the interpreted paths keep a BLOB's or
+/// non-UTF-8 TEXT's exact bytes (bd-zzb7q) and refuse a result past the
+/// length limit (bd-0f4rg), as the VDBE aggregate does.
+fn group_concat_values(values: &[&SqliteValue], separator: Option<&str>) -> Result<SqliteValue> {
+    let separator = separator.map(|separator| SqliteValue::Text(separator.into()));
+    let mut text = GroupConcatText::default();
+    for value in values {
+        text.push(value, separator.as_ref())?;
+    }
+    Ok(text.into_value())
 }
 
 /// Keep the first item of each DISTINCT class of `key(item)`, in input order.
@@ -213395,7 +213377,11 @@ impl CompiledWhenExpr {
                     };
                     return Some(Cow::Owned(out));
                 }
-                Some(Cow::Owned(eval_binary_op(lv.as_ref(), *op, rv.as_ref())))
+                // `||` past the length limit: decline, so the full program
+                // raises SQLITE_TOOBIG (bd-0f4rg).
+                Some(Cow::Owned(
+                    eval_binary_op(lv.as_ref(), *op, rv.as_ref()).ok()?,
+                ))
             }
             Self::Case { whens, else_expr } => {
                 for (when_expr, then_expr) in whens {
@@ -216556,17 +216542,21 @@ fn invoke_resolved_scalar(
 ) -> Result<SqliteValue> {
     validate_scalar_for_sync_evaluation(name, resolved.schema_safety(), args)?;
     let function = resolved.function();
-    if resolved.consumes_argument_collation() {
-        function.invoke_with_collation(args, collation)
+    let value = if resolved.consumes_argument_collation() {
+        function.invoke_with_collation(args, collation)?
     } else if function.result_subtype_varies() {
         let (value, subtype) = function.invoke_with_result_subtype(args, arg_subtypes)?;
         LAST_VARYING_RESULT_SUBTYPE.with(|cell| cell.set(subtype.unwrap_or(0)));
-        Ok(value)
+        value
     } else if arg_subtypes.iter().any(|&subtype| subtype != 0) {
-        function.invoke_with_arg_subtypes(args, arg_subtypes)
+        function.invoke_with_arg_subtypes(args, arg_subtypes)?
     } else {
-        function.invoke(args)
-    }
+        function.invoke(args)?
+    };
+    // Every function result passes the length limit, as in
+    // sqlite3VdbeMemSetStr (bd-0f4rg).
+    value.check_max_length()?;
+    Ok(value)
 }
 
 thread_local! {
@@ -220696,7 +220686,7 @@ fn eval_recursive_cte_direct_expr_sync(
             }
             let l = eval_recursive_cte_direct_expr_sync(left, row, col_map, params)?;
             let r = eval_recursive_cte_direct_expr_sync(right, row, col_map, params)?;
-            Ok(eval_join_binary_op(left, &l, *op, right, &r, col_map))
+            eval_join_binary_op(left, &l, *op, right, &r, col_map)
         }
         Expr::UnaryOp { op, expr: e, .. } => {
             if let Some(value) = op.fold_literal_negation(e) {
@@ -221059,7 +221049,7 @@ pub(crate) fn eval_join_expr(
                 let kept = expr.simplified_and_or();
                 if !std::ptr::eq(kept, expr) {
                     let value = eval_join_expr(kept, row, col_map)?;
-                    return Ok(eval_binary_op(&value, BinaryOp::And, &value));
+                    return eval_binary_op(&value, BinaryOp::And, &value);
                 }
             }
             let lv = eval_join_expr(left, row, col_map)?;
@@ -221073,7 +221063,7 @@ pub(crate) fn eval_join_expr(
                 return Ok(SqliteValue::Integer(0));
             }
             let rv = eval_join_expr(right, row, col_map)?;
-            Ok(eval_join_binary_op(left, &lv, *op, right, &rv, col_map))
+            eval_join_binary_op(left, &lv, *op, right, &rv, col_map)
         }
         Expr::UnaryOp {
             op, expr: inner, ..
@@ -222259,12 +222249,13 @@ fn decided_boolean_value(op: BinaryOp, first: &SqliteValue, second: &Expr) -> Op
         .then_some(SqliteValue::Integer(i64::from(decisive)))
 }
 
-/// Evaluate a binary operator on two plain `SqliteValue`s.
-fn eval_binary_op(left: &SqliteValue, op: BinaryOp, right: &SqliteValue) -> SqliteValue {
-    match op {
+/// `left op right` on two plain values. Fails only for `||` past the length
+/// limit (bd-0f4rg).
+fn eval_binary_op(left: &SqliteValue, op: BinaryOp, right: &SqliteValue) -> Result<SqliteValue> {
+    Ok(match op {
         BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Gt | BinaryOp::Lt | BinaryOp::Ge | BinaryOp::Le => {
             if left.is_null() || right.is_null() {
-                return SqliteValue::Null;
+                return Ok(SqliteValue::Null);
             }
             let cmp = cmp_sqlite_values(left, right);
             let result = match op {
@@ -222309,7 +222300,7 @@ fn eval_binary_op(left: &SqliteValue, op: BinaryOp, right: &SqliteValue) -> Sqli
         BinaryOp::Multiply => left.sql_mul(right),
         BinaryOp::Divide => left.sql_div(right),
         BinaryOp::Modulo => left.sql_rem(right),
-        BinaryOp::Concat => left.sql_concat(right),
+        BinaryOp::Concat => left.sql_concat(right)?,
         BinaryOp::Is => {
             let eq = match (left.is_null(), right.is_null()) {
                 (true, true) => true,
@@ -222351,7 +222342,7 @@ fn eval_binary_op(left: &SqliteValue, op: BinaryOp, right: &SqliteValue) -> Sqli
                 ))
             }
         }
-    }
+    })
 }
 
 /// Evaluate a binary operator on two `SqliteValue`s (for JOIN expression evaluation).
@@ -222362,12 +222353,12 @@ fn eval_join_binary_op(
     right_expr: &Expr,
     right: &SqliteValue,
     col_map: &[(String, String, bool)],
-) -> SqliteValue {
-    match op {
+) -> Result<SqliteValue> {
+    Ok(match op {
         // SQL comparisons: NULL compared to anything is NULL (UNKNOWN).
         BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Gt | BinaryOp::Lt | BinaryOp::Ge | BinaryOp::Le => {
             if left.is_null() || right.is_null() {
-                return SqliteValue::Null;
+                return Ok(SqliteValue::Null);
             }
             let cmp = compare_join_expr_values(left_expr, left, right_expr, right, col_map);
             let result = match op {
@@ -222407,8 +222398,8 @@ fn eval_join_binary_op(
         | BinaryOp::BitAnd
         | BinaryOp::BitOr
         | BinaryOp::ShiftLeft
-        | BinaryOp::ShiftRight => eval_binary_op(left, op, right),
-    }
+        | BinaryOp::ShiftRight => eval_binary_op(left, op, right)?,
+    })
 }
 
 /// The scalar element expressions of a row-value operand. An `Expr::RowValue`

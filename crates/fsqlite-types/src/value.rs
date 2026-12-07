@@ -173,6 +173,11 @@ const SMALL_TEXT_INLINE_CAP: usize = 23;
 /// Length of the longest `i64` in decimal, `i64::MIN` with its sign.
 pub const I64_DECIMAL_MAX_LEN: usize = 20;
 
+/// An upper bound on the bytes any INTEGER or REAL renders to as text
+/// (`-9223372036854775808` is 20; a REAL such as `-1.23456789012345e-308`
+/// is at most 24).
+const NUMBER_TEXT_MAX_LEN: u64 = 32;
+
 /// `value` in decimal, with a leading `-` when negative: the bytes
 /// `i64::to_string` produces, written at the end of `digits`.
 #[inline]
@@ -195,6 +200,33 @@ pub fn write_i64_decimal(value: i64, digits: &mut [u8; I64_DECIMAL_MAX_LEN]) -> 
         digits[start] = b'-';
     }
     &digits[start..]
+}
+
+/// SQLITE_TOOBIG when the text renderings of `parts` plus `extra` bytes
+/// exceed [`MAX_LENGTH`](crate::limits::MAX_LENGTH).
+///
+/// This is the result-length test of a builder that joins its inputs (`||`,
+/// concat(), concat_ws()), made before the result is allocated. A number is
+/// rendered only when the [bound](SqliteValue::rendered_text_len_bound) of all
+/// parts is past the limit, so ordinary calls measure nothing.
+///
+/// # Errors
+///
+/// [`FrankenError::TooBig`](fsqlite_error::FrankenError::TooBig) past the
+/// limit.
+pub fn check_rendered_length<'a, I>(parts: I, extra: u64) -> fsqlite_error::Result<()>
+where
+    I: Iterator<Item = &'a SqliteValue> + Clone,
+{
+    let bound: u64 = parts
+        .clone()
+        .map(SqliteValue::rendered_text_len_bound)
+        .sum();
+    if bound + extra <= u64::from(crate::limits::MAX_LENGTH) {
+        return Ok(());
+    }
+    let exact: u64 = parts.map(SqliteValue::rendered_text_len).sum();
+    crate::limits::check_max_length(exact + extra)
 }
 
 #[cfg(feature = "bench-internals")]
@@ -1557,11 +1589,76 @@ impl SqliteValue {
     /// NULL if either operand is NULL; otherwise TEXT holding the text bytes of
     /// `self` followed by those of `rhs`. A BLOB operand contributes its raw
     /// bytes, so `x'00ff' || x'aa'` is the three bytes `00 FF AA`, as in SQLite.
-    #[must_use]
-    pub fn sql_concat(&self, rhs: &Self) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// [`TooBig`](fsqlite_error::FrankenError::TooBig) when the result would
+    /// be longer than [`MAX_LENGTH`](crate::limits::MAX_LENGTH), checked
+    /// before anything is allocated, as OP_Concat does.
+    pub fn sql_concat(&self, rhs: &Self) -> fsqlite_error::Result<Self> {
         if self.is_null() || rhs.is_null() {
-            return Self::Null;
+            return Ok(Self::Null);
         }
+        self.check_concat_length(rhs)?;
+        Ok(self.concat_non_null(rhs))
+    }
+
+    /// OP_Concat's SQLITE_TOOBIG test: the summed text bytes of both operands
+    /// against [`MAX_LENGTH`](crate::limits::MAX_LENGTH).
+    fn check_concat_length(&self, rhs: &Self) -> fsqlite_error::Result<()> {
+        check_rendered_length([self, rhs].into_iter(), 0)
+    }
+
+    /// The byte length of this value's text rendering, as `||` and concat()
+    /// append it: TEXT and BLOB bytes as stored, a number's decimal text, and
+    /// 0 for NULL.
+    #[must_use]
+    pub fn rendered_text_len(&self) -> u64 {
+        match self {
+            Self::Null | Self::Text(_) | Self::Blob(_) => self.rendered_text_len_bound(),
+            Self::Integer(value) => {
+                let mut digits = [0_u8; I64_DECIMAL_MAX_LEN];
+                write_i64_decimal(*value, &mut digits).len() as u64
+            }
+            Self::Float(_) => self.to_text().len() as u64,
+        }
+    }
+
+    /// An upper bound on [`rendered_text_len`](Self::rendered_text_len) that
+    /// never renders a number: exact for NULL, TEXT and BLOB, and
+    /// [`NUMBER_TEXT_MAX_LEN`] for a number.
+    #[must_use]
+    pub fn rendered_text_len_bound(&self) -> u64 {
+        match self {
+            Self::Null => 0,
+            Self::Text(text) => text.as_bytes_direct().len() as u64,
+            Self::Blob(bytes) => bytes.len() as u64,
+            Self::Integer(_) | Self::Float(_) => NUMBER_TEXT_MAX_LEN,
+        }
+    }
+
+    /// sqlite3VdbeMemSetStr's SQLITE_TOOBIG test, which every function
+    /// result passes: a TEXT or BLOB longer than
+    /// [`MAX_LENGTH`](crate::limits::MAX_LENGTH) bytes. A function whose
+    /// builder checks before allocating (`||`, hex, quote, group_concat)
+    /// refuses earlier and at its own boundary; this is the backstop for the
+    /// rest, JSON's results among them (bd-0f4rg).
+    ///
+    /// # Errors
+    ///
+    /// [`TooBig`](fsqlite_error::FrankenError::TooBig) past the limit.
+    pub fn check_max_length(&self) -> fsqlite_error::Result<()> {
+        match self {
+            Self::Text(_) | Self::Blob(_) => {
+                crate::limits::check_max_length(self.rendered_text_len_bound())
+            }
+            Self::Null | Self::Integer(_) | Self::Float(_) => Ok(()),
+        }
+    }
+
+    /// `self || rhs` for two non-NULL operands whose result is within the
+    /// length limit.
+    fn concat_non_null(&self, rhs: &Self) -> Self {
         let byte_exact = |v: &Self| match v {
             Self::Blob(_) => true,
             Self::Text(t) => !t.is_valid_utf8(),
@@ -4024,7 +4121,7 @@ mod tests {
     #[test]
     fn test_sql_concat_blob_operands_keep_exact_bytes() {
         let blob = |b: &[u8]| SqliteValue::Blob(b.to_vec().into());
-        let joined = blob(&[0x00, 0xFF]).sql_concat(&blob(&[0xAA]));
+        let joined = blob(&[0x00, 0xFF]).sql_concat(&blob(&[0xAA])).unwrap();
         let SqliteValue::Text(text) = &joined else {
             panic!("blob || blob must be TEXT, got {joined:?}");
         };
@@ -4032,32 +4129,65 @@ mod tests {
         assert_eq!(text.as_bytes_direct(), &[0x00, 0xFF, 0xAA]);
         assert!(!text.is_valid_utf8());
 
-        let mixed = blob(&[0xC0, 0xFF, 0xEE]).sql_concat(&SqliteValue::Text("x".into()));
+        let mixed = blob(&[0xC0, 0xFF, 0xEE])
+            .sql_concat(&SqliteValue::Text("x".into()))
+            .unwrap();
         let SqliteValue::Text(text) = &mixed else {
             panic!("blob || text must be TEXT");
         };
         assert_eq!(text.as_bytes_direct(), &[0xC0, 0xFF, 0xEE, b'x']);
 
         // Valid UTF-8 blob bytes become ordinary text.
-        let ascii = blob(b"ab").sql_concat(&SqliteValue::Integer(7));
+        let ascii = blob(b"ab").sql_concat(&SqliteValue::Integer(7)).unwrap();
         assert_eq!(ascii, SqliteValue::Text("ab7".into()));
+    }
+
+    #[test]
+    fn test_sql_concat_refuses_a_result_past_max_length_before_building_it() {
+        // One shared 500_000_001-byte operand: `half || half` would be
+        // 1_000_000_002 bytes, past MAX_LENGTH, and is refused (no 1 GB
+        // result is allocated). The boundary itself (exactly MAX_LENGTH
+        // succeeds) is pinned against stock in fsqlite-core's
+        // bd_0f4rg_length_limit_oracle.
+        let half = SqliteValue::Blob(Arc::from(vec![0_u8; 500_000_001]));
+        assert!(matches!(
+            half.sql_concat(&half),
+            Err(fsqlite_error::FrankenError::TooBig)
+        ));
+        // NULL wins before the length test, as in OP_Concat.
+        assert_eq!(
+            half.sql_concat(&SqliteValue::Null).unwrap(),
+            SqliteValue::Null
+        );
+        assert_eq!(
+            SqliteValue::Null.sql_concat(&half).unwrap(),
+            SqliteValue::Null
+        );
     }
 
     #[test]
     fn test_sql_concat_text_numbers_and_null() {
         let t = |s: &str| SqliteValue::Text(s.into());
-        assert_eq!(t("a").sql_concat(&t("b")), t("ab"));
+        assert_eq!(t("a").sql_concat(&t("b")).unwrap(), t("ab"));
         assert_eq!(
-            SqliteValue::Integer(1).sql_concat(&SqliteValue::Float(2.5)),
+            SqliteValue::Integer(1)
+                .sql_concat(&SqliteValue::Float(2.5))
+                .unwrap(),
             t("12.5")
         );
-        assert_eq!(t("x").sql_concat(&SqliteValue::Null), SqliteValue::Null);
-        assert_eq!(SqliteValue::Null.sql_concat(&t("x")), SqliteValue::Null);
-        assert_eq!(t("").sql_concat(&t("")), t(""));
+        assert_eq!(
+            t("x").sql_concat(&SqliteValue::Null).unwrap(),
+            SqliteValue::Null
+        );
+        assert_eq!(
+            SqliteValue::Null.sql_concat(&t("x")).unwrap(),
+            SqliteValue::Null
+        );
+        assert_eq!(t("").sql_concat(&t("")).unwrap(), t(""));
 
         // Invalid UTF-8 TEXT stays byte-exact through concatenation.
         let raw = SqliteValue::Text(SmallText::from_bytes(&[0x80, 0x81]));
-        let SqliteValue::Text(out) = raw.sql_concat(&t("z")) else {
+        let SqliteValue::Text(out) = raw.sql_concat(&t("z")).unwrap() else {
             panic!("text || text must be TEXT");
         };
         assert_eq!(out.as_bytes_direct(), &[0x80, 0x81, b'z']);
@@ -4132,7 +4262,7 @@ mod tests {
         };
         for left in &operands {
             for right in &operands {
-                let joined = left.sql_concat(right);
+                let joined = left.sql_concat(right).unwrap();
                 if left.is_null() || right.is_null() {
                     assert_eq!(joined, SqliteValue::Null, "{left:?} || {right:?}");
                     continue;

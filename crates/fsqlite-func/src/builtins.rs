@@ -28,9 +28,10 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use fsqlite_error::{FrankenError, Result};
+use fsqlite_types::limits::check_max_length;
 use fsqlite_types::value::{
-    SqliteFloatRounding, format_sqlite_float, sql_glob, sql_like_cased, sql_pattern_too_long,
-    sqlite_float_printf_digits, text_before_nul,
+    SqliteFloatRounding, check_rendered_length, format_sqlite_float, sql_glob, sql_like_cased,
+    sql_pattern_too_long, sqlite_float_printf_digits, text_before_nul,
 };
 use fsqlite_types::{SmallText, SqliteValue, TextEncoding};
 
@@ -399,6 +400,9 @@ pub struct ConcatFunc;
 
 impl ScalarFunction for ConcatFunc {
     fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
+        // A result past the length limit is SQLITE_TOOBIG before it is built
+        // (bd-0f4rg). NULL arguments render as nothing.
+        check_rendered_length(args.iter(), 0)?;
         if args.iter().any(text_needs_bytes) {
             let mut bytes = Vec::new();
             for arg in args {
@@ -442,6 +446,12 @@ impl ScalarFunction for ConcatWsFunc {
         if args[0].is_null() {
             return Ok(SqliteValue::Null);
         }
+        // The result is the non-NULL parts with one separator between each
+        // pair; past the length limit it is SQLITE_TOOBIG before it is built
+        // (bd-0f4rg).
+        let parts = args[1..].iter().filter(|arg| !arg.is_null());
+        let separators = (parts.clone().count() as u64).saturating_sub(1);
+        check_rendered_length(parts, separators * args[0].rendered_text_len())?;
         if args.iter().any(text_needs_bytes) {
             let sep = args[0].text_bytes();
             let mut bytes = Vec::new();
@@ -508,6 +518,9 @@ impl ScalarFunction for HexFunc {
             SqliteValue::Text(text) => text.to_record_text_bytes(encoding),
             other => Cow::Owned(other.to_text().into_bytes()),
         };
+        // contextMalloc sizes the 2n digits plus the terminator against the
+        // length limit before allocating (bd-0f4rg).
+        check_max_length(bytes.len() as u64 * 2 + 1)?;
         let mut hex = String::with_capacity(bytes.len() * 2);
         for b in bytes.as_ref() {
             let _ = write!(hex, "{b:02X}");
@@ -1430,14 +1443,33 @@ pub struct QuoteFunc;
 
 impl ScalarFunction for QuoteFunc {
     fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
-        if let SqliteValue::Text(text) = &args[0]
-            && !text.is_valid_utf8()
-        {
-            // Non-UTF-8 TEXT keeps its bytes: '...' with quotes doubled, up to
-            // the first NUL, as for ordinary text.
-            let body = text_bytes_until_nul(text.as_bytes_direct());
-            let quoted = quote_sql_bytes(body, b'\'', true, false).ok_or(FrankenError::TooBig)?;
-            return Ok(text_from_bytes(quoted));
+        match &args[0] {
+            SqliteValue::Text(text) if !text.is_valid_utf8() => {
+                // Non-UTF-8 TEXT keeps its bytes: '...' with quotes doubled, up
+                // to the first NUL, as for ordinary text.
+                let body = text_bytes_until_nul(text.as_bytes_direct());
+                let quoted =
+                    quote_sql_bytes(body, b'\'', true, false).ok_or(FrankenError::TooBig)?;
+                return Ok(text_from_bytes(quoted));
+            }
+            // '%Q' refuses a rendering of PRINTF_MAX_LENGTH bytes or more: the
+            // text up to its first NUL with each quote doubled, plus the two
+            // surrounding quotes (bd-0f4rg). Quotes are counted only when
+            // doubling all of them could reach the limit.
+            SqliteValue::Text(text) => {
+                let body = text_bytes_until_nul(text.as_bytes_direct());
+                if body.len().saturating_mul(2).saturating_add(2) >= PRINTF_MAX_LENGTH {
+                    let quotes = body.iter().filter(|&&byte| byte == b'\'').count();
+                    if body.len() + quotes + 2 >= PRINTF_MAX_LENGTH {
+                        return Err(FrankenError::TooBig);
+                    }
+                }
+            }
+            // sqlite3QuoteValue enlarges its StrAccum by 2n+4 bytes for X'..',
+            // and the accumulator refuses a size past the limit counting its
+            // terminator: 2n+5 past the limit is SQLITE_TOOBIG (bd-0f4rg).
+            SqliteValue::Blob(bytes) => check_max_length(bytes.len() as u64 * 2 + 5)?,
+            SqliteValue::Null | SqliteValue::Integer(_) | SqliteValue::Float(_) => {}
         }
         let result = quote_sql_value(&args[0], false);
         Ok(SqliteValue::Text(SmallText::from_string(result)))
