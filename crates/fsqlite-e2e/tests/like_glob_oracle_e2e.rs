@@ -248,3 +248,78 @@ fn like_glob_in_where_clause() {
         .await;
     });
 }
+
+/// bd-7h6sa: SQLite reads LIKE's and GLOB's pattern, string and ESCAPE as C
+/// strings, so a TEXT value with an embedded NUL matches as if it ended at the
+/// NUL; the 50000-byte pattern limit still counts the whole value. Each table
+/// query runs on `:memory:` and on a reopened file; the WHERE shapes cover
+/// every LIKE fast path (exact, prefix, suffix, contains, match-all) and the
+/// count shortcut. The NUL-free rows and queries are the controls.
+#[test]
+fn like_glob_read_operands_up_to_nul() {
+    asupersync::test_utils::run_test(|| async {
+        assert_scalar_parity(
+            &[
+                "SELECT ('a'||char(0)||'b') LIKE 'a', 'a' LIKE ('a'||char(0)||'x'), ('a'||char(0)||'b') GLOB 'a'",
+                "SELECT ('a'||char(0)||'b') LIKE 'a%b', ('ab'||char(0)) LIKE 'ab', ('ab'||char(0)) LIKE 'a_'",
+                "SELECT like('a'||char(0)||'zz', 'a'), glob('a*'||char(0)||'q', 'abc'), glob('a*q', 'abc')",
+                "SELECT 'a%' LIKE 'a!%' ESCAPE ('!'||char(0)||'x'), like('a!%', 'a%', '!'||char(0))",
+                "SELECT 'a' LIKE 'a' ESCAPE char(0)",
+                "SELECT 'a' LIKE 'a' ESCAPE '!x'",
+                "SELECT '' LIKE (char(0)||'abc'), 'x' LIKE (char(0)||'abc'), 'ab' LIKE 'a', 'axb' LIKE 'a%b'",
+                // The length limit counts the bytes after the NUL.
+                "SELECT 'a' LIKE ('a'||char(0)||hex(zeroblob(25000)))",
+                "SELECT 'a' LIKE ('a'||char(0)||hex(zeroblob(24990))), 'a' GLOB ('a'||char(0)||hex(zeroblob(24990)))",
+            ],
+            "like_glob_read_operands_up_to_nul scalar",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("nul.db").to_string_lossy().into_owned();
+        let setup = [
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, x TEXT)",
+            "INSERT INTO t (x) VALUES ('ab'||char(0)), ('a'||char(0)||'b'), ('a'||char(0)||'xb'), ('ab'), ('xab'), \
+             ('AB'||char(0)||'zz'), (char(0)||'ab'), ('abc'), ('ab'||char(1))",
+            "CREATE TABLE u (k TEXT)",
+            "INSERT INTO u VALUES ('a'), ('ab'||char(0)||'q'), ('%b'), ('x%')",
+        ];
+        let r = rusqlite::Connection::open_in_memory().unwrap();
+        for s in setup {
+            r.execute_batch(s).unwrap();
+        }
+        for path in [":memory:", file.as_str()] {
+            let mut f = Connection::open(path).await.unwrap();
+            for s in setup {
+                f.execute(s).await.unwrap();
+            }
+            if path != ":memory:" {
+                drop(f);
+                f = Connection::open(path).await.unwrap();
+            }
+            check(
+                &f,
+                &r,
+                &[
+                    "SELECT id FROM t WHERE x LIKE 'ab' ORDER BY id",
+                    "SELECT id FROM t WHERE x LIKE 'ab%' ORDER BY id",
+                    "SELECT id FROM t WHERE x LIKE '%b' ORDER BY id",
+                    "SELECT id FROM t WHERE x LIKE '%x%' ORDER BY id",
+                    "SELECT id FROM t WHERE x LIKE '%' ORDER BY id",
+                    "SELECT id FROM t WHERE x NOT LIKE '%b' ORDER BY id",
+                    "SELECT id FROM t WHERE x LIKE 'a_' ORDER BY id",
+                    "SELECT id FROM t WHERE x GLOB 'a*' ORDER BY id",
+                    "SELECT id FROM t WHERE x GLOB '*b' ORDER BY id",
+                    "SELECT count(*) FROM t WHERE x LIKE 'ab'",
+                    "SELECT count(*) FROM t WHERE x LIKE '%b'",
+                    "SELECT count(*) FROM t WHERE x LIKE '%x%'",
+                    "SELECT t.id, u.rowid FROM t JOIN u ON t.x LIKE u.k ORDER BY t.id, u.rowid",
+                    "SELECT id FROM t GROUP BY id HAVING x LIKE '%b' ORDER BY id",
+                    "SELECT id, x LIKE 'ab', x GLOB '*b' FROM t ORDER BY id",
+                ],
+                &format!("like_glob_read_operands_up_to_nul {path}"),
+            )
+            .await;
+        }
+    });
+}

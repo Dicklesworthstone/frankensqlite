@@ -30,7 +30,7 @@ use std::sync::Arc;
 use fsqlite_error::{FrankenError, Result};
 use fsqlite_types::value::{
     SqliteFloatRounding, format_sqlite_float, sql_glob, sql_like_cased, sql_pattern_too_long,
-    sqlite_float_printf_digits,
+    sqlite_float_printf_digits, text_before_nul,
 };
 use fsqlite_types::{SmallText, SqliteValue, TextEncoding};
 
@@ -2362,8 +2362,11 @@ mod like_func_pragma_tests {
     }
 }
 
+/// The ESCAPE character: SQLite counts the characters before the ESCAPE's
+/// first NUL (`sqlite3Utf8CharLen(zEsc, -1)`), so `'!' || char(0) || 'x'` is
+/// `!` and `char(0)` is refused (bd-7h6sa).
 fn single_char_escape(escape: &str) -> Result<char> {
-    let mut chars = escape.chars();
+    let mut chars = text_before_nul(escape).chars();
     match (chars.next(), chars.next()) {
         (Some(ch), None) => Ok(ch),
         _ => Err(FrankenError::function_error(
@@ -6889,6 +6892,52 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("ESCAPE expression must be a single character")
+        );
+    }
+
+    #[test]
+    fn test_like_glob_read_operands_up_to_nul() {
+        let text = |s: &str| SqliteValue::Text(SmallText::from_string(s));
+        let like = |args: &[SqliteValue]| LikeFunc.invoke(args);
+        // bd-7h6sa: the ESCAPE counts its characters before its first NUL.
+        assert_eq!(
+            like(&[text("a!%"), text("a%"), text("!\0x")]).unwrap(),
+            SqliteValue::Integer(1)
+        );
+        let err = like(&[text("a"), text("a"), text("\0")]).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("ESCAPE expression must be a single character")
+        );
+        // The pattern and the string end at their first NUL.
+        assert_eq!(
+            like(&[text("a"), text("a\0b")]).unwrap(),
+            SqliteValue::Integer(1)
+        );
+        assert_eq!(
+            like(&[text("a\0x"), text("a")]).unwrap(),
+            SqliteValue::Integer(1)
+        );
+        assert_eq!(
+            like(&[text("a%b"), text("a\0b")]).unwrap(),
+            SqliteValue::Integer(0)
+        );
+        assert_eq!(
+            GlobFunc.invoke(&[text("a*\0q"), text("abc")]).unwrap(),
+            SqliteValue::Integer(1)
+        );
+        // Controls: the same shapes without a NUL.
+        assert_eq!(
+            like(&[text("a"), text("ab")]).unwrap(),
+            SqliteValue::Integer(0)
+        );
+        assert_eq!(
+            like(&[text("a%b"), text("axb")]).unwrap(),
+            SqliteValue::Integer(1)
+        );
+        assert_eq!(
+            GlobFunc.invoke(&[text("a*q"), text("abc")]).unwrap(),
+            SqliteValue::Integer(0)
         );
     }
 

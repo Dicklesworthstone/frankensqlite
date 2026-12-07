@@ -1951,6 +1951,8 @@ pub fn sql_like_cased(
     if let Some((kind, literal)) = classify_sql_like_fast_path(pattern, escape) {
         return sql_like_fast_path_matches_cased(kind, literal, text, case_sensitive);
     }
+    let pattern = text_before_nul(pattern);
+    let text = text_before_nul(text);
     // SQLite's likeFunc: an ESCAPE character that is also `%` or `_` takes
     // that wildcard's place, so the wildcard is off.
     let syntax = PatternSyntax {
@@ -1975,7 +1977,22 @@ pub fn sql_glob(pattern: &str, text: &str) -> bool {
         escape: None,
         classes: true,
     };
-    pattern_tokens_match(&tokenize_pattern(pattern, syntax), text, false)
+    pattern_tokens_match(
+        &tokenize_pattern(text_before_nul(pattern), syntax),
+        text_before_nul(text),
+        false,
+    )
+}
+
+/// `text` up to its first NUL.
+///
+/// SQLite's LIKE and GLOB read their pattern, string and ESCAPE as C strings
+/// (`sqlite3_value_text`), so a TEXT value with an embedded NUL matches as if
+/// it ended there (bd-7h6sa). The pattern length limit still counts the whole
+/// value.
+#[must_use]
+pub fn text_before_nul(text: &str) -> &str {
+    memchr(0, text.as_bytes()).map_or(text, |end| &text[..end])
 }
 
 /// Whether a LIKE or GLOB pattern of `pattern_bytes` bytes is longer than
@@ -2029,6 +2046,11 @@ pub fn sql_like_fast_path_matches(kind: SqlLikeFastPathKind, literal: &str, text
 ///
 /// When `case_sensitive` is `true` the literal is compared byte-exact
 /// (`PRAGMA case_sensitive_like = ON`); otherwise ASCII case is folded.
+///
+/// `literal` comes from [`classify_sql_like_fast_path`], so it holds no NUL;
+/// `text` is matched up to its first NUL, as SQLite reads it (bd-7h6sa). A
+/// prefix needs no scan for that NUL: a NUL-free literal that starts `text`
+/// also starts the part before its first NUL.
 #[must_use]
 pub fn sql_like_fast_path_matches_cased(
     kind: SqlLikeFastPathKind,
@@ -2039,11 +2061,17 @@ pub fn sql_like_fast_path_matches_cased(
     match kind {
         SqlLikeFastPathKind::MatchAll => true,
         SqlLikeFastPathKind::Exact => {
-            if case_sensitive {
-                literal.as_bytes() == text.as_bytes()
-            } else {
-                ascii_ci_eq_bytes(literal.as_bytes(), text.as_bytes())
-            }
+            // The literal, alone or followed by a NUL.
+            let (literal, text) = (literal.as_bytes(), text.as_bytes());
+            let Some(head) = text.get(..literal.len()) else {
+                return false;
+            };
+            text.get(literal.len()).is_none_or(|&byte| byte == 0)
+                && if case_sensitive {
+                    head == literal
+                } else {
+                    ascii_ci_eq_bytes(literal, head)
+                }
         }
         SqlLikeFastPathKind::Prefix => {
             if case_sensitive {
@@ -2053,6 +2081,7 @@ pub fn sql_like_fast_path_matches_cased(
             }
         }
         SqlLikeFastPathKind::Suffix => {
+            let text = text_before_nul(text);
             if case_sensitive {
                 text.as_bytes().ends_with(literal.as_bytes())
             } else {
@@ -2060,6 +2089,7 @@ pub fn sql_like_fast_path_matches_cased(
             }
         }
         SqlLikeFastPathKind::Contains => {
+            let text = text_before_nul(text);
             if case_sensitive {
                 literal.is_empty() || memmem::find(text.as_bytes(), literal.as_bytes()).is_some()
             } else {
@@ -2099,7 +2129,7 @@ impl<'a> SqlLikeFastPathMatcher<'a> {
     #[must_use]
     pub fn matches(&self, text: &str) -> bool {
         if let (SqlLikeFastPathKind::Contains, Some(finder)) = (self.kind, &self.contains_finder) {
-            let text_bytes = text.as_bytes();
+            let text_bytes = text_before_nul(text).as_bytes();
             let needle_bytes = self.literal.as_bytes();
             if needle_bytes.len() > text_bytes.len() {
                 return false;
@@ -2125,8 +2155,13 @@ pub fn classify_sql_like_fast_path(
     escape: Option<char>,
 ) -> Option<(SqlLikeFastPathKind, &str)> {
     // A pattern over SQLite's length limit takes no fast path, so it reaches
-    // like(), which refuses it (bd-6lhtj).
-    if escape.is_some() || pattern.contains('_') || sql_pattern_too_long(pattern.len()) {
+    // like(), which refuses it (bd-6lhtj). Nor does one holding a NUL, which
+    // the general matcher reads as ending there (bd-7h6sa).
+    if escape.is_some()
+        || pattern.contains('_')
+        || sql_pattern_too_long(pattern.len())
+        || memchr(0, pattern.as_bytes()).is_some()
+    {
         return None;
     }
     if !pattern.contains('%') {
@@ -5540,6 +5575,58 @@ mod tests {
         let over = "a".repeat(50_001);
         assert!(classify_sql_like_fast_path(&over, None).is_none());
         assert!(classify_sql_like_fast_path(&"a".repeat(50_000), None).is_some());
+    }
+
+    #[test]
+    fn test_bd_7h6sa_like_glob_read_operands_up_to_nul() {
+        assert_eq!(text_before_nul("ab\0c\0"), "ab");
+        assert_eq!(text_before_nul("abc"), "abc");
+        // The general matchers: pattern and string end at their first NUL.
+        assert!(sql_like("a", "a\0b", None));
+        assert!(sql_like("a\0x", "a", None));
+        assert!(!sql_like("a%b", "a\0b", None));
+        assert!(sql_like("a_", "ab\0", None));
+        assert!(!sql_like("a_", "a\0b", None));
+        assert!(sql_glob("a", "a\0b"));
+        assert!(sql_glob("a*\0q", "abc"));
+        assert!(sql_like("\0abc", "", None));
+        // A pattern holding a NUL takes no fast path.
+        assert!(classify_sql_like_fast_path("a\0x", None).is_none());
+        assert!(classify_sql_like_fast_path("%a\0%", None).is_none());
+        // Each fast-path shape reads the string up to its first NUL.
+        let shape = |pattern: &str, text: &str| {
+            let (kind, literal) = classify_sql_like_fast_path(pattern, None).unwrap();
+            let matched = sql_like_fast_path_matches(kind, literal, text);
+            assert_eq!(
+                SqlLikeFastPathMatcher::new(kind, literal).matches(text),
+                matched,
+                "{pattern:?} {text:?}"
+            );
+            assert_eq!(
+                sql_like_fast_path_matches_cased(kind, literal, text, true),
+                matched && !text.bytes().any(|byte| byte.is_ascii_uppercase()),
+                "{pattern:?} {text:?} case-sensitive"
+            );
+            matched
+        };
+        assert!(shape("ab", "ab\0zz"));
+        assert!(shape("ab", "AB\0"));
+        assert!(!shape("ab", "a\0b"));
+        assert!(!shape("ab", "ab\u{1}"));
+        assert!(!shape("ab", "a"));
+        assert!(shape("ab%", "ab\0"));
+        assert!(!shape("ab%", "a\0b"));
+        assert!(shape("%b", "ab\0"));
+        assert!(!shape("%b", "a\0b"));
+        assert!(shape("%x%", "xa\0"));
+        assert!(!shape("%x%", "a\0xb"));
+        assert!(!shape("%xy%", "x\0y"));
+        assert!(shape("%", "\0ab"));
+        // Controls: the same shapes without a NUL.
+        assert!(shape("ab", "ab"));
+        assert!(!shape("ab", "abzz"));
+        assert!(shape("%b", "ab"));
+        assert!(shape("%x%", "axb"));
     }
 
     // ── format_sqlite_float ────────────────────────────────────────────
