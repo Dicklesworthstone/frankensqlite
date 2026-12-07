@@ -1039,10 +1039,19 @@ impl ScalarFunction for SubtypeFunc {
 
 pub struct ReplaceFunc;
 
+fn replace_pattern_is_empty_or_leading_nul(value: &SqliteValue) -> bool {
+    match value {
+        SqliteValue::Text(s) => s.as_bytes_direct().first().is_none_or(|&b| b == 0),
+        SqliteValue::Blob(b) => b.first().is_none_or(|&b| b == 0),
+        // Numeric values always stringify to non-empty ASCII starting with `-` or `'0'..='9'`.
+        SqliteValue::Integer(_) | SqliteValue::Float(_) | SqliteValue::Null => false,
+    }
+}
+
 /// replace() over exact bytes, as stock's `replaceFunc` does (a `memcmp`
 /// search), for a BLOB or non-UTF-8 TEXT argument.
 fn replace_raw_bytes(x: &[u8], y: &[u8], z: &[u8]) -> Result<SqliteValue> {
-    if y.is_empty() {
+    if y.first().is_none_or(|&b| b == 0) {
         return Ok(text_from_bytes(x.to_vec()));
     }
     let mut out = Vec::with_capacity(x.len());
@@ -1065,8 +1074,24 @@ fn replace_raw_bytes(x: &[u8], y: &[u8], z: &[u8]) -> Result<SqliteValue> {
 
 impl ScalarFunction for ReplaceFunc {
     fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
-        if let Some(null) = null_propagate(args) {
-            return Ok(null);
+        if args[0].is_null() || args[1].is_null() {
+            return Ok(SqliteValue::Null);
+        }
+        // SQLite's replaceFunc checks `zPattern[0] == 0` right after coercing
+        // argv[0] and argv[1] to text — before checking argv[2] for NULL —
+        // treating both an empty pattern and any pattern whose first byte is
+        // NUL as a no-op returning argv[0] coerced to TEXT (bd-nvfg0).
+        if replace_pattern_is_empty_or_leading_nul(&args[1]) {
+            return if text_needs_bytes(&args[0]) {
+                Ok(text_from_bytes(args[0].text_bytes().into_owned()))
+            } else {
+                Ok(SqliteValue::Text(SmallText::from_string(text_arg(
+                    &args[0],
+                ))))
+            };
+        }
+        if args[2].is_null() {
+            return Ok(SqliteValue::Null);
         }
         if args.iter().any(text_needs_bytes) {
             return replace_raw_bytes(
@@ -1078,9 +1103,6 @@ impl ScalarFunction for ReplaceFunc {
         let x = text_arg(&args[0]);
         let y = text_arg(&args[1]);
         let z = text_arg(&args[2]);
-        if y.is_empty() {
-            return Ok(SqliteValue::Text(SmallText::from_string(x)));
-        }
 
         // Prevent OOM from massive string expansion
         if z.len() > y.len() {
@@ -5431,6 +5453,57 @@ mod tests {
             ])
             .unwrap(),
             SqliteValue::Text(SmallText::from_string("hello"))
+        );
+    }
+
+    #[test]
+    fn test_replace_leading_nul_pattern_matches_sqlite_bd_nvfg0() {
+        let f = ReplaceFunc;
+        let t = |s: &str| SqliteValue::Text(SmallText::from_string(s));
+        // Leading NUL pattern is treated as an empty pattern (no-op).
+        assert_eq!(
+            out_bytes(&f.invoke(&[t("a\0b"), t("\0"), t("X")]).unwrap()),
+            b"a\0b"
+        );
+        assert_eq!(
+            out_bytes(&f.invoke(&[t("a\0b"), t("\0b"), t("X")]).unwrap()),
+            b"a\0b"
+        );
+        assert_eq!(
+            out_bytes(
+                &f.invoke(&[raw_blob(b"a\0b"), raw_blob(b"\0"), t("X")])
+                    .unwrap()
+            ),
+            b"a\0b"
+        );
+        assert_eq!(
+            out_bytes(
+                &f.invoke(&[raw_blob(b"a\0b"), raw_blob(b"\0b"), t("X")])
+                    .unwrap()
+            ),
+            b"a\0b"
+        );
+        // Empty or leading-NUL pattern short-circuits before checking argv[2] for NULL.
+        assert_eq!(
+            f.invoke(&[t("abc"), t(""), SqliteValue::Null]).unwrap(),
+            t("abc")
+        );
+        assert_eq!(
+            f.invoke(&[t("abc"), t("\0"), SqliteValue::Null]).unwrap(),
+            t("abc")
+        );
+        assert_eq!(
+            f.invoke(&[t("abc"), t("a"), SqliteValue::Null]).unwrap(),
+            SqliteValue::Null
+        );
+        // Pattern with NUL after its first byte still matches and replaces.
+        assert_eq!(f.invoke(&[t("a\0"), t("a\0"), t("X")]).unwrap(), t("X"));
+        assert_eq!(
+            out_bytes(
+                &f.invoke(&[raw_blob(b"a\0b"), raw_blob(b"a\0"), t("X")])
+                    .unwrap()
+            ),
+            b"Xb"
         );
     }
 

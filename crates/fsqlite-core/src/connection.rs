@@ -58119,7 +58119,7 @@ fn bounded_check_scalar_function_supported(
             else {
                 return false;
             };
-            needle.is_empty() || replacement.len() <= needle.len()
+            needle.is_empty() || needle.starts_with('\0') || replacement.len() <= needle.len()
         }
         _ => false,
     }
@@ -214476,17 +214476,19 @@ fn eval_scalar_fn(name: &str, args: &[SqliteValue]) -> SqliteValue {
             .unwrap_or(SqliteValue::Null),
         "replace" => {
             if args.len() >= 3 {
-                if args[0].is_null() || args[1].is_null() || args[2].is_null() {
+                if args[0].is_null() || args[1].is_null() {
+                    return SqliteValue::Null;
+                }
+                let from = sqlite_value_to_text(&args[1]);
+                if from.as_bytes().first().is_none_or(|&b| b == 0) {
+                    return SqliteValue::Text(sqlite_value_to_text(&args[0]).into());
+                }
+                if args[2].is_null() {
                     return SqliteValue::Null;
                 }
                 let s = sqlite_value_to_text(&args[0]);
-                let from = sqlite_value_to_text(&args[1]);
                 let to = sqlite_value_to_text(&args[2]);
-                if from.is_empty() {
-                    SqliteValue::Text(s.into())
-                } else {
-                    SqliteValue::Text(s.replace(&from, &to).into())
-                }
+                SqliteValue::Text(s.replace(&from, &to).into())
             } else {
                 SqliteValue::Null
             }
