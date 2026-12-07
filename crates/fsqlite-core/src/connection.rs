@@ -92043,12 +92043,7 @@ impl Connection {
         let table = TableSchema {
             name: "sqlite_sequence".to_owned(),
             root_page,
-            // Both columns are untyped. In particular, preserve a manually
-            // supplied text seed until AUTOINCREMENT reads its integer prefix.
-            columns: vec![
-                ColumnInfo::basic("name", 'A', false),
-                ColumnInfo::basic("seq", 'A', false),
-            ],
+            columns: untyped_system_table_columns(&["name", "seq"]),
             indexes: Vec::new(),
             strict: false,
             without_rowid: false,
@@ -92077,7 +92072,7 @@ impl Connection {
         self.schema.borrow_mut().push(TableSchema {
             name: "sqlite_stat1".to_owned(),
             root_page,
-            columns: sqlite_stat1_column_infos(),
+            columns: untyped_system_table_columns(&["tbl", "idx", "stat"]),
             indexes: Vec::new(),
             strict: false,
             without_rowid: false,
@@ -163277,13 +163272,19 @@ fn sqlite_master_column_infos() -> Vec<ColumnInfo> {
     ]
 }
 
-fn sqlite_stat1_column_infos() -> Vec<ColumnInfo> {
-    vec![
-        ColumnInfo {
-            name: "tbl".to_owned(),
-            affinity: 'B',
+/// The columns of a system table fsqlite creates (`sqlite_sequence`,
+/// `sqlite_stat1`), as the parser reads the untyped SQL stored for it: no
+/// declared type, BLOB affinity. So the creating connection stores a value the
+/// user writes there with the type it has, as stock and a reopened connection
+/// do (bd-52alj); the engine writes its own rows with their types.
+fn untyped_system_table_columns(names: &[&str]) -> Vec<ColumnInfo> {
+    names
+        .iter()
+        .map(|name| ColumnInfo {
+            name: (*name).to_owned(),
+            affinity: 'A',
             is_ipk: false,
-            type_name: Some("TEXT".to_owned()),
+            type_name: None,
             notnull: false,
             unique: false,
             default_value: None,
@@ -163292,36 +163293,8 @@ fn sqlite_stat1_column_infos() -> Vec<ColumnInfo> {
             generated_stored: None,
             collation: None,
             conflict_action: None,
-        },
-        ColumnInfo {
-            name: "idx".to_owned(),
-            affinity: 'B',
-            is_ipk: false,
-            type_name: Some("TEXT".to_owned()),
-            notnull: false,
-            unique: false,
-            default_value: None,
-            strict_type: None,
-            generated_expr: None,
-            generated_stored: None,
-            collation: None,
-            conflict_action: None,
-        },
-        ColumnInfo {
-            name: "stat".to_owned(),
-            affinity: 'B',
-            is_ipk: false,
-            type_name: Some("TEXT".to_owned()),
-            notnull: false,
-            unique: false,
-            default_value: None,
-            strict_type: None,
-            generated_expr: None,
-            generated_stored: None,
-            collation: None,
-            conflict_action: None,
-        },
-    ]
+        })
+        .collect()
 }
 
 /// Quote a SQL identifier only when necessary (contains special chars,
