@@ -55730,6 +55730,7 @@ impl Connection {
                         &effective_delete.table,
                         &locator_columns,
                         locator_rows,
+                        LocatorCollation::PrimaryKey,
                     )?);
                 }
                 // A correlated subquery inside `IN (...)` in the WHERE cannot be
@@ -72556,7 +72557,12 @@ impl Connection {
                 .materialize_dml_replay_locators(table_ref, where_clause, params)
                 .await?
                 .map(|(locator_columns, locator_rows)| {
-                    self.locator_rows_filter(table_ref, &locator_columns, locator_rows)
+                    self.locator_rows_filter(
+                        table_ref,
+                        &locator_columns,
+                        locator_rows,
+                        LocatorCollation::PrimaryKey,
+                    )
                 })
                 .transpose();
         }
@@ -72574,11 +72580,20 @@ impl Connection {
         let rowids = self
             .select_matching_rowids(table_ref, &rowid_alias, where_clause, order_by, limit, params)
             .await?;
-        Ok(Some(Self::build_limit_scope_filter_expr(
+        if rowids.is_empty() {
+            return Ok(Some(Expr::Literal(Literal::Integer(0), Span::ZERO)));
+        }
+        let rows = rowids
+            .into_iter()
+            .map(|rowid| vec![SqliteValue::Integer(rowid)])
+            .collect();
+        self.locator_rows_filter(
             table_ref,
-            &rowid_alias,
-            &rowids,
-        )))
+            std::slice::from_ref(&rowid_alias),
+            rows,
+            LocatorCollation::PrimaryKey,
+        )
+        .map(Some)
     }
 
     /// Freeze stable row locators for a multi-row UPDATE or DELETE before its
@@ -73396,8 +73411,12 @@ impl Connection {
         table_ref: &fsqlite_ast::QualifiedTableRef,
         name: &str,
         slot: usize,
+        collation: LocatorCollation,
     ) -> Result<Expr> {
         let expr = Self::build_limit_scope_projection_expr(table_ref, name);
+        if collation == LocatorCollation::Column {
+            return Ok(expr);
+        }
         self.with_dml_target_table(table_ref, |table| match table.column_index(name) {
             Some(column) => Self::primary_key_comparison_expr(table, slot, column, expr),
             None => expr,
@@ -73431,6 +73450,7 @@ impl Connection {
         table_ref: &fsqlite_ast::QualifiedTableRef,
         locator_columns: &[String],
         locator_values: Vec<Expr>,
+        collation: LocatorCollation,
     ) -> Result<Expr> {
         if locator_columns.len() != locator_values.len() || locator_columns.is_empty() {
             return Err(FrankenError::Internal(format!(
@@ -73445,7 +73465,7 @@ impl Connection {
             .zip(locator_values)
             .enumerate()
             .map(|(slot, (column, value))| Ok(Expr::BinaryOp {
-                left: Box::new(self.replay_locator_expr(table_ref, column, slot)?),
+                left: Box::new(self.replay_locator_expr(table_ref, column, slot, collation)?),
                 op: BinaryOp::Eq,
                 right: Box::new(value),
                 span: Span::ZERO,
@@ -73464,12 +73484,14 @@ impl Connection {
     /// bd-ntt2b: a WHERE matching exactly the rows `locator_rows` froze (see
     /// [`Self::materialize_dml_replay_locators`]): `key IN (...)` for a
     /// one-column locator, otherwise an OR of per-row key equalities, built
-    /// balanced so a large row set does not nest one level per row.
+    /// balanced so a large row set does not nest one level per row. The keys
+    /// compare under `collation`.
     fn locator_rows_filter(
         &self,
         table_ref: &fsqlite_ast::QualifiedTableRef,
         locator_columns: &[String],
         locator_rows: Vec<Vec<SqliteValue>>,
+        collation: LocatorCollation,
     ) -> Result<Expr> {
         if let [key] = locator_columns {
             let values = locator_rows
@@ -73480,7 +73502,7 @@ impl Connection {
                     FrankenError::Internal("DML row locator is missing its key".to_owned())
                 })?;
             return Ok(Expr::In {
-                expr: Box::new(self.replay_locator_expr(table_ref, key, 0)?),
+                expr: Box::new(self.replay_locator_expr(table_ref, key, 0, collation)?),
                 set: InSet::List(values),
                 not: false,
                 span: Span::ZERO,
@@ -73493,6 +73515,7 @@ impl Connection {
                     table_ref,
                     locator_columns,
                     row.into_iter().map(value_to_literal_expr).collect(),
+                    collation,
                 )
             })
             .collect::<Result<Vec<_>>>()?;
@@ -73556,6 +73579,7 @@ impl Connection {
                     &update.table,
                     locator_columns,
                     locator_values,
+                    LocatorCollation::PrimaryKey,
                 )?);
                 row_update.order_by.clear();
                 row_update.limit = None;
@@ -73567,6 +73591,7 @@ impl Connection {
                     &update.table,
                     locator_columns,
                     locator_values,
+                    LocatorCollation::PrimaryKey,
                 )?);
                 row_update.order_by.clear();
                 row_update.limit = None;
@@ -73578,6 +73603,7 @@ impl Connection {
                     &delete.table,
                     locator_columns,
                     locator_values,
+                    LocatorCollation::PrimaryKey,
                 )?);
                 row_delete.order_by.clear();
                 row_delete.limit = None;
@@ -73605,6 +73631,7 @@ impl Connection {
             &update.table,
             locator_columns,
             locator_values,
+            LocatorCollation::PrimaryKey,
         )?;
         Ok(Statement::Select(Self::build_single_table_select(
             &update.table,
@@ -74221,27 +74248,22 @@ impl Connection {
             ));
         }
 
-        let (key_column, _is_hidden_rowid) = self.resolve_dml_limit_key(&update.table.name.name)?;
-        let selected_keys = self
-            .select_matching_limit_keys(
+        let (filter, selected_rows) = self
+            .limit_scope_filter(
                 &update.table,
                 update.where_clause.as_ref(),
                 &update.order_by,
                 update.limit.as_ref(),
                 params,
-                &key_column,
+                "UPDATE",
             )
             .await?;
 
         let mut effective = update.clone();
-        effective.where_clause = Some(Self::build_limit_scope_filter_expr(
-            &effective.table,
-            &key_column,
-            &selected_keys,
-        ));
+        effective.where_clause = Some(filter);
         effective.order_by.clear();
         effective.limit = None;
-        Ok((effective, Some(selected_keys.len())))
+        Ok((effective, Some(selected_rows)))
     }
 
     /// Materialize the target row-set for `DELETE ... ORDER BY/LIMIT` into a
@@ -74256,101 +74278,81 @@ impl Connection {
             return Ok((delete.clone(), None));
         }
 
-        let (key_column, _is_hidden_rowid) = self.resolve_dml_limit_key(&delete.table.name.name)?;
-        let selected_keys = self
-            .select_matching_limit_keys(
+        let (filter, selected_rows) = self
+            .limit_scope_filter(
                 &delete.table,
                 delete.where_clause.as_ref(),
                 &delete.order_by,
                 delete.limit.as_ref(),
                 params,
-                &key_column,
+                "DELETE",
             )
             .await?;
 
         let mut effective = delete.clone();
-        effective.where_clause = Some(Self::build_limit_scope_filter_expr(
-            &effective.table,
-            &key_column,
-            &selected_keys,
-        ));
+        effective.where_clause = Some(filter);
         effective.order_by.clear();
         effective.limit = None;
-        Ok((effective, Some(selected_keys.len())))
+        Ok((effective, Some(selected_rows)))
     }
 
-    /// Resolve a stable key column for DML LIMIT scoping.
-    ///
-    /// Prefers hidden rowid aliases when available; otherwise falls back to the
-    /// INTEGER PRIMARY KEY column when all rowid aliases are shadowed.
-    fn resolve_dml_limit_key(&self, table_name: &str) -> Result<(String, bool)> {
-        let idx = self
-            .schema_index_of(table_name)
-            .ok_or_else(|| FrankenError::NoSuchTable {
-                name: table_name.to_owned(),
-            })?;
-        let schema = self.schema.borrow();
-        let table = schema.get(idx).ok_or_else(|| FrankenError::NoSuchTable {
-            name: table_name.to_owned(),
-        })?;
-
-        let shadowed: HashSet<String> = table
-            .columns
-            .iter()
-            .map(|column| column.name.to_ascii_lowercase())
-            .collect();
-
-        for candidate in ["rowid", "_rowid_", "oid"] {
-            if !shadowed.contains(candidate) {
-                return Ok((candidate.to_owned(), true));
-            }
-        }
-
-        if let Some(ipk_column) = table.columns.iter().find(|column| column.is_ipk) {
-            return Ok((ipk_column.name.clone(), false));
-        }
-
-        Err(FrankenError::NotImplemented(format!(
-            "ORDER BY/LIMIT for UPDATE/DELETE requires rowid or INTEGER PRIMARY KEY on table `{table_name}`"
-        )))
-    }
-
-    /// Select key values for UPDATE/DELETE LIMIT scoping using the statement's
-    /// original WHERE/ORDER BY/LIMIT clauses.
-    #[allow(clippy::too_many_arguments)]
-    async fn select_matching_limit_keys(
+    /// bd-vm2fh: the WHERE confining an `UPDATE` / `DELETE ... ORDER BY /
+    /// LIMIT` to the rows stock's sqlite3LimitWhere rewrite picks, `key IN
+    /// (SELECT key FROM t WHERE ... ORDER BY ... LIMIT ...)`, with the picked
+    /// keys frozen before the statement changes anything, and how many rows
+    /// the SELECT picked. The key is the one a row-by-row replay locates a row
+    /// by: the rowid (or its INTEGER PRIMARY KEY alias) of a rowid table, the
+    /// whole PRIMARY KEY of a WITHOUT ROWID table; it is matched under its
+    /// column's collation, as stock's IN matches it. As in stock, an ORDER BY
+    /// without a LIMIT is refused once the target table is known.
+    async fn limit_scope_filter(
         &self,
         table_ref: &fsqlite_ast::QualifiedTableRef,
         where_clause: Option<&Expr>,
-        order_by: &[fsqlite_ast::OrderingTerm],
-        limit: Option<&fsqlite_ast::LimitClause>,
+        order_by: &[OrderingTerm],
+        limit: Option<&LimitClause>,
         params: Option<&[SqliteValue]>,
-        key_column: &str,
-    ) -> Result<Vec<i64>> {
-        let select = Self::build_single_table_select(
-            table_ref,
-            vec![ResultColumn::Expr {
-                expr: Self::build_limit_scope_projection_expr(table_ref, key_column),
+        statement_kind: &str,
+    ) -> Result<(Expr, usize)> {
+        let locator_columns = self.dml_replay_locator_columns(table_ref)?;
+        if limit.is_none() {
+            return Err(FrankenError::FunctionError(format!(
+                "ORDER BY without LIMIT on {statement_kind}"
+            )));
+        }
+        let Some(locator_columns) = locator_columns else {
+            return Err(FrankenError::NotImplemented(format!(
+                "ORDER BY/LIMIT for UPDATE/DELETE requires rowid or INTEGER PRIMARY KEY on table `{}`",
+                table_ref.name.name
+            )));
+        };
+        let projections = locator_columns
+            .iter()
+            .map(|column| ResultColumn::Expr {
+                expr: Self::build_limit_scope_projection_expr(table_ref, column),
                 alias: None,
-            }],
-            where_clause,
-            order_by,
-            limit,
-        );
-        let rows = self
-            .execute_statement(&Statement::Select(select), params)
-            .await?;
-
-        rows.iter()
-            .map(|row| {
-                let key_value = row.values().first().ok_or_else(|| {
-                    FrankenError::Internal(
-                        "DML LIMIT key materialization returned an empty row".to_owned(),
-                    )
-                })?;
-                Self::decode_limit_scope_key(key_value, key_column)
             })
-            .collect()
+            .collect();
+        let select =
+            Self::build_single_table_select(table_ref, projections, where_clause, order_by, limit);
+        let picked_rows: Vec<Vec<SqliteValue>> = self
+            .execute_statement(&Statement::Select(select), params)
+            .await?
+            .into_iter()
+            .map(|row| row.values().to_vec())
+            .collect();
+        let picked = picked_rows.len();
+        let filter = if picked_rows.is_empty() {
+            Expr::Literal(Literal::Integer(0), Span::ZERO)
+        } else {
+            self.locator_rows_filter(
+                table_ref,
+                &locator_columns,
+                picked_rows,
+                LocatorCollation::Column,
+            )?
+        };
+        Ok((filter, picked))
     }
 
     fn build_single_table_select(
@@ -74399,63 +74401,6 @@ impl Connection {
             },
             Span::ZERO,
         )
-    }
-
-    fn build_limit_scope_filter_expr(
-        table_ref: &fsqlite_ast::QualifiedTableRef,
-        key_column: &str,
-        selected_keys: &[i64],
-    ) -> Expr {
-        if selected_keys.is_empty() {
-            return Expr::Literal(Literal::Integer(0), Span::ZERO);
-        }
-
-        let key_ref = Expr::Column(
-            ColumnRef {
-                schema: None,
-                table: table_ref.alias.clone().map(Into::into),
-                column: key_column.into(),
-            },
-            Span::ZERO,
-        );
-        let list = selected_keys
-            .iter()
-            .map(|value| Expr::Literal(Literal::Integer(*value), Span::ZERO))
-            .collect();
-
-        Expr::In {
-            expr: Box::new(key_ref),
-            set: InSet::List(list),
-            not: false,
-            span: Span::ZERO,
-        }
-    }
-
-    fn decode_limit_scope_key(value: &SqliteValue, key_column: &str) -> Result<i64> {
-        match value {
-            SqliteValue::Integer(n) => Ok(*n),
-            SqliteValue::Float(f) => {
-                if f.is_finite()
-                    && f.fract() == 0.0
-                    && *f >= i64::MIN as f64
-                    && *f <= i64::MAX as f64
-                {
-                    Ok(*f as i64)
-                } else {
-                    Err(FrankenError::Internal(format!(
-                        "non-integral key value `{f}` materialized for `{key_column}`"
-                    )))
-                }
-            }
-            SqliteValue::Text(text) => text.parse::<i64>().map_err(|err| {
-                FrankenError::Internal(format!(
-                    "failed to parse key `{text}` for `{key_column}` as INTEGER: {err}"
-                ))
-            }),
-            other => Err(FrankenError::Internal(format!(
-                "unsupported key type `{other:?}` materialized for `{key_column}`"
-            ))),
-        }
     }
 
     /// Collect the NEW row images (in table-column order) for an INSERT's
@@ -169634,6 +169579,19 @@ fn bound_outer_relaxable_to_literal(
         return None;
     }
     Some(value_to_literal_expr(value.clone()))
+}
+
+/// The collation a frozen row key is compared under when it is matched
+/// again (bd-vm2fh).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocatorCollation {
+    /// The PRIMARY KEY's collation: the key finds exactly the row it was
+    /// read from, as a row-by-row replay needs.
+    PrimaryKey,
+    /// Each key column's own collation, the left operand of stock's
+    /// sqlite3LimitWhere `key IN (SELECT key ...)`: a NOCASE column under a
+    /// BINARY key matches 'a' and 'A' alike.
+    Column,
 }
 
 fn value_to_literal_expr(val: SqliteValue) -> Expr {
