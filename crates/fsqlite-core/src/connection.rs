@@ -118321,12 +118321,6 @@ impl Connection {
     ) -> Result<(SqliteValue, u32, WindowSpec)> {
         let mut window = resolve_used_window_spec(window, named_windows)?;
         validate_window_frame_shape(&window)?;
-        if let Some(frame) = window.frame.take() {
-            window.frame = Some(
-                self.resolve_window_frame_offsets(&frame, window.order_by.len(), None)
-                    .await?,
-            );
-        }
         let quoted_args = self.window_args_quoting_varying_json(name, args);
         let args = quoted_args.as_ref().unwrap_or(args);
         let arg_exprs = match args {
@@ -118370,18 +118364,21 @@ impl Connection {
         };
 
         let upper = name.to_ascii_uppercase();
-        let frame_sensitive = !is_builtin
-            || !matches!(
-                upper.as_str(),
-                "ROW_NUMBER"
-                    | "RANK"
-                    | "DENSE_RANK"
-                    | "PERCENT_RANK"
-                    | "CUME_DIST"
-                    | "NTILE"
-                    | "LAG"
-                    | "LEAD"
-            );
+        let frame_sensitive = window_function_is_frame_sensitive(&upper, is_builtin);
+        // bd-mlzvi: SQLite's sqlite3WindowUpdate discards any user-supplied
+        // frame for the eight builtin ranking/navigation functions after the
+        // compile-time shape check above. Resolve offsets only for
+        // frame-sensitive functions, once a row actually reaches the window.
+        if frame_sensitive {
+            if let Some(frame) = window.frame.take() {
+                window.frame = Some(
+                    self.resolve_window_frame_offsets(&frame, window.order_by.len(), None)
+                        .await?,
+                );
+            }
+        } else {
+            window.frame = None;
+        }
         let (included, has_explicit_exclusion) = if frame_sensitive {
             let frame = window
                 .frame
@@ -124929,6 +124926,7 @@ impl Connection {
                     ..
                 } => {
                     let spec = resolve_used_window_spec(raw_spec, &named_windows)?;
+                    validate_window_frame_shape(&spec)?;
                     let quoted_args = self.window_args_quoting_varying_json(name, args);
                     let args = quoted_args.as_ref().unwrap_or(args);
                     let args_are_star = matches!(args, FunctionArgs::Star);
@@ -124962,6 +124960,7 @@ impl Connection {
                         .map(|expr| materialize_window_expr(&mut extra_window_exprs, expr))
                         .collect();
                     let upper = name.to_ascii_uppercase();
+                    let frame_sensitive = window_function_is_frame_sensitive(&upper, is_builtin);
                     let needs_full_partition = is_builtin
                         && matches!(
                             upper.as_str(),
@@ -124993,7 +124992,7 @@ impl Connection {
                         partition_by_source,
                         two_pass,
                         name: upper,
-                        frame: spec.frame.clone(),
+                        frame: frame_sensitive.then(|| spec.frame.clone()).flatten(),
                         filter,
                     });
                     col_kinds.push(GbwColKind::Window(idx));
@@ -125021,6 +125020,7 @@ impl Connection {
                     } in extracted_windows
                     {
                         let inner_spec = resolve_used_window_spec(&raw_inner_spec, &named_windows)?;
+                        validate_window_frame_shape(&inner_spec)?;
                         let inner_args = self
                             .window_args_quoting_varying_json(&inner_name, &inner_args)
                             .unwrap_or(inner_args);
@@ -125058,6 +125058,8 @@ impl Connection {
                             .map(|expr| materialize_window_expr(&mut extra_window_exprs, expr))
                             .collect();
                         let upper = inner_name.to_ascii_uppercase();
+                        let frame_sensitive =
+                            window_function_is_frame_sensitive(&upper, is_builtin);
                         let needs_full_partition = is_builtin
                             && matches!(
                                 upper.as_str(),
@@ -125088,7 +125090,7 @@ impl Connection {
                             partition_by_source,
                             two_pass,
                             name: upper,
-                            frame: inner_spec.frame.clone(),
+                            frame: frame_sensitive.then(|| inner_spec.frame.clone()).flatten(),
                             filter,
                         });
                         slot_win_indices.push(idx);
@@ -125103,15 +125105,6 @@ impl Connection {
                     grouped_columns.push(other.clone());
                     col_kinds.push(GbwColKind::Plain(idx));
                 }
-            }
-        }
-
-        for info in &mut win_infos {
-            if let Some(frame) = info.frame.take() {
-                info.frame = Some(
-                    self.resolve_window_frame_offsets(&frame, info.order_by.len(), params)
-                        .await?,
-                );
             }
         }
 
@@ -125182,6 +125175,22 @@ impl Connection {
         } else {
             self.execute_group_by_select(&gb_select, params, None).await?
         };
+
+        // bd-30fvr / bd-mlzvi: SQLite checks window frame offsets on the first
+        // row of a partition (windowCheckValue in sqlite3WindowCodeStep), after
+        // discarding frames of the eight builtin ranking functions. When GROUP
+        // BY / WHERE / HAVING produces no rows, no partition runs and offsets
+        // are never evaluated.
+        if !grouped_rows.is_empty() {
+            for info in &mut win_infos {
+                if let Some(frame) = info.frame.take() {
+                    info.frame = Some(
+                        self.resolve_window_frame_offsets(&frame, info.order_by.len(), params)
+                            .await?,
+                    );
+                }
+            }
+        }
 
         // ── Phase 2: Apply window functions to grouped rows ────────────────
         // Everything below is synchronous. Keep the connection registry
@@ -125450,18 +125459,8 @@ impl Connection {
                     );
                 let uses_inverse_counter =
                     info.is_builtin && matches!(fname.as_str(), "NTILE" | "LEAD" | "LAG");
-                let frame_sensitive = !info.is_builtin
-                    || !matches!(
-                        fname.as_str(),
-                        "ROW_NUMBER"
-                            | "RANK"
-                            | "DENSE_RANK"
-                            | "PERCENT_RANK"
-                            | "CUME_DIST"
-                            | "NTILE"
-                            | "LAG"
-                            | "LEAD"
-                    );
+                let frame_sensitive =
+                    window_function_is_frame_sensitive(fname.as_str(), info.is_builtin);
                 if info.is_builtin && fname == "NTH_VALUE" {
                     let default_frame;
                     let effective_frame = if let Some(frame_spec) = frame.as_ref() {
@@ -126087,6 +126086,7 @@ impl Connection {
                     ..
                 } => {
                     let spec = resolve_used_window_spec(raw_spec, &named_windows)?;
+                    validate_window_frame_shape(&spec)?;
                     let quoted_args = self.window_args_quoting_varying_json(name, args);
                     let args = quoted_args.as_ref().unwrap_or(args);
                     let args_are_star = matches!(args, FunctionArgs::Star);
@@ -126102,6 +126102,7 @@ impl Connection {
                     let ob = spec.order_by.clone();
                     let pb = spec.partition_by.clone();
                     let upper = name.to_ascii_uppercase();
+                    let frame_sensitive = window_function_is_frame_sensitive(&upper, is_builtin);
                     let needs_full_partition = is_builtin
                         && matches!(
                             upper.as_str(),
@@ -126125,7 +126126,7 @@ impl Connection {
                     win_two_pass.push(two_pass);
                     win_is_builtin.push(is_builtin);
                     win_func_names.push(upper);
-                    win_frame_specs.push(spec.frame.clone());
+                    win_frame_specs.push(frame_sensitive.then(|| spec.frame.clone()).flatten());
                     win_filters.push(filter.as_deref().cloned());
                     col_kinds.push(ColKind::Window(idx));
                 }
@@ -126152,6 +126153,7 @@ impl Connection {
                     } in extracted_windows
                     {
                         let inner_spec = resolve_used_window_spec(&raw_inner_spec, &named_windows)?;
+                        validate_window_frame_shape(&inner_spec)?;
                         let inner_args = self
                             .window_args_quoting_varying_json(&inner_name, &inner_args)
                             .unwrap_or(inner_args);
@@ -126168,6 +126170,8 @@ impl Connection {
                         let ob = inner_spec.order_by.clone();
                         let pb = inner_spec.partition_by.clone();
                         let upper = inner_name.to_ascii_uppercase();
+                        let frame_sensitive =
+                            window_function_is_frame_sensitive(&upper, is_builtin);
                         let needs_full_partition = is_builtin
                             && matches!(
                                 upper.as_str(),
@@ -126192,7 +126196,8 @@ impl Connection {
                         win_two_pass.push(two_pass);
                         win_is_builtin.push(is_builtin);
                         win_func_names.push(upper);
-                        win_frame_specs.push(inner_spec.frame.clone());
+                        win_frame_specs
+                            .push(frame_sensitive.then(|| inner_spec.frame.clone()).flatten());
                         win_filters.push(inner_filter);
                         slot_win_indices.push(idx);
                     }
@@ -126209,19 +126214,6 @@ impl Connection {
                         "unexpected Star/TableStar after expansion".to_owned(),
                     ));
                 }
-            }
-        }
-
-        for (window_index, frame) in win_frame_specs.iter_mut().enumerate() {
-            if let Some(spec) = frame.take() {
-                *frame = Some(
-                    self.resolve_window_frame_offsets(
-                        &spec,
-                        win_order_by[window_index].len(),
-                        params,
-                    )
-                    .await?,
-                );
             }
         }
 
@@ -126271,6 +126263,26 @@ impl Connection {
             .await?;
             WindowScanRows::Flat(rows)
         };
+
+        // bd-30fvr / bd-mlzvi: SQLite checks window frame offsets on the first
+        // row of a partition (windowCheckValue in sqlite3WindowCodeStep), after
+        // discarding frames of the eight builtin ranking functions. When the
+        // input scan produces no rows, no partition runs and offsets are never
+        // evaluated.
+        if row_values.len() > 0 {
+            for (window_index, frame) in win_frame_specs.iter_mut().enumerate() {
+                if let Some(spec) = frame.take() {
+                    *frame = Some(
+                        self.resolve_window_frame_offsets(
+                            &spec,
+                            win_order_by[window_index].len(),
+                            params,
+                        )
+                        .await?,
+                    );
+                }
+            }
+        }
 
         // The window computation below has no suspension points. Its shared
         // helpers evaluate arguments, PARTITION BY, ORDER BY, and frame
@@ -126683,18 +126695,8 @@ impl Connection {
                 let uses_inverse_counter =
                     is_builtin && matches!(fname.as_str(), "NTILE" | "LAG" | "LEAD");
 
-                let frame_sensitive = !is_builtin
-                    || !matches!(
-                        fname.as_str(),
-                        "ROW_NUMBER"
-                            | "RANK"
-                            | "DENSE_RANK"
-                            | "PERCENT_RANK"
-                            | "CUME_DIST"
-                            | "NTILE"
-                            | "LAG"
-                            | "LEAD"
-                    );
+                let frame_sensitive =
+                    window_function_is_frame_sensitive(fname.as_str(), is_builtin);
                 if is_builtin && fname == "NTH_VALUE" {
                     let default_frame;
                     let effective_frame = if let Some(frame_spec) = frame.as_ref() {
@@ -146100,6 +146102,25 @@ fn resolve_used_window_spec(
             merge_derived_window(window, resolved_base, base_name)
         }
     }
+}
+
+/// SQLite's `sqlite3WindowUpdate` (`window.c`) discards any user-supplied
+/// frame (start/end bounds and exclusion) for the eight builtin ranking and
+/// navigation functions, matching by the builtin's definition so application
+/// window functions of the same name (`!is_builtin`) keep their frame.
+fn window_function_is_frame_sensitive(upper_name: &str, is_builtin: bool) -> bool {
+    !is_builtin
+        || !matches!(
+            upper_name,
+            "ROW_NUMBER"
+                | "RANK"
+                | "DENSE_RANK"
+                | "PERCENT_RANK"
+                | "CUME_DIST"
+                | "NTILE"
+                | "LAG"
+                | "LEAD"
+        )
 }
 
 fn validate_window_frame_shape(window: &WindowSpec) -> Result<()> {
@@ -199693,19 +199714,10 @@ impl<'a> SelectStructureResolver<'a> {
                 output_aliases,
             )?;
         }
-        if let Some(frame) = &window.frame {
-            for bound in std::iter::once(&frame.start).chain(frame.end.as_ref()) {
-                if let FrameBound::Preceding(expr) | FrameBound::Following(expr) = bound {
-                    self.validate_order_expr(
-                        expr,
-                        named_windows,
-                        col_map,
-                        using_skip,
-                        output_aliases,
-                    )?;
-                }
-            }
-        }
+        // As in `SelectColumnReferenceResolver::validate_window_clauses`, SQLite
+        // discards non-constant frame offset expressions at parse time
+        // (`sqlite3WindowOffsetExpr`), so frame bounds are never resolved as
+        // lexical ORDER BY column references.
         Ok(())
     }
 
