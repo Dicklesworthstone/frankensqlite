@@ -103,7 +103,7 @@ pub fn expr_is_rebase_safe(
             let inner_safe = expr_is_rebase_safe(inner, is_deterministic, resolve_column)?;
             Some(RebaseExpr::Cast {
                 expr: Box::new(inner_safe),
-                type_name: type_name.name.clone(),
+                type_name: type_name.cast_type().into_owned(),
             })
         }
 

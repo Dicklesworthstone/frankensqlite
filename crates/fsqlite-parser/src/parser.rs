@@ -300,7 +300,8 @@ pub struct Parser {
     // interpret a number's spelling, virtual table modules receive their
     // argument text, ATTACH retains the case of keyword aliases, a keyword
     // used as a bare DEFAULT stores its spelling, and a column's declared
-    // type is its type's text as written. Only from_sql can retain it;
+    // type and a CAST's type are read from the type's text as written. Only
+    // from_sql can retain it;
     // caller-built token streams have already lost e.g. the distinction
     // between 1e3 and 1000.0.
     source_sql: Option<String>,
@@ -407,7 +408,8 @@ impl Parser {
     fn preserve_source_where_needed(&mut self, sql: &str) {
         // Ordinary SQL does not need a second copy of its source text. A
         // keyword used as a bare DEFAULT stores its spelling (bd-zmt2x); a
-        // column's declared type is its type's source text (bd-v41ro).
+        // column's declared type is its type's source text (bd-v41ro), and a
+        // CAST reads its affinity from its type's text (bd-eqzqs).
         let needs_source = self
             .tokens
             .iter()
@@ -416,7 +418,8 @@ impl Parser {
                 TokenKind::KwPragma
                 | TokenKind::KwVirtual
                 | TokenKind::KwAttach
-                | TokenKind::KwTable => true,
+                | TokenKind::KwTable
+                | TokenKind::KwCast => true,
                 TokenKind::KwDefault => self
                     .tokens
                     .get(index + 1)
@@ -2186,13 +2189,7 @@ impl Parser {
     /// through them; this parser leaves `GENERATED ALWAYS AS` to the
     /// constraint.
     fn type_name_source(&self, start: u32, without_args: bool) -> Option<String> {
-        let sql = self.source_sql.as_deref()?;
-        let previous_end = self
-            .pos
-            .checked_sub(1)
-            .and_then(|index| self.tokens.get(index))?
-            .span
-            .end;
+        let previous_end = self.previous_token_end()?;
         let end = if without_args
             && self.peek() == &TokenKind::KwGenerated
             && self.peek_nth(1) == &TokenKind::KwAlways
@@ -2202,6 +2199,22 @@ impl Parser {
         } else {
             previous_end
         };
+        self.source_between(start, end)
+    }
+
+    /// The kept source text from byte `start` to the end of the token before
+    /// the current one: a CAST's `typetoken` text (bd-eqzqs).
+    pub(crate) fn source_since(&self, start: u32) -> Option<String> {
+        self.source_between(start, self.previous_token_end()?)
+    }
+
+    fn previous_token_end(&self) -> Option<u32> {
+        let index = self.pos.checked_sub(1)?;
+        Some(self.tokens.get(index)?.span.end)
+    }
+
+    fn source_between(&self, start: u32, end: u32) -> Option<String> {
+        let sql = self.source_sql.as_deref()?;
         sql.get(start as usize..end as usize).map(str::to_owned)
     }
 
@@ -8454,8 +8467,10 @@ mod tests {
 
     #[test]
     fn test_type_source_absent_without_table_source() {
-        // CAST's type is not a column's declared type.
-        let stmt = parse_one("SELECT CAST(1 AS VARCHAR ( 3 ))");
+        // bd-eqzqs: the statement parser keeps a CAST's type as written, the
+        // token SQLite reads the CAST's affinity from (`"x"INT` reads `x`,
+        // NUMERIC, where its words `x INT` would be INTEGER).
+        let stmt = parse_one("SELECT CAST(1 AS \"x\"INT)");
         let Statement::Select(select) = stmt else {
             unreachable!("expected Select");
         };
@@ -8469,7 +8484,12 @@ mod tests {
         else {
             unreachable!("expected a CAST column");
         };
-        assert_eq!(type_name.source, None);
+        assert_eq!(type_name.source.as_deref(), Some("\"x\"INT"));
+        assert_eq!(type_name.cast_type(), "x");
+        assert_eq!(
+            type_name.cast_affinity(),
+            fsqlite_types::TypeAffinity::Numeric
+        );
         // A caller-built token stream has no source text to keep.
         let (stmts, errors) =
             Parser::new(Lexer::tokenize("CREATE TABLE t(a VARCHAR ( 3 ))")).parse_all();

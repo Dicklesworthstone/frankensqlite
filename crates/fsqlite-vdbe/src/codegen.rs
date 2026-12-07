@@ -2249,7 +2249,7 @@ fn emit_upsert_expr(
                 existing_hidden_rowid_reg,
                 excluded_hidden_rowid_reg,
             );
-            let affinity = type_name_to_affinity(type_name);
+            let affinity = type_name.cast_affinity() as u8;
             b.emit_op(Opcode::Cast, reg, i32::from(affinity), 0, P4::None, 0);
         }
 
@@ -44618,6 +44618,10 @@ fn normalize_having_local_expr(
             expr, type_name, ..
         } => {
             type_name.name.make_ascii_lowercase();
+            // A CAST's type as written (bd-eqzqs), folded like its words.
+            if let Some(source) = &mut type_name.source {
+                source.make_ascii_lowercase();
+            }
             if let Some(arg) = &mut type_name.arg1 {
                 arg.make_ascii_lowercase();
             }
@@ -47487,6 +47491,10 @@ fn normalize_table_local_expression(
             expr, type_name, ..
         } => {
             type_name.name.make_ascii_lowercase();
+            // A CAST's type as written (bd-eqzqs), folded like its words.
+            if let Some(source) = &mut type_name.source {
+                source.make_ascii_lowercase();
+            }
             if let Some(arg) = &mut type_name.arg1 {
                 arg.make_ascii_lowercase();
             }
@@ -53395,7 +53403,7 @@ fn emit_expr(b: &mut ProgramBuilder, expr: &Expr, reg: i32, ctx: Option<&ScanCtx
             ..
         } => {
             emit_expr(b, inner, reg, ctx);
-            let affinity = type_name_to_affinity(type_name);
+            let affinity = type_name.cast_affinity() as u8;
             b.emit_op(Opcode::Cast, reg, i32::from(affinity), 0, P4::None, 0);
         }
         Expr::Case {
@@ -57083,7 +57091,7 @@ fn emit_expr_with_fallback(
             // is '1'), which an affinity does not, so emit the same Cast as
             // `emit_expr`.
             emit_expr_with_fallback(b, inner, reg, inner_ctx, outer_ctx);
-            let affinity = type_name_to_affinity(type_name);
+            let affinity = type_name.cast_affinity() as u8;
             b.emit_op(Opcode::Cast, reg, i32::from(affinity), 0, P4::None, 0);
         }
         // ── IS [NOT] NULL ──────────────────────────────────────────────
@@ -57539,7 +57547,7 @@ fn join_expr_affinity(expr: &Expr, tables: &[(&TableSchema, Option<&str>)]) -> u
                 })
             })
             .unwrap_or(b'A'),
-        Expr::Cast { type_name, .. } => type_name_to_affinity(type_name),
+        Expr::Cast { type_name, .. } => type_name.cast_affinity() as u8,
         Expr::Subquery(select, _) => {
             scalar_subquery_affinity_in_join(select, tables).unwrap_or(b'A')
         }
@@ -58429,7 +58437,7 @@ fn scoped_expr_affinity(
     match strip_collate_wrappers(expr) {
         Expr::BoundOuterValue { affinity, .. } => Some(bound_outer_affinity_code(*affinity)),
         Expr::Column(column, _) => scoped_column_affinity(column, scopes),
-        Expr::Cast { type_name, .. } => Some(type_name_to_affinity(type_name)),
+        Expr::Cast { type_name, .. } => Some(type_name.cast_affinity() as u8),
         Expr::Subquery(select, _) => scalar_subquery_result_affinity(select, scopes, catalog),
         // Literals and every other computed expression have NONE affinity.
         _ => Some(b'A'),
@@ -58440,7 +58448,7 @@ fn intrinsic_expr_affinity(expr: &Expr) -> Option<u8> {
     match strip_collate_wrappers(expr) {
         Expr::BoundOuterValue { affinity, .. } => Some(bound_outer_affinity_code(*affinity)),
         Expr::Column(..) | Expr::Subquery(..) => None,
-        Expr::Cast { type_name, .. } => Some(type_name_to_affinity(type_name)),
+        Expr::Cast { type_name, .. } => Some(type_name.cast_affinity() as u8),
         // Every other expression shape is computed and therefore has NONE
         // affinity even when it contains column references.
         _ => Some(b'A'),
@@ -58633,7 +58641,7 @@ fn expr_affinity(expr: &Expr, ctx: Option<&ScanCtx<'_>>) -> u8 {
         }
         // Literals have NO column affinity for comparison purposes.
         // Per C SQLite: only TK_COLUMN and TK_CAST produce comparison affinity.
-        Expr::Cast { type_name, .. } => type_name_to_affinity(type_name),
+        Expr::Cast { type_name, .. } => type_name.cast_affinity() as u8,
         Expr::Subquery(select, _) => scalar_subquery_affinity_in_scan(select, ctx).unwrap_or(b'A'),
         _ => b'A', // BLOB/NONE affinity for literals and computed expressions
     }
@@ -58714,27 +58722,6 @@ fn fallback_comparison_affinity_p5(
         fallback_expr_affinity(right, inner, outer),
         fallback_expr_has_declared_affinity(right, inner, outer),
     )
-}
-
-/// Convert a SQL type name to an affinity character code.
-fn type_name_to_affinity(type_name: &fsqlite_ast::TypeName) -> u8 {
-    // Encoding: A..E maps to BLOB, TEXT, NUMERIC, INTEGER, REAL:
-    // 'A' = BLOB, 'B' = TEXT, 'C' = NUMERIC, 'D' = INTEGER, 'E' = REAL.
-    let name = type_name.name.to_uppercase();
-    if name.contains("INT") {
-        b'D' // INTEGER affinity
-    } else if name.contains("CHAR") || name.contains("TEXT") || name.contains("CLOB") {
-        b'B' // TEXT affinity
-    } else if name.contains("BLOB") {
-        b'A' // BLOB affinity
-    } else if name.contains("REAL") || name.contains("FLOA") || name.contains("DOUB") {
-        b'E' // REAL affinity
-    } else {
-        // NUMERIC affinity — also the SQLite default for an EMPTY CAST type
-        // name (`CAST(x AS)`), which is `sqlite3AffinityType`'s fallback:
-        // it behaves like `CAST(x AS NUMERIC)`. bd-errmsg-parity-batch4-deqcb.
-        b'C'
-    }
 }
 
 /// Convert days since 1970-01-01 (Unix epoch) to (year, month, day).

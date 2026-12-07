@@ -3711,6 +3711,10 @@ fn normalize_expression_index_columns(expr: &mut Expr, index_table: &str) -> boo
             expr, type_name, ..
         } => {
             type_name.name.make_ascii_lowercase();
+            // A CAST's type as written (bd-eqzqs), folded like its words.
+            if let Some(source) = &mut type_name.source {
+                source.make_ascii_lowercase();
+            }
             if let Some(arg) = &mut type_name.arg1 {
                 arg.make_ascii_lowercase();
             }

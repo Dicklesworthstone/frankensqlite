@@ -1198,7 +1198,8 @@ pub enum RebaseExpr {
     },
     /// A deterministic function call.
     FunctionCall { name: String, args: Vec<Self> },
-    /// CAST(expr AS type).
+    /// CAST(expr AS type); `type_name` is the type as SQLite reads a CAST's
+    /// affinity from it (`fsqlite_ast::TypeName::cast_type`, bd-eqzqs).
     Cast { expr: Box<Self>, type_name: String },
     /// CASE WHEN ... THEN ... ELSE ... END.
     Case {

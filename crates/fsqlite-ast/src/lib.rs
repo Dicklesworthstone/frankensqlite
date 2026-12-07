@@ -182,13 +182,14 @@ pub struct TypeName {
     pub arg1: Option<String>,
     /// Optional second size parameter (e.g. `10` in `DECIMAL(10,2)`).
     pub arg2: Option<String>,
-    /// A column definition's type as written: SQLite's `typetoken` source
-    /// span (parse.y), from the first type-name token to the end of the last
-    /// one, or of the `)` closing the size arguments, comments and whitespace
-    /// included. Without size arguments a following `GENERATED ALWAYS` is
-    /// part of it, as SQLite's grammar reads those keywords as more type-name
-    /// words. `None` when the parser had no source text: CAST, and token
-    /// streams built by the caller. bd-v41ro.
+    /// The type as written: SQLite's `typetoken` source span (parse.y), from
+    /// the first type-name token to the end of the last one, or of the `)`
+    /// closing the size arguments, comments and whitespace included. In a
+    /// column definition without size arguments a following `GENERATED
+    /// ALWAYS` is part of it, as SQLite's grammar reads those keywords as more
+    /// type-name words (bd-v41ro); a CAST's type is read from it too
+    /// ([`Self::cast_type`], bd-eqzqs). `None` when the parser had no source
+    /// text (token streams built by the caller) or the CAST type is empty.
     pub source: Option<String>,
 }
 
@@ -243,6 +244,34 @@ impl TypeName {
                 .find(|name| self.name.eq_ignore_ascii_case(name)),
             None => None,
         }
+    }
+
+    /// The text a CAST to this type reads its affinity from, SQLite's
+    /// `TK_CAST` token (`sqlite3ExprAlloc` with dequote): [`Self::source`] as
+    /// written, or, when it starts with a quote, dequoted as `sqlite3Dequote`
+    /// does, which keeps only the quoted part (`"x"INT` is `x`). Without a
+    /// source, the type-name words. A column's type is read differently:
+    /// [`Self::declared_type`]. bd-eqzqs.
+    #[must_use]
+    pub fn cast_type(&self) -> std::borrow::Cow<'_, str> {
+        let Some(source) = self.source.as_deref() else {
+            return std::borrow::Cow::Borrowed(&self.name);
+        };
+        match dequote_type_text(source.as_bytes()) {
+            std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(source),
+            std::borrow::Cow::Owned(bytes) => {
+                std::borrow::Cow::Owned(String::from_utf8_lossy(&bytes).into_owned())
+            }
+        }
+    }
+
+    /// The affinity `CAST(x AS <this type>)` converts to: SQLite's
+    /// `sqlite3AffinityType` of [`Self::cast_type`], which folds case in
+    /// ASCII only and makes an empty type NUMERIC. Every CAST path takes its
+    /// affinity from here. bd-eqzqs.
+    #[must_use]
+    pub fn cast_affinity(&self) -> TypeAffinity {
+        TypeAffinity::from_type_name(&self.cast_type())
     }
 }
 
@@ -4725,6 +4754,59 @@ mod tests {
             ..bare
         };
         assert_eq!(sized.standard_type(), None);
+    }
+
+    /// bd-eqzqs: a CAST's affinity is `sqlite3AffinityType` of its token as
+    /// SQLite 3.54.1 reads it (`CAST('12.5' AS <type>)` answers in the
+    /// comments): dequoted only when it starts with a quote, ASCII case
+    /// folding, empty NUMERIC. The parsed words (`x INT`, `INTEGER`) would
+    /// get the first four rows wrong.
+    #[test]
+    fn test_cast_affinity_reads_the_cast_token() {
+        use TypeAffinity::{Blob, Integer, Numeric, Real, Text};
+        let rows: &[(&str, &str, &str, TypeAffinity)] = &[
+            // (source, words, cast type, affinity)
+            ("\"x\"INT", "x INT", "x", Numeric), // 12.5
+            ("'x' INT", "x INT", "x", Numeric),
+            ("\u{131}nteger", "\u{131}nteger", "\u{131}nteger", Numeric), // 12.5
+            ("\u{131}nt", "\u{131}nt", "\u{131}nt", Numeric),
+            ("[INTEGER](5)", "INTEGER", "INTEGER", Integer), // 12
+            ("'int'", "int", "int", Integer),                // 12
+            ("x \"INT\"", "x INT", "x \"INT\"", Integer),
+            ("\"TE\"\"XT\"", "TE\"XT", "TE\"XT", Numeric),
+            ("VARCHAR ( 5 )", "VARCHAR", "VARCHAR ( 5 )", Text),
+            ("FLOAT", "FLOAT", "FLOAT", Real),
+            ("blob", "blob", "blob", Blob),
+        ];
+        let mismatches: Vec<String> = rows
+            .iter()
+            .filter_map(|(source, words, cast_type, affinity)| {
+                let type_name = TypeName {
+                    name: (*words).to_owned(),
+                    arg1: None,
+                    arg2: None,
+                    source: Some((*source).to_owned()),
+                };
+                let got_type = type_name.cast_type().into_owned();
+                let got = (got_type, type_name.cast_affinity());
+                (got != ((*cast_type).to_owned(), *affinity))
+                    .then(|| format!("{source:?}: got {got:?}, want {cast_type:?} {affinity:?}"))
+            })
+            .collect();
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+        // Without a source the words stand in; an empty CAST type is NUMERIC.
+        let empty = TypeName {
+            name: String::new(),
+            arg1: None,
+            arg2: None,
+            source: None,
+        };
+        assert_eq!(empty.cast_affinity(), Numeric);
+        let words = TypeName {
+            name: "x INT".to_owned(),
+            ..empty
+        };
+        assert_eq!(words.cast_affinity(), Integer);
     }
 
     #[test]

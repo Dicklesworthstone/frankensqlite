@@ -8897,38 +8897,6 @@ impl VirtualTableCursor for CachePagesCursor {
     }
 }
 
-/// Map a SQL type name to its SQLite affinity byte (§3.1 Type Affinity Rules).
-///
-/// Encoding: A..E maps to BLOB, TEXT, NUMERIC, INTEGER, REAL:
-/// `'A'` = BLOB, `'B'` = TEXT, `'C'` = NUMERIC, `'D'` = INTEGER, `'E'` = REAL.
-/// CAST target affinity from a type name (sole caller: the `Expr::Cast`
-/// emitter). An EMPTY type name (`CAST(x AS)`) is NOT BLOB — it takes SQLite's
-/// `sqlite3AffinityType` default, NUMERIC, so it behaves like
-/// `CAST(x AS NUMERIC)`. bd-errmsg-parity-batch4-deqcb.
-fn type_name_to_affinity(name: &str) -> u8 {
-    let upper = name.to_uppercase();
-    if upper.contains("INT") {
-        b'D' // INTEGER affinity
-    } else if upper.contains("CHAR") || upper.contains("TEXT") || upper.contains("CLOB") {
-        b'B' // TEXT affinity
-    } else if upper.contains("BLOB") {
-        b'A' // BLOB affinity
-    } else if upper.contains("REAL") || upper.contains("FLOA") || upper.contains("DOUB") {
-        b'E' // REAL affinity
-    } else {
-        b'C' // NUMERIC affinity (also the empty-type-name default)
-    }
-}
-
-/// Type affinity of a `CAST(x AS <type>)` target expression, the one place
-/// every `Expr::Cast` affinity computation goes through: SQLite's
-/// `sqlite3AffinityType`, so an EMPTY type name (`CAST(x AS)`) is NUMERIC and
-/// behaves like `CAST(x AS NUMERIC)` (bd-errmsg-parity-batch4-deqcb;
-/// `TypeAffinity::from_type_name` gives NUMERIC for it since bd-v41ro).
-fn cast_type_affinity(type_name: &str) -> TypeAffinity {
-    TypeAffinity::from_type_name(type_name)
-}
-
 /// A database row produced by a query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
@@ -9701,7 +9669,7 @@ enum PreparedDirectSimpleInsertExpr {
     },
     Cast {
         expr: Box<Self>,
-        type_name: String,
+        affinity: TypeAffinity,
     },
     Collate(Box<Self>),
     IsNull {
@@ -62302,7 +62270,7 @@ impl Connection {
                 ..
             } => Some(PreparedDirectSimpleInsertExpr::Cast {
                 expr: Box::new(Self::compile_prepared_direct_simple_insert_expr(inner)?),
-                type_name: type_name.name.clone(),
+                affinity: type_name.cast_affinity(),
             }),
             Expr::Collate { expr: inner, .. } => Some(PreparedDirectSimpleInsertExpr::Collate(
                 Box::new(Self::compile_prepared_direct_simple_insert_expr(inner)?),
@@ -62620,10 +62588,10 @@ impl Connection {
             }
             PreparedDirectSimpleInsertExpr::Cast {
                 expr: inner,
-                type_name,
+                affinity,
             } => {
                 let value = Self::eval_prepared_direct_simple_insert_expr(inner, params, None)?;
-                Ok(apply_cast(value, type_name))
+                Ok(apply_cast(value, *affinity))
             }
             PreparedDirectSimpleInsertExpr::Collate(inner) => {
                 Self::eval_prepared_direct_simple_insert_expr(inner, params, None)
@@ -67500,7 +67468,7 @@ impl Connection {
             }
             Expr::Cast { type_name, .. } => ViewColumnType {
                 declaration: None,
-                affinity: Some(cast_type_affinity(&type_name.name)),
+                affinity: Some(type_name.cast_affinity()),
             },
             Expr::Collate { expr, .. } => ViewColumnType {
                 declaration: None,
@@ -117354,7 +117322,7 @@ impl Connection {
                     Ok(v) => v,
                     Err(err) => return Some(Err(err)),
                 };
-                Some(Ok(apply_cast(val, &type_name.name)))
+                Some(Ok(apply_cast(val, type_name.cast_affinity())))
             }
             Expr::IsNull {
                 expr: inner, not, ..
@@ -118741,7 +118709,7 @@ impl Connection {
                     let val = self
                         .eval_expr_with_subqueries(e, row, col_map, params)
                         .await?;
-                    Ok(apply_cast(val, &type_name.name))
+                    Ok(apply_cast(val, type_name.cast_affinity()))
                 }
                 Expr::Collate { expr: inner, .. } => {
                     self.eval_expr_with_subqueries(inner, row, col_map, params)
@@ -135881,8 +135849,9 @@ impl Connection {
                     type_name,
                     ..
                 } => {
-                    let operand = value_of(inner, sql, cast_type_affinity(&type_name.name))?;
-                    Some(apply_cast(operand, &type_name.name).apply_affinity(affinity))
+                    let cast_affinity = type_name.cast_affinity();
+                    let operand = value_of(inner, sql, cast_affinity)?;
+                    Some(apply_cast(operand, cast_affinity).apply_affinity(affinity))
                 }
                 _ => None,
             }
@@ -140576,7 +140545,7 @@ impl<'a> CteResultMetadataResolver<'a> {
             Expr::Column(column, _) => cte_lookup_column_metadata(from_lookup, column)
                 .or_else(|| cte_lookup_column_metadata(outer_lookup, column))
                 .and_then(|metadata| metadata.affinity),
-            Expr::Cast { type_name, .. } => Some(cast_type_affinity(&type_name.name)),
+            Expr::Cast { type_name, .. } => Some(type_name.cast_affinity()),
             Expr::Collate { expr, .. } => {
                 self.resolve_expr_affinity_term(expr, from_lookup, outer_lookup)
                     .affinity
@@ -141185,7 +141154,7 @@ fn select_expr_affinity(
         Expr::Column(col_ref, _) => from_lookup
             .and_then(|lookup| resolve_from_clause_projection_affinity(lookup, col_ref))
             .unwrap_or(TypeAffinity::Blob),
-        Expr::Cast { type_name, .. } => cast_type_affinity(&type_name.name),
+        Expr::Cast { type_name, .. } => type_name.cast_affinity(),
         Expr::Collate { expr, .. } => select_expr_affinity(expr, from_lookup),
         _ => TypeAffinity::Blob,
     }
@@ -168043,7 +168012,7 @@ fn eval_group_agg_join_expr(
             if val.is_null() {
                 return Ok(SqliteValue::Null);
             }
-            Ok(apply_cast(val, &type_name.name))
+            Ok(apply_cast(val, type_name.cast_affinity()))
         }
         Expr::Collate { expr: inner, .. } => eval_group_agg_join_expr(inner, group_rows, col_map),
         // No aggregate sub-expressions: delegate to per-row eval on the bare
@@ -168868,6 +168837,9 @@ fn exprs_match(a: &Expr, b: &Expr) -> bool {
                 expr: eb, not: nb, ..
             },
         ) => na == nb && exprs_match(ea, eb),
+        // Two CASTs match by the type text their affinity is read from (case
+        // folded as that reading folds it), not by its words: `"x"INT` is
+        // NUMERIC and `x INT` INTEGER. bd-eqzqs.
         (
             Expr::Cast {
                 expr: ea,
@@ -168879,7 +168851,7 @@ fn exprs_match(a: &Expr, b: &Expr) -> bool {
                 type_name: tb,
                 ..
             },
-        ) => ta.name.eq_ignore_ascii_case(&tb.name) && exprs_match(ea, eb),
+        ) => ta.cast_type().eq_ignore_ascii_case(&tb.cast_type()) && exprs_match(ea, eb),
         // Fallback: use the AST-level PartialEq for variants not handled
         // above (Subquery, Exists, In, Between, Case, etc.).
         _ => a == b,
@@ -177343,34 +177315,10 @@ fn evaluate_having_value(
             ..
         } => {
             let v = evaluate_having_value(inner, values, columns, group_rows, col_map)?;
-            if v.is_null() {
-                return Ok(SqliteValue::Null);
-            }
-            let upper = type_name.name.to_ascii_uppercase();
-            Ok(if upper.contains("INT") {
-                SqliteValue::Integer(v.to_integer())
-            } else if upper.contains("TEXT") || upper.contains("CHAR") || upper.contains("CLOB") {
-                SqliteValue::Text(v.to_text().into())
-            } else if upper.contains("BLOB") || upper.is_empty() {
-                v.cast_to_blob_in(statement_text_encoding())
-            } else if upper.contains("REAL") || upper.contains("FLOA") || upper.contains("DOUB") {
-                SqliteValue::Float(v.to_float())
-            } else {
-                // NUMERIC affinity: try integer, then float, else text.
-                let txt = v.to_text();
-                if let Ok(i) = txt.parse::<i64>() {
-                    SqliteValue::Integer(i)
-                } else if let Ok(f) = txt.parse::<f64>() {
-                    // Reject non-finite (NaN/Inf) — sqlite3AtoF doesn't recognize them.
-                    if f.is_finite() {
-                        SqliteValue::Float(f)
-                    } else {
-                        SqliteValue::Text(txt.into())
-                    }
-                } else {
-                    SqliteValue::Text(txt.into())
-                }
-            })
+            // The same conversion as every other CAST: an empty type is
+            // NUMERIC, and a NUMERIC cast reads a numeric prefix ('12abc' is
+            // 12, 'abc' is 0) as SQLite does. bd-eqzqs.
+            Ok(apply_cast(v, type_name.cast_affinity()))
         }
 
         Expr::Like {
@@ -177805,7 +177753,7 @@ enum CompiledScanNode {
     },
     Cast {
         inner: u32,
-        type_name: String,
+        affinity: TypeAffinity,
     },
 }
 
@@ -178059,7 +178007,7 @@ impl CompiledScanBuilder<'_> {
                 let inner = self.compile(orig_inner, sub_inner)?;
                 self.push(CompiledScanNode::Cast {
                     inner,
-                    type_name: type_name.name.clone(),
+                    affinity: type_name.cast_affinity(),
                 })
             }
             (
@@ -178626,7 +178574,7 @@ impl CompiledScanProgram {
                     Some(b) => ScanVal::Int(i64::from(b)),
                 })
             }
-            CompiledScanNode::Cast { inner, type_name } => {
+            CompiledScanNode::Cast { inner, affinity } => {
                 let val = self.eval_val(
                     *inner,
                     outer_row,
@@ -178635,7 +178583,7 @@ impl CompiledScanProgram {
                     outer_text_ascii,
                     text_encoding,
                 )?;
-                Ok(ScanVal::Owned(apply_cast(val.into_owned(), type_name)))
+                Ok(ScanVal::Owned(apply_cast(val.into_owned(), *affinity)))
             }
             CompiledScanNode::Substr {
                 src,
@@ -180511,7 +180459,7 @@ fn resolve_operand_affinity(expr: &Expr, schemas: &[TableSchema]) -> TypeAffinit
         return affinity.unwrap_or(TypeAffinity::Blob);
     }
     if let Expr::Cast { type_name, .. } = expr {
-        return cast_type_affinity(&type_name.name);
+        return type_name.cast_affinity();
     }
     if let Expr::Collate { expr: inner, .. } = expr {
         return resolve_operand_affinity(inner, schemas);
@@ -183958,6 +183906,10 @@ fn planner_normalize_expression_index_columns(
             expr, type_name, ..
         } => {
             type_name.name.make_ascii_lowercase();
+            // A CAST's type as written (bd-eqzqs), folded like its words.
+            if let Some(source) = &mut type_name.source {
+                source.make_ascii_lowercase();
+            }
             if let Some(arg) = &mut type_name.arg1 {
                 arg.make_ascii_lowercase();
             }
@@ -201609,7 +201561,7 @@ fn emit_expr(
             ..
         } => {
             emit_expr(builder, inner, target_reg, bind_state)?;
-            let affinity = type_name_to_affinity(&type_name.name);
+            let affinity = type_name.cast_affinity() as u8;
             builder.emit_op(
                 Opcode::Cast,
                 target_reg,
@@ -204412,7 +204364,7 @@ enum CompiledWhenExpr {
     },
     Cast {
         expr: Box<Self>,
-        type_name: String,
+        affinity: TypeAffinity,
     },
     IsNull {
         expr: Box<Self>,
@@ -204469,7 +204421,7 @@ impl CompiledWhenExpr {
                 ..
             } => Some(Self::Cast {
                 expr: Box::new(Self::compile(inner, slots, param_count)?),
-                type_name: type_name.name.clone(),
+                affinity: type_name.cast_affinity(),
             }),
             Expr::IsNull {
                 expr: inner, not, ..
@@ -204731,15 +204683,16 @@ impl CompiledWhenExpr {
             Self::LogicChain { .. } => None,
             Self::Cast {
                 expr: inner,
-                type_name,
+                affinity,
             } => {
                 let val = inner.eval_value(frame, params)?;
-                if type_name.eq_ignore_ascii_case("INTEGER")
+                // An integer or NULL is its own integer CAST.
+                if *affinity == TypeAffinity::Integer
                     && matches!(val.as_ref(), SqliteValue::Integer(_) | SqliteValue::Null)
                 {
                     return Some(val);
                 }
-                Some(Cow::Owned(apply_cast(val.into_owned(), type_name)))
+                Some(Cow::Owned(apply_cast(val.into_owned(), *affinity)))
             }
             Self::IsNull { expr: inner, not } => {
                 let val = inner.eval_value(frame, params)?;
@@ -211631,7 +211584,7 @@ fn join_expr_affinity(
                 })
                 .unwrap_or(TypeAffinity::Blob)
         }
-        Expr::Cast { type_name, .. } => cast_type_affinity(&type_name.name),
+        Expr::Cast { type_name, .. } => type_name.cast_affinity(),
         Expr::Collate { expr, .. } => join_expr_affinity(expr, col_map, context),
         _ => TypeAffinity::Blob,
     }
@@ -212774,7 +212727,7 @@ pub(crate) fn eval_join_expr(
             if val.is_null() {
                 return Ok(SqliteValue::Null);
             }
-            Ok(apply_cast(val, &type_name.name))
+            Ok(apply_cast(val, type_name.cast_affinity()))
         }
         Expr::Collate { expr: inner, .. } => eval_join_expr(inner, row, col_map),
         // bd-6potf: a RAISE raises its action's error when it is reached. A
@@ -214174,7 +214127,9 @@ fn blob_cast_text_string(bytes: &[u8], encoding: TextEncoding) -> String {
     }
 }
 
-fn apply_cast(val: SqliteValue, type_name: &str) -> SqliteValue {
+/// `CAST(val AS <type>)` for a type of `affinity`, the CAST's own
+/// ([`fsqlite_ast::TypeName::cast_affinity`], bd-eqzqs).
+fn apply_cast(val: SqliteValue, affinity: TypeAffinity) -> SqliteValue {
     if val.is_null() {
         return SqliteValue::Null;
     }
@@ -214186,11 +214141,8 @@ fn apply_cast(val: SqliteValue, type_name: &str) -> SqliteValue {
     // `sync_change_tracking_context` (mirrors the VDBE `sql_cast` fix, which
     // reads the engine's own `text_encoding`).
     let db_encoding = statement_text_encoding();
-    // Use SQLite affinity rules (substring matching, priority order)
-    // to determine target type: INT > TEXT/CHAR/CLOB > BLOB > REAL/FLOA/DOUB > NUMERIC
-    let upper = type_name.to_ascii_uppercase();
-    if upper.contains("INT") {
-        match val {
+    match affinity {
+        TypeAffinity::Integer => match val {
             SqliteValue::Integer(_) => val,
             SqliteValue::Float(f) => SqliteValue::Integer(f as i64),
             SqliteValue::Text(ref s) => SqliteValue::Integer(parse_integer_prefix(s)),
@@ -214198,20 +214150,16 @@ fn apply_cast(val: SqliteValue, type_name: &str) -> SqliteValue {
                 SqliteValue::Integer(parse_integer_prefix(&blob_cast_text_string(b, db_encoding)))
             }
             SqliteValue::Null => SqliteValue::Null,
-        }
-    } else if upper.contains("TEXT") || upper.contains("CHAR") || upper.contains("CLOB") {
-        match val {
+        },
+        TypeAffinity::Text => match val {
             SqliteValue::Blob(bytes) => SqliteValue::Text(blob_cast_text(bytes, db_encoding)),
             other => SqliteValue::Text(other.to_text().into()),
-        }
-    } else if upper.contains("BLOB") {
-        // NB: an EMPTY CAST type name (`CAST(x AS)`) is NOT BLOB — it has
-        // NUMERIC affinity (SQLite's sqlite3AffinityType default) and falls
-        // through to the NUMERIC branch below. bd-errmsg-parity-batch4-deqcb.
+        },
         // The byte-preserving integrity projection supplies its own encoding.
-        val.cast_to_blob_in(INDEX_EXPRESSION_ENCODING.get().unwrap_or(db_encoding))
-    } else if upper.contains("REAL") || upper.contains("FLOA") || upper.contains("DOUB") {
-        match val {
+        TypeAffinity::Blob => {
+            val.cast_to_blob_in(INDEX_EXPRESSION_ENCODING.get().unwrap_or(db_encoding))
+        }
+        TypeAffinity::Real => match val {
             SqliteValue::Float(_) => val,
             SqliteValue::Integer(n) => SqliteValue::Float(n as f64),
             SqliteValue::Text(ref s) => {
@@ -214223,17 +214171,16 @@ fn apply_cast(val: SqliteValue, type_name: &str) -> SqliteValue {
                 SqliteValue::Float(if f.is_finite() { f } else { 0.0 })
             }
             SqliteValue::Null => SqliteValue::Null,
-        }
-    } else {
+        },
         // CAST requires a numeric result even when affinity would preserve
         // text. Reuse the same prefix conversion as the VDBE/types layer.
-        match val {
+        TypeAffinity::Numeric => match val {
             SqliteValue::Blob(ref bytes) => {
                 SqliteValue::Text(blob_cast_text_string(bytes, db_encoding).into())
                     .cast_to_numeric()
             }
             _ => val.cast_to_numeric(),
-        }
+        },
     }
 }
 

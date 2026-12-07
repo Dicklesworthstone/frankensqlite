@@ -602,7 +602,13 @@ fn write_expr_tasks(f: &mut fmt::Formatter<'_>, root: ExprWriteTask<'_>) -> fmt:
             ExprWriteTask::JoinType(join_type) => write!(f, "{join_type}")?,
             ExprWriteTask::UnaryOp(op) => write!(f, "{op}")?,
             ExprWriteTask::LikeOp(op) => write!(f, "{op}")?,
-            ExprWriteTask::TypeName(type_name) => write!(f, "{type_name}")?,
+            // A CAST's type as written: its affinity is read from that text
+            // (`"x"INT` is NUMERIC, its words `x INT` INTEGER), so SQL
+            // rendered from the tree and parsed again keeps it. bd-eqzqs.
+            ExprWriteTask::TypeName(type_name) => match type_name.source.as_deref() {
+                Some(source) => f.write_str(source)?,
+                None => write!(f, "{type_name}")?,
+            },
             ExprWriteTask::Placeholder(placeholder) => write!(f, "{placeholder}")?,
             ExprWriteTask::QualifiedName(name) => write!(f, "{name}")?,
             ExprWriteTask::ParenthesizedSelect(select) => {

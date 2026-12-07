@@ -1703,27 +1703,6 @@ fn emit_comparison_expr(
     Ok(())
 }
 
-/// Convert a SQL type name to a single-char affinity code for CAST.
-fn type_to_affinity(type_name: &str) -> char {
-    // SQLite affinity characters: A=Blob/None, B=Text, C=Numeric, D=Integer, E=Real
-    let upper = type_name.to_uppercase();
-    if upper.contains("INT") {
-        'D' // integer
-    } else if upper.contains("CHAR")
-        || upper.contains("CLOB")
-        || upper.contains("TEXT")
-        || upper.contains("VARCHAR")
-    {
-        'B' // text
-    } else if upper.contains("BLOB") || upper.is_empty() {
-        'A' // blob (no affinity)
-    } else if upper.contains("REAL") || upper.contains("FLOA") || upper.contains("DOUB") {
-        'E' // real
-    } else {
-        'C' // default: numeric
-    }
-}
-
 /// Emit an expression value into a register.
 ///
 /// Handles bind parameters, literals, binary/unary ops, IS NULL, CAST,
@@ -1897,10 +1876,10 @@ fn emit_expr(b: &mut ProgramBuilder, expr: &Expr, reg: i32) -> Result<(), Codege
             ..
         } => {
             emit_expr(b, inner, reg)?;
-            let affinity = type_to_affinity(&type_name.name);
             // Cast opcode: p1 = register, p2 = affinity character code.
             // 'A'=65 Blob, 'B'=66 Text, 'C'=67 Numeric, 'D'=68 Integer, 'E'=69 Real
-            b.emit_op(Opcode::Cast, reg, i32::from(affinity as u8), 0, P4::None, 0);
+            let affinity = type_name.cast_affinity() as u8;
+            b.emit_op(Opcode::Cast, reg, i32::from(affinity), 0, P4::None, 0);
             Ok(())
         }
 
@@ -2169,38 +2148,6 @@ mod tests {
             "a non-leftmost index column is not matched"
         );
         assert!(schema.index_for_column("id").is_none());
-    }
-
-    #[test]
-    fn test_type_to_affinity_follows_sqlite_rules() {
-        // SQLite affinity determination is a case-insensitive substring scan in
-        // precedence order: INT->'D', {CHAR,CLOB,TEXT,VARCHAR}->'B',
-        // {BLOB, no type}->'A', {REAL,FLOA,DOUB}->'E', else NUMERIC 'C'.
-        assert_eq!(type_to_affinity("INTEGER"), 'D');
-        assert_eq!(type_to_affinity("int"), 'D');
-        assert_eq!(type_to_affinity("BIGINT"), 'D');
-        assert_eq!(type_to_affinity("TINYINT"), 'D');
-        // SQLite quirk: anything containing "INT" gets INTEGER affinity ("POINT").
-        assert_eq!(type_to_affinity("POINT"), 'D');
-
-        assert_eq!(type_to_affinity("TEXT"), 'B');
-        assert_eq!(type_to_affinity("VARCHAR(255)"), 'B');
-        assert_eq!(type_to_affinity("CHARACTER(20)"), 'B');
-        assert_eq!(type_to_affinity("CLOB"), 'B');
-
-        // BLOB or a missing declared type yields no affinity ('A').
-        assert_eq!(type_to_affinity("BLOB"), 'A');
-        assert_eq!(type_to_affinity(""), 'A');
-
-        assert_eq!(type_to_affinity("REAL"), 'E');
-        assert_eq!(type_to_affinity("DOUBLE PRECISION"), 'E');
-        assert_eq!(type_to_affinity("FLOAT"), 'E');
-
-        // Everything else falls through to NUMERIC.
-        assert_eq!(type_to_affinity("NUMERIC"), 'C');
-        assert_eq!(type_to_affinity("DECIMAL(10,2)"), 'C');
-        assert_eq!(type_to_affinity("BOOLEAN"), 'C');
-        assert_eq!(type_to_affinity("DATETIME"), 'C');
     }
 
     #[test]
@@ -3254,19 +3201,21 @@ mod tests {
     #[test]
     fn test_emit_expr_cast_threads_affinity_char_into_cast_op_p2() {
         // CAST(expr AS type) emits a Cast op whose p2 is the affinity
-        // character's byte value (type_to_affinity applied to the type name).
-        // type_to_affinity is unit-tested, but its wire-up into the emitted Cast
-        // op was not.
-        let cast_p2 = |type_name: &str| -> i32 {
+        // character's byte value: SQLite's sqlite3AffinityType of the CAST's
+        // type as written (TypeName::cast_affinity), a case-insensitive
+        // substring scan in precedence order: INT->'D', {CHAR,CLOB,TEXT}->'B',
+        // BLOB->'A', {REAL,FLOA,DOUB}->'E', else NUMERIC 'C', the EMPTY type
+        // included (`CAST(x AS)` is `CAST(x AS NUMERIC)`). bd-eqzqs.
+        let cast_p2_of = |name: &str, source: Option<&str>| -> i32 {
             let mut b = ProgramBuilder::new();
             let reg = b.alloc_reg();
             let expr = Expr::Cast {
                 expr: Box::new(Expr::Literal(Literal::Integer(3), Span::ZERO)),
                 type_name: fsqlite_ast::TypeName {
-                    name: type_name.to_owned(),
+                    name: name.to_owned(),
                     arg1: None,
                     arg2: None,
-                    source: None,
+                    source: source.map(str::to_owned),
                 },
                 span: Span::ZERO,
             };
@@ -3280,11 +3229,39 @@ mod tests {
                 .p2
         };
 
-        // Affinity char codes: A=Blob(65), B=Text(66), D=Integer(68), E=Real(69).
-        assert_eq!(cast_p2("INTEGER"), i32::from(b'D'));
-        assert_eq!(cast_p2("TEXT"), i32::from(b'B'));
-        assert_eq!(cast_p2("REAL"), i32::from(b'E'));
-        assert_eq!(cast_p2("BLOB"), i32::from(b'A'));
+        let cast_p2 = |name: &str| cast_p2_of(name, None);
+
+        // Affinity char codes: A=Blob(65), B=Text(66), C=Numeric(67),
+        // D=Integer(68), E=Real(69).
+        for (name, affinity) in [
+            ("INTEGER", b'D'),
+            ("int", b'D'),
+            ("BIGINT", b'D'),
+            ("TINYINT", b'D'),
+            // SQLite quirk: anything containing "INT" is INTEGER ("POINT").
+            ("POINT", b'D'),
+            ("TEXT", b'B'),
+            ("VARCHAR(255)", b'B'),
+            ("CHARACTER(20)", b'B'),
+            ("CLOB", b'B'),
+            ("BLOB", b'A'),
+            ("REAL", b'E'),
+            ("DOUBLE PRECISION", b'E'),
+            ("FLOAT", b'E'),
+            ("NUMERIC", b'C'),
+            ("DECIMAL(10,2)", b'C'),
+            ("BOOLEAN", b'C'),
+            ("DATETIME", b'C'),
+            ("", b'C'),
+        ] {
+            assert_eq!(cast_p2(name), i32::from(affinity), "CAST(x AS {name})");
+        }
+        // The type as written decides, not its words: `"x"INT` is NUMERIC
+        // although its words `x INT` contain INT, and `ınt` (dotless i) is
+        // not INT under ASCII case folding.
+        assert_eq!(cast_p2_of("x INT", Some("\"x\"INT")), i32::from(b'C'));
+        assert_eq!(cast_p2_of("x INT", Some("x INT")), i32::from(b'D'));
+        assert_eq!(cast_p2_of("\u{131}nt", Some("\u{131}nt")), i32::from(b'C'));
     }
 
     #[test]
@@ -4271,8 +4248,8 @@ mod tests {
     fn test_codegen_update_makerecord_carries_table_affinity_string() {
         // UPDATE re-packs the full row with MakeRecord, whose P4 must be the
         // table's affinity string so each column value is coerced to its declared
-        // affinity on write-back. affinity_string()/type_to_affinity are unit
-        // tested in isolation, and test_codegen_update_by_rowid checks the
+        // affinity on write-back. affinity_string() is unit tested in
+        // isolation, and test_codegen_update_by_rowid checks the
         // MakeRecord column count, but neither pins that the computed affinity
         // string actually reaches the emitted MakeRecord op's P4 operand.
         let stmt = UpdateStatement {

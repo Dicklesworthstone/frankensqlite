@@ -5256,10 +5256,9 @@ impl Parser {
     /// type name (`CAST(x AS)`). SQLite accepts an empty CAST type: its
     /// affinity is the `sqlite3AffinityType` default, NUMERIC, so `CAST(x AS)`
     /// behaves exactly like `CAST(x AS NUMERIC)` (verified vs rusqlite 3.53.2).
-    /// Represented as an empty `TypeName`; the affinity mappers
-    /// (`type_name_to_affinity`, `apply_cast`) route an empty name to NUMERIC.
-    /// Only CAST admits this — `parse_type_name` (column defs, etc.) stays
-    /// strict. bd-errmsg-parity-batch4-deqcb (cast-incomplete).
+    /// Represented as an empty `TypeName`, whose
+    /// [`TypeName::cast_affinity`] is NUMERIC. bd-errmsg-parity-batch4-deqcb
+    /// (cast-incomplete).
     fn parse_cast_type_name(&mut self) -> Result<TypeName, ParseError> {
         if matches!(self.peek_kind(), TokenKind::RightParen) {
             return Ok(TypeName {
@@ -5272,16 +5271,21 @@ impl Parser {
         self.parse_type_name()
     }
 
+    /// A CAST's `typetoken`: names, quoted names or strings (SQLite's `ids`,
+    /// so `CAST(x AS 'int')` is an INTEGER cast), then optional size
+    /// arguments. Its source text is kept as the type's source, which the
+    /// CAST's affinity is read from (bd-eqzqs).
     fn parse_type_name(&mut self) -> Result<TypeName, ParseError> {
+        let start = self.peek_token().map_or(0, |token| token.span.start);
         let mut parts = Vec::new();
         loop {
             match self.peek_kind() {
-                TokenKind::Id(_) | TokenKind::QuotedId(_, _) => {
+                TokenKind::Id(_) | TokenKind::QuotedId(_, _) | TokenKind::String(_) => {
                     let tok = self.advance_token();
-                    if let TokenKind::Id(s) | TokenKind::QuotedId(s, _) = &tok.kind {
-                        parts.push(s.to_string());
-                    } else {
-                        unreachable!();
+                    match &tok.kind {
+                        TokenKind::Id(s) | TokenKind::QuotedId(s, _) => parts.push(s.to_string()),
+                        TokenKind::String(s) => parts.push(s.clone()),
+                        _ => unreachable!(),
                     }
                 }
                 k if is_nonreserved_kw(k) => {
@@ -5313,7 +5317,7 @@ impl Parser {
             name,
             arg1,
             arg2,
-            source: None,
+            source: self.source_since(start),
         })
     }
 
@@ -6550,6 +6554,52 @@ mod tests {
             }
             other => unreachable!("expected Cast with signed args, got {other:?}"),
         }
+    }
+
+    /// bd-eqzqs: a CAST keeps its type as written (SQLite's `typetoken`
+    /// span), strings are type words (`ids`), and the affinity is read from
+    /// that text: `"x"INT` is NUMERIC in SQLite 3.54.1 although its words
+    /// `x INT` contain INT.
+    #[test]
+    fn test_cast_type_keeps_its_source_text() {
+        use TypeAffinity::{Integer, Numeric, Real, Text};
+        let rows: &[(&str, &str, Option<&str>, TypeAffinity)] = &[
+            // (type as written, words, source, affinity)
+            ("\"x\"INT", "x INT", Some("\"x\"INT"), Numeric),
+            ("'int'", "int", Some("'int'"), Integer),
+            ("'x' int", "x int", Some("'x' int"), Numeric),
+            ("VARCHAR ( 5 )", "VARCHAR", Some("VARCHAR ( 5 )"), Text),
+            ("[INTEGER](5)", "INTEGER", Some("[INTEGER](5)"), Integer),
+            ("/*a*/ real /*b*/", "real", Some("real"), Real),
+            ("", "", None, Numeric),
+        ];
+        for (written, words, source, affinity) in rows {
+            let sql = format!("CAST(x AS {written})");
+            match parse(&sql) {
+                Expr::Cast { type_name, .. } => {
+                    assert_eq!(type_name.name, *words, "{sql}");
+                    assert_eq!(type_name.source.as_deref(), *source, "{sql}");
+                    assert_eq!(type_name.cast_affinity(), *affinity, "{sql}");
+                }
+                other => unreachable!("expected Cast for {sql}, got {other:?}"),
+            }
+        }
+        // Rendered SQL keeps the type as written, so parsing it again keeps
+        // the affinity; the words alone (`x INT`) would make it INTEGER.
+        let rendered = parse("CAST(x AS \"x\"INT)").to_string();
+        assert_eq!(rendered, "CAST(x AS \"x\"INT)");
+        match parse(&rendered) {
+            Expr::Cast { type_name, .. } => assert_eq!(type_name.cast_affinity(), Numeric),
+            other => unreachable!("expected Cast, got {other:?}"),
+        }
+        // The statement parser the connection uses keeps the source too.
+        let mut scratch = crate::parser::StatementParseScratch::default();
+        let sql = "SELECT CAST(1 AS \"x\"INT)";
+        let statements =
+            crate::parser::parse_statements_with_scratch(sql, &mut scratch).expect("parses");
+        let rendered = format!("{statements:?}");
+        let kept = "source: Some(\"\\\"x\\\"INT\")";
+        assert!(rendered.contains(kept), "{rendered}");
     }
 
     // ── CASE ────────────────────────────────────────────────────────────
