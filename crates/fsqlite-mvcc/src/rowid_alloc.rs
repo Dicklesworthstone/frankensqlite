@@ -1822,6 +1822,7 @@ impl ConcurrentRowIdAllocator {
         let max_rowid = (visible_max > 0).then(|| RowId::new(visible_max));
         let derived = TableAllocatorState::new(max_rowid, sqlite_sequence_seq, mode);
         let floor = derived.next_rowid;
+        let floor_high_water = derived.autoincrement_high_water;
         self.raise_epoch(key);
         let mut session_reservations = self.session_reservations.lock();
         let mut tables = self.tables.lock();
@@ -1841,9 +1842,17 @@ impl ConcurrentRowIdAllocator {
         };
         // The claim test, the lowering and this session's claim are one step
         // under both locks, so no claim can land between them.
+        //
+        // bd-eq8pg: an AUTOINCREMENT table falls back the same way, to
+        // `max(max(rowid), seq) + 1` with `seq` the counter its
+        // `sqlite_sequence` row holds in the caller's view. Stock reads that
+        // row at every INSERT, so a counter a rolled-back statement or
+        // transaction raised, or one the user lowered or deleted (the
+        // `DELETE FROM sqlite_sequence WHERE name = 't'` reset), restarts
+        // there. A counter that sqlite_sequence records is never reissued: it
+        // is part of the floor.
         let mut claims = self.claims.lock();
-        if mode == RowIdMode::Normal
-            && floor >= 1
+        if floor >= 1
             && (state.next_rowid < 1 || state.next_rowid > floor)
             && claims.get(&key).is_none_or(Vec::is_empty)
             && self.write_generation.load(Ordering::Acquire) == begin_generation
@@ -1851,11 +1860,15 @@ impl ConcurrentRowIdAllocator {
             debug!(
                 schema_epoch = key.schema_epoch.get(),
                 table_id = key.table_id.get(),
+                ?mode,
                 next_rowid_before = state.next_rowid,
                 next_rowid_after = floor,
-                "quiescent table: tip back to max(rowid) + 1"
+                "quiescent table: tip back to the floor its rows and sqlite_sequence set"
             );
             state.next_rowid = floor;
+            if mode == RowIdMode::AutoIncrement {
+                state.autoincrement_high_water = floor_high_water;
+            }
         }
         self.record_claim_locked(&mut claims, key, session_id);
         drop(claims);
@@ -1972,13 +1985,16 @@ impl ConcurrentRowIdAllocator {
     /// as [`Self::ensure_table_floor`] does.
     ///
     /// bd-hi7qg: stock takes `max(rowid) + 1`, so a deleted maximum is
-    /// reused. On a table without AUTOINCREMENT the tip falls back to
-    /// `visible_max + 1` when every rowid between is provably free: no live
-    /// session holds a claim on the table (their rows are invisible here),
-    /// and the database's write generation still equals `begin_generation`,
-    /// the transaction's sample taken before its snapshot bound (so no row
-    /// committed since is missing from `visible_max`). Otherwise the tip
-    /// stays and the gap is kept, as before. AUTOINCREMENT never reuses.
+    /// reused. The tip falls back to `visible_max + 1` when every rowid
+    /// between is provably free: no live session holds a claim on the table
+    /// (their rows are invisible here), and the database's write generation
+    /// still equals `begin_generation`, the transaction's sample taken before
+    /// its snapshot bound (so no row committed since is missing from
+    /// `visible_max`). Otherwise the tip stays and the gap is kept, as before.
+    /// bd-eq8pg: on an AUTOINCREMENT table the floor is
+    /// `max(visible_max, sqlite_sequence_seq) + 1`, as stock computes it from
+    /// the `sqlite_sequence` row it reads at every INSERT; the caller passes
+    /// that row's counter as its view shows it.
     #[allow(clippy::too_many_arguments)]
     pub fn allocate_one_above_visible_max(
         &self,
@@ -3349,7 +3365,8 @@ mod tests {
     /// bd-hi7qg: with the maximum (101) deleted, a transaction that has seen
     /// every commit and finds no live claim on the table gets stock's
     /// `max(rowid) + 1` again, also from an exhausted tip and on an empty
-    /// table; without those proofs, or with AUTOINCREMENT, the gap stays.
+    /// table, and an AUTOINCREMENT table `max(max(rowid), seq) + 1`
+    /// (bd-eq8pg); without those proofs the gap stays.
     #[test]
     fn a_deleted_maximum_is_reused_only_when_provably_free() {
         // Quiescent and current: 101 again.
@@ -3442,18 +3459,84 @@ mod tests {
             RowId::new(102)
         );
 
-        // AUTOINCREMENT never reuses.
-        let generation = Arc::new(AtomicU64::new(7));
-        let alloc =
-            ConcurrentRowIdAllocator::with_write_generation(epoch(1), Arc::clone(&generation));
-        let k = key(1, 1);
-        alloc
-            .allocate_one_above_visible_max(k, 100, 0, RowIdMode::AutoIncrement, 1, 0, 7)
-            .unwrap();
-        alloc.clear_session(1);
+        // bd-eq8pg: AUTOINCREMENT falls back to max(max(rowid), seq) + 1 under
+        // the same proofs, as stock reads its sqlite_sequence row at every
+        // INSERT. Session 1 drew 101 (rows to 100, counter 100) and ended.
+        let autoinc_tip_above_the_counter = || {
+            let generation = Arc::new(AtomicU64::new(7));
+            let alloc =
+                ConcurrentRowIdAllocator::with_write_generation(epoch(1), Arc::clone(&generation));
+            let k = key(1, 1);
+            assert_eq!(
+                alloc
+                    .allocate_one_above_visible_max(k, 100, 100, RowIdMode::AutoIncrement, 1, 0, 7)
+                    .unwrap(),
+                RowId::new(101)
+            );
+            alloc.clear_session(1);
+            assert_eq!(alloc.next_rowid(&k), Some(102));
+            (alloc, generation, k)
+        };
+        // Nothing committed (session 1 rolled back), the counter still 100:
+        // stock reuses 101.
+        let (alloc, _, k) = autoinc_tip_above_the_counter();
         assert_eq!(
             alloc
                 .allocate_one_above_visible_max(k, 100, 100, RowIdMode::AutoIncrement, 2, 0, 7)
+                .unwrap(),
+            RowId::new(101)
+        );
+        assert_eq!(alloc.autoincrement_high_water(&k), Some(101));
+        // The counter sqlite_sequence records is never reissued, even with its
+        // row deleted from the table (committed before this BEGIN sample).
+        let (alloc, generation, k) = autoinc_tip_above_the_counter();
+        generation.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(
+            alloc
+                .allocate_one_above_visible_max(k, 100, 101, RowIdMode::AutoIncrement, 2, 0, 8)
+                .unwrap(),
+            RowId::new(102)
+        );
+        // A counter above every row is the floor.
+        let (alloc, _, k) = autoinc_tip_above_the_counter();
+        assert_eq!(
+            alloc
+                .allocate_one_above_visible_max(k, 0, 50, RowIdMode::AutoIncrement, 2, 0, 7)
+                .unwrap(),
+            RowId::new(51)
+        );
+        // Rows and sqlite_sequence row deleted (the reset ORMs issue): 1.
+        let (alloc, _, k) = autoinc_tip_above_the_counter();
+        assert_eq!(
+            alloc
+                .allocate_one_above_visible_max(k, 0, 0, RowIdMode::AutoIncrement, 2, 0, 7)
+                .unwrap(),
+            RowId::new(1)
+        );
+        assert_eq!(alloc.autoincrement_high_water(&k), Some(1));
+        // Not while another session holds a claim, after a write commit since
+        // the BEGIN sample, or with the session's own earlier claim.
+        let (alloc, _, k) = autoinc_tip_above_the_counter();
+        alloc.claim_table(k, 3);
+        assert_eq!(
+            alloc
+                .allocate_one_above_visible_max(k, 0, 0, RowIdMode::AutoIncrement, 2, 0, 7)
+                .unwrap(),
+            RowId::new(102)
+        );
+        let (alloc, generation, k) = autoinc_tip_above_the_counter();
+        generation.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(
+            alloc
+                .allocate_one_above_visible_max(k, 0, 0, RowIdMode::AutoIncrement, 2, 0, 7)
+                .unwrap(),
+            RowId::new(102)
+        );
+        let (alloc, _, k) = autoinc_tip_above_the_counter();
+        alloc.claim_table(k, 2);
+        assert_eq!(
+            alloc
+                .allocate_one_above_visible_max(k, 0, 0, RowIdMode::AutoIncrement, 2, 0, 7)
                 .unwrap(),
             RowId::new(102)
         );

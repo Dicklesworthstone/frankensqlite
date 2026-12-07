@@ -57771,7 +57771,7 @@ impl Connection {
                     }
                     _ => false,
                 };
-                return lean_future(|| {
+                let rows = lean_future(|| {
                     self.with_statement_fk_validation_scope(
                         preserve_constraint_failure_rows,
                         preserve_last_insert_rowid_on_immediate_fk_failure,
@@ -57790,11 +57790,15 @@ impl Connection {
                     )
                 })
                 .await
-                .map_err(|error| Self::qualify_missing_target_table(error, statement));
+                .map_err(|error| Self::qualify_missing_target_table(error, statement))?;
+                if dml_targets_main_sqlite_sequence(self, statement) {
+                    boxed_future(|| self.refresh_sqlite_sequence_cache()).await?;
+                }
+                return Ok(rows);
             }
         }
 
-        lean_future(|| {
+        let rows = lean_future(|| {
             self.execute_statement_dispatch_impl(
                 cx,
                 statement,
@@ -57805,7 +57809,16 @@ impl Connection {
         })
         .await
         .map_err(|error| Self::qualify_missing_target_table(error, statement))
-        .map_err(|error| self.refuse_raise_outside_trigger_program(error, statement))
+        .map_err(|error| self.refuse_raise_outside_trigger_program(error, statement))?;
+        // bd-eq8pg: stock reads a table's sqlite_sequence row at every INSERT,
+        // so a counter the user (or a trigger) writes takes effect at the next
+        // one: reread the rows into the cache that feeds the allocator. The
+        // statement and transaction snapshots carry the cache, so a rollback
+        // restores it with the rows.
+        if dml_targets_main_sqlite_sequence(self, statement) {
+            boxed_future(|| self.refresh_sqlite_sequence_cache()).await?;
+        }
+        Ok(rows)
     }
 
     /// bd-6potf: stock refuses a statement outside a trigger program that
@@ -59000,10 +59013,30 @@ impl Connection {
             // INSERT is a hot statement kind: its dispatch is awaited inline in
             // release (bd-w4pr1.13.35).
             Statement::Insert(insert) => {
-                lean_future(|| {
+                let rows = lean_future(|| {
                     self.execute_insert_dispatch(cx, statement, insert, params, precompiled, None)
                 })
-                .await
+                .await?;
+                // An INSERT that stored nothing still writes its AUTOINCREMENT
+                // counter back, as stock's autoincEnd does (bd-eq8pg), so a
+                // table sqlite_sequence has no row for gets (name, 0). Several
+                // dispatch paths return before their write-back when no row
+                // reaches them; one that stored a row has written it.
+                if self.last_changes.get() == 0
+                    && self
+                        .is_autoincrement_target(&insert.table.name, insert.table.schema.as_deref())
+                {
+                    boxed_future(|| {
+                        self.refresh_autoincrement_sequence_after_insert(
+                            &insert.table.name,
+                            insert.table.schema.as_deref(),
+                            0,
+                            None,
+                        )
+                    })
+                    .await?;
+                }
+                Ok(rows)
             }
             Statement::Update(update) => {
                 if self.pragma_state.borrow().writable_schema
@@ -92378,8 +92411,7 @@ impl Connection {
                 if values.len() >= 2
                     && let Some(SqliteValue::Text(table_name)) = values.first()
                 {
-                    let seq = values[1].to_integer();
-                    cache.insert(table_name.to_ascii_lowercase(), seq);
+                    Self::note_sqlite_sequence_row(&mut cache, table_name.as_str(), &values[1]);
                 }
                 if !cursor.next(cx).await? {
                     break;
@@ -92388,6 +92420,17 @@ impl Connection {
         }
         tracing::trace!(entries = cache.len(), "sqlite_sequence cache refresh end");
         Ok(cache)
+    }
+
+    /// Record one `sqlite_sequence` row, visited in rowid order, in `cache`
+    /// the way stock's `sqlite3AutoincrementBegin` reads the table at every
+    /// INSERT (bd-eq8pg): the first row whose name equals the table's name
+    /// byte for byte holds the counter, and its value is integerified
+    /// (`OP_AddImm 0`: the integer prefix of text, a real truncated, NULL 0).
+    fn note_sqlite_sequence_row(cache: &mut HashMap<String, i64>, name: &str, seq: &SqliteValue) {
+        cache
+            .entry(name.to_owned())
+            .or_insert_with(|| seq.to_integer());
     }
 
     async fn refresh_sqlite_sequence_cache(&self) -> Result<()> {
@@ -92432,6 +92475,10 @@ impl Connection {
         };
         let mut cursor = Self::new_pager_btree_cursor(cx, txn, root, true).await?;
 
+        // bd-eq8pg: stock's `sqlite3AutoincrementEnd` writes the counter back
+        // into the row `sqlite3AutoincrementBegin` read, the first one (in
+        // rowid order) whose name equals the table's byte for byte, or into a
+        // new row past the largest rowid when there is none.
         let mut found_rowid = None;
         let mut max_rowid = 0_i64;
         if cursor.first(cx).await? {
@@ -92446,9 +92493,10 @@ impl Connection {
                         ),
                     })?;
                 if let Some(SqliteValue::Text(existing_name)) = values.first()
-                    && existing_name.eq_ignore_ascii_case(table_name)
+                    && existing_name.as_str() == table_name
                 {
                     found_rowid = Some(rowid);
+                    break;
                 }
                 if !cursor.next(cx).await? {
                     break;
@@ -92500,7 +92548,7 @@ impl Connection {
                             }
                         })?;
                         if let Some(SqliteValue::Text(existing_name)) = values.first()
-                            && existing_name.eq_ignore_ascii_case(table_name)
+                            && existing_name.as_str() == table_name
                         {
                             matching_rowids.push(rowid);
                         }
@@ -92527,9 +92575,6 @@ impl Connection {
         })
         .await?;
 
-        self.sqlite_sequence_cache
-            .borrow_mut()
-            .remove(&table_name.to_ascii_lowercase());
         if let Some((cx, root_page, storage_rowids)) = deleted_rows {
             let mirror_rowids = self
                 .db
@@ -92541,7 +92586,7 @@ impl Connection {
                         .filter_map(|(rowid, values)| {
                             values.first().and_then(|value| match value {
                                 SqliteValue::Text(existing_name)
-                                    if existing_name.eq_ignore_ascii_case(table_name) =>
+                                    if existing_name.as_str() == table_name =>
                                 {
                                     Some(rowid)
                                 }
@@ -92556,12 +92601,12 @@ impl Connection {
                 db.delete_rowid(&cx, root_page, rowid)?;
             }
         }
-        Ok(())
+        // The cache keys are the rows' exact names (bd-eq8pg): reread it
+        // rather than guess which spellings the deletion removed.
+        self.refresh_sqlite_sequence_cache().await
     }
 
     async fn rename_sqlite_sequence_entry(&self, old_name: &str, new_name: &str) -> Result<()> {
-        let old_key = old_name.to_ascii_lowercase();
-        let new_key = new_name.to_ascii_lowercase();
         let renamed_rows = self.with_pager_write_txn(async |cx, txn| {
             let Some(root_page) = self.sqlite_sequence_root_page() else {
                 return Ok(None);
@@ -92626,9 +92671,6 @@ impl Connection {
         })
         .await?;
 
-        let mut cache = self.sqlite_sequence_cache.borrow_mut();
-        cache.remove(&old_key);
-        drop(cache);
         if let Some((cx, root_page, rows)) = renamed_rows {
             let mirror_rowids = self
                 .db
@@ -92662,14 +92704,10 @@ impl Connection {
                     vec![SqliteValue::Text(new_name.into()), seq.clone()],
                 )?;
             }
-            drop(db);
-            if let Some((_, seq)) = rows.last() {
-                self.sqlite_sequence_cache
-                    .borrow_mut()
-                    .insert(new_key, seq.to_integer());
-            }
         }
-        Ok(())
+        // The renamed rows may now share a name with rows that sort before
+        // them; the first one holds the counter (bd-eq8pg).
+        self.refresh_sqlite_sequence_cache().await
     }
 
     /// The highest AUTOINCREMENT rowid the just-executed program recorded for
@@ -92702,21 +92740,18 @@ impl Connection {
         let inserted_rowid = last_rowid.max(self.recorded_autoincrement_high_water(root_page));
 
         self.ensure_sqlite_sequence_table_exists(false).await?;
-        let key = table_name.to_ascii_lowercase();
-        let current_seq = self
-            .sqlite_sequence_cache
-            .borrow()
-            .get(&key)
-            .copied()
-            .unwrap_or(0);
-        if inserted_rowid > current_seq {
-            let key_for_cache = key.clone();
+        let recorded_seq = self.sqlite_sequence_cache.borrow().get(table_name).copied();
+        let current_seq = recorded_seq.unwrap_or(0);
+        // Stock writes the counter back when it rose, and always when the
+        // table has no row yet (bd-eq8pg).
+        if inserted_rowid > current_seq || recorded_seq.is_none() {
+            let new_seq = current_seq.max(inserted_rowid);
             self.with_pager_write_txn(async |cx, txn| {
-                self.upsert_sqlite_sequence_in_txn(cx, txn, table_name, inserted_rowid)
+                self.upsert_sqlite_sequence_in_txn(cx, txn, table_name, new_seq)
                     .await?;
                 self.sqlite_sequence_cache
                     .borrow_mut()
-                    .insert(key_for_cache, inserted_rowid);
+                    .insert(table_name.to_owned(), new_seq);
                 Ok(())
             })
             .await?;
@@ -92825,7 +92860,9 @@ impl Connection {
         if !self.is_autoincrement_target(table_name, schema) {
             return Ok(());
         }
-        let root_page = {
+        // sqlite_sequence rows carry the table's name as its schema spells it,
+        // not as the INSERT did (bd-eq8pg): stock matches them byte for byte.
+        let (root_page, table_name) = {
             let Some(table) = self.local_dml_target_table(table_name, schema) else {
                 return Ok(());
             };
@@ -92837,8 +92874,9 @@ impl Connection {
                     .and_then(|engine| engine.autoinc_alloc_high_water_for(table.root_page));
                 return self.write_temp_sequence(&table.name, allocated.max(last_insert_rowid));
             }
-            table.root_page
+            (table.root_page, table.name.clone())
         };
+        let table_name = table_name.as_str();
         if self
             .try_fast_path_autoincrement_sequence_after_insert(
                 table_name,
@@ -92868,19 +92906,27 @@ impl Connection {
                 .as_ref()
                 .and_then(|engine| engine.autoinc_alloc_high_water_for(root_page))
                 .unwrap_or(0);
-            let max_rowid = self.table_max_rowid_in_txn(cx, txn, root_page).await?;
-            let key = table_name.to_ascii_lowercase();
-            let current_seq = self
-                .sqlite_sequence_cache
-                .borrow()
-                .get(&key)
-                .copied()
-                .unwrap_or(0);
+            // Stock's counter takes the rowids the statement computed
+            // (autoIncStep), not the table's: an INSERT that stored nothing
+            // raises it only to the rowids it burned, even below older rows
+            // (bd-eq8pg). A stored row's rowid is at most the table's largest,
+            // which stands in for the rows this statement kept.
+            let max_rowid = if affected == 0 {
+                0
+            } else {
+                self.table_max_rowid_in_txn(cx, txn, root_page).await?
+            };
+            let recorded_seq = self.sqlite_sequence_cache.borrow().get(table_name).copied();
+            let current_seq = recorded_seq.unwrap_or(0);
             let new_seq = current_seq.max(max_rowid).max(allocated_hw);
-            if new_seq > current_seq {
+            // A table sqlite_sequence has no row for gets one even from an
+            // INSERT that stored nothing, as in stock (bd-eq8pg).
+            if new_seq > current_seq || recorded_seq.is_none() {
                 self.upsert_sqlite_sequence_in_txn(cx, txn, table_name, new_seq)
                     .await?;
-                self.sqlite_sequence_cache.borrow_mut().insert(key, new_seq);
+                self.sqlite_sequence_cache
+                    .borrow_mut()
+                    .insert(table_name.to_owned(), new_seq);
             }
             tracing::trace!(
                 table = table_name,
@@ -92906,16 +92952,19 @@ impl Connection {
             .collect()
     }
 
-    /// Re-read TEMP seeds at execution time, including on a prepared replay.
-    fn autoincrement_sequence(&self, root_page: i32, table_key: &str) -> Result<i64> {
+    /// The AUTOINCREMENT high-water of the table its schema names
+    /// `table_name`: the first `sqlite_sequence` row, in the table's own
+    /// database, whose name is exactly that (bd-eq8pg). Re-read TEMP seeds at
+    /// execution time, including on a prepared replay.
+    fn autoincrement_sequence(&self, root_page: i32, table_name: &str) -> Result<i64> {
         if self.temp_table_sql.borrow().contains_key(&root_page) {
             let root = self.temp_sequence_root()?;
             return Ok(self
-                .temp_sequence_entries(root, table_key, true)?
+                .temp_sequence_entries(root, table_name, true)?
                 .first()
                 .map_or(0, |(_, seed)| seed.to_integer()));
         }
-        Ok(self.sqlite_sequence_cache.borrow().get(table_key).copied().unwrap_or(0))
+        Ok(self.sqlite_sequence_cache.borrow().get(table_name).copied().unwrap_or(0))
     }
 
     fn rowid_alias_column_by_root_page(&self) -> HashMap<i32, usize> {
@@ -93342,8 +93391,7 @@ impl Connection {
                 autoincrement_tables.contains(&table_name_key)
             };
             if is_autoincrement {
-                let key = if is_temp { table.name.clone() } else { table_name_key.clone() };
-                autoincrement_table_name_by_root_page.insert(table.root_page, key);
+                autoincrement_table_name_by_root_page.insert(table.root_page, table.name.clone());
             }
             // The rule the full reload uses for `rowid_alias_columns`, applied
             // to this table's own columns: that map is keyed by name, which a
@@ -94466,11 +94514,10 @@ impl Connection {
                     if target_is_temp {
                         self.temp_autoincrement_tables.borrow_mut().insert(table_key);
                     } else {
-                        self.autoincrement_tables.borrow_mut().insert(table_key.clone());
-                        self.sqlite_sequence_cache
-                            .borrow_mut()
-                            .entry(table_key)
-                            .or_insert(0);
+                        // No sqlite_sequence row (nor cache entry, which
+                        // mirrors the rows) until the first INSERT, as in
+                        // stock (bd-eq8pg).
+                        self.autoincrement_tables.borrow_mut().insert(table_key);
                     }
                 }
             }
@@ -95180,7 +95227,9 @@ impl Connection {
                     if obj_name.eq_ignore_ascii_case("sqlite_sequence") {
                         self.sqlite_sequence_cache.borrow_mut().clear();
                     } else {
-                        self.delete_sqlite_sequence_entry(obj_name).await?;
+                        // Stock deletes `WHERE name = <the table's name>`, as
+                        // its schema spells it (bd-eq8pg).
+                        self.delete_sqlite_sequence_entry(&table.name).await?;
                     }
 
                     let mut triggers_to_drop = Vec::new();
@@ -149865,10 +149914,13 @@ impl Connection {
                     drop(payload);
                     if table.name.eq_ignore_ascii_case("sqlite_sequence")
                         && values.len() >= 2
-                        && let (SqliteValue::Text(tbl_name), SqliteValue::Integer(seq)) =
-                            (&values[0], &values[1])
+                        && let SqliteValue::Text(tbl_name) = &values[0]
                     {
-                        new_sqlite_sequence_cache.insert(tbl_name.to_ascii_lowercase(), *seq);
+                        Self::note_sqlite_sequence_row(
+                            &mut new_sqlite_sequence_cache,
+                            tbl_name.as_str(),
+                            &values[1],
+                        );
                     }
                     values = Self::inflate_table_row_values_for_storage_reload(
                         table,
@@ -151930,11 +151982,13 @@ impl Connection {
                             })?;
                             if name.eq_ignore_ascii_case("sqlite_sequence")
                                 && values.len() >= 2
-                                && let (SqliteValue::Text(tbl_name), SqliteValue::Integer(seq)) =
-                                    (&values[0], &values[1])
+                                && let SqliteValue::Text(tbl_name) = &values[0]
                             {
-                                new_sqlite_sequence_cache
-                                    .insert(tbl_name.to_ascii_lowercase(), *seq);
+                                Self::note_sqlite_sequence_row(
+                                    &mut new_sqlite_sequence_cache,
+                                    tbl_name.as_str(),
+                                    &values[1],
+                                );
                             }
                             if hydrate_rows {
                                 let tbl_schema = new_schema.last().ok_or_else(|| {
@@ -220387,6 +220441,24 @@ fn statement_preserves_prior_changes_on_constraint(statement: &Statement) -> boo
         Statement::Update(update)
             if update.or_conflict == Some(fsqlite_ast::ConflictAction::Fail)
     )
+}
+
+/// Whether `statement` writes main's `sqlite_sequence` (bd-eq8pg). TEMP's
+/// rows are read afresh at every INSERT, and an attached database's counters
+/// are its own.
+fn dml_targets_main_sqlite_sequence(connection: &Connection, statement: &Statement) -> bool {
+    let target = match statement {
+        Statement::Insert(insert) => &insert.table,
+        Statement::Update(update) => &update.table.name,
+        Statement::Delete(delete) => &delete.table.name,
+        _ => return false,
+    };
+    target.name.eq_ignore_ascii_case("sqlite_sequence")
+        && target
+            .schema
+            .as_deref()
+            .is_none_or(|schema| schema.eq_ignore_ascii_case("main"))
+        && !connection.targets_temp_table(target)
 }
 
 fn error_is_constraint_violation(error: &FrankenError) -> bool {
