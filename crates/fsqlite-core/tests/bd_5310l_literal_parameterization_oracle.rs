@@ -171,7 +171,11 @@ async fn compare(
     for sql in statements {
         let (recognized_sql, text_sql) = forms(sql, table);
         let via_parameters = run(recognized, &recognized_sql).await;
-        let via_text = run(text, &text_sql).await;
+        // Stock names the table in "table T has no column named C" the way the
+        // statement wrote it, so the text form's `main.` shows (bd-q8jrt).
+        let via_text = run(text, &text_sql).await.map_err(|error| {
+            error.replace(&format!("table main.{table} has"), &format!("table {table} has"))
+        });
         let via_stock = run_stock(stock, &recognized_sql);
         assert_eq!(
             via_parameters, via_text,

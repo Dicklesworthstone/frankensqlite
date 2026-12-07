@@ -14513,6 +14513,55 @@ fn apply_view_column_affinities(values: &mut [SqliteValue], affinities: &[TypeAf
     }
 }
 
+/// bd-q8jrt: stock's "no such column" for the first column reference in
+/// `exprs` (outside their subqueries, which the statement's prepare checks)
+/// that names no column of a view row read under `label`. Stock resolves
+/// every name of a DML statement on a view before its first INSTEAD OF
+/// trigger fires; a view has no rowid, so `rowid`, `oid` and `_rowid_` name
+/// none of its columns.
+fn check_view_row_column_refs<'a>(
+    exprs: impl IntoIterator<Item = &'a Expr>,
+    label: &str,
+    column_names: &[String],
+) -> Result<()> {
+    let col_map: Vec<(String, String, bool)> = column_names
+        .iter()
+        .map(|name| (label.to_owned(), name.clone(), false))
+        .collect();
+    for expr in exprs {
+        let mut missing = None;
+        for_each_column_ref_in_expr(expr, &mut |col_ref| {
+            if missing.is_none()
+                && find_col_in_map(&col_map, col_ref.table.as_deref(), &col_ref.column, None)
+                    .is_err()
+            {
+                missing = Some(
+                    [col_ref.schema.as_deref(), col_ref.table.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .chain(std::iter::once(&*col_ref.column))
+                        .collect::<Vec<_>>()
+                        .join("."),
+                );
+            }
+        });
+        if let Some(name) = missing {
+            return Err(FrankenError::NoSuchColumn { name });
+        }
+    }
+    Ok(())
+}
+
+/// bd-q8jrt: stock's OP_MustBeInt on the new rowid an UPDATE of a view
+/// assigns. A view row has no rowid, so the value goes nowhere, but one that
+/// is not an integer after numeric affinity (NULL included) is a "datatype
+/// mismatch" before that row's trigger fires.
+fn check_view_update_new_rowid(value: &SqliteValue) -> Result<()> {
+    Connection::coerce_integral_rowid_value(value)
+        .map(|_| ())
+        .ok_or(FrankenError::DatatypeMismatch)
+}
+
 #[derive(Debug, Clone)]
 struct TriggerFrame<'a> {
     schema: Arc<TriggerFrameSchema>,
@@ -107353,6 +107402,18 @@ impl Connection {
         let new_rows = self
             .collect_view_insert_new_rows(insert, &column_names, params)
             .await?;
+        // bd-q8jrt: stock refuses an UPSERT into a view, then resolves
+        // RETURNING against the view's columns, before the first firing.
+        if !insert.upsert.is_empty() {
+            return Err(FrankenError::FunctionError(
+                "cannot UPSERT a view".to_owned(),
+            ));
+        }
+        check_view_row_column_refs(
+            result_column_exprs(&insert.returning),
+            &view_name,
+            &column_names,
+        )?;
         self.reset_statement_change_count();
         let event = fsqlite_ast::TriggerEvent::Insert;
         let mut returning_rows = Vec::new();
@@ -107413,29 +107474,48 @@ impl Connection {
             None => (update, params),
         };
         let view_name = update.table.name.name.clone();
+        let label = Self::update_from_target_label(&update.table);
         let column_names = self.view_trigger_column_names(&view_name)?;
         let affinities = self.view_trigger_column_affinities(&update.table.name);
         let set_pairs = Self::update_set_pairs(update)?;
-        let set_indexes = set_pairs
-            .iter()
-            .map(|(column, _)| {
-                find_column_index_case_insensitive(&column_names, column).ok_or_else(|| {
-                    FrankenError::NoSuchColumn {
-                        name: (*column).to_owned(),
+        // bd-q8jrt: stock resolves each SET value, under the target's alias
+        // when it has one, then finds its target column. An aggregate or
+        // window call outside any subquery of the value is stock's misuse, as
+        // for a table (`reject_dml_aggregate_misuse`, which cannot see a
+        // view's columns). An UPDATE ... FROM compiles its SET values as a
+        // SELECT's result columns instead. A rowid target (`None`) assigns
+        // nothing a view row holds, but its value must be an integer.
+        let mut set_indexes = Vec::with_capacity(set_pairs.len());
+        for (column, value) in &set_pairs {
+            if update.from.is_none() {
+                check_view_row_column_refs([value.as_ref()], label, &column_names)?;
+                if let Some((name, window)) = dml_misused_aggregate_call(value) {
+                    return Err(dml_aggregate_misuse_error(&name, window));
+                }
+            }
+            set_indexes.push(
+                match find_column_index_case_insensitive(&column_names, column) {
+                    Some(index) => Some(index),
+                    None if is_rowid_alias(column) => None,
+                    None => {
+                        return Err(FrankenError::NoSuchColumn {
+                            name: (*column).to_owned(),
+                        });
                     }
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        // An aggregate or window call outside any subquery of a SET value is
-        // stock's misuse, as for a table (`reject_dml_aggregate_misuse`, which
-        // cannot see a view's columns); an UPDATE ... FROM compiles its SET
-        // values as a SELECT's result columns instead.
+                },
+            );
+        }
+        // Stock keeps only the last rowid target (its `iRowidExpr`).
+        let last_rowid_target = set_indexes.iter().rposition(Option::is_none);
+        // With an alias, stock resolves the WHERE twice: once in the SELECT
+        // that reads the view under its own name, then under the alias, so a
+        // qualified name in it resolves in neither.
         if update.from.is_none()
-            && let Some((name, window)) = set_pairs
-                .iter()
-                .find_map(|(_, value)| dml_misused_aggregate_call(value))
+            && update.table.alias.is_some()
+            && let Some(where_clause) = &update.where_clause
         {
-            return Err(dml_aggregate_misuse_error(&name, window));
+            check_view_row_column_refs([where_clause], &view_name, &column_names)?;
+            check_view_row_column_refs([where_clause], label, &column_names)?;
         }
         let event = fsqlite_ast::TriggerEvent::Update(Self::assignment_target_column_names(
             &update.assignments,
@@ -107457,6 +107537,13 @@ impl Connection {
             let joined_rows = self
                 .execute_statement(&Statement::Select(select), params)
                 .await?;
+            // bd-q8jrt: RETURNING names the view's own columns, under its
+            // name and not the alias, and is resolved before the first firing.
+            check_view_row_column_refs(
+                result_column_exprs(&update.returning),
+                &view_name,
+                &column_names,
+            )?;
             self.reset_statement_change_count();
             for row in &joined_rows {
                 let Some((old_values, set_values)) = row
@@ -107471,7 +107558,16 @@ impl Connection {
                 };
                 let mut new_values = old_values.to_vec();
                 for (index, value) in set_indexes.iter().zip(set_values) {
-                    new_values[*index] = value.clone();
+                    if let Some(index) = index {
+                        new_values[*index] = value.clone();
+                    }
+                }
+                // Stock checks column `iRowidExpr` of the row it stored (the
+                // view's columns, then the SET values), not the rowid's value.
+                if let Some(stored) = last_rowid_target
+                    .and_then(|target| old_values.iter().chain(set_values).nth(target))
+                {
+                    check_view_update_new_rowid(stored)?;
                 }
                 apply_view_column_affinities(&mut new_values, &affinities);
                 if self
@@ -107499,10 +107595,22 @@ impl Connection {
                 params,
             )
             .await?;
+        check_view_row_column_refs(
+            result_column_exprs(&update.returning),
+            &view_name,
+            &column_names,
+        )?;
         self.reset_statement_change_count();
         if matched_rows.is_empty() {
             return Ok((Vec::new(), 0));
         }
+        // Without FROM stock computes each row's new rowid, from the last
+        // rowid target only, before its other SET values (bd-q8jrt).
+        let (set_pairs, set_indexes): (Vec<_>, Vec<_>) = last_rowid_target
+            .into_iter()
+            .chain((0..set_pairs.len()).filter(|&i| set_indexes[i].is_some()))
+            .map(|i| (set_pairs[i].clone(), set_indexes[i]))
+            .unzip();
         // A subquery in SET reads each row's values through one SELECT whose
         // derived table holds the OLD row in the parameter slots after the
         // statement's own (an unbound statement slot reads NULL). Past the
@@ -107537,7 +107645,7 @@ impl Connection {
         };
         let col_map: Vec<(String, String, bool)> = column_names
             .iter()
-            .map(|name| (view_name.clone(), name.clone(), false))
+            .map(|name| (label.to_owned(), name.clone(), false))
             .collect();
         let mut row_params = Vec::new();
         for row in matched_rows {
@@ -107576,12 +107684,18 @@ impl Connection {
                         )
                     })?;
                 for (index, value) in set_indexes.iter().zip(set_values) {
-                    new_values[*index] = value;
+                    match index {
+                        Some(index) => new_values[*index] = value,
+                        None => check_view_update_new_rowid(&value)?,
+                    }
                 }
             } else {
                 for ((_, value), index) in set_pairs.iter().zip(&set_indexes) {
-                    new_values[*index] =
-                        self.eval_join_expr_with_registry(value, old_values, &col_map)?;
+                    let value = self.eval_join_expr_with_registry(value, old_values, &col_map)?;
+                    match index {
+                        Some(index) => new_values[*index] = value,
+                        None => check_view_update_new_rowid(&value)?,
+                    }
                 }
             }
             apply_view_column_affinities(&mut new_values, &affinities);
@@ -107716,6 +107830,15 @@ impl Connection {
         };
         let view_name = delete.table.name.name.clone();
         let column_names = self.view_trigger_column_names(&view_name)?;
+        // bd-q8jrt: with an alias, stock resolves the WHERE in the SELECT
+        // that reads the view under its own name, then under the alias, so a
+        // qualified name in it resolves in neither.
+        if let Some(alias) = &delete.table.alias
+            && let Some(where_clause) = &delete.where_clause
+        {
+            check_view_row_column_refs([where_clause], &view_name, &column_names)?;
+            check_view_row_column_refs([where_clause], alias, &column_names)?;
+        }
         // Views expose no hidden rowid (bd-c1ktx); read only the view's columns,
         // mirroring `execute_instead_of_view_update`.
         let matched_rows = self
@@ -107727,6 +107850,13 @@ impl Connection {
                 params,
             )
             .await?;
+        // RETURNING names the view's own columns, under its name and not the
+        // alias, and is resolved before the first firing.
+        check_view_row_column_refs(
+            result_column_exprs(&delete.returning),
+            &view_name,
+            &column_names,
+        )?;
         self.reset_statement_change_count();
         let event = fsqlite_ast::TriggerEvent::Delete;
         let mut returning_rows = Vec::new();
@@ -107758,12 +107888,56 @@ impl Connection {
     /// Build NEW pseudo-rows (aligned to the view's columns) for an INSTEAD OF
     /// INSERT, taking values from the INSERT's column list / VALUES / SELECT.
     /// View columns not supplied by the INSERT are NULL (views have no defaults).
+    ///
+    /// bd-q8jrt: with stock's checks, in its order and with its messages: a
+    /// multi-row VALUES whose rows differ in width, a listed column the view
+    /// lacks (its rowid may be listed, and is dropped), then a source that
+    /// does not supply one value per view column or listed column. A SELECT
+    /// source is checked against its written width, or against its first row
+    /// when it expands a `*`.
     async fn collect_view_insert_new_rows(
         &self,
         insert: &fsqlite_ast::InsertStatement,
         view_columns: &[String],
         params: Option<&[SqliteValue]>,
     ) -> Result<Vec<Vec<SqliteValue>>> {
+        if let fsqlite_ast::InsertSource::Values(rows) = &insert.source
+            && let Some((first, rest)) = rows.split_first()
+            && rest.iter().any(|row| row.len() != first.len())
+        {
+            return Err(FrankenError::FunctionError(
+                "all VALUES must have the same number of terms".to_owned(),
+            ));
+        }
+        let target_label = insert.table.schema.as_deref().map_or_else(
+            || insert.table.name.clone(),
+            |schema| format!("{schema}.{}", insert.table.name),
+        );
+        if let Some(missing) = insert.columns.iter().find(|column| {
+            find_column_index_case_insensitive(view_columns, column).is_none()
+                && !is_rowid_alias(column)
+        }) {
+            return Err(FrankenError::FunctionError(format!(
+                "table {target_label} has no column named {missing}"
+            )));
+        }
+        let expected = if insert.columns.is_empty() {
+            view_columns.len()
+        } else {
+            insert.columns.len()
+        };
+        let check_width = |supplied: usize| -> Result<()> {
+            if supplied == expected {
+                return Ok(());
+            }
+            Err(FrankenError::FunctionError(if insert.columns.is_empty() {
+                format!(
+                    "table {target_label} has {expected} columns but {supplied} values were supplied"
+                )
+            } else {
+                format!("{supplied} values for {expected} columns")
+            }))
+        };
         // For each view column, the source-row position that supplies it.
         let source_index_for_view_col: Vec<Option<usize>> = if insert.columns.is_empty() {
             (0..view_columns.len()).map(Some).collect()
@@ -107790,6 +107964,9 @@ impl Connection {
         };
         match &insert.source {
             fsqlite_ast::InsertSource::Values(rows) => {
+                if let Some(first) = rows.first() {
+                    check_width(first.len())?;
+                }
                 let mut bind_state = BindParamState::default();
                 let mut new_rows = Vec::with_capacity(rows.len());
                 for row_exprs in rows {
@@ -107806,6 +107983,11 @@ impl Connection {
                 let source_rows = self
                     .execute_statement(&Statement::Select(*select.clone()), params)
                     .await?;
+                if let Some(supplied) = select_exact_result_width(select)
+                    .or_else(|| source_rows.first().map(|row| row.values().len()))
+                {
+                    check_width(supplied)?;
+                }
                 Ok(source_rows.iter().map(|row| align(row.values())).collect())
             }
             fsqlite_ast::InsertSource::DefaultValues => {
