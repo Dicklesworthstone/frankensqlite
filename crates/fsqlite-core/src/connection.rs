@@ -165481,7 +165481,9 @@ fn select_has_unsupported_correlated_scalar_subquery(
 }
 
 /// bd-jf4s4: whether a correlated EXISTS in `select` is a shape
-/// `emit_exists_subquery` would compile wrong.
+/// `emit_exists_subquery` would compile wrong: one its one-table scan does
+/// not answer, or one whose scan holds a subquery reading past the scanned
+/// table (bd-6taya).
 fn select_has_unsupported_correlated_exists_subquery(
     select: &SelectStatement,
     conn: &Connection,
@@ -165490,7 +165492,8 @@ fn select_has_unsupported_correlated_exists_subquery(
         matches!(
             subquery,
             SubqueryExprRef::Exists(inner)
-                if !exists_subquery_answered_by_table_scan(inner, conn)
+                if (!exists_subquery_answered_by_table_scan(inner, conn)
+                    || scan_holds_subquery_reading_past_its_table(inner, conn))
                     && is_correlated_subquery_in_connection(inner, conn)
         )
     })
@@ -167315,8 +167318,9 @@ fn from_is_one_base_table(from: &FromClause, conn: &Connection) -> bool {
 
 /// bd-h7hox: whether `expr`, part of an UPDATE or DELETE, holds a correlated
 /// subquery the DML codegen compiles wrong: an EXISTS or scalar subquery its
-/// one-table scan does not answer, or an IN subquery (its probe cannot read
-/// the row being changed). Nested subqueries count.
+/// one-table scan does not answer, one whose scan holds a subquery reading
+/// past the scanned table (bd-6taya), or an IN subquery (its probe cannot
+/// read the row being changed). Nested subqueries count.
 fn dml_expr_has_uncompiled_correlated_subquery(expr: &Expr, conn: &Connection) -> bool {
     expr_contains_subquery_matching_deep(expr, conn, &|subquery, conn| {
         let (inner, answered) = match subquery {
@@ -167328,8 +167332,76 @@ fn dml_expr_has_uncompiled_correlated_subquery(expr: &Expr, conn: &Connection) -
             }
             SubqueryExprRef::In(inner) => (inner, false),
         };
-        !answered && is_correlated_subquery_in_connection(inner, conn)
+        if answered {
+            scan_holds_subquery_reading_past_its_table(inner, conn)
+        } else {
+            is_correlated_subquery_in_connection(inner, conn)
+        }
     })
+}
+
+/// bd-6taya: whether `sub`, a subquery the compiled one-table scan answers,
+/// holds a subquery in its result columns, WHERE, ORDER BY or LIMIT that
+/// reads a table other than its own sources and the scanned one. The codegen
+/// compiles such a nested subquery with the scan's row as its only outer row
+/// (`emit_expr_with_fallback` hands it the scan's context alone), so a column
+/// of the row being changed, or of any table further out, reads as NULL.
+/// Each nested subquery is probed with the scanned table added to its FROM.
+/// The probe sees every level below it; a deeper scan's own nested
+/// subqueries are checked when the walk reaches that scan.
+fn scan_holds_subquery_reading_past_its_table(sub: &SelectStatement, conn: &Connection) -> bool {
+    let SelectCore::Select {
+        columns,
+        from: Some(scanned),
+        where_clause,
+        ..
+    } = &sub.body.select
+    else {
+        return false;
+    };
+    let mut reads_past = |nested: SubqueryExprRef<'_>| {
+        let (SubqueryExprRef::Scalar(nested)
+        | SubqueryExprRef::Exists(nested)
+        | SubqueryExprRef::In(nested)) = nested;
+        let mut scoped = nested.clone();
+        if let SelectCore::Select { from, .. } = &mut scoped.body.select {
+            match from {
+                Some(from) => from.joins.push(JoinClause {
+                    join_type: fsqlite_ast::JoinType {
+                        natural: false,
+                        kind: JoinKind::Inner,
+                    },
+                    table: scanned.source.clone(),
+                    constraint: None,
+                    omitted_using: Vec::new(),
+                }),
+                None => {
+                    *from = Some(FromClause {
+                        source: scanned.source.clone(),
+                        joins: Vec::new(),
+                    });
+                }
+            }
+        }
+        is_correlated_subquery_in_connection(&scoped, conn)
+    };
+    columns.iter().any(|column| {
+        matches!(column, ResultColumn::Expr { expr, .. }
+            if expr_contains_subquery_match(expr, &mut reads_past))
+    }) || where_clause
+        .as_deref()
+        .is_some_and(|expr| expr_contains_subquery_match(expr, &mut reads_past))
+        || sub
+            .order_by
+            .iter()
+            .any(|term| expr_contains_subquery_match(&term.expr, &mut reads_past))
+        || sub.limit.as_ref().is_some_and(|limit| {
+            expr_contains_subquery_match(&limit.limit, &mut reads_past)
+                || limit
+                    .offset
+                    .as_ref()
+                    .is_some_and(|offset| expr_contains_subquery_match(offset, &mut reads_past))
+        })
 }
 
 /// Whether `expr` holds a correlated subquery of any kind, nested ones
