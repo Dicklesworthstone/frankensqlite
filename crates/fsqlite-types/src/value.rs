@@ -5227,6 +5227,43 @@ mod tests {
     }
 
     #[test]
+    fn test_sql_negate_converts_text_and_blob_as_stock() {
+        // Stock 3.54.1: SELECT -v over these values (scratch hunt/t191/p1.sql).
+        let blob = SqliteValue::Blob(Arc::from(&b"5"[..]));
+        assert_eq!(
+            SqliteValue::Text("5".into()).sql_negate(),
+            SqliteValue::Integer(-5)
+        );
+        assert_eq!(
+            SqliteValue::Text(" 7 ".into()).sql_negate(),
+            SqliteValue::Integer(-7)
+        );
+        assert_eq!(
+            SqliteValue::Text("abc".into()).sql_negate(),
+            SqliteValue::Integer(0)
+        );
+        assert_eq!(
+            SqliteValue::Text("1.5".into()).sql_negate(),
+            SqliteValue::Float(-1.5)
+        );
+        assert_eq!(blob.sql_negate(), SqliteValue::Integer(-5));
+        assert_eq!(
+            SqliteValue::Integer(3).sql_negate(),
+            SqliteValue::Integer(-3)
+        );
+        assert_eq!(
+            SqliteValue::Float(2.5).sql_negate(),
+            SqliteValue::Float(-2.5)
+        );
+        assert!(SqliteValue::Null.sql_negate().is_null());
+        // -i64::MIN does not fit: REAL 9223372036854775808.
+        assert_eq!(
+            SqliteValue::Integer(i64::MIN).sql_negate(),
+            SqliteValue::Float(9_223_372_036_854_775_808.0)
+        );
+    }
+
+    #[test]
     fn test_sum_overflow_errors() {
         let mut acc = SumAccumulator::new();
         acc.accumulate(&SqliteValue::Integer(i64::MAX));

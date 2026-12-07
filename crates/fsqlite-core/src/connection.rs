@@ -10796,6 +10796,17 @@ enum PreparedDirectSimpleConcatSegment {
     Expr(Box<PreparedDirectSimpleInsertExpr>),
 }
 
+/// A `||` chain rendered into the direct-insert text scratch.
+enum PreparedDirectInsertConcatScratch {
+    /// A NULL segment made the chain NULL.
+    Null,
+    /// The chain's text, at this range of the scratch.
+    Text(Range<usize>),
+    /// A segment's bytes are not UTF-8, which the `String` scratch cannot
+    /// hold; the row takes the value path, which keeps them (bd-6zqj4).
+    NotUtf8,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum PreparedDirectInsertRecordValue<'a> {
     Null,
@@ -52602,29 +52613,34 @@ impl Connection {
     }
 
     /// Append `value`'s text to the `||` chain that began at byte `start` of
-    /// `text`.
+    /// `text`. Returns `false`, appending nothing, when the value's bytes are
+    /// not UTF-8 (a BLOB, or TEXT held as raw bytes): stock appends them
+    /// unchanged, and a `String` cannot hold them, so the caller builds the
+    /// chain from exact bytes instead (bd-6zqj4).
     fn append_prepared_direct_simple_insert_text(
         text: &mut String,
         start: usize,
         value: &SqliteValue,
-    ) -> Result<()> {
-        match value {
-            SqliteValue::Null => Ok(()),
+    ) -> Result<bool> {
+        let piece = match value {
+            SqliteValue::Null => return Ok(true),
             SqliteValue::Integer(integer) => {
                 let mut buffer = itoa::Buffer::new();
-                Self::push_direct_insert_concat_piece(text, start, buffer.format(*integer))
+                Self::push_direct_insert_concat_piece(text, start, buffer.format(*integer))?;
+                return Ok(true);
             }
             SqliteValue::Float(float) => {
-                Self::push_direct_insert_concat_piece(text, start, &format_sqlite_float(*float))
+                Self::push_direct_insert_concat_piece(text, start, &format_sqlite_float(*float))?;
+                return Ok(true);
             }
-            SqliteValue::Text(segment_text) => {
-                Self::push_direct_insert_concat_piece(text, start, segment_text)
-            }
-            SqliteValue::Blob(bytes) => {
-                let blob_text = String::from_utf8_lossy(bytes);
-                Self::push_direct_insert_concat_piece(text, start, &blob_text)
-            }
-        }
+            SqliteValue::Text(segment_text) => segment_text.as_str_checked(),
+            SqliteValue::Blob(bytes) => std::str::from_utf8(bytes).ok(),
+        };
+        let Some(piece) = piece else {
+            return Ok(false);
+        };
+        Self::push_direct_insert_concat_piece(text, start, piece)?;
+        Ok(true)
     }
 
     /// Append `piece` to the `||` chain that began at byte `start` of `text`.
@@ -52675,10 +52691,11 @@ impl Connection {
                 Some(PreparedDirectInsertRecordValue::Integer(integer))
             }
             SqliteValue::Float(float) => Some(PreparedDirectInsertRecordValue::Float(float)),
-            SqliteValue::Text(text) => Some(Self::prepared_direct_insert_text_scratch_value(
-                text_scratch,
-                text.as_str(),
-            )),
+            // TEXT that is not UTF-8 cannot go through the `String` scratch
+            // exactly; the row takes the value path (bd-6zqj4).
+            SqliteValue::Text(text) => text
+                .as_str_checked()
+                .map(|text| Self::prepared_direct_insert_text_scratch_value(text_scratch, text)),
             SqliteValue::Blob(_) => None,
         }
     }
@@ -52760,7 +52777,7 @@ impl Connection {
         params: Option<&[SqliteValue]>,
         text_scratch: &mut String,
         cached_param_one_integer_text: Option<&str>,
-    ) -> Result<Option<Range<usize>>> {
+    ) -> Result<PreparedDirectInsertConcatScratch> {
         let start = text_scratch.len();
         let mut saw_null = false;
         for segment in segments {
@@ -52774,12 +52791,15 @@ impl Connection {
                     }
                 }
                 PreparedDirectSimpleConcatSegment::Literal(value) => {
-                    if !saw_null {
-                        Self::append_prepared_direct_simple_insert_text(
+                    if !saw_null
+                        && !Self::append_prepared_direct_simple_insert_text(
                             text_scratch,
                             start,
                             value,
-                        )?;
+                        )?
+                    {
+                        text_scratch.truncate(start);
+                        return Ok(PreparedDirectInsertConcatScratch::NotUtf8);
                     }
                 }
                 PreparedDirectSimpleConcatSegment::Placeholder(one_based) => {
@@ -52800,12 +52820,15 @@ impl Connection {
                         saw_null = true;
                         continue;
                     }
-                    if !saw_null {
-                        Self::append_prepared_direct_simple_insert_text(
+                    if !saw_null
+                        && !Self::append_prepared_direct_simple_insert_text(
                             text_scratch,
                             start,
                             value,
-                        )?;
+                        )?
+                    {
+                        text_scratch.truncate(start);
+                        return Ok(PreparedDirectInsertConcatScratch::NotUtf8);
                     }
                 }
                 PreparedDirectSimpleConcatSegment::Expr(expr) => {
@@ -52814,21 +52837,26 @@ impl Connection {
                         saw_null = true;
                         continue;
                     }
-                    if !saw_null {
-                        Self::append_prepared_direct_simple_insert_text(
+                    if !saw_null
+                        && !Self::append_prepared_direct_simple_insert_text(
                             text_scratch,
                             start,
                             &value,
-                        )?;
+                        )?
+                    {
+                        text_scratch.truncate(start);
+                        return Ok(PreparedDirectInsertConcatScratch::NotUtf8);
                     }
                 }
             }
         }
         if saw_null {
             text_scratch.truncate(start);
-            Ok(None)
+            Ok(PreparedDirectInsertConcatScratch::Null)
         } else {
-            Ok(Some(start..text_scratch.len()))
+            Ok(PreparedDirectInsertConcatScratch::Text(
+                start..text_scratch.len(),
+            ))
         }
     }
 
@@ -52850,19 +52878,23 @@ impl Connection {
                 )))
             }
             PreparedDirectSimpleInsertExpr::ConcatChain(segments) => {
-                let Some(range) = Self::try_append_prepared_direct_insert_concat_to_scratch(
+                match Self::try_append_prepared_direct_insert_concat_to_scratch(
                     segments,
                     params,
                     text_scratch,
                     cached_param_one_integer_text,
-                )?
-                else {
-                    return Ok(Some(PreparedDirectInsertRecordValue::Null));
-                };
-                Ok(Some(PreparedDirectInsertRecordValue::TextScratch {
-                    start: range.start,
-                    len: range.end - range.start,
-                }))
+                )? {
+                    PreparedDirectInsertConcatScratch::Null => {
+                        Ok(Some(PreparedDirectInsertRecordValue::Null))
+                    }
+                    PreparedDirectInsertConcatScratch::Text(range) => {
+                        Ok(Some(PreparedDirectInsertRecordValue::TextScratch {
+                            start: range.start,
+                            len: range.end - range.start,
+                        }))
+                    }
+                    PreparedDirectInsertConcatScratch::NotUtf8 => Ok(None),
+                }
             }
             _ => {
                 let value = Self::eval_prepared_direct_simple_insert_expr(expr, params, None)?;
@@ -53284,19 +53316,20 @@ impl Connection {
         text_scratch.clear();
         let mut saw_null = false;
         for segment in segments {
-            match segment {
+            let utf8 = match segment {
                 PreparedDirectSimpleConcatSegment::NullLiteral => {
                     saw_null = true;
+                    true
                 }
                 PreparedDirectSimpleConcatSegment::TextLiteral(value) => {
                     if !saw_null {
                         Self::push_direct_insert_concat_piece(text_scratch, 0, value)?;
                     }
+                    true
                 }
                 PreparedDirectSimpleConcatSegment::Literal(value) => {
-                    if !saw_null {
-                        Self::append_prepared_direct_simple_insert_text(text_scratch, 0, value)?;
-                    }
+                    saw_null
+                        || Self::append_prepared_direct_simple_insert_text(text_scratch, 0, value)?
                 }
                 PreparedDirectSimpleConcatSegment::Placeholder(one_based) => {
                     let value = Self::prepared_direct_simple_insert_param(params, *one_based)?;
@@ -53304,9 +53337,8 @@ impl Connection {
                         saw_null = true;
                         continue;
                     }
-                    if !saw_null {
-                        Self::append_prepared_direct_simple_insert_text(text_scratch, 0, value)?;
-                    }
+                    saw_null
+                        || Self::append_prepared_direct_simple_insert_text(text_scratch, 0, value)?
                 }
                 PreparedDirectSimpleConcatSegment::Expr(expr) => {
                     let value = Self::eval_prepared_direct_simple_insert_expr(expr, params, None)?;
@@ -53314,10 +53346,14 @@ impl Connection {
                         saw_null = true;
                         continue;
                     }
-                    if !saw_null {
-                        Self::append_prepared_direct_simple_insert_text(text_scratch, 0, &value)?;
-                    }
+                    saw_null
+                        || Self::append_prepared_direct_simple_insert_text(text_scratch, 0, &value)?
                 }
+            };
+            if !utf8 {
+                return Self::eval_prepared_direct_simple_insert_concat_chain_exact(
+                    segments, params,
+                );
             }
         }
         if saw_null {
@@ -53325,6 +53361,38 @@ impl Connection {
         } else {
             Ok(SqliteValue::Text(text_scratch.as_str().into()))
         }
+    }
+
+    /// The `||` chain built from each segment's exact value, for a chain with
+    /// a segment that is not UTF-8 (bd-6zqj4): folded left to right with
+    /// `sql_concat`, as OP_Concat evaluates `a || b || c` (NULL first, the
+    /// length limit at each step). Every segment kind is deterministic, so
+    /// evaluating them again gives the values the `String` path saw.
+    fn eval_prepared_direct_simple_insert_concat_chain_exact(
+        segments: &[PreparedDirectSimpleConcatSegment],
+        params: Option<&[SqliteValue]>,
+    ) -> Result<SqliteValue> {
+        let mut chain: Option<SqliteValue> = None;
+        for segment in segments {
+            let value = match segment {
+                PreparedDirectSimpleConcatSegment::NullLiteral => SqliteValue::Null,
+                PreparedDirectSimpleConcatSegment::TextLiteral(text) => {
+                    SqliteValue::Text(text.as_str().into())
+                }
+                PreparedDirectSimpleConcatSegment::Literal(value) => value.clone(),
+                PreparedDirectSimpleConcatSegment::Placeholder(one_based) => {
+                    Self::prepared_direct_simple_insert_param(params, *one_based)?.clone()
+                }
+                PreparedDirectSimpleConcatSegment::Expr(expr) => {
+                    Self::eval_prepared_direct_simple_insert_expr(expr, params, None)?
+                }
+            };
+            chain = Some(match chain {
+                None => value,
+                Some(left) => left.sql_concat(&value)?,
+            });
+        }
+        Ok(chain.unwrap_or(SqliteValue::Null))
     }
 
     #[allow(clippy::too_many_arguments)]
