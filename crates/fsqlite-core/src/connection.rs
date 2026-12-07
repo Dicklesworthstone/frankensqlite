@@ -131196,6 +131196,14 @@ impl Connection {
                     let num_args = arg_exprs.len() as i32;
                     let func = find_window_function_checked(&registry, name, num_args)?;
                     let is_builtin = !self.is_custom_window_function(&func);
+                    let func = self.window_min_max_ranked(
+                        func,
+                        is_builtin,
+                        name,
+                        args,
+                        spec.frame.as_ref(),
+                        from.as_ref(),
+                    );
                     let func = self.window_function_with_arg_subtypes(func, args);
                     let order_by_source: Vec<Expr> =
                         spec.order_by.iter().map(|term| term.expr.clone()).collect();
@@ -131291,6 +131299,14 @@ impl Connection {
                         let num_args = arg_exprs.len() as i32;
                         let func = find_window_function_checked(&registry, &inner_name, num_args)?;
                         let is_builtin = !self.is_custom_window_function(&func);
+                        let func = self.window_min_max_ranked(
+                            func,
+                            is_builtin,
+                            &inner_name,
+                            &inner_args,
+                            inner_spec.frame.as_ref(),
+                            from.as_ref(),
+                        );
                         let func = self.window_function_with_arg_subtypes(func, &inner_args);
                         let order_by_source: Vec<Expr> = inner_spec
                             .order_by
@@ -132353,6 +132369,14 @@ impl Connection {
                     let num_args = arg_exprs.len() as i32;
                     let func = find_window_function_checked(&registry, name, num_args)?;
                     let is_builtin = !self.is_custom_window_function(&func);
+                    let func = self.window_min_max_ranked(
+                        func,
+                        is_builtin,
+                        name,
+                        args,
+                        spec.frame.as_ref(),
+                        from.as_ref(),
+                    );
                     let func = self.window_function_with_arg_subtypes(func, args);
                     let ob = spec.order_by.clone();
                     let pb = spec.partition_by.clone();
@@ -132421,6 +132445,14 @@ impl Connection {
                         let num_args = arg_exprs.len() as i32;
                         let func = find_window_function_checked(&registry, &inner_name, num_args)?;
                         let is_builtin = !self.is_custom_window_function(&func);
+                        let func = self.window_min_max_ranked(
+                            func,
+                            is_builtin,
+                            &inner_name,
+                            &inner_args,
+                            inner_spec.frame.as_ref(),
+                            from.as_ref(),
+                        );
                         let func = self.window_function_with_arg_subtypes(func, &inner_args);
                         let ob = inner_spec.order_by.clone();
                         let pb = inner_spec.partition_by.clone();
@@ -135836,6 +135868,62 @@ impl Connection {
             return func;
         }
         Arc::new(fsqlite_func::WindowWithArgSubtypes::new(func, arg_subtypes))
+    }
+
+    /// bd-2gaa6: the function a builtin `min()` / `max()` window call over
+    /// `frame` (None: the default frame) evaluates with. It ranks values by
+    /// the argument's collating sequence (a column's of `from`, or an explicit
+    /// COLLATE) and breaks ties as SQLite does for the frame: the earlier
+    /// value when the frame starts UNBOUNDED PRECEDING or has any EXCLUDE
+    /// clause (EXCLUDE NO OTHERS included: SQLite rescans such frames too),
+    /// the later one otherwise
+    /// ([`fsqlite_func::window_builtins::WindowMinMaxCollated`]). Any other
+    /// call keeps `func`.
+    fn window_min_max_ranked(
+        &self,
+        func: Arc<ErasedWindowFunction>,
+        is_builtin: bool,
+        name: &str,
+        args: &FunctionArgs,
+        frame: Option<&FrameSpec>,
+        from: Option<&FromClause>,
+    ) -> Arc<ErasedWindowFunction> {
+        let max = if name.eq_ignore_ascii_case("max") {
+            true
+        } else if name.eq_ignore_ascii_case("min") {
+            false
+        } else {
+            return func;
+        };
+        let FunctionArgs::List(arg_exprs) = args else {
+            return func;
+        };
+        if !is_builtin || arg_exprs.len() != 1 {
+            return func;
+        }
+        let later_wins_ties = frame.is_some_and(|frame| {
+            !matches!(frame.start, FrameBound::UnboundedPreceding) && frame.exclude.is_none()
+        });
+        let collation = {
+            let schemas = self.schema.borrow();
+            let from_lookup = from.map(|from| build_from_clause_collation_lookup(from, &schemas));
+            select_expr_effective_collation(&arg_exprs[0], from_lookup.as_ref(), &schemas)
+        };
+        if collation.is_none() && !later_wins_ties {
+            return func;
+        }
+        let registry = lock_unpoisoned(self.collation_registry.as_ref()).clone();
+        let ordering: fsqlite_func::window_builtins::WindowValueOrdering =
+            Arc::new(move |a: &SqliteValue, b: &SqliteValue| {
+                cmp_sqlite_values_collated_snapshot(a, b, collation.as_deref(), &registry)
+            });
+        Arc::new(fsqlite_func::WindowAdapter::new(
+            fsqlite_func::window_builtins::WindowMinMaxCollated::new(
+                max,
+                later_wins_ties,
+                ordering,
+            ),
+        ))
     }
 
     /// The arguments to evaluate for a builtin JSON aggregate window call

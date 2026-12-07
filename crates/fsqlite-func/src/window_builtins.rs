@@ -31,6 +31,7 @@
 )]
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use fsqlite_error::{FrankenError, Result};
 use fsqlite_types::SqliteValue;
@@ -1186,6 +1187,85 @@ impl WindowFunction for WindowMaxFunc {
     }
 }
 
+/// The order a [`WindowMinMaxCollated`] ranks its values in.
+pub type WindowValueOrdering =
+    Arc<dyn Fn(&SqliteValue, &SqliteValue) -> std::cmp::Ordering + Send + Sync>;
+
+/// `min()` / `max()` over a window frame, ranked by the argument's collating
+/// sequence as SQLite's window code ranks them (bd-2gaa6).
+///
+/// SQLite's `minmaxStep` compares with the argument's collation and keeps the
+/// earlier of two equal values: the answer over a frame that starts UNBOUNDED
+/// PRECEDING or carries any EXCLUDE clause (NO OTHERS too). Any other frame
+/// SQLite keeps in an ephemeral index ordered by (argument, insertion counter)
+/// and reads its last entry, so of two equal values the later row's wins
+/// (`later_wins_ties`).
+/// Rows must be stepped in frame order. Like [`WindowMinFunc`] it has no
+/// inverse: a frame that loses rows is aggregated afresh.
+pub struct WindowMinMaxCollated {
+    max: bool,
+    later_wins_ties: bool,
+    ordering: WindowValueOrdering,
+}
+
+impl WindowMinMaxCollated {
+    /// `max()` when `max`, else `min()`, ranking values by `ordering`.
+    pub fn new(max: bool, later_wins_ties: bool, ordering: WindowValueOrdering) -> Self {
+        Self {
+            max,
+            later_wins_ties,
+            ordering,
+        }
+    }
+}
+
+impl WindowFunction for WindowMinMaxCollated {
+    type State = Option<SqliteValue>;
+
+    fn initial_state(&self) -> Self::State {
+        None
+    }
+
+    fn step(&self, state: &mut Self::State, args: &[SqliteValue]) -> Result<()> {
+        let Some(arg) = args.first().filter(|arg| !arg.is_null()) else {
+            return Ok(());
+        };
+        let replace = state.as_ref().is_none_or(|best| {
+            let order = (self.ordering)(arg, best);
+            let better = if self.max {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Less
+            };
+            order == better || (self.later_wins_ties && order == std::cmp::Ordering::Equal)
+        });
+        if replace {
+            *state = Some(arg.clone());
+        }
+        Ok(())
+    }
+
+    fn inverse(&self, _state: &mut Self::State, _args: &[SqliteValue]) -> Result<()> {
+        Ok(())
+    }
+
+    fn value(&self, state: &Self::State) -> Result<SqliteValue> {
+        Ok(state.clone().unwrap_or(SqliteValue::Null))
+    }
+
+    fn finalize(&self, state: Self::State) -> Result<SqliteValue> {
+        Ok(state.unwrap_or(SqliteValue::Null))
+    }
+
+    fn num_args(&self) -> i32 {
+        1
+    }
+
+    fn name(&self) -> &str {
+        if self.max { "MAX" } else { "MIN" }
+    }
+}
+
 pub type WindowAvgState = WindowSumState;
 
 pub struct WindowAvgFunc;
@@ -2159,6 +2239,49 @@ mod tests {
             .step(&mut max_state, std::slice::from_ref(&blob_value))
             .unwrap();
         assert_eq!(WindowMaxFunc.value(&max_state).unwrap(), blob_value);
+    }
+
+    #[test]
+    fn test_window_min_max_collated_ranks_and_breaks_ties_as_sqlite() {
+        // A case-folding order stands in for NOCASE.
+        let nocase: WindowValueOrdering =
+            Arc::new(|a: &SqliteValue, b: &SqliteValue| match (a, b) {
+                (SqliteValue::Text(a), SqliteValue::Text(b)) => a
+                    .as_str()
+                    .to_ascii_lowercase()
+                    .cmp(&b.as_str().to_ascii_lowercase()),
+                _ => cmp_values(a, b),
+            });
+        let run = |max: bool, later_wins_ties: bool, values: &[SqliteValue]| {
+            let function = WindowMinMaxCollated::new(max, later_wins_ties, Arc::clone(&nocase));
+            let mut state = function.initial_state();
+            for value in values {
+                function
+                    .step(&mut state, std::slice::from_ref(value))
+                    .unwrap();
+            }
+            function.value(&state).unwrap()
+        };
+        let frame = [
+            text("b"),
+            text("B"),
+            SqliteValue::Null,
+            text("a"),
+            text("A"),
+        ];
+        // The order ranks ("A" is the BINARY minimum); the earlier of two
+        // equal values wins, as minmaxStep keeps it.
+        assert_eq!(run(false, false, &frame), text("a"));
+        assert_eq!(run(true, false, &frame), text("b"));
+        // A sliding frame's ephemeral index answers the later one.
+        assert_eq!(run(false, true, &frame), text("A"));
+        assert_eq!(run(true, true, &frame), text("B"));
+        // A strictly better value wins whatever the tie rule; NULL never
+        // does; an empty or all-NULL frame is NULL.
+        assert_eq!(run(false, true, &[text("a"), text("b")]), text("a"));
+        assert_eq!(run(true, true, &[text("b"), text("a")]), text("b"));
+        assert_eq!(run(false, false, &[SqliteValue::Null]), SqliteValue::Null);
+        assert_eq!(run(true, true, &[]), SqliteValue::Null);
     }
 
     // ── group_concat / string_agg ────────────────────────────────────
