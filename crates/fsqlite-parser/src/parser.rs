@@ -1380,7 +1380,7 @@ impl Parser {
         let mut joins = Vec::new();
         loop {
             if let Some(jt) = self.try_join_type()? {
-                let table = self.parse_table_or_subquery()?;
+                let table = crate::expr::later_from_item(self.parse_table_or_subquery()?);
                 let constraint = self.parse_join_constraint()?;
                 if jt.natural && constraint.is_some() {
                     return Err(self.err_msg("a NATURAL join may not have an ON or USING clause"));
@@ -1392,7 +1392,7 @@ impl Parser {
                     omitted_using: Vec::new(),
                 });
             } else if self.eat(&TokenKind::Comma) {
-                let table = self.parse_table_or_subquery()?;
+                let table = crate::expr::later_from_item(self.parse_table_or_subquery()?);
                 let constraint = self.parse_join_constraint()?;
                 joins.push(JoinClause {
                     join_type: JoinType {
@@ -1436,9 +1436,14 @@ impl Parser {
                     alias,
                 });
             }
-            // Parenthesized join
+            // Parenthesized join. Mirrors TableParenJoinDone (bd-d88ts).
             let fc = self.parse_from_clause()?;
             self.expect_token(&TokenKind::RightParen)?;
+            if crate::expr::paren_from_is_single_source(&fc)
+                && let Some(alias) = self.try_table_alias()?
+            {
+                return Ok(crate::expr::paren_from_single_source(fc, Some(alias)));
+            }
             return Ok(TableOrSubquery::ParenJoin(Box::new(fc)));
         }
 
@@ -5314,6 +5319,85 @@ mod tests {
             }
         } else {
             unreachable!("expected Select");
+        }
+    }
+
+    #[test]
+    fn select_paren_single_source_alias_follows_stock_bd_d88ts() {
+        fn from_of(sql: &str) -> FromClause {
+            let Statement::Select(select) = parse_one(sql) else {
+                unreachable!("expected Select: {sql}");
+            };
+            let SelectCore::Select {
+                from: Some(from), ..
+            } = select.body.select
+            else {
+                unreachable!("expected SELECT with FROM: {sql}");
+            };
+            from
+        }
+        // Stock's one-source reduction: the source keeps its name, schema,
+        // subquery, function arguments and index hint, and takes the outer
+        // alias in place of its own. After a JOIN or comma it runs even with
+        // no outer alias, so `u JOIN (t AS z)` names `t`.
+        for (paren, plain) in [
+            ("SELECT * FROM (t) AS z", "SELECT * FROM t AS z"),
+            ("SELECT * FROM (t) z", "SELECT * FROM t AS z"),
+            ("SELECT * FROM ((t)) AS z", "SELECT * FROM t AS z"),
+            ("SELECT * FROM ((t AS y)) AS z", "SELECT * FROM t AS z"),
+            ("SELECT * FROM ((t) AS y) AS z", "SELECT * FROM t AS z"),
+            (
+                "SELECT * FROM (main.t INDEXED BY i) AS z",
+                "SELECT * FROM main.t AS z INDEXED BY i",
+            ),
+            (
+                "SELECT * FROM ((SELECT 1) AS r) AS s",
+                "SELECT * FROM (SELECT 1) AS s",
+            ),
+            (
+                "SELECT * FROM (json_each('[1]')) AS w",
+                "SELECT * FROM json_each('[1]') AS w",
+            ),
+            (
+                "SELECT * FROM u LEFT JOIN (t) AS z USING (a)",
+                "SELECT * FROM u LEFT JOIN t AS z USING (a)",
+            ),
+            (
+                "SELECT * FROM u JOIN (t AS z) ON 1",
+                "SELECT * FROM u JOIN t ON 1",
+            ),
+            (
+                "SELECT * FROM u, ((SELECT 1) AS r)",
+                "SELECT * FROM u, (SELECT 1)",
+            ),
+        ] {
+            assert_eq!(
+                from_of(paren).to_string(),
+                from_of(plain).to_string(),
+                "{paren}"
+            );
+        }
+        // A first parenthesized item without an outer alias is the inner list
+        // itself, its alias included, and several sources stay a join.
+        let first = from_of("SELECT * FROM (t AS z)");
+        let TableOrSubquery::ParenJoin(inner) = &first.source else {
+            unreachable!("expected the parenthesized list: {first:?}");
+        };
+        assert_eq!(inner.to_string(), "t AS z");
+        let later = from_of("SELECT * FROM u JOIN (t JOIN v) ON 1");
+        assert!(matches!(
+            later.joins[0].table,
+            TableOrSubquery::ParenJoin(_)
+        ));
+        // Stock rejects these too: nothing follows the outer alias.
+        for sql in [
+            "SELECT * FROM (t) AS z INDEXED BY i",
+            "SELECT * FROM (t) AS z AS y",
+            "SELECT * FROM (t) AS z y",
+            "SELECT * FROM (t) AS",
+        ] {
+            let (_, errs) = Parser::from_sql(sql).parse_all();
+            assert!(!errs.is_empty(), "expected a syntax error for `{sql}`");
         }
     }
 

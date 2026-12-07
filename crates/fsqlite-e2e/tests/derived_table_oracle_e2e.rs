@@ -217,3 +217,86 @@ fn derived_two_joined() {
         .await;
     });
 }
+
+/// bd-d88ts: stock gives an alias after a parenthesized FROM list with one
+/// source to that source, through any nesting (parse.y `seltablist ::=
+/// stl_prefix LP seltablist RP as on_using`), and after a JOIN or comma it
+/// drops the source's own alias. Every query must succeed in both engines (no
+/// Err/Err pass), the references stock rejects must fail in both, and the
+/// UPDATE and DELETE must change the same rows.
+#[test]
+fn derived_paren_single_source_alias_bd_d88ts() {
+    asupersync::test_utils::run_test(|| async {
+        let f = Connection::open(":memory:").await.unwrap();
+        let r = rusqlite::Connection::open_in_memory().unwrap();
+        for s in [
+            "CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT)",
+            "INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, 'z')",
+            "CREATE TABLE u (a INTEGER PRIMARY KEY, c TEXT)",
+            "INSERT INTO u VALUES (1, 'p'), (2, 'q')",
+            "CREATE INDEX tb ON t (b)",
+        ] {
+            f.execute(s).await.unwrap();
+            r.execute_batch(s).unwrap();
+        }
+        let mut mismatches = Vec::new();
+        for q in [
+            "SELECT z.a FROM (t) AS z ORDER BY 1",
+            "SELECT z.a FROM (t) z ORDER BY 1",
+            "SELECT z.a FROM ((t)) AS z ORDER BY 1",
+            "SELECT z.a FROM ((t) AS z) ORDER BY 1",
+            "SELECT y.a FROM ((t AS z)) AS y ORDER BY 1",
+            "SELECT z.a, u.c FROM (t) AS z JOIN u USING (a) ORDER BY 1",
+            "SELECT u.c, z.b FROM u LEFT JOIN (t) AS z ON z.a = u.a + 1 ORDER BY u.a",
+            "SELECT s.b FROM ((SELECT b FROM t) AS r) AS s ORDER BY 1",
+            "SELECT z.a FROM (main.t) AS z ORDER BY 1",
+            "SELECT z.a FROM (t INDEXED BY tb) AS z WHERE z.b > 'x' ORDER BY 1",
+            "SELECT w.value FROM (json_each('[5,6]')) AS w ORDER BY 1",
+            "SELECT count(*) FROM (t) AS z, (u) AS w WHERE z.a = w.a",
+            // After a JOIN the source's own alias is dropped: `t` names it.
+            "SELECT t.a FROM u JOIN (t AS z) ON t.a = u.a ORDER BY 1",
+            // A first item without an outer alias keeps its own.
+            "SELECT z.a FROM (t AS z) ORDER BY 1",
+            "SELECT r.b FROM ((SELECT b FROM t) AS r) ORDER BY 1",
+        ] {
+            match (frank_rows(&f, q).await, sqlite_rows(&r, q)) {
+                (Ok(a), Ok(b)) if a == b => {}
+                (a, b) => mismatches.push(format!("{q}\n  frank: {a:?}\n  csql:  {b:?}")),
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "{} mismatch(es)\n{}",
+            mismatches.len(),
+            mismatches.join("\n")
+        );
+        // Stock drops a later parenthesized source's own alias, an outer alias
+        // hides the table name, and nothing may follow the outer alias.
+        for q in [
+            "SELECT z.a FROM u JOIN (t AS z) ON z.a = u.a",
+            "SELECT r.b FROM u, ((SELECT b FROM t) AS r)",
+            "SELECT t.a FROM (t) AS z",
+            "SELECT z.a FROM (t) AS z INDEXED BY tb",
+        ] {
+            assert!(sqlite_rows(&r, q).is_err(), "csql must reject `{q}`");
+            assert!(frank_rows(&f, q).await.is_err(), "frank must reject `{q}`");
+        }
+        for s in [
+            "UPDATE t SET b = 'X' FROM (u) AS w WHERE w.a = t.a AND w.c = 'p'",
+            "DELETE FROM t WHERE a IN (SELECT z.a FROM ((t)) AS z WHERE z.b = 'y')",
+        ] {
+            f.execute(s)
+                .await
+                .unwrap_or_else(|e| panic!("frank `{s}`: {e}"));
+            r.execute_batch(s)
+                .unwrap_or_else(|e| panic!("csql `{s}`: {e}"));
+        }
+        let q = "SELECT a, b FROM t ORDER BY a";
+        let expected = vec![
+            vec!["1".to_owned(), "'X'".to_owned()],
+            vec!["3".to_owned(), "'z'".to_owned()],
+        ];
+        assert_eq!(sqlite_rows(&r, q), Ok(expected.clone()));
+        assert_eq!(frank_rows(&f, q).await, Ok(expected));
+    });
+}

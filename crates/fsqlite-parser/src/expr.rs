@@ -340,6 +340,78 @@ pub(crate) fn validate_frame_end(
     Ok(())
 }
 
+/// Whether a parenthesized FROM list stands for one source: `(x)`, `((x))`, ...
+/// Stock reduces an inner first item without an alias to the inner list
+/// itself, so nesting adds nothing (parse.y `seltablist ::= stl_prefix LP
+/// seltablist RP as on_using`). Iterative: the nesting can be deep (bd-d88ts).
+pub(crate) fn paren_from_is_single_source(mut from: &FromClause) -> bool {
+    loop {
+        if !from.joins.is_empty() {
+            return false;
+        }
+        match &from.source {
+            TableOrSubquery::ParenJoin(inner) => from = inner,
+            _ => return true,
+        }
+    }
+}
+
+/// The source a parenthesized FROM list with one source stands for, renamed
+/// the way stock's one-source reduction renames it: it keeps its name,
+/// schema, subquery, table-function arguments and index hint, and takes
+/// `alias`, even `None`, in place of its own (bd-d88ts). The caller checks
+/// [`paren_from_is_single_source`]. Consumes the nesting iteratively.
+pub(crate) fn paren_from_single_source(from: FromClause, alias: Option<String>) -> TableOrSubquery {
+    debug_assert!(paren_from_is_single_source(&from));
+    let mut source = from.source;
+    loop {
+        source = match source {
+            TableOrSubquery::ParenJoin(inner) => {
+                let FromClause { source, .. } = *inner;
+                source
+            }
+            TableOrSubquery::Table {
+                name,
+                index_hint,
+                time_travel,
+                ..
+            } => {
+                return TableOrSubquery::Table {
+                    name,
+                    alias,
+                    index_hint,
+                    time_travel,
+                };
+            }
+            TableOrSubquery::Subquery { query, .. } => {
+                return TableOrSubquery::Subquery { query, alias };
+            }
+            TableOrSubquery::TableFunction {
+                schema, name, args, ..
+            } => {
+                return TableOrSubquery::TableFunction {
+                    schema,
+                    name,
+                    args,
+                    alias,
+                };
+            }
+        };
+    }
+}
+
+/// A FROM item after a JOIN or comma. Stock's one-source reduction runs there
+/// even without an outer alias, so a parenthesized single source loses its own
+/// alias: `u JOIN (t AS z)` names `t`, not `z` (bd-d88ts).
+pub(crate) fn later_from_item(table: TableOrSubquery) -> TableOrSubquery {
+    match table {
+        TableOrSubquery::ParenJoin(from) if paren_from_is_single_source(&from) => {
+            paren_from_single_source(*from, None)
+        }
+        table => table,
+    }
+}
+
 // Boxing the large variants would add heap traffic to the shallow parse path
 // that this inline stack is specifically intended to keep allocation-free.
 #[allow(clippy::large_enum_variant)]
@@ -3277,7 +3349,7 @@ impl<'a> ParseMachine<'a> {
                 })
             }
             ParseControl::FromTableDone { build, join_type } => {
-                let table = self.pop_table()?;
+                let table = later_from_item(self.pop_table()?);
                 if self.parser.eat_kind(&TokenKind::KwOn) {
                     self.controls.push(ParseControl::FromJoinConstraintDone {
                         build,
@@ -3322,10 +3394,17 @@ impl<'a> ParseMachine<'a> {
             ParseControl::TableParenJoinDone => {
                 let from = self.pop_from()?;
                 self.parser.expect_token(&TokenKind::RightParen)?;
-                self.values
-                    .push(MachineValue::Table(TableOrSubquery::ParenJoin(Box::new(
-                        from,
-                    ))));
+                // An alias after the paren goes to the list's single source,
+                // as in stock (bd-d88ts); a list of several sources takes
+                // none here (bd-rpue6).
+                let table = if paren_from_is_single_source(&from)
+                    && let Some(alias) = self.parser.try_table_alias()?
+                {
+                    paren_from_single_source(from, Some(alias))
+                } else {
+                    TableOrSubquery::ParenJoin(Box::new(from))
+                };
+                self.values.push(MachineValue::Table(table));
                 Ok(())
             }
             ParseControl::TableFunctionArgDone {
@@ -5758,6 +5837,13 @@ mod tests {
             "SELECT sum(x) OVER (ROWS 1 FOLLOWING) FROM t",
             "SELECT sum(x) OVER (ROWS BETWEEN CURRENT ROW AND 1 PRECEDING) FROM t",
             "VALUES 1",
+            "SELECT z.a FROM (t) AS z",
+            "SELECT z.a FROM ((t AS y)) z",
+            "SELECT * FROM u JOIN (t AS z) ON 1",
+            "SELECT * FROM u, ((SELECT 1) AS r)",
+            "SELECT * FROM (json_each('[1]')) AS w",
+            "SELECT * FROM (t JOIN u) AS j",
+            "SELECT * FROM (t) AS z INDEXED BY i",
         ] {
             assert_select_machine_matches_recursive_oracle(sql);
         }
