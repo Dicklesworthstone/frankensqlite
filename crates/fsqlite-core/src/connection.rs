@@ -71615,6 +71615,17 @@ impl Connection {
         )
     }
 
+    /// Whether `select` holds a subquery the compiled lanes cannot run: the
+    /// tests the SELECT dispatcher uses to send a statement to
+    /// [`Self::execute_correlated_subquery_where_fallback`] (bd-k3ow1).
+    fn select_subqueries_need_row_evaluation(&self, select: &SelectStatement) -> bool {
+        self.select_correlated_exists_where_requires_fallback(select)
+            || select_has_unsupported_correlated_scalar_subquery(select, self)
+            || select_has_unsupported_correlated_exists_subquery(select, self)
+            || select_has_in_subquery_operand_requiring_semantic_fallback(select, self)
+            || select_has_correlated_in_subquery(select, self)
+    }
+
     async fn execute_correlated_subquery_where_fallback(
         &self,
         cx: &Cx,
@@ -71648,6 +71659,30 @@ impl Connection {
             self.execute_group_by_join_select(cx, &bound, None, resolved_limit)
                 .await
                 .map(|(rows, _)| rows)
+        } else if has_window_functions(&bound) {
+            // bd-k3ow1: the join executor reads `f(...) OVER (...)` as a plain
+            // call (count(*) and sum gave NULL, max(x) gave x), so a window
+            // query takes the window executor here, as on the dispatcher's own
+            // window path. That executor does not apply DISTINCT.
+            let resolved_limit = self.resolve_expression_only_limit(&bound, None).await?;
+            if resolved_limit.is_some_and(|limit| limit.limit == 0) {
+                self.validate_select_before_limit_zero_short_circuit(&bound)?;
+                return Ok(Vec::new());
+            }
+            bound.limit = None;
+            let distinct = is_distinct_select(&bound);
+            let output_window = if distinct { None } else { resolved_limit };
+            let (mut rows, _) = self
+                .execute_window_select(&bound, None, output_window)
+                .await?;
+            if distinct {
+                let schema_snap = self.schema.borrow().clone();
+                let collations = self.select_result_collations_for_connection(&bound, &schema_snap);
+                let registry = lock_unpoisoned(self.collation_registry.as_ref()).clone();
+                dedup_rows_collated(&mut rows, &collations, &registry);
+                apply_resolved_expression_limit(&mut rows, resolved_limit);
+            }
+            Ok(rows)
         } else {
             self.execute_join_select(&bound, None).await
         }
@@ -133581,6 +133616,7 @@ impl Connection {
         let SelectCore::Select {
             columns,
             from,
+            where_clause,
             windows,
             ..
         } = &select.body.select
@@ -133605,14 +133641,18 @@ impl Connection {
         // too, as the GROUP BY phase one does. Mixed-schema queries also
         // need the materializer: the table compiler cannot resolve attached
         // tables or their surviving WHERE probes (bd-3oyv2). Filtering must
-        // finish before the window partitions are formed.
+        // finish before the window partitions are formed. A WHERE subquery
+        // the compiled lanes cannot run (a correlated one outside their
+        // subset) is evaluated per row by the materializer too (bd-k3ow1).
         let has_join = self.time_travel_active.get()
             || self.attached_select_requires_local_fallback(select)?
             || from.as_ref().is_some_and(|f| {
                 !f.joins.is_empty()
                     || !matches!(&f.source, TableOrSubquery::Table { name, .. }
                         if name.schema.as_deref().is_none_or(is_builtin_schema))
-            });
+            })
+            || (where_clause.as_deref().is_some_and(expr_has_any_subquery)
+                && self.select_subqueries_need_row_evaluation(&build_raw_scan_select(select)));
         let join_sources: Vec<&TableOrSubquery> = from
             .as_ref()
             .map(|from_clause| {
@@ -134007,6 +134047,68 @@ impl Connection {
             WindowScanRows::Flat(rows)
         };
 
+        // bd-k3ow1: the window computation below cannot evaluate a subquery.
+        // A window argument, FILTER, PARTITION BY or ORDER BY term that holds
+        // one is evaluated here instead, once per scanned row and in that
+        // order, as the output columns' subqueries are. Its values become a
+        // hidden trailing column of each row, and the term reads that column
+        // by its slot. Each occurrence gets its own column, even in a named
+        // window several functions use: stock never finds two window specs
+        // equal when a term holds a subquery, so a later window's JSON result
+        // loses its subtype there (window_specs_share_outer_stage).
+        let mut col_map = col_map;
+        let lifted_base_slot = col_map.len();
+        let mut lifted_window_inputs: Vec<Expr> = Vec::new();
+        let mut lift_window_input = |expr: &mut Expr| {
+            if expr_has_any_subquery(expr) {
+                let slot = lifted_base_slot + lifted_window_inputs.len();
+                let column = Expr::Column(
+                    ColumnRef::qualified(
+                        join_col_map_slot_qualifier(slot),
+                        lifted_window_input_name(slot),
+                    ),
+                    Span::ZERO,
+                );
+                lifted_window_inputs.push(std::mem::replace(expr, column));
+            }
+        };
+        for (((args, filter), partition_by), order_by) in win_args
+            .iter_mut()
+            .zip(win_filters.iter_mut())
+            .zip(win_partition_by.iter_mut())
+            .zip(win_order_by.iter_mut())
+        {
+            args.iter_mut().for_each(&mut lift_window_input);
+            if let Some(filter) = filter {
+                lift_window_input(filter);
+            }
+            partition_by.iter_mut().for_each(&mut lift_window_input);
+            for term in order_by {
+                lift_window_input(&mut term.expr);
+            }
+        }
+        if !lifted_window_inputs.is_empty() {
+            let mut rows = Vec::with_capacity(row_values.len());
+            for row in row_values.iter_rows() {
+                let mut values = Vec::with_capacity(row.len() + lifted_window_inputs.len());
+                values.extend_from_slice(row);
+                for expr in &lifted_window_inputs {
+                    values.push(
+                        self.eval_row_expr_allowing_subqueries_with_using(
+                            expr, row, &col_map, using_skip,
+                        )
+                        .await?,
+                    );
+                }
+                rows.push(values);
+            }
+            row_values = WindowScanRows::Rows(rows);
+            col_map.extend(
+                (lifted_base_slot..lifted_base_slot + lifted_window_inputs.len())
+                    .map(|slot| (String::new(), lifted_window_input_name(slot), true)),
+            );
+        }
+
         // bd-30fvr / bd-mlzvi: SQLite checks window frame offsets on the first
         // row of a partition (windowCheckValue in sqlite3WindowCodeStep), after
         // discarding frames of the eight builtin ranking functions. When the
@@ -134105,6 +134207,17 @@ impl Connection {
             .transpose()?;
         let collation_registry_snap = lock_unpoisoned(self.collation_registry.as_ref()).clone();
         let resolve_expr_collation = |expr: &Expr| -> Option<String> {
+            // A lifted term takes the collation of the expression it holds.
+            let expr = match expr {
+                Expr::Column(col_ref, _) => col_ref
+                    .table
+                    .as_deref()
+                    .and_then(parse_join_col_map_slot_qualifier)
+                    .and_then(|slot| slot.checked_sub(lifted_base_slot))
+                    .and_then(|index| lifted_window_inputs.get(index))
+                    .unwrap_or(expr),
+                _ => expr,
+            };
             select_expr_effective_collation(
                 expr,
                 collation_from_lookup.as_ref(),
@@ -220504,6 +220617,12 @@ const JOIN_COL_MAP_SLOT_QUALIFIER_PREFIX: &str = "\u{0}fsqlite-join-slot\u{0}";
 
 fn join_col_map_slot_qualifier(slot: usize) -> String {
     format!("{JOIN_COL_MAP_SLOT_QUALIFIER_PREFIX}{slot}")
+}
+
+/// The name of the hidden column that a window input holding a subquery is
+/// lifted into (bd-k3ow1). The column is read through its slot qualifier.
+fn lifted_window_input_name(slot: usize) -> String {
+    format!("window input {slot}")
 }
 
 fn parse_join_col_map_slot_qualifier(prefix: &str) -> Option<usize> {
