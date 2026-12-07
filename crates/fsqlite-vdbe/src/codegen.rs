@@ -13170,9 +13170,28 @@ fn emit_top_n_bound_register(
     Some(bound_reg)
 }
 
+/// A LIMIT written as a zero or negative integer literal (under any unary
+/// signs or COLLATE) cannot feed a top-N sorter; any other LIMIT can.
 fn limit_clause_can_enable_top_n(limit_clause: Option<&LimitClause>) -> bool {
+    fn signed_integer_literal(expr: &Expr) -> Option<i64> {
+        match expr {
+            Expr::Literal(Literal::Integer(value), _) => Some(*value),
+            Expr::UnaryOp {
+                op: fsqlite_ast::UnaryOp::Plus,
+                expr,
+                ..
+            }
+            | Expr::Collate { expr, .. } => signed_integer_literal(expr),
+            Expr::UnaryOp {
+                op: fsqlite_ast::UnaryOp::Negate,
+                expr,
+                ..
+            } => signed_integer_literal(expr)?.checked_neg(),
+            _ => None,
+        }
+    }
     limit_clause
-        .is_some_and(|clause| order_by_integer_ordinal(&clause.limit).is_none_or(|limit| limit > 0))
+        .is_some_and(|clause| signed_integer_literal(&clause.limit).is_none_or(|limit| limit > 0))
 }
 
 // ---------------------------------------------------------------------------
@@ -49652,22 +49671,34 @@ fn ordered_distinct_projection_mode(
 /// Resolve an ORDER BY integer ordinal, including SQLite's signed-literal
 /// forms (`+1` is ordinal 1 and `-1` is an out-of-range ordinal).
 ///
-/// COLLATE wrappers do not turn an ordinal into a constant expression. The
-/// checked negation keeps the pathological `-i64::MIN` AST fail-closed.
+/// Top-level COLLATE wrappers do not turn an ordinal into a constant
+/// expression. Below them stock (`sqlite3ExprIsInteger`) follows only unary
+/// signs, down to an integer literal that fits a 32-bit `int`
+/// (`0..=2147483647`); any other integer (`ORDER BY 2147483648`) and a COLLATE
+/// under a sign are ordinary constant expressions (bd-y7vua).
 fn order_by_integer_ordinal(expr: &Expr) -> Option<i64> {
     match expr {
-        Expr::Literal(Literal::Integer(value), _) => Some(*value),
+        Expr::Collate { expr, .. } => order_by_integer_ordinal(expr),
+        _ => signed_ordinal_literal(expr),
+    }
+}
+
+/// The signed part of an ORDER BY ordinal below its COLLATE wrappers.
+fn signed_ordinal_literal(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::Literal(Literal::Integer(value), _) => {
+            (0..=i64::from(i32::MAX)).contains(value).then_some(*value)
+        }
         Expr::UnaryOp {
             op: fsqlite_ast::UnaryOp::Plus,
             expr,
             ..
-        }
-        | Expr::Collate { expr, .. } => order_by_integer_ordinal(expr),
+        } => signed_ordinal_literal(expr),
         Expr::UnaryOp {
             op: fsqlite_ast::UnaryOp::Negate,
             expr,
             ..
-        } => order_by_integer_ordinal(expr)?.checked_neg(),
+        } => signed_ordinal_literal(expr).map(|value| -value),
         _ => None,
     }
 }
@@ -54906,9 +54937,10 @@ fn try_emit_complex_in_subquery(
     {
         return false;
     }
-    // This helper accepts exactly one output column. Integer ORDER BY terms
-    // are ordinals, so anything other than 1 is an out-of-range error rather
-    // than a constant sort expression.
+    // This helper accepts exactly one output column. An ordinal ORDER BY term
+    // (an integer literal that fits 32 bits, see `order_by_integer_ordinal`)
+    // other than 1 is an out-of-range error rather than a constant sort
+    // expression.
     if subquery
         .order_by
         .iter()

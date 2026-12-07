@@ -1596,11 +1596,9 @@ pub(super) fn bind_placeholders_in_select_iter(
     bind_state: &mut BindParamState,
     params: &[SqliteValue],
 ) -> Result<()> {
-    let pre_order_ordinals = collect_order_by_ordinal_flags(DeepSubqueryItem::Select(select));
+    let was_ordinal = collect_ordinal_term_flags(DeepSubqueryItem::Select(select));
     bind_placeholders_walk(MutAstTask::Select(select), bind_state, params)?;
-    if pre_order_ordinals.iter().any(|was_ordinal| !*was_ordinal) {
-        protect_newly_ordinal_order_by_terms(MutAstTask::Select(select), &pre_order_ordinals);
-    }
+    keep_substituted_terms_constant(MutAstTask::Select(select), &was_ordinal);
     Ok(())
 }
 
@@ -1610,11 +1608,9 @@ pub(super) fn bind_placeholders_in_expr_iter(
     bind_state: &mut BindParamState,
     params: &[SqliteValue],
 ) -> Result<()> {
-    let pre_order_ordinals = collect_order_by_ordinal_flags(DeepSubqueryItem::Expr(expr));
+    let was_ordinal = collect_ordinal_term_flags(DeepSubqueryItem::Expr(expr));
     bind_placeholders_walk(MutAstTask::Expr(expr), bind_state, params)?;
-    if pre_order_ordinals.iter().any(|was_ordinal| !*was_ordinal) {
-        protect_newly_ordinal_order_by_terms(MutAstTask::Expr(expr), &pre_order_ordinals);
-    }
+    keep_substituted_terms_constant(MutAstTask::Expr(expr), &was_ordinal);
     Ok(())
 }
 
@@ -1624,15 +1620,15 @@ pub(super) fn bind_placeholders_in_from_iter(
     bind_state: &mut BindParamState,
     params: &[SqliteValue],
 ) -> Result<()> {
-    let pre_order_ordinals = collect_order_by_ordinal_flags(DeepSubqueryItem::From(from));
+    let was_ordinal = collect_ordinal_term_flags(DeepSubqueryItem::From(from));
     bind_placeholders_walk(MutAstTask::From(from), bind_state, params)?;
-    if pre_order_ordinals.iter().any(|was_ordinal| !*was_ordinal) {
-        protect_newly_ordinal_order_by_terms(MutAstTask::From(from), &pre_order_ordinals);
-    }
+    keep_substituted_terms_constant(MutAstTask::From(from), &was_ordinal);
     Ok(())
 }
 
-fn collect_order_by_ordinal_flags(root: DeepSubqueryItem<'_>) -> Vec<bool> {
+/// Whether each ORDER BY and GROUP BY term under `root` is an ordinal as
+/// written, in the order [`keep_substituted_terms_constant`] visits them.
+fn collect_ordinal_term_flags(root: DeepSubqueryItem<'_>) -> Vec<bool> {
     let mut flags = Vec::new();
     let mut stack = vec![root];
     while let Some(item) = stack.pop() {
@@ -1680,6 +1676,9 @@ fn collect_order_by_ordinal_flags(root: DeepSubqueryItem<'_>) -> Vec<bool> {
                     }
                     if let Some(h) = having.as_deref() {
                         stack.push(DeepSubqueryItem::Expr(h));
+                    }
+                    for expr in group_by {
+                        flags.push(connection_order_by_integer_ordinal(expr).is_some());
                     }
                     for expr in group_by.iter().rev() {
                         stack.push(DeepSubqueryItem::Expr(expr));
@@ -1835,8 +1834,14 @@ fn collect_order_by_ordinal_flags(root: DeepSubqueryItem<'_>) -> Vec<bool> {
     flags
 }
 
-fn protect_newly_ordinal_order_by_terms(root: MutAstTask<'_>, pre_flags: &[bool]) {
-    let mut cursor = 0_usize;
+/// Apply [`keep_substituted_term_constant`] to every ORDER BY and GROUP BY
+/// term under `root` after a substitution; `was_ordinal` holds
+/// [`collect_ordinal_term_flags`] of the same tree before it (bd-y7vua).
+fn keep_substituted_terms_constant(root: MutAstTask<'_>, was_ordinal: &[bool]) {
+    if was_ordinal.iter().all(|was_ordinal| *was_ordinal) {
+        return;
+    }
+    let mut was_ordinal = was_ordinal.iter().copied();
     let mut stack = vec![root];
     while let Some(task) = stack.pop() {
         match task {
@@ -1848,22 +1853,10 @@ fn protect_newly_ordinal_order_by_terms(root: MutAstTask<'_>, pre_flags: &[bool]
                     stack.push(MutAstTask::Expr(&mut limit.limit));
                 }
                 for ordering in &mut sel.order_by {
-                    let was_ordinal = pre_flags.get(cursor).copied().unwrap_or(true);
-                    cursor = cursor.saturating_add(1);
-                    if !was_ordinal && connection_order_by_integer_ordinal(&ordering.expr).is_some()
-                    {
-                        let span = ordering.expr.span();
-                        let bound_expr = std::mem::replace(
-                            &mut ordering.expr,
-                            Expr::Literal(Literal::Null, span),
-                        );
-                        ordering.expr = Expr::BinaryOp {
-                            left: Box::new(Expr::Literal(Literal::Integer(0), span)),
-                            op: BinaryOp::Add,
-                            right: Box::new(bound_expr),
-                            span,
-                        };
-                    }
+                    keep_substituted_term_constant(
+                        &mut ordering.expr,
+                        was_ordinal.next().unwrap_or(true),
+                    );
                 }
                 for ordering in sel.order_by.iter_mut().rev() {
                     stack.push(MutAstTask::Expr(&mut ordering.expr));
@@ -1878,7 +1871,14 @@ fn protect_newly_ordinal_order_by_terms(root: MutAstTask<'_>, pre_flags: &[bool]
                     }
                 }
             }
-            MutAstTask::Core(core) => push_mut_select_core_children(core, &mut stack),
+            MutAstTask::Core(core) => {
+                if let SelectCore::Select { group_by, .. } = &mut *core {
+                    for expr in group_by {
+                        keep_substituted_term_constant(expr, was_ordinal.next().unwrap_or(true));
+                    }
+                }
+                push_mut_select_core_children(core, &mut stack);
+            }
             MutAstTask::From(from) => push_mut_from_children(from, &mut stack),
             MutAstTask::Source(source) => match source {
                 TableOrSubquery::Table { .. } => {}
@@ -2013,40 +2013,36 @@ pub(super) fn qualify_persistent_view_from_iter(
     qualify_persistent_view_walk(MutAstTask::From(from), scopes);
 }
 
-/// Iterative replacement for `connection_order_by_integer_ordinal`.
+/// Iterative replacement for `connection_order_by_integer_ordinal`: the
+/// COLLATE wrappers, then unary `+` / `-` over an integer literal in
+/// `0..=i32::MAX`, or over an expression stock's parser folds to integer zero
+/// (`0 AND x`).
 pub(super) fn connection_order_by_integer_ordinal_iter(mut expr: &Expr) -> Option<i64> {
-    let mut negate_count = 0_usize;
+    while let Expr::Collate { expr: inner, .. } = expr {
+        expr = inner;
+    }
+    let mut negative = false;
     loop {
         if expr_folds_to_integer_zero_via_and(expr) {
             return Some(0);
         }
         match expr {
             Expr::Literal(Literal::Integer(value), _) => {
-                return if negate_count == 0 {
-                    Some(*value)
-                } else {
-                    let negated = value.checked_neg()?;
-                    if negate_count % 2 == 1 {
-                        Some(negated)
-                    } else {
-                        negated.checked_neg()
-                    }
-                };
+                return (0..=i64::from(i32::MAX))
+                    .contains(value)
+                    .then_some(if negative { -*value } else { *value });
             }
             Expr::UnaryOp {
                 op: UnaryOp::Plus,
                 expr: inner,
                 ..
-            }
-            | Expr::Collate { expr: inner, .. } => {
-                expr = inner;
-            }
+            } => expr = inner,
             Expr::UnaryOp {
                 op: UnaryOp::Negate,
                 expr: inner,
                 ..
             } => {
-                negate_count = negate_count.saturating_add(1);
+                negative = !negative;
                 expr = inner;
             }
             _ => return None,
@@ -5261,7 +5257,11 @@ pub(super) fn bind_trigger_columns_in_select_iter(
     select: &mut SelectStatement,
     frame: &TriggerFrame<'_>,
 ) {
+    // bd-y7vua: `ORDER BY new.a` and `GROUP BY new.a` stay constants whatever
+    // new.a holds.
+    let was_ordinal = collect_ordinal_term_flags(DeepSubqueryItem::Select(select));
     bind_trigger_columns_walk(TrigBindTask::Select(select), frame);
+    keep_substituted_terms_constant(MutAstTask::Select(select), &was_ordinal);
 }
 
 pub(super) fn bind_trigger_columns_in_expr_inner_iter(
@@ -5270,6 +5270,7 @@ pub(super) fn bind_trigger_columns_in_expr_inner_iter(
     prefix_only: bool,
     trigger_table_name_shadowed: bool,
 ) {
+    let was_ordinal = collect_ordinal_term_flags(DeepSubqueryItem::Expr(expr));
     bind_trigger_columns_walk(
         TrigBindTask::Expr {
             expr,
@@ -5278,6 +5279,7 @@ pub(super) fn bind_trigger_columns_in_expr_inner_iter(
         },
         frame,
     );
+    keep_substituted_terms_constant(MutAstTask::Expr(expr), &was_ordinal);
 }
 
 pub(super) fn bind_trigger_columns_in_from_iter(
@@ -5285,6 +5287,7 @@ pub(super) fn bind_trigger_columns_in_from_iter(
     frame: &TriggerFrame<'_>,
     trigger_table_name_shadowed: bool,
 ) {
+    let was_ordinal = collect_ordinal_term_flags(DeepSubqueryItem::From(from));
     bind_trigger_columns_walk(
         TrigBindTask::From {
             from,
@@ -5293,6 +5296,7 @@ pub(super) fn bind_trigger_columns_in_from_iter(
         },
         frame,
     );
+    keep_substituted_terms_constant(MutAstTask::From(from), &was_ordinal);
 }
 
 enum TrigBindTask<'a> {

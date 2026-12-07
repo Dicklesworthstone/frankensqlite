@@ -34808,9 +34808,15 @@ impl Connection {
             return false;
         };
 
+        // bd-y7vua: codegen reads GROUP BY terms as written, so an ordinal
+        // (`GROUP BY +1`, `1 COLLATE nocase`) would compile as one constant
+        // group. `execute_group_by_select` resolves it to the result column.
         if group_by.is_empty()
             || !windows.is_empty()
             || !from.joins.is_empty()
+            || group_by
+                .iter()
+                .any(|term| connection_order_by_integer_ordinal(term).is_some())
             || !Self::select_order_by_matches_group_by_prefix(select, group_by)
         {
             return false;
@@ -75193,10 +75199,27 @@ impl Connection {
             for (i, term) in select.order_by.iter().enumerate() {
                 check_ordinal(&sqlite_ordinal(i + 1), "ORDER BY", &term.expr)?;
             }
-            if let SelectCore::Select { group_by, .. } = &select.body.select {
+            if let SelectCore::Select {
+                columns, group_by, ..
+            } = &select.body.select
+            {
                 for (i, expr) in group_by.iter().enumerate() {
                     check_ordinal(&sqlite_ordinal(i + 1), "GROUP BY", expr)?;
                 }
+                // bd-y7vua: stock copies the result column an ordinal names
+                // into the GROUP BY (resolveAlias) and then rejects an
+                // aggregate or window function there, whatever the rows,
+                // WHERE or LIMIT.
+                let ordinals: Vec<(&Expr, &Expr)> = group_by
+                    .iter()
+                    .filter_map(|term| {
+                        let index = usize::try_from(connection_order_by_integer_ordinal(term)?)
+                            .ok()?
+                            .checked_sub(1)?;
+                        Some((term, ordinal_result_column_expr(columns, ncol, index)?))
+                    })
+                    .collect();
+                reject_grouping_by_aggregate_or_window(&ordinals)?;
             }
         }
         // The dispatcher's statement has had its row values expanded.
@@ -108826,12 +108849,16 @@ impl Connection {
             })
             .collect();
         let order_by_names_a_result = subquery.order_by.iter().any(|term| {
+            // bd-y7vua: a signed ordinal (`ORDER BY +2`) names a result too;
+            // a one-column projection would read it against its own column.
+            if connection_order_by_integer_ordinal(&term.expr).is_some() {
+                return true;
+            }
             let mut expr = &term.expr;
             while let Expr::Collate { expr: inner, .. } = expr {
                 expr = inner;
             }
             match expr {
-                Expr::Literal(Literal::Integer(_), _) => true,
                 Expr::Column(column, _) => {
                     column.table.is_none()
                         && aliases
@@ -123998,7 +124025,7 @@ impl Connection {
             }
         }
         let mut group_by_exprs = group_by.clone();
-        resolve_group_by_aliases(&mut group_by_exprs, columns, col_map);
+        resolve_group_by_aliases(&mut group_by_exprs, columns, col_map)?;
         if !group_by_exprs.iter().all(plain_clause) {
             return Ok(None);
         }
@@ -124916,7 +124943,7 @@ impl Connection {
 
         // Step 4c: Resolve GROUP BY alias references against SELECT-list aliases.
         let mut group_by_exprs = group_by_exprs.clone();
-        resolve_group_by_aliases(&mut group_by_exprs, &expanded_columns, &col_map);
+        resolve_group_by_aliases(&mut group_by_exprs, &expanded_columns, &col_map)?;
         let keys_have_subqueries = group_by_exprs.iter().any(expr_has_any_subquery);
 
         // Build per-GROUP-BY-key collation info.
@@ -130977,7 +131004,7 @@ impl Connection {
         // Resolve GROUP BY alias references: if a GROUP BY term is a bare column
         // reference that doesn't match a table column, look for a matching
         // SELECT-list alias and replace with the underlying expression.
-        resolve_group_by_aliases(&mut group_by_exprs, &expanded_columns, &col_map);
+        resolve_group_by_aliases(&mut group_by_exprs, &expanded_columns, &col_map)?;
         // An ordinal or alias brings in the result expression as written, so
         // a rowid alias it names maps to the INTEGER PRIMARY KEY column like
         // the terms rewritten above (bd-jgs1f). The rewrite runs before the
@@ -143605,7 +143632,10 @@ impl Connection {
         // first argument, which validation must accept as the projection does.
         let match_table_names = join_match_table_names(&all_sources);
         for term in &select.order_by {
-            if matches!(&term.expr, Expr::Literal(Literal::Integer(_), _)) {
+            // bd-y7vua: only an ordinal names a result column; another
+            // integer (`ORDER BY 2147483648`) is a constant sort key and
+            // needs a hidden sort column like any other expression.
+            if connection_order_by_integer_ordinal(&term.expr).is_some() {
                 continue;
             }
             // bd-z0qqu: only an `AS` alias outranks the FROM columns for a bare
@@ -192937,7 +192967,15 @@ fn resolve_order_term_idx_for_table(
     })
 }
 
-/// Resolve SQLite's signed integer ORDER BY ordinal syntax.
+/// Resolve SQLite's signed integer ORDER BY / GROUP BY ordinal syntax.
+///
+/// Stock (`sqlite3ExprIsInteger` on `sqlite3ExprSkipCollateAndLikely(term)`)
+/// strips the term's top-level COLLATE wrappers, then follows unary `+` / `-`
+/// down to an integer literal whose token fits a 32-bit `int`
+/// (`0..=2147483647`, decimal or hex). Only such a term is an ordinal: any
+/// other integer (`ORDER BY 2147483648`, `GROUP BY 0x100000001`) and a COLLATE
+/// under a sign (`ORDER BY -(1 COLLATE nocase)`) are ordinary constant
+/// expressions (bd-y7vua).
 ///
 /// Keeping this check ahead of structural expression matching prevents an
 /// invalid `ORDER BY -1` or `ORDER BY +2` from being reclassified as a
@@ -192945,6 +192983,105 @@ fn resolve_order_term_idx_for_table(
 /// appended by a fallback executor.
 fn connection_order_by_integer_ordinal(expr: &Expr) -> Option<i64> {
     connection_order_by_integer_ordinal_iter(expr)
+}
+
+/// bd-y7vua: the expression of the result column a 0-based `index` names in
+/// `columns`, whose expanded width is `ncol`: an `Expr` column before the
+/// first `*` (counted from the front) or after the last one (counted from the
+/// end). `None` for a column a `*` expands to, which is a plain source column,
+/// and for an index past the list.
+fn ordinal_result_column_expr(
+    columns: &[ResultColumn],
+    ncol: usize,
+    index: usize,
+) -> Option<&Expr> {
+    fn is_star(column: &ResultColumn) -> bool {
+        matches!(column, ResultColumn::Star | ResultColumn::TableStar(_))
+    }
+    let prefix = columns.iter().take_while(|column| !is_star(column)).count();
+    let position = if index < prefix {
+        index
+    } else {
+        let suffix = columns
+            .iter()
+            .rev()
+            .take_while(|column| !is_star(column))
+            .count();
+        let from_end = ncol.checked_sub(index)?;
+        if prefix == columns.len() || from_end == 0 || from_end > suffix {
+            return None;
+        }
+        columns.len() - from_end
+    };
+    match columns.get(position)? {
+        ResultColumn::Expr { expr, .. } => Some(expr),
+        ResultColumn::Star | ResultColumn::TableStar(_) => None,
+    }
+}
+
+/// bd-y7vua: stock's checks on one SELECT's GROUP BY ordinals, each given as
+/// `(term as written, result expression it names)`, once resolveAlias has
+/// replaced the term by a copy of that expression. Name resolution rejects a
+/// copy holding an aggregate ("aggregate functions are not allowed in the
+/// GROUP BY clause") unless the term is wrapped in COLLATE: the COLLATE node
+/// stock adds on top of the copy hides it. Code generation then fails on a
+/// window function in any copy ("misuse of window function NAME()"), else on
+/// such a hidden aggregate ("misuse of aggregate: NAME()"); its last error
+/// is the one reported.
+fn reject_grouping_by_aggregate_or_window(ordinals: &[(&Expr, &Expr)]) -> Result<()> {
+    fn is_collated(term: &Expr) -> bool {
+        matches!(term, Expr::Collate { .. })
+    }
+    if ordinals
+        .iter()
+        .any(|(term, target)| !is_collated(term) && expr_has_aggregate(target))
+    {
+        return Err(FrankenError::FunctionError(
+            "aggregate functions are not allowed in the GROUP BY clause".to_owned(),
+        ));
+    }
+    if let Some((_, target)) = ordinals
+        .iter()
+        .rev()
+        .find(|(_, target)| expr_has_window_function(target))
+    {
+        return Err(window_misuse_error(target));
+    }
+    if let Some((_, target)) = ordinals
+        .iter()
+        .rev()
+        .find(|(term, target)| is_collated(term) && expr_has_aggregate(target))
+    {
+        let message = rightmost_bare_aggregate_name(target).map_or_else(
+            || "misuse of aggregate: ".to_owned(),
+            |name| format!("misuse of aggregate: {name}()"),
+        );
+        return Err(FrankenError::FunctionError(message));
+    }
+    Ok(())
+}
+
+/// bd-y7vua: the result expression a GROUP BY ordinal names, as stock's
+/// resolveAlias copies it: the term's outermost COLLATE stays on the copy, so
+/// `GROUP BY 1 COLLATE nocase` groups the first result column under NOCASE.
+/// `None` when `term` is no ordinal, or names a `*` or a missing column.
+fn group_by_ordinal_target(term: &Expr, columns: &[ResultColumn]) -> Option<Expr> {
+    let index = usize::try_from(connection_order_by_integer_ordinal(term)?)
+        .ok()?
+        .checked_sub(1)?;
+    let ResultColumn::Expr { expr, .. } = columns.get(index)? else {
+        return None;
+    };
+    Some(match term {
+        Expr::Collate {
+            collation, span, ..
+        } => Expr::Collate {
+            expr: Box::new(expr.clone()),
+            collation: collation.clone(),
+            span: *span,
+        },
+        _ => expr.clone(),
+    })
 }
 
 /// Sort result rows by ORDER BY terms (for GROUP BY post-processing).
@@ -200527,7 +200664,7 @@ fn canonical_having_push_expr(expr: &Expr, sources: &[HavingPushSource<'_>]) -> 
     canonical
 }
 
-/// bd-5caej: a GROUP BY term as stock compares it with HAVING: an integer
+/// bd-5caej: a GROUP BY term as stock compares it with HAVING: an ordinal
 /// names that result column, and a name no source column has names the
 /// result alias (columns first, as stock resolves GROUP BY). `None` for an
 /// ordinal stock rejects or over a `*` result list.
@@ -200536,20 +200673,18 @@ fn resolve_group_by_term_for_push(
     columns: &[ResultColumn],
     sources: &[HavingPushSource<'_>],
 ) -> Option<Expr> {
+    // bd-y7vua: an ordinal through unary signs and COLLATE, as stock reads it.
+    if connection_order_by_integer_ordinal(term).is_some() {
+        return if columns
+            .iter()
+            .all(|column| matches!(column, ResultColumn::Expr { .. }))
+        {
+            group_by_ordinal_target(term, columns)
+        } else {
+            None
+        };
+    }
     match term {
-        Expr::Literal(fsqlite_ast::Literal::Integer(ordinal), _) => {
-            let index = usize::try_from(*ordinal).ok()?.checked_sub(1)?;
-            match columns.get(index)? {
-                ResultColumn::Expr { expr, .. }
-                    if columns
-                        .iter()
-                        .all(|column| matches!(column, ResultColumn::Expr { .. })) =>
-                {
-                    Some(expr.clone())
-                }
-                _ => None,
-            }
-        }
         Expr::Column(column, _)
             if column.table.is_none() && resolve_having_push_column(column, sources).is_none() =>
         {
@@ -211702,6 +211837,25 @@ fn bind_placeholders_in_select_statement(
     bind_placeholders_in_select_iter(select, bind_state, params)
 }
 
+/// SQLite resolves ORDER BY and GROUP BY ordinals from the original syntax, so
+/// substituting a bound parameter or a trigger's NEW / OLD value into a term
+/// must not turn it into an ordinal, including through unary signs or COLLATE
+/// wrappers: such a term becomes `0 + <term>`, the same constant. A term that
+/// was an ordinal (`was_ordinal`) stays unchanged so zero, negative and
+/// out-of-range ones still receive their normal errors.
+fn keep_substituted_term_constant(expr: &mut Expr, was_ordinal: bool) {
+    if !was_ordinal && connection_order_by_integer_ordinal(expr).is_some() {
+        let span = expr.span();
+        let bound_expr = std::mem::replace(expr, Expr::Literal(Literal::Null, span));
+        *expr = Expr::BinaryOp {
+            left: Box::new(Expr::Literal(Literal::Integer(0), span)),
+            op: BinaryOp::Add,
+            right: Box::new(bound_expr),
+            span,
+        };
+    }
+}
+
 fn bind_placeholders_in_from_clause(
     from: &mut fsqlite_ast::FromClause,
     bind_state: &mut BindParamState,
@@ -221660,9 +221814,6 @@ impl UpdateSetTargetShape {
     }
 }
 
-/// Rewrite rowid alias references in an expression tree so that `rowid`,
-/// `_rowid_`, and `oid` column references become the real column name of the
-/// `INTEGER PRIMARY KEY` column (the rowid alias).
 /// Resolve GROUP BY expressions that reference SELECT-list aliases.
 ///
 /// SQLite resolves a bare identifier in GROUP BY against the table columns
@@ -221670,21 +221821,32 @@ impl UpdateSetTargetShape {
 /// This function implements that fallback: for each GROUP BY expression that
 /// is a bare column reference not found in `col_map`, it checks for a matching
 /// alias in `columns` and replaces the expression with the aliased expression.
+/// An ordinal (`GROUP BY 1`, `+1`, `1 COLLATE nocase`; bd-y7vua) becomes the
+/// result expression it names, under stock's aggregate and window checks
+/// ([`reject_grouping_by_aggregate_or_window`]).
 fn resolve_group_by_aliases(
     group_by_exprs: &mut [Expr],
     columns: &[ResultColumn],
     col_map: &[(String, String, bool)],
-) {
-    for expr in group_by_exprs.iter_mut() {
-        // Numeric index: GROUP BY 1 → group by the first result column.
-        if let Expr::Literal(Literal::Integer(n), _) = expr {
-            let idx = usize::try_from(*n).unwrap_or(0);
-            if idx >= 1
-                && idx <= columns.len()
-                && let ResultColumn::Expr { expr: col_expr, .. } = &columns[idx - 1]
-            {
-                *expr = col_expr.clone();
-            }
+) -> Result<()> {
+    let targets: Vec<Option<Expr>> = group_by_exprs
+        .iter()
+        .map(|term| group_by_ordinal_target(term, columns))
+        .collect();
+    let ordinals: Vec<(&Expr, &Expr)> = group_by_exprs
+        .iter()
+        .zip(&targets)
+        .filter_map(|(term, target)| Some((term, target.as_ref()?)))
+        .collect();
+    reject_grouping_by_aggregate_or_window(&ordinals)?;
+    for (expr, target) in group_by_exprs.iter_mut().zip(targets) {
+        // An ordinal names a result column; one naming a `*` column or none
+        // stays as written.
+        if let Some(target) = target {
+            *expr = target;
+            continue;
+        }
+        if connection_order_by_integer_ordinal(expr).is_some() {
             continue;
         }
         if let Expr::Column(col_ref, _) = expr {
@@ -221710,6 +221872,7 @@ fn resolve_group_by_aliases(
             }
         }
     }
+    Ok(())
 }
 
 /// bd-7td98: whether a grouped SELECT's groups come out in its ORDER BY
@@ -221941,6 +222104,9 @@ fn resolve_table_true_false_columns(expr: &mut Expr, table: &TableSchema) -> boo
     )
 }
 
+/// Rewrite rowid alias references in an expression tree so that `rowid`,
+/// `_rowid_`, and `oid` column references become the real column name of the
+/// `INTEGER PRIMARY KEY` column (the rowid alias).
 fn rewrite_rowid_aliases_in_expr(expr: &mut Expr, table: &TableSchema, real_col: &str) {
     match expr {
         Expr::Column(col_ref, _) if table_exposes_hidden_rowid_alias(table, &col_ref.column) => {
@@ -265379,6 +265545,145 @@ mod tests {
         });
     }
 
+    /// bd-y7vua: an ordinal is an integer literal that fits 32 bits under
+    /// unary signs and top-level COLLATE wrappers; a wider integer, a COLLATE
+    /// under a sign, arithmetic and parameters are constants. A GROUP BY
+    /// ordinal's copy keeps the term's outermost COLLATE, an ordinal past a
+    /// `*` counts from the end, stock's aggregate / window checks apply in
+    /// stock's order, and a substituted value never becomes an ordinal.
+    #[test]
+    fn test_bd_y7vua_ordinal_recognition_group_by_copies_and_checks() {
+        fn select_of(sql: &str) -> fsqlite_ast::SelectStatement {
+            let Statement::Select(select) = super::parse_single_statement(sql).unwrap() else {
+                panic!("`{sql}` is not a SELECT");
+            };
+            select
+        }
+        fn core_of(sql: &str) -> (Vec<ResultColumn>, Vec<Expr>) {
+            let SelectCore::Select {
+                columns, group_by, ..
+            } = select_of(sql).body.select
+            else {
+                panic!("`{sql}` has no SELECT core");
+            };
+            (columns, group_by)
+        }
+
+        for (term, expected) in [
+            ("1", Some(1)),
+            ("+1", Some(1)),
+            ("-(-2)", Some(2)),
+            ("0x7fffffff", Some(2_147_483_647)),
+            ("1 COLLATE nocase COLLATE binary", Some(1)),
+            ("-1", Some(-1)),
+            ("2147483648", None),
+            ("0x80000000", None),
+            ("4294967297", None),
+            ("-(1 COLLATE nocase)", None),
+            ("1 + 0", None),
+            ("?1", None),
+            ("1.0", None),
+        ] {
+            let mut select = select_of(&format!("SELECT 1 ORDER BY {term}"));
+            let expr = select.order_by.remove(0).expr;
+            assert_eq!(
+                super::connection_order_by_integer_ordinal(&expr),
+                expected,
+                "ORDER BY {term}"
+            );
+        }
+
+        let (columns, group_by) =
+            core_of("SELECT a, count(*) FROM t GROUP BY 1 COLLATE nocase COLLATE binary, +1, 3, b");
+        let Some(Expr::Collate {
+            expr, collation, ..
+        }) = super::group_by_ordinal_target(&group_by[0], &columns)
+        else {
+            panic!("a COLLATE-wrapped ordinal copies the result column under its COLLATE");
+        };
+        assert!(
+            collation.eq_ignore_ascii_case("binary"),
+            "the outermost COLLATE stays"
+        );
+        assert!(matches!(*expr, Expr::Column(..)));
+        assert!(matches!(
+            super::group_by_ordinal_target(&group_by[1], &columns),
+            Some(Expr::Column(..))
+        ));
+        assert!(super::group_by_ordinal_target(&group_by[2], &columns).is_none());
+        assert!(super::group_by_ordinal_target(&group_by[3], &columns).is_none());
+
+        // `SELECT count(*), *, max(a) FROM t` over t(a, b) has four columns.
+        let (columns, _) = core_of("SELECT count(*), *, max(a) FROM t");
+        let name_at = |index| match super::ordinal_result_column_expr(&columns, 4, index) {
+            Some(Expr::FunctionCall { name, .. }) => Some(name.as_str()),
+            Some(_) => Some("other"),
+            None => None,
+        };
+        assert_eq!(name_at(0), Some("count"));
+        assert_eq!(name_at(1), None, "a `*` column");
+        assert_eq!(name_at(2), None, "a `*` column");
+        assert_eq!(name_at(3), Some("max"));
+        assert_eq!(name_at(4), None, "past the result list");
+
+        let check = |sql: &str| {
+            let (columns, group_by) = core_of(sql);
+            let targets: Vec<Option<Expr>> = group_by
+                .iter()
+                .map(|term| super::group_by_ordinal_target(term, &columns))
+                .collect();
+            let ordinals: Vec<(&Expr, &Expr)> = group_by
+                .iter()
+                .zip(&targets)
+                .filter_map(|(term, target)| Some((term, target.as_ref()?)))
+                .collect();
+            super::reject_grouping_by_aggregate_or_window(&ordinals)
+                .map_err(|error| error.to_string())
+        };
+        let not_allowed =
+            || Err("aggregate functions are not allowed in the GROUP BY clause".to_owned());
+        assert_eq!(check("SELECT a, count(*) FROM t GROUP BY 1"), Ok(()));
+        assert_eq!(check("SELECT a, max(a, 5) FROM t GROUP BY 2"), Ok(()));
+        assert_eq!(
+            check("SELECT a, count(*) FROM t GROUP BY +2"),
+            not_allowed()
+        );
+        assert_eq!(
+            check("SELECT a, sum(count(*)) OVER () FROM t GROUP BY 2"),
+            not_allowed()
+        );
+        assert_eq!(
+            check("SELECT a, count(*) FROM t GROUP BY 2 COLLATE nocase, 2"),
+            not_allowed()
+        );
+        assert_eq!(
+            check("SELECT a, sum(a) OVER () FROM t GROUP BY 2"),
+            Err("misuse of window function sum()".to_owned())
+        );
+        assert_eq!(
+            check("SELECT a, count(*) OVER () + max(a) FROM t GROUP BY 2 COLLATE nocase"),
+            Err("misuse of window function count()".to_owned())
+        );
+        assert_eq!(
+            check("SELECT a, count(*) + max(a) FROM t GROUP BY 2 COLLATE nocase"),
+            Err("misuse of aggregate: max()".to_owned())
+        );
+
+        let mut substituted = Expr::Literal(Literal::Integer(1), Span::ZERO);
+        super::keep_substituted_term_constant(&mut substituted, false);
+        assert!(matches!(substituted, Expr::BinaryOp { .. }));
+        assert_eq!(
+            super::connection_order_by_integer_ordinal(&substituted),
+            None
+        );
+        let mut written = Expr::Literal(Literal::Integer(1), Span::ZERO);
+        super::keep_substituted_term_constant(&mut written, true);
+        assert_eq!(
+            super::connection_order_by_integer_ordinal(&written),
+            Some(1)
+        );
+    }
+
     #[test]
     fn test_rewrite_in_subqueries_select_borrows_plain_select() {
         asupersync::test_utils::run_test(|| async {
@@ -285444,12 +285749,22 @@ mod transaction_lifecycle_tests {
             conn.execute("INSERT INTO t VALUES (4, 'b')").await.unwrap();
             conn.execute("INSERT INTO t VALUES (5, 'c')").await.unwrap();
             let rows = conn
-                .query("SELECT COUNT(DISTINCT category) FROM t GROUP BY 1")
+                .query("SELECT COUNT(DISTINCT category) FROM t")
                 .await
                 .unwrap();
             // All rows in one group; 3 distinct categories
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].get(0).unwrap(), &SqliteValue::Integer(3));
+            // GROUP BY 1 names the aggregate itself, which SQLite refuses
+            // (bd-y7vua).
+            let error = conn
+                .query("SELECT COUNT(DISTINCT category) FROM t GROUP BY 1")
+                .await
+                .expect_err("SQLite refuses grouping by an aggregate");
+            assert_eq!(
+                error.to_string(),
+                "aggregate functions are not allowed in the GROUP BY clause"
+            );
         });
     }
 
@@ -285589,13 +285904,26 @@ mod transaction_lifecycle_tests {
             let rows = conn
                 .query(
                     "SELECT COUNT(DISTINCT orders.customer_id) FROM orders \
-                 JOIN customers ON orders.customer_id = customers.id \
-                 GROUP BY 1",
+                 JOIN customers ON orders.customer_id = customers.id",
                 )
                 .await
                 .unwrap();
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].get(0).unwrap(), &SqliteValue::Integer(2));
+            // GROUP BY 1 names the aggregate itself, which SQLite refuses
+            // (bd-y7vua).
+            let error = conn
+                .query(
+                    "SELECT COUNT(DISTINCT orders.customer_id) FROM orders \
+                 JOIN customers ON orders.customer_id = customers.id \
+                 GROUP BY 1",
+                )
+                .await
+                .expect_err("SQLite refuses grouping by an aggregate");
+            assert_eq!(
+                error.to_string(),
+                "aggregate functions are not allowed in the GROUP BY clause"
+            );
         });
     }
 
