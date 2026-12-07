@@ -79173,7 +79173,7 @@ impl Connection {
             let projections = locator_columns
                 .iter()
                 .map(|column| Self::update_from_target_column(&update.table, column))
-                .chain(set_pairs.iter().map(|(_, value)| (*value).clone()))
+                .chain(set_pairs.iter().map(|(_, value)| value.as_ref().clone()))
                 .map(|expr| ResultColumn::Expr { expr, alias: None })
                 .collect();
             let mut select = Self::build_update_from_target_select(
@@ -107137,7 +107137,27 @@ impl Connection {
         if !self.statement_targets_instead_of_view(statement) {
             return Ok(None);
         }
+        // bd-qijn3: stock counts no row an INSTEAD OF trigger handles, so once
+        // the statement runs its changes() is 0 (the trigger bodies' writes
+        // still reach total_changes()). Each path sets it after reading its
+        // rows, before the first firing, so a trigger error leaves 0 as in
+        // stock, while a statement refused before it runs keeps the previous
+        // value, as a prepare error does. A WITH clause is materialized as for
+        // table DML; the stripped statement comes back here (an INSERT notes
+        // its counted rows itself).
         let (rows, count) = match statement {
+            Statement::Insert(insert) if insert.with.is_some() => {
+                let rows = boxed_future(|| self.execute_insert_with_ctes(insert, params)).await?;
+                return Ok(Some(rows));
+            }
+            Statement::Update(update) if update.with.is_some() => {
+                let rows = boxed_future(|| self.execute_update_with_ctes(update, params)).await?;
+                return Ok(Some(rows));
+            }
+            Statement::Delete(delete) if delete.with.is_some() => {
+                let rows = boxed_future(|| self.execute_delete_with_ctes(delete, params)).await?;
+                return Ok(Some(rows));
+            }
             Statement::Insert(insert) => {
                 self.execute_instead_of_view_insert(insert, params).await?
             }
@@ -107150,9 +107170,6 @@ impl Connection {
             _ => return Ok(None),
         };
         self.note_counted_rows(count);
-        // The trigger bodies have restored the previous changes() value.
-        // The completed outer write itself affected zero real table rows.
-        self.reset_statement_change_count();
         Ok(Some(rows))
     }
 
@@ -107299,6 +107316,7 @@ impl Connection {
         let new_rows = self
             .collect_view_insert_new_rows(insert, &column_names, params)
             .await?;
+        self.reset_statement_change_count();
         let event = fsqlite_ast::TriggerEvent::Insert;
         let mut returning_rows = Vec::new();
         let mut completed = 0;
@@ -107324,9 +107342,18 @@ impl Connection {
         Ok((returning_rows, completed))
     }
 
-    /// UPDATE <view> with an INSTEAD OF UPDATE trigger: materialize the matched
-    /// view rows (OLD), apply the SET assignments to compute NEW, and fire the
-    /// trigger once per matched row.
+    /// UPDATE <view> with an INSTEAD OF UPDATE trigger: one firing per matched
+    /// view row (OLD) with the SET values applied (NEW).
+    ///
+    /// bd-qijn3: in stock's order. Without FROM the matched rows are read
+    /// first, and each row's NEW image is computed just before its trigger
+    /// fires, so a correlated SET subquery sees what earlier firings wrote; a
+    /// SET list holding a subquery reads each row's values through a SELECT
+    /// over that OLD row. With FROM one SELECT over the view and the FROM
+    /// items reads every OLD row and its SET values before the first firing,
+    /// and each joined row fires once: stock's updateFromSelect fills an
+    /// unkeyed table for a view, so a view row that several FROM rows match
+    /// fires once per match.
     async fn execute_instead_of_view_update(
         &self,
         update: &fsqlite_ast::UpdateStatement,
@@ -107349,6 +107376,80 @@ impl Connection {
         };
         let view_name = update.table.name.name.clone();
         let column_names = self.view_trigger_column_names(&view_name)?;
+        let set_pairs = Self::update_set_pairs(update)?;
+        let set_indexes = set_pairs
+            .iter()
+            .map(|(column, _)| {
+                find_column_index_case_insensitive(&column_names, column).ok_or_else(|| {
+                    FrankenError::NoSuchColumn {
+                        name: (*column).to_owned(),
+                    }
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // An aggregate or window call outside any subquery of a SET value is
+        // stock's misuse, as for a table (`reject_dml_aggregate_misuse`, which
+        // cannot see a view's columns); an UPDATE ... FROM compiles its SET
+        // values as a SELECT's result columns instead.
+        if update.from.is_none()
+            && let Some((name, window)) = set_pairs
+                .iter()
+                .find_map(|(_, value)| dml_misused_aggregate_call(value))
+        {
+            return Err(dml_aggregate_misuse_error(&name, window));
+        }
+        let event = fsqlite_ast::TriggerEvent::Update(Self::assignment_target_column_names(
+            &update.assignments,
+        ));
+        let mut returning_rows = Vec::new();
+        let mut completed = 0;
+        if update.from.is_some() {
+            let projections = column_names
+                .iter()
+                .map(|column| Self::update_from_target_column(&update.table, column))
+                .chain(set_pairs.iter().map(|(_, value)| value.as_ref().clone()))
+                .map(|expr| ResultColumn::Expr { expr, alias: None })
+                .collect();
+            let select = Self::build_update_from_target_select(
+                update,
+                projections,
+                update.where_clause.as_ref(),
+            );
+            let joined_rows = self
+                .execute_statement(&Statement::Select(select), params)
+                .await?;
+            self.reset_statement_change_count();
+            for row in &joined_rows {
+                let Some((old_values, set_values)) = row
+                    .values()
+                    .split_at_checked(column_names.len())
+                    .filter(|(_, set_values)| set_values.len() == set_indexes.len())
+                else {
+                    return Err(FrankenError::Internal(
+                        "UPDATE ... FROM on a view: the joined row does not match the view"
+                            .to_owned(),
+                    ));
+                };
+                let mut new_values = old_values.to_vec();
+                for (index, value) in set_indexes.iter().zip(set_values) {
+                    new_values[*index] = value.clone();
+                }
+                if self
+                    .fire_instead_of_update_row(
+                        update,
+                        &column_names,
+                        &event,
+                        old_values,
+                        &new_values,
+                        &mut returning_rows,
+                    )
+                    .await?
+                {
+                    completed += 1;
+                }
+            }
+            return Ok((returning_rows, completed));
+        }
         let matched_rows = self
             .select_matching_rows(
                 &update.table,
@@ -107358,66 +107459,197 @@ impl Connection {
                 params,
             )
             .await?;
+        self.reset_statement_change_count();
         if matched_rows.is_empty() {
             return Ok((Vec::new(), 0));
         }
-        // Bind placeholders in assignment values so eval_join_expr can evaluate
-        // them (mirrors collect_update_trigger_rows).
-        let bound_assignments = if let Some(p) = params {
-            let mut cloned = update.assignments.clone();
-            let mut bind_state = BindParamState::default();
-            for assignment in &mut cloned {
-                bind_placeholders_in_expr(&mut assignment.value, &mut bind_state, p)?;
-            }
-            cloned
+        // A subquery in SET reads each row's values through one SELECT whose
+        // derived table holds the OLD row in the parameter slots after the
+        // statement's own (an unbound statement slot reads NULL). Past the
+        // variable limit each row's SELECT spells the OLD row as literals.
+        let row_set_select = if set_pairs
+            .iter()
+            .any(|(_, value)| expr_has_subquery_or_in_table(value))
+        {
+            let parameter_base =
+                Self::dml_replay_statement_parameter_slots(DmlRowReplay::Update(update))?;
+            let parameterized = (parameter_base + column_names.len()
+                <= usize::try_from(MAX_VARIABLE_NUMBER).unwrap_or(usize::MAX))
+            .then(|| {
+                let slots = (parameter_base + 1..=parameter_base + column_names.len())
+                    .map(|slot| {
+                        Expr::Placeholder(
+                            PlaceholderType::Numbered(u32::try_from(slot).unwrap_or(u32::MAX)),
+                            Span::ZERO,
+                        )
+                    })
+                    .collect();
+                Self::build_view_update_row_set_select(
+                    &update.table,
+                    &column_names,
+                    &set_pairs,
+                    slots,
+                )
+            });
+            Some((parameter_base, parameterized))
         } else {
-            update.assignments.clone()
+            None
         };
         let col_map: Vec<(String, String, bool)> = column_names
             .iter()
             .map(|name| (view_name.clone(), name.clone(), false))
             .collect();
-        let event = fsqlite_ast::TriggerEvent::Update(Self::assignment_target_column_names(
-            &update.assignments,
-        ));
-        let mut returning_rows = Vec::new();
-        let mut completed = 0;
+        let mut row_params = Vec::new();
         for row in matched_rows {
-            let old_values = row.values().to_vec();
-            let mut new_values = old_values.clone();
-            for assignment in &bound_assignments {
-                self.apply_view_update_assignment(
-                    assignment,
-                    &column_names,
-                    &old_values,
-                    &col_map,
-                    &mut new_values,
-                )?;
+            let old_values = row.values();
+            let mut new_values = old_values.to_vec();
+            if let Some((parameter_base, parameterized)) = &row_set_select {
+                row_params.clear();
+                row_params.resize(*parameter_base, SqliteValue::Null);
+                let literal_select;
+                let set_select = if let Some(set_select) = parameterized {
+                    row_params.extend_from_slice(old_values);
+                    set_select
+                } else {
+                    literal_select = Self::build_view_update_row_set_select(
+                        &update.table,
+                        &column_names,
+                        &set_pairs,
+                        old_values
+                            .iter()
+                            .cloned()
+                            .map(value_to_literal_expr)
+                            .collect(),
+                    );
+                    &literal_select
+                };
+                let set_values = self
+                    .execute_statement(set_select, Some(&row_params))
+                    .await?
+                    .into_iter()
+                    .next()
+                    .map(|row| row.values().to_vec())
+                    .filter(|set_values| set_values.len() == set_indexes.len())
+                    .ok_or_else(|| {
+                        FrankenError::Internal(
+                            "UPDATE on a view: the SET values row is missing".to_owned(),
+                        )
+                    })?;
+                for (index, value) in set_indexes.iter().zip(set_values) {
+                    new_values[*index] = value;
+                }
+            } else {
+                for ((_, value), index) in set_pairs.iter().zip(&set_indexes) {
+                    new_values[*index] =
+                        self.eval_join_expr_with_registry(value, old_values, &col_map)?;
+                }
             }
-            let skipped = self
-                .fire_instead_of_triggers(
-                    &update.table.name,
+            if self
+                .fire_instead_of_update_row(
+                    update,
                     &column_names,
                     &event,
-                    Some(&old_values),
-                    Some(&new_values),
-                )
-                .await?;
-            if skipped {
-                continue;
-            }
-            completed += 1;
-            if !update.returning.is_empty() {
-                returning_rows.push(self.project_instead_of_view_returning(
-                    &update.returning,
-                    &column_names,
+                    old_values,
                     &new_values,
-                    &view_name,
-                    params,
-                )?);
+                    &mut returning_rows,
+                )
+                .await?
+            {
+                completed += 1;
             }
         }
         Ok((returning_rows, completed))
+    }
+
+    /// Fire the INSTEAD OF UPDATE triggers for one view row and project its
+    /// RETURNING row from NEW. Returns `false`, projecting nothing, when a
+    /// trigger skipped the row with RAISE(IGNORE) (bd-1mcjr M3).
+    async fn fire_instead_of_update_row(
+        &self,
+        update: &fsqlite_ast::UpdateStatement,
+        column_names: &[String],
+        event: &fsqlite_ast::TriggerEvent,
+        old_values: &[SqliteValue],
+        new_values: &[SqliteValue],
+        returning_rows: &mut Vec<Row>,
+    ) -> Result<bool> {
+        let skipped = self
+            .fire_instead_of_triggers(
+                &update.table.name,
+                column_names,
+                event,
+                Some(old_values),
+                Some(new_values),
+            )
+            .await?;
+        if !skipped && !update.returning.is_empty() {
+            returning_rows.push(self.project_instead_of_view_returning(
+                &update.returning,
+                column_names,
+                new_values,
+                &update.table.name.name,
+                None,
+            )?);
+        }
+        Ok(!skipped)
+    }
+
+    /// bd-qijn3: the SELECT that reads one INSTEAD OF view row's SET values:
+    /// the SET expressions over a one-row derived table that holds the OLD
+    /// row under the target's name (or alias). A correlated subquery binds
+    /// the view's columns there, as in stock, while a subquery that names the
+    /// view still reads the view.
+    fn build_view_update_row_set_select(
+        target: &fsqlite_ast::QualifiedTableRef,
+        column_names: &[String],
+        set_pairs: &[(&str, Cow<'_, Expr>)],
+        old_values: Vec<Expr>,
+    ) -> Statement {
+        let single_core_select =
+            |columns: Vec<ResultColumn>, from: Option<FromClause>| SelectStatement {
+                with: None,
+                body: SelectBody {
+                    select: SelectCore::Select {
+                        distinct: Distinctness::All,
+                        columns,
+                        from,
+                        where_clause: None,
+                        group_by: Vec::new(),
+                        having: None,
+                        windows: Vec::new(),
+                    },
+                    compounds: Vec::new(),
+                },
+                order_by: Vec::new(),
+                limit: None,
+            };
+        let old_row = single_core_select(
+            column_names
+                .iter()
+                .zip(old_values)
+                .map(|(name, expr)| ResultColumn::Expr {
+                    expr,
+                    alias: Some(name.clone()),
+                })
+                .collect(),
+            None,
+        );
+        Statement::Select(single_core_select(
+            set_pairs
+                .iter()
+                .map(|(_, value)| ResultColumn::Expr {
+                    expr: value.as_ref().clone(),
+                    alias: None,
+                })
+                .collect(),
+            Some(FromClause {
+                source: TableOrSubquery::Subquery {
+                    query: Box::new(old_row),
+                    alias: Some(Self::update_from_target_label(target).to_owned()),
+                },
+                joins: Vec::new(),
+            }),
+        ))
     }
 
     /// DELETE FROM <view> with an INSTEAD OF DELETE trigger: materialize the
@@ -107454,6 +107686,7 @@ impl Connection {
                 params,
             )
             .await?;
+        self.reset_statement_change_count();
         let event = fsqlite_ast::TriggerEvent::Delete;
         let mut returning_rows = Vec::new();
         for row in &matched_rows {
@@ -107479,54 +107712,6 @@ impl Connection {
             }
         }
         Ok((returning_rows, matched_rows.len()))
-    }
-
-    /// Apply one UPDATE assignment to `new_values` (indexed by the view's
-    /// columns), evaluating the assignment expression against `old_values`.
-    fn apply_view_update_assignment(
-        &self,
-        assignment: &fsqlite_ast::Assignment,
-        column_names: &[String],
-        old_values: &[SqliteValue],
-        col_map: &[(String, String, bool)],
-        new_values: &mut [SqliteValue],
-    ) -> Result<()> {
-        let assign_one =
-            |new_values: &mut [SqliteValue], column: &str, value: &Expr| -> Result<()> {
-                let index =
-                    find_column_index_case_insensitive(column_names, column).ok_or_else(|| {
-                        FrankenError::Internal(format!("UPDATE on view: unknown column `{column}`"))
-                    })?;
-                new_values[index] =
-                    self.eval_join_expr_with_registry(value, old_values, col_map)?;
-                Ok(())
-            };
-        match &assignment.target {
-            fsqlite_ast::AssignmentTarget::Column(column) => {
-                assign_one(new_values, column, &assignment.value)?;
-            }
-            fsqlite_ast::AssignmentTarget::ColumnList(columns) => match &assignment.value {
-                Expr::RowValue(values, _) if values.len() == columns.len() => {
-                    for (column, value) in columns.iter().zip(values) {
-                        assign_one(new_values, column, value)?;
-                    }
-                }
-                other if columns.len() == 1 => {
-                    let value = match other {
-                        Expr::RowValue(values, _) if values.len() == 1 => &values[0],
-                        value => value,
-                    };
-                    assign_one(new_values, &columns[0], value)?;
-                }
-                _ => {
-                    return Err(FrankenError::Internal(
-                        "UPDATE on view: column-list assignment requires a matching row-value"
-                            .to_owned(),
-                    ));
-                }
-            },
-        }
-        Ok(())
     }
 
     /// Build NEW pseudo-rows (aligned to the view's columns) for an INSTEAD OF
@@ -139327,6 +139512,20 @@ impl Connection {
             .await?;
         let mut stripped = insert.clone();
         stripped.with = None;
+        // bd-qijn3: only a view with a matching INSTEAD OF INSERT trigger
+        // gets here as a view (any other view DML is refused before). Its
+        // source rows are read with the CTEs bound, and the trigger fires for
+        // each of them; the trigger bodies cannot see the CTEs.
+        if self.view_index_of(&stripped.table.name).is_some() {
+            drop(_hydration_suppression);
+            let _target_scope =
+                MaterializedBindingsVisibilityGuard::for_insert_target(self, &mut stripped);
+            let (rows, count) = self
+                .execute_instead_of_view_insert(&stripped, params)
+                .await?;
+            self.note_counted_rows(count);
+            return Ok(rows);
+        }
         // bd-wiffk: use the same complete SELECT execution as ordinary
         // INSERT ... SELECT. A direct MemDatabase join/group executor only
         // evaluates one SELECT core, losing compound arms and their final
