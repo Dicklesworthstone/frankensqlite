@@ -434,7 +434,8 @@ impl AggregateFunction for AggMinFunc {
 /// aggregate registry (a specialized plan, a fallback evaluator) sums through
 /// it too, so every path keeps stock's exact-integer prefix, its split of
 /// large integers and its handling of an infinite running sum (bd-k303k).
-#[derive(Debug, Clone, Copy)]
+/// Equality lets a cached sum be compared with a rescan's (bd-44403).
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SumState {
     int_sum: i64,
     float_sum: f64,
@@ -461,6 +462,30 @@ impl SumState {
             all_integer: true,
             has_values: false,
             overflowed: false,
+        }
+    }
+
+    /// The state INTEGER inputs totalling `total` leave when no prefix of them
+    /// overflowed; `None` means no non-NULL input.
+    #[must_use]
+    pub const fn from_exact_integer_sum(total: Option<i64>) -> Self {
+        let mut state = Self::new();
+        if let Some(total) = total {
+            state.int_sum = total;
+            state.has_values = true;
+        }
+        state
+    }
+
+    /// The exact total while every input was an INTEGER and no prefix of them
+    /// overflowed (`Some(0)` before any input); `None` once a REAL input or an
+    /// overflow has made the total approximate.
+    #[must_use]
+    pub const fn exact_integer_sum(&self) -> Option<i64> {
+        if self.all_integer && !self.overflowed {
+            Some(self.int_sum)
+        } else {
+            None
         }
     }
 
@@ -1176,6 +1201,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// bd-44403: the results other engine paths read off a `SumState` are the
+    /// built-ins' own: NULL / 0.0 / NULL for no input, a NaN read as NULL by
+    /// all three, and an exact INTEGER prefix that can be rebuilt from its
+    /// total until a REAL input makes it approximate.
+    #[test]
+    fn test_sum_state_results_for_other_engine_paths() {
+        let mut state = SumState::new();
+        assert_eq!(state, SumState::from_exact_integer_sum(None));
+        assert_eq!(state.sum_result().unwrap(), null());
+        assert_eq!(state.total_result(), float(0.0));
+        assert_eq!(state.avg_result(0), null());
+        assert_eq!(state.exact_integer_sum(), Some(0));
+
+        assert!(state.add_value(&int(-7)));
+        assert!(!state.add_value(&null()));
+        assert!(state.add_value(&int(3)));
+        assert_eq!(state.exact_integer_sum(), Some(-4));
+        assert_eq!(state, SumState::from_exact_integer_sum(Some(-4)));
+        assert_eq!(state.sum_result().unwrap(), int(-4));
+        assert_eq!(state.total_result(), float(-4.0));
+        assert_eq!(state.avg_result(2), float(-2.0));
+
+        // 2^53 + 1 then 0.5: the INTEGER is split, so no low bit is lost.
+        let mut split = SumState::from_exact_integer_sum(Some(9_007_199_254_740_993));
+        assert!(split.add_value(&float(0.5)));
+        assert_eq!(split.exact_integer_sum(), None);
+        assert_eq!(split.sum_result().unwrap(), float(9_007_199_254_740_994.0));
+        assert_eq!(split.avg_result(2), float(4_503_599_627_370_497.0));
+
+        // An overflow to an infinity stays one; +Inf with -Inf is NaN: NULL.
+        assert!(state.add_value(&float(1e308)));
+        assert!(state.add_value(&float(1e308)));
+        assert_eq!(state.sum_result().unwrap(), float(f64::INFINITY));
+        assert_eq!(state.total_result(), float(f64::INFINITY));
+        assert!(state.add_value(&float(f64::NEG_INFINITY)));
+        assert_eq!(state.sum_result().unwrap(), null());
+        assert_eq!(state.total_result(), null());
+        assert_eq!(state.avg_result(5), null());
+
+        // An all-INTEGER prefix that overflowed has no exact total.
+        let mut overflowed = SumState::from_exact_integer_sum(Some(i64::MAX));
+        assert!(overflowed.add_value(&int(1)));
+        assert_eq!(overflowed.exact_integer_sum(), None);
+        assert!(overflowed.sum_result().is_err());
     }
 
     /// Run `values` through `function` once by its typed step and once by

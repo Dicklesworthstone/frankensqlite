@@ -10161,13 +10161,281 @@ enum RetainedAutocommitOverlayFastPath {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 struct RetainedAutocommitCountSumCache {
     root_page: i32,
     sum_column_index: usize,
     rowid_alias_column_index: Option<usize>,
+    tally: CountSumTally,
+}
+
+/// While the INTEGER inputs' magnitudes total at most `i64::MAX`, every
+/// partial sum of them, in any order, fits in an i64.
+const COUNT_SUM_TALLY_ORDER_FREE_MAGNITUDE: u128 = 0x7fff_ffff_ffff_ffff;
+
+/// COUNT(*) and SUM(c) as a rowid-ordered scan of one table leaves them, kept
+/// so a later write can move them without a rescan (bd-44403). Stock sums in
+/// scan order, and both a REAL total and an INTEGER overflow depend on that
+/// order, so a write is followed only where the answer cannot depend on it: an
+/// INSERT past the last rowid summed, or an INTEGER change while the INTEGER
+/// magnitudes fit in an i64. Anything else drops the cache, and the next read
+/// rescans.
+#[derive(Debug, Clone, PartialEq)]
+struct CountSumTally {
+    count: i64,
     sum_non_null_count: i64,
-    row: Row,
+    sum: SumState,
+    /// The largest rowid summed; `None` before the first row.
+    last_rowid: Option<i64>,
+    /// The sum of `|n|` over the INTEGER inputs, saturating; `u128::MAX` once
+    /// a TEXT or BLOB input was summed, as its INTEGER reading is not known.
+    integer_magnitude: u128,
+}
+
+impl CountSumTally {
+    const fn new() -> Self {
+        Self {
+            count: 0,
+            sum_non_null_count: 0,
+            sum: SumState::new(),
+            last_rowid: None,
+            integer_magnitude: 0,
+        }
+    }
+
+    /// Sum the next row of a rowid-ordered scan, or a row past its end;
+    /// `false` when COUNT(*) would leave the i64 range.
+    fn push_row(&mut self, rowid: i64, value: &SqliteValue) -> bool {
+        let Some(count) = self.count.checked_add(1) else {
+            return false;
+        };
+        self.count = count;
+        self.last_rowid = Some(self.last_rowid.map_or(rowid, |last| last.max(rowid)));
+        if self.sum.add_value(value) {
+            self.sum_non_null_count += 1;
+            let magnitude = match value {
+                SqliteValue::Integer(n) => u128::from(n.unsigned_abs()),
+                SqliteValue::Null | SqliteValue::Float(_) => 0,
+                SqliteValue::Text(_) | SqliteValue::Blob(_) => u128::MAX,
+            };
+            self.integer_magnitude = self.integer_magnitude.saturating_add(magnitude);
+        }
+        true
+    }
+
+    /// The `[COUNT(*), SUM(c)]` row; `None` when SUM raises (an INTEGER
+    /// overflow), which a rescan reports.
+    fn row(&self) -> Option<Row> {
+        let sum = self.sum.sum_result().ok()?;
+        Some(Row {
+            values: vec![SqliteValue::Integer(self.count), sum],
+        })
+    }
+
+    /// Follow an INSERT of `value` at `rowid`; `false` when the tally cannot.
+    fn insert(&mut self, rowid: i64, value: &SqliteValue) -> bool {
+        if matches!(value, SqliteValue::Text(_) | SqliteValue::Blob(_)) {
+            return false;
+        }
+        if self.last_rowid.is_none_or(|last| rowid > last) {
+            // Stock's scan meets this row after every row summed so far.
+            return self.push_row(rowid, value) && self.row().is_some();
+        }
+        self.change_integer(&SqliteValue::Null, value, 1)
+    }
+
+    /// Follow an UPDATE of a row's `old` value to `new` (same rowid).
+    fn update(&mut self, old: &SqliteValue, new: &SqliteValue) -> bool {
+        self.change_integer(old, new, 0)
+    }
+
+    /// Follow a DELETE of a row holding `old`.
+    fn delete(&mut self, old: &SqliteValue) -> bool {
+        self.change_integer(old, &SqliteValue::Null, -1)
+    }
+
+    /// Replace an INTEGER-or-NULL `old` by an INTEGER-or-NULL `new` anywhere in
+    /// the scan, with `count_delta` rows added. Exact only while the sum is an
+    /// exact INTEGER total and the magnitudes still fit: then no partial sum
+    /// overflows in stock's order either.
+    fn change_integer(&mut self, old: &SqliteValue, new: &SqliteValue, count_delta: i64) -> bool {
+        /// An INTEGER-or-NULL value as whether it is non-NULL and its integer
+        /// (0 for NULL); `None` for a value the exact tally cannot follow.
+        const fn integer_or_null(value: &SqliteValue) -> Option<(bool, i64)> {
+            match value {
+                SqliteValue::Null => Some((false, 0)),
+                SqliteValue::Integer(n) => Some((true, *n)),
+                SqliteValue::Float(_) | SqliteValue::Text(_) | SqliteValue::Blob(_) => None,
+            }
+        }
+        let (Some((old_non_null, old)), Some((new_non_null, new))) =
+            (integer_or_null(old), integer_or_null(new))
+        else {
+            return false;
+        };
+        let Some(total) = self.sum.exact_integer_sum() else {
+            return false;
+        };
+        let Some(integer_magnitude) = self
+            .integer_magnitude
+            .checked_sub(u128::from(old.unsigned_abs()))
+            .map(|rest| rest.saturating_add(u128::from(new.unsigned_abs())))
+            .filter(|sum| *sum <= COUNT_SUM_TALLY_ORDER_FREE_MAGNITUDE)
+        else {
+            return false;
+        };
+        let Some(count) = self
+            .count
+            .checked_add(count_delta)
+            .filter(|count| *count >= 0)
+        else {
+            return false;
+        };
+        let sum_non_null_count =
+            self.sum_non_null_count - i64::from(old_non_null) + i64::from(new_non_null);
+        if !(0..=count).contains(&sum_non_null_count) {
+            return false;
+        }
+        let Some(total) = total
+            .checked_sub(old)
+            .and_then(|total| total.checked_add(new))
+        else {
+            return false;
+        };
+        self.count = count;
+        self.sum_non_null_count = sum_non_null_count;
+        self.integer_magnitude = integer_magnitude;
+        self.sum = SumState::from_exact_integer_sum((sum_non_null_count > 0).then_some(total));
+        true
+    }
+}
+
+#[cfg(test)]
+mod count_sum_tally_tests {
+    use super::CountSumTally;
+    use fsqlite_types::value::SqliteValue::{self, Float, Integer, Null};
+
+    /// The tally a rowid-ordered scan of `rows` leaves.
+    fn scan(rows: &[(i64, SqliteValue)]) -> CountSumTally {
+        let mut tally = CountSumTally::new();
+        for (rowid, value) in rows {
+            assert!(tally.push_row(*rowid, value));
+        }
+        tally
+    }
+
+    fn answer(tally: &CountSumTally) -> Option<Vec<SqliteValue>> {
+        tally.row().map(|row| row.values)
+    }
+
+    #[test]
+    fn appended_reals_keep_the_compensated_total() {
+        let mut tally = scan(&[(1, Float(0.1))]);
+        assert!(tally.insert(2, &Float(0.2)));
+        assert!(tally.insert(3, &Float(0.3)));
+        // A plain running total reads 0.6000000000000001.
+        assert_eq!(answer(&tally), Some(vec![Integer(3), Float(0.6)]));
+        assert_eq!(
+            tally,
+            scan(&[(1, Float(0.1)), (2, Float(0.2)), (3, Float(0.3))])
+        );
+    }
+
+    #[test]
+    fn appended_infinities_stay_infinite_and_opposite_ones_read_null() {
+        let mut tally = scan(&[(1, Float(1e308))]);
+        assert!(tally.insert(2, &Float(1e308)));
+        assert_eq!(answer(&tally), Some(vec![Integer(2), Float(f64::INFINITY)]));
+        assert!(tally.insert(3, &Float(f64::NEG_INFINITY)));
+        assert_eq!(answer(&tally), Some(vec![Integer(3), Null]));
+    }
+
+    #[test]
+    fn a_real_before_the_last_rowid_is_refused() {
+        // Stock's scan meets it second, so 1e308 + 1e308 overflows before the
+        // -1e308: appending it would read 1e308 where stock reads Inf.
+        let mut tally = scan(&[(1, Float(1e308)), (3, Float(-1e308))]);
+        assert!(!tally.insert(2, &Float(1e308)));
+    }
+
+    #[test]
+    fn an_integer_before_the_last_rowid_is_followed_while_magnitudes_fit() {
+        let mut tally = scan(&[(1, Integer(10)), (3, Integer(-4))]);
+        assert!(tally.insert(2, &Integer(7)));
+        assert_eq!(answer(&tally), Some(vec![Integer(3), Integer(13)]));
+        assert_eq!(
+            tally,
+            scan(&[(1, Integer(10)), (2, Integer(7)), (3, Integer(-4))])
+        );
+
+        // MAX, 5, -10 in rowid order: the first two overflow though the total
+        // fits, so the tally must not follow the insert.
+        let mut tally = scan(&[(1, Integer(i64::MAX)), (3, Integer(-10))]);
+        assert!(!tally.insert(2, &Integer(5)));
+    }
+
+    #[test]
+    fn a_change_that_could_expose_a_prefix_overflow_is_refused() {
+        let rows = [
+            (1, Integer(i64::MAX - 1)),
+            (2, Integer(-3)),
+            (3, Integer(2)),
+            (4, Integer(-2)),
+        ];
+        let tally = scan(&rows);
+        assert_eq!(
+            answer(&tally),
+            Some(vec![Integer(4), Integer(i64::MAX - 4)])
+        );
+        // Without the -3, or with it set to 0, MAX - 1 + 2 overflows while the
+        // total still fits.
+        assert!(!tally.clone().delete(&Integer(-3)));
+        assert!(!tally.clone().update(&Integer(-3), &Integer(0)));
+    }
+
+    #[test]
+    fn integer_updates_and_deletes_are_exact() {
+        let mut tally = scan(&[(1, Integer(5)), (2, Null), (3, Integer(-2))]);
+        assert!(tally.update(&Null, &Integer(4)));
+        assert_eq!(answer(&tally), Some(vec![Integer(3), Integer(7)]));
+        assert!(tally.update(&Integer(5), &Null));
+        assert_eq!(answer(&tally), Some(vec![Integer(3), Integer(2)]));
+        assert!(tally.delete(&Integer(4)));
+        assert!(tally.delete(&Integer(-2)));
+        assert_eq!(answer(&tally), Some(vec![Integer(1), Null]));
+        assert!(tally.delete(&Null));
+        assert_eq!(answer(&tally), Some(vec![Integer(0), Null]));
+        // No row is left to delete.
+        assert!(!tally.delete(&Null));
+    }
+
+    #[test]
+    fn changes_to_an_approximate_or_coerced_total_are_refused() {
+        let tally = scan(&[(1, Integer(1)), (2, Float(0.5))]);
+        assert!(!tally.clone().update(&Integer(1), &Integer(2)));
+        assert!(!tally.clone().delete(&Float(0.5)));
+        assert!(!tally.clone().insert(0, &Integer(3)));
+        // TEXT goes through the registered aggregate's coercion instead.
+        assert!(!scan(&[(1, Integer(1))]).insert(2, &SqliteValue::Text("5".into())));
+    }
+
+    #[test]
+    fn an_overflowing_integer_total_has_no_row() {
+        assert!(!scan(&[(1, Integer(i64::MAX))]).insert(2, &Integer(1)));
+        assert_eq!(
+            answer(&scan(&[(1, Integer(i64::MAX)), (2, Integer(1))])),
+            None
+        );
+        // A later REAL makes the total approximate, as stock answers it.
+        assert_eq!(
+            answer(&scan(&[
+                (1, Integer(i64::MAX)),
+                (2, Integer(1)),
+                (3, Float(0.5)),
+            ])),
+            Some(vec![Integer(3), Float(9.223_372_036_854_776e18)])
+        );
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -10204,25 +10472,6 @@ struct RetainedAutocommitCountSumInterest {
     rowid_alias_column_index: Option<usize>,
     schema_cookie: u32,
     schema_generation: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RetainedCountSumIntegerValue {
-    Null,
-    Integer(i64),
-}
-
-impl RetainedCountSumIntegerValue {
-    const fn is_non_null(self) -> bool {
-        matches!(self, Self::Integer(_))
-    }
-
-    const fn unwrap_or_zero(self) -> i64 {
-        match self {
-            Self::Null => 0,
-            Self::Integer(value) => value,
-        }
-    }
 }
 
 impl RetainedAutocommitCountSumCache {
@@ -42701,6 +42950,9 @@ impl Connection {
         ))
     }
 
+    /// COUNT(*) and SUM(c) of `table` in one rowid-ordered pass, with the
+    /// tally a later write can follow; no tally when a TEXT or BLOB value sent
+    /// SUM through the registered aggregate.
     async fn retained_autocommit_count_star_sum_row_in_txn(
         &self,
         cx: &Cx,
@@ -42708,53 +42960,47 @@ impl Connection {
         table: &TableSchema,
         sum_column_index: usize,
         rowid_alias_column_index: Option<usize>,
-    ) -> Result<(Row, i64)> {
+    ) -> Result<(Row, Option<CountSumTally>)> {
         let Some(root) = PageNumber::new(u32::try_from(table.root_page).unwrap_or(0)) else {
             return Ok((
                 Row {
                     values: vec![SqliteValue::Integer(0), SqliteValue::Null],
                 },
-                0,
+                Some(CountSumTally::new()),
             ));
         };
         let mut cursor = Self::new_pager_btree_cursor(cx, txn, root, true).await?;
-        let mut count = 0_i64;
-        let mut sum_non_null_count = 0_i64;
-        let mut sum_state = SumState::new();
+        let mut tally = CountSumTally::new();
         let mut needs_fallback = false;
 
         if cursor.first(cx).await? {
             loop {
-                let value = {
+                let (rowid, value) = {
                     let (rowid, payload) = cursor.rowid_and_payload_cow(cx).await?;
-                    self.projected_table_row_numeric_sum_value_from_payload(
+                    let value = self.projected_table_row_numeric_sum_value_from_payload(
                         table,
                         rowid,
                         payload.as_ref(),
                         rowid_alias_column_index,
                         sum_column_index,
-                    )?
+                    )?;
+                    (rowid, value)
                 };
-                count = count.checked_add(1).ok_or_else(|| {
-                    FrankenError::Internal(format!(
+                let value = match value {
+                    NumericColumnValue::Null => SqliteValue::Null,
+                    NumericColumnValue::Integer(n) => SqliteValue::Integer(n),
+                    NumericColumnValue::Float(f) => SqliteValue::Float(f),
+                    NumericColumnValue::NonNumeric => {
+                        // Counted here; SUM comes from the pass below.
+                        needs_fallback = true;
+                        SqliteValue::Null
+                    }
+                };
+                if !tally.push_row(rowid, &value) {
+                    return Err(FrankenError::Internal(format!(
                         "table row count exceeds i64 for root page {}",
                         table.root_page
-                    ))
-                })?;
-                match value {
-                    NumericColumnValue::Null => {}
-                    NumericColumnValue::Integer(n) => {
-                        sum_non_null_count += 1;
-                        sum_state.add_integer(n);
-                    }
-                    NumericColumnValue::Float(f) => {
-                        sum_non_null_count += 1;
-                        sum_state.add_float(f);
-                    }
-                    NumericColumnValue::NonNumeric => {
-                        sum_non_null_count += 1;
-                        needs_fallback = true;
-                    }
+                    )));
                 }
                 if !cursor.next(cx).await? {
                     break;
@@ -42762,7 +43008,7 @@ impl Connection {
             }
         }
 
-        let sum = if needs_fallback {
+        if needs_fallback {
             let mut sum_values: Vec<SqliteValue> = Vec::new();
             let mut column_offsets = Vec::new();
             let mut cursor = Self::new_pager_btree_cursor(cx, txn, root, true).await?;
@@ -42788,16 +43034,21 @@ impl Connection {
                 }
             }
             let sum_refs = sum_values.iter().collect::<Vec<_>>();
-            self.compute_sum_aggregate_with_registry(&sum_refs)?
-        } else {
-            sum_state.sum_result()?
-        };
+            let sum = self.compute_sum_aggregate_with_registry(&sum_refs)?;
+            return Ok((
+                Row {
+                    values: vec![SqliteValue::Integer(tally.count), sum],
+                },
+                None,
+            ));
+        }
 
+        let sum = tally.sum.sum_result()?;
         Ok((
             Row {
-                values: vec![SqliteValue::Integer(count), sum],
+                values: vec![SqliteValue::Integer(tally.count), sum],
             },
-            sum_non_null_count,
+            Some(tally),
         ))
     }
 
@@ -42921,7 +43172,7 @@ impl Connection {
                     ) {
                         Some(vec![row])
                     } else {
-                        let (row, sum_non_null_count) = self
+                        let (row, tally) = self
                             .retained_autocommit_count_star_sum_row_in_txn(
                                 cx,
                                 txn,
@@ -42930,13 +43181,14 @@ impl Connection {
                                 rowid_alias_column_index,
                             )
                             .await?;
-                        self.store_retained_autocommit_count_sum_cache(
-                            root_page,
-                            sum_column_index,
-                            rowid_alias_column_index,
-                            sum_non_null_count,
-                            &row,
-                        );
+                        if let Some(tally) = tally {
+                            self.store_retained_autocommit_count_sum_cache(
+                                root_page,
+                                sum_column_index,
+                                rowid_alias_column_index,
+                                tally,
+                            );
+                        }
                         Some(vec![row])
                     }
                 }
@@ -43473,73 +43725,49 @@ impl Connection {
         // itself (bd-k303k: the same exact-integer prefix, large-integer split,
         // infinite-sum handling and TEXT / BLOB coercion). A result that summed
         // TEXT or BLOB is not cached.
-        let (row, sum_non_null_count, cacheable) = {
+        let (row, tally) = {
             let db = self.db.borrow();
             let Some(table) = db.get_table(root_page) else {
                 return Ok(None);
             };
-            let mut count = 0_i64;
-            let mut sum_non_null_count = 0_i64;
-            let mut sum_state = SumState::new();
+            let mut tally = CountSumTally::new();
             let mut summed_text_or_blob = false;
             for (rowid, row_values) in table.iter_rows() {
-                count = count.checked_add(1).ok_or_else(|| {
-                    FrankenError::Internal(format!(
-                        "table row count exceeds i64 for root page {root_page}"
-                    ))
-                })?;
                 let value = memdb_row_value_with_rowid_alias(
                     rowid,
                     row_values,
                     sum_column_index,
                     rowid_alias_column_index,
                 );
-                match &value {
-                    SqliteValue::Null => {}
-                    SqliteValue::Integer(n) => {
-                        sum_non_null_count += 1;
-                        sum_state.add_integer(*n);
-                    }
-                    SqliteValue::Float(f) => {
-                        sum_non_null_count += 1;
-                        sum_state.add_float(*f);
-                    }
-                    SqliteValue::Text(_) | SqliteValue::Blob(_) => {
-                        // Keep scanning: every row still counts toward
-                        // count(*). This arm used to stop the scan and re-sum
-                        // through the registry, which left count(*) at the
-                        // rows up to the first TEXT / BLOB value.
-                        sum_non_null_count += 1;
-                        summed_text_or_blob = true;
-                        sum_state.add_value(&value);
-                    }
+                summed_text_or_blob |= matches!(value, SqliteValue::Text(_) | SqliteValue::Blob(_));
+                if !tally.push_row(rowid, &value) {
+                    return Err(FrankenError::Internal(format!(
+                        "table row count exceeds i64 for root page {root_page}"
+                    )));
                 }
             }
-            (
-                Row {
-                    values: vec![SqliteValue::Integer(count), sum_state.sum_result()?],
-                },
-                sum_non_null_count,
-                !summed_text_or_blob,
-            )
+            let row = Row {
+                values: vec![SqliteValue::Integer(tally.count), tally.sum.sum_result()?],
+            };
+            (row, (!summed_text_or_blob).then_some(tally))
         };
-        if cacheable && self.pager.is_memory() {
+        if let Some(tally) = tally
+            && self.pager.is_memory()
+        {
             let cache_already_current = self
                 .retained_autocommit_count_sum_cache
                 .borrow()
                 .as_ref()
                 .is_some_and(|cache| {
                     cache.matches(root_page, sum_column_index, rowid_alias_column_index)
-                        && cache.sum_non_null_count == sum_non_null_count
-                        && cache.row.values() == row.values()
+                        && cache.tally == tally
                 });
             if !cache_already_current {
                 self.store_retained_autocommit_count_sum_cache(
                     root_page,
                     sum_column_index,
                     rowid_alias_column_index,
-                    sum_non_null_count,
-                    &row,
+                    tally,
                 );
             }
         }
@@ -46130,6 +46358,7 @@ impl Connection {
         if !matches!(conflict_action, fsqlite_ast::ConflictAction::Replace) {
             self.retained_autocommit_count_sum_cache_note_insert(
                 direct.root_page,
+                rowid,
                 mem_row_values.as_slice(),
             );
         } else {
@@ -51604,7 +51833,7 @@ impl Connection {
             .borrow()
             .as_ref()
             .filter(|cache| cache.matches(root_page, sum_column_index, rowid_alias_column_index))
-            .map(|cache| cache.row.clone())
+            .and_then(|cache| cache.tally.row())
     }
 
     fn store_retained_autocommit_count_sum_cache(
@@ -51612,16 +51841,14 @@ impl Connection {
         root_page: i32,
         sum_column_index: usize,
         rowid_alias_column_index: Option<usize>,
-        sum_non_null_count: i64,
-        row: &Row,
+        tally: CountSumTally,
     ) {
         *self.retained_autocommit_count_sum_cache.borrow_mut() =
             Some(RetainedAutocommitCountSumCache {
                 root_page,
                 sum_column_index,
                 rowid_alias_column_index,
-                sum_non_null_count,
-                row: row.clone(),
+                tally,
             });
     }
 
@@ -51656,6 +51883,7 @@ impl Connection {
     fn retained_autocommit_count_sum_cache_note_insert(
         &self,
         root_page: i32,
+        rowid: i64,
         values: &[SqliteValue],
     ) {
         self.maybe_seed_retained_autocommit_count_sum_cache_from_clean_memdb(root_page);
@@ -51666,73 +51894,19 @@ impl Connection {
         if cache.root_page != root_page {
             return;
         }
-        let Some(sum_value) = values.get(cache.sum_column_index) else {
-            drop(cache_slot);
-            self.clear_retained_autocommit_count_sum_cache_for_root(root_page);
-            return;
+        let rowid_value = SqliteValue::Integer(rowid);
+        let sum_value = if cache.rowid_alias_column_index == Some(cache.sum_column_index) {
+            Some(&rowid_value)
+        } else {
+            values.get(cache.sum_column_index)
         };
-        if Self::retained_autocommit_count_sum_cache_apply_insert_delta(
-            &mut cache.row,
-            &mut cache.sum_non_null_count,
-            sum_value,
-        ) {
+        if sum_value.is_some_and(|sum_value| cache.tally.insert(rowid, sum_value)) {
             self.retained_autocommit_count_sum_cache_preserve_next_write
                 .set(true);
         } else {
             drop(cache_slot);
             self.clear_retained_autocommit_count_sum_cache_for_root(root_page);
         }
-    }
-
-    fn retained_autocommit_count_sum_cache_apply_insert_delta(
-        row: &mut Row,
-        sum_non_null_count: &mut i64,
-        sum_value: &SqliteValue,
-    ) -> bool {
-        let [count_value, sum_slot] = row.values.as_mut_slice() else {
-            return false;
-        };
-        let SqliteValue::Integer(count) = count_value else {
-            return false;
-        };
-        let Some(next_count) = count.checked_add(1) else {
-            return false;
-        };
-
-        let (next_sum, non_null_delta) = match (sum_slot.clone(), sum_value) {
-            (current, SqliteValue::Null) => (current, 0),
-            (SqliteValue::Null, SqliteValue::Integer(n)) => (SqliteValue::Integer(*n), 1),
-            (SqliteValue::Integer(current), SqliteValue::Integer(n)) => {
-                if let Some(sum) = current.checked_add(*n) {
-                    (SqliteValue::Integer(sum), 1)
-                } else {
-                    return false;
-                }
-            }
-            (SqliteValue::Float(current), SqliteValue::Integer(n)) =>
-            {
-                #[allow(clippy::cast_precision_loss)]
-                (SqliteValue::Float(current + *n as f64), 1)
-            }
-            (SqliteValue::Null, SqliteValue::Float(n)) => (SqliteValue::Float(*n), 1),
-            (SqliteValue::Integer(current), SqliteValue::Float(n)) =>
-            {
-                #[allow(clippy::cast_precision_loss)]
-                (SqliteValue::Float(current as f64 + *n), 1)
-            }
-            (SqliteValue::Float(current), SqliteValue::Float(n)) => {
-                (SqliteValue::Float(current + *n), 1)
-            }
-            _ => return false,
-        };
-
-        let Some(next_non_null_count) = sum_non_null_count.checked_add(non_null_delta) else {
-            return false;
-        };
-        *count_value = SqliteValue::Integer(next_count);
-        *sum_non_null_count = next_non_null_count;
-        *sum_slot = next_sum;
-        true
     }
 
     fn retained_autocommit_count_sum_cache_project_value(
@@ -51778,12 +51952,7 @@ impl Connection {
             self.clear_retained_autocommit_count_sum_cache_for_root(root_page);
             return;
         };
-        if Self::retained_autocommit_count_sum_cache_apply_update_delta(
-            &mut cache.row,
-            &mut cache.sum_non_null_count,
-            &old_sum_value,
-            &new_sum_value,
-        ) {
+        if cache.tally.update(&old_sum_value, &new_sum_value) {
             self.retained_autocommit_count_sum_cache_preserve_next_write
                 .set(true);
         } else {
@@ -51809,117 +51978,13 @@ impl Connection {
             self.clear_retained_autocommit_count_sum_cache_for_root(root_page);
             return;
         };
-        if Self::retained_autocommit_count_sum_cache_apply_delete_delta(
-            &mut cache.row,
-            &mut cache.sum_non_null_count,
-            &old_sum_value,
-        ) {
+        if cache.tally.delete(&old_sum_value) {
             self.retained_autocommit_count_sum_cache_preserve_next_write
                 .set(true);
         } else {
             drop(cache_slot);
             self.clear_retained_autocommit_count_sum_cache_for_root(root_page);
         }
-    }
-
-    fn retained_autocommit_count_sum_cache_integer_value(
-        value: &SqliteValue,
-    ) -> Option<RetainedCountSumIntegerValue> {
-        match value {
-            SqliteValue::Null => Some(RetainedCountSumIntegerValue::Null),
-            SqliteValue::Integer(n) => Some(RetainedCountSumIntegerValue::Integer(*n)),
-            _ => None,
-        }
-    }
-
-    fn retained_autocommit_count_sum_cache_apply_update_delta(
-        row: &mut Row,
-        sum_non_null_count: &mut i64,
-        old_sum_value: &SqliteValue,
-        new_sum_value: &SqliteValue,
-    ) -> bool {
-        let old_value = match Self::retained_autocommit_count_sum_cache_integer_value(old_sum_value)
-        {
-            Some(value) => value,
-            None => return false,
-        };
-        let new_value = match Self::retained_autocommit_count_sum_cache_integer_value(new_sum_value)
-        {
-            Some(value) => value,
-            None => return false,
-        };
-        let [_, sum_slot] = row.values.as_mut_slice() else {
-            return false;
-        };
-
-        let current_sum = match sum_slot {
-            SqliteValue::Null if *sum_non_null_count == 0 => 0,
-            SqliteValue::Integer(n) => *n,
-            _ => return false,
-        };
-        let next_non_null_count = *sum_non_null_count + i64::from(new_value.is_non_null())
-            - i64::from(old_value.is_non_null());
-        if next_non_null_count < 0 {
-            return false;
-        }
-
-        let old_delta = old_value.unwrap_or_zero();
-        let new_delta = new_value.unwrap_or_zero();
-        let Some(next_sum) = current_sum
-            .checked_sub(old_delta)
-            .and_then(|sum| sum.checked_add(new_delta))
-        else {
-            return false;
-        };
-        *sum_non_null_count = next_non_null_count;
-        *sum_slot = if next_non_null_count == 0 {
-            SqliteValue::Null
-        } else {
-            SqliteValue::Integer(next_sum)
-        };
-        true
-    }
-
-    fn retained_autocommit_count_sum_cache_apply_delete_delta(
-        row: &mut Row,
-        sum_non_null_count: &mut i64,
-        old_sum_value: &SqliteValue,
-    ) -> bool {
-        let old_value = match Self::retained_autocommit_count_sum_cache_integer_value(old_sum_value)
-        {
-            Some(value) => value,
-            None => return false,
-        };
-        let [count_value, sum_slot] = row.values.as_mut_slice() else {
-            return false;
-        };
-        let SqliteValue::Integer(count) = count_value else {
-            return false;
-        };
-        let Some(next_count) = count.checked_sub(1) else {
-            return false;
-        };
-        let current_sum = match sum_slot {
-            SqliteValue::Null if *sum_non_null_count == 0 => 0,
-            SqliteValue::Integer(n) => *n,
-            _ => return false,
-        };
-        let next_non_null_count = *sum_non_null_count - i64::from(old_value.is_non_null());
-        if next_non_null_count < 0 {
-            return false;
-        }
-
-        let Some(next_sum) = current_sum.checked_sub(old_value.unwrap_or_zero()) else {
-            return false;
-        };
-        *count_value = SqliteValue::Integer(next_count);
-        *sum_non_null_count = next_non_null_count;
-        *sum_slot = if next_non_null_count == 0 {
-            SqliteValue::Null
-        } else {
-            SqliteValue::Integer(next_sum)
-        };
-        true
     }
 
     fn should_use_statement_savepoint(&self, was_auto: bool) -> bool {
@@ -54495,8 +54560,10 @@ impl Connection {
                                 "aggregate result normalization lost its SELECT core".to_owned(),
                             ));
                         };
-                        // Patch NULL → default for aggregates that must never
-                        // return NULL (total→0.0, count→0).
+                        // Patch NULL → 0 for count(), which never returns NULL.
+                        // total() is left alone: it returns NULL for a NaN sum
+                        // (+Inf and -Inf inputs), as stock does, and AggFinal
+                        // already finalizes an empty one to 0.0 (bd-44403).
                         let row = &mut rows[0];
                         let col_map = self.build_join_col_map(select);
                         let hidden_columns = self.build_join_hidden_column_indices(select);
@@ -54540,11 +54607,10 @@ impl Connection {
                                     expr: Expr::FunctionCall { name, args, .. },
                                     ..
                                 } = col
-                                && matches!(name.to_ascii_lowercase().as_str(), "count" | "total")
+                                && name.eq_ignore_ascii_case("count")
                                 && self.aggregate_uses_builtin_empty_default(name, args)
                             {
-                                row.values[output_index] =
-                                    empty_aggregate_default(&name.to_ascii_lowercase());
+                                row.values[output_index] = SqliteValue::Integer(0);
                             }
                             output_index = output_index.saturating_add(output_width);
                         }
@@ -182899,17 +182965,6 @@ fn should_coerce_for_comparison(
     }
     expr_has_numeric_affinity(left, col_map, schemas)
         || expr_has_numeric_affinity(right, col_map, schemas)
-}
-
-/// Return the empty-set default for an aggregate function.
-///
-/// SQLite: `COUNT` → 0, `TOTAL` → 0.0, everything else → NULL.
-fn empty_aggregate_default(name: &str) -> SqliteValue {
-    match name {
-        "count" => SqliteValue::Integer(0),
-        "total" => SqliteValue::Float(0.0),
-        _ => SqliteValue::Null,
-    }
 }
 
 /// Accumulate `values` with the built-in SUM / TOTAL / AVG state, returning it
@@ -313238,19 +313293,13 @@ mod pager_routing_tests {
                 .map(|table| table.root_page)
                 .expect("test table root page");
 
-            conn.store_retained_autocommit_count_sum_cache(
-                root_page,
-                1,
-                Some(0),
-                1,
-                &Row {
-                    values: vec![SqliteValue::Integer(1), SqliteValue::Integer(10)],
-                },
-            );
+            let mut tally = super::CountSumTally::new();
+            assert!(tally.push_row(1, &SqliteValue::Integer(10)));
+            conn.store_retained_autocommit_count_sum_cache(root_page, 1, Some(0), tally);
             conn.retained_autocommit_count_sum_cache_preserve_next_write
                 .set(true);
 
-            conn.retained_autocommit_count_sum_cache_note_insert(root_page, &[]);
+            conn.retained_autocommit_count_sum_cache_note_insert(root_page, 2, &[]);
 
             assert!(
                 conn.retained_autocommit_count_sum_cache_row(root_page, 1, Some(0))
