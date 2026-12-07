@@ -2341,6 +2341,26 @@ pub mod pragma {
         /// Whether cache spilling is enabled (`PRAGMA cache_spill = ON|OFF`).
         /// Default `true`.
         pub cache_spill_enabled: bool,
+        /// `PRAGMA analysis_limit` row-sampling cap for `ANALYZE` (default 0 =
+        /// unlimited, masked to 31 bits matching SQLite `db->nAnalysisLimit`,
+        /// bd-e8ynp).
+        pub analysis_limit: u32,
+        /// `PRAGMA count_changes` toggle (default OFF). When ON, top-level
+        /// `INSERT`/`UPDATE`/`DELETE` without `RETURNING` emit a 1-row change
+        /// count (`rows inserted` / `rows updated` / `rows deleted`, bd-e8ynp).
+        pub count_changes: bool,
+        /// `PRAGMA empty_result_callbacks` toggle (default OFF, bd-e8ynp).
+        pub empty_result_callbacks: bool,
+        /// `PRAGMA full_column_names` toggle (default OFF, bd-e8ynp).
+        pub full_column_names: bool,
+        /// `PRAGMA short_column_names` toggle (default ON, bd-e8ynp).
+        pub short_column_names: bool,
+        /// `PRAGMA fullfsync` toggle (default OFF, bd-e8ynp).
+        pub fullfsync: bool,
+        /// `PRAGMA legacy_alter_table` toggle (default OFF). When ON,
+        /// `ALTER TABLE ... RENAME TO ...` skips view/trigger-body/FK rewrites
+        /// and pre-rename schema validation, matching stock SQLite (bd-e8ynp).
+        pub legacy_alter_table: bool,
     }
 
     impl Default for ConnectionPragmaState {
@@ -2385,6 +2405,13 @@ pub mod pragma {
                 threads_set_count: 0,
                 cache_spill_pages: 1,
                 cache_spill_enabled: true,
+                analysis_limit: 0,
+                count_changes: false,
+                empty_result_callbacks: false,
+                full_column_names: false,
+                short_column_names: true,
+                fullfsync: false,
+                legacy_alter_table: false,
             }
         }
     }
@@ -2517,6 +2544,30 @@ pub mod pragma {
                 stmt,
             ));
         }
+        if name.eq_ignore_ascii_case("analysis_limit") {
+            return Ok(apply_analysis_limit(state, stmt));
+        }
+        if name.eq_ignore_ascii_case("count_changes") {
+            return Ok(apply_sqlite_flag_bool(&mut state.count_changes, stmt));
+        }
+        if name.eq_ignore_ascii_case("empty_result_callbacks") {
+            return Ok(apply_sqlite_flag_bool(
+                &mut state.empty_result_callbacks,
+                stmt,
+            ));
+        }
+        if name.eq_ignore_ascii_case("full_column_names") {
+            return Ok(apply_sqlite_flag_bool(&mut state.full_column_names, stmt));
+        }
+        if name.eq_ignore_ascii_case("short_column_names") {
+            return Ok(apply_sqlite_flag_bool(&mut state.short_column_names, stmt));
+        }
+        if name.eq_ignore_ascii_case("fullfsync") {
+            return Ok(apply_sqlite_flag_bool(&mut state.fullfsync, stmt));
+        }
+        if name.eq_ignore_ascii_case("legacy_alter_table") {
+            return Ok(apply_sqlite_flag_bool(&mut state.legacy_alter_table, stmt));
+        }
         if name.eq_ignore_ascii_case("soft_heap_limit") {
             return Ok(apply_soft_heap_limit(stmt));
         }
@@ -2614,6 +2665,83 @@ pub mod pragma {
             Expr::Column(col, _) => from_text(&col.column),
             _ => false,
         }
+    }
+
+    /// Parse a decimal or hexadecimal signed 64-bit integer string matching
+    /// stock SQLite's `sqlite3DecOrHexToI64` for `PRAGMA analysis_limit`.
+    fn parse_sqlite_dec_or_hex_str(raw: &str) -> Option<i64> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return None;
+        }
+        if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            #[allow(clippy::cast_possible_wrap)]
+            return u64::from_str_radix(hex, 16).ok().map(|v| v as i64);
+        }
+        if let Some(rest) = s.strip_prefix('-') {
+            if let Some(hex) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+                if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
+                #[allow(clippy::cast_possible_wrap)]
+                let mag = u64::from_str_radix(hex, 16).ok()? as i64;
+                return Some(mag.wrapping_neg());
+            }
+            if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            return s.parse::<i64>().ok();
+        }
+        let digits = s.strip_prefix('+').unwrap_or(s);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse::<i64>().ok()
+    }
+
+    fn parse_sqlite_dec_or_hex_i64(expr: &Expr) -> Option<i64> {
+        match expr {
+            Expr::Literal(Literal::Integer(n), _) => Some(*n),
+            Expr::UnaryOp {
+                op: UnaryOp::Negate,
+                expr,
+                ..
+            } => parse_sqlite_dec_or_hex_i64(expr).and_then(i64::checked_neg),
+            Expr::UnaryOp {
+                op: UnaryOp::Plus,
+                expr,
+                ..
+            } => parse_sqlite_dec_or_hex_i64(expr),
+            Expr::Literal(Literal::String(s), _) => parse_sqlite_dec_or_hex_str(s),
+            Expr::Column(col, _) if col.table.is_none() => {
+                parse_sqlite_dec_or_hex_str(&col.column)
+            }
+            _ => None,
+        }
+    }
+
+    /// `PRAGMA analysis_limit [= N]` (bd-e8ynp). Both bare queries and
+    /// assignments emit one integer row with the effective value. Negative or
+    /// non-integer arguments leave the limit unchanged; non-negative 64-bit
+    /// integers are masked to 31 bits (`n & 0x7fff_ffff`), matching SQLite
+    /// 3.54.1's `PragTyp_ANALYSIS_LIMIT`.
+    fn apply_analysis_limit(
+        state: &mut ConnectionPragmaState,
+        stmt: &PragmaStatement,
+    ) -> PragmaOutput {
+        if let Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) = &stmt.value
+            && let Some(n) = parse_sqlite_dec_or_hex_i64(expr)
+            && n >= 0
+        {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            {
+                state.analysis_limit = (n as u64 & 0x7fff_ffff) as u32;
+            }
+        }
+        PragmaOutput::Int(i64::from(state.analysis_limit))
     }
 
     /// `PRAGMA soft_heap_limit [= N]`. Process-global, mirroring C SQLite's
@@ -5603,6 +5731,94 @@ mod tests {
             apply_sql(&mut state, "PRAGMA automatic_index = 0"),
             Bool(false)
         );
+    }
+
+    #[test]
+    fn test_connection_pragma_bd_e8ynp_defaults_and_clamping() {
+        use pragma::PragmaOutput::{Bool, Int};
+        let mut state = pragma::ConnectionPragmaState::default();
+
+        // Defaults verified against SQLite 3.54.1.
+        assert_eq!(apply_sql(&mut state, "PRAGMA analysis_limit"), Int(0));
+        assert_eq!(apply_sql(&mut state, "PRAGMA count_changes"), Bool(false));
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA empty_result_callbacks"),
+            Bool(false)
+        );
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA full_column_names"),
+            Bool(false)
+        );
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA short_column_names"),
+            Bool(true)
+        );
+        assert_eq!(apply_sql(&mut state, "PRAGMA fullfsync"), Bool(false));
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA legacy_alter_table"),
+            Bool(false)
+        );
+
+        // analysis_limit parsing and 31-bit masking.
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA analysis_limit = 500"),
+            Int(500)
+        );
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA analysis_limit = -1"),
+            Int(500)
+        );
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA analysis_limit = 'abc'"),
+            Int(500)
+        );
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA analysis_limit = '123abc'"),
+            Int(500)
+        );
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA analysis_limit = '  42  '"),
+            Int(42)
+        );
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA analysis_limit = '0x10'"),
+            Int(16)
+        );
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA analysis_limit = 2147483648"),
+            Int(0)
+        );
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA analysis_limit = 2147483649"),
+            Int(1)
+        );
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA analysis_limit = 999999999999"),
+            Int(1_420_103_679)
+        );
+
+        // Flag pragmas accept permissive SQLite flag tokens.
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA count_changes = ON"),
+            Bool(true)
+        );
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA short_column_names = OFF"),
+            Bool(false)
+        );
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA legacy_alter_table = yes"),
+            Bool(true)
+        );
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA full_column_names = 1"),
+            Bool(true)
+        );
+        assert_eq!(
+            apply_sql(&mut state, "PRAGMA empty_result_callbacks = true"),
+            Bool(true)
+        );
+        assert_eq!(apply_sql(&mut state, "PRAGMA fullfsync = 1"), Bool(true));
     }
 
     #[test]

@@ -876,3 +876,676 @@ fn max_page_count_concurrent_writers_wal_bd_ssgi3() {
         });
     }
 }
+
+// =========================================================================
+// bd-e8ynp: Nine previously silently-ignored pragmas
+// (analysis_limit, count_changes, empty_result_callbacks, full_column_names,
+//  fullfsync, legacy_alter_table, short_column_names, module_list, pragma_list)
+// =========================================================================
+
+async fn run_nine_pragmas_defaults_and_tvfs_oracle(file_backed: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let (f, r) = if file_backed {
+        let f_path = dir.path().join("frank_e8ynp_defaults.db");
+        let r_path = dir.path().join("stock_e8ynp_defaults.db");
+        (
+            Connection::open(f_path.to_str().unwrap()).await.unwrap(),
+            rusqlite::Connection::open(&r_path).unwrap(),
+        )
+    } else {
+        (
+            Connection::open(":memory:").await.unwrap(),
+            rusqlite::Connection::open_in_memory().unwrap(),
+        )
+    };
+    let mode = if file_backed { "file" } else { "mem" };
+
+    // 1. Default readbacks + TVFs + table_info/table_xinfo for all 9 pragmas.
+    for pragma in [
+        "analysis_limit",
+        "count_changes",
+        "empty_result_callbacks",
+        "full_column_names",
+        "short_column_names",
+        "fullfsync",
+        "legacy_alter_table",
+    ] {
+        agree_outcome(&f, &r, &format!("{mode}_default_{pragma}"), &format!("PRAGMA {pragma}"))
+            .await;
+        agree_outcome(
+            &f,
+            &r,
+            &format!("{mode}_tvf_default_{pragma}"),
+            &format!("SELECT * FROM pragma_{pragma}"),
+        )
+        .await;
+    }
+
+    for pragma in [
+        "analysis_limit",
+        "count_changes",
+        "empty_result_callbacks",
+        "full_column_names",
+        "short_column_names",
+        "fullfsync",
+        "legacy_alter_table",
+        "module_list",
+        "pragma_list",
+    ] {
+        agree_outcome(
+            &f,
+            &r,
+            &format!("{mode}_table_info_{pragma}"),
+            &format!("PRAGMA table_info(pragma_{pragma})"),
+        )
+        .await;
+        agree_outcome(
+            &f,
+            &r,
+            &format!("{mode}_table_xinfo_{pragma}"),
+            &format!("PRAGMA table_xinfo(pragma_{pragma})"),
+        )
+        .await;
+        // All 9 TVFs declare 0 hidden columns -> passing an arg must error on both engines.
+        let bad_sql = format!("SELECT * FROM pragma_{pragma}(1)");
+        assert!(
+            r.prepare(&bad_sql).is_err(),
+            "{mode}: stock control expected error for `{bad_sql}`"
+        );
+        assert!(
+            f.query(&bad_sql).await.is_err(),
+            "{mode}: frank expected error for `{bad_sql}`"
+        );
+    }
+
+    // 2. Boolean flag pragmas: set emits 0 rows, bare read and TVF echo new value.
+    for (pragma, first, second) in [
+        ("count_changes", "ON", "OFF"),
+        ("empty_result_callbacks", "1", "0"),
+        ("full_column_names", "yes", "no"),
+        ("short_column_names", "OFF", "ON"),
+        ("fullfsync", "true", "false"),
+        ("legacy_alter_table", "ON", "0"),
+    ] {
+        agree_outcome(
+            &f,
+            &r,
+            &format!("{mode}_set1_{pragma}"),
+            &format!("PRAGMA {pragma} = {first}"),
+        )
+        .await;
+        agree_outcome(
+            &f,
+            &r,
+            &format!("{mode}_read1_{pragma}"),
+            &format!("PRAGMA {pragma}"),
+        )
+        .await;
+        agree_outcome(
+            &f,
+            &r,
+            &format!("{mode}_tvf1_{pragma}"),
+            &format!("SELECT * FROM pragma_{pragma}"),
+        )
+        .await;
+        agree_outcome(
+            &f,
+            &r,
+            &format!("{mode}_set2_{pragma}"),
+            &format!("PRAGMA {pragma} = {second}"),
+        )
+        .await;
+        agree_outcome(
+            &f,
+            &r,
+            &format!("{mode}_read2_{pragma}"),
+            &format!("PRAGMA {pragma}"),
+        )
+        .await;
+    }
+
+    // 3. analysis_limit parsing, clamping, and readback (emits 1 row on both read & set).
+    for (idx, sql) in [
+        "PRAGMA analysis_limit = 500",
+        "PRAGMA analysis_limit",
+        "PRAGMA analysis_limit = -1",
+        "PRAGMA analysis_limit = 'abc'",
+        "PRAGMA analysis_limit = '123abc'",
+        "PRAGMA analysis_limit = 1.9",
+        "PRAGMA analysis_limit = ''",
+        "PRAGMA analysis_limit = on",
+        "PRAGMA analysis_limit = -2147483648",
+        "PRAGMA analysis_limit = '  42  '",
+        "PRAGMA analysis_limit = '+77'",
+        "PRAGMA analysis_limit = '-0'",
+        "PRAGMA analysis_limit = 0x10",
+        "PRAGMA analysis_limit = '0x20'",
+        "PRAGMA analysis_limit = 2147483647",
+        "PRAGMA analysis_limit = 2147483648",
+        "PRAGMA analysis_limit = 2147483649",
+        "PRAGMA analysis_limit = 999999999999",
+        "PRAGMA analysis_limit = 9223372036854775807",
+        "PRAGMA analysis_limit = 0",
+        "SELECT * FROM pragma_analysis_limit",
+        "PRAGMA main.analysis_limit",
+        "PRAGMA temp.analysis_limit",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        agree_outcome(&f, &r, &format!("{mode}_analysis_limit_{idx}"), sql).await;
+    }
+
+    // 4. PRAGMA pragma_list & pragma_pragma_list: sorted, deduplicated, honest subset of stock.
+    let f_plist_stmt = f.query("PRAGMA pragma_list").await.unwrap();
+    let f_plist_tvf = f.query("SELECT name FROM pragma_pragma_list").await.unwrap();
+    let f_plist_arg = f.query("PRAGMA pragma_list = 1").await.unwrap();
+    let f_names: Vec<String> = f_plist_stmt
+        .iter()
+        .map(|row| match &row.values()[0] {
+            SqliteValue::Text(s) => s.to_string(),
+            other => panic!("expected text in pragma_list, got {other:?}"),
+        })
+        .collect();
+    let f_tvf_names: Vec<String> = f_plist_tvf
+        .iter()
+        .map(|row| match &row.values()[0] {
+            SqliteValue::Text(s) => s.to_string(),
+            other => panic!("expected text in pragma_pragma_list, got {other:?}"),
+        })
+        .collect();
+    let f_arg_names: Vec<String> = f_plist_arg
+        .iter()
+        .map(|row| match &row.values()[0] {
+            SqliteValue::Text(s) => s.to_string(),
+            other => panic!("expected text in pragma_list=1, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(f_names, f_tvf_names, "{mode}: pragma_list vs TVF mismatch");
+    assert_eq!(f_names, f_arg_names, "{mode}: pragma_list=1 mismatch");
+    let mut sorted_unique = f_names.clone();
+    sorted_unique.sort();
+    sorted_unique.dedup();
+    assert_eq!(f_names, sorted_unique, "{mode}: pragma_list must be sorted & unique");
+
+    let stock_plist: std::collections::HashSet<String> = {
+        let mut st = r.prepare("PRAGMA pragma_list").unwrap();
+        st.query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    for name in &f_names {
+        assert!(
+            stock_plist.contains(name),
+            "{mode}: fsqlite pragma_list contains unknown pragma `{name}` not in stock"
+        );
+    }
+    for required in [
+        "analysis_limit",
+        "count_changes",
+        "empty_result_callbacks",
+        "full_column_names",
+        "fullfsync",
+        "legacy_alter_table",
+        "max_page_count",
+        "module_list",
+        "pragma_list",
+        "short_column_names",
+    ] {
+        assert!(
+            f_names.iter().any(|n| n == required),
+            "{mode}: pragma_list missing `{required}`"
+        );
+    }
+
+    // 5. PRAGMA module_list & pragma_module_list: consistent, sorted, honest.
+    let f_mlist_stmt = f.query("PRAGMA module_list").await.unwrap();
+    let f_mlist_tvf = f.query("SELECT name FROM pragma_module_list").await.unwrap();
+    let f_mlist_arg = f.query("PRAGMA module_list = 1").await.unwrap();
+    let m_stmt: Vec<String> = f_mlist_stmt
+        .iter()
+        .map(|row| match &row.values()[0] {
+            SqliteValue::Text(s) => s.to_string(),
+            other => panic!("expected text in module_list, got {other:?}"),
+        })
+        .collect();
+    let m_tvf: Vec<String> = f_mlist_tvf
+        .iter()
+        .map(|row| match &row.values()[0] {
+            SqliteValue::Text(s) => s.to_string(),
+            other => panic!("expected text in pragma_module_list, got {other:?}"),
+        })
+        .collect();
+    let m_arg: Vec<String> = f_mlist_arg
+        .iter()
+        .map(|row| match &row.values()[0] {
+            SqliteValue::Text(s) => s.to_string(),
+            other => panic!("expected text in module_list=1, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(m_stmt, m_tvf, "{mode}: module_list vs TVF mismatch");
+    assert_eq!(m_stmt, m_arg, "{mode}: module_list=1 mismatch");
+    assert!(!m_stmt.is_empty(), "{mode}: module_list must not be empty");
+    let mut m_sorted = m_stmt.clone();
+    m_sorted.sort();
+    m_sorted.dedup();
+    assert_eq!(m_stmt, m_sorted, "{mode}: module_list must be sorted & unique");
+    assert!(
+        m_stmt.iter().any(|n| n == "fsqlite_htm_metrics"),
+        "{mode}: module_list should report built-in registered modules, got {m_stmt:?}"
+    );
+}
+
+#[test]
+fn nine_pragmas_defaults_readback_clamping_and_tvfs_oracle_bd_e8ynp() {
+    asupersync::test_utils::run_test(|| async {
+        run_nine_pragmas_defaults_and_tvfs_oracle(false).await;
+        run_nine_pragmas_defaults_and_tvfs_oracle(true).await;
+    });
+}
+
+async fn run_count_changes_oracle(file_backed: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let (f, r) = if file_backed {
+        let f_path = dir.path().join("frank_e8ynp_cc.db");
+        let r_path = dir.path().join("stock_e8ynp_cc.db");
+        (
+            Connection::open(f_path.to_str().unwrap()).await.unwrap(),
+            rusqlite::Connection::open(&r_path).unwrap(),
+        )
+    } else {
+        (
+            Connection::open(":memory:").await.unwrap(),
+            rusqlite::Connection::open_in_memory().unwrap(),
+        )
+    };
+    let mode = if file_backed { "file" } else { "mem" };
+
+    exec_both(
+        &f,
+        &r,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);\
+         CREATE TABLE log(x INT);\
+         CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES (NEW.id); END;",
+    )
+    .await;
+
+    // Default count_changes = OFF: DML returns 0 rows and empty column names.
+    agree_outcome(&f, &r, &format!("{mode}_cc_off_ins"), "INSERT INTO t VALUES (100, 1)").await;
+    agree_outcome(
+        &f,
+        &r,
+        &format!("{mode}_cc_off_del"),
+        "DELETE FROM t WHERE id = 100",
+    )
+    .await;
+
+    // Turn ON: INSERT/UPDATE/DELETE emit 1 row with stock column names & counts;
+    // RETURNING takes precedence; trigger inner DML does not inflate count.
+    agree_outcome(&f, &r, &format!("{mode}_cc_on"), "PRAGMA count_changes = ON").await;
+    for (label, sql) in [
+        ("ins_2", "INSERT INTO t VALUES (1, 10), (2, 20)"),
+        ("ins_ignore_0", "INSERT OR IGNORE INTO t VALUES (1, 99)"),
+        ("replace_1", "REPLACE INTO t VALUES (1, 11)"),
+        ("upd_2", "UPDATE t SET v = v + 1 WHERE id <= 2"),
+        ("upd_0", "UPDATE t SET v = 50 WHERE id = 999"),
+        ("del_1", "DELETE FROM t WHERE id = 2"),
+        ("del_0", "DELETE FROM t WHERE id = 999"),
+        ("ins_ret", "INSERT INTO t VALUES (3, 30) RETURNING id, v"),
+        ("upd_ret", "UPDATE t SET v = 99 WHERE id = 3 RETURNING v"),
+        ("del_ret", "DELETE FROM t WHERE id = 3 RETURNING id"),
+        ("log_check", "SELECT count(*) FROM log"),
+    ] {
+        agree_outcome(&f, &r, &format!("{mode}_cc_{label}"), sql).await;
+    }
+
+    // Prepared DML under count_changes = ON and after flipping back OFF.
+    let f_prep = f.prepare("INSERT INTO t VALUES (?, ?)").await.unwrap();
+    let r_prep_cols: Vec<String> = r
+        .prepare("INSERT INTO t VALUES (?, ?)")
+        .unwrap()
+        .column_names()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(f_prep.column_names(), r_prep_cols, "{mode}: prepared INSERT cols");
+    let f_rows = f_prep
+        .query_with_params(&[SqliteValue::Integer(10), SqliteValue::Integer(100)])
+        .await
+        .unwrap();
+    assert_eq!(f_rows.len(), 1);
+    assert_eq!(f_rows[0].values(), &[SqliteValue::Integer(1)]);
+    let mut r_stmt = r.prepare("INSERT INTO t VALUES (?, ?)").unwrap();
+    let r_vals: Vec<i64> = r_stmt
+        .query_map([10i64, 100i64], |row| row.get::<_, i64>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(r_vals, vec![1]);
+
+    // Flip OFF: held prepared statement re-prepares and emits 0 rows.
+    agree_outcome(&f, &r, &format!("{mode}_cc_off_again"), "PRAGMA count_changes = OFF").await;
+    let f_rows_off = f_prep
+        .query_with_params(&[SqliteValue::Integer(11), SqliteValue::Integer(110)])
+        .await
+        .unwrap();
+    assert!(f_rows_off.is_empty(), "{mode}: expected 0 rows after count_changes = OFF");
+    assert!(
+        f_prep.column_names().is_empty(),
+        "{mode}: expected empty column_names after count_changes = OFF re-prepare"
+    );
+    agree_outcome(
+        &f,
+        &r,
+        &format!("{mode}_cc_off_direct"),
+        "INSERT INTO t VALUES (12, 120)",
+    )
+    .await;
+}
+
+#[test]
+fn count_changes_dml_and_returning_oracle_bd_e8ynp() {
+    asupersync::test_utils::run_test(|| async {
+        run_count_changes_oracle(false).await;
+        run_count_changes_oracle(true).await;
+    });
+}
+
+async fn run_legacy_alter_table_oracle(file_backed: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let mode = if file_backed { "file" } else { "mem" };
+    let open_pair = |tag: &str| {
+        let dir_path = dir.path().to_path_buf();
+        let tag = tag.to_owned();
+        async move {
+            if file_backed {
+                let f_path = dir_path.join(format!("frank_e8ynp_lat_{tag}.db"));
+                let r_path = dir_path.join(format!("stock_e8ynp_lat_{tag}.db"));
+                (
+                    Connection::open(f_path.to_str().unwrap()).await.unwrap(),
+                    rusqlite::Connection::open(&r_path).unwrap(),
+                )
+            } else {
+                (
+                    Connection::open(":memory:").await.unwrap(),
+                    rusqlite::Connection::open_in_memory().unwrap(),
+                )
+            }
+        }
+    };
+
+    // 1. legacy_alter_table = ON with foreign_keys = OFF vs ON:
+    //    Both succeed despite broken_v, rewrite table/index/trigger ON, and leave
+    //    view SQL & trigger BODY SQL unrewritten. FK REFERENCES clauses follow
+    //    stock SQLite's exact rule: unrewritten when foreign_keys=OFF, rewritten
+    //    when foreign_keys=ON.
+    for fk_on in [false, true] {
+        let fk_tag = if fk_on { "fk1" } else { "fk0" };
+        let (f, r) = open_pair(&format!("on_{fk_tag}")).await;
+        exec_both(
+            &f,
+            &r,
+            &format!("PRAGMA foreign_keys = {};", i32::from(fk_on)),
+        )
+        .await;
+        agree_outcome(
+            &f,
+            &r,
+            &format!("{mode}_lat_on_{fk_tag}"),
+            "PRAGMA legacy_alter_table = ON",
+        )
+        .await;
+        exec_both(
+            &f,
+            &r,
+            "CREATE TABLE p(a INT PRIMARY KEY, b TEXT, parent_a INT REFERENCES p(a));\
+             CREATE INDEX idx_p ON p(b);\
+             CREATE VIEW pv AS SELECT a FROM p;\
+             CREATE VIEW broken_v AS SELECT nonexistent_col FROM p;\
+             CREATE TABLE child(id INT, pid INT REFERENCES p(a));\
+             CREATE TABLE audit(x INT);\
+             CREATE TRIGGER tr_p AFTER INSERT ON p BEGIN INSERT INTO audit SELECT a FROM p; END;",
+        )
+        .await;
+        agree_exec_err(
+            &f,
+            &r,
+            &format!("{mode}_lat_on_{fk_tag}_rename"),
+            "ALTER TABLE p RENAME TO q",
+        )
+        .await;
+        agree_outcome(
+            &f,
+            &r,
+            &format!("{mode}_lat_on_{fk_tag}_master"),
+            "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name",
+        )
+        .await;
+        // View still references old table `p` -> querying it fails on both engines.
+        let r_err = r.prepare("SELECT * FROM pv").is_err();
+        let f_err = f.query("SELECT * FROM pv").await.is_err();
+        assert!(
+            r_err,
+            "{mode}/{fk_tag}: stock control expects view pv broken after legacy rename"
+        );
+        assert!(
+            f_err,
+            "{mode}/{fk_tag}: frank expects view pv broken after legacy rename"
+        );
+    }
+
+    // 2. Control: legacy_alter_table = OFF rejects broken view, and on clean schema rewrites everything.
+    {
+        let (f, r) = open_pair("off_broken").await;
+        exec_both(
+            &f,
+            &r,
+            "CREATE TABLE p(a INT PRIMARY KEY, b TEXT);\
+             CREATE VIEW broken_v AS SELECT nonexistent_col FROM p;",
+        )
+        .await;
+        let r_err = r.execute("ALTER TABLE p RENAME TO q", []).is_err();
+        let f_err = f.execute("ALTER TABLE p RENAME TO q").await.is_err();
+        assert!(r_err, "{mode}: stock control expects broken view error when legacy_alter_table=OFF");
+        assert!(f_err, "{mode}: frank expects broken view error when legacy_alter_table=OFF");
+    }
+    {
+        let (f, r) = open_pair("off_clean").await;
+        exec_both(
+            &f,
+            &r,
+            "CREATE TABLE p(a INT PRIMARY KEY, b TEXT, parent_a INT REFERENCES p(a));\
+             CREATE INDEX idx_p ON p(b);\
+             CREATE VIEW pv AS SELECT a FROM p;\
+             CREATE TABLE child(id INT, pid INT REFERENCES p(a));\
+             CREATE TABLE audit(x INT);\
+             CREATE TRIGGER tr_p AFTER INSERT ON p BEGIN INSERT INTO audit SELECT a FROM p; END;",
+        )
+        .await;
+        agree_exec_err(&f, &r, &format!("{mode}_lat_off_rename"), "ALTER TABLE p RENAME TO q")
+            .await;
+        agree_outcome(
+            &f,
+            &r,
+            &format!("{mode}_lat_off_master"),
+            "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name",
+        )
+        .await;
+    }
+
+    // 3. RENAME COLUMN under legacy_alter_table = ON still rewrites clean views (matching stock).
+    {
+        let (f, r) = open_pair("rename_col").await;
+        agree_outcome(&f, &r, &format!("{mode}_lat_col_on"), "PRAGMA legacy_alter_table = ON")
+            .await;
+        exec_both(
+            &f,
+            &r,
+            "CREATE TABLE p(a INT, b TEXT);\
+             CREATE VIEW pv AS SELECT a FROM p;",
+        )
+        .await;
+        agree_exec_err(
+            &f,
+            &r,
+            &format!("{mode}_lat_rename_col"),
+            "ALTER TABLE p RENAME COLUMN a TO a2",
+        )
+        .await;
+        agree_outcome(
+            &f,
+            &r,
+            &format!("{mode}_lat_rename_col_master"),
+            "SELECT type, name, sql FROM sqlite_master ORDER BY type, name",
+        )
+        .await;
+    }
+}
+
+#[test]
+fn legacy_alter_table_rename_oracle_bd_e8ynp() {
+    asupersync::test_utils::run_test(|| async {
+        run_legacy_alter_table_oracle(false).await;
+        run_legacy_alter_table_oracle(true).await;
+    });
+}
+
+async fn run_column_names_and_analyze_limit_oracle(file_backed: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let (f, r) = if file_backed {
+        let f_path = dir.path().join("frank_e8ynp_cols.db");
+        let r_path = dir.path().join("stock_e8ynp_cols.db");
+        (
+            Connection::open(f_path.to_str().unwrap()).await.unwrap(),
+            rusqlite::Connection::open(&r_path).unwrap(),
+        )
+    } else {
+        (
+            Connection::open(":memory:").await.unwrap(),
+            rusqlite::Connection::open_in_memory().unwrap(),
+        )
+    };
+    let mode = if file_backed { "file" } else { "mem" };
+
+    exec_both(
+        &f,
+        &r,
+        "CREATE TABLE t(a INT, b INT);\
+         CREATE TABLE t2(a INT, c INT);\
+         CREATE VIEW v AS SELECT a FROM t;\
+         INSERT INTO t VALUES (1, 2);\
+         INSERT INTO t2 VALUES (1, 3);",
+    )
+    .await;
+
+    let queries = [
+        "SELECT a FROM t",
+        "SELECT t.a FROM t",
+        "SELECT a AS alias FROM t",
+        "SELECT x.a FROM t AS x",
+        "SELECT a + 1 FROM t",
+        "SELECT t.a, t2.a FROM t JOIN t2 ON t.a = t2.a",
+        "SELECT a FROM (SELECT a FROM t)",
+        "SELECT a FROM (SELECT a FROM t) AS sub",
+        "SELECT a FROM v",
+        "WITH c AS (SELECT a FROM t) SELECT a FROM c",
+        "SELECT * FROM t",
+        "SELECT t.* FROM t",
+        "SELECT x.* FROM t AS x",
+        "SELECT * FROM t JOIN t2 USING(a)",
+    ];
+
+    for full in [0, 1] {
+        for short in [0, 1] {
+            exec_both(
+                &f,
+                &r,
+                &format!(
+                    "PRAGMA full_column_names = {full}; PRAGMA short_column_names = {short};"
+                ),
+            )
+            .await;
+            for sql in queries {
+                let r_cols: Vec<String> = r
+                    .prepare(sql)
+                    .unwrap()
+                    .column_names()
+                    .map(str::to_owned)
+                    .collect();
+                let f_cols = f.prepare(sql).await.unwrap().column_names();
+                assert_eq!(
+                    f_cols, r_cols,
+                    "{mode}: column name mismatch for full={full} short={short} on `{sql}`"
+                );
+            }
+        }
+    }
+
+    // CREATE VIEW under full=1, short=0 still defines bare column name `a`.
+    exec_both(
+        &f,
+        &r,
+        "PRAGMA full_column_names = 1; PRAGMA short_column_names = 0;\
+         CREATE VIEW v2 AS SELECT a FROM t;",
+    )
+    .await;
+    agree_outcome(
+        &f,
+        &r,
+        &format!("{mode}_view_col_names_unaffected"),
+        "SELECT name FROM pragma_table_info('v2')",
+    )
+    .await;
+
+    // Reset column name pragmas and verify analysis_limit bounds ANALYZE index scanning.
+    exec_both(
+        &f,
+        &r,
+        "PRAGMA full_column_names = 0; PRAGMA short_column_names = 1;\
+         CREATE TABLE big(id INTEGER PRIMARY KEY, k INT);\
+         CREATE INDEX idx_big_k ON big(k);\
+         WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM cnt WHERE x < 200)\
+         INSERT INTO big SELECT x, x % 5 FROM cnt;",
+    )
+    .await;
+    agree_outcome(&f, &r, &format!("{mode}_anl_lim_0"), "PRAGMA analysis_limit = 0").await;
+    exec_both(&f, &r, "ANALYZE").await;
+    agree_outcome(
+        &f,
+        &r,
+        &format!("{mode}_anl_stat_full"),
+        "SELECT tbl, idx, stat FROM sqlite_stat1 WHERE tbl = 'big' ORDER BY idx",
+    )
+    .await;
+
+    // With analysis_limit = 15, ANALYZE caps index scan to 15 entries and still populates sqlite_stat1.
+    agree_outcome(&f, &r, &format!("{mode}_anl_lim_15"), "PRAGMA analysis_limit = 15").await;
+    exec_both(&f, &r, "ANALYZE").await;
+    let limited_stat = f
+        .query("SELECT stat FROM sqlite_stat1 WHERE tbl = 'big' AND idx = 'idx_big_k'")
+        .await
+        .unwrap();
+    assert_eq!(limited_stat.len(), 1);
+    let stat_str = match &limited_stat[0].values()[0] {
+        SqliteValue::Text(s) => s.to_string(),
+        other => panic!("expected text stat, got {other:?}"),
+    };
+    let parts: Vec<u64> = stat_str
+        .split_whitespace()
+        .map(|p| p.parse::<u64>().unwrap())
+        .collect();
+    assert_eq!(parts.len(), 2, "{mode}: expected 2 stat parts, got `{stat_str}`");
+    assert_eq!(parts[0], 200, "{mode}: total table rows should stay 200");
+    assert!(
+        parts[1] < 40,
+        "{mode}: bounded analysis_limit=15 sample should produce smaller per-key avg than full scan (40), got `{stat_str}`"
+    );
+}
+
+#[test]
+fn full_and_short_column_names_and_analyze_limit_oracle_bd_e8ynp() {
+    asupersync::test_utils::run_test(|| async {
+        run_column_names_and_analyze_limit_oracle(false).await;
+        run_column_names_and_analyze_limit_oracle(true).await;
+    });
+}

@@ -1483,7 +1483,14 @@ where
         // validation, a compile and a snapshot refresh, which is more than a
         // point query costs to run. Ask only when the statement can return
         // rows and this output configuration can show or measure a name.
-        let column_names = if statement_may_return_rows(&statement)
+        let column_names = if (statement_may_return_rows(&statement)
+            || (connection.count_changes_enabled()
+                && matches!(
+                    statement,
+                    fsqlite_ast::Statement::Insert(_)
+                        | fsqlite_ast::Statement::Update(_)
+                        | fsqlite_ast::Statement::Delete(_)
+                )))
             && output_uses_column_names(output_options, is_query_plan)
         {
             infer_result_column_names(connection, statement_sql).await

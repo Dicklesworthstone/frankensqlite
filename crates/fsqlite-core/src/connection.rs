@@ -7610,6 +7610,77 @@ const PRAGMA_DATABASE_LIST_COLUMNS: [&str; 3] = ["seq", "name", "file"];
 const PRAGMA_COMPILE_OPTIONS_TVF_COLUMNS: [&str; 1] = ["compile_options"];
 const PRAGMA_TABLE_LIST_COLUMNS: [&str; 6] = ["schema", "name", "type", "ncol", "wr", "strict"];
 const PRAGMA_COLLATION_LIST_COLUMNS: [&str; 2] = ["seq", "name"];
+const PRAGMA_MODULE_LIST_COLUMNS: [&str; 1] = ["name"];
+const PRAGMA_PRAGMA_LIST_COLUMNS: [&str; 1] = ["name"];
+/// Sorted list of standard SQLite PRAGMAs actually implemented by FrankenSQLite,
+/// returned by `PRAGMA pragma_list` and `pragma_pragma_list` (bd-e8ynp).
+const SUPPORTED_PRAGMA_LIST: &[&str] = &[
+    "analysis_limit",
+    "application_id",
+    "auto_vacuum",
+    "automatic_index",
+    "busy_timeout",
+    "cache_size",
+    "cache_spill",
+    "case_sensitive_like",
+    "cell_size_check",
+    "checkpoint_fullfsync",
+    "collation_list",
+    "compile_options",
+    "count_changes",
+    "data_version",
+    "database_list",
+    "default_cache_size",
+    "defer_foreign_keys",
+    "empty_result_callbacks",
+    "encoding",
+    "foreign_key_check",
+    "foreign_key_list",
+    "foreign_keys",
+    "freelist_count",
+    "full_column_names",
+    "fullfsync",
+    "function_list",
+    "hard_heap_limit",
+    "ignore_check_constraints",
+    "incremental_vacuum",
+    "index_info",
+    "index_list",
+    "index_xinfo",
+    "integrity_check",
+    "journal_mode",
+    "journal_size_limit",
+    "legacy_alter_table",
+    "locking_mode",
+    "max_page_count",
+    "mmap_size",
+    "module_list",
+    "optimize",
+    "page_count",
+    "page_size",
+    "pragma_list",
+    "query_only",
+    "quick_check",
+    "read_uncommitted",
+    "recursive_triggers",
+    "reverse_unordered_selects",
+    "schema_version",
+    "secure_delete",
+    "short_column_names",
+    "soft_heap_limit",
+    "synchronous",
+    "table_info",
+    "table_list",
+    "table_xinfo",
+    "temp_store",
+    "temp_store_directory",
+    "threads",
+    "trusted_schema",
+    "user_version",
+    "wal_autocheckpoint",
+    "wal_checkpoint",
+    "writable_schema",
+];
 const PRAGMA_KEY_VALUE_COLUMNS: [&str; 2] = ["key", "value"];
 #[cfg(any(feature = "diagnostic-pragmas", not(target_arch = "wasm32")))]
 const PRAGMA_NAME_VALUE_COLUMNS: [&str; 2] = ["name", "value"];
@@ -7752,6 +7823,9 @@ fn pragma_result_columns(pragma: &fsqlite_ast::PragmaStatement) -> &'static [&'s
     if name_is("threads") {
         return &["threads"];
     }
+    if name_is("analysis_limit") {
+        return &["analysis_limit"];
+    }
     if name_is("function_list") {
         return &PRAGMA_FUNCTION_LIST_COLUMNS;
     }
@@ -7786,6 +7860,12 @@ fn pragma_result_columns(pragma: &fsqlite_ast::PragmaStatement) -> &'static [&'s
                 | "cache_spill"
                 | "reverse_unordered_selects"
                 | "ignore_check_constraints"
+                | "count_changes"
+                | "empty_result_callbacks"
+                | "full_column_names"
+                | "short_column_names"
+                | "fullfsync"
+                | "legacy_alter_table"
         )
     {
         return &[];
@@ -7867,6 +7947,24 @@ fn pragma_result_columns(pragma: &fsqlite_ast::PragmaStatement) -> &'static [&'s
     if name_is("ignore_check_constraints") {
         return &["ignore_check_constraints"];
     }
+    if name_is("count_changes") {
+        return &["count_changes"];
+    }
+    if name_is("empty_result_callbacks") {
+        return &["empty_result_callbacks"];
+    }
+    if name_is("full_column_names") {
+        return &["full_column_names"];
+    }
+    if name_is("short_column_names") {
+        return &["short_column_names"];
+    }
+    if name_is("fullfsync") {
+        return &["fullfsync"];
+    }
+    if name_is("legacy_alter_table") {
+        return &["legacy_alter_table"];
+    }
 
     // Header, integrity, and standard introspection PRAGMAs.
     if name_is("integrity_check") {
@@ -7925,6 +8023,12 @@ fn pragma_result_columns(pragma: &fsqlite_ast::PragmaStatement) -> &'static [&'s
     }
     if name_is("collation_list") {
         return &PRAGMA_COLLATION_LIST_COLUMNS;
+    }
+    if name_is("module_list") {
+        return &PRAGMA_MODULE_LIST_COLUMNS;
+    }
+    if name_is("pragma_list") {
+        return &PRAGMA_PRAGMA_LIST_COLUMNS;
     }
 
     // FrankenSQLite connection controls. Every setter here deliberately
@@ -8290,6 +8394,8 @@ fn pragma_dispatches_without_schema(name: &str) -> bool {
         "table_list",
         "collation_list",
         "function_list",
+        "module_list",
+        "pragma_list",
         "data_version",
         "encoding",
         // GH#410: whole-file repair, not per-schema — `PRAGMA repair_freelist`
@@ -8317,10 +8423,19 @@ fn pragma_attached_scope_is_global(name: &str) -> bool {
         "automatic_index",
         "ignore_check_constraints",
         "reverse_unordered_selects",
+        "analysis_limit",
+        "count_changes",
+        "empty_result_callbacks",
+        "full_column_names",
+        "short_column_names",
+        "fullfsync",
+        "legacy_alter_table",
         "threads",
         "compile_options",
         "database_list",
         "collation_list",
+        "module_list",
+        "pragma_list",
     ]
     .iter()
     .any(|candidate| name.eq_ignore_ascii_case(candidate))
@@ -8420,6 +8535,10 @@ fn pragma_table_function_columns(name: &str) -> Option<&'static [&'static str]> 
         // No-argument pragma TVF: `SELECT * FROM pragma_collation_list()` reuses
         // the `PRAGMA collation_list` row generator (bd-5m52m).
         Some(&PRAGMA_COLLATION_LIST_COLUMNS)
+    } else if pragma.eq_ignore_ascii_case("module_list") {
+        Some(&PRAGMA_MODULE_LIST_COLUMNS)
+    } else if pragma.eq_ignore_ascii_case("pragma_list") {
+        Some(&PRAGMA_PRAGMA_LIST_COLUMNS)
     } else if pragma.eq_ignore_ascii_case("table_list") {
         // `pragma_table_list` and `pragma_table_list('t')` reuse the
         // `PRAGMA table_list[(t)]` row generator (bd-reality-check-1022-llk6g.28).
@@ -8447,6 +8566,7 @@ type PragmaValueTableFunction = (
 /// nothing would be empty where stock's has a row, so such a name stays
 /// "no such table".
 const PRAGMA_VALUE_TABLE_FUNCTIONS: &[PragmaValueTableFunction] = &[
+    ("analysis_limit", &["analysis_limit"], &[]),
     ("application_id", &["application_id"], &[]),
     ("auto_vacuum", &["auto_vacuum"], &["schema"]),
     ("automatic_index", &["automatic_index"], &[]),
@@ -8455,17 +8575,22 @@ const PRAGMA_VALUE_TABLE_FUNCTIONS: &[PragmaValueTableFunction] = &[
     ("cache_spill", &["cache_spill"], &["schema"]),
     ("cell_size_check", &["cell_size_check"], &[]),
     ("checkpoint_fullfsync", &["checkpoint_fullfsync"], &[]),
+    ("count_changes", &["count_changes"], &[]),
     ("data_version", &["data_version"], &[]),
     ("default_cache_size", &["cache_size"], &["schema"]),
     ("defer_foreign_keys", &["defer_foreign_keys"], &[]),
+    ("empty_result_callbacks", &["empty_result_callbacks"], &[]),
     ("encoding", &["encoding"], &[]),
     ("foreign_keys", &["foreign_keys"], &[]),
     ("freelist_count", &["freelist_count"], &[]),
+    ("full_column_names", &["full_column_names"], &[]),
+    ("fullfsync", &["fullfsync"], &[]),
     ("hard_heap_limit", &["hard_heap_limit"], &[]),
     ("ignore_check_constraints", &["ignore_check_constraints"], &[]),
     ("integrity_check", &["integrity_check"], &["arg", "schema"]),
     ("journal_mode", &["journal_mode"], &["schema"]),
     ("journal_size_limit", &["journal_size_limit"], &["schema"]),
+    ("legacy_alter_table", &["legacy_alter_table"], &[]),
     ("locking_mode", &["locking_mode"], &["schema"]),
     ("max_page_count", &["max_page_count"], &["schema"]),
     ("optimize", &["optimize"], &["arg"]),
@@ -8478,6 +8603,7 @@ const PRAGMA_VALUE_TABLE_FUNCTIONS: &[PragmaValueTableFunction] = &[
     ("reverse_unordered_selects", &["reverse_unordered_selects"], &[]),
     ("schema_version", &["schema_version"], &[]),
     ("secure_delete", &["secure_delete"], &[]),
+    ("short_column_names", &["short_column_names"], &[]),
     ("soft_heap_limit", &["soft_heap_limit"], &[]),
     ("synchronous", &["synchronous"], &["schema"]),
     ("temp_store", &["temp_store"], &[]),
@@ -36834,6 +36960,15 @@ impl Connection {
             rows = self
                 .execute_top_level_statement(&statement, source, from_parse_cache)
                 .await?;
+            if self.pragma_state.borrow().count_changes
+                && statement_emits_count_changes_row(&statement)
+            {
+                rows = vec![Row {
+                    values: vec![SqliteValue::Integer(
+                        i64::try_from(self.last_changes.get()).unwrap_or(i64::MAX),
+                    )],
+                }];
+            }
             self.note_connection_statement_execution_count(1);
         }
         Ok(rows)
@@ -36908,7 +37043,7 @@ impl Connection {
         // it stands: the same statement run again, or one already written
         // with `?` parameters. Only text seen for the first time is worth
         // the token pass.
-        if self.parse_cache_holds(sql) {
+        if self.parse_cache_holds(sql) || self.pragma_state.borrow().count_changes {
             return Ok(None);
         }
         let scratch = self.take_literal_params_sql_scratch();
@@ -37744,6 +37879,15 @@ impl Connection {
             rows = self
                 .execute_statement_after_background_status(statement.as_ref(), Some(params))
                 .await?;
+            if self.pragma_state.borrow().count_changes
+                && statement_emits_count_changes_row(statement.as_ref())
+            {
+                rows = vec![Row {
+                    values: vec![SqliteValue::Integer(
+                        i64::try_from(self.last_changes.get()).unwrap_or(i64::MAX),
+                    )],
+                }];
+            }
             self.note_connection_statement_execution_count(1);
         }
         Ok(rows)
@@ -37816,6 +37960,15 @@ impl Connection {
             rows = self
                 .execute_statement_after_background_status(statement.as_ref(), Some(params))
                 .await?;
+            if self.pragma_state.borrow().count_changes
+                && statement_emits_count_changes_row(statement.as_ref())
+            {
+                rows = vec![Row {
+                    values: vec![SqliteValue::Integer(
+                        i64::try_from(self.last_changes.get()).unwrap_or(i64::MAX),
+                    )],
+                }];
+            }
             self.note_connection_statement_execution_count(1);
         }
         rows.iter().try_for_each(f)
@@ -37876,6 +38029,15 @@ impl Connection {
             rows = self
                 .execute_statement_after_background_status(statement.as_ref(), None)
                 .await?;
+            if self.pragma_state.borrow().count_changes
+                && statement_emits_count_changes_row(statement.as_ref())
+            {
+                rows = vec![Row {
+                    values: vec![SqliteValue::Integer(
+                        i64::try_from(self.last_changes.get()).unwrap_or(i64::MAX),
+                    )],
+                }];
+            }
             self.note_connection_statement_execution_count(1);
         }
         exactly_one_row_or_error(rows)
@@ -37939,6 +38101,15 @@ impl Connection {
             rows = self
                 .execute_statement_after_background_status(statement.as_ref(), Some(params))
                 .await?;
+            if self.pragma_state.borrow().count_changes
+                && statement_emits_count_changes_row(statement.as_ref())
+            {
+                rows = vec![Row {
+                    values: vec![SqliteValue::Integer(
+                        i64::try_from(self.last_changes.get()).unwrap_or(i64::MAX),
+                    )],
+                }];
+            }
             self.note_connection_statement_execution_count(1);
         }
         exactly_one_row_or_error(rows)
@@ -39273,12 +39444,20 @@ impl Connection {
                     }
                     return rows_result;
                 }
-                // bd-ecibg: stepping a non-RETURNING prepared DML statement via
-                // query() executes the write and yields zero rows, matching stock
-                // SQLite and rusqlite.
-                let _ = self
+                // bd-ecibg / bd-e8ynp: stepping a non-RETURNING prepared DML
+                // statement via query() executes the write and yields zero rows
+                // by default, or one integer count row when PRAGMA count_changes
+                // is ON.
+                let affected = self
                     .execute_prepared_autocommit_with_conflict_retry(stmt, params.unwrap_or(&[]))
                     .await?;
+                if self.pragma_state.borrow().count_changes {
+                    return Ok(vec![Row {
+                        values: vec![SqliteValue::Integer(
+                            i64::try_from(affected).unwrap_or(i64::MAX),
+                        )],
+                    }]);
+                }
                 return Ok(Vec::new());
             }
             let params = params.unwrap_or(&[]);
@@ -39623,11 +39802,21 @@ impl Connection {
                     }
                     return Ok(());
                 }
-                // bd-ecibg: stepping a non-RETURNING prepared DML statement via
-                // query_with_params_for_each() executes the write and emits zero rows.
-                let _ = self
+                // bd-ecibg / bd-e8ynp: stepping a non-RETURNING prepared DML
+                // statement via query_with_params_for_each() executes the write
+                // and emits zero rows by default, or one count row when PRAGMA
+                // count_changes is ON.
+                let affected = self
                     .execute_prepared_autocommit_with_conflict_retry(stmt, params)
                     .await?;
+                if self.pragma_state.borrow().count_changes {
+                    let row = Row {
+                        values: vec![SqliteValue::Integer(
+                            i64::try_from(affected).unwrap_or(i64::MAX),
+                        )],
+                    };
+                    f(&row)?;
+                }
                 return Ok(());
             }
             if stmt.may_observe_change_tracking {
@@ -39767,11 +39956,20 @@ impl Connection {
                         .await?;
                     return exactly_one_row_or_error(rows);
                 }
-                // bd-ecibg: stepping a non-RETURNING prepared DML statement via
-                // query_row() executes the write and returns QueryReturnedNoRows.
-                let _ = self
+                // bd-ecibg / bd-e8ynp: stepping a non-RETURNING prepared DML
+                // statement via query_row() executes the write and returns
+                // QueryReturnedNoRows by default, or the change-count row when
+                // PRAGMA count_changes is ON.
+                let affected = self
                     .execute_prepared_autocommit_with_conflict_retry(stmt, params.unwrap_or(&[]))
                     .await?;
+                if self.pragma_state.borrow().count_changes {
+                    return Ok(Row {
+                        values: vec![SqliteValue::Integer(
+                            i64::try_from(affected).unwrap_or(i64::MAX),
+                        )],
+                    });
+                }
                 return exactly_one_row_or_error(Vec::new());
             }
             if stmt.may_observe_change_tracking {
@@ -53238,6 +53436,7 @@ impl Connection {
                 attached_connection.inherit_secure_delete(self);
                 attached_connection.inherit_ignore_check_constraints(self);
                 attached_connection.inherit_reverse_unordered_selects(self);
+                attached_connection.inherit_global_flag_pragmas(self);
                 // SQLite's busy handler belongs to the outer connection.
                 let timeout = self.pragma_state.borrow().busy_timeout_ms;
                 if attached_connection.pragma_state.borrow().busy_timeout_ms != timeout {
@@ -61054,12 +61253,37 @@ impl Connection {
             let _orig_sql = name_source.map(|_| self.enter_source_sql(Rc::from(original_sql)));
             result_column_widths = self.prepared_statement_column_names(source_statement).1;
         }
+        let (full_column_names, short_column_names) = {
+            let state = self.pragma_state.borrow();
+            (state.full_column_names, state.short_column_names)
+        };
+        if (full_column_names || !short_column_names)
+            && let Statement::Select(source_select) = source_statement
+        {
+            if let SelectCore::Select { columns, .. } = &source_select.body.select
+                && (result_column_widths.len() != columns.len()
+                    || result_column_widths.iter().sum::<usize>() != prepared_column_names.len())
+            {
+                let _orig_sql = name_source.map(|_| self.enter_source_sql(Rc::from(original_sql)));
+                result_column_widths = self.prepared_statement_column_names(source_statement).1;
+            }
+            self.apply_select_column_name_pragmas(
+                source_select,
+                &mut prepared_column_names,
+                &result_column_widths,
+                full_column_names,
+                short_column_names,
+            );
+        }
+        let keep_column_source_text =
+            !full_column_names && !short_column_names && matches!(source_statement, Statement::Select(_));
         overlay_result_expression_source_names(
             &mut prepared_column_names,
             &result_column_widths,
             source_statement,
             original_sql,
             name_source.map_or(&[], |_| statement_result_columns(original_statement)),
+            keep_column_source_text,
         );
         let prepared_query_fast_path = self.prepared_query_fast_path(statement);
         let may_observe_change_tracking = self.statement_may_observe_change_tracking(statement);
@@ -66582,15 +66806,305 @@ impl Connection {
                 Vec::new(),
             ),
             Statement::Insert(insert) => {
-                self.returning_result_column_names(&insert.returning, &insert.table.name)
+                if insert.returning.is_empty() && self.pragma_state.borrow().count_changes {
+                    (vec!["rows inserted".to_owned()], Vec::new())
+                } else {
+                    self.returning_result_column_names(&insert.returning, &insert.table.name)
+                }
             }
             Statement::Update(update) => {
-                self.returning_result_column_names(&update.returning, &update.table.name.name)
+                if update.returning.is_empty() && self.pragma_state.borrow().count_changes {
+                    (vec!["rows updated".to_owned()], Vec::new())
+                } else {
+                    self.returning_result_column_names(&update.returning, &update.table.name.name)
+                }
             }
             Statement::Delete(delete) => {
-                self.returning_result_column_names(&delete.returning, &delete.table.name.name)
+                if delete.returning.is_empty() && self.pragma_state.borrow().count_changes {
+                    (vec!["rows deleted".to_owned()], Vec::new())
+                } else {
+                    self.returning_result_column_names(&delete.returning, &delete.table.name.name)
+                }
             }
             _ => (Vec::new(), Vec::new()),
+        }
+    }
+
+    /// Apply `PRAGMA full_column_names` / `PRAGMA short_column_names` to the
+    /// outermost `SELECT`'s result column names (bd-e8ynp).
+    ///
+    /// Matches SQLite 3.54.1's `generateColumnNames` matrix:
+    /// - `full=0, short=0`: bare `Expr::Column` keeps qualified SQL text
+    ///   (finished by `overlay_result_column_source_names`, with AST fallback);
+    ///   `*` / `tbl.*` stays bare.
+    /// - `full=1, short=1`: unaliased `Expr::Column` becomes `origin.col`;
+    ///   `*` / `tbl.*` stays bare.
+    /// - `full=1, short=0`: unaliased `Expr::Column` becomes `origin.col` AND
+    ///   `*` / `tbl.*` becomes `binding.col`.
+    fn apply_select_column_name_pragmas(
+        &self,
+        select: &SelectStatement,
+        names: &mut [String],
+        widths: &[usize],
+        full_column_names: bool,
+        short_column_names: bool,
+    ) {
+        let SelectCore::Select {
+            columns,
+            from: Some(from_clause),
+            ..
+        } = &select.body.select
+        else {
+            return;
+        };
+        if widths.len() != columns.len() || widths.iter().sum::<usize>() != names.len() {
+            return;
+        }
+        let mut visible_ctes: Vec<&[fsqlite_ast::Cte]> = Vec::new();
+        if let Some(with) = &select.with {
+            visible_ctes.push(&with.ctes);
+        }
+
+        struct LeafSourceMeta {
+            binding_label: String,
+            origin_label: String,
+            columns: Vec<String>,
+        }
+
+        fn collect_leaf_sources(
+            conn: &Connection,
+            source: &TableOrSubquery,
+            visible_ctes: &[&[fsqlite_ast::Cte]],
+            subquery_counter: &mut usize,
+            out: &mut Vec<LeafSourceMeta>,
+        ) {
+            match source {
+                TableOrSubquery::ParenJoin(inner) => {
+                    collect_leaf_sources(conn, &inner.source, visible_ctes, subquery_counter, out);
+                    for join in &inner.joins {
+                        collect_leaf_sources(
+                            conn,
+                            &join.table,
+                            visible_ctes,
+                            subquery_counter,
+                            out,
+                        );
+                    }
+                }
+                TableOrSubquery::Table { name, alias, .. } => {
+                    let mut active = Vec::new();
+                    let cols = conn.table_or_subquery_result_column_names(
+                        source,
+                        visible_ctes,
+                        &mut active,
+                    );
+                    out.push(LeafSourceMeta {
+                        binding_label: alias.clone().unwrap_or_else(|| name.name.clone()),
+                        origin_label: name.name.clone(),
+                        columns: cols,
+                    });
+                }
+                TableOrSubquery::Subquery { alias, .. } => {
+                    let label = if let Some(alias) = alias {
+                        alias.clone()
+                    } else {
+                        *subquery_counter += 1;
+                        format!("(subquery-{})", *subquery_counter)
+                    };
+                    let mut active = Vec::new();
+                    let cols = conn.table_or_subquery_result_column_names(
+                        source,
+                        visible_ctes,
+                        &mut active,
+                    );
+                    out.push(LeafSourceMeta {
+                        binding_label: label.clone(),
+                        origin_label: label,
+                        columns: cols,
+                    });
+                }
+                TableOrSubquery::TableFunction { name, alias, .. } => {
+                    let mut active = Vec::new();
+                    let cols = conn.table_or_subquery_result_column_names(
+                        source,
+                        visible_ctes,
+                        &mut active,
+                    );
+                    out.push(LeafSourceMeta {
+                        binding_label: alias.clone().unwrap_or_else(|| name.clone()),
+                        origin_label: name.clone(),
+                        columns: cols,
+                    });
+                }
+            }
+        }
+
+        fn expand_from_qualified_columns(
+            conn: &Connection,
+            from: &FromClause,
+            visible_ctes: &[&[fsqlite_ast::Cte]],
+            subquery_counter: &mut usize,
+        ) -> Vec<(String, String)> {
+            let mut expand_source = |source: &TableOrSubquery| -> Vec<(String, String)> {
+                match source {
+                    TableOrSubquery::ParenJoin(inner) => expand_from_qualified_columns(
+                        conn,
+                        inner,
+                        visible_ctes,
+                        subquery_counter,
+                    ),
+                    other => {
+                        let label = match other {
+                            TableOrSubquery::Table { name, alias, .. } => {
+                                alias.clone().unwrap_or_else(|| name.name.clone())
+                            }
+                            TableOrSubquery::Subquery { alias, .. } => {
+                                if let Some(alias) = alias {
+                                    alias.clone()
+                                } else {
+                                    *subquery_counter += 1;
+                                    format!("(subquery-{})", *subquery_counter)
+                                }
+                            }
+                            TableOrSubquery::TableFunction { name, alias, .. } => {
+                                alias.clone().unwrap_or_else(|| name.clone())
+                            }
+                            TableOrSubquery::ParenJoin(_) => unreachable!(),
+                        };
+                        let mut active = Vec::new();
+                        conn.table_or_subquery_result_column_names(other, visible_ctes, &mut active)
+                            .into_iter()
+                            .map(|col| (label.clone(), col))
+                            .collect()
+                    }
+                }
+            };
+            let mut qualified = expand_source(&from.source);
+            let mut natural_names: Vec<String> =
+                qualified.iter().map(|(_, col)| col.clone()).collect();
+            for join in &from.joins {
+                let right = expand_source(&join.table);
+                let using_cols: Vec<String> = if join.join_type.natural {
+                    right
+                        .iter()
+                        .filter(|(_, r_col)| {
+                            natural_names
+                                .iter()
+                                .any(|l_col| l_col.eq_ignore_ascii_case(r_col))
+                        })
+                        .map(|(_, r_col)| r_col.clone())
+                        .collect()
+                } else if let Some(JoinConstraint::Using(cols)) = join.constraint.as_ref() {
+                    cols.clone()
+                } else {
+                    Vec::new()
+                };
+                natural_names.extend(right.iter().map(|(_, col)| col.clone()));
+                qualified.extend(right.into_iter().filter(|(_, r_col)| {
+                    !using_cols
+                        .iter()
+                        .any(|using_col| using_col.eq_ignore_ascii_case(r_col))
+                }));
+            }
+            qualified
+        }
+
+        let mut leaf_sources = Vec::new();
+        let mut subquery_counter = 0usize;
+        collect_leaf_sources(
+            self,
+            &from_clause.source,
+            &visible_ctes,
+            &mut subquery_counter,
+            &mut leaf_sources,
+        );
+        for join in &from_clause.joins {
+            collect_leaf_sources(
+                self,
+                &join.table,
+                &visible_ctes,
+                &mut subquery_counter,
+                &mut leaf_sources,
+            );
+        }
+
+        let mut pos = 0usize;
+        for (column, &width) in columns.iter().zip(widths.iter()) {
+            match column {
+                ResultColumn::Star => {
+                    if full_column_names && !short_column_names {
+                        let mut counter = 0usize;
+                        let expanded = expand_from_qualified_columns(
+                            self,
+                            from_clause,
+                            &visible_ctes,
+                            &mut counter,
+                        );
+                        if expanded.len() == width {
+                            for (offset, (label, col)) in expanded.into_iter().enumerate() {
+                                names[pos + offset] = format!("{label}.{col}");
+                            }
+                        }
+                    }
+                }
+                ResultColumn::TableStar(qualifier) => {
+                    if full_column_names
+                        && !short_column_names
+                        && let Some(source) = leaf_sources.iter().find(|src| {
+                            src.binding_label.eq_ignore_ascii_case(&qualifier.name)
+                                || src.origin_label.eq_ignore_ascii_case(&qualifier.name)
+                        })
+                        && source.columns.len() == width
+                    {
+                        for (offset, col) in source.columns.iter().enumerate() {
+                            names[pos + offset] = format!("{}.{col}", source.binding_label);
+                        }
+                    }
+                }
+                ResultColumn::Expr { alias: Some(_), .. } => {}
+                ResultColumn::Expr { expr, alias: None } if width == 1 => {
+                    if let Expr::Column(col_ref, _) = strip_collate_wrappers(expr) {
+                        if full_column_names {
+                            let matched_source = if let Some(table_qual) = &col_ref.table {
+                                leaf_sources
+                                    .iter()
+                                    .find(|src| src.binding_label.eq_ignore_ascii_case(table_qual))
+                                    .or_else(|| {
+                                        leaf_sources.iter().find(|src| {
+                                            src.origin_label.eq_ignore_ascii_case(table_qual)
+                                        })
+                                    })
+                            } else {
+                                leaf_sources
+                                    .iter()
+                                    .find(|src| {
+                                        src.columns
+                                            .iter()
+                                            .any(|c| c.eq_ignore_ascii_case(&col_ref.column))
+                                    })
+                                    .or_else(|| {
+                                        (leaf_sources.len() == 1)
+                                            .then(|| &leaf_sources[0])
+                                    })
+                            };
+                            if let Some(source) = matched_source {
+                                let resolved_col = source
+                                    .columns
+                                    .iter()
+                                    .find(|c| c.eq_ignore_ascii_case(&col_ref.column))
+                                    .map_or(&*col_ref.column, String::as_str);
+                                names[pos] = format!("{}.{resolved_col}", source.origin_label);
+                            }
+                        } else if !short_column_names
+                            && let Some(table_qual) = &col_ref.table
+                        {
+                            names[pos] = format!("{table_qual}.{}", col_ref.column);
+                        }
+                    }
+                }
+                ResultColumn::Expr { .. } => {}
+            }
+            pos += width;
         }
     }
 
@@ -83059,6 +83573,8 @@ impl Connection {
         txn: &mut TransactionKind,
         index: &IndexSchema,
         text_encoding: TextEncoding,
+        analysis_limit: u32,
+        table_row_count: Option<u64>,
     ) -> Result<Option<String>> {
         let Some(root) = PageNumber::new(u32::try_from(index.root_page).unwrap_or(0)) else {
             return Ok(None);
@@ -83068,6 +83584,8 @@ impl Connection {
         let mut row_count = 0_u64;
         let mut distinct_counts = vec![0_u64; n_key_columns];
         let mut prev_fields: Option<Vec<SqliteValue>> = None;
+        let mut truncated = false;
+        let sample_cap = u64::from(analysis_limit);
 
         if cursor.first(cx).await? {
             loop {
@@ -83110,6 +83628,13 @@ impl Connection {
                 }
                 prev_fields = Some(fields);
 
+                if sample_cap > 0 && row_count >= sample_cap {
+                    if cursor.next(cx).await? {
+                        truncated = true;
+                    }
+                    break;
+                }
+
                 if !cursor.next(cx).await? {
                     break;
                 }
@@ -83120,13 +83645,22 @@ impl Connection {
             return Ok(None);
         }
 
+        let total_rows = if truncated {
+            let estimated = cursor.estimate_entry_count(cx).await.unwrap_or(row_count);
+            table_row_count.unwrap_or(estimated).max(row_count)
+        } else {
+            row_count
+        };
         let mut stat_parts = Vec::with_capacity(n_key_columns.saturating_add(1));
-        stat_parts.push(row_count.to_string());
+        stat_parts.push(total_rows.to_string());
         for (prefix_idx, distinct_count) in distinct_counts.into_iter().enumerate() {
             let avg = if index.is_unique && prefix_idx + 1 == n_key_columns {
                 1
             } else {
-                row_count.div_ceil(distinct_count.max(1))
+                row_count
+                    .div_ceil(distinct_count.max(1))
+                    .min(total_rows)
+                    .max(1)
             };
             stat_parts.push(avg.to_string());
         }
@@ -86775,13 +87309,24 @@ impl Connection {
         // while handling ALTER would make the next reload attach each physical
         // root to the wrong definition. Parse and rewrite before mutating any
         // in-memory schema so unsupported legacy DDL fails without residue.
+        let legacy_alter_rename = self.pragma_state.borrow().legacy_alter_table
+            && matches!(alter.action, AlterTableAction::RenameTo(_));
+        // Stock SQLite `alter.c`: when `PRAGMA legacy_alter_table = ON`, FK
+        // REFERENCES clauses are still rewritten iff `PRAGMA foreign_keys = ON`.
+        let rewrite_fks_for_alter =
+            !legacy_alter_rename || self.pragma_state.borrow().foreign_keys;
         let rewritten_target_create_sql = if alters_temp_table {
             let schema = self.schema.borrow();
             let root = schema.iter().find(|table| table.name.eq_ignore_ascii_case(&old_name))
                 .map(|table| table.root_page);
             root.and_then(|root| self.temp_table_sql.borrow().get(&root).cloned())
                 .map(|sql| rewrite_create_table_sql_for_alter(
-                    &sql, &old_name, &alter.action, added_column_source, new_name_quoted,
+                    &sql,
+                    &old_name,
+                    &alter.action,
+                    added_column_source,
+                    new_name_quoted,
+                    rewrite_fks_for_alter,
                 )).transpose()?
         } else {
             let original_sql = self
@@ -86800,10 +87345,13 @@ impl Connection {
                 &alter.action,
                 added_column_source,
                 new_name_quoted,
+                rewrite_fks_for_alter,
             )?)
         };
 
-        let dependent_table_names = {
+        let dependent_table_names = if !rewrite_fks_for_alter {
+            Vec::new()
+        } else {
             let schema = self.schema.borrow();
             schema
                 .iter()
@@ -86905,15 +87453,21 @@ impl Connection {
                         "error in trigger {} after rename: ", trigger.name
                     )));
                 }
-                // bd-w4pr1.29: SQLite validates every view and trigger in the
-                // altered database (and TEMP for non-TEMP renames) before
-                // committing RENAME TO, refusing the rename if any object fails
-                // to resolve — even when renaming an unrelated table.
-                self.validate_schema_objects_for_alter_rename(alters_temp_table, &owner_schema)?;
+                // bd-w4pr1.29 / bd-e8ynp: SQLite validates every view and
+                // trigger before committing RENAME TO unless
+                // `PRAGMA legacy_alter_table = ON`.
+                if !legacy_alter_rename {
+                    self.validate_schema_objects_for_alter_rename(
+                        alters_temp_table,
+                        &owner_schema,
+                    )?;
+                }
                 let mut schema = self.schema.borrow_mut();
                 let mut renamed_table = schema[table_idx].clone();
-                for fk in &mut renamed_table.foreign_keys {
-                    rename_fk_parent_table(fk, &old_name, new_name);
+                if rewrite_fks_for_alter {
+                    for fk in &mut renamed_table.foreign_keys {
+                        rename_fk_parent_table(fk, &old_name, new_name);
+                    }
                 }
                 renamed_table.name.clone_from(new_name);
                 for index in &mut renamed_table.indexes {
@@ -86951,10 +87505,19 @@ impl Connection {
                     schema[*idx] = updated_table.clone();
                 }
                 drop(schema);
-                dependent_view_sql_updates =
-                    self.rename_dependent_views_for_table_rename(&old_name, new_name, alters_temp_table);
-                dependent_trigger_sql_updates =
-                    self.rename_dependent_triggers_for_table_rename(&old_name, new_name, alters_temp_table);
+                if !legacy_alter_rename {
+                    dependent_view_sql_updates = self.rename_dependent_views_for_table_rename(
+                        &old_name,
+                        new_name,
+                        alters_temp_table,
+                    );
+                }
+                dependent_trigger_sql_updates = self.rename_dependent_triggers_for_table_rename(
+                    &old_name,
+                    new_name,
+                    alters_temp_table,
+                    legacy_alter_rename,
+                );
                 renamed_table
             }
             AlterTableAction::RenameColumn { old, new } => {
@@ -88198,10 +88761,18 @@ impl Connection {
 
         // 6) Follow the rename through any dependent views/triggers, mirroring
         //    the generic path (usually a no-op for an FTS5 table).
-        let dependent_view_sql_updates =
-            self.rename_dependent_views_for_table_rename(old_name, new_name, false);
-        let dependent_trigger_sql_updates =
-            self.rename_dependent_triggers_for_table_rename(old_name, new_name, false);
+        let legacy_alter = self.pragma_state.borrow().legacy_alter_table;
+        let dependent_view_sql_updates = if legacy_alter {
+            Vec::new()
+        } else {
+            self.rename_dependent_views_for_table_rename(old_name, new_name, false)
+        };
+        let dependent_trigger_sql_updates = self.rename_dependent_triggers_for_table_rename(
+            old_name,
+            new_name,
+            false,
+            legacy_alter,
+        );
         for (view_name, view_sql) in &dependent_view_sql_updates {
             self.update_sqlite_master_typed_sql("view", view_name, view_sql)
                 .await?;
@@ -88289,6 +88860,7 @@ impl Connection {
         old_name: &str,
         new_name: &str,
         temp_only: bool,
+        legacy_alter: bool,
     ) -> Vec<(String, String, String)> {
         let mut updates = Vec::new();
         let mut triggers = self.triggers.borrow_mut();
@@ -88307,17 +88879,19 @@ impl Connection {
             } else {
                 false
             };
-            if let Some(when_clause) = &mut trigger.when_clause {
-                changed |= rename_table_refs_in_expr(
-                    when_clause,
-                    &target,
-                    new_name,
-                    &HashSet::new(),
-                    false,
-                );
-            }
-            for statement in &mut trigger.body {
-                changed |= rename_table_refs_in_statement(statement, &target, new_name);
+            if !legacy_alter {
+                if let Some(when_clause) = &mut trigger.when_clause {
+                    changed |= rename_table_refs_in_expr(
+                        when_clause,
+                        &target,
+                        new_name,
+                        &HashSet::new(),
+                        false,
+                    );
+                }
+                for statement in &mut trigger.body {
+                    changed |= rename_table_refs_in_statement(statement, &target, new_name);
+                }
             }
             if changed {
                 // bd-bjtl4: the stored text, edited in place as stock does.
@@ -89879,13 +90453,16 @@ impl Connection {
             return Ok(());
         }
 
+        let analysis_limit = self.pragma_state.borrow().analysis_limit;
         self.with_pager_write_txn(async |cx, txn| {
             let mut replacement_rows = Vec::new();
             for target in &plan.targets {
+                let mut table_row_count = None;
                 if target.include_table_row {
                     let row_count = self
                         .count_btree_entries_in_txn(cx, txn, target.table.root_page, true)
                         .await?;
+                    table_row_count = Some(row_count);
                     if row_count > 0 {
                         replacement_rows.push(Stat1Row {
                             table_name: target.table.name.clone(),
@@ -89896,14 +90473,15 @@ impl Connection {
                 }
 
                 for index in &target.indexes {
-                    if let Some(stat) =
-                        Self::compute_index_stat_string_in_txn(
-                            cx,
-                            txn,
-                            index,
-                            self.db_text_encoding.get(),
-                        )
-                        .await?
+                    if let Some(stat) = Self::compute_index_stat_string_in_txn(
+                        cx,
+                        txn,
+                        index,
+                        self.db_text_encoding.get(),
+                        analysis_limit,
+                        table_row_count,
+                    )
+                    .await?
                     {
                         replacement_rows.push(Stat1Row {
                             table_name: target.table.name.clone(),
@@ -105737,6 +106315,27 @@ impl Connection {
                 child.inherit_reverse_unordered_selects(self);
             }
         }
+        if matches!(
+            pragma_name.as_str(),
+            "analysis_limit"
+                | "count_changes"
+                | "empty_result_callbacks"
+                | "full_column_names"
+                | "short_column_names"
+                | "fullfsync"
+                | "legacy_alter_table"
+        ) && pragma.value.is_some()
+        {
+            if matches!(
+                pragma_name.as_str(),
+                "count_changes" | "full_column_names" | "short_column_names"
+            ) {
+                self.expire_prepared_statements_for_pragma_flag();
+            }
+            for child in self.attached_connections.borrow().values() {
+                child.inherit_global_flag_pragmas(self);
+            }
+        }
 
         if fsqlite_vdbe::pragma::is_writable_schema_reset(pragma) {
             let cx = self.op_cx()?;
@@ -108654,6 +109253,32 @@ impl Connection {
                     ],
                 })
                 .collect()),
+            // PRAGMA module_list — return registered virtual table modules.
+            // Output: name (bd-e8ynp).
+            "module_list" => {
+                let mut names: Vec<String> = self
+                    .vtab_modules
+                    .borrow()
+                    .keys()
+                    .map(|k| k.to_ascii_lowercase())
+                    .collect();
+                names.sort();
+                names.dedup();
+                Ok(names
+                    .into_iter()
+                    .map(|name| Row {
+                        values: vec![SqliteValue::Text(name.into())],
+                    })
+                    .collect())
+            }
+            // PRAGMA pragma_list — return sorted list of supported standard pragmas.
+            // Output: name (bd-e8ynp).
+            "pragma_list" => Ok(SUPPORTED_PRAGMA_LIST
+                .iter()
+                .map(|&name| Row {
+                    values: vec![SqliteValue::Text(name.into())],
+                })
+                .collect()),
             // PRAGMA data_version — stock semantics: a per-connection change
             // counter that advances when ANOTHER connection commits a change and
             // stays constant across commits (DML or DDL) on this same
@@ -109239,6 +109864,53 @@ impl Connection {
         let reverse = parent.pragma_state.borrow().reverse_unordered_selects;
         self.pragma_state.borrow_mut().reverse_unordered_selects = reverse;
         self.expire_prepared_statements_for_pragma_flag();
+    }
+
+    fn inherit_global_flag_pragmas(&self, parent: &Self) {
+        let (
+            analysis_limit,
+            count_changes,
+            empty_result_callbacks,
+            full_column_names,
+            short_column_names,
+            fullfsync,
+            legacy_alter_table,
+        ) = {
+            let p = parent.pragma_state.borrow();
+            (
+                p.analysis_limit,
+                p.count_changes,
+                p.empty_result_callbacks,
+                p.full_column_names,
+                p.short_column_names,
+                p.fullfsync,
+                p.legacy_alter_table,
+            )
+        };
+        let expire = {
+            let mut s = self.pragma_state.borrow_mut();
+            let expire = s.count_changes != count_changes
+                || s.full_column_names != full_column_names
+                || s.short_column_names != short_column_names;
+            s.analysis_limit = analysis_limit;
+            s.count_changes = count_changes;
+            s.empty_result_callbacks = empty_result_callbacks;
+            s.full_column_names = full_column_names;
+            s.short_column_names = short_column_names;
+            s.fullfsync = fullfsync;
+            s.legacy_alter_table = legacy_alter_table;
+            expire
+        };
+        if expire {
+            self.expire_prepared_statements_for_pragma_flag();
+        }
+    }
+
+    /// Returns `true` when `PRAGMA count_changes = ON` is active on this
+    /// connection (bd-e8ynp).
+    #[must_use]
+    pub fn count_changes_enabled(&self) -> bool {
+        self.pragma_state.borrow().count_changes
     }
 
     /// bd-i2u1c: stock applies a changed `PRAGMA secure_delete` to the very
@@ -150087,6 +150759,7 @@ fn rewrite_create_table_sql_for_alter(
     action: &AlterTableAction,
     added_column_source: Option<&str>,
     new_name_quoted: bool,
+    rewrite_self_foreign_keys: bool,
 ) -> Result<String> {
     let mut create = parse_create_table_for_schema_rewrite(original_sql, expected_table_name)?;
     let self_table_name = create.name.name.clone();
@@ -150094,11 +150767,17 @@ fn rewrite_create_table_sql_for_alter(
 
     match action {
         AlterTableAction::RenameTo(new_name) => {
-            let (columns, constraints) = create_table_columns_and_constraints_mut(&mut create)?;
-            visit_create_table_foreign_key_clauses_mut(columns, constraints, |clause| {
-                let _ =
-                    rename_identifier_if_matches(&mut clause.table, expected_table_name, new_name);
-            });
+            if rewrite_self_foreign_keys {
+                let (columns, constraints) =
+                    create_table_columns_and_constraints_mut(&mut create)?;
+                visit_create_table_foreign_key_clauses_mut(columns, constraints, |clause| {
+                    let _ = rename_identifier_if_matches(
+                        &mut clause.table,
+                        expected_table_name,
+                        new_name,
+                    );
+                });
+            }
             create.name.name.clone_from(new_name);
         }
         AlterTableAction::RenameColumn { old, new } => {
@@ -152128,6 +152807,15 @@ fn compound_op_error_name(op: CompoundOp) -> &'static str {
 }
 
 /// Infer column names from a SELECT statement's result columns.
+fn statement_emits_count_changes_row(statement: &Statement) -> bool {
+    match statement {
+        Statement::Insert(insert) => insert.returning.is_empty(),
+        Statement::Update(update) => update.returning.is_empty(),
+        Statement::Delete(delete) => delete.returning.is_empty(),
+        _ => false,
+    }
+}
+
 /// bd-xik4y: SQLite names an unaliased result expression that is not a plain
 /// column reference by its source text (`max(v)`, `count(*)`, `x + 1`,
 /// `(a)`), where the name derivation above falls back to a positional `_cN`.
@@ -152142,6 +152830,7 @@ fn overlay_result_expression_source_names(
     original: &Statement,
     sql: &str,
     effective_columns: &[ResultColumn],
+    keep_column_source_text: bool,
 ) {
     overlay_result_column_source_names(
         names,
@@ -152149,6 +152838,7 @@ fn overlay_result_expression_source_names(
         statement_result_columns(original),
         sql,
         effective_columns,
+        keep_column_source_text,
     );
 }
 
@@ -152311,7 +153001,7 @@ fn overlay_select_result_expression_source_names(
     let SelectCore::Select { columns, .. } = &select.body.select else {
         return;
     };
-    overlay_result_column_source_names(names, widths, columns, sql, &[]);
+    overlay_result_column_source_names(names, widths, columns, sql, &[], false);
 }
 
 /// Name each unaliased, non-column result expression of `columns` (a SELECT
@@ -152324,6 +153014,7 @@ fn overlay_result_column_source_names(
     columns: &[ResultColumn],
     sql: &str,
     effective_columns: &[ResultColumn],
+    keep_column_source_text: bool,
 ) {
     let has_star = columns
         .iter()
@@ -152360,7 +153051,7 @@ fn overlay_result_column_source_names(
                 ..
             })
         );
-        if (matches!(expr, Expr::Column(..)) && !became_literal)
+        if (matches!(expr, Expr::Column(..)) && !became_literal && !keep_column_source_text)
             || (has_star && widths[index] != 1)
         {
             continue;
