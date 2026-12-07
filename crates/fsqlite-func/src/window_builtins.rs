@@ -35,7 +35,7 @@ use std::collections::VecDeque;
 use fsqlite_error::{FrankenError, Result};
 use fsqlite_types::SqliteValue;
 
-use crate::agg_builtins::{SumFunc, SumState, aggregate_float};
+use crate::agg_builtins::{SumFunc, SumState, WindowPercentileFunc, aggregate_float};
 use crate::builtins::text_from_bytes;
 use crate::{AggregateFunction, FunctionRegistry, WindowFunction};
 
@@ -1376,6 +1376,10 @@ pub fn register_window_builtins(registry: &mut FunctionRegistry) {
     registry.register_window(WindowAvgFunc);
     registry.register_window(WindowGroupConcatFunc);
     registry.register_window(WindowStringAggFunc);
+    registry.register_window(WindowPercentileFunc::MEDIAN);
+    registry.register_window(WindowPercentileFunc::PERCENTILE);
+    registry.register_window(WindowPercentileFunc::PERCENTILE_CONT);
+    registry.register_window(WindowPercentileFunc::PERCENTILE_DISC);
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────

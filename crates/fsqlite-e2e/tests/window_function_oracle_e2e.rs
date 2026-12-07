@@ -531,3 +531,180 @@ fn window_in_order_by_sorts_like_stock_bd_fqo6y() {
         }
     });
 }
+
+/// `[id, 'value']` rows for consecutive ids, as `frank_rows` renders an
+/// integer id beside a text `printf()` / `quote()` result.
+fn id_rows(first_id: i64, values: &[&str]) -> Vec<Vec<String>> {
+    (first_id..)
+        .zip(values)
+        .map(|(id, value)| vec![id.to_string(), format!("'{value}'")])
+        .collect()
+}
+
+/// bd-f9nrj — `median`, `percentile`, `percentile_cont` and
+/// `percentile_disc` take an `OVER` clause, as stock registers each with
+/// `xValue` and `xInverse`, and they interpolate to stock's bits
+/// (`v1 + (v2 - v1) * frac`, which overflows to +Inf for -1e308 and 1e308).
+/// The bundled rusqlite is built without SQLITE_ENABLE_PERCENTILE, so every
+/// answer is pinned from the 3.54.1 amalgamation built with it; should a
+/// later rusqlite have the functions, each answer is also checked live. The
+/// g = 'b' frame drops one of its two 5s at id 9 (3.0, where dropping both
+/// would give 1.0). Runs in memory and file-backed.
+#[test]
+fn percentile_family_windows_match_stock_bd_f9nrj() {
+    asupersync::test_utils::run_test(|| async {
+        let setup_sql = [
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, g TEXT, x)",
+            "INSERT INTO t VALUES (1,'a',1), (2,'a',2), (3,'a',3), (4,'a',4), (5,'a',NULL), \
+             (6,'a',10), (7,'b',5), (8,'b',5), (9,'b',1), (10,'b',8)",
+        ];
+        let cases: Vec<(&str, Vec<Vec<String>>)> = vec![
+            (
+                "SELECT id, printf('%!.17g', median(x) OVER (ORDER BY id \
+                 ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)) FROM t WHERE g = 'a' ORDER BY id",
+                id_rows(1, &["1.5", "2.0", "3.0", "3.5", "7.0", "10.0"]),
+            ),
+            (
+                "SELECT id, printf('%!.17g', percentile_disc(x, 0.5) OVER (ORDER BY id \
+                 ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)) FROM t WHERE g = 'a' ORDER BY id",
+                id_rows(1, &["1.0", "1.0", "2.0", "3.0", "3.0", "4.0"]),
+            ),
+            (
+                "SELECT id, quote(median(x) OVER (ORDER BY id \
+                 ROWS BETWEEN 1 FOLLOWING AND 1 FOLLOWING)) FROM t WHERE g = 'a' ORDER BY id",
+                id_rows(1, &["2.0", "3.0", "4.0", "NULL", "10.0", "NULL"]),
+            ),
+            (
+                "SELECT id, printf('%!.17g', percentile(x, 25) OVER (PARTITION BY g ORDER BY x \
+                 RANGE BETWEEN 2 PRECEDING AND CURRENT ROW)) FROM t ORDER BY id",
+                id_rows(
+                    1,
+                    &[
+                        "1.0", "1.25", "1.5", "2.5", "0.0", "10.0", "5.0", "5.0", "1.0", "8.0",
+                    ],
+                ),
+            ),
+            (
+                "SELECT id, printf('%!.17g', percentile_cont(x, 0.75) OVER (PARTITION BY g \
+                 ORDER BY x GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING)) FROM t ORDER BY id",
+                id_rows(
+                    1,
+                    &[
+                        "1.75", "2.5", "3.5", "7.0", "1.0", "8.5", "5.75", "5.75", "5.0", "6.5",
+                    ],
+                ),
+            ),
+            (
+                "SELECT id, printf('%!.17g', median(x) OVER (PARTITION BY g ORDER BY id \
+                 ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)) \
+                 FROM t ORDER BY id",
+                id_rows(
+                    1,
+                    &[
+                        "3.5", "3.5", "3.0", "2.5", "3.0", "2.5", "5.0", "5.0", "5.0", "5.0",
+                    ],
+                ),
+            ),
+            (
+                "SELECT id, printf('%!.17g', median(x) OVER (ORDER BY id \
+                 ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)) FROM t WHERE g = 'b' ORDER BY id",
+                id_rows(7, &["5.0", "5.0", "3.0", "4.5"]),
+            ),
+            (
+                "SELECT id, printf('%!.17g', median(x) OVER w), \
+                 printf('%!.17g', percentile_disc(x, 0.9) OVER w) \
+                 FROM t WHERE g = 'b' WINDOW w AS (ORDER BY id) ORDER BY id",
+                (7..=10)
+                    .map(|id| vec![id.to_string(), "'5.0'".to_owned(), "'5.0'".to_owned()])
+                    .collect(),
+            ),
+            (
+                "SELECT printf('%!.17g', median(x)), printf('%!.17g', percentile(x, 40)) FROM t",
+                vec![vec!["'4.0'".to_owned(), "'3.2'".to_owned()]],
+            ),
+            (
+                "SELECT printf('%!.17g', percentile_cont(v, 0.3)), printf('%!.17g', median(w)), \
+                 quote(median(z)) FROM (SELECT 1.1 AS v, 1e-300 AS w, -1e308 AS z \
+                 UNION ALL SELECT 2.2, 3e-300, 1e308 UNION ALL SELECT 3.3, NULL, NULL \
+                 UNION ALL SELECT 4.4, NULL, NULL)",
+                vec![vec![
+                    "'2.09'".to_owned(),
+                    "'2.0000000000000004e-300'".to_owned(),
+                    "'9.0e+999'".to_owned(),
+                ]],
+            ),
+            (
+                "SELECT printf('%!.17g', median(v)), printf('%!.17g', percentile(v, 66.6)) \
+                 FROM (SELECT 0.3 AS v UNION ALL SELECT 0.6 UNION ALL SELECT 0.9)",
+                vec![vec!["'0.6'".to_owned(), "'0.6996'".to_owned()]],
+            ),
+        ];
+        let errors = [
+            (
+                "SELECT id, percentile(x, id) OVER (ORDER BY id) FROM t",
+                "the fraction argument to percentile() is not the same for all input rows",
+            ),
+            (
+                "SELECT id, percentile_cont(x, 2) OVER () FROM t",
+                "the fraction argument to percentile_cont() is not between 0.0 and 1.0",
+            ),
+            (
+                "SELECT id, median(g) OVER () FROM t",
+                "input to median() is not numeric",
+            ),
+            (
+                "SELECT median(x, 1) OVER () FROM t",
+                "wrong number of arguments to function median()",
+            ),
+        ];
+        for file_backed in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (fconn, rconn) = if file_backed {
+                let frank_path = dir.path().join("f.db").to_string_lossy().into_owned();
+                (
+                    Connection::open(&frank_path).await.expect("open frank"),
+                    rusqlite::Connection::open(dir.path().join("r.db")).expect("open rusqlite"),
+                )
+            } else {
+                (
+                    Connection::open(":memory:").await.expect("open frank"),
+                    rusqlite::Connection::open_in_memory().expect("open rusqlite"),
+                )
+            };
+            for s in setup_sql {
+                fconn
+                    .execute(s)
+                    .await
+                    .unwrap_or_else(|e| panic!("frank `{s}`: {e}"));
+                rconn
+                    .execute_batch(s)
+                    .unwrap_or_else(|e| panic!("rusqlite `{s}`: {e}"));
+            }
+            for (q, pinned) in &cases {
+                match sqlite_rows(&rconn, q) {
+                    Ok(stock) => assert_eq!(&stock, pinned, "stock answer: {q}"),
+                    Err(e) => assert!(
+                        e.contains("no such function"),
+                        "the bundled stock can only lack the function: {q}: {e}"
+                    ),
+                }
+                let frank = frank_rows(&fconn, q)
+                    .await
+                    .unwrap_or_else(|e| panic!("frank `{q}`: {e}"));
+                assert_eq!(&frank, pinned, "bd-f9nrj (file_backed={file_backed}): {q}");
+            }
+            for (q, message) in errors {
+                let stock_err = sqlite_rows(&rconn, q).expect_err("stock error");
+                assert!(
+                    stock_err.contains(message) || stock_err.contains("no such function"),
+                    "stock error: {q}: {stock_err}"
+                );
+                let frank_err = frank_rows(&fconn, q).await.expect_err("frank error");
+                assert!(
+                    frank_err.contains(message),
+                    "bd-f9nrj (file_backed={file_backed}): {q}: {frank_err}"
+                );
+            }
+        }
+    });
+}

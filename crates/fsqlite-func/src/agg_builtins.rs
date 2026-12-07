@@ -29,7 +29,7 @@ use fsqlite_error::{FrankenError, Result};
 use fsqlite_types::SqliteValue;
 
 use crate::builtins::{statement_text_encoding, text_from_bytes};
-use crate::{AggregateFunction, FunctionRegistry, TypedAggregateStep};
+use crate::{AggregateFunction, FunctionRegistry, TypedAggregateStep, WindowFunction};
 
 impl TypedAggregateStep {
     /// Run one step of this built-in on its type-erased state, doing what the
@@ -722,7 +722,7 @@ impl AggregateFunction for MedianFunc {
             return Ok(SqliteValue::Null);
         }
         state.sort_unstable_by(f64::total_cmp);
-        Ok(SqliteValue::Float(percentile_cont_impl(&state, 0.5)))
+        Ok(SqliteValue::Float(percentile_of_sorted(&state, 0.5, false)))
     }
 
     fn num_args(&self) -> i32 {
@@ -865,6 +865,20 @@ fn percentile_step(
     scale: f64,
     name: &str,
 ) -> Result<()> {
+    if let Some(value) = percentile_fraction_and_input(state, args, scale, name)? {
+        state.values.push(value);
+    }
+    Ok(())
+}
+
+/// Validate a row's fraction against the first row's, record the first, and
+/// return the row's Y value to add (`None` for a NULL Y).
+fn percentile_fraction_and_input(
+    state: &mut PercentileState,
+    args: &[SqliteValue],
+    scale: f64,
+    name: &str,
+) -> Result<Option<f64>> {
     // P follows SQLite's numeric-type conversion (which accepts fully numeric
     // TEXT), not SUM's permissive prefix conversion or Y's storage-class rule.
     let p = match args[1]
@@ -891,10 +905,7 @@ fn percentile_step(
     if state.p.is_none() {
         state.p = Some(p);
     }
-    if let Some(value) = value {
-        state.values.push(value);
-    }
-    Ok(())
+    Ok(value)
 }
 
 fn percentile_finalize(mut state: PercentileState, discrete: bool) -> Result<SqliteValue> {
@@ -905,32 +916,134 @@ fn percentile_finalize(mut state: PercentileState, discrete: bool) -> Result<Sql
         FrankenError::FunctionError("percentile fraction was not initialized".to_owned())
     })?;
     state.values.sort_unstable_by(f64::total_cmp);
-    let result = if discrete {
-        // SQLite takes the lower endpoint of the continuous rank, not the
-        // nearest-rank definition ceil(P*N)-1 used by some other databases.
-        let index = (p * (state.values.len() - 1) as f64).floor() as usize;
-        state.values[index]
-    } else {
-        percentile_cont_impl(&state.values, p)
-    };
-    Ok(SqliteValue::Float(result))
+    Ok(SqliteValue::Float(percentile_of_sorted(
+        &state.values,
+        p,
+        discrete,
+    )))
 }
 
-/// Continuous percentile with linear interpolation.
-/// `sorted` must be nonempty and sorted ascending; `p` has been validated.
-fn percentile_cont_impl(sorted: &[f64], p: f64) -> f64 {
+/// The P-th percentile of `sorted` (nonempty, ascending; `p` validated), as
+/// stock's `percentCompute` computes it, to the bit: the continuous rank is
+/// `p * (n - 1)`; the discrete form takes the element at its integer part
+/// (the lower endpoint, not the nearest-rank `ceil(p * n) - 1` some other
+/// databases use); the continuous form adds the fraction of the step to the
+/// next element, `v1 + (v2 - v1) * frac`. That difference overflows to
+/// infinity between finite values of opposite signs near the f64 limits,
+/// and stock returns that infinity.
+fn percentile_of_sorted(sorted: &[f64], p: f64, discrete: bool) -> f64 {
     debug_assert!(!sorted.is_empty());
     debug_assert!((0.0..=1.0).contains(&p));
-    let rank = p * (sorted.len() - 1) as f64;
+    let last = sorted.len() - 1;
+    let rank = p * last as f64;
     let lower = rank.floor() as usize;
-    let upper = rank.ceil() as usize;
-    if lower == upper {
-        sorted[lower]
+    if discrete {
+        return sorted[lower];
+    }
+    let upper = if rank == lower as f64 || lower == last {
+        lower
     } else {
-        let frac = rank - lower as f64;
-        // Weighted endpoints avoid overflowing the difference between large
-        // finite values of opposite signs.
-        sorted[lower] * (1.0 - frac) + sorted[upper] * frac
+        lower + 1
+    };
+    sorted[lower] + (sorted[upper] - sorted[lower]) * (rank - lower as f64)
+}
+
+/// `median`, `percentile`, `percentile_cont` and `percentile_disc` as window
+/// functions: stock registers all four with `xValue` and `xInverse`, so each
+/// also takes an `OVER` clause. The frame's values stay sorted, rows are
+/// stepped exactly as the aggregate steps them (the same errors, and the
+/// fraction must match the partition's first row), and the inverse takes out
+/// one equal value, skipping a NULL as stock's `percentInverse` does. An
+/// empty frame yields NULL.
+pub struct WindowPercentileFunc {
+    name: &'static str,
+    /// The fraction's upper bound (100 for `percentile`, 1 for the
+    /// `percentile_cont` / `percentile_disc`); `None` for `median`, whose
+    /// fraction is 0.5.
+    scale: Option<f64>,
+    discrete: bool,
+}
+
+impl WindowPercentileFunc {
+    pub const MEDIAN: Self = Self {
+        name: "median",
+        scale: None,
+        discrete: false,
+    };
+    pub const PERCENTILE: Self = Self {
+        name: "percentile",
+        scale: Some(100.0),
+        discrete: false,
+    };
+    pub const PERCENTILE_CONT: Self = Self {
+        name: "percentile_cont",
+        scale: Some(1.0),
+        discrete: false,
+    };
+    pub const PERCENTILE_DISC: Self = Self {
+        name: "percentile_disc",
+        scale: Some(1.0),
+        discrete: true,
+    };
+}
+
+impl WindowFunction for WindowPercentileFunc {
+    /// The frame's values, kept sorted ascending.
+    type State = PercentileState;
+
+    fn initial_state(&self) -> Self::State {
+        PercentileState {
+            values: Vec::new(),
+            p: self.scale.is_none().then_some(0.5),
+        }
+    }
+
+    fn step(&self, state: &mut Self::State, args: &[SqliteValue]) -> Result<()> {
+        let value = match self.scale {
+            Some(scale) => percentile_fraction_and_input(state, args, scale, self.name)?,
+            None => percentile_input(&args[0], self.name)?,
+        };
+        if let Some(value) = value {
+            let at = state.values.partition_point(|sorted| *sorted <= value);
+            state.values.insert(at, value);
+        }
+        Ok(())
+    }
+
+    fn inverse(&self, state: &mut Self::State, args: &[SqliteValue]) -> Result<()> {
+        // Only values the step added come back here, but stock's inverse
+        // skips anything else rather than failing, and so does this one.
+        let value = match &args[0] {
+            SqliteValue::Integer(value) => *value as f64,
+            SqliteValue::Float(value) if value.is_finite() => *value,
+            _ => return Ok(()),
+        };
+        let at = state.values.partition_point(|sorted| *sorted < value);
+        if state.values.get(at) == Some(&value) {
+            state.values.remove(at);
+        }
+        Ok(())
+    }
+
+    fn value(&self, state: &Self::State) -> Result<SqliteValue> {
+        Ok(match state.p {
+            Some(p) if !state.values.is_empty() => {
+                SqliteValue::Float(percentile_of_sorted(&state.values, p, self.discrete))
+            }
+            _ => SqliteValue::Null,
+        })
+    }
+
+    fn finalize(&self, state: Self::State) -> Result<SqliteValue> {
+        self.value(&state)
+    }
+
+    fn num_args(&self) -> i32 {
+        if self.scale.is_some() { 2 } else { 1 }
+    }
+
+    fn name(&self) -> &str {
+        self.name
     }
 }
 
@@ -2234,14 +2347,121 @@ mod tests {
     }
 
     #[test]
-    fn test_median_finite_extreme_values_do_not_overflow_interpolation() {
+    fn test_percentile_interpolation_overflows_to_infinity_like_stock() {
+        // Stock 3.54.1 built with SQLITE_ENABLE_PERCENTILE returns +Inf
+        // (`quote()` shows 9.0e+999) for median(-1e308, 1e308): its
+        // `v1 + (v2 - v1) * frac` overflows in the difference. This used to
+        // assert a finite 0.0 from a weighted-endpoint formula stock does not
+        // use (bd-f9nrj).
         let rows = [float(-f64::MAX), float(f64::MAX)];
-        assert_eq!(run_agg(&MedianFunc, &rows), float(0.0));
+        assert_eq!(run_agg(&MedianFunc, &rows), float(f64::INFINITY));
         let rows = [
             (float(-f64::MAX), float(0.5)),
             (float(f64::MAX), float(0.5)),
         ];
-        assert_eq!(run_agg2(&PercentileContFunc, &rows), float(0.0));
+        assert_eq!(run_agg2(&PercentileContFunc, &rows), float(f64::INFINITY));
+        // The discrete form never interpolates.
+        assert_eq!(run_agg2(&PercentileDiscFunc, &rows), float(-f64::MAX));
+    }
+
+    #[test]
+    fn test_percentile_interpolation_matches_stock_bits() {
+        // Each expectation is stock's `printf('%!.17g', ...)` from the
+        // amalgamation built with SQLITE_ENABLE_PERCENTILE. The
+        // weighted-endpoint formula gave 2.0900000000000003 and 2.0e-300.
+        let rows: Vec<_> = [1.1, 2.2, 3.3, 4.4]
+            .into_iter()
+            .map(|y| (float(y), float(0.3)))
+            .collect();
+        assert_eq!(run_agg2(&PercentileContFunc, &rows), float(2.09));
+        assert_eq!(
+            run_agg(&MedianFunc, &[float(1e-300), float(3e-300)]),
+            float(2.000_000_000_000_000_4e-300)
+        );
+        let rows: Vec<_> = [0.3, 0.6, 0.9]
+            .into_iter()
+            .map(|y| (float(y), float(66.6)))
+            .collect();
+        assert_eq!(run_agg2(&PercentileFunc, &rows), float(0.6996));
+        let rows: Vec<_> = [0.1, 0.7, 0.2]
+            .into_iter()
+            .map(|y| (float(y), float(0.3)))
+            .collect();
+        assert_eq!(run_agg2(&PercentileContFunc, &rows), float(0.16));
+    }
+
+    #[test]
+    fn test_percentile_family_registers_window_forms() {
+        let mut registry = FunctionRegistry::new();
+        crate::window_builtins::register_window_builtins(&mut registry);
+        for (name, arity) in [
+            ("median", 1),
+            ("percentile", 2),
+            ("percentile_cont", 2),
+            ("percentile_disc", 2),
+        ] {
+            assert!(registry.find_window(name, arity).is_some(), "{name}");
+            assert!(registry.find_window(name, 3 - arity).is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn test_window_percentile_steps_removes_and_reads_the_frame() {
+        let median = WindowPercentileFunc::MEDIAN;
+        let mut state = median.initial_state();
+        assert_eq!(median.value(&state).unwrap(), null());
+        for y in [int(5), int(5), null(), int(1)] {
+            median.step(&mut state, &[y]).unwrap();
+        }
+        assert_eq!(median.value(&state).unwrap(), float(5.0));
+        // One of two equal values leaves, as stock's percentInverse takes one.
+        median.inverse(&mut state, &[int(5)]).unwrap();
+        assert_eq!(median.value(&state).unwrap(), float(3.0));
+        // A NULL, a value not in the frame, and a value step would refuse
+        // are skipped without an error.
+        for y in [null(), int(99), text("x"), float(f64::INFINITY)] {
+            median.inverse(&mut state, &[y]).unwrap();
+        }
+        assert_eq!(median.value(&state).unwrap(), float(3.0));
+        median.step(&mut state, &[float(8.0)]).unwrap();
+        assert_eq!(median.value(&state).unwrap(), float(5.0));
+        for y in [int(1), int(5), float(8.0)] {
+            median.inverse(&mut state, &[y]).unwrap();
+        }
+        assert_eq!(median.value(&state).unwrap(), null());
+        assert_eq!(median.finalize(state).unwrap(), null());
+
+        // The same step errors as the aggregate.
+        let mut state = median.initial_state();
+        let err = median.step(&mut state, &[text("7")]).unwrap_err();
+        assert!(err.to_string().contains("input to median() is not numeric"));
+
+        let disc = WindowPercentileFunc::PERCENTILE_DISC;
+        let mut state = disc.initial_state();
+        for y in [5, 5, 1, 8] {
+            disc.step(&mut state, &[int(y), float(0.9)]).unwrap();
+        }
+        assert_eq!(disc.value(&state).unwrap(), float(5.0));
+        disc.inverse(&mut state, &[int(1), float(0.9)]).unwrap();
+        assert_eq!(disc.value(&state).unwrap(), float(5.0));
+        // The fraction must still match the partition's first row.
+        let err = disc
+            .step(&mut state, &[int(2), float(0.5)])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is not the same for all input rows"), "{err}");
+
+        let percentile = WindowPercentileFunc::PERCENTILE;
+        let mut state = percentile.initial_state();
+        for y in [1, 2, 3, 4] {
+            percentile.step(&mut state, &[int(y), int(25)]).unwrap();
+        }
+        assert_eq!(percentile.value(&state).unwrap(), float(1.75));
+        let err = percentile
+            .step(&mut state, &[int(1), int(101)])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is not between 0.0 and 100.0"), "{err}");
     }
 
     #[test]
