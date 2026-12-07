@@ -1540,3 +1540,352 @@ fn bd_w4pr1_13_35_literal_direct_insert_parity_and_negative_controls() {
         );
     });
 }
+
+#[test]
+fn bd_ih8ak_deferred_direct_insert_autocommit_catches_peer_ddl() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f_path = dir.path().join("peer_ddl_fsqlite.db");
+        let s_path = dir.path().join("peer_ddl_stock.db");
+        let f_str = f_path.to_str().expect("utf8").to_owned();
+        let s_str = s_path.to_str().expect("utf8").to_owned();
+
+        let conn_a = open(&f_str).await;
+        let conn_b = open(&f_str).await;
+        let stock_a = rusqlite::Connection::open(&s_str).expect("stock_a");
+        let stock_b = rusqlite::Connection::open(&s_str).expect("stock_b");
+
+        for sql in [
+            "PRAGMA journal_mode=WAL;",
+            "PRAGMA synchronous=NORMAL;",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);",
+            "CREATE TABLE audit(v TEXT);",
+        ] {
+            conn_a.execute(sql).await.expect("setup fsqlite");
+            stock_a.execute_batch(sql).expect("setup stock");
+        }
+        // Warm cached direct-simple literal INSERT on connection A in autocommit WAL mode.
+        for sql in [
+            "INSERT INTO t(id, v) VALUES (1, 'warm1');",
+            "INSERT INTO t(id, v) VALUES (2, 'warm2');",
+        ] {
+            conn_a.query(sql).await.expect("warm fsqlite");
+            run_stock(&stock_a, sql).expect("warm stock");
+        }
+
+        // Peer connection B adds a column with a non-null DEFAULT.
+        let alter_sql = "ALTER TABLE t ADD COLUMN extra INT DEFAULT 77;";
+        conn_b.execute(alter_sql).await.expect("peer alter fsqlite");
+        stock_b.execute_batch(alter_sql).expect("peer alter stock");
+
+        // Connection A runs another cached-shape autocommit literal INSERT and
+        // must observe the peer DDL via refresh_concurrent_begin_from_open_txn.
+        let ins3 = "INSERT INTO t(id, v) VALUES (3, 'after-alter');";
+        conn_a.query(ins3).await.expect("post-alter fsqlite");
+        run_stock(&stock_a, ins3).expect("post-alter stock");
+        assert_eq!(
+            run(&conn_a, "SELECT id, v, extra FROM t ORDER BY id").await,
+            run_stock(&stock_a, "SELECT id, v, extra FROM t ORDER BY id"),
+            "peer ALTER TABLE ADD COLUMN DEFAULT must be observed by deferred direct-insert autocommit"
+        );
+
+        // Peer connection B installs an AFTER INSERT trigger on `t`.
+        let trig_sql = "CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN INSERT INTO audit(v) VALUES (new.v); END;";
+        conn_b
+            .execute(trig_sql)
+            .await
+            .expect("peer trigger fsqlite");
+        stock_b
+            .execute_batch(trig_sql)
+            .expect("peer trigger stock");
+
+        let ins4 = "INSERT INTO t(id, v) VALUES (4, 'after-trigger');";
+        conn_a.query(ins4).await.expect("post-trigger fsqlite");
+        run_stock(&stock_a, ins4).expect("post-trigger stock");
+        assert_eq!(
+            run(&conn_a, "SELECT v FROM audit ORDER BY rowid").await,
+            run_stock(&stock_a, "SELECT v FROM audit ORDER BY rowid"),
+            "peer CREATE TRIGGER must fire on deferred direct-insert autocommit"
+        );
+    });
+}
+
+#[test]
+fn bd_ih8ak_l5v7_sync_sole_writer_autocommit_growth_and_peer_visibility() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f_path = dir.path().join("l5v7_sole_sync_fsqlite.db");
+        let s_path = dir.path().join("l5v7_sole_sync_stock.db");
+        let f_str = f_path.to_str().expect("utf8").to_owned();
+        let s_str = s_path.to_str().expect("utf8").to_owned();
+
+        let conn = open(&f_str).await;
+        let stock = rusqlite::Connection::open(&s_str).expect("stock open");
+
+        for sql in [
+            "PRAGMA journal_mode=WAL;",
+            "PRAGMA synchronous=NORMAL;",
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, pad TEXT);",
+        ] {
+            conn.execute(sql).await.expect("setup fsqlite");
+            stock.execute_batch(sql).expect("setup stock");
+        }
+
+        // Run 120 autocommit literal INSERTs with 120-byte payloads so we exercise
+        // BOTH in-place steady-state sole-writer sync commits AND B-tree leaf splits
+        // (DB page growth fallbacks to async group commit) on a real UnixVfs WAL DB.
+        for i in 1_i64..=120 {
+            let payload = format!("row-{i:04}-{}", "x".repeat(100));
+            let sql = format!("INSERT INTO t(id, pad) VALUES ({i}, '{payload}');");
+            conn.query(&sql).await.expect("autocommit insert fsqlite");
+            run_stock(&stock, &sql).expect("autocommit insert stock");
+        }
+        #[cfg(debug_assertions)]
+        {
+            let sync_hits = conn.sync_autocommit_direct_insert_completed_count();
+            assert!(
+                sync_hits >= 100,
+                "expected steady-state sync autocommit direct-insert fast path to complete >= 100/120 rows, got {sync_hits}"
+            );
+            let ac_hint_hits = conn.sync_autocommit_append_hint_hit_count();
+            assert!(
+                ac_hint_hits >= 90,
+                "expected commit-seq-validated cross-autocommit leaf hint to hit >= 90/120 rows across splits, got {ac_hint_hits}"
+            );
+            let mru_template_hits = conn.sync_direct_insert_mru_template_hit_count();
+            assert!(
+                mru_template_hits >= 90,
+                "expected zero-rewrite MRU template matcher to hit >= 90/120 rows, got {mru_template_hits}"
+            );
+        }
+
+        // Exercise explicit transaction commit (sync sole-writer commit inside `commit()`).
+        conn.execute("BEGIN;").await.expect("begin fsqlite");
+        stock.execute_batch("BEGIN;").expect("begin stock");
+        for i in 121_i64..=130 {
+            let sql = format!("INSERT INTO t(id, pad) VALUES ({i}, 'txn-{i}');");
+            conn.query(&sql).await.expect("txn insert fsqlite");
+            run_stock(&stock, &sql).expect("txn insert stock");
+        }
+        conn.execute("COMMIT;").await.expect("commit fsqlite");
+        stock.execute_batch("COMMIT;").expect("commit stock");
+
+        // Open a second connection to confirm full WAL visibility AND force multi-connection
+        // fallback when a peer commits externally.
+        let peer = open(&f_str).await;
+        assert_eq!(
+            run(&peer, "SELECT count(*), min(id), max(id) FROM t").await,
+            run_stock(&stock, "SELECT count(*), min(id), max(id) FROM t"),
+            "fresh peer connection must see every sync-committed autocommit and explicit-txn row"
+        );
+
+        peer.query("INSERT INTO t(id, pad) VALUES (131, 'from-peer');")
+            .await
+            .expect("peer insert");
+        run_stock(&stock, "INSERT INTO t(id, pad) VALUES (131, 'from-peer');")
+            .expect("stock peer insert");
+
+        conn.query("INSERT INTO t(id, pad) VALUES (132, 'after-peer');")
+            .await
+            .expect("conn insert after peer");
+        run_stock(&stock, "INSERT INTO t(id, pad) VALUES (132, 'after-peer');")
+            .expect("stock conn insert after peer");
+
+        assert_eq!(
+            run(&conn, "SELECT id, pad FROM t ORDER BY id").await,
+            run_stock(&stock, "SELECT id, pad FROM t ORDER BY id"),
+            "full table contents must match stock SQLite exactly across sync commits, splits, and peer writes"
+        );
+    });
+}
+
+#[test]
+fn bd_ih8ak_l5v8_sync_autocommit_external_lock_contention_fallback() {
+    if let Ok(db_path) = std::env::var("FSQLITE_L5V8_MP_DB") {
+        let worker_id: i64 = std::env::var("FSQLITE_L5V8_MP_WORKER")
+            .expect("worker id")
+            .parse()
+            .expect("u64 worker id");
+        asupersync::test_utils::run_test(|| async {
+            let conn = open(&db_path).await;
+            conn.execute("PRAGMA busy_timeout=15000;")
+                .await
+                .expect("busy_timeout");
+            conn.execute("PRAGMA synchronous=NORMAL;")
+                .await
+                .expect("sync normal");
+            let base = worker_id * 100;
+            for i in 1_i64..=100 {
+                let sql = format!("INSERT INTO t VALUES({}, {}, {});", base + i, worker_id, i);
+                conn.query(&sql).await.expect("multiprocess autocommit insert");
+            }
+        });
+        return;
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("l5v8_mp_contention.db");
+    let db_str = db_path.to_str().expect("utf8").to_owned();
+    asupersync::test_utils::run_test(|| async {
+        let init = open(&db_str).await;
+        init.execute("PRAGMA journal_mode=WAL;").await.expect("wal");
+        init.execute("PRAGMA synchronous=NORMAL;")
+            .await
+            .expect("sync");
+        init.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, w INT, v INT);")
+            .await
+            .expect("ddl");
+    });
+
+    let mut children = Vec::new();
+    for w in 0..4_u32 {
+        let child = std::process::Command::new(std::env::current_exe().expect("current test binary"))
+            .arg("--exact")
+            .arg("bd_ih8ak_l5v8_sync_autocommit_external_lock_contention_fallback")
+            .env("FSQLITE_L5V8_MP_DB", &db_str)
+            .env("FSQLITE_L5V8_MP_WORKER", w.to_string())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn worker");
+        children.push((w, child));
+    }
+    for (w, child) in children {
+        let out = child.wait_with_output().expect("wait worker");
+        assert!(
+            out.status.success(),
+            "worker {w} failed with status {:?}\nstdout:\n{}\nstderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let stock = rusqlite::Connection::open(&db_str).expect("stock verify open");
+    assert_eq!(
+        run_stock(&stock, "SELECT count(*) FROM t"),
+        Ok(vec!["400".to_owned()]),
+        "all 4x100 multiprocess autocommit rows must be durable and visible to stock SQLite"
+    );
+    assert_eq!(
+        run_stock(&stock, "PRAGMA integrity_check"),
+        Ok(vec!["ok".to_owned()]),
+        "stock SQLite integrity_check must pass after multiprocess sync-autocommit contention"
+    );
+}
+
+#[test]
+fn bd_ih8ak_l5v10_sync_explicit_begin_commit_and_peer_visibility() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("l5v10_explicit_txn.db");
+    let db_str = db_path.to_str().expect("utf8").to_owned();
+    let stock_path = dir.path().join("l5v10_explicit_txn_stock.db");
+    let stock = rusqlite::Connection::open(&stock_path).expect("stock open");
+    stock
+        .execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT);",
+        )
+        .expect("stock setup");
+
+    asupersync::test_utils::run_test(|| async {
+        let conn = open(&db_str).await;
+        conn.execute("PRAGMA journal_mode=WAL;").await.expect("wal");
+        conn.execute("PRAGMA synchronous=NORMAL;")
+            .await
+            .expect("sync");
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT);")
+            .await
+            .expect("ddl");
+
+        let mut next_id = 1_i64;
+        for txn_idx in 0..50_i64 {
+            conn.query("BEGIN;").await.expect("begin");
+            stock.execute_batch("BEGIN;").expect("stock begin");
+            for _ in 0..10 {
+                let sql = format!(
+                    "INSERT INTO t VALUES({next_id}, {}, 'val_{next_id}_pad_0123456789');",
+                    next_id * 3
+                );
+                conn.query(&sql).await.expect("insert");
+                stock.execute(&sql, []).expect("stock insert");
+                next_id += 1;
+            }
+            conn.query("COMMIT;").await.expect("commit");
+            stock.execute_batch("COMMIT;").expect("stock commit");
+
+            if txn_idx == 25 {
+                // Verify ROLLBACK and read-only explicit COMMIT fall back cleanly.
+                conn.query("BEGIN;").await.expect("rb begin");
+                conn.query("INSERT INTO t VALUES(999999, 1, 'rolled_back');")
+                    .await
+                    .expect("rb insert");
+                conn.query("ROLLBACK;").await.expect("rollback");
+
+                conn.query("BEGIN;").await.expect("ro begin");
+                let cnt = run(&conn, "SELECT count(*) FROM t").await;
+                assert_eq!(cnt, run_stock(&stock, "SELECT count(*) FROM t"));
+                conn.query("COMMIT;").await.expect("ro commit");
+            }
+        }
+
+        #[cfg(debug_assertions)]
+        {
+            let begin_hits = conn.sync_explicit_begin_completed_count();
+            let commit_hits = conn.sync_explicit_commit_completed_count();
+            assert!(
+                begin_hits >= 40,
+                "expected >= 40/50 sync explicit BEGIN hits, got {begin_hits}"
+            );
+            assert!(
+                commit_hits >= 40,
+                "expected >= 40/50 sync explicit COMMIT hits, got {commit_hits}"
+            );
+        }
+
+        // Peer visibility & subsequent explicit transaction after peer commit.
+        let peer = open(&db_str).await;
+        assert_eq!(
+            run(&peer, "SELECT count(*), sum(a) FROM t").await,
+            run_stock(&stock, "SELECT count(*), sum(a) FROM t"),
+            "peer must see all 500 explicitly committed rows"
+        );
+        peer.query("INSERT INTO t VALUES(10001, 42, 'from_peer');")
+            .await
+            .expect("peer insert");
+        stock
+            .execute("INSERT INTO t VALUES(10001, 42, 'from_peer');", [])
+            .expect("stock peer insert");
+
+        conn.query("BEGIN;").await.expect("post-peer begin");
+        conn.query("INSERT INTO t VALUES(10002, 84, 'after_peer');")
+            .await
+            .expect("post-peer insert");
+        conn.query("COMMIT;").await.expect("post-peer commit");
+        stock
+            .execute_batch(
+                "BEGIN;
+                 INSERT INTO t VALUES(10002, 84, 'after_peer');
+                 COMMIT;",
+            )
+            .expect("stock post-peer");
+
+        assert_eq!(
+            run(&conn, "SELECT id, a, b FROM t ORDER BY id").await,
+            run_stock(&stock, "SELECT id, a, b FROM t ORDER BY id"),
+            "explicit sync BEGIN/COMMIT contents must match stock SQLite exactly"
+        );
+    });
+
+    let verify_stock = rusqlite::Connection::open(&db_str).expect("stock verify open");
+    assert_eq!(
+        run_stock(&verify_stock, "SELECT count(*), sum(a) FROM t"),
+        run_stock(&stock, "SELECT count(*), sum(a) FROM t"),
+        "stock SQLite opening fsqlite DB must see identical rows"
+    );
+    assert_eq!(
+        run_stock(&verify_stock, "PRAGMA integrity_check"),
+        Ok(vec!["ok".to_owned()]),
+        "stock SQLite integrity_check must pass"
+    );
+}

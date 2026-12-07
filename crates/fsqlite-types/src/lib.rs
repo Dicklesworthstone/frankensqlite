@@ -612,6 +612,19 @@ impl PageData {
         }
     }
 
+    /// Consume this page and return its backing `Arc<[u8]>` when it is already
+    /// a uniquely owned `Shared` snapshot (`Arc::get_mut` would succeed), so
+    /// callers can recycle the 4 KiB allocation without heap churn (`bd-ih8ak`
+    /// Lever 5 v6).
+    #[inline]
+    #[must_use]
+    pub fn into_unique_shared_arc(self) -> Option<Arc<[u8]>> {
+        match self.repr {
+            PageDataRepr::Shared(mut bytes) => Arc::get_mut(&mut bytes).is_some().then_some(bytes),
+            PageDataRepr::Owned { .. } => None,
+        }
+    }
+
     /// Clone this page image, promoting an `Owned` buffer into
     /// `Shared(Arc<[u8]>)` in place so repeated mutate-then-clone cycles on a
     /// staged page reuse the single `Arc<[u8]>` in place via `Arc::make_mut`

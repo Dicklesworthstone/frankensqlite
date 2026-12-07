@@ -423,8 +423,12 @@ impl PendingNamespaceOpen {
             unreachable!("validated companion admission still owns its lease");
         };
         drop(gate);
+        #[cfg(target_os = "linux")]
+        let stable_path_cstr = crate::unix::path_to_cstring(&self.stable_path);
         Ok(Arc::new(DatabaseNamespaceBinding {
             stable_path: self.stable_path.clone(),
+            #[cfg(target_os = "linux")]
+            stable_path_cstr,
             identity: Mutex::new(identity),
             provisional_identity: AtomicBool::new(false),
             transaction_proofs: AtomicUsize::new(0),
@@ -554,8 +558,13 @@ impl PendingNamespaceOpen {
         // filesystem placeholder; remember that so exactly one materialization
         // can be adopted later instead of being classified as a supersession.
         let provisional_identity = main_file_is_zero_length(&self.stable_path);
+        let stable_path = std::mem::take(&mut self.stable_path);
+        #[cfg(target_os = "linux")]
+        let stable_path_cstr = crate::unix::path_to_cstring(&stable_path);
         Ok(Arc::new(DatabaseNamespaceBinding {
-            stable_path: std::mem::take(&mut self.stable_path),
+            stable_path,
+            #[cfg(target_os = "linux")]
+            stable_path_cstr,
             identity: Mutex::new(identity),
             provisional_identity: AtomicBool::new(provisional_identity),
             transaction_proofs: AtomicUsize::new(0),
@@ -612,6 +621,8 @@ enum BindingLease {
 #[derive(Debug)]
 pub struct DatabaseNamespaceBinding {
     stable_path: PathBuf,
+    #[cfg(target_os = "linux")]
+    stable_path_cstr: Option<std::ffi::CString>,
     identity: Mutex<FileIdentity>,
     /// GH#416: `true` while the bound identity was captured from a
     /// zero-length main file. Filesystems that number a file by its first
@@ -871,7 +882,27 @@ impl DatabaseNamespaceBinding {
     /// identifying a final-component symlink itself (rejected as
     /// not-a-file) rather than its target.
     pub fn validate_path_identity(&self) -> Result<()> {
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
+        {
+            let (observed_identity, file_len, is_file) =
+                if let Some(cstr) = self.stable_path_cstr.as_deref() {
+                    crate::unix::statx_cstr_identity_size_is_file(cstr, false)
+                        .map_err(|_| cannot_open(&self.stable_path))?
+                } else {
+                    crate::unix::statx_path_identity_and_size(&self.stable_path, false)
+                        .map_err(|_| cannot_open(&self.stable_path))?
+                };
+            if !is_file {
+                return Err(cannot_open(&self.stable_path));
+            }
+            self.validate_identity(Some(observed_identity))?;
+            if file_len > 0 && self.provisional_identity.load(Ordering::Acquire) {
+                self.provisional_identity.store(false, Ordering::Release);
+            }
+            Ok(())
+        }
+
+        #[cfg(all(unix, not(target_os = "linux")))]
         {
             use std::os::unix::fs::MetadataExt as _;
 

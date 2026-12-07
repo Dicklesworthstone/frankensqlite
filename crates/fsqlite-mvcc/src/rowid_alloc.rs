@@ -1110,6 +1110,7 @@ pub struct ConcurrentRowIdAllocator {
     /// skip all three mutex locks on transactions that never touched the
     /// allocator (bd-ih8ak Lever 2).
     session_reservations_nonempty: AtomicBool,
+    tables_nonempty: AtomicBool,
     active_runs_nonempty: AtomicBool,
     claims_nonempty: AtomicBool,
 }
@@ -1260,6 +1261,7 @@ impl ConcurrentRowIdAllocator {
             claims: Mutex::new(HashMap::with_hasher(FixedState::default())),
             write_generation,
             session_reservations_nonempty: AtomicBool::new(false),
+            tables_nonempty: AtomicBool::new(false),
             active_runs_nonempty: AtomicBool::new(false),
             claims_nonempty: AtomicBool::new(false),
         }
@@ -1316,18 +1318,30 @@ impl ConcurrentRowIdAllocator {
     /// Snapshot the allocator state for `session_id` at a `SAVEPOINT` boundary.
     #[must_use]
     pub fn mark_savepoint(&self, session_id: u64) -> RowidAllocSavepointMark {
-        let session_reservations = self.session_reservations.lock();
+        if !self.tables_nonempty.load(Ordering::Acquire)
+            && !self.session_reservations_nonempty.load(Ordering::Acquire)
+        {
+            return RowidAllocSavepointMark {
+                session_id,
+                entries: smallvec::SmallVec::new(),
+            };
+        }
+        let has_reservations = self.session_reservations_nonempty.load(Ordering::Acquire);
+        let session_reservations = has_reservations.then(|| self.session_reservations.lock());
         let mut tables = self.tables.lock();
         // bd-w4pr1.13: a bump after the mark is an operation of its own, so a
         // rewind to the mark counts it and gives it back.
-        for state in tables.values_mut() {
-            state.end_run_of(session_id);
+        if self.active_runs_nonempty.load(Ordering::Acquire) {
+            for state in tables.values_mut() {
+                state.end_run_of(session_id);
+            }
         }
         let entries = tables
             .iter()
             .map(|(key, state)| {
                 let ops = session_reservations
-                    .get(&(session_id, *key))
+                    .as_ref()
+                    .and_then(|res| res.get(&(session_id, *key)))
                     .map_or(0, |reservations| reservations.ops);
                 (
                     *key,
@@ -1651,6 +1665,7 @@ impl ConcurrentRowIdAllocator {
             }
             None => {
                 tables.insert(key, derived);
+                self.tables_nonempty.store(true, Ordering::Release);
             }
         }
     }
@@ -1734,6 +1749,7 @@ impl ConcurrentRowIdAllocator {
                     self.active_runs_nonempty.store(true, Ordering::Release);
                 }
                 entry.insert(derived);
+                self.tables_nonempty.store(true, Ordering::Release);
                 PriorTableState::Absent
             }
         };
@@ -1796,7 +1812,10 @@ impl ConcurrentRowIdAllocator {
                 }
                 state
             }
-            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(derived),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                self.tables_nonempty.store(true, Ordering::Release);
+                entry.insert(derived)
+            }
         };
         // The claim test, the lowering and this session's claim are one step
         // under both locks, so no claim can land between them.

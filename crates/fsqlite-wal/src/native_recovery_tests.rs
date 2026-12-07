@@ -660,7 +660,7 @@ fn write_fixture_certificate(options: &Options, identity: [u8; 16]) -> Vec<u8> {
         commit_seq_hi: CommitSeq::new(7),
         durable_segment_epoch: 7,
         lane_count: 1,
-        lane_record_counts: vec![4],
+        lane_record_counts: smallvec::smallvec![4],
         db_size_pages: 1,
         page_set_size: 1,
         wal_frame_payload_digest: digest.finalize(),

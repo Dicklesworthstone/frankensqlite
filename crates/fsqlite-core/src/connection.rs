@@ -5122,6 +5122,19 @@ impl PagerBackend {
         }
     }
 
+    #[inline]
+    pub fn published_visible_commit_seq(&self) -> CommitSeq {
+        match self {
+            Self::Memory(p) => p.published_visible_commit_seq(),
+            #[cfg(all(feature = "native", target_os = "linux"))]
+            Self::IoUring(p) => p.published_visible_commit_seq(),
+            #[cfg(all(feature = "native", unix))]
+            Self::Unix(p) => p.published_visible_commit_seq(),
+            #[cfg(all(feature = "native", target_os = "windows"))]
+            Self::Windows(p) => p.published_visible_commit_seq(),
+        }
+    }
+
     /// Refresh the pager publication plane from the latest committed state and
     /// return the resulting snapshot.
     pub async fn refresh_published_snapshot(&self, cx: &Cx) -> Result<PagerPublishedSnapshot> {
@@ -5867,14 +5880,174 @@ impl PagerBackend {
 
     /// Begin a new transaction.
     async fn begin(&self, cx: &Cx, mode: TransactionMode) -> Result<TransactionKind> {
+        let mut none = None;
+        self.begin_reusing(cx, mode, &mut none).await
+    }
+
+    /// Begin a new transaction, reusing a clean finished `TransactionKind`
+    /// shell from the same pager when available (`bd-ih8ak`).
+    ///
+    /// On error, any compatible shell is restored to `recycled` so retries
+    /// (such as `busy_timeout` backoff) retain it without reallocating.
+    async fn begin_reusing(
+        &self,
+        cx: &Cx,
+        mode: TransactionMode,
+        recycled: &mut Option<TransactionKind>,
+    ) -> Result<TransactionKind> {
         match self {
-            Self::Memory(p) => Ok(p.begin(cx, mode).await?.into()),
+            Self::Memory(p) => {
+                let mut shell = match recycled.take() {
+                    Some(TransactionKind::Memory(tx)) => Some(tx),
+                    _ => None,
+                };
+                match p.begin_boxed_reusing(cx, mode, &mut shell).await {
+                    Ok(tx) => Ok(TransactionKind::Memory(tx)),
+                    Err(err) => {
+                        if let Some(tx) = shell {
+                            *recycled = Some(TransactionKind::Memory(tx));
+                        }
+                        Err(err)
+                    }
+                }
+            }
             #[cfg(all(feature = "native", target_os = "linux"))]
-            Self::IoUring(p) => Ok(p.begin(cx, mode).await?.into()),
+            Self::IoUring(p) => {
+                let mut shell = match recycled.take() {
+                    Some(TransactionKind::IoUring(tx)) => Some(tx),
+                    _ => None,
+                };
+                match p.begin_boxed_reusing(cx, mode, &mut shell).await {
+                    Ok(tx) => Ok(TransactionKind::IoUring(tx)),
+                    Err(err) => {
+                        if let Some(tx) = shell {
+                            *recycled = Some(TransactionKind::IoUring(tx));
+                        }
+                        Err(err)
+                    }
+                }
+            }
             #[cfg(all(feature = "native", unix))]
-            Self::Unix(p) => Ok(p.begin(cx, mode).await?.into()),
+            Self::Unix(p) => {
+                let mut shell = match recycled.take() {
+                    Some(TransactionKind::Unix(tx)) => Some(tx),
+                    _ => None,
+                };
+                match p.begin_boxed_reusing(cx, mode, &mut shell).await {
+                    Ok(tx) => Ok(TransactionKind::Unix(tx)),
+                    Err(err) => {
+                        if let Some(tx) = shell {
+                            *recycled = Some(TransactionKind::Unix(tx));
+                        }
+                        Err(err)
+                    }
+                }
+            }
             #[cfg(all(feature = "native", target_os = "windows"))]
-            Self::Windows(p) => Ok(p.begin(cx, mode).await?.into()),
+            Self::Windows(p) => {
+                let mut shell = match recycled.take() {
+                    Some(TransactionKind::Windows(tx)) => Some(tx),
+                    _ => None,
+                };
+                match p.begin_boxed_reusing(cx, mode, &mut shell).await {
+                    Ok(tx) => Ok(TransactionKind::Windows(tx)),
+                    Err(err) => {
+                        if let Some(tx) = shell {
+                            *recycled = Some(TransactionKind::Windows(tx));
+                        }
+                        Err(err)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Attempt to begin a steady-state file-backed WAL concurrent transaction
+    /// synchronously, reusing a clean finished shell when available (`bd-ih8ak`
+    /// Lever 5 v7). Restores any compatible shell to `recycled` on `None` or `Err`.
+    fn try_begin_reusing_sync(
+        &self,
+        cx: &Cx,
+        mode: TransactionMode,
+        recycled: &mut Option<TransactionKind>,
+    ) -> Option<Result<TransactionKind>> {
+        match self {
+            Self::Memory(_) => None,
+            #[cfg(all(feature = "native", target_os = "linux"))]
+            Self::IoUring(p) => {
+                let mut shell = match recycled.take() {
+                    Some(TransactionKind::IoUring(tx)) => Some(tx),
+                    other => {
+                        *recycled = other;
+                        None
+                    }
+                };
+                match p.try_begin_boxed_reusing_sync(cx, mode, &mut shell) {
+                    Some(Ok(tx)) => Some(Ok(TransactionKind::IoUring(tx))),
+                    Some(Err(err)) => {
+                        if let Some(tx) = shell {
+                            *recycled = Some(TransactionKind::IoUring(tx));
+                        }
+                        Some(Err(err))
+                    }
+                    None => {
+                        if let Some(tx) = shell {
+                            *recycled = Some(TransactionKind::IoUring(tx));
+                        }
+                        None
+                    }
+                }
+            }
+            #[cfg(all(feature = "native", unix))]
+            Self::Unix(p) => {
+                let mut shell = match recycled.take() {
+                    Some(TransactionKind::Unix(tx)) => Some(tx),
+                    other => {
+                        *recycled = other;
+                        None
+                    }
+                };
+                match p.try_begin_boxed_reusing_sync(cx, mode, &mut shell) {
+                    Some(Ok(tx)) => Some(Ok(TransactionKind::Unix(tx))),
+                    Some(Err(err)) => {
+                        if let Some(tx) = shell {
+                            *recycled = Some(TransactionKind::Unix(tx));
+                        }
+                        Some(Err(err))
+                    }
+                    None => {
+                        if let Some(tx) = shell {
+                            *recycled = Some(TransactionKind::Unix(tx));
+                        }
+                        None
+                    }
+                }
+            }
+            #[cfg(all(feature = "native", target_os = "windows"))]
+            Self::Windows(p) => {
+                let mut shell = match recycled.take() {
+                    Some(TransactionKind::Windows(tx)) => Some(tx),
+                    other => {
+                        *recycled = other;
+                        None
+                    }
+                };
+                match p.try_begin_boxed_reusing_sync(cx, mode, &mut shell) {
+                    Some(Ok(tx)) => Some(Ok(TransactionKind::Windows(tx))),
+                    Some(Err(err)) => {
+                        if let Some(tx) = shell {
+                            *recycled = Some(TransactionKind::Windows(tx));
+                        }
+                        Some(Err(err))
+                    }
+                    None => {
+                        if let Some(tx) = shell {
+                            *recycled = Some(TransactionKind::Windows(tx));
+                        }
+                        None
+                    }
+                }
+            }
         }
     }
 
@@ -9404,6 +9577,8 @@ struct PreparedDirectSimpleInsert {
     cursor_reserved_per_page: u8,
     columns: Vec<ColumnInfo>,
     or_conflict: Option<fsqlite_ast::ConflictAction>,
+    has_strict_columns: bool,
+    needs_param_one_integer_text: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9697,6 +9872,42 @@ struct PreparedDirectInsertRecordCell<'a> {
 enum PreparedDirectInsertRecordBuild {
     Fallback,
     Serialized { explicit_rowid: Option<i64> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncDirectInsertOutcome {
+    Completed(Option<i64>),
+    Fallback,
+}
+
+enum SyncAutocommitDirectInsertHandoff {
+    Resolve {
+        cached_entry: Arc<PreparedCacheEntry>,
+        dispatch: Rc<PreparedPrecompiledDml>,
+    },
+    InsertFallback {
+        cached_entry: Arc<PreparedCacheEntry>,
+        dispatch: Rc<PreparedPrecompiledDml>,
+        prior_error: Option<FrankenError>,
+    },
+    RollbackError {
+        cached_entry: Arc<PreparedCacheEntry>,
+        error: FrankenError,
+    },
+}
+
+enum SyncAutocommitDirectInsertOutcome {
+    Completed(Result<usize>),
+    CommittedNeedsAutocheckpoint,
+    FallbackUnopened,
+    Handoff(SyncAutocommitDirectInsertHandoff),
+}
+
+enum SyncExplicitCommitOutcome {
+    Completed,
+    CommittedNeedsAutocheckpoint,
+    RefusedError(FrankenError),
+    Fallback,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -15329,6 +15540,13 @@ impl ConnectionPoolLiveMetrics {
         self.note_activity(now_ms);
     }
 
+    #[inline]
+    fn note_transaction_completed_sync(&self, now_ms: u64) {
+        self.transactions_started
+            .fetch_add(1, AtomicOrdering::Relaxed);
+        self.note_activity(now_ms);
+    }
+
     #[cfg(feature = "diagnostic-pragmas")]
     fn snapshot(&self, now_ms: u64) -> ConnectionPoolEntrySnapshot {
         let open_transactions_raw = self.open_transactions.load(AtomicOrdering::Relaxed);
@@ -16452,6 +16670,47 @@ struct PreparedDirectInsertAppendHint {
     cached_leaf: Option<TableAppendHint>,
 }
 
+/// Commit-sequence-validated cross-autocommit rightmost-leaf append hint
+/// (`bd-ih8ak` Lever 5 v11).
+///
+/// Separate from [`PreparedDirectInsertAppendHint`] (which remains strictly
+/// explicit-transaction scoped). Validated on reuse against exact
+/// `valid_at_commit_seq`, `schema_cookie`, `schema_generation`,
+/// `memdb_image_epoch`, AND the live resident leaf's [`BtreePageHeader`]
+/// before staging any bytes; records SSI read witnesses for `interior_pages`
+/// and `leaf_hint.leaf_page`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AutocommitTableAppendHint {
+    root_page: i32,
+    leaf_hint: TableAppendHint,
+    interior_pages: smallvec::SmallVec<[PageNumber; 8]>,
+    valid_at_commit_seq: CommitSeq,
+    schema_cookie: u32,
+    schema_generation: u64,
+    memdb_image_epoch: u64,
+}
+
+/// 1-slot MRU cache entry for repeated parameterized direct-simple INSERT
+/// templates (`bd-ih8ak` Lever 5 v11).
+///
+/// Matches every component of `prepared_cache_key_for` plus
+/// `compiled_cache_mutation_epoch`, and re-checks runtime eligibility flags on
+/// hit so consecutive identical templates skip double-hashing, parse-cache
+/// refresh, and LRU lookup with zero staleness risk.
+struct DirectSimpleInsertMruEntry {
+    sql: String,
+    template_segments: Option<smallvec::SmallVec<[(u16, u16); 6]>>,
+    catalog_version: u64,
+    schema_cookie: u32,
+    schema_generation: u64,
+    function_registry_generation: u64,
+    compiled_cache_mutation_epoch: u64,
+    reverse_unordered_selects: bool,
+    ignore_check_constraints: bool,
+    cached_entry: Arc<PreparedCacheEntry>,
+    dispatch: Rc<PreparedPrecompiledDml>,
+}
+
 /// bd-o7leh: the leaf the last prepared direct insert below its table's
 /// maximum key landed on in place, so the next one tries that leaf before
 /// probing the right edge and seeking from the root. Kept, cleared and
@@ -16612,6 +16871,7 @@ struct CommitExecutionCapture {
 }
 
 impl CommitExecutionCapture {
+    #[inline]
     fn record(&mut self, mut event: CommitExecutionRecord) {
         if self.last_event_id >= i64::MAX as u64 {
             self.dropped_events = self.dropped_events.saturating_add(1);
@@ -16875,6 +17135,11 @@ pub struct Connection {
     /// Active transaction handle (Phase 5/bd-1dqg).
     /// Stores the pager transaction state during BEGIN/COMMIT/ROLLBACK.
     active_txn: RefCell<Option<TransactionKind>>,
+    /// Recycled finished pager transaction shell parked for reuse across
+    /// consecutive `begin` calls on `self.pager` (`bd-ih8ak`), avoiding
+    /// per-transaction `Box<SimpleTransaction>` alloc/free and 17 `Arc`
+    /// clone/drop round-trips. Cleared on `close_internal` and `Drop`.
+    recycled_txn: RefCell<Option<TransactionKind>>,
     /// Local schema generation captured when the current implicit transaction
     /// began. Used to prevent a reentrant schema change during DML from arming
     /// a live-vtab preservation receipt merely because the outer AST was DML.
@@ -17022,6 +17287,16 @@ pub struct Connection {
     /// Preserve that buffer across executes so the hot append lane does not
     /// rebuild allocator capacity from an empty `Vec` every row.
     prepared_direct_insert_cell_scratch: RefCell<Vec<u8>>,
+    /// Reusable `SharedTxnPageIo` shell for direct-simple concurrent DML
+    /// (`bd-ih8ak` Lever 5 v3), avoiding 2 `Rc<RefCell>` allocations, 4 `Arc`
+    /// clones/drops, and a handle lock per row while keeping cancel-safe take/
+    /// refill/drain ownership.
+    direct_insert_page_io: RefCell<Option<SharedTxnPageIo>>,
+    /// 1-entry catalog-versioned cache of the most recent table proven eligible
+    /// for `LiteralParamAdmission::DirectSimpleInsertCandidate` (`bd-ih8ak`
+    /// Lever 5 v4), paired with live checks on non-catalog runtime state
+    /// (`vtab_instances`, `attached_*`, `open_connection_count`).
+    direct_insert_table_admission_cache: RefCell<Option<(u64, String)>>,
     /// Reusable row-value scratch for prepared direct-simple UPDATE execution.
     ///
     /// `parse_record_into` expects `&mut Vec<SqliteValue>` and reuses existing
@@ -17122,6 +17397,12 @@ pub struct Connection {
     /// and only when the last successful insert remained on a concrete leaf
     /// page. Any other write path clears the hint.
     prepared_direct_insert_append_hint: RefCell<Option<PreparedDirectInsertAppendHint>>,
+    /// Commit-sequence-validated cross-autocommit rightmost-leaf append hint
+    /// (`bd-ih8ak` Lever 5 v11); cleared wherever `prepared_direct_insert_append_hint` is.
+    autocommit_append_hint: RefCell<Option<AutocommitTableAppendHint>>,
+    /// 1-slot MRU cache for repeated parameterized direct-simple INSERT templates
+    /// (`bd-ih8ak` Lever 5 v11).
+    direct_simple_insert_mru: RefCell<Option<DirectSimpleInsertMruEntry>>,
     /// bd-o7leh: the leaf hint for prepared direct INSERTs below a table's
     /// maximum key; cleared wherever the append hint is.
     prepared_direct_insert_gap_hint: Cell<Option<PreparedDirectInsertGapHint>>,
@@ -18175,6 +18456,16 @@ pub struct Connection {
     /// Metrics: number of calls where the micro-batcher had to renew the
     /// cached ceremony state (first call, shape mismatch, deadline, etc.).
     stmt_microbatch_renewals: Cell<u64>,
+    #[cfg(debug_assertions)]
+    sync_autocommit_direct_insert_completed: Cell<u64>,
+    #[cfg(debug_assertions)]
+    sync_autocommit_append_hint_hits: Cell<u64>,
+    #[cfg(debug_assertions)]
+    sync_direct_insert_mru_template_hits: Cell<u64>,
+    #[cfg(debug_assertions)]
+    sync_explicit_begin_completed: Cell<u64>,
+    #[cfg(debug_assertions)]
+    sync_explicit_commit_completed: Cell<u64>,
     /// IMPL-28 / AG-O3: Unified fast-path gate bitfield.
     ///
     /// See [`fast_path_gate`] module for bit definitions. A single `Relaxed`
@@ -19778,6 +20069,7 @@ impl Connection {
             db: Rc::new(RefCell::new(MemDatabase::new())),
             pager,
             active_txn: RefCell::new(None),
+            recycled_txn: RefCell::new(None),
             autocommit_txn_begin_schema_generation: Cell::new(None),
             cached_read_snapshot: RefCell::new(None),
             cached_read_snapshot_cookie: Cell::new(0),
@@ -19806,6 +20098,8 @@ impl Connection {
             prepared_direct_insert_row_scratch: RefCell::new(PreparedDirectInsertRowScratch::new()),
             prepared_direct_insert_text_scratch: RefCell::new(String::new()),
             prepared_direct_insert_cell_scratch: RefCell::new(Vec::new()),
+            direct_insert_page_io: RefCell::new(None),
+            direct_insert_table_admission_cache: RefCell::new(None),
             prepared_direct_update_row_scratch: RefCell::new(Vec::new()),
             quotient_filters: RefCell::new(HashMap::new()),
             quotient_filters_may_have_entries: Cell::new(false),
@@ -19822,6 +20116,8 @@ impl Connection {
             pending_direct_delete_leaf_runs: RefCell::new(Vec::new()),
             pending_direct_delete_leaf_run_active: Cell::new(false),
             prepared_direct_insert_append_hint: RefCell::new(None),
+            autocommit_append_hint: RefCell::new(None),
+            direct_simple_insert_mru: RefCell::new(None),
             prepared_direct_insert_gap_hint: Cell::new(None),
             schema: TxnRestorableCell::new(Vec::new()),
             schema_by_name: RefCell::new(HbHashMap::with_hasher(
@@ -20092,6 +20388,16 @@ impl Connection {
             stmt_microbatch_state: RefCell::new(None),
             stmt_microbatch_hits: Cell::new(0),
             stmt_microbatch_renewals: Cell::new(0),
+            #[cfg(debug_assertions)]
+            sync_autocommit_direct_insert_completed: Cell::new(0),
+            #[cfg(debug_assertions)]
+            sync_autocommit_append_hint_hits: Cell::new(0),
+            #[cfg(debug_assertions)]
+            sync_direct_insert_mru_template_hits: Cell::new(0),
+            #[cfg(debug_assertions)]
+            sync_explicit_begin_completed: Cell::new(0),
+            #[cfg(debug_assertions)]
+            sync_explicit_commit_completed: Cell::new(0),
             // IMPL-28 / AG-O3: default all bits CLOSED. Any unmigrated
             // consumer of `fast_paths_enabled()` will see `false` and fall
             // back to the slow/instrumented path. Bits open only when the
@@ -20537,6 +20843,7 @@ impl Connection {
             db: Rc::new(RefCell::new(MemDatabase::new())),
             pager,
             active_txn: RefCell::new(None),
+            recycled_txn: RefCell::new(None),
             autocommit_txn_begin_schema_generation: Cell::new(None),
             cached_read_snapshot: RefCell::new(None),
             cached_read_snapshot_cookie: Cell::new(0),
@@ -20565,6 +20872,8 @@ impl Connection {
             prepared_direct_insert_row_scratch: RefCell::new(PreparedDirectInsertRowScratch::new()),
             prepared_direct_insert_text_scratch: RefCell::new(String::new()),
             prepared_direct_insert_cell_scratch: RefCell::new(Vec::new()),
+            direct_insert_page_io: RefCell::new(None),
+            direct_insert_table_admission_cache: RefCell::new(None),
             prepared_direct_update_row_scratch: RefCell::new(Vec::new()),
             quotient_filters: RefCell::new(HashMap::new()),
             quotient_filters_may_have_entries: Cell::new(false),
@@ -20581,6 +20890,8 @@ impl Connection {
             pending_direct_delete_leaf_runs: RefCell::new(Vec::new()),
             pending_direct_delete_leaf_run_active: Cell::new(false),
             prepared_direct_insert_append_hint: RefCell::new(None),
+            autocommit_append_hint: RefCell::new(None),
+            direct_simple_insert_mru: RefCell::new(None),
             prepared_direct_insert_gap_hint: Cell::new(None),
             schema: TxnRestorableCell::new(Vec::new()),
             schema_by_name: RefCell::new(HbHashMap::with_hasher(
@@ -20871,6 +21182,16 @@ impl Connection {
             stmt_microbatch_state: RefCell::new(None),
             stmt_microbatch_hits: Cell::new(0),
             stmt_microbatch_renewals: Cell::new(0),
+            #[cfg(debug_assertions)]
+            sync_autocommit_direct_insert_completed: Cell::new(0),
+            #[cfg(debug_assertions)]
+            sync_autocommit_append_hint_hits: Cell::new(0),
+            #[cfg(debug_assertions)]
+            sync_direct_insert_mru_template_hits: Cell::new(0),
+            #[cfg(debug_assertions)]
+            sync_explicit_begin_completed: Cell::new(0),
+            #[cfg(debug_assertions)]
+            sync_explicit_commit_completed: Cell::new(0),
             // IMPL-28 / AG-O3: default all bits CLOSED. Any unmigrated
             // consumer of `fast_paths_enabled()` will see `false` and fall
             // back to the slow/instrumented path. Bits open only when the
@@ -21576,6 +21897,7 @@ impl Connection {
         self.compiled_cache.borrow_mut().clear();
         self.bump_compiled_cache_mutation_epoch();
         self.prepared_cache.borrow_mut().clear();
+        self.direct_simple_insert_mru.borrow_mut().take();
         self.storage_count_cache.borrow_mut().clear();
         self.prepared_indexed_equality_cache.borrow_mut().clear();
         let _ = self.table_execution_metadata_cache.borrow_mut().take();
@@ -26877,6 +27199,55 @@ impl Connection {
         self.fts5_reload_rebuild_count.get()
     }
 
+    /// `bd-ih8ak` Lever 5 v9 debug-only test hook: count of autocommit literal
+    /// `INSERT` statements that completed fully synchronously without boxing a
+    /// fallback future.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn sync_autocommit_direct_insert_completed_count(&self) -> u64 {
+        self.sync_autocommit_direct_insert_completed.get()
+    }
+
+    /// `bd-ih8ak` Lever 5 v11 debug-only test hook: count of autocommit direct
+    /// INSERTs that appended via the commit-seq-validated cross-autocommit leaf
+    /// hint without descending from the B-tree root.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn sync_autocommit_append_hint_hit_count(&self) -> u64 {
+        self.sync_autocommit_append_hint_hits.get()
+    }
+
+    /// `bd-ih8ak` Lever 5 v12 debug-only test hook: count of raw-SQL literal
+    /// `INSERT` statements matched directly against the 1-slot MRU template
+    /// without rewriting SQL text.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn sync_direct_insert_mru_template_hit_count(&self) -> u64 {
+        self.sync_direct_insert_mru_template_hits.get()
+    }
+
+    /// `bd-ih8ak` Lever 5 v10 debug-only test hook: count of explicit `BEGIN`
+    /// statements that completed fully synchronously without boxing a fallback
+    /// future.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn sync_explicit_begin_completed_count(&self) -> u64 {
+        self.sync_explicit_begin_completed.get()
+    }
+
+    /// `bd-ih8ak` Lever 5 v10 debug-only test hook: count of explicit `COMMIT`
+    /// statements that completed via the synchronous sole-writer commit lane.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn sync_explicit_commit_completed_count(&self) -> u64 {
+        self.sync_explicit_commit_completed.get()
+    }
+
     fn arm_pending_local_live_vtab_preservation(
         &self,
         txn_begin_visible_commit_seq: Option<CommitSeq>,
@@ -31057,6 +31428,7 @@ impl Connection {
         self.set_ssi_evidence_capture_enabled(enabled);
     }
 
+    #[inline]
     fn record_commit_execution(
         &self,
         transaction: TxnToken,
@@ -31069,23 +31441,28 @@ impl Connection {
         if !self.commit_capture_enabled.get() {
             return;
         }
+        let record = CommitExecutionRecord {
+            event_id: 0,
+            connection_id: self.pool_metrics.get().map(|metrics| metrics.connection_id),
+            statement_id: self.fallback_statement_id.get(),
+            transaction_id: transaction.id.get(),
+            transaction_epoch: transaction.epoch.get(),
+            session_id,
+            snapshot_seq: snapshot_seq.get(),
+            phase,
+            reason,
+            commit_seq: commit_seq.map(CommitSeq::get),
+            storage_backend: self.pager_backend_label(),
+        };
         // bd-7dxmt: through the commit evidence, so a replayed COMMIT adds
-        // the rows of the one outcome it reports.
-        self.commit_evidence(txn_replay::CommitEvidence::Execution(
-            CommitExecutionRecord {
-                event_id: 0,
-                connection_id: self.pool_metrics.get().map(|metrics| metrics.connection_id),
-                statement_id: self.fallback_statement_id.get(),
-                transaction_id: transaction.id.get(),
-                transaction_epoch: transaction.epoch.get(),
-                session_id,
-                snapshot_seq: snapshot_seq.get(),
-                phase,
-                reason,
-                commit_seq: commit_seq.map(CommitSeq::get),
-                storage_backend: self.pager_backend_label(),
-            },
-        ));
+        // the rows of the one outcome it reports; fast-path directly into
+        // `commit_execution_capture` when replay evidence collection is off
+        // (`bd-ih8ak` Lever 5 v16 C39).
+        if !self.is_collecting_commit_evidence() {
+            self.commit_execution_capture.borrow_mut().record(record);
+            return;
+        }
+        self.commit_evidence(txn_replay::CommitEvidence::Execution(record));
     }
 
     fn record_commit_validation_rejection(
@@ -32390,6 +32767,9 @@ impl Connection {
         if let Some(engine) = self.cached_vdbe_engine.borrow_mut().as_deref_mut() {
             engine.clear_drained_concurrent_context();
         }
+        if let Some(io) = self.direct_insert_page_io.borrow().as_ref() {
+            io.clear_drained_concurrent_context();
+        }
     }
 
     /// Threads a scan of the statement about to run may use (bd-w4pr1.13.11):
@@ -33179,15 +33559,11 @@ impl Connection {
     }
 
     #[inline]
-    fn sync_filebacked_post_commit_visibility_floor(&self) -> CommitSeq {
+    fn sync_filebacked_post_commit_visibility_floor_with_seq(
+        &self,
+        committed_seq: CommitSeq,
+    ) -> CommitSeq {
         self.clear_pending_local_live_vtab_preservation();
-        // The pager sequence is the commit identity for file-backed writes.
-        // A peer can refresh or open after our physical commit and raise the
-        // shared logical clock floor before this connection reaches MVCC
-        // finalization. Allocating from next_commit_seq at that point would
-        // publish a CommitIndex entry one step ahead of the durable pager
-        // image, leaving every later BEGIN permanently stale for that page.
-        let committed_seq = self.pager.published_snapshot().visible_commit_seq;
         self.align_commit_clock_floor(committed_seq);
         // Use max to avoid decreasing last_local_commit_seq — a lower pager
         // seq would cause emit_differential_commit_invalidations to miss the
@@ -33195,6 +33571,17 @@ impl Connection {
         let mut last = self.last_local_commit_seq.borrow_mut();
         *last = Some(last.map_or(committed_seq, |existing| existing.max(committed_seq)));
         committed_seq
+    }
+
+    fn sync_filebacked_post_commit_visibility_floor(&self) -> CommitSeq {
+        // The pager sequence is the commit identity for file-backed writes.
+        // A peer can refresh or open after our physical commit and raise the
+        // shared logical clock floor before this connection reaches MVCC
+        // finalization. Allocating from next_commit_seq at that point would
+        // publish a CommitIndex entry one step ahead of the durable pager
+        // image, leaving every later BEGIN permanently stale for that page.
+        let committed_seq = self.pager.published_visible_commit_seq();
+        self.sync_filebacked_post_commit_visibility_floor_with_seq(committed_seq)
     }
 
     /// bd-i0tn6: the sequence a file-backed concurrent commit publishes its
@@ -33234,7 +33621,7 @@ impl Connection {
             // prepared frontier greater than the later durable pager identity.
             // A peer commit that lands after this snapshot only raises the
             // final pager sequence, which the MVCC finalizer already permits.
-            self.pager.published_snapshot().visible_commit_seq.next()
+            self.pager.published_visible_commit_seq().next()
         }
     }
 
@@ -33978,7 +34365,9 @@ impl Connection {
         cx: &Cx,
         scenario_id: &'static str,
     ) -> Result<BoundPagerPublication> {
-        let started = Instant::now();
+        let trace_enabled =
+            tracing::enabled!(target: "fsqlite.snapshot_publication", tracing::Level::TRACE);
+        let started = trace_enabled.then(Instant::now);
         let publication = if self.pager.is_memory()
             && matches!(
                 scenario_id,
@@ -34044,21 +34433,23 @@ impl Connection {
                 source: PagerPublicationSource::PagerPlane,
             }
         };
-        tracing::trace!(
-            target: "fsqlite.snapshot_publication",
-            trace_id = cx.trace_id(),
-            run_id = "connection-publication",
-            scenario_id,
-            snapshot_gen = publication.snapshot.snapshot_gen,
-            visible_commit_seq = publication.snapshot.visible_commit_seq.get(),
-            publication_mode = publication.source.as_str(),
-            read_retry_count = publication.read_retry_count,
-            page_set_size = publication.snapshot.page_set_size,
-            checkpoint_active = publication.snapshot.checkpoint_active,
-            freelist_count = publication.snapshot.freelist_count,
-            elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-            "bound connection to pager snapshot"
-        );
+        if let Some(started) = started {
+            tracing::trace!(
+                target: "fsqlite.snapshot_publication",
+                trace_id = cx.trace_id(),
+                run_id = "connection-publication",
+                scenario_id,
+                snapshot_gen = publication.snapshot.snapshot_gen,
+                visible_commit_seq = publication.snapshot.visible_commit_seq.get(),
+                publication_mode = publication.source.as_str(),
+                read_retry_count = publication.read_retry_count,
+                page_set_size = publication.snapshot.page_set_size,
+                checkpoint_active = publication.snapshot.checkpoint_active,
+                freelist_count = publication.snapshot.freelist_count,
+                elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                "bound connection to pager snapshot"
+            );
+        }
         Ok(publication)
     }
 
@@ -34595,6 +34986,13 @@ impl Connection {
         reload_result.map(|_| ())
     }
 
+    #[inline]
+    fn recycle_finished_txn(&self, mut txn: TransactionKind) {
+        if txn.prepare_for_recycle() {
+            *self.recycled_txn.borrow_mut() = Some(txn);
+        }
+    }
+
     async fn begin_pager_txn_with_busy_timeout(
         &self,
         pager: &PagerBackend,
@@ -34603,6 +35001,14 @@ impl Connection {
         refresh_memdb_during_busy_wait: bool,
     ) -> Result<TransactionKind> {
         cx.checkpoint().map_err(|_| FrankenError::Abort)?;
+        // Take the recycled shell before awaiting so `self.recycled_txn` is
+        // never borrowed across an await point.
+        let use_main_shell = std::ptr::eq(pager, &raw const self.pager);
+        let mut recycled = if use_main_shell {
+            self.recycled_txn.borrow_mut().take()
+        } else {
+            None
+        };
         // `Busy` AND `BusyRecovery` are both transient, retryable members of
         // the SQLITE_BUSY family (`FrankenError::is_transient`), so the read /
         // transaction-begin admission budget must honor `busy_timeout` for
@@ -34620,15 +35026,27 @@ impl Connection {
         // `BusyRecovery` vs plain `Busy` so an exhausted retry can surface that
         // identity (extended code SQLITE_BUSY_RECOVERY = 261) instead of
         // collapsing every exhaustion to plain `Busy` (5).
-        let mut last_was_recovery = match pager.begin(cx, mode).await {
+        let first_attempt = match pager.try_begin_reusing_sync(cx, mode, &mut recycled) {
+            Some(result) => result,
+            None => pager.begin_reusing(cx, mode, &mut recycled).await,
+        };
+        let mut last_was_recovery = match first_attempt {
             Ok(mut txn) => {
+                if use_main_shell && let Some(unused) = recycled {
+                    *self.recycled_txn.borrow_mut() = Some(unused);
+                }
                 self.apply_secure_delete_policy(&mut txn);
                 self.apply_max_page_count_policy(&mut txn);
                 return Ok(txn);
             }
             Err(FrankenError::BusyRecovery) => true,
             Err(FrankenError::Busy) => false,
-            Err(err) => return Err(err),
+            Err(err) => {
+                if use_main_shell && let Some(unused) = recycled {
+                    *self.recycled_txn.borrow_mut() = Some(unused);
+                }
+                return Err(err);
+            }
         };
 
         let busy_timeout_ms = self.pragma_state.borrow().busy_timeout_ms.max(0) as u64;
@@ -34648,6 +35066,9 @@ impl Connection {
                 .borrow()
                 .retry_allowed(started.elapsed())
             {
+                if use_main_shell && let Some(unused) = recycled {
+                    *self.recycled_txn.borrow_mut() = Some(unused);
+                }
                 return Err(busy_family_error(last_was_recovery));
             }
             perform_begin_busy_retry_handoff(cx, wait).await?;
@@ -34655,16 +35076,27 @@ impl Connection {
                 self.refresh_memdb_if_stale(cx).await?;
             }
             cx.checkpoint().map_err(|_| FrankenError::Abort)?;
-            match pager.begin(cx, mode).await {
+            match pager.begin_reusing(cx, mode, &mut recycled).await {
                 Ok(mut txn) => {
+                    if use_main_shell && let Some(unused) = recycled {
+                        *self.recycled_txn.borrow_mut() = Some(unused);
+                    }
                     self.apply_secure_delete_policy(&mut txn);
                     self.apply_max_page_count_policy(&mut txn);
                     return Ok(txn);
                 }
                 Err(FrankenError::BusyRecovery) => last_was_recovery = true,
                 Err(FrankenError::Busy) => last_was_recovery = false,
-                Err(err) => return Err(err),
+                Err(err) => {
+                    if use_main_shell && let Some(unused) = recycled {
+                        *self.recycled_txn.borrow_mut() = Some(unused);
+                    }
+                    return Err(err);
+                }
             }
+        }
+        if use_main_shell && let Some(unused) = recycled {
+            *self.recycled_txn.borrow_mut() = Some(unused);
         }
         cx.checkpoint().map_err(|_| FrankenError::Abort)?;
         Err(self.strict_multi_process_busy_refusal(
@@ -35044,6 +35476,8 @@ impl Connection {
         let close_memory_db = self.pager.is_memory();
 
         let cx = self.teardown_cx();
+        // Drop any parked recycled transaction shell before tearing down the pager.
+        let _ = self.recycled_txn.get_mut().take();
         // Rollback any cached read-only snapshot before closing.
         if let Some(mut cached) = self.cached_read_snapshot.get_mut().take() {
             let _ = cached.rollback(&cx).await;
@@ -36954,11 +37388,27 @@ impl Connection {
         let statement_arc = statement;
         let statement: &Statement = statement.as_ref();
         if !statement_keeps_verbatim_source(statement) {
+            let outcome_future = match statement {
+                Statement::Begin(begin) if self.try_execute_begin_sync(*begin) => {
+                    return Ok(Vec::new());
+                }
+                Statement::Commit => match self.try_execute_commit_sync() {
+                    SyncExplicitCommitOutcome::Completed => return Ok(Vec::new()),
+                    SyncExplicitCommitOutcome::CommittedNeedsAutocheckpoint => {
+                        self.finish_sync_autocommit_autocheckpoint_future()
+                    }
+                    SyncExplicitCommitOutcome::RefusedError(error) => {
+                        self.finish_sync_refused_commit_future(error)
+                    }
+                    SyncExplicitCommitOutcome::Fallback => {
+                        self.execute_statement_after_background_status(statement, None)
+                    }
+                },
+                _ => self.execute_statement_after_background_status(statement, None),
+            };
             let _top_level =
                 from_parse_cache.then(|| self.enter_top_level_statement(statement_arc));
-            return self
-                .execute_statement_after_background_status(statement, None)
-                .await;
+            return outcome_future.await;
         }
         let is_alter = matches!(statement, Statement::AlterTable(_));
         *self.pending_ddl_source.borrow_mut() = source.filter(|_| !is_alter).map(str::to_owned);
@@ -37001,68 +37451,220 @@ impl Connection {
     }
 
     async fn query_literal_statement_parameterized(&self, sql: &str) -> Result<Option<Vec<Row>>> {
+        // Zero-rewrite 1-slot MRU direct-simple INSERT fast path (`bd-ih8ak`
+        // Lever 5 v12): fails on byte 0 for SELECT / BEGIN / COMMIT / non-matching
+        // SQL, and skips `parse_cache_holds` hashing, `String` rewriting, and
+        // table admission re-checks on consecutive identical literal INSERT
+        // templates while keeping `query_literal_statement_parameterized` at one
+        // single `.await` point so SELECT / controls suffer zero frame growth.
+        let mut sync_autocommit_needs_autocheckpoint = false;
+        let mut sync_autocommit_handoff: Option<SyncAutocommitDirectInsertHandoff> = None;
+        if !self.pragma_state.borrow().count_changes {
+            let mut mru_params = smallvec::SmallVec::<[SqliteValue; 4]>::new();
+            if self.in_transaction.get() && self.active_txn.borrow().is_some() {
+                if let Some(dispatch) =
+                    self.try_match_direct_simple_insert_mru_raw_sql_in_txn(sql, &mut mru_params)
+                    && let Some(sync_outcome) = self
+                        .try_query_literal_insert_via_prepared_direct_in_txn_sync_resolved(
+                            &dispatch,
+                            &mru_params,
+                        )
+                {
+                    return match sync_outcome {
+                        Ok(_affected) => Ok(Some(Vec::new())),
+                        Err(error) => Err(error),
+                    };
+                }
+            } else if !self.in_transaction.get()
+                && !self.implicit_txn.get()
+                && self.active_txn.borrow().is_none()
+                && let Some((cached_entry, dispatch)) =
+                    self.try_match_direct_simple_insert_mru_raw_sql(sql, &mut mru_params)
+            {
+                match self.try_query_literal_insert_via_prepared_direct_autocommit_sync_resolved(
+                    cached_entry,
+                    dispatch,
+                    &mru_params,
+                ) {
+                    SyncAutocommitDirectInsertOutcome::Completed(sync_outcome) => {
+                        return match sync_outcome {
+                            Ok(_affected) => Ok(Some(Vec::new())),
+                            Err(error) => Err(error),
+                        };
+                    }
+                    SyncAutocommitDirectInsertOutcome::CommittedNeedsAutocheckpoint => {
+                        sync_autocommit_needs_autocheckpoint = true;
+                    }
+                    SyncAutocommitDirectInsertOutcome::FallbackUnopened => {}
+                    SyncAutocommitDirectInsertOutcome::Handoff(handoff) => {
+                        sync_autocommit_handoff = Some(handoff);
+                    }
+                }
+            }
+        }
         // Text this connection has parsed before is served by the caches as
         // it stands: the same statement run again, or one already written
         // with `?` parameters. Only text seen for the first time is worth
         // the token pass.
-        if self.parse_cache_holds(sql) || self.pragma_state.borrow().count_changes {
+        if !sync_autocommit_needs_autocheckpoint
+            && sync_autocommit_handoff.is_none()
+            && (self.parse_cache_holds(sql) || self.pragma_state.borrow().count_changes)
+        {
             return Ok(None);
         }
-        let scratch = self.take_literal_params_sql_scratch();
-        let mut parameterized = match literal_params::parameterize_literal_statement_with_buf(
-            sql, scratch,
-        ) {
-            Ok(parameterized) => parameterized,
-            Err(buf) => {
-                self.return_literal_params_sql_scratch(buf);
+        let mut parameterized_opt: Option<literal_params::ParameterizedLiteralStatement<'_>> = None;
+        let admission = if sync_autocommit_needs_autocheckpoint {
+            LiteralParamAdmission::DirectSimpleInsertCandidate
+        } else {
+            let scratch = self.take_literal_params_sql_scratch();
+            let mut parameterized =
+                match literal_params::parameterize_literal_statement_with_buf(sql, scratch) {
+                    Ok(parameterized) => parameterized,
+                    Err(buf) => {
+                        self.return_literal_params_sql_scratch(buf);
+                        debug_assert!(
+                            sync_autocommit_handoff.is_none(),
+                            "MRU raw-SQL match must always re-parameterize identically"
+                        );
+                        return Ok(None);
+                    }
+                };
+            let admission = if sync_autocommit_handoff.is_some() {
+                LiteralParamAdmission::DirectSimpleInsertCandidate
+            } else {
+                self.literal_statement_may_run_parameterized(&parameterized)
+            };
+            if admission == LiteralParamAdmission::Rejected {
+                self.return_literal_params_sql_scratch(std::mem::take(&mut parameterized.sql));
                 return Ok(None);
             }
+            // Fast synchronous in-transaction direct-simple INSERT path
+            // (`bd-ih8ak` Lever 5 v4): avoids `Box::pin(FallbackStatementFuture)`
+            // allocation, `.await` polling, and `BtCursor` construction whenever
+            // the target leaf is resident/staged and accepts a local rightmost
+            // append. Falls back cleanly with zero mutation on split/miss/conflict.
+            if sync_autocommit_handoff.is_none()
+                && admission == LiteralParamAdmission::DirectSimpleInsertCandidate
+                && self.in_transaction.get()
+                && self.active_txn.borrow().is_some()
+                && let Some(sync_outcome) =
+                    self.try_query_literal_insert_via_prepared_direct_in_txn_sync(&parameterized)
+            {
+                self.return_literal_params_sql_scratch(std::mem::take(&mut parameterized.sql));
+                return match sync_outcome {
+                    Ok(_affected) => Ok(Some(Vec::new())),
+                    Err(error) => {
+                        if let Some(offset) = take_error_byte_offset() {
+                            set_error_byte_offset(parameterized.original_offset(offset));
+                        }
+                        Err(error)
+                    }
+                };
+            }
+            // Fast synchronous autocommit direct-simple INSERT path (`bd-ih8ak` Lever 5 v7):
+            // eliminates the 11.4 KiB `Box::pin(FallbackStatementFuture)` allocation and
+            // async polling on steady-state uncontended file-backed WAL autocommit INSERTs
+            // while keeping `query_literal_statement_parameterized` at one single `.await`
+            // point so SELECT / scan / lookup futures suffer zero frame growth.
+            if sync_autocommit_handoff.is_none()
+                && admission == LiteralParamAdmission::DirectSimpleInsertCandidate
+                && !self.in_transaction.get()
+                && !self.implicit_txn.get()
+                && self.active_txn.borrow().is_none()
+            {
+                match self
+                    .try_query_literal_insert_via_prepared_direct_autocommit_sync(&parameterized)
+                {
+                    SyncAutocommitDirectInsertOutcome::Completed(sync_outcome) => {
+                        self.return_literal_params_sql_scratch(std::mem::take(
+                            &mut parameterized.sql,
+                        ));
+                        return match sync_outcome {
+                            Ok(_affected) => Ok(Some(Vec::new())),
+                            Err(error) => {
+                                if let Some(offset) = take_error_byte_offset() {
+                                    set_error_byte_offset(parameterized.original_offset(offset));
+                                }
+                                Err(error)
+                            }
+                        };
+                    }
+                    SyncAutocommitDirectInsertOutcome::CommittedNeedsAutocheckpoint => {
+                        sync_autocommit_needs_autocheckpoint = true;
+                    }
+                    SyncAutocommitDirectInsertOutcome::FallbackUnopened => {}
+                    SyncAutocommitDirectInsertOutcome::Handoff(handoff) => {
+                        sync_autocommit_handoff = Some(handoff);
+                    }
+                }
+            }
+            parameterized_opt = Some(parameterized);
+            admission
         };
-        let admission = self.literal_statement_may_run_parameterized(&parameterized);
-        if admission == LiteralParamAdmission::Rejected {
-            self.return_literal_params_sql_scratch(std::mem::take(&mut parameterized.sql));
-            return Ok(None);
-        }
         // Keep `query_literal_statement_parameterized` to a single `.await`
         // point of concrete type `FallbackStatementFuture<Result<Vec<Row>>>`
         // so `query_impl`/`query` suffer zero future-frame growth on SELECT
         // and non-direct statements (bd-w4pr1.13.35).
         let statement_keepalive: Option<Arc<Statement>>;
-        let (top_level, outcome_future, count_execution) =
-            if admission == LiteralParamAdmission::DirectSimpleInsertCandidate {
-                statement_keepalive = None;
-                (
-                    None,
-                    self.query_literal_insert_via_prepared_direct_future(&parameterized),
-                    false,
-                )
-            } else {
-                let parsed = self.cached_parse_multi(&parameterized.sql);
-                // `parameterized.sql` is only needed for the parse-cache lookup; return
-                // its buffer immediately so steady-state literal statements reuse one
-                // warm `String` allocation with zero per-statement malloc/free (bd-ih8ak).
-                self.return_literal_params_sql_scratch(std::mem::take(&mut parameterized.sql));
-                let Ok(mut statements) = parsed else {
-                    return Ok(None);
-                };
-                if statements.len() != 1 {
-                    return Ok(None);
-                }
-                statement_keepalive = statements.pop();
-                let Some(statement) = statement_keepalive.as_ref() else {
-                    return Ok(None);
-                };
-                let top_level = self.enter_top_level_statement(statement);
-                let future = self.execute_statement_after_background_status(
-                    statement.as_ref(),
-                    Some(&parameterized.params),
-                );
-                (Some(top_level), future, true)
+        let (top_level, outcome_future, count_execution) = if sync_autocommit_needs_autocheckpoint {
+            statement_keepalive = None;
+            (None, self.finish_sync_autocommit_autocheckpoint_future(), false)
+        } else if let Some(handoff) = sync_autocommit_handoff {
+            let parameterized = parameterized_opt
+                .as_ref()
+                .expect("handoff always populates parameterized");
+            statement_keepalive = None;
+            (
+                None,
+                self.finish_sync_autocommit_direct_insert_future(handoff, parameterized),
+                false,
+            )
+        } else if admission == LiteralParamAdmission::DirectSimpleInsertCandidate {
+            let parameterized = parameterized_opt
+                .as_ref()
+                .expect("direct candidate always populates parameterized");
+            statement_keepalive = None;
+            (
+                None,
+                self.query_literal_insert_via_prepared_direct_future(parameterized),
+                false,
+            )
+        } else {
+            let sql_buf = parameterized_opt
+                .as_mut()
+                .map(|parameterized| std::mem::take(&mut parameterized.sql))
+                .unwrap_or_default();
+            let parsed = self.cached_parse_multi(&sql_buf);
+            // `sql_buf` is only needed for the parse-cache lookup; return its
+            // buffer immediately so steady-state literal statements reuse one
+            // warm `String` allocation with zero per-statement malloc/free (bd-ih8ak).
+            self.return_literal_params_sql_scratch(sql_buf);
+            let Ok(mut statements) = parsed else {
+                return Ok(None);
             };
+            if statements.len() != 1 {
+                return Ok(None);
+            }
+            statement_keepalive = statements.pop();
+            let Some(statement) = statement_keepalive.as_ref() else {
+                return Ok(None);
+            };
+            let parameterized = parameterized_opt
+                .as_ref()
+                .expect("general literal path always populates parameterized");
+            let top_level = self.enter_top_level_statement(statement);
+            let future = self.execute_statement_after_background_status(
+                statement.as_ref(),
+                Some(&parameterized.params),
+            );
+            (Some(top_level), future, true)
+        };
         let outcome = outcome_future.await;
         drop(top_level);
         drop(statement_keepalive);
-        if !parameterized.sql.is_empty() {
+        if let Some(parameterized) = parameterized_opt.as_mut()
+            && !parameterized.sql.is_empty()
+        {
             self.return_literal_params_sql_scratch(std::mem::take(&mut parameterized.sql));
         }
         match outcome {
@@ -37076,7 +37678,9 @@ impl Connection {
                 // A resolution site records where in the statement its error
                 // lies. It measured that in the rewritten text; hand back
                 // the place in the text the caller wrote.
-                if let Some(offset) = take_error_byte_offset() {
+                if let Some(parameterized) = parameterized_opt.as_ref()
+                    && let Some(offset) = take_error_byte_offset()
+                {
                     set_error_byte_offset(parameterized.original_offset(offset));
                 }
                 Err(error)
@@ -37112,11 +37716,11 @@ impl Connection {
     /// Synchronously inspect whether `cached_entry` is eligible for zero-instantiate
     /// direct-simple INSERT execution (`bd-w4pr1.13.35`).
     #[inline]
-    fn cached_entry_direct_simple_insert_dispatch(
+    fn cached_entry_direct_simple_insert_runtime_ok(
         &self,
         cached_entry: &PreparedCacheEntry,
-    ) -> Option<Rc<PreparedPrecompiledDml>> {
-        if cached_entry.template.may_observe_change_tracking
+    ) -> bool {
+        !(cached_entry.template.may_observe_change_tracking
             || self.readonly_shm
             || self.pager.is_readonly()
             || self.pragma_state.borrow().query_only
@@ -37124,8 +37728,15 @@ impl Connection {
             || self.fused_entry_control_mode.get() == FusedEntryControlMode::ForcedFallback
             || tracing::enabled!(target: "fsqlite.statement", tracing::Level::DEBUG)
             || tracing::enabled!(target: "fsqlite.statement_reuse", tracing::Level::INFO)
-            || self.trace_registration.borrow().is_some()
-        {
+            || self.trace_registration.borrow().is_some())
+    }
+
+    #[inline]
+    fn cached_entry_direct_simple_insert_dispatch(
+        &self,
+        cached_entry: &PreparedCacheEntry,
+    ) -> Option<Rc<PreparedPrecompiledDml>> {
+        if !self.cached_entry_direct_simple_insert_runtime_ok(cached_entry) {
             return None;
         }
         let Some(PreparedDmlDispatch::Precompiled(dispatch)) =
@@ -37149,6 +37760,153 @@ impl Connection {
         } else {
             None
         }
+    }
+
+    /// Fast raw-SQL match against the 1-slot MRU direct-simple INSERT template
+    /// (`bd-ih8ak` Lever 5 v12).
+    ///
+    /// Rejects non-matching statements (`SELECT`, `BEGIN`, `COMMIT`, other
+    /// tables, or any non-trivial literal) on byte 0 without rewriting `sql`,
+    /// hashing the parse cache, or re-checking table schema admission. Every
+    /// cache-invalidation and multi-connection guard from
+    /// [`Self::literal_statement_may_run_parameterized`] and
+    /// [`Self::resolve_direct_simple_insert_cached`] is verified before
+    /// returning a hit.
+    #[inline]
+    fn direct_simple_insert_mru_entry_valid(&self, entry: &DirectSimpleInsertMruEntry) -> bool {
+        if entry.catalog_version != self.catalog_version()
+            || entry.schema_cookie != self.schema_cookie()
+            || entry.schema_generation != self.schema_generation()
+            || entry.function_registry_generation != self.function_registry_generation()
+            || entry.compiled_cache_mutation_epoch != self.compiled_cache_mutation_epoch.get()
+        {
+            return false;
+        }
+        {
+            let state = self.pragma_state.borrow();
+            if entry.reverse_unordered_selects != state.reverse_unordered_selects
+                || entry.ignore_check_constraints != state.ignore_check_constraints
+            {
+                return false;
+            }
+        }
+        self.vtab_instances.borrow().is_empty()
+            && self.attached_connections.borrow().is_empty()
+            && self.attached_schemas.borrow().count() == 0
+            && self
+                ._shared_mvcc_state
+                .open_connection_count
+                .load(AtomicOrdering::Relaxed)
+                <= 1
+            && self.cached_entry_direct_simple_insert_runtime_ok(&entry.cached_entry)
+    }
+
+    #[inline]
+    fn try_match_direct_simple_insert_mru_raw_sql_in_txn(
+        &self,
+        raw_sql: &str,
+        out_params: &mut smallvec::SmallVec<[SqliteValue; 4]>,
+    ) -> Option<Rc<PreparedPrecompiledDml>> {
+        let mru = self.direct_simple_insert_mru.borrow();
+        let entry = mru.as_ref()?;
+        let segments = entry.template_segments.as_deref()?;
+        if !literal_params::try_match_insert_template_fast(raw_sql, &entry.sql, segments, out_params)
+            || !self.direct_simple_insert_mru_entry_valid(entry)
+        {
+            return None;
+        }
+        #[cfg(debug_assertions)]
+        self.sync_direct_insert_mru_template_hits
+            .set(self.sync_direct_insert_mru_template_hits.get() + 1);
+        Some(Rc::clone(&entry.dispatch))
+    }
+
+    #[inline]
+    fn try_match_direct_simple_insert_mru_raw_sql(
+        &self,
+        raw_sql: &str,
+        out_params: &mut smallvec::SmallVec<[SqliteValue; 4]>,
+    ) -> Option<(Arc<PreparedCacheEntry>, Rc<PreparedPrecompiledDml>)> {
+        let mru = self.direct_simple_insert_mru.borrow();
+        let entry = mru.as_ref()?;
+        let segments = entry.template_segments.as_deref()?;
+        if !literal_params::try_match_insert_template_fast(raw_sql, &entry.sql, segments, out_params)
+            || !self.direct_simple_insert_mru_entry_valid(entry)
+        {
+            return None;
+        }
+        #[cfg(debug_assertions)]
+        self.sync_direct_insert_mru_template_hits
+            .set(self.sync_direct_insert_mru_template_hits.get() + 1);
+        Some((Arc::clone(&entry.cached_entry), Rc::clone(&entry.dispatch)))
+    }
+
+    /// Resolve a parameterized direct-simple INSERT `(PreparedCacheEntry, dispatch)`
+    /// via the 1-slot MRU cache before falling back to parse-cache refresh +
+    /// double-hash LRU lookup (`bd-ih8ak` Lever 5 v11).
+    fn resolve_direct_simple_insert_cached(
+        &self,
+        sql: &str,
+        template_segments: Option<smallvec::SmallVec<[(u16, u16); 6]>>,
+    ) -> Option<(Arc<PreparedCacheEntry>, Rc<PreparedPrecompiledDml>)> {
+        let catalog_version = self.catalog_version();
+        let schema_cookie = self.schema_cookie();
+        let schema_generation = self.schema_generation();
+        let function_registry_generation = self.function_registry_generation();
+        let compiled_cache_mutation_epoch = self.compiled_cache_mutation_epoch.get();
+        let (reverse_unordered_selects, ignore_check_constraints) = {
+            let state = self.pragma_state.borrow();
+            (
+                state.reverse_unordered_selects,
+                state.ignore_check_constraints,
+            )
+        };
+        {
+            let mru = self.direct_simple_insert_mru.borrow();
+            if let Some(entry) = mru.as_ref()
+                && entry.catalog_version == catalog_version
+                && entry.schema_cookie == schema_cookie
+                && entry.schema_generation == schema_generation
+                && entry.function_registry_generation == function_registry_generation
+                && entry.compiled_cache_mutation_epoch == compiled_cache_mutation_epoch
+                && entry.reverse_unordered_selects == reverse_unordered_selects
+                && entry.ignore_check_constraints == ignore_check_constraints
+                && entry.sql == sql
+                && self.cached_entry_direct_simple_insert_runtime_ok(&entry.cached_entry)
+            {
+                return Some((Arc::clone(&entry.cached_entry), Rc::clone(&entry.dispatch)));
+            }
+        }
+        self.refresh_parse_cache_if_needed(sql);
+        let key = Self::prepared_cache_key_for(
+            sql,
+            schema_cookie,
+            schema_generation,
+            function_registry_generation,
+            reverse_unordered_selects,
+            ignore_check_constraints,
+        );
+        let cached_entry = self.lookup_prepared_cache(key, sql)?;
+        let dispatch = self.cached_entry_direct_simple_insert_dispatch(&cached_entry)?;
+        if cached_entry.template.schema_cookie == schema_cookie
+            && cached_entry.template.schema_generation == schema_generation
+            && cached_entry.template.function_registry_generation == function_registry_generation
+        {
+            *self.direct_simple_insert_mru.borrow_mut() = Some(DirectSimpleInsertMruEntry {
+                sql: sql.to_owned(),
+                template_segments,
+                catalog_version,
+                schema_cookie,
+                schema_generation,
+                function_registry_generation,
+                compiled_cache_mutation_epoch: self.compiled_cache_mutation_epoch.get(),
+                reverse_unordered_selects,
+                ignore_check_constraints,
+                cached_entry: Arc::clone(&cached_entry),
+                dispatch: Rc::clone(&dispatch),
+            });
+        }
+        Some((cached_entry, dispatch))
     }
 
     /// Execute a recognized single-row literal `INSERT` through the cached
@@ -37175,7 +37933,7 @@ impl Connection {
                         {
                             return Ok(Vec::new());
                         }
-                        self.execute_literal_insert_general_query_fallback(parameterized)
+                        Box::pin(self.execute_literal_insert_general_query_fallback(parameterized))
                             .await
                     }));
                 }
@@ -37194,7 +37952,7 @@ impl Connection {
                         {
                             return Ok(Vec::new());
                         }
-                        self.execute_literal_insert_general_query_fallback(parameterized)
+                        Box::pin(self.execute_literal_insert_general_query_fallback(parameterized))
                             .await
                     }));
                 }
@@ -37248,6 +38006,1056 @@ impl Connection {
             self.note_connection_statement_execution_count(1);
         }
         rows
+    }
+
+    /// Synchronous autocommit counterpart to
+    /// `execute_cached_literal_direct_insert_autocommit` (`bd-ih8ak` Lever 5 v7).
+    ///
+    /// Executes steady-state uncontended file-backed WAL `BEGIN CONCURRENT` +
+    /// direct-simple `INSERT` + sole-writer `COMMIT` completely synchronously
+    /// without allocating an 11.4 KiB `Box::pin(FallbackStatementFuture)` or
+    /// polling nested async state machines. Falls back cleanly (either unopened
+    /// or with the already-opened transaction handed off to
+    /// [`Self::finish_sync_autocommit_direct_insert_future`]) on any schema
+    /// change, page split, DB growth, freelist change, peer commit, contention,
+    /// error, or auto-checkpoint boundary.
+    fn try_query_literal_insert_via_prepared_direct_autocommit_sync(
+        &self,
+        parameterized: &literal_params::ParameterizedLiteralStatement<'_>,
+    ) -> SyncAutocommitDirectInsertOutcome {
+        let Some((cached_entry, dispatch)) = self.resolve_direct_simple_insert_cached(
+            parameterized.sql.as_str(),
+            parameterized.template_segments(),
+        ) else {
+            return SyncAutocommitDirectInsertOutcome::FallbackUnopened;
+        };
+        self.try_query_literal_insert_via_prepared_direct_autocommit_sync_resolved(
+            cached_entry,
+            dispatch,
+            &parameterized.params,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn try_query_literal_insert_via_prepared_direct_autocommit_sync_resolved(
+        &self,
+        cached_entry: Arc<PreparedCacheEntry>,
+        dispatch: Rc<PreparedPrecompiledDml>,
+        params: &[SqliteValue],
+    ) -> SyncAutocommitDirectInsertOutcome {
+        use SyncAutocommitDirectInsertHandoff as Handoff;
+        use SyncAutocommitDirectInsertOutcome as Outcome;
+
+        #[cfg(test)]
+        if self.fail_autocommit_commit_once.get() {
+            return Outcome::FallbackUnopened;
+        }
+        if self.pager.is_memory()
+            || self.pager.journal_mode() != JournalMode::Wal
+            || !self.committed_pager_refresh_allowed()
+            || !*self.concurrent_mode_default.borrow()
+            || !self.concurrent_begin_reloads_mirror_in_its_own_txn()
+            || self.stmt_microbatch_state.borrow().is_some()
+            || self.retained_autocommit_txn.borrow().is_some()
+            || self.cached_write_txn.borrow().is_some()
+            || self.cached_read_snapshot.borrow().is_some()
+            || !self.vtab_instances.borrow().is_empty()
+            || !self.live_vtab_transactions.borrow().is_empty()
+            || !self.dropped_vtab_instances.borrow().is_empty()
+            || self.pending_local_live_vtab_preservation.borrow().is_some()
+            || !self.autoincrement_tables.borrow().is_empty()
+            || self.memdb_rows_loaded.get()
+            || self.has_differential_subscribers()
+        {
+            return Outcome::FallbackUnopened;
+        }
+
+        let Some(direct) = dispatch.direct_simple_insert.as_ref() else {
+            return Outcome::FallbackUnopened;
+        };
+        let schema_cookie = self.schema_cookie();
+        let schema_generation = self.schema_generation();
+        if schema_cookie != cached_entry.template.schema_cookie
+            || schema_generation != cached_entry.template.schema_generation
+            || self.function_registry_generation()
+                != cached_entry.template.function_registry_generation
+        {
+            return Outcome::FallbackUnopened;
+        }
+
+        let Some(publication) = self.cached_autocommit_publication("autocommit_begin") else {
+            return Outcome::FallbackUnopened;
+        };
+        let pub_seq = publication.snapshot.visible_commit_seq;
+        let current_image_epoch = self.pager.page_image_epoch();
+        if *self.memdb_visible_commit_seq.borrow() != pub_seq
+            || pub_seq < self.local_execution_visible_commit_seq()
+            || current_image_epoch != self.memdb_image_epoch.get()
+            || self.pager.published_visible_commit_seq() != pub_seq
+        {
+            return Outcome::FallbackUnopened;
+        }
+
+        let _busy_budget_scope = self.arm_busy_budget_scope();
+        let op_cx = self.op_cx_after_background_status();
+        self.concurrent_begin_write_generation
+            .set(self.concurrent_write_generation.load(AtomicOrdering::Acquire));
+
+        let mut recycled = self.recycled_txn.borrow_mut().take();
+        let mut txn = match self.pager.try_begin_reusing_sync(
+            &op_cx,
+            TransactionMode::Concurrent,
+            &mut recycled,
+        ) {
+            Some(Ok(txn)) => {
+                if let Some(leftover) = recycled {
+                    *self.recycled_txn.borrow_mut() = Some(leftover);
+                }
+                txn
+            }
+            Some(Err(_)) | None => {
+                if let Some(shell) = recycled {
+                    *self.recycled_txn.borrow_mut() = Some(shell);
+                }
+                return Outcome::FallbackUnopened;
+            }
+        };
+        if self.max_page_count.get() < fsqlite_types::limits::MAX_PAGE_COUNT {
+            self.apply_max_page_count_policy(&mut txn);
+        }
+
+        let schema_epoch = SchemaEpoch::new((*self.schema_cookie.borrow()).into());
+        let snapshot = Snapshot::new(pub_seq, schema_epoch);
+        let serializable = self.pragma_state.borrow().serializable;
+        let session_id = match self.register_concurrent_session(snapshot, serializable) {
+            Ok(session_id) => session_id,
+            Err(error) => {
+                *self.active_txn.borrow_mut() = Some(txn);
+                self.note_autocommit_txn_started();
+                self.concurrent_txn.set(false);
+                self.txn_metrics_mark_started();
+                let mapped = match error {
+                    MvccError::Busy => FrankenError::Busy,
+                    _ => FrankenError::Internal(format!("MVCC begin failed: {error}")),
+                };
+                return Outcome::Handoff(Handoff::RollbackError {
+                    cached_entry,
+                    error: mapped,
+                });
+            }
+        };
+
+        *self.active_txn.borrow_mut() = Some(txn);
+        self.note_autocommit_txn_started();
+        self.clear_memory_concurrent_synced_write_roots();
+        *self.concurrent_session_id.borrow_mut() = Some(session_id);
+        self.clear_concurrent_rowid_cache();
+        self._shared_mvcc_state
+            .rowid_allocator
+            .clear_session(session_id);
+        *self.concurrent_txn_rowid_mark.borrow_mut() = Some(
+            self._shared_mvcc_state
+                .rowid_allocator
+                .mark_savepoint(session_id),
+        );
+        self.concurrent_txn.set(true);
+
+        if hot_path_profile_enabled() {
+            FSQLITE_FAST_PATH_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
+            FSQLITE_PREPARED_INSERT_FAST_LANE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+            FSQLITE_PREPARED_DIRECT_INSERT_AUTOCOMMIT_EXECUTIONS
+                .fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        self.clear_table_program_error_state();
+        if dispatch.insert_may_invalidate_fk_parent_cache {
+            self.clear_fk_parent_validation_cache();
+        }
+
+        let mut autocommit_hint = self.autocommit_append_hint.borrow_mut().take().filter(|hint| {
+            hint.root_page == direct.root_page
+                && hint.valid_at_commit_seq == pub_seq
+                && hint.schema_cookie == schema_cookie
+                && hint.schema_generation == schema_generation
+                && hint.memdb_image_epoch == current_image_epoch
+        });
+        let execute_body_start = hot_path_profile_enabled().then(Instant::now);
+        let last_insert_rowid = match self.try_execute_prepared_direct_simple_insert_with_autocommit_hint_sync(
+            &op_cx,
+            &dispatch.table_name,
+            direct,
+            Some(params),
+            &mut autocommit_hint,
+        ) {
+            Ok(SyncDirectInsertOutcome::Completed(rowid)) => rowid,
+            Ok(SyncDirectInsertOutcome::Fallback) => {
+                self.txn_metrics_mark_started_for_write();
+                return Outcome::Handoff(Handoff::InsertFallback {
+                    cached_entry,
+                    dispatch,
+                    prior_error: None,
+                });
+            }
+            Err(error) => {
+                record_hot_path_duration(&FSQLITE_EXECUTE_BODY_TIME_NS, execute_body_start);
+                self.reset_statement_change_count();
+                self.txn_metrics_mark_started_for_write();
+                return Outcome::Handoff(Handoff::InsertFallback {
+                    cached_entry,
+                    dispatch,
+                    prior_error: Some(error),
+                });
+            }
+        };
+        record_hot_path_duration(&FSQLITE_EXECUTE_BODY_TIME_NS, execute_body_start);
+        let affected = usize::from(last_insert_rowid.is_some());
+        if let Some(rowid) = last_insert_rowid {
+            self.set_last_insert_rowid_without_sync(rowid);
+        }
+        let change_tracking_start = hot_path_profile_enabled().then(Instant::now);
+        self.record_statement_changes_without_sync(affected);
+        record_hot_path_duration(
+            &FSQLITE_PREPARED_DIRECT_INSERT_CHANGE_TRACKING_TIME_NS,
+            change_tracking_start,
+        );
+        if affected == 0 {
+            self.preserve_retained_autocommit_count_sum_cache_for_noop_write();
+            self.txn_metrics_mark_started_for_write();
+            return Outcome::Handoff(Handoff::Resolve {
+                cached_entry,
+                dispatch,
+            });
+        }
+
+        let Some(mut txn) = self.active_txn.borrow_mut().take() else {
+            self.txn_metrics_mark_started_for_write();
+            return Outcome::Handoff(Handoff::Resolve {
+                cached_entry,
+                dispatch,
+            });
+        };
+        if !txn.has_pending_writes()
+            || (!self.suppress_auto_vacuum_commit.get()
+                && txn.auto_vacuum_mode() == fsqlite_types::AutoVacuumMode::Full)
+        {
+            *self.active_txn.borrow_mut() = Some(txn);
+            self.txn_metrics_mark_started_for_write();
+            return Outcome::Handoff(Handoff::Resolve {
+                cached_entry,
+                dispatch,
+            });
+        }
+
+        let mut pending_conflict_pages = smallvec::SmallVec::<[PageNumber; 8]>::new();
+        txn.fill_pending_conflict_pages_conservative(&mut pending_conflict_pages);
+        let mut freed_pending_pages = smallvec::SmallVec::<[PageNumber; 8]>::new();
+        if txn.has_freed_pages() {
+            for &page in &pending_conflict_pages {
+                if txn.is_page_freed(page) {
+                    freed_pending_pages.push(page);
+                }
+            }
+        }
+
+        let want_commit_metrics = !fsqlite_observability::metrics::metrics_disabled();
+        let mut concurrent_plan: Option<PreparedConcurrentCommit> = None;
+        let (commit_started_at, publication_lease, unlocked_write) = {
+            let mut registry = lock_registry_for_commit(&self.concurrent_registry);
+            if registry.pending_publication_blocks(session_id) {
+                drop(registry);
+                *self.active_txn.borrow_mut() = Some(txn);
+                self.txn_metrics_mark_started_for_write();
+                return Outcome::Handoff(Handoff::Resolve {
+                    cached_entry,
+                    dispatch,
+                });
+            }
+            let started = registry.acquired_at();
+            let Ok(plan_ref) = self.plan_concurrent_commit_with_registry(
+                &mut registry,
+                &pending_conflict_pages,
+                &freed_pending_pages,
+                false,
+                &mut concurrent_plan,
+            ) else {
+                drop(registry);
+                *self.active_txn.borrow_mut() = Some(txn);
+                self.txn_metrics_mark_started_for_write();
+                return Outcome::Handoff(Handoff::Resolve {
+                    cached_entry,
+                    dispatch,
+                });
+            };
+            let Ok(lease) = Self::mark_concurrent_commit_publication_pending(&mut registry, plan_ref)
+            else {
+                drop(registry);
+                *self.active_txn.borrow_mut() = Some(txn);
+                self.txn_metrics_mark_started_for_write();
+                return Outcome::Handoff(Handoff::Resolve {
+                    cached_entry,
+                    dispatch,
+                });
+            };
+            (started, lease, registry.release_after_validation())
+        };
+
+        let commit_txn_roundtrip_start = hot_path_profile_enabled().then(Instant::now);
+        match txn.try_commit_sync(&op_cx) {
+            Some(Ok(())) => {
+                record_hot_path_duration(
+                    &FSQLITE_COMMIT_TXN_ROUNDTRIP_TIME_NS,
+                    commit_txn_roundtrip_start,
+                );
+                #[cfg(test)]
+                fire_concurrent_commit_window_hook();
+                let plan = concurrent_plan
+                    .as_ref()
+                    .expect("concurrent commit plan was populated above");
+                let post_snapshot = self.pager.published_snapshot();
+                let post_seq = self.sync_filebacked_post_commit_visibility_floor_with_seq(
+                    post_snapshot.visible_commit_seq,
+                );
+                let committed_seq = txn.committed_commit_seq().unwrap_or(post_seq);
+                debug_assert!(
+                    committed_seq <= post_seq,
+                    "a durable commit's own sequence {committed_seq} cannot be past the published sequence {post_seq}"
+                );
+                let mut pub_guard =
+                    lock_registry_for_publication(&self.concurrent_registry, unlocked_write);
+                drop(publication_lease);
+                let commit_card =
+                    self.finalize_concurrent_commit_with_registry(&mut pub_guard, plan, committed_seq);
+                let finished_now = pub_guard.finish_returning_now();
+                if let Some(card) = commit_card {
+                    self.ssi_evidence_ledger.record_async(card);
+                }
+
+                self.recycle_finished_txn(txn);
+                self.autocommit_txn_begin_schema_generation.set(None);
+                self.concurrent_txn.set(false);
+                self.end_concurrent_rowid_session();
+                self.txn_metrics_record_completed_sync_write(commit_started_at, finished_now);
+                self.clear_prepared_direct_insert_append_hint();
+
+                if want_commit_metrics {
+                    let metrics = fsqlite_observability::metrics::global();
+                    metrics.commits_total.inc();
+                    metrics
+                        .commit_duration_seconds
+                        .observe(finished_now.saturating_duration_since(commit_started_at).as_secs_f64());
+                }
+
+                let mirror_seq = *self.memdb_visible_commit_seq.borrow();
+                if pub_seq == mirror_seq
+                    && pub_seq.next() == post_seq
+                    && self.pager.published_visible_commit_seq() == post_seq
+                {
+                    *self.memdb_visible_commit_seq.borrow_mut() = post_seq;
+                    self.remember_autocommit_publication(
+                        "autocommit_begin",
+                        BoundPagerPublication {
+                            snapshot: post_snapshot,
+                            read_retry_count: self.pager.published_read_retry_count(),
+                            source: PagerPublicationSource::PagerPlane,
+                        },
+                    );
+                    if let Some(mut next_hint) = autocommit_hint {
+                        next_hint.valid_at_commit_seq = post_seq;
+                        next_hint.schema_cookie = self.schema_cookie();
+                        next_hint.schema_generation = self.schema_generation();
+                        next_hint.memdb_image_epoch = self.pager.page_image_epoch();
+                        *self.autocommit_append_hint.borrow_mut() = Some(next_hint);
+                    }
+                }
+                self.reset_cached_vdbe_engine_for_next_transaction();
+                self.note_connection_statement_execution_count(1);
+
+                if !self.try_skip_adaptive_autocheckpoint_sync() {
+                    return Outcome::CommittedNeedsAutocheckpoint;
+                }
+                #[cfg(debug_assertions)]
+                self.sync_autocommit_direct_insert_completed
+                    .set(self.sync_autocommit_direct_insert_completed.get() + 1);
+                Outcome::Completed(Ok(affected))
+            }
+            None => {
+                drop(publication_lease);
+                let _ = unlocked_write;
+                *self.active_txn.borrow_mut() = Some(txn);
+                self.txn_metrics_mark_started_for_write();
+                Outcome::Handoff(Handoff::Resolve {
+                    cached_entry,
+                    dispatch,
+                })
+            }
+            Some(Err(error)) => {
+                drop(publication_lease);
+                let _ = unlocked_write;
+                *self.active_txn.borrow_mut() = Some(txn);
+                self.txn_metrics_mark_started_for_write();
+                Outcome::Handoff(Handoff::RollbackError {
+                    cached_entry,
+                    error,
+                })
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn finish_sync_autocommit_autocheckpoint_future(
+        &self,
+    ) -> FallbackStatementFuture<'_, Result<Vec<Row>>> {
+        self.with_fallback_statement(Box::pin(async move {
+            self.maybe_run_adaptive_autocheckpoint().await;
+            Ok(Vec::new())
+        }))
+    }
+
+    #[inline(never)]
+    fn finish_sync_refused_commit_future(
+        &self,
+        error: FrankenError,
+    ) -> FallbackStatementFuture<'_, Result<Vec<Row>>> {
+        self.with_fallback_statement(Box::pin(async move {
+            let op_cx = self.op_cx_after_background_status();
+            Err(self.end_transaction_after_refused_commit(&op_cx, error).await)
+        }))
+    }
+
+    /// Synchronous explicit `BEGIN` fast path (`bd-ih8ak` Lever 5 v10).
+    ///
+    /// Executes steady-state uncontended file-backed WAL `BEGIN` / `BEGIN CONCURRENT`
+    /// without allocating boxed `execute_statement_after_background_status` +
+    /// `execute_begin` futures or running a redundant `bind_pager_publication`
+    /// `statx(-shm)` refresh before `try_begin_reusing_sync`. Falls back cleanly
+    /// with zero state mutation on any contention, active peer session, stale
+    /// mirror, pending cleanup, or non-concurrent mode.
+    fn try_execute_begin_sync(&self, begin: fsqlite_ast::BeginStatement) -> bool {
+        #[cfg(test)]
+        if FSQLITE_PRE_FLUSH_DISPATCH_ERROR_ONCE.with_borrow(Option::is_some) {
+            return false;
+        }
+        if self.is_encryption_locked()
+            || self.in_transaction.get()
+            || self.active_txn_is_open_or_borrowed()
+            || self.pager.is_memory()
+            || self.pager.journal_mode() != JournalMode::Wal
+            || !self.committed_pager_refresh_allowed()
+            || self.memdb_rows_owed.get()
+            || self.memdb_rows_loaded.get()
+            || self.has_pending_direct_write_runs()
+            || self.retained_autocommit_txn.borrow().is_some()
+            || self.cached_read_snapshot.borrow().is_some()
+            || self.cached_write_txn.borrow().is_some()
+            || self.stmt_microbatch_state.borrow().is_some()
+            || self.active_concurrent_txn_count() > 0
+        {
+            return false;
+        }
+        let is_concurrent = match begin.mode {
+            Some(fsqlite_ast::TransactionMode::Concurrent) => true,
+            Some(_) => false,
+            None => *self.concurrent_mode_default.borrow(),
+        };
+        if !is_concurrent
+            || !self.concurrent_begin_reloads_mirror_in_its_own_txn()
+            || self.should_hydrate_memdb_rows_for_explicit_begin()
+        {
+            return false;
+        }
+        let write_gen = self.concurrent_write_generation.load(AtomicOrdering::Acquire);
+        let Some(publication) = self.cached_autocommit_publication("autocommit_begin") else {
+            return false;
+        };
+        let pub_seq = publication.snapshot.visible_commit_seq;
+        if *self.memdb_visible_commit_seq.borrow() != pub_seq
+            || pub_seq < self.local_execution_visible_commit_seq()
+            || self.memdb_image_epoch_moved()
+            || self.pager.published_visible_commit_seq() != pub_seq
+        {
+            return false;
+        }
+        let snapshot = self.concurrent_snapshot_from_publication(publication);
+        if snapshot.high != pub_seq {
+            return false;
+        }
+
+        let begin_setup_start = hot_path_profile_enabled().then(Instant::now);
+        let serializable = self.pragma_state.borrow().serializable;
+        let Ok(session_id) = self.register_concurrent_session(snapshot, serializable) else {
+            return false;
+        };
+
+        let _busy_budget_scope = self.arm_busy_budget_scope();
+        let op_cx = self.op_cx_after_background_status();
+        let mut recycled = self.recycled_txn.borrow_mut().take();
+        let mut txn = match self.pager.try_begin_reusing_sync(
+            &op_cx,
+            TransactionMode::Concurrent,
+            &mut recycled,
+        ) {
+            Some(Ok(txn)) => {
+                if let Some(leftover) = recycled {
+                    *self.recycled_txn.borrow_mut() = Some(leftover);
+                }
+                txn
+            }
+            Some(Err(_)) | None => {
+                if let Some(shell) = recycled {
+                    *self.recycled_txn.borrow_mut() = Some(shell);
+                }
+                let mut registry = lock_unpoisoned(&self.concurrent_registry);
+                if let Some(mut handle) = registry.get_mut(session_id) {
+                    concurrent_abort(&mut handle, &self.concurrent_lock_table);
+                }
+                self.clear_cached_concurrent_handle();
+                registry.remove_and_recycle(session_id);
+                return false;
+            }
+        };
+
+        #[cfg(test)]
+        record_trigger_stack_probe(trigger_probe_site::AFTER_BACKGROUND_STATUS);
+        self.retained_flush_dropped_pending_writes.set(false);
+        self.deferred_fk_checks.borrow_mut().clear();
+        self.concurrent_begin_write_generation.set(write_gen);
+        self.apply_secure_delete_policy(&mut txn);
+        if self.max_page_count.get() < fsqlite_types::limits::MAX_PAGE_COUNT {
+            self.apply_max_page_count_policy(&mut txn);
+        }
+        self.memdb_requires_active_txn_reload.set(true);
+
+        *self.active_txn.borrow_mut() = Some(txn);
+        *self.concurrent_session_id.borrow_mut() = Some(session_id);
+        self.clear_concurrent_rowid_cache();
+        self._shared_mvcc_state
+            .rowid_allocator
+            .clear_session(session_id);
+        *self.concurrent_txn_rowid_mark.borrow_mut() = Some(
+            self._shared_mvcc_state
+                .rowid_allocator
+                .mark_savepoint(session_id),
+        );
+        self.db.borrow_mut().begin_undo();
+        *self.txn_snapshot.borrow_mut() = Some(self.transaction_snapshot());
+        self.in_transaction.set(true);
+        self.set_fast_path_bit(fast_path_gate::IN_TRANSACTION, true);
+        self.concurrent_txn.set(true);
+        self.txn_metrics_mark_started();
+        self.txn_replay_note_begin(begin.mode.is_none());
+        #[cfg(debug_assertions)]
+        self.sync_explicit_begin_completed
+            .set(self.sync_explicit_begin_completed.get() + 1);
+        record_hot_path_duration(&FSQLITE_BEGIN_SETUP_TIME_NS, begin_setup_start);
+        true
+    }
+
+    /// Synchronous explicit `COMMIT` fast path (`bd-ih8ak` Lever 5 v10).
+    ///
+    /// Executes steady-state uncontended file-backed WAL sole-writer explicit
+    /// `COMMIT` without allocating the four nested boxed futures
+    /// (`execute_statement_after_background_status`,
+    /// `execute_commit_with_attached_participants`, `execute_commit_with_cx`,
+    /// `commit_attached_participants`). Falls back cleanly with zero state
+    /// mutation on any schema change, attached DB, live virtual table, deferred
+    /// FK, read-only commit, contention, or non-sole-writer path.
+    #[allow(clippy::too_many_lines)]
+    fn try_execute_commit_sync(&self) -> SyncExplicitCommitOutcome {
+        use SyncExplicitCommitOutcome as Outcome;
+
+        #[cfg(test)]
+        if FSQLITE_PRE_FLUSH_DISPATCH_ERROR_ONCE.with_borrow(Option::is_some)
+            || FSQLITE_POST_DURABLE_COMMIT_ERROR_ONCE.load(AtomicOrdering::Acquire)
+        {
+            return Outcome::Fallback;
+        }
+        if self.is_encryption_locked()
+            || !self.in_transaction.get()
+            || !self.concurrent_txn.get()
+            || self.pager.is_memory()
+            || self.pager.journal_mode() != JournalMode::Wal
+            || self.has_pending_direct_write_runs()
+            || self.memdb_rows_owed.get()
+            || self.memdb_rows_loaded.get()
+            || self.stmt_microbatch_state.borrow().is_some()
+            || !self.deferred_fk_checks.borrow().is_empty()
+            || !self.live_vtab_transactions.borrow().is_empty()
+            || !self.dropped_vtab_instances.borrow().is_empty()
+            || !self.attached_connections.borrow().is_empty()
+            || !self.pending_memdb_direct_upserts.borrow().is_empty()
+            || !self.autoincrement_tables.borrow().is_empty()
+            || !self.vtab_instances.borrow().is_empty()
+            || self.has_differential_subscribers()
+        {
+            return Outcome::Fallback;
+        }
+        let current_schema_cookie = *self.schema_cookie.borrow();
+        let current_schema_generation = self.schema_generation();
+        let snapshot_matches = self.txn_snapshot.borrow().as_ref().is_some_and(|snapshot| {
+            snapshot.schema_cookie == current_schema_cookie
+                && snapshot.schema_generation == current_schema_generation
+        });
+        if !snapshot_matches {
+            return Outcome::Fallback;
+        }
+        let Some(session_id) = *self.concurrent_session_id.borrow() else {
+            return Outcome::Fallback;
+        };
+        let Some(mut txn) = self.active_txn.borrow_mut().take() else {
+            return Outcome::Fallback;
+        };
+        if !txn.has_pending_writes()
+            || (!self.suppress_auto_vacuum_commit.get()
+                && txn.auto_vacuum_mode() == fsqlite_types::AutoVacuumMode::Full)
+        {
+            *self.active_txn.borrow_mut() = Some(txn);
+            return Outcome::Fallback;
+        }
+
+        let mut pending_conflict_pages = smallvec::SmallVec::<[PageNumber; 8]>::new();
+        txn.fill_pending_conflict_pages_conservative(&mut pending_conflict_pages);
+        let mut freed_pending_pages = smallvec::SmallVec::<[PageNumber; 8]>::new();
+        if txn.has_freed_pages() {
+            for &page in &pending_conflict_pages {
+                if txn.is_page_freed(page) {
+                    freed_pending_pages.push(page);
+                }
+            }
+        }
+
+        let want_commit_metrics = !fsqlite_observability::metrics::metrics_disabled();
+        let mut concurrent_plan: Option<PreparedConcurrentCommit> = None;
+        let (
+            commit_metrics_started,
+            txn_begin_visible_commit_seq,
+            publication_lease,
+            unlocked_write,
+        ) = {
+            let mut registry = lock_registry_for_commit(&self.concurrent_registry);
+            if registry.pending_publication_blocks(session_id) {
+                drop(registry);
+                *self.active_txn.borrow_mut() = Some(txn);
+                return Outcome::Fallback;
+            }
+            let started = want_commit_metrics.then(|| registry.acquired_at());
+            let begin_seq = registry.get(session_id).map(|handle| handle.snapshot().high);
+            let Ok(plan_ref) = self.plan_concurrent_commit_with_registry(
+                &mut registry,
+                &pending_conflict_pages,
+                &freed_pending_pages,
+                false,
+                &mut concurrent_plan,
+            ) else {
+                drop(registry);
+                *self.active_txn.borrow_mut() = Some(txn);
+                return Outcome::Fallback;
+            };
+            let Ok(lease) = Self::mark_concurrent_commit_publication_pending(&mut registry, plan_ref)
+            else {
+                drop(registry);
+                *self.active_txn.borrow_mut() = Some(txn);
+                return Outcome::Fallback;
+            };
+            (started, begin_seq, lease, registry.release_after_validation())
+        };
+
+        let _busy_budget_scope = self.arm_busy_budget_scope();
+        let op_cx = self.op_cx_after_background_status();
+        let commit_txn_roundtrip_start = hot_path_profile_enabled().then(Instant::now);
+        match txn.try_commit_sync(&op_cx) {
+            Some(Ok(())) => {
+                record_hot_path_duration(
+                    &FSQLITE_COMMIT_TXN_ROUNDTRIP_TIME_NS,
+                    commit_txn_roundtrip_start,
+                );
+                #[cfg(test)]
+                record_trigger_stack_probe(trigger_probe_site::AFTER_BACKGROUND_STATUS);
+                self.retained_flush_dropped_pending_writes.set(false);
+                #[cfg(test)]
+                fire_concurrent_commit_window_hook();
+
+                let plan = concurrent_plan
+                    .as_ref()
+                    .expect("concurrent commit plan was populated above");
+                let post_snapshot = self.pager.published_snapshot();
+                let post_seq = self.sync_filebacked_post_commit_visibility_floor_with_seq(
+                    post_snapshot.visible_commit_seq,
+                );
+                let committed_seq = txn.committed_commit_seq().unwrap_or(post_seq);
+                debug_assert!(
+                    committed_seq <= post_seq,
+                    "a durable commit's own sequence {committed_seq} cannot be past the published sequence {post_seq}"
+                );
+                let released_at = unlocked_write.released_at;
+                let mut pub_guard =
+                    lock_registry_for_publication(&self.concurrent_registry, unlocked_write);
+                let io_latency = pub_guard.acquired_at().saturating_duration_since(released_at);
+                drop(publication_lease);
+                let commit_card = self.finalize_concurrent_commit_with_registry(
+                    &mut pub_guard,
+                    plan,
+                    committed_seq,
+                );
+                let finished_now = pub_guard.finish_returning_now();
+                let commit_guard_finished_at = Some(finished_now);
+                self.conformal_retry_budget
+                    .borrow_mut()
+                    .record_success(io_latency);
+                if let Some(card) = commit_card {
+                    self.commit_evidence(txn_replay::CommitEvidence::SsiCard(card));
+                }
+                if let Some(started) = commit_metrics_started {
+                    self.commit_evidence(txn_replay::CommitEvidence::CommitMetrics {
+                        seconds: finished_now.saturating_duration_since(started).as_secs_f64(),
+                    });
+                }
+
+                self.recycle_finished_txn(txn);
+                let _ = self.txn_metrics_mark_finished_at(commit_guard_finished_at);
+                let mirror_seq = *self.memdb_visible_commit_seq.borrow();
+                if txn_begin_visible_commit_seq
+                    .is_some_and(|begin| begin == mirror_seq && begin.next() == post_seq)
+                    && self.pager.published_visible_commit_seq() == post_seq
+                {
+                    *self.memdb_visible_commit_seq.borrow_mut() = post_seq;
+                    self.remember_autocommit_publication(
+                        "autocommit_begin",
+                        BoundPagerPublication {
+                            snapshot: post_snapshot,
+                            read_retry_count: self.pager.published_read_retry_count(),
+                            source: PagerPublicationSource::PagerPlane,
+                        },
+                    );
+                }
+                if self.pending_local_live_vtab_preservation.borrow().is_some() {
+                    *self.pending_local_live_vtab_preservation.borrow_mut() = None;
+                }
+                *self.txn_snapshot.borrow_mut() = None;
+                self.end_transaction_catalog_cells();
+                self.savepoints.borrow_mut().clear();
+                self.in_transaction.set(false);
+                self.defer_foreign_keys.set(false);
+                self.clear_fk_parent_validation_cache();
+                self.set_fast_path_bit(fast_path_gate::IN_TRANSACTION, false);
+                self.implicit_txn.set(false);
+                self.concurrent_txn.set(false);
+                self.end_concurrent_rowid_session();
+                self.clear_qf_txn_modifications();
+                self.reset_transaction_lookaside();
+                self.clear_compilation_reuse_caches_after_write_commit();
+                self.clear_prepared_direct_insert_append_hint();
+                self.db.borrow_mut().commit_undo();
+                self.maybe_gc_tick();
+                #[cfg(debug_assertions)]
+                self.sync_explicit_commit_completed
+                    .set(self.sync_explicit_commit_completed.get() + 1);
+                if !self.try_skip_adaptive_autocheckpoint_sync() {
+                    return Outcome::CommittedNeedsAutocheckpoint;
+                }
+                Outcome::Completed
+            }
+            None => {
+                drop(publication_lease);
+                let _ = unlocked_write;
+                *self.active_txn.borrow_mut() = Some(txn);
+                Outcome::Fallback
+            }
+            Some(Err(error)) => {
+                drop(publication_lease);
+                let _ = unlocked_write;
+                let retryable_uncommitted = matches!(error, FrankenError::Busy)
+                    && txn.pager_commit_state() == PagerCommitState::NotCommitted;
+                *self.active_txn.borrow_mut() = Some(txn);
+                if retryable_uncommitted {
+                    Outcome::Fallback
+                } else {
+                    Outcome::RefusedError(error)
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn finish_sync_autocommit_direct_insert_future<'a>(
+        &'a self,
+        handoff: SyncAutocommitDirectInsertHandoff,
+        parameterized: &'a literal_params::ParameterizedLiteralStatement<'a>,
+    ) -> FallbackStatementFuture<'a, Result<Vec<Row>>> {
+        self.with_fallback_statement(Box::pin(async move {
+            let _busy_budget_scope = self.arm_busy_budget_scope();
+            let op_cx = self.op_cx_after_background_status();
+            match handoff {
+                SyncAutocommitDirectInsertHandoff::Resolve {
+                    cached_entry,
+                    dispatch,
+                } => {
+                    let resolve_result = self
+                        .resolve_autocommit_txn_with_dirty_table_and_capture_and_cx(
+                            true,
+                            true,
+                            Some(&dispatch.table_name),
+                            false,
+                            false,
+                            &op_cx,
+                        )
+                        .await;
+                    match resolve_result {
+                        Ok(()) => {
+                            self.note_connection_statement_execution_count(1);
+                            Ok(Vec::new())
+                        }
+                        Err(error)
+                            if autocommit_statement_conflict_is_retryable(&error)
+                                && self.autocommit_conflict_retry_boundary() =>
+                        {
+                            if self
+                                .try_execute_literal_insert_via_prepared_stmt_slow(
+                                    Some(cached_entry),
+                                    parameterized,
+                                )
+                                .await?
+                                .is_some()
+                            {
+                                return Ok(Vec::new());
+                            }
+                            self.execute_literal_insert_general_query_fallback(parameterized)
+                                .await
+                        }
+                        Err(error) => {
+                            self.stmt_microbatch_flush();
+                            Err(error)
+                        }
+                    }
+                }
+                SyncAutocommitDirectInsertHandoff::RollbackError {
+                    cached_entry,
+                    error,
+                } => {
+                    let _ = self
+                        .resolve_autocommit_txn_with_dirty_table_and_capture_and_cx(
+                            true,
+                            false,
+                            None,
+                            false,
+                            false,
+                            &op_cx,
+                        )
+                        .await;
+                    if autocommit_statement_conflict_is_retryable(&error)
+                        && self.autocommit_conflict_retry_boundary()
+                    {
+                        if self
+                            .try_execute_literal_insert_via_prepared_stmt_slow(
+                                Some(cached_entry),
+                                parameterized,
+                            )
+                            .await?
+                            .is_some()
+                        {
+                            return Ok(Vec::new());
+                        }
+                        return self
+                            .execute_literal_insert_general_query_fallback(parameterized)
+                            .await;
+                    }
+                    self.stmt_microbatch_flush();
+                    Err(error)
+                }
+                SyncAutocommitDirectInsertHandoff::InsertFallback {
+                    cached_entry,
+                    dispatch,
+                    prior_error,
+                } => {
+                    let result = if let Some(error) = prior_error {
+                        match Box::pin(self.maybe_rollback_transaction_for_conflict_action(
+                            dispatch.rollback_on_constraint_violation,
+                            true,
+                            &error,
+                        ))
+                        .await
+                        {
+                            Ok(()) => Err(error),
+                            Err(rollback_error) => Err(rollback_error),
+                        }
+                    } else if let Some(direct) = dispatch.direct_simple_insert.as_ref() {
+                        match Box::pin(self.execute_prepared_direct_simple_insert_async_fallback(
+                            &op_cx,
+                            &dispatch.table_name,
+                            direct,
+                            Some(&parameterized.params),
+                        ))
+                        .await
+                        {
+                            Ok(last_insert_rowid) => {
+                                let affected = usize::from(last_insert_rowid.is_some());
+                                if let Some(rowid) = last_insert_rowid {
+                                    self.set_last_insert_rowid_without_sync(rowid);
+                                }
+                                self.record_statement_changes_without_sync(affected);
+                                Ok(affected)
+                            }
+                            Err(error) => {
+                                self.reset_statement_change_count();
+                                match Box::pin(self.maybe_rollback_transaction_for_conflict_action(
+                                    dispatch.rollback_on_constraint_violation,
+                                    true,
+                                    &error,
+                                ))
+                                .await
+                                {
+                                    Ok(()) => Err(error),
+                                    Err(rollback_error) => Err(rollback_error),
+                                }
+                            }
+                        }
+                    } else {
+                        Err(FrankenError::NotImplemented(
+                            "missing direct_simple_insert dispatch".to_owned(),
+                        ))
+                    };
+                    let commit_autocommit_on_error = result.as_ref().is_err_and(|error| {
+                        self.statement_failure_keeps_rows(
+                            dispatch.preserve_prior_changes_on_constraint_violation,
+                            error,
+                        )
+                    });
+                    let ok = result.is_ok() || commit_autocommit_on_error;
+                    if matches!(result.as_ref(), Ok(0)) {
+                        self.preserve_retained_autocommit_count_sum_cache_for_noop_write();
+                    }
+                    let resolve_result = self
+                        .resolve_autocommit_txn_with_dirty_table_and_capture_and_cx(
+                            true,
+                            ok,
+                            Some(&dispatch.table_name),
+                            false,
+                            false,
+                            &op_cx,
+                        )
+                        .await;
+                    let outcome = match resolve_result {
+                        Ok(()) => result,
+                        Err(error) => Err(error),
+                    };
+                    match outcome {
+                        Ok(_affected) => {
+                            self.note_connection_statement_execution_count(1);
+                            Ok(Vec::new())
+                        }
+                        Err(FrankenError::NotImplemented(_)) => {
+                            if self
+                                .try_execute_literal_insert_via_prepared_stmt_slow(
+                                    Some(cached_entry),
+                                    parameterized,
+                                )
+                                .await?
+                                .is_some()
+                            {
+                                return Ok(Vec::new());
+                            }
+                            self.execute_literal_insert_general_query_fallback(parameterized)
+                                .await
+                        }
+                        Err(error)
+                            if autocommit_statement_conflict_is_retryable(&error)
+                                && self.autocommit_conflict_retry_boundary() =>
+                        {
+                            if self
+                                .try_execute_literal_insert_via_prepared_stmt_slow(
+                                    Some(cached_entry),
+                                    parameterized,
+                                )
+                                .await?
+                                .is_some()
+                            {
+                                return Ok(Vec::new());
+                            }
+                            self.execute_literal_insert_general_query_fallback(parameterized)
+                                .await
+                        }
+                        Err(error) => {
+                            self.stmt_microbatch_flush();
+                            Err(error)
+                        }
+                    }
+                }
+            }
+        }))
+    }
+
+    /// Synchronous in-transaction counterpart to
+    /// `execute_cached_literal_direct_insert_in_txn` (`bd-ih8ak` Lever 5 v4).
+    /// Returns `None` with zero state mutation whenever the async path must
+    /// handle prepare/cache miss, page split, overflow, or fallback.
+    fn try_query_literal_insert_via_prepared_direct_in_txn_sync(
+        &self,
+        parameterized: &literal_params::ParameterizedLiteralStatement<'_>,
+    ) -> Option<Result<usize>> {
+        let (_cached_entry, dispatch) = self.resolve_direct_simple_insert_cached(
+            parameterized.sql.as_str(),
+            parameterized.template_segments(),
+        )?;
+        self.try_query_literal_insert_via_prepared_direct_in_txn_sync_resolved(
+            &dispatch,
+            &parameterized.params,
+        )
+    }
+
+    fn try_query_literal_insert_via_prepared_direct_in_txn_sync_resolved(
+        &self,
+        dispatch: &PreparedPrecompiledDml,
+        params: &[SqliteValue],
+    ) -> Option<Result<usize>> {
+        let direct = dispatch.direct_simple_insert.as_ref()?;
+        let op_cx = self.op_cx_after_background_status();
+        let profile_enabled = hot_path_profile_enabled();
+        let execute_body_start = profile_enabled.then(Instant::now);
+        match self.try_execute_prepared_direct_simple_insert_sync(
+            &op_cx,
+            &dispatch.table_name,
+            direct,
+            Some(params),
+        ) {
+            Ok(SyncDirectInsertOutcome::Completed(last_insert_rowid)) => {
+                if profile_enabled {
+                    FSQLITE_FAST_PATH_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
+                    FSQLITE_PREPARED_INSERT_FAST_LANE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+                self.clear_table_program_error_state();
+                if dispatch.insert_may_invalidate_fk_parent_cache {
+                    self.clear_fk_parent_validation_cache();
+                }
+                self.txn_metrics_note_write();
+                record_hot_path_duration(&FSQLITE_EXECUTE_BODY_TIME_NS, execute_body_start);
+                let affected = usize::from(last_insert_rowid.is_some());
+                let change_tracking_start = profile_enabled.then(Instant::now);
+                if let Some(rowid) = last_insert_rowid {
+                    self.set_last_insert_rowid_without_sync(rowid);
+                }
+                self.record_statement_changes_without_sync(affected);
+                record_hot_path_duration(
+                    &FSQLITE_PREPARED_DIRECT_INSERT_CHANGE_TRACKING_TIME_NS,
+                    change_tracking_start,
+                );
+                self.note_connection_statement_execution_count(1);
+                Some(Ok(affected))
+            }
+            Ok(SyncDirectInsertOutcome::Fallback) | Err(FrankenError::NotImplemented(_)) => None,
+            Err(error) => {
+                if profile_enabled {
+                    FSQLITE_FAST_PATH_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
+                    FSQLITE_PREPARED_INSERT_FAST_LANE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+                self.clear_table_program_error_state();
+                if dispatch.insert_may_invalidate_fk_parent_cache {
+                    self.clear_fk_parent_validation_cache();
+                }
+                self.txn_metrics_note_write();
+                record_hot_path_duration(&FSQLITE_EXECUTE_BODY_TIME_NS, execute_body_start);
+                self.reset_statement_change_count();
+                self.stmt_microbatch_flush();
+                Some(Err(error))
+            }
+        }
     }
 
     /// Execute a cached direct-simple literal `INSERT` inside an active explicit
@@ -37326,8 +39134,20 @@ impl Connection {
         };
         let _busy_budget_scope = self.arm_busy_budget_scope();
         let op_cx = self.op_cx_after_background_status();
-        let prebound_publication = if !self.pager.is_memory() {
-            self.refresh_prepared_schema_state(&op_cx, true).await?
+        // When `ensure_autocommit_txn_with_publication_hint(&op_cx, None)` will
+        // run `refresh_concurrent_begin_from_open_txn` inside the opened
+        // transaction, skip the redundant pre-BEGIN `refresh_prepared_schema_state`
+        // (which otherwise takes an extra `shared_db_file_write` + `shm_map` +
+        // `statx(-shm)` before `BEGIN`) and validate the template schema cookie
+        // immediately after `BEGIN` refreshes from the open transaction
+        // (`bd-ih8ak` Lever 5 v2).
+        let defer_schema_refresh_to_begin = !self.pager.is_memory()
+            && self.committed_pager_refresh_allowed()
+            && self.vtab_instances.borrow().is_empty()
+            && *self.concurrent_mode_default.borrow()
+            && self.concurrent_begin_reloads_mirror_in_its_own_txn();
+        let prebound_publication = if !self.pager.is_memory() && !defer_schema_refresh_to_begin {
+            Box::pin(self.refresh_prepared_schema_state(&op_cx, true)).await?
         } else {
             None
         };
@@ -37344,10 +39164,9 @@ impl Connection {
             )
             .await;
         }
-        let was_auto = match Box::pin(
-            self.ensure_autocommit_txn_with_publication_hint(&op_cx, prebound_publication),
-        )
-        .await
+        let was_auto = match self
+            .ensure_autocommit_txn_with_publication_hint(&op_cx, prebound_publication)
+            .await
         {
             Ok(was_auto) => was_auto,
             Err(error)
@@ -37373,6 +39192,29 @@ impl Connection {
             )
             .await;
         }
+        if defer_schema_refresh_to_begin
+            && (self.schema_cookie() != cached_entry.template.schema_cookie
+                || self.schema_generation() != cached_entry.template.schema_generation
+                || self.function_registry_generation()
+                    != cached_entry.template.function_registry_generation)
+        {
+            Box::pin(self.resolve_autocommit_txn_with_dirty_table_and_capture_and_cx(
+                true,
+                false,
+                None,
+                false,
+                false,
+                &op_cx,
+            ))
+            .await?;
+            return Box::pin(
+                self.try_execute_literal_insert_via_prepared_stmt_slow(
+                    Some(cached_entry),
+                    parameterized,
+                ),
+            )
+            .await;
+        }
         if hot_path_profile_enabled() {
             FSQLITE_FAST_PATH_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
             FSQLITE_PREPARED_INSERT_FAST_LANE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
@@ -37385,15 +39227,25 @@ impl Connection {
         }
         self.txn_metrics_note_write();
         let execute_body_start = hot_path_profile_enabled().then(Instant::now);
-        let result = match self
-            .execute_prepared_direct_simple_insert(
-                &op_cx,
-                &dispatch.table_name,
-                direct,
-                Some(&parameterized.params),
-            )
-            .await
-        {
+        let insert_outcome = match self.try_execute_prepared_direct_simple_insert_sync(
+            &op_cx,
+            &dispatch.table_name,
+            direct,
+            Some(&parameterized.params),
+        ) {
+            Ok(SyncDirectInsertOutcome::Completed(last_insert_rowid)) => Ok(last_insert_rowid),
+            Ok(SyncDirectInsertOutcome::Fallback) => {
+                Box::pin(self.execute_prepared_direct_simple_insert_async_fallback(
+                    &op_cx,
+                    &dispatch.table_name,
+                    direct,
+                    Some(&parameterized.params),
+                ))
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        let result = match insert_outcome {
             Ok(last_insert_rowid) => {
                 record_hot_path_duration(&FSQLITE_EXECUTE_BODY_TIME_NS, execute_body_start);
                 let affected = usize::from(last_insert_rowid.is_some());
@@ -37433,15 +39285,16 @@ impl Connection {
         if matches!(result.as_ref(), Ok(0)) {
             self.preserve_retained_autocommit_count_sum_cache_for_noop_write();
         }
-        let resolve_result = Box::pin(self.resolve_autocommit_txn_with_dirty_table_and_capture_and_cx(
-            was_auto,
-            ok,
-            Some(&dispatch.table_name),
-            false,
-            false,
-            &op_cx,
-        ))
-        .await;
+        let resolve_result = self
+            .resolve_autocommit_txn_with_dirty_table_and_capture_and_cx(
+                was_auto,
+                ok,
+                Some(&dispatch.table_name),
+                false,
+                false,
+                &op_cx,
+            )
+            .await;
         let outcome = match resolve_result {
             Ok(()) => result,
             Err(error) => Err(error),
@@ -37587,6 +39440,27 @@ impl Connection {
         statement: &literal_params::ParameterizedLiteralStatement<'_>,
     ) -> LiteralParamAdmission {
         let table = statement.table;
+        if statement.kind == literal_params::LiteralStatementKind::Insert
+            && statement.key_column.is_none()
+        {
+            let catalog_ver = self.catalog_version();
+            if self
+                .direct_insert_table_admission_cache
+                .borrow()
+                .as_ref()
+                .is_some_and(|(ver, cached_table)| *ver == catalog_ver && cached_table == table)
+                && self.vtab_instances.borrow().is_empty()
+                && self.attached_connections.borrow().is_empty()
+                && self.attached_schemas.borrow().count() == 0
+                && self
+                    ._shared_mvcc_state
+                    .open_connection_count
+                    .load(AtomicOrdering::Relaxed)
+                    <= 1
+            {
+                return LiteralParamAdmission::DirectSimpleInsertCandidate;
+            }
+        }
         if table
             .as_bytes()
             .get(..7)
@@ -37631,6 +39505,20 @@ impl Connection {
                     .load(AtomicOrdering::Relaxed)
                     <= 1
             {
+                let catalog_ver = self.catalog_version();
+                let mut cache = self.direct_insert_table_admission_cache.borrow_mut();
+                match cache.as_mut() {
+                    Some((ver, cached_table)) => {
+                        *ver = catalog_ver;
+                        if cached_table != table {
+                            cached_table.clear();
+                            cached_table.push_str(table);
+                        }
+                    }
+                    None => {
+                        *cache = Some((catalog_ver, table.to_owned()));
+                    }
+                }
                 return LiteralParamAdmission::DirectSimpleInsertCandidate;
             }
             return LiteralParamAdmission::General;
@@ -38328,27 +40216,56 @@ impl Connection {
         clear_error_byte_offset();
         self.background_status()?;
         self.settle_pending_transaction_cleanup().await?;
-        if !self.is_encryption_locked() && !self.parse_cache_holds(sql) {
-            let scratch = self.take_literal_params_sql_scratch();
-            match literal_params::parameterize_literal_statement_with_buf(sql, scratch) {
-                Ok(mut parameterized) => {
-                    let result = if self.literal_statement_may_run_parameterized(&parameterized)
-                        == LiteralParamAdmission::DirectSimpleInsertCandidate
-                    {
-                        Box::pin(
-                            self.try_execute_literal_insert_via_prepared_direct(&parameterized),
+        if !self.is_encryption_locked() {
+            if self.in_transaction.get() && self.active_txn.borrow().is_some() {
+                let mut mru_params = smallvec::SmallVec::<[SqliteValue; 4]>::new();
+                if let Some(dispatch) =
+                    self.try_match_direct_simple_insert_mru_raw_sql_in_txn(sql, &mut mru_params)
+                    && let Some(sync_result) = self
+                        .try_query_literal_insert_via_prepared_direct_in_txn_sync_resolved(
+                            &dispatch,
+                            &mru_params,
                         )
-                        .await
-                    } else {
-                        Ok(None)
-                    };
-                    self.return_literal_params_sql_scratch(std::mem::take(&mut parameterized.sql));
-                    if let Some(affected) = result? {
-                        return Ok(affected);
-                    }
+                {
+                    return sync_result;
                 }
-                Err(buf) => {
-                    self.return_literal_params_sql_scratch(buf);
+            }
+            if !self.parse_cache_holds(sql) {
+                let scratch = self.take_literal_params_sql_scratch();
+                match literal_params::parameterize_literal_statement_with_buf(sql, scratch) {
+                    Ok(mut parameterized) => {
+                        let result = if self.literal_statement_may_run_parameterized(&parameterized)
+                            == LiteralParamAdmission::DirectSimpleInsertCandidate
+                        {
+                            if self.in_transaction.get()
+                                && self.active_txn.borrow().is_some()
+                                && let Some(sync_result) = self
+                                    .try_query_literal_insert_via_prepared_direct_in_txn_sync(
+                                        &parameterized,
+                                    )
+                            {
+                                sync_result.map(Some)
+                            } else {
+                                Box::pin(
+                                    self.try_execute_literal_insert_via_prepared_direct(
+                                        &parameterized,
+                                    ),
+                                )
+                                .await
+                            }
+                        } else {
+                            Ok(None)
+                        };
+                        self.return_literal_params_sql_scratch(std::mem::take(
+                            &mut parameterized.sql,
+                        ));
+                        if let Some(affected) = result? {
+                            return Ok(affected);
+                        }
+                    }
+                    Err(buf) => {
+                        self.return_literal_params_sql_scratch(buf);
+                    }
                 }
             }
         }
@@ -44518,7 +46435,502 @@ impl Connection {
         }
     }
 
+    fn try_execute_prepared_direct_simple_insert_sync(
+        &self,
+        execution_cx: &Cx,
+        table_name: &str,
+        direct: &PreparedDirectSimpleInsert,
+        params: Option<&[SqliteValue]>,
+    ) -> Result<SyncDirectInsertOutcome> {
+        self.try_execute_prepared_direct_simple_insert_sync_inner(
+            execution_cx,
+            table_name,
+            direct,
+            params,
+            None,
+        )
+    }
+
+    fn try_execute_prepared_direct_simple_insert_with_autocommit_hint_sync(
+        &self,
+        execution_cx: &Cx,
+        table_name: &str,
+        direct: &PreparedDirectSimpleInsert,
+        params: Option<&[SqliteValue]>,
+        autocommit_hint: &mut Option<AutocommitTableAppendHint>,
+    ) -> Result<SyncDirectInsertOutcome> {
+        self.try_execute_prepared_direct_simple_insert_sync_inner(
+            execution_cx,
+            table_name,
+            direct,
+            params,
+            Some(autocommit_hint),
+        )
+    }
+
+    fn try_execute_prepared_direct_simple_insert_sync_inner(
+        &self,
+        execution_cx: &Cx,
+        table_name: &str,
+        direct: &PreparedDirectSimpleInsert,
+        params: Option<&[SqliteValue]>,
+        autocommit_hint: Option<&mut Option<AutocommitTableAppendHint>>,
+    ) -> Result<SyncDirectInsertOutcome> {
+        match self.try_execute_prepared_direct_simple_insert_row_sync(
+            execution_cx,
+            table_name,
+            direct,
+            params,
+            autocommit_hint,
+        ) {
+            Err(FrankenError::NotNullViolation { column })
+                if direct.not_null_violation_is_ignored(table_name, &column) =>
+            {
+                Ok(SyncDirectInsertOutcome::Completed(None))
+            }
+            other => other,
+        }
+    }
+
+    /// Cursor-free synchronous fast path for file-backed direct-simple INSERT
+    /// onto a resident or already-staged rightmost table leaf (`bd-ih8ak`
+    /// Lever 5 v4 / v11).
+    ///
+    /// Returns `Ok(SyncDirectInsertOutcome::Fallback)` with zero persistent or
+    /// connection-state mutation on any eligibility decline (memory DB, FK
+    /// enforcement, pending write runs, `OR REPLACE`, non-UTF-8, memdb mirror
+    /// tracking, non-monotonic rowid, full/overflow leaf, cache miss, or MVCC
+    /// busy lock) so callers fall back cleanly to the async cursor lane.
+    #[allow(clippy::too_many_lines)]
+    fn try_execute_prepared_direct_simple_insert_row_sync(
+        &self,
+        execution_cx: &Cx,
+        table_name: &str,
+        direct: &PreparedDirectSimpleInsert,
+        params: Option<&[SqliteValue]>,
+        autocommit_hint: Option<&mut Option<AutocommitTableAppendHint>>,
+    ) -> Result<SyncDirectInsertOutcome> {
+        if self.pager.is_memory()
+            || self.pending_direct_update_leaf_patch_run_active.get()
+            || self.pending_direct_delete_leaf_run_active.get()
+            || self.pending_direct_insert_page_run_active.get()
+            || !matches!(self.db_text_encoding.get(), TextEncoding::Utf8)
+            || matches!(
+                direct.or_conflict,
+                Some(fsqlite_ast::ConflictAction::Replace)
+            )
+            || self.retained_autocommit_count_sum_cache.borrow().is_some()
+            || self.should_track_prepared_direct_insert_memdb_delta()
+            || (self.fk_enforcement_enabled()
+                && !self.suppress_inner_batched_insert_fk_check.get()
+                && self.table_has_outbound_foreign_keys(table_name))
+            || tracing::enabled!(target: "fsqlite.btree", tracing::Level::DEBUG)
+            || self.active_txn.borrow().is_none()
+        {
+            return Ok(SyncDirectInsertOutcome::Fallback);
+        }
+
+        let _lookaside_growth = StatementLookasideGrowthGuard::new(self);
+        let profile_enabled = hot_path_profile_enabled();
+        let row_build_start = profile_enabled.then(Instant::now);
+
+        let mut record_scratch_guard: Option<std::cell::RefMut<'_, Vec<u8>>> = None;
+        let explicit_rowid: Option<i64>;
+        if direct.prebuilt_constant_record.is_some() {
+            explicit_rowid =
+                self.eval_prepared_direct_simple_insert_explicit_rowid_only(direct, params)?;
+        } else {
+            let mut record_scratch = self.prepared_direct_insert_record_scratch.borrow_mut();
+            let preserialize_start =
+                (profile_enabled && dml_profile_deep_enabled()).then(Instant::now);
+            let preserialize_result = {
+                let mut text_scratch = self.prepared_direct_insert_text_scratch.borrow_mut();
+                Self::try_serialize_prepared_direct_simple_insert_record(
+                    table_name,
+                    direct,
+                    params,
+                    &mut record_scratch,
+                    &mut text_scratch,
+                    profile_enabled,
+                )
+            };
+            record_hot_path_duration(
+                &FSQLITE_PREPARED_DIRECT_INSERT_PRESERIALIZE_TIME_NS,
+                preserialize_start,
+            );
+            match preserialize_result? {
+                PreparedDirectInsertRecordBuild::Serialized {
+                    explicit_rowid: rowid,
+                } => {
+                    explicit_rowid = rowid;
+                    record_scratch_guard = Some(record_scratch);
+                }
+                PreparedDirectInsertRecordBuild::Fallback => {
+                    return Ok(SyncDirectInsertOutcome::Fallback);
+                }
+            }
+        }
+        record_hot_path_duration(
+            &FSQLITE_PREPARED_DIRECT_INSERT_ROW_BUILD_TIME_NS,
+            row_build_start,
+        );
+
+        let record_bytes: &[u8] = if let Some(scratch) = record_scratch_guard.as_ref() {
+            scratch.as_slice()
+        } else {
+            direct.prebuilt_constant_record.as_deref().ok_or_else(|| {
+                FrankenError::internal(
+                    "prepared direct insert constant-record fast path lost cached payload",
+                )
+            })?
+        };
+
+        let root = page_number_from_schema_root(direct.root_page, table_name, "table")?;
+        let (usable_size, _page_size) = Self::btree_cursor_sizes_from_header(
+            direct.cursor_page_size,
+            direct.cursor_reserved_per_page,
+        );
+        let mut prepared_append_hint =
+            self.take_prepared_direct_insert_append_hint_for_root(direct.root_page);
+
+        let hint_target_rowid = if let Some(append_hint) = prepared_append_hint.as_mut() {
+            if append_hint.cached_leaf.as_ref().is_some_and(|cached_leaf| {
+                cached_leaf.leaf_page() != append_hint.leaf_page
+                    || cached_leaf.last_rowid() != append_hint.last_rowid
+            }) {
+                append_hint.cached_leaf = None;
+            }
+            let target = match explicit_rowid {
+                Some(r) if r > append_hint.last_rowid => Some(r),
+                Some(_) => None,
+                None => append_hint.last_rowid.checked_add(1),
+            };
+            if target.is_none() {
+                *self.prepared_direct_insert_append_hint.borrow_mut() = prepared_append_hint;
+                return Ok(SyncDirectInsertOutcome::Fallback);
+            }
+            target
+        } else {
+            None
+        };
+
+        struct SyncAppendHit {
+            rowid: i64,
+            fresh_leaf_hint: Option<TableAppendHint>,
+            leaf_page: Option<PageNumber>,
+            used_autocommit_hint: bool,
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn run_sync_append<P: PageReader + PageWriter>(
+            pager: &mut P,
+            execution_cx: &Cx,
+            root: PageNumber,
+            root_page_i32: i32,
+            usable_size: u32,
+            explicit_rowid: Option<i64>,
+            hint_target_rowid: Option<i64>,
+            prepared_append_hint: &mut Option<PreparedDirectInsertAppendHint>,
+            autocommit_hint: Option<&mut Option<AutocommitTableAppendHint>>,
+            record_bytes: &[u8],
+        ) -> Result<Option<SyncAppendHit>> {
+            if let Some(append_hint) = prepared_append_hint.as_mut()
+                && let Some(target_rowid) = hint_target_rowid
+            {
+                if let Some(cached_leaf) = append_hint.cached_leaf.as_mut()
+                    && fsqlite_btree::try_append_cached_table_leaf_hint_sync(
+                        pager,
+                        execution_cx,
+                        usable_size,
+                        cached_leaf,
+                        target_rowid,
+                        record_bytes,
+                    )?
+                {
+                    return Ok(Some(SyncAppendHit {
+                        rowid: target_rowid,
+                        fresh_leaf_hint: None,
+                        leaf_page: Some(cached_leaf.leaf_page()),
+                        used_autocommit_hint: false,
+                    }));
+                }
+                let hinted_depth = append_hint
+                    .cached_leaf
+                    .as_ref()
+                    .map_or(1, TableAppendHint::tree_depth);
+                if let Some(updated_leaf) =
+                    fsqlite_btree::try_append_known_last_rowid_table_leaf_hint_sync(
+                        pager,
+                        execution_cx,
+                        usable_size,
+                        append_hint.leaf_page,
+                        append_hint.last_rowid,
+                        hinted_depth,
+                        target_rowid,
+                        record_bytes,
+                    )?
+                {
+                    let leaf_page = updated_leaf.leaf_page();
+                    append_hint.cached_leaf = Some(updated_leaf);
+                    return Ok(Some(SyncAppendHit {
+                        rowid: target_rowid,
+                        fresh_leaf_hint: None,
+                        leaf_page: Some(leaf_page),
+                        used_autocommit_hint: false,
+                    }));
+                }
+                return Ok(None);
+            }
+            if let Some(ac_slot) = autocommit_hint {
+                if let Some(ac_hint) = ac_slot.as_mut() {
+                    let ac_target_rowid = match explicit_rowid {
+                        Some(r) if r > ac_hint.leaf_hint.last_rowid() => Some(r),
+                        Some(_) => None,
+                        None => ac_hint.leaf_hint.last_rowid().checked_add(1),
+                    };
+                    if let Some(target_rowid) = ac_target_rowid
+                        && fsqlite_btree::try_append_prevalidated_table_leaf_sync(
+                            pager,
+                            execution_cx,
+                            usable_size,
+                            &mut ac_hint.leaf_hint,
+                            &ac_hint.interior_pages,
+                            target_rowid,
+                            record_bytes,
+                        )?
+                    {
+                        let leaf_page = ac_hint.leaf_hint.leaf_page();
+                        return Ok(Some(SyncAppendHit {
+                            rowid: target_rowid,
+                            fresh_leaf_hint: None,
+                            leaf_page: Some(leaf_page),
+                            used_autocommit_hint: true,
+                        }));
+                    }
+                    *ac_slot = None;
+                }
+                if let Some(outcome) = fsqlite_btree::try_append_resident_rightmost_leaf_with_path_sync(
+                    pager,
+                    execution_cx,
+                    root,
+                    usable_size,
+                    explicit_rowid,
+                    record_bytes,
+                )? {
+                    let leaf_page = outcome.leaf_hint.leaf_page();
+                    *ac_slot = Some(AutocommitTableAppendHint {
+                        root_page: root_page_i32,
+                        leaf_hint: outcome.leaf_hint,
+                        interior_pages: outcome.interior_pages,
+                        valid_at_commit_seq: CommitSeq::ZERO,
+                        schema_cookie: 0,
+                        schema_generation: 0,
+                        memdb_image_epoch: 0,
+                    });
+                    return Ok(Some(SyncAppendHit {
+                        rowid: outcome.rowid,
+                        fresh_leaf_hint: None,
+                        leaf_page: Some(leaf_page),
+                        used_autocommit_hint: false,
+                    }));
+                }
+                return Ok(None);
+            }
+            if let Some((rowid, leaf_hint)) = fsqlite_btree::try_append_resident_rightmost_leaf_sync(
+                pager,
+                execution_cx,
+                root,
+                usable_size,
+                explicit_rowid,
+                record_bytes,
+            )? {
+                let leaf_page = leaf_hint.leaf_page();
+                return Ok(Some(SyncAppendHit {
+                    rowid,
+                    fresh_leaf_hint: Some(leaf_hint),
+                    leaf_page: Some(leaf_page),
+                    used_autocommit_hint: false,
+                }));
+            }
+            Ok(None)
+        }
+
+        let btree_insert_start = profile_enabled.then(Instant::now);
+        let append_result = if let Some(session_id) = self.ensure_cached_concurrent_session_id()? {
+            #[allow(clippy::cast_sign_loss)]
+            let busy_timeout_ms = self.pragma_state.borrow().busy_timeout_ms.max(0) as u64;
+            let schema_cookie = *self.schema_cookie.borrow();
+            let txn = self.active_txn.borrow_mut().take().ok_or_else(|| {
+                FrankenError::internal("prepared direct insert missing active transaction")
+            })?;
+            let mut page_io = {
+                let handle_guard = self.cached_concurrent_handle.borrow();
+                let (_, handle) = handle_guard.as_ref().ok_or_else(|| {
+                    FrankenError::Internal(
+                        "concurrent transaction missing cached handle during direct insert"
+                            .to_owned(),
+                    )
+                })?;
+                match self.direct_insert_page_io.borrow_mut().take() {
+                    Some(existing) => {
+                        let _ = existing.refill_concurrent_refs(
+                            txn,
+                            session_id,
+                            handle,
+                            &self.concurrent_lock_table,
+                            &self.concurrent_commit_index,
+                            busy_timeout_ms,
+                            schema_cookie,
+                        );
+                        existing
+                    }
+                    None => SharedTxnPageIo::with_concurrent_session_id(
+                        txn,
+                        session_id,
+                        Arc::clone(handle),
+                        Arc::clone(&self.concurrent_lock_table),
+                        Arc::clone(&self.concurrent_commit_index),
+                        busy_timeout_ms,
+                    )
+                    .with_conflict_topology_domain(Arc::clone(&self.conflict_topology_domain)),
+                }
+            };
+            let result = run_sync_append(
+                &mut page_io,
+                execution_cx,
+                root,
+                direct.root_page,
+                usable_size,
+                explicit_rowid,
+                hint_target_rowid,
+                &mut prepared_append_hint,
+                autocommit_hint,
+                record_bytes,
+            );
+            let txn_back = page_io.drain_with_stamp(schema_cookie);
+            *self.active_txn.borrow_mut() = Some(txn_back);
+            *self.direct_insert_page_io.borrow_mut() = Some(page_io);
+            result
+        } else {
+            let mut active_txn = self.active_txn.borrow_mut();
+            let txn = active_txn.as_mut().ok_or_else(|| {
+                FrankenError::internal("prepared direct insert missing active transaction")
+            })?;
+            let mut page_io = TransactionPageIo::with_conflict_topology_domain(
+                txn,
+                self.conflict_topology_domain.as_ref(),
+            );
+            run_sync_append(
+                &mut page_io,
+                execution_cx,
+                root,
+                direct.root_page,
+                usable_size,
+                explicit_rowid,
+                hint_target_rowid,
+                &mut prepared_append_hint,
+                autocommit_hint,
+                record_bytes,
+            )
+        };
+        drop(record_scratch_guard);
+
+        match append_result {
+            Ok(Some(SyncAppendHit {
+                rowid,
+                fresh_leaf_hint,
+                leaf_page,
+                used_autocommit_hint,
+            })) => {
+                #[cfg(debug_assertions)]
+                if used_autocommit_hint {
+                    self.sync_autocommit_append_hint_hits
+                        .set(self.sync_autocommit_append_hint_hits.get() + 1);
+                }
+                #[cfg(not(debug_assertions))]
+                let _ = used_autocommit_hint;
+                if profile_enabled {
+                    FSQLITE_PREPARED_DIRECT_INSERT_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+                fsqlite_vdbe::engine::record_external_insert_path_metric(true);
+                record_hot_path_duration(
+                    &FSQLITE_PREPARED_DIRECT_INSERT_BTREE_INSERT_TIME_NS,
+                    btree_insert_start,
+                );
+                if self.in_transaction.get() {
+                    if let Some(mut append_hint) = prepared_append_hint.take() {
+                        append_hint.last_rowid = rowid;
+                        if let Some(lp) = leaf_page {
+                            append_hint.leaf_page = lp;
+                        }
+                        *self.prepared_direct_insert_append_hint.borrow_mut() = Some(append_hint);
+                    } else if let Some(lp) = leaf_page {
+                        *self.prepared_direct_insert_append_hint.borrow_mut() =
+                            Some(PreparedDirectInsertAppendHint {
+                                root_page: direct.root_page,
+                                leaf_page: lp,
+                                last_rowid: rowid,
+                                cached_leaf: fresh_leaf_hint,
+                            });
+                    }
+                } else {
+                    self.clear_prepared_direct_insert_append_hint();
+                }
+                if self
+                    .prepared_direct_insert_gap_hint
+                    .get()
+                    .is_some_and(|hint| hint.root_page == direct.root_page)
+                {
+                    self.prepared_direct_insert_gap_hint.set(None);
+                }
+                self.abandon_exact_memdb_row_mirror();
+                self.qf_record_insert(direct.root_page, rowid);
+                self.note_direct_insert_rowid_for_concurrent_cache(direct.root_page, rowid);
+                let _ = self.cached_vdbe_engine.borrow_mut().take();
+                Ok(SyncDirectInsertOutcome::Completed(Some(rowid)))
+            }
+            Ok(None) => {
+                if let Some(hint) = prepared_append_hint {
+                    *self.prepared_direct_insert_append_hint.borrow_mut() = Some(hint);
+                }
+                Ok(SyncDirectInsertOutcome::Fallback)
+            }
+            Err(error) => {
+                self.clear_prepared_direct_insert_append_hint_after_path_miss(
+                    prepared_append_hint.as_ref(),
+                );
+                Err(self.label_direct_insert_pk_violation(error, table_name))
+            }
+        }
+    }
+
     async fn execute_prepared_direct_simple_insert(
+        &self,
+        execution_cx: &Cx,
+        table_name: &str,
+        direct: &PreparedDirectSimpleInsert,
+        params: Option<&[SqliteValue]>,
+    ) -> Result<Option<i64>> {
+        if let SyncDirectInsertOutcome::Completed(last_insert_rowid) = self
+            .try_execute_prepared_direct_simple_insert_sync(
+                execution_cx,
+                table_name,
+                direct,
+                params,
+            )?
+        {
+            return Ok(last_insert_rowid);
+        }
+        self.execute_prepared_direct_simple_insert_async_fallback(
+            execution_cx,
+            table_name,
+            direct,
+            params,
+        )
+        .await
+    }
+
+    async fn execute_prepared_direct_simple_insert_async_fallback(
         &self,
         execution_cx: &Cx,
         table_name: &str,
@@ -44554,10 +46966,12 @@ impl Connection {
         if profile_enabled {
             FSQLITE_PREPARED_DIRECT_INSERT_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
         }
-        self.flush_pending_direct_update_leaf_patch_run(execution_cx)
-            .await?;
-        self.flush_pending_direct_delete_leaf_run(execution_cx)
-            .await?;
+        if self.pending_direct_update_leaf_patch_run_active.get() {
+            Box::pin(self.flush_pending_direct_update_leaf_patch_run(execution_cx)).await?;
+        }
+        if self.pending_direct_delete_leaf_run_active.get() {
+            Box::pin(self.flush_pending_direct_delete_leaf_run(execution_cx)).await?;
+        }
         let direct_insert_requires_fk_check = self.fk_enforcement_enabled()
             && !self.suppress_inner_batched_insert_fk_check.get()
             && self.table_has_outbound_foreign_keys(table_name);
@@ -44704,9 +47118,13 @@ impl Connection {
                         .zip(direct.row_values.iter())
                         .enumerate()
                     {
-                        let raw_value = self
-                            .eval_expr_with_subqueries(expr, empty_row, empty_col_map, params)
-                            .await?;
+                        let raw_value = Box::pin(self.eval_expr_with_subqueries(
+                            expr,
+                            empty_row,
+                            empty_col_map,
+                            params,
+                        ))
+                        .await?;
                         Self::push_prepared_direct_simple_insert_value(
                             table_name,
                             direct,
@@ -44761,8 +47179,7 @@ impl Connection {
             explicit_rowid,
             can_defer_page_run,
         ) {
-            self.flush_pending_direct_insert_page_run(execution_cx)
-                .await?;
+            Box::pin(self.flush_pending_direct_insert_page_run(execution_cx)).await?;
         }
 
         let preserialized_record = preserialized_record_scratch
@@ -44819,19 +47236,52 @@ impl Connection {
             direct.root_page,
             prepared_append_hint.is_none(),
         );
-        let concurrent_ctx = self.concurrent_page_io_context()?;
-        let result = if let Some(concurrent_ctx) = concurrent_ctx {
+        let result = if !self.pager.is_memory()
+            && let Some(session_id) = self.ensure_cached_concurrent_session_id()?
+        {
+            #[allow(clippy::cast_sign_loss)]
+            let busy_timeout_ms = self.pragma_state.borrow().busy_timeout_ms.max(0) as u64;
+            let schema_cookie = *self.schema_cookie.borrow();
             let txn = self.active_txn.borrow_mut().take().ok_or_else(|| {
                 FrankenError::internal("prepared direct insert missing active transaction")
             })?;
-            let page_io = SharedTxnPageIo::with_concurrent(
-                txn,
-                concurrent_ctx.handle,
-                concurrent_ctx.lock_table,
-                concurrent_ctx.commit_index,
-                concurrent_ctx.busy_timeout_ms,
-            )
-            .with_conflict_topology_domain(concurrent_ctx.conflict_topology_domain);
+            // Cancel-safe reuse of one `SharedTxnPageIo` shell across direct
+            // INSERT rows (`bd-ih8ak` Lever 5 v3 / v15): take ownership out of
+            // the connection slot before `.await`, refill by reference without
+            // cloning `handle` from `cached_concurrent_handle`, then drain and
+            // return both `txn` and the empty shell on completion.
+            let page_io = {
+                let handle_guard = self.cached_concurrent_handle.borrow();
+                let (_, handle) = handle_guard.as_ref().ok_or_else(|| {
+                    FrankenError::Internal(
+                        "concurrent transaction missing cached handle during direct insert"
+                            .to_owned(),
+                    )
+                })?;
+                match self.direct_insert_page_io.borrow_mut().take() {
+                    Some(existing) => {
+                        let _ = existing.refill_concurrent_refs(
+                            txn,
+                            session_id,
+                            handle,
+                            &self.concurrent_lock_table,
+                            &self.concurrent_commit_index,
+                            busy_timeout_ms,
+                            schema_cookie,
+                        );
+                        existing
+                    }
+                    None => SharedTxnPageIo::with_concurrent_session_id(
+                        txn,
+                        session_id,
+                        Arc::clone(handle),
+                        Arc::clone(&self.concurrent_lock_table),
+                        Arc::clone(&self.concurrent_commit_index),
+                        busy_timeout_ms,
+                    )
+                    .with_conflict_topology_domain(Arc::clone(&self.conflict_topology_domain)),
+                }
+            };
             let result = {
                 let cursor_setup_start = profile_enabled.then(Instant::now);
                 let (usable_size, page_size) = Self::btree_cursor_sizes_from_header(
@@ -44865,8 +47315,9 @@ impl Connection {
                 cursor.swap_cell_scratch(&mut cell_scratch);
                 result
             };
-            let txn_back = page_io.into_inner()?;
+            let txn_back = page_io.drain_with_stamp(schema_cookie);
             *self.active_txn.borrow_mut() = Some(txn_back);
+            *self.direct_insert_page_io.borrow_mut() = Some(page_io);
             result
         } else {
             let mut active_txn = self.active_txn.borrow_mut();
@@ -44915,7 +47366,7 @@ impl Connection {
         let result =
             result.map_err(|error| self.label_direct_insert_pk_violation(error, table_name));
         if matches!(result.as_ref(), Ok(Some(_))) {
-            self.discard_cached_vdbe_engine();
+            let _ = self.cached_vdbe_engine.borrow_mut().take();
             self.sync_memory_concurrent_pending_write_pages(direct.root_page)?;
         }
         // #111: POST-insert FK enforcement. Only fires when a row actually
@@ -46166,6 +48617,7 @@ impl Connection {
         }
     }
 
+    #[inline]
     fn try_eval_prepared_direct_insert_record_value<'a>(
         expr: &'a PreparedDirectSimpleInsertExpr,
         params: Option<&'a [SqliteValue]>,
@@ -46207,7 +48659,11 @@ impl Connection {
         }
     }
 
+    #[inline]
     fn prepared_direct_insert_record_header_size(content_size: usize) -> usize {
+        if content_size < 0x7f {
+            return content_size + 1;
+        }
         let mut header_size = content_size + 1;
         loop {
             let needed = varint_len(u64::try_from(header_size).unwrap_or(u64::MAX)) + content_size;
@@ -46218,6 +48674,7 @@ impl Connection {
         }
     }
 
+    #[inline]
     fn prepared_direct_insert_record_value_layout(
         value: PreparedDirectInsertRecordValue<'_>,
     ) -> (u64, usize) {
@@ -46259,6 +48716,7 @@ impl Connection {
         }
     }
 
+    #[inline]
     fn prepared_direct_insert_record_cell(
         value: PreparedDirectInsertRecordValue<'_>,
     ) -> PreparedDirectInsertRecordCell<'_> {
@@ -46270,6 +48728,7 @@ impl Connection {
         }
     }
 
+    #[inline]
     fn append_prepared_direct_insert_record_value(
         value: PreparedDirectInsertRecordValue<'_>,
         text_scratch: &str,
@@ -46282,7 +48741,17 @@ impl Connection {
             PreparedDirectInsertRecordValue::Integer(integer) => {
                 if payload_len != 0 {
                     let bytes = integer.to_be_bytes();
-                    buf.extend_from_slice(&bytes[8 - payload_len..]);
+                    match payload_len {
+                        1 => buf.push(bytes[7]),
+                        2 => buf.extend_from_slice(&[bytes[6], bytes[7]]),
+                        3 => buf.extend_from_slice(&[bytes[5], bytes[6], bytes[7]]),
+                        4 => buf.extend_from_slice(&[bytes[4], bytes[5], bytes[6], bytes[7]]),
+                        6 => buf.extend_from_slice(&[
+                            bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                        ]),
+                        8 => buf.extend_from_slice(&bytes),
+                        _ => buf.extend_from_slice(&bytes[8 - payload_len..]),
+                    }
                 }
             }
             PreparedDirectInsertRecordValue::Float(float) => {
@@ -46303,6 +48772,7 @@ impl Connection {
         debug_assert_eq!(buf.len() - start_len, payload_len);
     }
 
+    #[inline]
     fn serialize_prepared_direct_insert_record_cells_into(
         cells: &[PreparedDirectInsertRecordCell<'_>],
         header_content_size: usize,
@@ -46328,14 +48798,30 @@ impl Connection {
         if buf.capacity() < total_size {
             buf.reserve(total_size - buf.capacity());
         }
-        buf.resize(header_size, 0);
 
-        let mut header_offset = write_varint(
-            buf.as_mut_slice(),
-            u64::try_from(header_size).unwrap_or(u64::MAX),
-        );
+        if header_size < 0x80 {
+            #[allow(clippy::cast_possible_truncation)]
+            buf.push(header_size as u8);
+        } else {
+            let mut hdr_varint = [0_u8; 9];
+            let n = write_varint(
+                &mut hdr_varint,
+                u64::try_from(header_size).unwrap_or(u64::MAX),
+            );
+            buf.extend_from_slice(&hdr_varint[..n]);
+        }
         for cell in cells {
-            header_offset += write_varint(&mut buf[header_offset..], cell.serial_type);
+            if cell.serial_type < 0x80 {
+                #[allow(clippy::cast_possible_truncation)]
+                buf.push(cell.serial_type as u8);
+            } else {
+                let mut st_varint = [0_u8; 9];
+                let n = write_varint(&mut st_varint, cell.serial_type);
+                buf.extend_from_slice(&st_varint[..n]);
+            }
+        }
+        debug_assert_eq!(buf.len(), header_size);
+        for cell in cells {
             Self::append_prepared_direct_insert_record_value(
                 cell.value,
                 text_scratch,
@@ -46344,7 +48830,6 @@ impl Connection {
             );
         }
 
-        debug_assert_eq!(header_offset, header_size);
         debug_assert_eq!(buf.len(), total_size);
     }
 
@@ -46360,11 +48845,7 @@ impl Connection {
         let Some(compiled_row_values) = direct.compiled_row_values.as_ref() else {
             return Ok(PreparedDirectInsertRecordBuild::Fallback);
         };
-        if direct
-            .columns
-            .iter()
-            .any(|column| column.strict_type.is_some())
-        {
+        if direct.has_strict_columns {
             return Ok(PreparedDirectInsertRecordBuild::Fallback);
         }
         if compiled_row_values.len() != direct.columns.len() {
@@ -46377,12 +48858,93 @@ impl Connection {
         // Per-column sub-timers only under deep mode: at ~48-52 ns per timed
         // region they otherwise dominate the counters they feed (bd-he3ua).
         let deep_profile = profile_enabled && dml_profile_deep_enabled();
+        if !deep_profile && !direct.needs_param_one_integer_text {
+            text_scratch.clear();
+            let mut explicit_rowid = None;
+            let mut cells: SmallVec<[PreparedDirectInsertRecordCell<'a>; 16]> =
+                SmallVec::with_capacity(direct.columns.len());
+            let mut header_content_size = 0usize;
+            let mut body_size = 0usize;
+            for (col_idx, (column, expr)) in direct
+                .columns
+                .iter()
+                .zip(compiled_row_values.iter())
+                .enumerate()
+            {
+                if column.is_ipk || direct.rowid_alias_col_idx == Some(col_idx) {
+                    explicit_rowid = match expr {
+                        PreparedDirectSimpleInsertExpr::Placeholder(one_based) => {
+                            let value =
+                                Self::prepared_direct_simple_insert_param(params, *one_based)?;
+                            Self::coerce_insert_rowid_value(value)?
+                        }
+                        PreparedDirectSimpleInsertExpr::Literal(value) => {
+                            Self::coerce_insert_rowid_value(value)?
+                        }
+                        _ => {
+                            let raw_value =
+                                Self::eval_prepared_direct_simple_insert_expr(expr, params, None)?;
+                            Self::coerce_insert_rowid_value(&raw_value)?
+                        }
+                    };
+                    header_content_size += 1;
+                    cells.push(PreparedDirectInsertRecordCell {
+                        value: PreparedDirectInsertRecordValue::Null,
+                        serial_type: 0,
+                        payload_len: 0,
+                    });
+                    continue;
+                }
+                let Some(raw_value) = Self::try_eval_prepared_direct_insert_record_value(
+                    expr,
+                    params,
+                    text_scratch,
+                    None,
+                )?
+                else {
+                    return Ok(PreparedDirectInsertRecordBuild::Fallback);
+                };
+                if column.notnull && raw_value.is_null() {
+                    return Err(FrankenError::NotNullViolation {
+                        column: format!("{table_name}.{}", column.name),
+                    });
+                }
+                let affinity = Self::type_affinity_for_direct_insert(column.affinity);
+                let Some(value) = Self::apply_prepared_direct_insert_record_affinity(
+                    raw_value,
+                    affinity,
+                    text_scratch,
+                ) else {
+                    return Ok(PreparedDirectInsertRecordBuild::Fallback);
+                };
+                let cell = Self::prepared_direct_insert_record_cell(value);
+                header_content_size += if cell.serial_type < 0x80 {
+                    1
+                } else {
+                    varint_len(cell.serial_type)
+                };
+                body_size += cell.payload_len;
+                cells.push(cell);
+            }
+            Self::serialize_prepared_direct_insert_record_cells_into(
+                cells.as_slice(),
+                header_content_size,
+                body_size,
+                text_scratch.as_str(),
+                record_scratch,
+            );
+            return Ok(PreparedDirectInsertRecordBuild::Serialized { explicit_rowid });
+        }
         let cell_build_start = deep_profile.then(Instant::now);
         text_scratch.clear();
         let mut param_one_integer_buffer = itoa::Buffer::new();
-        let cached_param_one_integer_text = match params.and_then(|values| values.first()) {
-            Some(SqliteValue::Integer(value)) => Some(param_one_integer_buffer.format(*value)),
-            _ => None,
+        let cached_param_one_integer_text = if direct.needs_param_one_integer_text {
+            match params.and_then(|values| values.first()) {
+                Some(SqliteValue::Integer(value)) => Some(param_one_integer_buffer.format(*value)),
+                _ => None,
+            }
+        } else {
+            None
         };
         let mut explicit_rowid = None;
         let mut cells: SmallVec<[PreparedDirectInsertRecordCell<'a>; 16]> =
@@ -46453,7 +49015,11 @@ impl Connection {
             }
             let layout_start = deep_profile.then(Instant::now);
             let cell = Self::prepared_direct_insert_record_cell(value);
-            header_content_size += varint_len(cell.serial_type);
+            header_content_size += if cell.serial_type < 0x80 {
+                1
+            } else {
+                varint_len(cell.serial_type)
+            };
             body_size += cell.payload_len;
             cells.push(cell);
             if let Some(elapsed_ns) = hot_path_elapsed_ns(layout_start) {
@@ -48063,6 +50629,9 @@ impl Connection {
 
     fn discard_cached_vdbe_engine(&self) {
         let _ = self.cached_vdbe_engine.borrow_mut().take();
+        if let Some(io) = self.direct_insert_page_io.borrow().as_ref() {
+            io.clear_drained_concurrent_context();
+        }
     }
 
     /// At an autocommit write commit the parked engine must not carry the
@@ -48076,6 +50645,9 @@ impl Connection {
     fn reset_cached_vdbe_engine_for_next_transaction(&self) {
         if let Some(engine) = self.cached_vdbe_engine.borrow_mut().as_deref_mut() {
             engine.reset_for_next_transaction();
+        }
+        if let Some(io) = self.direct_insert_page_io.borrow().as_ref() {
+            io.clear_drained_concurrent_context();
         }
     }
 
@@ -48094,6 +50666,7 @@ impl Connection {
         self.compiled_cache.borrow_mut().clear();
         self.bump_compiled_cache_mutation_epoch();
         self.prepared_cache.borrow_mut().clear();
+        self.direct_simple_insert_mru.borrow_mut().take();
         if let Some(cache) = self.trigger_frame_schemas.borrow_mut().as_mut() {
             cache.entries.clear();
         }
@@ -62035,6 +64608,15 @@ impl Connection {
         } else {
             (self.pager.page_size(), self.pager.committed_reserved_per_page())
         };
+        let has_strict_columns = table
+            .columns
+            .iter()
+            .any(|column| column.strict_type.is_some());
+        let needs_param_one_integer_text = compiled_row_values.as_ref().is_some_and(|exprs| {
+            exprs
+                .iter()
+                .any(|expr| matches!(expr, PreparedDirectSimpleInsertExpr::ConcatChain(_)))
+        });
         Ok(Some(PreparedDirectSimpleInsert {
             root_page: table.root_page,
             rowid_alias_col_idx,
@@ -62047,6 +64629,8 @@ impl Connection {
             cursor_reserved_per_page,
             columns: table.columns.clone(),
             or_conflict: resolved_insert.or_conflict,
+            has_strict_columns,
+            needs_param_one_integer_text,
         }))
     }
 
@@ -76375,6 +78959,35 @@ impl Connection {
         }
     }
 
+    /// Combined start + first-write lifecycle marker for single-statement
+    /// autocommit writes (`bd-ih8ak` Lever 5 v11): captures one `Instant::now()`
+    /// and borrows `txn_lifecycle_metrics` once instead of twice back-to-back.
+    fn txn_metrics_mark_started_for_write(&self) {
+        let mut started_at = None;
+        {
+            let mut metrics = self.txn_lifecycle_metrics.borrow_mut();
+            if metrics.active_started_at.is_none() {
+                let now = Instant::now();
+                metrics.active_started_at = Some(now);
+                metrics.active_first_read_at = None;
+                metrics.active_first_write_at = Some(now);
+                metrics.active_read_ops = 0;
+                metrics.active_write_ops = 1;
+                metrics.active_savepoint_depth = 0;
+                metrics.active_rollbacks = 0;
+                started_at = Some(now);
+            } else {
+                metrics.active_write_ops = metrics.active_write_ops.saturating_add(1);
+                if metrics.active_first_write_at.is_none() {
+                    metrics.active_first_write_at = Some(Instant::now());
+                }
+            }
+        }
+        if let Some(now) = started_at {
+            self.note_connection_transaction_started_at(now);
+        }
+    }
+
     fn txn_metrics_note_read(&self) {
         let mut metrics = self.txn_lifecycle_metrics.borrow_mut();
         if metrics.active_started_at.is_some() {
@@ -76411,15 +79024,15 @@ impl Connection {
     }
 
     fn txn_metrics_mark_finished(&self) {
-        let _ = self.txn_metrics_mark_finished_returning_now();
+        let _ = self.txn_metrics_mark_finished_at(None);
     }
 
-    fn txn_metrics_mark_finished_returning_now(&self) -> Option<Instant> {
+    fn txn_metrics_mark_finished_at(&self, now: Option<Instant>) -> Option<Instant> {
         let finished_at = {
             let mut metrics = self.txn_lifecycle_metrics.borrow_mut();
             let started_at = metrics.active_started_at.take()?;
 
-            let now = Instant::now();
+            let now = now.unwrap_or_else(Instant::now);
             let elapsed_ms_u128 = now.saturating_duration_since(started_at).as_millis();
             let elapsed_ms = u64::try_from(elapsed_ms_u128).unwrap_or(u64::MAX);
             metrics.completed_count = metrics.completed_count.saturating_add(1);
@@ -76440,6 +79053,27 @@ impl Connection {
         };
         self.note_connection_transaction_finished_at(finished_at);
         Some(finished_at)
+    }
+
+    #[inline]
+    fn txn_metrics_record_completed_sync_write(&self, started_at: Instant, finished_at: Instant) {
+        let elapsed_ms_u128 = finished_at.saturating_duration_since(started_at).as_millis();
+        let elapsed_ms = u64::try_from(elapsed_ms_u128).unwrap_or(u64::MAX);
+        {
+            let mut metrics = self.txn_lifecycle_metrics.borrow_mut();
+            metrics.completed_count = metrics.completed_count.saturating_add(1);
+            metrics.completed_duration_ms_total = metrics
+                .completed_duration_ms_total
+                .saturating_add(elapsed_ms_u128);
+            metrics.max_snapshot_age_ms = metrics.max_snapshot_age_ms.max(elapsed_ms);
+            if elapsed_ms >= metrics.long_txn_threshold_ms {
+                metrics.long_running_count = metrics.long_running_count.saturating_add(1);
+            }
+        }
+        if let Some(pool) = self.pool_metrics.get() {
+            self._shared_mvcc_state
+                .note_connection_transaction_completed_sync_at(pool.as_ref(), finished_at);
+        }
     }
 
     fn note_connection_prepare_call(&self) {
@@ -77265,14 +79899,30 @@ impl Connection {
         // checkpoint scheduling); minting a fresh gated op_cx here charged an
         // extra op_cx_background_gates entry to the direct commit API.
         let (wal_frames_estimate, wal_unbackfilled_frames_estimate) = {
-            let cx = self.op_cx_after_background_status();
-            let frames = self.pager.wal_frame_count(&cx).await as u64;
-            if probe_backfill_only_above_threshold
+            let frames = if let Some(fast_frames) = self.pager.try_wal_frame_count_fast() {
+                fast_frames as u64
+            } else {
+                let cx = self.op_cx_after_background_status();
+                self.pager.wal_frame_count(&cx).await as u64
+            };
+            let skip_backfill_for_write_pressure = probe_backfill_only_above_threshold
+                && !cfg!(feature = "bench-internals")
+                && wal_autocheckpoint_pages > 0
+                && frames < urgent_wal_frames_threshold
+                && write_rate_frames_per_sec >= write_pressure_frames_per_sec
+                && !Self::checkpoint_journal_size_limit_exceeded(
+                    frames,
+                    self.pager.page_size(),
+                    self.pragma_state.borrow().journal_size_limit,
+                );
+            if (probe_backfill_only_above_threshold
                 && frames < adaptive_autocheckpoint_target_pages.max(1)
-                && frames < urgent_wal_frames_threshold.max(1)
+                && frames < urgent_wal_frames_threshold.max(1))
+                || skip_backfill_for_write_pressure
             {
                 (frames, frames)
             } else {
+                let cx = self.op_cx_after_background_status();
                 let backfilled = self.pager.wal_backfilled_frame_count(&cx).await as u64;
                 (frames, frames.saturating_sub(backfilled))
             }
@@ -77678,6 +80328,115 @@ impl Connection {
                 pruned_indices: Vec::new(),
             }
         }
+    }
+
+    /// Synchronous below-threshold fast guard for post-commit autocheckpoint
+    /// (`bd-ih8ak` Lever 5 v3) so `resolve_autocommit_txn` avoids boxing or
+    /// polling `maybe_run_adaptive_autocheckpoint` on steady-state commits
+    /// below the adaptive threshold. Disabled under `bench-internals` so every
+    /// commit records its exact `AutocheckpointTerminal`.
+    /// Synchronous fast-skip check for [`Self::maybe_run_adaptive_autocheckpoint`]
+    /// (`bd-ih8ak` Lever 5 v10).
+    ///
+    /// Runs the exact synchronous pre-checks already at the top of
+    /// [`Self::maybe_run_adaptive_autocheckpoint`] and
+    /// [`Self::checkpoint_runtime_snapshot_with_options`]: returns `true` iff
+    /// the adaptive advisor would return early (`NonWal`, `PrivateMemory`,
+    /// `ActiveConcurrent`, `Disabled`, `BelowThreshold`, or `WritePressure`)
+    /// without probing `wal_backfilled_frame_count().await` or starting a
+    /// checkpoint. Leaves `checkpoint_advisor_state` untouched when returning
+    /// `false` so the async fallback observes the exact same frame delta.
+    /// Disabled under `bench-internals` so every commit records its exact
+    /// `AutocheckpointTerminal`.
+    fn try_skip_adaptive_autocheckpoint_sync(&self) -> bool {
+        if cfg!(feature = "bench-internals") {
+            return false;
+        }
+        if self.pager.journal_mode() != JournalMode::Wal
+            || self.path == ":memory:"
+            || self.wal_checkpoint_blocked_by_active_concurrent_txns()
+        {
+            return true;
+        }
+        let raw = self.pragma_state.borrow().wal_autocheckpoint;
+        if raw <= 0 {
+            return true;
+        }
+        let wal_autocheckpoint_pages = u64::try_from(raw).unwrap_or(u64::MAX);
+        let Some(frames) = self.pager.try_wal_frame_count_fast() else {
+            return false;
+        };
+        let frames = frames as u64;
+        let min_adaptive_target = wal_autocheckpoint_pages
+            .saturating_mul(3)
+            .checked_div(4)
+            .unwrap_or(1)
+            .max(1);
+        {
+            let state = self.checkpoint_advisor_state.borrow();
+            if state.last_wal_sample_at.is_some()
+                && frames < min_adaptive_target
+                && frames < state.urgent_wal_frames_threshold.max(1)
+            {
+                return true;
+            }
+        }
+        let wal_metrics = fsqlite_wal::GLOBAL_WAL_METRICS.snapshot();
+        let local_active_txn_count = u64::from(
+            self.txn_lifecycle_metrics
+                .borrow()
+                .active_started_at
+                .is_some(),
+        );
+        let active_txn_count = self
+            .active_concurrent_txn_count()
+            .max(local_active_txn_count);
+        let now = Instant::now();
+        let journal_size_limit = self.pragma_state.borrow().journal_size_limit;
+        let journal_size_limit_exceeded = Self::checkpoint_journal_size_limit_exceeded(
+            frames,
+            self.pager.page_size(),
+            journal_size_limit,
+        );
+        let mut state = self.checkpoint_advisor_state.borrow_mut();
+        let write_rate_frames_per_sec = if let Some(previous_sample_at) = state.last_wal_sample_at {
+            let elapsed_us = now
+                .saturating_duration_since(previous_sample_at)
+                .as_micros();
+            let elapsed_us_u64 = u64::try_from(elapsed_us).unwrap_or(u64::MAX);
+            let delta_frames = wal_metrics
+                .frames_written_total
+                .saturating_sub(state.last_wal_sample_frames_written_total);
+            if elapsed_us_u64 == 0 {
+                delta_frames
+            } else {
+                delta_frames
+                    .saturating_mul(1_000_000)
+                    .checked_div(elapsed_us_u64)
+                    .unwrap_or(0)
+            }
+        } else {
+            0
+        };
+        let adaptive_target = if write_rate_frames_per_sec >= state.write_pressure_frames_per_sec {
+            wal_autocheckpoint_pages.saturating_add((wal_autocheckpoint_pages / 2).max(1))
+        } else if active_txn_count <= state.low_activity_txn_threshold {
+            min_adaptive_target
+        } else {
+            wal_autocheckpoint_pages
+        }
+        .max(1);
+        let urgent_threshold = state.urgent_wal_frames_threshold.max(1);
+        let skip_below_target = frames < adaptive_target && frames < urgent_threshold;
+        let skip_write_pressure = frames < state.urgent_wal_frames_threshold
+            && write_rate_frames_per_sec >= state.write_pressure_frames_per_sec
+            && !journal_size_limit_exceeded;
+        if skip_below_target || skip_write_pressure {
+            state.last_wal_sample_frames_written_total = wal_metrics.frames_written_total;
+            state.last_wal_sample_at = Some(now);
+            return true;
+        }
+        false
     }
 
     async fn maybe_run_adaptive_autocheckpoint(&self) {
@@ -80260,6 +83019,7 @@ impl Connection {
 
     fn clear_prepared_direct_insert_append_hint(&self) {
         self.prepared_direct_insert_append_hint.borrow_mut().take();
+        self.autocommit_append_hint.borrow_mut().take();
         // bd-o7leh: every event that drops the append hint (another statement,
         // COMMIT, ROLLBACK, a savepoint, a statement rollback, an insert that
         // took another path) drops the gap hint too.
@@ -80493,7 +83253,7 @@ impl Connection {
             // read snapshot while the outer VDBE was executing).
             let old_snapshot = self.cached_read_snapshot.borrow_mut().take();
             if let Some(mut old) = old_snapshot {
-                let _ = old.rollback(cx).await;
+                let _ = Box::pin(old.rollback(cx)).await;
             }
             let cookie = *self.schema_cookie.borrow();
             *self.cached_read_snapshot.borrow_mut() = Some(txn);
@@ -80512,11 +83272,18 @@ impl Connection {
         // Virtual-table synchronization below may add writes to an initially
         // clean pager transaction, so time when either pager writes or active
         // live virtual-table transactions can commit (avoiding `Instant::now()`
-        // on plain read-only autocommit queries).
-        let commit_metrics_started = (ok
+        // on plain read-only autocommit queries). When the concurrent commit
+        // registry guard is about to be acquired right below with no live
+        // virtual-table sync in between, reuse its `acquired_at` timestamp
+        // instead of taking two back-to-back `Instant::now()` readings
+        // (`bd-ih8ak` Lever 5 v5).
+        let want_commit_metrics = ok
             && (txn_has_pending_writes || has_live_vtab_txns)
-            && !fsqlite_observability::metrics::metrics_disabled())
-        .then(Instant::now);
+            && !fsqlite_observability::metrics::metrics_disabled();
+        let defer_commit_metrics_start =
+            want_commit_metrics && !has_live_vtab_txns && self.concurrent_txn.get() && txn_has_pending_writes;
+        let mut commit_metrics_started =
+            (want_commit_metrics && !defer_commit_metrics_start).then(Instant::now);
         let commit_pre_txn_start = hot_path_profile_enabled().then(Instant::now);
         if ok
             && !self.live_vtab_transactions.borrow().is_empty()
@@ -80526,7 +83293,7 @@ impl Connection {
                 self.abort_current_concurrent_session();
             }
             self.txn_metrics_note_rollback();
-            let rollback_result = txn.rollback(cx).await;
+            let rollback_result = Box::pin(txn.rollback(cx)).await;
             let rollback_succeeded = rollback_result.is_ok();
             let vtab_rollback_result = self.live_vtab_rollback_all(cx);
             let registry_rollback_result = self.restore_live_vtab_registry_to(cx, 0);
@@ -80534,11 +83301,11 @@ impl Connection {
             self.end_concurrent_rowid_session();
             self.txn_metrics_mark_finished();
             self.clear_prepared_direct_insert_append_hint();
-            self.recover_connection_state_after_failed_commit(
+            Box::pin(self.recover_connection_state_after_failed_commit(
                 cx,
                 txn_has_pending_writes,
                 rollback_succeeded,
-            )
+            ))
             .await?;
             vtab_rollback_result?;
             registry_rollback_result?;
@@ -80566,26 +83333,30 @@ impl Connection {
             self.end_concurrent_rowid_session();
             self.txn_metrics_mark_finished();
             // Flush the retained batch: commit prior good writes, reset counters.
-            self.flush_retained_autocommit_txn(cx).await?;
+            Box::pin(self.flush_retained_autocommit_txn(cx)).await?;
             return Ok(());
         }
-        if ok && txn_has_pending_writes && !self.suppress_auto_vacuum_commit.get() {
-            Self::maybe_run_auto_vacuum_full_before_commit(cx, &mut txn).await?;
+        if ok
+            && txn_has_pending_writes
+            && !self.suppress_auto_vacuum_commit.get()
+            && txn.auto_vacuum_mode() == fsqlite_types::AutoVacuumMode::Full
+        {
+            Box::pin(Self::maybe_run_auto_vacuum_full_before_commit(cx, &mut txn)).await?;
         }
         // Use the pager's lock-free conservative conflict surface here. Pager
         // implementations must include explicit writes plus any freed pages and
         // a shared metadata conflict token needed to serialize commit-time
         // freelist/header synthesis.
-        let pending_conflict_pages = if is_concurrent_txn && txn_has_pending_writes {
-            txn.pending_conflict_pages_conservative()
-        } else {
-            Vec::new()
-        };
-        let freed_pending_pages: Vec<PageNumber> = pending_conflict_pages
-            .iter()
-            .copied()
-            .filter(|&page| txn.is_page_freed(page))
-            .collect();
+        let mut pending_conflict_pages = smallvec::SmallVec::<[PageNumber; 8]>::new();
+        if is_concurrent_txn && txn_has_pending_writes {
+            txn.fill_pending_conflict_pages_conservative(&mut pending_conflict_pages);
+        }
+        let mut freed_pending_pages = smallvec::SmallVec::<[PageNumber; 8]>::new();
+        for &page in &pending_conflict_pages {
+            if txn.is_page_freed(page) {
+                freed_pending_pages.push(page);
+            }
+        }
 
         let mut retained_autocommit_flush_boundary = false;
         // Issue #115: the autocommit (single-statement / retained-batch flush)
@@ -80634,11 +83405,19 @@ impl Connection {
             } else {
                 None
             };
+        if defer_commit_metrics_start && commit_metrics_started.is_none() {
+            commit_metrics_started = Some(
+                commit_registry_guard
+                    .as_ref()
+                    .map_or_else(Instant::now, TimedRegistryCommitGuard::acquired_at),
+            );
+        }
         // bd-i0tn6: the publication-pending mark of a successful plan, dropped
         // right before publication or on any exit that does not publish.
         let mut publication_lease: Option<PublicationPendingLease> = None;
         // bd-i0tn6 S3: set when the physical write runs without the guard.
         let mut unlocked_write: Option<UnlockedCommitWrite> = None;
+        let mut commit_guard_finished_at: Option<Instant> = None;
         // `failed_commit_rollback`: Some(rollback succeeded) when a transaction
         // with pending writes was rolled back instead of committed.
         let (txn_result, committed_write, failed_commit_rollback) = if ok {
@@ -80685,7 +83464,7 @@ impl Connection {
                     drop(commit_registry_guard.take());
                     self.abort_current_concurrent_session();
                     self.txn_metrics_note_rollback();
-                    let rollback_result = txn.rollback(cx).await;
+                    let rollback_result = Box::pin(txn.rollback(cx)).await;
                     let rollback_succeeded = rollback_result.is_ok();
                     let vtab_rollback_result = self.live_vtab_rollback_all(cx);
                     let registry_rollback_result = self.restore_live_vtab_registry_to(cx, 0);
@@ -80693,11 +83472,11 @@ impl Connection {
                     self.end_concurrent_rowid_session();
                     self.txn_metrics_mark_finished();
                     self.clear_prepared_direct_insert_append_hint();
-                    self.recover_connection_state_after_failed_commit(
+                    Box::pin(self.recover_connection_state_after_failed_commit(
                         cx,
                         txn_has_pending_writes,
                         rollback_succeeded,
-                    )
+                    ))
                     .await?;
                     vtab_rollback_result?;
                     registry_rollback_result?;
@@ -80791,7 +83570,7 @@ impl Connection {
                 && !retained_autocommit_flush_boundary
             {
                 let commit_txn_roundtrip_start = hot_path_profile_enabled().then(Instant::now);
-                match txn.commit_and_retain(cx).await {
+                match Box::pin(txn.commit_and_retain(cx)).await {
                     Ok(true) => {
                         // This branch committed writes and returns before the
                         // normal autocommit tail. Parking an uncommitted batch
@@ -80845,13 +83624,13 @@ impl Connection {
                             Ok(())
                         } else {
                             let hydrate_rows = self.should_eagerly_hydrate_memdb_rows();
-                            self.reload_memdb_from_txn_with_mode(
+                            Box::pin(self.reload_memdb_from_txn_with_mode(
                                 cx,
                                 &mut txn,
                                 committed_seq,
                                 hydrate_rows,
                                 false,
-                            )
+                            ))
                             .await
                             .map(|_| ())
                         };
@@ -80860,7 +83639,7 @@ impl Connection {
                         // Discard any stale cached write transaction.
                         let old_writer = self.cached_write_txn.borrow_mut().take();
                         if let Some(mut old) = old_writer {
-                            let _ = old.commit(cx).await;
+                            let _ = Box::pin(old.commit(cx)).await;
                         }
                         let retained_reload_error = retained_reload_result.err();
                         if retained_reload_error.is_none() {
@@ -80873,12 +83652,12 @@ impl Connection {
                         } else {
                             self.cached_write_txn_cookie.set(0);
                             self.cached_write_txn_memdb_row_mirror_exact.set(false);
-                            if let Err(error) = txn.commit(cx).await {
+                            if let Err(error) = Box::pin(txn.commit(cx)).await {
                                 tracing::warn!(
                                     target: "fsqlite.memdb_refresh",
                                     "retained commit reload failed and retained txn release also failed: {error}"
                                 );
-                            } else if let Err(error) = self.reload_memdb_from_pager(cx).await {
+                            } else if let Err(error) = Box::pin(self.reload_memdb_from_pager(cx)).await {
                                 tracing::warn!(
                                     target: "fsqlite.memdb_refresh",
                                     "retained commit reload failed and pager reload fallback also failed: {error}"
@@ -80889,7 +83668,7 @@ impl Connection {
                         self.end_concurrent_rowid_session();
                         self.txn_metrics_mark_finished();
                         // Invalidate read snapshot — it's stale after a write.
-                        self.invalidate_cached_read_snapshot(cx).await;
+                        Box::pin(self.invalidate_cached_read_snapshot(cx)).await;
                         if retained_reload_error.is_none() && hot_path_profile_enabled() {
                             FSQLITE_CACHED_WRITE_TXN_PARKS.fetch_add(1, AtomicOrdering::Relaxed);
                         }
@@ -80919,7 +83698,8 @@ impl Connection {
                             if capture_time_travel_snapshot
                                 && self.time_travel_capture_enabled.get()
                             {
-                                self.capture_time_travel_snapshot(committed_seq.get()).await;
+                                Box::pin(self.capture_time_travel_snapshot(committed_seq.get()))
+                                    .await;
                             }
                             record_hot_path_duration(
                                 &FSQLITE_COMMIT_POST_WRITE_MAINTENANCE_TIME_NS,
@@ -80946,7 +83726,7 @@ impl Connection {
                             commit_txn_roundtrip_start,
                         );
                         self.txn_metrics_note_rollback();
-                        let _ = txn.rollback(cx).await;
+                        let _ = Box::pin(txn.rollback(cx)).await;
                         if retained_autocommit_flush_boundary {
                             self.finish_retained_autocommit_count_sum_cache_flush(false);
                         }
@@ -80971,18 +83751,28 @@ impl Connection {
             // bd-no6zz: an in-doubt attempt is settled, not rolled back.
             let commit_result = match commit_result {
                 Err(error) if txn.pager_commit_state().retains_commit_obligation() => {
-                    settle_failed_commit_obligation(&mut txn, cx, error).await
+                    Box::pin(settle_failed_commit_obligation(&mut txn, cx, error)).await
                 }
                 other => other,
             };
             match commit_result {
                 Ok(()) => {
                     // End of the physical write phase (under the guard, or
-                    // unlocked since bd-i0tn6 S3).
+                    // unlocked since bd-i0tn6 S3). In production builds when
+                    // `concurrent_plan.is_some()`, `lock_registry_for_publication`
+                    // runs immediately below and computes `io_ns` from its own
+                    // `acquired_at` timestamp when `unlocked_write.io_ns` is
+                    // `None`, avoiding a back-to-back `Instant::now()`
+                    // (`bd-ih8ak` Lever 5 v5).
                     if let Some(guard) = commit_registry_guard.as_mut() {
                         guard.mark_io_done();
                     } else if let Some(unlocked_write) = unlocked_write.as_mut() {
+                        #[cfg(test)]
                         unlocked_write.mark_io_done();
+                        #[cfg(not(test))]
+                        if concurrent_plan.is_none() {
+                            unlocked_write.mark_io_done();
+                        }
                     }
                     record_hot_path_duration(
                         &FSQLITE_COMMIT_TXN_ROUNDTRIP_TIME_NS,
@@ -81037,7 +83827,9 @@ impl Connection {
                             if schema_change_boundary {
                                 self.publish_committed_schema_cookie(self.schema_cookie());
                             }
-                            drop(commit_registry_guard.take());
+                            commit_guard_finished_at = commit_registry_guard
+                                .take()
+                                .map(TimedRegistryCommitGuard::finish_returning_now);
                             if let Some(card) = commit_card {
                                 self.ssi_evidence_ledger.record_async(card);
                             }
@@ -81093,7 +83885,7 @@ impl Connection {
                     // handle before the session is aborted and recycled.
                     drop(publication_lease.take());
                     self.txn_metrics_note_rollback();
-                    let rollback_result = txn.rollback(cx).await;
+                    let rollback_result = Box::pin(txn.rollback(cx)).await;
                     let rollback_succeeded = rollback_result.is_ok();
                     let vtab_rollback_result = self.live_vtab_rollback_all(cx);
                     let registry_rollback_result = self.restore_live_vtab_registry_to(cx, 0);
@@ -81122,7 +83914,7 @@ impl Connection {
                 self.abort_current_concurrent_session();
             }
             self.txn_metrics_note_rollback();
-            let rollback_result = txn.rollback(cx).await;
+            let rollback_result = Box::pin(txn.rollback(cx)).await;
             let rollback_succeeded = rollback_result.is_ok();
             let vtab_rollback_result = self.live_vtab_rollback_all(cx);
             let registry_rollback_result = self.restore_live_vtab_registry_to(cx, 0);
@@ -81139,10 +83931,15 @@ impl Connection {
             )
         };
 
+        // Recycle the cleanly finished transaction shell immediately (releasing
+        // path proof, WAL snapshot handles, and read cache before checkpoint or
+        // post-commit maintenance runs).
+        self.recycle_finished_txn(txn);
+
         // Ensure connection-level transaction state is cleared regardless of outcome.
         self.concurrent_txn.set(false);
         self.end_concurrent_rowid_session();
-        let txn_finished_at = self.txn_metrics_mark_finished_returning_now();
+        let txn_finished_at = self.txn_metrics_mark_finished_at(commit_guard_finished_at);
         // This tail is only reached by autocommit paths that did not park a
         // retained writer transaction. Any direct-INSERT append hint was
         // learned inside the implicit transaction that just committed or
@@ -81155,8 +83952,12 @@ impl Connection {
         }
         if let Some(rollback_succeeded) = failed_commit_rollback {
             self.discard_cached_vdbe_engine();
-            self.recover_connection_state_after_failed_commit(cx, true, rollback_succeeded)
-                .await?;
+            Box::pin(self.recover_connection_state_after_failed_commit(
+                cx,
+                true,
+                rollback_succeeded,
+            ))
+            .await?;
         }
 
         txn_result?;
@@ -81251,10 +84052,12 @@ impl Connection {
             if let Some(committed_seq) = last_local_commit_seq {
                 self.emit_differential_commit_invalidations(committed_seq);
                 if capture_time_travel_snapshot && self.time_travel_capture_enabled.get() {
-                    self.capture_time_travel_snapshot(committed_seq.get()).await;
+                    Box::pin(self.capture_time_travel_snapshot(committed_seq.get())).await;
                 }
             }
-            self.maybe_run_adaptive_autocheckpoint().await;
+            if !self.try_skip_adaptive_autocheckpoint_sync() {
+                Box::pin(self.maybe_run_adaptive_autocheckpoint()).await;
+            }
             record_hot_path_duration(
                 &FSQLITE_COMMIT_POST_WRITE_MAINTENANCE_TIME_NS,
                 commit_post_write_maintenance_start,
@@ -100399,7 +103202,30 @@ impl Connection {
             return Ok(());
         }
 
-        for &page in pending_conflict_pages {
+        // Fast path (`bd-ih8ak` Lever 5 v16 C38): lock the session handle once
+        // and check whether all pending conflict pages are already tracked
+        // (100% of steady-state direct/VDBE file-backed writes).
+        let first_untracked_idx = {
+            let handle = registry.get(session_id).ok_or_else(|| {
+                FrankenError::Internal(
+                    "concurrent transaction missing session during pending commit tracking"
+                        .to_owned(),
+                )
+            })?;
+            let mut first_untracked = None;
+            for (idx, &page) in pending_conflict_pages.iter().enumerate() {
+                if !handle.tracks_write_conflict_page(page) {
+                    first_untracked = Some(idx);
+                    break;
+                }
+            }
+            first_untracked
+        };
+        let Some(start_idx) = first_untracked_idx else {
+            return Ok(());
+        };
+
+        for &page in &pending_conflict_pages[start_idx..] {
             let (already_tracked, private_eof, snapshot_high) = {
                 let handle = registry.get(session_id).ok_or_else(|| {
                     FrankenError::Internal(
@@ -101069,6 +103895,9 @@ impl Connection {
         if let Err(error) = Box::pin(self.execute_commit_with_cx(cx)).await {
             return Err(Box::pin(self.end_transaction_after_refused_commit(cx, error)).await);
         }
+        if self.attached_connections.borrow().is_empty() {
+            return Ok(());
+        }
         Box::pin(self.commit_attached_participants(cx)).await
     }
 
@@ -101271,24 +104100,21 @@ impl Connection {
             // FCW correctness: pager implementations include their explicit
             // writes, freed pages, and a shared metadata conflict token whenever
             // commit-time freelist/header synthesis can mutate additional pages.
-            let pending_conflict_pages = if is_concurrent_txn && txn_has_pending_writes {
-                txn_guard
-                    .as_ref()
-                    .map(|txn| txn.pending_conflict_pages_conservative())
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            let freed_pending_pages: Vec<PageNumber> = txn_guard.as_ref().map_or_else(
-                Vec::new,
-                |txn| {
-                    pending_conflict_pages
-                        .iter()
-                        .copied()
-                        .filter(|&page| txn.is_page_freed(page))
-                        .collect()
-                },
-            );
+            let mut pending_conflict_pages = smallvec::SmallVec::<[PageNumber; 8]>::new();
+            if is_concurrent_txn
+                && txn_has_pending_writes
+                && let Some(txn) = txn_guard.as_ref()
+            {
+                txn.fill_pending_conflict_pages_conservative(&mut pending_conflict_pages);
+            }
+            let mut freed_pending_pages = smallvec::SmallVec::<[PageNumber; 8]>::new();
+            if let Some(txn) = txn_guard.as_ref() {
+                for &page in &pending_conflict_pages {
+                    if txn.is_page_freed(page) {
+                        freed_pending_pages.push(page);
+                    }
+                }
+            }
             (
                 txn_has_pending_writes,
                 pending_conflict_pages,
@@ -101307,6 +104133,7 @@ impl Connection {
         // receipt cannot survive as stale Connection state after rollback or
         // an abandoned future. The original MVCC, retry, settlement and
         // attached-participant finalizers below remain untouched.
+        let mut commit_guard_finished_at: Option<Instant> = None;
         let (committed_write, mut post_durable_commit_error) = {
             // Issue #115: the concurrent-commit publication must be a single
             // critical section spanning FCW/SSI validate → physical pager write
@@ -101734,7 +104561,9 @@ impl Connection {
                     if let Some(schema_cookie) = schema_cookie_to_publish {
                         self.publish_committed_schema_cookie(schema_cookie);
                     }
-                    drop(commit_registry_guard.take());
+                    commit_guard_finished_at = commit_registry_guard
+                        .take()
+                        .map(TimedRegistryCommitGuard::finish_returning_now);
                     if let Some(card) = commit_card {
                         self.commit_evidence(txn_replay::CommitEvidence::SsiCard(card));
                     }
@@ -101762,7 +104591,9 @@ impl Connection {
                     {
                         self.publish_committed_schema_cookie(schema_cookie);
                     }
-                    drop(commit_registry_guard.take());
+                    commit_guard_finished_at = commit_registry_guard
+                        .take()
+                        .map(TimedRegistryCommitGuard::finish_returning_now);
                 }
                 record_hot_path_duration(
                     &FSQLITE_COMMIT_FINALIZE_SEQ_TIME_NS,
@@ -101791,11 +104622,13 @@ impl Connection {
         }
         let finalize_post_publish_start = hot_path_profile_enabled().then(Instant::now);
         let commit_handle_finalize_start = hot_path_profile_enabled().then(Instant::now);
-        *self.active_txn.borrow_mut() = None;
+        if let Some(txn) = self.active_txn.borrow_mut().take() {
+            self.recycle_finished_txn(txn);
+        }
         let (live_vtab_commit_succeeded, invalidated_live_vtabs) =
             self.live_vtab_commit_all_best_effort(cx);
         let committed_dropped_live_vtabs = self.take_committed_dropped_live_vtabs();
-        self.txn_metrics_mark_finished();
+        let _ = self.txn_metrics_mark_finished_at(commit_guard_finished_at);
         if committed_write && !self.pager.is_memory() {
             let committed_seq = self.sync_filebacked_post_commit_visibility_floor();
             // As at the autocommit tail: when no other commit landed between
@@ -101817,6 +104650,14 @@ impl Connection {
                     .is_some_and(|begin| begin == mirror_seq && begin.next() == committed_seq)
             {
                 *self.memdb_visible_commit_seq.borrow_mut() = committed_seq;
+                self.remember_autocommit_publication(
+                    "autocommit_begin",
+                    BoundPagerPublication {
+                        snapshot: self.pager.published_snapshot(),
+                        read_retry_count: self.pager.published_read_retry_count(),
+                        source: PagerPublicationSource::PagerPlane,
+                    },
+                );
             }
         }
         if committed_write {
@@ -102375,7 +105216,9 @@ impl Connection {
                     rollback_result
                 };
             }
-            drop(active_txn);
+            if let Some(txn) = active_txn {
+                self.recycle_finished_txn(txn);
+            }
 
             self.clear_pending_direct_write_runs();
 
@@ -139146,6 +141989,9 @@ impl Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        // Drop any parked recycled transaction shell unconditionally so it
+        // never outlives connection teardown.
+        let _ = self.recycled_txn.get_mut().take();
         // Shutdown I/O (transaction rollback/commit, WAL checkpoint) is `async`
         // in the asupersync storage stack, and `Drop::drop` cannot await. This
         // crate deliberately never builds its own runtime (see AGENTS.md: the
@@ -161686,6 +164532,15 @@ impl SharedMvccState {
         metrics.note_transaction_finished(self.connection_pool_registry.ms_at(now));
     }
 
+    #[inline]
+    fn note_connection_transaction_completed_sync_at(
+        &self,
+        metrics: &ConnectionPoolLiveMetrics,
+        now: Instant,
+    ) {
+        metrics.note_transaction_completed_sync(self.connection_pool_registry.ms_at(now));
+    }
+
     #[cfg(feature = "diagnostic-pragmas")]
     fn connection_pool_snapshot(&self) -> ConnectionPoolRegistrySnapshot {
         self.connection_pool_registry.snapshot()
@@ -162311,6 +165166,11 @@ struct TimedRegistryCommitGuard<'a> {
 }
 
 impl TimedRegistryCommitGuard<'_> {
+    #[inline]
+    const fn acquired_at(&self) -> Instant {
+        self.acquired_at
+    }
+
     /// Mark the end of the under-lock validate/reserve phase.
     #[inline]
     fn mark_validate_done(&mut self) {
@@ -162337,6 +165197,41 @@ impl TimedRegistryCommitGuard<'_> {
             validate_ns,
             released_at: now,
             io_ns: None,
+        }
+    }
+    /// Release the guard and return the single `Instant::now()` timestamp
+    /// captured to record its hold duration so transaction teardown right
+    /// afterward can reuse it without a back-to-back `clock_gettime`
+    /// (`bd-ih8ak` Lever 5 v4).
+    #[inline]
+    fn finish_returning_now(mut self) -> Instant {
+        let now = Instant::now();
+        self.record_drop_at(now);
+        self.released_via_split = true;
+        now
+    }
+
+    #[inline]
+    fn record_drop_at(&self, dropped_at: Instant) {
+        let hold_ns = u64::try_from(dropped_at.duration_since(self.acquired_at).as_nanos())
+            .unwrap_or(u64::MAX);
+        record_registry_commit_lock_hold(hold_ns);
+        if let Some((validate_ns, io_ns)) = self.split_phases {
+            // The publication hold of an unlocked-write commit (bd-i0tn6).
+            record_registry_commit_lock_hold_decomposed(validate_ns, io_ns, hold_ns);
+            return;
+        }
+        // Error and non-concurrent exits may not reach both marks; they still
+        // contribute to the authoritative total-hold counters above.
+        if let (Some(validate_done), Some(io_done)) = (self.validate_done_at, self.io_done_at) {
+            let validate_ns =
+                u64::try_from(validate_done.duration_since(self.acquired_at).as_nanos())
+                    .unwrap_or(u64::MAX);
+            let io_ns =
+                u64::try_from(io_done.duration_since(validate_done).as_nanos()).unwrap_or(u64::MAX);
+            let publish_ns =
+                u64::try_from(dropped_at.duration_since(io_done).as_nanos()).unwrap_or(u64::MAX);
+            record_registry_commit_lock_hold_decomposed(validate_ns, io_ns, publish_ns);
         }
     }
 }
@@ -162377,36 +165272,25 @@ impl Drop for TimedRegistryCommitGuard<'_> {
         if self.released_via_split {
             return;
         }
-        let dropped_at = Instant::now();
-        let hold_ns = u64::try_from(dropped_at.duration_since(self.acquired_at).as_nanos())
-            .unwrap_or(u64::MAX);
-        record_registry_commit_lock_hold(hold_ns);
-        if let Some((validate_ns, io_ns)) = self.split_phases {
-            // The publication hold of an unlocked-write commit (bd-i0tn6).
-            record_registry_commit_lock_hold_decomposed(validate_ns, io_ns, hold_ns);
-            return;
-        }
-        // Error and non-concurrent exits may not reach both marks; they still
-        // contribute to the authoritative total-hold counters above.
-        if let (Some(validate_done), Some(io_done)) = (self.validate_done_at, self.io_done_at) {
-            let validate_ns =
-                u64::try_from(validate_done.duration_since(self.acquired_at).as_nanos())
-                    .unwrap_or(u64::MAX);
-            let io_ns =
-                u64::try_from(io_done.duration_since(validate_done).as_nanos()).unwrap_or(u64::MAX);
-            let publish_ns =
-                u64::try_from(dropped_at.duration_since(io_done).as_nanos()).unwrap_or(u64::MAX);
-            record_registry_commit_lock_hold_decomposed(validate_ns, io_ns, publish_ns);
-        }
+        self.record_drop_at(Instant::now());
     }
 }
 
 fn lock_registry_for_commit(registry: &Mutex<ConcurrentRegistry>) -> TimedRegistryCommitGuard<'_> {
-    let wait_started = Instant::now();
-    let guard = lock_unpoisoned(registry);
-    let acquired_at = Instant::now();
-    let wait_ns =
-        u64::try_from(acquired_at.duration_since(wait_started).as_nanos()).unwrap_or(u64::MAX);
+    let (guard, acquired_at, wait_ns) = match registry.try_lock() {
+        Ok(guard) => (guard, Instant::now(), 0),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+            (poisoned.into_inner(), Instant::now(), 0)
+        }
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let wait_started = Instant::now();
+            let guard = lock_unpoisoned(registry);
+            let acquired_at = Instant::now();
+            let wait_ns = u64::try_from(acquired_at.duration_since(wait_started).as_nanos())
+                .unwrap_or(u64::MAX);
+            (guard, acquired_at, wait_ns)
+        }
+    };
     record_registry_commit_lock_wait(wait_ns);
     TimedRegistryCommitGuard {
         guard,
@@ -162426,11 +165310,20 @@ fn lock_registry_for_publication(
     registry: &Mutex<ConcurrentRegistry>,
     unlocked_write: UnlockedCommitWrite,
 ) -> TimedRegistryCommitGuard<'_> {
-    let wait_started = Instant::now();
-    let guard = lock_unpoisoned(registry);
-    let acquired_at = Instant::now();
-    let wait_ns =
-        u64::try_from(acquired_at.duration_since(wait_started).as_nanos()).unwrap_or(u64::MAX);
+    let (guard, acquired_at, wait_ns) = match registry.try_lock() {
+        Ok(guard) => (guard, Instant::now(), 0),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+            (poisoned.into_inner(), Instant::now(), 0)
+        }
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let wait_started = Instant::now();
+            let guard = lock_unpoisoned(registry);
+            let acquired_at = Instant::now();
+            let wait_ns = u64::try_from(acquired_at.duration_since(wait_started).as_nanos())
+                .unwrap_or(u64::MAX);
+            (guard, acquired_at, wait_ns)
+        }
+    };
     record_registry_commit_lock_wait(wait_ns);
     record_registry_publish_reacquire_wait(wait_ns);
     let io_ns = unlocked_write.io_ns.unwrap_or_else(|| {

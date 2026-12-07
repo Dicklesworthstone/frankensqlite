@@ -37,13 +37,15 @@ use fsqlite_wal::wal_index::{
     publish_shared_wal_index_backfill, publish_shared_wal_index_backfill_same_generation,
     read_shared_wal_index_backfill, read_shared_wal_index_backfill_same_generation,
     read_shared_wal_index_header, validate_shared_wal_index_wal_binding,
+    validate_shared_wal_index_wal_binding_prevalidated,
 };
 use fsqlite_wal::{
     CheckpointMode as WalCheckpointMode, CheckpointState, CheckpointTarget,
-    PARALLEL_WAL_DURABLE_CERTIFICATE_MAGIC, PARALLEL_WAL_MAX_DURABLE_CERTIFICATE_RECORD_SIZE,
-    ParallelWalCommitCertificate, ParallelWalDurableCertificateRecord,
-    TransactionConflictPageBaseline, TransactionConflictSnapshot, WAL_HEADER_SIZE, WalFile,
-    WalGenerationIdentity, WalHeader, WalSalts, durable_certificate_record_version_is_honored,
+    PARALLEL_WAL_DURABLE_CERTIFICATE_MAGIC,
+    PARALLEL_WAL_MAX_DURABLE_CERTIFICATE_RECORD_SIZE, ParallelWalCommitCertificate,
+    ParallelWalDurableCertificateRecord, TransactionConflictPageBaseline,
+    TransactionConflictSnapshot, WAL_HEADER_SIZE, WalFile, WalGenerationIdentity, WalHeader,
+    WalSalts, durable_certificate_record_version_is_honored,
     durable_certificate_record_version_is_legacy, execute_checkpoint,
     execute_passive_checkpoint_concurrent, read_wal_header_torn_tolerant_with_lock_policy,
 };
@@ -425,11 +427,20 @@ pub struct WalBackendAdapter<F: VfsFile> {
     /// and leaving the append gate and reports it only inside one, where
     /// nothing else can change the header.
     header_under_append_gate: Option<fsqlite_wal::wal_index::WalIndexHdr>,
+    /// Pre-serialized 48-byte form of `header_under_append_gate` captured when
+    /// `try_preflight_native_append_sync` read live SHM under `WAL_WRITE_LOCK`
+    /// (`bd-ih8ak` Lever 5 v5).
+    header_bytes_under_append_gate: Option<[u8; fsqlite_wal::wal_index::WAL_INDEX_HDR_BYTES]>,
     /// Validated baseline carried from `preflight_native_append` into the
     /// immediately following `prepare_native_publication` under the same held
     /// `WAL_WRITE_LOCK` (bd-ih8ak Lever 3). Consumed once by
     /// `prepare_native_publication` and cleared on gate exit.
     baseline_verified_for_next_prepare: Option<fsqlite_wal::wal_index::WalIndexHdr>,
+    /// Pre-serialized 48-byte form of `baseline_verified_for_next_prepare`
+    /// (`bd-ih8ak` Lever 5 v5), proving both live SHM header copies matched
+    /// under the same held `WAL_WRITE_LOCK`.
+    baseline_bytes_verified_for_next_prepare:
+        Option<[u8; fsqlite_wal::wal_index::WAL_INDEX_HDR_BYTES]>,
     /// Consecutive-write SHM hash-slot hints `(region, page_number, slot)`
     /// valid only while the live 48-byte shared header equals the cached
     /// published header (bd-ih8ak Lever 3).
@@ -744,7 +755,9 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             refresh_before_append:true,
             append_baseline_proven_under_gate: false,
             header_under_append_gate: None,
+            header_bytes_under_append_gate: None,
             baseline_verified_for_next_prepare: None,
+            baseline_bytes_verified_for_next_prepare: None,
             last_published_hash_hints: None,
             append_gate_cache: None,
             own_first_append_header: None,
@@ -801,7 +814,9 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             refresh_before_append:true,
             append_baseline_proven_under_gate: false,
             header_under_append_gate: None,
+            header_bytes_under_append_gate: None,
             baseline_verified_for_next_prepare: None,
+            baseline_bytes_verified_for_next_prepare: None,
             last_published_hash_hints: None,
             append_gate_cache: None,
             own_first_append_header: None,
@@ -1970,9 +1985,10 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             };
             Some((baseline.mx_frame, header))
         };
-        validate_shared_wal_index_wal_binding(&baseline, self.wal.header(), terminal)?;
+        validate_shared_wal_index_wal_binding_prevalidated(&baseline, self.wal.header(), terminal)?;
         self.classify_unpublished_native_tail(cx, baseline, start).await?;
         self.header_under_append_gate = Some(baseline);
+        self.header_bytes_under_append_gate = None;
         if let Some(cache) = self.append_gate_cache.as_mut() {
             cache.region_zero = Some(region);
         }
@@ -2006,6 +2022,7 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             source.map_region(cx, 0, false).await?
         };
         let verified_baseline = self.baseline_verified_for_next_prepare.take();
+        self.baseline_bytes_verified_for_next_prepare = None;
         let generation = self.wal.generation_identity();
         let start = u32::try_from(self.wal.frame_count()).map_err(|_| FrankenError::DatabaseFull)?;
         let baseline = if let Some(cached_baseline) = verified_baseline
@@ -2044,7 +2061,7 @@ impl<F: VfsFile> WalBackendAdapter<F> {
                 };
                 Some((baseline.mx_frame, header))
             };
-            validate_shared_wal_index_wal_binding(&baseline, self.wal.header(), terminal)?;
+            validate_shared_wal_index_wal_binding_prevalidated(&baseline, self.wal.header(), terminal)?;
             if self.native_publication.is_none() {
                 self.classify_unpublished_native_tail(cx, baseline, start).await?;
             }
@@ -2129,10 +2146,15 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         target.a_frame_cksum = [marker.checksum.s1, marker.checksum.s2];
         target.i_change = plan.publication_change(target.mx_frame)?;
         target.update_checksum()?;
-        validate_shared_wal_index_wal_binding(
+        validate_shared_wal_index_wal_binding_prevalidated(
             &target, self.wal.header(), Some((target.mx_frame, marker)),
         )?;
-        plan.publish(target)?;
+        let published_bytes = if self.append_gate_cache.is_some() {
+            Some(plan.publish_same_gate_returning_bytes(target)?)
+        } else {
+            plan.publish(target)?;
+            None
+        };
         let published_baseline = plan.baseline();
         let mut next_hints = self
             .last_published_hash_hints
@@ -2168,6 +2190,7 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             salts: self.wal.header().salts,
         });
         self.header_under_append_gate = Some(target);
+        self.header_bytes_under_append_gate = published_bytes;
         if let Some(source) = self.wal_index_shm_source.as_ref() {
             source.note_verified_wal_index_header(target);
         }
@@ -2269,7 +2292,7 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         if self.wal.is_headerless() {
             header.validate()?;
         } else {
-            validate_shared_wal_index_wal_binding(&header, self.wal.header(), terminal)?;
+            validate_shared_wal_index_wal_binding_prevalidated(&header, self.wal.header(), terminal)?;
         }
         let backfilled_frames = if allow_concurrent_appends {
             read_shared_wal_index_backfill_same_generation(&region, &header)?
@@ -2313,7 +2336,7 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             return false;
         }
         let Ok(terminal) = self.wal.read_frame_header(cx, frames - 1).await else { return false };
-        if validate_shared_wal_index_wal_binding(&header, self.wal.header(), Some((header.mx_frame, terminal)))
+        if validate_shared_wal_index_wal_binding_prevalidated(&header, self.wal.header(), Some((header.mx_frame, terminal)))
             .is_err()
         {
             return false;
@@ -2396,7 +2419,7 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             None
         };
         target.update_checksum()?;
-        validate_shared_wal_index_wal_binding(&target, wal_header, terminal)?;
+        validate_shared_wal_index_wal_binding_prevalidated(&target, wal_header, terminal)?;
         Ok(target)
     }
 
@@ -2441,7 +2464,7 @@ impl<F: VfsFile> WalBackendAdapter<F> {
                 // reader that cannot publish one even under a valid header, so
                 // they force the full rebuild that resets them (GH#430).
                 if terminal.is_some_and(|terminal| {
-                    validate_shared_wal_index_wal_binding(&header, self.wal.header(), terminal).is_ok()
+                    validate_shared_wal_index_wal_binding_prevalidated(&header, self.wal.header(), terminal).is_ok()
                 }) && !fsqlite_wal::wal_index::shared_wal_index_reader_marks_exceed(
                     &region_zero,
                     header.mx_frame,
@@ -2489,7 +2512,7 @@ impl<F: VfsFile> WalBackendAdapter<F> {
                     });
                 }
                 if frame == maximum_frame {
-                    validate_shared_wal_index_wal_binding(&target, &wal_header, Some((frame, marker)))?;
+                    validate_shared_wal_index_wal_binding_prevalidated(&target, &wal_header, Some((frame, marker)))?;
                 }
                 append_native_wal_index_entry(&mut scratch, frame, marker.page_number)?;
                 next_frame += 1;
@@ -2808,10 +2831,12 @@ impl<F: VfsFile> WalBackendAdapter<F> {
                 .published_snapshot
                 .last_commit_frame
                 .is_none_or(|previous_last_commit| previous_last_commit < last_commit_frame);
+        static EMPTY_WAL_PAGE_INDEX: std::sync::LazyLock<Arc<WalPageIndex>> =
+            std::sync::LazyLock::new(|| Arc::new(WalPageIndex::default()));
         let mut page_index = if can_extend_previous {
             std::mem::replace(
                 &mut self.published_snapshot.page_index,
-                Arc::new(WalPageIndex::default()),
+                Arc::clone(&EMPTY_WAL_PAGE_INDEX),
             )
         } else {
             self.deferred_page_index_updates.clear();
@@ -2990,6 +3015,7 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         self.passive_checkpoint_view = None;
         self.last_published_hash_hints = None;
         self.baseline_verified_for_next_prepare = None;
+        self.baseline_bytes_verified_for_next_prepare = None;
         if let Some(cache) = self.append_gate_cache.as_mut() {
             cache.observed_wal = None;
             cache.region_zero = None;
@@ -3134,7 +3160,7 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             let binding_valid = if self.wal.is_headerless() {
                 terminal.is_none()
             } else {
-                validate_shared_wal_index_wal_binding(&header, self.wal.header(), terminal).is_ok()
+                validate_shared_wal_index_wal_binding_prevalidated(&header, self.wal.header(), terminal).is_ok()
             };
             if !binding_valid {
                 return Ok(WalNativeReadOutcome::RecoveryRequired(
@@ -3203,10 +3229,30 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             return Ok(Err(FrankenError::BusyRecovery));
         }
         let header = binding.header();
-        if let Err(err) = header.validate() {
-            self.passive_checkpoint_view = None;
-            return Ok(Err(err));
+        let proven = self.native_read_proof
+            == Some(NativeReadProof {
+                header,
+                frame_count: self.wal.frame_count(),
+                salts: self.wal.header().salts,
+            });
+        if !proven {
+            if let Err(err) = header.validate() {
+                self.passive_checkpoint_view = None;
+                return Ok(Err(err));
+            }
+            if binding.boundary().database_only
+                && (header.mx_frame != 0 || binding.boundary().maximum_wal_frame != 0)
+            {
+                self.passive_checkpoint_view = None;
+                return Ok(Err(FrankenError::BusyRecovery));
+            }
+            if header.mx_frame != binding.boundary().maximum_wal_frame {
+                self.passive_checkpoint_view = None;
+                return Ok(Err(FrankenError::BusyRecovery));
+            }
+            return Err(binding);
         }
+        debug_assert!(header.validate().is_ok());
         if binding.boundary().database_only
             && (header.mx_frame != 0 || binding.boundary().maximum_wal_frame != 0)
         {
@@ -3216,15 +3262,6 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         if header.mx_frame != binding.boundary().maximum_wal_frame {
             self.passive_checkpoint_view = None;
             return Ok(Err(FrankenError::BusyRecovery));
-        }
-        let proven = self.native_read_proof
-            == Some(NativeReadProof {
-                header,
-                frame_count: self.wal.frame_count(),
-                salts: self.wal.header().salts,
-            });
-        if !proven {
-            return Err(binding);
         }
         let wal_header = self.wal.header();
         let generation_mismatch = if self.wal.is_headerless() {
@@ -3340,8 +3377,9 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         &mut self,
         cx: &Cx,
         frames: &[WalFrameRef<'_>],
+        already_checked: bool,
     ) -> Option<(Result<()>, VfsWriteCompletion)> {
-        if !self.can_try_append_frames_sync(frames, false) {
+        if !already_checked && !self.can_try_append_frames_sync(frames, false) {
             return None;
         }
         for frame in frames {
@@ -3354,6 +3392,7 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             .as_ref()
             .and_then(|cache| cache.region_zero.clone())?;
         let baseline = self.baseline_verified_for_next_prepare.take()?;
+        let baseline_bytes = self.baseline_bytes_verified_for_next_prepare.take();
         let generation = self.wal.generation_identity();
         let start_frame_index = self.wal.frame_count();
         let Ok(start) = u32::try_from(start_frame_index) else {
@@ -3375,26 +3414,46 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             ));
         }
 
-        let mut entries: smallvec::SmallVec<[(u32, u32, bool); 8]> =
-            smallvec::SmallVec::with_capacity(frames.len());
-        let mut wal_frames: smallvec::SmallVec<[WalAppendFrameRef<'_>; 8]> =
-            smallvec::SmallVec::with_capacity(frames.len());
-        let mut previous = start;
-        for frame in frames {
-            let Some(next) = previous.checked_add(1) else {
+        let entries: smallvec::SmallVec<[(u32, u32, bool); 8]>;
+        let single_wal_frame: [WalAppendFrameRef<'_>; 1];
+        let multi_wal_frames: smallvec::SmallVec<[WalAppendFrameRef<'_>; 8]>;
+        let wal_frames_slice: &[WalAppendFrameRef<'_>] = if let [frame] = frames {
+            let Some(next) = start.checked_add(1) else {
                 return Some((
                     Err(FrankenError::DatabaseFull),
                     VfsWriteCompletion::already_errored(),
                 ));
             };
-            previous = next;
-            entries.push((previous, frame.page_number, frame.db_size_if_commit != 0));
-            wal_frames.push(WalAppendFrameRef {
+            entries = smallvec::smallvec![(next, frame.page_number, frame.db_size_if_commit != 0)];
+            single_wal_frame = [WalAppendFrameRef {
                 page_number: frame.page_number,
                 page_data: frame.page_data,
                 db_size_if_commit: frame.db_size_if_commit,
-            });
-        }
+            }];
+            &single_wal_frame
+        } else {
+            let mut entries_buf = smallvec::SmallVec::with_capacity(frames.len());
+            let mut frames_buf = smallvec::SmallVec::with_capacity(frames.len());
+            let mut previous = start;
+            for frame in frames {
+                let Some(next) = previous.checked_add(1) else {
+                    return Some((
+                        Err(FrankenError::DatabaseFull),
+                        VfsWriteCompletion::already_errored(),
+                    ));
+                };
+                previous = next;
+                entries_buf.push((previous, frame.page_number, frame.db_size_if_commit != 0));
+                frames_buf.push(WalAppendFrameRef {
+                    page_number: frame.page_number,
+                    page_data: frame.page_data,
+                    db_size_if_commit: frame.db_size_if_commit,
+                });
+            }
+            entries = entries_buf;
+            multi_wal_frames = frames_buf;
+            multi_wal_frames.as_slice()
+        };
         let mut regions: smallvec::SmallVec<[(u32, fsqlite_vfs::ShmRegion); 2]> =
             smallvec::SmallVec::with_capacity(1);
         regions.push((0, region_zero));
@@ -3403,9 +3462,22 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             .as_ref()
             .filter(|(cached_hdr, _)| *cached_hdr == baseline)
             .map_or(&[], |(_, hints)| hints.as_slice());
-        let plan = match SharedWalIndexAppendPlan::prepare_with_hash_hints(
-            baseline, generation, regions, entries, hash_hints,
-        ) {
+        let plan_result = if let Some(baseline_bytes) = baseline_bytes {
+            SharedWalIndexAppendPlan::prepare_with_hash_hints_prevalidated(
+                baseline,
+                baseline_bytes,
+                true,
+                generation,
+                regions,
+                entries,
+                hash_hints,
+            )
+        } else {
+            SharedWalIndexAppendPlan::prepare_with_hash_hints(
+                baseline, generation, regions, entries, hash_hints,
+            )
+        };
+        let plan = match plan_result {
             Ok(plan) => plan,
             Err(err) => return Some((Err(err), VfsWriteCompletion::already_errored())),
         };
@@ -3441,7 +3513,10 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             return Some((Err(err), VfsWriteCompletion::already_errored()));
         }
 
-        let Some(append_res) = self.wal.try_append_frames_tracked_sync(cx, &wal_frames) else {
+        let Some(append_res) = self
+            .wal
+            .try_append_frames_tracked_sync(cx, wal_frames_slice)
+        else {
             return Some((
                 Err(FrankenError::internal(
                     "sync WAL append declined after can_try_append_frames_sync succeeded",
@@ -3468,7 +3543,7 @@ impl<F: VfsFile> WalBackendAdapter<F> {
 
         #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
         if let Some(hook) = &mut self.fec_hook {
-            for frame in &wal_frames {
+            for frame in wal_frames_slice {
                 match hook.on_frame(
                     cx,
                     frame.page_number,
@@ -4344,7 +4419,7 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
         cx: &Cx,
         frames: &[WalFrameRef<'_>],
     ) -> Option<(Result<()>, VfsWriteCompletion)> {
-        self.try_append_frames_tracked_sync_inner(cx, frames)
+        self.try_append_frames_tracked_sync_inner(cx, frames, false)
     }
 
     fn prepare_append_frames(
@@ -5097,18 +5172,20 @@ struct AppendGateProof {
 struct CertificateAppendHandle<F> {
     file: F,
     generation: WalGenerationIdentity,
-    record_bytes: smallvec::SmallVec<[u8; 256]>,
+    record_bytes: Vec<u8>,
     end_offset: u64,
 }
 
 /// A certificate sidecar append boundary verified ahead of a commit's
 /// durability boundary (bd-o1wdd), for that commit's append under the same
-/// held append gate: the descriptor, the WAL generation it was verified for
-/// and the offset the next record goes at.
+/// held append gate: the descriptor, the WAL generation it was verified for,
+/// the offset the next record goes at, and a reusable encoding buffer
+/// (`bd-ih8ak` Lever 5 v12).
 struct PreparedCertificateAppend<F> {
     file: F,
     generation: WalGenerationIdentity,
     append_offset: u64,
+    record_buf: Vec<u8>,
 }
 
 /// Where the certificate sidecar ended when a waiting commit released its
@@ -6143,6 +6220,8 @@ where
                 if self.inner.append_baseline_proven_under_gate {
                     self.inner.baseline_verified_for_next_prepare =
                         self.inner.header_under_append_gate;
+                    self.inner.baseline_bytes_verified_for_next_prepare =
+                        self.inner.header_bytes_under_append_gate;
                 }
             }
             proof.baseline = false;
@@ -7109,7 +7188,7 @@ where
                 "parallel WAL certificate starts at frame {wal_frame_start}, expected {expected_frame_start}"
             )));
         }
-        let (record, record_bytes) = ParallelWalDurableCertificateRecord::new_encoded_smallvec(
+        let (record, record_bytes) = ParallelWalDurableCertificateRecord::new_encoded(
             self.inner.inner().generation_identity(),
             wal_frame_start,
             wal_frame_end,
@@ -7185,7 +7264,7 @@ where
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(CertificateAppendHandle {
             file,
             generation: record.wal_generation,
-            record_bytes,
+            record_bytes: record_bytes.to_vec(),
             end_offset,
         });
         *self
@@ -8170,11 +8249,12 @@ where
             .append_gate_cache
             .as_ref()
             .and_then(|cache| cache.region_zero.as_ref())?;
-        let baseline = match source.read_shared_wal_index_header_cached(region_zero) {
-            Ok(Some(baseline)) => baseline,
-            Ok(None) => return Some(Err(FrankenError::BusyRecovery)),
-            Err(err) => return Some(Err(err)),
-        };
+        let (baseline, baseline_bytes) =
+            match source.read_shared_wal_index_header_cached_with_bytes(region_zero) {
+                Ok(Some(pair)) => pair,
+                Ok(None) => return Some(Err(FrankenError::BusyRecovery)),
+                Err(err) => return Some(Err(err)),
+            };
         if baseline.is_unindexed_empty() || baseline.mx_frame == 0 {
             return None;
         }
@@ -8235,12 +8315,33 @@ where
                 Ok(None) => return None,
                 Err(err) => return Some(Err(err)),
             };
-            if path_identity != current_identity || path_size != Some(expected_size) {
+            if path_identity != current_identity {
                 return None;
+            }
+            if path_size != Some(expected_size) {
+                // Non-truncating checkpoint resets leave prior-generation frames
+                // past `frame_count` so `path_size > expected_size` for the next
+                // cycle. When the WAL handle already recorded that exact stale
+                // tail size and a synchronous 24-byte probe at `frame_count`
+                // confirms a salt mismatch (proving no crashed peer wrote an
+                // unpublished current-generation frame in place), keep the
+                // synchronous preflight without repeating statx/header reads
+                // (`bd-ih8ak` Lever 5).
+                let stale_tail_ok = path_size
+                    .filter(|&size| size > expected_size)
+                    .and_then(|size| {
+                        self.inner
+                            .wal
+                            .probe_stale_tail_frame_salt_mismatch_sync(cx, size)
+                    })
+                    == Some(true);
+                if !stale_tail_ok {
+                    return None;
+                }
             }
         }
 
-        if let Err(err) = validate_shared_wal_index_wal_binding(
+        if let Err(err) = validate_shared_wal_index_wal_binding_prevalidated(
             &baseline,
             self.inner.wal.header(),
             Some((baseline.mx_frame, terminal_header)),
@@ -8253,6 +8354,7 @@ where
             cache.observed_wal = None;
         }
         self.inner.header_under_append_gate = Some(baseline);
+        self.inner.header_bytes_under_append_gate = Some(baseline_bytes);
         if let Some(proof) = &mut self.append_gate_proof {
             proof.path = true;
             proof.baseline = true;
@@ -8279,7 +8381,9 @@ where
         self.inner.append_gate_cache = held.then(AppendGateInnerCache::default);
         // A header read or published outside this gate says nothing inside it.
         self.inner.header_under_append_gate = None;
+        self.inner.header_bytes_under_append_gate = None;
         self.inner.baseline_verified_for_next_prepare = None;
+        self.inner.baseline_bytes_verified_for_next_prepare = None;
         // Nor does a certificate boundary verified under another gate hold
         // (bd-o1wdd): the next append verifies its own.
         drop(
@@ -8308,6 +8412,7 @@ where
                     file,
                     generation,
                     append_offset,
+                    record_buf: Vec::new(),
                 });
             Ok(())
         })
@@ -8321,20 +8426,34 @@ where
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()?;
         let probe_len = held.record_bytes.len().saturating_add(1);
-        let mut stack_buf = [0_u8; 512];
-        if held.generation == generation
-            && probe_len <= stack_buf.len()
+        let matched = if held.generation == generation
             && let Some(record_start) = held
                 .end_offset
                 .checked_sub(u64::try_from(held.record_bytes.len()).unwrap_or(u64::MAX))
-            && let Some(Ok(read)) = held.file.try_read_once_regular_sync(
-                cx,
-                &mut stack_buf[..probe_len],
-                record_start,
-            )
-            && read == held.record_bytes.len()
-            && stack_buf[..held.record_bytes.len()] == held.record_bytes[..]
         {
+            if probe_len <= 256 {
+                let mut stack_buf = [0_u8; 256];
+                matches!(
+                    held.file.try_read_once_regular_sync(cx, &mut stack_buf[..probe_len], record_start),
+                    Some(Ok(read))
+                        if read == held.record_bytes.len()
+                            && stack_buf[..held.record_bytes.len()] == held.record_bytes[..]
+                )
+            } else if probe_len <= 512 {
+                let mut wide_buf = [0_u8; 512];
+                matches!(
+                    held.file.try_read_once_regular_sync(cx, &mut wide_buf[..probe_len], record_start),
+                    Some(Ok(read))
+                        if read == held.record_bytes.len()
+                            && wide_buf[..held.record_bytes.len()] == held.record_bytes[..]
+                )
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if matched {
             *self
                 .prepared_certificate_append
                 .get_mut()
@@ -8343,6 +8462,7 @@ where
                     file: held.file,
                     generation,
                     append_offset: held.end_offset,
+                    record_buf: held.record_bytes,
                 });
             return Some(Ok(()));
         }
@@ -8356,6 +8476,23 @@ where
     fn native_header_under_append_gate(&self) -> Option<fsqlite_wal::wal_index::WalIndexHdr> {
         self.append_gate_proof
             .and(self.inner.header_under_append_gate)
+    }
+
+    fn native_header_and_bytes_under_append_gate(
+        &self,
+    ) -> Option<(
+        fsqlite_wal::wal_index::WalIndexHdr,
+        [u8; fsqlite_wal::wal_index::WAL_INDEX_HDR_BYTES],
+    )> {
+        self.append_gate_proof.and_then(|_| {
+            self.inner.header_under_append_gate.map(|header| {
+                let bytes = self
+                    .inner
+                    .header_bytes_under_append_gate
+                    .unwrap_or_else(|| header.to_bytes());
+                (header, bytes)
+            })
+        })
     }
 
     fn native_reader_required(&self) -> bool {
@@ -8817,7 +8954,8 @@ where
             return None;
         }
         self.forget_append_gate_baseline();
-        self.inner.try_append_frames_tracked_sync_inner(cx, frames)
+        self.inner
+            .try_append_frames_tracked_sync_inner(cx, frames, true)
     }
 
     fn prepare_append_frames(
@@ -8956,14 +9094,21 @@ where
                 VfsWriteCompletion::already_errored(),
             ));
         }
-        let (record, record_bytes) = match ParallelWalDurableCertificateRecord::new_encoded_smallvec(
+        let PreparedCertificateAppend {
+            mut file,
+            generation: prepared_generation,
+            append_offset,
+            mut record_buf,
+        } = prepared;
+        let record = match ParallelWalDurableCertificateRecord::new_encoded_preverified_into_vec(
             generation,
             wal_frame_start,
             wal_frame_end,
             self.db_file_id_for_written_certificate(),
             certificate.clone(),
+            &mut record_buf,
         ) {
-            Ok(encoded) => encoded,
+            Ok(record) => record,
             Err(error) => {
                 return Some((
                     Err(FrankenError::internal(format!(
@@ -8973,24 +9118,19 @@ where
                 ));
             }
         };
-        if record_bytes.len() > PARALLEL_WAL_MAX_DURABLE_CERTIFICATE_RECORD_SIZE {
+        if record_buf.len() > PARALLEL_WAL_MAX_DURABLE_CERTIFICATE_RECORD_SIZE {
             return Some((
                 Err(FrankenError::WalCorrupt {
                     detail: format!(
                         "parallel WAL certificate record is {} bytes; maximum is {}",
-                        record_bytes.len(),
+                        record_buf.len(),
                         PARALLEL_WAL_MAX_DURABLE_CERTIFICATE_RECORD_SIZE
                     ),
                 }),
                 VfsWriteCompletion::already_errored(),
             ));
         }
-        let PreparedCertificateAppend {
-            mut file,
-            generation: prepared_generation,
-            append_offset,
-        } = prepared;
-        let Some(write_result) = file.try_write_inline_sync(cx, &record_bytes, append_offset)
+        let Some(write_result) = file.try_write_inline_sync(cx, &record_buf, append_offset)
         else {
             *self
                 .prepared_certificate_append
@@ -9000,6 +9140,7 @@ where
                     file,
                     generation: prepared_generation,
                     append_offset,
+                    record_buf,
                 });
             return None;
         };
@@ -9021,14 +9162,14 @@ where
             ));
         }
         let end_offset =
-            append_offset.saturating_add(u64::try_from(record_bytes.len()).unwrap_or(u64::MAX));
+            append_offset.saturating_add(u64::try_from(record_buf.len()).unwrap_or(u64::MAX));
         *self
             .cached_certificate_append
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(CertificateAppendHandle {
             file,
             generation: record.wal_generation,
-            record_bytes,
+            record_bytes: record_buf,
             end_offset,
         });
         *self
@@ -10519,7 +10660,7 @@ mod tests {
             commit_seq_hi: fsqlite_types::CommitSeq::new(commit_seq),
             durable_segment_epoch: certificate_epoch,
             lane_count,
-            lane_record_counts,
+            lane_record_counts: lane_record_counts.into(),
             db_size_pages: 1,
             page_set_size: 1,
             wal_frame_payload_digest: [0xA5; 32],
@@ -10967,7 +11108,7 @@ mod tests {
             commit_seq_hi: fsqlite_types::CommitSeq::new(1),
             durable_segment_epoch: 1,
             lane_count: 1,
-            lane_record_counts: vec![1],
+            lane_record_counts: smallvec::smallvec![1],
             db_size_pages: 1,
             page_set_size: 1,
             wal_frame_payload_digest: test_frame_payload_digest(1, &committed_page, 1),
@@ -11474,7 +11615,7 @@ mod tests {
         let vfs = MemoryVfs::new();
         let (mut backend, mut authorized) = make_authorized_certificate_backend(&vfs, &cx);
         authorized.lane_count = u16::MAX;
-        authorized.lane_record_counts = vec![1024; usize::from(u16::MAX)];
+        authorized.lane_record_counts = smallvec::smallvec![1024; usize::from(u16::MAX)];
         authorized.certificate_crc32c = authorized.computed_crc32c();
         let authorized_record = ParallelWalDurableCertificateRecord::new(
             backend.inner.inner().generation_identity(),
@@ -12508,8 +12649,8 @@ mod tests {
                 certificate_epoch: 0,
                 durable_segment_epoch: 0,
                 batch_size: 1,
-                batch_ids: vec![batch_id],
-                lane_record_counts: vec![1],
+                batch_ids: smallvec::smallvec![batch_id],
+                lane_record_counts: smallvec::smallvec![1],
                 db_size_pages: 1,
                 page_set_size: 1,
                 control_mode: fsqlite_wal::ParallelWalOperatingMode::Auto,
@@ -12720,8 +12861,8 @@ mod tests {
             certificate_epoch: 0,
             durable_segment_epoch: 0,
             batch_size: 1,
-            batch_ids: vec![batch_id],
-            lane_record_counts: vec![1],
+            batch_ids: smallvec::smallvec![batch_id],
+            lane_record_counts: smallvec::smallvec![1],
             db_size_pages: 1,
             page_set_size: 1,
             control_mode: fsqlite_wal::ParallelWalOperatingMode::Auto,
@@ -13308,8 +13449,8 @@ mod tests {
                         certificate_epoch: 0,
                         durable_segment_epoch: 0,
                         batch_size: 1,
-                        batch_ids: vec![batch_id],
-                        lane_record_counts: vec![1],
+                        batch_ids: smallvec::smallvec![batch_id],
+                        lane_record_counts: smallvec::smallvec![1],
                         db_size_pages: 1,
                         page_set_size: 1,
                         control_mode: fsqlite_wal::ParallelWalOperatingMode::Auto,

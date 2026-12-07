@@ -4155,6 +4155,11 @@ struct ConcurrentContext {
 /// `drain_transaction()` without adding bytes to `VdbeEngine` (bd-fpr5g lever 5 v3).
 struct SharedTxnState {
     concurrent: Option<ConcurrentContext>,
+    /// Retained `(lock_table, commit_index)` across `clear_drained_concurrent_context`
+    /// so autocommit teardown drops ONLY `handle: SharedConcurrentHandle` (allowing
+    /// `ConcurrentRegistry::recycle_handle` to observe `Arc::strong_count == 1`),
+    /// avoiding 4 atomic `Arc` refcount RMWs per autocommit (`bd-ih8ak` Lever 5 v15).
+    retained_concurrent_infra: Option<(Arc<InProcessPageLockTable>, Arc<CommitIndex>)>,
     last_drained_stamp: Option<(u32, u64)>,
 }
 
@@ -4194,16 +4199,25 @@ impl ConcurrentContext {
     }
 }
 
+struct SharedTxnInner {
+    txn: RefCell<TransactionKind>,
+    /// MVCC concurrent context + drain stamp (bd-kivg / bd-fpr5g lever 5 v3).
+    state: RefCell<SharedTxnState>,
+}
+
 /// Shared wrapper around a boxed [`TransactionHandle`] so multiple
 /// storage cursors can share one transaction.
 ///
 /// Optionally includes a `ConcurrentContext` for MVCC page-level locking
 /// (bd-kivg / 5E.2).
+///
+/// Both `RefCell`s live inside a single `Rc<SharedTxnInner>` allocation so
+/// constructing, cloning, and dropping `SharedTxnPageIo` does one `Rc` heap
+/// allocation and one refcount update instead of two while keeping `txn` and
+/// `state` borrows independently checked (`bd-ih8ak` Lever 5 v5).
 #[derive(Clone)]
 pub struct SharedTxnPageIo {
-    txn: Rc<RefCell<TransactionKind>>,
-    /// MVCC concurrent context + drain stamp (bd-kivg / bd-fpr5g lever 5 v3).
-    state: Rc<RefCell<SharedTxnState>>,
+    inner: Rc<SharedTxnInner>,
     /// Database-owned conflict-topology split-policy domain (bd-1dp9.6.7.13.2 / bd-grdqk).
     conflict_topology_domain: Option<Arc<fsqlite_btree::ConflictTopologyDomain>>,
 }
@@ -4248,8 +4262,8 @@ fn fire_concurrent_page_lock_window_hook() {
 impl std::fmt::Debug for SharedTxnPageIo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SharedTxnPageIo")
-            .field("rc_count", &Rc::strong_count(&self.txn))
-            .field("concurrent", &self.state.borrow().concurrent.is_some())
+            .field("rc_count", &Rc::strong_count(&self.inner))
+            .field("concurrent", &self.inner.state.borrow().concurrent.is_some())
             .field(
                 "conflict_topology_domain",
                 &self.conflict_topology_domain.is_some(),
@@ -4265,11 +4279,14 @@ impl SharedTxnPageIo {
         conflict_topology_domain: Option<Arc<fsqlite_btree::ConflictTopologyDomain>>,
     ) -> Self {
         Self {
-            txn: Rc::new(RefCell::new(txn)),
-            state: Rc::new(RefCell::new(SharedTxnState {
-                concurrent,
-                last_drained_stamp: None,
-            })),
+            inner: Rc::new(SharedTxnInner {
+                txn: RefCell::new(txn),
+                state: RefCell::new(SharedTxnState {
+                    concurrent,
+                    retained_concurrent_infra: None,
+                    last_drained_stamp: None,
+                }),
+            }),
             conflict_topology_domain,
         }
     }
@@ -4299,6 +4316,29 @@ impl SharedTxnPageIo {
         )
     }
 
+    /// Create with MVCC concurrent context and a caller-known `session_id`,
+    /// avoiding an extra handle lock (`bd-ih8ak` Lever 5 v3).
+    pub fn with_concurrent_session_id(
+        txn: impl Into<TransactionKind>,
+        session_id: u64,
+        handle: SharedConcurrentHandle,
+        lock_table: Arc<InProcessPageLockTable>,
+        commit_index: Arc<CommitIndex>,
+        busy_timeout_ms: u64,
+    ) -> Self {
+        Self::from_parts(
+            txn.into(),
+            Some(ConcurrentContext::new_with_session_id(
+                Some(session_id),
+                handle,
+                lock_table,
+                commit_index,
+                busy_timeout_ms,
+            )),
+            None,
+        )
+    }
+
     /// Attach the database-owned conflict-topology domain for B-tree leaf splits.
     #[must_use]
     pub fn with_conflict_topology_domain(
@@ -4312,8 +4352,8 @@ impl SharedTxnPageIo {
     /// Unwrap back to the owned transaction handle.
     /// Returns an error if other Rc clones still exist.
     pub fn into_inner(self) -> Result<TransactionKind> {
-        match Rc::try_unwrap(self.txn) {
-            Ok(cell) => Ok(cell.into_inner()),
+        match Rc::try_unwrap(self.inner) {
+            Ok(inner) => Ok(inner.txn.into_inner()),
             Err(rc) => Err(FrankenError::Internal(format!(
                 "SharedTxnPageIo: {} outstanding Rc references",
                 Rc::strong_count(&rc),
@@ -4330,11 +4370,11 @@ impl SharedTxnPageIo {
         concurrent: Option<ConcurrentContext>,
     ) -> TransactionKind {
         {
-            let mut state = self.state.borrow_mut();
+            let mut state = self.inner.state.borrow_mut();
             state.concurrent = concurrent;
             state.last_drained_stamp = None;
         }
-        self.txn.replace(txn)
+        self.inner.txn.replace(txn)
     }
 
     /// Serialized/autocommit refill (bd-fpr5g lever 5 v3): returns
@@ -4350,14 +4390,14 @@ impl SharedTxnPageIo {
     ) -> (TransactionKind, bool) {
         let txn_write_epoch = txn.write_epoch();
         let same_unmodified_txn = {
-            let mut state = self.state.borrow_mut();
+            let mut state = self.inner.state.borrow_mut();
             let was_serialized = state.concurrent.is_none();
             state.concurrent = None;
             let drained_stamp = state.last_drained_stamp.take();
             was_serialized
                 && txn_write_epoch.is_some_and(|we| drained_stamp == Some((schema_cookie, we)))
         };
-        (self.txn.replace(txn), same_unmodified_txn)
+        (self.inner.txn.replace(txn), same_unmodified_txn)
     }
 
     /// Steady-state concurrent refill by reference (bd-fpr5g lever 5): when the
@@ -4367,7 +4407,7 @@ impl SharedTxnPageIo {
     /// where `same_unmodified_txn` is true iff the same session, schema cookie, and
     /// `TransactionHandle::write_epoch` matched the immediately preceding `drain_with_stamp`.
     #[allow(clippy::too_many_arguments)]
-    fn refill_concurrent_refs(
+    pub fn refill_concurrent_refs(
         &self,
         txn: TransactionKind,
         session_id: u64,
@@ -4379,44 +4419,61 @@ impl SharedTxnPageIo {
     ) -> (TransactionKind, bool) {
         let txn_write_epoch = txn.write_epoch();
         let same_unmodified_txn = {
-            let mut state = self.state.borrow_mut();
+            let mut state = self.inner.state.borrow_mut();
             let drained_stamp = state.last_drained_stamp.take();
-            let reuse = state.concurrent.as_ref().is_some_and(|existing| {
-                existing.session_id == Some(session_id)
-                    && Arc::ptr_eq(&existing.handle, handle)
-                    && Arc::ptr_eq(&existing.lock_table, lock_table)
-                    && Arc::ptr_eq(&existing.commit_index, commit_index)
-            });
-            if reuse {
-                if let Some(existing) = state.concurrent.as_mut() {
-                    existing.busy_timeout_ms = busy_timeout_ms;
+            if let Some(existing) = state.concurrent.as_mut()
+                && Arc::ptr_eq(&existing.handle, handle)
+                && Arc::ptr_eq(&existing.lock_table, lock_table)
+                && Arc::ptr_eq(&existing.commit_index, commit_index)
+            {
+                existing.busy_timeout_ms = busy_timeout_ms;
+                if existing.session_id == Some(session_id) {
                     session_id > 0
                         && txn_write_epoch
                             .is_some_and(|we| drained_stamp == Some((schema_cookie, we)))
                 } else {
+                    let (txn_id, snapshot_high) = {
+                        let handle_guard = existing.handle.lock();
+                        (
+                            handle_guard.txn_token().id.get(),
+                            handle_guard.snapshot().high,
+                        )
+                    };
+                    existing.session_id = Some(session_id);
+                    existing.txn_id = txn_id;
+                    existing.snapshot_high = snapshot_high;
                     false
                 }
             } else {
+                let (retained_lock_table, retained_commit_index) =
+                    match state.retained_concurrent_infra.take() {
+                        Some((lt, ci))
+                            if Arc::ptr_eq(&lt, lock_table) && Arc::ptr_eq(&ci, commit_index) =>
+                        {
+                            (lt, ci)
+                        }
+                        _ => (Arc::clone(lock_table), Arc::clone(commit_index)),
+                    };
                 state.concurrent = Some(ConcurrentContext::new_with_session_id(
                     Some(session_id),
                     Arc::clone(handle),
-                    Arc::clone(lock_table),
-                    Arc::clone(commit_index),
+                    retained_lock_table,
+                    retained_commit_index,
                     busy_timeout_ms,
                 ));
                 false
             }
         };
-        (self.txn.replace(txn), same_unmodified_txn)
+        (self.inner.txn.replace(txn), same_unmodified_txn)
     }
 
     /// bd-perf: Extract the inner transaction without consuming self.
     /// Used by take_transaction when cursors are retained — we need to
     /// return the txn to the connection while keeping the Rc alive for
     /// retained cursors (they'll get a fresh txn via refill next time).
-    fn drain_with_stamp(&self, schema_cookie: u32) -> TransactionKind {
-        let txn = self.txn.replace(TransactionKind::Drained);
-        let mut state = self.state.borrow_mut();
+    pub fn drain_with_stamp(&self, schema_cookie: u32) -> TransactionKind {
+        let txn = self.inner.txn.replace(TransactionKind::Drained);
+        let mut state = self.inner.state.borrow_mut();
         let can_stamp = match state.concurrent.as_ref() {
             Some(ctx) => ctx.session_id.is_some_and(|sid| sid > 0),
             None => true,
@@ -4432,17 +4489,20 @@ impl SharedTxnPageIo {
     /// Release any `SharedConcurrentHandle` retained on a drained `SharedTxnPageIo`
     /// at transaction teardown (`bd-ih8ak`) so `ConcurrentRegistry::recycle_handle`
     /// observes `Arc::strong_count == 1` and reuses the handle and its maps across
-    /// autocommit transactions.
-    fn clear_drained_concurrent_context(&self) {
-        if matches!(&*self.txn.borrow(), TransactionKind::Drained) {
-            let mut state = self.state.borrow_mut();
-            state.concurrent = None;
+    /// autocommit transactions, while keeping `(lock_table, commit_index)` cached
+    /// for zero-refcount reuse on the next transaction (`bd-ih8ak` Lever 5 v15).
+    pub fn clear_drained_concurrent_context(&self) {
+        if matches!(&*self.inner.txn.borrow(), TransactionKind::Drained) {
+            let mut state = self.inner.state.borrow_mut();
+            if let Some(ctx) = state.concurrent.take() {
+                state.retained_concurrent_infra = Some((ctx.lock_table, ctx.commit_index));
+            }
             state.last_drained_stamp = None;
         }
     }
 
     fn concurrent_context(&self) -> Option<ConcurrentContext> {
-        self.state.borrow().concurrent.clone()
+        self.inner.state.borrow().concurrent.clone()
     }
 
     /// The check a B-tree page read makes before it reads the pager
@@ -4450,14 +4510,15 @@ impl SharedTxnPageIo {
     /// Whether or not the page has a staged write, the read is then the pager
     /// transaction's (its write set answers first).
     fn refuse_page_freed_in_concurrent_transaction(&self, page_no: PageNumber) -> Result<()> {
-        let state = self.state.borrow();
+        let state = self.inner.state.borrow();
         let Some(ctx) = state.concurrent.as_ref() else {
             return Ok(());
         };
         let is_freed = {
             let handle = ctx.handle.lock();
             (concurrent_has_page_state(&handle) && concurrent_page_read_status(&handle, page_no).0)
-                || (handle.is_private_eof_page(page_no) && self.txn.borrow().is_page_freed(page_no))
+                || (handle.is_private_eof_page(page_no)
+                    && self.inner.txn.borrow().is_page_freed(page_no))
         };
         if is_freed {
             return Err(FrankenError::DatabaseCorrupt {
@@ -4476,7 +4537,8 @@ impl SharedTxnPageIo {
         _cx: &Cx,
         operation: &str,
     ) -> Result<()> {
-        let Some(ctx) = self.concurrent_context() else {
+        let state = self.inner.state.borrow();
+        let Some(ctx) = state.concurrent.as_ref() else {
             return Ok(());
         };
         // The live engine only synthesizes conflict-only tracking for page 1.
@@ -4489,7 +4551,7 @@ impl SharedTxnPageIo {
         if !page_one_is_synthetic {
             return Ok(());
         }
-        if self.txn.borrow().page_one_in_pending_commit_surface()? {
+        if self.inner.txn.borrow().page_one_in_pending_commit_surface()? {
             return Ok(());
         }
 
@@ -4615,6 +4677,7 @@ impl SharedTxnPageIo {
         drop(handle);
 
         if let Err(write_error) = self
+            .inner
             .txn
             .borrow_mut()
             .write_page_data(cx, page_no, page_data_base)
@@ -4831,6 +4894,7 @@ impl SharedTxnPageIo {
         }
 
         if let Err(write_error) = self
+            .inner
             .txn
             .borrow_mut()
             .write_page_data(cx, page_no, page_data_base)
@@ -4864,7 +4928,8 @@ impl SharedTxnPageIo {
         let page_one_tracking_required = if page_no == PageNumber::ONE {
             false
         } else {
-            self.txn
+            self.inner
+                .txn
                 .borrow()
                 .write_page_requires_page_one_conflict_tracking(page_no)?
         };
@@ -5081,6 +5146,7 @@ impl SharedTxnPageIo {
         }
 
         if let Err(write_error) = self
+            .inner
             .txn
             .borrow_mut()
             .write_page_data(cx, page_no, page_data_base)
@@ -5132,7 +5198,8 @@ impl SharedTxnPageIo {
         page_no: PageNumber,
         page_data_base: PageData,
     ) -> Result<()> {
-        self.txn
+        self.inner
+            .txn
             .borrow_mut()
             .write_page_data(cx, page_no, page_data_base)
             .await?;
@@ -5152,7 +5219,7 @@ impl SharedTxnPageIo {
     // `write_page_private_eof`.
     #[allow(clippy::await_holding_refcell_ref)]
     async fn free_page_private_eof(&self, cx: &Cx, page_no: PageNumber) -> Result<()> {
-        self.txn.borrow_mut().free_page(cx, page_no).await?;
+        self.inner.txn.borrow_mut().free_page(cx, page_no).await?;
         self.clear_stale_synthetic_pending_commit_surface(cx, "free_page_private_eof")
     }
 
@@ -5161,7 +5228,7 @@ impl SharedTxnPageIo {
         cx: &Cx,
         page_no: PageNumber,
     ) -> Option<Result<PageData>> {
-        if let Some(ctx) = self.concurrent_context() {
+        if let Some(ctx) = self.inner.state.borrow().concurrent.as_ref() {
             let mut handle = ctx.handle.lock();
             let (is_freed, _) = if concurrent_has_page_state(&handle) {
                 concurrent_page_read_status(&handle, page_no)
@@ -5170,7 +5237,7 @@ impl SharedTxnPageIo {
             };
             let is_freed = is_freed
                 || (handle.is_private_eof_page(page_no)
-                    && self.txn.borrow().is_page_freed(page_no));
+                    && self.inner.txn.borrow().is_page_freed(page_no));
             if is_freed {
                 return Some(Err(FrankenError::DatabaseCorrupt {
                     detail: format!(
@@ -5182,7 +5249,8 @@ impl SharedTxnPageIo {
             }
             handle.record_read(page_no);
         }
-        self.txn
+        self.inner
+            .txn
             .borrow()
             .try_get_published_or_cached_page_sync(cx, page_no)
     }
@@ -5200,6 +5268,7 @@ impl SharedTxnPageIo {
     ) -> Result<()> {
         let Some(ctx) = self.concurrent_context() else {
             return self
+                .inner
                 .txn
                 .borrow_mut()
                 .write_page_data(cx, page_no, page_data_base)
@@ -5698,7 +5767,7 @@ impl PageReader for SharedTxnPageIo {
                 };
                 let is_freed = is_freed
                     || (handle.is_private_eof_page(page_no)
-                        && self.txn.borrow().is_page_freed(page_no));
+                        && self.inner.txn.borrow().is_page_freed(page_no));
                 if is_freed {
                     return Err(FrankenError::DatabaseCorrupt {
                         detail: format!(
@@ -5714,7 +5783,7 @@ impl PageReader for SharedTxnPageIo {
             drop(handle);
 
             if has_staged_write {
-                let page = self.txn.borrow().get_page(cx, page_no).await?;
+                let page = self.inner.txn.borrow().get_page(cx, page_no).await?;
                 tracing::debug!(
                     txn_id,
                     commit_seq = snapshot_high,
@@ -5738,7 +5807,13 @@ impl PageReader for SharedTxnPageIo {
             );
         }
 
-        let page = self.txn.borrow().get_page(cx, page_no).await?.into_vec();
+        let page = self
+            .inner
+            .txn
+            .borrow()
+            .get_page(cx, page_no)
+            .await?
+            .into_vec();
         Ok(page)
     }
 
@@ -5760,7 +5835,7 @@ impl PageReader for SharedTxnPageIo {
                 };
                 let is_freed = is_freed
                     || (handle.is_private_eof_page(page_no)
-                        && self.txn.borrow().is_page_freed(page_no));
+                        && self.inner.txn.borrow().is_page_freed(page_no));
                 if is_freed {
                     return Err(FrankenError::DatabaseCorrupt {
                         detail: format!(
@@ -5775,10 +5850,10 @@ impl PageReader for SharedTxnPageIo {
             };
 
             if has_staged_write {
-                return self.txn.borrow().get_page(cx, page_no).await;
+                return self.inner.txn.borrow().get_page(cx, page_no).await;
             }
         }
-        self.txn.borrow().get_page(cx, page_no).await
+        self.inner.txn.borrow().get_page(cx, page_no).await
     }
 
     // bd-h9o9r: a RefCell borrow is held across an await in this function's
@@ -5788,7 +5863,7 @@ impl PageReader for SharedTxnPageIo {
     #[allow(clippy::await_holding_refcell_ref)]
     async fn read_btree_page_data(&self, cx: &Cx, page_no: PageNumber) -> Result<PageData> {
         self.refuse_page_freed_in_concurrent_transaction(page_no)?;
-        self.txn.borrow().get_page(cx, page_no).await
+        self.inner.txn.borrow().get_page(cx, page_no).await
     }
 
     fn read_resident_btree_page_data(
@@ -5799,16 +5874,32 @@ impl PageReader for SharedTxnPageIo {
         if let Err(error) = self.refuse_page_freed_in_concurrent_transaction(page_no) {
             return Some(Err(error));
         }
-        self.txn
+        self.inner
+            .txn
             .borrow()
             .try_get_published_or_cached_page_sync(cx, page_no)
+    }
+
+    fn try_visit_resident_btree_page_bytes(
+        &self,
+        cx: &Cx,
+        page_no: PageNumber,
+        visitor: &mut dyn FnMut(&[u8]),
+    ) -> Option<Result<()>> {
+        if let Err(error) = self.refuse_page_freed_in_concurrent_transaction(page_no) {
+            return Some(Err(error));
+        }
+        self.inner
+            .txn
+            .borrow()
+            .try_visit_resident_page_bytes_sync(cx, page_no, visitor)
     }
 
     fn staged_page_image_token(&self, page_no: PageNumber) -> Option<u64> {
         if self.refuse_page_freed_in_concurrent_transaction(page_no).is_err() {
             return None;
         }
-        self.txn.borrow().staged_page_image_token(page_no)
+        self.inner.txn.borrow().staged_page_image_token(page_no)
     }
 
     // The resident answer just made the concurrent-context check; see the
@@ -5819,12 +5910,31 @@ impl PageReader for SharedTxnPageIo {
         cx: &Cx,
         page_no: PageNumber,
     ) -> Result<PageData> {
-        self.txn.borrow().get_nonresident_page(cx, page_no).await
+        self.inner
+            .txn
+            .borrow()
+            .get_nonresident_page(cx, page_no)
+            .await
     }
 
     fn record_read_witness(&self, _cx: &Cx, key: WitnessKey) {
-        if let Some(ctx) = self.concurrent_context() {
+        if let Some(ctx) = self.inner.state.borrow().concurrent.as_ref() {
             ctx.handle.lock().record_read_witness(key);
+        }
+    }
+
+    fn record_read_page_witnesses(
+        &self,
+        _cx: &Cx,
+        interior_pages: &[PageNumber],
+        leaf_page: PageNumber,
+    ) {
+        if let Some(ctx) = self.inner.state.borrow().concurrent.as_ref() {
+            let mut handle = ctx.handle.lock();
+            for &page in interior_pages {
+                handle.record_read_witness(WitnessKey::Page(page));
+            }
+            handle.record_read_witness(WitnessKey::Page(leaf_page));
         }
     }
 
@@ -5832,7 +5942,7 @@ impl PageReader for SharedTxnPageIo {
         // bd-ew10g: every cursor shares the pager's staged writes, even in
         // transactions without a concurrent context. Conflict membership is
         // not a dirty-page oracle (metadata writes can also be exempt).
-        self.txn.borrow().is_page_dirty(page_no)
+        self.inner.txn.borrow().is_page_dirty(page_no)
     }
 
     fn tracks_dirty_pages(&self) -> bool {
@@ -5840,7 +5950,290 @@ impl PageReader for SharedTxnPageIo {
     }
 
     fn write_epoch(&self) -> Option<u64> {
-        self.txn.borrow().write_epoch()
+        self.inner.txn.borrow().write_epoch()
+    }
+}
+
+impl SharedTxnPageIo {
+    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    fn try_stage_resident_page_and_mutate_sync_inner(
+        &self,
+        cx: &Cx,
+        page_no: PageNumber,
+        check: Option<&mut dyn FnMut(&[u8]) -> bool>,
+        mutate: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<bool> {
+        if self.inner.txn.borrow().pointer_map_page_sizes().is_some() {
+            return Ok(false);
+        }
+
+        let state = self.inner.state.borrow();
+        let Some(ctx) = state.concurrent.as_ref() else {
+            drop(state);
+            return match check {
+                Some(check_fn) => self
+                    .inner
+                    .txn
+                    .borrow_mut()
+                    .try_stage_resident_page_and_mutate_checked_sync(cx, page_no, check_fn, mutate),
+                None => self
+                    .inner
+                    .txn
+                    .borrow_mut()
+                    .try_stage_resident_page_and_mutate_sync(cx, page_no, mutate),
+            };
+        };
+
+        // Fuse tier classification, MVCC prepare/stage, and the synthetic
+        // page-1 check into a single `ctx.handle.lock()` acquisition
+        // (`bd-ih8ak` Lever 5 v15). `SimpleTransaction::try_stage_resident_*`
+        // never mutates `ctx.handle`, so `check_synthetic_page_one` captured
+        // under this lock remains valid through the pager call below.
+        enum PreparedSyncWrite {
+            Tier0AlreadyStaged {
+                check_synthetic_page_one: bool,
+            },
+            Tier0Mutated {
+                prior_state: ConcurrentPageState,
+                check_synthetic_page_one: bool,
+            },
+            Tier1Mutated {
+                prior_state: ConcurrentPageState,
+                check_synthetic_page_one: bool,
+            },
+        }
+
+        let prepared = {
+            let mut handle = ctx.handle.lock();
+            if handle.holds_page_lock(page_no) {
+                observe_execution_cancellation(cx)?;
+                add_vdbe_counter(&FSQLITE_VDBE_MVCC_TIER0_ALREADY_OWNED_WRITES_TOTAL, 1);
+                if handle.is_active() && handle.has_staged_write_marker_only(page_no) {
+                    let check_synthetic_page_one = page_no != PageNumber::ONE
+                        && handle.page_states_len() > 1
+                        && concurrent_page_is_synthetic_conflict_only(&handle, PageNumber::ONE);
+                    PreparedSyncWrite::Tier0AlreadyStaged {
+                        check_synthetic_page_one,
+                    }
+                } else {
+                    let prior_state = concurrent_page_state(&handle, page_no);
+                    if let Err(prepare_error) =
+                        concurrent_prepare_write_page(&mut handle, &ctx.lock_table, page_no)
+                    {
+                        return Err(FrankenError::Internal(format!(
+                            "MVCC fast-path prepare failed: {prepare_error}"
+                        )));
+                    }
+                    if let Err(stage_error) =
+                        concurrent_stage_prepared_write_marker(&mut handle, page_no)
+                    {
+                        if let Err(restore_error) = concurrent_restore_page_state(
+                            &mut handle,
+                            &ctx.lock_table,
+                            &prior_state,
+                        ) {
+                            return Err(FrankenError::Internal(format!(
+                                "MVCC fast-path staging failed: {stage_error}; MVCC fast-path restore failed: {restore_error}"
+                            )));
+                        }
+                        return Err(FrankenError::Internal(format!(
+                            "MVCC fast-path staging failed: {stage_error}"
+                        )));
+                    }
+                    let check_synthetic_page_one = page_no != PageNumber::ONE
+                        && handle.page_states_len() > 1
+                        && concurrent_page_is_synthetic_conflict_only(&handle, PageNumber::ONE);
+                    PreparedSyncWrite::Tier0Mutated {
+                        prior_state,
+                        check_synthetic_page_one,
+                    }
+                }
+            } else if handle.is_private_eof_page(page_no) || page_no == PageNumber::ONE {
+                return Ok(false);
+            } else {
+                observe_execution_cancellation(cx)?;
+                add_vdbe_counter(&FSQLITE_VDBE_MVCC_TIER1_FIRST_TOUCH_WRITES_TOTAL, 1);
+                let empty_before = handle.page_states_len() == 0;
+                let check_synthetic_page_one = !empty_before
+                    && concurrent_page_is_synthetic_conflict_only(&handle, PageNumber::ONE);
+                let prior_state = if empty_before {
+                    ConcurrentPageState::absent(page_no)
+                } else {
+                    concurrent_page_state(&handle, page_no)
+                };
+                if ctx
+                    .commit_index
+                    .latest(page_no)
+                    .is_some_and(|seq| seq > ctx.snapshot_high)
+                {
+                    add_vdbe_counter(&FSQLITE_VDBE_MVCC_STALE_SNAPSHOT_REJECTS_TOTAL, 1);
+                    let error = FrankenError::BusySnapshot {
+                        conflicting_pages: page_no.get().to_string(),
+                    };
+                    if let Err(restore_error) =
+                        concurrent_restore_page_state(&mut handle, &ctx.lock_table, &prior_state)
+                    {
+                        return Err(FrankenError::Internal(format!(
+                            "{error}; MVCC state restore failed: {restore_error}"
+                        )));
+                    }
+                    return Err(error);
+                }
+                fire_concurrent_page_lock_window_hook();
+                match concurrent_prepare_write_page(&mut handle, &ctx.lock_table, page_no) {
+                    Ok(()) => {
+                        debug_assert!(
+                            handle.holds_page_lock(page_no),
+                            "MVCC page-lock acquisition returned success without ownership"
+                        );
+                        if ctx
+                            .commit_index
+                            .latest(page_no)
+                            .is_some_and(|seq| seq > ctx.snapshot_high)
+                        {
+                            add_vdbe_counter(&FSQLITE_VDBE_MVCC_STALE_SNAPSHOT_REJECTS_TOTAL, 1);
+                            let error = FrankenError::BusySnapshot {
+                                conflicting_pages: page_no.get().to_string(),
+                            };
+                            if let Err(restore_error) = concurrent_restore_page_state(
+                                &mut handle,
+                                &ctx.lock_table,
+                                &prior_state,
+                            ) {
+                                return Err(FrankenError::Internal(format!(
+                                    "{error}; MVCC post-acquire state restore failed: {restore_error}"
+                                )));
+                            }
+                            return Err(error);
+                        }
+                    }
+                    Err(MvccError::Busy) => {
+                        if let Err(restore_error) = concurrent_restore_page_state(
+                            &mut handle,
+                            &ctx.lock_table,
+                            &prior_state,
+                        ) {
+                            return Err(FrankenError::Internal(format!(
+                                "MVCC sync fast-path busy decline restore failed: {restore_error}"
+                            )));
+                        }
+                        return Ok(false);
+                    }
+                    Err(e) => {
+                        let error = FrankenError::Internal(format!("MVCC write_page failed: {e}"));
+                        if let Err(restore_error) = concurrent_restore_page_state(
+                            &mut handle,
+                            &ctx.lock_table,
+                            &prior_state,
+                        ) {
+                            return Err(FrankenError::Internal(format!(
+                                "{error}; MVCC state restore failed: {restore_error}"
+                            )));
+                        }
+                        return Err(error);
+                    }
+                }
+                if let Err(stage_error) =
+                    concurrent_stage_prepared_write_marker(&mut handle, page_no)
+                {
+                    if let Err(restore_error) =
+                        concurrent_restore_page_state(&mut handle, &ctx.lock_table, &prior_state)
+                    {
+                        return Err(FrankenError::Internal(format!(
+                            "MVCC write staging failed: {stage_error}; MVCC state restore failed: {restore_error}"
+                        )));
+                    }
+                    return Err(FrankenError::Internal(format!(
+                        "MVCC write staging failed: {stage_error}"
+                    )));
+                }
+                PreparedSyncWrite::Tier1Mutated {
+                    prior_state,
+                    check_synthetic_page_one,
+                }
+            }
+        };
+
+        // bd-1vq1j: bind before `match` so the `RefMut` drops before
+        // `clear_stale_synthetic_pending_commit_surface` borrows `self.inner.txn`.
+        let stage_result = match check {
+            Some(check_fn) => self
+                .inner
+                .txn
+                .borrow_mut()
+                .try_stage_resident_page_and_mutate_checked_sync(cx, page_no, check_fn, mutate),
+            None => self
+                .inner
+                .txn
+                .borrow_mut()
+                .try_stage_resident_page_and_mutate_sync(cx, page_no, mutate),
+        };
+
+        match (prepared, stage_result) {
+            (
+                PreparedSyncWrite::Tier0AlreadyStaged {
+                    check_synthetic_page_one,
+                }
+                | PreparedSyncWrite::Tier0Mutated {
+                    check_synthetic_page_one,
+                    ..
+                },
+                Ok(true),
+            ) => {
+                if check_synthetic_page_one {
+                    self.clear_stale_synthetic_pending_commit_surface(cx, "write_page_fast")?;
+                }
+                Ok(true)
+            }
+            (
+                PreparedSyncWrite::Tier1Mutated {
+                    check_synthetic_page_one,
+                    ..
+                },
+                Ok(true),
+            ) => {
+                if check_synthetic_page_one {
+                    self.clear_stale_synthetic_pending_commit_surface(cx, "write_page_tier1")?;
+                }
+                Ok(true)
+            }
+            (PreparedSyncWrite::Tier0AlreadyStaged { .. }, Ok(false)) => Ok(false),
+            (PreparedSyncWrite::Tier0AlreadyStaged { .. }, Err(write_error)) => Err(write_error),
+            (PreparedSyncWrite::Tier0Mutated { prior_state, .. }, Ok(false)) => {
+                Self::restore_concurrent_page_state(
+                    ctx,
+                    &prior_state,
+                    "pager try_stage_resident_page_and_mutate_sync declined; MVCC fast-path restore failed",
+                )?;
+                Ok(false)
+            }
+            (PreparedSyncWrite::Tier0Mutated { prior_state, .. }, Err(write_error)) => {
+                Self::restore_concurrent_page_state(
+                    ctx,
+                    &prior_state,
+                    &format!(
+                        "pager write_page failed: {write_error}; MVCC fast-path restore failed"
+                    ),
+                )?;
+                Err(write_error)
+            }
+            (PreparedSyncWrite::Tier1Mutated { prior_state, .. }, Ok(false)) => {
+                Self::restore_concurrent_page_state(
+                    ctx,
+                    &prior_state,
+                    "pager try_stage_resident_page_and_mutate_sync declined; MVCC state restore failed",
+                )?;
+                Ok(false)
+            }
+            (PreparedSyncWrite::Tier1Mutated { prior_state, .. }, Err(write_error)) => {
+                Self::restore_concurrent_page_state(
+                    ctx,
+                    &prior_state,
+                    &format!("pager write_page failed: {write_error}; MVCC state restore failed"),
+                )?;
+                Err(write_error)
+            }
+        }
     }
 }
 
@@ -5849,7 +6242,7 @@ impl PageWriter for SharedTxnPageIo {
     // `PRAGMA secure_delete` policy; without these two the VDBE's cursors
     // saw the trait's OFF default whatever the transaction was set to.
     fn secure_delete_mode(&self) -> SecureDeleteMode {
-        self.txn.borrow().secure_delete_mode()
+        self.inner.txn.borrow().secure_delete_mode()
     }
 
     fn conflict_topology_domain(&self) -> Option<&fsqlite_btree::ConflictTopologyDomain> {
@@ -5857,14 +6250,14 @@ impl PageWriter for SharedTxnPageIo {
     }
 
     fn note_freed_page_zeroed(&mut self, page_no: PageNumber) {
-        self.txn.borrow_mut().note_freed_page_zeroed(page_no);
+        self.inner.txn.borrow_mut().note_freed_page_zeroed(page_no);
     }
 
     #[allow(clippy::await_holding_refcell_ref)]
     async fn write_page(&mut self, cx: &Cx, page_no: PageNumber, data: &[u8]) -> Result<()> {
-        let page_size = self.txn.borrow().page_size().as_usize();
+        let page_size = self.inner.txn.borrow().page_size().as_usize();
         let page_data = normalize_owned_page_data(page_size, data)?;
-        let ptrmap_sizes = self.txn.borrow().pointer_map_page_sizes();
+        let ptrmap_sizes = self.inner.txn.borrow().pointer_map_page_sizes();
         let sync_bytes = if let Some((usable_size, full_page_size)) = ptrmap_sizes
             && !fsqlite_types::is_ptrmap_page(page_no, usable_size, full_page_size)
         {
@@ -5876,7 +6269,7 @@ impl PageWriter for SharedTxnPageIo {
         if let Some((written, usable_size)) = sync_bytes {
             fsqlite_btree::freelist::ptrmap_sync_btree_page_children_on_txn(
                 cx,
-                &mut *self.txn.borrow_mut(),
+                &mut *self.inner.txn.borrow_mut(),
                 page_no,
                 written.as_bytes(),
                 usable_size,
@@ -5893,9 +6286,9 @@ impl PageWriter for SharedTxnPageIo {
         page_no: PageNumber,
         data: PageData,
     ) -> Result<()> {
-        let page_size = self.txn.borrow().page_size().as_usize();
+        let page_size = self.inner.txn.borrow().page_size().as_usize();
         let page_data = normalize_page_data_to_size(page_size, data)?;
-        let ptrmap_sizes = self.txn.borrow().pointer_map_page_sizes();
+        let ptrmap_sizes = self.inner.txn.borrow().pointer_map_page_sizes();
         let sync_bytes = if let Some((usable_size, full_page_size)) = ptrmap_sizes
             && !fsqlite_types::is_ptrmap_page(page_no, usable_size, full_page_size)
         {
@@ -5907,7 +6300,7 @@ impl PageWriter for SharedTxnPageIo {
         if let Some((written, usable_size)) = sync_bytes {
             fsqlite_btree::freelist::ptrmap_sync_btree_page_children_on_txn(
                 cx,
-                &mut *self.txn.borrow_mut(),
+                &mut *self.inner.txn.borrow_mut(),
                 page_no,
                 written.as_bytes(),
                 usable_size,
@@ -5924,21 +6317,24 @@ impl PageWriter for SharedTxnPageIo {
         data: PageData,
     ) -> Result<Option<PageData>> {
         let (page_size, has_ptrmap) = {
-            let txn = self.txn.borrow();
+            let txn = self.inner.txn.borrow();
             (txn.page_size().as_usize(), txn.pointer_map_page_sizes().is_some())
         };
         if has_ptrmap || data.len() != page_size {
             return Ok(Some(data));
         }
 
-        let Some(ctx) = self.concurrent_context() else {
+        let state = self.inner.state.borrow();
+        let Some(ctx) = state.concurrent.as_ref() else {
+            drop(state);
             return self
+                .inner
                 .txn
                 .borrow_mut()
                 .try_write_page_data_sync(cx, page_no, data);
         };
 
-        let tier = Self::classify_concurrent_write_tier(&ctx, page_no);
+        let tier = Self::classify_concurrent_write_tier(ctx, page_no);
         match tier {
             ConcurrentWriteTier::Tier0AlreadyOwned => {
                 observe_execution_cancellation(cx)?;
@@ -5969,8 +6365,9 @@ impl PageWriter for SharedTxnPageIo {
                 }
                 drop(handle);
                 // bd-1vq1j: bind before `match` so the `RefMut` drops before
-                // `clear_stale_synthetic_pending_commit_surface` borrows `self.txn`.
+                // `clear_stale_synthetic_pending_commit_surface` borrows `self.inner.txn`.
                 let write_result = self
+                    .inner
                     .txn
                     .borrow_mut()
                     .try_write_page_data_sync(cx, page_no, data);
@@ -5981,7 +6378,7 @@ impl PageWriter for SharedTxnPageIo {
                     }
                     Ok(Some(returned_data)) => {
                         Self::restore_concurrent_page_state(
-                            &ctx,
+                            ctx,
                             &prior_state,
                             "pager try_write_page_data_sync declined; MVCC fast-path restore failed",
                         )?;
@@ -5989,7 +6386,7 @@ impl PageWriter for SharedTxnPageIo {
                     }
                     Err(write_error) => {
                         Self::restore_concurrent_page_state(
-                            &ctx,
+                            ctx,
                             &prior_state,
                             &format!("pager write_page failed: {write_error}; MVCC fast-path restore failed"),
                         )?;
@@ -6019,7 +6416,7 @@ impl PageWriter for SharedTxnPageIo {
                         conflicting_pages: page_no.get().to_string(),
                     };
                     Self::restore_concurrent_page_state(
-                        &ctx,
+                        ctx,
                         &prior_page_state,
                         &format!("{error}; MVCC state restore failed"),
                     )?;
@@ -6031,7 +6428,7 @@ impl PageWriter for SharedTxnPageIo {
                     )
                 })? {
                     Ok(()) => {
-                        match Self::post_acquire_fcw_conflict(&ctx, page_no) {
+                        match Self::post_acquire_fcw_conflict(ctx, page_no) {
                             Ok(None) => {}
                             Ok(Some(_)) => {
                                 add_vdbe_counter(
@@ -6042,7 +6439,7 @@ impl PageWriter for SharedTxnPageIo {
                                     conflicting_pages: page_no.get().to_string(),
                                 };
                                 Self::restore_concurrent_page_state(
-                                    &ctx,
+                                    ctx,
                                     &prior_page_state,
                                     &format!("{error}; MVCC post-acquire state restore failed"),
                                 )?;
@@ -6050,7 +6447,7 @@ impl PageWriter for SharedTxnPageIo {
                             }
                             Err(error) => {
                                 Self::restore_concurrent_page_state(
-                                    &ctx,
+                                    ctx,
                                     &prior_page_state,
                                     &format!("{error}; MVCC post-acquire state restore failed"),
                                 )?;
@@ -6062,7 +6459,7 @@ impl PageWriter for SharedTxnPageIo {
                         // Contended page lock: restore cleanly and decline to
                         // async `write_page_tier1_first_touch` for park/retry.
                         Self::restore_concurrent_page_state(
-                            &ctx,
+                            ctx,
                             &prior_page_state,
                             "MVCC sync fast-path busy decline restore failed",
                         )?;
@@ -6071,7 +6468,7 @@ impl PageWriter for SharedTxnPageIo {
                     Err(e) => {
                         let error = FrankenError::Internal(format!("MVCC write_page failed: {e}"));
                         Self::restore_concurrent_page_state(
-                            &ctx,
+                            ctx,
                             &prior_page_state,
                             &format!("{error}; MVCC state restore failed"),
                         )?;
@@ -6100,8 +6497,9 @@ impl PageWriter for SharedTxnPageIo {
                     }
                 }
                 // bd-1vq1j: bind before `match` so the `RefMut` drops before
-                // `clear_stale_synthetic_pending_commit_surface` borrows `self.txn`.
+                // `clear_stale_synthetic_pending_commit_surface` borrows `self.inner.txn`.
                 let write_result = self
+                    .inner
                     .txn
                     .borrow_mut()
                     .try_write_page_data_sync(cx, page_no, data);
@@ -6112,7 +6510,7 @@ impl PageWriter for SharedTxnPageIo {
                     }
                     Ok(Some(returned_data)) => {
                         Self::restore_concurrent_page_state(
-                            &ctx,
+                            ctx,
                             &prior_page_state,
                             "pager try_write_page_data_sync declined; MVCC state restore failed",
                         )?;
@@ -6120,7 +6518,7 @@ impl PageWriter for SharedTxnPageIo {
                     }
                     Err(write_error) => {
                         Self::restore_concurrent_page_state(
-                            &ctx,
+                            ctx,
                             &prior_page_state,
                             &format!("pager write_page failed: {write_error}; MVCC state restore failed"),
                         )?;
@@ -6134,15 +6532,61 @@ impl PageWriter for SharedTxnPageIo {
         }
     }
 
+    fn try_stage_resident_page_and_mutate_sync(
+        &mut self,
+        cx: &Cx,
+        page_no: PageNumber,
+        mutate: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<bool> {
+        self.try_stage_resident_page_and_mutate_sync_inner(cx, page_no, None, mutate)
+    }
+
+    fn try_stage_resident_page_and_mutate_checked_sync(
+        &mut self,
+        cx: &Cx,
+        page_no: PageNumber,
+        check: &mut dyn FnMut(&[u8]) -> bool,
+        mutate: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<bool> {
+        self.try_stage_resident_page_and_mutate_sync_inner(cx, page_no, Some(check), mutate)
+    }
+
+    fn try_mutate_staged_page_bytes_sync(
+        &mut self,
+        page_no: PageNumber,
+        mutate: &mut dyn FnMut(&mut [u8]) -> bool,
+    ) -> bool {
+        if self.inner.txn.borrow().pointer_map_page_sizes().is_some() {
+            return false;
+        }
+        if let Some(ctx) = self.inner.state.borrow().concurrent.as_ref() {
+            let has_staged_write = {
+                let handle = ctx.handle.lock();
+                let (is_freed, has_staged_write) = concurrent_page_read_status(&handle, page_no);
+                !is_freed
+                    && (has_staged_write
+                        || (handle.is_private_eof_page(page_no)
+                            && !self.inner.txn.borrow().is_page_freed(page_no)))
+            };
+            if !has_staged_write {
+                return false;
+            }
+        }
+        self.inner
+            .txn
+            .borrow_mut()
+            .try_mutate_staged_page_bytes_sync(page_no, mutate)
+    }
+
     fn try_mutate_staged_page_data(
         &mut self,
         page_no: PageNumber,
         f: &mut dyn FnMut(&mut PageData),
     ) -> bool {
-        if self.txn.borrow().pointer_map_page_sizes().is_some() {
+        if self.inner.txn.borrow().pointer_map_page_sizes().is_some() {
             return false;
         }
-        if let Some(ctx) = self.concurrent_context() {
+        if let Some(ctx) = self.inner.state.borrow().concurrent.as_ref() {
             let has_staged_write = {
                 let handle = ctx.handle.lock();
                 let (is_freed, has_staged_write) = concurrent_page_read_status(&handle, page_no);
@@ -6152,13 +6596,14 @@ impl PageWriter for SharedTxnPageIo {
                 !is_freed
                     && (has_staged_write
                         || (handle.is_private_eof_page(page_no)
-                            && !self.txn.borrow().is_page_freed(page_no)))
+                            && !self.inner.txn.borrow().is_page_freed(page_no)))
             };
             if !has_staged_write {
                 return false;
             }
         }
-        self.txn
+        self.inner
+            .txn
             .borrow_mut()
             .try_mutate_staged_page_data(page_no, f)
     }
@@ -6170,11 +6615,11 @@ impl PageWriter for SharedTxnPageIo {
     #[allow(clippy::await_holding_refcell_ref, clippy::await_holding_lock)]
     async fn allocate_page(&mut self, cx: &Cx) -> Result<PageNumber> {
         let concurrent = self.concurrent_context();
-        let page_one_tracking_required = self
-            .concurrent_context()
+        let page_one_tracking_required = concurrent
             .as_ref()
             .map(|_| {
-                self.txn
+                self.inner
+                    .txn
                     .borrow()
                     .allocate_page_requires_page_one_conflict_tracking()
             })
@@ -6197,7 +6642,7 @@ impl PageWriter for SharedTxnPageIo {
         {
             track_concurrent_conflict_only_page(cx, ctx, PageNumber::ONE, "allocate_page")?;
         }
-        let allocate_result = self.txn.borrow_mut().allocate_page(cx).await;
+        let allocate_result = self.inner.txn.borrow_mut().allocate_page(cx).await;
         if let Err(allocate_error) = &allocate_result {
             if let (Some(ctx), Some(page_one_state)) =
                 (concurrent.as_ref(), page_one_state.as_ref())
@@ -6218,7 +6663,7 @@ impl PageWriter for SharedTxnPageIo {
         // bd-emim5 (b) step 1: a fresh end-of-file page is written without the
         // in-process page lock until COMMIT (see `write_page_private_eof`).
         if let Some(ctx) = concurrent.as_ref()
-            && self.txn.borrow().allocated_page_is_private_eof(page_no)
+            && self.inner.txn.borrow().allocated_page_is_private_eof(page_no)
         {
             ctx.handle.lock().mark_private_eof_page(page_no);
         }
@@ -6239,11 +6684,11 @@ impl PageWriter for SharedTxnPageIo {
         }) {
             return self.free_page_private_eof(cx, page_no).await;
         }
-        let page_one_tracking_required = self
-            .concurrent_context()
+        let page_one_tracking_required = concurrent
             .as_ref()
             .map(|_| {
-                self.txn
+                self.inner
+                    .txn
                     .borrow()
                     .free_page_requires_page_one_conflict_tracking(page_no)
             })
@@ -6414,7 +6859,7 @@ impl PageWriter for SharedTxnPageIo {
                 return Err(error);
             }
         }
-        let free_result = self.txn.borrow_mut().free_page(cx, page_no).await;
+        let free_result = self.inner.txn.borrow_mut().free_page(cx, page_no).await;
         if let Err(free_error) = free_result {
             if let (Some(ctx), Some(prior_page_state)) =
                 (concurrent.as_ref(), prior_page_state.as_ref())
@@ -6448,11 +6893,11 @@ impl PageWriter for SharedTxnPageIo {
     }
 
     fn record_write_witness(&mut self, cx: &Cx, key: WitnessKey) {
-        if let Some(ctx) = self.concurrent_context() {
+        if let Some(ctx) = self.inner.state.borrow().concurrent.as_ref() {
             ctx.handle.lock().record_write_witness(key);
             return;
         }
-        self.txn.borrow_mut().record_write_witness(cx, key);
+        self.inner.txn.borrow_mut().record_write_witness(cx, key);
     }
 
     /// Memory transactions can publish structural claims through their shared
@@ -6468,16 +6913,16 @@ impl PageWriter for SharedTxnPageIo {
         cx: &'a Cx,
         page_no: PageNumber,
     ) -> impl std::future::Future<Output = Result<bool>> + 'a {
-        let claimed = match self.concurrent_context() {
+        let claimed = match self.inner.state.borrow().concurrent.as_ref() {
             Some(ctx)
                 if matches!(
-                    &*self.txn.borrow(),
+                    &*self.inner.txn.borrow(),
                     TransactionKind::Memory(_)
                         | TransactionKind::Mock(_)
                         | TransactionKind::MemoryMock(_)
                 ) =>
             {
-                track_concurrent_conflict_only_page(cx, &ctx, page_no, "claim_write_conflict_page")
+                track_concurrent_conflict_only_page(cx, ctx, page_no, "claim_write_conflict_page")
                     .map(|()| true)
             }
             Some(_) | None => Ok(false),
@@ -6486,11 +6931,11 @@ impl PageWriter for SharedTxnPageIo {
     }
 
     fn pointer_map_page_sizes(&self) -> Option<(u32, u32)> {
-        self.txn.borrow().pointer_map_page_sizes()
+        self.inner.txn.borrow().pointer_map_page_sizes()
     }
 
     fn is_sole_transaction(&self) -> bool {
-        self.txn.borrow().is_sole_transaction()
+        self.inner.txn.borrow().is_sole_transaction()
     }
 
     #[allow(clippy::await_holding_refcell_ref)]
@@ -6499,7 +6944,11 @@ impl PageWriter for SharedTxnPageIo {
         cx: &Cx,
         child_page: PageNumber,
     ) -> Result<fsqlite_types::PtrMapEntry> {
-        self.txn.borrow().read_ptrmap_entry(cx, child_page).await
+        self.inner
+            .txn
+            .borrow()
+            .read_ptrmap_entry(cx, child_page)
+            .await
     }
 
     #[allow(clippy::await_holding_refcell_ref)]
@@ -6509,7 +6958,8 @@ impl PageWriter for SharedTxnPageIo {
         child_page: PageNumber,
         entry: fsqlite_types::PtrMapEntry,
     ) -> Result<()> {
-        self.txn
+        self.inner
+            .txn
             .borrow_mut()
             .write_ptrmap_entry(cx, child_page, entry)
             .await
@@ -6521,12 +6971,12 @@ impl PageWriter for SharedTxnPageIo {
         page_no: PageNumber,
         data: PageData,
     ) -> Result<()> {
-        let page_size = self.txn.borrow().page_size().as_usize();
+        let page_size = self.inner.txn.borrow().page_size().as_usize();
         let page_data = normalize_page_data_to_size(page_size, data)?;
         self.write_page_internal(cx, page_no, page_data).await?;
         // bd-emim5 (b) step 2: a commit relocator parses this page as an
         // overflow page, not a b-tree page.
-        self.txn.borrow_mut().note_raw_page_write(page_no);
+        self.inner.txn.borrow_mut().note_raw_page_write(page_no);
         Ok(())
     }
 }
@@ -14618,10 +15068,10 @@ impl VdbeEngine {
             return None;
         }
         let io = self.txn_page_io.as_ref()?;
-        if io.state.borrow().concurrent.is_some() {
+        if io.inner.state.borrow().concurrent.is_some() {
             return None;
         }
-        io.txn.borrow().snapshot_page_reader()
+        io.inner.txn.borrow().snapshot_page_reader()
     }
 
     /// bd-w4pr1.13.11: run `plan`, the program's parallel aggregate, for the
@@ -37600,7 +38050,7 @@ mod tests {
 
         {
             let page_io = engine.txn_page_io.as_ref().unwrap();
-            let mut txn = page_io.txn.borrow_mut();
+            let mut txn = page_io.inner.txn.borrow_mut();
             txn.rollback_to_savepoint(&cx, "before_write").unwrap();
             assert!(txn.write_set_page_numbers().is_empty());
             txn.release_savepoint(&cx, "before_write").unwrap();
@@ -56371,7 +56821,7 @@ mod tests {
         drop(writer);
         drop(guard);
         assert!(
-            !page_io.txn.borrow().has_pending_writes(),
+            !page_io.inner.txn.borrow().has_pending_writes(),
             "post-acquire FCW rejection must not reach the pager write set"
         );
     }
@@ -56847,6 +57297,7 @@ mod tests {
             "Tier1FirstTouch sync write should complete synchronously"
         );
         let page_one_needed_after_tier1 = page_io
+            .inner
             .txn
             .borrow()
             .page_one_in_pending_commit_surface()
@@ -56884,6 +57335,7 @@ mod tests {
             "Tier0AlreadyOwned sync write should complete synchronously"
         );
         let page_one_needed_after_tier0 = page_io
+            .inner
             .txn
             .borrow()
             .page_one_in_pending_commit_surface()

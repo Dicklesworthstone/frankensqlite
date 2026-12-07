@@ -217,7 +217,9 @@ pub fn reset_registry_commit_lock_metrics() {
 pub fn record_registry_publish_reacquire_wait(wait_ns: u64) {
     use std::sync::atomic::Ordering;
     REGISTRY_PUBLISH_REACQUIRES.fetch_add(1, Ordering::Relaxed);
-    REGISTRY_PUBLISH_REACQUIRE_WAIT_NS_TOTAL.fetch_add(wait_ns, Ordering::Relaxed);
+    if wait_ns != 0 {
+        REGISTRY_PUBLISH_REACQUIRE_WAIT_NS_TOTAL.fetch_add(wait_ns, Ordering::Relaxed);
+    }
 }
 
 /// Record one validation that released the registry guard to wait for a
@@ -225,7 +227,9 @@ pub fn record_registry_publish_reacquire_wait(wait_ns: u64) {
 pub fn record_registry_publication_wait(wait_ns: u64) {
     use std::sync::atomic::Ordering;
     REGISTRY_PUBLICATION_WAITS.fetch_add(1, Ordering::Relaxed);
-    REGISTRY_PUBLICATION_WAIT_NS_TOTAL.fetch_add(wait_ns, Ordering::Relaxed);
+    if wait_ns != 0 {
+        REGISTRY_PUBLICATION_WAIT_NS_TOTAL.fetch_add(wait_ns, Ordering::Relaxed);
+    }
 }
 
 /// Record one commit-path registry guard acquisition: how long the committer
@@ -233,8 +237,10 @@ pub fn record_registry_publication_wait(wait_ns: u64) {
 pub fn record_registry_commit_lock_wait(wait_ns: u64) {
     use std::sync::atomic::Ordering;
     REGISTRY_COMMIT_LOCK_HOLDS.fetch_add(1, Ordering::Relaxed);
-    REGISTRY_COMMIT_LOCK_WAIT_NS_TOTAL.fetch_add(wait_ns, Ordering::Relaxed);
-    registry_metric_update_max(&REGISTRY_COMMIT_LOCK_WAIT_NS_MAX, wait_ns);
+    if wait_ns != 0 {
+        REGISTRY_COMMIT_LOCK_WAIT_NS_TOTAL.fetch_add(wait_ns, Ordering::Relaxed);
+        registry_metric_update_max(&REGISTRY_COMMIT_LOCK_WAIT_NS_MAX, wait_ns);
+    }
 }
 
 /// Record the hold duration of one commit-path registry guard.
@@ -631,6 +637,22 @@ pub struct ConcurrentPageState {
 }
 
 impl ConcurrentPageState {
+    /// Construct an absent-page state snapshot without hashing `page_states`
+    /// when the caller already proved `handle.page_states_len() == 0`
+    /// (`bd-ih8ak` Lever 5 v15).
+    #[inline]
+    #[must_use]
+    pub const fn absent(page: PageNumber) -> Self {
+        Self {
+            page,
+            staged_data: None,
+            had_staged_write: false,
+            was_freed: false,
+            was_conflict_only: false,
+            held_lock: false,
+        }
+    }
+
     #[must_use]
     pub fn is_synthetic_conflict_only(&self) -> bool {
         self.was_conflict_only && !self.had_staged_write && !self.was_freed
@@ -714,17 +736,33 @@ impl ConcurrentHandle {
     ) {
         self.snapshot = snapshot;
         self.serializable = serializable;
-        self.page_states.clear();
-        self.private_eof_pages.clear();
+        if !self.page_states.is_empty() {
+            self.page_states.clear();
+        }
+        if !self.private_eof_pages.is_empty() {
+            self.private_eof_pages.clear();
+        }
         self.invalidate_view_parts();
         self.savepoint_snapshot_cache = None;
-        self.savepoint_snapshot_dirty.clear();
+        if !self.savepoint_snapshot_dirty.is_empty() {
+            self.savepoint_snapshot_dirty.clear();
+        }
         self.state = TransactionState::Active;
-        self.read_set.clear();
-        self.read_index.clear();
-        self.global_read_witnesses.clear();
-        self.write_index.clear();
-        self.global_write_witnesses.clear();
+        if !self.read_set.is_empty() {
+            self.read_set.clear();
+        }
+        if !self.read_index.is_empty() {
+            self.read_index.clear();
+        }
+        if !self.global_read_witnesses.is_empty() {
+            self.global_read_witnesses.clear();
+        }
+        if !self.write_index.is_empty() {
+            self.write_index.clear();
+        }
+        if !self.global_write_witnesses.is_empty() {
+            self.global_write_witnesses.clear();
+        }
         self.txn_token = txn_token;
         self.has_in_rw.set(false);
         self.has_out_rw.set(false);
@@ -873,6 +911,27 @@ impl ConcurrentHandle {
             .is_some_and(|state| state.held_lock)
     }
 
+    /// Number of pages currently tracked in `page_states` (`bd-ih8ak` Lever 5 v15).
+    #[inline]
+    #[must_use]
+    pub fn page_states_len(&self) -> usize {
+        self.page_states.len()
+    }
+
+    /// Whether `page` already holds a page lock and a marker-only staged write
+    /// with no freed/conflict-only flag or owned payload (`bd-ih8ak` Lever 5 v15).
+    #[inline]
+    #[must_use]
+    pub fn has_staged_write_marker_only(&self, page: PageNumber) -> bool {
+        self.page_states.get(&page).is_some_and(|state| {
+            state.held_lock
+                && state.has_staged_write
+                && !state.is_freed
+                && !state.is_conflict_only
+                && state.staged_data.is_none()
+        })
+    }
+
     /// bd-emim5 (b) step 1: record that the pager just handed this transaction
     /// `page` from the end of the file, above every page its snapshot can see
     /// (see `private_eof_pages`).
@@ -987,8 +1046,19 @@ impl ConcurrentHandle {
             return;
         }
         if let Some(p) = witness_key_page(&key) {
-            self.read_set.insert(p);
-            self.read_index.entry(p).or_default().push(key);
+            if self.read_set.insert(p) {
+                self.read_index.entry(p).or_default().push(key);
+            } else {
+                let witnesses = self.read_index.entry(p).or_default();
+                // Deduplicate bounded per-page slots (avoiding SmallVec spills on
+                // repeated same-page witnesses like multi-row B-tree leaf appends)
+                // without ever incurring O(N^2) scans on large witness vectors
+                // (`bd-ih8ak` Lever 5 v16 C35).
+                if witnesses.len() <= 4 && witnesses.iter().any(|existing| existing == &key) {
+                    return;
+                }
+                witnesses.push(key);
+            }
         } else {
             self.global_read_witnesses.push(key);
         }
@@ -1372,13 +1442,25 @@ impl ActiveSessionCount {
 #[derive(Debug)]
 pub struct ConcurrentRegistry {
     /// Active concurrent handles, keyed by an opaque session id.
-    active: RegistryKeyedMap<SharedConcurrentHandle>,
-    /// `active.len()`, published on every change for lock-free readers.
+    /// Single-slot inline fast path when at most one concurrent session is
+    /// registered (`bd-ih8ak` Lever 5 v16 C36), eliminating two `HashMap`
+    /// inserts/lookups/removes per single-writer commit. Invariant: never
+    /// populated simultaneously with a non-empty `active` map.
+    single_active: Option<(u64, SharedConcurrentHandle, CommitSeq)>,
+    /// Multi-session active map storing `(handle, snapshot.high)` when two or
+    /// more concurrent sessions overlap, removing the redundant second
+    /// `active_snapshot_highs` map.
+    active: RegistryKeyedMap<(SharedConcurrentHandle, CommitSeq)>,
+    /// `active_count()`, published on every change for lock-free readers.
     active_session_count: ActiveSessionCount,
-    /// Cached `snapshot.high` per registered session so GC-horizon queries do
-    /// not need to lock and scan every handle.
-    active_snapshot_highs: RegistryKeyedMap<CommitSeq>,
-    /// Refcounted index of registered session snapshot highs.
+    /// Single-slot inline fast path for `gc_horizon_counts` when at most one
+    /// distinct `CommitSeq` is active across registered sessions (`bd-ih8ak`
+    /// Lever 5 v12), avoiding `BTreeMap` node alloc/traversal/dealloc on
+    /// single-writer transactions. Invariant: never populated simultaneously
+    /// with a non-empty `gc_horizon_counts`.
+    single_gc_horizon: Option<(CommitSeq, usize)>,
+    /// Refcounted index of registered session snapshot highs (used whenever
+    /// two or more distinct `CommitSeq`s are simultaneously active).
     gc_horizon_counts: BTreeMap<CommitSeq, usize>,
     /// Committed-reader history (RCRI-like) for SSI edge discovery.
     committed_readers: CommittedHistory<CommittedReaderInfo>,
@@ -1420,11 +1502,12 @@ impl ConcurrentRegistry {
         conflict_topology_domain: Arc<fsqlite_btree::ConflictTopologyDomain>,
     ) -> Self {
         Self {
+            single_active: None,
             active: RegistryKeyedMap::default(),
             active_session_count: ActiveSessionCount(Arc::new(
                 std::sync::atomic::AtomicUsize::new(0),
             )),
-            active_snapshot_highs: RegistryKeyedMap::default(),
+            single_gc_horizon: None,
             gc_horizon_counts: BTreeMap::new(),
             committed_readers: CommittedHistory::new(),
             committed_writers: CommittedHistory::new(),
@@ -1445,9 +1528,35 @@ impl ConcurrentRegistry {
     }
 
     /// Number of currently active concurrent writers.
+    #[inline]
     #[must_use]
     pub fn active_count(&self) -> usize {
-        self.active.len()
+        usize::from(self.single_active.is_some()) + self.active.len()
+    }
+
+    #[inline]
+    fn active_handle(&self, session_id: u64) -> Option<&SharedConcurrentHandle> {
+        if let Some((id, handle, _)) = self.single_active.as_ref() {
+            (*id == session_id).then_some(handle)
+        } else {
+            self.active.get(&session_id).map(|(handle, _)| handle)
+        }
+    }
+
+    #[inline]
+    fn contains_active(&self, session_id: u64) -> bool {
+        if let Some((id, _, _)) = self.single_active.as_ref() {
+            *id == session_id
+        } else {
+            !self.active.is_empty() && self.active.contains_key(&session_id)
+        }
+    }
+
+    fn iter_active_handles(&self) -> impl Iterator<Item = (u64, &SharedConcurrentHandle)> + '_ {
+        self.single_active
+            .iter()
+            .map(|(id, handle, _)| (*id, handle))
+            .chain(self.active.iter().map(|(&id, (handle, _))| (id, handle)))
     }
 
     /// A lock-free reader of [`Self::active_count`] (bd-i0tn6), shared with
@@ -1460,7 +1569,7 @@ impl ConcurrentRegistry {
     fn publish_active_session_count(&self) {
         self.active_session_count
             .0
-            .store(self.active.len(), std::sync::atomic::Ordering::Release);
+            .store(self.active_count(), std::sync::atomic::Ordering::Release);
     }
 
     /// Begin a new concurrent transaction under full SSI validation.
@@ -1500,7 +1609,7 @@ impl ConcurrentRegistry {
         snapshot: Snapshot,
         serializable: bool,
     ) -> Result<(u64, SharedConcurrentHandle), MvccError> {
-        if self.active.len() >= MAX_CONCURRENT_WRITERS {
+        if self.active_count() >= MAX_CONCURRENT_WRITERS {
             return Err(MvccError::Busy);
         }
         if self.owner_allocation_domain == Some(OwnerAllocationDomain::External) {
@@ -1578,7 +1687,7 @@ impl ConcurrentRegistry {
         txn_token: TxnToken,
         allocation_domain: OwnerAllocationDomain,
     ) -> Result<(u64, SharedConcurrentHandle), MvccError> {
-        if self.active.len() >= MAX_CONCURRENT_WRITERS {
+        if self.active_count() >= MAX_CONCURRENT_WRITERS {
             return Err(MvccError::Busy);
         }
         if self
@@ -1592,17 +1701,25 @@ impl ConcurrentRegistry {
             return Err(MvccError::InvalidState);
         }
         let session_id = self.next_session_id;
-        if session_id == 0 || self.active.contains_key(&session_id) {
+        if session_id == 0 || self.contains_active(session_id) {
             return Err(MvccError::InvalidState);
         }
         let next_session_id = session_id.checked_add(1).ok_or(MvccError::TxnIdExhausted)?;
 
-        let handle = if let Some(handle) = self.recycled_handles.pop() {
-            handle.lock().reset_for_new_transaction_with_isolation(
-                snapshot,
-                txn_token,
-                serializable,
-            );
+        let handle = if let Some(mut handle) = self.recycled_handles.pop() {
+            if let Some(mutex) = Arc::get_mut(&mut handle) {
+                mutex.get_mut().reset_for_new_transaction_with_isolation(
+                    snapshot,
+                    txn_token,
+                    serializable,
+                );
+            } else {
+                handle.lock().reset_for_new_transaction_with_isolation(
+                    snapshot,
+                    txn_token,
+                    serializable,
+                );
+            }
             handle
         } else {
             Arc::new(Mutex::new(ConcurrentHandle::new_with_isolation(
@@ -1615,9 +1732,22 @@ impl ConcurrentRegistry {
         self.next_session_id = next_session_id;
         self.last_owner_id = owner_id;
         self.owner_allocation_domain = Some(allocation_domain);
-        let newly_registered = self.active.insert(session_id, handle).is_none();
+        let newly_registered = if self.active.is_empty() {
+            if let Some((prev_id, prev_handle, prev_high)) = self.single_active.take() {
+                self.active.insert(prev_id, (prev_handle, prev_high));
+                self.active
+                    .insert(session_id, (handle, snapshot.high))
+                    .is_none()
+            } else {
+                self.single_active = Some((session_id, handle, snapshot.high));
+                true
+            }
+        } else {
+            self.active
+                .insert(session_id, (handle, snapshot.high))
+                .is_none()
+        };
         self.publish_active_session_count();
-        self.active_snapshot_highs.insert(session_id, snapshot.high);
         self.increment_gc_horizon_count(snapshot.high);
         if newly_registered && !fsqlite_observability::metrics::metrics_disabled() {
             fsqlite_observability::metrics::global()
@@ -1629,9 +1759,14 @@ impl ConcurrentRegistry {
 
     /// Returns an iterator over all active handles (for SSI validation).
     pub fn iter_active(&self) -> impl Iterator<Item = (u64, SharedConcurrentHandle)> + '_ {
-        self.active
+        self.single_active
             .iter()
-            .map(|(&id, handle)| (id, Arc::clone(handle)))
+            .map(|(id, handle, _)| (*id, Arc::clone(handle)))
+            .chain(
+                self.active
+                    .iter()
+                    .map(|(&id, (handle, _))| (id, Arc::clone(handle))),
+            )
     }
 
     /// Build the immutable active-session image selected by Track E3's RCU
@@ -1642,13 +1777,23 @@ impl ConcurrentRegistry {
     /// the per-session mutable leaves in the existing handle objects.
     #[must_use]
     pub fn active_snapshot_entries(&self) -> smallvec::SmallVec<[ActiveTxnSnapshotEntry; 8]> {
+        if let Some((session_id, _, snapshot_high)) = self.single_active.as_ref() {
+            let mut entries = smallvec::SmallVec::new();
+            entries.push(ActiveTxnSnapshotEntry {
+                session_id: *session_id,
+                snapshot_high: *snapshot_high,
+            });
+            return entries;
+        }
         let mut entries = self
-            .active_snapshot_highs
+            .active
             .iter()
-            .map(|(&session_id, &snapshot_high)| ActiveTxnSnapshotEntry {
-                session_id,
-                snapshot_high,
-            })
+            .map(
+                |(&session_id, &(_, snapshot_high))| ActiveTxnSnapshotEntry {
+                    session_id,
+                    snapshot_high,
+                },
+            )
             .collect::<smallvec::SmallVec<[ActiveTxnSnapshotEntry; 8]>>();
         entries.sort_unstable_by_key(|entry| entry.session_id);
         entries
@@ -1668,37 +1813,38 @@ impl ConcurrentRegistry {
     /// Look up a shared concurrent handle by session id.
     #[must_use]
     pub fn handle(&self, session_id: u64) -> Option<SharedConcurrentHandle> {
-        self.active.get(&session_id).map(Arc::clone)
+        self.active_handle(session_id).map(Arc::clone)
     }
 
     /// Lock a concurrent handle by session id.
     #[must_use]
     pub fn get(&self, session_id: u64) -> Option<MutexGuard<'_, ConcurrentHandle>> {
-        self.active.get(&session_id).map(|handle| handle.lock())
+        self.active_handle(session_id).map(|handle| handle.lock())
     }
 
     /// Lock a concurrent handle by session id for mutation.
     pub fn get_mut(&self, session_id: u64) -> Option<MutexGuard<'_, ConcurrentHandle>> {
-        self.active.get(&session_id).map(|handle| handle.lock())
+        self.active_handle(session_id).map(|handle| handle.lock())
     }
 
     /// Remove a session (after commit or abort).
     pub fn remove(&mut self, session_id: u64) -> Option<SharedConcurrentHandle> {
-        let handle = self.active.remove(&session_id)?;
+        let (handle, snapshot_high) = if let Some((id, _, _)) = self.single_active.as_ref() {
+            if *id != session_id {
+                return None;
+            }
+            let (_, handle, snapshot_high) = self.single_active.take()?;
+            (handle, snapshot_high)
+        } else {
+            self.active.remove(&session_id)?
+        };
         self.publish_active_session_count();
         if !fsqlite_observability::metrics::metrics_disabled() {
             fsqlite_observability::metrics::global()
                 .active_writers
                 .dec();
         }
-        if let Some(snapshot_high) = self.active_snapshot_highs.remove(&session_id) {
-            self.decrement_gc_horizon_count(snapshot_high);
-        } else {
-            debug_assert!(
-                false,
-                "active concurrent session {session_id} missing cached snapshot.high"
-            );
-        }
+        self.decrement_gc_horizon_count(snapshot_high);
         Some(handle)
     }
 
@@ -1721,8 +1867,8 @@ impl ConcurrentRegistry {
     }
 
     fn can_use_uncontended_prepare_fast_path(&self, session_id: u64, begin_seq: CommitSeq) -> bool {
-        self.active.len() == 1
-            && self.active.contains_key(&session_id)
+        self.active_count() == 1
+            && self.contains_active(session_id)
             && self.committed_history_is_at_or_before(begin_seq)
     }
 
@@ -1731,8 +1877,7 @@ impl ConcurrentRegistry {
         session_id: u64,
         begin_seq: CommitSeq,
     ) -> bool {
-        (self.active.is_empty()
-            || (self.active.len() == 1 && self.active.contains_key(&session_id)))
+        (self.active_count() == 0 || (self.active_count() == 1 && self.contains_active(session_id)))
             && self.committed_history_is_at_or_before(begin_seq)
     }
 
@@ -1778,8 +1923,7 @@ impl ConcurrentRegistry {
         txn_token: TxnToken,
     ) -> Result<PublicationPendingLease, MvccError> {
         let handle = self
-            .active
-            .get(&session_id)
+            .active_handle(session_id)
             .map(Arc::clone)
             .ok_or(MvccError::InvalidState)?;
         {
@@ -1801,9 +1945,15 @@ impl ConcurrentRegistry {
         if self.pending_publication_sessions.is_empty() {
             return;
         }
+        let single_active = &self.single_active;
         let active = &self.active;
         self.pending_publication_sessions.retain(|session_id| {
-            active.get(session_id).is_some_and(|handle| {
+            let handle = if let Some((id, handle, _)) = single_active.as_ref() {
+                (*id == *session_id).then_some(handle)
+            } else {
+                active.get(session_id).map(|(handle, _)| handle)
+            };
+            handle.is_some_and(|handle| {
                 let handle = handle.lock();
                 handle.is_active() && handle.is_publication_pending()
             })
@@ -1862,7 +2012,7 @@ impl ConcurrentRegistry {
         self.pending_publication_sessions
             .iter()
             .filter(|&&pending| pending != session_id)
-            .filter_map(|pending| self.active.get(pending))
+            .filter_map(|&pending| self.active_handle(pending))
             .any(|handle| {
                 let mut guard = handle.lock();
                 let view = HandleView::new(&mut guard);
@@ -1879,6 +2029,9 @@ impl ConcurrentRegistry {
     /// entries removed instead of rebuilding every index from every retained
     /// entry.
     fn prune_committed_conflict_history(&mut self) {
+        if self.committed_readers.is_empty() && self.committed_writers.is_empty() {
+            return;
+        }
         let Some(min_active_begin) = self.history_retention_horizon() else {
             self.committed_readers.clear();
             self.committed_writers.clear();
@@ -1895,7 +2048,7 @@ impl ConcurrentRegistry {
             // Find the oldest active transaction and mark it for abort to unpin the horizon.
             let mut oldest_id = None;
             let mut oldest_seq = CommitSeq::new(u64::MAX);
-            for (&id, handle) in &self.active {
+            for (id, handle) in self.iter_active_handles() {
                 let handle = handle.lock();
                 if handle.is_active()
                     && !handle.is_marked_for_abort()
@@ -1912,7 +2065,7 @@ impl ConcurrentRegistry {
                     snapshot_high = oldest_seq.get(),
                     "prune_committed_conflict_history: marking long-running transaction for abort due to SSI history limit"
                 );
-                if let Some(handle) = self.active.get_mut(&id) {
+                if let Some(handle) = self.active_handle(id) {
                     let handle = handle.lock();
                     handle.set_marked_for_abort(true);
                 }
@@ -1942,17 +2095,46 @@ impl ConcurrentRegistry {
                 reader_entries = reader_count,
                 writer_entries = writer_count,
                 total = reader_count + writer_count,
-                active_txns = self.active.len(),
+                active_txns = self.active_count(),
                 "ssi_history_status"
             );
         }
     }
 
     fn increment_gc_horizon_count(&mut self, snapshot_high: CommitSeq) {
-        *self.gc_horizon_counts.entry(snapshot_high).or_default() += 1;
+        if !self.gc_horizon_counts.is_empty() {
+            *self.gc_horizon_counts.entry(snapshot_high).or_default() += 1;
+            return;
+        }
+        match self.single_gc_horizon {
+            None => {
+                self.single_gc_horizon = Some((snapshot_high, 1));
+            }
+            Some((existing, count)) if existing == snapshot_high => {
+                self.single_gc_horizon = Some((existing, count + 1));
+            }
+            Some((existing, count)) => {
+                self.single_gc_horizon = None;
+                self.gc_horizon_counts.insert(existing, count);
+                self.gc_horizon_counts.insert(snapshot_high, 1);
+            }
+        }
     }
 
     fn decrement_gc_horizon_count(&mut self, snapshot_high: CommitSeq) {
+        if let Some((existing, count)) = self.single_gc_horizon {
+            if existing == snapshot_high {
+                self.single_gc_horizon = (count > 1).then_some((existing, count - 1));
+                return;
+            }
+            debug_assert!(
+                false,
+                "missing gc-horizon count for snapshot.high={} (single slot holds {})",
+                snapshot_high.get(),
+                existing.get()
+            );
+            return;
+        }
         let Some(count) = self.gc_horizon_counts.get_mut(&snapshot_high) else {
             debug_assert!(
                 false,
@@ -2029,6 +2211,9 @@ impl ConcurrentRegistry {
     /// except the latest).
     #[must_use]
     pub fn gc_horizon(&self) -> Option<CommitSeq> {
+        if let Some((seq, _)) = self.single_gc_horizon {
+            return Some(seq);
+        }
         self.gc_horizon_counts.keys().next().copied()
     }
 
@@ -2041,9 +2226,8 @@ impl ConcurrentRegistry {
     /// fail at commit time.
     #[must_use]
     fn history_retention_horizon(&self) -> Option<CommitSeq> {
-        self.active
-            .values()
-            .filter_map(|handle| {
+        self.iter_active_handles()
+            .filter_map(|(_, handle)| {
                 let handle = handle.lock();
                 (handle.is_active() && !handle.is_marked_for_abort())
                     .then_some(handle.snapshot.high)
@@ -2062,7 +2246,7 @@ impl Drop for ConcurrentRegistry {
     fn drop(&mut self) {
         if !fsqlite_observability::metrics::metrics_disabled() {
             let gauge = &fsqlite_observability::metrics::global().active_writers;
-            for _ in 0..self.active.len() {
+            for _ in 0..self.active_count() {
                 gauge.dec();
             }
         }
@@ -2083,14 +2267,15 @@ pub fn concurrent_prepare_write_page(
     if !handle.is_active() {
         return Err(MvccError::InvalidState);
     }
-    let (holds_lock, was_freed, was_conflict_only, has_staged_write) = handle
+    let (holds_lock, was_freed, was_conflict_only, has_staged_write, already_tracked) = handle
         .page_state(page)
-        .map_or((false, false, false, false), |state| {
+        .map_or((false, false, false, false, false), |state| {
             (
                 state.held_lock,
                 state.is_freed,
                 state.is_conflict_only,
                 state.has_staged_write,
+                state.tracks_write_conflict(),
             )
         });
 
@@ -2108,11 +2293,9 @@ pub fn concurrent_prepare_write_page(
         let state = handle.ensure_page_state(page);
         state.is_freed = false;
         state.is_conflict_only = false;
-        handle.remove_page_state_if_empty(page);
         return Ok(());
     }
 
-    let already_tracked = handle.tracks_write_conflict_page(page);
     if !holds_lock {
         let txn_id = handle.txn_token().id;
         // bd-29qkj: a replay attempt's contention is not public evidence.
@@ -2123,15 +2306,14 @@ pub fn concurrent_prepare_write_page(
             handle.remove_page_state_if_empty(page);
             return Err(MvccError::Busy);
         }
-        handle.ensure_page_state(page).held_lock = true;
     }
     let state = handle.ensure_page_state(page);
+    state.held_lock = true;
     state.is_freed = false;
     state.is_conflict_only = false;
     if !already_tracked {
         handle.record_write_witness(fsqlite_types::WitnessKey::Page(page));
     }
-    handle.remove_page_state_if_empty(page);
     Ok(())
 }
 
@@ -4286,7 +4468,7 @@ pub fn prepare_concurrent_commit_with_ssi(
             txn,
             &incoming_edges,
             &[],
-            registry.active.len(),
+            registry.active_count(),
             registry.committed_readers.len(),
             registry.committed_writers.len(),
         );
@@ -4411,7 +4593,7 @@ pub fn prepare_concurrent_commit_with_ssi(
         txn,
         &incoming_edges,
         &outgoing_edges,
-        registry.active.len(),
+        registry.active_count(),
         registry.committed_readers.len(),
         registry.committed_writers.len(),
     );
@@ -4706,9 +4888,8 @@ pub fn finalize_prepared_concurrent_commit_with_ssi(
         && read_keys.is_empty()
     {
         let active_views: Vec<HandleView> = registry
-            .active
-            .values()
-            .map(|handle| {
+            .iter_active_handles()
+            .map(|(_, handle)| {
                 let mut guard = handle.lock();
                 HandleView::new(&mut guard)
             })
@@ -4752,9 +4933,8 @@ pub fn finalize_prepared_concurrent_commit_with_ssi(
     // appear after prepare but before finalize. This keeps committed pivot
     // decisions deterministic.
     let active_views: Vec<HandleView> = registry
-        .active
-        .values()
-        .map(|handle| {
+        .iter_active_handles()
+        .map(|(_, handle)| {
             let mut guard = handle.lock();
             HandleView::new(&mut guard)
         })
@@ -4856,7 +5036,7 @@ pub fn finalize_prepared_concurrent_commit_with_ssi(
         prepared.txn_token,
         &incoming_edges,
         &outgoing_edges,
-        registry.active.len(),
+        registry.active_count(),
         registry.committed_readers.len(),
         registry.committed_writers.len(),
     );
@@ -4867,7 +5047,7 @@ pub fn finalize_prepared_concurrent_commit_with_ssi(
         if !edge.source_is_active {
             continue;
         }
-        for reader in registry.active.values() {
+        for (_, reader) in registry.iter_active_handles() {
             let reader = reader.lock();
             if !reader.is_active() || !same_txn_identity(reader.token(), edge.from) {
                 continue;
@@ -4900,7 +5080,7 @@ pub fn finalize_prepared_concurrent_commit_with_ssi(
         if !edge.source_is_active {
             continue;
         }
-        for writer in registry.active.values() {
+        for (_, writer) in registry.iter_active_handles() {
             let writer = writer.lock();
             if !writer.is_active() || !same_txn_identity(writer.token(), edge.to) {
                 continue;
@@ -5250,7 +5430,7 @@ mod tests {
                 registry.last_owner_id,
                 registry.epoch_counter,
                 registry.active_count(),
-                registry.active_snapshot_highs.clone(),
+                registry.active_snapshot_entries(),
                 registry.gc_horizon_counts.clone(),
                 registry.recycled_handles.len(),
             )
@@ -5324,7 +5504,7 @@ mod tests {
         assert_eq!(registry.epoch_counter, 0);
         assert_eq!(registry.next_session_id, u64::MAX);
         assert_eq!(registry.active_count(), 0);
-        assert!(registry.active_snapshot_highs.is_empty());
+        assert!(registry.active_snapshot_entries().is_empty());
         assert!(registry.gc_horizon_counts.is_empty());
         assert!(registry.recycled_handles.is_empty());
         registry.next_session_id = 1;
@@ -5359,7 +5539,7 @@ mod tests {
         assert_eq!(invalid.last_owner_id, 0);
         assert_eq!(invalid.epoch_counter, 0);
         assert_eq!(invalid.owner_allocation_domain, None);
-        assert!(invalid.active_snapshot_highs.is_empty());
+        assert!(invalid.active_snapshot_entries().is_empty());
         assert!(invalid.gc_horizon_counts.is_empty());
         let local = invalid.begin_concurrent(test_snapshot(20)).unwrap();
         assert_eq!(local, 1);
@@ -11489,5 +11669,167 @@ mod tests {
             "bench_handle_view_new_typical: median={median:.1} ns/build, \
              mean={mean:.1} ns/build (n={TRIALS}, read={READ_PAGES}, write={WRITE_PAGES})"
         );
+    }
+
+    #[test]
+    fn bd_ih8ak_l5v12_single_gc_horizon_fast_path_matches_btreemap_across_transitions() {
+        let mut registry = ConcurrentRegistry::new();
+        assert_eq!(registry.gc_horizon(), None);
+        assert!(registry.gc_horizon_counts.is_empty());
+        assert_eq!(registry.single_gc_horizon, None);
+
+        // Single session uses inline slot, never touching BTreeMap.
+        let s1 = registry.begin_concurrent(test_snapshot(10)).unwrap();
+        assert_eq!(registry.gc_horizon(), Some(CommitSeq::new(10)));
+        assert!(registry.gc_horizon_counts.is_empty());
+        assert_eq!(registry.single_gc_horizon, Some((CommitSeq::new(10), 1)));
+
+        // Second session with identical snapshot stays inline with refcount 2.
+        let s2 = registry.begin_concurrent(test_snapshot(10)).unwrap();
+        assert_eq!(registry.gc_horizon(), Some(CommitSeq::new(10)));
+        assert!(registry.gc_horizon_counts.is_empty());
+        assert_eq!(registry.single_gc_horizon, Some((CommitSeq::new(10), 2)));
+
+        // Distinct snapshot spills cleanly into BTreeMap and clears inline slot.
+        let s3 = registry.begin_concurrent(test_snapshot(5)).unwrap();
+        assert_eq!(registry.gc_horizon(), Some(CommitSeq::new(5)));
+        assert_eq!(registry.single_gc_horizon, None);
+        assert_eq!(registry.gc_horizon_counts.len(), 2);
+
+        // Removing minimum advances horizon to 10; removing one of the two 10s keeps 10.
+        assert!(registry.remove_and_recycle(s3));
+        assert_eq!(registry.gc_horizon(), Some(CommitSeq::new(10)));
+        assert!(registry.remove_and_recycle(s1));
+        assert_eq!(registry.gc_horizon(), Some(CommitSeq::new(10)));
+        assert!(registry.remove_and_recycle(s2));
+        assert_eq!(registry.gc_horizon(), None);
+        assert!(registry.gc_horizon_counts.is_empty());
+
+        // Subsequent single-writer session resumes inline fast path and recycles handle lock-free.
+        let s4 = registry.begin_concurrent(test_snapshot(42)).unwrap();
+        assert_eq!(registry.gc_horizon(), Some(CommitSeq::new(42)));
+        assert!(registry.gc_horizon_counts.is_empty());
+        assert_eq!(registry.single_gc_horizon, Some((CommitSeq::new(42), 1)));
+        assert!(registry.remove_and_recycle(s4));
+        assert_eq!(registry.gc_horizon(), None);
+    }
+
+    #[test]
+    fn bd_ih8ak_l5v15_record_read_witness_dedups_and_staged_marker_predicate() {
+        let lock_table = InProcessPageLockTable::new();
+        let mut handle = ConcurrentHandle::new(
+            test_snapshot(5),
+            TxnToken::new(TxnId::new(1).unwrap(), TxnEpoch::new(1)),
+        );
+        let p2 = test_page(2);
+        let p3 = test_page(3);
+
+        // Repeated identical page read witnesses deduplicate instead of spilling SmallVec.
+        for _ in 0..16 {
+            handle.record_read_witness(WitnessKey::Page(p2));
+        }
+        assert_eq!(handle.read_witness_keys(), vec![WitnessKey::Page(p2)]);
+        assert!(!handle.read_index.get(&p2).unwrap().spilled());
+
+        // Distinct witness granularity on the same page is still retained.
+        let br = WitnessKey::ByteRange {
+            page: p2,
+            start: 0,
+            len: 32,
+        };
+        handle.record_read_witness(br.clone());
+        handle.record_read_witness(br.clone());
+        assert_eq!(handle.read_witness_keys(), vec![WitnessKey::Page(p2), br]);
+
+        // Marker-only staged write predicate distinguishes marker vs payload/freed/absent.
+        assert_eq!(handle.page_states_len(), 0);
+        assert!(!handle.has_staged_write_marker_only(p2));
+        concurrent_prepare_write_page(&mut handle, &lock_table, p2).unwrap();
+        assert!(!handle.has_staged_write_marker_only(p2));
+        concurrent_stage_prepared_write_marker(&mut handle, p2).unwrap();
+        assert!(handle.has_staged_write_marker_only(p2));
+        assert_eq!(handle.page_states_len(), 1);
+
+        // Staging an owned payload makes `has_staged_write_marker_only` false.
+        concurrent_prepare_write_page(&mut handle, &lock_table, p3).unwrap();
+        super::concurrent_stage_prepared_write_page(
+            &mut handle,
+            p3,
+            PageData::zeroed(PageSize::DEFAULT),
+        )
+        .unwrap();
+        assert!(!handle.has_staged_write_marker_only(p3));
+
+        // Freeing a previously marker-staged page clears the predicate.
+        concurrent_free_page(&mut handle, &lock_table, p2).unwrap();
+        assert!(!handle.has_staged_write_marker_only(p2));
+
+        // `ConcurrentPageState::absent` matches `concurrent_page_state` on an untracked page.
+        let p9 = test_page(9);
+        let absent = super::ConcurrentPageState::absent(p9);
+        let queried = concurrent_page_state(&handle, p9);
+        assert_eq!(absent.page, queried.page);
+        assert_eq!(absent.had_staged_write, queried.had_staged_write);
+        assert_eq!(absent.was_freed, queried.was_freed);
+        assert_eq!(absent.was_conflict_only, queried.was_conflict_only);
+        assert_eq!(absent.held_lock, queried.held_lock);
+        assert!(absent.staged_data.is_none());
+    }
+
+    #[test]
+    fn bd_ih8ak_l5v16_single_active_session_fast_path_matches_map_across_transitions() {
+        let mut registry = ConcurrentRegistry::new();
+        let count_reader = registry.active_session_count();
+        assert_eq!(registry.active_count(), 0);
+        assert_eq!(count_reader.get(), 0);
+        assert!(registry.single_active.is_none());
+        assert!(registry.active.is_empty());
+
+        // 0 -> 1 stays completely inline in `single_active`.
+        let s1 = registry.begin_concurrent(test_snapshot(10)).unwrap();
+        assert_eq!(registry.active_count(), 1);
+        assert_eq!(count_reader.get(), 1);
+        assert!(registry.single_active.is_some());
+        assert!(registry.active.is_empty());
+        assert!(registry.get(s1).is_some());
+        assert!(registry.handle(s1).is_some());
+        assert!(registry.remove(s1 + 99).is_none());
+        assert_eq!(registry.active_snapshot_entries().len(), 1);
+        assert_eq!(registry.active_snapshot_entries()[0].session_id, s1);
+        assert_eq!(
+            registry.active_snapshot_entries()[0].snapshot_high,
+            CommitSeq::new(10)
+        );
+        assert_eq!(registry.iter_active().count(), 1);
+
+        // 1 -> 2 spills cleanly into `active` map.
+        let s2 = registry.begin_concurrent(test_snapshot(20)).unwrap();
+        assert_eq!(registry.active_count(), 2);
+        assert_eq!(count_reader.get(), 2);
+        assert!(registry.single_active.is_none());
+        assert_eq!(registry.active.len(), 2);
+        assert!(registry.get(s1).is_some());
+        assert!(registry.get(s2).is_some());
+        assert_eq!(registry.active_snapshot_entries().len(), 2);
+        assert_eq!(registry.gc_horizon(), Some(CommitSeq::new(10)));
+
+        // Drain 2 -> 1 -> 0 and confirm next session resumes inline fast path.
+        assert!(registry.remove_and_recycle(s1));
+        assert_eq!(registry.active_count(), 1);
+        assert_eq!(count_reader.get(), 1);
+        assert_eq!(registry.gc_horizon(), Some(CommitSeq::new(20)));
+        assert!(registry.remove_and_recycle(s2));
+        assert_eq!(registry.active_count(), 0);
+        assert_eq!(count_reader.get(), 0);
+        assert!(registry.active.is_empty());
+        assert_eq!(registry.gc_horizon(), None);
+
+        let s3 = registry.begin_concurrent(test_snapshot(30)).unwrap();
+        assert!(registry.single_active.is_some());
+        assert!(registry.active.is_empty());
+        assert_eq!(registry.active_count(), 1);
+        assert_eq!(registry.gc_horizon(), Some(CommitSeq::new(30)));
+        assert!(registry.remove_and_recycle(s3));
+        assert_eq!(registry.active_count(), 0);
     }
 }

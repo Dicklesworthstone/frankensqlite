@@ -579,6 +579,19 @@ pub fn validate_shared_wal_index_wal_binding(
     terminal: Option<(u32, WalFrameHeader)>,
 ) -> Result<()> {
     header.validate()?;
+    validate_shared_wal_index_wal_binding_prevalidated(header, wal_header, terminal)
+}
+
+/// Validate WAL-index binding for a pre-validated [`WalIndexHdr`].
+///
+/// Callers must have already validated `header` via [`WalIndexHdr::validate`]
+/// or updated its checksum via [`WalIndexHdr::update_checksum`] (`bd-ih8ak`).
+pub fn validate_shared_wal_index_wal_binding_prevalidated(
+    header: &WalIndexHdr,
+    wal_header: &WalHeader,
+    terminal: Option<(u32, WalFrameHeader)>,
+) -> Result<()> {
+    debug_assert!(header.validate().is_ok());
     // An unindexed empty header indexes no frame, so it has no page size or
     // salts to agree with; the terminal check below still requires None.
     let generation_mismatch = !header.is_unindexed_empty()
@@ -686,30 +699,61 @@ pub fn revalidate_shared_wal_index_reader(
     slot: u32,
     expected_read_mark: u32,
 ) -> Result<Option<WalIndexReadBoundary>> {
+    let expected_bytes = expected_header.to_bytes();
+    revalidate_shared_wal_index_reader_with_bytes(
+        region,
+        expected_header,
+        &expected_bytes,
+        slot,
+        expected_read_mark,
+    )
+}
+
+/// Like [`revalidate_shared_wal_index_reader`], reusing pre-serialized
+/// `expected_bytes` from [`WalIndexHdr::to_bytes`] (`bd-ih8ak` Lever 5 v4).
+pub fn revalidate_shared_wal_index_reader_with_bytes(
+    region: &ShmRegion,
+    expected_header: &WalIndexHdr,
+    expected_bytes: &[u8; WAL_INDEX_HDR_BYTES],
+    slot: u32,
+    expected_read_mark: u32,
+) -> Result<Option<WalIndexReadBoundary>> {
+    debug_assert_eq!(*expected_bytes, expected_header.to_bytes());
     validate_shared_segment(region)?;
-    if usize::try_from(slot).map_or(true, |slot| slot >= WAL_READ_MARK_COUNT) {
+    let Ok(slot_idx) = usize::try_from(slot) else {
+        return Err(FrankenError::BusyRecovery);
+    };
+    if slot_idx >= WAL_READ_MARK_COUNT {
         return Err(FrankenError::BusyRecovery);
     }
-    let backfilled_frames =
-        region.atomic_load_u32_ne(2 * WAL_INDEX_HDR_BYTES, Ordering::Acquire)?;
-    fence(Ordering::SeqCst);
-    if slot != 0
-        && (expected_read_mark == u32::MAX
-            || expected_read_mark > expected_header.mx_frame
-            || read_shared_wal_index_read_mark(region, slot)? != expected_read_mark)
-    {
+    let read_mark_check = if slot_idx != 0 {
+        if expected_read_mark == u32::MAX || expected_read_mark > expected_header.mx_frame {
+            return Ok(None);
+        }
+        Some((
+            2 * WAL_INDEX_HDR_BYTES + 4 + slot_idx * 4,
+            expected_read_mark,
+        ))
+    } else {
+        None
+    };
+    let Some(backfilled_frames) = region.atomic_revalidate_wal_reader_ne(
+        2 * WAL_INDEX_HDR_BYTES,
+        read_mark_check,
+        expected_bytes,
+    )?
+    else {
         return Ok(None);
-    }
-    if read_shared_header_copy(region, 0)? != expected_header.to_bytes()
-        || backfilled_frames > expected_header.mx_frame
-        || (slot == 0 && backfilled_frames != expected_header.mx_frame)
+    };
+    if backfilled_frames > expected_header.mx_frame
+        || (slot_idx == 0 && backfilled_frames != expected_header.mx_frame)
     {
         return Ok(None);
     }
     Ok(Some(WalIndexReadBoundary {
         backfilled_frames,
         maximum_wal_frame: expected_header.mx_frame,
-        database_only: slot == 0,
+        database_only: slot_idx == 0,
     }))
 }
 
@@ -720,14 +764,21 @@ pub fn revalidate_shared_wal_index_reader(
 /// A changed generation additionally requires the reader-reset/recovery gates.
 /// Checkpoint watermarks, reader marks and lock bytes are never overwritten.
 /// Retain the publication attempt and its locks if this returns an error.
-pub fn publish_shared_wal_index_header(region: &ShmRegion, header: &WalIndexHdr) -> Result<()> {
+fn publish_shared_wal_index_header_validated(
+    region: &ShmRegion,
+    header: &WalIndexHdr,
+) -> Result<[u8; WAL_INDEX_HDR_BYTES]> {
     validate_shared_segment(region)?;
-    header.validate()?;
+    debug_assert!(header.validate().is_ok());
     let bytes = header.to_bytes();
     fence(Ordering::SeqCst);
-    write_shared_header_copy(region, WAL_INDEX_HDR_BYTES, &bytes)?;
-    fence(Ordering::SeqCst);
-    write_shared_header_copy(region, 0, &bytes)
+    region.atomic_store_u32_pair_ne(WAL_INDEX_HDR_BYTES, 0, &bytes, Ordering::Release)?;
+    Ok(bytes)
+}
+
+pub fn publish_shared_wal_index_header(region: &ShmRegion, header: &WalIndexHdr) -> Result<()> {
+    header.validate()?;
+    publish_shared_wal_index_header_validated(region, header).map(|_| ())
 }
 
 /// Leave the shared index explicitly unreadable before an exclusive rebuild.
@@ -849,6 +900,7 @@ fn read_shared_header_copy(region: &ShmRegion, offset: usize) -> Result<[u8; WAL
     Ok(bytes)
 }
 
+#[cfg(test)]
 fn write_shared_header_copy(
     region: &ShmRegion,
     offset: usize,
@@ -1345,8 +1397,58 @@ fn append_shared_wal_index_entry_at_planned_slot(
         };
         slot
     };
-    segment.atomic_store_u32_ne(page_offset, page_number, Ordering::Release)?;
-    segment.atomic_store_u16_ne(
+    segment.atomic_store_u32_and_u16_ne(
+        page_offset,
+        page_number,
+        WAL_SHM_PAGE_ARRAY_BYTES + slot * 2,
+        location.entry,
+        Ordering::Release,
+    )?;
+    Ok(slot)
+}
+
+/// Install one clean-tail mapping at a slot already validated under the same
+/// held `WAL_WRITE_LOCK` (`bd-ih8ak` Lever 5 v5), skipping the redundant
+/// per-entry `atomic_load` re-checks that `validate_clean_tail_append` just
+/// proved while asserting them under `debug_assertions`.
+fn append_shared_wal_index_entry_at_preverified_slot(
+    segment: &ShmRegion,
+    frame: u32,
+    page_number: u32,
+    slot: usize,
+) -> Result<usize> {
+    if page_number == 0 || slot >= WAL_INDEX_HASH_SLOTS {
+        return Err(FrankenError::WalCorrupt {
+            detail: "invalid preverified WAL-index page or hash slot".to_owned(),
+        });
+    }
+    let location = WalIndexFrameLocation::new(frame)?;
+    let page_offset = location.page_offset();
+    debug_assert!(validate_shared_segment(segment).is_ok());
+    debug_assert_eq!(
+        segment
+            .atomic_load_u32_ne(page_offset, Ordering::Acquire)
+            .ok(),
+        Some(0),
+        "preverified page slot must be empty"
+    );
+    debug_assert!(
+        location.entry <= 1
+            || segment
+                .atomic_load_u32_ne(page_offset - 4, Ordering::Acquire)
+                .is_ok_and(|prev| prev != 0),
+        "preverified frame must follow a non-empty predecessor"
+    );
+    debug_assert_eq!(
+        segment
+            .atomic_load_u16_ne(WAL_SHM_PAGE_ARRAY_BYTES + slot * 2, Ordering::Acquire)
+            .ok(),
+        Some(0),
+        "preverified hash slot must be empty"
+    );
+    segment.atomic_store_u32_and_u16_ne(
+        page_offset,
+        page_number,
         WAL_SHM_PAGE_ARRAY_BYTES + slot * 2,
         location.entry,
         Ordering::Release,
@@ -1561,9 +1663,65 @@ impl SharedWalIndexAppendPlan {
         entries: impl Into<smallvec::SmallVec<[(u32, u32, bool); 8]>>,
         hash_hints: &[(u32, u32, usize)],
     ) -> Result<Self> {
-        let regions = regions.into();
-        let entries = entries.into();
         baseline.validate()?;
+        let baseline_bytes = baseline.to_bytes();
+        Self::prepare_with_hash_hints_inner(
+            baseline,
+            baseline_bytes,
+            false,
+            generation,
+            regions.into(),
+            entries.into(),
+            hash_hints,
+        )
+    }
+
+    /// Like [`Self::prepare_with_hash_hints`], for a caller holding
+    /// `WAL_WRITE_LOCK` that already validated `baseline` (and serialized
+    /// `baseline_bytes`) under this same gate (`bd-ih8ak` Lever 5 v5).
+    ///
+    /// When `same_gate_header_verified` is `true`, the live SHM header copies
+    /// were already confirmed equal to `baseline_bytes` under the current
+    /// `WAL_WRITE_LOCK` with no intervening release.
+    pub fn prepare_with_hash_hints_prevalidated(
+        baseline: WalIndexHdr,
+        baseline_bytes: [u8; WAL_INDEX_HDR_BYTES],
+        same_gate_header_verified: bool,
+        generation: WalGenerationIdentity,
+        regions: impl Into<smallvec::SmallVec<[(u32, ShmRegion); 2]>>,
+        entries: impl Into<smallvec::SmallVec<[(u32, u32, bool); 8]>>,
+        hash_hints: &[(u32, u32, usize)],
+    ) -> Result<Self> {
+        debug_assert!(
+            baseline.validate().is_ok(),
+            "prepare_with_hash_hints_prevalidated requires a valid baseline header"
+        );
+        debug_assert_eq!(
+            baseline.to_bytes(),
+            baseline_bytes,
+            "prepare_with_hash_hints_prevalidated requires exact baseline bytes"
+        );
+        Self::prepare_with_hash_hints_inner(
+            baseline,
+            baseline_bytes,
+            same_gate_header_verified,
+            generation,
+            regions.into(),
+            entries.into(),
+            hash_hints,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn prepare_with_hash_hints_inner(
+        baseline: WalIndexHdr,
+        baseline_bytes: [u8; WAL_INDEX_HDR_BYTES],
+        same_gate_header_verified: bool,
+        generation: WalGenerationIdentity,
+        regions: smallvec::SmallVec<[(u32, ShmRegion); 2]>,
+        entries: smallvec::SmallVec<[(u32, u32, bool); 8]>,
+        hash_hints: &[(u32, u32, usize)],
+    ) -> Result<Self> {
         // Stock SQLite's unindexed empty header (GH#431) has no salts yet; the
         // first append adopts this generation's, as stock's first frame does
         // (GH#443).
@@ -1593,9 +1751,16 @@ impl SharedWalIndexAppendPlan {
             }
             previous = frame;
         }
-        let baseline_bytes = baseline.to_bytes();
-        if !shared_wal_index_header_matches_bytes(&regions[0].1, &baseline_bytes)? {
-            return Err(FrankenError::BusyRecovery);
+        if !same_gate_header_verified {
+            if !shared_wal_index_header_matches_bytes(&regions[0].1, &baseline_bytes)? {
+                return Err(FrankenError::BusyRecovery);
+            }
+        } else {
+            debug_assert!(
+                shared_wal_index_header_matches_bytes(&regions[0].1, &baseline_bytes)
+                    .unwrap_or(false),
+                "same-gate prevalidated SHM header must match live region 0"
+            );
         }
         let mut entry_cursor = 0;
         let mut planned_slots = Some(smallvec::SmallVec::<[usize; 8]>::with_capacity(
@@ -1610,33 +1775,63 @@ impl SharedWalIndexAppendPlan {
                         .is_ok_and(|location| location.region == *number)
                 })
                 .count();
+            let slice = &entries[entry_cursor..entry_cursor + region_entries];
+            // Single-entry clean-tail fast path (`bd-ih8ak` Lever 5 v5): read
+            // the predecessor and target page slots under ONE `ShmRegion` lock
+            // via `atomic_copy_u32_ne` instead of two separate `atomic_load_u32_ne`
+            // calls when `entry > 1`.
+            if let &[(frame, page_number, _)] = slice {
+                let location = WalIndexFrameLocation::new(frame)?;
+                if location.entry > 1 {
+                    let (prev_word, curr_word) = region
+                        .atomic_load_u32_pair_ne(location.page_offset() - 4, Ordering::Acquire)?;
+                    if curr_word == 0 {
+                        if prev_word == 0 {
+                            return Err(FrankenError::WalCorrupt {
+                                detail: "WAL-index append would leave a frame gap".to_owned(),
+                            });
+                        }
+                        let hint_slot =
+                            hash_hints
+                                .iter()
+                                .rev()
+                                .find_map(|&(hint_region, hint_page, slot)| {
+                                    (hint_region == *number && hint_page == page_number)
+                                        .then_some(slot)
+                                });
+                        let Some(slot) = first_empty_shared_hash_slot_from_hint(
+                            region,
+                            page_number,
+                            &[],
+                            hint_slot,
+                        )?
+                        else {
+                            return Err(FrankenError::WalCorrupt {
+                                detail: "WAL-index hash table has no empty slot".to_owned(),
+                            });
+                        };
+                        if let Some(all_slots) = planned_slots.as_mut() {
+                            all_slots.push(slot);
+                        }
+                        entry_cursor += 1;
+                        continue;
+                    }
+                }
+            }
             // The common append: the slots it fills are empty and only a few
             // frames are added. Simulating it on a captured copy would copy
             // the whole segment to learn what a few probes of the live table
             // answer (see `validate_clean_tail_append`).
             if region_entries <= CLEAN_TAIL_APPEND_MAX_ENTRIES
-                && shared_wal_index_append_slots_are_empty(
-                    region,
-                    &entries[entry_cursor..entry_cursor + region_entries],
-                )?
+                && shared_wal_index_append_slots_are_empty(region, slice)?
             {
-                let slots = validate_clean_tail_append(
-                    region,
-                    *number,
-                    &entries[entry_cursor..entry_cursor + region_entries],
-                    hash_hints,
-                )?;
+                let slots = validate_clean_tail_append(region, *number, slice, hash_hints)?;
                 if let Some(all_slots) = planned_slots.as_mut() {
                     all_slots.extend_from_slice(&slots);
                 }
             } else {
                 planned_slots = None;
-                validate_append_on_captured_segment(
-                    region,
-                    *number,
-                    baseline.mx_frame,
-                    &entries[entry_cursor..entry_cursor + region_entries],
-                )?;
+                validate_append_on_captured_segment(region, *number, baseline.mx_frame, slice)?;
             }
             entry_cursor += region_entries;
         }
@@ -1701,7 +1896,46 @@ impl SharedWalIndexAppendPlan {
     /// On error retain this exact plan and its external writer owner. A retry
     /// after header publication never clears newly visible mappings.
     pub fn publish(&mut self, target: WalIndexHdr) -> Result<()> {
-        target.validate()?;
+        self.publish_inner(target, false).map(|_| ())
+    }
+
+    /// Like [`Self::publish`], for a caller that built `target` via
+    /// [`WalIndexHdr::update_checksum`] and continuously held `WAL_WRITE_LOCK`
+    /// since preparing this plan (`bd-ih8ak` Lever 5 v5).
+    ///
+    /// Skips redundant `target.validate()` and, on the initial `Prepared`
+    /// transition with `planned_slots`, skips redundant re-verification of the
+    /// live SHM header and empty clean-tail slots that `prepare` already
+    /// verified under the same held lock. Retries in `InstallingMappings`,
+    /// `PublishingHeaders`, or `HeadersPublished` still run full live checks.
+    pub fn publish_same_gate(&mut self, target: WalIndexHdr) -> Result<()> {
+        self.publish_inner(target, true).map(|_| ())
+    }
+
+    /// Like [`Self::publish_same_gate`], also returning the serialized 48-byte
+    /// WAL-index header written to `-shm` so callers can cache it without a
+    /// duplicate `to_bytes()` checksum pass (`bd-ih8ak` Lever 5 v12).
+    pub fn publish_same_gate_returning_bytes(
+        &mut self,
+        target: WalIndexHdr,
+    ) -> Result<[u8; WAL_INDEX_HDR_BYTES]> {
+        self.publish_inner(target, true)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn publish_inner(
+        &mut self,
+        target: WalIndexHdr,
+        same_gate_prevalidated: bool,
+    ) -> Result<[u8; WAL_INDEX_HDR_BYTES]> {
+        if same_gate_prevalidated {
+            debug_assert!(
+                target.validate().is_ok(),
+                "publish_same_gate requires a valid checksummed target header"
+            );
+        } else {
+            target.validate()?;
+        }
         // Over stock's unindexed empty header the first publication adopts
         // the generation's page size, checksum order and salts (GH#443);
         // `validate` above already proved the adopted page size.
@@ -1732,63 +1966,119 @@ impl SharedWalIndexAppendPlan {
         self.target = Some(target);
         match self.phase {
             SharedWalPublicationPhase::Prepared | SharedWalPublicationPhase::InstallingMappings => {
-                if !shared_wal_index_header_matches_bytes(&self.regions[0].1, &self.baseline_bytes)?
-                {
-                    return Err(FrankenError::BusyRecovery);
-                }
-                let mut planned_slots = if self.phase == SharedWalPublicationPhase::Prepared {
-                    self.planned_slots.take()
-                } else {
-                    self.planned_slots = None;
-                    None
-                };
-                self.phase = SharedWalPublicationPhase::InstallingMappings;
-                // A region whose slots for this publication are all empty
-                // has nothing to clear (see
-                // `shared_wal_index_append_slots_are_empty`). A retry after a
-                // partial installation finds its own mappings there and
-                // clears them, as before.
-                let installed = self
-                    .entries
-                    .partition_point(|&(frame, _, _)| frame <= target.mx_frame);
-                let mut cursor = 0;
-                for (number, region) in &self.regions {
-                    let in_region = self.entries[cursor..installed]
-                        .iter()
-                        .take_while(|&&(frame, _, _)| {
-                            WalIndexFrameLocation::new(frame)
-                                .is_ok_and(|location| location.region == *number)
-                        })
-                        .count();
-                    if !shared_wal_index_append_slots_are_empty(
-                        region,
-                        &self.entries[cursor..cursor + in_region],
-                    )? {
-                        // Tail cleanup can free earlier slots, so drop any
-                        // pre-cleanup planned hash positions and probe fresh.
-                        planned_slots = None;
-                        clear_shared_wal_index_tail(region, *number, self.baseline.mx_frame)?;
+                let fast_same_gate_clean_tail = same_gate_prevalidated
+                    && self.phase == SharedWalPublicationPhase::Prepared
+                    && self.planned_slots.is_some();
+                if fast_same_gate_clean_tail {
+                    debug_assert!(
+                        shared_wal_index_header_matches_bytes(
+                            &self.regions[0].1,
+                            &self.baseline_bytes
+                        )
+                        .unwrap_or(false),
+                        "same-gate publish requires unchanged baseline SHM header"
+                    );
+                    let planned_slots = self
+                        .planned_slots
+                        .take()
+                        .expect("checked planned_slots.is_some()");
+                    self.phase = SharedWalPublicationPhase::InstallingMappings;
+                    let installed = self
+                        .entries
+                        .partition_point(|&(frame, _, _)| frame <= target.mx_frame);
+                    self.installed_slots.clear();
+                    self.installed_slots.reserve(installed);
+                    for (entry_idx, &(frame, page, _)) in
+                        self.entries[..installed].iter().enumerate()
+                    {
+                        let number = WalIndexFrameLocation::new(frame)?.region;
+                        let index = if self.regions.len() == 1 && self.regions[0].0 == number {
+                            0
+                        } else {
+                            self.regions
+                                .binary_search_by_key(&number, |(region, _)| *region)
+                                .map_err(|_| FrankenError::BusyRecovery)?
+                        };
+                        let slot = if let Some(&planned) = planned_slots.get(entry_idx) {
+                            append_shared_wal_index_entry_at_preverified_slot(
+                                &self.regions[index].1,
+                                frame,
+                                page,
+                                planned,
+                            )?
+                        } else {
+                            append_shared_wal_index_entry_at_planned_slot(
+                                &self.regions[index].1,
+                                frame,
+                                page,
+                                None,
+                            )?
+                        };
+                        self.installed_slots.push((number, page, slot));
                     }
-                    cursor += in_region;
-                }
-                self.installed_slots.clear();
-                self.installed_slots.reserve(installed);
-                for (entry_idx, &(frame, page, _)) in self.entries[..installed].iter().enumerate() {
-                    let number = WalIndexFrameLocation::new(frame)?.region;
-                    let index = self
-                        .regions
-                        .binary_search_by_key(&number, |(region, _)| *region)
-                        .map_err(|_| FrankenError::BusyRecovery)?;
-                    let planned = planned_slots
-                        .as_ref()
-                        .and_then(|slots| slots.get(entry_idx).copied());
-                    let slot = append_shared_wal_index_entry_at_planned_slot(
-                        &self.regions[index].1,
-                        frame,
-                        page,
-                        planned,
-                    )?;
-                    self.installed_slots.push((number, page, slot));
+                } else {
+                    if !shared_wal_index_header_matches_bytes(
+                        &self.regions[0].1,
+                        &self.baseline_bytes,
+                    )? {
+                        return Err(FrankenError::BusyRecovery);
+                    }
+                    let mut planned_slots = if self.phase == SharedWalPublicationPhase::Prepared {
+                        self.planned_slots.take()
+                    } else {
+                        self.planned_slots = None;
+                        None
+                    };
+                    self.phase = SharedWalPublicationPhase::InstallingMappings;
+                    // A region whose slots for this publication are all empty
+                    // has nothing to clear (see
+                    // `shared_wal_index_append_slots_are_empty`). A retry after a
+                    // partial installation finds its own mappings there and
+                    // clears them, as before.
+                    let installed = self
+                        .entries
+                        .partition_point(|&(frame, _, _)| frame <= target.mx_frame);
+                    let mut cursor = 0;
+                    for (number, region) in &self.regions {
+                        let in_region = self.entries[cursor..installed]
+                            .iter()
+                            .take_while(|&&(frame, _, _)| {
+                                WalIndexFrameLocation::new(frame)
+                                    .is_ok_and(|location| location.region == *number)
+                            })
+                            .count();
+                        if !shared_wal_index_append_slots_are_empty(
+                            region,
+                            &self.entries[cursor..cursor + in_region],
+                        )? {
+                            // Tail cleanup can free earlier slots, so drop any
+                            // pre-cleanup planned hash positions and probe fresh.
+                            planned_slots = None;
+                            clear_shared_wal_index_tail(region, *number, self.baseline.mx_frame)?;
+                        }
+                        cursor += in_region;
+                    }
+                    self.installed_slots.clear();
+                    self.installed_slots.reserve(installed);
+                    for (entry_idx, &(frame, page, _)) in
+                        self.entries[..installed].iter().enumerate()
+                    {
+                        let number = WalIndexFrameLocation::new(frame)?.region;
+                        let index = self
+                            .regions
+                            .binary_search_by_key(&number, |(region, _)| *region)
+                            .map_err(|_| FrankenError::BusyRecovery)?;
+                        let planned = planned_slots
+                            .as_ref()
+                            .and_then(|slots| slots.get(entry_idx).copied());
+                        let slot = append_shared_wal_index_entry_at_planned_slot(
+                            &self.regions[index].1,
+                            frame,
+                            page,
+                            planned,
+                        )?;
+                        self.installed_slots.push((number, page, slot));
+                    }
                 }
                 self.phase = SharedWalPublicationPhase::PublishingHeaders;
             }
@@ -1796,7 +2086,7 @@ impl SharedWalIndexAppendPlan {
                 let live = read_shared_wal_index_header(&self.regions[0].1)?;
                 if live == Some(target) {
                     self.phase = SharedWalPublicationPhase::HeadersPublished;
-                    return Ok(());
+                    return Ok(target.to_bytes());
                 }
                 if live.is_some_and(|header| header != self.baseline) {
                     return Err(FrankenError::BusyRecovery);
@@ -1807,15 +2097,15 @@ impl SharedWalIndexAppendPlan {
             SharedWalPublicationPhase::HeadersPublished => {
                 let live = read_shared_wal_index_header(&self.regions[0].1)?;
                 return if live == Some(target) {
-                    Ok(())
+                    Ok(target.to_bytes())
                 } else {
                     Err(FrankenError::BusyRecovery)
                 };
             }
         }
-        publish_shared_wal_index_header(&self.regions[0].1, &target)?;
+        let bytes = publish_shared_wal_index_header_validated(&self.regions[0].1, &target)?;
         self.phase = SharedWalPublicationPhase::HeadersPublished;
-        Ok(())
+        Ok(bytes)
     }
 
     /// Retire a completed private publication while retaining its staged suffix.
@@ -4742,5 +5032,73 @@ mod tests {
         )
         .unwrap();
         assert!(fallback_plan.planned_slots.is_some());
+    }
+
+    #[test]
+    fn test_bd_ih8ak_prevalidated_prepare_and_publish_same_gate_match_canonical() {
+        let mut init = shared_header_fixture(4096, 11);
+        init.mx_frame = 0;
+        init.i_change = 1;
+        init.update_checksum().unwrap();
+        let generation = WalGenerationIdentity {
+            checkpoint_seq: 11,
+            salts: crate::WalSalts {
+                salt1: init.a_salt[0],
+                salt2: init.a_salt[1],
+            },
+        };
+
+        let canonical = ShmRegion::new(WAL_SHM_SEGMENT_BYTES);
+        let fast = ShmRegion::new(WAL_SHM_SEGMENT_BYTES);
+        publish_shared_wal_index_header(&canonical, &init).unwrap();
+        publish_shared_wal_index_header(&fast, &init).unwrap();
+
+        let mut header = init;
+        let mut hints: smallvec::SmallVec<[(u32, u32, usize); 8]> = smallvec::SmallVec::new();
+        for frame in 1_u32..=25 {
+            let page = if frame % 5 == 0 { 3 } else { 2 };
+            let mut canonical_plan = SharedWalIndexAppendPlan::prepare_with_hash_hints(
+                header,
+                generation,
+                vec![(0, canonical.share())],
+                vec![(frame, page, true)],
+                &[],
+            )
+            .unwrap();
+            let mut fast_plan = SharedWalIndexAppendPlan::prepare_with_hash_hints_prevalidated(
+                header,
+                header.to_bytes(),
+                true,
+                generation,
+                vec![(0, fast.share())],
+                vec![(frame, page, true)],
+                &hints,
+            )
+            .unwrap();
+
+            let mut target = header;
+            target.mx_frame = frame;
+            target.i_change = canonical_plan.publication_change(frame).unwrap();
+            target.n_page = 12;
+            target.a_frame_cksum = [frame, frame.wrapping_mul(31)];
+            target.update_checksum().unwrap();
+
+            canonical_plan.publish(target).unwrap();
+            fast_plan.publish_same_gate(target).unwrap();
+
+            assert_eq!(
+                canonical.lock().to_vec(),
+                fast.lock().to_vec(),
+                "prevalidated same-gate publish must be bit-identical at frame {frame}"
+            );
+            assert_eq!(
+                canonical_plan.installed_hash_slots(),
+                fast_plan.installed_hash_slots(),
+                "installed hash slots must match at frame {frame}"
+            );
+            hints.clear();
+            hints.extend_from_slice(fast_plan.installed_hash_slots());
+            header = target;
+        }
     }
 }

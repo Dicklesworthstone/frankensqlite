@@ -161,12 +161,22 @@ pub struct FrameSubmission {
     pub db_size_if_commit: u32,
 }
 
+/// Stack-backed frame list on [`TransactionFrameBatch`] (`bd-ih8ak` Lever 5 v7).
+pub type TransactionBatchFrames = smallvec::SmallVec<[FrameSubmission; 1]>;
+
+/// Stack-backed conflict/watch page list on [`TransactionFrameBatch`] (`bd-ih8ak` Lever 5 v7).
+pub type TransactionBatchPageNumbers = smallvec::SmallVec<[u32; 4]>;
+
+/// Stack-backed conflict baseline list on [`TransactionFrameBatch`] (`bd-ih8ak` Lever 5 v7).
+pub type TransactionBatchConflictBaselines =
+    smallvec::SmallVec<[TransactionConflictPageBaseline; 2]>;
+
 /// A batch of frames from a single transaction, submitted atomically.
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct TransactionFrameBatch {
     /// Frames belonging to this transaction, in write order.
-    pub frames: Vec<FrameSubmission>,
+    pub frames: TransactionBatchFrames,
     /// Pages that must obey first-committer-wins against committed WAL frames
     /// newer than this transaction's read snapshot.
     ///
@@ -174,7 +184,7 @@ pub struct TransactionFrameBatch {
     /// in the same process. These fields carry the same commit intent through
     /// the process-global WAL group-commit queue so the eventual flusher can
     /// also reject stale cross-process commits under the WAL append gate.
-    pub conflict_pages: Vec<u32>,
+    pub conflict_pages: TransactionBatchPageNumbers,
     /// WAL visibility snapshot pinned when the submitting transaction began.
     /// If another process has committed any of `conflict_pages` after this
     /// horizon, the batch must fail with BUSY_SNAPSHOT instead of appending a
@@ -189,7 +199,7 @@ pub struct TransactionFrameBatch {
     /// an otherwise unchanged WAL. The eventual flusher may admit that benign
     /// transition only when every conflict candidate has a baseline and the
     /// latest committed full-page image is identical to it.
-    pub conflict_page_baselines: Vec<TransactionConflictPageBaseline>,
+    pub conflict_page_baselines: TransactionBatchConflictBaselines,
     /// Lane-local staging context captured before group-commit submission.
     pub context: TransactionFrameBatchContext,
     /// bd-gh302 / bd-0shxy: the exact durable freelist content this batch's
@@ -254,7 +264,7 @@ pub struct TransactionFrameBatch {
     /// They are not write intent, so batches of one group-commit epoch never
     /// conflict on them. Their snapshot images are among
     /// `conflict_page_baselines`.
-    pub route_watch_pages: Vec<u32>,
+    pub route_watch_pages: TransactionBatchPageNumbers,
     /// Whether the submitting transaction's read cache kept every page it
     /// read. Only then do `route_watch_pages` reach each tree's root, so a
     /// route can be derived again from the top; otherwise a changed watch
@@ -349,12 +359,12 @@ pub struct TransactionFrameBatchContext {
 impl TransactionFrameBatch {
     /// Create a new batch with the given frames.
     #[must_use]
-    pub fn new(frames: Vec<FrameSubmission>) -> Self {
+    pub fn new(frames: impl Into<TransactionBatchFrames>) -> Self {
         Self {
-            frames,
-            conflict_pages: Vec::new(),
+            frames: frames.into(),
+            conflict_pages: TransactionBatchPageNumbers::new(),
             conflict_snapshot: None,
-            conflict_page_baselines: Vec::new(),
+            conflict_page_baselines: TransactionBatchConflictBaselines::new(),
             context: TransactionFrameBatchContext::default(),
             published_durable_freelist: None,
             freed_pages: Vec::new(),
@@ -364,7 +374,7 @@ impl TransactionFrameBatch {
             synthetic_freelist_trunk_pages: Vec::new(),
             zeroed_freelist_trunks: Vec::new(),
             reserved_per_page: 0,
-            route_watch_pages: Vec::new(),
+            route_watch_pages: TransactionBatchPageNumbers::new(),
             route_watch_complete: false,
             explicit_db_size_shrink: None,
             whole_image_replace: false,
@@ -406,8 +416,12 @@ impl TransactionFrameBatch {
     /// survive, and whether they reach each tree's root (bd-1epn5,
     /// bd-p9wzl).
     #[must_use]
-    pub fn with_route_watch(mut self, route_watch_pages: Vec<u32>, complete: bool) -> Self {
-        self.route_watch_pages = route_watch_pages;
+    pub fn with_route_watch(
+        mut self,
+        route_watch_pages: impl Into<TransactionBatchPageNumbers>,
+        complete: bool,
+    ) -> Self {
+        self.route_watch_pages = route_watch_pages.into();
         self.route_watch_complete = complete;
         self
     }
@@ -467,10 +481,10 @@ impl TransactionFrameBatch {
     #[must_use]
     pub fn with_conflict_snapshot(
         mut self,
-        conflict_pages: Vec<u32>,
+        conflict_pages: impl Into<TransactionBatchPageNumbers>,
         conflict_snapshot: Option<TransactionConflictSnapshot>,
     ) -> Self {
-        self.conflict_pages = conflict_pages;
+        self.conflict_pages = conflict_pages.into();
         self.conflict_snapshot = conflict_snapshot;
         self
     }
@@ -479,9 +493,9 @@ impl TransactionFrameBatch {
     #[must_use]
     pub fn with_conflict_page_baselines(
         mut self,
-        conflict_page_baselines: Vec<TransactionConflictPageBaseline>,
+        conflict_page_baselines: impl Into<TransactionBatchConflictBaselines>,
     ) -> Self {
-        self.conflict_page_baselines = conflict_page_baselines;
+        self.conflict_page_baselines = conflict_page_baselines.into();
         self
     }
 
@@ -536,6 +550,29 @@ pub struct SubmitReceipt {
     pub outcome: SubmitOutcome,
     /// The epoch whose completion makes this submitted batch durable.
     pub target_epoch: u64,
+}
+
+/// Result of [`GroupCommitConsolidator::submit_or_begin_immediate_flush`].
+///
+/// Consumed immediately in the synchronous submission block (never stored in
+/// collections or async state machines), so returning `TransactionFrameBatch`
+/// directly avoids an extra heap allocation on the single-writer fast path.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug)]
+pub enum SubmitOrImmediateFlush {
+    /// Standard submission receipt (`Flusher` or `Waiter`) when peers may
+    /// arrive or another epoch is already filling/flushing.
+    Submitted(SubmitReceipt),
+    /// Fast path when no peers can join (`immediate_flush == true`) and the
+    /// consolidator was idle: transitioned directly into `Flushing` for
+    /// `target_epoch` without queueing through `pending_batches`, timestamping
+    /// `filling_started`, or allocating an intermediate `Vec`.
+    ImmediateFlush {
+        /// Epoch assigned to this flush (matches `consolidator.epoch()`).
+        target_epoch: u64,
+        /// The submitted batch returned directly for immediate flushing.
+        batch: TransactionFrameBatch,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -1674,6 +1711,53 @@ impl GroupCommitConsolidator {
         })
     }
 
+    /// Submit a transaction batch and, when `immediate_flush` is true and the
+    /// consolidator has no active flush or pending batches, transition directly
+    /// into [`ConsolidationPhase::Flushing`] in one lock acquisition
+    /// (`bd-ih8ak` Lever 5 v3).
+    ///
+    /// Preserves the exact state machine transitions of [`Self::submit_batch`]
+    /// followed immediately by [`Self::begin_flush`], without queueing through
+    /// `pending_batches`, calling `Instant::now()`, or allocating a `Vec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if fallback submission fails.
+    pub fn submit_or_begin_immediate_flush(
+        &mut self,
+        batch: TransactionFrameBatch,
+        immediate_flush: bool,
+    ) -> Result<SubmitOrImmediateFlush> {
+        if immediate_flush
+            && self.phase != ConsolidationPhase::Flushing
+            && self.pending_batches.is_empty()
+        {
+            if self.phase == ConsolidationPhase::Complete {
+                self.transition_to_filling();
+            }
+            self.phase = ConsolidationPhase::Flushing;
+            self.promoted_epoch_flusher_vacant = false;
+            self.filling_started = None;
+            self.epoch += 1;
+            GLOBAL_CONSOLIDATION_METRICS.record_flush_batch_size(1);
+
+            debug!(
+                target: "fsqlite_wal::group_commit",
+                epoch = self.epoch,
+                batches = 1,
+                frames = batch.frame_count(),
+                "submit_or_begin_immediate_flush: direct FILLING → FLUSHING"
+            );
+
+            return Ok(SubmitOrImmediateFlush::ImmediateFlush {
+                target_epoch: self.epoch,
+                batch,
+            });
+        }
+        self.submit_batch(batch)
+            .map(SubmitOrImmediateFlush::Submitted)
+    }
+
     /// Whether the pending frames reached `max_group_size`: the size half of
     /// [`Self::should_flush_now`], without its delay half (bd-6a8a5).
     #[must_use]
@@ -1758,6 +1842,28 @@ impl GroupCommitConsolidator {
         );
 
         Ok(batches)
+    }
+
+    /// Enter `Flushing` directly for a sole-writer synchronous WAL commit when
+    /// no batches are currently queued or flushing (`bd-ih8ak` Lever 5 v7).
+    ///
+    /// Preserves the exact epoch/phase invariants of `submit_batch` + `begin_flush`:
+    /// any peer submitting concurrently while this epoch is in `Flushing` queues
+    /// into `next_epoch_batches` with `target_epoch = returned_epoch + 1` and is
+    /// promoted by `complete_flush()`.
+    #[must_use]
+    pub fn try_begin_sole_sync_flush(&mut self) -> Option<u64> {
+        if self.phase != ConsolidationPhase::Complete
+            || !self.pending_batches.is_empty()
+            || !self.next_epoch_batches.is_empty()
+        {
+            return None;
+        }
+        self.phase = ConsolidationPhase::Flushing;
+        self.promoted_epoch_flusher_vacant = false;
+        self.epoch += 1;
+        GLOBAL_CONSOLIDATION_METRICS.record_flush_batch_size(1);
+        Some(self.epoch)
     }
 
     /// Mark the current flush as complete. Waiters can now proceed.
@@ -3185,7 +3291,7 @@ mod tests {
             });
         assert_eq!(batch.frame_count(), 1);
         assert!(!batch.has_commit_frame());
-        assert_eq!(batch.conflict_pages, vec![5, 10]);
+        assert_eq!(batch.conflict_pages.as_slice(), &[5, 10]);
         assert!(batch.conflict_snapshot.is_none());
         assert_eq!(batch.context.batch_id, 99);
         assert_eq!(batch.context.lane_id, 2);
@@ -3236,5 +3342,166 @@ mod tests {
         assert_eq!(copied, ws);
         let dbg = format!("{ws:?}");
         assert!(dbg.contains("WakeReasonSnapshot"));
+    }
+
+    #[test]
+    fn bd_ih8ak_submit_or_begin_immediate_flush_preserves_state_machine() {
+        let mut c = GroupCommitConsolidator::new(GroupCommitConfig::default());
+        let b1 = TransactionFrameBatch::new(vec![FrameSubmission {
+            page_number: 2,
+            page_data: vec![1_u8; 4096].into(),
+            db_size_if_commit: 2,
+        }]);
+        let immediate = c
+            .submit_or_begin_immediate_flush(b1, true)
+            .expect("idle immediate flush succeeds");
+        match immediate {
+            SubmitOrImmediateFlush::ImmediateFlush {
+                target_epoch,
+                batch,
+            } => {
+                assert_eq!(target_epoch, 1);
+                assert_eq!(c.epoch(), 1);
+                assert_eq!(c.phase(), ConsolidationPhase::Flushing);
+                assert_eq!(batch.frame_count(), 1);
+            }
+            SubmitOrImmediateFlush::Submitted(_) => {
+                panic!("idle consolidator must take ImmediateFlush fast path");
+            }
+        }
+
+        // A concurrent submitter arriving during FLUSHING must still pipeline
+        // into the next epoch as a Waiter even if it passes immediate_flush=true.
+        let b2 = TransactionFrameBatch::new(vec![FrameSubmission {
+            page_number: 3,
+            page_data: vec![2_u8; 4096].into(),
+            db_size_if_commit: 3,
+        }]);
+        let pipelined = c
+            .submit_or_begin_immediate_flush(b2, true)
+            .expect("pipelined submit during flush succeeds");
+        match pipelined {
+            SubmitOrImmediateFlush::Submitted(receipt) => {
+                assert_eq!(receipt.outcome, SubmitOutcome::Waiter);
+                assert_eq!(receipt.target_epoch, 2);
+            }
+            SubmitOrImmediateFlush::ImmediateFlush { .. } => {
+                panic!("cannot take ImmediateFlush while another epoch is flushing");
+            }
+        }
+
+        assert!(
+            c.complete_flush().expect("complete_flush promotes epoch 2"),
+            "pipelined batch must be promoted"
+        );
+        assert_eq!(c.phase(), ConsolidationPhase::Filling);
+        assert_eq!(c.pending_batch_count(), 1);
+
+        let batches = c.begin_flush().expect("begin_flush promoted epoch 2");
+        assert_eq!(c.epoch(), 2);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].frames[0].page_number, 3);
+        assert!(
+            !c.complete_flush().expect("complete_flush finishes epoch 2"),
+            "no more pipelined batches"
+        );
+        assert_eq!(c.phase(), ConsolidationPhase::Complete);
+
+        // From Complete, immediate_flush transitions cleanly to Flushing epoch 3.
+        let b3 = TransactionFrameBatch::new(vec![FrameSubmission {
+            page_number: 4,
+            page_data: vec![3_u8; 4096].into(),
+            db_size_if_commit: 4,
+        }]);
+        match c
+            .submit_or_begin_immediate_flush(b3, true)
+            .expect("complete -> immediate flush succeeds")
+        {
+            SubmitOrImmediateFlush::ImmediateFlush { target_epoch, .. } => {
+                assert_eq!(target_epoch, 3);
+                assert_eq!(c.phase(), ConsolidationPhase::Flushing);
+            }
+            SubmitOrImmediateFlush::Submitted(_) => {
+                panic!("Complete consolidator must take ImmediateFlush fast path");
+            }
+        }
+        assert!(
+            !c.complete_flush().expect("complete_flush epoch 3"),
+            "no pipelined batches"
+        );
+    }
+
+    #[test]
+    fn bd_ih8ak_l5v7_try_begin_sole_sync_flush_and_peer_pipelining() {
+        let mut c = GroupCommitConsolidator::new(GroupCommitConfig::default());
+        assert_eq!(c.phase(), ConsolidationPhase::Filling);
+        assert!(
+            c.try_begin_sole_sync_flush().is_none(),
+            "Filling phase must decline sole-sync flush until consolidator reaches Complete"
+        );
+
+        // Drive consolidator to Complete with one standard epoch.
+        let b1 = TransactionFrameBatch::new(vec![FrameSubmission {
+            page_number: 2,
+            page_data: vec![1_u8; 4096].into(),
+            db_size_if_commit: 2,
+        }]);
+        assert!(matches!(
+            c.submit_or_begin_immediate_flush(b1, true)
+                .expect("epoch 1"),
+            SubmitOrImmediateFlush::ImmediateFlush {
+                target_epoch: 1,
+                ..
+            }
+        ));
+        assert!(!c.complete_flush().expect("complete epoch 1"));
+        assert_eq!(c.phase(), ConsolidationPhase::Complete);
+
+        // From Complete with empty queues, sole-sync enters Flushing directly.
+        assert_eq!(c.try_begin_sole_sync_flush(), Some(2));
+        assert_eq!(c.phase(), ConsolidationPhase::Flushing);
+        assert_eq!(c.epoch(), 2);
+        assert!(
+            c.try_begin_sole_sync_flush().is_none(),
+            "concurrent sole-sync claim must fail while Flushing"
+        );
+
+        // Peer submitting while sole-sync is Flushing must pipeline into epoch 3.
+        let b2 = TransactionFrameBatch::new(vec![FrameSubmission {
+            page_number: 3,
+            page_data: vec![2_u8; 4096].into(),
+            db_size_if_commit: 3,
+        }]);
+        match c
+            .submit_or_begin_immediate_flush(b2, true)
+            .expect("peer submit")
+        {
+            SubmitOrImmediateFlush::Submitted(receipt) => {
+                assert_eq!(receipt.outcome, SubmitOutcome::Waiter);
+                assert_eq!(receipt.target_epoch, 3);
+            }
+            SubmitOrImmediateFlush::ImmediateFlush { .. } => {
+                panic!("peer must queue behind active sole-sync flush");
+            }
+        }
+
+        // Completing sole-sync promotes the pipelined peer into Filling.
+        assert!(
+            c.complete_flush().expect("complete sole-sync epoch 2"),
+            "pipelined peer batch must be promoted"
+        );
+        assert_eq!(c.phase(), ConsolidationPhase::Filling);
+        assert_eq!(c.pending_batch_count(), 1);
+        assert!(
+            c.try_begin_sole_sync_flush().is_none(),
+            "promoted peer batch must prevent sole-sync bypass"
+        );
+
+        let promoted = c.begin_flush().expect("flush promoted peer epoch 3");
+        assert_eq!(c.epoch(), 3);
+        assert_eq!(promoted.len(), 1);
+        assert_eq!(promoted[0].frames[0].page_number, 3);
+        assert!(!c.complete_flush().expect("complete epoch 3"));
+        assert_eq!(c.phase(), ConsolidationPhase::Complete);
     }
 }

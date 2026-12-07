@@ -602,8 +602,15 @@ impl Connection {
             .set(self.txn_replay.refused_commit_endings.get().wrapping_add(1));
     }
 
+    /// Whether a replayable lone COMMIT is currently buffering commit evidence.
+    #[inline]
+    pub(super) fn is_collecting_commit_evidence(&self) -> bool {
+        self.txn_replay.collecting_evidence.get()
+    }
+
     /// bd-7dxmt: record one piece of commit evidence, or collect it while a
     /// lone COMMIT that may be replayed is running (see [`CommitEvidence`]).
+    #[inline]
     pub(super) fn commit_evidence(&self, item: CommitEvidence) {
         if self.txn_replay.collecting_evidence.get() {
             self.txn_replay.evidence.borrow_mut().push(item);
@@ -612,6 +619,7 @@ impl Connection {
         }
     }
 
+    #[inline]
     fn apply_commit_evidence(&self, item: CommitEvidence) {
         match item {
             CommitEvidence::BusySnapshotConflict => {

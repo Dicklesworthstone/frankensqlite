@@ -1543,6 +1543,7 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
     /// any wait, sleep or retry.
     #[doc(hidden)]
     #[must_use]
+    #[inline]
     pub fn published_cancel_requested(&self) -> bool {
         self.inner.cancel_requested.load(Ordering::Acquire)
             || self.native_published_cancel_requested()
@@ -1550,6 +1551,7 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
 
     /// The attached (or else fallback) native context's published cancellation.
     #[cfg(feature = "native")]
+    #[inline]
     fn native_published_cancel_requested(&self) -> bool {
         if self.inner.has_attached_native_cx.load(Ordering::Acquire) {
             if !self
@@ -1616,11 +1618,13 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
     /// cloning `NativeCx` or reading the wall clock.
     #[cfg(feature = "native")]
     #[doc(hidden)]
+    #[inline]
     #[must_use]
     pub fn attached_native_cx_allows_uncontended_lock(&self) -> bool {
-        if !self.inner.has_attached_native_cx.load(Ordering::Acquire) {
-            return false;
-        }
+        // Fast path (`bd-ih8ak` Lever 5 v5): `shared_unbounded_native_cx` is
+        // populated only when an unbounded native context is attached, and
+        // `clear_attached_native_cx` / replacement sets
+        // `attached_native_cx_overridden` to `true`, so 2 acquire loads suffice.
         if !self
             .inner
             .attached_native_cx_overridden
@@ -1628,6 +1632,16 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
             && let Some(native) = self.inner.shared_unbounded_native_cx.get()
         {
             return !native.published_cancel_requested();
+        }
+        self.attached_native_cx_allows_uncontended_lock_slow()
+    }
+
+    #[cfg(feature = "native")]
+    #[cold]
+    #[inline(never)]
+    fn attached_native_cx_allows_uncontended_lock_slow(&self) -> bool {
+        if !self.inner.has_attached_native_cx.load(Ordering::Acquire) {
+            return false;
         }
         let attached = self.inner.attached_native_cx.lock();
         let unbounded_shared = self

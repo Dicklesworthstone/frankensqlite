@@ -523,13 +523,9 @@ impl ShmRegion {
                     .mutex
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for (index, bytes) in output.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    // SAFETY: The whole aligned range was checked before the
-                    // loop. The mapping and its local exclusion lock remain
-                    // live, and each reference is used only for one word load.
-                    let value = unsafe { atomic_u32_at(m, offset + index * 4) }.load(ordering);
-                    *bytes = value.to_ne_bytes();
-                }
+                // SAFETY: The whole aligned range was checked above; the
+                // mapping and its local exclusion lock remain live.
+                unsafe { mmap_load_u32_words_ne(m, offset, output, ordering) };
             }
         }
         Ok(())
@@ -611,23 +607,11 @@ impl ShmRegion {
                     .mutex
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for (index, bytes) in first_output.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    // SAFETY: The whole aligned range was checked before the
-                    // loop. The mapping and its local exclusion lock remain
-                    // live, and each reference is used only for one word load.
-                    let value =
-                        unsafe { atomic_u32_at(m, first_offset + index * 4) }.load(ordering);
-                    *bytes = value.to_ne_bytes();
-                }
+                // SAFETY: Both aligned ranges were checked above; the mapping
+                // and its local exclusion lock remain live.
+                unsafe { mmap_load_u32_words_ne(m, first_offset, first_output, ordering) };
                 std::sync::atomic::fence(Ordering::SeqCst);
-                for (index, bytes) in second_output.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    // SAFETY: The whole aligned range was checked before the
-                    // loop. The mapping and its local exclusion lock remain
-                    // live, and each reference is used only for one word load.
-                    let value =
-                        unsafe { atomic_u32_at(m, second_offset + index * 4) }.load(ordering);
-                    *bytes = value.to_ne_bytes();
-                }
+                unsafe { mmap_load_u32_words_ne(m, second_offset, second_output, ordering) };
             }
         }
         Ok(())
@@ -698,28 +682,13 @@ impl ShmRegion {
                     .mutex
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for (index, &exp_bytes) in words.iter().enumerate() {
-                    let expected_word = u32::from_ne_bytes(exp_bytes);
-                    // SAFETY: The whole aligned range was checked above; the
-                    // mapping and its local exclusion lock remain live.
-                    let actual =
-                        unsafe { atomic_u32_at(m, first_offset + index * 4) }.load(ordering);
-                    if actual != expected_word {
-                        return Ok(false);
-                    }
+                // SAFETY: Both aligned ranges were checked above; the mapping
+                // and its local exclusion lock remain live.
+                if !unsafe { mmap_u32_words_match_ne(m, first_offset, words, ordering) } {
+                    return Ok(false);
                 }
                 std::sync::atomic::fence(Ordering::SeqCst);
-                for (index, &exp_bytes) in words.iter().enumerate() {
-                    let expected_word = u32::from_ne_bytes(exp_bytes);
-                    // SAFETY: The whole aligned range was checked above; the
-                    // mapping and its local exclusion lock remain live.
-                    let actual =
-                        unsafe { atomic_u32_at(m, second_offset + index * 4) }.load(ordering);
-                    if actual != expected_word {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
+                Ok(unsafe { mmap_u32_words_match_ne(m, second_offset, words, ordering) })
             }
         }
     }
@@ -793,16 +762,338 @@ impl ShmRegion {
                     .mutex
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for (index, bytes) in input.as_chunks::<4>().0.iter().enumerate() {
-                    // SAFETY: The whole aligned range was checked before the
-                    // loop. The mapping and its local exclusion lock remain
-                    // live, and each reference is used only for one word store.
-                    unsafe { atomic_u32_at(m, offset + index * 4) }
-                        .store(u32::from_ne_bytes(*bytes), ordering);
+                // SAFETY: The whole aligned range was checked above; the
+                // mapping and its local exclusion lock remain live.
+                unsafe { mmap_store_u32_words_ne(m, offset, input, ordering) };
+            }
+        }
+        Ok(())
+    }
+
+    /// Store the same aligned native-endian `u32` byte slice at `first_offset`
+    /// and `second_offset`, separated by a [`Ordering::SeqCst`] fence while
+    /// holding the local backing mutex once (`bd-ih8ak` Lever 5 v13).
+    ///
+    /// Matches two [`Self::atomic_store_words_u32_ne`] calls with a `SeqCst`
+    /// fence between them (copy 2 then copy 1 of the WAL-index header).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FrankenError::OutOfRange`] before modifying either range if
+    /// either offset or `input.len()` is not a multiple of four or exceeds the
+    /// visible or backing length.
+    ///
+    /// # Panics
+    ///
+    /// Nonempty mmap stores panic for `Acquire` or `AcqRel` ordering, like
+    /// `AtomicU32::store`.
+    pub fn atomic_store_u32_pair_ne(
+        &self,
+        first_offset: usize,
+        second_offset: usize,
+        input: &[u8],
+        ordering: Ordering,
+    ) -> Result<()> {
+        let width = input.len();
+        if !first_offset.is_multiple_of(4)
+            || !second_offset.is_multiple_of(4)
+            || !width.is_multiple_of(4)
+        {
+            return Err(Self::out_of_range_unaligned_pair(
+                first_offset,
+                second_offset,
+                width,
+            ));
+        }
+        #[cfg(not(unix))]
+        let _ = ordering;
+        match &self.backing {
+            ShmRegionBacking::Heap(data) => {
+                let mut guard = data
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let first_range = self.checked_range(
+                    first_offset,
+                    width,
+                    guard.len(),
+                    "SHM atomic u32 pair store",
+                )?;
+                let second_range = self.checked_range(
+                    second_offset,
+                    width,
+                    guard.len(),
+                    "SHM atomic u32 pair store",
+                )?;
+                guard[first_range].copy_from_slice(input);
+                std::sync::atomic::fence(Ordering::SeqCst);
+                guard[second_range].copy_from_slice(input);
+            }
+            #[cfg(unix)]
+            ShmRegionBacking::Mmap(m) => {
+                self.checked_range(first_offset, width, m.len, "SHM atomic u32 pair store")?;
+                self.checked_range(second_offset, width, m.len, "SHM atomic u32 pair store")?;
+                let _guard = m
+                    .mutex
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // SAFETY: Both aligned ranges were checked above; the mapping
+                // and its local exclusion lock remain live.
+                unsafe { mmap_store_u32_words_ne(m, first_offset, input, ordering) };
+                std::sync::atomic::fence(Ordering::SeqCst);
+                unsafe { mmap_store_u32_words_ne(m, second_offset, input, ordering) };
+            }
+        }
+        Ok(())
+    }
+
+    /// Atomically load two adjacent native-endian `u32` words at `offset` and
+    /// `offset + 4` while holding the local backing mutex once (`bd-ih8ak`
+    /// Lever 5 v13).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FrankenError::OutOfRange`] if `offset` is not 4-byte aligned
+    /// or `offset..offset + 8` exceeds the visible or backing length.
+    #[inline]
+    pub fn atomic_load_u32_pair_ne(&self, offset: usize, ordering: Ordering) -> Result<(u32, u32)> {
+        if !offset.is_multiple_of(4) {
+            return Err(FrankenError::OutOfRange {
+                what: "SHM atomic u32 pair load".to_owned(),
+                value: format!("unaligned offset={offset}"),
+            });
+        }
+        #[cfg(not(unix))]
+        let _ = ordering;
+        match &self.backing {
+            ShmRegionBacking::Heap(data) => {
+                let guard = data
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let range =
+                    self.checked_range(offset, 8, guard.len(), "SHM atomic u32 pair load")?;
+                let bytes = &guard[range];
+                let first = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                let second = u32::from_ne_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+                Ok((first, second))
+            }
+            #[cfg(unix)]
+            ShmRegionBacking::Mmap(m) => {
+                self.checked_range(offset, 8, m.len, "SHM atomic u32 pair load")?;
+                let _guard = m
+                    .mutex
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // SAFETY: `offset..offset + 8` was checked above and is 4-byte
+                // aligned; the mapping and its local exclusion lock remain live.
+                let (first, second) = match ordering {
+                    Ordering::Acquire => unsafe {
+                        (
+                            atomic_u32_at(m, offset).load(Ordering::Acquire),
+                            atomic_u32_at(m, offset + 4).load(Ordering::Acquire),
+                        )
+                    },
+                    Ordering::Relaxed => unsafe {
+                        (
+                            atomic_u32_at(m, offset).load(Ordering::Relaxed),
+                            atomic_u32_at(m, offset + 4).load(Ordering::Relaxed),
+                        )
+                    },
+                    Ordering::SeqCst => unsafe {
+                        (
+                            atomic_u32_at(m, offset).load(Ordering::SeqCst),
+                            atomic_u32_at(m, offset + 4).load(Ordering::SeqCst),
+                        )
+                    },
+                    other => unsafe {
+                        (
+                            atomic_u32_at(m, offset).load(other),
+                            atomic_u32_at(m, offset + 4).load(other),
+                        )
+                    },
+                };
+                Ok((first, second))
+            }
+        }
+    }
+
+    /// Atomically store one native-endian `u32` and one native-endian `u16`
+    /// while holding the local backing mutex once (`bd-ih8ak` Lever 5 v13).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FrankenError::OutOfRange`] before modifying either word if
+    /// alignment or bounds checks fail.
+    #[inline]
+    pub fn atomic_store_u32_and_u16_ne(
+        &self,
+        u32_offset: usize,
+        u32_value: u32,
+        u16_offset: usize,
+        u16_value: u16,
+        ordering: Ordering,
+    ) -> Result<()> {
+        if !u32_offset.is_multiple_of(4) || !u16_offset.is_multiple_of(2) {
+            return Err(FrankenError::OutOfRange {
+                what: "SHM atomic u32+u16 store".to_owned(),
+                value: format!("unaligned u32_offset={u32_offset} u16_offset={u16_offset}"),
+            });
+        }
+        #[cfg(not(unix))]
+        let _ = ordering;
+        match &self.backing {
+            ShmRegionBacking::Heap(data) => {
+                let mut guard = data
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let r32 =
+                    self.checked_range(u32_offset, 4, guard.len(), "SHM atomic u32+u16 store")?;
+                let r16 =
+                    self.checked_range(u16_offset, 2, guard.len(), "SHM atomic u32+u16 store")?;
+                guard[r32].copy_from_slice(&u32_value.to_ne_bytes());
+                guard[r16].copy_from_slice(&u16_value.to_ne_bytes());
+            }
+            #[cfg(unix)]
+            ShmRegionBacking::Mmap(m) => {
+                self.checked_range(u32_offset, 4, m.len, "SHM atomic u32+u16 store")?;
+                self.checked_range(u16_offset, 2, m.len, "SHM atomic u32+u16 store")?;
+                let _guard = m
+                    .mutex
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // SAFETY: Both offsets were alignment- and bounds-checked
+                // above; the mapping and its local exclusion lock remain live.
+                match ordering {
+                    Ordering::Release => unsafe {
+                        atomic_u32_at(m, u32_offset).store(u32_value, Ordering::Release);
+                        atomic_u16_at(m, u16_offset).store(u16_value, Ordering::Release);
+                    },
+                    Ordering::Relaxed => unsafe {
+                        atomic_u32_at(m, u32_offset).store(u32_value, Ordering::Relaxed);
+                        atomic_u16_at(m, u16_offset).store(u16_value, Ordering::Relaxed);
+                    },
+                    Ordering::SeqCst => unsafe {
+                        atomic_u32_at(m, u32_offset).store(u32_value, Ordering::SeqCst);
+                        atomic_u16_at(m, u16_offset).store(u16_value, Ordering::SeqCst);
+                    },
+                    other => unsafe {
+                        atomic_u32_at(m, u32_offset).store(u32_value, other);
+                        atomic_u16_at(m, u16_offset).store(u16_value, other);
+                    },
                 }
             }
         }
         Ok(())
+    }
+
+    /// Revalidate a WAL-index reader boundary (`nBackfill`, optional read mark,
+    /// and copy 1 of the WAL-index header) under one backing-mutex acquisition
+    /// while preserving the exact `SeqCst` fence between `nBackfill` and the
+    /// read-mark / header checks (`bd-ih8ak` Lever 5 v13).
+    ///
+    /// Returns `Ok(Some(backfilled_frames))` when both the optional read mark
+    /// and copy 1 of the header match `expected_header`; `Ok(None)` on any
+    /// mismatch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FrankenError::OutOfRange`] if any offset or `expected_header`
+    /// length is unaligned or exceeds the region bounds.
+    #[inline]
+    pub fn atomic_revalidate_wal_reader_ne(
+        &self,
+        backfill_offset: usize,
+        read_mark_check: Option<(usize, u32)>,
+        expected_header: &[u8],
+    ) -> Result<Option<u32>> {
+        let header_len = expected_header.len();
+        if !backfill_offset.is_multiple_of(4)
+            || !header_len.is_multiple_of(4)
+            || read_mark_check.is_some_and(|(off, _)| !off.is_multiple_of(4))
+        {
+            return Err(FrankenError::OutOfRange {
+                what: "SHM atomic WAL reader revalidate".to_owned(),
+                value: format!(
+                    "unaligned backfill={backfill_offset} header_len={header_len} mark={read_mark_check:?}"
+                ),
+            });
+        }
+        match &self.backing {
+            ShmRegionBacking::Heap(data) => {
+                let guard = data
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let backfill_range = self.checked_range(
+                    backfill_offset,
+                    4,
+                    guard.len(),
+                    "SHM atomic WAL reader revalidate",
+                )?;
+                let mark_range = if let Some((mark_offset, _)) = read_mark_check {
+                    Some(self.checked_range(
+                        mark_offset,
+                        4,
+                        guard.len(),
+                        "SHM atomic WAL reader revalidate",
+                    )?)
+                } else {
+                    None
+                };
+                let hdr_range = self.checked_range(
+                    0,
+                    header_len,
+                    guard.len(),
+                    "SHM atomic WAL reader revalidate",
+                )?;
+                let b = &guard[backfill_range];
+                let backfilled_frames = u32::from_ne_bytes([b[0], b[1], b[2], b[3]]);
+                std::sync::atomic::fence(Ordering::SeqCst);
+                if let (Some((_, expected_mark)), Some(mr)) = (read_mark_check, mark_range) {
+                    let mb = &guard[mr];
+                    let actual_mark = u32::from_ne_bytes([mb[0], mb[1], mb[2], mb[3]]);
+                    if actual_mark != expected_mark {
+                        return Ok(None);
+                    }
+                }
+                if &guard[hdr_range] != expected_header {
+                    return Ok(None);
+                }
+                Ok(Some(backfilled_frames))
+            }
+            #[cfg(unix)]
+            ShmRegionBacking::Mmap(m) => {
+                self.checked_range(
+                    backfill_offset,
+                    4,
+                    m.len,
+                    "SHM atomic WAL reader revalidate",
+                )?;
+                if let Some((mark_offset, _)) = read_mark_check {
+                    self.checked_range(mark_offset, 4, m.len, "SHM atomic WAL reader revalidate")?;
+                }
+                self.checked_range(0, header_len, m.len, "SHM atomic WAL reader revalidate")?;
+                let (words, _) = expected_header.as_chunks::<4>();
+                let _guard = m
+                    .mutex
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // SAFETY: All ranges were alignment- and bounds-checked above;
+                // the mapping and its local exclusion lock remain live.
+                let backfilled_frames =
+                    unsafe { atomic_u32_at(m, backfill_offset) }.load(Ordering::Acquire);
+                std::sync::atomic::fence(Ordering::SeqCst);
+                if let Some((mark_offset, expected_mark)) = read_mark_check {
+                    let actual_mark =
+                        unsafe { atomic_u32_at(m, mark_offset) }.load(Ordering::Acquire);
+                    if actual_mark != expected_mark {
+                        return Ok(None);
+                    }
+                }
+                if !unsafe { mmap_u32_words_match_ne(m, 0, words, Ordering::Acquire) } {
+                    return Ok(None);
+                }
+                Ok(Some(backfilled_frames))
+            }
+        }
     }
 
     /// Atomically store a native-endian `u32` at the given byte offset.
@@ -1522,6 +1813,141 @@ unsafe fn atomic_u64_at<'a>(ptr: *mut u8, offset: usize) -> &'a AtomicU64 {
     // page-aligned base addresses, and `checked_aligned_u64_offset()` ensures
     // the final byte offset stays 8-byte aligned and in-bounds.
     unsafe { &*ptr.add(offset).cast::<AtomicU64>() }
+}
+
+/// Load a contiguous run of 4-byte-aligned native-endian `u32` words from an
+/// mmap SHM region, dispatching `ordering` once outside the word loop so LLVM
+/// emits straight atomic loads without a per-word ordering switch (`bd-ih8ak`
+/// Lever 5 v13).
+#[cfg(unix)]
+#[inline]
+unsafe fn mmap_load_u32_words_ne(
+    backing: &MmapBacking,
+    offset: usize,
+    output: &mut [u8],
+    ordering: Ordering,
+) {
+    let (chunks, _) = output.as_chunks_mut::<4>();
+    match ordering {
+        Ordering::Acquire => {
+            for (index, bytes) in chunks.iter_mut().enumerate() {
+                let value =
+                    unsafe { atomic_u32_at(backing, offset + index * 4) }.load(Ordering::Acquire);
+                *bytes = value.to_ne_bytes();
+            }
+        }
+        Ordering::Relaxed => {
+            for (index, bytes) in chunks.iter_mut().enumerate() {
+                let value =
+                    unsafe { atomic_u32_at(backing, offset + index * 4) }.load(Ordering::Relaxed);
+                *bytes = value.to_ne_bytes();
+            }
+        }
+        Ordering::SeqCst => {
+            for (index, bytes) in chunks.iter_mut().enumerate() {
+                let value =
+                    unsafe { atomic_u32_at(backing, offset + index * 4) }.load(Ordering::SeqCst);
+                *bytes = value.to_ne_bytes();
+            }
+        }
+        other => {
+            for (index, bytes) in chunks.iter_mut().enumerate() {
+                let value = unsafe { atomic_u32_at(backing, offset + index * 4) }.load(other);
+                *bytes = value.to_ne_bytes();
+            }
+        }
+    }
+}
+
+/// Compare a contiguous run of 4-byte-aligned native-endian `u32` words in an
+/// mmap SHM region against `words`, dispatching `ordering` once outside the
+/// word loop (`bd-ih8ak` Lever 5 v13).
+#[cfg(unix)]
+#[inline]
+unsafe fn mmap_u32_words_match_ne(
+    backing: &MmapBacking,
+    offset: usize,
+    words: &[[u8; 4]],
+    ordering: Ordering,
+) -> bool {
+    match ordering {
+        Ordering::Acquire => {
+            for (index, &exp_bytes) in words.iter().enumerate() {
+                let actual =
+                    unsafe { atomic_u32_at(backing, offset + index * 4) }.load(Ordering::Acquire);
+                if actual != u32::from_ne_bytes(exp_bytes) {
+                    return false;
+                }
+            }
+        }
+        Ordering::Relaxed => {
+            for (index, &exp_bytes) in words.iter().enumerate() {
+                let actual =
+                    unsafe { atomic_u32_at(backing, offset + index * 4) }.load(Ordering::Relaxed);
+                if actual != u32::from_ne_bytes(exp_bytes) {
+                    return false;
+                }
+            }
+        }
+        Ordering::SeqCst => {
+            for (index, &exp_bytes) in words.iter().enumerate() {
+                let actual =
+                    unsafe { atomic_u32_at(backing, offset + index * 4) }.load(Ordering::SeqCst);
+                if actual != u32::from_ne_bytes(exp_bytes) {
+                    return false;
+                }
+            }
+        }
+        other => {
+            for (index, &exp_bytes) in words.iter().enumerate() {
+                let actual = unsafe { atomic_u32_at(backing, offset + index * 4) }.load(other);
+                if actual != u32::from_ne_bytes(exp_bytes) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Store a contiguous run of 4-byte-aligned native-endian `u32` words into an
+/// mmap SHM region, dispatching `ordering` once outside the word loop
+/// (`bd-ih8ak` Lever 5 v13).
+#[cfg(unix)]
+#[inline]
+unsafe fn mmap_store_u32_words_ne(
+    backing: &MmapBacking,
+    offset: usize,
+    input: &[u8],
+    ordering: Ordering,
+) {
+    let (chunks, _) = input.as_chunks::<4>();
+    match ordering {
+        Ordering::Release => {
+            for (index, &bytes) in chunks.iter().enumerate() {
+                unsafe { atomic_u32_at(backing, offset + index * 4) }
+                    .store(u32::from_ne_bytes(bytes), Ordering::Release);
+            }
+        }
+        Ordering::Relaxed => {
+            for (index, &bytes) in chunks.iter().enumerate() {
+                unsafe { atomic_u32_at(backing, offset + index * 4) }
+                    .store(u32::from_ne_bytes(bytes), Ordering::Relaxed);
+            }
+        }
+        Ordering::SeqCst => {
+            for (index, &bytes) in chunks.iter().enumerate() {
+                unsafe { atomic_u32_at(backing, offset + index * 4) }
+                    .store(u32::from_ne_bytes(bytes), Ordering::SeqCst);
+            }
+        }
+        other => {
+            for (index, &bytes) in chunks.iter().enumerate() {
+                unsafe { atomic_u32_at(backing, offset + index * 4) }
+                    .store(u32::from_ne_bytes(bytes), other);
+            }
+        }
+    }
 }
 
 /// Locked SHM region access guard.

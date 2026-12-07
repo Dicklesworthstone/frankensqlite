@@ -1267,6 +1267,83 @@ where
             }
         }
 
+        if pending_sql.is_empty() {
+            // Zero-copy single-line fast path (`bd-ih8ak` Lever 5 v12): borrow
+            // complete `\n`-terminated UTF-8 SQL lines straight from `BufRead`
+            // without clearing, copying into, or re-validating `line_buffer`.
+            // Multi-chunk lines, final EOF lines without `\n`, invalid UTF-8,
+            // and dot commands fall back cleanly to `read_line` below.
+            let consumed = match input.fill_buf() {
+                Ok([]) => {
+                    return Some(ShellOutcome {
+                        flow: ShellFlow::Continue,
+                        had_error,
+                    });
+                }
+                Ok(buf) => {
+                    if let Some(nl_pos) = buf.iter().position(|&byte| byte == b'\n') {
+                        let raw_line = &buf[..nl_pos];
+                        let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+                        if let Ok(line) = std::str::from_utf8(raw_line) {
+                            let trimmed = trim_fast(line);
+                            let consume_len = nl_pos + 1;
+                            if trimmed.is_empty() {
+                                Some(consume_len)
+                            } else if trimmed.as_bytes()[0] == b'.' {
+                                None
+                            } else {
+                                let scan_input = if trimmed.len() == line.len() {
+                                    trimmed
+                                } else {
+                                    line
+                                };
+                                let pending = scan_pending_input(scan_input);
+                                if pending.complete {
+                                    let ran = if pending.lone_plain_statement
+                                        && !output_uses_column_names(output_options, false)
+                                    {
+                                        execute_lone_statement(
+                                            connection,
+                                            trimmed,
+                                            trimmed,
+                                            output_options,
+                                            out,
+                                            err,
+                                        )
+                                        .await
+                                    } else {
+                                        execute_sql(connection, trimmed, output_options, out, err)
+                                            .await
+                                    };
+                                    had_error |= !ran;
+                                } else {
+                                    pending_sql.push_str(line);
+                                }
+                                Some(consume_len)
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => {
+                    pending_sql.clear();
+                    let _ = writeln!(out);
+                    continue;
+                }
+                Err(error) => {
+                    let _ = writeln!(err, "error: {error}");
+                    return None;
+                }
+            };
+            if let Some(consume_len) = consumed {
+                input.consume(consume_len);
+                continue;
+            }
+        }
+
         line_buffer.clear();
         let bytes_read = match input.read_line(&mut line_buffer) {
             Ok(bytes_read) => bytes_read,
@@ -4192,14 +4269,6 @@ fn lone_txn_control_statement(sql: &str) -> Option<&str> {
         .then(|| sql.trim_start())
 }
 
-/// The four verbs a lone plain statement starts with.
-const LONE_STATEMENT_VERBS: [&[u8]; 4] = [b"select", b"insert", b"update", b"delete"];
-
-/// Plain transaction-control verbs that [`lone_plain_statement_scan`] can also
-/// certify as complete in one pass (with `lone_plain_statement: false`,
-/// matching [`scan_pending_input_by_states`]).
-const LONE_TXN_CONTROL_VERBS: [&[u8]; 4] = [b"begin", b"commit", b"end", b"rollback"];
-
 const LONE_SCAN_OUTSIDE_LUT: [u8; 256] = {
     let mut lut = [0_u8; 256];
     lut[b'\'' as usize] = 1;
@@ -4232,22 +4301,53 @@ const LONE_SCAN_STRING_LUT: [u8; 256] = {
 /// [`scan_pending_input_by_states`] finds; `None` leaves every other input,
 /// complete or not, to that scan (bd-w4pr1.13.35, bd-ih8ak).
 fn lone_plain_statement_scan(bytes: &[u8]) -> Option<PendingInput> {
-    let start = bytes.iter().position(|byte| !byte.is_ascii_whitespace())?;
-    let word_end = bytes[start..]
-        .iter()
-        .position(|byte| !(byte.is_ascii_alphanumeric() || *byte == b'_'))
-        .map_or(bytes.len(), |length| start + length);
-    let verb = &bytes[start..word_end];
-    let is_dml_or_select = LONE_STATEMENT_VERBS
-        .iter()
-        .any(|candidate| verb.eq_ignore_ascii_case(candidate));
-    let is_txn_control = !is_dml_or_select
-        && LONE_TXN_CONTROL_VERBS
-            .iter()
-            .any(|candidate| verb.eq_ignore_ascii_case(candidate));
-    if !is_dml_or_select && !is_txn_control {
+    let mut start = 0_usize;
+    while start < bytes.len() && bytes[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    if start == bytes.len() {
         return None;
     }
+    let mut word_end = start;
+    while word_end < bytes.len()
+        && (bytes[word_end].is_ascii_alphanumeric() || bytes[word_end] == b'_')
+    {
+        word_end += 1;
+        // Longest accepted verb is `rollback` (8 bytes).
+        if word_end - start > 8 {
+            return None;
+        }
+    }
+    let verb = &bytes[start..word_end];
+    let is_dml_or_select = match verb.len() {
+        3 => {
+            if !verb.eq_ignore_ascii_case(b"end") {
+                return None;
+            }
+            false
+        }
+        5 => {
+            if !verb.eq_ignore_ascii_case(b"begin") {
+                return None;
+            }
+            false
+        }
+        6 => match verb[0] | 0x20 {
+            b'i' if verb.eq_ignore_ascii_case(b"insert") => true,
+            b's' if verb.eq_ignore_ascii_case(b"select") => true,
+            b'u' if verb.eq_ignore_ascii_case(b"update") => true,
+            b'd' if verb.eq_ignore_ascii_case(b"delete") => true,
+            b'c' if verb.eq_ignore_ascii_case(b"commit") => false,
+            _ => return None,
+        },
+        8 => {
+            if !verb.eq_ignore_ascii_case(b"rollback") {
+                return None;
+            }
+            false
+        }
+        _ => return None,
+    };
     let rest = &bytes[word_end..];
     // The lexer's word runs on through a non-ASCII byte.
     if rest.first().is_some_and(|byte| !byte.is_ascii()) {
@@ -4256,26 +4356,36 @@ fn lone_plain_statement_scan(bytes: &[u8]) -> Option<PendingInput> {
     let len = rest.len();
     let mut i = 0_usize;
     while i < len {
-        while i < len && LONE_SCAN_OUTSIDE_LUT[usize::from(rest[i])] == 0 {
+        let mut tag = 0_u8;
+        while i < len {
+            tag = LONE_SCAN_OUTSIDE_LUT[usize::from(rest[i])];
+            if tag != 0 {
+                break;
+            }
             i += 1;
         }
-        if i == len {
+        if tag == 0 {
             return None;
         }
-        match LONE_SCAN_OUTSIDE_LUT[usize::from(rest[i])] {
+        match tag {
             1 => {
                 // Single-quoted string literal: scan until its closing quote,
                 // refusing `"`, backtick, `[`, `--`, and `/*` inside strings
                 // exactly as the state scan does for `plain`.
                 i += 1;
                 loop {
-                    while i < len && LONE_SCAN_STRING_LUT[usize::from(rest[i])] == 0 {
+                    let mut str_tag = 0_u8;
+                    while i < len {
+                        str_tag = LONE_SCAN_STRING_LUT[usize::from(rest[i])];
+                        if str_tag != 0 {
+                            break;
+                        }
                         i += 1;
                     }
-                    if i == len {
+                    if str_tag == 0 {
                         return None;
                     }
-                    match LONE_SCAN_STRING_LUT[usize::from(rest[i])] {
+                    match str_tag {
                         1 => {
                             i += 1;
                             break;

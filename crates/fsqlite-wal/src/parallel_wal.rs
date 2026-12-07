@@ -923,6 +923,65 @@ pub fn resolve_parallel_wal_control_surface_from_env() -> ParallelWalControlSurf
 /// the lanes that contributed to that range, the exact ordered WAL frame
 /// contents, and the pager-visible metadata that must be published once the
 /// ordered residue completes.
+/// Stack-backed batch-id list for group-commit durability requests (`bd-ih8ak` Lever 5 v5).
+pub type ParallelWalBatchIds = smallvec::SmallVec<[u64; 4]>;
+
+/// Stack-backed per-lane record count table for commit certificates (`bd-ih8ak` Lever 5 v5).
+pub type ParallelWalLaneRecordCounts = smallvec::SmallVec<[u32; 4]>;
+
+/// Stack-backed `(batch_id, CommitSeq)` assignment map on durability receipts (`bd-ih8ak` Lever 5 v5).
+pub type ParallelWalMemberCommitSeqs = smallvec::SmallVec<[(u64, CommitSeq); 4]>;
+
+/// Stack-backed encoded durable-certificate record bytes (`bd-ih8ak` Lever 5 v5).
+///
+/// Writes directly into a fixed 256-byte inline array for common certificates
+/// (up to 32 lanes) without `SmallVec::resize` zeroing loops or an extra copy.
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+pub enum EncodedCertificateRecord {
+    Inline { buf: [u8; 256], len: usize },
+    Heap(Vec<u8>),
+}
+
+impl EncodedCertificateRecord {
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(bytes) => bytes.as_slice(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl std::ops::Deref for EncodedCertificateRecord {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for EncodedCertificateRecord {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParallelWalCommitCertificate {
     pub format_version: u16,
@@ -932,7 +991,7 @@ pub struct ParallelWalCommitCertificate {
     pub commit_seq_hi: CommitSeq,
     pub durable_segment_epoch: u64,
     pub lane_count: u16,
-    pub lane_record_counts: Vec<u32>,
+    pub lane_record_counts: ParallelWalLaneRecordCounts,
     pub db_size_pages: u32,
     pub page_set_size: u32,
     /// BLAKE3 digest of the exact ordered WAL frame headers and payloads.
@@ -1253,6 +1312,140 @@ impl ParallelWalDurableCertificateRecord {
         Ok((record, bytes))
     }
 
+    /// Construct and encode a durable record whose `certificate` was freshly
+    /// minted in-process with a valid `certificate_crc32c` (`bd-ih8ak` Lever 5
+    /// v3), avoiding a redundant CRC32C pass over the canonical certificate
+    /// payload while still computing the full envelope CRC32C and checking
+    /// certificate validity under `debug_assertions`.
+    pub fn new_encoded_smallvec_preverified(
+        wal_generation: WalGenerationIdentity,
+        wal_frame_start: u64,
+        wal_frame_end: u64,
+        db_file_id: [u8; 16],
+        certificate: ParallelWalCommitCertificate,
+    ) -> Result<(Self, smallvec::SmallVec<[u8; 256]>), String> {
+        if wal_frame_start == 0 || wal_frame_end < wal_frame_start {
+            return Err(format!(
+                "invalid durable certificate WAL frame interval {wal_frame_start}..={wal_frame_end}"
+            ));
+        }
+        debug_assert!(
+            certificate.checksum_is_valid(),
+            "new_encoded_smallvec_preverified called with invalid certificate CRC32C"
+        );
+        let record = Self {
+            wal_generation,
+            wal_frame_start,
+            wal_frame_end,
+            db_file_id,
+            certificate,
+            frame_payload_digest_algorithm: ParallelWalFramePayloadDigestAlgorithm::Xxh3_128,
+        };
+        let bytes = record.encode_smallvec_inner(false)?;
+        Ok((record, bytes))
+    }
+
+    /// Construct and encode a durable record directly into a stack-backed
+    /// [`EncodedCertificateRecord`] while verifying `certificate_crc32c`
+    /// (`bd-ih8ak` Lever 5 v5).
+    pub fn new_encoded(
+        wal_generation: WalGenerationIdentity,
+        wal_frame_start: u64,
+        wal_frame_end: u64,
+        db_file_id: [u8; 16],
+        certificate: ParallelWalCommitCertificate,
+    ) -> Result<(Self, EncodedCertificateRecord), String> {
+        if wal_frame_start == 0 || wal_frame_end < wal_frame_start {
+            return Err(format!(
+                "invalid durable certificate WAL frame interval {wal_frame_start}..={wal_frame_end}"
+            ));
+        }
+        let record = Self {
+            wal_generation,
+            wal_frame_start,
+            wal_frame_end,
+            db_file_id,
+            certificate,
+            frame_payload_digest_algorithm: ParallelWalFramePayloadDigestAlgorithm::Xxh3_128,
+        };
+        let bytes = record.encode_record_inner(true)?;
+        Ok((record, bytes))
+    }
+
+    /// Construct and encode a durable record whose `certificate` was freshly
+    /// minted in-process with a valid `certificate_crc32c` (`bd-ih8ak` Lever 5
+    /// v5), writing directly into a stack-backed [`EncodedCertificateRecord`]
+    /// with zero `SmallVec::resize` overhead and zero extra copy.
+    pub fn new_encoded_preverified(
+        wal_generation: WalGenerationIdentity,
+        wal_frame_start: u64,
+        wal_frame_end: u64,
+        db_file_id: [u8; 16],
+        certificate: ParallelWalCommitCertificate,
+    ) -> Result<(Self, EncodedCertificateRecord), String> {
+        if wal_frame_start == 0 || wal_frame_end < wal_frame_start {
+            return Err(format!(
+                "invalid durable certificate WAL frame interval {wal_frame_start}..={wal_frame_end}"
+            ));
+        }
+        debug_assert!(
+            certificate.checksum_is_valid(),
+            "new_encoded_preverified called with invalid certificate CRC32C"
+        );
+        let record = Self {
+            wal_generation,
+            wal_frame_start,
+            wal_frame_end,
+            db_file_id,
+            certificate,
+            frame_payload_digest_algorithm: ParallelWalFramePayloadDigestAlgorithm::Xxh3_128,
+        };
+        let bytes = record.encode_record_inner(false)?;
+        Ok((record, bytes))
+    }
+
+    /// Construct and encode a pre-verified durable record directly into a
+    /// caller-owned reusable `Vec<u8>` buffer (`bd-ih8ak` Lever 5 v12).
+    ///
+    /// Keeps the wire bytes bit-identical to [`Self::new_encoded_preverified`]
+    /// while avoiding moving a 272-byte inline array by value across frames.
+    pub fn new_encoded_preverified_into_vec(
+        wal_generation: WalGenerationIdentity,
+        wal_frame_start: u64,
+        wal_frame_end: u64,
+        db_file_id: [u8; 16],
+        certificate: ParallelWalCommitCertificate,
+        out_buf: &mut Vec<u8>,
+    ) -> Result<Self, String> {
+        if wal_frame_start == 0 || wal_frame_end < wal_frame_start {
+            return Err(format!(
+                "invalid durable certificate WAL frame interval {wal_frame_start}..={wal_frame_end}"
+            ));
+        }
+        debug_assert!(
+            certificate.checksum_is_valid(),
+            "new_encoded_preverified_into_vec called with invalid certificate CRC32C"
+        );
+        let record = Self {
+            wal_generation,
+            wal_frame_start,
+            wal_frame_end,
+            db_file_id,
+            certificate,
+            frame_payload_digest_algorithm: ParallelWalFramePayloadDigestAlgorithm::Xxh3_128,
+        };
+        let certificate_len = record.certificate.canonical_byte_len();
+        let total_len = Self::FIXED_PREFIX_SIZE
+            .saturating_add(certificate_len)
+            .saturating_add(4)
+            .saturating_add(Self::ENVELOPE_CRC_SIZE)
+            .saturating_add(Self::LENGTH_FOOTER_SIZE);
+        out_buf.clear();
+        out_buf.resize(total_len, 0);
+        record.write_encoded_into_slice(out_buf, certificate_len, false)?;
+        Ok(record)
+    }
+
     /// Encode one self-delimiting sidecar record into a stack-backed
     /// `SmallVec` (`bd-ih8ak` Lever 4: single-pass fixed-offset write into a
     /// pre-sized slice, avoiding 22 per-field `extend_from_slice` checks).
@@ -1262,19 +1455,52 @@ impl ParallelWalDurableCertificateRecord {
             .expect("unchecked certificate encoding cannot fail")
     }
 
-    fn encode_smallvec_inner(
+    fn encode_record_inner(
         &self,
         verify_certificate_crc: bool,
-    ) -> Result<smallvec::SmallVec<[u8; 256]>, String> {
+    ) -> Result<EncodedCertificateRecord, String> {
         let certificate_len = self.certificate.canonical_byte_len();
         let total_len = Self::FIXED_PREFIX_SIZE
             .saturating_add(certificate_len)
             .saturating_add(4)
             .saturating_add(Self::ENVELOPE_CRC_SIZE)
             .saturating_add(Self::LENGTH_FOOTER_SIZE);
-        let mut bytes = smallvec::SmallVec::<[u8; 256]>::new();
-        bytes.resize(total_len, 0);
-        let dst = bytes.as_mut_slice();
+        if total_len <= 256 {
+            let mut buf = [0_u8; 256];
+            self.write_encoded_into_slice(
+                &mut buf[..total_len],
+                certificate_len,
+                verify_certificate_crc,
+            )?;
+            return Ok(EncodedCertificateRecord::Inline {
+                buf,
+                len: total_len,
+            });
+        }
+        let mut bytes = vec![0_u8; total_len];
+        self.write_encoded_into_slice(&mut bytes, certificate_len, verify_certificate_crc)?;
+        Ok(EncodedCertificateRecord::Heap(bytes))
+    }
+
+    fn encode_smallvec_inner(
+        &self,
+        verify_certificate_crc: bool,
+    ) -> Result<smallvec::SmallVec<[u8; 256]>, String> {
+        match self.encode_record_inner(verify_certificate_crc)? {
+            EncodedCertificateRecord::Inline { buf, len } => {
+                Ok(smallvec::SmallVec::from_slice(&buf[..len]))
+            }
+            EncodedCertificateRecord::Heap(bytes) => Ok(smallvec::SmallVec::from_vec(bytes)),
+        }
+    }
+
+    fn write_encoded_into_slice(
+        &self,
+        dst: &mut [u8],
+        certificate_len: usize,
+        verify_certificate_crc: bool,
+    ) -> Result<(), String> {
+        let total_len = dst.len();
         let total_len_bytes = u32::try_from(total_len).unwrap_or(u32::MAX).to_le_bytes();
         dst[0..8].copy_from_slice(&PARALLEL_WAL_DURABLE_CERTIFICATE_MAGIC);
         dst[8..10].copy_from_slice(&self.record_version().to_le_bytes());
@@ -1302,7 +1528,7 @@ impl ParallelWalDurableCertificateRecord {
         let env_end = crc_end + Self::ENVELOPE_CRC_SIZE;
         dst[crc_end..env_end].copy_from_slice(&envelope_crc32c.to_le_bytes());
         dst[env_end..total_len].copy_from_slice(&total_len_bytes);
-        Ok(bytes)
+        Ok(())
     }
 
     /// Encode one self-delimiting sidecar record.
@@ -1435,7 +1661,7 @@ impl ParallelWalDurableCertificateRecord {
                 "durable certificate lane count mismatch: header={lane_count}, entries={lane_record_count}"
             ));
         }
-        let mut lane_record_counts = Vec::with_capacity(lane_record_count);
+        let mut lane_record_counts = ParallelWalLaneRecordCounts::with_capacity(lane_record_count);
         for _ in 0..lane_record_count {
             lane_record_counts.push(read_record_u32(
                 bytes,
@@ -1568,9 +1794,9 @@ pub struct ParallelWalDurabilityRequest {
     /// Number of commits certified by this group, not the number of frames.
     pub batch_size: u32,
     /// Deterministic group-commit order used for per-waiter publication handoff.
-    pub batch_ids: Vec<u64>,
+    pub batch_ids: ParallelWalBatchIds,
     /// Frame/record cardinality by lane id, including zero-count lanes.
-    pub lane_record_counts: Vec<u32>,
+    pub lane_record_counts: ParallelWalLaneRecordCounts,
     pub db_size_pages: u32,
     pub page_set_size: u32,
     /// Digest of the exact ordered WAL frame headers and payloads.
@@ -1591,8 +1817,8 @@ pub struct ParallelWalDurabilityRequest {
 pub struct ParallelWalConservativeShadowEvidence {
     pub certificate_epoch: u64,
     pub durable_segment_epoch: u64,
-    pub batch_ids: Vec<u64>,
-    pub lane_record_counts: Vec<u32>,
+    pub batch_ids: ParallelWalBatchIds,
+    pub lane_record_counts: ParallelWalLaneRecordCounts,
     pub db_size_pages: u32,
     pub page_set_size: u32,
     pub wal_frame_payload_digest: [u8; 32],
@@ -1642,7 +1868,7 @@ pub struct ParallelWalDurabilityReceipt {
     pub publication_generation: u64,
     pub ordered_region_ns: u64,
     pub batch_size: u32,
-    pub member_commit_seqs: Vec<(u64, CommitSeq)>,
+    pub member_commit_seqs: ParallelWalMemberCommitSeqs,
     pub lookup_mode: ParallelWalLookupMode,
     pub control_mode: ParallelWalOperatingMode,
     pub shadow_certificate_verdict: ParallelWalShadowVerdict,
@@ -1687,6 +1913,185 @@ impl ParallelWalPendingPublication {
     #[must_use]
     pub fn certificate_arc(&self) -> Arc<ParallelWalCommitCertificate> {
         Arc::clone(&self.certificate)
+    }
+}
+
+/// Stack-owned sole-writer synchronous publication guard returned by
+/// [`ParallelWalDurabilityCombiner::try_prepare_sole_sync_publication`]
+/// (`bd-ih8ak` Lever 5 v7).
+///
+/// Owns the combiner's ordered-residue claim directly on the caller's stack,
+/// avoiding `pending_publication` mutex parking and `Arc` wrapper churn on
+/// uncontended synchronous WAL commits. Dropping this guard without calling
+/// [`Self::finalize`] releases the ordered residue cleanly without mutating
+/// combiner state.
+#[derive(Debug)]
+pub struct SoleSyncParallelWalPublication<'a> {
+    combiner: &'a ParallelWalDurabilityCombiner,
+    _ordered_residue: ParallelWalOrderedResidueGuard<'a>,
+    request: ParallelWalDurabilityRequest,
+    staged_state: ParallelWalCombinerState,
+    prepared: PreparedParallelWalPublication,
+    ordered_start: Option<Instant>,
+}
+
+/// Scalar summary returned by [`SoleSyncParallelWalPublication::finalize_summary`].
+///
+/// Avoids cloning the published [`ParallelWalCommitCertificate`] or building a
+/// per-member sequence vector (`bd-ih8ak` Lever 5 v12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SoleSyncParallelWalSummary {
+    pub certificate_epoch: u64,
+    pub commit_seq_lo: CommitSeq,
+    pub commit_seq_hi: CommitSeq,
+    pub db_size_pages: u32,
+}
+
+impl SoleSyncParallelWalPublication<'_> {
+    /// Certificate bytes that must precede the matching WAL commit interval.
+    #[must_use]
+    pub fn certificate(&self) -> &ParallelWalCommitCertificate {
+        &self.prepared.certificate
+    }
+
+    /// Shared handle to the prepared certificate.
+    #[must_use]
+    pub fn certificate_arc(&self) -> Arc<ParallelWalCommitCertificate> {
+        Arc::clone(&self.prepared.certificate)
+    }
+
+    /// Commit the staged combiner state after durable WAL persistence succeeds
+    /// and return a compact scalar summary without cloning the certificate.
+    #[must_use]
+    pub fn finalize_summary(self) -> SoleSyncParallelWalSummary {
+        let Self {
+            combiner,
+            _ordered_residue,
+            request,
+            mut staged_state,
+            prepared,
+            ordered_start,
+        } = self;
+        let PreparedParallelWalPublication {
+            certificate: published_arc,
+            fallback_reason,
+            shadow_certificate_verdict,
+            durability_seq,
+            publication_generation,
+            lookup_mode,
+        } = prepared;
+        let summary = SoleSyncParallelWalSummary {
+            certificate_epoch: published_arc.certificate_epoch,
+            commit_seq_lo: published_arc.commit_seq_lo,
+            commit_seq_hi: published_arc.commit_seq_hi,
+            db_size_pages: published_arc.db_size_pages,
+        };
+        let cert_crc32c = published_arc.certificate_crc32c;
+        let durable_segment_epoch = published_arc.durable_segment_epoch;
+        let page_set_size = published_arc.page_set_size;
+        let fallback_active = published_arc.fallback_active;
+
+        staged_state.visibility = ParallelWalVisibilitySnapshot {
+            certificate_epoch: summary.certificate_epoch,
+            visible_commit_seq: summary.commit_seq_hi,
+            durability_seq,
+            publication_generation,
+            db_size_pages: summary.db_size_pages,
+            page_set_size,
+            lookup_mode,
+        };
+        staged_state.durable_segment_epoch = durable_segment_epoch;
+        staged_state.last_certificate_crc32c = cert_crc32c;
+        staged_state.last_published_certificate = Some(published_arc);
+        staged_state.metrics.certificates_published = staged_state
+            .metrics
+            .certificates_published
+            .saturating_add(1);
+        staged_state.metrics.commits_published = staged_state
+            .metrics
+            .commits_published
+            .saturating_add(u64::from(request.batch_size));
+        if fallback_active {
+            staged_state.metrics.fallback_entries =
+                staged_state.metrics.fallback_entries.saturating_add(1);
+        }
+        let ordered_region_ns = ordered_start.map_or(0, |start| {
+            u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+        });
+        staged_state.metrics.ordered_region_ns_total = staged_state
+            .metrics
+            .ordered_region_ns_total
+            .saturating_add(ordered_region_ns);
+        staged_state.metrics.ordered_region_ns_max = staged_state
+            .metrics
+            .ordered_region_ns_max
+            .max(ordered_region_ns);
+
+        let mut state = combiner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev_published = state.last_published_certificate.take();
+        let prev_recycled = state.recycled_certificate.take();
+        *state = staged_state;
+        state.recycled_certificate = prev_recycled.or_else(|| {
+            prev_published.and_then(|mut cert| Arc::get_mut(&mut cert).is_some().then_some(cert))
+        });
+        drop(state);
+        drop(_ordered_residue);
+        if tracing::enabled!(target: "fsqlite::wal::durability_combiner", tracing::Level::DEBUG) {
+            tracing::debug!(
+                target: "fsqlite::wal::durability_combiner",
+                trace_id = request.trace_id,
+                scenario_id = request.scenario_id.as_ref(),
+                commit_certificate = cert_crc32c,
+                certificate_epoch = summary.certificate_epoch,
+                commit_seq_lo = summary.commit_seq_lo.get(),
+                commit_seq_hi = summary.commit_seq_hi.get(),
+                durability_seq,
+                publication_generation,
+                ordered_region_ns,
+                batch_size = request.batch_size,
+                lookup_mode = parallel_wal_lookup_mode_name(lookup_mode),
+                control_mode = parallel_wal_mode_name(request.control_mode),
+                shadow_certificate_verdict =
+                    parallel_wal_shadow_verdict_name(shadow_certificate_verdict),
+                compatibility_selector = PARALLEL_WAL_COMPATIBILITY_SELECTOR,
+                fallback_reason = parallel_wal_fallback_reason_name(fallback_reason),
+                "published durable parallel WAL commit certificate"
+            );
+        }
+        summary
+    }
+
+    /// Commit the staged combiner state after durable WAL persistence succeeds
+    /// and release the ordered-residue claim.
+    #[must_use]
+    pub fn finalize(self) -> ParallelWalDurabilityReceipt {
+        let Self {
+            combiner,
+            _ordered_residue,
+            request,
+            mut staged_state,
+            prepared,
+            ordered_start,
+        } = self;
+        let receipt =
+            finalize_parallel_wal_publication(&mut staged_state, &request, prepared, ordered_start);
+        let mut state = combiner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev_published = state.last_published_certificate.take();
+        let prev_recycled = state.recycled_certificate.take();
+        *state = staged_state;
+        state.recycled_certificate = prev_recycled.or_else(|| {
+            prev_published.and_then(|mut cert| Arc::get_mut(&mut cert).is_some().then_some(cert))
+        });
+        drop(state);
+        drop(_ordered_residue);
+        trace_parallel_wal_publication(&request, &receipt);
+        receipt
     }
 }
 
@@ -1859,6 +2264,10 @@ struct ParallelWalCombinerState {
     /// (bd-ih8ak Lever 3). Cleared whenever an external seed or floor advances
     /// the combiner state.
     last_published_certificate: Option<Arc<ParallelWalCommitCertificate>>,
+    /// Single uniquely-owned recycled certificate `Arc` reused on the next
+    /// publication via `Arc::get_mut` to eliminate per-commit 128-byte heap
+    /// churn (`bd-ih8ak` Lever 5 v11).
+    recycled_certificate: Option<Arc<ParallelWalCommitCertificate>>,
     metrics: ParallelWalCombinerMetricsSnapshot,
 }
 
@@ -1914,6 +2323,7 @@ pub struct ParallelWalDurabilityCombiner {
     state: Mutex<ParallelWalCombinerState>,
 }
 
+#[derive(Debug)]
 struct ParallelWalOrderedResidueGuard<'a> {
     claimed: &'a AtomicBool,
     wait_lock: &'a Mutex<()>,
@@ -2046,6 +2456,23 @@ impl ParallelWalDurabilityCombiner {
     /// finalized by this combiner with no intervening external seed or floor
     /// mutation (bd-ih8ak Lever 3). When true, calling
     /// [`Self::reconcile_authorized_seed`] is guaranteed to be a no-op.
+    /// Return a previously published certificate `Arc` to the combiner for
+    /// in-place reuse if this caller holds the sole remaining strong reference
+    /// (`Arc::get_mut` succeeds, proving no live pointer exists elsewhere so
+    /// `Arc::ptr_eq` identity checks cannot suffer ABA; `bd-ih8ak` Lever 5 v11).
+    pub fn recycle_certificate(&self, mut certificate: Arc<ParallelWalCommitCertificate>) {
+        if Arc::get_mut(&mut certificate).is_none() {
+            return;
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.recycled_certificate.is_none() {
+            state.recycled_certificate = Some(certificate);
+        }
+    }
+
     #[must_use]
     pub fn is_last_published_certificate(
         &self,
@@ -2243,12 +2670,21 @@ impl ParallelWalDurabilityCombiner {
         let ordered_start =
             tracing::enabled!(target: "fsqlite::wal::durability_combiner", tracing::Level::DEBUG)
                 .then(Instant::now);
-        let mut staged_state = state.clone();
+        let recycled_certificate = state.recycled_certificate.take();
+        let mut staged_state = ParallelWalCombinerState {
+            visibility: state.visibility,
+            durable_segment_epoch: state.durable_segment_epoch,
+            last_certificate_crc32c: state.last_certificate_crc32c,
+            last_published_certificate: None,
+            recycled_certificate: None,
+            metrics: state.metrics,
+        };
         let prepared = match prepare_parallel_wal_publication(
             &mut staged_state,
             &request,
             shadow_certificate,
             conservative_shadow_evidence.as_ref(),
+            recycled_certificate,
         ) {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -2449,7 +2885,12 @@ impl ParallelWalDurabilityCombiner {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev_published = state.last_published_certificate.take();
+        let prev_recycled = state.recycled_certificate.take();
         *state = staged_state;
+        state.recycled_certificate = prev_recycled.or_else(|| {
+            prev_published.and_then(|mut cert| Arc::get_mut(&mut cert).is_some().then_some(cert))
+        });
         drop(state);
         self.release_retained_ordered_residue();
         trace_parallel_wal_publication(&request, &receipt);
@@ -2468,6 +2909,59 @@ impl ParallelWalDurabilityCombiner {
         let _discarded = self.take_exact_pending_publication(pending)?;
         self.release_retained_ordered_residue();
         Ok(())
+    }
+
+    /// Prepare a stack-owned sole-writer synchronous publication when the
+    /// combiner's ordered residue is uncontended (`bd-ih8ak` Lever 5 v7).
+    ///
+    /// Avoids parking in `self.pending_publication` and allocating a
+    /// `PendingGroupCommitPublication` wrapper when the caller runs durability
+    /// synchronously with zero `.await` suspension points. Dropping the
+    /// returned guard without calling [`SoleSyncParallelWalPublication::finalize`]
+    /// releases the ordered residue without advancing combiner state.
+    pub fn try_prepare_sole_sync_publication(
+        &self,
+        request: ParallelWalDurabilityRequest,
+    ) -> Option<Result<SoleSyncParallelWalPublication<'_>, ParallelWalCombinerError>> {
+        let ordered_residue = self.try_claim_ordered_residue().ok()?;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ordered_start =
+            tracing::enabled!(target: "fsqlite::wal::durability_combiner", tracing::Level::DEBUG)
+                .then(Instant::now);
+        let recycled_certificate = state.recycled_certificate.take();
+        let mut staged_state = ParallelWalCombinerState {
+            visibility: state.visibility,
+            durable_segment_epoch: state.durable_segment_epoch,
+            last_certificate_crc32c: state.last_certificate_crc32c,
+            last_published_certificate: None,
+            recycled_certificate: None,
+            metrics: state.metrics,
+        };
+        let prepared = match prepare_parallel_wal_publication(
+            &mut staged_state,
+            &request,
+            Option::<fn(&ParallelWalCommitCertificate) -> ParallelWalCommitCertificate>::None,
+            None,
+            recycled_certificate,
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                preserve_shadow_failure_metrics(&mut state, &staged_state);
+                return Some(Err(error));
+            }
+        };
+        drop(state);
+        Some(Ok(SoleSyncParallelWalPublication {
+            combiner: self,
+            _ordered_residue: ordered_residue,
+            request,
+            staged_state,
+            prepared,
+            ordered_start,
+        }))
     }
 
     pub fn certify_and_publish<F>(
@@ -2689,6 +3183,7 @@ fn prepare_parallel_wal_publication<S>(
     request: &ParallelWalDurabilityRequest,
     shadow_certificate: Option<S>,
     conservative_shadow_evidence: Option<&ParallelWalConservativeShadowEvidence>,
+    recycled_certificate: Option<Arc<ParallelWalCommitCertificate>>,
 ) -> Result<PreparedParallelWalPublication, ParallelWalCombinerError>
 where
     S: FnOnce(&ParallelWalCommitCertificate) -> ParallelWalCommitCertificate,
@@ -2746,8 +3241,20 @@ where
         ParallelWalLookupMode::AuthoritativeIndex
     };
 
+    let certificate_arc = match recycled_certificate {
+        Some(mut reused) => {
+            if let Some(slot) = Arc::get_mut(&mut reused) {
+                *slot = certificate;
+                reused
+            } else {
+                Arc::new(certificate)
+            }
+        }
+        None => Arc::new(certificate),
+    };
+
     Ok(PreparedParallelWalPublication {
-        certificate: Arc::new(certificate),
+        certificate: certificate_arc,
         fallback_reason,
         shadow_certificate_verdict,
         durability_seq,
@@ -2781,8 +3288,8 @@ fn finalize_parallel_wal_publication(
         publication_generation,
         lookup_mode,
     } = prepared;
-    let published_arc = Arc::clone(&certificate);
-    let certificate = Arc::try_unwrap(certificate).unwrap_or_else(|arc| (*arc).clone());
+    let published_arc = certificate;
+    let certificate = (*published_arc).clone();
 
     state.visibility = ParallelWalVisibilitySnapshot {
         certificate_epoch: certificate.certificate_epoch,
@@ -5983,7 +6490,7 @@ mod tests {
             commit_seq_hi: CommitSeq::new(5),
             durable_segment_epoch: 9,
             lane_count: 4,
-            lane_record_counts: vec![2, 3, 0, 1],
+            lane_record_counts: smallvec::smallvec![2, 3, 0, 1],
             db_size_pages: 100,
             page_set_size: 6,
             wal_frame_payload_digest: [0xA5; 32],
@@ -6276,8 +6783,8 @@ mod tests {
             certificate_epoch: 0,
             durable_segment_epoch: 0,
             batch_size: 2,
-            batch_ids: vec![101, 102],
-            lane_record_counts: vec![3, 2],
+            batch_ids: smallvec::smallvec![101, 102],
+            lane_record_counts: smallvec::smallvec![3, 2],
             db_size_pages: 17,
             page_set_size: 5,
             wal_frame_payload_digest: test_wal_frame_payload_digest(),
@@ -6305,7 +6812,7 @@ mod tests {
 
         let mut next_request = durability_request(ParallelWalOperatingMode::Auto);
         next_request.batch_size = 3;
-        next_request.batch_ids = vec![201, 202, 203];
+        next_request.batch_ids = smallvec::smallvec![201, 202, 203];
         next_request.certificate_epoch = 2;
         next_request.durable_segment_epoch = 2;
         let second = first_combiner
@@ -6392,8 +6899,8 @@ mod tests {
             .expect("peer should import the first certificate");
         let mut peer_request = durability_request(ParallelWalOperatingMode::Auto);
         peer_request.batch_size = 1;
-        peer_request.batch_ids = vec![201];
-        peer_request.lane_record_counts = vec![1];
+        peer_request.batch_ids = smallvec::smallvec![201];
+        peer_request.lane_record_counts = smallvec::smallvec![1];
         let peer_commit = peer
             .certify_and_publish(peer_request, |_| Ok(()))
             .expect("peer should publish the next certificate");
@@ -6411,7 +6918,7 @@ mod tests {
         );
 
         let mut next_request = durability_request(ParallelWalOperatingMode::Auto);
-        next_request.batch_ids = vec![301, 302];
+        next_request.batch_ids = smallvec::smallvec![301, 302];
         let next = combiner
             .certify_and_publish(next_request, |_| Ok(()))
             .expect("the next certificate must start above the durable floor");
@@ -7082,7 +7589,7 @@ mod tests {
         let second_combiner = Arc::clone(&combiner);
         let second = std::thread::spawn(move || {
             let mut request = durability_request(ParallelWalOperatingMode::Auto);
-            request.batch_ids = vec![201, 202];
+            request.batch_ids = smallvec::smallvec![201, 202];
             second_combiner.certify_and_publish(request, |_| Ok(()))
         });
 
@@ -7243,7 +7750,7 @@ mod tests {
             let retry_cx = test_cx();
             let retry_side_effects = Arc::clone(&durable_side_effects);
             let mut next_request = durability_request(ParallelWalOperatingMode::Auto);
-            next_request.batch_ids = vec![201, 202];
+            next_request.batch_ids = smallvec::smallvec![201, 202];
             let next = combiner
                 .certify_and_publish_async(&retry_cx, next_request, move |_| async move {
                     retry_side_effects.fetch_add(1, AtomicOrdering::AcqRel);
@@ -7354,7 +7861,7 @@ mod tests {
 
             let visibility_after_commit = combiner.visibility_snapshot();
             let mut next_request = durability_request(ParallelWalOperatingMode::Auto);
-            next_request.batch_ids = vec![301, 302];
+            next_request.batch_ids = smallvec::smallvec![301, 302];
             let not_committed = combiner
                 .prepare_pending_publication(&cx, next_request)
                 .await
@@ -7682,8 +8189,8 @@ mod tests {
             threads.push(std::thread::spawn(move || {
                 let mut request = durability_request(ParallelWalOperatingMode::Auto);
                 request.batch_size = 1;
-                request.batch_ids = vec![u64::from(lane_id) + 1];
-                request.lane_record_counts = vec![lane_id.saturating_add(1)];
+                request.batch_ids = smallvec::smallvec![u64::from(lane_id) + 1];
+                request.lane_record_counts = smallvec::smallvec![lane_id.saturating_add(1)];
                 combiner.certify_and_publish(request, |_| {
                     durable_writes.fetch_add(1, AtomicOrdering::Relaxed);
                     Ok(())
@@ -7719,7 +8226,7 @@ mod tests {
 
     #[test]
     fn bd_ih8ak_certificate_crc_single_pass_parity_and_last_published_arc_identity() {
-        for lane_len in [0_usize, 1, 4, 16, 17, 24] {
+        for lane_len in [0_usize, 1, 4, 16, 17, 24, 64] {
             let mut cert = ParallelWalCommitCertificate {
                 format_version: PARALLEL_WAL_COMMIT_CERTIFICATE_VERSION,
                 residue: ParallelWalOrderedResidue::CommitCertificateThenPublish,
@@ -7763,6 +8270,21 @@ mod tests {
             )
             .expect("valid certificate record");
             let encoded = record.to_bytes();
+            let (preverified_record, preverified_bytes) =
+                ParallelWalDurableCertificateRecord::new_encoded_preverified(
+                    record.wal_generation,
+                    record.wal_frame_start,
+                    record.wal_frame_end,
+                    record.db_file_id,
+                    record.certificate.clone(),
+                )
+                .expect("preverified certificate record");
+            assert_eq!(preverified_record, record);
+            assert_eq!(
+                preverified_bytes.as_slice(),
+                encoded.as_slice(),
+                "new_encoded_preverified bytes must match to_bytes for lane_len={lane_len}"
+            );
             let decoded = ParallelWalDurableCertificateRecord::from_bytes(&encoded)
                 .expect("encoded record must decode cleanly");
             assert_eq!(decoded, record);
@@ -7798,5 +8320,107 @@ mod tests {
             !combiner.is_last_published_certificate(&pending.certificate),
             "external visibility floor advancement must clear last_published_certificate"
         );
+    }
+
+    #[test]
+    fn bd_ih8ak_l5v7_sole_sync_publication_finalize_and_drop_abort() {
+        let combiner = ParallelWalDurabilityCombiner::default();
+        let initial_vis = combiner.visibility_snapshot();
+
+        // 1. Preparing and dropping without finalizing must release the ordered
+        //    residue cleanly without advancing visibility or certificate state.
+        {
+            let pub_aborted = combiner
+                .try_prepare_sole_sync_publication(durability_request(
+                    ParallelWalOperatingMode::Auto,
+                ))
+                .expect("uncontended ordered residue")
+                .expect("prepare sole-sync publication");
+            let cert_arc = pub_aborted.certificate_arc();
+            assert!(
+                !combiner.is_last_published_certificate(&cert_arc),
+                "unfinalized sole-sync cert must not be published"
+            );
+            // Concurrent attempt while guard is held must see None (OrderedResidueBusy).
+            assert!(
+                combiner
+                    .try_prepare_sole_sync_publication(durability_request(
+                        ParallelWalOperatingMode::Auto,
+                    ))
+                    .is_none(),
+                "second concurrent sole-sync prepare must fail while guard is held"
+            );
+            drop(pub_aborted);
+        }
+        assert_eq!(
+            combiner.visibility_snapshot(),
+            initial_vis,
+            "dropped sole-sync publication must not advance combiner visibility"
+        );
+
+        // 2. Subsequent prepare + finalize must succeed and cache the exact Arc
+        //    as the last published certificate.
+        let pub_live = combiner
+            .try_prepare_sole_sync_publication(durability_request(ParallelWalOperatingMode::Auto))
+            .expect("ordered residue released after drop")
+            .expect("second sole-sync prepare");
+        let cert_arc = pub_live.certificate_arc();
+        let receipt = pub_live.finalize();
+        assert!(
+            combiner.is_last_published_certificate(&cert_arc),
+            "finalized sole-sync certificate Arc must match is_last_published_certificate"
+        );
+        assert_eq!(
+            combiner.visibility_snapshot().visible_commit_seq,
+            receipt.certificate.commit_seq_hi
+        );
+    }
+
+    #[test]
+    fn bd_ih8ak_l5v11_certificate_arc_recycler_reuses_unique_and_prevents_aba() {
+        let combiner = ParallelWalDurabilityCombiner::default();
+
+        // Publish cert #1 and keep an external ref (`cert1_arc`).
+        let pub1 = combiner
+            .try_prepare_sole_sync_publication(durability_request(ParallelWalOperatingMode::Auto))
+            .expect("uncontended #1")
+            .expect("prepare #1");
+        let cert1_arc = pub1.certificate_arc();
+        let cert1_ptr = Arc::as_ptr(&cert1_arc) as usize;
+        let _r1 = pub1.finalize();
+        assert!(combiner.is_last_published_certificate(&cert1_arc));
+
+        // Attempting to recycle while combiner still holds a clone (`strong_count == 2`)
+        // must decline and leave the live pointer intact.
+        combiner.recycle_certificate(Arc::clone(&cert1_arc));
+
+        // Publish cert #2: combiner drops its ref to cert #1, leaving `cert1_arc`
+        // with `strong_count == 1`.
+        let pub2 = combiner
+            .try_prepare_sole_sync_publication(durability_request(ParallelWalOperatingMode::Auto))
+            .expect("uncontended #2")
+            .expect("prepare #2");
+        let cert2_arc = pub2.certificate_arc();
+        let _r2 = pub2.finalize();
+        assert!(combiner.is_last_published_certificate(&cert2_arc));
+        assert!(!combiner.is_last_published_certificate(&cert1_arc));
+
+        // Hand unique `cert1_arc` back to the combiner; cert #3 must reuse its
+        // exact heap allocation in place with zero ABA.
+        combiner.recycle_certificate(cert1_arc);
+        let pub3 = combiner
+            .try_prepare_sole_sync_publication(durability_request(ParallelWalOperatingMode::Auto))
+            .expect("uncontended #3")
+            .expect("prepare #3");
+        let cert3_arc = pub3.certificate_arc();
+        assert_eq!(
+            Arc::as_ptr(&cert3_arc) as usize,
+            cert1_ptr,
+            "unique recycled certificate Arc must be reused in place on the next publication"
+        );
+        let r3 = pub3.finalize();
+        assert!(combiner.is_last_published_certificate(&cert3_arc));
+        assert_eq!(r3.certificate.commit_seq_hi, CommitSeq::new(6));
+        assert_ne!(Arc::as_ptr(&cert2_arc), Arc::as_ptr(&cert3_arc));
     }
 }

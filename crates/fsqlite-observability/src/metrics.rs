@@ -130,6 +130,11 @@ impl Default for Histogram {
 
 impl Histogram {
     /// Record an observation in seconds (no-op when metrics are disabled).
+    ///
+    /// Stores non-cumulative per-bucket counts (1 atomic increment per
+    /// observation instead of one per bucket `>= seconds`); [`Self::bucket_counts`]
+    /// computes the cumulative Prometheus `le` prefix sum on scrape (`bd-ih8ak`
+    /// Lever 5 v11).
     pub fn observe(&self, seconds: f64) {
         if metrics_disabled() || !seconds.is_finite() || seconds < 0.0 {
             return;
@@ -137,6 +142,7 @@ impl Histogram {
         for (i, bound) in DURATION_BUCKETS_SECONDS.iter().enumerate() {
             if seconds <= *bound {
                 self.buckets[i].fetch_add(1, Ordering::Relaxed);
+                break;
             }
         }
         self.count.fetch_add(1, Ordering::Relaxed);
@@ -172,8 +178,10 @@ impl Histogram {
     #[must_use]
     fn bucket_counts(&self) -> [u64; DURATION_BUCKETS_SECONDS.len()] {
         let mut out = [0u64; DURATION_BUCKETS_SECONDS.len()];
+        let mut cumulative = 0u64;
         for (i, b) in self.buckets.iter().enumerate() {
-            out[i] = b.load(Ordering::Relaxed);
+            cumulative = cumulative.saturating_add(b.load(Ordering::Relaxed));
+            out[i] = cumulative;
         }
         out
     }

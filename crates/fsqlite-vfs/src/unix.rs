@@ -53,6 +53,8 @@ use crate::traits::{
     WalHeaderLockGuard, yield_once,
 };
 
+#[cold]
+#[inline(never)]
 fn checkpoint_or_abort(cx: &Cx) -> Result<()> {
     cx.checkpoint().map_err(|_| FrankenError::Abort)
 }
@@ -91,6 +93,7 @@ const fn sync_writes_data_only(data_only_requested: bool) -> bool {
 /// A deadline, budget or e-process decision that has not been published yet
 /// is still seen before the first wait: the lock loop takes a full checkpoint
 /// before every backoff sleep and at the top of every retry.
+#[inline]
 pub(crate) fn checkpoint_or_abort_if_cancel_published(cx: &Cx) -> Result<()> {
     if cx.published_cancel_requested() {
         checkpoint_or_abort(cx)
@@ -600,11 +603,25 @@ enum FileLockStyle {
 /// byte-range `F_SETLK`. The non-Linux backend can fall back to whole-file
 /// `flock(2)` on EINVAL/ENOTSUP (e.g. AFP/SMB mounts or pre-10.12 Darwin),
 /// forfeiting byte-range writer concurrency.
+#[inline]
 fn fcntl_setlk(file: &impl AsFd, flock: &libc::flock) -> nix::Result<FileLockStyle> {
     #[cfg(target_os = "linux")]
     {
-        nix::fcntl::fcntl(file.as_fd(), nix::fcntl::FcntlArg::F_OFD_SETLK(flock))
-            .map(|_| FileLockStyle::ByteRange)
+        // SAFETY: `F_OFD_SETLK` takes `const struct flock *`, and `flock` is
+        // a fully-initialized `libc::flock` that outlives the call (`bd-ih8ak`
+        // Lever 5 v16 C37).
+        let ret = unsafe {
+            libc::fcntl(
+                file.as_fd().as_raw_fd(),
+                libc::F_OFD_SETLK,
+                std::ptr::from_ref(flock),
+            )
+        };
+        if ret == -1 {
+            Err(nix::errno::Errno::last())
+        } else {
+            Ok(FileLockStyle::ByteRange)
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -635,10 +652,24 @@ fn fcntl_setlk(file: &impl AsFd, flock: &libc::flock) -> nix::Result<FileLockSty
 
 /// `F_GETLK`-family probe, mirroring [`fcntl_setlk`]'s platform split so a
 /// query observes the same OFD lock space it will later contend for.
+#[inline]
 fn fcntl_getlk(file: &impl AsFd, flock: &mut libc::flock) -> nix::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        nix::fcntl::fcntl(file.as_fd(), nix::fcntl::FcntlArg::F_OFD_GETLK(flock)).map(|_| ())
+        // SAFETY: `F_OFD_GETLK` fills `flock` in place; `flock` is a valid
+        // mutable `libc::flock` that outlives the call.
+        let ret = unsafe {
+            libc::fcntl(
+                file.as_fd().as_raw_fd(),
+                libc::F_OFD_GETLK,
+                std::ptr::from_mut(flock),
+            )
+        };
+        if ret == -1 {
+            Err(nix::errno::Errno::last())
+        } else {
+            Ok(())
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -838,8 +869,20 @@ fn posix_wal_header_lock_byte_range(
         let res = {
             #[cfg(target_os = "linux")]
             {
-                nix::fcntl::fcntl(file.as_fd(), nix::fcntl::FcntlArg::F_OFD_SETLK(&flock))
-                    .map(|_| ())
+                // SAFETY: `F_OFD_SETLK` accepts `const struct flock *` and
+                // `flock` is fully initialized and outlives the call.
+                let ret = unsafe {
+                    libc::fcntl(
+                        file.as_fd().as_raw_fd(),
+                        libc::F_OFD_SETLK,
+                        std::ptr::from_ref(&flock),
+                    )
+                };
+                if ret == -1 {
+                    Err(nix::errno::Errno::last())
+                } else {
+                    Ok(())
+                }
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -2453,12 +2496,21 @@ impl Vfs for UnixVfs {
     }
 
     fn path_file_identity(&self, _cx: &Cx, path: &Path) -> Result<Option<FileIdentity>> {
-        use std::os::unix::fs::MetadataExt;
         // `stat` follows symlinks exactly as `open` does, and opens no
         // descriptor, so it cannot disturb this process's fcntl locks.
-        Ok(fs::metadata(path)
-            .ok()
-            .map(|meta| FileIdentity::from_unix_parts(meta.dev(), meta.ino())))
+        #[cfg(target_os = "linux")]
+        {
+            Ok(statx_path_identity_and_size(path, true)
+                .ok()
+                .map(|(identity, _, _)| identity))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(fs::metadata(path)
+                .ok()
+                .map(|meta| FileIdentity::from_unix_parts(meta.dev(), meta.ino())))
+        }
     }
 
     fn path_file_identity_and_size(
@@ -2466,13 +2518,22 @@ impl Vfs for UnixVfs {
         _cx: &Cx,
         path: &Path,
     ) -> Result<Option<(FileIdentity, Option<u64>)>> {
-        use std::os::unix::fs::MetadataExt;
-        Ok(fs::metadata(path).ok().map(|meta| {
-            (
-                FileIdentity::from_unix_parts(meta.dev(), meta.ino()),
-                Some(meta.len()),
-            )
-        }))
+        #[cfg(target_os = "linux")]
+        {
+            Ok(statx_path_identity_and_size(path, true)
+                .ok()
+                .map(|(identity, size, _)| (identity, Some(size))))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(fs::metadata(path).ok().map(|meta| {
+                (
+                    FileIdentity::from_unix_parts(meta.dev(), meta.ino()),
+                    Some(meta.len()),
+                )
+            }))
+        }
     }
 
     fn probe_foreign_wal_participation(
@@ -6284,6 +6345,9 @@ impl VfsFile for UnixFile {
             .ok_or_else(|| FrankenError::LockFailed {
                 detail: "shm_map file length overflow".to_string(),
             })?;
+        #[cfg(target_os = "linux")]
+        let current_len = statx_fd_len(&info.file).map_err(FrankenError::Io)?;
+        #[cfg(not(target_os = "linux"))]
         let current_len = info.file.metadata().map_err(FrankenError::Io)?.len();
         if target_len > current_len {
             info.backing_check_required = true;
@@ -7181,6 +7245,204 @@ impl Drop for UnixFile {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// Pre-convert a filesystem path to a NUL-terminated `CString` for repeated
+/// Linux `statx` probes without per-call NUL scanning or stack copying
+/// (`bd-ih8ak` Lever 5 v14).
+#[cfg(target_os = "linux")]
+pub(crate) fn path_to_cstring(path: &Path) -> Option<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt as _;
+    std::ffi::CString::new(path.as_os_str().as_bytes()).ok()
+}
+
+/// Probe `(FileIdentity, byte_len, is_regular_file)` directly via Linux
+/// `libc::statx`, avoiding `std::fs::metadata`'s per-call `CString` copy,
+/// 256-byte zero-init, and `FileAttr` materialization while emitting the exact
+/// same `statx` syscall (`bd-ih8ak` Lever 5 v14).
+#[cfg(target_os = "linux")]
+pub(crate) fn statx_cstr_identity_size_is_file(
+    c_path: &std::ffi::CStr,
+    follow_symlinks: bool,
+) -> std::io::Result<(FileIdentity, u64, bool)> {
+    let flags = if follow_symlinks {
+        libc::AT_STATX_SYNC_AS_STAT
+    } else {
+        libc::AT_SYMLINK_NOFOLLOW | libc::AT_STATX_SYNC_AS_STAT
+    };
+    let mask = libc::STATX_TYPE | libc::STATX_INO | libc::STATX_SIZE;
+    let mut stx = std::mem::MaybeUninit::<libc::statx>::uninit();
+    // SAFETY: `c_path` is a valid NUL-terminated C string and `stx` points to
+    // writable stack storage for `libc::statx`.
+    let rc = unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            flags,
+            mask,
+            stx.as_mut_ptr(),
+        )
+    };
+    if rc == 0 {
+        // SAFETY: `libc::statx` succeeded and initialized the requested fields.
+        let (dev_major, dev_minor, ino, size, mode) = unsafe {
+            let ptr = stx.as_ptr();
+            (
+                (*ptr).stx_dev_major,
+                (*ptr).stx_dev_minor,
+                (*ptr).stx_ino,
+                (*ptr).stx_size,
+                (*ptr).stx_mode,
+            )
+        };
+        let dev = libc::makedev(dev_major, dev_minor);
+        let is_file = (u32::from(mode) & libc::S_IFMT) == libc::S_IFREG;
+        return Ok((FileIdentity::from_unix_parts(dev, ino), size, is_file));
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ENOSYS) {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::MetadataExt as _;
+        let path = Path::new(std::ffi::OsStr::from_bytes(c_path.to_bytes()));
+        let meta = if follow_symlinks {
+            fs::metadata(path)?
+        } else {
+            fs::symlink_metadata(path)?
+        };
+        return Ok((
+            FileIdentity::from_unix_parts(meta.dev(), meta.ino()),
+            meta.len(),
+            meta.is_file(),
+        ));
+    }
+    Err(err)
+}
+
+/// Probe `(FileIdentity, byte_len, is_regular_file)` for a `&Path` via Linux
+/// `libc::statx` using uninitialized stack storage for paths under 384 bytes
+/// (`bd-ih8ak` Lever 5 v14).
+#[cfg(target_os = "linux")]
+pub(crate) fn statx_path_identity_and_size(
+    path: &Path,
+    follow_symlinks: bool,
+) -> std::io::Result<(FileIdentity, u64, bool)> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let raw = path.as_os_str().as_bytes();
+    if raw.len() < 384 && !raw.contains(&0) {
+        let mut buf = std::mem::MaybeUninit::<[u8; 384]>::uninit();
+        let ptr = buf.as_mut_ptr().cast::<u8>();
+        // SAFETY: `raw.len() < 384`, so `raw.len() + 1` fits in `buf`. We
+        // write all `raw.len()` bytes followed by the terminating NUL byte,
+        // and verified above that `raw` contains no interior NUL.
+        let c_path = unsafe {
+            std::ptr::copy_nonoverlapping(raw.as_ptr(), ptr, raw.len());
+            *ptr.add(raw.len()) = 0;
+            std::ffi::CStr::from_ptr(ptr.cast::<libc::c_char>())
+        };
+        return statx_cstr_identity_size_is_file(c_path, follow_symlinks);
+    }
+    let c_path =
+        std::ffi::CString::new(raw).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    statx_cstr_identity_size_is_file(&c_path, follow_symlinks)
+}
+
+/// Probe the byte length of an open file descriptor directly via Linux
+/// `libc::statx(fd, "", AT_EMPTY_PATH, STATX_SIZE, ...)` (`bd-ih8ak` Lever 5
+/// v14).
+#[cfg(target_os = "linux")]
+fn statx_fd_len(file: &File) -> std::io::Result<u64> {
+    let mut stx = std::mem::MaybeUninit::<libc::statx>::uninit();
+    // SAFETY: `file.as_raw_fd()` is a live descriptor, `c""` is a valid empty
+    // NUL-terminated C string with `AT_EMPTY_PATH`, and `stx` points to
+    // writable stack storage.
+    let rc = unsafe {
+        libc::statx(
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH | libc::AT_STATX_SYNC_AS_STAT,
+            libc::STATX_SIZE,
+            stx.as_mut_ptr(),
+        )
+    };
+    if rc == 0 {
+        // SAFETY: `libc::statx` succeeded and initialized `stx_size`.
+        return Ok(unsafe { (*stx.as_ptr()).stx_size });
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ENOSYS) {
+        return Ok(file.metadata()?.len());
+    }
+    Err(err)
+}
+
+#[cfg(test)]
+mod bd_ih8ak_l5v14_statx_tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bd_ih8ak_l5v14_statx_helpers_match_std_metadata_exactly() {
+        use std::io::Write as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file_path = dir.path().join("sample.db");
+        {
+            let mut f = File::create(&file_path).expect("create");
+            f.write_all(&[0x5A_u8; 4096]).expect("write");
+        }
+        let link_path = dir.path().join("sample.link");
+        std::os::unix::fs::symlink(&file_path, &link_path).expect("symlink");
+        let missing_path = dir.path().join("does_not_exist.db");
+
+        // Regular file: follow_symlinks = true and false must match std::fs.
+        let std_meta = fs::metadata(&file_path).expect("std meta");
+        let std_lmeta = fs::symlink_metadata(&file_path).expect("std lmeta");
+        let expected_id = FileIdentity::from_unix_parts(std_meta.dev(), std_meta.ino());
+        assert_eq!(
+            statx_path_identity_and_size(&file_path, true).expect("statx follow"),
+            (expected_id, std_meta.len(), true)
+        );
+        let cstr = path_to_cstring(&file_path).expect("cstring");
+        assert_eq!(
+            statx_cstr_identity_size_is_file(&cstr, false).expect("statx nofollow"),
+            (
+                FileIdentity::from_unix_parts(std_lmeta.dev(), std_lmeta.ino()),
+                std_lmeta.len(),
+                true
+            )
+        );
+
+        // Symlink: follow=true reports target regular file; follow=false reports symlink (is_file=false).
+        let (follow_id, follow_len, follow_is_file) =
+            statx_path_identity_and_size(&link_path, true).expect("statx link follow");
+        assert_eq!(
+            (follow_id, follow_len, follow_is_file),
+            (expected_id, 4096, true)
+        );
+        let link_lmeta = fs::symlink_metadata(&link_path).expect("link lmeta");
+        let (nofollow_id, nofollow_len, nofollow_is_file) =
+            statx_path_identity_and_size(&link_path, false).expect("statx link nofollow");
+        assert_eq!(
+            (nofollow_id, nofollow_len, nofollow_is_file),
+            (
+                FileIdentity::from_unix_parts(link_lmeta.dev(), link_lmeta.ino()),
+                link_lmeta.len(),
+                false
+            )
+        );
+
+        // Open fd length must match File::metadata().len().
+        let opened = File::open(&file_path).expect("open");
+        assert_eq!(
+            statx_fd_len(&opened).expect("statx fd len"),
+            opened.metadata().expect("fd meta").len()
+        );
+
+        // Missing file returns NotFound.
+        let err = statx_path_identity_and_size(&missing_path, true).expect_err("missing");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+}
 
 #[cfg(test)]
 mod tests {
