@@ -65853,6 +65853,19 @@ impl Connection {
                     select,
                     column_reference_preflight,
                 )?;
+                // bd-h4lyw: reject aggregate/window calls in JOIN ON before
+                // filter folds can drop `0 AND count(*)`. If a misuse is found
+                // and column preflight was skipped, resolve columns first so
+                // `JOIN u ON count(nosuchcol)` reports `no such column` first,
+                // matching SQLite 3.54.1.
+                if let Err(err) = self.with_fallback_function_registry(|| {
+                    check_select_join_on_aggregate_window_misuse(select)
+                }) {
+                    if !column_reference_preflight {
+                        self.validate_select_column_references(select)?;
+                    }
+                    return Err(err);
+                }
                 let collation_registry = lock_unpoisoned(self.collation_registry.as_ref()).clone();
                 validate_select_collation_consumers(
                     self,
@@ -65875,6 +65888,16 @@ impl Connection {
                         select,
                         column_reference_preflight,
                     )?;
+                    // bd-h4lyw: reject aggregate/window misuse in INSERT ... SELECT
+                    // sources (e.g. `INSERT INTO t SELECT a FROM h WHERE count(*)`).
+                    if let Err(err) = self.with_fallback_function_registry(|| {
+                        validate_aggregate_window_misuse(select)
+                    }) {
+                        if !column_reference_preflight {
+                            self.validate_select_column_references(select)?;
+                        }
+                        return Err(err);
+                    }
                     let collation_registry =
                         lock_unpoisoned(self.collation_registry.as_ref()).clone();
                     validate_select_collation_consumers(
@@ -65905,6 +65928,10 @@ impl Connection {
                         select,
                         column_reference_preflight,
                     )?;
+                    // bd-h4lyw: reject aggregate/window misuse in CTAS sources.
+                    self.with_fallback_function_registry(|| {
+                        validate_aggregate_window_misuse(select)
+                    })?;
                     let collation_registry =
                         lock_unpoisoned(self.collation_registry.as_ref()).clone();
                     validate_select_collation_consumers(
@@ -66077,6 +66104,34 @@ impl Connection {
         }
 
         if let InsertSource::Values(rows) = &insert.source {
+            // bd-h4lyw: SQLite resolves INSERT ... VALUES with no FROM scope
+            // (after checking that the target table and any named target
+            // columns exist), rejecting column references such as
+            // `VALUES (abs(nosuchcol))` and `VALUES (FALSE AND nosuchcol)`
+            // while leaving parser-folded `0 AND nosuchcol` silent.
+            let target_columns_valid = {
+                let local_table = self
+                    .local_dml_target_table(&insert.table.name, insert.table.schema.as_deref());
+                if let Some(table) = local_table.as_deref() {
+                    insert.columns.is_empty()
+                        || insert.columns.iter().all(|col| {
+                            table
+                                .columns
+                                .iter()
+                                .any(|c| c.name.eq_ignore_ascii_case(col))
+                                || table.resolves_to_hidden_rowid(col)
+                        })
+                } else {
+                    drop(local_table);
+                    self.view_index_of(&insert.table.name).is_some()
+                        || self
+                            .attached_target_schema(&insert.table)
+                            .ok()
+                            .flatten()
+                            .is_some()
+                        || is_sqlite_schema_name(&insert.table.name)
+                }
+            };
             for expr in rows.iter().flatten() {
                 if expr_has_any_subquery(expr) {
                     resolver.outer_scopes.clear();
@@ -66087,6 +66142,9 @@ impl Connection {
                         &[],
                         false,
                     )?;
+                }
+                if target_columns_valid {
+                    validate_insert_values_column_refs(expr)?;
                 }
                 validate_function_call_modifiers_in_expr(expr)?;
             }
@@ -71086,6 +71144,10 @@ impl Connection {
         let empty_col_map: &[(String, String, bool)] = &[];
         let mut values = Vec::with_capacity(row_exprs.len());
         for expr in row_exprs {
+            if expr.and_folds_to_zero() {
+                values.push(SqliteValue::Integer(0));
+                continue;
+            }
             // bd-82jdw (DQS shape 3): a bare column reference in a VALUES row is
             // never resolvable — a VALUES row has no source row. Stock SQLite
             // errors "no such column: X" for an unquoted one, and (under the
@@ -142648,9 +142710,225 @@ fn nested_aggregate_misuse_error(expr: &Expr) -> FrankenError {
     FrankenError::FunctionError(message)
 }
 
+fn check_from_aggregate_window_misuse(from: &FromClause, is_aggregate_core: bool) -> Result<()> {
+    fn check_source(source: &TableOrSubquery, is_aggregate_core: bool) -> Result<()> {
+        match source {
+            TableOrSubquery::Table { .. } => Ok(()),
+            TableOrSubquery::Subquery { query, .. } => validate_aggregate_window_misuse(query),
+            TableOrSubquery::TableFunction { args, .. } => {
+                for arg in args {
+                    if expr_has_aggregate(arg) {
+                        let message = if let Some((name, span)) =
+                            rightmost_bare_aggregate_name_span(arg)
+                        {
+                            set_error_byte_offset(span.start);
+                            if is_aggregate_core {
+                                format!("misuse of aggregate: {name}()")
+                            } else {
+                                format!("misuse of aggregate function {name}()")
+                            }
+                        } else {
+                            "misuse of aggregate: ".to_owned()
+                        };
+                        return Err(FrankenError::FunctionError(message));
+                    }
+                    if expr_has_window_function(arg) {
+                        return Err(window_misuse_error(arg));
+                    }
+                }
+                Ok(())
+            }
+            TableOrSubquery::ParenJoin(nested) => {
+                check_from_aggregate_window_misuse(nested, is_aggregate_core)
+            }
+        }
+    }
+
+    check_source(&from.source, is_aggregate_core)?;
+    for join in &from.joins {
+        check_source(&join.table, is_aggregate_core)?;
+        if let Some(JoinConstraint::On(on_expr)) = &join.constraint {
+            if expr_has_aggregate(on_expr) {
+                let message =
+                    if let Some((name, span)) = rightmost_bare_aggregate_name_span(on_expr) {
+                        set_error_byte_offset(span.start);
+                        if is_aggregate_core {
+                            format!("misuse of aggregate: {name}()")
+                        } else {
+                            format!("misuse of aggregate function {name}()")
+                        }
+                    } else {
+                        "misuse of aggregate: ".to_owned()
+                    };
+                return Err(FrankenError::FunctionError(message));
+            }
+            if expr_has_window_function(on_expr) {
+                return Err(window_misuse_error(on_expr));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_select_join_on_aggregate_window_misuse(select: &SelectStatement) -> Result<()> {
+    fn check_core(core: &SelectCore) -> Result<()> {
+        if let SelectCore::Select {
+            from: Some(from), ..
+        } = core
+        {
+            check_from_aggregate_window_misuse(from, select_core_is_aggregate(core))?;
+        }
+        Ok(())
+    }
+
+    check_core(&select.body.select)?;
+    for (_, core) in &select.body.compounds {
+        check_core(core)?;
+    }
+    Ok(())
+}
+
+/// Reject unresolved column references inside an `INSERT ... VALUES` expression.
+///
+/// Mirrors SQLite's resolution of `VALUES` terms with an empty `FROM` scope:
+/// parser-folded `0 AND x` (when neither operand calls a function) and empty
+/// `IN ()` lists remain silent, while nested subqueries carry their own scope
+/// and are validated separately by [`SelectColumnReferenceResolver`].
+#[allow(clippy::too_many_lines)]
+fn validate_insert_values_column_refs(expr: &Expr) -> Result<()> {
+    if expr.and_folds_to_zero() {
+        return Ok(());
+    }
+    match expr {
+        Expr::Column(col_ref, span) => {
+            set_error_byte_offset(span.start);
+            Err(FrankenError::NoSuchColumn {
+                name: format_external_column_ref_name(col_ref),
+            })
+        }
+        Expr::BoundOuterValue { .. }
+        | Expr::Literal(_, _)
+        | Expr::Placeholder(_, _)
+        | Expr::Subquery(_, _)
+        | Expr::Exists { .. } => Ok(()),
+        Expr::BinaryOp { left, right, .. }
+        | Expr::JsonAccess {
+            expr: left,
+            path: right,
+            ..
+        } => {
+            validate_insert_values_column_refs(left)?;
+            validate_insert_values_column_refs(right)
+        }
+        Expr::UnaryOp { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Collate { expr, .. }
+        | Expr::IsNull { expr, .. } => validate_insert_values_column_refs(expr),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            validate_insert_values_column_refs(expr)?;
+            validate_insert_values_column_refs(low)?;
+            validate_insert_values_column_refs(high)
+        }
+        Expr::In { expr, set, .. } => {
+            if matches!(set, InSet::List(values) if values.is_empty()) {
+                return Ok(());
+            }
+            validate_insert_values_column_refs(expr)?;
+            if let InSet::List(values) = set {
+                for value in values {
+                    validate_insert_values_column_refs(value)?;
+                }
+            }
+            Ok(())
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            validate_insert_values_column_refs(expr)?;
+            validate_insert_values_column_refs(pattern)?;
+            if let Some(escape) = escape {
+                validate_insert_values_column_refs(escape)?;
+            }
+            Ok(())
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            if let Some(operand) = operand {
+                validate_insert_values_column_refs(operand)?;
+            }
+            for (when_expr, then_expr) in whens {
+                validate_insert_values_column_refs(when_expr)?;
+                validate_insert_values_column_refs(then_expr)?;
+            }
+            if let Some(else_expr) = else_expr {
+                validate_insert_values_column_refs(else_expr)?;
+            }
+            Ok(())
+        }
+        Expr::FunctionCall {
+            args,
+            order_by,
+            filter,
+            over,
+            ..
+        } => {
+            if let FunctionArgs::List(list) = args {
+                for arg in list {
+                    validate_insert_values_column_refs(arg)?;
+                }
+            }
+            for term in order_by {
+                validate_insert_values_column_refs(&term.expr)?;
+            }
+            if let Some(filter) = filter {
+                validate_insert_values_column_refs(filter)?;
+            }
+            if let Some(window) = over {
+                for expr in &window.partition_by {
+                    validate_insert_values_column_refs(expr)?;
+                }
+                for term in &window.order_by {
+                    validate_insert_values_column_refs(&term.expr)?;
+                }
+                if let Some(frame) = &window.frame {
+                    if let FrameBound::Preceding(e) | FrameBound::Following(e) = &frame.start {
+                        validate_insert_values_column_refs(e)?;
+                    }
+                    if let Some(FrameBound::Preceding(e) | FrameBound::Following(e)) = &frame.end {
+                        validate_insert_values_column_refs(e)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        Expr::RowValue(values, _) => {
+            for value in values {
+                validate_insert_values_column_refs(value)?;
+            }
+            Ok(())
+        }
+        Expr::Raise { message, .. } => {
+            if let Some(message) = message {
+                validate_insert_values_column_refs(message)?;
+            }
+            Ok(())
+        }
+    }
+}
+
 fn check_core_aggregate_window_misuse(core: &SelectCore) -> Result<()> {
     let SelectCore::Select {
         columns,
+        from,
         where_clause,
         group_by,
         having,
@@ -142659,6 +142937,9 @@ fn check_core_aggregate_window_misuse(core: &SelectCore) -> Result<()> {
     else {
         return Ok(());
     };
+    if let Some(from) = from {
+        check_from_aggregate_window_misuse(from, select_core_is_aggregate(core))?;
+    }
     // Aggregate or window function directly in WHERE is a misuse (an aggregate
     // or window nested inside a subquery is its own scope and not flagged).
     if let Some(w) = where_clause {
@@ -164086,9 +164367,8 @@ fn rewrite_in_expr<'a>(
             span,
         } = &*expr
         {
-            let raise_with_func = (left.contains_raise() || right.contains_raise())
-                && (left.calls_function() || right.calls_function());
-            if !raise_with_func
+            if !left.calls_function()
+                && !right.calls_function()
                 && (matches!(left.as_ref(), Expr::Literal(Literal::Integer(0), _))
                     || matches!(right.as_ref(), Expr::Literal(Literal::Integer(0), _)))
             {
