@@ -930,23 +930,17 @@ thread_local! {
 }
 
 /// Remaining native stack of the running thread, when the platform can report
-/// it.
+/// it ([`crate::native_stack::remaining`]).
 ///
-/// `stacker` is the rust-lang crate rustc itself uses for this; keeping the
-/// probe in a dependency is what lets every engine crate stay under the
-/// workspace-wide `unsafe_code = "forbid"`. `None` means "unknown", never
-/// "zero": wasm32 has no queryable thread stack bound, and `stacker` also
-/// returns `None` on a thread whose limit it cannot guess.
-#[cfg(not(target_arch = "wasm32"))]
+/// `None` means "unknown", never "zero": wasm32 has no queryable thread stack
+/// bound, and `stacker`, which answers for every thread but a Linux main
+/// thread, returns `None` on a thread whose limit it cannot guess. A Linux
+/// main thread is measured against its `RLIMIT_STACK`, not the part of the
+/// stack mapped so far, which is all a static musl build used to see
+/// (GH#507).
 #[inline]
 fn remaining_native_stack() -> Option<usize> {
-    stacker::remaining_stack()
-}
-
-#[cfg(target_arch = "wasm32")]
-#[inline]
-const fn remaining_native_stack() -> Option<usize> {
-    None
+    crate::native_stack::remaining()
 }
 
 /// Native stack a name/metadata resolver must still have before it expands
@@ -999,21 +993,10 @@ const VIEW_BODY_EXECUTION_STACK_SEGMENT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Run `run` on the current stack when at least `red_zone` bytes of it are
 /// left, otherwise on a fresh heap-allocated stack of `segment` bytes
-/// (`stacker::maybe_grow`).
-#[cfg(not(target_arch = "wasm32"))]
+/// ([`crate::native_stack::maybe_grow`]; wasm32 always runs it in place).
 #[inline]
 fn run_with_native_stack_reserve<R>(red_zone: usize, segment: usize, run: impl FnOnce() -> R) -> R {
-    stacker::maybe_grow(red_zone, segment, run)
-}
-
-#[cfg(target_arch = "wasm32")]
-#[inline]
-fn run_with_native_stack_reserve<R>(
-    _red_zone: usize,
-    _segment: usize,
-    run: impl FnOnce() -> R,
-) -> R {
-    run()
+    crate::native_stack::maybe_grow(red_zone, segment, run)
 }
 
 /// Polls a nested `SELECT` fallback future that bypasses

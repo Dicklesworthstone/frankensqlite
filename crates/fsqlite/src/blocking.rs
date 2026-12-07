@@ -79,15 +79,19 @@ pub use types::{FromSql, ToSql};
 ///
 /// The call runs on the calling thread's stack when at least
 /// [`BLOCKING_CALL_STACK_RED_ZONE_BYTES`] of it are left, and otherwise on a
-/// heap-allocated segment (`stacker`, the crate rustc and fsqlite-core use for
-/// the same purpose). A rusqlite application's own `cargo test` builds this
+/// heap-allocated segment (`fsqlite_core::native_stack::maybe_grow`, the
+/// engine's own reserve). A rusqlite application's own `cargo test` builds this
 /// crate at opt-level 0, where one statement can need about 2 MiB of stack:
 /// as much as Rust gives every spawned and test thread (bd-w4pr1.28).
+///
+/// On a Linux main thread what is left is measured against `RLIMIT_STACK`, so
+/// a static musl program calling from `main` no longer moves every call to a
+/// new segment (GH#507).
 ///
 /// It is public for other synchronous boundaries over [`crate::Connection`],
 /// such as the C ABI shim (bd-zqr9h).
 pub fn block_on<F: Future>(future: F) -> F::Output {
-    stacker::maybe_grow(
+    fsqlite_core::native_stack::maybe_grow(
         BLOCKING_CALL_STACK_RED_ZONE_BYTES,
         BLOCKING_CALL_STACK_SEGMENT_BYTES,
         || drive_on_current_stack(future),

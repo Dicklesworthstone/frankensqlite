@@ -545,9 +545,12 @@ impl<E: Write, W: Write> Write for ErrorsAfterOutput<'_, E, W> {
 /// reserved (1 MiB by default with MSVC). There, every SELECT moved to a new
 /// segment: on the Linux release binary an 8 MiB `mmap`, an `mprotect` and a
 /// `munmap` per statement, which doubled the system time of point SELECTs
-/// against v0.5.1 (GH#507). 8 MiB is what a glibc main thread reports under
-/// the usual `RLIMIT_STACK`, so the shell sees the same stack on every
-/// platform. Pages are committed only as they are touched.
+/// against v0.5.1 (GH#507). fsqlite-core now measures a Linux main thread
+/// against `RLIMIT_STACK` itself (`fsqlite_core::native_stack`), but that
+/// does not help a Windows main thread, or a musl one when the limit is
+/// unlimited. 8 MiB is what a glibc main thread reports under the usual
+/// `RLIMIT_STACK`, so the shell sees the same stack on every platform. Pages
+/// are committed only as they are touched.
 const SHELL_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 fn main() {
@@ -5485,12 +5488,46 @@ INSERT INTO r VALUES(9e999), (-9e999), (1.5);\n\
     /// GH#507: the shell runs on its own stack, whatever stack its caller has.
     ///
     /// fsqlite-core moves a SELECT to a freshly mapped 8 MiB segment when its
-    /// stack probe (`stacker::remaining_stack`) reports less than 1 MiB left. A
-    /// static musl main thread reports only a few hundred KiB, so on the Linux
-    /// release binary every statement paid an mmap, an mprotect and a munmap.
-    /// A caller thread created with 256 KiB stands in for such a main thread.
+    /// stack probe reports less than 1 MiB left. A main thread can be that
+    /// short: a Windows one has 1 MiB, and a static musl one used to report
+    /// only a few hundred KiB, so on the Linux release binary every statement
+    /// paid an mmap, an mprotect and a munmap. A caller thread created with
+    /// 256 KiB stands in for such a main thread.
+    ///
+    /// The check runs in a child process with `RUST_MIN_STACK` at 512 KiB.
+    /// This workspace's cargo config gives every test thread 8 MiB, so in the
+    /// test process itself a shell thread spawned without its explicit size
+    /// would get the full 8 MiB anyway and pass. A release binary has no such
+    /// variable, and there a thread without an explicit size gets 2 MiB.
     #[test]
     fn test_shell_thread_has_its_own_stack_whatever_the_caller_has() {
+        const CHILD_ENV: &str = "FSQLITE_CLI_SHELL_STACK_CHILD";
+        const CHILD_DONE: &str = "shell thread stack check passed";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let test_name = concat!(
+                module_path!(),
+                "::test_shell_thread_has_its_own_stack_whatever_the_caller_has"
+            )
+            .split_once("::")
+            .expect("module path starts with the crate name")
+            .1;
+            let output = std::process::Command::new(
+                std::env::current_exe().expect("this test binary's path"),
+            )
+            .args([test_name, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, "1")
+            .env("RUST_MIN_STACK", (512 * 1024).to_string())
+            .output()
+            .expect("run the check in a child process");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains(CHILD_DONE),
+                "the child check failed ({:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status
+            );
+            return;
+        }
         let remaining = std::thread::Builder::new()
             .stack_size(256 * 1024)
             .spawn(|| super::run_on_shell_thread(stacker::remaining_stack))
@@ -5504,6 +5541,7 @@ INSERT INTO r VALUES(9e999), (-9e999), (1.5);\n\
              {} it is meant to have, so fsqlite-core would switch stacks on every SELECT",
             super::SHELL_THREAD_STACK_BYTES
         );
+        println!("{CHILD_DONE}");
     }
 
     #[test]

@@ -111,10 +111,17 @@ tracing-subscriber = { workspace = true }
 serde_json = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
-nix = { workspace = true }
+# `resource`: the GH#507 main-thread test re-runs itself under several
+# RLIMIT_STACK values.
+nix = { workspace = true, features = ["resource"] }
 
 [lints]
 workspace = true
+
+# GH#507: runs on the process's real main thread, which libtest never uses.
+[[test]]
+name = "native_stack_main_thread"
+harness = false
 
 [[bench]]
 name = "symbol_ops"
