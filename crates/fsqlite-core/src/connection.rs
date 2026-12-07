@@ -14505,6 +14505,14 @@ fn value_matches_column_affinity(value: &SqliteValue, affinity: Option<TypeAffin
     }
 }
 
+/// Apply a view's column affinities to a NEW row (columns past either slice
+/// are left as they are).
+fn apply_view_column_affinities(values: &mut [SqliteValue], affinities: &[TypeAffinity]) {
+    for (value, affinity) in values.iter_mut().zip(affinities) {
+        *value = std::mem::replace(value, SqliteValue::Null).apply_affinity(*affinity);
+    }
+}
+
 #[derive(Debug, Clone)]
 struct TriggerFrame<'a> {
     schema: Arc<TriggerFrameSchema>,
@@ -107229,6 +107237,35 @@ impl Connection {
         Ok(self.select_result_column_names(&query, &[], &mut Vec::new()))
     }
 
+    /// bd-oma57: the affinity of each column of a view's table entry, which
+    /// stock applies to NEW before an INSTEAD OF UPDATE trigger fires
+    /// (`sqlite3TableAffinity`, as for a BEFORE trigger; a view INSERT
+    /// applies none). A column read from a table column has that column's
+    /// affinity and a CAST its type's; any other expression, and a compound
+    /// column whose arms disagree, has none. A view in an attached database
+    /// is left unconverted.
+    fn view_trigger_column_affinities(
+        &self,
+        target: &fsqlite_ast::QualifiedName,
+    ) -> Vec<TypeAffinity> {
+        let scope = match target.schema.as_deref() {
+            None => PragmaSchemaScope::Unqualified,
+            Some(schema) if schema.eq_ignore_ascii_case("main") => PragmaSchemaScope::Main,
+            Some(schema) if schema.eq_ignore_ascii_case("temp") => PragmaSchemaScope::Temp,
+            Some(_) => return Vec::new(),
+        };
+        let Some(view_index) = self.view_index_for_scope(&target.name, scope) else {
+            return Vec::new();
+        };
+        let schema = self.schema.borrow().clone();
+        CteResultMetadataResolver::new(self, &schema)
+            .resolve_view(view_index)
+            .columns
+            .into_iter()
+            .map(|column| column.affinity.unwrap_or(TypeAffinity::Blob))
+            .collect()
+    }
+
     /// Columns assigned by an UPDATE's SET list (for INSTEAD OF UPDATE event
     /// matching against `UPDATE OF <cols>` triggers).
     fn assignment_target_column_names(assignments: &[fsqlite_ast::Assignment]) -> Vec<String> {
@@ -107353,7 +107390,8 @@ impl Connection {
     /// items reads every OLD row and its SET values before the first firing,
     /// and each joined row fires once: stock's updateFromSelect fills an
     /// unkeyed table for a view, so a view row that several FROM rows match
-    /// fires once per match.
+    /// fires once per match. NEW carries the view's column affinities, as
+    /// stock's NEW registers do (bd-oma57).
     async fn execute_instead_of_view_update(
         &self,
         update: &fsqlite_ast::UpdateStatement,
@@ -107376,6 +107414,7 @@ impl Connection {
         };
         let view_name = update.table.name.name.clone();
         let column_names = self.view_trigger_column_names(&view_name)?;
+        let affinities = self.view_trigger_column_affinities(&update.table.name);
         let set_pairs = Self::update_set_pairs(update)?;
         let set_indexes = set_pairs
             .iter()
@@ -107434,6 +107473,7 @@ impl Connection {
                 for (index, value) in set_indexes.iter().zip(set_values) {
                     new_values[*index] = value.clone();
                 }
+                apply_view_column_affinities(&mut new_values, &affinities);
                 if self
                     .fire_instead_of_update_row(
                         update,
@@ -107544,6 +107584,7 @@ impl Connection {
                         self.eval_join_expr_with_registry(value, old_values, &col_map)?;
                 }
             }
+            apply_view_column_affinities(&mut new_values, &affinities);
             if self
                 .fire_instead_of_update_row(
                     update,
