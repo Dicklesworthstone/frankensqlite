@@ -324,3 +324,82 @@ fn count_star_and_prefixed_in_grouped_subquery() {
         .await;
     });
 }
+
+/// bd-6ezpi: stock's `expr in_op nm dbnm paren_exprlist` reads `x IN f(args)`
+/// as `x IN (SELECT * FROM f(args))`, and `x IN t()` as `x IN t`. fsqlite's
+/// parser stopped at the '(' with a syntax error. Every query here must succeed
+/// in both engines with equal rows (the shared `check` would let a both-error
+/// pair through); the negatives must error in both.
+#[test]
+fn in_table_function_matches_stock_bd_6ezpi() {
+    asupersync::test_utils::run_test(|| async {
+        let (f, r) = setup(&[
+            "CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT)",
+            "INSERT INTO t VALUES (1, 'x'), (2, 'ok'), (3, 'ok')",
+            "CREATE TABLE u (n TEXT)",
+            "INSERT INTO u VALUES ('t'), ('u')",
+            "CREATE VIEW vw AS SELECT n FROM u WHERE 'ok' IN pragma_quick_check(n)",
+        ])
+        .await;
+        let mut mismatches = Vec::new();
+        for q in [
+            "SELECT 'ok' IN pragma_quick_check('t'), 'bad' NOT IN pragma_integrity_check('t')",
+            "SELECT a FROM t WHERE b IN pragma_quick_check('t') ORDER BY a",
+            "SELECT n, 'ok' IN pragma_quick_check(n) FROM u ORDER BY n",
+            "SELECT 'ok' IN main.pragma_quick_check('t', 'main')",
+            "SELECT NULL IN pragma_quick_check('t'), 'zz' IN pragma_quick_check('t')",
+            "SELECT count(*) FROM t WHERE b NOT IN pragma_quick_check('t')",
+            "SELECT ('ok' IN pragma_quick_check('t')) + 10, 'ok' IN pragma_quick_check('t') IS 1",
+            "SELECT CASE WHEN 'ok' IN pragma_quick_check(lower('T')) THEN 'y' ELSE 'n' END",
+            "SELECT * FROM vw ORDER BY n",
+            "SELECT 1 IN u(), 'zz' NOT IN u(), 't' IN main.u()",
+        ] {
+            match (frank_rows(&f, q).await, sqlite_rows(&r, q)) {
+                (Ok(a), Ok(b)) if a == b => {}
+                (a, b) => mismatches.push(format!("{q}\n  frank: {a:?}\n  csql:  {b:?}")),
+            }
+        }
+        for q in [
+            "SELECT 'a' IN json_each('[\"a\"]')",
+            "SELECT ('ok', 1) IN pragma_quick_check('t')",
+            "SELECT 1 IN pragma_quick_check('nope')",
+            "SELECT 1 IN t()",
+            "SELECT 1 IN pragma_quick_check('t',)",
+            "SELECT 1 IN pragma_quick_check(*)",
+        ] {
+            match (frank_rows(&f, q).await, sqlite_rows(&r, q)) {
+                (Err(_), Err(_)) => {}
+                (a, b) => {
+                    mismatches.push(format!("must error: {q}\n  frank: {a:?}\n  csql:  {b:?}"))
+                }
+            }
+        }
+        for s in [
+            "DELETE FROM t WHERE b IN pragma_quick_check('t')",
+            "UPDATE u SET n = upper(n) WHERE 'ok' IN pragma_integrity_check(n)",
+        ] {
+            f.execute(s)
+                .await
+                .unwrap_or_else(|e| panic!("frank `{s}`: {e}"));
+            r.execute_batch(s)
+                .unwrap_or_else(|e| panic!("rusqlite `{s}`: {e}"));
+        }
+        for q in ["SELECT * FROM t ORDER BY a", "SELECT * FROM u ORDER BY n"] {
+            match (frank_rows(&f, q).await, sqlite_rows(&r, q)) {
+                (Ok(a), Ok(b)) if a == b => {}
+                (a, b) => mismatches.push(format!("{q}\n  frank: {a:?}\n  csql:  {b:?}")),
+            }
+        }
+        assert_eq!(
+            frank_rows(&f, "SELECT * FROM t").await.expect("frank t"),
+            vec![vec!["1".to_owned(), "'x'".to_owned()]],
+            "the DELETE must remove exactly the 'ok' rows"
+        );
+        assert!(
+            mismatches.is_empty(),
+            "{} mismatch(es)\n{}",
+            mismatches.len(),
+            mismatches.join("\n")
+        );
+    });
+}

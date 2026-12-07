@@ -412,6 +412,51 @@ pub(crate) fn later_from_item(table: TableOrSubquery) -> TableOrSubquery {
     }
 }
 
+/// `x [NOT] IN tvf(args)` with a non-empty argument list, as stock's `expr
+/// in_op nm dbnm paren_exprlist` reads it: `x IN (SELECT * FROM tvf(args))`
+/// (bd-6ezpi). `SELECT *` charges no expression height and the FROM arguments
+/// are an independent root, so the caller gives the result the left side's
+/// height, as for `x IN t` (the same grammar rule in stock).
+pub(crate) fn in_table_function(
+    expr: Expr,
+    not: bool,
+    function: QualifiedName,
+    args: Vec<Expr>,
+    span: Span,
+) -> Expr {
+    let select = SelectStatement {
+        with: None,
+        body: SelectBody {
+            select: SelectCore::Select {
+                distinct: Distinctness::All,
+                columns: vec![ResultColumn::Star],
+                from: Some(FromClause {
+                    source: TableOrSubquery::TableFunction {
+                        schema: function.schema,
+                        name: function.name,
+                        args,
+                        alias: None,
+                    },
+                    joins: Vec::new(),
+                }),
+                where_clause: None,
+                group_by: Vec::new(),
+                having: None,
+                windows: Vec::new(),
+            },
+            compounds: Vec::new(),
+        },
+        order_by: Vec::new(),
+        limit: None,
+    };
+    Expr::In {
+        expr: Box::new(expr),
+        set: InSet::Subquery(Box::new(select)),
+        not,
+        span,
+    }
+}
+
 // Boxing the large variants would add heap traffic to the shallow parse path
 // that this inline stack is specifically intended to keep allocation-free.
 #[allow(clippy::large_enum_variant)]
@@ -559,6 +604,14 @@ enum ParseControl {
         lhs: ParsedExpr,
         not: bool,
         start: Span,
+    },
+    InTableFunctionArgDone {
+        outer_min_bp: u8,
+        lhs: ParsedExpr,
+        not: bool,
+        start: Span,
+        function: QualifiedName,
+        args: Vec<Expr>,
     },
     ExistsDone {
         outer_min_bp: u8,
@@ -1964,6 +2017,42 @@ impl<'a> ParseMachine<'a> {
                 self.push_expr_tail(parsed, outer_min_bp);
                 Ok(())
             }
+            ParseControl::InTableFunctionArgDone {
+                outer_min_bp,
+                lhs,
+                not,
+                start,
+                function,
+                mut args,
+            } => {
+                args.push(self.pop_expr()?.expr);
+                if self.parser.eat_kind(&TokenKind::Comma) {
+                    self.controls.push(ParseControl::InTableFunctionArgDone {
+                        outer_min_bp,
+                        lhs,
+                        not,
+                        start,
+                        function,
+                        args,
+                    });
+                    self.controls.push(ParseControl::ExprStart { min_bp: 0 });
+                    return Ok(());
+                }
+                let end = self.parser.expect_kind(&TokenKind::RightParen)?;
+                let parsed = self.parser.checked_expr(
+                    in_table_function(lhs.expr, not, function, args, start.merge(end)),
+                    lhs.height,
+                    false,
+                    lhs.has_function,
+                )?;
+                let parsed = if not {
+                    self.parser.add_cached_parent(parsed)?
+                } else {
+                    parsed
+                };
+                self.push_expr_tail(parsed, outer_min_bp);
+                Ok(())
+            }
             ParseControl::ExistsDone {
                 outer_min_bp,
                 not,
@@ -2779,6 +2868,24 @@ impl<'a> ParseMachine<'a> {
         let start = lhs.expr.span();
         if !self.parser.eat_kind(&TokenKind::LeftParen) {
             let table = self.parser.parse_qualified_name()?;
+            // Stock's `expr in_op nm dbnm paren_exprlist`: arguments make
+            // `x IN tvf(args)` read `x IN (SELECT * FROM tvf(args))`, and
+            // empty parens add nothing (bd-6ezpi).
+            if self.parser.eat_kind(&TokenKind::LeftParen) {
+                if !self.parser.at_kind(&TokenKind::RightParen) {
+                    self.controls.push(ParseControl::InTableFunctionArgDone {
+                        outer_min_bp,
+                        lhs,
+                        not,
+                        start,
+                        function: table,
+                        args: Vec::new(),
+                    });
+                    self.controls.push(ParseControl::ExprStart { min_bp: 0 });
+                    return Ok(());
+                }
+                self.parser.expect_kind(&TokenKind::RightParen)?;
+            }
             let end = self.parser.tokens[self.parser.pos.saturating_sub(1)].span;
             let height = lhs.height;
             let has_function = lhs.has_function;
@@ -5084,21 +5191,32 @@ impl Parser {
         // SQLite supports both "x IN ( ... )" and "x IN table_name".
         if !self.at_kind(&TokenKind::LeftParen) {
             let table = self.parse_qualified_name()?;
+            // Mirrors start_in: `x IN tvf(args)` (bd-6ezpi).
+            let mut args = Vec::new();
+            if self.eat_kind(&TokenKind::LeftParen) {
+                if !self.at_kind(&TokenKind::RightParen) {
+                    args.push(self.parse_expr_bp(0)?.expr);
+                    while self.eat_kind(&TokenKind::Comma) {
+                        args.push(self.parse_expr_bp(0)?.expr);
+                    }
+                }
+                self.expect_kind(&TokenKind::RightParen)?;
+            }
             let end = self.tokens[self.pos.saturating_sub(1)].span;
             let span = start.merge(end);
             let height = lhs.height;
             let has_function = lhs.has_function;
-            let parsed = self.checked_expr(
+            let expr = if args.is_empty() {
                 Expr::In {
                     expr: Box::new(lhs.expr),
                     set: InSet::Table(table),
                     not,
                     span,
-                },
-                height,
-                false,
-                has_function,
-            )?;
+                }
+            } else {
+                in_table_function(lhs.expr, not, table, args, span)
+            };
+            let parsed = self.checked_expr(expr, height, false, has_function)?;
             return if not {
                 self.add_cached_parent(parsed)
             } else {
@@ -5789,6 +5907,10 @@ mod tests {
             "(a, b) IN ((SELECT 1), (SELECT 2))",
             "(SELECT * FROM t) IN (1)",
             "x IN (SELECT y FROM t WHERE z > 0 ORDER BY y LIMIT 1)",
+            "x IN generate_series(1, 3)",
+            "x NOT IN main.f(a, b + 1) AND y",
+            "x IN t()",
+            "(1, 2) IN f(1 + 2 + 3)",
             "EXISTS (SELECT 1 FROM t WHERE x = y)",
             "(1, 2 + 3)",
             "value COLLATE \"my col\"",
@@ -5818,6 +5940,11 @@ mod tests {
             "transaction.x",
             "a BETWEEN 1 2",
             "a IN (1,)",
+            "a IN f(",
+            "a IN f(1,)",
+            "a IN f(*)",
+            "a IN f(DISTINCT 1)",
+            "a IN f(1 2)",
             "(a, b) IN (1)",
             "(a, b) IN (+(SELECT 1, 2))",
             "(a, b) IN ((1, 2), 3)",
@@ -7270,6 +7397,63 @@ mod tests {
                 assert_eq!(name.name, "t");
             }
             other => unreachable!("expected IN table form, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_in_table_function_reads_as_select_star_bd_6ezpi() {
+        // Stock's `expr in_op nm dbnm paren_exprlist`: arguments make the
+        // right side `SELECT * FROM nm(args)`.
+        for (sugar, desugared) in [
+            (
+                "x IN generate_series(1, 3)",
+                "x IN (SELECT * FROM generate_series(1, 3))",
+            ),
+            (
+                "x NOT IN main.f(a, b + 1)",
+                "x NOT IN (SELECT * FROM main.f(a, b + 1))",
+            ),
+            ("(1, 2) IN f(?)", "(1, 2) IN (SELECT * FROM f(?))"),
+        ] {
+            let expr = parse(sugar);
+            assert!(
+                matches!(
+                    &expr,
+                    Expr::In {
+                        set: InSet::Subquery(_),
+                        ..
+                    }
+                ),
+                "expected a subquery IN set for `{sugar}`, got {expr:?}"
+            );
+            assert_eq!(expr.to_string(), parse(desugared).to_string(), "{sugar}");
+        }
+
+        // Empty parens add nothing: the table form stays.
+        let expr = parse("x IN t()");
+        assert!(
+            matches!(&expr, Expr::In { set: InSet::Table(name), .. } if name.name == "t"),
+            "{expr:?}"
+        );
+        assert_eq!(expr.to_string(), parse("x IN t").to_string());
+
+        // FROM arguments are an independent root: the height is that of
+        // `x IN t`, the same grammar rule in stock.
+        assert_eq!(parsed_expr_height("x IN f(1 + 2 + 3)"), 2);
+        assert_eq!(parsed_expr_height("x NOT IN f(1 + 2 + 3)"), 3);
+        assert_eq!(
+            parsed_expr_height("x IN f(1 + 2 + 3)"),
+            parsed_expr_height("x IN t")
+        );
+
+        for malformed in [
+            "x IN f(",
+            "x IN f(1,)",
+            "x IN f(*)",
+            "x IN f(DISTINCT 1)",
+            "x IN f(1 2)",
+        ] {
+            assert!(parse_expr(malformed).is_err(), "{malformed} must not parse");
         }
     }
 
