@@ -169,6 +169,7 @@ enum ArgSubtypeHint {
 
 impl ArgSubtypeHint {
     fn from_expr(expr: &Expr) -> Self {
+        let expr = json_subtype_source(expr);
         #[cfg(feature = "ext-json")]
         if matches!(
             expr,
@@ -177,6 +178,9 @@ impl ArgSubtypeHint {
             return Self::Fixed(fsqlite_func::JSON_SUBTYPE);
         }
         match expr {
+            // A column carries what its read recorded, a CASE what its chosen
+            // branch carried (bd-2d3lm).
+            Expr::Column(..) | Expr::Case { .. } => Self::VaryingTls,
             Expr::FunctionCall {
                 name,
                 args: FunctionArgs::List(list),
@@ -459,6 +463,8 @@ enum EvalCont<'a> {
         remaining_whens: VecDeque<(ExprNode<'a>, ExprNode<'a>)>,
         else_expr: Option<ExprNode<'a>>,
     },
+    /// The CASE's last step: record its chosen branch's JSON subtype.
+    CaseBranch(ArgSubtypeHint),
 
     // --- FunctionCall ---
     CoalesceNext {
@@ -2855,7 +2861,7 @@ impl Connection {
                                     active_col_map,
                                 ) == std::cmp::Ordering::Equal;
                             if matched {
-                                work = EvalWork::EvalExpr(then_expr);
+                                work = enter_case_branch(then_expr, &mut conts);
                             } else {
                                 work = advance_case_simple(
                                     operand_meta,
@@ -2865,6 +2871,10 @@ impl Connection {
                                     &mut conts,
                                 );
                             }
+                        }
+                        EvalCont::CaseBranch(hint) => {
+                            record_inline_coalesce_subtype(hint.resolve());
+                            work = EvalWork::DeliverValue(val);
                         }
                         EvalCont::CoalesceNext {
                             current_hint,
@@ -3347,7 +3357,7 @@ impl Connection {
                             else_expr,
                         } => {
                             if truth == Some(true) {
-                                work = EvalWork::EvalExpr(then_expr);
+                                work = enter_case_branch(then_expr, &mut conts);
                             } else {
                                 work = advance_case_searched(remaining_whens, else_expr, &mut conts);
                             }
@@ -3988,9 +3998,30 @@ fn advance_case_simple<'a>(
             });
             EvalWork::EvalExpr(when_expr)
         }
-    } else if let Some(el) = else_expr {
-        EvalWork::EvalExpr(el)
     } else {
+        enter_case_else(else_expr, conts)
+    }
+}
+
+/// Evaluate the branch a CASE chose. As in `eval_case_branch`, the value keeps
+/// that branch's JSON subtype and nothing a WHEN condition left behind
+/// (bd-2d3lm).
+fn enter_case_branch<'a>(branch: ExprNode<'a>, conts: &mut Vec<EvalCont<'a>>) -> EvalWork<'a> {
+    LAST_VARYING_RESULT_SUBTYPE.with(|cell| cell.set(0));
+    conts.push(EvalCont::CaseBranch(ArgSubtypeHint::from_expr(
+        branch.as_expr(),
+    )));
+    EvalWork::EvalExpr(branch)
+}
+
+fn enter_case_else<'a>(
+    else_expr: Option<ExprNode<'a>>,
+    conts: &mut Vec<EvalCont<'a>>,
+) -> EvalWork<'a> {
+    if let Some(branch) = else_expr {
+        enter_case_branch(branch, conts)
+    } else {
+        record_inline_coalesce_subtype(0);
         EvalWork::DeliverValue(SqliteValue::Null)
     }
 }
@@ -4010,9 +4041,7 @@ fn advance_case_searched<'a>(
             expr: when_expr,
             seeking_true: true,
         }
-    } else if let Some(el) = else_expr {
-        EvalWork::EvalExpr(el)
     } else {
-        EvalWork::DeliverValue(SqliteValue::Null)
+        enter_case_else(else_expr, conts)
     }
 }

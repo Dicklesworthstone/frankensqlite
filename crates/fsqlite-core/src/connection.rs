@@ -24992,6 +24992,7 @@ impl Connection {
         let _join_eval_collation_guard =
             JoinEvalCollationContextGuard::push(JoinEvalCollationContext {
                 declared_json_keys: table_row_declared_blob_columns(&column_affinities),
+                json_value_type_columns: Vec::new(),
                 column_collations,
                 column_affinities,
                 // A bounded CHECK expression is evaluated against one table's
@@ -25653,6 +25654,7 @@ impl Connection {
         }
         let _guard = JoinEvalCollationContextGuard::push(JoinEvalCollationContext {
             declared_json_keys: table_row_declared_blob_columns(&column_affinities),
+            json_value_type_columns: Vec::new(),
             column_collations,
             column_affinities,
             // Index key expressions are evaluated against one table's row,
@@ -65694,7 +65696,8 @@ impl Connection {
             &col_collations,
             &col_affinities,
         );
-        let mut declared_blob_columns = self.builtin_json_key_columns(&all_sources, &col_map);
+        let (mut declared_blob_columns, json_value_type_columns) =
+            self.builtin_json_columns(&all_sources, &col_map);
         declared_blob_columns.extend(source_declared_blob_columns);
         let hidden_column_indices = collect_join_hidden_column_indices(&table_sources);
         let using_skip_indices = collect_join_using_skip_indices(&table_sources, &from.joins);
@@ -65707,6 +65710,7 @@ impl Connection {
         };
         let join_coll_ctx = Arc::new(JoinEvalCollationContext {
             declared_json_keys: declared_blob_columns,
+            json_value_type_columns,
             column_collations: col_collations,
             column_affinities: col_affinities,
             using_column_projections,
@@ -66712,11 +66716,13 @@ impl Connection {
         let schema_snapshot = self.schema.borrow().clone();
         let (col_collations, col_affinities, source_declared_blob_columns) =
             self.join_source_collations_and_affinities(&all_sources, &table_sources, &[], &schema_snapshot);
-        let mut declared_blob_columns = self.builtin_json_key_columns(&all_sources, &col_map);
+        let (mut declared_blob_columns, json_value_type_columns) =
+            self.builtin_json_columns(&all_sources, &col_map);
         declared_blob_columns.extend(source_declared_blob_columns);
         let _join_eval_collation_guard =
             JoinEvalCollationContextGuard::push(JoinEvalCollationContext {
                 declared_json_keys: declared_blob_columns.clone(),
+                json_value_type_columns: json_value_type_columns.clone(),
                 column_collations: col_collations.clone(),
                 column_affinities: col_affinities.clone(),
                 using_column_projections: HashMap::new(),
@@ -66848,6 +66854,7 @@ impl Connection {
             column_collations: col_collations,
             column_affinities: col_affinities,
             declared_blob_columns,
+            json_value_type_columns,
             total_width,
             primary_width,
         }))
@@ -66916,6 +66923,7 @@ impl Connection {
         let _join_eval_collation_guard =
             JoinEvalCollationContextGuard::push(JoinEvalCollationContext {
                 declared_json_keys: prepared.declared_blob_columns.clone(),
+                json_value_type_columns: prepared.json_value_type_columns.clone(),
                 column_collations: prepared.column_collations.clone(),
                 column_affinities: prepared.column_affinities.clone(),
                 using_column_projections: HashMap::new(),
@@ -114918,6 +114926,7 @@ impl Connection {
         }
         Arc::new(JoinEvalCollationContext {
             declared_json_keys: table_row_declared_blob_columns(&column_affinities),
+            json_value_type_columns: Vec::new(),
             column_collations,
             column_affinities,
             using_column_projections: HashMap::new(),
@@ -123995,6 +124004,27 @@ impl Connection {
             return Ok(None);
         }
 
+        // bd-2d3lm: a json_each / json_tree container `value` is JSON in the
+        // WHERE and GROUP BY terms, which stock evaluates as it scans. Under
+        // GROUP BY stock computes aggregate arguments from its sorter, which
+        // drops the subtype, while this accumulator evaluates them as it
+        // scans: a grouped expression argument goes to the general executor.
+        let json_value_type_columns = self.select_json_value_type_columns(select, col_map);
+        if !group_by_exprs.is_empty()
+            && !json_value_type_columns.is_empty()
+            && outputs.iter().any(|output| match output {
+                SimpleStreamingGroupByOutput::CountValue { arg_expr, .. }
+                | SimpleStreamingGroupByOutput::SumValue { arg_expr, .. }
+                | SimpleStreamingGroupByOutput::AvgValue { arg_expr, .. }
+                | SimpleStreamingGroupByOutput::MinValue { arg_expr, .. }
+                | SimpleStreamingGroupByOutput::MaxValue { arg_expr, .. } => arg_expr.is_some(),
+                SimpleStreamingGroupByOutput::Plain(_)
+                | SimpleStreamingGroupByOutput::CountStar => false,
+            })
+        {
+            return Ok(None);
+        }
+
         if is_product || is_builtin_generate_series {
             // Resolve nested column references even if no tuple will reach
             // the evaluator. An empty product or empty generate_series range
@@ -124017,6 +124047,7 @@ impl Connection {
         let _join_eval_collation_guard =
             JoinEvalCollationContextGuard::push(JoinEvalCollationContext {
                 declared_json_keys: self.build_join_declared_blob_columns(select),
+                json_value_type_columns,
                 column_collations,
                 column_affinities,
                 using_column_projections,
@@ -124539,9 +124570,22 @@ impl Connection {
                 &column_collations,
                 &column_affinities,
             );
+        // bd-2d3lm: without GROUP BY the aggregates step over the scan, and a
+        // json_each / json_tree container `value` stays JSON; GROUP BY reads
+        // it back from stock's sorter, which drops the subtype.
+        let grouped = matches!(
+            &select.body.select,
+            SelectCore::Select { group_by, .. } if !group_by.is_empty()
+        );
+        let json_value_type_columns = if grouped {
+            Vec::new()
+        } else {
+            self.select_json_value_type_columns(select, &col_map)
+        };
         let _join_eval_collation_guard =
             JoinEvalCollationContextGuard::push(JoinEvalCollationContext {
                 declared_json_keys: self.build_join_declared_blob_columns(select),
+                json_value_type_columns,
                 column_collations,
                 column_affinities,
                 using_column_projections,
@@ -126236,7 +126280,9 @@ impl Connection {
                 visible_ctes,
                 schema,
             );
-        let mut declared_blob_columns = self.builtin_json_key_columns(&all_sources, &col_map);
+        // The enclosing join pairs json_each / json_tree value and type
+        // columns over its whole row, nested sources included.
+        let mut declared_blob_columns = self.builtin_json_columns(&all_sources, &col_map).0;
         declared_blob_columns.extend(source_declared_blob_columns);
         let hidden_column_indices = collect_join_hidden_column_indices(&table_sources);
         let using_skip_indices = collect_join_using_skip_indices(&table_sources, &effective.joins);
@@ -128189,11 +128235,15 @@ impl Connection {
         }
     }
 
-    fn builtin_json_key_columns(
+    /// The row indices of the `key` columns of each unreplaced builtin
+    /// json_each / json_tree source among `sources`, and the `(value, type)`
+    /// index pair of each such source (`JoinEvalCollationContext::
+    /// json_value_type_columns`, bd-2d3lm).
+    fn builtin_json_columns(
         &self,
         sources: &[&TableOrSubquery],
         col_map: &[(String, String, bool)],
-    ) -> HashSet<usize> {
+    ) -> (HashSet<usize>, Vec<(usize, usize)>) {
         let modules = self.vtab_modules.borrow();
         let defaults = shared_default_vtab_module_registry();
         let mut labels = Vec::new();
@@ -128226,20 +128276,47 @@ impl Connection {
         for source in sources {
             collect_json_labels(source, &modules, defaults, &mut labels);
         }
-        labels
-            .into_iter()
-            .flat_map(|label| {
-                col_map
-                    .iter()
-                    .enumerate()
-                    .filter_map(move |(index, (table, column, hidden))| {
-                        (!hidden
-                            && table.eq_ignore_ascii_case(label)
-                            && column.eq_ignore_ascii_case("key"))
-                        .then_some(index)
-                    })
-            })
-            .collect()
+        let is_json_label =
+            |table: &str| labels.iter().any(|label| table.eq_ignore_ascii_case(label));
+        let mut keys = HashSet::new();
+        let mut value_types = Vec::new();
+        for (index, (table, column, hidden)) in col_map.iter().enumerate() {
+            if *hidden || !is_json_label(table.as_str()) {
+                continue;
+            }
+            if column.eq_ignore_ascii_case("key") {
+                keys.insert(index);
+            } else if column.eq_ignore_ascii_case("value")
+                // The module declares `type` right after `value`
+                // (JSON_TABLE_COLUMN_NAMES); pairing the neighbours keeps two
+                // same-named sources apart.
+                && let Some((next_table, next_column, false)) = col_map.get(index + 1)
+                && next_table == table
+                && next_column.eq_ignore_ascii_case("type")
+            {
+                value_types.push((index, index + 1));
+            }
+        }
+        (keys, value_types)
+    }
+
+    /// `JoinEvalCollationContext::json_value_type_columns` for the FROM
+    /// sources of `select`, laid out as `col_map`.
+    fn select_json_value_type_columns(
+        &self,
+        select: &SelectStatement,
+        col_map: &[(String, String, bool)],
+    ) -> Vec<(usize, usize)> {
+        let SelectCore::Select {
+            from: Some(from), ..
+        } = &select.body.select
+        else {
+            return Vec::new();
+        };
+        let sources: Vec<&TableOrSubquery> = std::iter::once(&from.source)
+            .chain(from.joins.iter().map(|join| &join.table))
+            .collect();
+        self.builtin_json_columns(&sources, col_map).1
     }
 
     fn json_key_outer_equality<'a>(
@@ -129231,6 +129308,7 @@ impl Connection {
         };
         let context = Arc::new(JoinEvalCollationContext {
             declared_json_keys: declared_blob_columns,
+            json_value_type_columns: Vec::new(),
             column_collations,
             column_affinities,
             using_column_projections: HashMap::new(),
@@ -130944,6 +131022,7 @@ impl Connection {
         let _join_eval_collation_guard =
             JoinEvalCollationContextGuard::push(JoinEvalCollationContext {
                 declared_json_keys: declared_blob_columns,
+                json_value_type_columns: Vec::new(),
                 column_collations,
                 column_affinities,
                 using_column_projections,
@@ -134055,6 +134134,10 @@ impl Connection {
                 );
             let eval_ctx = JoinEvalCollationContext {
                 declared_json_keys: self.build_join_declared_blob_columns(select),
+                // A window query reads its rows back from stock's ephemeral
+                // table, which drops a json_each container's JSON subtype
+                // (bd-2d3lm).
+                json_value_type_columns: Vec::new(),
                 column_collations,
                 column_affinities,
                 using_column_projections,
@@ -136386,7 +136469,9 @@ impl Connection {
             return Ok(None);
         };
         // Only a consumer reading one CTE straight from its FROM, a CTE whose
-        // body reads a table of the database (not another CTE), can flatten.
+        // body reads a table of the database or a table-valued function (not
+        // another CTE), can flatten; the derived-table flattener takes either
+        // source (a json_each `value` then keeps its JSON subtype, bd-2d3lm).
         // Decide that before rewriting anything, so a long CTE chain never
         // builds a deeply nested derived table here (bd-6tmuj's 998-CTE chain
         // on a 2 MiB stack).
@@ -139571,6 +139656,7 @@ impl Connection {
             if expr_references_only_col_map(&filter.where_expr, &filter_col_map) {
                 let filter_context = Arc::new(JoinEvalCollationContext {
                     declared_json_keys: (0..num_columns).collect(),
+                    json_value_type_columns: Vec::new(),
                     column_collations: vec![None; num_columns],
                     column_affinities: vec![TypeAffinity::Blob; num_columns],
                     using_column_projections: HashMap::new(),
@@ -141248,7 +141334,8 @@ impl Connection {
             &col_collations,
             &col_affinities,
         );
-        let mut declared_blob_columns = self.builtin_json_key_columns(&all_sources, &col_map);
+        let (mut declared_blob_columns, json_value_type_columns) =
+            self.builtin_json_columns(&all_sources, &col_map);
         declared_blob_columns.extend(source_declared_blob_columns);
         let hidden_column_indices = collect_join_hidden_column_indices(&table_sources);
         let using_skip_indices = collect_join_using_skip_indices(&table_sources, &effective.joins);
@@ -141260,6 +141347,7 @@ impl Connection {
         let _join_eval_collation_guard =
             JoinEvalCollationContextGuard::push(JoinEvalCollationContext {
                 declared_json_keys: declared_blob_columns.clone(),
+                json_value_type_columns,
                 column_collations: col_collations.clone(),
                 column_affinities: col_affinities.clone(),
                 using_column_projections: using_column_projections.clone(),
@@ -142092,11 +142180,13 @@ impl Connection {
             &col_collations,
             &col_affinities,
         );
-        let mut declared_blob_columns = self.builtin_json_key_columns(&all_sources, &col_map);
+        let (mut declared_blob_columns, json_value_type_columns) =
+            self.builtin_json_columns(&all_sources, &col_map);
         declared_blob_columns.extend(source_declared_blob_columns);
         let _join_eval_collation_guard =
             JoinEvalCollationContextGuard::push(JoinEvalCollationContext {
                 declared_json_keys: declared_blob_columns,
+                json_value_type_columns,
                 column_collations: col_collations,
                 column_affinities: col_affinities,
                 using_column_projections,
@@ -178408,6 +178498,12 @@ type JsonObjectAggregateItem = ((SqliteValue, (SqliteValue, u32)), Vec<SqliteVal
 /// it returns. bd-76x57 derived one subtype per group; bd-ikehc.
 #[cfg(feature = "ext-json")]
 fn fixed_json_aggregate_arg_subtype(expr: &Expr) -> Option<u32> {
+    let expr = json_subtype_source(expr);
+    // A json_each / json_tree `value` is JSON only on a container's row, and
+    // a CASE takes its chosen branch's subtype (bd-2d3lm).
+    if matches!(expr, Expr::Column(..) | Expr::Case { .. }) {
+        return None;
+    }
     if let Expr::FunctionCall { name, args, .. } = expr {
         let arity = match args {
             FunctionArgs::List(list) => i32::try_from(list.len()).unwrap_or(-1),
@@ -178913,17 +179009,23 @@ fn eval_group_agg_join_expr(
                     !expr_jumps(when_expr, false, true, &eval, Some(group_rows), col_map)?
                 };
                 if matches {
-                    let value = eval_group_agg_join_expr(then_expr, group_rows, col_map)?;
+                    let (value, subtype) = eval_case_branch(then_expr, |e| {
+                        eval_group_agg_join_expr(e, group_rows, col_map)
+                    })?;
                     step_untaken(Some(index))?;
+                    record_inline_coalesce_subtype(subtype);
                     return Ok(value);
                 }
             }
             step_untaken(None)?;
-            if let Some(else_e) = else_expr {
-                eval_group_agg_join_expr(else_e, group_rows, col_map)
-            } else {
-                Ok(SqliteValue::Null)
-            }
+            let (value, subtype) = match else_expr {
+                Some(else_e) => {
+                    eval_case_branch(else_e, |e| eval_group_agg_join_expr(e, group_rows, col_map))?
+                }
+                None => (SqliteValue::Null, 0),
+            };
+            record_inline_coalesce_subtype(subtype);
+            Ok(value)
         }
         Expr::IsNull { expr, not, .. } => {
             let val = eval_group_agg_join_expr(expr, group_rows, col_map)?;
@@ -188865,17 +188967,19 @@ fn evaluate_having_value(
                     !expr_jumps(when_expr, false, true, &eval, Some(group_rows), col_map)?
                 };
                 if matches {
-                    let value = eval(then_expr)?;
+                    let (value, subtype) = eval_case_branch(then_expr, eval)?;
                     step_untaken(Some(index))?;
+                    record_inline_coalesce_subtype(subtype);
                     return Ok(value);
                 }
             }
             step_untaken(None)?;
-            Ok(else_expr
-                .as_deref()
-                .map(eval)
-                .transpose()?
-                .unwrap_or(SqliteValue::Null))
+            let (value, subtype) = match else_expr.as_deref() {
+                Some(else_e) => eval_case_branch(else_e, eval)?,
+                None => (SqliteValue::Null, 0),
+            };
+            record_inline_coalesce_subtype(subtype);
+            Ok(value)
         }
 
         // CAST expression.
@@ -216059,6 +216163,12 @@ pub(crate) struct JoinEvalCollationContext {
     /// BLOB source columns on the join and grouped paths, and the BLOB slots
     /// of a single table's row ([`table_row_declared_blob_columns`]).
     pub(crate) declared_json_keys: HashSet<usize>,
+    /// `(value, type)` row indices of each unreplaced builtin json_each /
+    /// json_tree source. A `value` cell is JSON (it carries the JSON subtype)
+    /// when the same row's `type` is 'array' or 'object' (bd-2d3lm). Empty
+    /// where stock reads rows back from a sorter or an ephemeral table, which
+    /// drops the subtype: GROUP BY and window evaluation.
+    pub(crate) json_value_type_columns: Vec<(usize, usize)>,
     pub(crate) column_collations: Vec<Option<String>>,
     pub(crate) column_affinities: Vec<TypeAffinity>,
     /// Compact, non-overridable runtime projections for unqualified columns
@@ -216203,6 +216313,28 @@ thread_local! {
     static LAST_VARYING_RESULT_SUBTYPE: Cell<u32> = const { Cell::new(0) };
 }
 
+/// The operand whose JSON subtype `expr` carries: stock codes COLLATE and
+/// unary + as their operand, and a CAST to TEXT leaves a TEXT operand's
+/// subtype in place (sqlite3VdbeMemCast) (bd-2d3lm).
+fn json_subtype_source(mut expr: &Expr) -> &Expr {
+    loop {
+        expr = match expr {
+            Expr::Collate { expr: inner, .. }
+            | Expr::UnaryOp {
+                op: UnaryOp::Plus,
+                expr: inner,
+                ..
+            } => inner,
+            Expr::Cast {
+                expr: inner,
+                type_name,
+                ..
+            } if type_name.cast_affinity() == TypeAffinity::Text => inner,
+            _ => return expr,
+        };
+    }
+}
+
 /// The subtype an argument carries into a scalar call made by the
 /// compatibility evaluators, as the VDBE would pass it: a call to a function
 /// returning JSON (`json(...)`, `json_object(...)`, `json_group_array(...)`,
@@ -216210,6 +216342,7 @@ thread_local! {
 /// it; for json_extract it is what that very call reported. Call right after
 /// evaluating `expr`, with `LAST_VARYING_RESULT_SUBTYPE` reset before it.
 fn evaluated_arg_json_subtype(expr: &Expr) -> u32 {
+    let expr = json_subtype_source(expr);
     #[cfg(feature = "ext-json")]
     if matches!(
         expr,
@@ -216218,6 +216351,12 @@ fn evaluated_arg_json_subtype(expr: &Expr) -> u32 {
         return fsqlite_func::JSON_SUBTYPE;
     }
     let (name, arity) = match expr {
+        // A column carries what its read recorded (a json_each / json_tree
+        // container `value`), a CASE what its chosen branch carried
+        // (bd-2d3lm).
+        Expr::Column(..) | Expr::Case { .. } => {
+            return LAST_VARYING_RESULT_SUBTYPE.with(Cell::get);
+        }
         // A builtin coalesce / ifnull carries the subtype of the argument it
         // chose, which its evaluator recorded (bd-iypxw).
         Expr::FunctionCall {
@@ -216308,6 +216447,60 @@ fn eval_group_inline_coalesce(
 /// (bd-iypxw).
 fn record_inline_coalesce_subtype(subtype: u32) {
     LAST_VARYING_RESULT_SUBTYPE.with(|cell| cell.set(subtype));
+}
+
+/// bd-2d3lm: json_each / json_tree give an ARRAY or OBJECT element's `value`
+/// the JSON subtype (stock's jsonEachColumn -> jsonReturnFromBlob), so a JSON
+/// function or aggregate over it embeds the element instead of quoting it.
+/// A column read records that subtype, for `evaluated_arg_json_subtype` to
+/// read back, when cell `index` of `row` is a json_each / json_tree `value`
+/// of the current context and the same row's `type` is 'array' or 'object'.
+/// A string element whose text merely looks like JSON (type 'text') gets none.
+#[inline]
+fn record_json_table_value_subtype(index: usize, value: &SqliteValue, row: &[SqliteValue]) {
+    let SqliteValue::Text(text) = value else {
+        return;
+    };
+    // Only a container's text starts with `[` or `{`; this keeps the context
+    // lookup off every other column read.
+    if !matches!(text.as_bytes_direct().first(), Some(b'[' | b'{')) {
+        return;
+    }
+    let is_container = CURRENT_JOIN_EVAL_COLLATION_CONTEXT.with(|stack| {
+        stack.borrow().last().is_some_and(|context| {
+            context
+                .json_value_type_columns
+                .iter()
+                .any(|&(value_index, type_index)| {
+                    value_index == index
+                        && matches!(
+                            row.get(type_index),
+                            Some(SqliteValue::Text(kind))
+                                if matches!(kind.as_bytes_direct(), b"array" | b"object")
+                        )
+                })
+        })
+    });
+    if is_container {
+        LAST_VARYING_RESULT_SUBTYPE.with(|cell| cell.set(fsqlite_func::JSON_SUBTYPE));
+    }
+}
+
+/// Evaluate the branch a CASE chose with `eval`, with the subtype its value
+/// carries. Stock's CASE (and the iif() the parser rewrites to one) leaves
+/// that branch's value, subtype and all, in its result register, so
+/// `json_array(CASE WHEN type = 'array' THEN value END)` embeds a json_each
+/// container (bd-2d3lm). The caller records the subtype with
+/// `record_inline_coalesce_subtype` as the CASE's last step, after any
+/// untaken-branch aggregate stepping, which discards whatever a WHEN
+/// condition or a stepped aggregate left behind.
+fn eval_case_branch<'e>(
+    branch: &'e Expr,
+    eval: impl FnOnce(&'e Expr) -> Result<SqliteValue>,
+) -> Result<(SqliteValue, u32)> {
+    LAST_VARYING_RESULT_SUBTYPE.with(|cell| cell.set(0));
+    let value = eval(branch)?;
+    Ok((value, evaluated_arg_json_subtype(branch)))
 }
 
 /// Evaluate a scalar call's arguments with `eval`, together with the subtype
@@ -217547,6 +217740,8 @@ struct PreparedStreamingJoinRows {
     column_affinities: Vec<TypeAffinity>,
     /// Combined-row indices of declared typeless (BLOB) base-table columns.
     declared_blob_columns: HashSet<usize>,
+    /// `JoinEvalCollationContext::json_value_type_columns` (bd-2d3lm).
+    json_value_type_columns: Vec<(usize, usize)>,
     total_width: usize,
     primary_width: usize,
 }
@@ -220541,7 +220736,9 @@ pub(crate) fn eval_join_expr(
                 if row.get(idx).is_some_and(SqliteValue::is_null) {
                     check_fts5_content_row(row, col_map)?;
                 }
-                return Ok(row.get(idx).cloned().unwrap_or(SqliteValue::Null));
+                let value = row.get(idx).cloned().unwrap_or(SqliteValue::Null);
+                record_json_table_value_subtype(idx, &value, row);
+                return Ok(value);
             }
             if let Some(rank) = try_eval_fts5_rank_column(col_ref, row, col_map)? {
                 return Ok(rank);
@@ -220999,14 +221196,18 @@ pub(crate) fn eval_join_expr(
                     !expr_jumps(when_expr, false, true, &eval, None, col_map)?
                 };
                 if matches {
-                    return eval_join_expr(then_expr, row, col_map);
+                    let (value, subtype) =
+                        eval_case_branch(then_expr, |e| eval_join_expr(e, row, col_map))?;
+                    record_inline_coalesce_subtype(subtype);
+                    return Ok(value);
                 }
             }
-            if let Some(else_e) = else_expr {
-                eval_join_expr(else_e, row, col_map)
-            } else {
-                Ok(SqliteValue::Null)
-            }
+            let (value, subtype) = match else_expr {
+                Some(else_e) => eval_case_branch(else_e, |e| eval_join_expr(e, row, col_map))?,
+                None => (SqliteValue::Null, 0),
+            };
+            record_inline_coalesce_subtype(subtype);
+            Ok(value)
         }
         Expr::Cast {
             expr: inner,
@@ -329119,6 +329320,7 @@ mod pager_routing_tests {
     fn test_join_eval_collation_context_callback_allows_nested_guard() {
         let context = JoinEvalCollationContext {
             declared_json_keys: HashSet::new(),
+            json_value_type_columns: Vec::new(),
             column_collations: vec![Some("NOCASE".to_owned())],
             column_affinities: vec![TypeAffinity::Text],
             using_column_projections: HashMap::new(),
@@ -329139,6 +329341,7 @@ mod pager_routing_tests {
     fn test_join_comparison_metadata_neutral_left_does_not_hide_right_nocase() {
         let context = JoinEvalCollationContext {
             declared_json_keys: HashSet::new(),
+            json_value_type_columns: Vec::new(),
             column_collations: vec![Some("NOCASE".to_owned())],
             column_affinities: vec![TypeAffinity::Text],
             using_column_projections: HashMap::new(),
@@ -329182,6 +329385,7 @@ mod pager_routing_tests {
         );
         let context = JoinEvalCollationContext {
             declared_json_keys: HashSet::new(),
+            json_value_type_columns: Vec::new(),
             column_collations: vec![None, Some("NOCASE".to_owned())],
             column_affinities: vec![TypeAffinity::Text, TypeAffinity::Text],
             using_column_projections: projections,

@@ -1957,6 +1957,7 @@ where
                                 declared_json_keys: table_row_declared_blob_columns(
                                     &column_affinities,
                                 ),
+                                json_value_type_columns: Vec::new(),
                                 column_collations,
                                 column_affinities,
                                 using_column_projections: HashMap::new(),
