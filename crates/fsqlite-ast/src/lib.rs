@@ -355,6 +355,26 @@ fn dequote_type_text(text: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     std::borrow::Cow::Owned(out)
 }
 
+/// `sqlite3Dequote` on text.
+///
+/// A text whose first character is a quote (`'`, `"`, `` ` ``, or `[` closed
+/// by `]`) becomes the content of that first quoted token, a doubled closing
+/// quote standing for one, and whatever follows the token is dropped; any
+/// other text is returned unchanged. Stock applies it to the source text that
+/// names an unnamed CHECK constraint (bd-n4uh3), so `CHECK ("x" > 0)` fails
+/// as `x`.
+#[must_use]
+pub fn sqlite_dequote(text: &str) -> std::borrow::Cow<'_, str> {
+    match dequote_type_text(text.as_bytes()) {
+        std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(text),
+        // Only ASCII quote bytes are removed, so the bytes stay valid UTF-8
+        // and the lossy conversion is exact.
+        std::borrow::Cow::Owned(bytes) => {
+            std::borrow::Cow::Owned(String::from_utf8_lossy(&bytes).into_owned())
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Literals
 // ---------------------------------------------------------------------------
@@ -2956,6 +2976,26 @@ impl ResolverScope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// bd-n4uh3: `sqlite3Dequote` keeps only the first quoted token of a
+    /// quote-led text; any other text is returned borrowed and unchanged.
+    #[test]
+    fn test_sqlite_dequote_keeps_first_quoted_token() {
+        assert_eq!(sqlite_dequote("\"x\" > 0"), "x");
+        assert_eq!(sqlite_dequote("'a' <> x"), "a");
+        assert_eq!(sqlite_dequote("[x] > 0 AND x < 9"), "x");
+        assert_eq!(sqlite_dequote("`x` > 0"), "x");
+        assert_eq!(sqlite_dequote("\"x\"\"y\" IS NULL"), "x\"y");
+        assert_eq!(sqlite_dequote("[a]]b] = 1"), "a]b");
+        assert_eq!(sqlite_dequote("'\u{e9}t\u{e9}' = x"), "\u{e9}t\u{e9}");
+        assert_eq!(sqlite_dequote("\"uu\".a > 0"), "uu");
+        for unchanged in ["x > 0", "(x) > 0", "x > 0 AND 'q' <> x", "X'00' = x", ""] {
+            assert!(
+                matches!(sqlite_dequote(unchanged), std::borrow::Cow::Borrowed(text) if text == unchanged),
+                "{unchanged:?} must come back unchanged"
+            );
+        }
+    }
 
     // --- AST construction tests (§10.3) ---
 

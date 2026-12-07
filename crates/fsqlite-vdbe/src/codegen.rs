@@ -854,6 +854,23 @@ pub struct CheckConstraint {
     pub name: Option<String>,
 }
 
+impl CheckConstraint {
+    /// The `<label>` of `CHECK constraint failed: <label>`.
+    ///
+    /// It is the constraint's name, else its expression text through
+    /// `sqlite3Dequote`, because stock's sqlite3AddCheckConstraint names an
+    /// unnamed CHECK by that text with dequoting on. A text that starts with a
+    /// quote therefore reports only its first token's content:
+    /// `CHECK ("x" > 0)` fails as `x` (bd-n4uh3).
+    #[must_use]
+    pub fn failure_label(&self) -> std::borrow::Cow<'_, str> {
+        match &self.name {
+            Some(name) => std::borrow::Cow::Borrowed(name.as_str()),
+            None => fsqlite_ast::sqlite_dequote(&self.expr),
+        }
+    }
+}
+
 /// Foreign key action type (mirrors `fsqlite_ast::ForeignKeyActionType`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FkActionType {
@@ -45875,10 +45892,10 @@ fn emit_check_constraints(
                 SQLITE_CONSTRAINT,
                 halt_conflict_oe(effective_oe(stmt_level, None)),
                 0,
-                P4::Str(match &check.name {
-                    Some(name) => format!("CHECK constraint failed: {name}"),
-                    None => format!("CHECK constraint failed: {}", check.expr),
-                }),
+                P4::Str(format!(
+                    "CHECK constraint failed: {}",
+                    check.failure_label()
+                )),
                 0,
             );
         }
@@ -83839,6 +83856,57 @@ mod tests {
         assert!(
             copies_from(&ops, rowid_reg),
             "a declared `rowid` column does not shadow `oid`: {ops:?}"
+        );
+    }
+
+    /// bd-n4uh3: an unnamed CHECK's failure label is its text through
+    /// `sqlite3Dequote`; a name is reported as it is, and a text that does
+    /// not start with a quote is reported whole.
+    #[test]
+    fn test_check_constraint_failure_label_dequotes_unnamed_text() {
+        let check = |expr: &str, name: Option<&str>| CheckConstraint {
+            expr: expr.to_owned(),
+            owner_column: None,
+            name: name.map(str::to_owned),
+        };
+        assert_eq!(check("\"x\" > 0", None).failure_label(), "x");
+        assert_eq!(check("'a' <> x", None).failure_label(), "a");
+        assert_eq!(check("[x] > 0 AND x < 9", None).failure_label(), "x");
+        assert_eq!(check("x > 0", None).failure_label(), "x > 0");
+        assert_eq!(check("(x) > 0", None).failure_label(), "(x) > 0");
+        assert_eq!(
+            check("x > 0 AND 'q' <> x", None).failure_label(),
+            "x > 0 AND 'q' <> x"
+        );
+        assert_eq!(check("\"x\" > 0", Some("my c")).failure_label(), "my c");
+
+        let mut table = test_schema().remove(0);
+        table.check_constraints = vec![check("\"a\" > 1", None)];
+        let schema = vec![table];
+        let Some((Statement::Insert(stmt), _)) =
+            parse_first_statement_with_tail("INSERT INTO t VALUES (1, 'x')")
+                .expect("test SQL should parse")
+        else {
+            unreachable!("expected an INSERT");
+        };
+        let mut b = ProgramBuilder::new();
+        codegen_insert(&mut b, &stmt, &schema, &CodegenContext::default())
+            .expect("INSERT should compile");
+        let program = b.finish().expect("program should finish");
+        let messages: Vec<&str> = program
+            .ops()
+            .iter()
+            .filter_map(|op| match &op.p4 {
+                P4::Str(message) if op.opcode == Opcode::Halt => Some(message.as_str()),
+                _ => None,
+            })
+            .filter(|message| message.starts_with("CHECK constraint failed"))
+            .collect();
+        assert_eq!(
+            messages,
+            ["CHECK constraint failed: a"],
+            "{:?}",
+            program.ops()
         );
     }
 

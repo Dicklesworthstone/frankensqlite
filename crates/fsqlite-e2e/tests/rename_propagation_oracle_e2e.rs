@@ -217,3 +217,171 @@ fn rename_column_rewrites_check() {
         .await;
     });
 }
+
+/// bd-29wxe: RENAME TO renames the table qualifier of every column reference
+/// in the table's CHECKs and its partial indexes' WHERE, whatever its schema
+/// prefix, and quotes the new name. Left stale, the CHECK stops rejecting rows
+/// and the partial index stops matching them. Under `legacy_alter_table` stock
+/// leaves the text alone and refuses the rename instead. Every statement must
+/// agree with stock on its outcome and its exact message.
+#[test]
+fn rename_table_rewrites_self_qualified_check_and_partial_index() {
+    asupersync::test_utils::run_test(|| async {
+        let stmts = [
+            "CREATE TABLE u(a, b, CHECK (u.a > 0 AND \"U\".a < 100), CHECK (main.u.b <> 7))",
+            "CREATE INDEX u_part ON u(b) WHERE u.a > 1",
+            "CREATE TABLE r3(x CHECK (temp.r3.x <> 0), y)",
+            // A column named like the table keeps its name.
+            "CREATE TABLE c(c, CHECK (c.c > 0))",
+            // Control: another table's own qualifiers are not touched.
+            "CREATE TABLE other(a CHECK (other.a > 0), b)",
+            "CREATE INDEX other_part ON other(b) WHERE other.a > 2",
+            "INSERT INTO u VALUES (1, 10), (2, 20), (5, 30)",
+            "INSERT INTO other VALUES (1, 1), (3, 3)",
+            "ALTER TABLE u RENAME TO uu",
+            "ALTER TABLE r3 RENAME TO \"r 4\"",
+            "ALTER TABLE c RENAME TO c2",
+            "INSERT INTO uu VALUES (0, 1)",
+            "INSERT INTO uu VALUES (500, 1)",
+            "INSERT INTO uu VALUES (3, 7)",
+            "INSERT INTO uu VALUES (3, 40)",
+            "INSERT INTO \"r 4\" VALUES (0, 1)",
+            "INSERT INTO \"r 4\" VALUES (1, 1)",
+            "INSERT INTO c2 VALUES (0)",
+            "INSERT INTO c2 VALUES (4)",
+            "INSERT INTO other VALUES (0, 0)",
+            "CREATE TEMP TABLE tq(z CHECK (tq.z > 0), w)",
+            "CREATE INDEX temp.tq_part ON tq(w) WHERE tq.z > 5",
+            "ALTER TABLE tq RENAME TO tq2",
+            "INSERT INTO tq2 VALUES (0, 1)",
+            "INSERT INTO tq2 VALUES (9, 1)",
+            "INSERT INTO tq2 VALUES (3, 2)",
+            "PRAGMA legacy_alter_table = ON",
+            "CREATE TABLE lg(a CHECK (lg.a > 0))",
+            "ALTER TABLE lg RENAME TO lg2",
+            "CREATE TABLE ln(x CHECK (main.ln.x > 0))",
+            "ALTER TABLE ln RENAME TO ln2",
+            "CREATE TABLE li(a, b)",
+            "CREATE INDEX li_part ON li(b) WHERE \"LI\".a > 0",
+            "ALTER TABLE li RENAME TO li2",
+            // Control: unqualified references rename fine in legacy mode.
+            "CREATE TABLE lok(a CHECK (a > 0), b)",
+            "CREATE INDEX lok_part ON lok(b) WHERE a > 0",
+            "ALTER TABLE lok RENAME TO lok2",
+        ];
+        let f = Connection::open(":memory:").await.expect("open frank");
+        let r = rusqlite::Connection::open_in_memory().expect("open rusqlite");
+        let mut mismatches = Vec::new();
+        let mut failures = 0_usize;
+        for s in stmts {
+            let frank = f.execute(s).await.map(|_| ()).map_err(|e| e.to_string());
+            let csql = r.execute_batch(s).map_err(|e| e.to_string());
+            failures += usize::from(csql.is_err());
+            if frank != csql {
+                mismatches.push(format!("`{s}`\n  frank: {frank:?}\n  csql:  {csql:?}"));
+            }
+        }
+        assert_eq!(failures, 10, "the scenario must keep its 10 stock failures");
+        assert!(
+            mismatches.is_empty(),
+            "{} mismatch(es)\n{}",
+            mismatches.len(),
+            mismatches.join("\n")
+        );
+        for q in [
+            "SELECT a, b FROM uu ORDER BY a, b",
+            "SELECT b FROM uu WHERE a > 1 ORDER BY b",
+            "SELECT b FROM other WHERE a > 2 ORDER BY b",
+            "SELECT z, w FROM tq2 ORDER BY z",
+            "SELECT w FROM tq2 WHERE z > 5",
+            "SELECT * FROM c2",
+            "PRAGMA integrity_check",
+            "SELECT name, sql FROM sqlite_master ORDER BY name",
+            "SELECT name, sql FROM sqlite_temp_master ORDER BY name",
+        ] {
+            assert_eq!(frank_rows(&f, q).await, sqlite_rows(&r, q), "{q}");
+        }
+    });
+}
+
+/// bd-29wxe: stock resolves CHECKs and partial-index WHERE when it loads a
+/// schema, so a qualifier left naming the old table makes the whole file
+/// unreadable ("malformed database schema"). FrankenSQLite renames the table,
+/// writes rows on both sides of the rename, and closes; stock must then open
+/// the file, find both indexes consistent, and enforce the renamed CHECK, and
+/// a FrankenSQLite reopen must agree.
+#[test]
+fn rename_table_self_qualifiers_leave_a_stock_readable_file() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("bd_29wxe_rename.db");
+        let path_str = db_path.to_string_lossy().into_owned();
+        {
+            let conn = Connection::open(path_str.clone())
+                .await
+                .expect("open frank");
+            for stmt in [
+                "CREATE TABLE u(a, b, CHECK (u.a > 0))",
+                "CREATE INDEX u_part ON u(b) WHERE u.a > 1",
+                "INSERT INTO u VALUES (1, 10), (2, 20), (5, 30)",
+                "ALTER TABLE u RENAME TO uu",
+                "INSERT INTO uu VALUES (3, 40), (1, 50)",
+            ] {
+                conn.execute(stmt).await.expect("frank statement");
+            }
+            let refused = conn
+                .execute("INSERT INTO uu VALUES (0, 60)")
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            assert_eq!(refused, Err("CHECK constraint failed: uu".to_owned()));
+            conn.close().await.expect("await frank close");
+        }
+
+        let stock = rusqlite::Connection::open(&db_path).expect("stock reopen");
+        let master = sqlite_rows(&stock, "SELECT name, sql FROM sqlite_master ORDER BY name")
+            .expect("stock must load the renamed schema");
+        assert_eq!(
+            master,
+            [
+                vec![
+                    "'u_part'".to_owned(),
+                    "'CREATE INDEX u_part ON \"uu\"(b) WHERE \"uu\".a > 1'".to_owned(),
+                ],
+                vec![
+                    "'uu'".to_owned(),
+                    "'CREATE TABLE \"uu\"(a, b, CHECK (\"uu\".a > 0))'".to_owned(),
+                ],
+            ]
+        );
+        let indexed = "SELECT b FROM uu INDEXED BY u_part WHERE a > 1 ORDER BY b";
+        let expected_indexed = vec![
+            vec!["20".to_owned()],
+            vec!["30".to_owned()],
+            vec!["40".to_owned()],
+        ];
+        assert_eq!(sqlite_rows(&stock, indexed), Ok(expected_indexed.clone()));
+        assert_eq!(
+            sqlite_rows(&stock, "PRAGMA integrity_check"),
+            Ok(vec![vec!["'ok'".to_owned()]])
+        );
+        assert_eq!(
+            stock
+                .execute_batch("INSERT INTO uu VALUES (0, 60)")
+                .map_err(|e| e.to_string()),
+            Err("CHECK constraint failed: uu".to_owned())
+        );
+        drop(stock);
+
+        let reopened = Connection::open(path_str).await.expect("frank reopen");
+        assert_eq!(
+            frank_rows(&reopened, "SELECT b FROM uu WHERE a > 1 ORDER BY b").await,
+            Ok(expected_indexed)
+        );
+        assert_eq!(
+            frank_rows(&reopened, "PRAGMA integrity_check").await,
+            Ok(vec![vec!["'ok'".to_owned()]])
+        );
+        reopened.close().await.expect("await frank close");
+    });
+}

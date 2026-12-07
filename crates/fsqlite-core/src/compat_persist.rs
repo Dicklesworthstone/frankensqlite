@@ -3799,11 +3799,17 @@ pub fn extract_check_constraints_from_sql(sql: &str) -> Vec<String> {
 }
 
 pub(crate) fn extract_check_constraints_with_owners_from_sql(sql: &str) -> Vec<CheckConstraint> {
-    if let Some(Statement::CreateTable(create)) = parse_single_statement(sql) {
-        return check_constraints_from_create_table_statement(&create, sql);
-    }
+    check_constraints_from_create_table_sql(sql)
+        .unwrap_or_else(|| extract_check_constraints_with_owners_sql_fallback(sql))
+}
 
-    extract_check_constraints_with_owners_sql_fallback(sql)
+/// The CHECK constraints a schema load derives from stored `CREATE TABLE`
+/// text, or `None` when the text does not parse as exactly that statement.
+pub(crate) fn check_constraints_from_create_table_sql(sql: &str) -> Option<Vec<CheckConstraint>> {
+    let Statement::CreateTable(create) = parse_single_statement(sql)? else {
+        return None;
+    };
+    Some(check_constraints_from_create_table_statement(&create, sql))
 }
 
 fn extract_check_constraints_with_owners_sql_fallback(sql: &str) -> Vec<CheckConstraint> {

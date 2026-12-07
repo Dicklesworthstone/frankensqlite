@@ -95149,6 +95149,7 @@ impl Connection {
                     added_column_source,
                     new_name_quoted,
                     rewrite_fks_for_alter,
+                    !legacy_alter_rename,
                 )).transpose()?
         } else {
             let original_sql = self
@@ -95168,6 +95169,7 @@ impl Connection {
                 added_column_source,
                 new_name_quoted,
                 rewrite_fks_for_alter,
+                !legacy_alter_rename,
             )?)
         };
 
@@ -95285,6 +95287,11 @@ impl Connection {
                         "error in trigger {} after rename: ", trigger.name
                     )));
                 }
+                if legacy_alter_rename {
+                    self.refuse_legacy_rename_with_stale_self_qualifiers(
+                        table_idx, &old_name, new_name,
+                    )?;
+                }
                 // bd-w4pr1.29 / bd-e8ynp: SQLite validates every view and
                 // trigger before committing RENAME TO unless
                 // `PRAGMA legacy_alter_table = ON`.
@@ -95297,6 +95304,20 @@ impl Connection {
                 }
                 let mut schema = self.schema.borrow_mut();
                 let mut renamed_table = schema[table_idx].clone();
+                // bd-29wxe: a partial index whose WHERE qualifies a column by
+                // the table's name follows the rename. Left stale it matches
+                // no row of the renamed table, and stock refuses to load the
+                // stored text. The edited WHERE also drives the index text
+                // edit below, which then reads `WHERE "<new>".x ...` as stock.
+                if !legacy_alter_rename {
+                    for index in &mut renamed_table.indexes {
+                        if let Some(where_sql) = index.where_clause.as_mut() {
+                            rename_self_table_qualifiers_in_stored_expr_sql(
+                                where_sql, &old_name, new_name,
+                            )?;
+                        }
+                    }
+                }
                 if rewrite_fks_for_alter {
                     for fk in &mut renamed_table.foreign_keys {
                         rename_fk_parent_table(fk, &old_name, new_name);
@@ -96289,6 +96310,7 @@ impl Connection {
             }
         }
 
+        let target_text_rewritten = rewritten_target_create_sql.is_some();
         let create_sql = rewritten_target_create_sql.unwrap_or_else(|| {
             render_create_table_sql(
                 &new_schema,
@@ -96296,6 +96318,24 @@ impl Connection {
                 |index| self.index_is_implicit_autoindex(&index.name, &new_schema.name),
             )
         });
+        // bd-n4uh3: stock re-parses the table from its edited text, so its
+        // CHECKs are that text's, in that order: an added column's CHECK sits
+        // before the table-level ones, and the failure label is the source
+        // spelling, not an AST re-render of a renamed or added expression.
+        // Take the list a schema load of `create_sql` derives, so the live
+        // table equals the reopened one.
+        if target_text_rewritten
+            && let Some(checks) =
+                crate::compat_persist::check_constraints_from_create_table_sql(&create_sql)
+        {
+            let mut schema = self.schema.borrow_mut();
+            if let Some(table) = schema.iter_mut().find(|table| {
+                table.root_page == new_schema.root_page
+                    && table.name.eq_ignore_ascii_case(&new_schema.name)
+            }) {
+                table.check_constraints = checks;
+            }
+        }
         // bd-bjtl4: the table's indexes keep their stored text, with the
         // rename edited in as stock does.
         let index_text_rename = match &alter.action {
@@ -96726,6 +96766,42 @@ impl Connection {
             .get(&index.name.to_ascii_lowercase())
             .cloned();
         rename.apply_to_index(original.as_deref(), renames_table, rendered)
+    }
+
+    /// bd-29wxe: under `PRAGMA legacy_alter_table = ON` a RENAME TO keeps the
+    /// table's CHECK and partial-index qualifiers, and stock's post-rename
+    /// schema test then fails on the first one that still names the old
+    /// table: the table's own text resolves first, then its indexes in schema
+    /// order. The table carries its new name in the message, an index its own.
+    fn refuse_legacy_rename_with_stale_self_qualifiers(
+        &self,
+        table_idx: usize,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<()> {
+        let schema = self.schema.borrow();
+        let table = &schema[table_idx];
+        for check in &table.check_constraints {
+            let mut expr = parse_schema_expr_for_table_rename(&check.expr)?;
+            if let Some(column) = first_self_table_qualified_column(&mut expr, old_name) {
+                return Err(FrankenError::FunctionError(format!(
+                    "error in table {new_name} after rename: no such column: {column}"
+                )));
+            }
+        }
+        for index in &table.indexes {
+            let Some(where_sql) = index.where_clause.as_deref() else {
+                continue;
+            };
+            let mut predicate = parse_schema_expr_for_table_rename(where_sql)?;
+            if let Some(column) = first_self_table_qualified_column(&mut predicate, old_name) {
+                return Err(FrankenError::FunctionError(format!(
+                    "error in index {} after rename: no such column: {column}",
+                    index.name
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// bd-bjtl4: a view's stored text, before an ALTER rewrites it.
@@ -160499,8 +160575,9 @@ impl SchemaTextRename<'_> {
 }
 
 /// bd-1q178: the stored CREATE INDEX text `original` with `rename` applied to
-/// its syntax tree: the table name when `renames_table`, else every reference
-/// to the renamed column in the keys and the WHERE clause. `None` when
+/// its syntax tree: the table name, and the WHERE clause's qualifiers that name
+/// it, when `renames_table`, else every reference to the renamed column in the
+/// keys and the WHERE clause. `None` when
 /// `original` is not one CREATE INDEX (on the renamed table, for a table
 /// rename).
 fn create_index_sql_with_rename(
@@ -160516,6 +160593,11 @@ fn create_index_sql_with_rename(
             return None;
         }
         rename.new.clone_into(&mut create.table);
+        // bd-29wxe: a partial index's WHERE may qualify a column by the
+        // table's name. Legacy mode has refused such a rename by now.
+        if let Some(predicate) = &mut create.where_clause {
+            let _ = rename_self_table_qualifiers_in_expr(predicate, rename.old, rename.new);
+        }
     } else {
         for indexed in &mut create.columns {
             let _ = rename_indexed_column_identifier(indexed, rename.old, rename.new);
@@ -160849,9 +160931,65 @@ fn alter_rename_new_name_is_quoted(source: &str) -> bool {
 #[cfg(test)]
 mod schema_text_edit_tests {
     use super::{
-        SchemaTextRename, alter_rename_new_name_is_quoted, drop_column_from_schema_text,
-        edit_schema_text_for_rename,
+        AlterTableAction, SchemaTextRename, alter_rename_new_name_is_quoted,
+        drop_column_from_schema_text, edit_schema_text_for_rename,
+        first_self_table_qualified_column, rewrite_create_table_sql_for_alter,
     };
+
+    /// bd-29wxe: RENAME TO renames each CHECK column reference qualified by
+    /// the table's own name, schema prefix or not, quoting the new name as
+    /// stock does; a column of the same name, an unqualified reference and
+    /// the rest of the text stay as written. Legacy mode renames only the
+    /// table name.
+    #[test]
+    fn rename_to_follows_self_qualifiers_in_checks_only_outside_legacy_mode() {
+        let original = "CREATE TABLE u(a CHECK (main.u.a > 0), u, \
+                        CHECK (\"U\".u <> 7 AND u = 1 /* u.a */))";
+        let rewrite = |rename_check_qualifiers| {
+            rewrite_create_table_sql_for_alter(
+                original,
+                "u",
+                &AlterTableAction::RenameTo("uu".to_owned()),
+                None,
+                false,
+                true,
+                rename_check_qualifiers,
+            )
+            .expect("rewrite should succeed")
+        };
+        assert_eq!(
+            rewrite(true),
+            "CREATE TABLE \"uu\"(a CHECK (main.\"uu\".a > 0), u, \
+             CHECK (\"uu\".u <> 7 AND u = 1 /* u.a */))"
+        );
+        assert_eq!(
+            rewrite(false),
+            "CREATE TABLE \"uu\"(a CHECK (main.u.a > 0), u, \
+             CHECK (\"U\".u <> 7 AND u = 1 /* u.a */))"
+        );
+    }
+
+    /// bd-29wxe: the legacy refusal reports the first reference qualified by
+    /// the old name as `<table>.<column>`, spelled as written and without the
+    /// schema qualifier stock ignores; other qualifiers do not count.
+    #[test]
+    fn legacy_rename_reports_the_first_self_qualified_column() {
+        let first = |sql: &str, old: &str| {
+            let mut expr = fsqlite_parser::expr::parse_expr(sql).expect("expression parses");
+            first_self_table_qualified_column(&mut expr, old)
+        };
+        assert_eq!(
+            first("b < 1 AND \"LI\".a > 0 AND li.b < 1", "li"),
+            Some("LI.a".to_owned())
+        );
+        assert_eq!(first("main.ln.x > 0", "ln"), Some("ln.x".to_owned()));
+        assert_eq!(
+            first("abs(temp.t.\"X y\") IN (1, t.z)", "T"),
+            Some("t.X y".to_owned())
+        );
+        assert_eq!(first("a > 0 AND other.a > 0", "li"), None);
+        assert_eq!(first("li > 0", "li"), None);
+    }
 
     const fn rename<'a>(old: &'a str, new: &'a str, always_quote: bool) -> SchemaTextRename<'a> {
         SchemaTextRename {
@@ -160984,6 +161122,7 @@ fn rewrite_create_table_sql_for_alter(
     added_column_source: Option<&str>,
     new_name_quoted: bool,
     rewrite_self_foreign_keys: bool,
+    rename_check_qualifiers: bool,
 ) -> Result<String> {
     let mut create = parse_create_table_for_schema_rewrite(original_sql, expected_table_name)?;
     let self_table_name = create.name.name.clone();
@@ -161001,6 +161140,36 @@ fn rewrite_create_table_sql_for_alter(
                         new_name,
                     );
                 });
+            }
+            // bd-29wxe: a CHECK that qualifies a column by the table's own
+            // name follows the rename, or the stored text names a table that
+            // no longer exists and stock refuses to load the schema. Legacy
+            // mode leaves the text alone; the caller then fails the rename
+            // as stock does (`legacy_rename_stale_self_qualifier_error`).
+            if rename_check_qualifiers
+                && let CreateTableBody::Columns {
+                    columns,
+                    constraints,
+                } = &mut create.body
+            {
+                let column_checks = columns
+                    .iter_mut()
+                    .flat_map(|column| column.constraints.iter_mut())
+                    .filter_map(|constraint| match &mut constraint.kind {
+                        ColumnConstraintKind::Check(expr) => Some(expr),
+                        _ => None,
+                    });
+                let table_checks =
+                    constraints
+                        .iter_mut()
+                        .filter_map(|constraint| match &mut constraint.kind {
+                            TableConstraintKind::Check(expr) => Some(expr),
+                            _ => None,
+                        });
+                for expr in column_checks.chain(table_checks) {
+                    let _ =
+                        rename_self_table_qualifiers_in_expr(expr, expected_table_name, new_name);
+                }
             }
             create.name.name.clone_from(new_name);
         }
@@ -178960,6 +179129,73 @@ fn rename_column_refs_in_expr_sql(expr_sql: &str, old: &str, new: &str) -> Resul
     } else {
         Ok(None)
     }
+}
+
+/// bd-29wxe: stock's renameTableFunc renames, inside the renamed table's
+/// CHECK expressions and its partial indexes' WHERE, every column reference
+/// qualified by the old table name. Stock resolves those expressions with any
+/// schema qualifier ignored, so the schema does not matter here: `main.t.x`
+/// and `temp.t.x` both name `t`. Neither expression may hold a subquery.
+/// Returns whether a qualifier changed.
+fn rename_self_table_qualifiers_in_expr(expr: &mut Expr, old: &str, new: &str) -> bool {
+    let mut changed = false;
+    walk_expr_mut(expr, UNPLACED_AGGREGATE_WALK_SITE, false, &mut |node, _| {
+        if let Expr::Column(column, _) = node
+            && column
+                .table
+                .as_deref()
+                .is_some_and(|table| table.eq_ignore_ascii_case(old))
+        {
+            column.table = Some(Arc::from(new));
+            changed = true;
+        }
+        true
+    });
+    changed
+}
+
+/// bd-29wxe: under `PRAGMA legacy_alter_table = ON` stock leaves those
+/// qualifiers as they are, then fails the rename because the edited schema
+/// no longer resolves. This is the `<table>.<column>` it reports for the first
+/// reference qualified by `old`, without the schema qualifier stock ignores.
+fn first_self_table_qualified_column(expr: &mut Expr, old: &str) -> Option<String> {
+    let mut found = None;
+    walk_expr_mut(expr, UNPLACED_AGGREGATE_WALK_SITE, false, &mut |node, _| {
+        if found.is_some() {
+            return false;
+        }
+        if let Expr::Column(column, _) = node
+            && let Some(table) = column.table.as_deref()
+            && table.eq_ignore_ascii_case(old)
+        {
+            found = Some(format!("{table}.{}", column.column));
+            return false;
+        }
+        true
+    });
+    found
+}
+
+fn parse_schema_expr_for_table_rename(expr_sql: &str) -> Result<Expr> {
+    fsqlite_parser::expr::parse_expr(expr_sql).map_err(|err| {
+        FrankenError::Internal(format!(
+            "failed to parse schema expression `{expr_sql}` during table rename: {err}"
+        ))
+    })
+}
+
+/// bd-29wxe: `rename_self_table_qualifiers_in_expr` on stored expression text
+/// (a partial index's WHERE), re-rendered only when a qualifier changed.
+fn rename_self_table_qualifiers_in_stored_expr_sql(
+    expr_sql: &mut String,
+    old: &str,
+    new: &str,
+) -> Result<()> {
+    let mut expr = parse_schema_expr_for_table_rename(expr_sql)?;
+    if rename_self_table_qualifiers_in_expr(&mut expr, old, new) {
+        *expr_sql = expr.to_string();
+    }
+    Ok(())
 }
 
 fn rename_column_refs_in_stored_expr_sql(

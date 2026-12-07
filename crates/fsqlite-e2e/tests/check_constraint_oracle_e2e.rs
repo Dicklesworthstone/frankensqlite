@@ -223,3 +223,93 @@ fn check_enforced_on_update() {
         .await;
     });
 }
+
+/// bd-n4uh3: every statement must agree with stock on its outcome AND, when
+/// it fails, on the exact message. Stock names an unnamed CHECK by its source
+/// text through `sqlite3Dequote` (a quote-led text keeps only its first
+/// token), and after RENAME COLUMN / ADD COLUMN it re-parses the table from
+/// the edited CREATE text, so the label is the source spelling and an added
+/// column's CHECK is tested before the table-level ones.
+#[test]
+fn check_failure_labels_match_stock_text() {
+    asupersync::test_utils::run_test(|| async {
+        let stmts = [
+            // Quote-led texts report the first quoted token's content.
+            "CREATE TABLE u1 (x, CHECK (\"x\" > 0))",
+            "INSERT INTO u1 VALUES (-1)",
+            "CREATE TABLE u2 (x CHECK ('a' <> x))",
+            "INSERT INTO u2 VALUES ('a')",
+            "CREATE TABLE u3 (x, CHECK ([x] > 0 AND x < 9))",
+            "INSERT INTO u3 VALUES (-1)",
+            "CREATE TABLE u4 (x, CHECK (`x` > 0))",
+            "INSERT INTO u4 VALUES (-1)",
+            // Controls: a name, a `(`-led text and a mid-text quote are kept.
+            "CREATE TABLE c1 (x CONSTRAINT \"my c\" CHECK (x > 0), y, \
+             z CHECK (z > 0 AND 'q' <> z), CHECK ((y) > 0))",
+            "INSERT INTO c1 VALUES (0, 1, 1)",
+            "INSERT INTO c1 VALUES (1, 0, 1)",
+            "INSERT INTO c1 VALUES (1, 1, 'q')",
+            "INSERT INTO c1 VALUES (1, 1, 1)",
+            // ALTER keeps each CHECK's source spelling, edited only where a
+            // renamed column appears.
+            "CREATE TABLE t (a INTEGER PRIMARY KEY, b CHECK (b <> 0), c, d, \
+             CHECK (c   ==   c AND c <> 'z'))",
+            "ALTER TABLE t RENAME COLUMN b TO bb",
+            "INSERT INTO t (a, bb) VALUES (1, 0)",
+            "ALTER TABLE t RENAME COLUMN c TO \"c c\"",
+            "INSERT INTO t (a, \"c c\") VALUES (2, 'z')",
+            "ALTER TABLE t ADD COLUMN e check (e not in ('x','y'))",
+            "INSERT INTO t (a, e) VALUES (4, 'x')",
+            "ALTER TABLE t ADD COLUMN f CHECK(f   >   0)",
+            "INSERT INTO t (a, f) VALUES (5, -1)",
+            "ALTER TABLE t ADD COLUMN g CHECK ((g) <> -1) CHECK (g != 'q')",
+            "INSERT INTO t (a, g) VALUES (6, -1)",
+            "INSERT INTO t (a, g) VALUES (7, 'q')",
+            "ALTER TABLE t ADD COLUMN h CHECK (h <> /* note */ 'hh') DEFAULT 'ok'",
+            "INSERT INTO t (a, h) VALUES (10, 'hh')",
+            "INSERT INTO t (a, bb, e, f, g) VALUES (11, 1, 'z', 1, 1)",
+            // An added column's CHECK precedes the table-level CHECKs.
+            "CREATE TABLE u6 (x, CHECK (x > 0), CHECK (x > 1))",
+            "ALTER TABLE u6 ADD COLUMN y CHECK (y > 5)",
+            "INSERT INTO u6 VALUES (-1, 0)",
+            "INSERT INTO u6 VALUES (5, 0)",
+            "INSERT INTO u6 VALUES (5, 9)",
+            // TEMP tables take the same path.
+            "CREATE TEMP TABLE tt (a CHECK (a <> 0), b)",
+            "ALTER TABLE tt ADD COLUMN c CHECK (c   <>   'z')",
+            "ALTER TABLE tt RENAME COLUMN a TO aa",
+            "INSERT INTO tt (aa) VALUES (0)",
+            "INSERT INTO tt (aa, c) VALUES (1, 'z')",
+            "INSERT INTO tt (aa, c) VALUES (1, 'y')",
+        ];
+        let f = Connection::open(":memory:").await.expect("open frank");
+        let r = rusqlite::Connection::open_in_memory().expect("open rusqlite");
+        let mut mismatches = Vec::new();
+        let mut failures = 0_usize;
+        for s in stmts {
+            let frank = f.execute(s).await.map(|_| ()).map_err(|e| e.to_string());
+            let csql = r.execute_batch(s).map_err(|e| e.to_string());
+            failures += usize::from(csql.is_err());
+            if frank != csql {
+                mismatches.push(format!("`{s}`\n  frank: {frank:?}\n  csql:  {csql:?}"));
+            }
+        }
+        assert_eq!(failures, 18, "the scenario must keep its 18 stock failures");
+        assert!(
+            mismatches.is_empty(),
+            "{} mismatch(es)\n{}",
+            mismatches.len(),
+            mismatches.join("\n")
+        );
+        for q in [
+            "SELECT * FROM c1",
+            "SELECT * FROM t ORDER BY a",
+            "SELECT * FROM u6",
+            "SELECT * FROM tt",
+            "SELECT name, sql FROM sqlite_master ORDER BY name",
+            "SELECT name, sql FROM sqlite_temp_master ORDER BY name",
+        ] {
+            assert_eq!(frank_rows(&f, q).await, sqlite_rows(&r, q), "{q}");
+        }
+    });
+}
