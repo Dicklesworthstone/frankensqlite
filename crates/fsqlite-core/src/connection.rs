@@ -166,7 +166,7 @@ use fsqlite_func::vtab::{
 };
 use fsqlite_func::{
     AggregateFunction, ApplicationFunctionKind, BuiltinFunctionFamily, ErasedWindowFunction,
-    FunctionArity, FunctionRegistry, ResolvedScalarFunction, ScalarSchemaSafety,
+    FunctionArity, FunctionRegistry, FunctionTrust, ResolvedScalarFunction, ScalarSchemaSafety,
     builtin_function_surface_inventory, get_last_changes, get_last_insert_rowid, get_total_changes,
     sqlite_compile_options,
 };
@@ -19835,6 +19835,11 @@ pub struct Connection {
     /// bd-fy65d: the tables whose DML `Connection::validate_dml_foreign_key_schema`
     /// must check, for one schema epoch.
     fk_schema_defect_tables: RefCell<ForeignKeySchemaDefectTables>,
+    /// bd-4xgk8: set while `validate_trigger_relations` resolves the names of
+    /// a persistent trigger's WHEN and body, which are schema SQL, so the
+    /// column-reference resolvers it builds hold function calls to their
+    /// trust flags. Views nested in the body decide for themselves.
+    trigger_body_schema_sql: Cell<bool>,
     /// Bounded statement-reuse trace buffer keyed by cache kind + statement
     /// fingerprint. Records per-lane reuse distance observations so compile
     /// governance can distinguish same-lane reuse from cross-lane churn.
@@ -21991,6 +21996,7 @@ impl Connection {
             trigger_frame_schemas: RefCell::new(None),
             trigger_relation_checks: RefCell::new(TriggerRelationChecks::default()),
             fk_schema_defect_tables: RefCell::new(ForeignKeySchemaDefectTables::default()),
+            trigger_body_schema_sql: Cell::new(false),
             statement_reuse_trace: RefCell::new(StatementReuseTraceState::default()),
             planner_directive_cache: RefCell::new(LruCache::sparse(
                 default_statement_cache_capacity(),
@@ -23311,6 +23317,7 @@ impl Connection {
             trigger_frame_schemas: RefCell::new(None),
             trigger_relation_checks: RefCell::new(TriggerRelationChecks::default()),
             fk_schema_defect_tables: RefCell::new(ForeignKeySchemaDefectTables::default()),
+            trigger_body_schema_sql: Cell::new(false),
             statement_reuse_trace: RefCell::new(StatementReuseTraceState::default()),
             planner_directive_cache: RefCell::new(LruCache::sparse(
                 default_statement_cache_capacity(),
@@ -39111,7 +39118,7 @@ impl Connection {
     where
         F: fsqlite_func::ScalarFunction + 'static,
     {
-        self.register_scalar_function_with_determinism(function, true);
+        self.register_scalar_function_with_trust(function, true, FunctionTrust::default());
     }
 
     /// Register a non-deterministic custom scalar function.
@@ -39122,11 +39129,20 @@ impl Connection {
     where
         F: fsqlite_func::ScalarFunction + 'static,
     {
-        self.register_scalar_function_with_determinism(function, false);
+        self.register_scalar_function_with_trust(function, false, FunctionTrust::default());
     }
 
-    fn register_scalar_function_with_determinism<F>(&self, function: F, deterministic: bool)
-    where
+    /// Register a custom scalar function with stock's `SQLITE_DIRECTONLY` /
+    /// `SQLITE_INNOCUOUS` flags as `trust` (bd-4xgk8). A persistent view's or
+    /// trigger's body never calls a DIRECTONLY function, and calls one that is
+    /// not INNOCUOUS only while `PRAGMA trusted_schema` is ON; the other
+    /// registration methods register with neither flag.
+    pub fn register_scalar_function_with_trust<F>(
+        &self,
+        function: F,
+        deterministic: bool,
+        trust: FunctionTrust,
+    ) where
         F: fsqlite_func::ScalarFunction + 'static,
     {
         let func_name = function.name().to_owned();
@@ -39139,6 +39155,8 @@ impl Connection {
             func_type = "scalar",
             num_args = func_args,
             deterministic = deterministic,
+            direct_only = trust.direct_only,
+            innocuous = trust.innocuous,
             "udf_register"
         );
         fsqlite_func::record_udf_registered();
@@ -39151,6 +39169,7 @@ impl Connection {
             arity,
             deterministic,
             consumes_argument_collation,
+            trust,
             function,
         );
         let displaced_registry = {
@@ -39199,6 +39218,17 @@ impl Connection {
         F: fsqlite_func::AggregateFunction + 'static,
         F::State: 'static,
     {
+        self.register_aggregate_function_with_trust(function, FunctionTrust::default());
+    }
+
+    /// [`Self::register_aggregate_function`] with stock's
+    /// `SQLITE_DIRECTONLY` / `SQLITE_INNOCUOUS` flags as `trust`, as for
+    /// [`Self::register_scalar_function_with_trust`] (bd-4xgk8).
+    pub fn register_aggregate_function_with_trust<F>(&self, function: F, trust: FunctionTrust)
+    where
+        F: fsqlite_func::AggregateFunction + 'static,
+        F::State: 'static,
+    {
         let func_name = function.name().to_owned();
         let arity = function.arity();
         let func_args = arity.declared_args();
@@ -39207,6 +39237,8 @@ impl Connection {
             func_name = %func_name,
             func_type = "aggregate",
             num_args = func_args,
+            direct_only = trust.direct_only,
+            innocuous = trust.innocuous,
             "udf_register"
         );
         fsqlite_func::record_udf_registered();
@@ -39215,7 +39247,7 @@ impl Connection {
             FunctionRegistry::clone_from_arc(&published)
         };
         let displaced_function =
-            registry.register_application_aggregate_captured(&func_name, arity, function);
+            registry.register_application_aggregate_captured(&func_name, arity, trust, function);
         let displaced_registry = {
             let mut published = self.func_registry.borrow_mut();
             std::mem::replace(&mut *published, Arc::new(registry))
@@ -39260,6 +39292,17 @@ impl Connection {
         F: fsqlite_func::WindowFunction + 'static,
         F::State: 'static,
     {
+        self.register_window_function_with_trust(function, FunctionTrust::default());
+    }
+
+    /// [`Self::register_window_function`] with stock's `SQLITE_DIRECTONLY` /
+    /// `SQLITE_INNOCUOUS` flags as `trust`, as for
+    /// [`Self::register_scalar_function_with_trust`] (bd-4xgk8).
+    pub fn register_window_function_with_trust<F>(&self, function: F, trust: FunctionTrust)
+    where
+        F: fsqlite_func::WindowFunction + 'static,
+        F::State: 'static,
+    {
         let func_name = function.name().to_owned();
         let arity = function.arity();
         let func_args = arity.declared_args();
@@ -39268,6 +39311,8 @@ impl Connection {
             func_name = %func_name,
             func_type = "window",
             num_args = func_args,
+            direct_only = trust.direct_only,
+            innocuous = trust.innocuous,
             "udf_register"
         );
         fsqlite_func::record_udf_registered();
@@ -39276,7 +39321,7 @@ impl Connection {
             FunctionRegistry::clone_from_arc(&published)
         };
         let (registered, displaced_function) =
-            registry.register_application_window_captured(&func_name, arity, function);
+            registry.register_application_window_captured(&func_name, arity, trust, function);
         let displaced_registry = {
             let mut published = self.func_registry.borrow_mut();
             std::mem::replace(&mut *published, Arc::new(registry))
@@ -55172,6 +55217,10 @@ impl Connection {
         self.function_registry_generation
             .set(self.function_registry_generation.get().wrapping_add(1));
         self.clear_compilation_reuse_caches();
+        // bd-4xgk8: a registration can make a function DIRECTONLY or take its
+        // INNOCUOUS flag away, so a persistent trigger body validated against
+        // the old registry is checked again.
+        self.trigger_relation_checks.borrow_mut().validated.clear();
     }
 
     // DO NOT DELETE AS DEAD CODE -- this is a lost call site, not vestigial.
@@ -76751,12 +76800,20 @@ impl Connection {
     /// bd-cogtm: resolve the names of the clauses stock resolves before a
     /// simple (non-compound) SELECT's ORDER BY, in its order: the result's
     /// stars, LIMIT and OFFSET, the result columns, HAVING, then WHERE.
-    fn validate_simple_select_names_before_order(&self, select: &SelectStatement) -> Result<()> {
+    /// `schema_sql` is the calling resolver's (bd-4xgk8), so a persistent
+    /// view's or trigger's unsafe call there still comes first.
+    fn validate_simple_select_names_before_order(
+        &self,
+        select: &SelectStatement,
+        schema_sql: bool,
+    ) -> Result<()> {
         if is_expression_only_select(select) {
             return validate_fromless_projection_shape(select);
         }
         self.with_fallback_function_registry(|| {
-            SelectColumnReferenceResolver::new(self).validate_select_before_order(select)
+            SelectColumnReferenceResolver::new(self)
+                .schema_sql(schema_sql)
+                .validate_select_before_order(select)
         })
     }
 
@@ -76765,7 +76822,8 @@ impl Connection {
         select: &SelectStatement,
     ) -> std::result::Result<(), (FrankenError, Option<Span>)> {
         self.with_fallback_function_registry(|| {
-            let mut resolver = SelectColumnReferenceResolver::new(self);
+            let mut resolver = SelectColumnReferenceResolver::new(self)
+                .schema_sql(self.trigger_body_schema_sql.get());
             resolver
                 .validate_select(select)
                 .map_err(|err| (err, resolver.missing_bare_column_span))
@@ -106406,6 +106464,8 @@ impl Connection {
                 self.resolve_trigger_when_dqs(trigger, &mut bound);
                 let select =
                     select_of_result_exprs(vec![bound], Some(compile_check_empty_source()));
+                let _schema_sql =
+                    BoolCellRestoreGuard::new(&self.trigger_body_schema_sql, !trigger.temporary);
                 self.validate_trigger_select_names(&select)?;
             }
         }
@@ -106417,6 +106477,8 @@ impl Connection {
                 self.resolve_trigger_statement_dqs(trigger, index, &mut bound);
                 let bound_qualified = self.bind_schema_qualified_columns(&bound)?;
                 let check_stmt = bound_qualified.as_ref().unwrap_or(&bound);
+                let _schema_sql =
+                    BoolCellRestoreGuard::new(&self.trigger_body_schema_sql, !trigger.temporary);
                 self.validate_trigger_statement_names(check_stmt)?;
             }
             if let Some(mut firing) = DmlTriggerFiring::of(statement, recursive_triggers) {
@@ -106813,7 +106875,8 @@ impl Connection {
             let validate_upsert_select =
                 |select: &SelectStatement| -> std::result::Result<(), (FrankenError, Option<Span>)> {
                     self.with_fallback_function_registry(|| {
-                        let mut resolver = SelectColumnReferenceResolver::new(self);
+                        let mut resolver = SelectColumnReferenceResolver::new(self)
+                            .schema_sql(self.trigger_body_schema_sql.get());
                         if let Ok(excluded_scope) =
                             resolver.build_dml_target_scope(1, &excluded_source)
                         {
@@ -179964,6 +180027,17 @@ fn current_application_function_kind(name: &str, arity: i32) -> Option<Applicati
     })
 }
 
+/// bd-4xgk8: the `SQLITE_DIRECTONLY` / `SQLITE_INNOCUOUS` flags of the
+/// application function a call resolves to, from the same registry as
+/// [`current_application_function_kind`]; `None` for a built-in.
+fn current_application_function_trust(name: &str, arity: i32) -> Option<FunctionTrust> {
+    with_current_sync_function_registry(|registry| {
+        registry
+            .and_then(|registry| registry.resolve_application_function(name, arity))
+            .map(|resolution| resolution.trust())
+    })
+}
+
 fn custom_aggregate_overrides_builtin(
     custom_keys: &CustomAggregateArities,
     name: &str,
@@ -208361,6 +208435,12 @@ struct SelectColumnReferenceResolver<'connection, 'select> {
     missing_bare_column_span: Option<Span>,
     deferred_function_error: Option<(FrankenError, Option<u32>)>,
     deferred_function_error_seq: u64,
+    /// bd-4xgk8: the expressions walked are a persistent view's or trigger's
+    /// body (stock's `EP_FromDDL`, which `sqlite3FixExpr` sets on every node of
+    /// a non-TEMP view or trigger), so each application function call is held
+    /// to its `SQLITE_DIRECTONLY` / `SQLITE_INNOCUOUS` flags. A view nested in
+    /// the body is its own body: its resolver takes the view's persistence.
+    schema_sql: bool,
 }
 
 impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
@@ -208379,7 +208459,15 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
             missing_bare_column_span: None,
             deferred_function_error: None,
             deferred_function_error_seq: 0,
+            schema_sql: false,
         }
+    }
+
+    /// Hold the walked body's function calls to their trust flags when it is
+    /// schema SQL (bd-4xgk8).
+    const fn schema_sql(mut self, schema_sql: bool) -> Self {
+        self.schema_sql = schema_sql;
+        self
     }
 
     fn with_view_state(
@@ -208400,7 +208488,23 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
             missing_bare_column_span: None,
             deferred_function_error: None,
             deferred_function_error_seq: 0,
+            schema_sql: false,
         }
+    }
+
+    /// bd-4xgk8: stock's `sqlite3ExprFunctionUsable` for a call in schema SQL:
+    /// "unsafe use of NAME()", NAME as written, when the application function
+    /// it resolves to is DIRECTONLY, or is not INNOCUOUS while
+    /// `PRAGMA trusted_schema` is OFF. Built-in functions are not checked.
+    fn unsafe_schema_function_use(&self, name: &str, args: &FunctionArgs) -> Option<FrankenError> {
+        if !self.schema_sql {
+            return None;
+        }
+        let trust = current_application_function_trust(name, aggregate_args_len_for_lookup(args))?;
+        let trusted_schema = self.connection.pragma_state.borrow().trusted_schema;
+        trust
+            .refused_from_schema(trusted_schema)
+            .then(|| FrankenError::FunctionError(format!("unsafe use of {name}()")))
     }
 
     fn record_deferred_function_error(&mut self, err: FrankenError) {
@@ -209081,6 +209185,11 @@ struct SelectStructureResolver<'a> {
     /// bd-r9dhv: the SELECTs being validated, outermost first, for ORDER BY
     /// names that resolve in an enclosing query. A CTE body sees none.
     enclosing_selects: Vec<&'a SelectStatement>,
+    /// bd-4xgk8: the SELECT is a persistent trigger's WHEN or body (the
+    /// connection's `trigger_body_schema_sql` when the resolver is built), so
+    /// the column-reference checks it runs hold application calls to their
+    /// trust flags. A view's body is checked by its own column resolver.
+    schema_sql: bool,
 }
 
 impl<'a> SelectStructureResolver<'a> {
@@ -209093,6 +209202,7 @@ impl<'a> SelectStructureResolver<'a> {
             view_definition_mode: false,
             column_reference_preflight_completed: false,
             enclosing_selects: Vec::new(),
+            schema_sql: connection.trigger_body_schema_sql.get(),
         }
     }
 

@@ -61936,6 +61936,7 @@ mod tests {
         registry.register_application_aggregate_captured(
             "observe_all",
             fsqlite_func::FunctionArity::exact(1),
+            fsqlite_func::FunctionTrust::default(),
             ObservedAggregate {
                 name: "observe_all",
                 released: Arc::clone(&released),
@@ -62034,6 +62035,7 @@ mod tests {
                             registry.register_application_aggregate_captured(
                                 name,
                                 fsqlite_func::FunctionArity::exact(1),
+                                fsqlite_func::FunctionTrust::default(),
                                 function,
                             );
                         }

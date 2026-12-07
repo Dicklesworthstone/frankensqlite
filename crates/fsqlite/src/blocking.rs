@@ -1081,9 +1081,13 @@ pub mod functions {
 
     bitflags::bitflags! {
         /// SQLite's function flags, with their `SQLITE_*` names and values.
-        /// Text always reaches a function as UTF-8, and of the rest only
-        /// [`FunctionFlags::SQLITE_DETERMINISTIC`] changes anything here:
-        /// without it a scalar function cannot appear in an index expression.
+        /// Text always reaches a function as UTF-8. Without
+        /// [`FunctionFlags::SQLITE_DETERMINISTIC`] a scalar function cannot
+        /// appear in an index expression. A persistent view's or trigger's
+        /// body never calls a [`FunctionFlags::SQLITE_DIRECTONLY`] function,
+        /// and calls one without [`FunctionFlags::SQLITE_INNOCUOUS`] only
+        /// while `PRAGMA trusted_schema` is ON ("unsafe use of f()"). The
+        /// subtype and ordering flags change nothing here.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub struct FunctionFlags: i32 {
             const SQLITE_UTF8 = 1;
@@ -1102,6 +1106,17 @@ pub mod functions {
     impl Default for FunctionFlags {
         fn default() -> Self {
             Self::SQLITE_UTF8
+        }
+    }
+
+    impl FunctionFlags {
+        /// The `SQLITE_DIRECTONLY` / `SQLITE_INNOCUOUS` bits the engine
+        /// freezes with the registration (bd-4xgk8).
+        pub(super) const fn trust(self) -> fsqlite_func::FunctionTrust {
+            fsqlite_func::FunctionTrust {
+                direct_only: self.contains(Self::SQLITE_DIRECTONLY),
+                innocuous: self.contains(Self::SQLITE_INNOCUOUS),
+            }
         }
     }
 
@@ -2285,13 +2300,9 @@ impl Connection {
     {
         validate_function_name_arity(fn_name, n_arg)?;
         let function = functions::ScalarClosure::new(fn_name, n_arg, flags, x_func);
-        if function.deterministic() {
-            self.as_async()
-                .register_deterministic_scalar_function(function);
-        } else {
-            self.as_async()
-                .register_nondeterministic_scalar_function(function);
-        }
+        let deterministic = function.deterministic();
+        self.as_async()
+            .register_scalar_function_with_trust(function, deterministic, flags.trust());
         Ok(())
     }
 
@@ -2303,15 +2314,15 @@ impl Connection {
     /// or execution is abandoned. Callback errors and panics fail the
     /// statement as in [`Connection::create_scalar_function`].
     ///
-    /// Text arguments use UTF-8. Flags are accepted for source compatibility
-    /// but do not currently change aggregate execution; in particular,
-    /// `SQLITE_DIRECTONLY`, `SQLITE_INNOCUOUS`, and subtype flags are not
-    /// enforced by this adapter.
+    /// Text arguments use UTF-8. Of the flags, `SQLITE_DIRECTONLY` and
+    /// `SQLITE_INNOCUOUS` decide where schema SQL may call the function, as
+    /// [`functions::FunctionFlags`] describes; the others do not change
+    /// aggregate execution.
     pub fn create_aggregate_function<A, D, T>(
         &self,
         fn_name: &str,
         n_arg: i32,
-        _flags: functions::FunctionFlags,
+        flags: functions::FunctionFlags,
         aggregate: D,
     ) -> Result<()>
     where
@@ -2320,10 +2331,10 @@ impl Connection {
         T: ToSql + 'static,
     {
         validate_function_name_arity(fn_name, n_arg)?;
-        self.as_async()
-            .register_aggregate_function(functions::AggregateAdapter::<A, D, T>::new(
-                fn_name, n_arg, aggregate,
-            ));
+        self.as_async().register_aggregate_function_with_trust(
+            functions::AggregateAdapter::<A, D, T>::new(fn_name, n_arg, aggregate),
+            flags.trust(),
+        );
         Ok(())
     }
 
@@ -2335,7 +2346,7 @@ impl Connection {
         &self,
         fn_name: &str,
         n_arg: i32,
-        _flags: functions::FunctionFlags,
+        flags: functions::FunctionFlags,
         aggregate: W,
     ) -> Result<()>
     where
@@ -2344,10 +2355,10 @@ impl Connection {
         T: ToSql + 'static,
     {
         validate_function_name_arity(fn_name, n_arg)?;
-        self.as_async()
-            .register_window_function(functions::AggregateAdapter::<A, W, T>::new(
-                fn_name, n_arg, aggregate,
-            ));
+        self.as_async().register_window_function_with_trust(
+            functions::AggregateAdapter::<A, W, T>::new(fn_name, n_arg, aggregate),
+            flags.trust(),
+        );
         Ok(())
     }
 
@@ -5097,6 +5108,281 @@ mod tests {
             assert!(
                 theirs.iter().any(|line| line.contains(needle)),
                 "the scenario must reach {needle:?}: {theirs:?}"
+            );
+        }
+    }
+
+    /// bd-4xgk8: stock's `sqlite3ExprFunctionUsable`. A persistent view's or
+    /// trigger's body never calls a DIRECTONLY application function, and
+    /// calls one registered without INNOCUOUS only while `trusted_schema` is
+    /// ON; TEMP bodies and top-level SQL call anything. Connection A runs the
+    /// kinds and the error precedence (a call's own header errors, a missing
+    /// column in its argument, the last call's error, and the clauses stock
+    /// resolves before ORDER BY and inside FROM win), B renames under OFF
+    /// (stock skips the check while renaming), and C re-registers a function
+    /// with other flags after its trigger and view were validated.
+    macro_rules! udf_trust_scenario {
+        ($m:ident) => {{
+            use $m::functions::{Aggregate, Context, FunctionFlags, WindowAggregate};
+            use $m::types::Value;
+
+            struct Count;
+
+            impl Aggregate<i64, i64> for Count {
+                fn init(&self, _ctx: &mut Context<'_>) -> $m::Result<i64> {
+                    Ok(0)
+                }
+
+                fn step(&self, _ctx: &mut Context<'_>, acc: &mut i64) -> $m::Result<()> {
+                    *acc += 1;
+                    Ok(())
+                }
+
+                fn finalize(&self, _ctx: &mut Context<'_>, acc: Option<i64>) -> $m::Result<i64> {
+                    Ok(acc.unwrap_or(0))
+                }
+            }
+
+            impl WindowAggregate<i64, i64> for Count {
+                fn value(&self, acc: Option<&mut i64>) -> $m::Result<i64> {
+                    Ok(acc.map_or(0, |acc| *acc))
+                }
+
+                fn inverse(&self, _ctx: &mut Context<'_>, acc: &mut i64) -> $m::Result<()> {
+                    *acc -= 1;
+                    Ok(())
+                }
+            }
+
+            fn ident(ctx: &Context<'_>) -> $m::Result<Option<i64>> {
+                ctx.get(0)
+            }
+
+            fn message(error: $m::Error) -> String {
+                match error {
+                    $m::Error::SqliteFailure(_, Some(msg))
+                    | $m::Error::SqlInputError { msg, .. } => {
+                        format!("err {msg}")
+                    }
+                    other => format!("err other {other}"),
+                }
+            }
+
+            fn rows(conn: &$m::Connection, sql: &str) -> String {
+                let read = || -> $m::Result<Vec<String>> {
+                    let mut stmt = conn.prepare(sql)?;
+                    let mut rows = stmt.query([])?;
+                    let mut out = Vec::new();
+                    while let Some(row) = rows.next()? {
+                        out.push(format!("{:?}", row.get::<_, Value>(0)?));
+                    }
+                    Ok(out)
+                };
+                match read() {
+                    Ok(values) => format!("{sql}: ok {values:?}"),
+                    Err(error) => format!("{sql}: {}", message(error)),
+                }
+            }
+
+            fn exec(conn: &$m::Connection, sql: &str) -> String {
+                match conn.execute(sql, []) {
+                    Ok(changed) => format!("{sql}: ok {changed}"),
+                    Err(error) => format!("{sql}: {}", message(error)),
+                }
+            }
+
+            // DDL: `changes()` after it still counts the last DML statement.
+            fn ddl(conn: &$m::Connection, sql: &str) -> String {
+                match conn.execute_batch(sql) {
+                    Ok(()) => format!("{sql}: ok"),
+                    Err(error) => format!("{sql}: {}", message(error)),
+                }
+            }
+
+            let utf8 = FunctionFlags::SQLITE_UTF8;
+            let innocuous = utf8 | FunctionFlags::SQLITE_INNOCUOUS;
+            let direct = utf8 | FunctionFlags::SQLITE_DIRECTONLY;
+            let mut trace = Vec::new();
+
+            // A: every kind, in persistent and TEMP views and triggers.
+            let a = $m::Connection::open_in_memory().unwrap();
+            for (name, flags) in [
+                ("plain", utf8),
+                ("inno", innocuous),
+                ("direct", direct),
+                ("dinno", direct | FunctionFlags::SQLITE_INNOCUOUS),
+            ] {
+                a.create_scalar_function(name, 1, flags, ident).unwrap();
+            }
+            for (name, flags) in [("pagg", utf8), ("iagg", innocuous), ("dagg", direct)] {
+                a.create_aggregate_function(name, 1, flags, Count).unwrap();
+            }
+            for (name, flags) in [("pwin", utf8), ("iwin", innocuous)] {
+                a.create_window_function(name, 1, flags, Count).unwrap();
+            }
+            a.execute_batch(
+                "CREATE TABLE t(a, b);
+                 INSERT INTO t VALUES (1, 2);
+                 CREATE TABLE log(x);
+                 CREATE VIEW v_plain AS SELECT plain(a) FROM t;
+                 CREATE VIEW v_inno AS SELECT inno(a) FROM t;
+                 CREATE VIEW v_direct AS SELECT direct(a) FROM t;
+                 CREATE VIEW v_dinno AS SELECT dinno(a) FROM t;
+                 CREATE VIEW v_where AS SELECT a FROM t WHERE plain(a);
+                 CREATE VIEW v_sub AS SELECT (SELECT plain(b) FROM t) FROM t;
+                 CREATE VIEW v_pagg AS SELECT pagg(a) FROM t;
+                 CREATE VIEW v_iagg AS SELECT iagg(a) FROM t;
+                 CREATE VIEW v_dagg AS SELECT dagg(a) FROM t;
+                 CREATE VIEW v_pwin AS SELECT pwin(a) OVER () FROM t;
+                 CREATE VIEW v_iwin AS SELECT iwin(a) OVER () FROM t;
+                 CREATE VIEW v_case AS SELECT PLAIN(a) FROM t;
+                 CREATE VIEW v_order AS SELECT a FROM t ORDER BY plain(a);
+                 CREATE VIEW v_over AS SELECT * FROM v_plain;
+                 CREATE VIEW v_cte AS WITH c(x) AS (SELECT plain(a) FROM t) SELECT x FROM c;
+                 CREATE VIEW v_nest AS SELECT plain(direct(a)) FROM t;
+                 CREATE VIEW v_nest2 AS SELECT direct(plain(a)) FROM t;
+                 CREATE VIEW v_sib AS SELECT plain(a) + direct(a) FROM t;
+                 CREATE VIEW v_col AS SELECT plain(nosuch) FROM t;
+                 CREATE VIEW v_args AS SELECT plain(a, b) FROM t;
+                 CREATE VIEW v_ordpre AS SELECT a FROM t WHERE plain(a) ORDER BY nosuch;
+                 CREATE VIEW v_limpre AS SELECT * FROM (SELECT plain(a), nosuch FROM t) LIMIT 1;
+                 CREATE VIEW v_limcol AS SELECT a FROM t WHERE plain(a) LIMIT nosuch;
+                 CREATE TEMP VIEW tv_plain AS SELECT plain(a) FROM t;
+                 CREATE TEMP VIEW tv_direct AS SELECT direct(a) FROM t;
+                 CREATE TEMP VIEW tv_outer AS SELECT * FROM v_direct;
+                 CREATE TRIGGER tr_plain AFTER INSERT ON t
+                   BEGIN INSERT INTO log VALUES (plain(new.a)); END;
+                 CREATE TRIGGER tr_when AFTER UPDATE ON t WHEN plain(new.a) > 0
+                   BEGIN INSERT INTO log VALUES (-1); END;
+                 CREATE TRIGGER tr_direct AFTER DELETE ON t
+                   BEGIN INSERT INTO log VALUES (direct(old.a)); END;
+                 CREATE TEMP TRIGGER ttr_direct AFTER INSERT ON t
+                   BEGIN INSERT INTO log VALUES (direct(new.a) + 100); END;",
+            )
+            .unwrap();
+            trace.push(rows(&a, "PRAGMA trusted_schema"));
+            let views_read_when_trusted =
+                "v_direct v_dinno v_dagg tv_outer v_nest tv_direct v_plain tv_plain v_over";
+            for view in views_read_when_trusted.split_whitespace() {
+                trace.push(rows(&a, &format!("SELECT * FROM {view}")));
+            }
+            trace.push(rows(&a, "SELECT direct(5)"));
+            trace.push(exec(&a, "INSERT INTO t VALUES (3, 4)"));
+            trace.push(exec(&a, "DELETE FROM t WHERE a = 3"));
+            trace.push(rows(&a, "SELECT count(*) FROM t"));
+            trace.push(rows(&a, "SELECT x FROM log ORDER BY x"));
+            a.execute_batch("PRAGMA trusted_schema = OFF").unwrap();
+            let views_read_when_untrusted = "v_plain v_inno v_where v_sub v_pagg v_iagg v_pwin \
+                 v_iwin v_case v_order v_over v_cte v_nest v_nest2 v_sib v_col v_args v_ordpre \
+                 v_limpre v_limcol tv_plain tv_direct tv_outer";
+            for view in views_read_when_untrusted.split_whitespace() {
+                trace.push(rows(&a, &format!("SELECT * FROM {view}")));
+            }
+            trace.push(rows(
+                &a,
+                "SELECT a FROM t WHERE a IN (SELECT * FROM v_inno)",
+            ));
+            // tr_plain fired (and was validated) under ON.
+            trace.push(exec(&a, "INSERT INTO t VALUES (5, 6)"));
+            trace.push(exec(&a, "UPDATE t SET b = 0"));
+            trace.push(rows(&a, "SELECT count(*) FROM t WHERE b = 0"));
+            trace.push(ddl(&a, "CREATE VIEW v_new AS SELECT plain(a) FROM t"));
+            trace.push(rows(&a, "SELECT * FROM v_new"));
+            a.execute_batch("PRAGMA trusted_schema = ON").unwrap();
+            for view in ["v_plain", "v_new", "v_direct", "v_ordpre", "v_limpre"] {
+                trace.push(rows(&a, &format!("SELECT * FROM {view}")));
+            }
+            trace.push(exec(&a, "INSERT INTO t VALUES (7, 8)"));
+            trace.push(rows(&a, "SELECT x FROM log ORDER BY x"));
+
+            // B: ALTER TABLE ... RENAME does not check the bodies' calls.
+            let b = $m::Connection::open_in_memory().unwrap();
+            for (name, flags) in [("plain", utf8), ("direct", direct)] {
+                b.create_scalar_function(name, 1, flags, ident).unwrap();
+            }
+            b.execute_batch(
+                "CREATE TABLE t(a);
+                 CREATE TABLE log(x);
+                 CREATE VIEW v AS SELECT plain(a) AS p FROM t;
+                 CREATE TRIGGER tr AFTER INSERT ON t
+                   BEGIN INSERT INTO log VALUES (plain(new.a)); END;
+                 CREATE TRIGGER tr_d AFTER DELETE ON t
+                   BEGIN INSERT INTO log VALUES (direct(old.a)); END;
+                 PRAGMA trusted_schema = OFF;",
+            )
+            .unwrap();
+            for sql in [
+                "ALTER TABLE log RENAME TO log2",
+                "ALTER TABLE t RENAME TO t2",
+                "ALTER TABLE t2 RENAME COLUMN a TO b",
+            ] {
+                trace.push(ddl(&b, sql));
+            }
+            trace.push(rows(&b, "SELECT name FROM sqlite_schema ORDER BY name"));
+            trace.push(rows(&b, "SELECT * FROM v"));
+            trace.push(exec(&b, "INSERT INTO t2 VALUES (1)"));
+
+            // C: a registration's flags reach bodies validated before it.
+            let c = $m::Connection::open_in_memory().unwrap();
+            let flip = |flags| c.create_scalar_function("flip", 1, flags, ident).unwrap();
+            flip(innocuous);
+            c.execute_batch(
+                "CREATE TABLE t(a);
+                 CREATE TABLE log(x);
+                 CREATE VIEW v AS SELECT flip(a) FROM t;
+                 CREATE TRIGGER tr AFTER INSERT ON t
+                   BEGIN INSERT INTO log VALUES (flip(new.a)); END;
+                 PRAGMA trusted_schema = OFF;",
+            )
+            .unwrap();
+            trace.push(exec(&c, "INSERT INTO t VALUES (1)"));
+            trace.push(exec(&c, "INSERT INTO t VALUES (2)"));
+            trace.push(rows(&c, "SELECT * FROM v"));
+            flip(utf8);
+            trace.push(exec(&c, "INSERT INTO t VALUES (3)"));
+            trace.push(rows(&c, "SELECT * FROM v"));
+            flip(direct);
+            c.execute_batch("PRAGMA trusted_schema = ON").unwrap();
+            trace.push(exec(&c, "INSERT INTO t VALUES (4)"));
+            trace.push(rows(&c, "SELECT * FROM v"));
+            flip(innocuous);
+            trace.push(exec(&c, "INSERT INTO t VALUES (5)"));
+            trace.push(rows(&c, "SELECT x FROM log ORDER BY x"));
+            trace
+        }};
+    }
+
+    #[test]
+    fn schema_sql_calls_follow_function_trust_flags_like_rusqlite_bd_4xgk8() {
+        let theirs = udf_trust_scenario!(stock);
+        let mine = udf_trust_scenario!(ours);
+        for (index, (expected, actual)) in theirs.iter().zip(&mine).enumerate() {
+            assert_eq!(actual, expected, "trace step {index}");
+        }
+        assert_eq!(mine.len(), theirs.len());
+        // Non-vacuity: the oracle must refuse each kind, keep the precedence
+        // cases' other errors, and read the INNOCUOUS bodies under OFF.
+        for needle in [
+            "SELECT * FROM v_dinno: err unsafe use of dinno()",
+            "SELECT * FROM tv_outer: err unsafe use of direct()",
+            "SELECT * FROM v_pwin: err unsafe use of pwin()",
+            "SELECT * FROM v_case: err unsafe use of PLAIN()",
+            "SELECT * FROM v_nest2: err unsafe use of plain()",
+            "SELECT * FROM v_col: err no such column: nosuch",
+            "SELECT * FROM v_args: err wrong number of arguments to function plain()",
+            "SELECT * FROM v_ordpre: err unsafe use of plain()",
+            "SELECT * FROM v_ordpre: err no such column: nosuch",
+            "SELECT * FROM v_limpre: err unsafe use of plain()",
+            "SELECT * FROM v_limcol: err no such column: nosuch",
+            "SELECT * FROM v_iwin: ok [\"Integer(2)\", \"Integer(2)\"]",
+            "INSERT INTO t VALUES (5, 6): err unsafe use of plain()",
+            "ALTER TABLE t2 RENAME COLUMN a TO b: ok",
+            "INSERT INTO t VALUES (3): err unsafe use of flip()",
+            "INSERT INTO t VALUES (5): ok 1",
+        ] {
+            assert!(
+                theirs.iter().any(|line| line == needle),
+                "the scenario must reach {needle:?}: {theirs:#?}"
             );
         }
     }

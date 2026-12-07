@@ -428,6 +428,7 @@ impl ApplicationFunctionKind {
 pub struct ApplicationFunctionResolution {
     kind: ApplicationFunctionKind,
     arity: FunctionArity,
+    trust: FunctionTrust,
 }
 
 impl ApplicationFunctionResolution {
@@ -441,6 +442,38 @@ impl ApplicationFunctionResolution {
     #[must_use]
     pub const fn arity(self) -> FunctionArity {
         self.arity
+    }
+
+    /// Frozen trust flags belonging to the selected registration.
+    #[must_use]
+    pub const fn trust(self) -> FunctionTrust {
+        self.trust
+    }
+}
+
+/// An application function's `SQLITE_DIRECTONLY` and `SQLITE_INNOCUOUS`
+/// registration flags, frozen in its registry entry (bd-4xgk8).
+///
+/// The default carries neither flag, as a stock function registered without
+/// them (`SQLITE_FUNC_UNSAFE`): schema SQL (a persistent view's or trigger's
+/// body) may call it only while `PRAGMA trusted_schema` is ON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FunctionTrust {
+    /// `SQLITE_DIRECTONLY`: callable only from top-level SQL.
+    pub direct_only: bool,
+    /// `SQLITE_INNOCUOUS`: free of side effects and information leaks, so
+    /// schema SQL may call it whatever `PRAGMA trusted_schema` says.
+    pub innocuous: bool,
+}
+
+impl FunctionTrust {
+    /// Whether schema SQL may not call the function: always when it is
+    /// DIRECTONLY, and when it is not INNOCUOUS while `PRAGMA trusted_schema`
+    /// is OFF. This is stock's `sqlite3ExprFunctionUsable`, which reports
+    /// "unsafe use of f()". DIRECTONLY wins over INNOCUOUS.
+    #[must_use]
+    pub const fn refused_from_schema(self, trusted_schema: bool) -> bool {
+        self.direct_only || (!self.innocuous && !trusted_schema)
     }
 }
 
@@ -561,15 +594,18 @@ enum ApplicationFunction {
         schema_safety: ScalarSchemaSafety,
         query_constancy: ScalarQueryConstancy,
         consumes_argument_collation: bool,
+        trust: FunctionTrust,
     },
     Aggregate {
         function: Arc<ErasedAggregateFunction>,
         arity: FunctionArity,
+        trust: FunctionTrust,
     },
     Window {
         function: Arc<ErasedWindowFunction>,
         aggregate: Arc<ErasedAggregateFunction>,
         arity: FunctionArity,
+        trust: FunctionTrust,
     },
 }
 
@@ -590,10 +626,19 @@ impl ApplicationFunction {
         }
     }
 
+    const fn trust(&self) -> FunctionTrust {
+        match self {
+            Self::Scalar { trust, .. }
+            | Self::Aggregate { trust, .. }
+            | Self::Window { trust, .. } => *trust,
+        }
+    }
+
     const fn resolution(&self) -> ApplicationFunctionResolution {
         ApplicationFunctionResolution {
             kind: self.kind(),
             arity: self.arity(),
+            trust: self.trust(),
         }
     }
 }
@@ -607,25 +652,34 @@ impl Clone for ApplicationFunction {
                 schema_safety,
                 query_constancy,
                 consumes_argument_collation,
+                trust,
             } => Self::Scalar {
                 function: Arc::clone(function),
                 arity: *arity,
                 schema_safety: *schema_safety,
                 query_constancy: *query_constancy,
                 consumes_argument_collation: *consumes_argument_collation,
+                trust: *trust,
             },
-            Self::Aggregate { function, arity } => Self::Aggregate {
+            Self::Aggregate {
+                function,
+                arity,
+                trust,
+            } => Self::Aggregate {
                 function: Arc::clone(function),
                 arity: *arity,
+                trust: *trust,
             },
             Self::Window {
                 function,
                 aggregate,
                 arity,
+                trust,
             } => Self::Window {
                 function: Arc::clone(function),
                 aggregate: Arc::clone(aggregate),
                 arity: *arity,
+                trust: *trust,
             },
         }
     }
@@ -1266,6 +1320,7 @@ impl FunctionRegistry {
         arity: FunctionArity,
         deterministic: bool,
         consumes_argument_collation: bool,
+        trust: FunctionTrust,
         function: F,
     ) -> Option<DisplacedApplicationFunction>
     where
@@ -1280,6 +1335,7 @@ impl FunctionRegistry {
                 schema_safety: ScalarSchemaSafety::from_deterministic(deterministic),
                 query_constancy: ScalarQueryConstancy::from_deterministic(deterministic),
                 consumes_argument_collation,
+                trust,
             },
         )
     }
@@ -1292,6 +1348,7 @@ impl FunctionRegistry {
         &mut self,
         name: &str,
         arity: FunctionArity,
+        trust: FunctionTrust,
         function: F,
     ) -> Option<DisplacedApplicationFunction>
     where
@@ -1304,6 +1361,7 @@ impl FunctionRegistry {
             ApplicationFunction::Aggregate {
                 function: Arc::new(AggregateAdapter::new(function)),
                 arity,
+                trust,
             },
         )
     }
@@ -1317,6 +1375,7 @@ impl FunctionRegistry {
         &mut self,
         name: &str,
         arity: FunctionArity,
+        trust: FunctionTrust,
         function: F,
     ) -> (
         Arc<ErasedWindowFunction>,
@@ -1339,6 +1398,7 @@ impl FunctionRegistry {
                 function: Arc::clone(&registered),
                 aggregate,
                 arity,
+                trust,
             },
         );
         (registered, displaced)
@@ -2767,6 +2827,7 @@ mod tests {
             FunctionArity::exact(2),
             true,
             false,
+            FunctionTrust::default(),
             TaggedScalar {
                 name: "App_Fn",
                 num_args: 2,
@@ -3155,6 +3216,7 @@ mod tests {
         registry.register_application_aggregate_captured(
             "app_precedence",
             FunctionArity::variadic(0, None),
+            FunctionTrust::default(),
             TaggedAggregate {
                 name: "app_precedence",
                 num_args: -1,
@@ -3166,6 +3228,7 @@ mod tests {
             FunctionArity::exact(1),
             true,
             false,
+            FunctionTrust::default(),
             TaggedScalar {
                 name: "app_precedence",
                 num_args: 1,
@@ -3214,6 +3277,7 @@ mod tests {
             FunctionArity::variadic(0, None),
             true,
             false,
+            FunctionTrust::default(),
             TaggedScalar {
                 name: "app_precedence",
                 num_args: -1,
@@ -3223,6 +3287,7 @@ mod tests {
         reverse.register_application_aggregate_captured(
             "app_precedence",
             FunctionArity::exact(1),
+            FunctionTrust::default(),
             TaggedAggregate {
                 name: "app_precedence",
                 num_args: 1,
@@ -3257,6 +3322,7 @@ mod tests {
             FunctionArity::variadic(2, Some(3)),
             true,
             false,
+            FunctionTrust::default(),
             TaggedScalar {
                 name: "layered",
                 num_args: -1,
@@ -3289,6 +3355,7 @@ mod tests {
             FunctionArity::variadic(0, None),
             true,
             false,
+            FunctionTrust::default(),
             TaggedScalar {
                 name: "layered",
                 num_args: -1,
@@ -3316,6 +3383,7 @@ mod tests {
             FunctionArity::variadic(0, None),
             true,
             false,
+            FunctionTrust::default(),
             TaggedScalar {
                 name: "sum_like",
                 num_args: -1,
@@ -3329,6 +3397,7 @@ mod tests {
         registry.register_application_window_captured(
             "bounded_window",
             bounded_window_arity,
+            FunctionTrust::default(),
             TaggedWindow {
                 name: "bounded_window",
                 num_args: -1,
@@ -3357,6 +3426,21 @@ mod tests {
     fn same_application_key_replaces_kind_and_window_retains_aggregate_form() {
         let mut registry = FunctionRegistry::new();
         let mut displaced = Vec::new();
+        // bd-4xgk8: each registration's trust flags travel with its entry, so
+        // a replacement of another kind carries its own flags, not the old.
+        let direct_only = FunctionTrust {
+            direct_only: true,
+            innocuous: false,
+        };
+        let innocuous = FunctionTrust {
+            direct_only: false,
+            innocuous: true,
+        };
+        let trust_of = |registry: &FunctionRegistry| {
+            registry
+                .resolve_application_function("cross_kind", 1)
+                .map(ApplicationFunctionResolution::trust)
+        };
         assert!(
             registry
                 .register_application_scalar_captured(
@@ -3364,6 +3448,7 @@ mod tests {
                     FunctionArity::exact(1),
                     true,
                     false,
+                    direct_only,
                     TaggedScalar {
                         name: "cross_kind",
                         num_args: 1,
@@ -3372,12 +3457,14 @@ mod tests {
                 )
                 .is_none()
         );
+        assert_eq!(trust_of(&registry), Some(direct_only));
 
         displaced.push(
             registry
                 .register_application_aggregate_captured(
                     "cross_kind",
                     FunctionArity::exact(1),
+                    innocuous,
                     TaggedAggregate {
                         name: "cross_kind",
                         num_args: 1,
@@ -3392,12 +3479,14 @@ mod tests {
                 .map(ApplicationFunctionResolution::kind),
             Some(ApplicationFunctionKind::Aggregate)
         );
+        assert_eq!(trust_of(&registry), Some(innocuous));
         assert!(registry.find_scalar("cross_kind", 1).is_none());
         assert!(registry.find_window("cross_kind", 1).is_none());
 
         let (registered_window, old_aggregate) = registry.register_application_window_captured(
             "cross_kind",
             FunctionArity::exact(1),
+            FunctionTrust::default(),
             TaggedWindow {
                 name: "cross_kind",
                 num_args: 1,
@@ -3410,6 +3499,20 @@ mod tests {
                 .resolve_application_function("cross_kind", 1)
                 .map(ApplicationFunctionResolution::kind),
             Some(ApplicationFunctionKind::Window)
+        );
+        assert_eq!(trust_of(&registry), Some(FunctionTrust::default()));
+        assert_eq!(registry.resolve_application_function("cross_kind", 2), None);
+        assert!(!innocuous.refused_from_schema(false));
+        assert!(FunctionTrust::default().refused_from_schema(false));
+        assert!(!FunctionTrust::default().refused_from_schema(true));
+        assert!(direct_only.refused_from_schema(true));
+        assert!(
+            FunctionTrust {
+                direct_only: true,
+                innocuous: true,
+            }
+            .refused_from_schema(true),
+            "DIRECTONLY wins over INNOCUOUS"
         );
         assert!(Arc::ptr_eq(
             &registered_window,
@@ -3434,6 +3537,7 @@ mod tests {
                     FunctionArity::exact(1),
                     true,
                     false,
+                    direct_only,
                     TaggedScalar {
                         name: "cross_kind",
                         num_args: 1,
@@ -3442,6 +3546,7 @@ mod tests {
                 )
                 .expect("scalar must displace same-key window"),
         );
+        assert_eq!(trust_of(&registry), Some(direct_only));
         assert_eq!(
             registry
                 .resolve_application_function("cross_kind", 1)
@@ -3723,6 +3828,7 @@ mod tests {
             FunctionArity::variadic(2, Some(3)),
             false,
             false,
+            FunctionTrust::default(),
             TaggedScalar {
                 name: "layered_constancy",
                 num_args: -1,
@@ -3752,6 +3858,7 @@ mod tests {
             FunctionArity::variadic(0, None),
             true,
             false,
+            FunctionTrust::default(),
             TaggedScalar {
                 name: "layered_constancy",
                 num_args: -1,
@@ -3781,6 +3888,7 @@ mod tests {
         shadowed.register_application_aggregate_captured(
             "layered_constancy",
             FunctionArity::exact(1),
+            FunctionTrust::default(),
             TaggedAggregate {
                 name: "layered_constancy",
                 num_args: 1,
@@ -4322,6 +4430,7 @@ mod tests {
             FunctionArity::exact(1),
             true,
             false,
+            FunctionTrust::default(),
             ConstScalar {
                 name: "overlay_exact_test",
                 arity: 1,

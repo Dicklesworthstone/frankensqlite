@@ -474,6 +474,7 @@ impl<'select> SelectRelationResolver<'_, 'select> {
                                     connection,
                                     Rc::clone(&self.column_view_state),
                                 )
+                                .schema_sql(!finished.view.temporary)
                                 .validate_select(&query)
                             })?;
                         }
@@ -1325,6 +1326,8 @@ enum ColValPassOutcome {
 
 struct ColValViewFrame {
     view_key: String,
+    /// The view is persistent, so its body is schema SQL (bd-4xgk8).
+    schema_sql: bool,
     view_create_sql: Arc<str>,
     query: SelectStatement,
     entry_cte_depth: usize,
@@ -2092,6 +2095,7 @@ impl<'select> SelectColumnReferenceResolver<'_, 'select> {
             );
             ColValViewFrame {
                 view_key: pending.view_key,
+                schema_sql: !pending.view.temporary,
                 view_create_sql: Arc::clone(&pending.view.create_sql),
                 query,
                 entry_cte_depth: pending.entry_cte_depth,
@@ -2117,7 +2121,8 @@ impl<'select> SelectColumnReferenceResolver<'_, 'select> {
                         let mut child = SelectColumnReferenceResolver::with_view_state(
                             connection,
                             Rc::clone(&self.view_state),
-                        );
+                        )
+                        .schema_sql(top.schema_sql);
                         top.max_descendant_depth = 0;
                         child.run_col_val_tasks_single_pass(
                             vec![ColValTask::Select {
@@ -2676,8 +2681,8 @@ impl<'select> SelectColumnReferenceResolver<'_, 'select> {
                     first_arg_validated,
                     resolved_aggregate_or_window,
                 } => {
-                    if self.deferred_function_error_seq == seq_before
-                        && let Err(err) = validate_function_call_header(
+                    if self.deferred_function_error_seq == seq_before {
+                        if let Err(err) = validate_function_call_header(
                             name,
                             args,
                             distinct,
@@ -2685,10 +2690,18 @@ impl<'select> SelectColumnReferenceResolver<'_, 'select> {
                             filter,
                             over,
                             span,
-                        )
-                    {
-                        self.record_deferred_function_error(err);
-                        continue;
+                        ) {
+                            self.record_deferred_function_error(err);
+                            continue;
+                        }
+                        // bd-4xgk8: stock checks a resolved call's usability
+                        // before the call's own header errors (which overwrite
+                        // it, so a failed header above wins) and before its
+                        // arguments, whose errors overwrite it too: record it,
+                        // walk on.
+                        if let Some(err) = self.unsafe_schema_function_use(name, args) {
+                            self.record_deferred_function_error(err);
+                        }
                     }
                     if resolved_aggregate_or_window
                         && let FunctionArgs::List(arguments) = args
@@ -3605,6 +3618,7 @@ impl<'a> SelectStructureResolver<'a> {
                                 || select_references_view_for_layout(select, self.connection)?)
                         {
                             SelectColumnReferenceResolver::new(self.connection)
+                                .schema_sql(self.schema_sql)
                                 .validate_select_layout(select)?;
                         }
                         for index in (0..=select.body.compounds.len()).rev() {
@@ -3640,8 +3654,10 @@ impl<'a> SelectStructureResolver<'a> {
 
                         if let Some(limit) = &select.limit {
                             if resolve_names_in_stock_order && limit_clause_names_a_column(limit) {
-                                self.connection
-                                    .validate_simple_select_names_before_order(select)?;
+                                self.connection.validate_simple_select_names_before_order(
+                                    select,
+                                    self.schema_sql,
+                                )?;
                             }
                             if let Some(offset) = &limit.offset {
                                 stack.push(StructTask::Expr {
@@ -4699,7 +4715,7 @@ impl<'a> SelectStructureResolver<'a> {
         if let Err(order_error) = result {
             if let Some(root_select) = active_order_error_fallback {
                 self.connection
-                    .validate_simple_select_names_before_order(root_select)?;
+                    .validate_simple_select_names_before_order(root_select, self.schema_sql)?;
             }
             return Err(order_error);
         }
