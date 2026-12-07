@@ -6174,13 +6174,24 @@ impl<'a> CteResultMetadataResolver<'a> {
         {
             return metadata.clone();
         }
-        if self.recursive_ctes.contains(&key) || !self.active.insert(key) {
+        if let Some(state) = self.recursive_self_state.get(&key) {
+            // A recursive arm reading its own CTE while it is typed (bd-m284w).
+            return state.clone();
+        }
+        if !self.active.insert(key) {
+            // Any other cycle (CTEs reaching each other) is refused before it
+            // runs. Preserve shape/name information but expose neither affinity
+            // nor a non-BINARY collation for the cyclic edge.
             return cte_conservative_result_metadata(cte);
         }
         if outer_lookup.is_none() {
             self.warm_cte_meta_with_trampoline(&cte.query);
         }
-        let mut metadata = self.resolve_select_cached(&cte.query, outer_lookup);
+        let mut metadata = if self.recursive_ctes.contains(&key) {
+            self.resolve_recursive_cte(cte, outer_lookup)
+        } else {
+            self.resolve_select_cached(&cte.query, outer_lookup)
+        };
         self.active.remove(&key);
         if !cte.columns.is_empty() {
             metadata.names = Connection::deduplicate_relation_column_names(cte.columns.clone());
@@ -6192,7 +6203,9 @@ impl<'a> CteResultMetadataResolver<'a> {
             MaterializedResultColumnMetadata::default(),
         );
         metadata.columns.truncate(metadata.names.len());
-        if outer_lookup.is_none() {
+        // Nor while a recursive CTE is part way typed: what read it saw a
+        // partial state (bd-m284w).
+        if outer_lookup.is_none() && self.recursive_self_state.is_empty() {
             self.cache.insert(key, metadata.clone());
         }
         metadata
@@ -6393,10 +6406,9 @@ impl<'a> CteResultMetadataResolver<'a> {
                 },
                 CteMetaWarmTask::EnterCte { cte, scope_index } => {
                     let key = std::ptr::from_ref(cte);
-                    if self.cache.contains_key(&key)
-                        || self.recursive_ctes.contains(&key)
-                        || self.active.contains(&key)
-                    {
+                    // A recursive arm's own CTE is active, so it is not entered
+                    // again; what the arm reads beside it is warmed here.
+                    if self.cache.contains_key(&key) || self.active.contains(&key) {
                         continue;
                     }
                     self.active.insert(key);
@@ -6407,11 +6419,17 @@ impl<'a> CteResultMetadataResolver<'a> {
                 }
                 CteMetaWarmTask::FinishCte { cte, hidden_scopes } => {
                     let key = std::ptr::from_ref(cte);
-                    let mut metadata = self
-                        .select_cache
-                        .get(&std::ptr::from_ref(&cte.query))
-                        .cloned()
-                        .unwrap_or_else(|| self.resolve_select_cached(&cte.query, None));
+                    let mut metadata = if self.recursive_ctes.contains(&key) {
+                        // The body's cached metadata read the CTE untyped; type
+                        // it with every CTE its arms read already cached
+                        // (bd-m284w).
+                        self.resolve_recursive_cte(cte, None)
+                    } else {
+                        self.select_cache
+                            .get(&std::ptr::from_ref(&cte.query))
+                            .cloned()
+                            .unwrap_or_else(|| self.resolve_select_cached(&cte.query, None))
+                    };
                     self.active.remove(&key);
                     if let Some(pos) = local_active_ctes.iter().rposition(|&k| k == key) {
                         local_active_ctes.swap_remove(pos);

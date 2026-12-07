@@ -137522,6 +137522,13 @@ impl Connection {
         }
 
         let cte = &plan.cte;
+        // bd-m284w: this path compares BINARY without affinity (the direct arm
+        // evaluator, byte-equal UNION dedup); a CTE its anchor types is
+        // materialized instead. The integer series above has a literal anchor,
+        // which types nothing.
+        if self.recursive_cte_has_typed_columns(cte) {
+            return Ok(None);
+        }
         let cte_name = &cte.name;
 
         let base_select = SelectStatement {
@@ -139167,13 +139174,12 @@ impl Connection {
         // persistent/working-table join uses one complete execution image.
         let op_cx = self.op_cx_after_background_status();
         self.refresh_memdb_from_active_txn_if_dirty(&op_cx).await?;
-        // Resolve every non-recursive result schema before installing any CTE
-        // temp table.  This keeps nested WITH scopes and sibling references
-        // available even though executing a CTE cleans up its inner temporary
-        // tables before the outer materialization boundary is created.
-        // Self-recursive CTEs deliberately retain the conservative metadata in
-        // `materialize_recursive_cte`; the resolver's cycle guard is only a
-        // fail-closed backstop and is not a claim of recursive-type support.
+        // Resolve every result schema before installing any CTE temp table.
+        // This keeps nested WITH scopes and sibling references available even
+        // though executing a CTE cleans up its inner temporary tables before
+        // the outer materialization boundary is created. A self-recursive CTE
+        // is typed as stock types it (bd-m284w); the resolver's cycle guard
+        // stays a fail-closed backstop for CTEs that reach each other.
         let cte_result_metadata = {
             let schema = self.schema.borrow().clone();
             CteResultMetadataResolver::new(self, &schema).resolve_with_clause(with_clause)
@@ -139200,6 +139206,7 @@ impl Connection {
                     .filter(|filter| filter.cte_name.eq_ignore_ascii_case(cte_name));
                 self.materialize_recursive_cte(
                     cte,
+                    cte_result_metadata.get(cte_index),
                     params,
                     &mut *temp_tables,
                     row_budget,
@@ -139642,9 +139649,75 @@ impl Connection {
         })
     }
 
+    /// Whether a lone recursive CTE has a column that compares other than
+    /// BINARY without affinity, as `materialize_with_clause` would type it.
+    fn recursive_cte_has_typed_columns(&self, cte: &fsqlite_ast::Cte) -> bool {
+        let with = fsqlite_ast::WithClause {
+            recursive: true,
+            ctes: vec![cte.clone()],
+        };
+        let schema = self.schema.borrow().clone();
+        CteResultMetadataResolver::new(self, &schema)
+            .resolve_with_clause(&with)
+            .first()
+            .is_some_and(|metadata| {
+                metadata
+                    .columns
+                    .iter()
+                    .any(materialized_result_column_is_typed)
+            })
+    }
+
+    /// The collations a recursive CTE's UNION compares rows with: for each
+    /// column, the first core (left to right) whose result has one, stock's
+    /// `multiSelectCollSeq` (bd-m284w). Called once the CTE's typed temp table
+    /// is installed, so a recursive arm's self-reference reads the collation
+    /// its column carries. `None` when every column compares BINARY.
+    fn recursive_cte_union_order(
+        &self,
+        cte: &fsqlite_ast::Cte,
+    ) -> Result<Option<Arc<CollatedRowOrder>>> {
+        let query = &cte.query;
+        // bd-gxbof: an inner CTE of the recursive name would stand in for the
+        // recursive reference here; keep such a body BINARY.
+        if query.with.as_ref().is_some_and(|with| {
+            with.ctes
+                .iter()
+                .any(|inner| inner.name.eq_ignore_ascii_case(&cte.name))
+        }) {
+            return Ok(None);
+        }
+        let schema = self.schema.borrow().clone();
+        let candidate_rows: Vec<Vec<CollationCandidate>> = std::iter::once(&query.body.select)
+            .chain(query.body.compounds.iter().map(|(_, core)| core))
+            .map(|core| {
+                self.select_core_result_collation_candidates_for_connection(query, core, &schema)
+            })
+            .collect();
+        let width = candidate_rows.iter().map(Vec::len).max().unwrap_or(0);
+        let registry = lock_unpoisoned(self.collation_registry.as_ref()).clone();
+        let collations = (0..width)
+            .map(|index| {
+                resolve_compound_column_collation_candidate(&candidate_rows, index, &registry)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if collations.iter().all(Option::is_none) {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(CollatedRowOrder {
+            collations,
+            registry,
+        })))
+    }
+
+    /// `metadata` types the CTE's temp table as stock types a recursive CTE
+    /// (bd-m284w): the consumer and the recursive arms compare its columns with
+    /// the anchor's affinity and collation. Values are stored as produced;
+    /// stock applies no affinity to the queue either.
     async fn materialize_recursive_cte(
         &self,
         cte: &fsqlite_ast::Cte,
+        metadata: Option<&MaterializedCteResultMetadata>,
         params: Option<&[SqliteValue]>,
         temp_tables: &mut Vec<(String, i32)>,
         consumer_row_budget: Option<usize>,
@@ -139654,21 +139727,21 @@ impl Connection {
         let col_names = self.recursive_cte_output_column_names(cte);
         let col_infos: Vec<ColumnInfo> = col_names
             .iter()
-            .map(|name| ColumnInfo {
-                name: name.clone(),
-                affinity: 'A',
-                is_ipk: false,
-                type_name: None,
-                notnull: false,
-                unique: false,
-                default_value: None,
-                strict_type: None,
-                generated_expr: None,
-                generated_stored: None,
-                collation: None,
-                conflict_action: None,
+            .enumerate()
+            .map(|(index, name)| {
+                materialized_result_column_info(
+                    name.clone(),
+                    metadata.and_then(|metadata| metadata.columns.get(index)),
+                )
             })
             .collect();
+        // The direct evaluators compare BINARY without affinity.
+        let typed_columns = metadata.is_some_and(|metadata| {
+            metadata
+                .columns
+                .iter()
+                .any(materialized_result_column_is_typed)
+        });
         let num_columns = col_infos.len();
         let root_page = self
             .allocate_schema_table_root(true, num_columns, false)
@@ -139694,6 +139767,17 @@ impl Connection {
         );
         self.rebuild_schema_indices();
         temp_tables.push((cte_name.clone(), root_page));
+        let union_order = if cte
+            .query
+            .body
+            .compounds
+            .iter()
+            .any(|(op, _)| matches!(op, CompoundOp::Union))
+        {
+            self.recursive_cte_union_order(cte)?
+        } else {
+            None
+        };
         // Execute the base case (first SELECT core only), under the body's own
         // WITH (bd-gxbof): `WITH RECURSIVE c(x) AS (WITH c(x) AS (SELECT 1)
         // SELECT x FROM c UNION ALL ...)` seeds from the inner c, as in stock.
@@ -139734,8 +139818,9 @@ impl Connection {
                 limit: None,
             };
             if recursive_arm {
-                let execution_plan = if let Some(plan) =
-                    self.recursive_cte_direct_eval_plan(cte_name, &col_names, &arm_select)
+                let execution_plan = if !typed_columns
+                    && let Some(plan) =
+                        self.recursive_cte_direct_eval_plan(cte_name, &col_names, &arm_select)
                 {
                     RecursiveCteArmExecutionPlan::Direct(plan)
                 } else {
@@ -139753,7 +139838,7 @@ impl Connection {
                 }
                 CompoundOp::Union => {
                     all_rows.extend(arm_rows.into_iter().map(|row| row.values));
-                    dedup_value_rows(&mut all_rows);
+                    dedup_recursive_cte_value_rows(&mut all_rows, union_order.as_ref());
                 }
                 CompoundOp::Intersect | CompoundOp::Except => {
                     return Err(FrankenError::NotImplemented(
@@ -139769,7 +139854,7 @@ impl Connection {
             .iter()
             .any(|(op, _)| matches!(op, CompoundOp::Union))
         {
-            dedup_value_rows(&mut all_rows);
+            dedup_recursive_cte_value_rows(&mut all_rows, union_order.as_ref());
         }
         // Frontier tracked as a half-open range `[frontier_start, all_rows.len())`
         // into `all_rows` instead of a separately-allocated working-set Vec: every
@@ -139788,11 +139873,12 @@ impl Connection {
         let has_union_arm = recursive_arms
             .iter()
             .any(|(op, _)| matches!(op, CompoundOp::Union));
-        let mut seen_rows: BTreeSet<Vec<SqliteValue>> = if has_union_arm {
-            all_rows.iter().cloned().collect()
-        } else {
-            BTreeSet::new()
-        };
+        let mut seen_rows = RecursiveCteSeenRows::new(union_order.as_ref());
+        if has_union_arm {
+            for row in &all_rows {
+                seen_rows.insert(row.clone());
+            }
+        }
 
         // GH#419: the consumer only ever reads its first `LIMIT + OFFSET` rows
         // (see `recursive_cte_consumer_row_budget`), so rows past that point
@@ -139847,11 +139933,32 @@ impl Connection {
                 .map(|column| (filter.table_label.clone(), column.clone(), false))
                 .collect();
             if expr_references_only_col_map(&filter.where_expr, &filter_col_map) {
+                // The filter reads the CTE's columns as the consumer would
+                // (bd-m284w): a column without affinity is a declared typeless
+                // column, the others carry the anchor's affinity and collation.
+                let column_metadata =
+                    |index: usize| metadata.and_then(|metadata| metadata.columns.get(index));
+                let column_affinities: Vec<TypeAffinity> = (0..num_columns)
+                    .map(|index| {
+                        column_metadata(index)
+                            .and_then(|column| column.affinity)
+                            .unwrap_or(TypeAffinity::Blob)
+                    })
+                    .collect();
                 let filter_context = Arc::new(JoinEvalCollationContext {
-                    declared_json_keys: (0..num_columns).collect(),
                     json_value_type_columns: Vec::new(),
-                    column_collations: vec![None; num_columns],
-                    column_affinities: vec![TypeAffinity::Blob; num_columns],
+                    declared_json_keys: column_affinities
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, affinity)| **affinity == TypeAffinity::Blob)
+                        .map(|(index, _)| index)
+                        .collect(),
+                    column_collations: (0..num_columns)
+                        .map(|index| {
+                            column_metadata(index).and_then(|column| column.collation.clone())
+                        })
+                        .collect(),
+                    column_affinities,
                     using_column_projections: HashMap::new(),
                     registry: lock_unpoisoned(self.collation_registry.as_ref()).clone(),
                 });
@@ -140053,7 +140160,7 @@ impl Connection {
         root_page: i32,
         initial_rows: Vec<Vec<SqliteValue>>,
         recursive_arms: &[(CompoundOp, RecursiveCteArmExecutionPlan)],
-        seen_rows: &mut BTreeSet<Vec<SqliteValue>>,
+        seen_rows: &mut RecursiveCteSeenRows,
         offset: usize,
         output_cap: Option<usize>,
         params: Option<&[SqliteValue]>,
@@ -152652,6 +152759,14 @@ fn materialized_result_column_info(
     }
 }
 
+/// Whether a result column compares other than BINARY without affinity.
+fn materialized_result_column_is_typed(metadata: &MaterializedResultColumnMetadata) -> bool {
+    metadata.collation.is_some()
+        || metadata
+            .affinity
+            .is_some_and(|affinity| affinity != TypeAffinity::Blob)
+}
+
 #[derive(Clone, Debug, Default)]
 struct MaterializedCteResultMetadata {
     names: Vec<String>,
@@ -152701,7 +152816,9 @@ const CTE_TYPE_ANY: u8 = CTE_TYPE_NUMERIC | CTE_TYPE_TEXT | CTE_TYPE_BLOB;
 /// (notably direct scalar subqueries and vector-IN donor cores). A materialized
 /// CTE instead follows `sqlite3SubqueryColumnTypes`: collation comes from the
 /// leftmost core, while affinity walks compound arms until it finds a donor
-/// and rejects TEXT/numeric disagreement among the other arms.
+/// and rejects TEXT/numeric disagreement among the other arms. A recursive CTE
+/// is typed the same way, its recursive arms reading the CTE as typed so far
+/// (`resolve_recursive_cte`, bd-m284w).
 struct CteResultMetadataResolver<'a> {
     connection: &'a Connection,
     schemas: &'a [TableSchema],
@@ -152710,6 +152827,9 @@ struct CteResultMetadataResolver<'a> {
     select_cache: HashMap<*const SelectStatement, MaterializedCteResultMetadata>,
     active: HashSet<*const fsqlite_ast::Cte>,
     recursive_ctes: HashSet<*const fsqlite_ast::Cte>,
+    /// A recursive CTE being typed, as its own recursive arms see it: stock's
+    /// shared table part way through `sqlite3SubqueryColumnTypes`.
+    recursive_self_state: HashMap<*const fsqlite_ast::Cte, MaterializedCteResultMetadata>,
     view_cache: Rc<RefCell<HashMap<usize, MaterializedCteResultMetadata>>>,
     active_views: Rc<RefCell<HashSet<usize>>>,
 }
@@ -152724,6 +152844,7 @@ impl<'a> CteResultMetadataResolver<'a> {
             select_cache: HashMap::new(),
             active: HashSet::new(),
             recursive_ctes: HashSet::new(),
+            recursive_self_state: HashMap::new(),
             view_cache: Rc::new(RefCell::new(HashMap::new())),
             active_views: Rc::new(RefCell::new(HashSet::new())),
         }
@@ -152743,6 +152864,7 @@ impl<'a> CteResultMetadataResolver<'a> {
             select_cache: HashMap::new(),
             active: HashSet::new(),
             recursive_ctes: HashSet::new(),
+            recursive_self_state: HashMap::new(),
             view_cache,
             active_views,
         }
@@ -152828,6 +152950,150 @@ impl<'a> CteResultMetadataResolver<'a> {
 
         self.scopes.truncate(scope_depth);
         MaterializedCteResultMetadata { names, columns }
+    }
+
+    /// Type a recursive CTE as stock's `sqlite3SubqueryColumnTypes` types it
+    /// (bd-m284w). Its recursive arms read the CTE itself, the very table being
+    /// typed, so column `i` is typed with the earlier columns already typed,
+    /// column `i` as it stands at each step (no affinity during the donor walk,
+    /// the donor's for the TEXT/numeric disagreement check) and the later
+    /// columns untyped. Collation comes from the anchor (leftmost) core alone.
+    fn resolve_recursive_cte(
+        &mut self,
+        cte: &'a fsqlite_ast::Cte,
+        outer_lookup: Option<&CteFromMetadataLookup>,
+    ) -> MaterializedCteResultMetadata {
+        let select = &cte.query;
+        // bd-gxbof: an inner CTE of the recursive name hides the recursive
+        // reference from the anchor only, a scoping this resolver does not
+        // model; keep such a body untyped.
+        if select.with.as_ref().is_some_and(|with| {
+            with.ctes
+                .iter()
+                .any(|inner| inner.name.eq_ignore_ascii_case(&cte.name))
+        }) {
+            return cte_conservative_result_metadata(cte);
+        }
+        let key = std::ptr::from_ref(cte);
+        let scope_depth = self.scopes.len();
+        if let Some(with) = &select.with {
+            self.push_with_scope(with);
+        }
+        let cores: Vec<&'a SelectCore> = std::iter::once(&select.body.select)
+            .chain(select.body.compounds.iter().map(|(_, core)| core))
+            .collect();
+
+        let leftmost = self.resolve_core(cores[0], outer_lookup);
+        let width = leftmost
+            .names
+            .len()
+            .max(leftmost.collations.len())
+            .max(leftmost.affinity_rows.first().map_or(0, Vec::len));
+        let names = if leftmost.names.is_empty() && width != 0 {
+            (0..width).map(|index| format!("_c{index}")).collect()
+        } else {
+            leftmost.names
+        };
+        let self_names = Connection::deduplicate_relation_column_names(if cte.columns.is_empty() {
+            names.clone()
+        } else {
+            cte.columns.clone()
+        });
+
+        let mut affinities: Vec<Option<TypeAffinity>> = Vec::with_capacity(width);
+        // The arms as the donor walk sees them; stale once a column is typed.
+        let mut walk_rows: Option<Vec<Vec<CteAffinityTerm>>> = None;
+        for index in 0..width {
+            let rows = match walk_rows.take() {
+                Some(rows) => rows,
+                None => self.resolve_recursive_cte_arm_rows(
+                    key,
+                    &cores,
+                    &self_names,
+                    &affinities,
+                    None,
+                    outer_lookup,
+                ),
+            };
+            let (donor_index, donor, passed_types) = cte_compound_affinity_donor(&rows, index);
+            let affinity = donor.map(|affinity| {
+                if cte_compound_affinity_needs_check(&rows, donor_index, affinity) {
+                    let check_rows = self.resolve_recursive_cte_arm_rows(
+                        key,
+                        &cores,
+                        &self_names,
+                        &affinities,
+                        Some(affinity),
+                        outer_lookup,
+                    );
+                    cte_compound_affinity_checked(
+                        &check_rows,
+                        index,
+                        donor_index,
+                        affinity,
+                        passed_types,
+                    )
+                } else {
+                    affinity
+                }
+            });
+            if affinity.is_none() {
+                walk_rows = Some(rows);
+            }
+            affinities.push(affinity);
+        }
+
+        let columns = affinities
+            .into_iter()
+            .enumerate()
+            .map(|(index, affinity)| MaterializedResultColumnMetadata {
+                affinity,
+                collation: leftmost
+                    .collations
+                    .get(index)
+                    .cloned()
+                    .unwrap_or(CollationCandidate::Absent)
+                    .normalize(),
+            })
+            .collect();
+        self.scopes.truncate(scope_depth);
+        MaterializedCteResultMetadata { names, columns }
+    }
+
+    /// Every core's affinity terms (one row per SELECT core or VALUES row)
+    /// while the recursive CTE `key` reads as typed so far: `typed` for its
+    /// first columns, `current` for the next, nothing after.
+    fn resolve_recursive_cte_arm_rows(
+        &mut self,
+        key: *const fsqlite_ast::Cte,
+        cores: &[&'a SelectCore],
+        self_names: &[String],
+        typed: &[Option<TypeAffinity>],
+        current: Option<TypeAffinity>,
+        outer_lookup: Option<&CteFromMetadataLookup>,
+    ) -> Vec<Vec<CteAffinityTerm>> {
+        let columns = (0..self_names.len())
+            .map(|index| MaterializedResultColumnMetadata {
+                affinity: typed
+                    .get(index)
+                    .copied()
+                    .unwrap_or_else(|| if index == typed.len() { current } else { None }),
+                collation: None,
+            })
+            .collect();
+        self.recursive_self_state.insert(
+            key,
+            MaterializedCteResultMetadata {
+                names: self_names.to_vec(),
+                columns,
+            },
+        );
+        let mut rows = Vec::new();
+        for &core in cores {
+            rows.extend(self.resolve_core(core, outer_lookup).affinity_rows);
+        }
+        self.recursive_self_state.remove(&key);
+        rows
     }
 
     /// Resolve the metadata donor used by `IN (SELECT ...)`.
@@ -153571,15 +153837,37 @@ fn cte_compound_column_affinity(
     affinity_rows: &[Vec<CteAffinityTerm>],
     column_index: usize,
 ) -> Option<TypeAffinity> {
+    let (donor_index, affinity, passed_types) =
+        cte_compound_affinity_donor(affinity_rows, column_index);
+    let affinity = affinity?;
+    if !cte_compound_affinity_needs_check(affinity_rows, donor_index, affinity) {
+        return Some(affinity);
+    }
+    Some(cte_compound_affinity_checked(
+        affinity_rows,
+        column_index,
+        donor_index,
+        affinity,
+        passed_types,
+    ))
+}
+
+/// The donor walk of `sqlite3SubqueryColumnTypes` for one column: the first
+/// row (left to right) whose term has an affinity, that affinity, and the
+/// possible types of the rows walked past.
+fn cte_compound_affinity_donor(
+    affinity_rows: &[Vec<CteAffinityTerm>],
+    column_index: usize,
+) -> (usize, Option<TypeAffinity>, u8) {
     let mut donor_index = 0;
     let mut affinity = affinity_rows
         .first()
         .and_then(|row| row.get(column_index))
         .and_then(|term| term.affinity);
-    let mut other_types = 0;
+    let mut passed_types = 0;
 
     while affinity.is_none() && donor_index + 1 < affinity_rows.len() {
-        other_types |= affinity_rows
+        passed_types |= affinity_rows
             .get(donor_index)
             .and_then(|row| row.get(column_index))
             .map_or(0, |term| term.possible_types);
@@ -153589,16 +153877,33 @@ fn cte_compound_column_affinity(
             .and_then(|row| row.get(column_index))
             .and_then(|term| term.affinity);
     }
+    (donor_index, affinity, passed_types)
+}
 
-    let affinity = affinity?;
-    if !matches!(
+/// Whether a donor affinity is checked against the other rows: only a TEXT or
+/// numeric affinity, and only in a compound.
+fn cte_compound_affinity_needs_check(
+    affinity_rows: &[Vec<CteAffinityTerm>],
+    donor_index: usize,
+    affinity: TypeAffinity,
+) -> bool {
+    matches!(
         affinity,
         TypeAffinity::Text | TypeAffinity::Numeric | TypeAffinity::Integer | TypeAffinity::Real
-    ) || (donor_index == 0 && donor_index + 1 == affinity_rows.len())
-    {
-        return Some(affinity);
-    }
+    ) && !(donor_index == 0 && donor_index + 1 == affinity_rows.len())
+}
 
+/// A TEXT donor becomes BLOB when a row may produce a number, a numeric donor
+/// when a row may produce text: the rows walked past (`passed_types`) and every
+/// row after the donor.
+fn cte_compound_affinity_checked(
+    affinity_rows: &[Vec<CteAffinityTerm>],
+    column_index: usize,
+    donor_index: usize,
+    affinity: TypeAffinity,
+    passed_types: u8,
+) -> TypeAffinity {
+    let mut other_types = passed_types;
     for row in affinity_rows.iter().skip(donor_index + 1) {
         other_types |= row.get(column_index).map_or(0, |term| term.possible_types);
     }
@@ -153608,9 +153913,9 @@ fn cte_compound_column_affinity(
             TypeAffinity::Numeric | TypeAffinity::Integer | TypeAffinity::Real
         ) && other_types & CTE_TYPE_TEXT != 0
     {
-        Some(TypeAffinity::Blob)
+        TypeAffinity::Blob
     } else {
-        Some(affinity)
+        affinity
     }
 }
 
@@ -154038,6 +154343,87 @@ fn from_clause_result_collations(
     }
 
     collations
+}
+
+/// How a recursive CTE's UNION compares rows: each column's compound
+/// collation (stock's `multiSelectCollSeq`), for a CTE with one that is not
+/// BINARY (bd-m284w).
+struct CollatedRowOrder {
+    collations: Vec<Option<String>>,
+    registry: CollationRegistry,
+}
+
+/// A row of a collated UNION seen set.
+struct CollatedValueRow {
+    values: Vec<SqliteValue>,
+    order: Arc<CollatedRowOrder>,
+}
+
+impl Ord for CollatedValueRow {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        compare_value_slices_collated_snapshot(
+            &self.values,
+            &other.values,
+            &self.order.collations,
+            &self.order.registry,
+        )
+    }
+}
+
+impl PartialOrd for CollatedValueRow {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for CollatedValueRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for CollatedValueRow {}
+
+/// The rows a recursive CTE's UNION has produced so far; a row equal to one of
+/// them (under the UNION's collations) is not produced again.
+enum RecursiveCteSeenRows {
+    Binary(BTreeSet<Vec<SqliteValue>>),
+    Collated(BTreeSet<CollatedValueRow>, Arc<CollatedRowOrder>),
+}
+
+impl RecursiveCteSeenRows {
+    fn new(order: Option<&Arc<CollatedRowOrder>>) -> Self {
+        order.map_or_else(
+            || Self::Binary(BTreeSet::new()),
+            |order| Self::Collated(BTreeSet::new(), Arc::clone(order)),
+        )
+    }
+
+    /// Adds `row`; `false` when an equal row was already there.
+    fn insert(&mut self, row: Vec<SqliteValue>) -> bool {
+        match self {
+            Self::Binary(rows) => rows.insert(row),
+            Self::Collated(rows, order) => rows.insert(CollatedValueRow {
+                values: row,
+                order: Arc::clone(order),
+            }),
+        }
+    }
+}
+
+/// Remove a recursive CTE's duplicate base rows, keeping the first of each,
+/// under the UNION's collations when it has some (bd-m284w).
+fn dedup_recursive_cte_value_rows(
+    rows: &mut Vec<Vec<SqliteValue>>,
+    order: Option<&Arc<CollatedRowOrder>>,
+) {
+    let Some(order) = order else {
+        dedup_value_rows(rows);
+        return;
+    };
+    let mut collated: Vec<Row> = rows.drain(..).map(|values| Row { values }).collect();
+    dedup_rows_collated(&mut collated, &order.collations, &order.registry);
+    rows.extend(collated.into_iter().map(|row| row.values));
 }
 
 /// Remove duplicate value rows while preserving first-seen order.
