@@ -18044,6 +18044,11 @@ pub struct Connection {
     /// `sqlite_stat1` as loaded at a mirror commit sequence. Cleared with the
     /// planner-directive cache, so both see the same ANALYZE.
     stat1_hints_cache: RefCell<Option<(CommitSeq, Arc<Stat1RowEstimates>)>>,
+    /// Main-schema tables (lowercased) whose non-unique / prefix index or
+    /// `sqlite_stat1` statistics were consulted during query planning on this
+    /// connection, matching SQLite's per-table `TF_MaybeReanalyze` flag for
+    /// `PRAGMA optimize` (bd-yqkh0).
+    optimize_maybe_reanalyze_tables: RefCell<HashSet<String>>,
     /// Version-scoped prepared equality caches for safe in-memory secondary-index
     /// lookup fast paths.
     prepared_indexed_equality_cache:
@@ -20058,6 +20063,7 @@ impl Connection {
                 LruCache::new(default_statement_cache_capacity()),
             ),
             stat1_hints_cache: RefCell::new(None),
+            optimize_maybe_reanalyze_tables: RefCell::new(HashSet::new()),
             prepared_indexed_equality_cache: RefCell::new(HashMap::new()),
             prepared_indexed_equality_last_result: RefCell::new(None),
             prepared_count_indexed_rowid_probe_last_result: RefCell::new(None),
@@ -20834,6 +20840,7 @@ impl Connection {
                 LruCache::new(default_statement_cache_capacity()),
             ),
             stat1_hints_cache: RefCell::new(None),
+            optimize_maybe_reanalyze_tables: RefCell::new(HashSet::new()),
             prepared_indexed_equality_cache: RefCell::new(HashMap::new()),
             prepared_indexed_equality_last_result: RefCell::new(None),
             prepared_count_indexed_rowid_probe_last_result: RefCell::new(None),
@@ -36513,6 +36520,7 @@ impl Connection {
                 continue;
             }
             let statement = statement_result?;
+            self.note_optimize_maybe_reanalyze_for_statement(&statement);
             let canonical_sql = statement.to_string();
             let plan_span =
                 tracing::enabled!(target: "fsqlite.plan", tracing::Level::TRACE).then(|| {
@@ -49947,6 +49955,7 @@ impl Connection {
             });
             if self.function_registry_generation() == snapshot_generation {
                 semantics_result?;
+                self.note_optimize_maybe_reanalyze_for_statement(statement_snapshot.as_ref());
                 // bd-5310l / bd-5h410: every rewrite returned the statement
                 // itself, nothing the guard counts moved while they and
                 // validation ran, and validation entered no virtual-table
@@ -59635,6 +59644,11 @@ impl Connection {
                     let key = source.table_name.to_ascii_lowercase();
                     let n_rows = row_hints.get(&key).copied().unwrap_or(0);
                     let has_stats = row_hints.contains_key(&key);
+                    if has_stats {
+                        self.optimize_maybe_reanalyze_tables
+                            .borrow_mut()
+                            .insert(key);
+                    }
                     // `n_pages` is a best-effort estimate: we approximate it
                     // from `n_rows` (the planner's cost model already
                     // tolerates coarse page counts). A precise page count
@@ -83140,6 +83154,21 @@ impl Connection {
         } else {
             None
         };
+        if let Some(stat1_ref) = stat1.as_deref()
+            && !stat1_ref.table_rows.is_empty()
+        {
+            let mut maybe_reanalyze = self.optimize_maybe_reanalyze_tables.borrow_mut();
+            for source in std::iter::once(&from.source)
+                .chain(from.joins.iter().map(|join| &join.table))
+            {
+                if let Some(table) = main_table(source, schema) {
+                    let key = table.name.to_ascii_lowercase();
+                    if stat1_ref.table_rows.contains_key(&key) {
+                        maybe_reanalyze.insert(key);
+                    }
+                }
+            }
+        }
         if let [join] = from.joins.as_slice()
             && let Some(outer) = main_table(&from.source, schema)
             && let Some(joined) = main_table(&join.table, schema)
@@ -83668,8 +83697,8 @@ impl Connection {
                     if !target.table.name.eq_ignore_ascii_case(existing_table) {
                         return false;
                     }
-                    if existing_index.is_none() {
-                        target.clear_table_row
+                    if target.clear_table_row {
+                        true
                     } else {
                         target.indexes.iter().any(|index| {
                             existing_index.is_some_and(|name| index.name.eq_ignore_ascii_case(name))
@@ -86212,6 +86241,9 @@ impl Connection {
                     // vector positions cannot redirect a lookup to another
                     // table's root page during this DROP statement.
                     self.rebuild_schema_indices();
+                    self.optimize_maybe_reanalyze_tables
+                        .borrow_mut()
+                        .remove(&name_key);
                     // Catalog rows go first (crash safety for batched frees).
                     // Virtual tables may have materialized root pages in the
                     // MemDatabase that do NOT correspond to real pager pages.
@@ -89197,8 +89229,48 @@ impl Connection {
         }
     }
 
+    fn effective_analyze_indexes(table: &TableSchema) -> Vec<IndexSchema> {
+        let mut indexes = Vec::with_capacity(table.indexes.len() + usize::from(table.without_rowid));
+        if table.without_rowid
+            && let Ok(pk_indices) = without_rowid_pk_indices(table)
+            && !pk_indices.is_empty()
+        {
+            let pk_columns: Vec<String> = pk_indices
+                .iter()
+                .filter_map(|&idx| table.columns.get(idx).map(|col| col.name.clone()))
+                .collect();
+            if pk_columns.len() == pk_indices.len() {
+                indexes.push(IndexSchema {
+                    name: table.name.clone(),
+                    root_page: table.root_page,
+                    columns: pk_columns,
+                    key_expressions: Vec::new(),
+                    key_sort_directions: Vec::new(),
+                    where_clause: None,
+                    is_unique: true,
+                    key_collations: Vec::new(),
+                    conflict_action: None,
+                });
+            }
+        }
+        indexes.extend(table.indexes.iter().cloned());
+        indexes
+    }
+
+    fn analyze_target_for_table(table: TableSchema) -> AnalyzeTarget {
+        let indexes = Self::effective_analyze_indexes(&table);
+        let include_table_row =
+            !table.without_rowid && indexes.iter().all(|index| index.where_clause.is_some());
+        AnalyzeTarget {
+            table,
+            indexes,
+            clear_table_row: true,
+            include_table_row,
+        }
+    }
+
     fn resolve_analyze_plan(&self, target: Option<&QualifiedName>) -> Result<AnalyzePlan> {
-        let schema = self.schema.borrow();
+        let main_tables = self.pragma_table_schemas_for_scope(PragmaSchemaScope::Main);
 
         if let Some(target) = target {
             if let Some(schema_name) = &target.schema
@@ -89209,23 +89281,19 @@ impl Connection {
                 });
             }
 
-            if let Some(table) = schema
+            if let Some(table) = main_tables
                 .iter()
                 .find(|table| table.name.eq_ignore_ascii_case(&target.name))
             {
-                if is_internal_sqlite_table(&table.name) {
+                if is_internal_sqlite_table(&table.name) || self.table_name_is_virtual(&table.name)
+                {
                     return Ok(AnalyzePlan {
                         targets: Vec::new(),
                         ensure_stat_table: true,
                     });
                 }
                 return Ok(AnalyzePlan {
-                    targets: vec![AnalyzeTarget {
-                        table: table.clone(),
-                        indexes: table.indexes.clone(),
-                        clear_table_row: true,
-                        include_table_row: table.indexes.is_empty(),
-                    }],
+                    targets: vec![Self::analyze_target_for_table(table.clone())],
                     ensure_stat_table: true,
                 });
             }
@@ -89237,7 +89305,7 @@ impl Connection {
                 });
             }
 
-            if let Some((table, index)) = schema.iter().find_map(|table| {
+            if let Some((table, index)) = main_tables.iter().find_map(|table| {
                 table
                     .indexes
                     .iter()
@@ -89260,15 +89328,14 @@ impl Connection {
             });
         }
 
-        let targets = schema
-            .iter()
-            .filter(|table| !is_internal_sqlite_table(&table.name))
-            .map(|table| AnalyzeTarget {
-                table: table.clone(),
-                indexes: table.indexes.clone(),
-                clear_table_row: true,
-                include_table_row: table.indexes.is_empty(),
+        let targets = main_tables
+            .into_iter()
+            .filter(|table| {
+                !is_internal_sqlite_table(&table.name)
+                    && table.root_page > 0
+                    && !self.table_name_is_virtual(&table.name)
             })
+            .map(Self::analyze_target_for_table)
             .collect();
 
         Ok(AnalyzePlan {
@@ -90338,24 +90405,33 @@ impl Connection {
     /// Mask bits (SQLite >= 3.46): `0x0001` is debug mode — return one
     /// `ANALYZE "main"."<table>"` line per table that *would* be analyzed
     /// without touching the database; `0x0002` enables the ANALYZE
-    /// optimization; `0x10000` widens the scan from connection-used tables to
-    /// all schema tables. The no-argument default mask is `0xfffe` (analyze
-    /// enabled, debug off). We always consider every user table (not just
-    /// connection-used ones), a benign superset of the `0x10000` distinction.
-    /// `PRAGMA optimize` returns no rows outside debug mode.
+    /// Mask bits (SQLite >= 3.46, `PragTyp_OPTIMIZE` in `pragma.c`):
+    /// - `0x0001`: debug mode — return one `ANALYZE "main"."<table>"` row per
+    ///   selected table without modifying the database.
+    /// - `0x0002`: enable the `ANALYZE` optimization.
+    /// - `0x10000`: inspect every ordinary user table (including index-less
+    ///   tables and already-analyzed tables not marked `TF_MaybeReanalyze`).
     ///
-    /// Known limitation: lacking change counters we re-analyze any non-empty
-    /// table rather than only those with stale statistics, so a tiny
-    /// incremental change stock would leave below its re-analyze threshold will
-    /// refresh (never corrupt) `sqlite_stat1` here. The empty-database,
-    /// all-fresh, mask=0, and debug cases the conformance oracle exercises all
-    /// match stock.
-    async fn execute_optimize(&self, value: Option<&fsqlite_ast::PragmaValue>) -> Result<Vec<Row>> {
+    /// The no-argument default mask is `0xfffe` (analyze enabled, debug off,
+    /// `0x10000` off). `PRAGMA optimize` returns no rows outside debug mode,
+    /// skips `temp` and unknown schemas, and analyzes only the tables selected
+    /// by SQLite's unanalyzed-index / `TF_MaybeReanalyze` / 10× `LogEst`
+    /// size-change rule (bd-yqkh0).
+    async fn execute_optimize(
+        &self,
+        schema: Option<&str>,
+        value: Option<&fsqlite_ast::PragmaValue>,
+    ) -> Result<Vec<Row>> {
         const OPTIMIZE_DEBUG_BIT: i64 = 0x0001;
         const OPTIMIZE_ANALYZE_BIT: i64 = 0x0002;
         // The no-argument default mask, matching SQLite: every optimization
         // except the reserved low (debug) bit.
         const OPTIMIZE_DEFAULT_MASK: i64 = 0xfffe;
+
+        // Stock skips TEMP (`iDb == 1`) and unknown schema qualifiers.
+        if schema.is_some_and(|name| !name.eq_ignore_ascii_case("main")) {
+            return Ok(Vec::new());
+        }
 
         let mask = match value {
             Some(value) => parse_pragma_optimize_mask(value)?,
@@ -90373,16 +90449,14 @@ impl Connection {
         // no-op in stock SQLite — it can neither create nor update
         // `sqlite_stat1`, and a freshly opened read-only connection carries no
         // change counters, so nothing is ever "beneficial". Short-circuit here,
-        // before `optimize_beneficial_tables` takes a write transaction to count
-        // rows, so a `mode=ro` connection returns an empty (exit-0) result rather
-        // than a ReadOnly/Busy error. Verified vs sqlite3 3.46.1: `PRAGMA
-        // optimize`, `optimize(0x02)`, `optimize(0x10)`, and the debug
-        // `optimize(0x03)` all no-op on a `mode=ro` connection.
+        // before `optimize_beneficial_tables` inspects the pager, so a
+        // `mode=ro` connection returns an empty (exit-0) result rather than a
+        // ReadOnly/Busy error.
         if self.pager.is_readonly() {
             return Ok(Vec::new());
         }
 
-        let beneficial = self.optimize_beneficial_tables().await?;
+        let beneficial = self.optimize_beneficial_tables(mask).await?;
 
         // Debug mode: report the ANALYZE statements that WOULD run, one row per
         // beneficial table, without modifying the database.
@@ -90398,44 +90472,370 @@ impl Connection {
         }
 
         if !beneficial.is_empty() {
-            self.execute_analyze(None).await?;
+            if self.pragma_state.borrow().query_only {
+                return Err(FrankenError::ReadOnly);
+            }
+            self.execute_analyze_main_tables(&beneficial).await?;
         }
         Ok(Vec::new())
     }
 
-    /// The user tables `PRAGMA optimize` considers worth analyzing: every
-    /// non-internal table that currently holds at least one row, returned in
-    /// reverse schema (creation) order to match stock's debug-mode listing.
-    async fn optimize_beneficial_tables(&self) -> Result<Vec<String>> {
-        let candidates: Vec<(String, i32)> = {
-            let schema = self.schema.borrow();
-            schema
-                .iter()
-                .filter(|table| !is_internal_sqlite_table(&table.name))
-                .map(|table| (table.name.clone(), table.root_page))
-                .collect()
-        };
+    /// The `main`-schema ordinary tables `PRAGMA optimize(MASK)` selects,
+    /// returned in reverse schema (creation) order to match stock's debug-mode
+    /// listing (`PragTyp_OPTIMIZE` in SQLite `pragma.c`, bd-yqkh0).
+    async fn optimize_beneficial_tables(&self, mask: i64) -> Result<Vec<String>> {
+        let candidates: Vec<TableSchema> = self
+            .pragma_table_schemas_for_scope(PragmaSchemaScope::Main)
+            .into_iter()
+            .filter(|table| {
+                !is_internal_sqlite_table(&table.name)
+                    && table.root_page > 0
+                    && !self.table_name_is_virtual(&table.name)
+            })
+            .collect();
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
-        self.with_pager_write_txn(async |cx, txn| {
-            let mut beneficial = Vec::new();
-            for (name, root_page) in candidates.iter().rev() {
-                if self
-                    .count_btree_entries_in_txn(cx, txn, *root_page, true)
-                    .await?
-                    > 0
-                {
-                    beneficial.push(name.clone());
+
+        let maybe_reanalyze = self.optimize_maybe_reanalyze_tables.borrow().clone();
+        let cx = self.op_cx()?;
+        let has_active_txn = self.active_txn.borrow().is_some();
+        if has_active_txn {
+            let mut guard = self.active_txn.borrow_mut();
+            let txn = guard
+                .as_mut()
+                .ok_or_else(|| FrankenError::internal("active transaction missing"))?;
+            return self
+                .select_optimize_beneficial_tables_in_txn(
+                    &cx,
+                    txn,
+                    &candidates,
+                    &maybe_reanalyze,
+                    mask,
+                )
+                .await;
+        }
+
+        self.flush_retained_autocommit_txn(&cx).await?;
+        self.invalidate_cached_write_txn(&cx).await;
+        let mut txn = self
+            .begin_pager_txn_with_busy_timeout(&self.pager, &cx, TransactionMode::ReadOnly, false)
+            .await?;
+        let selected = self
+            .select_optimize_beneficial_tables_in_txn(
+                &cx,
+                &mut txn,
+                &candidates,
+                &maybe_reanalyze,
+                mask,
+            )
+            .await;
+        let _ = txn.rollback(&cx).await;
+        selected
+    }
+
+    async fn read_sqlite_stat1_summary_in_txn(
+        &self,
+        cx: &Cx,
+        txn: &mut TransactionKind,
+        candidates: &[TableSchema],
+    ) -> Result<(HashMap<String, i16>, HashSet<(String, String)>)> {
+        let mut table_row_log_est = HashMap::new();
+        let mut stat1_indexes = HashSet::new();
+        let Some(root_page) = self.sqlite_stat1_root_page() else {
+            return Ok((table_row_log_est, stat1_indexes));
+        };
+        let Some(root) = PageNumber::new(u32::try_from(root_page).unwrap_or(0)) else {
+            return Ok((table_row_log_est, stat1_indexes));
+        };
+
+        let mut partial_indexes = HashSet::new();
+        for table in candidates {
+            let table_lc = table.name.to_ascii_lowercase();
+            for index in &table.indexes {
+                if index.where_clause.is_some() {
+                    partial_indexes.insert((table_lc.clone(), index.name.to_ascii_lowercase()));
                 }
             }
-            Ok(beneficial)
+        }
+
+        let mut cursor = Self::new_pager_btree_cursor(cx, txn, root, true).await?;
+        let text_encoding = self.db_text_encoding.get();
+        if cursor.first(cx).await? {
+            loop {
+                let payload = cursor.payload(cx).await?;
+                if let Some(values) = parse_record_with_encoding(&payload, text_encoding)
+                    && let Some(SqliteValue::Text(tbl)) = values.first()
+                    && let Some(SqliteValue::Text(stat_text)) = values.get(2)
+                    && let Some(parsed) = fsqlite_planner::stats::parse_stat1(stat_text)
+                {
+                    let tbl_lc = tbl.to_ascii_lowercase();
+                    let log_est = sqlite3_log_est(parsed.n_rows);
+                    match values.get(1) {
+                        Some(SqliteValue::Null) | None => {
+                            table_row_log_est.insert(tbl_lc, log_est);
+                        }
+                        Some(SqliteValue::Text(idx)) => {
+                            let idx_lc = idx.to_ascii_lowercase();
+                            let pair = (tbl_lc.clone(), idx_lc);
+                            if !partial_indexes.contains(&pair) {
+                                table_row_log_est.insert(tbl_lc, log_est);
+                            }
+                            stat1_indexes.insert(pair);
+                        }
+                        Some(_) => {}
+                    }
+                }
+                if !cursor.next(cx).await? {
+                    break;
+                }
+            }
+        }
+        Ok((table_row_log_est, stat1_indexes))
+    }
+
+    async fn select_optimize_beneficial_tables_in_txn(
+        &self,
+        cx: &Cx,
+        txn: &mut TransactionKind,
+        candidates: &[TableSchema],
+        maybe_reanalyze: &HashSet<String>,
+        mask: i64,
+    ) -> Result<Vec<String>> {
+        const OPTIMIZE_ALL_TABLES_BIT: i64 = 0x10000;
+        // SQLite `DEFAULT_TABLE_SIZE`: `sqlite3LogEst(1048576) == 200`.
+        const DEFAULT_TABLE_SIZE_LOG_EST: i16 = 200;
+        // SQLite `OP_IfSizeBetween` 10× threshold: `iRange = 33` (`10*log2(10)`).
+        const SIZE_CHANGE_RANGE: i16 = 33;
+
+        let check_all = (mask & OPTIMIZE_ALL_TABLES_BIT) != 0;
+        let (table_row_log_est, stat1_indexes) = self
+            .read_sqlite_stat1_summary_in_txn(cx, txn, candidates)
+            .await?;
+
+        let mut beneficial = Vec::new();
+        for table in candidates.iter().rev() {
+            let table_lc = table.name.to_ascii_lowercase();
+            let effective_indexes = Self::effective_analyze_indexes(table);
+            let mut sz_threshold = table_row_log_est
+                .get(&table_lc)
+                .copied()
+                .unwrap_or(DEFAULT_TABLE_SIZE_LOG_EST);
+            for index in &effective_indexes {
+                if !stat1_indexes.contains(&(table_lc.clone(), index.name.to_ascii_lowercase())) {
+                    sz_threshold = -1;
+                    break;
+                }
+            }
+
+            let eligible = maybe_reanalyze.contains(&table_lc)
+                || check_all
+                || (!effective_indexes.is_empty() && sz_threshold < 0);
+            if !eligible {
+                continue;
+            }
+
+            let is_table_btree = !table.without_rowid;
+            if sz_threshold < 0 {
+                let Some(root) = PageNumber::new(u32::try_from(table.root_page).unwrap_or(0))
+                else {
+                    continue;
+                };
+                let mut cursor =
+                    Self::new_pager_btree_cursor(cx, txn, root, is_table_btree).await?;
+                if cursor.first(cx).await? {
+                    beneficial.push(table.name.clone());
+                }
+            } else {
+                let row_count = self
+                    .count_btree_entries_in_txn(cx, txn, table.root_page, is_table_btree)
+                    .await?;
+                let cur_log_est = if row_count == 0 {
+                    -1
+                } else {
+                    sqlite3_log_est(row_count)
+                };
+                let low = if sz_threshold >= SIZE_CHANGE_RANGE {
+                    sz_threshold - SIZE_CHANGE_RANGE
+                } else {
+                    -1
+                };
+                let high = sz_threshold.saturating_add(SIZE_CHANGE_RANGE);
+                if cur_log_est < low || cur_log_est > high {
+                    beneficial.push(table.name.clone());
+                }
+            }
+        }
+        Ok(beneficial)
+    }
+
+    /// Record SQLite's `TF_MaybeReanalyze` signal for any `main`-schema table
+    /// whose non-unique index (or proper prefix of a multi-column unique index)
+    /// is constrained by a `WHERE` or `JOIN ON` predicate in `statement`
+    /// (bd-yqkh0).
+    fn note_optimize_maybe_reanalyze_for_statement(&self, statement: &Statement) {
+        match statement {
+            Statement::Select(select) => {
+                self.note_optimize_maybe_reanalyze_in_select(select);
+            }
+            Statement::Update(update) => {
+                if let Some(where_clause) = update.where_clause.as_ref() {
+                    self.note_optimize_maybe_reanalyze_for_dml_target(
+                        &update.table.name,
+                        update.table.alias.as_deref(),
+                        where_clause,
+                    );
+                }
+            }
+            Statement::Delete(delete) => {
+                if let Some(where_clause) = delete.where_clause.as_ref() {
+                    self.note_optimize_maybe_reanalyze_for_dml_target(
+                        &delete.table.name,
+                        delete.table.alias.as_deref(),
+                        where_clause,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn note_optimize_maybe_reanalyze_for_dml_target(
+        &self,
+        target: &QualifiedName,
+        alias: Option<&str>,
+        where_clause: &Expr,
+    ) {
+        if let Some(schema_name) = target.schema.as_deref()
+            && !schema_name.eq_ignore_ascii_case("main")
+        {
+            return;
+        }
+        let target_lc = target.name.to_ascii_lowercase();
+        if target.schema.is_none() && self.temp_table_names.borrow().contains(&target_lc) {
+            return;
+        }
+        let main_tables = self.pragma_table_schemas_for_scope(PragmaSchemaScope::Main);
+        if let Some(table) = main_tables
+            .iter()
+            .find(|table| table.name.eq_ignore_ascii_case(&target.name))
+            && table_where_uses_non_unique_index(table, alias, where_clause)
+        {
+            self.optimize_maybe_reanalyze_tables
+                .borrow_mut()
+                .insert(target_lc);
+        }
+    }
+
+    fn note_optimize_maybe_reanalyze_in_select(&self, select: &SelectStatement) {
+        if let Some(with) = select.with.as_ref() {
+            for cte in &with.ctes {
+                self.note_optimize_maybe_reanalyze_in_select(&cte.query);
+            }
+        }
+        self.note_optimize_maybe_reanalyze_in_select_core(&select.body.select);
+        for (_, arm) in &select.body.compounds {
+            self.note_optimize_maybe_reanalyze_in_select_core(arm);
+        }
+    }
+
+    fn note_optimize_maybe_reanalyze_in_select_core(&self, core: &SelectCore) {
+        let SelectCore::Select {
+            from: Some(from),
+            where_clause,
+            ..
+        } = core
+        else {
+            return;
+        };
+
+        let mut referenced: Vec<(QualifiedName, Option<String>)> = Vec::new();
+        let mut predicates: Vec<&Expr> = Vec::new();
+        if let Some(expr) = where_clause.as_ref() {
+            predicates.push(expr);
+        }
+        let mut collect_source = |source: &TableOrSubquery| match source {
+            TableOrSubquery::Table { name, alias, .. } => {
+                referenced.push((name.clone(), alias.clone()));
+            }
+            TableOrSubquery::Subquery { query, .. } => {
+                self.note_optimize_maybe_reanalyze_in_select(query);
+            }
+            TableOrSubquery::TableFunction { .. } | TableOrSubquery::ParenJoin(_) => {}
+        };
+        collect_source(&from.source);
+        for join in &from.joins {
+            collect_source(&join.table);
+            if let Some(JoinConstraint::On(expr)) = join.constraint.as_ref() {
+                predicates.push(expr);
+            }
+        }
+        if referenced.is_empty() || predicates.is_empty() {
+            return;
+        }
+
+        let main_tables = self.pragma_table_schemas_for_scope(PragmaSchemaScope::Main);
+        let temp_names = self.temp_table_names.borrow();
+        let mut matched_tables = Vec::new();
+        for (name, alias) in &referenced {
+            if let Some(schema_name) = name.schema.as_deref()
+                && !schema_name.eq_ignore_ascii_case("main")
+            {
+                continue;
+            }
+            let name_lc = name.name.to_ascii_lowercase();
+            if name.schema.is_none() && temp_names.contains(&name_lc) {
+                continue;
+            }
+            if let Some(table) = main_tables
+                .iter()
+                .find(|table| table.name.eq_ignore_ascii_case(&name.name))
+                && predicates.iter().any(|expr| {
+                    table_where_uses_non_unique_index(table, alias.as_deref(), expr)
+                })
+            {
+                matched_tables.push(name_lc);
+            }
+        }
+        drop(temp_names);
+        if !matched_tables.is_empty() {
+            let mut maybe_reanalyze = self.optimize_maybe_reanalyze_tables.borrow_mut();
+            for name_lc in matched_tables {
+                maybe_reanalyze.insert(name_lc);
+            }
+        }
+    }
+
+    async fn execute_analyze_main_tables(&self, table_names: &[String]) -> Result<()> {
+        let main_tables = self.pragma_table_schemas_for_scope(PragmaSchemaScope::Main);
+        let mut targets = Vec::with_capacity(table_names.len());
+        for table_name in table_names {
+            if let Some(table) = main_tables
+                .iter()
+                .find(|table| table.name.eq_ignore_ascii_case(table_name))
+                && !is_internal_sqlite_table(&table.name)
+                && table.root_page > 0
+                && !self.table_name_is_virtual(&table.name)
+            {
+                targets.push(Self::analyze_target_for_table(table.clone()));
+            }
+        }
+        if targets.is_empty() {
+            return Ok(());
+        }
+        self.execute_analyze_plan(AnalyzePlan {
+            targets,
+            ensure_stat_table: true,
         })
         .await
     }
 
     async fn execute_analyze(&self, target: Option<&QualifiedName>) -> Result<()> {
         let plan = self.resolve_analyze_plan(target)?;
+        self.execute_analyze_plan(plan).await
+    }
+
+    async fn execute_analyze_plan(&self, plan: AnalyzePlan) -> Result<()> {
         if plan.ensure_stat_table {
             self.ensure_sqlite_stat1_table_exists().await?;
         }
@@ -90450,7 +90850,12 @@ impl Connection {
                 let mut table_row_count = None;
                 if target.include_table_row {
                     let row_count = self
-                        .count_btree_entries_in_txn(cx, txn, target.table.root_page, true)
+                        .count_btree_entries_in_txn(
+                            cx,
+                            txn,
+                            target.table.root_page,
+                            !target.table.without_rowid,
+                        )
                         .await?;
                     table_row_count = Some(row_count);
                     if row_count > 0 {
@@ -106218,7 +106623,9 @@ impl Connection {
         // the unknown-pragma no-op, silently skipping statistics collection so a
         // follow-up `SELECT * FROM sqlite_stat1` fails with "no such table".
         if pragma_name == "optimize" {
-            return self.execute_optimize(pragma.value.as_ref()).await;
+            return self
+                .execute_optimize(pragma_schema.as_deref(), pragma.value.as_ref())
+                .await;
         }
 
         // `PRAGMA encoding = '<name>'` — validate and resolve the requested
@@ -138628,6 +139035,15 @@ impl Connection {
             self.validate_schema_index();
             *self.rowid_alias_columns.borrow_mut() = new_alias_map;
             *self.without_rowid_pk_desc.borrow_mut() = new_without_rowid_pk_desc;
+            self.optimize_maybe_reanalyze_tables
+                .borrow_mut()
+                .retain(|name| {
+                    self.schema
+                        .borrow()
+                        .iter()
+                        .any(|table| table.name.eq_ignore_ascii_case(name))
+                        || self.shadowed_main_tables.borrow().contains_key(name)
+                });
             *self.autoincrement_tables.borrow_mut() = new_autoincrement_tables;
             *self.sqlite_sequence_cache.borrow_mut() = new_sqlite_sequence_cache;
             *self.original_ddl_sql.borrow_mut() = new_original_ddl_sql;
@@ -199824,6 +200240,173 @@ fn parse_pragma_bool(value: &fsqlite_ast::PragmaValue) -> Result<bool> {
             "PRAGMA boolean value must be ON/OFF/TRUE/FALSE/1/0, got `{text}`"
         ))),
     }
+}
+
+/// Exact port of SQLite's `sqlite3LogEst(u64)`: computes `10 * log2(x)` as a
+/// fixed-point `i16` (`LogEst`), matching `util.c` so `PRAGMA optimize`'s
+/// 10× size-change threshold (`iRange = 33`) matches stock boundary-for-boundary.
+fn sqlite3_log_est(mut x: u64) -> i16 {
+    const TABLE: [i16; 8] = [0, 2, 3, 5, 6, 7, 8, 9];
+    let mut y: i16 = 40;
+    if x < 8 {
+        if x < 2 {
+            return 0;
+        }
+        while x < 8 {
+            y -= 10;
+            x <<= 1;
+        }
+    } else {
+        while x > 255 {
+            y = y.saturating_add(40);
+            x >>= 4;
+        }
+        while x > 15 {
+            y = y.saturating_add(10);
+            x >>= 1;
+        }
+    }
+    let idx = usize::try_from(x & 7).unwrap_or(0);
+    TABLE.get(idx).copied().unwrap_or(0).saturating_add(y) - 10
+}
+
+fn strip_optimize_expr_collate(mut expr: &Expr) -> &Expr {
+    while let Expr::Collate { expr: inner, .. } = expr {
+        expr = inner;
+    }
+    expr
+}
+
+fn optimize_column_match_name(
+    expr: &Expr,
+    table: &TableSchema,
+    alias: Option<&str>,
+) -> Option<String> {
+    let Expr::Column(col_ref, _) = strip_optimize_expr_collate(expr) else {
+        return None;
+    };
+    if let Some(qualifier) = col_ref.table.as_deref() {
+        let expected = alias.unwrap_or(&table.name);
+        if !qualifier.eq_ignore_ascii_case(expected) {
+            return None;
+        }
+    }
+    table
+        .columns
+        .iter()
+        .find(|col| col.name.eq_ignore_ascii_case(&col_ref.column))
+        .map(|col| col.name.to_ascii_lowercase())
+}
+
+fn collect_optimize_where_columns(
+    expr: &Expr,
+    table: &TableSchema,
+    alias: Option<&str>,
+    eq_cols: &mut HashSet<String>,
+    constrained_cols: &mut HashSet<String>,
+) {
+    match strip_optimize_expr_collate(expr) {
+        Expr::BinaryOp {
+            left, op, right, ..
+        } => match op {
+            fsqlite_ast::BinaryOp::And | fsqlite_ast::BinaryOp::Or => {
+                collect_optimize_where_columns(left, table, alias, eq_cols, constrained_cols);
+                collect_optimize_where_columns(right, table, alias, eq_cols, constrained_cols);
+            }
+            fsqlite_ast::BinaryOp::Eq | fsqlite_ast::BinaryOp::Is => {
+                if let Some(col) = optimize_column_match_name(left, table, alias) {
+                    eq_cols.insert(col.clone());
+                    constrained_cols.insert(col);
+                }
+                if let Some(col) = optimize_column_match_name(right, table, alias) {
+                    eq_cols.insert(col.clone());
+                    constrained_cols.insert(col);
+                }
+            }
+            fsqlite_ast::BinaryOp::Lt
+            | fsqlite_ast::BinaryOp::Le
+            | fsqlite_ast::BinaryOp::Gt
+            | fsqlite_ast::BinaryOp::Ge => {
+                if let Some(col) = optimize_column_match_name(left, table, alias) {
+                    constrained_cols.insert(col);
+                }
+                if let Some(col) = optimize_column_match_name(right, table, alias) {
+                    constrained_cols.insert(col);
+                }
+            }
+            _ => {}
+        },
+        Expr::Between {
+            expr: inner,
+            not: false,
+            ..
+        }
+        | Expr::In {
+            expr: inner,
+            not: false,
+            ..
+        } => {
+            if let Some(col) = optimize_column_match_name(inner, table, alias) {
+                constrained_cols.insert(col);
+            }
+        }
+        Expr::IsNull {
+            expr: inner,
+            not: false,
+            ..
+        } => {
+            if let Some(col) = optimize_column_match_name(inner, table, alias) {
+                eq_cols.insert(col.clone());
+                constrained_cols.insert(col);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether `where_expr` constrains a non-unique index (or a proper prefix of a
+/// multi-column unique index) on `table`, matching SQLite's `SQLITE_BLDF1_INDEXED`
+/// (`TF_MaybeReanalyze`) rule in `whereLoopAddBtreeIndex` (`where.c`).
+fn table_where_uses_non_unique_index(
+    table: &TableSchema,
+    alias: Option<&str>,
+    where_expr: &Expr,
+) -> bool {
+    let indexes = Connection::effective_analyze_indexes(table);
+    if indexes.is_empty() {
+        return false;
+    }
+    let mut eq_cols = HashSet::new();
+    let mut constrained_cols = HashSet::new();
+    collect_optimize_where_columns(where_expr, table, alias, &mut eq_cols, &mut constrained_cols);
+    if constrained_cols.is_empty() {
+        return false;
+    }
+    indexes.iter().any(|index| {
+        let Some(leading_col) = index.columns.first() else {
+            // Expression index: non-unique expression index with a table predicate.
+            return !index.is_unique && !index.key_expressions.is_empty();
+        };
+        if !constrained_cols.contains(&leading_col.to_ascii_lowercase()) {
+            return false;
+        }
+        if !index.is_unique {
+            return true;
+        }
+        let key_terms = index.key_term_count();
+        if key_terms <= 1 {
+            // SQLite `where.c`: for a 1-column unique index (`nKeyCol == 1`),
+            // `saved_nEq == 0 == nKeyCol - 1`, which sets `SQLITE_BLDF1_UNIQUE`
+            // (never `SQLITE_BLDF1_INDEXED`).
+            return false;
+        }
+        // Multi-column unique index: sets `TF_MaybeReanalyze` iff not all key
+        // columns have equality constraints (i.e. a proper prefix is used).
+        !index
+            .columns
+            .iter()
+            .all(|col| eq_cols.contains(&col.to_ascii_lowercase()))
+    })
 }
 
 /// Parse the bitmask argument of `PRAGMA optimize(MASK)` (GH #251) as stock
