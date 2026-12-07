@@ -180545,14 +180545,10 @@ fn evaluate_having_value(
         }
 
         // Literal values.
-        Expr::Literal(lit, _) => Ok(match lit {
-            fsqlite_ast::Literal::Integer(n) => SqliteValue::Integer(*n),
-            fsqlite_ast::Literal::Float(f) => SqliteValue::Float(*f),
-            fsqlite_ast::Literal::String(s) => SqliteValue::Text(s.clone().into()),
-            fsqlite_ast::Literal::True => SqliteValue::Integer(1),
-            fsqlite_ast::Literal::False => SqliteValue::Integer(0),
-            _ => SqliteValue::Null,
-        }),
+        // Every literal kind, blobs and CURRENT_* included: a bound blob
+        // parameter and a folded blob-valued subquery arrive here as
+        // `Literal::Blob` too (bd-rz27h).
+        Expr::Literal(lit, _) => Ok(literal_to_join_value(lit)),
         Expr::BoundOuterValue { value, .. } => Ok(value.clone()),
 
         // Binary operations.
@@ -181014,12 +181010,33 @@ fn evaluate_having_value(
                         .map_or(&[][..], |row| row.as_slice());
                     match_query_with_table_columns(inner, &p, &s, match_row, col_map)
                 }
-                // REGEXP requires a user-defined function; this fallback
-                // eval path cannot call it, so return NULL (parity: SQLite
-                // errors if no regexp() function is registered).
-                LikeOp::Regexp => return Ok(SqliteValue::Null),
+                // A registered regexp() was dispatched above; without one,
+                // SQLite refuses the statement, so fail rather than drop the
+                // group (bd-rz27h; same as `eval_join_expr`).
+                LikeOp::Regexp => {
+                    return Err(FrankenError::Internal(
+                        "no such function: regexp".to_owned(),
+                    ));
+                }
             };
             Ok(SqliteValue::Integer(i64::from(*not != matched)))
+        }
+
+        // `->` / `->>` dispatch to the registered JSON operators, as in
+        // `eval_join_expr` (bd-rz27h: they used to fall to the NULL arm).
+        Expr::JsonAccess {
+            expr: inner,
+            path,
+            arrow,
+            ..
+        } => {
+            let source = evaluate_having_value(inner, values, columns, group_rows, col_map)?;
+            let path_value = evaluate_having_value(path, values, columns, group_rows, col_map)?;
+            let name = json_access_function_name(*arrow);
+            let collation = join_expr_defining_collation(inner, col_map)
+                .or_else(|| join_expr_defining_collation(path, col_map));
+            invoke_current_registered_scalar(name, &[source, path_value], &[], collation.as_deref())
+                .unwrap_or_else(|| Err(FrankenError::Internal(format!("no such function: {name}"))))
         }
 
         // Non-aggregate scalar function call — evaluate arguments and delegate.
