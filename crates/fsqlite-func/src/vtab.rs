@@ -375,6 +375,9 @@ pub enum VtabIntegrityPolicy {
 }
 
 /// Defensive/risk metadata analogous to SQLite's vtab safety flags.
+///
+/// The default carries neither flag: stock's `SQLITE_VTABRISK_Normal`, the
+/// class of a module that never calls `sqlite3_vtab_config`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct VtabRiskLevel {
     /// Safe to invoke in defensive contexts.
@@ -395,6 +398,17 @@ impl VtabRiskLevel {
             uses_all_schemas: false,
         }
     }
+
+    /// Whether schema SQL (a FROM item of a persistent view or trigger) may
+    /// not read a table of this module: always when it is DIRECTONLY, and
+    /// when it is not INNOCUOUS while `PRAGMA trusted_schema` is OFF. This is
+    /// stock's `eVtabRisk > trusted_schema` test in `selectExpander`, which
+    /// reports "unsafe use of virtual table" (bd-4xgk8). DIRECTONLY wins over
+    /// INNOCUOUS when a module claims both.
+    #[must_use]
+    pub const fn refused_from_schema(self, trusted_schema: bool) -> bool {
+        self.direct_only || (!self.innocuous && !trusted_schema)
+    }
 }
 
 /// Module-level metadata that future catalog and defensive checks can consult
@@ -412,14 +426,31 @@ pub struct VtabModuleMetadata {
 }
 
 impl VtabModuleMetadata {
-    /// Metadata for ordinary modules with no shadow-table contract.
+    /// Metadata for ordinary modules with no shadow-table contract. Like a
+    /// stock module that never calls `sqlite3_vtab_config`, it is not
+    /// INNOCUOUS, so schema SQL reads it only while `PRAGMA trusted_schema`
+    /// is ON.
     #[must_use]
     pub const fn ordinary() -> Self {
         Self {
             owns_shadow_tables: false,
             lifecycle: VtabLifecyclePolicy::Simple,
             integrity: VtabIntegrityPolicy::None,
+            risk: VtabRiskLevel {
+                innocuous: false,
+                direct_only: false,
+                uses_all_schemas: false,
+            },
+        }
+    }
+
+    /// Metadata for an ordinary module flagged `SQLITE_VTAB_INNOCUOUS`, which
+    /// schema SQL may read whatever `PRAGMA trusted_schema` says.
+    #[must_use]
+    pub const fn innocuous() -> Self {
+        Self {
             risk: VtabRiskLevel::innocuous(),
+            ..Self::ordinary()
         }
     }
 
@@ -1545,6 +1576,33 @@ mod tests {
         assert_eq!(metadata.integrity, VtabIntegrityPolicy::ShadowAware);
         assert!(metadata.risk.direct_only);
         assert!(!metadata.risk.innocuous);
+    }
+
+    #[test]
+    fn test_schema_reads_follow_stock_vtab_risk_bd_4xgk8() {
+        // A module that sets no flag is stock's SQLITE_VTABRISK_Normal: schema
+        // SQL reads it only while trusted_schema is ON.
+        let normal = module_factory_from::<ReadOnlyVtab>()
+            .module_metadata(&[])
+            .risk;
+        assert_eq!(normal, VtabRiskLevel::default());
+        assert!(!normal.refused_from_schema(true));
+        assert!(normal.refused_from_schema(false));
+        let innocuous = VtabModuleMetadata::innocuous().risk;
+        assert!(!innocuous.refused_from_schema(true));
+        assert!(!innocuous.refused_from_schema(false));
+        // DIRECTONLY is refused whatever trusted_schema says, also when the
+        // module claims INNOCUOUS too.
+        let direct_only = module_factory_from::<ShadowOwningVtab>()
+            .module_metadata(&[])
+            .risk;
+        assert!(direct_only.refused_from_schema(true));
+        assert!(direct_only.refused_from_schema(false));
+        let both = VtabRiskLevel {
+            innocuous: true,
+            ..direct_only
+        };
+        assert!(both.refused_from_schema(true));
     }
 
     #[test]

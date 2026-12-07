@@ -23,7 +23,9 @@ use fsqlite_error::{FrankenError, Result};
 use fsqlite_func::FunctionRegistry;
 use fsqlite_func::collation::CollationRegistry;
 use fsqlite_func::scalar::ScalarFunction;
-use fsqlite_func::vtab::{ColumnContext, IndexInfo, VirtualTable, VirtualTableCursor};
+use fsqlite_func::vtab::{
+    ColumnContext, IndexInfo, VirtualTable, VirtualTableCursor, VtabModuleMetadata,
+};
 
 pub use decimal_ext::DecimalCollation;
 use fsqlite_types::cx::Cx;
@@ -55,6 +57,12 @@ const fn normalize_generate_series_step(step: i64) -> i64 {
 
 impl VirtualTable for GenerateSeriesTable {
     type Cursor = GenerateSeriesCursor;
+
+    /// Stock's `seriesConnect` flags the module `SQLITE_VTAB_INNOCUOUS`, so
+    /// views and triggers read it with `PRAGMA trusted_schema` OFF (bd-4xgk8).
+    fn module_metadata(_args: &[&str]) -> VtabModuleMetadata {
+        VtabModuleMetadata::innocuous()
+    }
 
     /// Stock declares `value, start HIDDEN, stop HIDDEN, step HIDDEN`, all
     /// typeless, so a named instance can constrain the hidden arguments.

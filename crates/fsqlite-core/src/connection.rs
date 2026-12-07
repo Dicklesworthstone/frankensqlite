@@ -148,7 +148,7 @@ use fsqlite_func::builtins::{
 use fsqlite_func::collation::{CollationFunction, CollationRegistry};
 use fsqlite_func::vtab::{
     ColumnContext, ConstraintOp, ErasedVtabCursor, ErasedVtabInstance, IndexConstraint, IndexInfo,
-    VirtualTable, VirtualTableCursor, VtabModuleFactory, module_factory_from,
+    VirtualTable, VirtualTableCursor, VtabModuleFactory, VtabRiskLevel, module_factory_from,
 };
 use fsqlite_func::{
     AggregateFunction, ApplicationFunctionKind, BuiltinFunctionFamily, ErasedWindowFunction,
@@ -16242,6 +16242,7 @@ struct ValidatedStatementGuard {
     function_registry_generation: u64,
     fk_enforcement: bool,
     dqs_enabled: bool,
+    trusted_schema: bool,
 }
 
 /// Cached DML statement-journal and statement-savepoint metadata for a
@@ -27580,6 +27581,72 @@ impl Connection {
         } else {
             vtabs.contains_key(table_name)
         }
+    }
+
+    /// bd-4xgk8: whether schema SQL can be refused a virtual table at all:
+    /// `PRAGMA trusted_schema` is OFF, or an application module, which may be
+    /// DIRECTONLY, is registered. No built-in module is DIRECTONLY.
+    fn schema_vtab_reads_may_be_refused(&self) -> bool {
+        !self.pragma_state.borrow().trusted_schema || self.custom_vtab_module_registered.get()
+    }
+
+    /// bd-4xgk8: the risk class a registered module's factory reports for a
+    /// table with this canonical argv, asked as the other factory callbacks
+    /// are (a panic or a re-entrant registry change is an error).
+    fn module_risk(&self, module: &str, args: &[&str]) -> Result<Option<VtabRiskLevel>> {
+        let factory = self
+            .vtab_modules
+            .borrow()
+            .get(&module.to_ascii_uppercase())
+            .cloned();
+        let Some(factory) = factory else {
+            return Ok(None);
+        };
+        self.invoke_live_vtab_callback("xModuleMetadata", || {
+            Ok(Some(factory.module_metadata(args).risk))
+        })
+    }
+
+    /// bd-4xgk8: the risk class of the module behind the eponymous table
+    /// function `name`. Stock's pragma module sets no flag; a registered
+    /// module answers through its metadata; a built-in served without a
+    /// registry entry takes stock's class for its name.
+    fn eponymous_table_function_risk(&self, name: &str) -> Result<VtabRiskLevel> {
+        if pragma_table_function_columns(name).is_some() {
+            return Ok(VtabRiskLevel::default());
+        }
+        Ok(self
+            .module_risk(name, &[name, "main", name])?
+            .unwrap_or_else(|| builtin_table_function_risk(name)))
+    }
+
+    /// bd-4xgk8: the declared name and module risk class of the live virtual
+    /// table `table_name`, from its `CREATE VIRTUAL TABLE` statement.
+    fn virtual_table_instance_risk(
+        &self,
+        table_name: &str,
+    ) -> Result<Option<(String, VtabRiskLevel)>> {
+        let sql = self
+            .original_ddl_sql
+            .borrow()
+            .get(&table_name.to_ascii_lowercase())
+            .cloned();
+        let Some(Ok(Statement::CreateVirtualTable(create))) =
+            sql.as_deref().map(parse_single_statement)
+        else {
+            return Ok(None);
+        };
+        let mut args = vec![
+            create.module.clone(),
+            "main".to_owned(),
+            create.name.name.clone(),
+        ];
+        args.extend(create.args.iter().cloned());
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let risk = self
+            .module_risk(&create.module, &arg_refs)?
+            .unwrap_or_default();
+        Ok(Some((create.name.name, risk)))
     }
 
     #[inline]
@@ -50678,8 +50745,10 @@ impl Connection {
     /// - the function registry (scalar, aggregate and window functions,
     ///   collations registered by the application, LIKE / GLOB overrides),
     ///   whose generation every registration advances;
-    /// - `PRAGMA foreign_keys` as `fk_enforcement_enabled` sees it, the only
-    ///   pragma a validator reads (the DELETE truncate check).
+    /// - `PRAGMA foreign_keys` as `fk_enforcement_enabled` sees it (the
+    ///   DELETE truncate check);
+    /// - `PRAGMA trusted_schema`, which decides whether a persistent view or
+    ///   trigger may read a table function (bd-4xgk8).
     ///
     /// The rest is fixed by `validated_statement_eligible` (statement depth,
     /// attached databases, virtual tables) or cannot turn a pass into a
@@ -50691,6 +50760,7 @@ impl Connection {
             function_registry_generation: self.function_registry_generation.get(),
             fk_enforcement: self.fk_enforcement_enabled(),
             dqs_enabled: self.dqs_enabled.get(),
+            trusted_schema: self.pragma_state.borrow().trusted_schema,
         }
     }
 
@@ -56326,6 +56396,7 @@ impl Connection {
                 attached_connection.inherit_secure_delete(self);
                 attached_connection.inherit_ignore_check_constraints(self);
                 attached_connection.inherit_reverse_unordered_selects(self);
+                attached_connection.inherit_trusted_schema(self);
                 attached_connection.inherit_global_flag_pragmas(self);
                 // SQLite's busy handler belongs to the outer connection.
                 let timeout = self.pragma_state.borrow().busy_timeout_ms;
@@ -109897,6 +109968,17 @@ impl Connection {
                 child.inherit_reverse_unordered_selects(self);
             }
         }
+        // bd-4xgk8: `PRAGMA trusted_schema = ...` (`SQLITE_TrustedSchema`) is
+        // connection-wide and decides whether persistent views and triggers
+        // may read a virtual table, so its `PragTyp_FLAG` `OP_Expire` makes
+        // held statements re-prepare under the new setting, and every attached
+        // schema follows it.
+        if pragma_name == "trusted_schema" && pragma.value.is_some() {
+            self.expire_prepared_statements_for_pragma_flag();
+            for child in self.attached_connections.borrow().values() {
+                child.inherit_trusted_schema(self);
+            }
+        }
         if matches!(
             pragma_name.as_str(),
             "analysis_limit"
@@ -113444,6 +113526,12 @@ impl Connection {
     fn inherit_ignore_check_constraints(&self, parent: &Self) {
         let ignore = parent.pragma_state.borrow().ignore_check_constraints;
         self.pragma_state.borrow_mut().ignore_check_constraints = ignore;
+        self.expire_prepared_statements_for_pragma_flag();
+    }
+
+    fn inherit_trusted_schema(&self, parent: &Self) {
+        let trusted = parent.pragma_state.borrow().trusted_schema;
+        self.pragma_state.borrow_mut().trusted_schema = trusted;
         self.expire_prepared_statements_for_pragma_flag();
     }
 
@@ -151872,6 +151960,20 @@ fn table_function_column_names(name: &str) -> Option<&'static [&'static str]> {
         return Some(&CACHE_PAGES_TABLE_COLUMN_NAME_STRINGS);
     }
     None
+}
+
+/// bd-4xgk8: stock's risk class for a built-in table-valued function served
+/// without a registry entry: json_each and json_tree (`jsonEachConnect`) and
+/// generate_series (`seriesConnect`) are INNOCUOUS; the rest set no flag.
+fn builtin_table_function_risk(name: &str) -> VtabRiskLevel {
+    if name.eq_ignore_ascii_case("json_each")
+        || name.eq_ignore_ascii_case("json_tree")
+        || name.eq_ignore_ascii_case("generate_series")
+    {
+        VtabRiskLevel::innocuous()
+    } else {
+        VtabRiskLevel::default()
+    }
 }
 
 /// Built-in table-valued functions that SQLite exposes as eponymous virtual
@@ -195858,7 +195960,9 @@ impl<'connection, 'select> SelectRelationResolver<'connection, 'select> {
             None => self.unqualified_table_function_catalog_match(name)?,
         };
         match catalog_match {
-            TableFunctionCatalogMatch::CallableVirtual => return Ok(()),
+            TableFunctionCatalogMatch::CallableVirtual => {
+                return self.refuse_unsafe_schema_vtab_instance(name);
+            }
             TableFunctionCatalogMatch::Ordinary => {
                 return Err(FrankenError::FunctionError(format!(
                     "'{name}' is not a function"
@@ -195866,18 +195970,56 @@ impl<'connection, 'select> SelectRelationResolver<'connection, 'select> {
             }
             TableFunctionCatalogMatch::Missing => {}
         }
-        if pragma_table_function_columns(name).is_some() {
+        let is_pragma = pragma_table_function_columns(name).is_some();
+        if !is_pragma
+            && self
+                .connection
+                .table_function_result_column_names(name)
+                .is_none()
+        {
+            let missing_name = schema.map_or_else(|| name.to_owned(), |s| format!("{s}.{name}"));
+            return Err(FrankenError::NoSuchTable { name: missing_name });
+        }
+        // Stock expands the FROM item, and refuses an unsafe one, before it
+        // counts a table function's arguments.
+        if self.persistent_owner_label.is_some()
+            && self.connection.schema_vtab_reads_may_be_refused()
+        {
+            let risk = self.connection.eponymous_table_function_risk(name)?;
+            self.refuse_unsafe_schema_vtab(name, risk)?;
+        }
+        if is_pragma {
             return validate_pragma_table_function_arity(name, arg_count);
         }
-        if self
-            .connection
-            .table_function_result_column_names(name)
-            .is_some()
+        Ok(())
+    }
+
+    /// bd-4xgk8: a persistent view's or trigger's body is schema SQL, the
+    /// only SQL this resolver checks with `persistent_owner_label` set
+    /// (TEMP bodies leave it unset, as stock's fix-up leaves their FROM items
+    /// unmarked). Stock refuses such a body a virtual table whose module risk
+    /// exceeds what `PRAGMA trusted_schema` allows (`selectExpander`), naming
+    /// the table as the table function is spelled or as it was declared.
+    fn refuse_unsafe_schema_vtab(&self, display_name: &str, risk: VtabRiskLevel) -> Result<()> {
+        if risk.refused_from_schema(self.connection.pragma_state.borrow().trusted_schema) {
+            return Err(FrankenError::FunctionError(format!(
+                "unsafe use of virtual table \"{display_name}\""
+            )));
+        }
+        Ok(())
+    }
+
+    /// [`refuse_unsafe_schema_vtab`](Self::refuse_unsafe_schema_vtab) for a
+    /// FROM item that resolved to the live virtual table `table_name`.
+    fn refuse_unsafe_schema_vtab_instance(&self, table_name: &str) -> Result<()> {
+        if self.persistent_owner_label.is_none()
+            || !self.connection.schema_vtab_reads_may_be_refused()
         {
-            Ok(())
-        } else {
-            let missing_name = schema.map_or_else(|| name.to_owned(), |s| format!("{s}.{name}"));
-            Err(FrankenError::NoSuchTable { name: missing_name })
+            return Ok(());
+        }
+        match self.connection.virtual_table_instance_risk(table_name)? {
+            Some((declared_name, risk)) => self.refuse_unsafe_schema_vtab(&declared_name, risk),
+            None => Ok(()),
         }
     }
 
@@ -196304,10 +196446,12 @@ impl<'connection, 'select> SelectRelationResolver<'connection, 'select> {
         } else {
             scope
         };
-        if self.local_table_exists(relation_name, resolved_scope)
-            || (resolved_scope == PragmaSchemaScope::Main
-                && self.connection.has_live_vtab_instance(relation_name))
-        {
+        let live_vtab = resolved_scope == PragmaSchemaScope::Main
+            && self.connection.has_live_vtab_instance(relation_name);
+        if live_vtab {
+            return self.refuse_unsafe_schema_vtab_instance(relation_name);
+        }
+        if self.local_table_exists(relation_name, resolved_scope) {
             return Ok(());
         }
 
@@ -219201,7 +219345,7 @@ mod tests {
         SimplePager, Snapshot, TriggerDepthLimitOverrideGuard, TriggerFrameGuard,
         arm_settle_rollback_error_once, arm_trigger_stack_probe, attached_schema_key,
         bind_placeholders_in_select_for_fallback, build_canonical_hash_join_key,
-        canonical_hash_join_value, canonicalize_select_placeholders,
+        builtin_table_function_risk, canonical_hash_join_value, canonicalize_select_placeholders,
         cmp_values_with_comparison_affinity, ensure_native_stack_headroom,
         implicit_autoindex_layout, init_global_runtime,
         is_correlated_subquery, is_implicit_autoindex_entry, is_sqlite_master_entry_missing,
@@ -262978,6 +263122,47 @@ mod tests {
             assert!(modules.contains_key("FSQLITE_CACHE_PAGES"));
             assert!(modules.contains_key("RTREE"));
             assert!(modules.contains_key("RTREE_I32"));
+        });
+    }
+
+    /// bd-4xgk8: `schema_vtab_reads_may_be_refused` skips the risk lookup
+    /// while `trusted_schema` is ON and no application module is registered,
+    /// which holds only while no module a connection registers itself is
+    /// DIRECTONLY. Stock's INNOCUOUS built-ins stay INNOCUOUS; fts5vocab and
+    /// the engine's own modules set no flag, as stock's fts5vocab does.
+    #[test]
+    fn test_builtin_vtab_module_risk_matches_stock_bd_4xgk8() {
+        asupersync::test_utils::run_test(|| async {
+            let conn = Connection::open(":memory:").await.unwrap();
+            let modules: Vec<(String, Arc<dyn VtabModuleFactory>)> = conn
+                .vtab_modules
+                .borrow()
+                .iter()
+                .map(|(name, factory)| (name.clone(), Arc::clone(factory)))
+                .collect();
+            assert!(!modules.is_empty());
+            for (name, factory) in &modules {
+                let risk = factory
+                    .module_metadata(&[name.as_str(), "main", name.as_str()])
+                    .risk;
+                assert!(!risk.direct_only, "{name} must not be DIRECTONLY");
+                let stock_innocuous = matches!(
+                    name.as_str(),
+                    "FTS5" | "JSON_EACH" | "JSON_TREE" | "GENERATE_SERIES" | "RTREE" | "RTREE_I32"
+                );
+                assert_eq!(risk.innocuous, stock_innocuous, "{name}");
+            }
+            assert!(!conn.schema_vtab_reads_may_be_refused());
+            conn.execute("PRAGMA trusted_schema = OFF").await.unwrap();
+            assert!(conn.schema_vtab_reads_may_be_refused());
+            assert!(
+                !conn
+                    .eponymous_table_function_risk("pragma_table_info")
+                    .unwrap()
+                    .innocuous
+            );
+            assert!(builtin_table_function_risk("json_each").innocuous);
+            assert!(!builtin_table_function_risk("fsqlite_htm_metrics").innocuous);
         });
     }
 

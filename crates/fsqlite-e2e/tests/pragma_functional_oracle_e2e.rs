@@ -8,6 +8,10 @@
 //! an orphaned child). Each scenario asserts per-statement agreement with
 //! rusqlite, then compares the pragma query results. The exact-row shape of
 //! foreign_key_check is isolated in case the column layout differs.
+//!
+//! bd-4xgk8: `trusted_schema` OFF refuses persistent views and triggers the
+//! virtual tables whose module is not INNOCUOUS, through the validated
+//! statement cache and held prepared statements too.
 
 use fsqlite::Connection;
 use fsqlite_types::SqliteValue;
@@ -35,6 +39,10 @@ async fn frank_rows(conn: &Connection, sql: &str) -> Result<Vec<Vec<String>>, St
 
 fn sqlite_rows(conn: &rusqlite::Connection, sql: &str) -> Result<Vec<Vec<String>>, String> {
     let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    sqlite_statement_rows(&mut stmt)
+}
+
+fn sqlite_statement_rows(stmt: &mut rusqlite::Statement<'_>) -> Result<Vec<Vec<String>>, String> {
     let n = stmt.column_count();
     stmt.query_map([], |row| {
         let mut out = Vec::with_capacity(n);
@@ -242,5 +250,240 @@ fn pragma_foreign_key_check_scale() {
             N / 200,
             "expected exactly N/200 planted orphans"
         );
+    });
+}
+
+/// Run `sql` on both engines; each side's error text on failure.
+async fn exec_both(
+    f: &Connection,
+    r: &rusqlite::Connection,
+    sql: &str,
+) -> (Result<(), String>, Result<(), String>) {
+    (
+        f.execute(sql).await.map(|_| ()).map_err(|e| e.to_string()),
+        r.execute_batch(sql).map_err(|e| e.to_string()),
+    )
+}
+
+async fn exec_both_ok(f: &Connection, r: &rusqlite::Connection, sql: &str) {
+    let (fe, re) = exec_both(f, r, sql).await;
+    assert!(
+        fe.is_ok() && re.is_ok(),
+        "`{sql}`\n  frank: {fe:?}\n  csql:  {re:?}"
+    );
+}
+
+/// The rows both engines answer `sql` with, which must agree.
+async fn rows_both(f: &Connection, r: &rusqlite::Connection, sql: &str) -> Vec<Vec<String>> {
+    match (frank_rows(f, sql).await, sqlite_rows(r, sql)) {
+        (Ok(a), Ok(b)) if a == b => a,
+        (fe, re) => panic!("`{sql}`\n  frank: {fe:?}\n  csql:  {re:?}"),
+    }
+}
+
+/// Both sides failed, each naming the virtual table as stock names it.
+fn assert_both_unsafe_vtab(
+    what: &str,
+    frank: &Result<(), String>,
+    stock: &Result<(), String>,
+    name: &str,
+) {
+    let needle = format!("unsafe use of virtual table \"{name}\"");
+    assert!(
+        frank.as_ref().is_err_and(|e| e.contains(&needle))
+            && stock.as_ref().is_err_and(|e| e.contains(&needle)),
+        "{what}: both must fail with `{needle}`\n  frank: {frank:?}\n  csql:  {stock:?}"
+    );
+}
+
+async fn query_both_unsafe_vtab(f: &Connection, r: &rusqlite::Connection, sql: &str, name: &str) {
+    let frank = frank_rows(f, sql).await.map(|_| ());
+    let stock = sqlite_rows(r, sql).map(|_| ());
+    assert_both_unsafe_vtab(sql, &frank, &stock, name);
+}
+
+async fn held_frank_rows(
+    held: &fsqlite::PreparedStatement<'_>,
+) -> Result<Vec<Vec<String>>, String> {
+    let rows = held.query().await.map_err(|e| e.to_string())?;
+    Ok(rows
+        .iter()
+        .map(|row| row.values().iter().map(render_frank).collect())
+        .collect())
+}
+
+/// bd-4xgk8: with `trusted_schema` OFF, stock refuses a persistent view or
+/// trigger a virtual table whose module is not INNOCUOUS (the pragma table
+/// functions, fts5vocab) wherever the body reads it: "unsafe use of virtual
+/// table "X"", X as the function is spelled or as the table was declared.
+/// INNOCUOUS modules (json_each, json_tree, fts5, rtree), a TEMP view's own
+/// body, direct statements and a CTE that shadows the name are exempt;
+/// creating a view is not reading it; ALTER TABLE ... RENAME, which re-checks
+/// every view and trigger, fails and renames nothing.
+#[test]
+fn trusted_schema_off_refuses_unsafe_virtual_tables_to_schema_sql_bd_4xgk8() {
+    asupersync::test_utils::run_test(|| async {
+        let f = Connection::open(":memory:").await.expect("open frank");
+        let r = rusqlite::Connection::open_in_memory().expect("open rusqlite");
+        for sql in [
+            "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT)",
+            "INSERT INTO t VALUES (1, 'x')",
+            "CREATE TABLE log(x)",
+            "CREATE VIRTUAL TABLE f5 USING fts5(body)",
+            "INSERT INTO f5 VALUES ('hello world')",
+            "CREATE VIRTUAL TABLE MyVocab USING fts5vocab(f5, 'row')",
+            "CREATE VIRTUAL TABLE rt USING rtree(id, x0, x1)",
+            "INSERT INTO rt VALUES (1, 0, 5)",
+            "CREATE VIEW v_bare AS SELECT * FROM pragma_quick_check",
+            "CREATE VIEW v_main AS SELECT name FROM main.pragma_table_info('t')",
+            "CREATE VIEW v_vocab AS SELECT term FROM myvocab",
+            "CREATE VIEW v_cte AS WITH c AS (SELECT * FROM pragma_quick_check) SELECT * FROM c",
+            "CREATE VIEW v_scalar AS SELECT (SELECT count(*) FROM pragma_table_info('t')) AS n",
+            "CREATE VIEW v_in AS SELECT 'ok' IN (SELECT * FROM pragma_quick_check) AS z",
+            "CREATE VIEW v_outer AS SELECT * FROM v_bare",
+            "CREATE VIEW v_safe AS SELECT (SELECT count(*) FROM json_each('[1,2]')) \
+             + (SELECT count(*) FROM json_tree('[1]')) + (SELECT count(*) FROM f5) \
+             + (SELECT count(*) FROM rt) AS n",
+            "CREATE VIEW v_shadow AS WITH pragma_quick_check AS (SELECT 'cte' AS x) \
+             SELECT x FROM pragma_quick_check",
+            "CREATE TRIGGER tr AFTER INSERT ON t BEGIN \
+             INSERT INTO log SELECT quick_check FROM pragma_quick_check(); END",
+        ] {
+            exec_both_ok(&f, &r, sql).await;
+        }
+        let refused_when_untrusted = [
+            ("SELECT * FROM v_bare", "pragma_quick_check"),
+            ("SELECT * FROM v_main", "pragma_table_info"),
+            ("SELECT * FROM v_vocab", "MyVocab"),
+            ("SELECT * FROM v_cte", "pragma_quick_check"),
+            ("SELECT * FROM v_scalar", "pragma_table_info"),
+            ("SELECT * FROM v_in", "pragma_quick_check"),
+            ("SELECT * FROM v_outer", "pragma_quick_check"),
+            ("SELECT EXISTS (SELECT 1 FROM v_bare)", "pragma_quick_check"),
+            ("SELECT count(*) FROM t, v_bare", "pragma_quick_check"),
+        ];
+        let always_allowed = [
+            "SELECT * FROM v_safe",
+            "SELECT * FROM v_shadow",
+            "SELECT * FROM pragma_quick_check",
+            "SELECT term FROM myvocab",
+        ];
+        // trusted_schema ON, stock's default: every view reads.
+        for (sql, _) in refused_when_untrusted {
+            rows_both(&f, &r, sql).await;
+        }
+        assert_eq!(rows_both(&f, &r, "SELECT * FROM v_safe").await, [["6"]]);
+
+        exec_both_ok(&f, &r, "PRAGMA trusted_schema = OFF").await;
+        assert_eq!(rows_both(&f, &r, "PRAGMA trusted_schema").await, [["0"]]);
+        for sql in [
+            "CREATE VIEW v_new AS SELECT * FROM pragma_quick_check",
+            "CREATE VIEW v_over AS SELECT * FROM v_bare",
+            "CREATE TEMP VIEW tv AS SELECT * FROM pragma_quick_check",
+            "CREATE TEMP VIEW tv_outer AS SELECT * FROM v_bare",
+        ] {
+            exec_both_ok(&f, &r, sql).await;
+        }
+        for sql in always_allowed {
+            rows_both(&f, &r, sql).await;
+        }
+        assert_eq!(rows_both(&f, &r, "SELECT * FROM v_safe").await, [["6"]]);
+        assert_eq!(rows_both(&f, &r, "SELECT * FROM tv").await, [["'ok'"]]);
+        for (sql, name) in refused_when_untrusted.into_iter().chain([
+            ("SELECT * FROM tv_outer", "pragma_quick_check"),
+            ("SELECT * FROM v_new", "pragma_quick_check"),
+            ("SELECT * FROM v_over", "pragma_quick_check"),
+        ]) {
+            query_both_unsafe_vtab(&f, &r, sql, name).await;
+        }
+        // The trigger body is schema SQL: the INSERT that fires it fails whole.
+        let (frank, stock) = exec_both(&f, &r, "INSERT INTO t VALUES (2, 'y')").await;
+        assert_both_unsafe_vtab("trigger tr", &frank, &stock, "pragma_quick_check");
+        assert_eq!(rows_both(&f, &r, "SELECT count(*) FROM t").await, [["1"]]);
+        let (frank, stock) = exec_both(&f, &r, "ALTER TABLE log RENAME TO log2").await;
+        assert!(
+            frank
+                .as_ref()
+                .is_err_and(|e| e.contains("unsafe use of virtual table"))
+                && stock
+                    .as_ref()
+                    .is_err_and(|e| e.contains("unsafe use of virtual table")),
+            "rename\n  frank: {frank:?}\n  csql:  {stock:?}"
+        );
+        assert_eq!(
+            rows_both(
+                &f,
+                &r,
+                "SELECT name FROM sqlite_schema WHERE name IN ('log', 'log2')"
+            )
+            .await,
+            [["'log'"]]
+        );
+
+        // Back ON: every view reads again, and the trigger logs.
+        exec_both_ok(&f, &r, "PRAGMA trusted_schema = ON").await;
+        for (sql, _) in refused_when_untrusted {
+            rows_both(&f, &r, sql).await;
+        }
+        for sql in [
+            "SELECT * FROM v_new",
+            "SELECT * FROM v_over",
+            "SELECT * FROM tv_outer",
+        ] {
+            assert_eq!(rows_both(&f, &r, sql).await, [["'ok'"]]);
+        }
+        exec_both_ok(&f, &r, "INSERT INTO t VALUES (2, 'y')").await;
+        assert_eq!(rows_both(&f, &r, "SELECT x FROM log").await, [["'ok'"]]);
+    });
+}
+
+/// bd-4xgk8: a statement validated, or prepared and held, while
+/// `trusted_schema` was ON must not go on reading a pragma table function
+/// through a persistent view once it is OFF. Stock's flag pragma expires every
+/// prepared statement and the re-prepare refuses; ON again reads again. Each
+/// state runs the statement three times, so the later runs are the ones a
+/// stale validated-statement cache entry would serve.
+#[test]
+fn trusted_schema_toggle_reaches_cached_and_held_statements_bd_4xgk8() {
+    const READ: &str = "SELECT * FROM v";
+    asupersync::test_utils::run_test(|| async {
+        let f = Connection::open(":memory:").await.expect("open frank");
+        let r = rusqlite::Connection::open_in_memory().expect("open rusqlite");
+        exec_both_ok(&f, &r, "CREATE TABLE t(a)").await;
+        exec_both_ok(&f, &r, "CREATE VIEW v AS SELECT * FROM pragma_quick_check").await;
+        for _ in 0..3 {
+            assert_eq!(rows_both(&f, &r, READ).await, [["'ok'"]]);
+        }
+        let held_frank = f.prepare(READ).await.expect("prepare frank");
+        let mut held_stock = r.prepare(READ).expect("prepare stock");
+        assert_eq!(
+            held_frank_rows(&held_frank).await,
+            Ok(vec![vec!["'ok'".to_owned()]])
+        );
+        assert_eq!(
+            sqlite_statement_rows(&mut held_stock),
+            Ok(vec![vec!["'ok'".to_owned()]])
+        );
+
+        exec_both_ok(&f, &r, "PRAGMA trusted_schema = OFF").await;
+        for _ in 0..3 {
+            query_both_unsafe_vtab(&f, &r, READ, "pragma_quick_check").await;
+            let frank = held_frank_rows(&held_frank).await.map(|_| ());
+            let stock = sqlite_statement_rows(&mut held_stock).map(|_| ());
+            assert_both_unsafe_vtab("held statement", &frank, &stock, "pragma_quick_check");
+        }
+
+        exec_both_ok(&f, &r, "PRAGMA trusted_schema = ON").await;
+        for _ in 0..3 {
+            assert_eq!(rows_both(&f, &r, READ).await, [["'ok'"]]);
+            assert_eq!(
+                held_frank_rows(&held_frank).await,
+                Ok(vec![vec!["'ok'".to_owned()]])
+            );
+            assert_eq!(
+                sqlite_statement_rows(&mut held_stock),
+                Ok(vec![vec!["'ok'".to_owned()]])
+            );
+        }
     });
 }

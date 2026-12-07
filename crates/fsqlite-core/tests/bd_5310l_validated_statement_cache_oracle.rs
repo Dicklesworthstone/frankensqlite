@@ -5,9 +5,9 @@
 //!
 //! `Connection::query` / `execute` skip a top-level statement's pre-dispatch
 //! rewrites and validation when the same parsed tree passed them before under
-//! an equal guard: the catalog version, the function-registry generation and
-//! `PRAGMA foreign_keys`, on a connection with no attached database and no
-//! virtual-table state of its own.
+//! an equal guard: the catalog version, the function-registry generation,
+//! `PRAGMA foreign_keys` and `PRAGMA trusted_schema`, on a connection with no
+//! attached database and no virtual-table state of its own.
 //!
 //! Three arms run every statement:
 //!
@@ -470,7 +470,8 @@ async fn run_foreign_keys_oracle(dir: &tempfile::TempDir) {
 }
 
 async fn run_pragmas_oracle(dir: &tempfile::TempDir) {
-    // --- pragmas a validator does not read, flipped between runs.
+    // --- pragmas flipped between runs: two a validator does not read, and
+    // trusted_schema, a guard input since bd-4xgk8.
     let mut arms = Arms::open(dir, "pragmas").await;
     arms.steps(&[
         "CREATE TABLE r (n INTEGER)",
@@ -798,6 +799,24 @@ fn each_guard_input_alone_turns_the_next_run_into_a_miss() {
                 probe_once(&conn, &mut counts).await,
                 HIT,
                 "again, foreign_keys = {setting}"
+            );
+        }
+
+        // G4, PRAGMA trusted_schema, which decides whether a persistent view
+        // may read a pragma table function (bd-4xgk8).
+        for setting in ["OFF", "ON"] {
+            conn.execute(&format!("PRAGMA trusted_schema = {setting}"))
+                .await
+                .expect("trusted_schema");
+            assert_eq!(
+                probe_once(&conn, &mut counts).await,
+                MISS,
+                "trusted_schema = {setting}"
+            );
+            assert_eq!(
+                probe_once(&conn, &mut counts).await,
+                HIT,
+                "again, trusted_schema = {setting}"
             );
         }
 

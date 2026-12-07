@@ -23,6 +23,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use fsqlite_error::{FrankenError, Result};
+use fsqlite_func::vtab::VtabModuleMetadata;
 use fsqlite_func::{
     AggregateFunction, ColumnContext, FunctionRegistry, IndexInfo, JSON_SUBTYPE, ScalarFunction,
     VirtualTable, VirtualTableCursor, WindowFunction,
@@ -2258,6 +2259,12 @@ pub struct JsonEachCursor {
 impl VirtualTable for JsonEachVtab {
     type Cursor = JsonEachCursor;
 
+    /// Stock's `jsonEachConnect` flags the module `SQLITE_VTAB_INNOCUOUS`, so
+    /// views and triggers read it with `PRAGMA trusted_schema` OFF (bd-4xgk8).
+    fn module_metadata(_args: &[&str]) -> VtabModuleMetadata {
+        VtabModuleMetadata::innocuous()
+    }
+
     fn hidden_column_names(_args: &[&str]) -> Vec<String> {
         ["json", "root"].into_iter().map(str::to_owned).collect()
     }
@@ -2341,6 +2348,11 @@ pub struct JsonTreeCursor {
 
 impl VirtualTable for JsonTreeVtab {
     type Cursor = JsonTreeCursor;
+
+    /// `json_tree` shares `jsonEachConnect`, which flags it INNOCUOUS.
+    fn module_metadata(_args: &[&str]) -> VtabModuleMetadata {
+        VtabModuleMetadata::innocuous()
+    }
 
     fn hidden_column_names(_args: &[&str]) -> Vec<String> {
         ["json", "root"].into_iter().map(str::to_owned).collect()
