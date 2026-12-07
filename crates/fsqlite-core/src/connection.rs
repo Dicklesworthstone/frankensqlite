@@ -29492,6 +29492,38 @@ impl Connection {
         })
     }
 
+    /// Whether a table of `from` (the first source, a joined one, or one inside
+    /// a parenthesized join) names a virtual table. The join codegen opens
+    /// every source as a B-tree and a virtual table has none (its root page is
+    /// 0), so a join that reads one runs on the join executor, which drives the
+    /// vtab instance as stock's VFilter/VNext loop does.
+    fn from_clause_reads_virtual_table(&self, from: &FromClause) -> bool {
+        let mut pending: SmallVec<[&FromClause; 4]> = SmallVec::new();
+        pending.push(from);
+        while let Some(from) = pending.pop() {
+            for source in
+                std::iter::once(&from.source).chain(from.joins.iter().map(|join| &join.table))
+            {
+                match source {
+                    TableOrSubquery::Table { name, .. } => {
+                        if self.table_name_is_virtual(&name.name) {
+                            return true;
+                        }
+                    }
+                    TableOrSubquery::ParenJoin(inner) => pending.push(inner),
+                    TableOrSubquery::Subquery { .. } | TableOrSubquery::TableFunction { .. } => {}
+                }
+            }
+        }
+        false
+    }
+
+    /// [`Self::from_clause_reads_virtual_table`] for `select`'s FROM clause.
+    fn select_join_reads_virtual_table(&self, select: &SelectStatement) -> bool {
+        matches!(&select.body.select, SelectCore::Select { from: Some(from), .. }
+            if self.from_clause_reads_virtual_table(from))
+    }
+
     fn active_txn_is_open_or_borrowed(&self) -> bool {
         match self.active_txn.try_borrow() {
             Ok(active_txn) => active_txn.is_some(),
@@ -34352,6 +34384,9 @@ impl Connection {
         // row on purpose, and the morsel batching of large VALUES lists.
         "insert_values_row_by_row_trigger_or_fk_fallback",
         "update_row_by_row_trigger_or_fk_fallback",
+        // A FROM source (virtual table, view, subquery, table-valued function
+        // or parenthesized join) the compiled UPDATE ... FROM join cannot open.
+        "update_row_by_row_from_select_fallback",
         "delete_row_by_row_trigger_fallback",
         "morsel_insert_dispatch",
     ];
@@ -35420,36 +35455,16 @@ impl Connection {
         pair_count > 0
     }
 
-    /// A join lookup can be type-compatible and still require xFilter.
-    /// In particular, an R-tree has integral keys but no B-tree at page 0.
-    fn join_requires_virtual_cursor(&self, select: &SelectStatement) -> bool {
-        let SelectCore::Select { from: Some(from), .. } = &select.body.select else {
-            return false;
-        };
-        if from.joins.is_empty() || self.vtab_instances.borrow().is_empty() {
-            return false;
-        }
-        std::iter::once(&from.source)
-            .chain(from.joins.iter().map(|join| &join.table))
-            .any(|source| {
-                matches!(source, TableOrSubquery::Table { name, .. }
-                    if self.has_live_vtab_instance(&name.name))
-            })
-    }
-
     /// Whether the VDBE join codegen can run `select`, including a lookup
-    /// join's LIMIT (bd-9gl3w).
+    /// join's LIMIT (bd-9gl3w). Never a join that reads a virtual table.
     #[must_use]
     fn select_join_runs_in_vdbe(&self, select: &SelectStatement) -> bool {
-        if self.join_requires_virtual_cursor(select) {
-            return false;
-        }
-        select_join_is_vdbe_eligible(select) || {
+        (select_join_is_vdbe_eligible(select) || {
             let schema = self.schema.borrow();
             select_limited_join_is_vdbe_eligible(select, &schema)
                 || select_where_joined_lookup_is_vdbe_eligible(select, &schema)
                 || select_reordered_inner_join_is_vdbe_eligible(select, &schema)
-        }
+        }) && !self.select_join_reads_virtual_table(select)
     }
 
     #[must_use]
@@ -69823,8 +69838,8 @@ impl Connection {
     fn update_from_needs_select_path(&self, update: &fsqlite_ast::UpdateStatement) -> bool {
         let source_needs_select = |source: &TableOrSubquery| match source {
             TableOrSubquery::Table { name, .. } => {
-                self.view_index_of(&name.name).is_some()
-                    || self.has_live_vtab_instance(&name.name)
+                self.table_name_is_virtual(&name.name)
+                    || self.local_view_index_for_relation(name).is_some()
             }
             TableOrSubquery::Subquery { .. }
             | TableOrSubquery::TableFunction { .. }
@@ -70848,7 +70863,6 @@ impl Connection {
         if from.joins.len() != 1
             || columns.len() != 3
             || group_by.len() != 1
-            || self.join_requires_virtual_cursor(select)
             || select.with.is_some()
             || !select.body.compounds.is_empty()
             || where_clause.is_some()
@@ -70863,6 +70877,7 @@ impl Connection {
             || select_contains_match_operator(select)
             || select_contains_rewritable_subquery(select)
             || select_has_correlated_join_subquery(select)
+            || self.select_join_reads_virtual_table(select)
         {
             return false;
         }
@@ -109053,7 +109068,8 @@ impl Connection {
             }
             return;
         }
-        let unlimited_runs_in_vdbe = select_join_is_vdbe_eligible(probe);
+        let unlimited_runs_in_vdbe =
+            select_join_is_vdbe_eligible(probe) && !self.select_join_reads_virtual_table(probe);
         probe.limit = Some(fsqlite_ast::LimitClause {
             limit: Expr::Literal(Literal::Integer(1), fsqlite_ast::Span::new(0, 0)),
             offset: None,
@@ -124740,12 +124756,13 @@ impl Connection {
         let prefer_memdb_hash_join_dispatch = self.prefer_memdb_hash_join_dispatch(&join_select);
         // A compiled program reads the pager; while `time_travel_active` pins
         // reads to `self.db` (a historical snapshot, or freshly materialized
-        // rows), the join must stay on the interpreted path (bd-zjocc).
+        // rows), the join must stay on the interpreted path (bd-zjocc). So
+        // must a join that reads a virtual table, which has no B-tree.
         let join_rows =
             if select_join_is_vdbe_eligible(&join_select)
-                && !self.join_requires_virtual_cursor(&join_select)
                 && !prefer_memdb_hash_join_dispatch
                 && !self.time_travel_active.get()
+                && !self.select_join_reads_virtual_table(&join_select)
             {
                 let program = self.compile_table_select(&join_select).await?;
                 let (rows, _, _) = self
@@ -136914,8 +136931,9 @@ impl Connection {
                 let bound = bind_placeholders_in_select_for_fallback(rewritten.as_ref(), params)?;
                 return self.execute_join_select(&bound, None).await;
             }
-            let suppress_hash_join_dispatch =
-                select_has_single_left_join(&stripped) && select_join_is_vdbe_eligible(&stripped);
+            let suppress_hash_join_dispatch = select_has_single_left_join(&stripped)
+                && select_join_is_vdbe_eligible(&stripped)
+                && !self.select_join_reads_virtual_table(&stripped);
             let _strict_rejection_guard = suppress_hash_join_dispatch
                 .then(|| BoolRefCellRestoreGuard::new(&self.reject_mem_fallback_strict, true));
             self.execute_statement(&Statement::Select(stripped), params)
@@ -172064,9 +172082,12 @@ fn exists_subquery_supported_by_vdbe(sub: &SelectStatement, conn: &Connection) -
             if !group_by.is_empty() || having.is_some() || !windows.is_empty() {
                 return false;
             }
+            // emit_exists_subquery scans or probes a B-tree; a virtual table
+            // has none.
             from.as_ref().is_none_or(|from_clause| {
                 from_clause.joins.is_empty()
-                    && matches!(&from_clause.source, TableOrSubquery::Table { .. })
+                    && matches!(&from_clause.source, TableOrSubquery::Table { name, .. }
+                        if !conn.table_name_is_virtual(&name.name))
             })
         }
         SelectCore::Values(_) => false,
@@ -172391,7 +172412,12 @@ fn scalar_subquery_supported_by_vdbe(
             else {
                 return false;
             };
-            if name.schema.is_some() || index_hint.is_some() || time_travel.is_some() {
+            // emit_scalar_subquery scans a B-tree; a virtual table has none.
+            if name.schema.is_some()
+                || index_hint.is_some()
+                || time_travel.is_some()
+                || conn.table_name_is_virtual(&name.name)
+            {
                 return false;
             }
             let schema = conn.schema.borrow();
@@ -172559,6 +172585,7 @@ fn in_subquery_supported_by_vdbe(sub: &SelectStatement, conn: &Connection) -> bo
                 return false;
             }
             let TableOrSubquery::Table {
+                name,
                 index_hint,
                 time_travel,
                 ..
@@ -172566,7 +172593,12 @@ fn in_subquery_supported_by_vdbe(sub: &SelectStatement, conn: &Connection) -> bo
             else {
                 return false;
             };
-            if index_hint.is_some() || time_travel.is_some() {
+            // The native IN probe fills its set from a B-tree scan; a virtual
+            // table has none, so its rows are materialized by dispatch.
+            if index_hint.is_some()
+                || time_travel.is_some()
+                || conn.table_name_is_virtual(&name.name)
+            {
                 return false;
             }
             if !matches!(
