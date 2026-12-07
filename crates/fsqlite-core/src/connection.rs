@@ -71626,6 +71626,17 @@ impl Connection {
             || select_has_correlated_in_subquery(select, self)
     }
 
+    /// Removes the duplicate rows of a DISTINCT `select`'s result, comparing
+    /// each column under its result collation, as the SELECT dispatcher does.
+    /// The grouping and window executors leave DISTINCT to their caller
+    /// (bd-fu7q8), and apply a LIMIT they are given before it.
+    fn dedup_distinct_select_rows(&self, select: &SelectStatement, rows: &mut Vec<Row>) {
+        let schema_snap = self.schema.borrow().clone();
+        let collations = self.select_result_collations_for_connection(select, &schema_snap);
+        let registry = lock_unpoisoned(self.collation_registry.as_ref()).clone();
+        dedup_rows_collated(rows, &collations, &registry);
+    }
+
     async fn execute_correlated_subquery_where_fallback(
         &self,
         cx: &Cx,
@@ -71634,6 +71645,7 @@ impl Connection {
     ) -> Result<Vec<Row>> {
         let rewritten = lean_future(|| self.rewrite_in_subqueries_select(select, params)).await?;
         let mut bound = bind_placeholders_in_select_for_fallback(rewritten.as_ref(), params)?;
+        let distinct = is_distinct_select(&bound);
         if self.select_requires_grouped_window_pipeline(&bound) {
             let resolved_limit = self.resolve_expression_only_limit(&bound, None).await?;
             if resolved_limit.is_some_and(|limit| limit.limit == 0) {
@@ -71644,6 +71656,9 @@ impl Connection {
             let mut rows = self
                 .execute_group_by_window_select(cx, &bound, None)
                 .await?;
+            if distinct {
+                self.dedup_distinct_select_rows(&bound, &mut rows);
+            }
             apply_resolved_expression_limit(&mut rows, resolved_limit);
             Ok(rows)
         } else if has_group_by(&bound)
@@ -71656,30 +71671,32 @@ impl Connection {
                 return Ok(Vec::new());
             }
             bound.limit = None;
-            self.execute_group_by_join_select(cx, &bound, None, resolved_limit)
-                .await
-                .map(|(rows, _)| rows)
+            let output_window = if distinct { None } else { resolved_limit };
+            let (mut rows, _) = self
+                .execute_group_by_join_select(cx, &bound, None, output_window)
+                .await?;
+            if distinct {
+                self.dedup_distinct_select_rows(&bound, &mut rows);
+                apply_resolved_expression_limit(&mut rows, resolved_limit);
+            }
+            Ok(rows)
         } else if has_window_functions(&bound) {
             // bd-k3ow1: the join executor reads `f(...) OVER (...)` as a plain
             // call (count(*) and sum gave NULL, max(x) gave x), so a window
             // query takes the window executor here, as on the dispatcher's own
-            // window path. That executor does not apply DISTINCT.
+            // window path.
             let resolved_limit = self.resolve_expression_only_limit(&bound, None).await?;
             if resolved_limit.is_some_and(|limit| limit.limit == 0) {
                 self.validate_select_before_limit_zero_short_circuit(&bound)?;
                 return Ok(Vec::new());
             }
             bound.limit = None;
-            let distinct = is_distinct_select(&bound);
             let output_window = if distinct { None } else { resolved_limit };
             let (mut rows, _) = self
                 .execute_window_select(&bound, None, output_window)
                 .await?;
             if distinct {
-                let schema_snap = self.schema.borrow().clone();
-                let collations = self.select_result_collations_for_connection(&bound, &schema_snap);
-                let registry = lock_unpoisoned(self.collation_registry.as_ref()).clone();
-                dedup_rows_collated(&mut rows, &collations, &registry);
+                self.dedup_distinct_select_rows(&bound, &mut rows);
                 apply_resolved_expression_limit(&mut rows, resolved_limit);
             }
             Ok(rows)
@@ -109230,19 +109247,43 @@ impl Connection {
             } else {
                 lean_future(|| self.execute_expression_only_with_subqueries(bound, None)).await
             }
-        } else if self.select_requires_grouped_window_pipeline(shape) {
-            lean_future(|| self.execute_group_by_window_select(cx, bound, None)).await
-        } else if has_group_by(shape)
+        } else if self.select_requires_grouped_window_pipeline(shape)
+            || has_group_by(shape)
             || self.has_implicit_aggregation_with_registry(shape)
             || has_ordered_aggregate(shape)
+            || has_window_functions(shape)
         {
-            lean_future(|| self.execute_group_by_join_select(cx, bound, None, None))
-                .await
-                .map(|(rows, _)| rows)
-        } else if has_window_functions(shape) {
-            lean_future(|| self.execute_window_select(bound, None, None))
-                .await
-                .map(|(rows, _)| rows)
+            // These executors leave DISTINCT to their caller and apply the
+            // statement's LIMIT themselves, so a DISTINCT statement runs
+            // without its LIMIT, then is deduplicated and limited (bd-fu7q8).
+            let distinct = is_distinct_select(shape);
+            let unlimited = (distinct && bound.limit.is_some()).then(|| {
+                let mut unlimited = bound.clone();
+                unlimited.limit = None;
+                unlimited
+            });
+            let run = unlimited.as_ref().unwrap_or(bound);
+            let mut rows = if self.select_requires_grouped_window_pipeline(shape) {
+                lean_future(|| self.execute_group_by_window_select(cx, run, None)).await?
+            } else if has_group_by(shape)
+                || self.has_implicit_aggregation_with_registry(shape)
+                || has_ordered_aggregate(shape)
+            {
+                lean_future(|| self.execute_group_by_join_select(cx, run, None, None))
+                    .await?
+                    .0
+            } else {
+                lean_future(|| self.execute_window_select(run, None, None))
+                    .await?
+                    .0
+            };
+            if distinct {
+                self.dedup_distinct_select_rows(bound, &mut rows);
+                if let Some(limit) = &bound.limit {
+                    self.apply_limit_clause(&mut rows, limit, None)?;
+                }
+            }
+            Ok(rows)
         } else {
             lean_future(|| self.execute_join_select(bound, None)).await
         }
