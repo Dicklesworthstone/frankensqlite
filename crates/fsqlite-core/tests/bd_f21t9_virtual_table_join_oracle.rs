@@ -7,8 +7,10 @@
 //! inside scalar and IN subqueries, derived tables, views, CTEs and compound
 //! arms. An uncorrelated IN subquery over one virtual table failed the same
 //! way (the native IN probe scans a B-tree), and so did `UPDATE ... FROM` a
-//! virtual table (its compiled program joins the FROM clause). Stock reads a
-//! virtual table with VFilter/VNext in every one of these plans.
+//! virtual table (its compiled program joins the FROM clause), and an UPDATE
+//! or DELETE of a virtual table that joins it to a FROM source or in an IN
+//! subquery. Stock reads a virtual table with VFilter/VNext in every one of
+//! these plans.
 //!
 //! Each statement runs on stock (rusqlite's bundled SQLite 3.54.1) and on
 //! fsqlite, in memory and file-backed after a reopen (the virtual tables are
@@ -234,6 +236,8 @@ const CASES: &[(&str, &str)] = &[
 
 /// The table most DML cases leave, with the statement's `changes()`.
 const U: &str = "SELECT changes(), k, v FROM u";
+/// The rtree's coordinate sums, which a DML statement targeting it changes.
+const R: &str = "SELECT changes(), count(*), sum(x0), sum(x1) FROM r";
 
 /// Each DML or CREATE TABLE ... AS statement with the query that reads what it
 /// leaves and a tagged value stock's RETURNING rows or that query hold.
@@ -315,6 +319,26 @@ const DML_CASES: &[(&str, &str, &str)] = &[
         "CREATE TABLE c AS SELECT t.k AS k, r.id AS id FROM t JOIN r ON r.x0 <= t.hi",
         "SELECT count(*), sum(id) FROM c",
         "int:9",
+    ),
+    // The virtual table as the DML target: its new rows come from a SELECT
+    // joining it to the FROM source (a table, or a derived table that joins
+    // it again), and a DELETE's rows from an IN subquery that joins it.
+    (
+        "UPDATE r SET x1 = t.hi + 50 FROM t WHERE t.k = r.id",
+        R,
+        "real:163",
+    ),
+    (
+        "UPDATE r SET x1 = 99 FROM (SELECT r3.id AS rid FROM r AS r3 JOIN t ON t.k = r3.id) AS s \
+         WHERE s.rid = r.id",
+        R,
+        "real:228",
+    ),
+    (
+        "DELETE FROM r WHERE id IN \
+         (SELECT r2.id FROM t JOIN r AS r2 ON r2.x0 <= t.hi WHERE t.k = 1)",
+        R,
+        "real:30",
     ),
     // control: the compiled UPDATE ... FROM of a plain table.
     (

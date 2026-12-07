@@ -77708,7 +77708,7 @@ impl Connection {
         let projections = locator_columns
             .iter()
             .map(|column| Self::update_from_target_column(&update.table, column))
-            .chain(set_pairs.iter().map(|(_, value)| (*value).clone()))
+            .chain(set_pairs.iter().map(|(_, value)| value.as_ref().clone()))
             .map(|expr| ResultColumn::Expr { expr, alias: None })
             .collect();
         let select =
@@ -77788,13 +77788,13 @@ impl Connection {
     /// a live virtual table (such as an external-content FTS5 table).
     fn update_set_reads_target_table(
         &self,
-        set_pairs: &[(&str, &Expr)],
+        set_pairs: &[(&str, Cow<'_, Expr>)],
         table_name: &str,
     ) -> bool {
         let target_lower = table_name.to_ascii_lowercase();
         let mut pending = Vec::new();
         for (_, value) in set_pairs {
-            let _ = visit_expr_qualified_names(value, &mut |name| {
+            let _ = visit_expr_qualified_names(value.as_ref(), &mut |name| {
                 pending.push(name.name.to_ascii_lowercase());
                 Ok(())
             });
@@ -77835,7 +77835,7 @@ impl Connection {
         let projections = locator_columns
             .iter()
             .map(|column| Self::build_limit_scope_projection_expr(&update.table, column))
-            .chain(set_pairs.iter().map(|(_, value)| (*value).clone()))
+            .chain(set_pairs.iter().map(|(_, value)| value.as_ref().clone()))
             .map(|expr| ResultColumn::Expr { expr, alias: None })
             .collect();
         let select = Self::build_single_table_select(
@@ -78174,24 +78174,78 @@ impl Connection {
     }
 
     /// An UPDATE's SET list flattened to (target column, value) pairs in order;
-    /// `(a, b) = (x, y)` becomes `a = x, b = y`.
-    fn update_set_pairs(update: &fsqlite_ast::UpdateStatement) -> Result<Vec<(&str, &Expr)>> {
+    /// `(a, b) = (x, y)` becomes `a = x, b = y`, and `(a, b) = (SELECT x, y
+    /// ...)` becomes `a = (SELECT x ...), b = (SELECT y ...)`.
+    fn update_set_pairs(
+        update: &fsqlite_ast::UpdateStatement,
+    ) -> Result<Vec<(&str, Cow<'_, Expr>)>> {
         let mut set_pairs = Vec::with_capacity(update.assignments.len());
         for assignment in &update.assignments {
             match &assignment.target {
                 fsqlite_ast::AssignmentTarget::Column(column_name) => {
-                    set_pairs.push((column_name.as_str(), &assignment.value));
+                    set_pairs.push((column_name.as_str(), Cow::Borrowed(&assignment.value)));
                 }
                 fsqlite_ast::AssignmentTarget::ColumnList(columns) if columns.len() == 1 => {
                     let value_expr = match &assignment.value {
                         Expr::RowValue(values, _) if values.len() == 1 => &values[0],
                         other => other,
                     };
-                    set_pairs.push((columns[0].as_str(), value_expr));
+                    set_pairs.push((columns[0].as_str(), Cow::Borrowed(value_expr)));
                 }
                 fsqlite_ast::AssignmentTarget::ColumnList(columns) => match &assignment.value {
                     Expr::RowValue(values, _) if values.len() == columns.len() => {
-                        set_pairs.extend(columns.iter().map(String::as_str).zip(values));
+                        set_pairs.extend(
+                            columns
+                                .iter()
+                                .map(String::as_str)
+                                .zip(values.iter().map(Cow::Borrowed)),
+                        );
+                    }
+                    // bd-9rvet: the subquery rewrite leaves a correlated row-value
+                    // source only when the compiled UPDATE reads it one column at a
+                    // time (bd-6utze, bd-b1qin). Read it the same way, each target
+                    // from a projection that keeps the FROM, WHERE, ORDER BY and
+                    // LIMIT, so every projection reads the same first row.
+                    Expr::Subquery(subquery, span) => {
+                        let SelectCore::Select {
+                            columns: results, ..
+                        } = &subquery.body.select
+                        else {
+                            return Err(FrankenError::NotImplemented(
+                                "multi-column SET subquery source must be a SELECT".to_owned(),
+                            ));
+                        };
+                        if !subquery.body.compounds.is_empty()
+                            || !results
+                                .iter()
+                                .all(|result| matches!(result, ResultColumn::Expr { .. }))
+                        {
+                            return Err(FrankenError::NotImplemented(
+                                "multi-column SET subquery source must be a single SELECT with \
+                                 explicit result columns (no '*' or compound SELECT)"
+                                    .to_owned(),
+                            ));
+                        }
+                        if results.len() != columns.len() {
+                            return Err(FrankenError::FunctionError(format!(
+                                "{} columns assigned {} values",
+                                columns.len(),
+                                results.len()
+                            )));
+                        }
+                        for (column, result) in columns.iter().zip(results) {
+                            let mut projection = (**subquery).clone();
+                            if let SelectCore::Select {
+                                columns: projected, ..
+                            } = &mut projection.body.select
+                            {
+                                *projected = vec![result.clone()];
+                            }
+                            set_pairs.push((
+                                column.as_str(),
+                                Cow::Owned(Expr::Subquery(Box::new(projection), *span)),
+                            ));
+                        }
                     }
                     _ => {
                         return Err(FrankenError::Internal(
@@ -78421,7 +78475,7 @@ impl Connection {
         let projections = Self::update_set_pairs(update)?
             .into_iter()
             .map(|(_, value)| ResultColumn::Expr {
-                expr: value.clone(),
+                expr: value.into_owned(),
                 alias: None,
             })
             .collect();
@@ -80417,6 +80471,16 @@ impl Connection {
         let moves_rowid = false;
         let images = if moves_rowid {
             self.collect_projected_update_rows(update, params, true, Some(&mut destinations)).await?
+        } else if update
+            .assignments
+            .iter()
+            .any(|assignment| expr_has_subquery_or_in_table(&assignment.value))
+        {
+            // bd-9rvet: the row-image evaluator cannot run a SET subquery, so
+            // the SELECT over the target projects the SET values instead. Stock
+            // also computes every new row before the first xUpdate.
+            self.collect_projected_update_rows(update, params, true, None)
+                .await?
         } else {
             self.collect_update_trigger_rows_with_rowids(update, params).await?
         };
@@ -83493,7 +83557,7 @@ impl Connection {
             name: label,
         }));
         projections.extend(set_pairs.iter().map(|(_, value)| ResultColumn::Expr {
-            expr: (*value).clone(),
+            expr: value.as_ref().clone(),
             alias: None,
         }));
         let select =
