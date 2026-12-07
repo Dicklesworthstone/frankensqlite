@@ -286,8 +286,8 @@ pub enum FrankenError {
     OutOfRange { what: String, value: String },
 
     // === Limit Errors ===
-    /// String or BLOB exceeds the size limit.
-    #[error("string or BLOB exceeds size limit")]
+    /// String or BLOB exceeds the size limit (`sqlite3ErrStr(SQLITE_TOOBIG)`).
+    #[error("string or blob too big")]
     TooBig,
 
     /// Too many columns.
@@ -1294,10 +1294,7 @@ mod tests {
 
     #[test]
     fn display_limit_errors() {
-        assert_eq!(
-            FrankenError::TooBig.to_string(),
-            "string or BLOB exceeds size limit"
-        );
+        assert_eq!(FrankenError::TooBig.to_string(), "string or blob too big");
 
         let err = FrankenError::TooManyColumns {
             count: 2001,

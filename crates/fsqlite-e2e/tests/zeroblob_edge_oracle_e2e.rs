@@ -109,3 +109,66 @@ fn zeroblob_negative_size() {
         .await;
     });
 }
+
+fn stock_err_text(err: &rusqlite::Error) -> String {
+    match err {
+        rusqlite::Error::SqlInputError { msg, .. }
+        | rusqlite::Error::SqliteFailure(_, Some(msg)) => msg.clone(),
+        other => other.to_string(),
+    }
+}
+
+async fn assert_toobig_exact_error_text(file_backed: bool) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (f, r) = if file_backed {
+        let fp = dir.path().join("frank_toobig.db");
+        let rp = dir.path().join("stock_toobig.db");
+        (
+            Connection::open(fp.to_str().expect("utf8 path"))
+                .await
+                .expect("open frank file"),
+            rusqlite::Connection::open(&rp).expect("open stock file"),
+        )
+    } else {
+        (
+            Connection::open(":memory:").await.expect("open frank mem"),
+            rusqlite::Connection::open_in_memory().expect("open stock mem"),
+        )
+    };
+
+    let cases = [
+        "SELECT zeroblob(1e10)",
+        "SELECT randomblob(1e10)",
+        "SELECT randomblob(2000000000)",
+        "SELECT length(printf('%.*c', 2000000000, 'x'))",
+    ];
+    for sql in cases {
+        let Err(f_err) = f.query(sql).await else {
+            panic!("frank must fail on `{sql}`");
+        };
+        let Err(r_err) = r.query_row(sql, [], |_| Ok(())) else {
+            panic!("stock must fail on `{sql}`");
+        };
+        assert_eq!(
+            f_err.to_string(),
+            stock_err_text(&r_err),
+            "SQLITE_TOOBIG exact error text mismatch on `{sql}` (file_backed={file_backed})"
+        );
+        assert_eq!(
+            f_err.error_code(),
+            fsqlite_error::ErrorCode::TooBig,
+            "expected ErrorCode::TooBig on `{sql}`"
+        );
+    }
+}
+
+/// bd-btsuz: `SQLITE_TOOBIG` reports exact SQLite text `'string or blob too big'`
+/// (matching `sqlite3ErrStr(SQLITE_TOOBIG)`), verified verbatim against live
+/// `rusqlite` in both `:memory:` and file-backed modes.
+#[test]
+fn toobig_exact_error_text_oracle_bd_btsuz() {
+    asupersync::test_utils::run_test(|| async {
+        assert_toobig_exact_error_text(false).await;
+        assert_toobig_exact_error_text(true).await;
+    });
+}
