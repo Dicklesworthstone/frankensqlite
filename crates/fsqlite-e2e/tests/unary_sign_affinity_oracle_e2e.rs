@@ -127,3 +127,102 @@ fn unary_minus_applies_numeric_affinity() {
         .await;
     });
 }
+
+/// bd-inebh: the literal cases above run in the VDBE, which numerifies. Every
+/// evaluator outside it (grouped and HAVING evaluation, trigger WHEN and
+/// trigger-body WHERE guards, recursive CTEs, window and table-valued-function
+/// queries, FROM-less subqueries) returned NULL for `-x` over TEXT or BLOB,
+/// where stock computes `0 - x`: `-'12abc'` is -12, `-'[1]'` is 0.
+const BD_INEBH_SETUP: &[&str] = &[
+    "CREATE TABLE z(g, x REAL, t TEXT, b BLOB)",
+    "CREATE TABLE log(tag, g)",
+    "CREATE TRIGGER tw AFTER INSERT ON z WHEN -NEW.t < 0 \
+     BEGIN INSERT INTO log VALUES ('when', NEW.g); END",
+    "CREATE TRIGGER tg AFTER INSERT ON z \
+     BEGIN UPDATE log SET tag = tag || '+' WHERE -NEW.b > 0 AND g = NEW.g; END",
+    "INSERT INTO z VALUES (1, 0.5, '12abc', x'31'), (1, 2.0, '[1]', x'2D35'), \
+     (2, -1.5, ' 7 ', x''), (3, NULL, NULL, NULL), (4, 1.0, '-3', x'2D35')",
+];
+
+const BD_INEBH_QUERIES: &[&str] = &[
+    "SELECT tag, g FROM log ORDER BY rowid",
+    "SELECT g FROM z GROUP BY g HAVING -max(t) < 0 ORDER BY g",
+    "SELECT g, sum(-t), -max(t), total(-b), -min(b) FROM z GROUP BY g ORDER BY g",
+    "SELECT g FROM z GROUP BY g HAVING sum(-b) > 0 ORDER BY g",
+    "SELECT (SELECT -t FROM z WHERE g = 2), -(SELECT t FROM z WHERE g = 2), \
+     -(SELECT b FROM z WHERE t = '[1]')",
+    "SELECT o.g, (SELECT count(*) FROM z AS i WHERE -i.t < -o.g) FROM z AS o ORDER BY o.rowid",
+    "WITH RECURSIVE c(n, v) AS (SELECT 1, '12abc' UNION ALL SELECT n + 1, -v FROM c WHERE n < 3) \
+     SELECT n, v, typeof(v) FROM c ORDER BY n",
+    "SELECT -t, typeof(-t) FROM z, json_each('[1]') ORDER BY z.rowid",
+    "SELECT g, -t, sum(-t) OVER (ORDER BY rowid) FROM z ORDER BY rowid",
+    "SELECT key, -value, typeof(-value) \
+     FROM json_each('[[1],\"abc\",\"12x\",{\"a\":1},\"1e3x\",null]') ORDER BY key",
+    "SELECT fullkey, -value FROM json_tree('{\"a\":[\"7z\",[1]]}') ORDER BY fullkey",
+    // Numeric operands: unchanged by the fix, and must stay that way.
+    "SELECT g, -sum(x), -count(*), -max(g) FROM z GROUP BY g ORDER BY g",
+    "SELECT -value, typeof(-value) FROM json_each('[5,-2.5,null,9223372036854775807]') \
+     ORDER BY key",
+    "SELECT -(SELECT -9223372036854775807 - 1), typeof(-(SELECT -9223372036854775807 - 1))",
+];
+
+#[test]
+fn unary_minus_numerifies_text_outside_the_vdbe_bd_inebh() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut mismatches = Vec::new();
+        for file_backed in [false, true] {
+            let (frank, stock) = if file_backed {
+                let frank_path = dir.path().join("frank.db");
+                (
+                    Connection::open(frank_path.to_str().expect("utf-8 path"))
+                        .await
+                        .expect("open frank"),
+                    rusqlite::Connection::open(dir.path().join("stock.db")).expect("open stock"),
+                )
+            } else {
+                (
+                    Connection::open(":memory:").await.expect("open frank"),
+                    rusqlite::Connection::open_in_memory().expect("open stock"),
+                )
+            };
+            let mode = if file_backed { "file" } else { "memory" };
+            for sql in BD_INEBH_SETUP {
+                frank.execute(sql).await.expect("frank setup");
+                stock.execute_batch(sql).expect("stock setup");
+            }
+            // Stock fires both triggers and keeps exactly one HAVING group;
+            // without these the comparison below could agree vacuously.
+            assert_eq!(
+                sqlite_rows(&stock, BD_INEBH_QUERIES[0]).expect("stock log"),
+                vec![
+                    vec!["'when+'".to_owned(), "1".to_owned()],
+                    vec!["'when'".to_owned(), "2".to_owned()],
+                ],
+                "{mode}: stock trigger log"
+            );
+            assert_eq!(
+                sqlite_rows(&stock, BD_INEBH_QUERIES[1]).expect("stock having"),
+                vec![vec!["2".to_owned()]],
+                "{mode}: stock HAVING"
+            );
+            for sql in BD_INEBH_QUERIES {
+                // Either side failing is a mismatch: no query here is
+                // expected to error.
+                let expected = sqlite_rows(&stock, sql);
+                let actual = frank_rows(&frank, sql).await;
+                if actual != expected {
+                    mismatches.push(format!(
+                        "[{mode}] {sql}\n  frank: {actual:?}\n  stock: {expected:?}"
+                    ));
+                }
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "{} mismatch(es)\n{}",
+            mismatches.len(),
+            mismatches.join("\n")
+        );
+    });
+}

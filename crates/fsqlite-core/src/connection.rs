@@ -65579,14 +65579,7 @@ impl Connection {
             PreparedDirectSimpleInsertExpr::UnaryOp { op, expr: inner } => {
                 let value = Self::eval_prepared_direct_simple_insert_expr(inner, params, None)?;
                 match op {
-                    UnaryOp::Negate => match &value {
-                        SqliteValue::Integer(n) => Ok(n.checked_neg().map_or_else(
-                            || SqliteValue::Float(-(*n as f64)),
-                            SqliteValue::Integer,
-                        )),
-                        SqliteValue::Float(f) => Ok(SqliteValue::Float(-f)),
-                        _ => Ok(SqliteValue::Null),
-                    },
+                    UnaryOp::Negate => Ok(value.sql_negate()),
                     UnaryOp::Plus => Ok(value),
                     UnaryOp::Not => {
                         if value.is_null() {
@@ -121024,13 +121017,7 @@ impl Connection {
                     Err(err) => return Some(Err(err)),
                 };
                 Some(Ok(match op {
-                    UnaryOp::Negate => match &val {
-                        SqliteValue::Integer(n) => n
-                            .checked_neg()
-                            .map_or_else(|| SqliteValue::Float(-(*n as f64)), SqliteValue::Integer),
-                        SqliteValue::Float(f) => SqliteValue::Float(-f),
-                        _ => SqliteValue::Null,
-                    },
+                    UnaryOp::Negate => val.sql_negate(),
                     UnaryOp::Plus => val,
                     UnaryOp::Not => {
                         if val.is_null() {
@@ -121555,14 +121542,7 @@ impl Connection {
                         .eval_expr_with_subqueries(e, row, col_map, params)
                         .await?;
                     match op {
-                        UnaryOp::Negate => match &val {
-                            SqliteValue::Integer(n) => Ok(n.checked_neg().map_or_else(
-                                || SqliteValue::Float(-(*n as f64)),
-                                SqliteValue::Integer,
-                            )),
-                            SqliteValue::Float(f) => Ok(SqliteValue::Float(-f)),
-                            _ => Ok(SqliteValue::Null),
-                        },
+                        UnaryOp::Negate => Ok(val.sql_negate()),
                         UnaryOp::Plus => Ok(val),
                         UnaryOp::Not => {
                             if val.is_null() {
@@ -171584,13 +171564,7 @@ fn eval_group_agg_join_expr(
         Expr::UnaryOp { op, expr, .. } => {
             let val = eval_group_agg_join_expr(expr, group_rows, col_map)?;
             match op {
-                UnaryOp::Negate => match &val {
-                    SqliteValue::Integer(n) => Ok(n
-                        .checked_neg()
-                        .map_or_else(|| SqliteValue::Float(-(*n as f64)), SqliteValue::Integer)),
-                    SqliteValue::Float(f) => Ok(SqliteValue::Float(-f)),
-                    _ => Ok(SqliteValue::Null),
-                },
+                UnaryOp::Negate => Ok(val.sql_negate()),
                 UnaryOp::Plus => Ok(val),
                 UnaryOp::Not => {
                     if val.is_null() {
@@ -180745,13 +180719,7 @@ fn evaluate_having_value(
         } => {
             let v = evaluate_having_value(inner, values, columns, group_rows, col_map)?;
             Ok(match op {
-                fsqlite_ast::UnaryOp::Negate => match v {
-                    SqliteValue::Integer(n) => n
-                        .checked_neg()
-                        .map_or_else(|| SqliteValue::Float(-(n as f64)), SqliteValue::Integer),
-                    SqliteValue::Float(f) => SqliteValue::Float(-f),
-                    _ => SqliteValue::Null,
-                },
+                fsqlite_ast::UnaryOp::Negate => v.sql_negate(),
                 fsqlite_ast::UnaryOp::Not => {
                     // OP_Not uses sqlite3VdbeIntValue (integer truncation).
                     if matches!(v, SqliteValue::Null) {
@@ -182233,20 +182201,10 @@ impl CompiledScanProgram {
                 )?;
                 Ok(match op {
                     UnaryOp::Plus => val,
-                    UnaryOp::Negate => {
-                        if let Some(n) = val.as_int() {
-                            n.checked_neg().map_or_else(
-                                || ScanVal::Owned(SqliteValue::Float(-(n as f64))),
-                                ScanVal::Int,
-                            )
-                        } else if let ScanVal::Borrowed(SqliteValue::Float(f))
-                        | ScanVal::Owned(SqliteValue::Float(f)) = &val
-                        {
-                            ScanVal::Owned(SqliteValue::Float(-*f))
-                        } else {
-                            ScanVal::Null
-                        }
-                    }
+                    UnaryOp::Negate => match val.as_int().and_then(i64::checked_neg) {
+                        Some(negated) => ScanVal::Int(negated),
+                        None => ScanVal::Owned(val.to_cow().sql_negate()),
+                    },
                     UnaryOp::Not => {
                         if val.is_null() {
                             ScanVal::Null
@@ -208553,13 +208511,7 @@ impl CompiledWhenExpr {
             Self::UnaryOp { op, expr: inner } => {
                 let val = inner.eval_value(frame, params)?;
                 let out = match op {
-                    UnaryOp::Negate => match val.as_ref() {
-                        SqliteValue::Integer(n) => n
-                            .checked_neg()
-                            .map_or_else(|| SqliteValue::Float(-(*n as f64)), SqliteValue::Integer),
-                        SqliteValue::Float(f) => SqliteValue::Float(-f),
-                        _ => SqliteValue::Null,
-                    },
+                    UnaryOp::Negate => val.sql_negate(),
                     UnaryOp::Plus => return Some(val),
                     UnaryOp::Not => {
                         if val.is_null() {
@@ -215805,13 +215757,7 @@ fn eval_recursive_cte_direct_expr_sync(
         Expr::UnaryOp { op, expr: e, .. } => {
             let val = eval_recursive_cte_direct_expr_sync(e, row, col_map, params)?;
             match op {
-                UnaryOp::Negate => match &val {
-                    SqliteValue::Integer(n) => Ok(n
-                        .checked_neg()
-                        .map_or_else(|| SqliteValue::Float(-(*n as f64)), SqliteValue::Integer)),
-                    SqliteValue::Float(f) => Ok(SqliteValue::Float(-f)),
-                    _ => Ok(SqliteValue::Null),
-                },
+                UnaryOp::Negate => Ok(val.sql_negate()),
                 UnaryOp::Plus => Ok(val),
                 UnaryOp::Not => {
                     if val.is_null() {
@@ -216171,13 +216117,7 @@ pub(crate) fn eval_join_expr(
         } => {
             let val = eval_join_expr(inner, row, col_map)?;
             Ok(match op {
-                UnaryOp::Negate => match val {
-                    SqliteValue::Integer(n) => n
-                        .checked_neg()
-                        .map_or_else(|| SqliteValue::Float(-(n as f64)), SqliteValue::Integer),
-                    SqliteValue::Float(f) => SqliteValue::Float(-f),
-                    _ => SqliteValue::Null,
-                },
+                UnaryOp::Negate => val.sql_negate(),
                 // NOT NULL is NULL per three-valued logic.
                 // OP_Not uses sqlite3VdbeIntValue (integer truncation).
                 UnaryOp::Not => {

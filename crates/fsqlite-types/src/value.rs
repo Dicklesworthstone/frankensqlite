@@ -1797,6 +1797,17 @@ impl SqliteValue {
         }
     }
 
+    /// Unary minus, exactly as the VDBE evaluates `-x`: `-1 * x`. Text and
+    /// blobs are numerified the way arithmetic numerifies them (`-'12abc'`
+    /// is -12, `-'[1]'` is 0, `-'1e3x'` is -1000.0), NULL stays NULL, and
+    /// `-i64::MIN` becomes REAL. The evaluators outside the VDBE share this
+    /// so they agree with it (bd-inebh). A REAL zero becomes -0.0, where
+    /// stock's `0 - x` gives +0.0 (bd-xth2k).
+    #[must_use]
+    pub fn sql_negate(&self) -> Self {
+        Self::Integer(-1).sql_mul(self)
+    }
+
     /// Divide following SQLite's `OP_Divide`: NULL if either operand is NULL
     /// or the divisor is zero. When both operands are integer-typed by
     /// [`Self::is_float_numeric_type`] (text with no numeric prefix counts as
@@ -4990,6 +5001,64 @@ mod tests {
             SqliteValue::Integer(0).sql_mul(&pos_inf).is_null(),
             "mixed INTEGER/REAL multiplication should preserve NaN-to-NULL semantics"
         );
+    }
+
+    /// `SqliteValue`'s `==` compares like SQLite (INTEGER 0 equals REAL 0.0),
+    /// so this compares `Debug` text: the storage class and the sign of a
+    /// REAL zero must match too.
+    fn assert_negations(cases: &[(SqliteValue, SqliteValue)]) {
+        for (operand, expected) in cases {
+            assert_eq!(
+                format!("{:?}", operand.sql_negate()),
+                format!("{expected:?}"),
+                "-({operand:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_sql_negate_numerifies_text_and_blobs() {
+        let text = |s: &str| SqliteValue::Text(s.into());
+        let blob = |b: &[u8]| SqliteValue::Blob(b.to_vec().into());
+        assert_negations(&[
+            (text("12abc"), SqliteValue::Integer(-12)),
+            (text(" 7 "), SqliteValue::Integer(-7)),
+            (text("-5"), SqliteValue::Integer(5)),
+            // No numeric prefix: INTEGER 0, never NULL (bd-inebh).
+            (text("[1]"), SqliteValue::Integer(0)),
+            (text("abc"), SqliteValue::Integer(0)),
+            (text(""), SqliteValue::Integer(0)),
+            (text("1e3x"), SqliteValue::Float(-1000.0)),
+            (text("2.5"), SqliteValue::Float(-2.5)),
+            // Integer text past i64 is REAL, as numericType() decides.
+            (
+                text("9223372036854775808"),
+                SqliteValue::Float(-9_223_372_036_854_775_808.0),
+            ),
+            (blob(b"1"), SqliteValue::Integer(-1)),
+            (blob(b"-5"), SqliteValue::Integer(5)),
+            (blob(b""), SqliteValue::Integer(0)),
+        ]);
+    }
+
+    #[test]
+    fn test_sql_negate_numeric_operands() {
+        assert_negations(&[
+            (SqliteValue::Null, SqliteValue::Null),
+            (SqliteValue::Integer(42), SqliteValue::Integer(-42)),
+            (SqliteValue::Integer(-7), SqliteValue::Integer(7)),
+            (
+                SqliteValue::Integer(i64::MAX),
+                SqliteValue::Integer(-i64::MAX),
+            ),
+            (
+                SqliteValue::Integer(i64::MIN),
+                SqliteValue::Float(9_223_372_036_854_775_808.0),
+            ),
+            (SqliteValue::Float(2.5), SqliteValue::Float(-2.5)),
+            // -1 * 0.0, as the VDBE computes it (bd-xth2k tracks stock's +0.0).
+            (SqliteValue::Float(0.0), SqliteValue::Float(-0.0)),
+        ]);
     }
 
     #[test]

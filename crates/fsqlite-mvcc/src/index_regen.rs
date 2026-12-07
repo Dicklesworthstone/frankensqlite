@@ -267,19 +267,9 @@ use fsqlite_types::glossary::{RebaseBinaryOp, RebaseUnaryOp};
 /// Evaluate a unary operation.
 fn eval_unary_op(op: RebaseUnaryOp, v: SqliteValue) -> SqliteValue {
     match op {
-        RebaseUnaryOp::Negate => {
-            if matches!(v, SqliteValue::Null) {
-                return SqliteValue::Null;
-            }
-            match v.apply_affinity(TypeAffinity::Numeric) {
-                SqliteValue::Integer(i) => match i.checked_neg() {
-                    Some(val) => SqliteValue::Integer(val),
-                    None => SqliteValue::Float(-(i as f64)),
-                },
-                SqliteValue::Float(f) => SqliteValue::Float(-f),
-                _ => SqliteValue::Integer(0),
-            }
-        }
+        // The VDBE's `-x`, so a regenerated expression-index key matches the
+        // one the original statement wrote: `-'12abc'` is -12 (bd-inebh).
+        RebaseUnaryOp::Negate => v.sql_negate(),
         RebaseUnaryOp::BitwiseNot => match v {
             SqliteValue::Integer(i) => SqliteValue::Integer(!i),
             SqliteValue::Null => SqliteValue::Null,
@@ -1305,6 +1295,46 @@ mod tests {
         };
         let result = eval_rebase_expr(&expr, &row).unwrap();
         assert_eq!(result, SqliteValue::Integer(30), "bead_id={BEAD_ID} mul");
+    }
+
+    // Test: unary minus numerifies text the way the VDBE does, so a rebased
+    // expression-index key equals the key the statement originally wrote.
+    #[test]
+    fn test_eval_rebase_negate_numerifies_text_like_the_vdbe() {
+        let negate = |value: SqliteValue| {
+            let expr = RebaseExpr::UnaryOp {
+                op: RebaseUnaryOp::Negate,
+                operand: Box::new(RebaseExpr::ColumnRef(ColumnIdx::new(0))),
+            };
+            eval_rebase_expr(&expr, &[value]).unwrap()
+        };
+        // NUMERIC affinity leaves '12abc' as text; the VDBE reads its prefix.
+        assert!(
+            matches!(
+                negate(SqliteValue::Text("12abc".into())),
+                SqliteValue::Integer(-12)
+            ),
+            "bead_id=bd-inebh numeric prefix"
+        );
+        assert!(
+            matches!(
+                negate(SqliteValue::Text("[1]".into())),
+                SqliteValue::Integer(0)
+            ),
+            "bead_id=bd-inebh no numeric prefix"
+        );
+        assert!(
+            matches!(
+                negate(SqliteValue::Text("1e3x".into())),
+                SqliteValue::Float(f) if f.to_bits() == (-1000.0_f64).to_bits()
+            ),
+            "bead_id=bd-inebh real prefix"
+        );
+        assert!(
+            matches!(negate(SqliteValue::Integer(5)), SqliteValue::Integer(-5)),
+            "bead_id=bd-inebh integer"
+        );
+        assert!(negate(SqliteValue::Null).is_null(), "bead_id=bd-inebh null");
     }
 
     // Test: Division by zero returns NULL.
