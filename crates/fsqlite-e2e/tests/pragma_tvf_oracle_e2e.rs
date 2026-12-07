@@ -187,3 +187,102 @@ fn pragma_foreign_key_list_tvf() {
         .await;
     });
 }
+
+/// bd-rdqok: stock reads `x IN nm` as `x IN (SELECT * FROM nm)`, so an
+/// eponymous table function after IN, bare or with empty parens, binds as it
+/// does in FROM; fsqlite said "no such table". A real table or a CTE of the
+/// same name still wins. Each query must succeed in both engines with equal
+/// rows (the shared `check` would let a both-error pair through); the
+/// negatives must error in both.
+#[test]
+fn in_bare_eponymous_table_function_bd_rdqok() {
+    asupersync::test_utils::run_test(|| async {
+        let (f, r) = setup(&[
+            "CREATE TABLE u (n TEXT)",
+            "INSERT INTO u VALUES ('a'), ('b')",
+            "CREATE TABLE log (x)",
+        ])
+        .await;
+        let mut mismatches = Vec::new();
+        for s in [
+            "CREATE VIEW vq AS SELECT 'ok' IN pragma_quick_check AS z",
+            "INSERT INTO log SELECT 'ok' IN pragma_quick_check",
+        ] {
+            match (f.execute(s).await, r.execute_batch(s)) {
+                (Ok(_), Ok(())) => {}
+                (a, b) => mismatches.push(format!("{s}\n  frank: {a:?}\n  csql:  {b:?}")),
+            }
+        }
+        for q in [
+            "SELECT 'ok' IN pragma_quick_check, 'bad' IN pragma_quick_check, \
+             'ok' IN pragma_quick_check(), 'ok' IN main.pragma_quick_check, \
+             'ok' NOT IN pragma_integrity_check",
+            "SELECT 'ok' IN temp.pragma_quick_check",
+            "SELECT n FROM u WHERE 'ok' IN pragma_quick_check ORDER BY n",
+            "SELECT CASE WHEN 'ok' IN pragma_quick_check THEN 'y' END",
+            "SELECT z FROM vq",
+            "SELECT x FROM log",
+            // Control: a CTE of the same name shadows the function.
+            "WITH pragma_quick_check(x) AS (SELECT 'q') \
+             SELECT 'q' IN pragma_quick_check, 'ok' IN pragma_quick_check",
+        ] {
+            match (frank_rows(&f, q).await, sqlite_rows(&r, q)) {
+                (Ok(a), Ok(b)) if a == b => {}
+                (a, b) => mismatches.push(format!("{q}\n  frank: {a:?}\n  csql:  {b:?}")),
+            }
+        }
+        for q in [
+            "SELECT 'x' IN pragma_collation_list",
+            "SELECT 1 IN json_each",
+            "SELECT 1 IN nosuch",
+        ] {
+            match (frank_rows(&f, q).await, sqlite_rows(&r, q)) {
+                (Err(_), Err(_)) => {}
+                (a, b) => {
+                    mismatches.push(format!("must error: {q}\n  frank: {a:?}\n  csql:  {b:?}"))
+                }
+            }
+        }
+        // A prepared statement keeps the binding when it runs again.
+        match f.prepare("SELECT 'ok' IN pragma_quick_check").await {
+            Ok(prepared) => {
+                for run in 0..2 {
+                    let rendered: Result<Vec<Vec<String>>, String> = prepared
+                        .query()
+                        .await
+                        .map(|rows| {
+                            rows.iter()
+                                .map(|row| row.values().iter().map(render_frank).collect())
+                                .collect()
+                        })
+                        .map_err(|e| e.to_string());
+                    if rendered != Ok(vec![vec!["1".to_owned()]]) {
+                        mismatches.push(format!("prepared run {run}: {rendered:?}"));
+                    }
+                }
+            }
+            Err(e) => mismatches.push(format!("prepare: {e}")),
+        }
+        // A real table of the same name shadows the function, qualified or not.
+        let shadow = "CREATE TABLE pragma_quick_check (x); \
+                      INSERT INTO pragma_quick_check VALUES ('zz')";
+        r.execute_batch(shadow).expect("rusqlite shadow table");
+        for s in shadow.split("; ") {
+            f.execute(s)
+                .await
+                .unwrap_or_else(|e| panic!("frank `{s}`: {e}"));
+        }
+        let q = "SELECT 'ok' IN pragma_quick_check, 'zz' IN pragma_quick_check, \
+                 'ok' IN main.pragma_quick_check";
+        match (frank_rows(&f, q).await, sqlite_rows(&r, q)) {
+            (Ok(a), Ok(b)) if a == b && a == vec![vec!["0", "1", "0"]] => {}
+            (a, b) => mismatches.push(format!("{q}\n  frank: {a:?}\n  csql:  {b:?}")),
+        }
+        assert!(
+            mismatches.is_empty(),
+            "{} mismatch(es)\n{}",
+            mismatches.len(),
+            mismatches.join("\n")
+        );
+    });
+}

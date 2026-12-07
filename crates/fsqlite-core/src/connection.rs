@@ -107989,7 +107989,26 @@ impl Connection {
                         }
                     }
                     InSet::Subquery(query) => self.rewrite_bare_pragma_in_statement(query, cte_names),
-                    InSet::Table(_) => {}
+                    InSet::Table(name) => {
+                        // bd-rdqok: stock reads `x IN nm` as `x IN (SELECT *
+                        // FROM nm)`, so an eponymous table function after IN
+                        // binds as it does in FROM. A relation or CTE of the
+                        // same name keeps the table form.
+                        let mut query = in_table_name_to_select_statement(name);
+                        self.rewrite_bare_pragma_in_statement(&mut query, cte_names);
+                        if matches!(
+                            &query.body.select,
+                            SelectCore::Select {
+                                from: Some(FromClause {
+                                    source: TableOrSubquery::TableFunction { .. },
+                                    ..
+                                }),
+                                ..
+                            }
+                        ) {
+                            *set = InSet::Subquery(Box::new(query));
+                        }
+                    }
                 }
             }
             Expr::Like { expr, pattern, escape, .. } => {

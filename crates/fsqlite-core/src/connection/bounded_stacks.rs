@@ -4208,7 +4208,12 @@ pub(super) fn select_may_need_pragma_tvf_rewrite_iter(root: &SelectStatement) ->
                             }
                         }
                         InSet::Subquery(query) => stack.push(DeepSubqueryItem::Select(query)),
-                        InSet::Table(_) => {}
+                        // `x IN nm` binds nm as FROM does (bd-rdqok).
+                        InSet::Table(name) => {
+                            if is_eponymous_builtin_table_function(&name.name) {
+                                return true;
+                            }
+                        }
                     }
                     stack.push(DeepSubqueryItem::Expr(inner));
                 }
