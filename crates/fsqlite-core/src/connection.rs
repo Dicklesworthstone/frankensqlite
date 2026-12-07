@@ -16567,6 +16567,18 @@ struct Fts5PersistedContentStamp {
     config: Vec<(i64, Vec<SqliteValue>)>,
 }
 
+/// The database an ANALYZE or REINDEX statement acts on (bd-odlw2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MaintenanceDatabase {
+    Main,
+    /// TEMP: rows live in the MemDatabase, and only the indexes that need
+    /// expression or predicate evaluation keep entries of their own.
+    Temp,
+    /// An attached database, by its declared name; its own connection runs
+    /// the statement against its MAIN catalog.
+    Attached(String),
+}
+
 #[derive(Debug, Clone)]
 struct AnalyzePlan {
     targets: Vec<AnalyzeTarget>,
@@ -29158,6 +29170,13 @@ impl Connection {
                         // its runtime cache suggestion survives a rollback.
                         self.ensure_attached_child_transaction(&target_schema).await?;
                     }
+                    let optimizes = pragma.name.name.eq_ignore_ascii_case("optimize");
+                    if optimizes && self.in_transaction.get() {
+                        // Its sqlite_stat1 writes belong to the outer
+                        // transaction (bd-odlw2).
+                        self.ensure_attached_child_transaction(&target_schema)
+                            .await?;
+                    }
                     let mut rewritten = pragma.clone();
                     let integrity_table = if pragma.name.name.eq_ignore_ascii_case("integrity_check")
                         || pragma.name.name.eq_ignore_ascii_case("quick_check")
@@ -29216,6 +29235,12 @@ impl Connection {
                                 *schema = SqliteValue::Text(target_schema.clone().into());
                             }
                         }
+                    } else if optimizes {
+                        let registry = self.attached_schemas.borrow();
+                        let declared = registry
+                            .find(&target_schema)
+                            .map_or(target_schema.as_str(), |db| db.schema.as_str());
+                        relabel_attached_optimize_rows(&mut rows, declared);
                     } else if pragma.name.name.eq_ignore_ascii_case("integrity_check")
                         || pragma.name.name.eq_ignore_ascii_case("quick_check")
                     {
@@ -67855,7 +67880,7 @@ impl Connection {
                 if matches!(statement, Statement::Analyze(_)) {
                     self.resolve_analyze_plan(Some(target))?;
                 } else {
-                    self.resolve_reindex_targets(Some(target))?;
+                    self.resolve_reindex_targets(false, Some(target))?;
                 }
             }
             _ => {}
@@ -98002,16 +98027,25 @@ impl Connection {
         })
     }
 
+    /// The REINDEX targets in this connection's MAIN or TEMP database, over
+    /// that database's tables only; `execute_reindex` routes the statement
+    /// (bd-odlw2).
     fn resolve_reindex_targets(
         &self,
+        temp: bool,
         target: Option<&QualifiedName>,
     ) -> Result<Vec<ReindexTarget>> {
-        let schema = self.schema.borrow();
+        let (scope, scope_name) = if temp {
+            (PragmaSchemaScope::Temp, "temp")
+        } else {
+            (PragmaSchemaScope::Main, "main")
+        };
+        let schema = self.pragma_table_schemas_for_scope(scope);
 
         if let Some(target) = target {
             let qualified = target.schema.is_some();
             if let Some(schema_name) = target.schema.as_deref()
-                && !schema_name.eq_ignore_ascii_case("main")
+                && !schema_name.eq_ignore_ascii_case(scope_name)
             {
                 return Err(FrankenError::FunctionError(
                     "unable to identify the object to be reindexed".to_owned(),
@@ -98077,7 +98111,7 @@ impl Connection {
             // bd-12zx7: stock's sqlite3FindTable finds a view as well, and
             // reindexTable then finds no index to rebuild.
             let view_scope = if qualified {
-                PragmaSchemaScope::Main
+                scope
             } else {
                 PragmaSchemaScope::Unqualified
             };
@@ -99072,19 +99106,12 @@ impl Connection {
 
     /// GH #251 (bd-gh-pragma-optimize-analyze): execute `PRAGMA optimize(MASK)`.
     ///
-    /// `PRAGMA optimize` runs ANALYZE on the tables that would benefit — those
-    /// modified enough since their last ANALYZE. FrankenSQLite does not yet
-    /// track per-table change counters, so the "beneficial" set is approximated
-    /// as every user table that currently holds at least one row
-    /// (`optimize_beneficial_tables`): an empty table can never contribute a
-    /// `sqlite_stat1` row, and stock likewise never creates `sqlite_stat1` for
-    /// an all-empty database. When at least one non-empty table exists the
-    /// force-analyze routes through the existing `execute_analyze` machinery,
-    /// which materializes `sqlite_stat1` byte-identically to plain ANALYZE.
+    /// Scope, as stock: TEMP is never optimized (`PRAGMA temp.optimize` does
+    /// nothing), `PRAGMA main.optimize` covers MAIN, and an unqualified
+    /// `PRAGMA optimize` covers MAIN and then every attached database, each on
+    /// its own connection (bd-odlw2). `PRAGMA aux.optimize` is delegated by
+    /// the attached-target dispatcher.
     ///
-    /// Mask bits (SQLite >= 3.46): `0x0001` is debug mode — return one
-    /// `ANALYZE "main"."<table>"` line per table that *would* be analyzed
-    /// without touching the database; `0x0002` enables the ANALYZE
     /// Mask bits (SQLite >= 3.46, `PragTyp_OPTIMIZE` in `pragma.c`):
     /// - `0x0001`: debug mode — return one `ANALYZE "main"."<table>"` row per
     ///   selected table without modifying the database.
@@ -99132,32 +99159,77 @@ impl Connection {
         // before `optimize_beneficial_tables` inspects the pager, so a
         // `mode=ro` connection returns an empty (exit-0) result rather than a
         // ReadOnly/Busy error.
+        // A read-only main also opened every attached database read-only.
         if self.pager.is_readonly() {
             return Ok(Vec::new());
         }
 
         let beneficial = self.optimize_beneficial_tables(mask).await?;
+        let debug = (mask & OPTIMIZE_DEBUG_BIT) != 0;
 
         // Debug mode: report the ANALYZE statements that WOULD run, one row per
         // beneficial table, without modifying the database.
-        if (mask & OPTIMIZE_DEBUG_BIT) != 0 {
-            return Ok(beneficial
+        let mut rows: Vec<Row> = if debug {
+            beneficial
                 .iter()
                 .map(|table| Row {
                     values: vec![SqliteValue::Text(
                         format!("ANALYZE \"main\".\"{}\"", table.replace('"', "\"\"")).into(),
                     )],
                 })
-                .collect());
-        }
-
-        if !beneficial.is_empty() {
-            if self.pragma_state.borrow().query_only {
-                return Err(FrankenError::ReadOnly);
+                .collect()
+        } else {
+            if !beneficial.is_empty() {
+                if self.pragma_state.borrow().query_only {
+                    return Err(FrankenError::ReadOnly);
+                }
+                self.execute_analyze_main_tables(&beneficial).await?;
             }
-            self.execute_analyze_main_tables(&beneficial).await?;
+            Vec::new()
+        };
+
+        if schema.is_none() {
+            // query_only is this connection's, not the attached one's: ask
+            // the attached database what it would analyze, and refuse if that
+            // is anything, as stock's ANALYZE of it is refused.
+            let refuses_writes = !debug && self.pragma_state.borrow().query_only;
+            let attached_value = if refuses_writes {
+                Some(fsqlite_ast::PragmaValue::Call(Expr::Literal(
+                    Literal::Integer(mask | OPTIMIZE_DEBUG_BIT),
+                    Span::ZERO,
+                )))
+            } else {
+                value.cloned()
+            };
+            for attached in self.attached_database_names() {
+                if !debug && !refuses_writes {
+                    self.prepare_attached_target_write_in_explicit_transaction(
+                        "PRAGMA optimize",
+                        &attached,
+                    )
+                    .await?;
+                }
+                let pragma = fsqlite_ast::PragmaStatement {
+                    name: QualifiedName {
+                        schema: None,
+                        name: "optimize".to_owned(),
+                    },
+                    value: attached_value.clone(),
+                };
+                let mut attached_rows = self
+                    .execute_pragma_in_attached_catalog(&attached, pragma)
+                    .await?;
+                if refuses_writes {
+                    if attached_rows.is_empty() {
+                        continue;
+                    }
+                    return Err(FrankenError::ReadOnly);
+                }
+                relabel_attached_optimize_rows(&mut attached_rows, &attached);
+                rows.extend(attached_rows);
+            }
         }
-        Ok(Vec::new())
+        Ok(rows)
     }
 
     /// The `main`-schema ordinary tables `PRAGMA optimize(MASK)` selects,
@@ -99517,7 +99589,167 @@ impl Connection {
         .await
     }
 
+    /// The attached databases' declared names, in ATTACH order.
+    fn attached_database_names(&self) -> Vec<String> {
+        self.attached_schemas
+            .borrow()
+            .all_schemas()
+            .into_iter()
+            .skip(2)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The database a schema name denotes: `main`, `temp`, or an attached
+    /// database (by its declared name).
+    fn maintenance_database(&self, name: &str) -> Option<MaintenanceDatabase> {
+        if name.eq_ignore_ascii_case("main") {
+            return Some(MaintenanceDatabase::Main);
+        }
+        if name.eq_ignore_ascii_case("temp") {
+            return Some(MaintenanceDatabase::Temp);
+        }
+        self.attached_schemas
+            .borrow()
+            .find(name)
+            .map(|attached| MaintenanceDatabase::Attached(attached.schema.clone()))
+    }
+
+    /// The database holding the table or index an ANALYZE or REINDEX target
+    /// names, as stock's sqlite3TwoPartName / sqlite3FindIndex /
+    /// sqlite3FindTable find it. A qualifier names the database directly (an
+    /// unknown one is "unknown database"). An unqualified name is searched in
+    /// TEMP, MAIN, then each attached database: tables before indexes when
+    /// `tables_first` (REINDEX), indexes before tables otherwise (ANALYZE).
+    /// A name found nowhere resolves to MAIN, whose resolver reports the
+    /// statement's own error (or accepts `sqlite_master`).
+    async fn maintenance_object_database(
+        &self,
+        target: &QualifiedName,
+        tables_first: bool,
+    ) -> Result<MaintenanceDatabase> {
+        if let Some(schema) = target.schema.as_deref() {
+            return self
+                .maintenance_database(schema)
+                .ok_or_else(|| FrankenError::function_error(format!("unknown database {schema}")));
+        }
+        for tables in [tables_first, !tables_first] {
+            let found = self
+                .find_pragma_catalog(|conn, scope| {
+                    conn.maintenance_scope_holds(scope, &target.name, tables)
+                })
+                .await?;
+            if let Some(schema) = found {
+                return Ok(self
+                    .maintenance_database(&schema)
+                    .unwrap_or(MaintenanceDatabase::Main));
+            }
+        }
+        Ok(MaintenanceDatabase::Main)
+    }
+
+    /// Whether `scope` of this connection holds a table (`tables`) or an
+    /// index named `name`.
+    fn maintenance_scope_holds(&self, scope: PragmaSchemaScope, name: &str, tables: bool) -> bool {
+        self.pragma_table_schemas_for_scope(scope)
+            .iter()
+            .any(|table| {
+                if tables {
+                    table.name.eq_ignore_ascii_case(name)
+                } else {
+                    table
+                        .indexes
+                        .iter()
+                        .any(|index| index.name.eq_ignore_ascii_case(name))
+                }
+            })
+    }
+
+    /// Run an ANALYZE or REINDEX on attached database `schema`'s own
+    /// connection, enrolled in this connection's explicit transaction so a
+    /// ROLLBACK (or ROLLBACK TO) also undoes it.
+    async fn execute_attached_maintenance(
+        &self,
+        action: &'static str,
+        schema: &str,
+        statement: Statement,
+    ) -> Result<()> {
+        self.prepare_attached_target_write_in_explicit_transaction(action, schema)
+            .await?;
+        tracing::debug!(
+            schema,
+            action,
+            "delegating attached-schema maintenance statement"
+        );
+        self.with_attached_connection_async(schema, async move |conn| {
+            conn.execute_statement(&statement, None).await.map(|_| ())
+        })
+        .await
+    }
+
+    /// ANALYZE, routed across databases as stock's sqlite3Analyze routes it
+    /// (bd-odlw2): no argument analyzes every database except TEMP; a bare
+    /// database name analyzes that database; otherwise the argument is an
+    /// index or table (see [`Self::maintenance_object_database`]). An
+    /// attached database is analyzed by its own connection. TEMP statistics
+    /// (`temp.sqlite_stat1`) are not implemented, so an ANALYZE that would
+    /// write them is refused rather than silently skipped.
     async fn execute_analyze(&self, target: Option<&QualifiedName>) -> Result<()> {
+        let whole_main_database = || {
+            Statement::Analyze(Some(QualifiedName {
+                schema: None,
+                name: "main".to_owned(),
+            }))
+        };
+        let Some(target) = target else {
+            self.execute_analyze_main(None).await?;
+            for schema in self.attached_database_names() {
+                self.execute_attached_maintenance("ANALYZE", &schema, whole_main_database())
+                    .await?;
+            }
+            return Ok(());
+        };
+        if target.schema.is_none()
+            && let Some(database) = self.maintenance_database(&target.name)
+        {
+            return match database {
+                MaintenanceDatabase::Main => self.execute_analyze_main(None).await,
+                MaintenanceDatabase::Temp => Err(temp_analyze_unsupported()),
+                MaintenanceDatabase::Attached(schema) => {
+                    self.execute_attached_maintenance("ANALYZE", &schema, whole_main_database())
+                        .await
+                }
+            };
+        }
+        match self.maintenance_object_database(target, false).await? {
+            MaintenanceDatabase::Main => self.execute_analyze_main(Some(target)).await,
+            MaintenanceDatabase::Temp => {
+                let in_temp = |tables| {
+                    self.maintenance_scope_holds(PragmaSchemaScope::Temp, &target.name, tables)
+                };
+                if in_temp(false) || in_temp(true) {
+                    return Err(temp_analyze_unsupported());
+                }
+                Err(FrankenError::NoSuchTable {
+                    name: format!("temp.{}", target.name),
+                })
+            }
+            MaintenanceDatabase::Attached(schema) => {
+                let statement = Statement::Analyze(Some(QualifiedName {
+                    schema: Some("main".to_owned()),
+                    name: target.name.clone(),
+                }));
+                // The child names a missing object `main.<name>`; stock
+                // names it by the attachment's declared name.
+                self.execute_attached_maintenance("ANALYZE", &schema, statement)
+                    .await
+                    .map_err(|error| qualify_missing_table_error(error, &target.name, &schema))
+            }
+        }
+    }
+
+    /// ANALYZE of MAIN: the whole database, or one MAIN table or index.
+    async fn execute_analyze_main(&self, target: Option<&QualifiedName>) -> Result<()> {
         let plan = self.resolve_analyze_plan(target)?;
         self.execute_analyze_plan(plan).await
     }
@@ -99583,8 +99815,66 @@ impl Connection {
         Ok(())
     }
 
+    /// REINDEX, routed across databases as stock's sqlite3Reindex routes it
+    /// (bd-odlw2): no argument rebuilds every index of every database; an
+    /// unqualified registered collation rebuilds every index using it, in
+    /// every database; otherwise the argument is a table or index (see
+    /// [`Self::maintenance_object_database`]). An attached database is
+    /// reindexed by its own connection.
     async fn execute_reindex(&self, target: Option<&QualifiedName>) -> Result<()> {
-        let targets = self.resolve_reindex_targets(target)?;
+        let Some(target) = target else {
+            self.execute_local_reindex(false, None).await?;
+            self.execute_local_reindex(true, None).await?;
+            for schema in self.attached_database_names() {
+                self.execute_attached_maintenance("REINDEX", &schema, Statement::Reindex(None))
+                    .await?;
+            }
+            return Ok(());
+        };
+        if target.schema.is_none()
+            && lock_unpoisoned(self.collation_registry.as_ref()).contains(&target.name)
+        {
+            self.execute_local_reindex(false, Some(target)).await?;
+            self.execute_local_reindex(true, Some(target)).await?;
+            for schema in self.attached_database_names() {
+                // An attached connection has its own collation registry. One
+                // lacking this collation cannot maintain an index declared
+                // with it, and would read the name as a table or index.
+                let knows_collation = self.with_attached_connection(&schema, |child| {
+                    Ok(lock_unpoisoned(child.collation_registry.as_ref()).contains(&target.name))
+                })?;
+                if knows_collation {
+                    let statement = Statement::Reindex(Some(target.clone()));
+                    self.execute_attached_maintenance("REINDEX", &schema, statement)
+                        .await?;
+                }
+            }
+            return Ok(());
+        }
+        match self.maintenance_object_database(target, true).await? {
+            MaintenanceDatabase::Main => self.execute_local_reindex(false, Some(target)).await,
+            MaintenanceDatabase::Temp => self.execute_local_reindex(true, Some(target)).await,
+            MaintenanceDatabase::Attached(schema) => {
+                let statement = Statement::Reindex(Some(QualifiedName {
+                    schema: Some("main".to_owned()),
+                    name: target.name.clone(),
+                }));
+                self.execute_attached_maintenance("REINDEX", &schema, statement)
+                    .await
+            }
+        }
+    }
+
+    /// REINDEX in this connection's TEMP (`temp`) or MAIN database: every
+    /// index, the indexes using a collation, or one table's or index's. Of the
+    /// TEMP indexes only those a `MemDatabase` index backs keep entries to
+    /// rebuild ([`Self::temp_index_uses_mem_index`]).
+    async fn execute_local_reindex(
+        &self,
+        temp: bool,
+        target: Option<&QualifiedName>,
+    ) -> Result<()> {
+        let targets = self.resolve_reindex_targets(temp, target)?;
         let temp_roots = self.temp_storage_roots();
         let prepared_targets = targets
             .into_iter()
@@ -158303,6 +158593,26 @@ fn attached_dml_usage_requires_dispatch(usage: Result<Option<String>>) -> Result
         Ok(schema) => Ok(schema.is_some()),
         Err(FrankenError::NotImplemented(_)) => Ok(true),
         Err(error) => Err(error),
+    }
+}
+
+/// The refusal for an ANALYZE that would write `temp.sqlite_stat1`, which is
+/// not implemented (bd-odlw2).
+fn temp_analyze_unsupported() -> FrankenError {
+    FrankenError::not_implemented("ANALYZE of the TEMP database is not yet supported")
+}
+
+/// `PRAGMA optimize` debug rows from an attached database's own connection
+/// name its catalog `main`; label them with the attachment's declared name,
+/// as stock does (bd-odlw2).
+fn relabel_attached_optimize_rows(rows: &mut [Row], schema: &str) {
+    let label = format!("ANALYZE \"{}\".", schema.replace('"', "\"\""));
+    for row in rows {
+        if let Some(SqliteValue::Text(text)) = row.values.first_mut()
+            && let Some(rest) = text.strip_prefix("ANALYZE \"main\".")
+        {
+            *text = format!("{label}{rest}").into();
+        }
     }
 }
 
