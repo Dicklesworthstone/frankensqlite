@@ -1951,15 +1951,39 @@ pub fn sql_like_cased(
     if let Some((kind, literal)) = classify_sql_like_fast_path(pattern, escape) {
         return sql_like_fast_path_matches_cased(kind, literal, text, case_sensitive);
     }
-
-    sql_like_inner(
-        &pattern.chars().collect::<Vec<_>>(),
-        &text.chars().collect::<Vec<_>>(),
+    // SQLite's likeFunc: an ESCAPE character that is also `%` or `_` takes
+    // that wildcard's place, so the wildcard is off.
+    let syntax = PatternSyntax {
+        match_all: (escape != Some('%')).then_some('%'),
+        match_one: (escape != Some('_')).then_some('_'),
         escape,
-        0,
-        0,
-        case_sensitive,
-    )
+        classes: false,
+    };
+    pattern_tokens_match(&tokenize_pattern(pattern, syntax), text, !case_sensitive)
+}
+
+/// Match a string against a SQL GLOB pattern with SQLite semantics.
+///
+/// `*` matches any run of characters, `?` any one character and `[...]` one
+/// character of a class read by SQLite's rules (`^` inverts, a leading `]` is
+/// a member, `X-Y` is a range); every comparison is case-sensitive.
+#[must_use]
+pub fn sql_glob(pattern: &str, text: &str) -> bool {
+    let syntax = PatternSyntax {
+        match_all: Some('*'),
+        match_one: Some('?'),
+        escape: None,
+        classes: true,
+    };
+    pattern_tokens_match(&tokenize_pattern(pattern, syntax), text, false)
+}
+
+/// Whether a LIKE or GLOB pattern of `pattern_bytes` bytes is longer than
+/// SQLite allows (`SQLITE_MAX_LIKE_PATTERN_LENGTH`, 50000): `like()` and
+/// `glob()` refuse it as "LIKE or GLOB pattern too complex".
+#[must_use]
+pub const fn sql_pattern_too_long(pattern_bytes: usize) -> bool {
+    pattern_bytes > crate::limits::MAX_LIKE_PATTERN_LENGTH as usize
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2100,7 +2124,9 @@ pub fn classify_sql_like_fast_path(
     pattern: &str,
     escape: Option<char>,
 ) -> Option<(SqlLikeFastPathKind, &str)> {
-    if escape.is_some() || pattern.contains('_') {
+    // A pattern over SQLite's length limit takes no fast path, so it reaches
+    // like(), which refuses it (bd-6lhtj).
+    if escape.is_some() || pattern.contains('_') || sql_pattern_too_long(pattern.len()) {
         return None;
     }
     if !pattern.contains('%') {
@@ -2134,90 +2160,177 @@ pub fn classify_sql_like_fast_path(
     None
 }
 
-fn sql_like_inner(
-    pattern: &[char],
-    text: &[char],
+/// How a LIKE or GLOB pattern reads: SQLite's `struct compareInfo` with the
+/// `matchOther` character of its `patternCompare`.
+#[derive(Clone, Copy)]
+struct PatternSyntax {
+    /// `%` or `*`: any run of characters (`None` when `%` is LIKE's ESCAPE).
+    match_all: Option<char>,
+    /// `_` or `?`: any one character (`None` when `_` is LIKE's ESCAPE).
+    match_one: Option<char>,
+    /// LIKE's ESCAPE character: the character after it is a literal.
     escape: Option<char>,
-    pi: usize,
-    ti: usize,
-    case_sensitive: bool,
-) -> bool {
-    let mut pi = pi;
-    let mut ti = ti;
-
-    while pi < pattern.len() {
-        let pc = pattern[pi];
-
-        // Handle escape character.
-        if Some(pc) == escape {
-            pi += 1;
-            if pi >= pattern.len() {
-                return false; // Trailing escape is malformed.
-            }
-            // Match the escaped character literally.
-            if ti >= text.len() || !chars_eq(pattern[pi], text[ti], case_sensitive) {
-                return false;
-            }
-            pi += 1;
-            ti += 1;
-            continue;
-        }
-
-        match pc {
-            '%' => {
-                // Skip consecutive % wildcards.
-                while pi < pattern.len() && pattern[pi] == '%' {
-                    pi += 1;
-                }
-                // If % is at end of pattern, matches everything.
-                if pi >= pattern.len() {
-                    return true;
-                }
-                // Try matching rest of pattern at each position.
-                for start in ti..=text.len() {
-                    if sql_like_inner(pattern, text, escape, pi, start, case_sensitive) {
-                        return true;
-                    }
-                }
-                return false;
-            }
-            '_' => {
-                if ti >= text.len() {
-                    return false;
-                }
-                pi += 1;
-                ti += 1;
-            }
-            _ => {
-                if ti >= text.len() || !chars_eq(pc, text[ti], case_sensitive) {
-                    return false;
-                }
-                pi += 1;
-                ti += 1;
-            }
-        }
-    }
-    ti >= text.len()
+    /// GLOB: `[` opens a character class.
+    classes: bool,
 }
 
-/// LIKE literal-character comparison: byte-exact when `case_sensitive`
-/// (`PRAGMA case_sensitive_like = ON`), otherwise ASCII case-folded (default).
-#[inline]
-fn chars_eq(a: char, b: char, case_sensitive: bool) -> bool {
-    if case_sensitive {
-        a == b
-    } else {
-        ascii_ci_eq(a, b)
+/// One element of a LIKE or GLOB pattern.
+#[derive(Debug, PartialEq, Eq)]
+enum PatternToken {
+    /// `%` or `*`; a run of them reads as one.
+    AnyRun,
+    /// `_` or `?`.
+    AnyOne,
+    /// A character matched by value, ASCII case folded when the comparison is
+    /// case-insensitive.
+    Literal(char),
+    /// A GLOB `[...]` class: one character that is (or with `^`, is not) among
+    /// `members` or inside one of `ranges`.
+    Class {
+        members: Vec<char>,
+        ranges: Vec<(char, char)>,
+        inverted: bool,
+    },
+    /// A trailing ESCAPE or a `[` class the pattern ends inside: it matches no
+    /// character, so the pattern matches nothing, as in SQLite.
+    Never,
+}
+
+/// Read `pattern` as SQLite's `patternCompare` reads it (bd-6lhtj).
+fn tokenize_pattern(pattern: &str, syntax: PatternSyntax) -> Vec<PatternToken> {
+    let mut tokens = Vec::new();
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        let token = if Some(c) == syntax.match_all {
+            if tokens.last() == Some(&PatternToken::AnyRun) {
+                continue;
+            }
+            PatternToken::AnyRun
+        } else if Some(c) == syntax.escape {
+            chars
+                .next()
+                .map_or(PatternToken::Never, PatternToken::Literal)
+        } else if syntax.classes && c == '[' {
+            read_glob_class(&mut chars)
+        } else if Some(c) == syntax.match_one {
+            PatternToken::AnyOne
+        } else {
+            PatternToken::Literal(c)
+        };
+        tokens.push(token);
+    }
+    tokens
+}
+
+/// Read a GLOB `[...]` class after its `[`, by SQLite's rules: a leading `^`
+/// inverts it and a `]` first (after any `^`) is a member; `X-Y` is a range
+/// when `X` is a member read just before it (not a range's end, nor that
+/// leading `]`) and `Y` is neither `]` nor the pattern's end, and `X` is also a
+/// member by itself, so `[5-0]` matches `5`; any other `-` is a member. A class
+/// the pattern ends inside matches nothing.
+fn read_glob_class(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> PatternToken {
+    let mut members = Vec::new();
+    let mut ranges = Vec::new();
+    let mut next = chars.next();
+    let inverted = next == Some('^');
+    if inverted {
+        next = chars.next();
+    }
+    if next == Some(']') {
+        members.push(']');
+        next = chars.next();
+    }
+    let mut prior = None;
+    loop {
+        match next {
+            None => return PatternToken::Never,
+            Some(']') => break,
+            Some('-')
+                if prior.is_some() && chars.peek().is_some_and(|&following| following != ']') =>
+            {
+                if let (Some(low), Some(high)) = (prior.take(), chars.next()) {
+                    ranges.push((low, high));
+                }
+            }
+            Some(member) => {
+                members.push(member);
+                prior = Some(member);
+            }
+        }
+        next = chars.next();
+    }
+    PatternToken::Class {
+        members,
+        ranges,
+        inverted,
     }
 }
 
-/// ASCII-only case-insensitive character comparison (SQLite LIKE semantics).
-fn ascii_ci_eq(a: char, b: char) -> bool {
-    if a == b {
-        return true;
+/// Whether `token` (not `%` / `*`) accepts the character `ch`.
+fn pattern_token_accepts(token: &PatternToken, ch: char, fold_ascii_case: bool) -> bool {
+    match token {
+        PatternToken::AnyOne => true,
+        PatternToken::Literal(literal) => {
+            *literal == ch
+                || (fold_ascii_case && literal.is_ascii() && literal.eq_ignore_ascii_case(&ch))
+        }
+        PatternToken::Class {
+            members,
+            ranges,
+            inverted,
+        } => {
+            let inside =
+                members.contains(&ch) || ranges.iter().any(|&(low, high)| low <= ch && ch <= high);
+            inside != *inverted
+        }
+        PatternToken::AnyRun | PatternToken::Never => false,
     }
-    // Only fold ASCII A-Z / a-z.
-    a.is_ascii() && b.is_ascii() && a.eq_ignore_ascii_case(&b)
+}
+
+/// Whether all of `text` matches `tokens`. Matching is greedy and backtracks
+/// only to the latest `%` / `*`: once the rest of the pattern fails at every
+/// place after a wildcard, moving an earlier wildcard cannot help, the pruning
+/// SQLite's `patternCompare` gets from `SQLITE_NOWILDCARDMATCH`. The answer is
+/// the same in time proportional to the pattern's length times the text's,
+/// where trying every place for every wildcard was exponential in the number
+/// of wildcards (bd-6lhtj).
+fn pattern_tokens_match(tokens: &[PatternToken], text: &str, fold_ascii_case: bool) -> bool {
+    let mut token_at = 0;
+    let mut text_at = 0;
+    // After the latest wildcard: the token that follows it, and the text
+    // offset where the wildcard's run currently ends.
+    let mut resume: Option<(usize, usize)> = None;
+    loop {
+        match tokens.get(token_at) {
+            Some(PatternToken::AnyRun) => {
+                token_at += 1;
+                resume = Some((token_at, text_at));
+                continue;
+            }
+            Some(token) => {
+                if let Some(ch) = text[text_at..].chars().next()
+                    && pattern_token_accepts(token, ch, fold_ascii_case)
+                {
+                    token_at += 1;
+                    text_at += ch.len_utf8();
+                    continue;
+                }
+            }
+            None if text_at == text.len() => return true,
+            None => {}
+        }
+        // A mismatch: the latest wildcard's run takes one more character.
+        let Some((after_wildcard, run_end)) = resume else {
+            return false;
+        };
+        let Some(ch) = text[run_end..].chars().next() else {
+            return false;
+        };
+        let run_end = run_end + ch.len_utf8();
+        resume = Some((after_wildcard, run_end));
+        token_at = after_wildcard;
+        text_at = run_end;
+    }
 }
 
 #[inline]
@@ -5342,6 +5455,91 @@ mod tests {
     fn test_like_contains_fast_path_preserves_non_ascii_byte_matching() {
         assert!(sql_like("%ß%", "straße", None));
         assert!(!sql_like("%SS%", "straße", None));
+    }
+
+    #[test]
+    fn test_bd_6lhtj_like_escape_and_wildcard_rules_match_sqlite() {
+        // SQLite 3.54.1 answers (sq354 oracle). An ESCAPE that is `%` or `_`
+        // turns that wildcard off.
+        assert!(sql_like("a%%", "a%", Some('%')));
+        assert!(!sql_like("a%", "ab", Some('%')));
+        assert!(sql_like("a__", "a_", Some('_')));
+        assert!(!sql_like("a_", "ab", Some('_')));
+        assert!(sql_like("%__", "a_", Some('_')));
+        // A trailing ESCAPE matches nothing, even after a wildcard.
+        assert!(!sql_like("a%_", "ab", Some('_')));
+        assert!(!sql_like("a%\\", "abc", Some('\\')));
+        assert!(!sql_like("a\\", "a\\", Some('\\')));
+        assert!(sql_like("%\\%", "a%", Some('\\')));
+        assert!(!sql_like("%\\_b", "aXb", Some('\\')));
+        assert!(sql_like("%\\_b", "a_b", Some('\\')));
+        // Only ASCII folds, after a wildcard too.
+        assert!(!sql_like("àb", "ÀB", None));
+        assert!(sql_like("àb", "àB", None));
+        assert!(!sql_like("%à", "xÀ", None));
+        assert!(sql_like("%àB", "xàb", None));
+        // case_sensitive_like = ON folds nothing.
+        assert!(!sql_like_cased("a%B", "aXb", None, true));
+        assert!(sql_like_cased("a%b", "aXb", None, true));
+    }
+
+    #[test]
+    fn test_bd_6lhtj_glob_reads_classes_as_sqlite_does() {
+        assert!(sql_glob("a[5-0]c", "a5c"));
+        assert!(!sql_glob("a[5-0]c", "a3c"));
+        assert!(!sql_glob("a[5-0]c", "a0c"));
+        assert!(sql_glob("[]-a]", "-"));
+        assert!(!sql_glob("[]-a]", "^"));
+        assert!(sql_glob("[a-c-e]", "-"));
+        assert!(!sql_glob("[a-c-e]", "d"));
+        assert!(sql_glob("[^]]", "x"));
+        assert!(!sql_glob("[^]]", "]"));
+        assert!(!sql_glob("*[a", "a"));
+        assert!(!sql_glob("ABC", "abc"));
+        assert!(sql_glob("?*?c", "abc"));
+        // `%` and `_` are plain characters to GLOB, `*` and `?` to LIKE.
+        assert!(!sql_glob("a%", "ab"));
+        assert!(sql_glob("a%", "a%"));
+        assert!(!sql_like("a*", "ab", None));
+    }
+
+    #[test]
+    fn test_bd_6lhtj_wildcard_runs_do_not_backtrack_exponentially() {
+        // Before bd-6lhtj every wildcard retried every place, so this took
+        // well over a minute; the answer (no `b`, so no match) must come at
+        // once, and the same shape with the `b` must match.
+        let started = std::time::Instant::now();
+        let text = "a".repeat(60);
+        assert!(!sql_like(&format!("{}%b", "%a".repeat(16)), &text, None));
+        assert!(!sql_glob(&format!("{}*b", "*a".repeat(16)), &text));
+        assert!(sql_like(
+            &format!("{}%b", "%a".repeat(16)),
+            &format!("{text}b"),
+            None
+        ));
+        assert!(sql_glob(
+            &format!("{}*?b", "*a".repeat(16)),
+            &format!("{text}b")
+        ));
+        assert!(!sql_glob(
+            &format!("{}*?b", "*a".repeat(16)),
+            &format!("a{}b", "x".repeat(59))
+        ));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_bd_6lhtj_pattern_length_limit_is_50000_bytes() {
+        assert!(!sql_pattern_too_long(50_000));
+        assert!(sql_pattern_too_long(50_001));
+        // An over-limit pattern takes no fast path, so like() sees it.
+        let over = "a".repeat(50_001);
+        assert!(classify_sql_like_fast_path(&over, None).is_none());
+        assert!(classify_sql_like_fast_path(&"a".repeat(50_000), None).is_some());
     }
 
     // ── format_sqlite_float ────────────────────────────────────────────

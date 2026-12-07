@@ -3514,15 +3514,18 @@ impl Connection {
                 collation.as_deref(),
             );
         }
+        if let Some(result) = builtin_like_or_glob(op, pat, val, escape_value, not) {
+            return result;
+        }
         if val.is_null() || pat.is_null() || escape_value.is_some_and(SqliteValue::is_null) {
             return Ok(SqliteValue::Null);
         }
         let source = val.to_text();
         let pattern_text = pat.to_text();
-        let escape_char = escape_value.and_then(|value| value.to_text().chars().next());
         let matched = match op {
-            LikeOp::Like => simple_like_match(&pattern_text, &source, escape_char),
-            LikeOp::Glob => simple_glob_match(&pattern_text, &source),
+            LikeOp::Like | LikeOp::Glob => {
+                unreachable!("builtin_like_or_glob answers LIKE and GLOB")
+            }
             LikeOp::Match => {
                 match_query_with_table_columns(inner_meta, &pattern_text, &source, row, col_map)
             }

@@ -29,7 +29,8 @@ use std::sync::Arc;
 
 use fsqlite_error::{FrankenError, Result};
 use fsqlite_types::value::{
-    SqliteFloatRounding, format_sqlite_float, sql_like_cased, sqlite_float_printf_digits,
+    SqliteFloatRounding, format_sqlite_float, sql_glob, sql_like_cased, sql_pattern_too_long,
+    sqlite_float_printf_digits,
 };
 use fsqlite_types::{SmallText, SqliteValue, TextEncoding};
 
@@ -2248,22 +2249,64 @@ impl ScalarFunction for SqliteCompileoptionGetFunc {
 
 // ── like(PATTERN, STRING [, ESCAPE]) ────────────────────────────────────
 
+/// Refuse a LIKE or GLOB pattern longer than SQLite allows, measured in the
+/// bytes SQLite reads it as (`sqlite3_value_bytes`); NULL has none.
+fn check_pattern_length(pattern: &SqliteValue) -> Result<()> {
+    if sql_pattern_too_long(pattern.text_bytes().len()) {
+        return Err(FrankenError::function_error(
+            "LIKE or GLOB pattern too complex",
+        ));
+    }
+    Ok(())
+}
+
+/// `like(PATTERN, STRING [, ESCAPE])` as SQLite's `likeFunc` evaluates it.
+///
+/// A pattern over 50000 bytes is "LIKE or GLOB pattern too complex", then an
+/// ESCAPE that is not one character is refused, and only then does a NULL
+/// argument make the result NULL (bd-6lhtj). ASCII case is folded unless
+/// `PRAGMA case_sensitive_like` is on (read from the thread-local the
+/// Connection sets before a statement runs).
+pub fn evaluate_like(
+    pattern: &SqliteValue,
+    string: &SqliteValue,
+    escape: Option<&SqliteValue>,
+) -> Result<SqliteValue> {
+    check_pattern_length(pattern)?;
+    let escape = match escape {
+        None => None,
+        Some(escape) if escape.is_null() => return Ok(SqliteValue::Null),
+        Some(escape) => Some(single_char_escape(text_arg(escape).as_ref())?),
+    };
+    if pattern.is_null() || string.is_null() {
+        return Ok(SqliteValue::Null);
+    }
+    let matched = sql_like_cased(
+        text_arg(pattern).as_ref(),
+        text_arg(string).as_ref(),
+        escape,
+        case_sensitive_like_active(),
+    );
+    Ok(SqliteValue::Integer(i64::from(matched)))
+}
+
+/// `glob(PATTERN, STRING)` as SQLite's `likeFunc` evaluates it (bd-6lhtj): a
+/// pattern over 50000 bytes is refused before a NULL argument makes the
+/// result NULL.
+pub fn evaluate_glob(pattern: &SqliteValue, string: &SqliteValue) -> Result<SqliteValue> {
+    check_pattern_length(pattern)?;
+    if pattern.is_null() || string.is_null() {
+        return Ok(SqliteValue::Null);
+    }
+    let matched = sql_glob(text_arg(pattern).as_ref(), text_arg(string).as_ref());
+    Ok(SqliteValue::Integer(i64::from(matched)))
+}
+
 pub struct LikeFunc;
 
 impl ScalarFunction for LikeFunc {
     fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
-        if let Some(null) = null_propagate(args) {
-            return Ok(null);
-        }
-        let pattern = text_arg(&args[0]);
-        let string = text_arg(&args[1]);
-        let escape = if args.len() > 2 && !args[2].is_null() {
-            Some(single_char_escape(text_arg(&args[2]).as_ref())?)
-        } else {
-            None
-        };
-        let matched = like_match(pattern.as_ref(), string.as_ref(), escape);
-        Ok(SqliteValue::Integer(i64::from(matched)))
+        evaluate_like(&args[0], &args[1], args.get(2))
     }
 
     fn num_args(&self) -> i32 {
@@ -2329,26 +2372,13 @@ fn single_char_escape(escape: &str) -> Result<char> {
     }
 }
 
-/// LIKE pattern matching. ASCII-case-insensitive by default; byte-exact when
-/// the connection has `PRAGMA case_sensitive_like = ON` (read from the
-/// thread-local set by the Connection before statement execution).
-fn like_match(pattern: &str, string: &str, escape: Option<char>) -> bool {
-    sql_like_cased(pattern, string, escape, case_sensitive_like_active())
-}
-
 // ── glob(PATTERN, STRING) ───────────────────────────────────────────────
 
 pub struct GlobFunc;
 
 impl ScalarFunction for GlobFunc {
     fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
-        if let Some(null) = null_propagate(args) {
-            return Ok(null);
-        }
-        let pattern = text_arg(&args[0]);
-        let string = text_arg(&args[1]);
-        let matched = glob_match(pattern.as_ref(), string.as_ref());
-        Ok(SqliteValue::Integer(i64::from(matched)))
+        evaluate_glob(&args[0], &args[1])
     }
 
     fn num_args(&self) -> i32 {
@@ -2358,13 +2388,6 @@ impl ScalarFunction for GlobFunc {
     fn name(&self) -> &str {
         "glob"
     }
-}
-
-/// GLOB pattern matching (case-sensitive, * and ? wildcards).
-fn glob_match(pattern: &str, string: &str) -> bool {
-    let pat: Vec<char> = pattern.chars().collect();
-    let txt: Vec<char> = string.chars().collect();
-    glob_match_inner(&pat, &txt, 0, 0)
 }
 
 fn text_arg(value: &SqliteValue) -> Cow<'_, str> {
@@ -2392,96 +2415,6 @@ pub(crate) fn text_from_bytes(bytes: Vec<u8>) -> SqliteValue {
         Ok(text) => SqliteValue::Text(SmallText::from_string(text)),
         Err(raw) => SqliteValue::Text(SmallText::from_bytes(raw.as_bytes())),
     }
-}
-
-fn glob_match_inner(pat: &[char], txt: &[char], mut pi: usize, mut ti: usize) -> bool {
-    while pi < pat.len() {
-        match pat[pi] {
-            '*' => {
-                while pi < pat.len() && pat[pi] == '*' {
-                    pi += 1;
-                }
-                if pi >= pat.len() {
-                    return true;
-                }
-                for start in ti..=txt.len() {
-                    if glob_match_inner(pat, txt, pi, start) {
-                        return true;
-                    }
-                }
-                return false;
-            }
-            '?' => {
-                if ti >= txt.len() {
-                    return false;
-                }
-                pi += 1;
-                ti += 1;
-            }
-            '[' => {
-                if ti >= txt.len() {
-                    return false;
-                }
-                pi += 1;
-                let negate = pi < pat.len() && pat[pi] == '^';
-                if negate {
-                    pi += 1;
-                }
-                let mut found = false;
-                let mut first = true;
-                while pi < pat.len() && (first || pat[pi] != ']') {
-                    first = false;
-                    // `X-Y` is a range only when Y is not the closing
-                    // bracket: C SQLite's patternCompare treats a `-`
-                    // immediately before `]` as a literal dash, so
-                    // `[a-c-]` is {a..c, '-'} and `[^A-Za-z0-9._:-]`
-                    // ends with a literal '-' rather than a `:-]` range
-                    // that would swallow the class terminator.
-                    if pi + 2 < pat.len() && pat[pi + 1] == '-' && pat[pi + 2] != ']' {
-                        let lo = pat[pi];
-                        let hi = pat[pi + 2];
-                        // C SQLite's patternCompare tests the range's lower-bound
-                        // char as a LITERAL set member (`c2==c`) BEFORE it reads
-                        // the `-`, then matches the range `lo..=hi` separately
-                        // (with the upper bound NOT a literal). So a reversed /
-                        // empty range like `[5-0]` still matches its start char
-                        // `5` (`'a5c' GLOB 'a[5-0]c'` -> 1), while `[5-0]` matches
-                        // neither `0` nor `3`. A normal range `[0-9]` is
-                        // unaffected because `lo` is already inside `lo..=hi`.
-                        if txt[ti] == lo || (txt[ti] >= lo && txt[ti] <= hi) {
-                            found = true;
-                        }
-                        pi += 3;
-                    } else {
-                        if txt[ti] == pat[pi] {
-                            found = true;
-                        }
-                        pi += 1;
-                    }
-                }
-                if pi < pat.len() && pat[pi] == ']' {
-                    pi += 1;
-                } else {
-                    // Unterminated character class: the pattern ran off the end
-                    // before a closing ']'. C SQLite's patternCompare returns 0
-                    // (no match) in this case, so `'a' GLOB '[a'` must be false.
-                    return false;
-                }
-                if found == negate {
-                    return false;
-                }
-                ti += 1;
-            }
-            c => {
-                if ti >= txt.len() || txt[ti] != c {
-                    return false;
-                }
-                pi += 1;
-                ti += 1;
-            }
-        }
-    }
-    ti >= txt.len()
 }
 
 // ── unistr(X) ───────────────────────────────────────────────────────────
@@ -7059,6 +6992,154 @@ mod tests {
         // A dash as the very first member is likewise literal.
         assert_eq!(glob("[-a]", "-"), SqliteValue::Integer(1));
         assert_eq!(glob("[-a]", "b"), SqliteValue::Integer(0));
+    }
+
+    fn text_value(text: &str) -> SqliteValue {
+        SqliteValue::Text(SmallText::from_string(text))
+    }
+
+    #[test]
+    fn test_bd_6lhtj_like_glob_check_pattern_length_then_escape_then_null() {
+        // Expected values are SQLite 3.54.1's (sq354 oracle, 2026-12-07).
+        let too_complex = |result: Result<SqliteValue>| {
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("LIKE or GLOB pattern too complex")
+        };
+        let bad_escape = |result: Result<SqliteValue>| {
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("ESCAPE expression must be a single character")
+        };
+        let over = text_value(&"a".repeat(50_001));
+        let at_limit = text_value(&"a".repeat(50_000));
+        // The length check comes first: a NULL string does not save it ...
+        assert!(too_complex(evaluate_like(&over, &SqliteValue::Null, None)));
+        assert!(too_complex(evaluate_glob(&over, &SqliteValue::Null)));
+        // ... nor a NULL or malformed ESCAPE.
+        assert!(too_complex(evaluate_like(
+            &over,
+            &text_value("a"),
+            Some(&SqliteValue::Null)
+        )));
+        assert!(too_complex(evaluate_like(
+            &over,
+            &text_value("a"),
+            Some(&text_value("xy"))
+        )));
+        // 50000 bytes is allowed; a NULL pattern counts as no bytes.
+        assert_eq!(
+            evaluate_like(&at_limit, &SqliteValue::Null, None).unwrap(),
+            SqliteValue::Null
+        );
+        assert_eq!(
+            evaluate_like(&SqliteValue::Null, &over, None).unwrap(),
+            SqliteValue::Null
+        );
+        assert_eq!(
+            evaluate_glob(&text_value(&"*".repeat(50_000)), &text_value("a")).unwrap(),
+            SqliteValue::Integer(1)
+        );
+        // Bytes, not characters: 25000 two-byte characters are allowed and
+        // 25001 are not; a BLOB pattern counts its own bytes.
+        assert_eq!(
+            evaluate_like(&text_value(&"é".repeat(25_000)), &text_value("a"), None).unwrap(),
+            SqliteValue::Integer(0)
+        );
+        assert!(too_complex(evaluate_like(
+            &text_value(&"é".repeat(25_001)),
+            &text_value("a"),
+            None
+        )));
+        assert!(too_complex(evaluate_like(
+            &SqliteValue::Blob(Arc::from(vec![0_u8; 50_001])),
+            &SqliteValue::Blob(Arc::from(b"a".as_slice())),
+            None
+        )));
+        // The ESCAPE check comes before NULL operands make the answer NULL,
+        // while a NULL ESCAPE itself makes it NULL.
+        assert!(bad_escape(evaluate_like(
+            &text_value("a"),
+            &SqliteValue::Null,
+            Some(&text_value("ab"))
+        )));
+        assert!(bad_escape(evaluate_like(
+            &SqliteValue::Null,
+            &text_value("a"),
+            Some(&text_value("ab"))
+        )));
+        assert_eq!(
+            evaluate_like(&text_value("a"), &text_value("a"), Some(&SqliteValue::Null)).unwrap(),
+            SqliteValue::Null
+        );
+    }
+
+    #[test]
+    fn test_bd_6lhtj_glob_classes_follow_sqlite_rules() {
+        let glob = |pattern: &str, text: &str| {
+            evaluate_glob(&text_value(pattern), &text_value(text)).unwrap()
+        };
+        // A `]` first in the class is a member and cannot start a range, so
+        // `[]-a]` is {']', '-', 'a'}, not the range ']'..'a' (which holds '^').
+        let one = SqliteValue::Integer(1);
+        let zero = SqliteValue::Integer(0);
+        assert_eq!(glob("[]-a]b", "ab"), one);
+        assert_eq!(glob("[]-a]b", "^b"), zero);
+        assert_eq!(glob("[]-a]b", "]b"), one);
+        assert_eq!(glob("[]-a]b", "-b"), one);
+        // A range's end is not a range's start: `[a-c-e]` is {a..c, '-', e}.
+        assert_eq!(glob("[a-c-e]b", "ab"), one);
+        assert_eq!(glob("[a-c-e]b", "-b"), one);
+        assert_eq!(glob("[a-c-e]b", "db"), zero);
+        assert_eq!(glob("[a-c-e]b", "eb"), one);
+        // A reversed range still holds its first character.
+        assert_eq!(glob("[c-a]", "c"), one);
+        assert_eq!(glob("[c-a]", "b"), zero);
+        assert_eq!(glob("[c-a]", "a"), zero);
+        assert_eq!(glob("[^]]", "]"), zero);
+        assert_eq!(glob("[^]]", "x"), one);
+        // Wildcards before a class and an unterminated class.
+        assert_eq!(glob("*[A-Z]b", "aXb"), one);
+        assert_eq!(glob("*[", "ab"), zero);
+        assert_eq!(glob("a[", "a["), zero);
+        assert_eq!(glob("a*?", "abc"), one);
+        assert_eq!(glob("a*?", "a"), zero);
+    }
+
+    #[test]
+    fn test_bd_6lhtj_wildcard_heavy_patterns_answer_in_polynomial_time() {
+        // Twelve `%a` runs against forty `a`s and no `b`: trying every place
+        // for every wildcard took over a minute; SQLite answers in
+        // milliseconds. Both answers are 0 (there is no `b`).
+        let started = std::time::Instant::now();
+        let like_pattern = format!("{}%b", "%a".repeat(12));
+        let glob_pattern = format!("{}*b", "*a".repeat(12));
+        let text = "a".repeat(40);
+        assert_eq!(
+            evaluate_like(&text_value(&like_pattern), &text_value(&text), None).unwrap(),
+            SqliteValue::Integer(0)
+        );
+        assert_eq!(
+            evaluate_glob(&text_value(&glob_pattern), &text_value(&text)).unwrap(),
+            SqliteValue::Integer(0)
+        );
+        // The same shapes with the `b` present must match.
+        let text_with_b = format!("{text}b");
+        assert_eq!(
+            evaluate_like(&text_value(&like_pattern), &text_value(&text_with_b), None).unwrap(),
+            SqliteValue::Integer(1)
+        );
+        assert_eq!(
+            evaluate_glob(&text_value(&glob_pattern), &text_value(&text_with_b)).unwrap(),
+            SqliteValue::Integer(1)
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "wildcard-heavy LIKE/GLOB took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

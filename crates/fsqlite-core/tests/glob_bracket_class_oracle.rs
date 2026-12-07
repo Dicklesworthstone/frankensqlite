@@ -3,14 +3,14 @@
 //! bd-gh-glob-charclass-tobn9 (GH #257): GLOB bracket character classes must
 //! match C SQLite on BOTH matcher paths.
 //!
-//! Two independent GLOB matchers exist: the function path (fsqlite-func
-//! `glob_match_inner`, used by bare `SELECT ... GLOB ...`) and the interpreter
-//! path (`simple_glob_match`/`glob_dp` in connection.rs, used when a GLOB
-//! predicate is row-evaluated, e.g. a table WHERE scan). The function path was
-//! fixed for unterminated classes (86923bb1c); the interpreter path had NO
-//! bracket support at all and matched `[` literally. This keeper pins both
-//! against the rusqlite oracle, including the unterminated-class edge that must
-//! return no match.
+//! GLOB is evaluated on two paths: the function path (bare
+//! `SELECT ... GLOB ...`) and the interpreter path (a GLOB predicate
+//! row-evaluated, e.g. a table WHERE scan). They once had separate matchers;
+//! the function path was fixed for unterminated classes (86923bb1c) while the
+//! interpreter path had NO bracket support at all and matched `[` literally.
+//! Since bd-6lhtj both call fsqlite-types `sql_glob`. This keeper pins both
+//! paths against the rusqlite oracle, including the unterminated-class edge
+//! that must return no match.
 
 use fsqlite_core::connection::Connection;
 use fsqlite_types::SqliteValue;

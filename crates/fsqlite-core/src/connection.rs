@@ -187499,6 +187499,10 @@ fn evaluate_having_value(
             ) {
                 return result;
             }
+            if let Some(result) = builtin_like_or_glob(*op, &pat, &val, escape_value.as_ref(), *not)
+            {
+                return result;
+            }
             if val.is_null()
                 || pat.is_null()
                 || escape_value.as_ref().is_some_and(SqliteValue::is_null)
@@ -187507,12 +187511,10 @@ fn evaluate_having_value(
             }
             let s = val.to_text();
             let p = pat.to_text();
-            let esc_char = escape_value
-                .as_ref()
-                .and_then(|value| value.to_text().chars().next());
             let matched = match op {
-                LikeOp::Like => simple_like_match(&p, &s, esc_char),
-                LikeOp::Glob => simple_glob_match(&p, &s),
+                LikeOp::Like | LikeOp::Glob => {
+                    unreachable!("builtin_like_or_glob answers LIKE and GLOB")
+                }
                 LikeOp::Match => {
                     let match_row = group_rows
                         .bare_row()
@@ -219170,6 +219172,10 @@ pub(crate) fn eval_join_expr(
             ) {
                 return result;
             }
+            if let Some(result) = builtin_like_or_glob(*op, &pat, &val, escape_value.as_ref(), *not)
+            {
+                return result;
+            }
             if val.is_null()
                 || pat.is_null()
                 || escape_value.as_ref().is_some_and(SqliteValue::is_null)
@@ -219178,12 +219184,10 @@ pub(crate) fn eval_join_expr(
             }
             let s = val.to_text();
             let p = pat.to_text();
-            let esc_char = escape_value
-                .as_ref()
-                .and_then(|value| value.to_text().chars().next());
             let matched = match op {
-                LikeOp::Like => simple_like_match(&p, &s, esc_char),
-                LikeOp::Glob => simple_glob_match(&p, &s),
+                LikeOp::Like | LikeOp::Glob => {
+                    unreachable!("builtin_like_or_glob answers LIKE and GLOB")
+                }
                 LikeOp::Match => match_query_with_table_columns(inner, &p, &s, row, col_map),
                 LikeOp::Regexp => {
                     return Err(FrankenError::Internal(
@@ -220296,15 +220300,26 @@ fn eval_join_row_value_comparison(
     }
 }
 
-/// Simple LIKE pattern match (`%` = any sequence, `_` = any char). ASCII
-/// case-insensitive by default; byte-exact when the connection has
-/// `PRAGMA case_sensitive_like = ON` (read from the per-statement thread-local).
-///
-/// `escape_char`: when `Some(ch)`, the character `ch` escapes the next
-/// pattern character (e.g., `LIKE '%!%%' ESCAPE '!'` treats `%` after `!`
-/// as a literal percent). A dangling trailing escape never matches.
-fn simple_like_match(pattern: &str, string: &str, escape_char: Option<char>) -> bool {
-    sql_like_cased(pattern, string, escape_char, case_sensitive_like_active())
+/// `value LIKE pattern [ESCAPE escape]` or `value GLOB pattern`, with `NOT`
+/// applied, as the builtin `like()` / `glob()` answer it (bd-6lhtj): the
+/// pattern's length limit, then the ESCAPE check, then NULL. `None` for MATCH
+/// and REGEXP, which the caller evaluates. GLOB has no ESCAPE operand.
+fn builtin_like_or_glob(
+    op: LikeOp,
+    pattern: &SqliteValue,
+    value: &SqliteValue,
+    escape: Option<&SqliteValue>,
+    not: bool,
+) -> Option<Result<SqliteValue>> {
+    let result = match op {
+        LikeOp::Like => fsqlite_func::evaluate_like(pattern, value, escape),
+        LikeOp::Glob => fsqlite_func::evaluate_glob(pattern, value),
+        LikeOp::Match | LikeOp::Regexp => return None,
+    };
+    Some(result.map(|answer| match answer {
+        SqliteValue::Integer(matched) => SqliteValue::Integer(i64::from((matched != 0) != not)),
+        other => other,
+    }))
 }
 
 /// Lightweight MATCH predicate for fallback paths.
@@ -220491,74 +220506,6 @@ fn simple_match_phrase(words: &[String], text_lower: &str) -> bool {
         return false;
     }
     text_lower.contains(&words.join(" ").to_lowercase())
-}
-
-/// Simple GLOB pattern match (`*` = any sequence, `?` = any char, case-sensitive).
-fn simple_glob_match(pattern: &str, string: &str) -> bool {
-    let pat: Vec<char> = pattern.chars().collect();
-    let txt: Vec<char> = string.chars().collect();
-    glob_dp(&pat, &txt, 0, 0)
-}
-
-fn glob_dp(pat: &[char], txt: &[char], pi: usize, ti: usize) -> bool {
-    if pi == pat.len() {
-        return ti == txt.len();
-    }
-    match pat[pi] {
-        '*' => {
-            let mut t = ti;
-            loop {
-                if glob_dp(pat, txt, pi + 1, t) {
-                    return true;
-                }
-                if t >= txt.len() {
-                    return false;
-                }
-                t += 1;
-            }
-        }
-        '?' => ti < txt.len() && glob_dp(pat, txt, pi + 1, ti + 1),
-        '[' => {
-            // Bracket character class, mirroring the function-path matcher
-            // (fsqlite-func glob_match_inner): `^` negates; `X-Y` is a range
-            // unless `Y` is `]`; a `]` immediately after `[`/`[^` is a literal
-            // member; and an unterminated class (pattern ends before `]`)
-            // matches nothing, exactly like C SQLite patternCompare
-            // (bd-gh-glob-charclass-tobn9 — the interpreter path had no bracket
-            // support at all and matched `[` literally).
-            if ti >= txt.len() {
-                return false;
-            }
-            let mut pj = pi + 1;
-            let negate = pj < pat.len() && pat[pj] == '^';
-            if negate {
-                pj += 1;
-            }
-            let mut found = false;
-            let mut first = true;
-            while pj < pat.len() && (first || pat[pj] != ']') {
-                first = false;
-                if pj + 2 < pat.len() && pat[pj + 1] == '-' && pat[pj + 2] != ']' {
-                    if txt[ti] >= pat[pj] && txt[ti] <= pat[pj + 2] {
-                        found = true;
-                    }
-                    pj += 3;
-                } else {
-                    if txt[ti] == pat[pj] {
-                        found = true;
-                    }
-                    pj += 1;
-                }
-            }
-            if pj < pat.len() && pat[pj] == ']' {
-                pj += 1;
-            } else {
-                return false;
-            }
-            found != negate && glob_dp(pat, txt, pj, ti + 1)
-        }
-        c => ti < txt.len() && txt[ti] == c && glob_dp(pat, txt, pi + 1, ti + 1),
-    }
 }
 
 /// Parse leading integer from a string, matching SQLite's prefix extraction.
