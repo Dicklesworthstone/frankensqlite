@@ -142217,49 +142217,6 @@ impl Connection {
         Ok(resolved)
     }
 
-    async fn pre_resolve_non_correlated_subqueries_in_frame_bound(
-        &self,
-        bound: &FrameBound,
-        params: Option<&[SqliteValue]>,
-    ) -> Result<FrameBound> {
-        match bound {
-            FrameBound::Preceding(expr) => Ok(FrameBound::Preceding(Box::new(
-                self.pre_resolve_non_correlated_subqueries_in_expr(expr, params)
-                    .await?,
-            ))),
-            FrameBound::Following(expr) => Ok(FrameBound::Following(Box::new(
-                self.pre_resolve_non_correlated_subqueries_in_expr(expr, params)
-                    .await?,
-            ))),
-            FrameBound::UnboundedPreceding
-            | FrameBound::CurrentRow
-            | FrameBound::UnboundedFollowing => Ok(bound.clone()),
-        }
-    }
-
-    async fn pre_resolve_non_correlated_subqueries_in_frame_spec(
-        &self,
-        frame: &FrameSpec,
-        params: Option<&[SqliteValue]>,
-    ) -> Result<FrameSpec> {
-        let start = self
-            .pre_resolve_non_correlated_subqueries_in_frame_bound(&frame.start, params)
-            .await?;
-        let end = match frame.end.as_ref() {
-            Some(bound) => Some(
-                self.pre_resolve_non_correlated_subqueries_in_frame_bound(bound, params)
-                    .await?,
-            ),
-            None => None,
-        };
-        Ok(FrameSpec {
-            frame_type: frame.frame_type,
-            start,
-            end,
-            exclude: frame.exclude,
-        })
-    }
-
     async fn resolve_window_frame_bound_offset(
         &self,
         bound: &FrameBound,
@@ -142332,18 +142289,16 @@ impl Connection {
         let order_by = self
             .pre_resolve_non_correlated_subqueries_in_ordering_terms(&window.order_by, params)
             .await?;
-        let frame = match window.frame.as_ref() {
-            Some(frame) => Some(
-                self.pre_resolve_non_correlated_subqueries_in_frame_spec(frame, params)
-                    .await?,
-            ),
-            None => None,
-        };
+        // bd-u89y4: frame offsets stay as written. Stock's parser turns an
+        // offset that is not a constant (a subquery among them) into NULL, so
+        // the window fails at its first row; folding a subquery into a literal
+        // here accepted what stock rejects. `resolve_window_frame_offsets`
+        // rejects it instead.
         Ok(WindowSpec {
             window_ref: window.window_ref.clone(),
             partition_by,
             order_by,
-            frame,
+            frame: window.frame.clone(),
         })
     }
 
@@ -143007,53 +142962,6 @@ impl Connection {
         Ok(resolved)
     }
 
-    async fn inline_subqueries_in_frame_bound(
-        &self,
-        bound: &FrameBound,
-        row: &[SqliteValue],
-        outer_col_map: &[(String, String, bool)],
-        using_skip: Option<&HashSet<usize>>,
-    ) -> Result<FrameBound> {
-        match bound {
-            FrameBound::Preceding(expr) => Ok(FrameBound::Preceding(Box::new(
-                self.inline_subqueries_in_expr_with_using(expr, row, outer_col_map, using_skip)
-                    .await?,
-            ))),
-            FrameBound::Following(expr) => Ok(FrameBound::Following(Box::new(
-                self.inline_subqueries_in_expr_with_using(expr, row, outer_col_map, using_skip)
-                    .await?,
-            ))),
-            FrameBound::UnboundedPreceding => Ok(FrameBound::UnboundedPreceding),
-            FrameBound::CurrentRow => Ok(FrameBound::CurrentRow),
-            FrameBound::UnboundedFollowing => Ok(FrameBound::UnboundedFollowing),
-        }
-    }
-
-    async fn inline_subqueries_in_frame_spec(
-        &self,
-        frame: &FrameSpec,
-        row: &[SqliteValue],
-        outer_col_map: &[(String, String, bool)],
-        using_skip: Option<&HashSet<usize>>,
-    ) -> Result<FrameSpec> {
-        let start = self
-            .inline_subqueries_in_frame_bound(&frame.start, row, outer_col_map, using_skip)
-            .await?;
-        let end = match frame.end.as_ref() {
-            Some(bound) => Some(
-                self.inline_subqueries_in_frame_bound(bound, row, outer_col_map, using_skip)
-                    .await?,
-            ),
-            None => None,
-        };
-        Ok(FrameSpec {
-            frame_type: frame.frame_type,
-            start,
-            end,
-            exclude: frame.exclude,
-        })
-    }
-
     async fn inline_subqueries_in_window_spec(
         &self,
         window: &WindowSpec,
@@ -143071,18 +142979,14 @@ impl Connection {
         let order_by = self
             .inline_subqueries_in_ordering_terms(&window.order_by, row, outer_col_map, using_skip)
             .await?;
-        let frame = match window.frame.as_ref() {
-            Some(frame) => Some(
-                self.inline_subqueries_in_frame_spec(frame, row, outer_col_map, using_skip)
-                    .await?,
-            ),
-            None => None,
-        };
+        // bd-u89y4: frame offsets stay as written, an outer column or a
+        // subquery included, so `resolve_window_frame_offsets` rejects them
+        // as stock does.
         Ok(WindowSpec {
             window_ref: window.window_ref.clone(),
             partition_by,
             order_by,
-            frame,
+            frame: window.frame.clone(),
         })
     }
 
@@ -173719,35 +173623,9 @@ async fn rewrite_in_sort_term(
     Ok(())
 }
 
-async fn rewrite_in_frame_bound(
-    bound: &mut FrameBound,
-    conn: &Connection,
-    rewrite_in_subqueries: bool,
-    params: Option<&[SqliteValue]>,
-) -> Result<()> {
-    match bound {
-        FrameBound::Preceding(expr) | FrameBound::Following(expr) => {
-            rewrite_in_expr(expr, conn, rewrite_in_subqueries, params).await
-        }
-        FrameBound::UnboundedPreceding
-        | FrameBound::CurrentRow
-        | FrameBound::UnboundedFollowing => Ok(()),
-    }
-}
-
-async fn rewrite_in_frame_spec(
-    frame: &mut FrameSpec,
-    conn: &Connection,
-    rewrite_in_subqueries: bool,
-    params: Option<&[SqliteValue]>,
-) -> Result<()> {
-    rewrite_in_frame_bound(&mut frame.start, conn, rewrite_in_subqueries, params).await?;
-    if let Some(end) = &mut frame.end {
-        rewrite_in_frame_bound(end, conn, rewrite_in_subqueries, params).await?;
-    }
-    Ok(())
-}
-
+/// Rewrite the terms of a WINDOW clause's definition. Its frame offsets stay as
+/// written: a subquery there is an error stock reports, which
+/// `Connection::resolve_window_frame_offsets` raises (bd-u89y4).
 async fn rewrite_in_window_spec(
     window: &mut WindowSpec,
     conn: &Connection,
@@ -173757,11 +173635,7 @@ async fn rewrite_in_window_spec(
     for expr in &mut window.partition_by {
         rewrite_in_expr(expr, conn, rewrite_in_subqueries, params).await?;
     }
-    rewrite_in_ordering_terms(&mut window.order_by, conn, rewrite_in_subqueries, params).await?;
-    if let Some(frame) = &mut window.frame {
-        rewrite_in_frame_spec(frame, conn, rewrite_in_subqueries, params).await?;
-    }
-    Ok(())
+    rewrite_in_ordering_terms(&mut window.order_by, conn, rewrite_in_subqueries, params).await
 }
 
 fn in_table_name_to_select_statement(name: &QualifiedName) -> SelectStatement {

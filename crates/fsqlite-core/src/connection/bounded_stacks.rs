@@ -2941,32 +2941,17 @@ pub(super) async fn rewrite_expr_bottom_up(
         spec: WindowSpec,
         part_count: usize,
         order_count: usize,
-        has_start_expr: bool,
-        has_end_expr: bool,
     }
 
     let push_window_eval = |spec: &mut WindowSpec,
                             hints: SubqueryRewriteHints,
                             tasks: &mut Vec<Task>|
      -> WindowShell {
-        let mut has_end_expr = false;
-        let mut has_start_expr = false;
-        if let Some(frame) = spec.frame.as_mut() {
-            if let Some(FrameBound::Preceding(e) | FrameBound::Following(e)) = frame.end.as_mut() {
-                has_end_expr = true;
-                tasks.push(Task::EvalExpr(
-                    std::mem::replace(e, dummy_null_expr()),
-                    hints,
-                ));
-            }
-            if let FrameBound::Preceding(e) | FrameBound::Following(e) = &mut frame.start {
-                has_start_expr = true;
-                tasks.push(Task::EvalExpr(
-                    std::mem::replace(e, dummy_null_expr()),
-                    hints,
-                ));
-            }
-        }
+        // bd-u89y4: the frame stays as written. Stock's parser turns an offset
+        // that is not a constant (a subquery among them) into NULL, so the
+        // window fails at its first row; folding a subquery into a literal
+        // here accepted what stock rejects. `resolve_window_frame_offsets`
+        // rejects it instead.
         let order_count = spec.order_by.len();
         for term in spec.order_by.iter_mut().rev() {
             tasks.push(Task::EvalExpr(
@@ -2994,27 +2979,12 @@ pub(super) async fn rewrite_expr_bottom_up(
             spec: taken_spec,
             part_count,
             order_count,
-            has_start_expr,
-            has_end_expr,
         }
     };
 
     let rebuild_window = |mut shell: WindowShell, out_exprs: &mut Vec<Expr>| -> WindowSpec {
-        // Values were pushed in forward order (part_by, order_by, start, end),
-        // so pop in reverse order.
-        if let Some(frame) = shell.spec.frame.as_mut() {
-            if shell.has_end_expr
-                && let Some(FrameBound::Preceding(e) | FrameBound::Following(e)) =
-                    frame.end.as_mut()
-            {
-                **e = out_exprs.pop().expect("window end expr");
-            }
-            if shell.has_start_expr
-                && let FrameBound::Preceding(e) | FrameBound::Following(e) = &mut frame.start
-            {
-                **e = out_exprs.pop().expect("window start expr");
-            }
-        }
+        // Values were pushed in forward order (part_by, order_by), so pop in
+        // reverse order.
         for i in (0..shell.order_count).rev() {
             shell.spec.order_by[i].expr = out_exprs.pop().expect("window order expr");
         }
