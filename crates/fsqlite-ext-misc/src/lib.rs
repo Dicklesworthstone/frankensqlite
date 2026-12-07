@@ -5,10 +5,11 @@
 //! 1. **generate_series(START \[, STOP [, STEP]])**: virtual table that
 //!    generates a sequence of integers, commonly used in joins and CTEs.
 //!
-//! 2. **Decimal arithmetic**: exact string-based decimal operations that avoid
-//!    floating-point precision loss. Functions: `decimal`, `decimal_add`,
-//!    `decimal_sub`, `decimal_mul`, `decimal_cmp`, `decimal_exp`, `decimal_pow2`,
-//!    and the `decimal_sum` aggregate and window function.
+//! 2. **Decimal arithmetic**: SQLite's decimal extension (`ext/misc/decimal.c`),
+//!    exact arbitrary-precision decimals kept as text. Functions: `decimal`
+//!    and `decimal_exp` (1 or 2 arguments), `decimal_add`, `decimal_sub`,
+//!    `decimal_mul`, `decimal_cmp`, `decimal_pow2`, and the `decimal_sum`
+//!    aggregate and window function.
 //!
 //! 3. **UUID generation**: `uuid()` generates random UUID v4 strings;
 //!    `uuid_str` and `uuid_blob` turn a UUID given as text or as a 16-byte
@@ -19,7 +20,6 @@
 mod decimal_ext;
 mod series_scan;
 
-use std::cmp::Ordering;
 use std::sync::Arc;
 
 use fsqlite_error::{FrankenError, Result};
@@ -30,7 +30,6 @@ use fsqlite_func::vtab::{
     ColumnContext, IndexInfo, VirtualTable, VirtualTableCursor, VtabModuleMetadata,
 };
 
-pub use decimal_ext::DecimalCollation;
 use fsqlite_types::cx::Cx;
 use fsqlite_types::value::{SmallText, SqliteValue};
 use rand::Rng;
@@ -183,480 +182,15 @@ impl VirtualTableCursor for GenerateSeriesCursor {
         Ok(if self.done { 0 } else { self.current })
     }
 }
+
 // ══════════════════════════════════════════════════════════════════════
-// Decimal extension — exact string-based arithmetic
+// Decimal extension — SQLite's ext/misc/decimal.c, ported in decimal_ext
 // ══════════════════════════════════════════════════════════════════════
-/// Normalize a decimal string to canonical form.
-///
-/// Strips leading zeros (except the one before the decimal point),
-/// ensures there's at least a "0" if the integer part is empty.
-fn decimal_normalize(s: &str) -> Option<String> {
-    let (negative, int_digits, frac_digits) = parse_decimal(s)?;
-    Some(format_decimal(negative, &int_digits, &frac_digits))
-}
 
-/// Parse a decimal string into (negative, integer_digits, fractional_digits).
-fn parse_decimal(s: &str) -> Option<(bool, Vec<u8>, Vec<u8>)> {
-    decimal_ext::parse_decimal(s)
-}
-
-/// Add two non-negative decimal digit sequences (aligned by decimal point).
-///
-/// Returns (integer_digits, fractional_digits) of the sum.
-fn add_unsigned(int_a: &[u8], frac_a: &[u8], int_b: &[u8], frac_b: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    // Pad fractional parts to equal length
-    let frac_len = frac_a.len().max(frac_b.len());
-    let mut fa: Vec<u8> = frac_a.to_vec();
-    fa.resize(frac_len, 0);
-    let mut fb: Vec<u8> = frac_b.to_vec();
-    fb.resize(frac_len, 0);
-
-    // Add fractional part right-to-left
-    let mut carry: u8 = 0;
-    let mut frac_result = vec![0u8; frac_len];
-    for i in (0..frac_len).rev() {
-        let sum = fa[i] + fb[i] + carry;
-        frac_result[i] = sum % 10;
-        carry = sum / 10;
-    }
-
-    // Pad integer parts to equal length
-    let int_len = int_a.len().max(int_b.len());
-    let mut ia = vec![0u8; int_len - int_a.len()];
-    ia.extend_from_slice(int_a);
-    let mut ib = vec![0u8; int_len - int_b.len()];
-    ib.extend_from_slice(int_b);
-
-    // Add integer part right-to-left
-    let mut int_result = vec![0u8; int_len];
-    for i in (0..int_len).rev() {
-        let sum = ia[i] + ib[i] + carry;
-        int_result[i] = sum % 10;
-        carry = sum / 10;
-    }
-    if carry > 0 {
-        int_result.insert(0, carry);
-    }
-
-    (int_result, frac_result)
-}
-
-/// Subtract unsigned b from unsigned a (assumes a >= b).
-fn sub_unsigned(int_a: &[u8], frac_a: &[u8], int_b: &[u8], frac_b: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let frac_len = frac_a.len().max(frac_b.len());
-    let mut fa: Vec<u8> = frac_a.to_vec();
-    fa.resize(frac_len, 0);
-    let mut fb: Vec<u8> = frac_b.to_vec();
-    fb.resize(frac_len, 0);
-
-    let mut borrow: i16 = 0;
-    let mut frac_result = vec![0u8; frac_len];
-    for i in (0..frac_len).rev() {
-        let diff = i16::from(fa[i]) - i16::from(fb[i]) - borrow;
-        if diff < 0 {
-            frac_result[i] = u8::try_from(diff + 10).unwrap_or(0);
-            borrow = 1;
-        } else {
-            frac_result[i] = u8::try_from(diff).unwrap_or(0);
-            borrow = 0;
-        }
-    }
-
-    let int_len = int_a.len().max(int_b.len());
-    let mut ia = vec![0u8; int_len - int_a.len()];
-    ia.extend_from_slice(int_a);
-    let mut ib = vec![0u8; int_len - int_b.len()];
-    ib.extend_from_slice(int_b);
-
-    let mut int_result = vec![0u8; int_len];
-    for i in (0..int_len).rev() {
-        let diff = i16::from(ia[i]) - i16::from(ib[i]) - borrow;
-        if diff < 0 {
-            int_result[i] = u8::try_from(diff + 10).unwrap_or(0);
-            borrow = 1;
-        } else {
-            int_result[i] = u8::try_from(diff).unwrap_or(0);
-            borrow = 0;
-        }
-    }
-
-    (int_result, frac_result)
-}
-
-/// Compare two unsigned decimal values.
-fn cmp_unsigned(int_a: &[u8], frac_a: &[u8], int_b: &[u8], frac_b: &[u8]) -> Ordering {
-    // Compare by number of significant integer digits first
-    let ia = strip_leading_zeros(int_a);
-    let ib = strip_leading_zeros(int_b);
-
-    match ia.len().cmp(&ib.len()) {
-        Ordering::Equal => {}
-        ord => return ord,
-    }
-
-    // Same length integer parts — compare digit by digit
-    for (a, b) in ia.iter().zip(ib.iter()) {
-        match a.cmp(b) {
-            Ordering::Equal => {}
-            ord => return ord,
-        }
-    }
-
-    // Integer parts equal — compare fractional parts
-    let frac_len = frac_a.len().max(frac_b.len());
-    for i in 0..frac_len {
-        let a = frac_a.get(i).copied().unwrap_or(0);
-        let b = frac_b.get(i).copied().unwrap_or(0);
-        match a.cmp(&b) {
-            Ordering::Equal => {}
-            ord => return ord,
-        }
-    }
-
-    Ordering::Equal
-}
-
-fn strip_leading_zeros(digits: &[u8]) -> &[u8] {
-    let start = digits.iter().position(|&d| d != 0).unwrap_or(digits.len());
-    if start == digits.len() {
-        // All zeros — return single zero
-        &digits[digits.len().saturating_sub(1)..]
-    } else {
-        &digits[start..]
-    }
-}
-
-/// Format digit vectors back to a decimal string.
-fn format_decimal(negative: bool, int_digits: &[u8], frac_digits: &[u8]) -> String {
-    let int_str: String = strip_leading_zeros(int_digits)
-        .iter()
-        .map(|d| char::from(b'0' + d))
-        .collect();
-    let int_str = if int_str.is_empty() {
-        "0".to_owned()
-    } else {
-        int_str
-    };
-
-    // Trim trailing zeros from fractional part
-    let frac_end = frac_digits
-        .iter()
-        .rposition(|&d| d != 0)
-        .map_or(0, |p| p + 1);
-    let frac = &frac_digits[..frac_end];
-
-    let result = if frac.is_empty() {
-        int_str
-    } else {
-        let frac_str: String = frac.iter().map(|d| char::from(b'0' + d)).collect();
-        format!("{int_str}.{frac_str}")
-    };
-
-    if negative && result != "0" {
-        format!("-{result}")
-    } else {
-        result
-    }
-}
-
-/// Keep intermediate sums as digits. A carry can make a valid sum wider
-/// than the input parser's expansion limit, even when it later cancels.
-struct Decimal {
-    negative: bool,
-    integer: Vec<u8>,
-    fraction: Vec<u8>,
-}
-
-impl Decimal {
-    fn parse(text: &str) -> Option<Self> {
-        let (negative, integer, fraction) = parse_decimal(text)?;
-        Some(Self {
-            negative,
-            integer,
-            fraction,
-        })
-    }
-
-    fn add(&mut self, other: &Self) {
-        let (a, fa) = (&self.integer, &self.fraction);
-        let (b, fb) = (&other.integer, &other.fraction);
-        (self.integer, self.fraction) = if self.negative == other.negative {
-            add_unsigned(a, fa, b, fb)
-        } else if cmp_unsigned(a, fa, b, fb) == Ordering::Less {
-            self.negative = other.negative;
-            sub_unsigned(b, fb, a, fa)
-        } else {
-            sub_unsigned(a, fa, b, fb)
-        };
-    }
-
-    fn canonical(&self) -> String {
-        format_decimal(self.negative, &self.integer, &self.fraction)
-    }
-}
-
-fn decimal_add_impl(a: &str, b: &str) -> Option<String> {
-    let mut total = Decimal::parse(a)?;
-    total.add(&Decimal::parse(b)?);
-    Some(total.canonical())
-}
-
-/// Perform decimal subtraction: a - b.
-fn decimal_sub_impl(a: &str, b: &str) -> Option<String> {
-    let b_str = b.trim();
-    if b_str.is_empty() {
-        return None;
-    }
-    // a - b = a + (-b)
-    let neg_b = if let Some(stripped) = b_str.strip_prefix('-') {
-        stripped.to_owned()
-    } else if let Some(stripped) = b_str.strip_prefix('+') {
-        format!("-{stripped}")
-    } else {
-        format!("-{b_str}")
-    };
-    decimal_add_impl(a, &neg_b)
-}
-
-/// Perform decimal multiplication: a * b.
-fn decimal_mul_impl(a: &str, b: &str) -> Option<String> {
-    let (neg_a, int_a, frac_a) = parse_decimal(a)?;
-    let (neg_b, int_b, frac_b) = parse_decimal(b)?;
-
-    let result_negative = neg_a != neg_b;
-    let frac_places = frac_a.len() + frac_b.len();
-
-    // Combine integer and fractional into a single digit sequence
-    let mut digits_a: Vec<u8> = int_a;
-    digits_a.extend_from_slice(&frac_a);
-    let mut digits_b: Vec<u8> = int_b;
-    digits_b.extend_from_slice(&frac_b);
-
-    // Grade-school multiplication
-    let len_a = digits_a.len();
-    let len_b = digits_b.len();
-    let mut product = vec![0u16; len_a + len_b];
-
-    for (i, &da) in digits_a.iter().enumerate().rev() {
-        for (j, &db) in digits_b.iter().enumerate().rev() {
-            let pos = i + j + 1;
-            product[pos] += u16::from(da) * u16::from(db);
-            product[i + j] += product[pos] / 10;
-            product[pos] %= 10;
-        }
-    }
-
-    // Convert to u8
-    // Each cell is guaranteed to be 0-9 after carry propagation
-    let product: Vec<u8> = product
-        .iter()
-        .map(|&d| u8::try_from(d).unwrap_or(0))
-        .collect();
-
-    // Split at decimal point
-    let total_len = product.len();
-    let int_end = total_len.saturating_sub(frac_places);
-    let int_digits = &product[..int_end];
-    let frac_digits = &product[int_end..];
-
-    Some(format_decimal(result_negative, int_digits, frac_digits))
-}
-
-/// Compare two decimal values, returning -1, 0, or 1.
-fn decimal_cmp_impl(a: &str, b: &str) -> Option<i64> {
-    let (neg_a, int_a, frac_a) = parse_decimal(a)?;
-    let (neg_b, int_b, frac_b) = parse_decimal(b)?;
-
-    let a_is_zero = int_a.iter().all(|&d| d == 0) && frac_a.iter().all(|&d| d == 0);
-    let b_is_zero = int_b.iter().all(|&d| d == 0) && frac_b.iter().all(|&d| d == 0);
-
-    if a_is_zero && b_is_zero {
-        return Some(0);
-    }
-
-    let result = match (neg_a && !a_is_zero, neg_b && !b_is_zero) {
-        (true, false) => -1,
-        (false, true) => 1,
-        (true, true) => {
-            // Both negative — larger magnitude is smaller
-            match cmp_unsigned(&int_a, &frac_a, &int_b, &frac_b) {
-                Ordering::Less => 1,
-                Ordering::Equal => 0,
-                Ordering::Greater => -1,
-            }
-        }
-        (false, false) => match cmp_unsigned(&int_a, &frac_a, &int_b, &frac_b) {
-            Ordering::Less => -1,
-            Ordering::Equal => 0,
-            Ordering::Greater => 1,
-        },
-    };
-    Some(result)
-}
-
-// ── Decimal scalar functions ─────────────────────────────────────────
-
-/// `decimal(X)` — convert a value to canonical decimal text.
-pub struct DecimalFunc;
-
-impl ScalarFunction for DecimalFunc {
-    fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
-        if args.len() != 1 {
-            return Err(FrankenError::internal(
-                "decimal requires exactly 1 argument",
-            ));
-        }
-        if args[0].is_null() {
-            return Ok(SqliteValue::Null);
-        }
-        // REAL and eight-byte BLOB inputs describe a binary64 value, not
-        // its rounded display text. Preserve the legacy TEXT normalization
-        // contract (including pass-through for malformed text) separately.
-        if let SqliteValue::Text(text) = &args[0] {
-            return Ok(decimal_normalize(text).map_or_else(
-                || args[0].clone(),
-                |value| SqliteValue::Text(SmallText::from_string(value)),
-            ));
-        }
-        Ok(
-            decimal_ext::value_to_decimal(&args[0]).map_or(SqliteValue::Null, |value| {
-                SqliteValue::Text(SmallText::from_string(value))
-            }),
-        )
-    }
-
-    fn num_args(&self) -> i32 {
-        1
-    }
-
-    fn name(&self) -> &'static str {
-        "decimal"
-    }
-}
-
-/// `decimal_add(X, Y)` — exact decimal addition.
-pub struct DecimalAddFunc;
-
-impl ScalarFunction for DecimalAddFunc {
-    fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
-        if args.len() != 2 {
-            return Err(FrankenError::internal(
-                "decimal_add requires exactly 2 arguments",
-            ));
-        }
-        if args[0].is_null() || args[1].is_null() {
-            return Ok(SqliteValue::Null);
-        }
-        let a = args[0].to_text();
-        let b = args[1].to_text();
-        debug!(a = %a, b = %b, "decimal_add invoked");
-        Ok(match decimal_add_impl(&a, &b) {
-            Some(result) => SqliteValue::Text(SmallText::from_string(result)),
-            None => SqliteValue::Null,
-        })
-    }
-
-    fn num_args(&self) -> i32 {
-        2
-    }
-
-    fn name(&self) -> &'static str {
-        "decimal_add"
-    }
-}
-
-/// `decimal_sub(X, Y)` — exact decimal subtraction.
-pub struct DecimalSubFunc;
-
-impl ScalarFunction for DecimalSubFunc {
-    fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
-        if args.len() != 2 {
-            return Err(FrankenError::internal(
-                "decimal_sub requires exactly 2 arguments",
-            ));
-        }
-        if args[0].is_null() || args[1].is_null() {
-            return Ok(SqliteValue::Null);
-        }
-        let a = args[0].to_text();
-        let b = args[1].to_text();
-        debug!(a = %a, b = %b, "decimal_sub invoked");
-        Ok(match decimal_sub_impl(&a, &b) {
-            Some(result) => SqliteValue::Text(SmallText::from_string(result)),
-            None => SqliteValue::Null,
-        })
-    }
-
-    fn num_args(&self) -> i32 {
-        2
-    }
-
-    fn name(&self) -> &'static str {
-        "decimal_sub"
-    }
-}
-
-/// `decimal_mul(X, Y)` — exact decimal multiplication.
-pub struct DecimalMulFunc;
-
-impl ScalarFunction for DecimalMulFunc {
-    fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
-        if args.len() != 2 {
-            return Err(FrankenError::internal(
-                "decimal_mul requires exactly 2 arguments",
-            ));
-        }
-        if args[0].is_null() || args[1].is_null() {
-            return Ok(SqliteValue::Null);
-        }
-        let a = args[0].to_text();
-        let b = args[1].to_text();
-        debug!(a = %a, b = %b, "decimal_mul invoked");
-        Ok(match decimal_mul_impl(&a, &b) {
-            Some(result) => SqliteValue::Text(SmallText::from_string(result)),
-            None => SqliteValue::Null,
-        })
-    }
-
-    fn num_args(&self) -> i32 {
-        2
-    }
-
-    fn name(&self) -> &'static str {
-        "decimal_mul"
-    }
-}
-
-/// `decimal_cmp(X, Y)` — compare two decimals, returning -1, 0, or 1.
-pub struct DecimalCmpFunc;
-
-impl ScalarFunction for DecimalCmpFunc {
-    fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
-        if args.len() != 2 {
-            return Err(FrankenError::internal(
-                "decimal_cmp requires exactly 2 arguments",
-            ));
-        }
-        if args[0].is_null() || args[1].is_null() {
-            return Ok(SqliteValue::Null);
-        }
-        let a = args[0].to_text();
-        let b = args[1].to_text();
-        debug!(a = %a, b = %b, "decimal_cmp invoked");
-        Ok(match decimal_cmp_impl(&a, &b) {
-            Some(result) => SqliteValue::Integer(result),
-            None => SqliteValue::Null,
-        })
-    }
-
-    fn num_args(&self) -> i32 {
-        2
-    }
-
-    fn name(&self) -> &'static str {
-        "decimal_cmp"
-    }
-}
+pub use decimal_ext::{
+    DecimalAddFunc, DecimalCmpFunc, DecimalCollation, DecimalFunc, DecimalMulFunc, DecimalSubFunc,
+    DecimalSumFunc, DecimalSumState,
+};
 
 // ══════════════════════════════════════════════════════════════════════
 // UUID extension
@@ -984,12 +518,7 @@ impl ScalarFunction for Ieee754 {
 
 /// Register miscellaneous scalars and the decimal aggregate and window function.
 pub fn register_misc_scalars(registry: &mut FunctionRegistry) {
-    info!("misc extension: registering functions");
-    registry.register_scalar(DecimalFunc);
-    registry.register_scalar(DecimalAddFunc);
-    registry.register_scalar(DecimalSubFunc);
-    registry.register_scalar(DecimalMulFunc);
-    registry.register_scalar(DecimalCmpFunc);
+    info!("misc extension: registering scalar functions");
     decimal_ext::register(registry);
     registry.register_scalar(UuidFunc);
     registry.register_scalar(UuidStrFunc);
@@ -1192,148 +721,8 @@ mod tests {
         assert_eq!(cursor.step, 1);
         assert!(!cursor.eof());
     }
-    // ── decimal ──────────────────────────────────────────────────────
-
-    #[test]
-    fn test_decimal_normalize() {
-        assert_eq!(decimal_normalize("1.23"), Some("1.23".to_owned()));
-        assert_eq!(decimal_normalize("001.230"), Some("1.23".to_owned()));
-        assert_eq!(decimal_normalize("0.0"), Some("0".to_owned()));
-        assert_eq!(decimal_normalize("-1.50"), Some("-1.5".to_owned()));
-        assert_eq!(decimal_normalize("42"), Some("42".to_owned()));
-    }
-
-    #[test]
-    fn test_decimal_func_basic() {
-        let args = [SqliteValue::Text("1.23".into())];
-        let result = DecimalFunc.invoke(&args).unwrap();
-        assert_eq!(result, SqliteValue::Text("1.23".into()));
-    }
-
-    #[test]
-    fn test_decimal_func_null() {
-        let args = [SqliteValue::Null];
-        let result = DecimalFunc.invoke(&args).unwrap();
-        assert_eq!(result, SqliteValue::Null);
-    }
-
-    #[test]
-    fn test_decimal_add() {
-        let args = [
-            SqliteValue::Text("1.1".into()),
-            SqliteValue::Text("2.2".into()),
-        ];
-        let result = DecimalAddFunc.invoke(&args).unwrap();
-        assert_eq!(result, SqliteValue::Text("3.3".into()));
-    }
-
-    #[test]
-    fn test_decimal_add_no_fp_loss() {
-        // This would be 0.30000000000000004 in floating point
-        let args = [
-            SqliteValue::Text("0.1".into()),
-            SqliteValue::Text("0.2".into()),
-        ];
-        let result = DecimalAddFunc.invoke(&args).unwrap();
-        assert_eq!(
-            result,
-            SqliteValue::Text("0.3".into()),
-            "decimal_add should avoid floating-point precision loss"
-        );
-    }
-
-    #[test]
-    fn test_decimal_sub() {
-        let args = [
-            SqliteValue::Text("5.00".into()),
-            SqliteValue::Text("1.23".into()),
-        ];
-        let result = DecimalSubFunc.invoke(&args).unwrap();
-        assert_eq!(result, SqliteValue::Text("3.77".into()));
-    }
-
-    #[test]
-    fn test_decimal_sub_negative_result() {
-        let args = [
-            SqliteValue::Text("1.0".into()),
-            SqliteValue::Text("3.0".into()),
-        ];
-        let result = DecimalSubFunc.invoke(&args).unwrap();
-        assert_eq!(result, SqliteValue::Text("-2".into()));
-    }
-
-    #[test]
-    fn test_decimal_mul() {
-        let args = [
-            SqliteValue::Text("1.5".into()),
-            SqliteValue::Text("2.5".into()),
-        ];
-        let result = DecimalMulFunc.invoke(&args).unwrap();
-        assert_eq!(result, SqliteValue::Text("3.75".into()));
-    }
-
-    #[test]
-    fn test_decimal_mul_large() {
-        let args = [
-            SqliteValue::Text("1.1".into()),
-            SqliteValue::Text("2.0".into()),
-        ];
-        let result = DecimalMulFunc.invoke(&args).unwrap();
-        assert_eq!(result, SqliteValue::Text("2.2".into()));
-    }
-
-    #[test]
-    fn test_decimal_cmp_less() {
-        let args = [
-            SqliteValue::Text("1.23".into()),
-            SqliteValue::Text("4.56".into()),
-        ];
-        let result = DecimalCmpFunc.invoke(&args).unwrap();
-        assert_eq!(result, SqliteValue::Integer(-1));
-    }
-
-    #[test]
-    fn test_decimal_cmp_greater() {
-        let args = [
-            SqliteValue::Text("4.56".into()),
-            SqliteValue::Text("1.23".into()),
-        ];
-        let result = DecimalCmpFunc.invoke(&args).unwrap();
-        assert_eq!(result, SqliteValue::Integer(1));
-    }
-
-    #[test]
-    fn test_decimal_cmp_equal() {
-        let args = [
-            SqliteValue::Text("1.0".into()),
-            SqliteValue::Text("1.0".into()),
-        ];
-        let result = DecimalCmpFunc.invoke(&args).unwrap();
-        assert_eq!(result, SqliteValue::Integer(0));
-    }
-
-    #[test]
-    fn test_decimal_cmp_negative() {
-        let args = [
-            SqliteValue::Text("-5".into()),
-            SqliteValue::Text("3".into()),
-        ];
-        let result = DecimalCmpFunc.invoke(&args).unwrap();
-        assert_eq!(result, SqliteValue::Integer(-1));
-    }
-
-    #[test]
-    fn test_decimal_precision_financial() {
-        // Common financial precision test: 19.99 * 100 = 1999
-        let result = decimal_mul_impl("19.99", "100");
-        assert_eq!(result, Some("1999".to_owned()));
-
-        // Chained operations: (10.50 + 3.75) * 2 = 28.50
-        let sum = decimal_add_impl("10.50", "3.75");
-        assert_eq!(sum, Some("14.25".to_owned()));
-        let product = decimal_mul_impl(sum.as_ref().unwrap(), "2");
-        assert_eq!(product, Some("28.5".to_owned()));
-    }
+    // The decimal functions' tests live in decimal_ext.rs, with the stock
+    // SQLite 3.54.1 values they are checked against.
 
     // ── uuid ──────────────────────────────────────────────────────────
 
@@ -1537,10 +926,25 @@ mod tests {
         let mut registry = FunctionRegistry::new();
         register_misc_scalars(&mut registry);
         assert!(registry.find_scalar("decimal", 1).is_some());
+        assert!(registry.find_scalar("decimal", 2).is_some());
+        assert!(registry.find_scalar("decimal_exp", 1).is_some());
+        assert!(registry.find_scalar("decimal_exp", 2).is_some());
         assert!(registry.find_scalar("decimal_add", 2).is_some());
         assert!(registry.find_scalar("decimal_sub", 2).is_some());
         assert!(registry.find_scalar("decimal_mul", 2).is_some());
         assert!(registry.find_scalar("decimal_cmp", 2).is_some());
+        assert!(registry.find_scalar("decimal_pow2", 1).is_some());
+        assert!(registry.find_aggregate("decimal_sum", 1).is_some());
+        assert!(registry.find_window("decimal_sum", 1).is_some());
+        for (name, count) in [("decimal", 3), ("decimal_add", 1)] {
+            let function = registry.find_scalar(name, count).unwrap();
+            let args = vec![SqliteValue::Null; usize::try_from(count).unwrap()];
+            assert!(matches!(
+                function.invoke(&args),
+                Err(FrankenError::FunctionError(message))
+                    if message == format!("wrong number of arguments to function {name}()")
+            ));
+        }
         assert!(registry.find_scalar("uuid", 0).is_some());
         assert!(registry.find_scalar("uuid_str", 1).is_some());
         assert!(registry.find_scalar("uuid_blob", 1).is_some());
@@ -1702,145 +1106,6 @@ mod tests {
         );
         assert!(!values.is_empty());
         assert_eq!(values[0], i64::MIN + 2);
-    }
-
-    // ── Decimal: normalization edge cases ─────────────────────────────────
-
-    #[test]
-    fn test_decimal_normalize_zero() {
-        assert_eq!(decimal_normalize("0"), Some("0".to_owned()));
-        assert_eq!(decimal_normalize("0.0"), Some("0".to_owned()));
-        assert_eq!(decimal_normalize("000.000"), Some("0".to_owned()));
-    }
-
-    #[test]
-    fn test_decimal_normalize_negative_zero() {
-        // Negative zero should normalize to "0"
-        let result = decimal_normalize("-0.0");
-        assert!(result == Some("0".to_owned()) || result == Some("-0".to_owned()));
-    }
-
-    #[test]
-    fn test_decimal_normalize_integer() {
-        assert_eq!(decimal_normalize("42"), Some("42".to_owned()));
-        assert_eq!(decimal_normalize("00042"), Some("42".to_owned()));
-    }
-
-    #[test]
-    fn test_decimal_normalize_trailing_zeros() {
-        assert_eq!(decimal_normalize("1.50000"), Some("1.5".to_owned()));
-        assert_eq!(decimal_normalize("3.14000"), Some("3.14".to_owned()));
-    }
-
-    // ── Decimal: arithmetic edge cases ───────────────────────────────────
-
-    #[test]
-    fn test_decimal_add_zeros() {
-        assert_eq!(decimal_add_impl("0", "0"), Some("0".to_owned()));
-    }
-
-    #[test]
-    fn test_decimal_add_negative_plus_positive() {
-        let result = decimal_add_impl("-5", "3");
-        assert_eq!(result, Some("-2".to_owned()));
-    }
-
-    #[test]
-    fn test_decimal_add_positive_plus_negative() {
-        let result = decimal_add_impl("3", "-5");
-        assert_eq!(result, Some("-2".to_owned()));
-    }
-
-    #[test]
-    fn test_decimal_sub_same_number() {
-        assert_eq!(decimal_sub_impl("42.5", "42.5"), Some("0".to_owned()));
-    }
-
-    #[test]
-    fn test_decimal_sub_produces_negative() {
-        let result = decimal_sub_impl("1", "5");
-        assert_eq!(result, Some("-4".to_owned()));
-    }
-
-    #[test]
-    fn test_decimal_mul_by_zero() {
-        assert_eq!(decimal_mul_impl("12345.6789", "0"), Some("0".to_owned()));
-    }
-
-    #[test]
-    fn test_decimal_mul_by_one() {
-        assert_eq!(decimal_mul_impl("3.14", "1"), Some("3.14".to_owned()));
-    }
-
-    #[test]
-    fn test_decimal_mul_negative_times_negative() {
-        let result = decimal_mul_impl("-3", "-4");
-        assert_eq!(result, Some("12".to_owned()));
-    }
-
-    #[test]
-    fn test_decimal_mul_small_decimals() {
-        let result = decimal_mul_impl("0.001", "0.001");
-        assert_eq!(result, Some("0.000001".to_owned()));
-    }
-
-    #[test]
-    fn test_decimal_cmp_equal_values() {
-        assert_eq!(decimal_cmp_impl("3.14", "3.14"), Some(0));
-    }
-
-    #[test]
-    fn test_decimal_cmp_leading_zeros_equal() {
-        assert_eq!(decimal_cmp_impl("007.50", "7.5"), Some(0));
-    }
-
-    #[test]
-    fn test_decimal_cmp_negative_ordering() {
-        assert_eq!(decimal_cmp_impl("-10", "-5"), Some(-1));
-        assert_eq!(decimal_cmp_impl("-5", "-10"), Some(1));
-    }
-
-    // ── Decimal: scalar function null handling ───────────────────────────
-
-    #[test]
-    fn test_decimal_add_func_null_propagation() {
-        let result = DecimalAddFunc
-            .invoke(&[
-                SqliteValue::Null,
-                SqliteValue::Text(SmallText::from_string("1")),
-            ])
-            .unwrap();
-        assert_eq!(result, SqliteValue::Null);
-    }
-
-    #[test]
-    fn test_decimal_sub_func_null_propagation() {
-        let result = DecimalSubFunc
-            .invoke(&[
-                SqliteValue::Text(SmallText::from_string("1")),
-                SqliteValue::Null,
-            ])
-            .unwrap();
-        assert_eq!(result, SqliteValue::Null);
-    }
-
-    #[test]
-    fn test_decimal_mul_func_null_propagation() {
-        let result = DecimalMulFunc
-            .invoke(&[SqliteValue::Null, SqliteValue::Null])
-            .unwrap();
-        assert_eq!(result, SqliteValue::Null);
-    }
-
-    #[test]
-    fn test_decimal_cmp_func_null_propagation() {
-        let result = DecimalCmpFunc
-            .invoke(&[
-                SqliteValue::Null,
-                SqliteValue::Text(SmallText::from_string("1")),
-            ])
-            .unwrap();
-        assert_eq!(result, SqliteValue::Null);
     }
 
     // ── UUID: malformed input ────────────────────────────────────────────

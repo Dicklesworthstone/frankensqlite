@@ -438,6 +438,7 @@ fn is_builtin_aggregate(name: &str, arg_count: usize) -> bool {
     const AGGREGATES: &[&str] = &[
         "avg",
         "count",
+        "decimal_sum",
         "group_concat",
         "json_group_array",
         "json_group_object",

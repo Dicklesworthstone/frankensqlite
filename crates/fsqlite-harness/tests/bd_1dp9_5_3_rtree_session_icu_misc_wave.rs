@@ -378,7 +378,10 @@ fn test_unit_misc_decimal_and_uuid_conversion_invariants() -> Result<(), String>
             SqliteValue::Text("0.55".into()),
         ])
         .map_err(|error| format!("bead_id={BEAD_ID} case=decimal_add_failed error={error}"))?;
-    assert_eq!(sum, SqliteValue::Text("124".into()));
+    // GATE-CHANGE (bd-b0rs4): stock SQLite 3.54.1's decimal_add keeps the
+    // longer input's three fraction digits: 124.000, not the 124 this pinned
+    // while fsqlite-ext-misc trimmed them (oracle probe t187 p13, 2026-12-07).
+    assert_eq!(sum, SqliteValue::Text("124.000".into()));
 
     let cmp = DecimalCmpFunc
         .invoke(&[

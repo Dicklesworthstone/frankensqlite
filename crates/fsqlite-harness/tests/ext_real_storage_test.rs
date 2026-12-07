@@ -689,10 +689,14 @@ fn misc_decimal_sum_after_reopen_and_over_sliding_frames() {
             .query("SELECT decimal_sum(x) FROM amounts GROUP BY bucket ORDER BY bucket")
             .await
             .expect("groups");
+        // GATE-CHANGE (bd-b0rs4): every value here is what SQLite 3.54.1's
+        // shell (shell.c compiles ext/misc/decimal.c) returns for the same
+        // statement. The sum keeps the longest fraction of its inputs, reads
+        // malformed text as 0 and is 0, not NULL, over NULL rows alone.
         assert_eq!(groups.len(), 3);
-        assert_eq!(groups[0].values(), &[SqliteValue::Text("1".into())]);
-        assert_eq!(groups[1].values(), &[SqliteValue::Null]);
-        assert_eq!(groups[2].values(), &[SqliteValue::Null]);
+        assert_eq!(groups[0].values(), &[SqliteValue::Text("1.000".into())]);
+        assert_eq!(groups[1].values(), &[SqliteValue::Text("-1.25".into())]);
+        assert_eq!(groups[2].values(), &[SqliteValue::Text("0".into())]);
         let empty = conn
             .query_row("SELECT decimal_sum(x) FROM amounts WHERE id < 0")
             .await
@@ -706,19 +710,18 @@ fn misc_decimal_sum_after_reopen_and_over_sliding_frames() {
             .await
             .expect("sliding sums");
         let expected = [
-            Some("1000000000000000000000000000000"),
-            Some("1000000000000000000000000000001"),
-            Some("1"),
-            Some("-1000000000000000000000000000000"),
-            None,
-            None,
-            Some("-1.25"),
-            None,
+            "1000000000000000000000000000000",
+            "1000000000000000000000000000001.000",
+            "1.000",
+            "-1000000000000000000000000000000.000",
+            "0",
+            "0.25",
+            "-1.25",
+            "0",
         ];
         assert_eq!(rows.len(), expected.len());
         for (row, value) in rows.iter().zip(expected) {
-            let wanted = value.map_or(SqliteValue::Null, |v| SqliteValue::Text(v.into()));
-            assert_eq!(row.values(), &[wanted]);
+            assert_eq!(row.values(), &[SqliteValue::Text(value.into())]);
         }
         for sql in ["SELECT decimal_sum(1, 2)", "SELECT decimal_sum() OVER ()"] {
             let error = conn.query(sql).await.expect_err("wrong arity");

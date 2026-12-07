@@ -500,9 +500,15 @@ fn connection_runtime_state_tags_document_extension_reachability() {
             .any(|entry| entry.name == "FTS3 virtual table"),
         "FTS3 virtual table should be tagged as connection-runtime-unwired"
     );
+    // decimal_sum() is registered as an aggregate and a window function since
+    // bd-b0rs4 and dispatches through the connection path (see below).
     assert!(
-        unwired.iter().all(|entry| entry.name != "decimal_sum()"),
-        "decimal_sum() has a live SQL aggregate and window implementation"
+        wired.iter().any(|entry| entry.name == "decimal_sum()"),
+        "decimal_sum() should be tagged as connection-runtime-wired"
+    );
+    assert!(
+        !unwired.iter().any(|entry| entry.name == "decimal_sum()"),
+        "decimal_sum() must not also be tagged as connection-runtime-unwired"
     );
     assert!(
         unwired
@@ -609,6 +615,21 @@ fn connection_runtime_wired_extension_surfaces_dispatch_through_connection_path(
             }
             other => panic!("uuid() should return text, got {other:?}"),
         }
+
+        // Stock 3.54.1 (shell.c compiles ext/misc/decimal.c) gives 0.00: the
+        // sum keeps the longest fraction among its inputs (bd-b0rs4).
+        let decimal_rows = conn
+            .query(
+                "SELECT decimal_sum(v) FROM \
+                 (SELECT '0.10' AS v UNION ALL SELECT '0.2' UNION ALL SELECT '-0.30');",
+            )
+            .await
+            .expect("decimal_sum() should dispatch through the connection path");
+        assert_eq!(decimal_rows.len(), 1);
+        assert_eq!(
+            decimal_rows[0].values(),
+            &[SqliteValue::Text("0.00".into())]
+        );
 
         let geopoly_rows = conn
             .query(
