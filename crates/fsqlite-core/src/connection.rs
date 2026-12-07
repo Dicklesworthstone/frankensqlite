@@ -107849,17 +107849,17 @@ impl Connection {
         Ok(steps)
     }
 
-    /// bd-xl98m (GH #207/#213): rewrite a *parenless* eponymous no-arg pragma
-    /// table-valued function used as a bare FROM source
-    /// (`SELECT * FROM pragma_compile_options`) into the equivalent call form
-    /// (`pragma_compile_options()`), so the existing table-function execution
-    /// Rewrite bare eponymous `pragma_<name>` references (when not shadowed by a
-    /// real table, view, or in-scope CTE) into `TableOrSubquery::TableFunction`,
-    /// and bind missing hidden `arg`/`schema` arguments from top-level `WHERE`,
-    /// `JOIN ON`, and `JOIN USING` equalities, dropping each WHERE or ON
-    /// equality that became an argument (matching SQLite's
-    /// `pragmaVtabBestIndex`). Returns a borrowed statement when no pragma TVF
-    /// appears, so the common path pays only a cheap scan with zero clones.
+    /// bd-xl98m (GH #207/#213): rewrite a *parenless* eponymous table-valued
+    /// function used as a bare FROM source (`SELECT * FROM
+    /// pragma_compile_options`, `... FROM json_each WHERE json = ?`) into the
+    /// equivalent call form, so the existing table-function execution serves
+    /// it. A bare name is rewritten only when no real table, view, or in-scope
+    /// CTE shadows it, and its missing hidden arguments are bound from
+    /// top-level `WHERE`, `JOIN ON`, and `JOIN USING` equalities, dropping each
+    /// WHERE or ON equality that became an argument (matching SQLite's
+    /// `pragmaVtabBestIndex`). Returns a borrowed statement when no such
+    /// function appears, so the common path pays only a cheap scan with zero
+    /// clones.
     fn rewrite_statement_bare_pragma_table_functions<'a>(
         &self,
         statement: &'a Statement,
@@ -107870,15 +107870,35 @@ impl Connection {
                 Cow::Owned(rewritten) => Cow::Owned(Statement::Select(rewritten)),
             },
             Statement::Insert(insert) => {
-                let needs_rewrite = matches!(
-                    &insert.source,
-                    fsqlite_ast::InsertSource::Select(select)
-                        if select_may_need_pragma_tvf_rewrite(select)
-                ) || insert.with.as_ref().is_some_and(|with| {
-                    with.ctes
-                        .iter()
-                        .any(|cte| select_may_need_pragma_tvf_rewrite(&cte.query))
-                });
+                let source_needs_rewrite = match &insert.source {
+                    fsqlite_ast::InsertSource::Select(select) => {
+                        select_may_need_pragma_tvf_rewrite(select)
+                    }
+                    // bd-f21t9: a VALUES row, RETURNING column or DO UPDATE
+                    // clause can hold a subquery naming one too.
+                    fsqlite_ast::InsertSource::Values(rows) => {
+                        rows.iter().flatten().any(expr_may_need_pragma_tvf_rewrite)
+                    }
+                    fsqlite_ast::InsertSource::DefaultValues => false,
+                };
+                let needs_rewrite = source_needs_rewrite
+                    || insert.with.as_ref().is_some_and(|with| {
+                        with.ctes
+                            .iter()
+                            .any(|cte| select_may_need_pragma_tvf_rewrite(&cte.query))
+                    })
+                    || result_column_exprs(&insert.returning).any(expr_may_need_pragma_tvf_rewrite)
+                    || insert.upsert.iter().any(|upsert| {
+                        matches!(
+                            &upsert.action,
+                            UpsertAction::Update { assignments, where_clause }
+                                if assignments.iter().any(|assignment| {
+                                    expr_may_need_pragma_tvf_rewrite(&assignment.value)
+                                }) || where_clause
+                                    .as_deref()
+                                    .is_some_and(expr_may_need_pragma_tvf_rewrite)
+                        )
+                    });
                 if !needs_rewrite {
                     return Cow::Borrowed(statement);
                 }
@@ -107892,8 +107912,35 @@ impl Connection {
                         self.rewrite_bare_pragma_in_statement(&mut cte.query, &outer_scope);
                     }
                 }
-                if let fsqlite_ast::InsertSource::Select(select) = &mut owned.source {
-                    self.rewrite_bare_pragma_in_statement(select, &outer_scope);
+                match &mut owned.source {
+                    fsqlite_ast::InsertSource::Select(select) => {
+                        self.rewrite_bare_pragma_in_statement(select, &outer_scope);
+                    }
+                    fsqlite_ast::InsertSource::Values(rows) => {
+                        for expr in rows.iter_mut().flatten() {
+                            self.rewrite_bare_pragma_in_expr(expr, &outer_scope);
+                        }
+                    }
+                    fsqlite_ast::InsertSource::DefaultValues => {}
+                }
+                for column in &mut owned.returning {
+                    if let ResultColumn::Expr { expr, .. } = column {
+                        self.rewrite_bare_pragma_in_expr(expr, &outer_scope);
+                    }
+                }
+                for upsert in &mut owned.upsert {
+                    if let UpsertAction::Update {
+                        assignments,
+                        where_clause,
+                    } = &mut upsert.action
+                    {
+                        for assignment in assignments {
+                            self.rewrite_bare_pragma_in_expr(&mut assignment.value, &outer_scope);
+                        }
+                        if let Some(expr) = where_clause {
+                            self.rewrite_bare_pragma_in_expr(expr, &outer_scope);
+                        }
+                    }
                 }
                 Cow::Owned(Statement::Insert(owned))
             }
@@ -107914,8 +107961,110 @@ impl Connection {
                 }
                 Cow::Owned(Statement::CreateTable(owned))
             }
+            // bd-f21t9: a bare `json_each` or `pragma_table_info` in an UPDATE
+            // or DELETE subquery, or as an UPDATE ... FROM source, otherwise
+            // reaches the catalog as a table name ("no such table").
+            Statement::Update(update) => {
+                if !dml_clauses_may_need_pragma_tvf_rewrite(
+                    update.with.as_ref(),
+                    update.where_clause.as_ref(),
+                    &update.returning,
+                    &update.order_by,
+                    update.limit.as_ref(),
+                ) && !update
+                    .assignments
+                    .iter()
+                    .any(|assignment| expr_may_need_pragma_tvf_rewrite(&assignment.value))
+                    && !update
+                        .from
+                        .as_ref()
+                        .is_some_and(from_may_need_pragma_tvf_rewrite)
+                {
+                    return Cow::Borrowed(statement);
+                }
+                let mut owned =
+                    canonicalize_update_placeholders(update).unwrap_or_else(|_| update.clone());
+                let scope = self.rewrite_bare_pragma_in_dml_clauses(
+                    owned.with.as_mut(),
+                    owned.where_clause.as_mut(),
+                    &mut owned.returning,
+                    &mut owned.order_by,
+                    owned.limit.as_mut(),
+                );
+                for assignment in &mut owned.assignments {
+                    self.rewrite_bare_pragma_in_expr(&mut assignment.value, &scope);
+                }
+                // A FROM source only takes the call form here. Its hidden
+                // arguments are bound by the SELECT that replays the join
+                // (update_from_needs_select_path routes a table-valued function
+                // there), whose FROM lists the target first, so an equality
+                // naming the target binds as it does in stock.
+                if let Some(from) = &mut owned.from {
+                    self.rewrite_bare_pragma_in_from_clause(from, &scope);
+                }
+                Cow::Owned(Statement::Update(owned))
+            }
+            Statement::Delete(delete) => {
+                if !dml_clauses_may_need_pragma_tvf_rewrite(
+                    delete.with.as_ref(),
+                    delete.where_clause.as_ref(),
+                    &delete.returning,
+                    &delete.order_by,
+                    delete.limit.as_ref(),
+                ) {
+                    return Cow::Borrowed(statement);
+                }
+                let mut owned =
+                    canonicalize_delete_placeholders(delete).unwrap_or_else(|_| delete.clone());
+                self.rewrite_bare_pragma_in_dml_clauses(
+                    owned.with.as_mut(),
+                    owned.where_clause.as_mut(),
+                    &mut owned.returning,
+                    &mut owned.order_by,
+                    owned.limit.as_mut(),
+                );
+                Cow::Owned(Statement::Delete(owned))
+            }
             _ => Cow::Borrowed(statement),
         }
+    }
+
+    /// Rewrite the clauses an UPDATE and a DELETE share, and return the names
+    /// of the statement's CTEs, which shadow a bare function name in the rest.
+    fn rewrite_bare_pragma_in_dml_clauses(
+        &self,
+        with: Option<&mut fsqlite_ast::WithClause>,
+        where_clause: Option<&mut Expr>,
+        returning: &mut [ResultColumn],
+        order_by: &mut [OrderingTerm],
+        limit: Option<&mut LimitClause>,
+    ) -> Vec<String> {
+        let scope: Vec<String> = with.as_ref().map_or_else(Vec::new, |with| {
+            with.ctes.iter().map(|cte| cte.name.clone()).collect()
+        });
+        if let Some(with) = with {
+            for cte in &mut with.ctes {
+                self.rewrite_bare_pragma_in_statement(&mut cte.query, &scope);
+            }
+        }
+        if let Some(expr) = where_clause {
+            self.rewrite_bare_pragma_in_expr(expr, &scope);
+        }
+        for column in returning {
+            if let ResultColumn::Expr { expr, .. } = column {
+                self.rewrite_bare_pragma_in_expr(expr, &scope);
+            }
+        }
+        for term in order_by {
+            self.rewrite_bare_pragma_in_expr(&mut term.expr, &scope);
+        }
+        if let Some(limit) = limit {
+            self.rewrite_bare_pragma_in_expr(&mut limit.limit, &scope);
+            if let Some(offset) = &mut limit.offset {
+                self.rewrite_bare_pragma_in_expr(offset, &scope);
+            }
+        }
+        scope
     }
 
     fn rewrite_bare_pragma_table_functions<'a>(
@@ -161485,6 +161634,33 @@ fn table_function_may_expose_column(name: &str, column: &str, include_hidden: bo
 
 fn select_may_need_pragma_tvf_rewrite(select: &SelectStatement) -> bool {
     select_may_need_pragma_tvf_rewrite_iter(select)
+}
+
+/// Whether the WITH, WHERE, RETURNING, ORDER BY or LIMIT clause an UPDATE or
+/// DELETE carries may name a parenless eponymous table-valued function.
+fn dml_clauses_may_need_pragma_tvf_rewrite(
+    with: Option<&fsqlite_ast::WithClause>,
+    where_clause: Option<&Expr>,
+    returning: &[ResultColumn],
+    order_by: &[OrderingTerm],
+    limit: Option<&LimitClause>,
+) -> bool {
+    with.is_some_and(|with| {
+        with.ctes
+            .iter()
+            .any(|cte| select_may_need_pragma_tvf_rewrite(&cte.query))
+    }) || where_clause.is_some_and(expr_may_need_pragma_tvf_rewrite)
+        || result_column_exprs(returning).any(expr_may_need_pragma_tvf_rewrite)
+        || order_by
+            .iter()
+            .any(|term| expr_may_need_pragma_tvf_rewrite(&term.expr))
+        || limit.is_some_and(|limit| {
+            expr_may_need_pragma_tvf_rewrite(&limit.limit)
+                || limit
+                    .offset
+                    .as_ref()
+                    .is_some_and(expr_may_need_pragma_tvf_rewrite)
+        })
 }
 
 fn expr_contains_anonymous_placeholder(expr: &Expr) -> bool {

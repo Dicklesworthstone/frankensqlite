@@ -4103,7 +4103,20 @@ pub(super) async fn rewrite_expr_bottom_up(
 
 /// Iterative replacement for `select_may_need_pragma_tvf_rewrite`.
 pub(super) fn select_may_need_pragma_tvf_rewrite_iter(root: &SelectStatement) -> bool {
-    let mut stack = vec![DeepSubqueryItem::Select(root)];
+    items_may_need_pragma_tvf_rewrite(vec![DeepSubqueryItem::Select(root)])
+}
+
+/// `select_may_need_pragma_tvf_rewrite_iter` for one expression.
+pub(super) fn expr_may_need_pragma_tvf_rewrite(root: &Expr) -> bool {
+    items_may_need_pragma_tvf_rewrite(vec![DeepSubqueryItem::Expr(root)])
+}
+
+/// `select_may_need_pragma_tvf_rewrite_iter` for one FROM clause.
+pub(super) fn from_may_need_pragma_tvf_rewrite(root: &FromClause) -> bool {
+    items_may_need_pragma_tvf_rewrite(vec![DeepSubqueryItem::From(root)])
+}
+
+fn items_may_need_pragma_tvf_rewrite(mut stack: Vec<DeepSubqueryItem<'_>>) -> bool {
     while let Some(item) = stack.pop() {
         match item {
             DeepSubqueryItem::Select(sel) => {
