@@ -630,60 +630,65 @@ fn sqlite_text_until_nul(text: &str) -> &str {
 
 // ── length(X) ────────────────────────────────────────────────────────────
 
+/// `length(value)`: the characters of TEXT before its first NUL, the bytes of
+/// a BLOB, the characters of a number's text, and NULL for NULL.
+#[allow(clippy::cast_possible_wrap)]
+#[must_use]
+pub fn length_value(value: &SqliteValue) -> SqliteValue {
+    let len = match value {
+        SqliteValue::Null => return SqliteValue::Null,
+        // bd-w4pr1.13.28: a value that is not Raw is valid UTF-8 already,
+        // and `as_str` on an inline value would validate it again. Count
+        // its stored bytes: up to the first NUL, every byte that does not
+        // continue a UTF-8 sequence starts a character.
+        SqliteValue::Text(s) if s.is_valid_utf8() => {
+            let bytes = s.as_bytes_direct();
+            let text = &bytes[..bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len())];
+            if text.is_ascii() {
+                text.len()
+            } else {
+                text.iter().filter(|&&b| b & 0xC0 != 0x80).count()
+            }
+        }
+        SqliteValue::Text(s) => {
+            // Match bundled SQLite 3.54: a non-ASCII byte starts a
+            // character and consumes any following continuation bytes.
+            // Count stored bytes without lossy replacement characters.
+            let text = text_bytes_until_nul(s.as_bytes_direct());
+            let mut length = 0;
+            let mut index = 0;
+            while index < text.len() {
+                let first = text[index];
+                index += 1;
+                length += 1;
+                if first >= 0x80 {
+                    while index < text.len() && text[index] & 0xC0 == 0x80 {
+                        index += 1;
+                    }
+                }
+            }
+            length
+        }
+        SqliteValue::Blob(b) => b.len(),
+        other => {
+            // Numbers: length of text representation.
+            let text = other.to_text();
+            let text = sqlite_text_until_nul(&text);
+            if text.is_ascii() {
+                text.len()
+            } else {
+                text.chars().count()
+            }
+        }
+    };
+    SqliteValue::Integer(len as i64)
+}
+
 pub struct LengthFunc;
 
 impl ScalarFunction for LengthFunc {
-    #[allow(clippy::cast_possible_wrap)]
     fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
-        if args[0].is_null() {
-            return Ok(SqliteValue::Null);
-        }
-        let len = match &args[0] {
-            // bd-w4pr1.13.28: a value that is not Raw is valid UTF-8 already,
-            // and `as_str` on an inline value would validate it again. Count
-            // its stored bytes: up to the first NUL, every byte that does not
-            // continue a UTF-8 sequence starts a character.
-            SqliteValue::Text(s) if s.is_valid_utf8() => {
-                let bytes = s.as_bytes_direct();
-                let text = &bytes[..bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len())];
-                if text.is_ascii() {
-                    text.len()
-                } else {
-                    text.iter().filter(|&&b| b & 0xC0 != 0x80).count()
-                }
-            }
-            SqliteValue::Text(s) => {
-                // Match bundled SQLite 3.54: a non-ASCII byte starts a
-                // character and consumes any following continuation bytes.
-                // Count stored bytes without lossy replacement characters.
-                let text = text_bytes_until_nul(s.as_bytes_direct());
-                let mut length = 0;
-                let mut index = 0;
-                while index < text.len() {
-                    let first = text[index];
-                    index += 1;
-                    length += 1;
-                    if first >= 0x80 {
-                        while index < text.len() && text[index] & 0xC0 == 0x80 {
-                            index += 1;
-                        }
-                    }
-                }
-                length
-            }
-            SqliteValue::Blob(b) => b.len(),
-            other => {
-                // Numbers: length of text representation.
-                let text = other.to_text();
-                let text = sqlite_text_until_nul(&text);
-                if text.is_ascii() {
-                    text.len()
-                } else {
-                    text.chars().count()
-                }
-            }
-        };
-        Ok(SqliteValue::Integer(len as i64))
+        Ok(length_value(&args[0]))
     }
 
     fn num_args(&self) -> i32 {
@@ -755,21 +760,28 @@ impl ScalarFunction for LowerFunc {
     }
 }
 
+/// `upper(value)`: the value's text with ASCII letters folded to upper case,
+/// and NULL for NULL. Non-UTF-8 TEXT and BLOB bytes pass through unchanged.
+#[must_use]
+pub fn upper_value(value: &SqliteValue) -> SqliteValue {
+    if value.is_null() {
+        return SqliteValue::Null;
+    }
+    if text_needs_bytes(value) {
+        // Stock folds ASCII only, so a byte-wise fold is exact.
+        let mut bytes = value.text_bytes().into_owned();
+        bytes.make_ascii_uppercase();
+        return text_from_bytes(bytes);
+    }
+    let upper = text_arg(value).as_ref().to_ascii_uppercase();
+    SqliteValue::Text(SmallText::from_string(upper))
+}
+
 pub struct UpperFunc;
 
 impl ScalarFunction for UpperFunc {
     fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
-        if args[0].is_null() {
-            return Ok(SqliteValue::Null);
-        }
-        if text_needs_bytes(&args[0]) {
-            // Stock folds ASCII only, so a byte-wise fold is exact.
-            let mut bytes = args[0].text_bytes().into_owned();
-            bytes.make_ascii_uppercase();
-            return Ok(text_from_bytes(bytes));
-        }
-        let upper = text_arg(&args[0]).as_ref().to_ascii_uppercase();
-        Ok(SqliteValue::Text(SmallText::from_string(upper)))
+        Ok(upper_value(&args[0]))
     }
 
     fn num_args(&self) -> i32 {

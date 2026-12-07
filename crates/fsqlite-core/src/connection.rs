@@ -16135,15 +16135,16 @@ fn evaluate_prepared_simple_string_projection(
     rowid_alias_column_index: Option<usize>,
 ) -> SqliteValue {
     match projection {
-        // bd-wwqen.6 B6: Inline LENGTH/UPPER/SUBSTR to avoid eval_scalar_fn
-        // string-name dispatch overhead. Exact SQLite semantics preserved.
+        // bd-wwqen.6 B6: call LENGTH/UPPER/SUBSTR's own bodies, without
+        // eval_scalar_fn's string-name dispatch. Private copies here counted
+        // past an embedded NUL and rewrote non-UTF-8 bytes (bd-8wvbq).
         PreparedSimpleStringProjection::Length { column_index } => {
             evaluate_memdb_row_value_ref_with_rowid_alias(
                 rowid,
                 row_values,
                 column_index,
                 rowid_alias_column_index,
-                direct_length,
+                fsqlite_func::builtins::length_value,
             )
         }
         PreparedSimpleStringProjection::Upper { column_index } => {
@@ -16152,7 +16153,7 @@ fn evaluate_prepared_simple_string_projection(
                 row_values,
                 column_index,
                 rowid_alias_column_index,
-                direct_upper,
+                fsqlite_func::builtins::upper_value,
             )
         }
         PreparedSimpleStringProjection::Substr {
@@ -16184,37 +16185,6 @@ fn evaluate_memdb_row_value_ref_with_rowid_alias(
     match values.get(column_index) {
         Some(value) => f(value),
         None => f(&SqliteValue::Null),
-    }
-}
-
-/// SQLite LENGTH(): returns character count for text, byte count for blob,
-/// text length for numeric values, NULL for NULL.
-#[allow(clippy::cast_possible_wrap)]
-fn direct_length(value: &SqliteValue) -> SqliteValue {
-    match value {
-        SqliteValue::Null => SqliteValue::Null,
-        SqliteValue::Text(s) => {
-            let text = s.as_str();
-            let len = if text.is_ascii() {
-                text.len()
-            } else {
-                text.chars().count()
-            };
-            SqliteValue::Integer(len as i64)
-        }
-        SqliteValue::Blob(b) => SqliteValue::Integer(b.len() as i64),
-        SqliteValue::Integer(_) | SqliteValue::Float(_) => {
-            SqliteValue::Integer(value.to_text().len() as i64)
-        }
-    }
-}
-
-/// SQLite UPPER(): ASCII uppercase after coercing non-NULL values to text.
-fn direct_upper(value: &SqliteValue) -> SqliteValue {
-    match value {
-        SqliteValue::Null => SqliteValue::Null,
-        SqliteValue::Text(text) => SqliteValue::Text(text.as_str().to_ascii_uppercase().into()),
-        _ => SqliteValue::Text(value.to_text().to_ascii_uppercase().into()),
     }
 }
 
@@ -234478,10 +234448,6 @@ mod tests {
                     ],
                 )
             );
-            assert_eq!(
-                super::direct_length(&SqliteValue::Text("éclair".into())),
-                SqliteValue::Integer(6)
-            );
 
             let profile = super::hot_path_profile_snapshot();
             assert_eq!(profile.parser.fast_path_executions, 1);
@@ -234557,6 +234523,62 @@ mod tests {
             for _ in 0..2 {
                 let rows = stmt.query().await.unwrap();
                 assert_eq!(rows.iter().map(row_values).collect::<Vec<_>>(), expected);
+            }
+        });
+    }
+
+    /// bd-8wvbq: the prepared in-memory `length(col)` / `upper(col)`
+    /// projection runs the builtins' own bodies, so length stops at the first
+    /// NUL and walks non-UTF-8 bytes like stock, and upper passes non-UTF-8
+    /// TEXT and BLOB bytes through instead of writing U+FFFD.
+    #[test]
+    fn test_prepared_simple_string_projection_length_upper_match_stock() {
+        asupersync::test_utils::run_test(|| async {
+            let conn = Connection::open(":memory:").await.unwrap();
+            conn.execute("CREATE TABLE prep_length_upper (id INTEGER PRIMARY KEY, v);")
+                .await
+                .unwrap();
+            conn.execute(
+                "INSERT INTO prep_length_upper(v) VALUES ('a' || char(0) || 'bc'), \
+                 (CAST(x'8080' AS TEXT)), (CAST(x'61ff62' AS TEXT)), (x'61ff'), ('héllo'), \
+                 (12.5), (NULL);",
+            )
+            .await
+            .unwrap();
+            let stmt = conn
+                .prepare("SELECT length(v), upper(v) FROM prep_length_upper;")
+                .await
+                .unwrap();
+            assert!(matches!(
+                stmt.prepared_query_fast_path.as_ref(),
+                Some(&super::PreparedQueryFastPath::SimpleStringScalarProjection { .. })
+            ));
+            // Oracle: bundled SQLite 3.54.1 over the same rows; every upper()
+            // result is TEXT.
+            let expected: [(Option<i64>, Option<&[u8]>); 7] = [
+                (Some(1), Some(&b"A\0BC"[..])),
+                (Some(1), Some(&[0x80_u8, 0x80][..])),
+                (Some(3), Some(&[0x41_u8, 0xFF, 0x42][..])),
+                (Some(2), Some(&[0x41_u8, 0xFF][..])),
+                (Some(5), Some("HéLLO".as_bytes())),
+                (Some(4), Some(&b"12.5"[..])),
+                (None, None),
+            ];
+            let rows = stmt.query().await.unwrap();
+            assert_eq!(rows.len(), expected.len());
+            for (row, (length, upper)) in rows.iter().zip(expected) {
+                let values = row_values(row);
+                assert_eq!(
+                    values[0],
+                    length.map_or(SqliteValue::Null, SqliteValue::Integer)
+                );
+                match upper {
+                    Some(bytes) => {
+                        assert!(matches!(values[1], SqliteValue::Text(_)), "{values:?}");
+                        assert_eq!(values[1].text_bytes().as_ref(), bytes, "{values:?}");
+                    }
+                    None => assert_eq!(values[1], SqliteValue::Null),
+                }
             }
         });
     }
