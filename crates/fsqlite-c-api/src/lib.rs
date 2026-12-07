@@ -4167,6 +4167,29 @@ mod tests {
                 b"@second"
             );
 
+            // Hash-prefixed `#name` parameter (bd-o8jl1) exposes `"#name"` through
+            // sqlite3_bind_parameter_name/_index identically to `:` and `@`.
+            let hash_stmt = prepare(db, "SELECT #first, #first + #second;");
+            assert_eq!(sqlite3_bind_parameter_count(hash_stmt), 2);
+            let h1 = CString::new("#first").unwrap();
+            let h2 = CString::new("#second").unwrap();
+            assert_eq!(sqlite3_bind_parameter_index(hash_stmt, h1.as_ptr()), 1);
+            assert_eq!(sqlite3_bind_parameter_index(hash_stmt, h2.as_ptr()), 2);
+            assert_eq!(
+                CStr::from_ptr(sqlite3_bind_parameter_name(hash_stmt, 1)).to_bytes(),
+                b"#first"
+            );
+            assert_eq!(
+                CStr::from_ptr(sqlite3_bind_parameter_name(hash_stmt, 2)).to_bytes(),
+                b"#second"
+            );
+            assert_eq!(sqlite3_bind_int(hash_stmt, 1, 7), SQLITE_OK);
+            assert_eq!(sqlite3_bind_int(hash_stmt, 2, 5), SQLITE_OK);
+            assert_eq!(sqlite3_step(hash_stmt), SQLITE_ROW);
+            assert_eq!(sqlite3_column_int64(hash_stmt, 0), 7);
+            assert_eq!(sqlite3_column_int64(hash_stmt, 1), 12);
+            sqlite3_finalize(hash_stmt);
+
             // Bind by resolved index and confirm the row lands.
             assert_eq!(sqlite3_bind_int(ins, 1, 10), SQLITE_OK);
             assert_eq!(sqlite3_bind_int(ins, 2, 20), SQLITE_OK);

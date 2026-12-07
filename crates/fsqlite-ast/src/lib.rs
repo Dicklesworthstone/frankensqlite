@@ -1471,6 +1471,8 @@ pub enum PlaceholderType {
     AtNamed(String),
     /// `$name` — dollar-prefixed named parameter.
     DollarNamed(String),
+    /// `#name` — hash-prefixed named parameter.
+    HashNamed(String),
 }
 
 /// RAISE action for trigger bodies.
@@ -4150,6 +4152,7 @@ mod tests {
         let _ = PlaceholderType::ColonNamed("param".to_owned());
         let _ = PlaceholderType::AtNamed("param".to_owned());
         let _ = PlaceholderType::DollarNamed("param".to_owned());
+        let _ = PlaceholderType::HashNamed("param".to_owned());
         assert_ne!(PlaceholderType::Anonymous, PlaceholderType::Numbered(1));
         // Named variants with different prefixes differ.
         assert_ne!(

@@ -2162,6 +2162,24 @@ impl<'a> ParseMachine<'a> {
                 PlaceholderType::DollarNamed(value),
                 token_span,
             )),
+            TokenKind::HashParam(value) => {
+                // SQLite's `expr ::= VARIABLE` reserves `#<digit>...` for
+                // internal register references in nested parses and rejects it
+                // in user SQL as `near "#5": syntax error` (bd-o8jl1).
+                if value.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                    return Err(ParseError {
+                        kind: crate::parser::ParseErrorKind::UnexpectedToken,
+                        message: format!("unexpected token in expression: #{value}"),
+                        span: token_span,
+                        line,
+                        col,
+                    });
+                }
+                ParsedExpr::leaf(Expr::Placeholder(
+                    PlaceholderType::HashNamed(value),
+                    token_span,
+                ))
+            }
             TokenKind::Minus => {
                 if let TokenKind::OversizedInt(value) = self.parser.peek_kind()
                     && value == "9223372036854775808"
@@ -4215,6 +4233,24 @@ impl Parser {
                 PlaceholderType::DollarNamed(s),
                 token_span,
             ))),
+            TokenKind::HashParam(s) => {
+                // SQLite's `expr ::= VARIABLE` reserves `#<digit>...` for
+                // internal register references in nested parses and rejects it
+                // in user SQL as `near "#5": syntax error` (bd-o8jl1).
+                if s.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                    return Err(ParseError {
+                        kind: crate::parser::ParseErrorKind::UnexpectedToken,
+                        message: format!("unexpected token in expression: #{s}"),
+                        span: token_span,
+                        line,
+                        col,
+                    });
+                }
+                Ok(ParsedExpr::leaf(Expr::Placeholder(
+                    PlaceholderType::HashNamed(s),
+                    token_span,
+                )))
+            }
 
             // ── Unary prefix: - + ~ ─────────────────────────────────────
             TokenKind::Minus => {
@@ -7237,6 +7273,53 @@ mod tests {
             parse("x IS NOT (NULL)"),
             Expr::IsNull { not: true, .. }
         ));
+    }
+
+    #[test]
+    fn test_hash_named_placeholders_and_register_syntax_rejection_bd_o8jl1() {
+        for (input, expected_name) in [
+            ("#a", "a"),
+            ("#_1", "_1"),
+            ("#a5", "a5"),
+            ("#a::b", "a::b"),
+            ("#a(b)", "a(b)"),
+        ] {
+            let expr = parse(input);
+            assert!(
+                matches!(
+                    expr,
+                    Expr::Placeholder(PlaceholderType::HashNamed(ref name), _)
+                        if name == expected_name
+                ),
+                "expected HashNamed({expected_name:?}) for {input:?}, got {expr:?}"
+            );
+            assert_eq!(expr.to_string(), input);
+        }
+
+        // `#` followed by a digit is reserved for SQLite's internal nested-parse
+        // register syntax (`expr ::= VARIABLE`) and fails as an unexpected token
+        // (`near "#5": syntax error`) in user SQL.
+        for input in ["#5", "#0", "#1a"] {
+            let mut parser = Parser::from_sql(input);
+            let err = parser
+                .parse_expr()
+                .expect_err(&format!("{input:?} must fail as UnexpectedToken"));
+            assert_eq!(err.kind, crate::parser::ParseErrorKind::UnexpectedToken);
+        }
+
+        // Bare `#` and `#(a)` fail as tokenizer errors (`unrecognized token: "#"`).
+        for input in ["#", "#(a)"] {
+            let mut parser = Parser::from_sql(input);
+            let err = parser
+                .parse_expr()
+                .expect_err(&format!("{input:?} must fail as Tokenizer error"));
+            assert_eq!(err.kind, crate::parser::ParseErrorKind::Tokenizer);
+            assert!(
+                err.message.contains("unrecognized token: \"#\""),
+                "unexpected error for {input:?}: {}",
+                err.message
+            );
+        }
     }
 
     #[test]

@@ -1458,6 +1458,7 @@ impl fmt::Display for PlaceholderType {
             Self::ColonNamed(s) => write!(f, ":{s}"),
             Self::AtNamed(s) => write!(f, "@{s}"),
             Self::DollarNamed(s) => write!(f, "${s}"),
+            Self::HashNamed(s) => write!(f, "#{s}"),
         }
     }
 }

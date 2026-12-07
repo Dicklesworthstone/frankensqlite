@@ -384,6 +384,7 @@ impl<'a> Lexer<'a> {
             b':' => self.lex_colon_param(),
             b'@' => self.lex_at_param(),
             b'$' => self.lex_dollar_param(),
+            b'#' => self.lex_hash_param(),
 
             // Operators and punctuation
             b'+' => {
@@ -1029,16 +1030,21 @@ impl<'a> Lexer<'a> {
     fn lex_alpha_param(&mut self, prefix: char, constructor: fn(String) -> TokenKind) -> TokenKind {
         self.advance(); // skip prefix
         let name_start = self.pos;
+        let mut has_id_char = false;
         while self.pos < self.src.len() {
             let ch = self.src[self.pos];
             if ch.is_ascii_alphanumeric() || ch == b'_' || ch >= 0x80 {
+                has_id_char = true;
                 self.advance();
             } else if ch == b':' && self.peek_at(1) == Some(b':') {
                 self.advance();
                 self.advance();
-            } else if ch == b'(' {
+            } else if ch == b'(' && has_id_char {
                 self.advance();
-                while self.pos < self.src.len() && self.src[self.pos] != b')' {
+                while self.pos < self.src.len()
+                    && !self.src[self.pos].is_ascii_whitespace()
+                    && self.src[self.pos] != b')'
+                {
                     self.advance();
                 }
                 if self.pos >= self.src.len() || self.src[self.pos] != b')' {
@@ -1051,12 +1057,11 @@ impl<'a> Lexer<'a> {
                 break;
             }
         }
-        if self.pos == name_start {
-            // A bare parameter prefix with no name (`:`, `@`, `$` followed by a
-            // non-name char or EOF) is reported by stock SQLite as
-            // `unrecognized token: "<prefix>"`, not a frank-specific message.
-            // bd-errmsg-parity-batch3-3brmm.
-            return TokenKind::Error(format!("unrecognized token: \"{prefix}\""));
+        if !has_id_char {
+            // A parameter prefix (`:`, `@`, `$`, `#`) with no identifier chars
+            // is reported by stock SQLite as `unrecognized token: "<raw>"`.
+            let name = String::from_utf8_lossy(&self.src[name_start..self.pos]);
+            return TokenKind::Error(format!("unrecognized token: \"{prefix}{name}\""));
         }
         let name = String::from_utf8_lossy(&self.src[name_start..self.pos]).into_owned();
         constructor(name)
@@ -1075,6 +1080,11 @@ impl<'a> Lexer<'a> {
     /// Lex `$name`.
     fn lex_dollar_param(&mut self) -> TokenKind {
         self.lex_alpha_param('$', TokenKind::DollarParam)
+    }
+
+    /// Lex `#name` (stock `CC_VARALPHA`, bd-o8jl1).
+    fn lex_hash_param(&mut self) -> TokenKind {
+        self.lex_alpha_param('#', TokenKind::HashParam)
     }
 
     // -----------------------------------------------------------------------
@@ -1244,6 +1254,12 @@ pub fn bind_parameter_slots(sql: &str) -> BindParameterSlots {
             TokenKind::ColonParam(name) => format!(":{name}"),
             TokenKind::AtParam(name) => format!("@{name}"),
             TokenKind::DollarParam(name) => format!("${name}"),
+            TokenKind::HashParam(name) => {
+                if name.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                    continue;
+                }
+                format!("#{name}")
+            }
             _ => continue,
         };
         if slots.index_of(&named).is_none() {
@@ -1261,16 +1277,18 @@ mod tests {
 
     #[test]
     fn bind_parameter_slots_number_like_sqlite() {
-        let slots =
-            bind_parameter_slots("SELECT ?, :a, ?5, @b, :a, ?, $c, '?:x', /* ?9 */ x'3f' -- ?:z\n");
-        assert_eq!(slots.count, 8);
+        let slots = bind_parameter_slots(
+            "SELECT ?, :a, ?5, @b, :a, ?, $c, #d, #d, '?:x', /* ?9 */ x'3f' -- ?:z\n",
+        );
+        assert_eq!(slots.count, 9);
         assert_eq!(
             slots.names,
             vec![
                 (2, ":a".to_owned()),
                 (5, "?5".to_owned()),
                 (6, "@b".to_owned()),
-                (8, "$c".to_owned())
+                (8, "$c".to_owned()),
+                (9, "#d".to_owned()),
             ]
         );
         assert_eq!(slots.index_of(":a"), Some(2));
@@ -1278,6 +1296,8 @@ mod tests {
         assert_eq!(slots.name_of(5), Some("?5"));
         assert_eq!(slots.index_of("a"), None, "the sigil is part of the name");
         assert_eq!(slots.name_of(6), Some("@b"));
+        assert_eq!(slots.index_of("#d"), Some(9));
+        assert_eq!(slots.name_of(9), Some("#d"));
         assert_eq!(slots.name_of(1), None);
         assert_eq!(bind_parameter_slots("SELECT 1").count, 0);
         assert_eq!(bind_parameter_slots("SELECT ?3, ?").count, 4);
@@ -1712,11 +1732,12 @@ mod tests {
 
     #[test]
     fn test_lex_named_params() {
-        let tokens = kinds(":foo @bar $baz_123");
+        let tokens = kinds(":foo @bar $baz_123 #qux_456");
         assert_eq!(tokens[0], TokenKind::ColonParam("foo".to_owned()));
         assert_eq!(tokens[1], TokenKind::AtParam("bar".to_owned()));
         assert_eq!(tokens[2], TokenKind::DollarParam("baz_123".to_owned()));
-        assert_eq!(tokens[3], TokenKind::Eof);
+        assert_eq!(tokens[3], TokenKind::HashParam("qux_456".to_owned()));
+        assert_eq!(tokens[4], TokenKind::Eof);
     }
 
     #[test]
@@ -1756,10 +1777,10 @@ mod tests {
 
     #[test]
     fn test_lex_bare_param_prefix_is_unrecognized_token() {
-        // A parameter prefix (`:`, `@`, `$`) with no following name is reported by
+        // A parameter prefix (`:`, `@`, `$`, `#`) with no following name is reported by
         // stock as `unrecognized token: "<prefix>"`, not "empty parameter name
-        // after '<prefix>'". bd-errmsg-parity-batch3-3brmm.
-        for input in [":", "@", "$"] {
+        // after '<prefix>'". bd-errmsg-parity-batch3-3brmm / bd-o8jl1.
+        for input in [":", "@", "$", "#"] {
             let tokens = kinds(input);
             let expected = format!("unrecognized token: \"{input}\"");
             assert!(
@@ -1773,6 +1794,12 @@ mod tests {
         assert_eq!(kinds(":foo")[0], TokenKind::ColonParam("foo".to_owned()));
         assert_eq!(kinds("@bar")[0], TokenKind::AtParam("bar".to_owned()));
         assert_eq!(kinds("$baz")[0], TokenKind::DollarParam("baz".to_owned()));
+        assert_eq!(kinds("#qux")[0], TokenKind::HashParam("qux".to_owned()));
+        // `#(a)` has no IdChar before `(`, so stock rejects bare `#` as illegal.
+        assert!(matches!(
+            kinds("#(a)")[0],
+            TokenKind::Error(ref e) if e.contains("unrecognized token: \"#\"")
+        ));
     }
 
     fn histogram_total(hist: &TokenizeDurationSecondsHistogram) -> u64 {

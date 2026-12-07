@@ -10136,7 +10136,8 @@ fn is_placeholder_bound(expr: &Expr) -> bool {
             fsqlite_ast::PlaceholderType::Numbered(_)
                 | fsqlite_ast::PlaceholderType::ColonNamed(_)
                 | fsqlite_ast::PlaceholderType::AtNamed(_)
-                | fsqlite_ast::PlaceholderType::DollarNamed(_),
+                | fsqlite_ast::PlaceholderType::DollarNamed(_)
+                | fsqlite_ast::PlaceholderType::HashNamed(_),
             _
         )
     ) || is_constant_seek_key_expr(expr)
@@ -10255,7 +10256,8 @@ fn rowid_range_bound_is_seek_safe(expr: &Expr) -> bool {
             fsqlite_ast::PlaceholderType::Numbered(_)
             | fsqlite_ast::PlaceholderType::ColonNamed(_)
             | fsqlite_ast::PlaceholderType::AtNamed(_)
-            | fsqlite_ast::PlaceholderType::DollarNamed(_),
+            | fsqlite_ast::PlaceholderType::DollarNamed(_)
+            | fsqlite_ast::PlaceholderType::HashNamed(_),
             _,
         ) => true,
         Expr::UnaryOp {
@@ -12073,7 +12075,8 @@ fn ordered_scan_key_bounds<'e>(
                     fsqlite_ast::PlaceholderType::Numbered(_)
                         | fsqlite_ast::PlaceholderType::ColonNamed(_)
                         | fsqlite_ast::PlaceholderType::AtNamed(_)
-                        | fsqlite_ast::PlaceholderType::DollarNamed(_),
+                        | fsqlite_ast::PlaceholderType::DollarNamed(_)
+                        | fsqlite_ast::PlaceholderType::HashNamed(_),
                     _
                 )
         ) || is_numeric_literal_bound(expr)
@@ -48905,7 +48908,8 @@ fn is_rowid_range_constant(expr: &Expr) -> bool {
                 fsqlite_ast::PlaceholderType::Numbered(_)
                     | fsqlite_ast::PlaceholderType::ColonNamed(_)
                     | fsqlite_ast::PlaceholderType::AtNamed(_)
-                    | fsqlite_ast::PlaceholderType::DollarNamed(_),
+                    | fsqlite_ast::PlaceholderType::DollarNamed(_)
+                    | fsqlite_ast::PlaceholderType::HashNamed(_),
                 _
             )
         )

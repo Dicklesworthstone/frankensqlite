@@ -473,6 +473,7 @@ mod tests {
             PlaceholderType::ColonNamed("x".to_owned()),
             PlaceholderType::AtNamed("x".to_owned()),
             PlaceholderType::DollarNamed("x".to_owned()),
+            PlaceholderType::HashNamed("x".to_owned()),
         ] {
             assert!(!transparent_expr(&Expr::Placeholder(kind, Span::ZERO), &column, 0));
         }

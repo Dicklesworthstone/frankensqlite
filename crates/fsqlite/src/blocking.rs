@@ -1895,7 +1895,7 @@ impl Connection {
     fn slots(&self, sql: &str) -> Rc<BindParameterSlots> {
         if !sql
             .bytes()
-            .any(|byte| matches!(byte, b'?' | b':' | b'@' | b'$'))
+            .any(|byte| matches!(byte, b'?' | b':' | b'@' | b'$' | b'#'))
         {
             return Rc::clone(&self.no_parameters);
         }
@@ -4114,6 +4114,146 @@ mod tests {
                 "cleared [Null, Null, Null, Null]",
             ]
         );
+    }
+
+    macro_rules! hash_named_param_scenario {
+        ($m:ident, $conn:expr) => {{
+            use $m::{Connection, named_params};
+
+            fn err_msg<T>(result: $m::Result<T>) -> String {
+                match result {
+                    Ok(_) => "unexpected ok".to_owned(),
+                    Err($m::Error::SqlInputError { msg, .. }) => msg,
+                    Err($m::Error::SqliteFailure(_, Some(msg))) => msg,
+                    Err(other) => other.to_string(),
+                }
+            }
+
+            let conn: Connection = $conn;
+            let mut trace: Vec<String> = Vec::new();
+
+            // Unbound `#a` evaluates to NULL (`named_params! {}` omits bindings
+            // without tripping rusqlite's positional arity check on `[]`).
+            let typeof_unbound: String = conn
+                .query_row("SELECT typeof(#a)", named_params! {}, |row| row.get(0))
+                .unwrap();
+            trace.push(format!("unbound={typeof_unbound}"));
+
+            // Binding `#a` by name and by index; duplicate `#a` shares slot 1.
+            let mut stmt = conn.prepare("SELECT #a, #a + 1, #b").unwrap();
+            trace.push(format!(
+                "slots={} idx_a={:?} name1={:?} idx_b={:?} name2={:?} idx_miss={:?}",
+                stmt.parameter_count(),
+                stmt.parameter_index("#a").unwrap(),
+                stmt.parameter_name(1),
+                stmt.parameter_index("#b").unwrap(),
+                stmt.parameter_name(2),
+                stmt.parameter_index("a").unwrap(),
+            ));
+            let by_name: (i64, i64, String) = stmt
+                .query_row(named_params! { "#a": 41, "#b": "ok" }, |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .unwrap();
+            trace.push(format!("by_name={by_name:?}"));
+
+            let by_index: (i64, i64, String) = stmt
+                .query_row((9, "idx"), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .unwrap();
+            trace.push(format!("by_index={by_index:?}"));
+
+            // Distinct prefixes (`#a`, `@a`, `:a`, `$a`) get distinct slots.
+            let mut mixed = conn.prepare("SELECT #a, @a, :a, $a").unwrap();
+            let mixed_row: (i64, i64, i64, i64) = mixed
+                .query_row(
+                    named_params! { "#a": 1, "@a": 2, ":a": 3, "$a": 4 },
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap();
+            trace.push(format!(
+                "mixed={} names={:?} row={mixed_row:?}",
+                mixed.parameter_count(),
+                (1..=4)
+                    .map(|i| mixed.parameter_name(i))
+                    .collect::<Vec<_>>(),
+            ));
+
+            // Additional identifier / Tcl-style `#` names + indexed WHERE seek.
+            conn.execute_batch(
+                "CREATE TABLE items(id INTEGER PRIMARY KEY, k TEXT, v INTEGER);
+                 CREATE INDEX idx_items_k ON items(k);
+                 INSERT INTO items VALUES (1,'alpha',10),(2,'beta',20),(3,'gamma',30);",
+            )
+            .unwrap();
+            let mut lookup = conn
+                .prepare("SELECT id, #_1, #a5, #a::b, #a(b) FROM items WHERE k >= #lo AND k <= #hi ORDER BY k")
+                .unwrap();
+            let looked_up: Vec<(i64, i64, i64, String, String)> = lookup
+                .query_map(
+                    named_params! {
+                        "#_1": 100,
+                        "#a5": 200,
+                        "#a::b": "ns",
+                        "#a(b)": "arr",
+                        "#lo": "beta",
+                        "#hi": "gamma",
+                    },
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            trace.push(format!("lookup={looked_up:?}"));
+
+            // Stock syntax/tokenizer refusals: bare `#`, `#(a)`, and digit-leading `#5`/`#1a`.
+            for bad in ["SELECT #", "SELECT #(a)", "SELECT #5", "SELECT #1a"] {
+                trace.push(format!("bad({bad})={}", err_msg(conn.prepare(bad))));
+            }
+
+            trace
+        }};
+    }
+
+    #[test]
+    fn hash_named_parameters_match_rusqlite_bd_o8jl1() {
+        for file_backed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let f_path = dir.path().join("frank_hash_params.db");
+            let r_path = dir.path().join("stock_hash_params.db");
+            let stock_conn = if file_backed {
+                stock::Connection::open(&r_path).unwrap()
+            } else {
+                stock::Connection::open_in_memory().unwrap()
+            };
+            let our_conn = if file_backed {
+                ours::Connection::open(&f_path).unwrap()
+            } else {
+                ours::Connection::open_in_memory().unwrap()
+            };
+            let expected = hash_named_param_scenario!(stock, stock_conn);
+            let actual = hash_named_param_scenario!(ours, our_conn);
+            assert_eq!(actual, expected, "file_backed={file_backed}");
+            assert!(
+                actual
+                    .iter()
+                    .any(|line| line == "bad(SELECT #)=unrecognized token: \"#\""),
+                "expected stock unrecognized token text for SELECT #: {actual:?}"
+            );
+            assert!(
+                actual
+                    .iter()
+                    .any(|line| line == "bad(SELECT #5)=near \"#5\": syntax error"),
+                "expected stock syntax error for SELECT #5: {actual:?}"
+            );
+        }
     }
 
     macro_rules! raw_query_lifecycle_scenario {

@@ -202310,6 +202310,7 @@ fn placeholder_to_index(
         PlaceholderType::ColonNamed(name) => bind_state.register_named(':', name),
         PlaceholderType::AtNamed(name) => bind_state.register_named('@', name),
         PlaceholderType::DollarNamed(name) => bind_state.register_named('$', name),
+        PlaceholderType::HashNamed(name) => bind_state.register_named('#', name),
     }
 }
 
