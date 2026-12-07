@@ -85509,6 +85509,15 @@ impl Connection {
                         aliases.remove(&key);
                     }
                 }
+                // bd-pkuz0: allocate the table's own root page before its
+                // PRIMARY KEY / UNIQUE autoindex roots, matching stock
+                // SQLite's `sqlite3StartTable` (which emits OP_CreateBtree for
+                // the table before parsing column/table constraints).
+                let num_columns = col_infos.len();
+                let root_page = self
+                    .allocate_schema_table_root(target_is_temp, num_columns, create.without_rowid)
+                    .await?;
+
                 let mut implicit_indexes = Vec::new();
                 for (slot_index, slot) in implicit_autoindex_slots.iter().cloned().enumerate() {
                     if slot.is_hidden_without_rowid_primary_key() {
@@ -85523,11 +85532,6 @@ impl Connection {
                         idx_root,
                     ));
                 }
-
-                let num_columns = col_infos.len();
-                let root_page = self
-                    .allocate_schema_table_root(target_is_temp, num_columns, create.without_rowid)
-                    .await?;
 
                 // Register UNIQUE column groups with MemTable for in-memory
                 // constraint enforcement. This is needed because MemDatabase

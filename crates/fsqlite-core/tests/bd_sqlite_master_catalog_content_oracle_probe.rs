@@ -386,3 +386,157 @@ fn sqlite_master_catalog_content_match_rusqlite_oracle() {
         );
     });
 }
+
+/// bd-pkuz0: CREATE TABLE must allocate the table's own root page before its
+/// PRIMARY KEY / UNIQUE autoindex roots (matching stock's `sqlite3StartTable`),
+/// across `:memory:`, file-backed, and stock `rusqlite` reading the
+/// frank-written file.
+#[test]
+fn create_table_rootpage_precedes_autoindexes_oracle_bd_pkuz0() {
+    asupersync::test_utils::run_test(|| async {
+        let cases: &[(&str, &[&str], &str, &str)] = &[
+            (
+                "single_unique",
+                &["CREATE TABLE t(a UNIQUE)", "INSERT INTO t VALUES (1),(2)"],
+                "t",
+                "SELECT a FROM t ORDER BY a",
+            ),
+            (
+                "pk_and_unique",
+                &[
+                    "CREATE TABLE t(a PRIMARY KEY, b UNIQUE)",
+                    "INSERT INTO t VALUES ('k1', 10),('k2', 20)",
+                ],
+                "t",
+                "SELECT a, b FROM t ORDER BY a",
+            ),
+            (
+                "without_rowid_pk_and_unique",
+                &[
+                    "CREATE TABLE t(a PRIMARY KEY, b UNIQUE) WITHOUT ROWID",
+                    "INSERT INTO t VALUES ('k1', 10),('k2', 20)",
+                ],
+                "t",
+                "SELECT a, b FROM t ORDER BY a",
+            ),
+            (
+                "auto_vacuum_full",
+                &[
+                    "PRAGMA auto_vacuum = FULL",
+                    "CREATE TABLE a(x)",
+                    "CREATE TABLE b(y UNIQUE)",
+                    "INSERT INTO a VALUES (7)",
+                    "INSERT INTO b VALUES (9),(11)",
+                ],
+                "b",
+                "SELECT y FROM b ORDER BY y",
+            ),
+            (
+                "autoincrement_and_unique",
+                &[
+                    "CREATE TABLE t(a INTEGER PRIMARY KEY AUTOINCREMENT, b UNIQUE)",
+                    "INSERT INTO t(b) VALUES ('x'),('y')",
+                ],
+                "t",
+                "SELECT a, b FROM t ORDER BY a",
+            ),
+        ];
+
+        let rootpage_sql = "SELECT name, rootpage FROM sqlite_schema ORDER BY rootpage";
+
+        for (label, stmts, table_name, data_sql) in cases {
+            for file_backed in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let f_path = dir.path().join(format!("frank_{label}.db"));
+                let r_path = dir.path().join(format!("stock_{label}.db"));
+
+                let f = Connection::open(if file_backed {
+                    f_path.to_str().unwrap()
+                } else {
+                    ":memory:"
+                })
+                .await
+                .unwrap();
+                let r = if file_backed {
+                    rusqlite::Connection::open(&r_path).unwrap()
+                } else {
+                    rusqlite::Connection::open_in_memory().unwrap()
+                };
+
+                for s in *stmts {
+                    ex(&f, &r, s).await;
+                }
+
+                let frank_roots = fq(&f, rootpage_sql).await;
+                let stock_roots = rq(&r, rootpage_sql);
+                assert_eq!(
+                    frank_roots, stock_roots,
+                    "case={label} file={file_backed}: sqlite_schema rootpage order diverged"
+                );
+
+                // Negative check: the table must NOT get a higher rootpage than
+                // any of its own autoindexes.
+                let table_tag = format!("text:{table_name}");
+                let table_rp: i64 = frank_roots
+                    .iter()
+                    .find(|row| row[0] == table_tag)
+                    .and_then(|row| row[1].strip_prefix("int:")?.parse().ok())
+                    .unwrap_or_else(|| {
+                        panic!("case={label} file={file_backed}: missing table {table_name} in {frank_roots:?}")
+                    });
+                let autoindex_prefix = format!("text:sqlite_autoindex_{table_name}_");
+                let autoindex_rps: Vec<i64> = frank_roots
+                    .iter()
+                    .filter(|row| row[0].starts_with(&autoindex_prefix))
+                    .map(|row| row[1].strip_prefix("int:").unwrap().parse::<i64>().unwrap())
+                    .collect();
+                assert!(
+                    !autoindex_rps.is_empty(),
+                    "case={label} file={file_backed}: expected autoindex rows in {frank_roots:?}"
+                );
+                for ai_rp in &autoindex_rps {
+                    assert!(
+                        table_rp < *ai_rp,
+                        "case={label} file={file_backed}: table {table_name} rootpage ({table_rp}) must precede autoindex rootpage ({ai_rp})"
+                    );
+                }
+
+                assert_eq!(
+                    fq(&f, data_sql).await,
+                    rq(&r, data_sql),
+                    "case={label} file={file_backed}: data rows diverged"
+                );
+                assert_eq!(
+                    fq(&f, "PRAGMA integrity_check").await,
+                    vec![vec!["text:ok".to_owned()]],
+                    "case={label} file={file_backed}: integrity_check failed"
+                );
+
+                f.close().await.unwrap();
+
+                if file_backed {
+                    let frank_read_by_stock = rusqlite::Connection::open_with_flags(
+                        &f_path,
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        rq(&frank_read_by_stock, "PRAGMA integrity_check"),
+                        vec![vec!["text:ok".to_owned()]],
+                        "case={label}: rusqlite integrity_check on frank-written file failed"
+                    );
+                    assert_eq!(
+                        rq(&frank_read_by_stock, rootpage_sql),
+                        stock_roots,
+                        "case={label}: rusqlite reading frank-written file saw different rootpages"
+                    );
+                    assert_eq!(
+                        rq(&frank_read_by_stock, data_sql),
+                        rq(&r, data_sql),
+                        "case={label}: rusqlite reading frank-written file saw different rows"
+                    );
+                }
+            }
+        }
+    });
+}
