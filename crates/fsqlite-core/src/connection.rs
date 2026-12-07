@@ -14228,6 +14228,8 @@ type UpsertUpdatePlan = (Option<i64>, Vec<SqliteValue>, Vec<SqliteValue>, bool);
 /// on them, even after the parent row has already been changed.
 struct InboundForeignKey {
     child_table: String,
+    /// The key's position in the child table's `foreign_keys`.
+    fk_index: usize,
     fk: FkDef,
     child_columns: Vec<String>,
     parent_columns: Vec<usize>,
@@ -18268,6 +18270,15 @@ pub struct Connection {
     /// Row-scoped so a single-row INSERT revalidates one row, not the whole
     /// child table (the former `SELECT *` rescan was O(rows) per statement).
     statement_fk_validation_rows: RefCell<Vec<StatementFkRow>>,
+    /// bd-zokoo: parent keys a DELETE, UPDATE or REPLACE took away from child
+    /// rows of a NO ACTION foreign key, re-checked at statement end.
+    statement_fk_parent_keys: RefCell<Vec<StatementFkParentKey>>,
+    /// bd-zmqte: while DROP TABLE runs its implicit foreign-key DELETE, the
+    /// table and the FK-action depth that DELETE runs at. A DELETE of that
+    /// table at that depth (the statement, or its row-by-row replay) fires
+    /// none of the table's triggers; the FK actions it runs are one level
+    /// deeper and fire their tables' triggers, as stock's action programs do.
+    drop_table_implicit_delete: RefCell<Option<(String, usize)>>,
     /// Prevent final-image FK rechecks from recursively queueing themselves.
     statement_fk_validation_rechecking: Cell<bool>,
     /// SET DEFAULT child rows changed by the active logical statement.
@@ -19401,15 +19412,31 @@ impl Drop for StatementFkValidationDepthGuard<'_> {
 /// names only the keys whose child columns it assigns).
 type StatementFkRow = (String, Vec<SqliteValue>, Option<Vec<usize>>);
 
+/// bd-zokoo: a parent key that a statement deleted or re-keyed while rows of
+/// `child_table` pointed at it through its NO ACTION foreign key `fk_index`.
+/// Stock checks such a key when the statement ends, so at the end of the
+/// outermost statement every child row that `predicate` (the key's child
+/// columns compared with `parent_values` as `?1..`, in the parent's
+/// collations) still selects must find a parent again; rows the statement
+/// deleted or re-pointed, or a parent row it put back, satisfy it.
+struct StatementFkParentKey {
+    child_table: String,
+    fk_index: usize,
+    predicate: String,
+    parent_values: Vec<SqliteValue>,
+}
+
 /// Owns only the table/deferred-obligation suffixes appended by one outer
 /// logical-statement FK validation scope.
 struct StatementFkValidationSuffixGuard<'a> {
     tables: &'a RefCell<Vec<String>>,
     rows: &'a RefCell<Vec<StatementFkRow>>,
+    parent_keys: &'a RefCell<Vec<StatementFkParentKey>>,
     deferred: &'a RefCell<Vec<(String, Vec<SqliteValue>)>>,
     set_default_changes: &'a Cell<usize>,
     table_start: usize,
     row_start: usize,
+    parent_key_start: usize,
     deferred_start: usize,
     previous_set_default_changes: usize,
     armed: bool,
@@ -19419,20 +19446,24 @@ impl<'a> StatementFkValidationSuffixGuard<'a> {
     fn new(
         tables: &'a RefCell<Vec<String>>,
         rows: &'a RefCell<Vec<StatementFkRow>>,
+        parent_keys: &'a RefCell<Vec<StatementFkParentKey>>,
         deferred: &'a RefCell<Vec<(String, Vec<SqliteValue>)>>,
         set_default_changes: &'a Cell<usize>,
     ) -> Self {
         let table_start = tables.borrow().len();
         let row_start = rows.borrow().len();
+        let parent_key_start = parent_keys.borrow().len();
         let deferred_start = deferred.borrow().len();
         let previous_set_default_changes = set_default_changes.replace(0);
         Self {
             tables,
             rows,
+            parent_keys,
             deferred,
             set_default_changes,
             table_start,
             row_start,
+            parent_key_start,
             deferred_start,
             previous_set_default_changes,
             armed: true,
@@ -19447,6 +19478,10 @@ impl<'a> StatementFkValidationSuffixGuard<'a> {
         self.row_start
     }
 
+    fn parent_key_start(&self) -> usize {
+        self.parent_key_start
+    }
+
     fn discharge(&mut self) {
         self.armed = false;
     }
@@ -19459,6 +19494,9 @@ impl Drop for StatementFkValidationSuffixGuard<'_> {
         if self.armed {
             self.tables.borrow_mut().truncate(self.table_start);
             self.rows.borrow_mut().truncate(self.row_start);
+            self.parent_keys
+                .borrow_mut()
+                .truncate(self.parent_key_start);
             self.deferred.borrow_mut().truncate(self.deferred_start);
         }
     }
@@ -20650,6 +20688,8 @@ impl Connection {
             statement_fk_validation_depth: Cell::new(0),
             statement_fk_validation_tables: RefCell::new(Vec::new()),
             statement_fk_validation_rows: RefCell::new(Vec::new()),
+            statement_fk_parent_keys: RefCell::new(Vec::new()),
+            drop_table_implicit_delete: RefCell::new(None),
             statement_fk_validation_rechecking: Cell::new(false),
             statement_fk_set_default_changes: Cell::new(0),
             last_replace_victims: RefCell::new(Vec::new()),
@@ -21464,6 +21504,8 @@ impl Connection {
             statement_fk_validation_depth: Cell::new(0),
             statement_fk_validation_tables: RefCell::new(Vec::new()),
             statement_fk_validation_rows: RefCell::new(Vec::new()),
+            statement_fk_parent_keys: RefCell::new(Vec::new()),
+            drop_table_implicit_delete: RefCell::new(None),
             statement_fk_validation_rechecking: Cell::new(false),
             statement_fk_set_default_changes: Cell::new(0),
             last_replace_victims: RefCell::new(Vec::new()),
@@ -55829,16 +55871,30 @@ impl Connection {
                 }
                 let table_name = &effective_delete.table.name.name;
                 let delete_event = fsqlite_ast::TriggerEvent::Delete;
-                let has_before_delete = self.has_matching_triggers(
-                    table_name,
-                    fsqlite_ast::TriggerTiming::Before,
-                    &delete_event,
-                );
-                let has_after_delete = self.has_matching_triggers(
-                    table_name,
-                    fsqlite_ast::TriggerTiming::After,
-                    &delete_event,
-                );
+                // bd-zmqte: the DELETE that DROP TABLE runs under foreign keys
+                // fires none of the table's triggers (stock disables them),
+                // also when it replays row by row; the FK actions it runs are
+                // one level deeper and fire their tables' triggers.
+                let triggers_disabled = self
+                    .drop_table_implicit_delete
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|(name, depth)| {
+                        name.eq_ignore_ascii_case(table_name)
+                            && *depth == self.fk_cascade_depth.get()
+                    });
+                let has_before_delete = !triggers_disabled
+                    && self.has_matching_triggers(
+                        table_name,
+                        fsqlite_ast::TriggerTiming::Before,
+                        &delete_event,
+                    );
+                let has_after_delete = !triggers_disabled
+                    && self.has_matching_triggers(
+                        table_name,
+                        fsqlite_ast::TriggerTiming::After,
+                        &delete_event,
+                    );
                 let fk_delete_actions = self.fk_cascade_propagation_enabled()
                     && self.table_has_foreign_key_delete_actions(table_name);
                 // A self-read, or a subquery affected by triggers/FK actions,
@@ -89259,6 +89315,56 @@ impl Connection {
         Ok(())
     }
 
+    /// bd-zmqte: stock's sqlite3FkDropTable. With foreign keys on, DROP TABLE
+    /// of an ordinary table that a foreign key of its own schema (main or
+    /// TEMP) references first runs `DELETE FROM <schema>.<table>` with the
+    /// table's own triggers disabled. Its ON DELETE actions run (CASCADE, SET
+    /// NULL, SET DEFAULT, whose tables' triggers fire), a key it leaves
+    /// unsatisfied refuses the DROP before the table goes (the statement then
+    /// changes nothing), and its row count is the DROP's changes(). A deferred
+    /// key inside a transaction becomes a COMMIT obligation, which lapses when
+    /// the child table is dropped too.
+    async fn delete_rows_of_dropped_fk_parent(&self, table_name: &str, temp: bool) -> Result<()> {
+        if !self.fk_cascade_propagation_enabled() {
+            return Ok(());
+        }
+        let referenced_ordinary_table = {
+            let schema = self.schema.borrow();
+            let temp_names = self.temp_table_names.borrow();
+            let shadowed = self.shadowed_main_tables.borrow();
+            // A foreign key references a table of its own schema. A main
+            // table that a TEMP table shadows lives in `shadowed_main_tables`.
+            let scope_tables: Vec<&TableSchema> = schema
+                .iter()
+                .filter(|table| temp_names.contains(&table.name.to_ascii_lowercase()) == temp)
+                .chain(shadowed.values().filter(|_| !temp))
+                .collect();
+            // A virtual table has no root page.
+            scope_tables
+                .iter()
+                .any(|table| table.name.eq_ignore_ascii_case(table_name) && table.root_page > 0)
+                && scope_tables.iter().any(|table| {
+                    table
+                        .foreign_keys
+                        .iter()
+                        .any(|fk| fk.parent_table.eq_ignore_ascii_case(table_name))
+                })
+        };
+        if !referenced_ordinary_table {
+            return Ok(());
+        }
+        let _triggers_disabled = RefCellRestoreGuard::new(
+            &self.drop_table_implicit_delete,
+            Some((table_name.to_ascii_lowercase(), self.fk_cascade_depth.get())),
+        );
+        let sql = format!(
+            "DELETE FROM {}.{}",
+            if temp { "temp" } else { "main" },
+            quote_identifier(table_name)
+        );
+        self.execute_with_params(&sql, &[]).await.map(|_| ())
+    }
+
     async fn execute_drop_single(
         &self,
         drop_stmt: &fsqlite_ast::DropStatement,
@@ -89373,6 +89479,8 @@ impl Connection {
                     };
                     return Err(FrankenError::NoSuchTable { name });
                 }
+                self.delete_rows_of_dropped_fk_parent(obj_name, true)
+                    .await?;
                 let removed = {
                     let mut schema = self.schema.borrow_mut();
                     schema
@@ -89433,6 +89541,8 @@ impl Connection {
                 self.note_temp_schema_change();
                 return Ok(Vec::new());
             }
+            self.delete_rows_of_dropped_fk_parent(obj_name, false)
+                .await?;
         }
         let dropped = match drop_stmt.object_type {
             DropObjectType::Table => {
@@ -95823,6 +95933,7 @@ impl Connection {
             StatementFkValidationSuffixGuard::new(
                 &self.statement_fk_validation_tables,
                 &self.statement_fk_validation_rows,
+                &self.statement_fk_parent_keys,
                 &self.deferred_fk_checks,
                 &self.statement_fk_set_default_changes,
             )
@@ -95887,6 +95998,14 @@ impl Connection {
             .statement_fk_validation_rows
             .borrow_mut()
             .split_off(row_start);
+        let parent_key_start = suffix_guard
+            .as_ref()
+            .map(StatementFkValidationSuffixGuard::parent_key_start)
+            .unwrap_or_default();
+        let parent_keys = self
+            .statement_fk_parent_keys
+            .borrow_mut()
+            .split_off(parent_key_start);
         let retained_changes = self.last_changes.get();
         let retained_total_changes = self.total_changes.get();
         let retained_last_insert_rowid = self.current_last_insert_rowid();
@@ -95918,6 +96037,33 @@ impl Connection {
                 }
                 self.check_fk_parent_exists_for_keys(child_table, row_values, keys.as_deref())
                     .await?;
+            }
+            // Parent-key pass (bd-zokoo): the child rows that still hold a
+            // NO ACTION parent key this statement deleted or re-keyed, read as
+            // they are now, need a parent for that one foreign key.
+            for parent_key in &parent_keys {
+                if child_tables
+                    .iter()
+                    .any(|table| table.eq_ignore_ascii_case(&parent_key.child_table))
+                {
+                    continue; // already revalidated by the table-scoped pass
+                }
+                let sql = format!(
+                    "SELECT * FROM {} WHERE {}",
+                    quote_identifier(&parent_key.child_table),
+                    parent_key.predicate
+                );
+                let children = self
+                    .fk_validation_query(&sql, &parent_key.parent_values)
+                    .await?;
+                for child in children {
+                    self.check_fk_parent_exists_for_keys(
+                        &parent_key.child_table,
+                        child.values(),
+                        Some(&[parent_key.fk_index]),
+                    )
+                    .await?;
+                }
             }
             Ok(())
         }
@@ -95958,6 +96104,29 @@ impl Connection {
                 .borrow_mut()
                 .push(table_name.to_owned());
         }
+    }
+
+    /// Whether a logical statement is open whose end re-checks queued keys.
+    fn statement_fk_scope_active(&self) -> bool {
+        self.statement_fk_validation_depth.get() > 0
+            && !self.statement_fk_validation_rechecking.get()
+    }
+
+    /// Queue a NO ACTION parent key for the statement-end check (bd-zokoo).
+    /// Callers check [`Self::statement_fk_scope_active`] first.
+    fn queue_statement_fk_parent_key(
+        &self,
+        reference: &InboundForeignKey,
+        parent_values: &[SqliteValue],
+    ) {
+        self.statement_fk_parent_keys
+            .borrow_mut()
+            .push(StatementFkParentKey {
+                child_table: reference.child_table.clone(),
+                fk_index: reference.fk_index,
+                predicate: reference.predicate.clone(),
+                parent_values: parent_values.to_vec(),
+            });
     }
 
     /// Queue final-image validation after SET DEFAULT writes values while
@@ -97349,10 +97518,11 @@ impl Connection {
             .find(|t| t.name.eq_ignore_ascii_case(table_name));
         let mut references = Vec::new();
         for child in schema.iter() {
-            for fk in child
+            for (fk_index, fk) in child
                 .foreign_keys
                 .iter()
-                .filter(|fk| fk.parent_table.eq_ignore_ascii_case(table_name))
+                .enumerate()
+                .filter(|(_, fk)| fk.parent_table.eq_ignore_ascii_case(table_name))
             {
                 let parent = parent.ok_or(FrankenError::ForeignKeyViolation)?;
                 let implicit;
@@ -97396,6 +97566,7 @@ impl Connection {
                 }
                 references.push(InboundForeignKey {
                     child_table: child.name.clone(),
+                    fk_index,
                     fk: fk.clone(),
                     child_columns,
                     parent_columns,
@@ -97429,11 +97600,13 @@ impl Connection {
         self.plan_fk_on_delete(table_name, row_values, true).await
     }
 
+    /// `row_already_removed`: a REPLACE victim is planned after it left the
+    /// table; a DELETE plans each row before removing it.
     async fn plan_fk_on_delete(
         &self,
         table_name: &str,
         row_values: &[SqliteValue],
-        defer_no_action_to_statement_end: bool,
+        row_already_removed: bool,
     ) -> Result<Vec<FkDeleteAction>> {
         let mut result_actions = Vec::new();
         for reference in self.inbound_foreign_keys(table_name)? {
@@ -97452,18 +97625,17 @@ impl Connection {
 
             // Check if any child rows reference this parent row.
             // bd-01rla: when `plan_fk_on_delete` runs BEFORE the parent row is
-            // physically removed (`!defer_no_action_to_statement_end`), a
-            // self-referencing row (`child_table == table_name` whose own FK
-            // child columns match its parent key) will still appear in the
-            // table scan. Deleting a row that only references itself does not
-            // leave any surviving child orphaned, so require at least 2
-            // matching rows in that case.
-            // bd-ygcuj: for REPLACE victims (`defer_no_action_to_statement_end`),
-            // the victim row has already been physically removed and the staged
+            // physically removed (`!row_already_removed`), a self-referencing
+            // row (`child_table == table_name` whose own FK child columns match
+            // its parent key) will still appear in the table scan. Deleting a
+            // row that only references itself does not leave any surviving
+            // child orphaned, so require at least 2 matching rows in that case.
+            // bd-ygcuj: for REPLACE victims (`row_already_removed`), the victim
+            // row has already been physically removed and the staged
             // replacement row has been unwound out of the table, so every
             // matching row still present is a genuine surviving child and
             // `min_matching_rows` must be 1.
-            let self_references_deleted_row = !defer_no_action_to_statement_end
+            let self_references_deleted_row = !row_already_removed
                 && child_table.eq_ignore_ascii_case(table_name)
                 && reference.matches(
                     row_values,
@@ -97509,41 +97681,25 @@ impl Connection {
                             parent_values: parent_values.clone(),
                         });
                     }
-                    FkActionType::NoAction if defer_no_action_to_statement_end => {
-                        if self.statement_fk_validation_depth.get() == 0
-                            || self.statement_fk_validation_rechecking.get()
-                        {
+                    FkActionType::NoAction => {
+                        // bd-zokoo: stock checks NO ACTION when the statement
+                        // ends, so children this statement deletes or
+                        // re-points, or a parent row it puts back, are no
+                        // violation (a DELETE of a manager and their reports,
+                        // a trigger that removes the children). The
+                        // statement-end check reads the children that still
+                        // hold this key; a DEFERRED key that fails there
+                        // becomes a COMMIT obligation (GH #149).
+                        if !self.statement_fk_scope_active() {
                             return Err(FrankenError::internal(
-                                "REPLACE NO ACTION validation requires a logical statement scope",
+                                "NO ACTION validation requires a logical statement scope",
                             ));
                         }
-                        self.queue_statement_fk_validation_table(child_table);
+                        self.queue_statement_fk_parent_key(&reference, &parent_values);
                     }
-                    FkActionType::NoAction | FkActionType::Restrict => {
-                        // RESTRICT is always immediate. A DEFERRED (DEFERRABLE
-                        // INITIALLY DEFERRED) NO ACTION must not error at the
-                        // delete point — a parent re-inserted before COMMIT
-                        // satisfies it. Materialize the affected child rows and
-                        // enqueue each as a deferred parent-existence obligation,
-                        // rechecked by recheck_deferred_fk_at_commit
-                        // (bd-gh-deferred-fk-parent-dml, GH #149).
-                        if matches!(fk.on_delete, FkActionType::NoAction)
-                            && self.fk_should_defer(fk)
-                        {
-                            let fetch_sql = format!(
-                                "SELECT * FROM {} WHERE {}",
-                                quote_identifier(child_table),
-                                predicate
-                            );
-                            let affected =
-                                self.fk_validation_query(&fetch_sql, &parent_values).await?;
-                            let mut queue = self.deferred_fk_checks.borrow_mut();
-                            for row in affected {
-                                queue.push((child_table.clone(), row.values().to_vec()));
-                            }
-                        } else {
-                            return Err(FrankenError::ForeignKeyViolation);
-                        }
+                    FkActionType::Restrict => {
+                        // RESTRICT is checked at once, even when deferred.
+                        return Err(FrankenError::ForeignKeyViolation);
                     }
                 }
             }
@@ -98038,10 +98194,13 @@ impl Connection {
                         });
                     }
                     fsqlite_vdbe::codegen::FkActionType::NoAction
-                        if self.statement_fk_validation_depth.get() > 0
-                            && !self.statement_fk_validation_rechecking.get() =>
+                        if self.statement_fk_scope_active() =>
                     {
-                        self.queue_statement_fk_validation_table(child_table);
+                        // bd-zokoo: at statement end only the children still
+                        // holding the old key are re-checked, for this key
+                        // alone; an unrelated orphan elsewhere in the child
+                        // table is no concern of this statement.
+                        self.queue_statement_fk_parent_key(&reference, &old_parent_vals);
                     }
                     fsqlite_vdbe::codegen::FkActionType::NoAction
                     | fsqlite_vdbe::codegen::FkActionType::Restrict => {
