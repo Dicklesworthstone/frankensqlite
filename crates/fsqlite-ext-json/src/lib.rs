@@ -7140,8 +7140,11 @@ fn merge_patch(target: Value, patch: Value) -> Value {
 // Scalar function registration
 // ---------------------------------------------------------------------------
 
-fn invalid_arity(name: &str, expected: &str, got: usize) -> FrankenError {
-    FrankenError::function_error(format!("{name} expects {expected}; got {got} argument(s)"))
+/// Stock's error for a call with an argument count the function does not
+/// take. The registry refuses such calls before they reach `invoke`; this is
+/// the same refusal for a caller that invokes a function directly.
+fn invalid_arity(name: &str) -> FrankenError {
+    FrankenError::function_error(format!("wrong number of arguments to function {name}()"))
 }
 
 /// Stock's error for input that does not parse as JSON (text or JSONB).
@@ -7286,7 +7289,7 @@ fn normalize_arrow_path_arg(value: &SqliteValue) -> Cow<'_, str> {
 
 fn invoke_json_arrow(name: &str, args: &[SqliteValue], double_arrow: bool) -> Result<SqliteValue> {
     if args.len() != 2 {
-        return Err(invalid_arity(name, "exactly 2 arguments", args.len()));
+        return Err(invalid_arity(name));
     }
     if args.iter().any(SqliteValue::is_null) {
         return Ok(SqliteValue::Null);
@@ -7315,7 +7318,7 @@ pub struct JsonFunc;
 impl ScalarFunction for JsonFunc {
     fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
         if args.len() != 1 {
-            return Err(invalid_arity(self.name(), "exactly 1 argument", args.len()));
+            return Err(invalid_arity(self.name()));
         }
         if matches!(args[0], SqliteValue::Null) {
             return Ok(SqliteValue::Null);
@@ -7352,7 +7355,7 @@ pub struct JsonbFunc;
 impl ScalarFunction for JsonbFunc {
     fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
         if args.len() != 1 {
-            return Err(invalid_arity(self.name(), "exactly 1 argument", args.len()));
+            return Err(invalid_arity(self.name()));
         }
         if matches!(args[0], SqliteValue::Null) {
             return Ok(SqliteValue::Null);
@@ -7376,7 +7379,7 @@ pub struct JsonValidFunc;
 impl ScalarFunction for JsonValidFunc {
     fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
         if !(1..=2).contains(&args.len()) {
-            return Err(invalid_arity(self.name(), "1 or 2 arguments", args.len()));
+            return Err(invalid_arity(self.name()));
         }
         let flags = optional_flags_arg(self.name(), args, 1)?;
         let value = match &args[0] {
@@ -7403,6 +7406,16 @@ impl ScalarFunction for JsonValidFunc {
         -1
     }
 
+    // SQLite registers json_valid(X) and json_valid(X,FLAGS); any other count
+    // fails to prepare (bd-8baag).
+    fn min_args(&self) -> i32 {
+        1
+    }
+
+    fn max_args(&self) -> Option<i32> {
+        Some(2)
+    }
+
     fn name(&self) -> &'static str {
         "json_valid"
     }
@@ -7413,7 +7426,7 @@ pub struct JsonTypeFunc;
 impl ScalarFunction for JsonTypeFunc {
     fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
         if !(1..=2).contains(&args.len()) {
-            return Err(invalid_arity(self.name(), "1 or 2 arguments", args.len()));
+            return Err(invalid_arity(self.name()));
         }
         if matches!(args[0], SqliteValue::Null) {
             return Ok(SqliteValue::Null);
@@ -7454,6 +7467,15 @@ impl ScalarFunction for JsonTypeFunc {
 
     fn num_args(&self) -> i32 {
         -1
+    }
+
+    // SQLite registers json_type(X) and json_type(X,P) (bd-8baag).
+    fn min_args(&self) -> i32 {
+        1
+    }
+
+    fn max_args(&self) -> Option<i32> {
+        Some(2)
     }
 
     fn name(&self) -> &'static str {
@@ -7582,42 +7604,6 @@ impl ScalarFunction for JsonbExtractFunc {
 
     fn name(&self) -> &'static str {
         "jsonb_extract"
-    }
-}
-
-pub struct JsonArrowFunc;
-
-impl ScalarFunction for JsonArrowFunc {
-    fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
-        invoke_json_arrow(self.name(), args, false)
-    }
-
-    fn num_args(&self) -> i32 {
-        2
-    }
-
-    fn name(&self) -> &'static str {
-        "json_arrow"
-    }
-
-    fn result_subtype(&self) -> Option<u32> {
-        Some(JSON_SUBTYPE)
-    }
-}
-
-pub struct JsonDoubleArrowFunc;
-
-impl ScalarFunction for JsonDoubleArrowFunc {
-    fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
-        invoke_json_arrow(self.name(), args, true)
-    }
-
-    fn num_args(&self) -> i32 {
-        2
-    }
-
-    fn name(&self) -> &'static str {
-        "json_double_arrow"
     }
 }
 
@@ -7783,7 +7769,7 @@ impl ScalarFunction for JsonQuoteFunc {
         arg_subtypes: &[u32],
     ) -> Result<SqliteValue> {
         if args.len() != 1 {
-            return Err(invalid_arity(self.name(), "exactly 1 argument", args.len()));
+            return Err(invalid_arity(self.name()));
         }
         // A value returned by another JSON function is already JSON: stock
         // copies it verbatim (`json_quote(json('[1]'))` is `[1]`, not a string).
@@ -8230,11 +8216,7 @@ pub struct JsonPatchFunc;
 impl ScalarFunction for JsonPatchFunc {
     fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
         if args.len() != 2 {
-            return Err(invalid_arity(
-                self.name(),
-                "exactly 2 arguments",
-                args.len(),
-            ));
+            return Err(invalid_arity(self.name()));
         }
         if matches!(args[0], SqliteValue::Null) || matches!(args[1], SqliteValue::Null) {
             return Ok(SqliteValue::Null);
@@ -8264,11 +8246,7 @@ pub struct JsonbPatchFunc;
 impl ScalarFunction for JsonbPatchFunc {
     fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
         if args.len() != 2 {
-            return Err(invalid_arity(
-                self.name(),
-                "exactly 2 arguments",
-                args.len(),
-            ));
+            return Err(invalid_arity(self.name()));
         }
         if matches!(args[0], SqliteValue::Null) || matches!(args[1], SqliteValue::Null) {
             return Ok(SqliteValue::Null);
@@ -8294,7 +8272,7 @@ pub struct JsonArrayLengthFunc;
 impl ScalarFunction for JsonArrayLengthFunc {
     fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
         if !(1..=2).contains(&args.len()) {
-            return Err(invalid_arity(self.name(), "1 or 2 arguments", args.len()));
+            return Err(invalid_arity(self.name()));
         }
         if matches!(args[0], SqliteValue::Null) {
             return Ok(SqliteValue::Null);
@@ -8337,6 +8315,16 @@ impl ScalarFunction for JsonArrayLengthFunc {
         -1
     }
 
+    // SQLite registers json_array_length(X) and json_array_length(X,P)
+    // (bd-8baag).
+    fn min_args(&self) -> i32 {
+        1
+    }
+
+    fn max_args(&self) -> Option<i32> {
+        Some(2)
+    }
+
     fn name(&self) -> &'static str {
         "json_array_length"
     }
@@ -8347,7 +8335,7 @@ pub struct JsonErrorPositionFunc;
 impl ScalarFunction for JsonErrorPositionFunc {
     fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
         if args.len() != 1 {
-            return Err(invalid_arity(self.name(), "exactly 1 argument", args.len()));
+            return Err(invalid_arity(self.name()));
         }
         if matches!(args[0], SqliteValue::Null) {
             return Ok(SqliteValue::Null);
@@ -8385,7 +8373,7 @@ pub struct JsonPrettyFunc;
 impl ScalarFunction for JsonPrettyFunc {
     fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
         if !(1..=2).contains(&args.len()) {
-            return Err(invalid_arity(self.name(), "1 or 2 arguments", args.len()));
+            return Err(invalid_arity(self.name()));
         }
         if matches!(args[0], SqliteValue::Null) {
             return Ok(SqliteValue::Null);
@@ -8406,6 +8394,15 @@ impl ScalarFunction for JsonPrettyFunc {
 
     fn num_args(&self) -> i32 {
         -1
+    }
+
+    // SQLite registers json_pretty(X) and json_pretty(X,INDENT) (bd-8baag).
+    fn min_args(&self) -> i32 {
+        1
+    }
+
+    fn max_args(&self) -> Option<i32> {
+        Some(2)
     }
 
     fn name(&self) -> &'static str {
@@ -8744,8 +8741,8 @@ pub fn register_json_scalars(registry: &mut FunctionRegistry) {
     registry.register_scalar(JsonTypeFunc);
     registry.register_scalar(JsonExtractFunc);
     registry.register_scalar(JsonbExtractFunc);
-    registry.register_scalar(JsonArrowFunc);
-    registry.register_scalar(JsonDoubleArrowFunc);
+    // The `->` and `->>` operators. SQLite registers them under these names
+    // only, so no `json_arrow(...)` spelling is callable from SQL (bd-8baag).
     registry.register_scalar(JsonArrowOperatorFunc);
     registry.register_scalar(JsonDoubleArrowOperatorFunc);
     registry.register_scalar(JsonArrayFunc);
@@ -10474,8 +10471,6 @@ mod tests {
             "json_type",
             "json_extract",
             "jsonb_extract",
-            "json_arrow",
-            "json_double_arrow",
             "->",
             "->>",
             "json_set",
@@ -10495,6 +10490,14 @@ mod tests {
             assert!(
                 registry.contains_scalar(name),
                 "missing registration for {name}"
+            );
+        }
+        // SQLite registers the arrow operators as `->` and `->>` only:
+        // `json_arrow(...)` is "no such function" there (bd-8baag).
+        for name in ["json_arrow", "json_double_arrow"] {
+            assert!(
+                !registry.contains_scalar(name),
+                "{name} must not be an SQL function"
             );
         }
     }
@@ -11029,21 +11032,16 @@ mod tests {
     fn test_registered_json_arrow_scalar_normalizes_label_shorthand() {
         let mut registry = FunctionRegistry::new();
         register_json_scalars(&mut registry);
-        let func = registry
-            .find_scalar("json_arrow", 2)
-            .expect("json_arrow should be registered");
-        let out = func
+        let operator = registry
+            .find_scalar("->", 2)
+            .expect("JSON arrow operator should be registered");
+        let out = operator
             .invoke(&[
                 SqliteValue::Text(SmallText::from_string(r#"{"a.b":1,"a":{"b":2}}"#)),
                 SqliteValue::Text(SmallText::from_string("a.b")),
             ])
-            .expect("json_arrow should normalize bare labels");
+            .expect("-> should normalize bare labels");
         assert_eq!(out, SqliteValue::Text(SmallText::from_string("1")));
-        assert_eq!(func.result_subtype(), Some(JSON_SUBTYPE));
-
-        let operator = registry
-            .find_scalar("->", 2)
-            .expect("JSON arrow operator should be registered");
         assert_eq!(operator.result_subtype(), Some(JSON_SUBTYPE));
     }
 
@@ -11052,14 +11050,14 @@ mod tests {
         let mut registry = FunctionRegistry::new();
         register_json_scalars(&mut registry);
         let func = registry
-            .find_scalar("json_double_arrow", 2)
-            .expect("json_double_arrow should be registered");
+            .find_scalar("->>", 2)
+            .expect("JSON double-arrow operator should be registered");
         let out = func
             .invoke(&[
                 SqliteValue::Text(SmallText::from_string("[10,20,30]")),
                 SqliteValue::Integer(1),
             ])
-            .expect("json_double_arrow should normalize integer indexes");
+            .expect("->> should normalize integer indexes");
         assert_eq!(out, SqliteValue::Integer(20));
     }
 

@@ -8548,6 +8548,10 @@ fn shared_builtin_function_registry() -> &'static Arc<FunctionRegistry> {
         fsqlite_func::register_window_builtins(&mut registry);
         #[cfg(feature = "ext-json")]
         fsqlite_ext_json::register_json_scalars(&mut registry);
+        // SQLite builds JSON into its core; the extensions below register
+        // their functions the way an extension does, which `PRAGMA
+        // function_list` reports with `builtin = 0`.
+        registry.mark_registered_functions_builtin();
         #[cfg(feature = "ext-fts5")]
         fsqlite_ext_fts5::register_fts5_scalars(&mut registry);
         #[cfg(feature = "ext-icu")]
@@ -119134,6 +119138,52 @@ impl Connection {
         self.pager.set_wal_fec_producer(cx, producer).await
     }
 
+    /// Rows for `PRAGMA function_list` (GH#206, bd-8baag): every function
+    /// this connection resolves, as SQLite's `pragmaFunclistLine` reports it,
+    /// with columns `name|builtin|type|enc|narg|flags`. They come from the
+    /// connection's own registry, so the JSON functions, the extensions'
+    /// functions (`builtin = 0`) and application functions (`builtin = 0`)
+    /// are listed; see [`FunctionRegistry::function_list`] for the
+    /// `narg`/`type` rules. `enc` is `utf8`: the engine is UTF-8 internally.
+    ///
+    /// SQLite writes `(funcFlags & mask) ^ SQLITE_INNOCUOUS` for `flags`.
+    /// fsqlite registrations record determinism only, so a row reads as
+    /// SQLite's for a function registered neither innocuous nor direct-only
+    /// and not reading argument subtypes: SQLite's own built-ins other than
+    /// the JSON constructors, `subtype()`, `load_extension()` and
+    /// `sqlite_log()`.
+    fn pragma_function_list_rows(&self) -> Vec<Row> {
+        const SQLITE_DETERMINISTIC: i64 = 0x0000_0800;
+        const SQLITE_INNOCUOUS: i64 = 0x0020_0000;
+        let registry = Arc::clone(&*self.func_registry.borrow());
+        registry
+            .function_list()
+            .into_iter()
+            .map(|entry| {
+                let type_char = match entry.family {
+                    BuiltinFunctionFamily::Scalar => "s",
+                    BuiltinFunctionFamily::Aggregate => "a",
+                    BuiltinFunctionFamily::Window => "w",
+                };
+                let deterministic = if entry.deterministic {
+                    SQLITE_DETERMINISTIC
+                } else {
+                    0
+                };
+                Row {
+                    values: vec![
+                        SqliteValue::Text(entry.name.into()),
+                        SqliteValue::Integer(i64::from(entry.builtin)),
+                        SqliteValue::Text(type_char.into()),
+                        SqliteValue::Text("utf8".into()),
+                        SqliteValue::Integer(i64::from(entry.num_args)),
+                        SqliteValue::Integer(deterministic ^ SQLITE_INNOCUOUS),
+                    ],
+                }
+            })
+            .collect()
+    }
+
     /// Build the rows for `PRAGMA fsqlite_concurrency` — a read-only
     /// introspection surface that reports the active write-concurrency
     /// model (bd-nao48).
@@ -119146,38 +119196,6 @@ impl Connection {
     /// divergence explicit so callers do not silently assume SQLite's
     /// single-writer WAL contract. It is purely observational and changes
     /// no behavior. See `docs/concurrency-contract.md`.
-    /// Rows for `PRAGMA function_list` (GH#206 / bd-gh-pragma-introspection):
-    /// the built-in SQL function catalog, one row per registered name/arity.
-    /// Columns are `name|builtin|type|enc|narg|flags`, matching stock SQLite's
-    /// introspection surface. `type` is `s`/`a`/`w` for scalar/aggregate/window;
-    /// `builtin` is always 1 (every entry is a runtime built-in); `enc` is
-    /// always `utf8` (the engine is UTF-8 internally); `flags` is 0 (SQLite's
-    /// internal flag bitmask has no clean-room equivalent and is outside the
-    /// introspection contract). Sourced from the authoritative runtime inventory
-    /// so it cannot drift from the actual registration path.
-    fn pragma_function_list_rows(&self) -> Vec<Row> {
-        builtin_function_surface_inventory()
-            .iter()
-            .map(|entry| {
-                let type_char = match entry.family {
-                    BuiltinFunctionFamily::Scalar => "s",
-                    BuiltinFunctionFamily::Aggregate => "a",
-                    BuiltinFunctionFamily::Window => "w",
-                };
-                Row {
-                    values: vec![
-                        SqliteValue::Text(entry.name.clone().into()),
-                        SqliteValue::Integer(1),
-                        SqliteValue::Text(type_char.into()),
-                        SqliteValue::Text("utf8".into()),
-                        SqliteValue::Integer(i64::from(entry.num_args)),
-                        SqliteValue::Integer(0),
-                    ],
-                }
-            })
-            .collect()
-    }
-
     fn concurrency_model_rows(&self) -> Vec<Row> {
         // Report journal_mode exactly as `PRAGMA journal_mode` does: the raw
         // connection-local state. Its read path applies no :memory: rewrite

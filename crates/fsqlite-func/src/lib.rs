@@ -12,7 +12,7 @@
 #![allow(clippy::unnecessary_literal_bound)]
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -183,6 +183,41 @@ pub struct BuiltinFunctionSurfaceEntry {
     pub is_alias: bool,
     /// Canonical parity surface identifier for this function family.
     pub surface_id: &'static str,
+}
+
+/// One row of SQLite's `PRAGMA function_list` for a registered function, as
+/// [`FunctionRegistry::function_list`] reports it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FunctionListEntry {
+    /// Lowercase SQL name (SQLite lowercases every name it registers).
+    pub name: String,
+    /// SQLite's `nArg` for this registration.
+    pub num_args: i32,
+    /// `s`, `a` or `w` in SQLite's `type` column.
+    pub family: BuiltinFunctionFamily,
+    /// Built into the engine (SQLite's `SQLITE_FUNC_BUILTIN`), rather than
+    /// registered by an extension or by the application.
+    pub builtin: bool,
+    /// Deterministic (SQLite's `SQLITE_DETERMINISTIC`).
+    pub deterministic: bool,
+}
+
+/// SQLite's `nArg` values for one registration. SQLite registers each
+/// accepted argument count of a function separately, so a bounded variadic
+/// contract is one row per count. An unbounded built-in that needs one or two
+/// arguments is SQLite's `-3` or `-4` (`matchQuality`'s minimum encodings,
+/// which only built-ins may use); any other unbounded contract is `-1`. An
+/// application registration keeps the single count it was registered under.
+fn function_list_arg_counts(arity: FunctionArity, builtin: bool, application: bool) -> Vec<i32> {
+    if arity.declared_args() >= 0 || application {
+        return vec![arity.declared_args()];
+    }
+    match arity.max_args() {
+        Some(max_args) => (arity.min_args()..=max_args).collect(),
+        None if builtin && arity.min_args() == 1 => vec![-3],
+        None if builtin && arity.min_args() == 2 => vec![-4],
+        None => vec![-1],
+    }
 }
 
 const CORE_FUNCTION_SURFACE_ID: &str = "SURF-FUNC-CORE-011";
@@ -636,6 +671,9 @@ pub struct FunctionRegistry {
     aggregate_arities: HashMap<FunctionKey, FunctionArity>,
     windows: HashMap<FunctionKey, Arc<ErasedWindowFunction>>,
     window_arities: HashMap<FunctionKey, FunctionArity>,
+    /// Keys of this layer that `PRAGMA function_list` reports as built into
+    /// the engine (see [`Self::mark_registered_functions_builtin`]).
+    builtin_function_keys: HashSet<(BuiltinFunctionFamily, FunctionKey)>,
 }
 
 struct WrongArgCountScalarFunction {
@@ -853,6 +891,159 @@ impl FunctionRegistry {
             aggregate_arities: arc.aggregate_arities.clone(),
             windows: arc.windows.clone(),
             window_arities: arc.window_arities.clone(),
+            builtin_function_keys: arc.builtin_function_keys.clone(),
+        }
+    }
+
+    /// Record every function registered on this layer so far as built into
+    /// the engine. `PRAGMA function_list` reports those with `builtin = 1`, as
+    /// SQLite does for its core functions (JSON included); functions
+    /// registered afterwards, as an extension registers its own, report
+    /// `builtin = 0`, and so do application functions.
+    pub fn mark_registered_functions_builtin(&mut self) {
+        let scalars = self
+            .scalars
+            .keys()
+            .map(|key| (BuiltinFunctionFamily::Scalar, key.clone()));
+        let aggregates = self
+            .aggregates
+            .keys()
+            .map(|key| (BuiltinFunctionFamily::Aggregate, key.clone()));
+        let windows = self
+            .windows
+            .keys()
+            .map(|key| (BuiltinFunctionFamily::Window, key.clone()));
+        self.builtin_function_keys
+            .extend(scalars.chain(aggregates).chain(windows));
+    }
+
+    /// The rows of SQLite's `PRAGMA function_list`: every function this
+    /// registry resolves, as `pragmaFunclistLine` reports it, sorted by name,
+    /// argument count and type.
+    ///
+    /// A key registered on an overlay hides the same key in its base, as it
+    /// does for lookup. A window function is an aggregate too in SQLite, which
+    /// lists it once, as `w`, so an aggregate row with the name and argument
+    /// count of a window row from the same registration path is dropped.
+    /// Application functions are listed as well, with `builtin = 0`.
+    #[must_use]
+    pub fn function_list(&self) -> Vec<FunctionListEntry> {
+        let mut seen_keys = HashSet::new();
+        let mut entries = Vec::new();
+        let mut layer = Some(self);
+        while let Some(registry) = layer {
+            registry.push_function_list_rows(&mut seen_keys, &mut entries);
+            layer = registry.base.as_deref();
+        }
+        let window_rows: HashSet<(String, i32)> = entries
+            .iter()
+            .filter(|entry| entry.family == BuiltinFunctionFamily::Window)
+            .map(|entry| (entry.name.clone(), entry.num_args))
+            .collect();
+        entries.retain(|entry| {
+            entry.family != BuiltinFunctionFamily::Aggregate
+                || !window_rows.contains(&(entry.name.clone(), entry.num_args))
+        });
+
+        let mut seen_application = HashSet::new();
+        let mut layer = Some(self);
+        while let Some(registry) = layer {
+            for (canonical, overloads) in &registry.application_functions {
+                for (&declared_args, function) in overloads {
+                    if !seen_application.insert((canonical.clone(), declared_args)) {
+                        continue;
+                    }
+                    let (family, deterministic) = match function {
+                        ApplicationFunction::Scalar { schema_safety, .. } => (
+                            BuiltinFunctionFamily::Scalar,
+                            *schema_safety != ScalarSchemaSafety::Never,
+                        ),
+                        ApplicationFunction::Aggregate { .. } => {
+                            (BuiltinFunctionFamily::Aggregate, false)
+                        }
+                        ApplicationFunction::Window { .. } => {
+                            (BuiltinFunctionFamily::Window, false)
+                        }
+                    };
+                    for num_args in function_list_arg_counts(function.arity(), false, true) {
+                        entries.push(FunctionListEntry {
+                            name: canonical.to_ascii_lowercase(),
+                            num_args,
+                            family,
+                            builtin: false,
+                            deterministic,
+                        });
+                    }
+                }
+            }
+            layer = registry.base.as_deref();
+        }
+        entries.sort();
+        // An exact overlay key and a base variadic that also accepts its count
+        // describe one registration in SQLite.
+        entries.dedup_by(|later, earlier| {
+            later.name == earlier.name
+                && later.num_args == earlier.num_args
+                && later.family == earlier.family
+                && later.builtin == earlier.builtin
+        });
+        entries
+    }
+
+    /// Append this layer's scalar, aggregate and window rows whose keys no
+    /// overlay above it registered. Aggregates and windows are not
+    /// deterministic: SQLite registers none of its built-in aggregates so.
+    fn push_function_list_rows(
+        &self,
+        seen_keys: &mut HashSet<(BuiltinFunctionFamily, FunctionKey)>,
+        entries: &mut Vec<FunctionListEntry>,
+    ) {
+        let scalars = self.scalars.keys().map(|key| {
+            let deterministic = matches!(
+                self.scalar_schema_safety.get(key),
+                Some(ScalarSchemaSafety::Always | ScalarSchemaSafety::DateTimeConditional)
+            );
+            (
+                BuiltinFunctionFamily::Scalar,
+                key,
+                self.scalar_arities.get(key),
+                deterministic,
+            )
+        });
+        let aggregates = self.aggregates.keys().map(|key| {
+            (
+                BuiltinFunctionFamily::Aggregate,
+                key,
+                self.aggregate_arities.get(key),
+                false,
+            )
+        });
+        let windows = self.windows.keys().map(|key| {
+            (
+                BuiltinFunctionFamily::Window,
+                key,
+                self.window_arities.get(key),
+                false,
+            )
+        });
+        for (family, key, arity, deterministic) in scalars.chain(aggregates).chain(windows) {
+            let family_key = (family, key.clone());
+            if !seen_keys.insert(family_key.clone()) {
+                continue;
+            }
+            let builtin = self.builtin_function_keys.contains(&family_key);
+            let arity = arity
+                .copied()
+                .unwrap_or_else(|| FunctionArity::from_declared_args(key.num_args, || (0, None)));
+            for num_args in function_list_arg_counts(arity, builtin, false) {
+                entries.push(FunctionListEntry {
+                    name: key.name.to_ascii_lowercase(),
+                    num_args,
+                    family,
+                    builtin,
+                    deterministic,
+                });
+            }
         }
     }
 
@@ -2544,6 +2735,97 @@ mod tests {
             }),
             "inventory must stay deterministically sorted"
         );
+    }
+
+    fn function_list_rows_named(
+        rows: &[FunctionListEntry],
+        name: &str,
+    ) -> Vec<(i32, BuiltinFunctionFamily, bool, bool)> {
+        rows.iter()
+            .filter(|row| row.name == name)
+            .map(|row| (row.num_args, row.family, row.builtin, row.deterministic))
+            .collect()
+    }
+
+    #[test]
+    fn function_list_reports_rows_as_sqlite_pragma_function_list_bd_8baag() {
+        use BuiltinFunctionFamily::{Scalar, Window};
+
+        let mut core = FunctionRegistry::new();
+        register_builtins(&mut core);
+        register_window_builtins(&mut core);
+        assert!(
+            core.function_list().iter().all(|row| !row.builtin),
+            "nothing is built in before the core is marked"
+        );
+        core.mark_registered_functions_builtin();
+        // An extension registers after the core is marked.
+        core.register_scalar(Double);
+        let mut connection = FunctionRegistry::with_base(Arc::new(core));
+        connection.register_application_scalar_captured(
+            "App_Fn",
+            FunctionArity::exact(2),
+            true,
+            false,
+            TaggedScalar {
+                name: "App_Fn",
+                num_args: 2,
+                tag: 0,
+            },
+        );
+        let rows = connection.function_list();
+
+        // SQLite registers substr(X,Y) and substr(X,Y,Z) separately; the -1
+        // registry key is never a row.
+        assert_eq!(
+            function_list_rows_named(&rows, "substr"),
+            [(2, Scalar, true, true), (3, Scalar, true, true)]
+        );
+        // Unbounded built-ins needing one or two arguments are -3 and -4.
+        assert_eq!(
+            function_list_rows_named(&rows, "concat"),
+            [(-3, Scalar, true, true)]
+        );
+        assert_eq!(
+            function_list_rows_named(&rows, "coalesce"),
+            [(-4, Scalar, true, true)]
+        );
+        // Scalar max(X,Y,...) plus the aggregate max(X), which is a window
+        // function too and so is listed once, as `w`, not deterministic.
+        assert_eq!(
+            function_list_rows_named(&rows, "max"),
+            [(-3, Scalar, true, true), (1, Window, true, false)]
+        );
+        assert_eq!(
+            function_list_rows_named(&rows, "count"),
+            [(0, Window, true, false), (1, Window, true, false)]
+        );
+        assert_eq!(
+            function_list_rows_named(&rows, "sum"),
+            [(1, Window, true, false)]
+        );
+        // Date/time functions are slow-changing, which SQLite's flags report
+        // as deterministic; random() is not.
+        assert_eq!(
+            function_list_rows_named(&rows, "date"),
+            [(-1, Scalar, true, true)]
+        );
+        assert_eq!(
+            function_list_rows_named(&rows, "random"),
+            [(0, Scalar, true, false)]
+        );
+        // Extension and application functions are not built in; SQLite
+        // stores an application name lowercased.
+        assert_eq!(
+            function_list_rows_named(&rows, "double"),
+            [(1, Scalar, false, true)]
+        );
+        assert_eq!(
+            function_list_rows_named(&rows, "app_fn"),
+            [(2, Scalar, false, true)]
+        );
+        assert!(function_list_rows_named(&rows, "App_Fn").is_empty());
+        assert!(function_list_rows_named(&rows, "no_such_function").is_empty());
     }
 
     #[test]
