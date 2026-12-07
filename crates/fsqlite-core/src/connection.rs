@@ -7491,6 +7491,14 @@ fn default_function_registry(
     Arc::clone(shared_builtin_function_registry())
 }
 
+#[cfg_attr(not(feature = "ext-misc"), allow(unused_mut))]
+fn default_collation_registry() -> CollationRegistry {
+    let mut registry = CollationRegistry::new();
+    #[cfg(feature = "ext-misc")]
+    fsqlite_ext_misc::register_misc_collations(&mut registry);
+    registry
+}
+
 fn shared_default_vtab_module_registry() -> &'static HashMap<String, Arc<dyn VtabModuleFactory>> {
     static MODULES: OnceLock<HashMap<String, Arc<dyn VtabModuleFactory>>> = OnceLock::new();
     MODULES.get_or_init(|| {
@@ -19813,7 +19821,7 @@ impl Connection {
         #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
         let ambient_io_runtime_handle = capture_ambient_io_native_cx(&root_cx).await;
 
-        let collation_registry = Arc::new(Mutex::new(CollationRegistry::new()));
+        let collation_registry = Arc::new(Mutex::new(default_collation_registry()));
         let mut conn = Self {
             path,
             db: Rc::new(RefCell::new(MemDatabase::new())),
@@ -20571,7 +20579,7 @@ impl Connection {
         let ambient_io_runtime_handle = capture_ambient_io_native_cx(&root_cx).await;
 
         let eager_memdb_rows = pager_is_memory;
-        let collation_registry = Arc::new(Mutex::new(CollationRegistry::new()));
+        let collation_registry = Arc::new(Mutex::new(default_collation_registry()));
         let mut conn = Self {
             path,
             db: Rc::new(RefCell::new(MemDatabase::new())),
@@ -208100,7 +208108,9 @@ fn current_join_using_column_projection(column_name: &str) -> Option<JoinUsingPr
 
 fn current_join_eval_collation_registry_snapshot() -> CollationRegistry {
     with_current_join_eval_collation_context(|context| {
-        context.map_or_else(CollationRegistry::new, |context| context.registry.clone())
+        context.map_or_else(default_collation_registry, |context| {
+            context.registry.clone()
+        })
     })
 }
 
@@ -208300,7 +208310,7 @@ fn invoke_scalar_for_sync_evaluation(
                 // an installed context retains its application overrides.
                 with_current_join_eval_collation_context(|context| {
                     context.map_or_else(
-                        || CollationRegistry::new().find(collation_name),
+                        || ROW_VALUE_BUILTIN_COLLATIONS.find(collation_name),
                         |context| context.registry.find(collation_name),
                     )
                 })
@@ -211668,11 +211678,11 @@ fn coerce_values_for_comparison_affinity<'a>(
 }
 
 /// bd-rl7i9 (a): the connection-less comparator lane cannot reach a
-/// Connection's collation registry, but it still must honor the built-in
-/// collations (BINARY / NOCASE / RTRIM) a row-value element carries.
-/// `CollationRegistry::new()` is pre-populated with exactly those.
+/// Connection's collation registry, but it still must honor the built-in and
+/// default extension collations (BINARY / NOCASE / RTRIM, plus DECIMAL when
+/// `ext-misc` is enabled) that a row-value element carries.
 static ROW_VALUE_BUILTIN_COLLATIONS: std::sync::LazyLock<CollationRegistry> =
-    std::sync::LazyLock::new(CollationRegistry::new);
+    std::sync::LazyLock::new(default_collation_registry);
 
 /// SQLite `sqlite3CompareAffinity` treats any comparison with at least one
 /// numeric-class affinity (`INTEGER`/`REAL`/`NUMERIC`) — including two numeric
@@ -212255,7 +212265,7 @@ fn invoke_current_registered_pattern_operator(
                 .map(|collation_name| {
                     with_current_join_eval_collation_context(|context| {
                         context.map_or_else(
-                            || CollationRegistry::new().find(&collation_name),
+                            || ROW_VALUE_BUILTIN_COLLATIONS.find(&collation_name),
                             |context| context.registry.find(&collation_name),
                         )
                     })
@@ -323911,7 +323921,8 @@ mod pager_routing_tests {
         asupersync::test_utils::run_test(|| async {
             let conn = Connection::open(":memory:").await.unwrap();
             let rows = conn.query("PRAGMA collation_list;").await.unwrap();
-            assert_eq!(rows.len(), 3);
+            let expected_len = if cfg!(feature = "ext-misc") { 4 } else { 3 };
+            assert_eq!(rows.len(), expected_len);
             let names: Vec<_> = rows
                 .iter()
                 .filter_map(|r| {
@@ -323925,6 +323936,9 @@ mod pager_routing_tests {
             assert!(names.iter().any(|n| &**n == "BINARY"));
             assert!(names.iter().any(|n| &**n == "NOCASE"));
             assert!(names.iter().any(|n| &**n == "RTRIM"));
+            if cfg!(feature = "ext-misc") {
+                assert!(names.iter().any(|n| &**n == "DECIMAL"));
+            }
         });
     }
 

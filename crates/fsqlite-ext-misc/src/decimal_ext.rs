@@ -4,8 +4,11 @@
 //! decimal() and decimal_exp() expand a REAL (or big-endian binary64 BLOB) into
 //! its exact value. No floating-point arithmetic is used in that expansion.
 
+use std::cmp::Ordering;
+
 use fsqlite_error::{FrankenError, Result};
 use fsqlite_func::FunctionRegistry;
+use fsqlite_func::collation::CollationFunction;
 use fsqlite_func::scalar::ScalarFunction;
 use fsqlite_types::value::{SmallText, SqliteValue};
 
@@ -242,6 +245,184 @@ impl ScalarFunction for DecimalPow2Func {
     }
 }
 
+const fn is_sqlite_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CanonicalDecimal<'a> {
+    Zero,
+    NonZero {
+        negative: bool,
+        exp10: i128,
+        sig_slice: &'a [u8],
+    },
+}
+
+/// Parse a UTF-8 byte slice according to SQLite `ext/misc/decimal.c`'s
+/// `decimalNewFromText` input rules into a zero-allocation canonical scientific
+/// representation `(sign, exp10, significant_digits_slice)`.
+///
+/// Returns `None` if the input exceeds `MAX_DECIMAL_DIGITS` digits (matching
+/// `decimalCollFunc`'s limit/OOM fallback to `Ordering::Equal`).
+fn parse_collation_decimal(bytes: &[u8]) -> Option<CanonicalDecimal<'_>> {
+    // Cap exponent magnitudes well inside i128 so shifting by up to
+    // MAX_DECIMAL_DIGITS can never overflow while preserving total order.
+    const MAX_COLL_EXP: i128 = 1_000_000_000_000_000_000_000_000_000_000;
+
+    let mut i = 0;
+    while i < bytes.len() && is_sqlite_space(bytes[i]) {
+        i += 1;
+    }
+    let mut negative = false;
+    if let Some(&sign) = bytes.get(i) {
+        if sign == b'-' {
+            negative = true;
+            i += 1;
+        } else if sign == b'+' {
+            i += 1;
+        }
+    }
+    let rest = &bytes[i..];
+    let (mantissa, exp_part) = rest
+        .iter()
+        .position(|&b| matches!(b, b'e' | b'E'))
+        .map_or((rest, None), |pos| (&rest[..pos], Some(&rest[pos + 1..])));
+
+    let mut total_digits: usize = 0;
+    let mut last_dot_digit_idx: Option<usize> = None;
+    let mut first_nonzero: Option<(usize, usize)> = None;
+    let mut last_nonzero_byte_idx: usize = 0;
+
+    for (byte_idx, &b) in mantissa.iter().enumerate() {
+        if b.is_ascii_digit() {
+            if total_digits >= MAX_DECIMAL_DIGITS {
+                return None;
+            }
+            if b != b'0' {
+                if first_nonzero.is_none() {
+                    first_nonzero = Some((byte_idx, total_digits));
+                }
+                last_nonzero_byte_idx = byte_idx;
+            }
+            total_digits += 1;
+        } else if b == b'.' {
+            last_dot_digit_idx = Some(total_digits);
+        }
+    }
+
+    let Some((first_nonzero_byte_idx, first_nonzero_digit_idx)) = first_nonzero else {
+        return Some(CanonicalDecimal::Zero);
+    };
+
+    let parsed_exp: i128 = if let Some(exp_bytes) = exp_part {
+        let mut j = 0;
+        let mut exp_neg = false;
+        if let Some(&sign) = exp_bytes.first() {
+            if sign == b'-' {
+                exp_neg = true;
+                j = 1;
+            } else if sign == b'+' {
+                j = 1;
+            }
+        }
+        let mut mag: i128 = 0;
+        for &b in &exp_bytes[j..] {
+            if !b.is_ascii_digit() {
+                break;
+            }
+            mag = mag
+                .saturating_mul(10)
+                .saturating_add(i128::from(b - b'0'))
+                .min(MAX_COLL_EXP);
+        }
+        if exp_neg { -mag } else { mag }
+    } else {
+        0
+    };
+
+    let int_digits = last_dot_digit_idx.unwrap_or(total_digits);
+    let exp10 =
+        i128::try_from(int_digits).ok()? - i128::try_from(first_nonzero_digit_idx).ok()? - 1
+            + parsed_exp;
+
+    Some(CanonicalDecimal::NonZero {
+        negative,
+        exp10,
+        sig_slice: &mantissa[first_nonzero_byte_idx..=last_nonzero_byte_idx],
+    })
+}
+
+fn compare_canonical(left: CanonicalDecimal<'_>, right: CanonicalDecimal<'_>) -> Ordering {
+    match (left, right) {
+        (CanonicalDecimal::Zero, CanonicalDecimal::Zero) => Ordering::Equal,
+        (CanonicalDecimal::Zero, CanonicalDecimal::NonZero { negative, .. }) => {
+            if negative {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        }
+        (CanonicalDecimal::NonZero { negative, .. }, CanonicalDecimal::Zero) => {
+            if negative {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (
+            CanonicalDecimal::NonZero {
+                negative: l_neg,
+                exp10: l_exp,
+                sig_slice: l_sig,
+            },
+            CanonicalDecimal::NonZero {
+                negative: r_neg,
+                exp10: r_exp,
+                sig_slice: r_sig,
+            },
+        ) => match (l_neg, r_neg) {
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (neg, _) => {
+                let mag = l_exp.cmp(&r_exp).then_with(|| {
+                    l_sig
+                        .iter()
+                        .copied()
+                        .filter(u8::is_ascii_digit)
+                        .cmp(r_sig.iter().copied().filter(u8::is_ascii_digit))
+                });
+                if neg { mag.reverse() } else { mag }
+            }
+        },
+    }
+}
+
+/// Arbitrary-precision decimal collation (`COLLATE decimal`).
+///
+/// Mirrors SQLite's `ext/misc/decimal.c` `decimalCollFunc` text-parsing rules
+/// while comparing canonical scientific significands without allocating or
+/// expanding exponents. Inputs exceeding `MAX_DECIMAL_DIGITS` digits fall back
+/// to `Ordering::Equal`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DecimalCollation;
+
+impl CollationFunction for DecimalCollation {
+    fn name(&self) -> &str {
+        "decimal"
+    }
+
+    fn compare(&self, left: &[u8], right: &[u8]) -> Ordering {
+        let (Some(lhs), Some(rhs)) = (
+            parse_collation_decimal(left),
+            parse_collation_decimal(right),
+        ) else {
+            return Ordering::Equal;
+        };
+        compare_canonical(lhs, rhs)
+    }
+}
+
 pub fn register(registry: &mut FunctionRegistry) {
     registry.register_scalar(DecimalExpFunc);
     registry.register_scalar(DecimalPow2Func);
@@ -409,5 +590,129 @@ mod tests {
         }
         assert!(DecimalExpFunc.invoke(&[]).is_err());
         assert!(DecimalPow2Func.invoke(&[]).is_err());
+    }
+
+    #[test]
+    fn decimal_collation_orders_and_equates_stock_inputs() {
+        let coll = DecimalCollation;
+        assert_eq!(coll.name(), "decimal");
+
+        // Equivalence pairs from stock ext/misc/decimal.c decimalCollFunc.
+        for (a, b) in [
+            ("1.0", "1"),
+            ("1.50", "1.5"),
+            ("001.500", "1.5"),
+            ("  +01.500 ", "1.5"),
+            ("\t\n\x0b\x0c\r 42", "42"),
+            (".5", "0.5"),
+            ("-.5", "-0.5"),
+            ("-0", "0"),
+            ("-0.000", "0"),
+            ("0e999999", "0"),
+            ("-0e5", "0"),
+            ("abc", "0"),
+            ("abc", "xyz"),
+            ("", "0"),
+            (".", "0"),
+            ("-abc", "0"),
+            ("1,234.56", "1234.56"),
+            ("1.2.3", "12.3"),
+            ("1..2", "1.2"),
+            ("1.2.", "12"),
+            ("--1", "-1"),
+            ("+-1", "1"),
+            ("-+1", "-1"),
+            ("  - 1", "-1"),
+            ("abc-123", "123"),
+            ("1e", "1"),
+            ("1e+", "1"),
+            ("1e-", "1"),
+            ("1e-abc", "1"),
+            ("1e2abc", "100"),
+            ("1.5e2", "150"),
+            ("1.5e-2", "0.015"),
+            ("123e-2", "1.230"),
+            ("1\09", "19"),
+        ] {
+            assert_eq!(
+                coll.compare(a.as_bytes(), b.as_bytes()),
+                Ordering::Equal,
+                "expected {a:?} == {b:?}"
+            );
+            assert_eq!(
+                coll.compare(b.as_bytes(), a.as_bytes()),
+                Ordering::Equal,
+                "expected {b:?} == {a:?}"
+            );
+        }
+
+        // Strict ascending chain (verifies sign, magnitude, exponent, and zero ordering).
+        let ascending = [
+            "-1e200001",
+            "-1e200000",
+            "-100",
+            "-10",
+            "-9.5",
+            "-1.5",
+            "-1.25",
+            "-1",
+            "-0.5",
+            "-0.0001",
+            "-1e-999999",
+            "abc",
+            "1e-999999",
+            "0.0001",
+            "0.01",
+            "0.5",
+            "0.9",
+            "1",
+            "1.25",
+            "1.5",
+            "2",
+            "9.5",
+            "10",
+            "100",
+            "1e200000",
+            "1e200001",
+        ];
+        for (i, left) in ascending.iter().enumerate() {
+            for (j, right) in ascending.iter().enumerate() {
+                let expected = i.cmp(&j);
+                assert_eq!(
+                    coll.compare(left.as_bytes(), right.as_bytes()),
+                    expected,
+                    "compare({left:?}, {right:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn decimal_collation_digit_limit_falls_back_to_equal_without_oom() {
+        let coll = DecimalCollation;
+        let over_limit = "9".repeat(MAX_DECIMAL_DIGITS + 1);
+        assert_eq!(
+            coll.compare(over_limit.as_bytes(), b"1"),
+            Ordering::Equal,
+            "left over digit limit must fall back to Equal"
+        );
+        assert_eq!(
+            coll.compare(b"1", over_limit.as_bytes()),
+            Ordering::Equal,
+            "right over digit limit must fall back to Equal"
+        );
+        // Huge exponents must compare cleanly without allocating.
+        assert_eq!(
+            coll.compare(b"1e99999999999999999999", b"1e100"),
+            Ordering::Greater
+        );
+        assert_eq!(
+            coll.compare(b"1e-99999999999999999999", b"0"),
+            Ordering::Greater
+        );
+        assert_eq!(
+            coll.compare(b"1e-99999999999999999999", b"1e-100"),
+            Ordering::Less
+        );
     }
 }

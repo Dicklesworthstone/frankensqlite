@@ -21,8 +21,11 @@ use std::sync::Arc;
 
 use fsqlite_error::{FrankenError, Result};
 use fsqlite_func::FunctionRegistry;
+use fsqlite_func::collation::CollationRegistry;
 use fsqlite_func::scalar::ScalarFunction;
 use fsqlite_func::vtab::{ColumnContext, IndexInfo, VirtualTable, VirtualTableCursor};
+
+pub use decimal_ext::DecimalCollation;
 use fsqlite_types::cx::Cx;
 use fsqlite_types::value::{SmallText, SqliteValue};
 use rand::Rng;
@@ -822,6 +825,12 @@ pub fn register_misc_scalars(registry: &mut FunctionRegistry) {
     registry.register_scalar(UuidFunc);
     registry.register_scalar(UuidStrFunc);
     registry.register_scalar(UuidBlobFunc);
+}
+
+/// Register all miscellaneous collation sequences (`decimal`).
+pub fn register_misc_collations(registry: &mut CollationRegistry) {
+    info!("misc extension: registering collation sequences");
+    registry.register(DecimalCollation);
 }
 
 // ══════════════════════════════════════════════════════════════════════

@@ -88,13 +88,18 @@ fn collation_list_tvf_form_works_and_matches_statement_bd_5m52m() {
         assert_eq!(filtered, vec![vec!["BINARY".to_owned()]]);
 
         // Differential: the registered collation SET matches the rusqlite oracle
-        // (order-independent). This confirms frank's collation registry is not
-        // missing any collation the bundled SQLite exposes.
+        // (order-independent), plus `DECIMAL` when `ext-misc` is enabled
+        // (matching stock's ext/misc/decimal.c registration, bd-q0yyo).
         let r = rusqlite::Connection::open_in_memory().unwrap();
+        let mut expected = rusqlite_collation_names(&r);
+        if cfg!(feature = "ext-misc") {
+            expected.push("DECIMAL".to_owned());
+            expected.sort();
+        }
         assert_eq!(
             names_sorted_f(&stmt, 1),
-            rusqlite_collation_names(&r),
-            "collation SET must match rusqlite (bundled SQLite)"
+            expected,
+            "collation SET must match rusqlite (plus DECIMAL under ext-misc)"
         );
     });
 }
