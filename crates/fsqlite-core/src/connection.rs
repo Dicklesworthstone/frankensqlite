@@ -84648,22 +84648,25 @@ impl Connection {
                             };
                             return Err(FrankenError::FunctionError(message));
                         }
-                        let collation = column_def_declared_collation(col);
-                        // Stock rejects an unknown COLLATE name at CREATE TABLE
-                        // with "no such collation sequence: <name>"; builtins
-                        // (BINARY/NOCASE/RTRIM) and registered collations pass.
-                        if let Some(collation_name) = collation.as_deref()
-                            && self
-                                .collation_registry
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .find(collation_name)
-                                .is_none()
-                        {
-                            return Err(FrankenError::function_error(format!(
-                                "no such collation sequence: {collation_name}"
-                            )));
+                        // Stock rejects every unknown column COLLATE clause as
+                        // it parses ("no such collation sequence: <name>");
+                        // builtins (BINARY/NOCASE/RTRIM) and registered
+                        // collations pass.
+                        for constraint in &col.constraints {
+                            if let ColumnConstraintKind::Collate(collation_name) = &constraint.kind
+                                && self
+                                    .collation_registry
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .find(collation_name)
+                                    .is_none()
+                            {
+                                return Err(FrankenError::function_error(format!(
+                                    "no such collation sequence: {collation_name}"
+                                )));
+                            }
                         }
+                        let collation = column_def_declared_collation(col);
                         // Per-constraint ON CONFLICT for the column. For the
                         // INTEGER PRIMARY KEY (rowid) the PRIMARY KEY clause
                         // governs the table-row insert; for other columns the
@@ -84791,6 +84794,34 @@ impl Connection {
                     }
                 }
 
+                // Derive SQLite's canonical declaration-slot layout once, validating
+                // table-level UNIQUE/PRIMARY KEY/FOREIGN KEY constraints in
+                // declaration order (matching stock's parse-time tcons checks,
+                // which run before sqlite3EndTable validates CHECK and GENERATED
+                // expressions). A WITHOUT ROWID PRIMARY KEY still owns an ordinal
+                // even though its B-tree is the table root and no sqlite_schema
+                // index row is persisted. (bd-hw3xx)
+                let implicit_autoindex_slots = {
+                    let registry = self
+                        .collation_registry
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    implicit_autoindex_layout_with_checks(
+                        columns,
+                        constraints,
+                        create.without_rowid,
+                        true,
+                        |collation_name| {
+                            if registry.find(collation_name).is_none() {
+                                return Err(FrankenError::function_error(format!(
+                                    "no such collation sequence: {collation_name}"
+                                )));
+                            }
+                            Ok(())
+                        },
+                    )?
+                };
+
                 // CHECK constraints and GENERATED column expressions may not
                 // contain a subquery or reference unknown/prohibited columns
                 // (bd-bkbe6, bd-kn6ah, bd-vtbcf, bd-wt3mn). Validate before
@@ -84846,24 +84877,6 @@ impl Connection {
                         )?;
                     }
                 }
-                // A table FOREIGN KEY names its own columns (stock's
-                // sqlite3CreateForeignKey, while it parses).
-                for constraint in constraints {
-                    if let TableConstraintKind::ForeignKey {
-                        columns: fk_columns,
-                        ..
-                    } = &constraint.kind
-                        && let Some(unknown) = fk_columns.iter().find(|fk_column| {
-                            !columns
-                                .iter()
-                                .any(|column| column.name.eq_ignore_ascii_case(fk_column))
-                        })
-                    {
-                        return Err(FrankenError::FunctionError(format!(
-                            "unknown column \"{unknown}\" in foreign key definition"
-                        )));
-                    }
-                }
                 // bd-6potf: stock's sqlite3EndTable ends a CREATE TABLE with
                 // generated columns by running `SELECT * FROM <t>`, which codes
                 // every VIRTUAL column (a STORED one is read from the record),
@@ -84884,12 +84897,6 @@ impl Connection {
                         fsqlite_vdbe::RAISE_OUTSIDE_TRIGGER_PROGRAM.to_owned(),
                     ));
                 }
-                // Derive SQLite's canonical declaration-slot layout once, then
-                // allocate roots only for materialized slots. A WITHOUT ROWID
-                // PRIMARY KEY still owns an ordinal even though its B-tree is
-                // the table root and no sqlite_schema index row is persisted.
-                let implicit_autoindex_slots =
-                    implicit_autoindex_layout(columns, constraints, create.without_rowid)?;
                 // bd-nnnd8: every check stock's parser makes has run; a
                 // prepare stops here, before anything changes.
                 if run == CreateTableRun::PrepareChecks {
@@ -168259,15 +168266,30 @@ pub(crate) fn column_def_is_exact_integer(column: &fsqlite_ast::ColumnDef) -> bo
 }
 
 /// Reconstruct SQLite's declaration-slot layout for implicit UNIQUE/PRIMARY
-/// KEY indexes. Distinct candidates consume ordinals even when a WITHOUT
-/// ROWID primary key is hidden on the table root. Provisional INTEGER PRIMARY
-/// KEY declarations are handled after ordinary candidates, matching SQLite's
-/// WITHOUT ROWID conversion pass.
+/// KEY indexes.
+///
+/// Distinct candidates consume ordinals even when a WITHOUT ROWID primary key
+/// is hidden on the table root. Provisional INTEGER PRIMARY KEY declarations
+/// are handled after ordinary candidates, matching SQLite's WITHOUT ROWID
+/// conversion pass.
 pub(crate) fn implicit_autoindex_layout(
     columns: &[fsqlite_ast::ColumnDef],
     constraints: &[fsqlite_ast::TableConstraint],
     without_rowid: bool,
 ) -> Result<Vec<ImplicitAutoindexSlot>> {
+    implicit_autoindex_layout_with_checks(columns, constraints, without_rowid, false, |_| Ok(()))
+}
+
+fn implicit_autoindex_layout_with_checks<F>(
+    columns: &[fsqlite_ast::ColumnDef],
+    constraints: &[fsqlite_ast::TableConstraint],
+    without_rowid: bool,
+    validate_fk_columns: bool,
+    mut validate_collation: F,
+) -> Result<Vec<ImplicitAutoindexSlot>>
+where
+    F: FnMut(&str) -> Result<()>,
+{
     let primary_key_count = columns
         .iter()
         .flat_map(|column| &column.constraints)
@@ -168333,6 +168355,21 @@ pub(crate) fn implicit_autoindex_layout(
             TableConstraintKind::PrimaryKey {
                 columns, conflict, ..
             } => (columns, true, *conflict),
+            TableConstraintKind::ForeignKey {
+                columns: fk_columns,
+                ..
+            } if validate_fk_columns => {
+                if let Some(unknown) = fk_columns.iter().find(|fk_column| {
+                    !columns
+                        .iter()
+                        .any(|column| column.name.eq_ignore_ascii_case(fk_column))
+                }) {
+                    return Err(FrankenError::FunctionError(format!(
+                        "unknown column \"{unknown}\" in foreign key definition"
+                    )));
+                }
+                continue;
+            }
             _ => continue,
         };
         let normalized_terms =
@@ -168346,6 +168383,14 @@ pub(crate) fn implicit_autoindex_layout(
         if normalized_terms.is_empty() {
             continue;
         }
+        let provisional_ipk = primary_key
+            && normalized_terms.len() == 1
+            && columns.iter().any(|column| {
+                column
+                    .name
+                    .eq_ignore_ascii_case(&normalized_terms[0].column_name)
+                    && column_def_is_exact_integer(column)
+            });
         for term in &normalized_terms {
             if !columns
                 .iter()
@@ -168356,15 +168401,16 @@ pub(crate) fn implicit_autoindex_layout(
                     term.column_name
                 )));
             }
+            // bd-hw3xx: stock's sqlite3CreateIndex resolves each indexed
+            // term's collation while parsing the table constraint, except for
+            // a table-level provisional INTEGER PRIMARY KEY where
+            // sqlite3AddPrimaryKey sets iPKey and discards term-level COLLATE.
+            if !provisional_ipk
+                && let Some(collation_name) = term.collation.as_deref()
+            {
+                validate_collation(collation_name)?;
+            }
         }
-        let provisional_ipk = primary_key
-            && normalized_terms.len() == 1
-            && columns.iter().any(|column| {
-                column
-                    .name
-                    .eq_ignore_ascii_case(&normalized_terms[0].column_name)
-                    && column_def_is_exact_integer(column)
-            });
         let mut candidate_collations = normalized_terms
             .iter()
             .map(|term| term.collation.clone())
