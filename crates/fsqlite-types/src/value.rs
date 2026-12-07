@@ -1053,6 +1053,19 @@ fn trim_sqlite_ascii_whitespace(s: &str) -> &str {
     s.trim_matches(|ch: char| matches!(ch, ' ' | '\t'..='\r'))
 }
 
+/// bd-x7ysp: the part of `s` SQLite reads a number from, and whether bytes
+/// follow it. `sqlite3AtoF` reads a value as a C string, so its number ends at
+/// the first NUL; `sqlite3Atoi64` reads every byte and counts that NUL as text
+/// after the number, so such a value is never an exact integer.
+fn split_at_first_nul(s: &str) -> (&str, bool) {
+    s.split_once('\0')
+        .map_or((s, false), |(head, _)| (head, true))
+}
+
+/// The integers `sqlite3RealSameAsInt` accepts back from their double:
+/// [-2^51, 2^51).
+const REAL_SAME_AS_INT: std::ops::Range<i64> = -(1 << 51)..1 << 51;
+
 /// SQLite integer affinity excludes both endpoint integers when starting
 /// from REAL (`sqlite3VdbeIntegerAffinity`, ticket #3922). In particular, casting
 /// `i64::MAX` to `f64` rounds up, so a round-trip check alone is insufficient.
@@ -1455,11 +1468,16 @@ impl SqliteValue {
             Self::Integer(i) => Self::Integer(*i),
             Self::Float(f) => Self::Float(*f),
             Self::Text(s) => {
-                let trimmed = trim_sqlite_ascii_whitespace(s.as_str());
-                if let Ok(integer) = trimmed.parse::<i64>() {
-                    Self::Integer(integer)
-                } else {
-                    Self::Float(parse_float_prefix(s))
+                // bd-x7ysp: `sqlite3_value_numeric_type` runs
+                // `applyNumericAffinity(pMem, 0)`. An integer before a NUL
+                // fails the exact `sqlite3Atoi64` test, so it stays INTEGER
+                // only where `sqlite3RealSameAsInt` holds.
+                let (head, nul_tail) = split_at_first_nul(s.as_str());
+                match trim_sqlite_ascii_whitespace(head).parse::<i64>() {
+                    Ok(integer) if !nul_tail || REAL_SAME_AS_INT.contains(&integer) => {
+                        Self::Integer(integer)
+                    }
+                    _ => Self::Float(parse_float_prefix(s)),
                 }
             }
             Self::Blob(b) => Self::Float(parse_float_prefix_bytes(b)),
@@ -1711,12 +1729,17 @@ impl SqliteValue {
     /// Non-numeric text/blob is NOT float: it coerces to integer 0 in every
     /// arithmetic opcode (`+ - * / %`). Arithmetic must promote overflowing
     /// integer text to REAL instead of using the saturating INTEGER conversion.
+    /// A whole integer before a NUL is REAL too (bd-x7ysp): `computeNumericType`
+    /// takes INTEGER for a well-formed number only when `sqlite3Atoi64`, which
+    /// reads past the NUL, finds nothing after it.
     #[inline]
     pub fn is_float_numeric_type(&self) -> bool {
         fn text_is_float(s: &str) -> bool {
-            let trimmed = trim_sqlite_ascii_whitespace(s);
+            let (head, nul_tail) = split_at_first_nul(s);
+            let trimmed = trim_sqlite_ascii_whitespace(head);
             let end = scan_numeric_prefix(trimmed.as_bytes());
-            end > 0 && trimmed[..end].parse::<i64>().is_err()
+            end > 0
+                && (trimmed[..end].parse::<i64>().is_err() || (nul_tail && end == trimmed.len()))
         }
         match self {
             Self::Float(_) => true,
@@ -2566,19 +2589,28 @@ impl<T: Into<Self>> From<Option<T>> for SqliteValue {
 
 /// Try to coerce a text string to INTEGER or REAL following SQLite NUMERIC
 /// affinity rules. Returns `None` if the text is not a well-formed numeric
-/// literal.
+/// literal. Comparisons under numeric affinity use it too (the VDBE's
+/// `coerce_for_comparison`): where it returns an INTEGER for a value stock's
+/// `applyNumericAffinity(p, 0)` leaves REAL, the two are numerically equal.
+///
+/// bd-x7ysp: as `applyNumericAffinity` does, the number is the text before
+/// the first NUL. A NUL tail fails `alsoAnInt`'s exact `sqlite3Atoi64` test,
+/// so an integer before it takes the double's integer affinity instead
+/// (`'7\0'` is 7, `'9223372036854775807\0'` stays REAL).
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
     clippy::float_cmp
 )]
-fn try_coerce_text_to_numeric(s: &str) -> Option<SqliteValue> {
-    let trimmed = trim_sqlite_ascii_whitespace(s);
+#[must_use]
+pub fn try_coerce_text_to_numeric(s: &str) -> Option<SqliteValue> {
+    let (head, nul_tail) = split_at_first_nul(s);
+    let trimmed = trim_sqlite_ascii_whitespace(head);
     if trimmed.is_empty() {
         return None;
     }
     // Try integer first (preferred for NUMERIC affinity).
-    if let Ok(i) = trimmed.parse::<i64>() {
+    if !nul_tail && let Ok(i) = trimmed.parse::<i64>() {
         return Some(SqliteValue::Integer(i));
     }
     // Try float. Reject non-finite results (NaN, Infinity) since SQLite
@@ -5744,6 +5776,76 @@ mod tests {
                 .as_float(),
             Some(0.00123),
         );
+    }
+
+    #[test]
+    fn numbers_end_at_the_first_nul_bd_x7ysp() {
+        // Answers of SQLite 3.54.1 (hunt/t196/nul_aff.sql, nul_pin.sql).
+        // SqliteValue's == compares 7 and 7.0 equal, so the storage class is
+        // checked too.
+        fn check(actual: &SqliteValue, expected: &SqliteValue) {
+            assert!(
+                actual.storage_class() == expected.storage_class() && actual == expected,
+                "got {actual:?}, want {expected:?}"
+            );
+        }
+        let text = |s: &str| SqliteValue::from(s);
+        let int = SqliteValue::Integer;
+        let real = SqliteValue::Float;
+        let affinity = |s: &str, a: TypeAffinity| text(s).apply_affinity(a);
+        check(&affinity("7\0", TypeAffinity::Integer), &int(7));
+        check(&affinity("7\x001", TypeAffinity::Integer), &int(7));
+        check(&affinity(" 8 \0", TypeAffinity::Numeric), &int(8));
+        check(&affinity("1e2\0", TypeAffinity::Numeric), &int(100));
+        check(&affinity("1.0\0", TypeAffinity::Numeric), &int(1));
+        check(&affinity("-0\0", TypeAffinity::Integer), &int(0));
+        check(&affinity("7\0", TypeAffinity::Real), &real(7.0));
+        check(&affinity("7.5\0z", TypeAffinity::Real), &real(7.5));
+        // After a NUL the integer is no longer exact: the double decides.
+        check(
+            &affinity("9007199254740993\0", TypeAffinity::Numeric),
+            &int(9_007_199_254_740_992),
+        );
+        check(
+            &affinity("9223372036854775807\0", TypeAffinity::Integer),
+            &real(9_223_372_036_854_775_808.0),
+        );
+        // Without a NUL the exact integer stands.
+        check(
+            &affinity("9007199254740993", TypeAffinity::Numeric),
+            &int(9_007_199_254_740_993),
+        );
+        check(
+            &affinity("9223372036854775807", TypeAffinity::Integer),
+            &int(i64::MAX),
+        );
+        // Not a number before the NUL: the text stays.
+        check(&affinity("7abc\0", TypeAffinity::Integer), &text("7abc\0"));
+        check(&affinity("\x007", TypeAffinity::Integer), &text("\x007"));
+        let strict_int = text("7\0").validate_strict(StrictColumnType::Integer);
+        check(&strict_int.expect("STRICT INTEGER takes '7\\0'"), &int(7));
+        let strict_real = text("7.5\0").validate_strict(StrictColumnType::Real);
+        check(
+            &strict_real.expect("STRICT REAL takes '7.5\\0'"),
+            &real(7.5),
+        );
+        assert!(
+            text("7abc\0")
+                .validate_strict(StrictColumnType::Integer)
+                .is_err()
+        );
+
+        // Arithmetic types a whole number before a NUL REAL.
+        let zero = int(0);
+        check(&text("7\0").sql_add(&zero), &real(7.0));
+        check(&text("7 \0").sql_add(&zero), &real(7.0));
+        check(&text("7\x001").sql_mul(&int(2)), &real(14.0));
+        let blob = SqliteValue::Blob(Arc::from(b"7\0".as_slice()));
+        check(&blob.sql_add(&zero), &real(7.0));
+        // A malformed number, a leading NUL and no NUL stay INTEGER.
+        check(&text("7abc\0").sql_add(&zero), &int(7));
+        check(&text("\x007").sql_add(&zero), &int(0));
+        check(&text("7").sql_add(&zero), &int(7));
     }
 
     #[test]

@@ -34071,10 +34071,12 @@ fn coerce_for_comparison<'a>(
 
     // Numeric affinity (>= 0x43): independently attempt text→numeric on both
     // operands. Whether the opposite runtime value is already numeric must not
-    // affect application of the opcode's declared comparison affinity.
+    // affect application of the opcode's declared comparison affinity. The
+    // conversion is storage affinity's (bd-x7ysp): only ASCII spaces around
+    // the number, which ends at a NUL.
     if affinity >= SQLITE_AFF_NUMERIC {
         let coerce_to_numeric = |value: &SqliteValue| match value {
-            SqliteValue::Text(text) => try_coerce_text_to_numeric_cmp(text),
+            SqliteValue::Text(text) => fsqlite_types::value::try_coerce_text_to_numeric(text),
             _ => None,
         };
         let new_lhs = coerce_to_numeric(lhs);
@@ -34114,29 +34116,6 @@ fn values_equal_without_collation(lhs: &SqliteValue, rhs: &SqliteValue) -> bool 
     }
     let (cmp_lhs, cmp_rhs) = coerce_for_comparison(lhs, rhs, 0);
     cmp_lhs.partial_cmp(&cmp_rhs) == Some(Ordering::Equal)
-}
-
-/// Try to parse a text string as a numeric value for comparison coercion.
-fn try_coerce_text_to_numeric_cmp(s: &str) -> Option<SqliteValue> {
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    // Try integer first.
-    if let Ok(i) = trimmed.parse::<i64>() {
-        return Some(SqliteValue::Integer(i));
-    }
-    // Try float.
-    if let Ok(f) = trimmed.parse::<f64>() {
-        if !f.is_finite() {
-            let lower = trimmed.to_ascii_lowercase();
-            if lower.contains("inf") || lower.contains("nan") {
-                return None;
-            }
-        }
-        return Some(SqliteValue::Float(f));
-    }
-    None
 }
 
 fn collate_compare(
