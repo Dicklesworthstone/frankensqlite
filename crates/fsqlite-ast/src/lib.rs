@@ -1259,6 +1259,51 @@ impl Expr {
         matches!(self, Self::Raise { .. }) || self.any_operand(Self::contains_raise)
     }
 
+    /// Whether this expression contains a scalar, EXISTS, or IN subquery.
+    ///
+    /// A bare `IN table` names an implicit subquery. Subqueries eliminated by
+    /// constant-false AND expressions or empty IN lists do not contribute.
+    /// Unlike a correlation check, this includes uncorrelated subqueries:
+    /// boolean value evaluation can skip either kind when its other operand
+    /// determines the result (SQLite's `EP_Subquery` / `exprEvalRhsFirst`).
+    #[must_use]
+    pub fn contains_subquery(&self) -> bool {
+        if self.and_folds_to_zero() {
+            return false;
+        }
+
+        match self {
+            Self::Subquery(..) | Self::Exists { .. } => true,
+            Self::In { set, .. } => match set {
+                InSet::Subquery(_) | InSet::Table(_) => true,
+                InSet::List(values) => {
+                    !values.is_empty() && self.any_operand(Self::contains_subquery)
+                }
+            },
+            Self::FunctionCall { over, .. } => {
+                self.any_operand(Self::contains_subquery)
+                    || over.as_ref().is_some_and(|window| {
+                        let bound_contains_subquery = |bound: &FrameBound| match bound {
+                            FrameBound::Preceding(expr) | FrameBound::Following(expr) => {
+                                expr.contains_subquery()
+                            }
+                            _ => false,
+                        };
+                        window.partition_by.iter().any(Self::contains_subquery)
+                            || window
+                                .order_by
+                                .iter()
+                                .any(|term| term.expr.contains_subquery())
+                            || window.frame.as_ref().is_some_and(|frame| {
+                                bound_contains_subquery(&frame.start)
+                                    || frame.end.as_ref().is_some_and(bound_contains_subquery)
+                            })
+                    })
+            }
+            _ => self.any_operand(Self::contains_subquery),
+        }
+    }
+
     /// Whether coding this expression as a value codes a `RAISE(...)`: one
     /// outside its subqueries that no `AND` / `OR` simplification drops
     /// ([`Self::simplified_and_or`]). Stock refuses such an expression outside
@@ -4561,6 +4606,139 @@ mod tests {
             Span::ZERO,
         );
         assert!(!subquery.contains_raise());
+    }
+
+    #[test]
+    fn contains_subquery_covers_boolean_operands_and_implicit_in_relations() {
+        let select = SelectStatement {
+            with: None,
+            body: SelectBody {
+                select: SelectCore::Values(vec![vec![int(1)]].into()),
+                compounds: vec![],
+            },
+            order_by: vec![],
+            limit: None,
+        };
+        let scalar = Expr::Subquery(Box::new(select.clone()), Span::ZERO);
+        let exists = Expr::Exists {
+            subquery: Box::new(select.clone()),
+            not: false,
+            span: Span::ZERO,
+        };
+        for expr in [scalar.clone(), exists] {
+            assert!(expr.contains_subquery());
+            assert!(binary(col("a"), BinaryOp::Or, expr.clone()).contains_subquery());
+            assert!(binary(int(0), BinaryOp::Or, expr.clone()).contains_subquery());
+            assert!(binary(int(1), BinaryOp::And, expr.clone()).contains_subquery());
+            assert!(
+                binary(
+                    Expr::Literal(Literal::Null, Span::ZERO),
+                    BinaryOp::And,
+                    expr.clone(),
+                )
+                .contains_subquery()
+            );
+            for eliminated in [
+                binary(int(0), BinaryOp::And, expr.clone()),
+                binary(expr, BinaryOp::And, int(0)),
+            ] {
+                assert!(!eliminated.contains_subquery());
+                assert!(!binary(eliminated, BinaryOp::Or, col("a")).contains_subquery());
+            }
+        }
+        for set in [
+            InSet::Subquery(Box::new(select)),
+            InSet::Table(QualifiedName::bare("t")),
+            InSet::List(vec![scalar.clone()]),
+        ] {
+            assert!(
+                Expr::In {
+                    expr: Box::new(col("a")),
+                    set,
+                    not: false,
+                    span: Span::ZERO,
+                }
+                .contains_subquery()
+            );
+        }
+        let nested = Expr::Case {
+            operand: Some(Box::new(col("a"))),
+            whens: vec![(int(1), scalar.clone())],
+            else_expr: Some(Box::new(int(0))),
+            span: Span::ZERO,
+        };
+        assert!(nested.contains_subquery());
+        assert!(!binary(col("a"), BinaryOp::Or, int(1)).contains_subquery());
+        assert!(
+            !Expr::In {
+                expr: Box::new(scalar),
+                set: InSet::List(vec![]),
+                not: true,
+                span: Span::ZERO,
+            }
+            .contains_subquery()
+        );
+    }
+
+    #[test]
+    fn contains_subquery_covers_function_and_window_expressions() {
+        let subquery = Expr::Subquery(
+            Box::new(SelectStatement {
+                with: None,
+                body: SelectBody {
+                    select: SelectCore::Values(vec![vec![int(1)]].into()),
+                    compounds: vec![],
+                },
+                order_by: vec![],
+                limit: None,
+            }),
+            Span::ZERO,
+        );
+        let ordering = |expr| OrderingTerm {
+            expr,
+            direction: None,
+            nulls: None,
+        };
+        for location in 0..7 {
+            let expr = Expr::FunctionCall {
+                name: "sum".to_owned(),
+                args: FunctionArgs::List(vec![if location == 0 {
+                    subquery.clone()
+                } else {
+                    col("a")
+                }]),
+                distinct: false,
+                order_by: (location == 1)
+                    .then(|| ordering(subquery.clone()))
+                    .into_iter()
+                    .collect(),
+                filter: (location == 2).then(|| Box::new(subquery.clone())),
+                over: Some(WindowSpec {
+                    window_ref: None,
+                    partition_by: (location == 3)
+                        .then(|| subquery.clone())
+                        .into_iter()
+                        .collect(),
+                    order_by: (location == 4)
+                        .then(|| ordering(subquery.clone()))
+                        .into_iter()
+                        .collect(),
+                    frame: Some(FrameSpec {
+                        frame_type: FrameType::Rows,
+                        start: if location == 5 {
+                            FrameBound::Preceding(Box::new(subquery.clone()))
+                        } else {
+                            FrameBound::UnboundedPreceding
+                        },
+                        end: (location == 6)
+                            .then(|| FrameBound::Following(Box::new(subquery.clone()))),
+                        exclude: None,
+                    }),
+                }),
+                span: Span::ZERO,
+            };
+            assert!(expr.contains_subquery(), "function location {location}");
+        }
     }
 
     #[test]

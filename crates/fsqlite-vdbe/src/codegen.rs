@@ -2044,6 +2044,24 @@ fn emit_upsert_expr(
         } => {
             use fsqlite_ast::BinaryOp;
 
+            let Ok(emitted) =
+                try_emit_subquery_boolean_value(b, left, *op, right, reg, |b, expr, reg| {
+                    emit_upsert_expr(
+                        b,
+                        expr,
+                        reg,
+                        existing_ctx,
+                        excluded_ctx,
+                        _table,
+                        existing_hidden_rowid_reg,
+                        excluded_hidden_rowid_reg,
+                    );
+                    Ok::<(), std::convert::Infallible>(())
+                });
+            if emitted {
+                return;
+            }
+
             // Pre-emit both operands with dual-context resolution.
             let left_reg = b.alloc_reg();
             let right_reg = b.alloc_reg();
@@ -56625,6 +56643,14 @@ fn emit_expr_with_fallback(
             left, op, right, ..
         } => {
             // Recursively resolve column refs in children, then apply the op.
+            let Ok(emitted) =
+                try_emit_subquery_boolean_value(b, left, *op, right, reg, |b, expr, reg| {
+                    emit_expr_with_fallback(b, expr, reg, inner_ctx, outer_ctx);
+                    Ok::<(), std::convert::Infallible>(())
+                });
+            if emitted {
+                return;
+            }
             let r_left = b.alloc_temp();
             let r_right = b.alloc_temp();
             emit_expr_with_fallback(b, left, r_left, inner_ctx, outer_ctx);
@@ -57172,6 +57198,67 @@ fn binary_op_to_opcode(op: fsqlite_ast::BinaryOp) -> Opcode {
     }
 }
 
+/// Emit a value-context AND/OR whose second evaluated operand is a subquery.
+///
+/// SQLite evaluates ordinary scalar operands eagerly. A subquery operand can
+/// be skipped when its peer determines the result; when only the left operand
+/// has a subquery, the right runs first (`exprEvalRhsFirst`). Keep emission in
+/// textual order even in that case, so bind-parameter assignment is unchanged.
+fn try_emit_subquery_boolean_value<E>(
+    b: &mut ProgramBuilder,
+    left: &Expr,
+    op: BinaryOp,
+    right: &Expr,
+    reg: i32,
+    mut emit_operand: impl FnMut(&mut ProgramBuilder, &Expr, i32) -> Result<(), E>,
+) -> Result<bool, E> {
+    let (opcode, decisive_jump, decisive_value) = match op {
+        BinaryOp::And => (Opcode::And, Opcode::IfNot, 0),
+        BinaryOp::Or => (Opcode::Or, Opcode::If, 1),
+        _ => return Ok(false),
+    };
+    let right_has_subquery = right.contains_subquery();
+    if !right_has_subquery && !left.contains_subquery() {
+        return Ok(false);
+    }
+
+    let second_reg = b.alloc_temp();
+    let decided = b.emit_label();
+    let done = b.emit_label();
+    if right_has_subquery {
+        // Both subquery operands also retain left-to-right evaluation.
+        emit_operand(b, left, reg)?;
+        // P3=0 means NULL does not jump: its result still depends on the
+        // subquery (NULL AND 0 = 0, NULL OR 1 = 1).
+        b.emit_jump_to_label(decisive_jump, reg, 0, decided, P4::None, 0);
+        emit_operand(b, right, second_reg)?;
+    } else {
+        // Compile the left operand first, but enter the right block first at
+        // runtime. This keeps even anonymous placeholders in source order,
+        // without counting or renumbering placeholders inside the subquery.
+        let left_block = b.emit_label();
+        let right_block = b.emit_label();
+        let combine = b.emit_label();
+        b.emit_jump_to_label(Opcode::Goto, 0, 0, right_block, P4::None, 0);
+        b.resolve_label(left_block);
+        emit_operand(b, left, second_reg)?;
+        b.emit_jump_to_label(Opcode::Goto, 0, 0, combine, P4::None, 0);
+        b.resolve_label(right_block);
+        emit_operand(b, right, reg)?;
+        b.emit_jump_to_label(decisive_jump, reg, 0, decided, P4::None, 0);
+        b.emit_jump_to_label(Opcode::Goto, 0, 0, left_block, P4::None, 0);
+        b.resolve_label(combine);
+    }
+    // AND/OR are commutative, so the same register order handles both paths.
+    b.emit_op(opcode, second_reg, reg, reg, P4::None, 0);
+    b.emit_jump_to_label(Opcode::Goto, 0, 0, done, P4::None, 0);
+    b.resolve_label(decided);
+    b.emit_op(Opcode::Integer, decisive_value, reg, 0, P4::None, 0);
+    b.resolve_label(done);
+    b.free_temp(second_reg);
+    Ok(true)
+}
+
 /// Emit bytecode for a binary operation expression.
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 fn emit_binary_op(
@@ -57182,6 +57269,14 @@ fn emit_binary_op(
     reg: i32,
     ctx: Option<&ScanCtx<'_>>,
 ) {
+    let Ok(emitted) = try_emit_subquery_boolean_value(b, left, op, right, reg, |b, expr, reg| {
+        emit_expr(b, expr, reg, ctx);
+        Ok::<(), std::convert::Infallible>(())
+    });
+    if emitted {
+        return;
+    }
+
     // For comparison operators, emit a conditional jump pattern that
     // produces 1 (true) or 0 (false) as an integer result.
     if matches!(
@@ -68848,6 +68943,151 @@ mod tests {
             .into_iter()
             .map(|row| row.into_vec())
             .collect())
+    }
+
+    #[test]
+    fn subquery_boolean_values_skip_only_decided_subqueries() {
+        // A reached abs(i64::MIN) raises, so a returned value proves that the
+        // generated program did not execute the skipped branch. Compile here
+        // directly, without the connection's subquery-rewrite layer.
+        for (sql, expected) in [
+            ("SELECT a = 1 OR (SELECT abs(?1)) FROM t", Some(1)),
+            ("SELECT (SELECT abs(?1)) OR a = 1 FROM t", Some(1)),
+            ("SELECT a = 2 AND (SELECT abs(?1)) FROM t", Some(0)),
+            ("SELECT (SELECT abs(?1)) AND a = 2 FROM t", Some(0)),
+            ("SELECT (SELECT 1) OR (SELECT abs(?1)) FROM t", Some(1)),
+            ("SELECT (SELECT 0) AND (SELECT abs(?1)) FROM t", Some(0)),
+            (
+                "SELECT a = 1 OR EXISTS (SELECT 1 FROM t AS s WHERE abs(?1)) FROM t",
+                Some(1),
+            ),
+            (
+                "SELECT a = 1 OR a IN (SELECT abs(?1) FROM t AS s) FROM t",
+                Some(1),
+            ),
+            ("SELECT NULL OR (SELECT 0) FROM t", None),
+            ("SELECT NULL OR (SELECT 1) FROM t", Some(1)),
+            ("SELECT NULL AND (SELECT 0) FROM t", Some(0)),
+            ("SELECT NULL AND (SELECT 1) FROM t", None),
+            ("SELECT (SELECT 0) OR NULL FROM t", None),
+            ("SELECT (SELECT 1) OR NULL FROM t", Some(1)),
+            ("SELECT (SELECT 0) AND NULL FROM t", Some(0)),
+            ("SELECT (SELECT 1) AND NULL FROM t", None),
+            // Inner-table projection uses emit_expr_with_fallback: t.a must
+            // still resolve to the outer row rather than the inner s row.
+            (
+                "SELECT (SELECT t.a = 1 OR (SELECT abs(?1)) FROM t AS s) FROM t",
+                Some(1),
+            ),
+            (
+                "SELECT (SELECT (SELECT abs(?1)) OR t.a = 1 FROM t AS s) FROM t",
+                Some(1),
+            ),
+        ] {
+            let mut registry = FunctionRegistry::new();
+            register_builtins(&mut registry);
+            let rows =
+                aggregate_wrapper_query(sql, &[SqliteValue::Integer(i64::MIN)], &[1], registry)
+                    .expect(sql);
+            assert_eq!(
+                rows,
+                vec![vec![expected.map_or(SqliteValue::Null, SqliteValue::Integer)]],
+                "{sql}",
+            );
+        }
+    }
+
+    #[test]
+    fn subquery_boolean_values_preserve_reached_and_scalar_errors() {
+        for sql in [
+            "SELECT a = 2 OR (SELECT abs(?1)) FROM t",
+            "SELECT (SELECT abs(?1)) OR a = 2 FROM t",
+            "SELECT a = 1 AND (SELECT abs(?1)) FROM t",
+            "SELECT (SELECT abs(?1)) AND a = 1 FROM t",
+            "SELECT NULL OR (SELECT abs(?1)) FROM t",
+            "SELECT (SELECT abs(?1)) AND NULL FROM t",
+            // Both operands contain subqueries, so the left executes first.
+            "SELECT (SELECT abs(?1)) OR (SELECT 1) FROM t",
+            "SELECT (SELECT abs(?1)) AND (SELECT 0) FROM t",
+            "SELECT a = 2 OR EXISTS (SELECT 1 FROM t AS s WHERE abs(?1)) FROM t",
+            "SELECT a = 2 OR a IN (SELECT abs(?1) FROM t AS s) FROM t",
+            // No subquery: value-context AND/OR still evaluates both sides.
+            "SELECT a = 1 OR abs(?1) FROM t",
+            "SELECT a = 2 AND abs(?1) FROM t",
+            // A subquery eliminated by sqlite3ExprAnd must not turn the
+            // remaining scalar expression into a skippable subquery branch.
+            "SELECT a = 1 OR ((0 AND (SELECT 1)) OR abs(?1)) FROM t",
+            "SELECT a = 1 OR (((SELECT 1) AND 0) OR abs(?1)) FROM t",
+            "SELECT ((0 AND (SELECT 1)) OR abs(?1)) OR a = 1 FROM t",
+        ] {
+            let mut registry = FunctionRegistry::new();
+            register_builtins(&mut registry);
+            let error =
+                aggregate_wrapper_query(sql, &[SqliteValue::Integer(i64::MIN)], &[1], registry)
+                    .expect_err(sql);
+            assert!(error.to_string().contains("integer overflow"), "{sql}: {error}");
+        }
+    }
+
+    #[test]
+    fn subquery_boolean_values_choose_branches_for_each_correlated_row() {
+        for (sql, values) in [
+            (
+                "SELECT a = 1 OR (SELECT abs(CASE WHEN a = 1 THEN ?1 ELSE a END)) FROM t",
+                [1, 0, 1],
+            ),
+            (
+                "SELECT (SELECT abs(CASE WHEN a = 1 THEN ?1 ELSE a END)) OR a = 1 FROM t",
+                [1, 0, 1],
+            ),
+            (
+                "SELECT a = 2 AND (SELECT abs(CASE WHEN a = 2 THEN 7 ELSE ?1 END)) FROM t",
+                [0, 0, 1],
+            ),
+            (
+                "SELECT (SELECT abs(CASE WHEN a = 2 THEN 7 ELSE ?1 END)) AND a = 2 FROM t",
+                [0, 0, 1],
+            ),
+        ] {
+            let mut registry = FunctionRegistry::new();
+            register_builtins(&mut registry);
+            let rows = aggregate_wrapper_query(
+                sql,
+                &[SqliteValue::Integer(i64::MIN)],
+                &[1, 0, 2],
+                registry,
+            )
+            .expect(sql);
+            assert_eq!(
+                rows,
+                values.map(|value| vec![SqliteValue::Integer(value)]),
+                "{sql}",
+            );
+        }
+    }
+
+    #[test]
+    fn subquery_boolean_rhs_first_keeps_anonymous_binding_order() {
+        // The RHS runs first, but its anonymous parameter is still the second
+        // one in SQL text. Swapping the parameter slots would return 0, not 1.
+        let sql = "SELECT ((SELECT ?) > 4) OR ?, ? FROM t";
+        let mut registry = FunctionRegistry::new();
+        register_builtins(&mut registry);
+        let rows = aggregate_wrapper_query(
+            sql,
+            &[
+                SqliteValue::Integer(0),
+                SqliteValue::Integer(2),
+                SqliteValue::Integer(7),
+            ],
+            &[1],
+            registry,
+        )
+        .expect(sql);
+        assert_eq!(
+            rows,
+            vec![vec![SqliteValue::Integer(1), SqliteValue::Integer(7)]],
+        );
     }
 
     #[test]
