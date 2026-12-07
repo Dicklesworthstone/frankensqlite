@@ -28532,12 +28532,44 @@ impl Connection {
                             ddl_source.as_deref(),
                         );
                         self.with_attached_connection_async(&target_schema, async move |conn| {
-                            conn.execute_materialized_create_table_as_select_statement(
-                                &rewritten,
-                                col_infos,
-                                source_rows,
-                            )
-                            .await?;
+                            // bd-sjhvv: this runs the child's CTAS step directly,
+                            // not through its execute_statement, so in autocommit
+                            // nothing spans the table creation, the row replay
+                            // and the sqlite_master write. The replay then
+                            // autocommitted on its own against a table that
+                            // sqlite_master did not hold yet. Give the step a
+                            // child transaction, as an explicit transaction's
+                            // enrollment does.
+                            let owns_transaction = !conn.in_transaction.get();
+                            if owns_transaction {
+                                conn.execute_begin(fsqlite_ast::BeginStatement { mode: None })
+                                    .await?;
+                            }
+                            let created = conn
+                                .execute_materialized_create_table_as_select_statement(
+                                    &rewritten,
+                                    col_infos,
+                                    source_rows,
+                                )
+                                .await;
+                            if owns_transaction {
+                                let cx = conn.op_cx()?;
+                                if created.is_ok() {
+                                    conn.execute_commit_with_cx(&cx).await?;
+                                } else if let Err(error) = conn
+                                    .execute_rollback_with_cx(
+                                        &cx,
+                                        &fsqlite_ast::RollbackStatement { to_savepoint: None },
+                                    )
+                                    .await
+                                {
+                                    tracing::warn!(
+                                        ?error,
+                                        "bd-sjhvv: attached CREATE TABLE ... AS SELECT rollback failed"
+                                    );
+                                }
+                            }
+                            created?;
                             Ok(Vec::new())
                         })
                         .await
