@@ -16517,13 +16517,43 @@ struct Fts5PersistedContentStamp {
 struct AnalyzePlan {
     targets: Vec<AnalyzeTarget>,
     ensure_stat_table: bool,
+    /// The old `sqlite_stat1` rows the statement deletes before it writes the
+    /// new ones.
+    clears: Vec<Stat1Clear>,
+}
+
+/// The `sqlite_stat1` rows stock deletes for one ANALYZE target or DROP
+/// (bd-12zx7). `openStatTable` clears the whole table for a database and
+/// otherwise runs `DELETE ... WHERE tbl=<name>` (a table, view or virtual
+/// table) or `WHERE idx=<name>` (an index); `sqlite3ClearStatTables` does the
+/// same for DROP TABLE and DROP INDEX. The name is the object's stored name,
+/// and the untyped columns compare it exactly (BINARY): a row for `A` survives
+/// ANALYZE of table `a`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Stat1Clear {
+    All,
+    Table(String),
+    Index(String),
+}
+
+impl Stat1Clear {
+    fn deletes(&self, values: &[SqliteValue]) -> bool {
+        let matches_column = |column: usize, name: &str| match values.get(column) {
+            Some(SqliteValue::Text(text)) => &**text == name,
+            _ => false,
+        };
+        match self {
+            Self::All => true,
+            Self::Table(name) => matches_column(0, name),
+            Self::Index(name) => matches_column(1, name),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 struct AnalyzeTarget {
     table: TableSchema,
     indexes: Vec<IndexSchema>,
-    clear_table_row: bool,
     include_table_row: bool,
 }
 
@@ -91204,11 +91234,20 @@ impl Connection {
         Ok(())
     }
 
+    /// The `stat` text of one index's `sqlite_stat1` row, as stock's ANALYZE
+    /// computes it (analyzeOneTable, statPush, statGet; bd-12zx7). Adjacent
+    /// entries share a key prefix when OP_Ne under each term's collation and
+    /// SQLITE_NULLEQ finds no difference: `'a'` and `'A'` share a NOCASE
+    /// term, and two NULLs share any term, so a UNIQUE index over a nullable
+    /// column repeats its NULL prefix. Each term then reports
+    /// ceil(rows / distinct prefixes), and 2 becomes 1 when at most one row in
+    /// eleven repeats its prefix.
     async fn compute_index_stat_string_in_txn(
         cx: &Cx,
         txn: &mut TransactionKind,
         index: &IndexSchema,
         text_encoding: TextEncoding,
+        collation_registry: &Arc<Mutex<CollationRegistry>>,
         analysis_limit: u32,
         table_row_count: Option<u64>,
     ) -> Result<Option<String>> {
@@ -91217,6 +91256,13 @@ impl Connection {
         };
         let mut cursor = Self::new_pager_btree_cursor(cx, txn, root, false).await?;
         let n_key_columns = index.key_term_count();
+        cursor.set_index_collation_context(
+            (0..n_key_columns)
+                .map(|position| index.key_term_collation(position).map(str::to_owned))
+                .collect(),
+            Arc::clone(collation_registry),
+            text_encoding,
+        );
         let mut row_count = 0_u64;
         let mut distinct_counts = vec![0_u64; n_key_columns];
         let mut prev_fields: Option<Vec<SqliteValue>> = None;
@@ -91250,14 +91296,15 @@ impl Connection {
                         distinct_counts.fill(1);
                     }
                     Some(previous) => {
-                        for prefix_len in 1..=n_key_columns {
-                            if previous
-                                .iter()
-                                .take(prefix_len)
-                                .ne(fields.iter().take(prefix_len))
-                            {
-                                distinct_counts[prefix_len - 1] =
-                                    distinct_counts[prefix_len - 1].saturating_add(1);
+                        // The first term whose prefix differs; every longer
+                        // prefix differs with it.
+                        let first_change = (0..n_key_columns).find(|&term| {
+                            cursor.compare_index_key_prefixes(&previous[..=term], &fields[..=term])
+                                != Some(std::cmp::Ordering::Equal)
+                        });
+                        if let Some(first_change) = first_change {
+                            for count in &mut distinct_counts[first_change..] {
+                                *count = count.saturating_add(1);
                             }
                         }
                     }
@@ -91289,25 +91336,41 @@ impl Connection {
         };
         let mut stat_parts = Vec::with_capacity(n_key_columns.saturating_add(1));
         stat_parts.push(total_rows.to_string());
-        for (prefix_idx, distinct_count) in distinct_counts.into_iter().enumerate() {
-            let avg = if index.is_unique && prefix_idx + 1 == n_key_columns {
-                1
-            } else {
-                row_count
-                    .div_ceil(distinct_count.max(1))
-                    .min(total_rows)
-                    .max(1)
-            };
+        for distinct_count in distinct_counts {
+            let distinct_count = distinct_count.max(1);
+            let mut avg = row_count.div_ceil(distinct_count);
+            if avg == 2 && row_count.saturating_mul(10) <= distinct_count.saturating_mul(11) {
+                avg = 1;
+            }
             stat_parts.push(avg.to_string());
         }
         Ok(Some(stat_parts.join(" ")))
     }
 
+    /// DROP INDEX and DROP TABLE delete the dropped object's `sqlite_stat1`
+    /// rows (stock's `sqlite3ClearStatTables`, bd-12zx7), in the dropping
+    /// statement's transaction.
+    async fn clear_sqlite_stat1_rows(&self, clear: &Stat1Clear) -> Result<()> {
+        if self.sqlite_stat1_root_page().is_none() {
+            return Ok(());
+        }
+        self.with_pager_write_txn(async |cx, txn| {
+            self.rewrite_sqlite_stat1_rows_in_txn(cx, txn, std::slice::from_ref(clear), &[])
+                .await
+        })
+        .await
+    }
+
+    /// Delete the `sqlite_stat1` rows `clears` names, then append
+    /// `replacement_rows` after the largest surviving rowid, as stock's
+    /// `OP_NewRowid` does. The columns are untyped, so a row holding a non-TEXT
+    /// `tbl` or `idx` is a user's row like any other, not corruption
+    /// (bd-12zx7).
     async fn rewrite_sqlite_stat1_rows_in_txn(
         &self,
         cx: &Cx,
         txn: &mut TransactionKind,
-        targets: &[AnalyzeTarget],
+        clears: &[Stat1Clear],
         replacement_rows: &[Stat1Row],
     ) -> Result<()> {
         let Some(root_page) = self.sqlite_stat1_root_page() else {
@@ -91318,48 +91381,26 @@ impl Connection {
         };
         let mut cursor = Self::new_pager_btree_cursor(cx, txn, root, true).await?;
 
+        let clear_all = clears.contains(&Stat1Clear::All);
         let mut rowids_to_delete = Vec::new();
         let mut max_rowid = 0_i64;
         if cursor.first(cx).await? {
             loop {
                 let rowid = cursor.rowid(cx).await?;
-                max_rowid = max_rowid.max(rowid);
-                let payload = cursor.payload(cx).await?;
-                let values =
-                    parse_record_with_encoding(&payload, self.db_text_encoding.get()).ok_or_else(|| FrankenError::DatabaseCorrupt {
-                        detail: format!(
-                            "sqlite_stat1 row {rowid} payload is not a valid SQLite record"
-                        ),
-                    })?;
-                let Some(SqliteValue::Text(existing_table)) = values.first() else {
-                    return Err(FrankenError::DatabaseCorrupt {
-                        detail: format!("sqlite_stat1 row {rowid} missing table name"),
-                    });
+                let should_delete = clear_all || {
+                    let payload = cursor.payload(cx).await?;
+                    let values = parse_record_with_encoding(&payload, self.db_text_encoding.get())
+                        .ok_or_else(|| FrankenError::DatabaseCorrupt {
+                            detail: format!(
+                                "sqlite_stat1 row {rowid} payload is not a valid SQLite record"
+                            ),
+                        })?;
+                    clears.iter().any(|clear| clear.deletes(&values))
                 };
-                let existing_index = match values.get(1) {
-                    Some(SqliteValue::Text(name)) => Some(&**name),
-                    Some(SqliteValue::Null) | None => None,
-                    Some(_) => {
-                        return Err(FrankenError::DatabaseCorrupt {
-                            detail: format!("sqlite_stat1 row {rowid} has invalid idx column"),
-                        });
-                    }
-                };
-
-                let should_delete = targets.iter().any(|target| {
-                    if !target.table.name.eq_ignore_ascii_case(existing_table) {
-                        return false;
-                    }
-                    if target.clear_table_row {
-                        true
-                    } else {
-                        target.indexes.iter().any(|index| {
-                            existing_index.is_some_and(|name| index.name.eq_ignore_ascii_case(name))
-                        })
-                    }
-                });
                 if should_delete {
                     rowids_to_delete.push(rowid);
+                } else {
+                    max_rowid = max_rowid.max(rowid);
                 }
 
                 if !cursor.next(cx).await? {
@@ -94042,6 +94083,10 @@ impl Connection {
                             swallow_missing_master(err)?;
                         }
                     }
+                    // bd-12zx7: stock's sqlite3DropTable clears the table's
+                    // statistics (not a view's) before it drops the table.
+                    self.clear_sqlite_stat1_rows(&Stat1Clear::Table(table.name.clone()))
+                        .await?;
                     // Free B-tree pages back to the freelist. Virtual tables may
                     // have materialized root pages in the MemDatabase that do NOT
                     // correspond to real pager pages; skip those.
@@ -94159,6 +94204,7 @@ impl Connection {
                 let mut schema = self.schema.borrow_mut();
                 let mut found = false;
                 let mut dropped_root_page = None;
+                let mut dropped_index_name = String::new();
                 let mut dropped_temp = false;
                 let mut dropped_temp_unique = None;
                 let mut try_remove_from_table = |table: &mut TableSchema, is_temp: bool| -> bool {
@@ -94169,6 +94215,7 @@ impl Connection {
                     {
                         let removed = table.indexes.remove(pos);
                         dropped_root_page = Some(removed.root_page);
+                        dropped_index_name.clone_from(&removed.name);
                         dropped_temp = is_temp;
                         if is_temp && removed.is_unique && !Self::temp_index_uses_mem_index(&removed)
                         {
@@ -94261,6 +94308,10 @@ impl Connection {
                     && let Err(err) = self.delete_sqlite_master_typed_row("index", obj_name).await
                 {
                     swallow_missing_master(err)?;
+                }
+                if !dropped_temp {
+                    self.clear_sqlite_stat1_rows(&Stat1Clear::Index(dropped_index_name))
+                        .await?;
                 }
                 if let Some(root_page) = dropped_root_page {
                     // TEMP indexes are MemDatabase-only and must never be
@@ -97082,6 +97133,17 @@ impl Connection {
                 .filter_map(|&idx| table.columns.get(idx).map(|col| col.name.clone()))
                 .collect();
             if pk_columns.len() == pk_indices.len() {
+                // bd-12zx7: the PRIMARY KEY terms' collations decide which
+                // stored keys share a prefix, as for any other index.
+                let key_collations = pk_indices
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, &column)| {
+                        table
+                            .without_rowid_pk_collation(slot, column)
+                            .map(str::to_owned)
+                    })
+                    .collect();
                 indexes.push(IndexSchema {
                     name: table.name.clone(),
                     root_page: table.root_page,
@@ -97090,7 +97152,7 @@ impl Connection {
                     key_sort_directions: Vec::new(),
                     where_clause: None,
                     is_unique: true,
-                    key_collations: Vec::new(),
+                    key_collations,
                     conflict_action: None,
                 });
             }
@@ -97106,11 +97168,15 @@ impl Connection {
         AnalyzeTarget {
             table,
             indexes,
-            clear_table_row: true,
             include_table_row,
         }
     }
 
+    /// The ANALYZE plan for MAIN. Each form deletes the old rows stock's
+    /// `openStatTable` deletes (bd-12zx7): every row for the whole database,
+    /// `tbl=<name>` for a table, virtual table, system table or view (whose
+    /// statistics are skipped after the delete), and `idx=<name>` for an
+    /// index.
     fn resolve_analyze_plan(&self, target: Option<&QualifiedName>) -> Result<AnalyzePlan> {
         let main_tables = self.pragma_table_schemas_for_scope(PragmaSchemaScope::Main);
 
@@ -97122,6 +97188,11 @@ impl Connection {
                     name: target.to_string(),
                 });
             }
+            let skipped = |name: &str| AnalyzePlan {
+                targets: Vec::new(),
+                ensure_stat_table: true,
+                clears: vec![Stat1Clear::Table(name.to_owned())],
+            };
 
             if let Some(table) = main_tables
                 .iter()
@@ -97129,22 +97200,17 @@ impl Connection {
             {
                 if is_internal_sqlite_table(&table.name) || self.table_name_is_virtual(&table.name)
                 {
-                    return Ok(AnalyzePlan {
-                        targets: Vec::new(),
-                        ensure_stat_table: true,
-                    });
+                    return Ok(skipped(&table.name));
                 }
                 return Ok(AnalyzePlan {
                     targets: vec![Self::analyze_target_for_table(table.clone())],
                     ensure_stat_table: true,
+                    clears: vec![Stat1Clear::Table(table.name.clone())],
                 });
             }
 
             if is_sqlite_schema_name(&target.name) {
-                return Ok(AnalyzePlan {
-                    targets: Vec::new(),
-                    ensure_stat_table: true,
-                });
+                return Ok(skipped("sqlite_master"));
             }
 
             if let Some((table, index)) = main_tables.iter().find_map(|table| {
@@ -97154,15 +97220,30 @@ impl Connection {
                     .find(|index| index.name.eq_ignore_ascii_case(&target.name))
                     .map(|index| (table.clone(), index.clone()))
             }) {
+                let clears = vec![Stat1Clear::Index(index.name.clone())];
                 return Ok(AnalyzePlan {
                     targets: vec![AnalyzeTarget {
                         table,
                         indexes: vec![index],
-                        clear_table_row: false,
                         include_table_row: false,
                     }],
                     ensure_stat_table: true,
+                    clears,
                 });
+            }
+
+            // A MAIN view, unless an unqualified name finds a TEMP object
+            // first (stock then analyzes TEMP, bd-a22fs).
+            let temp_first = target.schema.is_none()
+                && (self.table_exists_for_scope(&target.name, PragmaSchemaScope::Temp)
+                    || self
+                        .view_index_for_scope(&target.name, PragmaSchemaScope::Temp)
+                        .is_some());
+            if !temp_first
+                && let Some(view) = self.view_index_for_scope(&target.name, PragmaSchemaScope::Main)
+            {
+                let view_name = self.views.borrow()[view].name.clone();
+                return Ok(skipped(&view_name));
             }
 
             return Err(FrankenError::NoSuchTable {
@@ -97183,6 +97264,7 @@ impl Connection {
         Ok(AnalyzePlan {
             targets,
             ensure_stat_table: true,
+            clears: vec![Stat1Clear::All],
         })
     }
 
@@ -97255,6 +97337,20 @@ impl Connection {
             }
 
             if !qualified && is_sqlite_schema_name(&target.name) {
+                return Ok(Vec::new());
+            }
+
+            // bd-12zx7: stock's sqlite3FindTable finds a view as well, and
+            // reindexTable then finds no index to rebuild.
+            let view_scope = if qualified {
+                PragmaSchemaScope::Main
+            } else {
+                PragmaSchemaScope::Unqualified
+            };
+            if self
+                .view_index_for_scope(&target.name, view_scope)
+                .is_some()
+            {
                 return Ok(Vec::new());
             }
 
@@ -98673,9 +98769,15 @@ impl Connection {
         if targets.is_empty() {
             return Ok(());
         }
+        // Stock's optimize runs `ANALYZE "main"."<table>"` for each table.
+        let clears = targets
+            .iter()
+            .map(|target| Stat1Clear::Table(target.table.name.clone()))
+            .collect();
         self.execute_analyze_plan(AnalyzePlan {
             targets,
             ensure_stat_table: true,
+            clears,
         })
         .await
     }
@@ -98689,7 +98791,7 @@ impl Connection {
         if plan.ensure_stat_table {
             self.ensure_sqlite_stat1_table_exists().await?;
         }
-        if plan.targets.is_empty() {
+        if plan.targets.is_empty() && plan.clears.is_empty() {
             return Ok(());
         }
 
@@ -98723,6 +98825,7 @@ impl Connection {
                         txn,
                         index,
                         self.db_text_encoding.get(),
+                        &self.collation_registry,
                         analysis_limit,
                         table_row_count,
                     )
@@ -98737,7 +98840,7 @@ impl Connection {
                 }
             }
 
-            self.rewrite_sqlite_stat1_rows_in_txn(cx, txn, &plan.targets, &replacement_rows)
+            self.rewrite_sqlite_stat1_rows_in_txn(cx, txn, &plan.clears, &replacement_rows)
                 .await
         })
         .await?;
