@@ -217,3 +217,439 @@ fn output_alias_in_where() {
         .await;
     });
 }
+
+/// What one bd-r35it statement does in sqlite3 3.54.1.
+#[derive(Clone, Copy)]
+enum R35Expect {
+    /// Refused at prepare with exactly this message, changing nothing.
+    Refused(&'static str),
+    /// Answers: a query's rows, or a statement's effect, compared live.
+    Answers,
+}
+
+/// One bd-r35it case: setup after the shared setup, whether the statement
+/// is a query (else it is executed), the statement, and stock's outcome.
+struct R35Case {
+    setup: &'static [&'static str],
+    query: bool,
+    sql: &'static str,
+    expect: R35Expect,
+}
+
+const R35_SETUP: &[&str] = &[
+    "CREATE TABLE a(id INTEGER PRIMARY KEY, v)",
+    "INSERT INTO a VALUES (1, 10), (2, 20)",
+    "CREATE TABLE b(w)",
+    "INSERT INTO b VALUES (7)",
+    "CREATE TABLE ab(w, id)",
+    "INSERT INTO ab VALUES (3, 1)",
+    "CREATE TABLE wr(k PRIMARY KEY, x) WITHOUT ROWID",
+    "INSERT INTO wr VALUES ('k1', 1)",
+    "CREATE VIEW vv AS SELECT id, v FROM a",
+    "CREATE VIEW vb AS SELECT w FROM b",
+];
+
+/// The tables the cases write, read after each one.
+const R35_STATE: &str =
+    "SELECT 'a', id, v FROM a UNION ALL SELECT 'ab', w, id FROM ab ORDER BY 1, 2, 3";
+
+const R35_TEMP_A: &[&str] = &[
+    "CREATE TEMP TABLE a(id, v)",
+    "INSERT INTO temp.a VALUES (5, 50)",
+];
+
+const fn r35q(sql: &'static str, expect: R35Expect) -> R35Case {
+    R35Case {
+        setup: &[],
+        query: true,
+        sql,
+        expect,
+    }
+}
+
+const fn r35x(sql: &'static str, expect: R35Expect) -> R35Case {
+    R35Case {
+        setup: &[],
+        query: false,
+        sql,
+        expect,
+    }
+}
+
+const fn refused(message: &'static str) -> R35Expect {
+    R35Expect::Refused(message)
+}
+
+const R35_CASES: &[R35Case] = &[
+    // A qualifier addressing two items of one name that both have the
+    // column: tables, a CTE, a subquery or a view sharing the name.
+    r35q(
+        "SELECT a.id FROM a, a",
+        refused("ambiguous column name: a.id"),
+    ),
+    r35q(
+        "SELECT a.v FROM a JOIN a USING (id)",
+        refused("ambiguous column name: a.v"),
+    ),
+    r35q(
+        "WITH c(k) AS (SELECT 1) SELECT c.k FROM c, c",
+        refused("ambiguous column name: c.k"),
+    ),
+    r35q(
+        "SELECT x.v FROM a AS x, (SELECT 5 AS v) AS x",
+        refused("ambiguous column name: x.v"),
+    ),
+    r35q(
+        "SELECT vv.v FROM vv, vv",
+        refused("ambiguous column name: vv.v"),
+    ),
+    r35q(
+        r#"SELECT s."k:1" FROM (SELECT 1 AS k, 2 AS k) AS s, (SELECT 3 AS "k:1") AS s"#,
+        refused("ambiguous column name: s.k:1"),
+    ),
+    r35q(
+        "SELECT s.rowid FROM (SELECT rowid FROM a) AS s, (SELECT 1 AS rowid) AS s",
+        refused("ambiguous column name: s.rowid"),
+    ),
+    // Two items with a visible rowid (3.54.1's rowid rule).
+    r35q(
+        "SELECT x.rowid FROM a AS x, a AS x",
+        refused("ambiguous column name: x.rowid"),
+    ),
+    r35q(
+        "SELECT x.oid FROM a AS x, b AS x",
+        refused("ambiguous column name: x.oid"),
+    ),
+    // In a scalar subquery, ORDER BY and GROUP BY.
+    r35q(
+        "SELECT (SELECT a.v FROM a, a)",
+        refused("ambiguous column name: a.v"),
+    ),
+    r35q(
+        "SELECT 1 FROM a, a ORDER BY a.v",
+        refused("ambiguous column name: a.v"),
+    ),
+    r35q(
+        "SELECT count(*) FROM a, a GROUP BY a.v",
+        refused("ambiguous column name: a.v"),
+    ),
+    // Star expansion spells `db.name.column` ("*" for a subquery or CTE).
+    r35q(
+        "SELECT * FROM a, a",
+        refused("ambiguous column name: main.a.id"),
+    ),
+    r35q(
+        "SELECT a.* FROM a, a",
+        refused("ambiguous column name: main.a.id"),
+    ),
+    r35q(
+        "SELECT * FROM a JOIN a USING (id)",
+        refused("ambiguous column name: main.a.v"),
+    ),
+    r35q(
+        "SELECT a.* FROM a, b, a USING (id)",
+        refused("ambiguous column name: main.a.v"),
+    ),
+    r35q(
+        "SELECT * FROM A, a",
+        refused("ambiguous column name: main.a.id"),
+    ),
+    r35q(
+        "SELECT * FROM a AS T, a AS t",
+        refused("ambiguous column name: main.T.id"),
+    ),
+    r35q(
+        "WITH c AS (SELECT 1 AS k) SELECT * FROM c, c",
+        refused("ambiguous column name: *.c.k"),
+    ),
+    r35q(
+        "WITH Cc AS (SELECT 1 AS k) SELECT * FROM cc, cC",
+        refused("ambiguous column name: *.Cc.k"),
+    ),
+    r35q(
+        "SELECT * FROM (SELECT ID FROM a) AS s, (SELECT 1 AS id) AS s",
+        refused("ambiguous column name: *.s.ID"),
+    ),
+    // The first error in stock's resolution order: result columns, HAVING,
+    // WHERE, ON, ORDER BY, GROUP BY.
+    r35q("SELECT zz, a.id FROM a, a", refused("no such column: zz")),
+    r35q(
+        "SELECT a.id FROM a, a WHERE zz",
+        refused("ambiguous column name: a.id"),
+    ),
+    r35q("SELECT zz, * FROM a, a", refused("no such column: zz")),
+    r35q(
+        "SELECT count(*) FROM a, a WHERE a.id HAVING zz",
+        refused("no such column: zz"),
+    ),
+    r35q(
+        "SELECT 1 FROM a JOIN a ON a.id = 1 WHERE zz",
+        refused("no such column: zz"),
+    ),
+    r35q(
+        "SELECT 1 FROM a JOIN a ON yy WHERE a.v",
+        refused("ambiguous column name: a.v"),
+    ),
+    r35q(
+        "SELECT count(*) FROM a, a GROUP BY zz ORDER BY a.v",
+        refused("ambiguous column name: a.v"),
+    ),
+    // UPDATE: the target shares the name, a multi-item FROM is a nested
+    // select-star (with each rowid table's `_ROWID_`), and an unknown SET
+    // column of an UPDATE ... FROM comes first.
+    r35x(
+        "UPDATE a SET v = 1 FROM a WHERE a.id = 1",
+        refused("ambiguous column name: a.id"),
+    ),
+    r35x(
+        "UPDATE a SET v = a.v + 1 FROM a AS a WHERE a.id = 1",
+        refused("ambiguous column name: a.v"),
+    ),
+    r35x(
+        "UPDATE a SET v = 1 FROM b AS a WHERE a.rowid = 1",
+        refused("ambiguous column name: a.rowid"),
+    ),
+    r35x(
+        "UPDATE a SET rowid = 1 FROM a WHERE a.id = 1",
+        refused("ambiguous column name: a.id"),
+    ),
+    r35x(
+        "UPDATE a SET v = 1 FROM b, b",
+        refused("ambiguous column name: main.b.w"),
+    ),
+    r35x(
+        "UPDATE a SET v = yy FROM b, b",
+        refused("ambiguous column name: main.b.w"),
+    ),
+    r35x(
+        "UPDATE ab SET w = 1 FROM a AS x, b AS x",
+        refused("ambiguous column name: main.x._ROWID_"),
+    ),
+    r35x(
+        "UPDATE a SET zz = 1 FROM b, b",
+        refused("no such column: zz"),
+    ),
+    r35x(
+        "UPDATE a SET zz = 1, v = (SELECT a.v FROM a, a)",
+        refused("no such column: zz"),
+    ),
+    // The item stock binds is not the first of its name.
+    r35x("UPDATE a SET v = a.w FROM b AS a", R35Expect::Answers),
+    r35q(
+        "SELECT x.rowid FROM vb AS x, a AS x ORDER BY 1",
+        R35Expect::Answers,
+    ),
+    r35q(
+        "SELECT x.rowid FROM wr AS x, a AS x ORDER BY 1",
+        R35Expect::Answers,
+    ),
+    r35q(
+        "SELECT (SELECT s.v FROM (SELECT 1 AS k) AS s) FROM a AS s ORDER BY 1",
+        R35Expect::Answers,
+    ),
+    // Controls: coalesced columns, one item with the column or a visible
+    // rowid, other databases, a subquery sharer, no shared column.
+    r35q(
+        "SELECT a.id FROM a JOIN a USING (id) ORDER BY 1",
+        R35Expect::Answers,
+    ),
+    r35q(
+        "SELECT a.v FROM a NATURAL JOIN a ORDER BY 1",
+        R35Expect::Answers,
+    ),
+    r35q(
+        "SELECT * FROM a NATURAL JOIN a ORDER BY 1",
+        R35Expect::Answers,
+    ),
+    r35q(
+        "SELECT x.w FROM a AS x, b AS x ORDER BY 1",
+        R35Expect::Answers,
+    ),
+    r35q(
+        "SELECT * FROM a AS x, b AS x ORDER BY 1",
+        R35Expect::Answers,
+    ),
+    r35q(
+        "SELECT x.rowid FROM a AS x, wr AS x ORDER BY 1",
+        R35Expect::Answers,
+    ),
+    r35q(
+        "SELECT x.rowid FROM a AS x, (SELECT 1 AS q) AS x ORDER BY 1",
+        R35Expect::Answers,
+    ),
+    r35q(
+        "SELECT s.id FROM (SELECT rowid FROM a) AS s, (SELECT 1 AS id) AS s ORDER BY 1",
+        R35Expect::Answers,
+    ),
+    r35q(
+        "SELECT s.k FROM (SELECT 1 AS k) AS s, (SELECT 2 AS j) AS s",
+        R35Expect::Answers,
+    ),
+    r35q(
+        "SELECT b.* FROM a AS b, a, a ORDER BY 1",
+        R35Expect::Answers,
+    ),
+    R35Case {
+        setup: R35_TEMP_A,
+        query: true,
+        sql: "SELECT main.a.v, temp.a.v FROM main.a, temp.a ORDER BY 1, 2",
+        expect: R35Expect::Answers,
+    },
+    R35Case {
+        setup: R35_TEMP_A,
+        query: true,
+        sql: "SELECT * FROM main.a, temp.a ORDER BY 1, 3",
+        expect: R35Expect::Answers,
+    },
+    r35x(
+        "UPDATE a SET v = 1 FROM b, (SELECT 1 AS w) AS b",
+        R35Expect::Answers,
+    ),
+    r35x(
+        "UPDATE ab SET w = 1 FROM b AS x, wr AS x",
+        R35Expect::Answers,
+    ),
+];
+
+/// How a bd-r35it statement ended.
+#[derive(Debug, PartialEq, Eq)]
+enum R35Outcome {
+    /// A query's rows; none for an executed statement.
+    Rows(Vec<Vec<String>>),
+    /// Refused ad hoc, or by `prepare` on the prepared path.
+    Refused(String),
+    /// Prepared, then refused when run: stock refuses at prepare.
+    RefusedAfterPrepare(String),
+}
+
+fn r35_stock(case: &R35Case) -> (R35Outcome, Result<Vec<Vec<String>>, String>) {
+    let r = rusqlite::Connection::open_in_memory().expect("open rusqlite");
+    for statement in R35_SETUP.iter().chain(case.setup) {
+        r.execute_batch(statement)
+            .unwrap_or_else(|e| panic!("bd-r35it stock setup `{statement}`: {e}"));
+    }
+    let outcome = if case.query {
+        match sqlite_rows(&r, case.sql) {
+            Ok(rows) => R35Outcome::Rows(rows),
+            Err(e) => R35Outcome::Refused(e),
+        }
+    } else {
+        match r.execute_batch(case.sql) {
+            Ok(()) => R35Outcome::Rows(Vec::new()),
+            Err(e) => R35Outcome::Refused(e.to_string()),
+        }
+    };
+    (outcome, sqlite_rows(&r, R35_STATE))
+}
+
+/// Runs `case` on a fresh fsqlite connection at `path`, ad hoc or through
+/// `prepare` and the prepared statement.
+async fn r35_frank(
+    case: &R35Case,
+    path: &str,
+    prepared: bool,
+) -> (R35Outcome, Result<Vec<Vec<String>>, String>) {
+    let f = Connection::open(path).await.expect("open frank");
+    for statement in R35_SETUP.iter().chain(case.setup) {
+        f.execute(statement)
+            .await
+            .unwrap_or_else(|e| panic!("bd-r35it setup `{statement}` for `{}`: {e}", case.sql));
+    }
+    let outcome = match (prepared, case.query) {
+        (false, true) => match frank_rows(&f, case.sql).await {
+            Ok(rows) => R35Outcome::Rows(rows),
+            Err(e) => R35Outcome::Refused(e),
+        },
+        (false, false) => match f.execute(case.sql).await {
+            Ok(_) => R35Outcome::Rows(Vec::new()),
+            Err(e) => R35Outcome::Refused(e.to_string()),
+        },
+        (true, query) => match f.prepare(case.sql).await {
+            Err(e) => R35Outcome::Refused(e.to_string()),
+            Ok(statement) if query => match statement.query().await {
+                Ok(rows) => R35Outcome::Rows(
+                    rows.iter()
+                        .map(|row| row.values().iter().map(render_frank).collect())
+                        .collect(),
+                ),
+                Err(e) => R35Outcome::RefusedAfterPrepare(e.to_string()),
+            },
+            Ok(statement) => match statement.execute().await {
+                Ok(_) => R35Outcome::Rows(Vec::new()),
+                Err(e) => R35Outcome::RefusedAfterPrepare(e.to_string()),
+            },
+        },
+    };
+    (outcome, frank_rows(&f, R35_STATE).await)
+}
+
+/// bd-r35it: items of one query that answer to the same name (the same
+/// table twice, aliases spelled alike, a CTE, subquery or view under a
+/// table's name, an UPDATE's target and a FROM item) are counted as stock's
+/// lookupName and selectExpander count them: a qualified column, a rowid,
+/// `*` and `name.*` that two of them answer are "ambiguous column name"
+/// with stock's exact spelling, reported in stock's resolution order, and
+/// refused at prepare without changing anything; where stock binds an item
+/// other than the first of its name, fsqlite reads that item. Runs in
+/// memory and on disk, ad hoc and prepared, each case also checked against
+/// rusqlite live (a pin that drifts from stock fails the keeper). The
+/// controls must keep answering: a check refusing every shared name fails
+/// them.
+#[test]
+fn items_sharing_a_name_resolve_like_stock_bd_r35it() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut failures = Vec::new();
+        for (index, case) in R35_CASES.iter().enumerate() {
+            let (stock, stock_state) = r35_stock(case);
+            let pinned = match (case.expect, &stock) {
+                (R35Expect::Refused(message), R35Outcome::Refused(got)) => got == message,
+                (R35Expect::Answers, R35Outcome::Rows(_)) => true,
+                _ => false,
+            };
+            if !pinned {
+                failures.push(format!("STOCK DRIFT `{}`: stock {stock:?}", case.sql));
+            }
+            for (mode, path, prepared) in [
+                ("memory/adhoc", ":memory:".to_owned(), false),
+                ("memory/prepared", ":memory:".to_owned(), true),
+                (
+                    "file/adhoc",
+                    dir.path()
+                        .join(format!("r35it_{index}_a.db"))
+                        .to_string_lossy()
+                        .into_owned(),
+                    false,
+                ),
+                (
+                    "file/prepared",
+                    dir.path()
+                        .join(format!("r35it_{index}_p.db"))
+                        .to_string_lossy()
+                        .into_owned(),
+                    true,
+                ),
+            ] {
+                let (outcome, state) = r35_frank(case, &path, prepared).await;
+                if outcome != stock {
+                    failures.push(format!(
+                        "{mode} `{}`: frank {outcome:?}, stock {stock:?}",
+                        case.sql
+                    ));
+                }
+                if state != stock_state {
+                    failures.push(format!(
+                        "{mode} `{}` then state: frank {state:?}, stock {stock_state:?}",
+                        case.sql
+                    ));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "bd-r35it: {} failure(s)\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    });
+}

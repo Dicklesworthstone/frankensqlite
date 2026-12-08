@@ -32,6 +32,9 @@ struct QualifiedColumnRelation {
     /// Owning database, lowercased: `main`, `temp`, or an attached name.
     /// `None` for a subquery or a CTE, which no database qualifier names.
     database: Option<String>,
+    /// The declared name of a table or view (`pTab->zName`), which a star
+    /// expansion spells for an item without an alias (bd-r35it).
+    name: Option<String>,
     /// Column names, or `None` when they are not known here (a virtual
     /// table's hidden columns, a view whose projection is not plain); every
     /// column is then taken to exist.
@@ -50,6 +53,7 @@ impl QualifiedColumnRelation {
     fn table(database: &str, table: &TableSchema) -> Self {
         Self {
             database: Some(database.to_owned()),
+            name: Some(table.name.clone()),
             columns: Some(table.columns.iter().map(|c| c.name.clone()).collect()),
             rowid_names: ["rowid", "_rowid_", "oid"]
                 .into_iter()
@@ -63,6 +67,7 @@ impl QualifiedColumnRelation {
     fn vtab(database: &str, table: Option<&TableSchema>) -> Self {
         Self {
             database: Some(database.to_owned()),
+            name: table.map(|table| table.name.clone()),
             columns: None,
             rowid_names: Vec::new(),
             exposes_true: table.is_some_and(|t| t.column_index("true").is_some()),
@@ -73,6 +78,7 @@ impl QualifiedColumnRelation {
     fn opaque(database: &str, columns: Option<Vec<String>>) -> Self {
         Self {
             database: Some(database.to_owned()),
+            name: None,
             columns,
             rowid_names: Vec::new(),
             exposes_true: false,
@@ -134,6 +140,7 @@ trait QualifiedColumnCatalog {
 fn builtin_schema_column_relation(database: &str) -> QualifiedColumnRelation {
     QualifiedColumnRelation {
         database: Some(database.to_owned()),
+        name: None,
         columns: Some(
             sqlite_master_column_infos()
                 .into_iter()
@@ -214,6 +221,7 @@ impl QualifiedColumnCatalog for Connection {
         });
         QualifiedColumnRelation {
             database: Some("main".to_owned()),
+            name: None,
             columns,
             rowid_names: vec!["rowid", "_rowid_", "oid"],
             exposes_true: false,
@@ -329,7 +337,10 @@ impl Connection {
                 );
                 (!resolved.is_empty()).then_some(resolved)
             });
-        Some(QualifiedColumnRelation::opaque(database, columns))
+        Some(QualifiedColumnRelation {
+            name: Some(view.name.clone()),
+            ..QualifiedColumnRelation::opaque(database, columns)
+        })
     }
 
     /// A table or view of the attached database `schema`.
@@ -367,7 +378,7 @@ fn bind_schema_qualified_columns_with(
     if let Some(error) = binder.error.take() {
         return Err(error);
     }
-    if binder.saw_later_three_part_error
+    if binder.saw_later_binder_error
         && let Some(error) = binder.earlier_non_three_part_error.take()
     {
         return Err(error);
@@ -408,6 +419,9 @@ struct BindingSource {
     /// its table name, so it is never given a synthetic alias; the items that
     /// share its name are aliased instead.
     is_target: bool,
+    /// Whether `relation.columns` are the columns a `*` expands. Not for a
+    /// table-valued function, whose hidden argument columns it skips.
+    star_columns: bool,
 }
 
 impl BindingSource {
@@ -460,6 +474,9 @@ struct BindingScope {
     true_alias: Option<Expr>,
     false_alias: Option<Expr>,
     aliases_visible: bool,
+    /// A SELECT whose `*` / `name.*` this pass expands as selectExpander
+    /// does (see [`star_expansion_ambiguity`]).
+    expands_stars: bool,
 }
 
 impl BindingScope {
@@ -470,6 +487,7 @@ impl BindingScope {
             true_alias: None,
             false_alias: None,
             aliases_visible: false,
+            expands_stars: false,
         }
     }
 
@@ -503,7 +521,7 @@ struct QualifiedColumnBinder<'a> {
     pass: BindPass,
     /// Enclosing query scopes, outermost first.
     scopes: Vec<BindingScope>,
-    /// The CTEs in scope, per WITH clause: lowercased name and the columns
+    /// The CTEs in scope, per WITH clause: name as declared and the columns
     /// it exposes when they are known (see [`cte_known_columns`]).
     ctes: Vec<Vec<(String, Option<Vec<String>>)>>,
     next_id: usize,
@@ -511,11 +529,12 @@ struct QualifiedColumnBinder<'a> {
     true_false_rewrites: usize,
     unresolved_relation: bool,
     error: Option<FrankenError>,
-    /// First bare-column, two-part-missing, or function error seen before any
-    /// binder error (bd-av6zk). Surfaced only when a later three-part error
-    /// would otherwise preempt it out of walk order.
+    /// First bare-column, two-part-missing, function, or unknown SET column
+    /// error seen before any binder error (bd-av6zk). Surfaced only when a
+    /// later binder error (a three-part reference, an ambiguous qualifier or
+    /// star expansion) would otherwise preempt it out of walk order.
     earlier_non_three_part_error: Option<FrankenError>,
-    saw_later_three_part_error: bool,
+    saw_later_binder_error: bool,
     /// Items that get a synthetic alias: id -> (name, database).
     needs_alias: BTreeMap<usize, (String, String)>,
     /// For each `name.*`, the non-target items of its query addressed as
@@ -548,7 +567,7 @@ impl<'a> QualifiedColumnBinder<'a> {
             unresolved_relation: false,
             error: None,
             earlier_non_three_part_error: None,
-            saw_later_three_part_error: false,
+            saw_later_binder_error: false,
             needs_alias: BTreeMap::new(),
             table_star_groups: Vec::new(),
             aliases: HashMap::new(),
@@ -575,9 +594,12 @@ impl<'a> QualifiedColumnBinder<'a> {
         }
     }
 
-    fn fail_three_part(&mut self, error: FrankenError) {
+    /// A binder error at this point of the walk, which follows SQLite's
+    /// resolution order: an error noted earlier in the walk is the one
+    /// stock reports.
+    fn fail_in_walk_order(&mut self, error: FrankenError) {
         if self.earlier_non_three_part_error.is_some() {
-            self.saw_later_three_part_error = true;
+            self.saw_later_binder_error = true;
             return;
         }
         self.fail(error);
@@ -647,7 +669,7 @@ impl<'a> QualifiedColumnBinder<'a> {
         let ctes: Vec<(String, Option<Vec<String>>)> = with
             .ctes
             .iter()
-            .map(|cte| (cte.name.to_ascii_lowercase(), cte_known_columns(cte)))
+            .map(|cte| (cte.name.clone(), cte_known_columns(cte)))
             .collect();
         for (name, _) in &ctes {
             self.take_name(name);
@@ -667,7 +689,9 @@ impl<'a> QualifiedColumnBinder<'a> {
             .rev()
             .flatten()
             .find(|(cte, _)| cte.eq_ignore_ascii_case(name))
-            .map(|(_, columns)| QualifiedColumnRelation {
+            .map(|(cte, columns)| QualifiedColumnRelation {
+                // The WITH clause's spelling, which a star expansion uses.
+                name: Some(cte.clone()),
                 columns: columns.clone(),
                 ..QualifiedColumnRelation::default()
             })
@@ -757,6 +781,7 @@ impl<'a> QualifiedColumnBinder<'a> {
         compound_order_by: Option<(&mut [OrderingTerm], &mut [bool])>,
     ) {
         let mut scope = BindingScope::default();
+        let mut group_by_terms: &mut [Expr] = &mut [];
         match core {
             SelectCore::Values(rows) => {
                 self.scopes.push(scope);
@@ -778,6 +803,7 @@ impl<'a> QualifiedColumnBinder<'a> {
                 // FROM subqueries see only the enclosing queries, so they are
                 // walked while this query's items are still being collected.
                 if let Some(from) = from.as_mut() {
+                    scope.expands_stars = from_star_expansion_is_modelled(from);
                     self.register_from(from, &mut scope.sources);
                 }
                 self.scopes.push(scope);
@@ -798,14 +824,18 @@ impl<'a> QualifiedColumnBinder<'a> {
                     current.true_alias = true_alias;
                     current.false_alias = false_alias;
                 }
-                if let Some(from) = from.as_mut() {
-                    self.join_exprs(from);
-                }
                 for window in windows {
                     self.window_spec(&mut window.spec);
                 }
                 if let Some(current) = self.scopes.last_mut() {
                     current.aliases_visible = true;
+                }
+                // bd-r35it: resolveSelectStep resolves HAVING, then WHERE (at
+                // whose end sqlite3ProcessJoin put every ON term), then ORDER
+                // BY, then GROUP BY. The walk keeps that order, so the first
+                // error it meets is the one stock reports.
+                if let Some(expr) = having {
+                    self.expr(expr);
                 }
                 if let Some(expr) = where_clause {
                     let prev_where = self.in_where_clause;
@@ -813,12 +843,10 @@ impl<'a> QualifiedColumnBinder<'a> {
                     self.expr(expr);
                     self.in_where_clause = prev_where;
                 }
-                for expr in group_by {
-                    self.expr(expr);
+                if let Some(from) = from.as_mut() {
+                    self.join_exprs(from);
                 }
-                if let Some(expr) = having {
-                    self.expr(expr);
-                }
+                group_by_terms = group_by.as_mut_slice();
             }
         }
         for term in order_by.into_iter().flatten() {
@@ -842,6 +870,9 @@ impl<'a> QualifiedColumnBinder<'a> {
                 continue;
             }
             self.expr(&mut term.expr);
+        }
+        for expr in group_by_terms {
+            self.expr(expr);
         }
         if let Some(limit) = limit {
             self.limit(limit);
@@ -905,15 +936,50 @@ impl<'a> QualifiedColumnBinder<'a> {
             true,
             &mut sources,
         );
+        // bd-r35it: sqlite3Update looks up every SET column of an UPDATE ...
+        // FROM before it resolves anything, and otherwise each one right
+        // after resolving its value.
+        let mut unknown_set_columns: Vec<Option<String>> = match (self.pass, sources.first()) {
+            (BindPass::Bind, Some(target)) => update
+                .assignments
+                .iter()
+                .map(|assignment| unknown_set_column(&target.relation, &assignment.target))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let has_from = update.from.is_some();
+        if has_from && let Some(name) = unknown_set_columns.iter_mut().find_map(Option::take) {
+            self.note_non_three_part_error(FrankenError::NoSuchColumn { name });
+        }
         if let Some(from) = update.from.as_mut() {
             self.register_from(from, &mut sources);
         }
+        // bd-r35it: stock's parser wraps a FROM of more than one item as an
+        // SF_NestedFrom `SELECT *`, which resolves before anything else in
+        // the statement; its star expansion names each rowid table's rowid.
+        let nested_star_error = update
+            .from
+            .as_ref()
+            .filter(|from| !from.joins.is_empty() && from_star_expansion_is_modelled(from))
+            .and_then(|_| {
+                star_expansion_ambiguity(sources.get(1..).unwrap_or_default(), None, true)
+            });
         self.scopes.push(BindingScope::from_sources(sources));
+        if self.pass == BindPass::Bind
+            && let Some(name) = nested_star_error
+        {
+            self.fail_in_walk_order(FrankenError::AmbiguousColumn { name });
+        }
         if let Some(from) = update.from.as_mut() {
             self.join_exprs(from);
         }
-        for assignment in &mut update.assignments {
+        for (index, assignment) in update.assignments.iter_mut().enumerate() {
             self.expr(&mut assignment.value);
+            if !has_from
+                && let Some(name) = unknown_set_columns.get_mut(index).and_then(Option::take)
+            {
+                self.note_non_three_part_error(FrankenError::NoSuchColumn { name });
+            }
         }
         if let Some(expr) = &mut update.where_clause {
             self.expr(expr);
@@ -995,15 +1061,22 @@ impl<'a> QualifiedColumnBinder<'a> {
             TableOrSubquery::Subquery { query, alias } => {
                 let id = self.next_id;
                 self.next_id += 1;
+                // bd-r35it: a FROM subquery exposes its column names, as a
+                // CTE does; taken as written, before the walk rewrites it.
+                let columns = select_output_names(query);
                 self.select(query);
                 let written_alias = self.apply_alias(id, alias);
                 scope.push(BindingSource {
                     id,
                     table: None,
                     alias: written_alias,
-                    relation: QualifiedColumnRelation::default(),
+                    relation: QualifiedColumnRelation {
+                        columns,
+                        ..QualifiedColumnRelation::default()
+                    },
                     coalesced: Vec::new(),
                     is_target: false,
+                    star_columns: true,
                 });
             }
             TableOrSubquery::TableFunction { name, alias, .. } => {
@@ -1020,6 +1093,7 @@ impl<'a> QualifiedColumnBinder<'a> {
                     relation,
                     coalesced: Vec::new(),
                     is_target: false,
+                    star_columns: false,
                 });
             }
             TableOrSubquery::ParenJoin(inner) => self.register_from(inner, scope),
@@ -1078,6 +1152,7 @@ impl<'a> QualifiedColumnBinder<'a> {
             relation,
             coalesced: Vec::new(),
             is_target,
+            star_columns: true,
         });
     }
 
@@ -1148,6 +1223,7 @@ impl<'a> QualifiedColumnBinder<'a> {
                 ResultColumn::Expr { expr, .. } => self.expr(expr),
                 ResultColumn::TableStar(name) => {
                     if self.pass == BindPass::Bind && name.schema.is_none() {
+                        self.check_star_expansion(Some(&name.name));
                         self.take_name(&name.name);
                         let group = self
                             .scopes
@@ -1165,11 +1241,31 @@ impl<'a> QualifiedColumnBinder<'a> {
                         self.table_star_groups.push(group);
                     }
                 }
-                ResultColumn::Star => {}
+                ResultColumn::Star => {
+                    if self.pass == BindPass::Bind {
+                        self.check_star_expansion(None);
+                    }
+                }
             }
         }
         if self.pass == BindPass::Rewrite && !self.aliases.is_empty() {
             self.retarget_table_stars(columns);
+        }
+    }
+
+    /// bd-r35it: a `*` (or `name.*`, for `table`) of this SELECT, checked as
+    /// selectExpander expands it (see [`star_expansion_ambiguity`]). The
+    /// resolvers downstream expand a star item by item and never see the
+    /// ambiguity.
+    fn check_star_expansion(&mut self, table: Option<&str>) {
+        let Some(scope) = self.scopes.last() else {
+            return;
+        };
+        if !scope.expands_stars {
+            return;
+        }
+        if let Some(name) = star_expansion_ambiguity(&scope.sources, table, false) {
+            self.fail_in_walk_order(FrankenError::AmbiguousColumn { name });
         }
     }
 
@@ -1519,10 +1615,10 @@ impl<'a> QualifiedColumnBinder<'a> {
                 match lookup {
                     Lookup::Bound { scope, id } => self.note_shared_name(scope, id),
                     Lookup::Ambiguous => {
-                        self.fail_three_part(FrankenError::AmbiguousColumn { name: name() });
+                        self.fail_in_walk_order(FrankenError::AmbiguousColumn { name: name() });
                     }
                     Lookup::Missing => {
-                        self.fail_three_part(FrankenError::NoSuchColumn { name: name() });
+                        self.fail_in_walk_order(FrankenError::NoSuchColumn { name: name() });
                     }
                 }
             }
@@ -1560,7 +1656,8 @@ impl<'a> QualifiedColumnBinder<'a> {
             BindPass::Bind => {
                 self.take_name(table);
                 match lookup {
-                    Lookup::Ambiguous => self.fail(FrankenError::AmbiguousColumn {
+                    // bd-r35it: an earlier error in the walk is stock's.
+                    Lookup::Ambiguous => self.fail_in_walk_order(FrankenError::AmbiguousColumn {
                         name: format!("{table}.{}", column.column),
                     }),
                     // bd-cxe6r: the item lookupName chose may share its name
@@ -1571,6 +1668,15 @@ impl<'a> QualifiedColumnBinder<'a> {
                     // chosen one (or the capturing target's sharers) gets a
                     // synthetic alias and the reference follows it.
                     Lookup::Bound { scope, id } if self.nearest_item_misleads(scope, id, table) => {
+                        self.note_shared_name(scope, id);
+                    }
+                    // bd-r35it: a rowid that only a later item of the name
+                    // has (beside a view, a subquery or a WITHOUT ROWID
+                    // table): the resolvers take the first item's.
+                    Lookup::Bound { scope, id }
+                        if is_rowid_alias(&column.column)
+                            && self.an_earlier_item_answers_to(scope, id, table) =>
+                    {
                         self.note_shared_name(scope, id);
                     }
                     Lookup::Bound { .. } => {}
@@ -1596,8 +1702,9 @@ impl<'a> QualifiedColumnBinder<'a> {
     /// SQLite's `lookupName` for a qualified column: search each query from
     /// the innermost outward; in a query, count the items in `database` (when
     /// given) addressed as `table` that have `column`. An item joined with
-    /// USING / NATURAL on `column` does not count again, and a lone item
-    /// addressed as `table` supplies its hidden rowid.
+    /// USING / NATURAL on `column` does not count again. When none has it, a
+    /// rowid name binds the one item addressed as `table` with a visible
+    /// rowid, and two such items are ambiguous.
     fn lookup(&self, database: Option<&str>, table: &str, column: &str) -> Lookup {
         self.lookup_from(0, database, table, column)
     }
@@ -1661,12 +1768,19 @@ impl<'a> QualifiedColumnBinder<'a> {
                     id,
                 };
             }
-            if let [only] = addressed.as_slice()
-                && only.relation.has_rowid_name(column)
-            {
+            // No item has the column: each one with a visible rowid is a
+            // rowid candidate, and 3.54.1 calls two of them ambiguous where
+            // older releases (cntTab == 1) found no column (bd-r35it).
+            let mut rowids = addressed
+                .iter()
+                .filter(|source| source.relation.has_rowid_name(column));
+            if let Some(first) = rowids.next() {
+                if rowids.next().is_some() {
+                    return Lookup::Ambiguous;
+                }
                 return Lookup::Bound {
                     scope: scope_index,
-                    id: only.id,
+                    id: first.id,
                 };
             }
         }
@@ -1763,6 +1877,19 @@ impl<'a> QualifiedColumnBinder<'a> {
                 .sources
                 .iter()
                 .any(|source| source.is_target && addressed(source))
+    }
+
+    /// Whether an item before item `id` of query `scope` answers to `table`.
+    fn an_earlier_item_answers_to(&self, scope: usize, id: usize, table: &str) -> bool {
+        self.scopes[scope]
+            .sources
+            .iter()
+            .take_while(|source| source.id != id)
+            .any(|source| {
+                source
+                    .addressed_as()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(table))
+            })
     }
 
     fn note_shared_name(&mut self, scope: usize, id: usize) {
@@ -1880,22 +2007,163 @@ fn cte_known_columns(cte: &fsqlite_ast::Cte) -> Option<Vec<String>> {
     if !cte.columns.is_empty() {
         return Some(cte.columns.clone());
     }
-    let SelectCore::Select { columns, .. } = &cte.query.body.select else {
-        return None;
+    select_output_names(&cte.query)
+}
+
+/// The column names a FROM subquery or a CTE without a column list exposes,
+/// as sqlite3ColumnsFromExprList derives them from its first arm when the
+/// star expansion reaches it, before its references resolve: an `AS` name;
+/// a column reference's name as spelled, a rowid one included (under any
+/// COLLATE); `columnN` for VALUES; duplicates renamed `name:N`. `None` when
+/// this pass cannot know them: a `*` / `name.*` column, or an unnamed
+/// expression (stock names it by its text).
+fn select_output_names(select: &SelectStatement) -> Option<Vec<String>> {
+    let names = match &select.body.select {
+        SelectCore::Values(rows) => (1..=rows.first()?.len())
+            .map(|index| format!("column{index}"))
+            .collect(),
+        SelectCore::Select { columns, .. } => columns
+            .iter()
+            .map(|column| match column {
+                ResultColumn::Expr {
+                    alias: Some(alias), ..
+                } => Some(alias.clone()),
+                ResultColumn::Expr { expr, alias: None } => match strip_collate_ref(expr) {
+                    Expr::Column(column, _) => Some(column.column.to_string()),
+                    _ => None,
+                },
+                ResultColumn::Star | ResultColumn::TableStar(_) => None,
+            })
+            .collect::<Option<Vec<_>>>()?,
     };
-    columns
+    Some(Connection::deduplicate_relation_column_names(names))
+}
+
+/// bd-r35it: the first column a SET `target` names that the UPDATE target
+/// `relation` lacks, which sqlite3Update reports as "no such column: name".
+/// A rowid name is left to the executors (a view or WITHOUT ROWID target
+/// treats it differently), and so is every name when the target's columns
+/// are not known here.
+fn unknown_set_column(
+    relation: &QualifiedColumnRelation,
+    target: &fsqlite_ast::AssignmentTarget,
+) -> Option<String> {
+    let names = match target {
+        fsqlite_ast::AssignmentTarget::Column(name) => std::slice::from_ref(name),
+        fsqlite_ast::AssignmentTarget::ColumnList(names) => names.as_slice(),
+    };
+    names
         .iter()
-        .map(|column| match column {
-            ResultColumn::Expr {
-                alias: Some(alias), ..
-            } => Some(alias.clone()),
-            ResultColumn::Expr {
-                expr: Expr::Column(column, _),
-                alias: None,
-            } => Some(column.column.to_string()),
-            ResultColumn::Expr { .. } | ResultColumn::Star | ResultColumn::TableStar(_) => None,
+        .find(|name| relation.has_column(name) == Some(false) && !is_rowid_alias(name))
+        .cloned()
+}
+
+/// Whether [`star_expansion_ambiguity`] models selectExpander over `from`:
+/// not across a parenthesized join, nor a RIGHT or FULL join (which keeps the
+/// right-hand USING columns).
+fn from_star_expansion_is_modelled(from: &FromClause) -> bool {
+    !matches!(from.source, TableOrSubquery::ParenJoin(_))
+        && from.joins.iter().all(|join| {
+            !matches!(join.table, TableOrSubquery::ParenJoin(_))
+                && !matches!(join.join_type.kind, JoinKind::Right | JoinKind::Full)
         })
-        .collect()
+}
+
+/// bd-r35it: selectExpander spells each column a `*` expands, when the
+/// query has more than one FROM item, as `db.table.column` (`*` for the
+/// database of a subquery or CTE; `table` is the item's alias, else its
+/// declared name), skipping the right-hand USING / NATURAL columns of a
+/// plain `*`, and resolves it like any reference. A column that two items of
+/// the same database and name have, not coalesced, is "ambiguous column
+/// name: db.table.column". Returns the first such name in expansion order
+/// over `sources` (FROM items only); `table` restricts the star to the items
+/// addressed by that name (`name.*`), and `nested_from` adds each rowid
+/// table's rowid alias after its columns, as the select-star stock wraps an
+/// UPDATE's multi-item FROM in does. `None` when nothing is ambiguous, or
+/// when an item that shares its database and name has columns this pass does
+/// not know (a view or subquery it cannot name, a virtual table, a
+/// table-valued function).
+fn star_expansion_ambiguity(
+    sources: &[BindingSource],
+    table: Option<&str>,
+    nested_from: bool,
+) -> Option<String> {
+    let same_item_name = |one: &BindingSource, other: &BindingSource| {
+        one.relation.database == other.relation.database
+            && one
+                .addressed_as()
+                .zip(other.addressed_as())
+                .is_some_and(|(name, other_name)| name.eq_ignore_ascii_case(other_name))
+    };
+    let shares_its_name = |source: &BindingSource| {
+        sources
+            .iter()
+            .any(|other| other.id != source.id && same_item_name(source, other))
+    };
+    if sources.iter().any(|source| {
+        shares_its_name(source) && !(source.star_columns && source.relation.columns.is_some())
+    }) {
+        return None;
+    }
+    // lookupName for the expanded `db.table.column`: the items of that
+    // database and name with the column (a later USING / NATURAL one does
+    // not count again); with none, those with a visible rowid.
+    let ambiguous = |source: &BindingSource, column: &str| {
+        let mut definite = 0_usize;
+        let mut rowids = 0_usize;
+        for other in sources.iter().filter(|other| same_item_name(source, other)) {
+            if other.relation.has_column(column) == Some(true) {
+                if definite > 0 && other.coalesces(column) {
+                    continue;
+                }
+                definite += 1;
+            } else if other.relation.has_rowid_name(column) {
+                rowids += 1;
+            }
+        }
+        definite > 1 || (definite == 0 && rowids > 1)
+    };
+    for source in sources {
+        let Some(addressed) = source.addressed_as() else {
+            continue;
+        };
+        if table.is_some_and(|table| !addressed.eq_ignore_ascii_case(table))
+            || !shares_its_name(source)
+        {
+            continue;
+        }
+        let spelled = |column: &str| {
+            format!(
+                "{}.{}.{column}",
+                source.relation.database.as_deref().unwrap_or("*"),
+                source
+                    .alias
+                    .as_deref()
+                    .or(source.relation.name.as_deref())
+                    .unwrap_or(addressed),
+            )
+        };
+        // Only a plain `*` outside a nested FROM skips the USING columns.
+        let skips_using = table.is_none() && !nested_from;
+        let columns = source.relation.columns.as_deref().unwrap_or_default();
+        if let Some(column) = columns
+            .iter()
+            .filter(|column| !(skips_using && source.coalesces(column)))
+            .find(|column| ambiguous(source, column))
+        {
+            return Some(spelled(column));
+        }
+        if nested_from
+            && !source.relation.rowid_names.is_empty()
+            && let Some(rowid) = ["_ROWID_", "ROWID", "OID"]
+                .into_iter()
+                .find(|name| source.relation.has_column(name) != Some(true))
+            && ambiguous(source, rowid)
+        {
+            return Some(spelled(rowid));
+        }
+    }
+    None
 }
 
 /// bd-cxe6r: whether a query nested in `statement` has a FROM item addressed
@@ -1918,7 +2186,7 @@ fn statement_shares_a_name_across_queries(statement: &Statement) -> bool {
             if let Some(from) = &update.from {
                 let mut names = Vec::new();
                 collect_from_names(from, &mut names);
-                enclosing.extend(names.iter().map(|(name, _)| name.to_ascii_lowercase()));
+                enclosing.extend(names.iter().map(|name| name.to_ascii_lowercase()));
             }
             update
                 .assignments
@@ -2216,9 +2484,10 @@ fn select_shares_a_name(select: &SelectStatement, enclosing: &mut Vec<String>) -
                 let mut names = Vec::new();
                 if let Some(from) = from {
                     collect_from_names(from, &mut names);
-                    if names.iter().any(|(name, _)| {
-                        enclosing.iter().any(|outer| outer.eq_ignore_ascii_case(name))
-                    }) {
+                    if names
+                        .iter()
+                        .any(|name| enclosing.iter().any(|outer| outer.eq_ignore_ascii_case(name)))
+                    {
                         return true;
                     }
                 }
@@ -2239,7 +2508,7 @@ fn select_shares_a_name(select: &SelectStatement, enclosing: &mut Vec<String>) -
                 if let Some(from) = from {
                     let saved_after_from = names
                         .into_iter()
-                        .map(|(name, _)| name.to_ascii_lowercase())
+                        .map(str::to_ascii_lowercase)
                         .collect::<Vec<_>>();
                     // Push FROM subqueries BEFORE extending `enclosing`.
                     // Because stack is LIFO, install extended `enclosing` AFTER
@@ -2330,14 +2599,11 @@ fn statement_needs_binding(statement: &Statement) -> bool {
                 || result_columns_need_binding(&insert.returning)
         }
         Statement::Update(update) => {
-            let target = (
-                update
-                    .table
-                    .alias
-                    .as_deref()
-                    .unwrap_or(&update.table.name.name),
-                update.table.name.schema.is_some(),
-            );
+            let target = update
+                .table
+                .alias
+                .as_deref()
+                .unwrap_or(&update.table.name.name);
             with_needs_binding(update.with.as_ref())
                 || update
                     .from
@@ -2392,51 +2658,36 @@ fn result_columns_need_binding(columns: &[ResultColumn]) -> bool {
     })
 }
 
-/// One query's FROM clause, plus an UPDATE's target when it shares the
-/// query: `(addressed-as name, database-qualified)`.
-fn from_needs_binding(from: &FromClause, target: Option<(&str, bool)>) -> bool {
-    if from_has_shared_qualified_name(from, target) {
-        return true;
-    }
-    needs_binding_walk(NeedsBindingItem::FromParts(from))
+/// One query's FROM clause, plus the name an UPDATE's target answers to.
+fn from_needs_binding(from: &FromClause, target: Option<&str>) -> bool {
+    from_shares_a_name(from, target) || needs_binding_walk(NeedsBindingItem::FromParts(from))
 }
 
-fn from_has_shared_qualified_name(from: &FromClause, target: Option<(&str, bool)>) -> bool {
-    let any_qualified =
-        target.is_some_and(|(_, qualified)| qualified) || from_has_qualified_item(from);
-    if any_qualified {
-        let mut names: Vec<(&str, bool)> = target.into_iter().collect();
-        collect_from_names(from, &mut names);
-        let shares_a_qualified_name = names.iter().enumerate().any(|(index, (name, qualified))| {
-            names[index + 1..].iter().any(|(other, other_qualified)| {
-                (*qualified || *other_qualified) && name.eq_ignore_ascii_case(other)
-            })
-        });
-        if shares_a_qualified_name {
-            return true;
-        }
+/// Whether two items of one query (an UPDATE's target among them) answer to
+/// the same name, qualified or not. lookupName counts every item a qualifier
+/// addresses and a star expands each item as `db.name.column`; only the
+/// binder does either, the resolvers downstream take the first item of the
+/// name (bd-r35it).
+fn from_shares_a_name(from: &FromClause, target: Option<&str>) -> bool {
+    // One item cannot share its name: skip collecting (no allocation).
+    if target.is_none()
+        && from.joins.is_empty()
+        && !matches!(from.source, TableOrSubquery::ParenJoin(_))
+    {
+        return false;
     }
-    false
+    let mut names: Vec<&str> = target.into_iter().collect();
+    collect_from_names(from, &mut names);
+    names.iter().enumerate().any(|(index, name)| {
+        names[index + 1..]
+            .iter()
+            .any(|other| name.eq_ignore_ascii_case(other))
+    })
 }
 
-/// Whether a FROM clause names a table with a database qualifier.
-fn from_has_qualified_item(from: &FromClause) -> bool {
-    let mut stack = vec![from];
-    while let Some(cur) = stack.pop() {
-        for source in std::iter::once(&cur.source).chain(cur.joins.iter().map(|join| &join.table)) {
-            match source {
-                TableOrSubquery::Table { name, .. } if name.schema.is_some() => return true,
-                TableOrSubquery::ParenJoin(inner) => stack.push(inner),
-                TableOrSubquery::Table { .. }
-                | TableOrSubquery::Subquery { .. }
-                | TableOrSubquery::TableFunction { .. } => {}
-            }
-        }
-    }
-    false
-}
-
-fn collect_from_names<'a>(from: &'a FromClause, names: &mut Vec<(&'a str, bool)>) {
+/// The name each item of a FROM clause answers to; an unaliased subquery
+/// answers to none.
+fn collect_from_names<'a>(from: &'a FromClause, names: &mut Vec<&'a str>) {
     let mut sources = Vec::with_capacity(from.joins.len() + 1);
     for join in from.joins.iter().rev() {
         sources.push(&join.table);
@@ -2445,18 +2696,15 @@ fn collect_from_names<'a>(from: &'a FromClause, names: &mut Vec<(&'a str, bool)>
     while let Some(source) = sources.pop() {
         match source {
             TableOrSubquery::Table { name, alias, .. } => {
-                names.push((
-                    alias.as_deref().unwrap_or(&name.name),
-                    name.schema.is_some(),
-                ));
+                names.push(alias.as_deref().unwrap_or(&name.name));
             }
             TableOrSubquery::Subquery { alias, .. } => {
                 if let Some(alias) = alias.as_deref() {
-                    names.push((alias, false));
+                    names.push(alias);
                 }
             }
             TableOrSubquery::TableFunction { name, alias, .. } => {
-                names.push((alias.as_deref().unwrap_or(name), false));
+                names.push(alias.as_deref().unwrap_or(name));
             }
             TableOrSubquery::ParenJoin(inner) => {
                 for join in inner.joins.iter().rev() {
@@ -2521,7 +2769,7 @@ fn needs_binding_walk(root: NeedsBindingItem<'_>) -> bool {
                     ..
                 } => {
                     if let Some(from) = from
-                        && from_has_shared_qualified_name(from, None)
+                        && from_shares_a_name(from, None)
                     {
                         return true;
                     }
@@ -2702,8 +2950,9 @@ fn needs_binding_walk(root: NeedsBindingItem<'_>) -> bool {
 mod tests {
     use super::*;
 
-    /// MAIN `users(name)` and `t(x)`, TEMP `users(name)` and `tonly(x)`,
-    /// attached `aux.users(name)`.
+    /// MAIN `users(name)`, `t(x)`, `a(id, v)`, `b(w)`, `ab(w, id)` and the
+    /// WITHOUT ROWID `wr(k)`, TEMP `users(name)` and `tonly(x)`, attached
+    /// `aux.users(name)`.
     struct Catalog;
 
     impl QualifiedColumnCatalog for Catalog {
@@ -2715,25 +2964,38 @@ mod tests {
         }
 
         fn relation(&self, schema: Option<&str>, name: &str) -> Option<QualifiedColumnRelation> {
-            let tables: &[(&str, &str, &str)] = &[
-                ("temp", "users", "name"),
-                ("temp", "tonly", "x"),
-                ("main", "users", "name"),
-                ("main", "t", "x"),
-                ("aux", "users", "name"),
+            // (database, table, columns, has a rowid)
+            let tables: &[(&str, &str, &[&str], bool)] = &[
+                ("temp", "users", &["name"], true),
+                ("temp", "tonly", &["x"], true),
+                ("main", "users", &["name"], true),
+                ("main", "t", &["x"], true),
+                ("main", "a", &["id", "v"], true),
+                ("main", "b", &["w"], true),
+                ("main", "ab", &["w", "id"], true),
+                ("main", "wr", &["k"], false),
+                ("aux", "users", &["name"], true),
             ];
             tables
                 .iter()
-                .find(|(database, table, _)| {
+                .find(|(database, table, _, _)| {
                     table.eq_ignore_ascii_case(name)
                         && schema.is_none_or(|schema| schema.eq_ignore_ascii_case(database))
                 })
-                .map(|(database, _, column)| QualifiedColumnRelation {
-                    database: Some((*database).to_owned()),
-                    columns: Some(vec![(*column).to_owned()]),
-                    rowid_names: vec!["rowid", "_rowid_", "oid"],
-                    exposes_true: column.eq_ignore_ascii_case("true"),
-                    exposes_false: column.eq_ignore_ascii_case("false"),
+                .map(|&(database, table, columns, has_rowid)| {
+                    let has = |name: &str| columns.iter().any(|c| c.eq_ignore_ascii_case(name));
+                    QualifiedColumnRelation {
+                        database: Some(database.to_owned()),
+                        name: Some(table.to_owned()),
+                        columns: Some(columns.iter().map(ToString::to_string).collect()),
+                        rowid_names: if has_rowid {
+                            vec!["rowid", "_rowid_", "oid"]
+                        } else {
+                            Vec::new()
+                        },
+                        exposes_true: has("true"),
+                        exposes_false: has("false"),
+                    }
                 })
         }
     }
@@ -2995,6 +3257,323 @@ mod tests {
         assert_eq!(
             bind("SELECT temp.t.x FROM t JOIN nosuch").expect("binds"),
             None
+        );
+    }
+
+    /// bd-r35it: items sharing a name with no database qualifier reach the
+    /// binder, which counts every item the qualifier addresses.
+    #[test]
+    fn unqualified_items_of_one_name_make_a_qualifier_ambiguous() {
+        assert_eq!(
+            bind_error("SELECT a.id FROM a, a"),
+            "ambiguous column name: a.id"
+        );
+        assert_eq!(
+            bind_error("SELECT a.v FROM a JOIN a USING (id)"),
+            "ambiguous column name: a.v"
+        );
+        assert_eq!(
+            bind_error("SELECT 1 FROM a, a ORDER BY a.v"),
+            "ambiguous column name: a.v"
+        );
+        assert_eq!(
+            bind_error("SELECT count(*) FROM a, a GROUP BY a.v"),
+            "ambiguous column name: a.v"
+        );
+        assert_eq!(
+            bind_error("SELECT (SELECT a.v) FROM a, a"),
+            "ambiguous column name: a.v"
+        );
+        assert_eq!(
+            bind_error("WITH c(k) AS (SELECT 1) SELECT c.k FROM c, c"),
+            "ambiguous column name: c.k"
+        );
+        assert_eq!(
+            bind_error("UPDATE a SET v = 1 FROM a WHERE a.id = 1"),
+            "ambiguous column name: a.id"
+        );
+        // Coalesced columns count once; one item of the name having the
+        // column binds it; distinct names never reach the binder.
+        assert_eq!(
+            bind("SELECT a.id FROM a JOIN a USING (id)").expect("binds"),
+            None
+        );
+        assert_eq!(
+            bind("SELECT a.v FROM a NATURAL JOIN a").expect("binds"),
+            None
+        );
+        assert_eq!(bind("SELECT x.w FROM a AS x, b AS x").expect("binds"), None);
+        assert_eq!(bind("SELECT a.id FROM a, b").expect("binds"), None);
+        assert!(!statement_needs_binding(
+            &parse_single_statement("SELECT a.id FROM a, b").expect("parses")
+        ));
+        assert!(statement_needs_binding(
+            &parse_single_statement("SELECT a.id FROM a, A").expect("parses")
+        ));
+    }
+
+    /// bd-r35it: the error stock reports is the first one its resolution
+    /// order meets: result columns, HAVING, WHERE, ON, ORDER BY, GROUP BY.
+    #[test]
+    fn an_ambiguous_qualifier_yields_to_an_earlier_error_in_resolution_order() {
+        assert_eq!(
+            bind_error("SELECT zz, a.id FROM a, a"),
+            "no such column: zz"
+        );
+        assert_eq!(
+            bind_error("SELECT a.id, zz FROM a, a"),
+            "ambiguous column name: a.id"
+        );
+        assert_eq!(
+            bind_error("SELECT a.id FROM a, a WHERE zz"),
+            "ambiguous column name: a.id"
+        );
+        assert_eq!(
+            bind_error("SELECT count(*) FROM a, a WHERE a.id HAVING zz"),
+            "no such column: zz"
+        );
+        assert_eq!(
+            bind_error("SELECT count(*) FROM a, a WHERE zz HAVING a.id"),
+            "ambiguous column name: a.id"
+        );
+        assert_eq!(
+            bind_error("SELECT 1 FROM a JOIN a ON a.id = 1 WHERE zz"),
+            "no such column: zz"
+        );
+        assert_eq!(
+            bind_error("SELECT 1 FROM a JOIN a ON yy WHERE a.v"),
+            "ambiguous column name: a.v"
+        );
+        assert_eq!(
+            bind_error("SELECT count(*) FROM a, a GROUP BY zz ORDER BY a.v"),
+            "ambiguous column name: a.v"
+        );
+        assert_eq!(
+            bind_error("SELECT count(*) FROM a, a GROUP BY a.v ORDER BY zz"),
+            "no such column: zz"
+        );
+        // An UPDATE ... FROM looks its SET columns up first; without FROM,
+        // each right after its value.
+        assert_eq!(
+            bind_error("UPDATE a SET zz = 1 FROM a WHERE a.id = 1"),
+            "no such column: zz"
+        );
+        assert_eq!(
+            bind_error("UPDATE a SET zz = (SELECT a.v FROM a, a)"),
+            "ambiguous column name: a.v"
+        );
+        assert_eq!(
+            bind_error("UPDATE a SET zz = 1, v = (SELECT a.v FROM a, a)"),
+            "no such column: zz"
+        );
+        assert_eq!(
+            bind_error("UPDATE a SET rowid = 1 FROM a WHERE a.id = 1"),
+            "ambiguous column name: a.id"
+        );
+    }
+
+    /// bd-r35it: with no item having the column, each item with a visible
+    /// rowid is a rowid candidate, and 3.54.1 calls two ambiguous.
+    #[test]
+    fn two_rowid_candidates_make_a_rowid_qualifier_ambiguous() {
+        assert_eq!(
+            bind_error("SELECT x.rowid FROM a AS x, a AS x"),
+            "ambiguous column name: x.rowid"
+        );
+        assert_eq!(
+            bind_error("SELECT x.oid FROM a AS x, b AS x"),
+            "ambiguous column name: x.oid"
+        );
+        assert_eq!(
+            bind_error("UPDATE a SET v = 1 FROM b AS a WHERE a.rowid = 1"),
+            "ambiguous column name: a.rowid"
+        );
+        // A WITHOUT ROWID table or a subquery has no visible rowid.
+        assert_eq!(
+            bind("SELECT x.rowid FROM a AS x, wr AS x").expect("binds"),
+            None
+        );
+        assert_eq!(
+            bind("SELECT x.rowid FROM a AS x, (SELECT 1 AS q) AS x").expect("binds"),
+            None
+        );
+        // The rowid of a later item of the name: that item is aliased, so
+        // the resolvers do not take the first item's.
+        let bound = bind("SELECT x.rowid FROM wr AS x, a AS x")
+            .expect("binds")
+            .expect("rewritten");
+        assert!(
+            bound.starts_with(r#"SELECT "x@main".rowid FROM wr AS x"#),
+            "{bound}"
+        );
+        assert!(bound.ends_with(r#"a AS "x@main""#), "{bound}");
+    }
+
+    /// bd-r35it: a FROM subquery exposes its column names as
+    /// sqlite3ColumnsFromExprList spells them.
+    #[test]
+    fn a_from_subquery_exposes_its_column_names() {
+        assert_eq!(
+            bind_error("SELECT s.k FROM (SELECT 1 AS k) AS s, (SELECT 2 AS k) AS s"),
+            "ambiguous column name: s.k"
+        );
+        assert_eq!(
+            bind_error("SELECT x.v FROM a AS x, (SELECT 5 AS v) AS x"),
+            "ambiguous column name: x.v"
+        );
+        assert_eq!(
+            bind_error("SELECT s.column1 FROM (VALUES (1)) AS s, (SELECT 2 AS column1) AS s"),
+            "ambiguous column name: s.column1"
+        );
+        assert_eq!(
+            bind_error(
+                r#"SELECT s."k:1" FROM (SELECT 1 AS k, 2 AS k) AS s, (SELECT 3 AS "k:1") AS s"#
+            ),
+            "ambiguous column name: s.k:1"
+        );
+        assert_eq!(
+            bind_error(
+                "SELECT s.v FROM (SELECT v COLLATE nocase FROM a) AS s, (SELECT 2 AS v) AS s"
+            ),
+            "ambiguous column name: s.v"
+        );
+        assert_eq!(
+            bind_error("SELECT s.rowid FROM (SELECT rowid FROM a) AS s, (SELECT 1 AS rowid) AS s"),
+            "ambiguous column name: s.rowid"
+        );
+        // Different names, a rowid column that is not `id`, and columns
+        // this pass cannot name.
+        assert_eq!(
+            bind("SELECT s.k FROM (SELECT 1 AS k) AS s, (SELECT 2 AS j) AS s").expect("binds"),
+            None
+        );
+        assert_eq!(
+            bind("SELECT s.id FROM (SELECT rowid FROM a) AS s, (SELECT 1 AS id) AS s")
+                .expect("binds"),
+            None
+        );
+        assert_eq!(
+            bind("SELECT s.k FROM (SELECT * FROM b) AS s, (SELECT 2 AS k) AS s").expect("binds"),
+            None
+        );
+        assert_eq!(
+            bind("SELECT s.k FROM (SELECT 1 + 1) AS s, (SELECT 2 AS k) AS s").expect("binds"),
+            None
+        );
+    }
+
+    /// bd-r35it: `*` and `name.*` over items of one name expand to
+    /// `db.name.column` references, as selectExpander spells them.
+    #[test]
+    fn a_star_over_items_of_one_name_is_checked_as_stock_expands_it() {
+        assert_eq!(
+            bind_error("SELECT * FROM a, a"),
+            "ambiguous column name: main.a.id"
+        );
+        assert_eq!(
+            bind_error("SELECT a.* FROM a, a"),
+            "ambiguous column name: main.a.id"
+        );
+        assert_eq!(
+            bind_error("SELECT * FROM A, a"),
+            "ambiguous column name: main.a.id"
+        );
+        assert_eq!(
+            bind_error("SELECT * FROM a AS T, a AS t"),
+            "ambiguous column name: main.T.id"
+        );
+        assert_eq!(
+            bind_error("SELECT * FROM a JOIN a USING (id)"),
+            "ambiguous column name: main.a.v"
+        );
+        assert_eq!(
+            bind_error("SELECT a.* FROM a, b, a USING (id)"),
+            "ambiguous column name: main.a.v"
+        );
+        assert_eq!(
+            bind_error("SELECT * FROM ab AS x, a AS x"),
+            "ambiguous column name: main.x.id"
+        );
+        assert_eq!(
+            bind_error("WITH c AS (SELECT 1 AS k) SELECT * FROM c, c"),
+            "ambiguous column name: *.c.k"
+        );
+        assert_eq!(
+            bind_error("WITH Cc AS (SELECT 1 AS k) SELECT * FROM cc, cC"),
+            "ambiguous column name: *.Cc.k"
+        );
+        assert_eq!(
+            bind_error("SELECT * FROM (SELECT ID FROM a) AS s, (SELECT 1 AS id) AS s"),
+            "ambiguous column name: *.s.ID"
+        );
+        assert_eq!(bind_error("SELECT zz, * FROM a, a"), "no such column: zz");
+        assert_eq!(
+            bind_error("SELECT *, zz FROM a, a"),
+            "ambiguous column name: main.a.id"
+        );
+        // Fully coalesced, no shared column, a different database, or a
+        // star over the other items only.
+        assert_eq!(bind("SELECT * FROM a NATURAL JOIN a").expect("binds"), None);
+        assert_eq!(bind("SELECT * FROM a AS x, b AS x").expect("binds"), None);
+        assert_eq!(
+            bind("SELECT * FROM a, (SELECT 1 AS id) AS a").expect("binds"),
+            None
+        );
+        assert_eq!(bind("SELECT b.* FROM b, a, a").expect("binds"), None);
+        assert_eq!(bind("SELECT * FROM a, b").expect("binds"), None);
+    }
+
+    /// bd-r35it: an UPDATE's FROM of more than one item is a nested
+    /// select-star, which also names each rowid table's rowid, checked
+    /// before the rest of the statement.
+    #[test]
+    fn an_update_from_of_several_items_is_checked_as_a_nested_select_star() {
+        assert_eq!(
+            bind_error("UPDATE a SET v = 1 FROM b, b"),
+            "ambiguous column name: main.b.w"
+        );
+        assert_eq!(
+            bind_error("UPDATE a SET v = yy FROM b, b"),
+            "ambiguous column name: main.b.w"
+        );
+        assert_eq!(
+            bind_error("UPDATE a SET v = 1 FROM b, b AS c, b"),
+            "ambiguous column name: main.b.w"
+        );
+        assert_eq!(
+            bind_error("UPDATE ab SET w = 1 FROM a AS x, b AS x"),
+            "ambiguous column name: main.x._ROWID_"
+        );
+        assert_eq!(
+            bind_error("WITH c AS (SELECT 1 AS w) UPDATE a SET v = 1 FROM c, c"),
+            "ambiguous column name: *.c.w"
+        );
+        assert_eq!(
+            bind_error("UPDATE a SET zz = 1 FROM b, b"),
+            "no such column: zz"
+        );
+        // A subquery sharer, a WITHOUT ROWID sharer, a single FROM item.
+        assert_eq!(
+            bind("UPDATE a SET v = 1 FROM b, (SELECT 1 AS w) AS b").expect("binds"),
+            None
+        );
+        assert_eq!(
+            bind("UPDATE ab SET w = 1 FROM b AS x, wr AS x").expect("binds"),
+            None
+        );
+        assert_eq!(bind("UPDATE a SET v = 1 FROM b").expect("binds"), None);
+        // The FROM item that has the column the target lacks is aliased, so
+        // the resolvers find it rather than the target.
+        let bound = bind("UPDATE a SET v = a.w FROM b AS a")
+            .expect("binds")
+            .expect("rewritten");
+        assert!(bound.contains(r#"SET v = "a@main".w"#), "{bound}");
+        assert!(bound.contains(r#"FROM b AS "a@main""#), "{bound}");
+        assert_eq!(
+            parse_single_statement(&bound)
+                .expect("reparses")
+                .to_string(),
+            bound
         );
     }
 }
