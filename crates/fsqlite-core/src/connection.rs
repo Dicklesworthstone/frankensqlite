@@ -23376,7 +23376,7 @@ impl Connection {
         }
         let _join_eval_collation_guard =
             JoinEvalCollationContextGuard::push(JoinEvalCollationContext {
-                declared_json_keys: HashSet::new(),
+                declared_json_keys: table_row_declared_blob_columns(&column_affinities),
                 column_collations,
                 column_affinities,
                 // A bounded CHECK expression is evaluated against one table's
@@ -24037,7 +24037,7 @@ impl Connection {
             column_affinities.push(TypeAffinity::Integer);
         }
         let _guard = JoinEvalCollationContextGuard::push(JoinEvalCollationContext {
-            declared_json_keys: HashSet::new(),
+            declared_json_keys: table_row_declared_blob_columns(&column_affinities),
             column_collations,
             column_affinities,
             // Index key expressions are evaluated against one table's row,
@@ -107505,7 +107505,7 @@ impl Connection {
             column_affinities.push(TypeAffinity::Integer);
         }
         Arc::new(JoinEvalCollationContext {
-            declared_json_keys: HashSet::new(),
+            declared_json_keys: table_row_declared_blob_columns(&column_affinities),
             column_collations,
             column_affinities,
             using_column_projections: HashMap::new(),
@@ -122991,6 +122991,7 @@ impl Connection {
             .collect();
         let column_collations = self.build_join_col_collations(select);
         let column_affinities = self.build_join_col_affinities(select);
+        let declared_blob_columns = self.build_join_declared_blob_columns(select);
 
         // Resolve the INTEGER PRIMARY KEY column name so that rowid/_rowid_/oid
         // aliases in GROUP BY and result columns can be rewritten to the real name.
@@ -123388,6 +123389,17 @@ impl Connection {
             } else {
                 (column_collations, column_affinities)
             };
+        // bd-69fkp: a declared BLOB column compares with a TEXT column
+        // unconverted, so the set follows the same projected order.
+        let declared_blob_columns = match projection_source_indices.as_ref() {
+            Some(source_indices) => source_indices
+                .iter()
+                .enumerate()
+                .filter(|&(_, index)| declared_blob_columns.contains(index))
+                .map(|(position, _)| position)
+                .collect(),
+            None => declared_blob_columns,
+        };
         let using_column_projections = self.build_join_using_column_projections(
             select,
             &column_collations,
@@ -123395,7 +123407,7 @@ impl Connection {
         );
         let _join_eval_collation_guard =
             JoinEvalCollationContextGuard::push(JoinEvalCollationContext {
-                declared_json_keys: HashSet::new(),
+                declared_json_keys: declared_blob_columns,
                 column_collations,
                 column_affinities,
                 using_column_projections,
@@ -211784,8 +211796,9 @@ fn join_star_column_value(
 #[derive(Clone)]
 pub(crate) struct JoinEvalCollationContext {
     /// Columns with declared BLOB affinity, unlike computed columns (which the
-    /// affinity vector also reports as BLOB): built-in JSON keys and, on the
-    /// main join path, typeless base-table columns.
+    /// affinity vector also reports as BLOB): built-in JSON keys, typeless and
+    /// BLOB source columns on the join and grouped paths, and the BLOB slots
+    /// of a single table's row ([`table_row_declared_blob_columns`]).
     pub(crate) declared_json_keys: HashSet<usize>,
     pub(crate) column_collations: Vec<Option<String>>,
     pub(crate) column_affinities: Vec<TypeAffinity>,
@@ -211794,6 +211807,22 @@ pub(crate) struct JoinEvalCollationContext {
     /// exponential AST cloning in chains of FULL joins.
     pub(crate) using_column_projections: HashMap<String, JoinUsingProjection>,
     pub(crate) registry: CollationRegistry,
+}
+
+/// The declared-BLOB positions of one table's evaluation row.
+///
+/// Every slot is a declared column (the hidden rowid slot is INTEGER), so a
+/// BLOB affinity is real, and it compares with a TEXT column without
+/// conversion (bd-69fkp: `'1' = 1` is false).
+pub(crate) fn table_row_declared_blob_columns(
+    column_affinities: &[TypeAffinity],
+) -> HashSet<usize> {
+    column_affinities
+        .iter()
+        .enumerate()
+        .filter(|(_, affinity)| **affinity == TypeAffinity::Blob)
+        .map(|(index, _)| index)
+        .collect()
 }
 
 thread_local! {

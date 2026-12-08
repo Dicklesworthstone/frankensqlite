@@ -54,7 +54,8 @@ use crate::connection::{
 #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
 use crate::connection::{
     JoinEvalCollationContext, JoinEvalCollationContextGuard, eval_join_expr, is_sqlite_truthy,
-    qualified_unique_constraint_label, unshadowed_hidden_rowid_alias,
+    qualified_unique_constraint_label, table_row_declared_blob_columns,
+    unshadowed_hidden_rowid_alias,
 };
 use fsqlite_types::{
     DATABASE_HEADER_SIZE, DatabaseHeader, PageNumber, PageSize,
@@ -1877,9 +1878,13 @@ where
                             column_collations.push(None);
                             column_affinities.push(fsqlite_types::TypeAffinity::Integer);
                         }
+                        // bd-69fkp: a typeless column is declared BLOB here, so it
+                        // compares with a TEXT column unconverted, as VDBE writers do.
                         Some(JoinEvalCollationContextGuard::push(
                             JoinEvalCollationContext {
-                                declared_json_keys: HashSet::new(),
+                                declared_json_keys: table_row_declared_blob_columns(
+                                    &column_affinities,
+                                ),
                                 column_collations,
                                 column_affinities,
                                 using_column_projections: HashMap::new(),
