@@ -28787,10 +28787,12 @@ impl Connection {
                             ))
                     })?;
                     if !target_exists {
+                        let function_registry = Arc::clone(&self.func_registry.borrow());
                         validate_persistent_view_schema_references(
                             &create_view.query,
                             &create_view.name.name,
                             &target_schema,
+                            &function_registry,
                         )?;
                     }
                     let mut rewritten = create_view.clone();
@@ -101095,7 +101097,13 @@ impl Connection {
         }
         if !target_is_temp {
             let owner = self.attach_env.attached_as.as_deref().unwrap_or("main");
-            validate_persistent_view_schema_references(&stmt.query, view_name, owner)?;
+            let function_registry = Arc::clone(&self.func_registry.borrow());
+            validate_persistent_view_schema_references(
+                &stmt.query,
+                view_name,
+                owner,
+                &function_registry,
+            )?;
         }
         Ok(false)
     }
@@ -151632,10 +151640,16 @@ impl Connection {
                     }
                     let mut view_query = stmt.query;
                     if let Some(owner) = self.attach_env.attached_as.as_deref() {
-                        validate_persistent_view_schema_references(&view_query, &view_name, owner)
-                            .map_err(|err| FrankenError::DatabaseCorrupt {
-                                detail: format!("malformed database schema ({view_name}) - {err}"),
-                            })?;
+                        let function_registry = Arc::clone(&self.func_registry.borrow());
+                        validate_persistent_view_schema_references(
+                            &view_query,
+                            &view_name,
+                            owner,
+                            &function_registry,
+                        )
+                        .map_err(|err| FrankenError::DatabaseCorrupt {
+                            detail: format!("malformed database schema ({view_name}) - {err}"),
+                        })?;
                         bind_attached_view(&mut view_query, owner);
                     }
                     let dqs_quoted_spans =
@@ -160346,29 +160360,35 @@ fn retarget_main_qualified_from_sources(
 }
 
 /// Persistent views belong to exactly one database schema. SQLite defers
-/// ordinary relation existence checks until the view is used, but rejects a
-/// definition that explicitly names any different database at CREATE time.
+/// ordinary relation existence checks until the view is used, but
+/// sqlite3CreateView's DbFixer refuses a definition that names any other
+/// database at CREATE time, a table-valued function's schema included, and
+/// with several names the first its walk meets ([`DbFixerWalk`], bd-3f2r6).
+/// A bind parameter was refused before ("parameters are not allowed in
+/// views").
 fn validate_persistent_view_schema_references(
     select: &SelectStatement,
     view_name: &str,
     owner_schema: &str,
+    function_registry: &FunctionRegistry,
 ) -> Result<()> {
-    let mut foreign_schema = None;
-    visit_select_qualified_names(select, &mut |name| {
-        if foreign_schema.is_none()
-            && let Some(schema) = name.schema.as_deref()
-            && !schema.eq_ignore_ascii_case(owner_schema)
-        {
-            foreign_schema = Some(schema.to_owned());
-        }
-        Ok(())
-    })?;
-    if let Some(schema) = foreign_schema {
-        return Err(FrankenError::FunctionError(format!(
-            "view {view_name} cannot reference objects in database {schema}"
-        )));
+    let mut fixer = DbFixerWalk {
+        function_registry,
+        on_event: |event: DbFixerEvent<'_>| match event {
+            DbFixerEvent::QualifiedSource(schema) if !schema.eq_ignore_ascii_case(owner_schema) => {
+                ControlFlow::Break(FrankenError::FunctionError(format!(
+                    "view {view_name} cannot reference objects in database {schema}"
+                )))
+            }
+            DbFixerEvent::QualifiedSource(_) | DbFixerEvent::Variable | DbFixerEvent::With => {
+                ControlFlow::Continue(())
+            }
+        },
+    };
+    match fixer.select(select) {
+        ControlFlow::Break(error) => Err(error),
+        ControlFlow::Continue(()) => Ok(()),
     }
-    Ok(())
 }
 
 /// Pin every catalog relation in a persistent view body to its owning MAIN

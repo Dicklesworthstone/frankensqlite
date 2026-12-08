@@ -1060,3 +1060,135 @@ fn bd_zwopm_the_first_refusal_follows_stock_dbfixer_walk_order() {
         ),
     ]);
 }
+
+/// bd-3f2r6: CREATE VIEW runs the same DbFixer walk ("view" flavor) after
+/// refusing any bind parameter. A table-valued function's schema is a FROM
+/// source like a table's (o1, o2, o10 were stored, and stock then cannot
+/// load that schema), and with two foreign databases the error names the
+/// first the walk meets (o5-o8 named the other one). A view in an attached
+/// database may name that database on a table-valued function (o9: stored as
+/// written, and it reads back).
+#[test]
+fn bd_3f2r6_a_view_naming_another_database_is_refused_in_dbfixer_walk_order() {
+    assert_script_matches_stock(&[
+        ("ATTACH ':memory:' AS aux", OK),
+        ("CREATE TABLE aux.at(x)", OK),
+        ("CREATE TABLE t(a)", OK),
+        ("CREATE TEMP TABLE tt(z)", OK),
+        (
+            "CREATE VIEW o1 AS SELECT * FROM temp.json_each(1)",
+            "error: view o1 cannot reference objects in database temp",
+        ),
+        (
+            "CREATE VIEW o2 AS SELECT * FROM t, aux.json_each(a)",
+            "error: view o2 cannot reference objects in database aux",
+        ),
+        ("CREATE VIEW o3 AS SELECT * FROM main.json_each(1)", OK),
+        (
+            "CREATE VIEW o4 AS SELECT * FROM json_each((SELECT z FROM temp.tt))",
+            "error: view o4 cannot reference objects in database temp",
+        ),
+        (
+            "CREATE VIEW o5 AS SELECT (SELECT z FROM temp.tt), x FROM aux.at",
+            "error: view o5 cannot reference objects in database aux",
+        ),
+        (
+            "CREATE VIEW o6 AS SELECT * FROM t WHERE a IN (SELECT z FROM temp.tt) \
+             UNION SELECT x FROM aux.at",
+            "error: view o6 cannot reference objects in database aux",
+        ),
+        (
+            "CREATE VIEW o7 AS SELECT * FROM (SELECT z FROM temp.tt), aux.at",
+            "error: view o7 cannot reference objects in database aux",
+        ),
+        (
+            "CREATE VIEW o8 AS WITH c AS (SELECT x FROM aux.at) SELECT z FROM temp.tt",
+            "error: view o8 cannot reference objects in database temp",
+        ),
+        ("CREATE VIEW aux.o9 AS SELECT * FROM aux.json_each(1)", OK),
+        (
+            "CREATE VIEW aux.o10 AS SELECT * FROM main.json_each(1)",
+            "error: view o10 cannot reference objects in database main",
+        ),
+        ("CREATE TEMP VIEW o11 AS SELECT * FROM aux.json_each(1)", OK),
+        ("CREATE VIEW o12 AS SELECT * FROM pragma_table_info(1)", OK),
+        (
+            "CREATE VIEW w1 AS SELECT a FROM t WHERE a IN temp.tt",
+            "error: view w1 cannot reference objects in database temp",
+        ),
+        (
+            "CREATE VIEW w3 AS WITH c AS (SELECT z FROM temp.tt) SELECT z FROM c",
+            "error: view w3 cannot reference objects in database temp",
+        ),
+        (
+            "CREATE VIEW w4 AS SELECT a FROM t JOIN (SELECT z FROM temp.tt) ON 1",
+            "error: view w4 cannot reference objects in database temp",
+        ),
+        (
+            "CREATE VIEW w5 AS SELECT a FROM t UNION SELECT x FROM aux.at",
+            "error: view w5 cannot reference objects in database aux",
+        ),
+        (
+            "CREATE VIEW w7 AS SELECT a FROM t WHERE a > (SELECT count(*) FROM nosuch.q)",
+            "error: view w7 cannot reference objects in database nosuch",
+        ),
+        (
+            "CREATE VIEW w8 AS SELECT * FROM temp.json_each(1)",
+            "error: view w8 cannot reference objects in database temp",
+        ),
+        (
+            "CREATE VIEW aux.w9 AS SELECT a FROM main.t",
+            "error: view w9 cannot reference objects in database main",
+        ),
+        (
+            "CREATE VIEW aux.w10 AS SELECT x FROM aux.at \
+             WHERE x IN (SELECT z FROM temp.tt)",
+            "error: view w10 cannot reference objects in database temp",
+        ),
+        (
+            "CREATE VIEW w11 AS SELECT count(*) \
+             FILTER (WHERE a IN (SELECT z FROM temp.tt)) FROM t",
+            "error: view w11 cannot reference objects in database temp",
+        ),
+        (
+            "CREATE VIEW w12 AS SELECT a FROM t ORDER BY (SELECT z FROM temp.tt)",
+            "error: view w12 cannot reference objects in database temp",
+        ),
+        ("CREATE VIEW w13 AS SELECT a FROM main.t", OK),
+        ("CREATE TEMP VIEW w14 AS SELECT x FROM aux.at", OK),
+        (
+            "CREATE VIEW p1 AS SELECT ? FROM temp.tt",
+            "error: parameters are not allowed in views",
+        ),
+        (
+            "CREATE VIEW p5 AS SELECT * FROM (temp.tt JOIN t ON 1)",
+            "error: view p5 cannot reference objects in database temp",
+        ),
+        (
+            "CREATE VIEW p6 AS SELECT * FROM t, (temp.tt JOIN aux.x ON 1)",
+            "error: view p6 cannot reference objects in database temp",
+        ),
+        (
+            "CREATE VIEW p7 AS SELECT * FROM t \
+             WHERE a IN (VALUES (1), ((SELECT z FROM temp.tt)))",
+            "error: view p7 cannot reference objects in database temp",
+        ),
+        (
+            "SELECT name FROM sqlite_master WHERE type = 'view' ORDER BY name",
+            "rows=[[\"'o12'\"], [\"'o3'\"], [\"'w13'\"]]",
+        ),
+        (
+            "SELECT name FROM aux.sqlite_master WHERE type = 'view'",
+            "rows=[[\"'o9'\"]]",
+        ),
+        (
+            "SELECT sql FROM aux.sqlite_master WHERE name = 'o9'",
+            "rows=[[\"'CREATE VIEW o9 AS SELECT * FROM aux.json_each(1)'\"]]",
+        ),
+        ("SELECT value FROM aux.o9", "rows=[[\"1\"]]"),
+        (
+            "SELECT name FROM sqlite_temp_master WHERE type = 'view' ORDER BY name",
+            "rows=[[\"'o11'\"], [\"'w14'\"]]",
+        ),
+    ]);
+}
