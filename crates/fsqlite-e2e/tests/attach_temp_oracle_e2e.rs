@@ -5,7 +5,8 @@
 //! cross-database queries and joins, the `main.` / `aux.` schema qualifiers,
 //! and DETACH. Each scenario asserts per-statement success/failure agreement
 //! between FrankenSQLite and rusqlite (a rejected ATTACH/TEMP statement is
-//! itself a finding), then compares query results.
+//! itself a finding), then compares query results. bd-51f3e adds an exact
+//! check that an UPDATE or DELETE of `temp.X` never writes MAIN's X.
 #![recursion_limit = "512"]
 
 use fsqlite::Connection;
@@ -278,6 +279,229 @@ fn detach_file_backed_keeps_connection_and_data() {
         assert_eq!(
             sqlite_rows(&stock, "PRAGMA integrity_check"),
             Ok(vec![vec!["'ok'".to_owned()]])
+        );
+    });
+}
+
+/// bd-51f3e: one UPDATE or DELETE whose target is written `temp.X`.
+struct TempTargetCase {
+    /// Run after [`TEMP_TARGET_SETUP`].
+    setup: &'static [&'static str],
+    sql: &'static str,
+    /// Stock's refusal; `None` when the statement runs.
+    refused: Option<&'static str>,
+    /// Read after the statement, on both engines.
+    check: &'static str,
+}
+
+const TEMP_TARGET_SETUP: &[&str] = &["CREATE TABLE t(a)", "INSERT INTO t VALUES (5)"];
+
+const TEMP_TARGET_BOTH: &str =
+    "SELECT (SELECT group_concat(a) FROM main.t), (SELECT group_concat(b) FROM temp.t)";
+
+const TEMP_TARGET_CASES: &[TempTargetCase] = &[
+    // TEMP has no t: stock refuses, and MAIN's t keeps its row.
+    TempTargetCase {
+        setup: &[],
+        sql: "UPDATE temp.t SET a = 9",
+        refused: Some("no such table: temp.t"),
+        check: "SELECT a FROM main.t",
+    },
+    TempTargetCase {
+        setup: &[],
+        sql: "DELETE FROM temp.t",
+        refused: Some("no such table: temp.t"),
+        check: "SELECT count(*) FROM main.t",
+    },
+    TempTargetCase {
+        setup: &[],
+        sql: "DELETE FROM temp.t WHERE a = 5",
+        refused: Some("no such table: temp.t"),
+        check: "SELECT count(*) FROM main.t",
+    },
+    TempTargetCase {
+        setup: &[],
+        sql: "DELETE FROM TEMP.t",
+        refused: Some("no such table: TEMP.t"),
+        check: "SELECT count(*) FROM main.t",
+    },
+    TempTargetCase {
+        setup: &[],
+        sql: "UPDATE temp.t SET a = 9 RETURNING a",
+        refused: Some("no such table: temp.t"),
+        check: "SELECT a FROM main.t",
+    },
+    TempTargetCase {
+        setup: &[],
+        sql: "DELETE FROM temp.t RETURNING a",
+        refused: Some("no such table: temp.t"),
+        check: "SELECT count(*) FROM main.t",
+    },
+    TempTargetCase {
+        setup: &[],
+        sql: "WITH c AS (SELECT 1) DELETE FROM temp.t",
+        refused: Some("no such table: temp.t"),
+        check: "SELECT count(*) FROM main.t",
+    },
+    TempTargetCase {
+        setup: &[],
+        sql: "UPDATE OR REPLACE temp.t SET a = 9",
+        refused: Some("no such table: temp.t"),
+        check: "SELECT a FROM main.t",
+    },
+    TempTargetCase {
+        setup: &[],
+        sql: "UPDATE temp.t SET a = 9 WHERE a IN (SELECT a FROM main.t)",
+        refused: Some("no such table: temp.t"),
+        check: "SELECT a FROM main.t",
+    },
+    TempTargetCase {
+        setup: &[],
+        sql: "UPDATE temp.t SET a = 9 FROM (SELECT 1)",
+        refused: Some("no such table: temp.t"),
+        check: "SELECT a FROM main.t",
+    },
+    // A TEMP view keeps its own refusal.
+    TempTargetCase {
+        setup: &["CREATE VIEW temp.tv AS SELECT a FROM main.t"],
+        sql: "DELETE FROM temp.tv",
+        refused: Some("cannot modify tv because it is a view"),
+        check: "SELECT count(*) FROM main.t",
+    },
+    // Controls: a TEMP table of the name takes the write and MAIN's is
+    // untouched; a TEMP-only table, `main.t` and a bare `t` still run.
+    TempTargetCase {
+        setup: &["CREATE TEMP TABLE t(b)", "INSERT INTO temp.t VALUES (6)"],
+        sql: "DELETE FROM temp.t",
+        refused: None,
+        check: TEMP_TARGET_BOTH,
+    },
+    TempTargetCase {
+        setup: &["CREATE TEMP TABLE t(b)", "INSERT INTO temp.t VALUES (6)"],
+        sql: "UPDATE temp.t SET b = 7",
+        refused: None,
+        check: TEMP_TARGET_BOTH,
+    },
+    TempTargetCase {
+        setup: &["CREATE TEMP TABLE u(x)", "INSERT INTO u VALUES (1)"],
+        sql: "UPDATE temp.u SET x = 2",
+        refused: None,
+        check: "SELECT x FROM u",
+    },
+    TempTargetCase {
+        setup: &[],
+        sql: "UPDATE main.t SET a = 8",
+        refused: None,
+        check: "SELECT a FROM main.t",
+    },
+    TempTargetCase {
+        setup: &[],
+        sql: "DELETE FROM t",
+        refused: None,
+        check: "SELECT count(*) FROM main.t",
+    },
+];
+
+/// Stock's message alone: rusqlite renders a prepare error that carries an
+/// offset as "MSG in SQL at offset N".
+fn stock_message(error: rusqlite::Error) -> String {
+    match error {
+        rusqlite::Error::SqliteFailure(_, Some(message))
+        | rusqlite::Error::SqlInputError { msg: message, .. } => message,
+        other => other.to_string(),
+    }
+}
+
+/// Prepares and steps `sql` to the end on stock.
+fn stock_dml(conn: &rusqlite::Connection, sql: &str) -> Result<(), String> {
+    let mut statement = conn.prepare(sql).map_err(stock_message)?;
+    let mut rows = statement.raw_query();
+    while rows.next().map_err(stock_message)?.is_some() {}
+    Ok(())
+}
+
+/// Runs `sql` on fsqlite through `execute`, or through `prepare` then the
+/// prepared statement's `execute` (a refusal at either step counts: what is
+/// checked is the message and that nothing was written).
+async fn frank_dml(f: &Connection, sql: &str, prepared: bool) -> Result<(), String> {
+    if prepared {
+        let statement = f.prepare(sql).await.map_err(|e| e.to_string())?;
+        statement
+            .execute()
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    } else {
+        f.execute(sql).await.map(|_| ()).map_err(|e| e.to_string())
+    }
+}
+
+/// bd-51f3e: an UPDATE or DELETE of `temp.X` when TEMP has no table X is
+/// refused with stock's "no such table: temp.X" (the qualifier as written)
+/// and leaves MAIN's X as it was, in memory and on disk, ad hoc and prepared.
+/// It used to update or delete MAIN's rows. The controls (a real TEMP X, a
+/// TEMP-only table, `main.t`, a bare `t`) must keep writing the table they
+/// name. Every expectation is also checked against rusqlite live.
+#[test]
+fn temp_qualified_update_delete_never_write_main_bd_51f3e() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut failures = Vec::new();
+        for (index, case) in TEMP_TARGET_CASES.iter().enumerate() {
+            let r = rusqlite::Connection::open_in_memory().expect("open rusqlite");
+            for statement in TEMP_TARGET_SETUP.iter().chain(case.setup) {
+                r.execute_batch(statement).unwrap_or_else(|e| {
+                    panic!("bd-51f3e stock setup `{statement}` for `{}`: {e}", case.sql)
+                });
+            }
+            let stock = stock_dml(&r, case.sql);
+            let expected = case
+                .refused
+                .map_or(Ok(()), |message| Err(message.to_owned()));
+            if stock != expected {
+                failures.push(format!(
+                    "STOCK DRIFT `{}`: stock {stock:?}, keeper pins {expected:?}",
+                    case.sql
+                ));
+            }
+            let stock_check = sqlite_rows(&r, case.check);
+            for (mode, prepared, on_disk) in [
+                ("memory/adhoc", false, false),
+                ("memory/prepared", true, false),
+                ("file/adhoc", false, true),
+                ("file/prepared", true, true),
+            ] {
+                let path = if on_disk {
+                    dir.path()
+                        .join(format!("bd_51f3e_{index}_{prepared}.db"))
+                        .to_str()
+                        .expect("utf8")
+                        .to_owned()
+                } else {
+                    ":memory:".to_owned()
+                };
+                let f = Connection::open(&path).await.expect("open frank");
+                for statement in TEMP_TARGET_SETUP.iter().chain(case.setup) {
+                    f.execute(statement).await.unwrap_or_else(|e| {
+                        panic!("bd-51f3e setup `{statement}` for `{}`: {e}", case.sql)
+                    });
+                }
+                let outcome = frank_dml(&f, case.sql, prepared).await;
+                let check = frank_rows(&f, case.check).await;
+                if outcome != stock || check != stock_check {
+                    failures.push(format!(
+                        "{mode} `{}`\n  frank: {outcome:?} then {check:?}\n  stock: {stock:?} then {stock_check:?}",
+                        case.sql
+                    ));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "bd-51f3e: {} failure(s) over {} statements x 4 modes\n{}",
+            failures.len(),
+            TEMP_TARGET_CASES.len(),
+            failures.join("\n")
         );
     });
 }

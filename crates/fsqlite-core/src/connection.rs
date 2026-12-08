@@ -57257,6 +57257,17 @@ impl Connection {
                 name: format!("main.{}", target.name),
             });
         }
+        // bd-51f3e: nor may an UPDATE or DELETE of `temp.X` fall through to
+        // MAIN's X when TEMP has no X: the executors find the table by bare
+        // name, so it wrote MAIN's rows. (INSERT resolves its target by scope.)
+        if let Statement::Update(UpdateStatement { table, .. })
+        | Statement::Delete(DeleteStatement { table, .. }) = statement
+            && let Some(schema) = self.temp_target_is_missing(&table.name)
+        {
+            return Err(FrankenError::NoSuchTable {
+                name: format!("{schema}.{}", table.name.name),
+            });
+        }
         match statement {
             Statement::CreateTable(create) => {
                 boxed_future(|| self.execute_create_table(create, CreateTableRun::Execute)).await?;
@@ -69133,6 +69144,7 @@ impl Connection {
         let registry = self.attached_schemas.borrow();
         Ok(self.targets_shadowed_main(&update.table.name)
             || self.main_target_is_temp_only(&update.table.name)
+            || self.temp_target_is_missing(&update.table.name).is_some()
             || self.view_index_of(&update.table.name.name).is_some()
             || self.update_from_needs_select_path(update)
             || determine_attached_update_schema(update, &registry)?.is_some())
@@ -69175,6 +69187,7 @@ impl Connection {
         let registry = self.attached_schemas.borrow();
         Ok(self.targets_shadowed_main(&delete.table.name)
             || self.main_target_is_temp_only(&delete.table.name)
+            || self.temp_target_is_missing(&delete.table.name).is_some()
             || self.view_index_of(&delete.table.name.name).is_some()
             || determine_attached_delete_schema(delete, &registry)?.is_some())
     }
@@ -120916,6 +120929,30 @@ impl Connection {
         let name = target.name.to_ascii_lowercase();
         self.temp_table_names.borrow().contains(&name)
             && !self.shadowed_main_tables.borrow().contains_key(&name)
+    }
+
+    /// bd-51f3e: the qualifier as written when `target` is qualified `temp.`
+    /// but TEMP has no table of the name; the merged visible schema would
+    /// resolve it to MAIN's table, and stock reports `no such table: temp.X`.
+    /// `None` otherwise, and for names with their own checks: views (refused
+    /// or rerouted before this), virtual tables and `sqlite_` names.
+    fn temp_target_is_missing<'a>(
+        &self,
+        target: &'a fsqlite_ast::QualifiedName,
+    ) -> Option<&'a str> {
+        let schema = target
+            .schema
+            .as_deref()
+            .filter(|schema| schema.eq_ignore_ascii_case("temp"))?;
+        let name = &target.name;
+        let missing = !self
+            .temp_table_names
+            .borrow()
+            .contains(&name.to_ascii_lowercase())
+            && !(name.len() >= 7 && name.as_bytes()[..7].eq_ignore_ascii_case(b"sqlite_"))
+            && !self.table_name_is_virtual(name)
+            && self.view_index_of(name).is_none();
+        missing.then_some(schema)
     }
 
     /// bd-tjvwc: point every relation an INSERT, UPDATE or DELETE names at its own
