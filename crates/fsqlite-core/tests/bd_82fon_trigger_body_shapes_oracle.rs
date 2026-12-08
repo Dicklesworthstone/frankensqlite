@@ -46,7 +46,12 @@ fn stock_outcome(conn: &rusqlite::Connection, sql: &str) -> String {
         let mut statement = conn.prepare(sql)?;
         let columns = statement.column_count();
         let mut rows = Vec::new();
-        let mut cursor = statement.query([])?;
+        // Steps the statement as sqlite3_step does, an unbound parameter
+        // reading NULL: `query([])` refuses any statement that has one before
+        // stock runs it, and CREATE TRIGGER IF NOT EXISTS over an existing
+        // trigger keeps its `?` (sqlite3BeginTrigger returns before the
+        // DbFixer that refuses it) yet does nothing (bd-drb18).
+        let mut cursor = statement.raw_query();
         while let Some(row) = cursor.next()? {
             rows.push(
                 (0..columns)
@@ -590,5 +595,175 @@ fn bd_xyj6o_reopened_trigger_body_dqs_set_select_where_matches_stock() {
             );
             conn.close().await.unwrap();
         }
+    });
+}
+
+const VARIABLES: &str = "error: trigger cannot use variables";
+
+/// bd-drb18: stock's sqlite3FinishTrigger refuses a bind parameter anywhere
+/// in a trigger's WHEN clause or body (its DbFixer), for every parameter
+/// spelling and every step kind, TEMP triggers too. fsqlite accepted and
+/// stored such triggers. Controls: a `?` inside a string or a quoted name is
+/// no parameter, IF NOT EXISTS over an existing trigger does nothing, and
+/// the errors sqlite3BeginTrigger and the parser raise come first.
+#[test]
+fn bd_drb18_a_trigger_with_a_bind_parameter_is_refused_like_stock() {
+    assert_script_matches_stock(&[
+        ("CREATE TABLE t(a)", OK),
+        ("CREATE TABLE log(x UNIQUE)", OK),
+        ("CREATE TEMP TABLE tt(c)", OK),
+        (
+            "CREATE TRIGGER v1 AFTER INSERT ON t BEGIN SELECT ?; END",
+            VARIABLES,
+        ),
+        (
+            "CREATE TRIGGER v2 AFTER INSERT ON t BEGIN INSERT INTO log VALUES (?1); END",
+            VARIABLES,
+        ),
+        (
+            "CREATE TRIGGER v3 AFTER INSERT ON t WHEN new.a = :x BEGIN \
+             INSERT INTO log VALUES (1); END",
+            VARIABLES,
+        ),
+        (
+            "CREATE TRIGGER v4 AFTER INSERT ON t BEGIN UPDATE log SET x = @y; END",
+            VARIABLES,
+        ),
+        (
+            "CREATE TRIGGER v5 AFTER INSERT ON t BEGIN DELETE FROM log WHERE x = $z; END",
+            VARIABLES,
+        ),
+        (
+            "CREATE TRIGGER v6 AFTER INSERT ON t BEGIN \
+             INSERT INTO log SELECT a FROM t WHERE a IN (SELECT ?); END",
+            VARIABLES,
+        ),
+        (
+            "CREATE TRIGGER v7 AFTER INSERT ON t BEGIN \
+             UPDATE log SET x = 1 FROM (SELECT ? AS k) AS s WHERE x = s.k; END",
+            VARIABLES,
+        ),
+        (
+            "CREATE TRIGGER v8 AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a) \
+             ON CONFLICT (x) DO UPDATE SET x = ?; END",
+            VARIABLES,
+        ),
+        (
+            "CREATE TRIGGER v9 AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a) \
+             ON CONFLICT (x) WHERE x > ? DO NOTHING; END",
+            VARIABLES,
+        ),
+        (
+            "CREATE TEMP TRIGGER v10 AFTER INSERT ON tt BEGIN SELECT ?; END",
+            VARIABLES,
+        ),
+        (
+            "CREATE TRIGGER v11 AFTER INSERT ON t BEGIN SELECT CASE WHEN new.a THEN ?2 END; END",
+            VARIABLES,
+        ),
+        (
+            "CREATE TRIGGER v12 BEFORE DELETE ON t WHEN EXISTS \
+             (SELECT 1 FROM log WHERE x = ?) BEGIN SELECT 1; END",
+            VARIABLES,
+        ),
+        (
+            "CREATE TRIGGER v13 AFTER INSERT ON t BEGIN \
+             SELECT sum(a) OVER (ORDER BY a ROWS ? PRECEDING) FROM t; END",
+            VARIABLES,
+        ),
+        // Controls.
+        (
+            "CREATE TRIGGER c1 AFTER INSERT ON t BEGIN INSERT INTO log VALUES ('?1 :x'); END",
+            OK,
+        ),
+        (
+            "CREATE TRIGGER c2 AFTER INSERT ON t WHEN new.a > 0 BEGIN \
+             INSERT INTO log SELECT \"$x\" + new.a FROM (SELECT 5 AS \"$x\"); END",
+            OK,
+        ),
+        ("INSERT INTO t VALUES (1)", OK),
+        (
+            "SELECT x FROM log ORDER BY x",
+            "rows=[[\"6\"], [\"'?1 :x'\"]]",
+        ),
+        (
+            "CREATE TRIGGER IF NOT EXISTS c1 AFTER INSERT ON t BEGIN SELECT ?; END",
+            OK,
+        ),
+        (
+            "CREATE TRIGGER n1 AFTER INSERT ON nosuch BEGIN SELECT ?; END",
+            "error: no such table: main.nosuch",
+        ),
+        (
+            "CREATE TRIGGER c1 AFTER INSERT ON t BEGIN SELECT ?; END",
+            "error: trigger c1 already exists",
+        ),
+        (
+            "CREATE TRIGGER n2 AFTER INSERT ON t BEGIN INSERT INTO main.log VALUES (?); END",
+            QUALIFIED,
+        ),
+        (
+            "SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name",
+            "rows=[[\"'c1'\"], [\"'c2'\"]]",
+        ),
+        (
+            "SELECT name FROM sqlite_temp_master WHERE type = 'trigger'",
+            "rows=[]",
+        ),
+    ]);
+}
+
+/// bd-drb18 load side: stored trigger text holding bind parameters (written
+/// by an fsqlite that accepted them, or through writable_schema) still
+/// loads, and stock's schema load turns each parameter into NULL. fsqlite
+/// read the firing statement's own bindings instead, and a `?5` in WHEN
+/// failed every INSERT with "bind parameter index out of range".
+#[test]
+fn bd_drb18_a_loaded_trigger_binds_its_variables_as_null_like_stock() {
+    const PLANT: &str = "CREATE TABLE t(a, b); CREATE TABLE log(x, y, z, w); \
+         CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES (1, 2, 3, 4); END; \
+         PRAGMA writable_schema = ON; \
+         UPDATE sqlite_master SET sql = 'CREATE TRIGGER tr AFTER INSERT ON t \
+         WHEN ?5 IS NULL BEGIN INSERT INTO log VALUES (?1, ?2, :x, ?); END' \
+         WHERE name = 'tr'; \
+         PRAGMA writable_schema = OFF;";
+    const READ: &str = "SELECT quote(x), quote(y), quote(z), quote(w) FROM log ORDER BY rowid";
+    const FIRE: &str = "INSERT INTO t VALUES (?1, ?2)";
+    let dir = tempfile::tempdir().unwrap();
+    let plant = |name: &str| {
+        let path = dir.path().join(name);
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(PLANT)
+            .unwrap();
+        path
+    };
+
+    let stock = rusqlite::Connection::open(plant("bd_drb18_stock.db")).unwrap();
+    stock.execute(FIRE, rusqlite::params![42, "bee"]).unwrap();
+    stock
+        .execute_batch("INSERT INTO t VALUES (7, 'sea')")
+        .unwrap();
+    let expected = stock_outcome(&stock, READ);
+    assert_eq!(
+        expected,
+        "rows=[[\"'NULL'\", \"'NULL'\", \"'NULL'\", \"'NULL'\"], \
+         [\"'NULL'\", \"'NULL'\", \"'NULL'\", \"'NULL'\"]]",
+        "stock"
+    );
+
+    let fsqlite_path = plant("bd_drb18_fsqlite.db");
+    asupersync::test_utils::run_test(|| async {
+        let conn = Connection::open(fsqlite_path.to_str().unwrap())
+            .await
+            .unwrap();
+        conn.execute_with_params(FIRE, &[SqliteValue::Integer(42), SqliteValue::from("bee")])
+            .await
+            .expect("a parameterized INSERT fires the loaded trigger");
+        conn.execute("INSERT INTO t VALUES (7, 'sea')")
+            .await
+            .expect("a literal INSERT fires the loaded trigger");
+        assert_eq!(fsqlite_outcome(&conn, READ, false).await, expected);
+        conn.close().await.unwrap();
     });
 }

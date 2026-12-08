@@ -14252,6 +14252,10 @@ impl TriggerDef {
     ) -> Self {
         let mut when_clause = stmt.when.clone();
         let mut body = stmt.body.clone();
+        // bd-drb18: CREATE TRIGGER refused any bind parameter, so only stored
+        // text written elsewhere holds one; stock's schema load makes it NULL
+        // rather than reading the firing statement's bindings.
+        null_trigger_variables(when_clause.as_mut(), &mut body);
         let (dqs_quoted_when_spans, dqs_quoted_body_spans) =
             Self::collect_dqs_quoted_spans(when_clause.as_mut(), &mut body, &create_sql);
         Self {
@@ -99690,7 +99694,8 @@ impl Connection {
     /// The checks stock's sqlite3BeginTrigger makes before it builds the
     /// trigger: its name, the table or view it fires on and the timing that
     /// object allows, an existing trigger of the name, and a qualified DML
-    /// target in a persistent trigger's body. `None` when IF NOT EXISTS met a
+    /// target in a persistent trigger's body; then sqlite3FinishTrigger's
+    /// refusal of a bind parameter. `None` when IF NOT EXISTS met a
     /// trigger of the name, so the statement does nothing; otherwise whether
     /// the trigger is TEMP and the schema its table binds to. Preparing the
     /// statement runs them too, where stock raises them (bd-nnnd8).
@@ -99901,6 +99906,16 @@ impl Connection {
                 "qualified table names are not allowed on INSERT, UPDATE, and DELETE \
                  statements within triggers"
                     .to_owned(),
+            ));
+        }
+        // bd-drb18: sqlite3FinishTrigger's DbFixer then refuses a bind
+        // parameter in any step or the WHEN clause, TEMP trigger or not. Only
+        // a schema load turns one into NULL, and loading never comes here.
+        let mut when = stmt.when.clone();
+        let mut body = stmt.body.clone();
+        if null_trigger_variables(when.as_mut(), &mut body) {
+            return Err(FrankenError::FunctionError(
+                "trigger cannot use variables".to_owned(),
             ));
         }
         Ok(Some((is_temp_trigger, bound_table_schema)))
@@ -166233,6 +166248,28 @@ const UNPLACED_AGGREGATE_WALK_SITE: AggregateWalkSite = AggregateWalkSite {
 };
 
 type ExprWalkVisit<'v> = dyn FnMut(&mut Expr, AggregateWalkSite) -> bool + 'v;
+
+/// Stock's DbFixer over a trigger's WHEN clause and body steps
+/// (sqlite3FixExpr, sqlite3FixTriggerStep): turns every bind parameter into
+/// NULL, as a schema load does, and reports whether there was one, which
+/// CREATE TRIGGER refuses ("trigger cannot use variables", bd-drb18).
+fn null_trigger_variables(when: Option<&mut Expr>, body: &mut [Statement]) -> bool {
+    let mut found = false;
+    let mut visit = |expr: &mut Expr, _: AggregateWalkSite| {
+        if let Expr::Placeholder(_, span) = expr {
+            *expr = Expr::Literal(Literal::Null, *span);
+            found = true;
+        }
+        true
+    };
+    if let Some(when) = when {
+        walk_expr_mut(when, UNPLACED_AGGREGATE_WALK_SITE, true, &mut visit);
+    }
+    for step in body {
+        walk_statement_exprs_mut(step, &mut visit);
+    }
+    found
+}
 
 /// Visit every expression of `stmt` (SELECT, INSERT, UPDATE, DELETE) in one
 /// fixed pre-order, entering nested subqueries (bd-xyj6o).
