@@ -1101,7 +1101,7 @@ impl Parser {
             TokenKind::KwBegin => parser.parse_begin(),
             TokenKind::KwCommit | TokenKind::KwEnd => {
                 parser.advance();
-                let _ = parser.eat_kw(&TokenKind::KwTransaction);
+                parser.eat_trans_opt()?;
                 Ok(Statement::Commit)
             }
             TokenKind::KwRollback => parser.parse_rollback(),
@@ -3038,14 +3038,24 @@ impl Parser {
         } else {
             None
         };
-        // Optional TRANSACTION keyword.
-        let _ = self.eat_kw(&TokenKind::KwTransaction);
+        self.eat_trans_opt()?;
         Ok(Statement::Begin(BeginStatement { mode }))
+    }
+
+    /// The optional `TRANSACTION [name]` of BEGIN, COMMIT / END and ROLLBACK
+    /// (parse.y `trans_opt ::= TRANSACTION nm`). SQLite reads the name, which
+    /// may be any savepoint-style name, and ignores it. `TO` cannot be a name,
+    /// so `ROLLBACK TRANSACTION TO s` still reaches its savepoint.
+    fn eat_trans_opt(&mut self) -> Result<(), ParseError> {
+        if self.eat_kw(&TokenKind::KwTransaction) && starts_post_dot_identifier(self.peek()) {
+            let _name = self.parse_identifier()?;
+        }
+        Ok(())
     }
 
     fn parse_rollback(&mut self) -> Result<Statement, ParseError> {
         self.expect_kw(&TokenKind::KwRollback)?;
-        let _ = self.eat_kw(&TokenKind::KwTransaction);
+        self.eat_trans_opt()?;
         let to_savepoint = if self.eat_kw(&TokenKind::KwTo) {
             let _ = self.eat_kw(&TokenKind::KwSavepoint);
             Some(self.parse_identifier()?)
@@ -11116,6 +11126,64 @@ mod tests {
         } else {
             unreachable!("expected Rollback");
         }
+    }
+
+    #[test]
+    fn test_transaction_name_is_accepted_and_ignored() {
+        // parse.y `trans_opt ::= TRANSACTION nm`: SQLite 3.54.1 accepts and
+        // ignores a name after TRANSACTION in BEGIN, COMMIT / END and ROLLBACK,
+        // spelled like a savepoint name (bd-s37pz).
+        for sql in [
+            "BEGIN TRANSACTION foo",
+            "BEGIN IMMEDIATE TRANSACTION \"x y\"",
+            "BEGIN TRANSACTION 'str'",
+            "BEGIN TRANSACTION key",
+            "BEGIN TRANSACTION left",
+        ] {
+            assert!(matches!(parse_one(sql), Statement::Begin(_)), "{sql}");
+        }
+        for sql in ["COMMIT TRANSACTION foo", "END TRANSACTION [z]"] {
+            assert!(matches!(parse_one(sql), Statement::Commit), "{sql}");
+        }
+        let Statement::Rollback(r) = parse_one("ROLLBACK TRANSACTION foo") else {
+            unreachable!("expected Rollback");
+        };
+        assert!(r.to_savepoint.is_none());
+        for sql in [
+            "ROLLBACK TRANSACTION foo TO SAVEPOINT s",
+            "ROLLBACK TRANSACTION foo TO s",
+            "ROLLBACK TRANSACTION TO s",
+        ] {
+            let Statement::Rollback(r) = parse_one(sql) else {
+                unreachable!("expected Rollback");
+            };
+            assert_eq!(r.to_savepoint.as_deref(), Some("s"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_transaction_name_refusals_point_where_stock_does() {
+        // Each is a syntax error in SQLite 3.54.1, near the same token.
+        for (sql, near) in [
+            ("BEGIN TRANSACTION foo bar", "\"bar\""),
+            ("BEGIN TRANSACTION select", "\"select\""),
+            ("BEGIN foo", "\"foo\""),
+            ("COMMIT foo", "\"foo\""),
+        ] {
+            let mut p = Parser::from_sql(sql);
+            let (_stmts, errs) = p.parse_all();
+            let first = errs.first().map(ToString::to_string).unwrap_or_default();
+            assert!(
+                first.contains(near),
+                "{sql}: expected an error near {near}, got {errs:?}"
+            );
+        }
+        let mut p = Parser::from_sql("ROLLBACK TRANSACTION foo TO");
+        let (_stmts, errs) = p.parse_all();
+        assert!(
+            !errs.is_empty(),
+            "a ROLLBACK TO without its savepoint must not parse"
+        );
     }
 
     #[test]

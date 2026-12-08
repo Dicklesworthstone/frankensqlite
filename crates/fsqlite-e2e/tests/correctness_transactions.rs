@@ -383,6 +383,48 @@ fn txn_savepoint_partial_rollback() {
     );
 }
 
+// ─── Scenario C2: Named transactions ───────────────────────────────────
+
+#[test]
+fn txn_named_transaction_forms_match_stock() {
+    // parse.y `trans_opt ::= TRANSACTION nm` (bd-s37pz): BEGIN, COMMIT / END
+    // and ROLLBACK read a name after TRANSACTION and ignore it, also before
+    // ROLLBACK's TO.
+    run_scenario(
+        &[
+            "CREATE TABLE test (id INTEGER PRIMARY KEY, val TEXT)",
+            "BEGIN IMMEDIATE TRANSACTION tx1",
+            "INSERT INTO test VALUES (1, 'a')",
+            "SAVEPOINT sp1",
+            "INSERT INTO test VALUES (2, 'b')",
+            "ROLLBACK TRANSACTION tx1 TO SAVEPOINT sp1",
+            "COMMIT TRANSACTION tx1",
+            "BEGIN TRANSACTION \"tx 2\"",
+            "INSERT INTO test VALUES (3, 'c')",
+            "ROLLBACK TRANSACTION 'tx2'",
+            "BEGIN TRANSACTION key",
+            "INSERT INTO test VALUES (4, 'd')",
+            "END TRANSACTION [tx3]",
+        ],
+        &[(
+            "SELECT group_concat(id, ',') FROM (SELECT id FROM test ORDER BY id)",
+            &[SqlValue::Text("1,4".to_owned())],
+        )],
+    );
+    // Refused by both: a second word after the name, and a reserved word as
+    // the name. Neither may open a transaction, so the INSERT autocommits.
+    run_scenario(
+        &[
+            "CREATE TABLE test (id INTEGER PRIMARY KEY)",
+            "BEGIN TRANSACTION foo bar",
+            "BEGIN TRANSACTION select",
+            "INSERT INTO test VALUES (1)",
+            "ROLLBACK",
+        ],
+        &[("SELECT count(*) FROM test", &[SqlValue::Integer(1)])],
+    );
+}
+
 // ─── Scenario D: Nested savepoints ─────────────────────────────────────
 
 #[test]
