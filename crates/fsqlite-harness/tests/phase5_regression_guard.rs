@@ -146,6 +146,19 @@ const AUDITED_COVERED_PARENT_CONTRACT: &[(&str, &[&str])] = &[
             "crates/fsqlite-e2e/tests/bd_wsw3p_concurrent_write_showcase.rs::t16_fsqlite_outperforms_csqlite_at_16_threads",
         ],
     ),
+    (
+        "crates/fsqlite-core/tests/btree_page_geometry_stress_oracle.rs::gh521::gh521_index_uncommitted_abort_helper",
+        &[
+            "crates/fsqlite-core/tests/btree_page_geometry_stress_oracle.rs::gh521::gh521_index_balancing_survives_interrupted_transaction",
+        ],
+    ),
+    (
+        "crates/fsqlite-harness/tests/shm_interop.rs::shm_growth_child",
+        &[
+            "crates/fsqlite-harness/tests/shm_interop.rs::test_shm_growth_preserves_stock_wal_reader_and_mapping_aliases",
+            "crates/fsqlite-harness/tests/shm_interop.rs::test_staged_wal_family_shm_growth_failure_and_recovery",
+        ],
+    ),
 ];
 const UNINSPECTED_RUST_SOURCE_PATHS: &[&str] = &["crates/fsqlite-core/src/connection.rs"];
 /// Library sources reached through a `#[path = "..."]` module declaration.

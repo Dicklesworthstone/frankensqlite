@@ -7,6 +7,18 @@
   "baseline_commit": "ee508e3faf285554f65a9f45c1f1637e7d979425",
   "ignored_tests": [
     {
+      "source_path": "artifacts/gh516/gh516_insert_batch.rs",
+      "test_name": "release_throughput",
+      "reason": "release-only before/after experiment; invoked by GH516 native validation",
+      "cfg_condition": null,
+      "kind": "performance",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Run only through artifacts/gh516/run_native_validation.py, which copies this file into crates/fsqlite-core/tests/ and runs it with --release --ignored --nocapture --test-threads=1; retain its before and after logs with commit, toolchain, host, and RUSTFLAGS before citing a result.",
+        "receipt": null
+      }
+    },
+    {
       "source_path": "crates/fsqlite-btree/src/cell.rs",
       "test_name": "tests::bench_cell_pointers",
       "reason": "microbench; run with --profile release-perf -- --ignored --nocapture bench_cell_pointers",
@@ -151,6 +163,126 @@
       }
     },
     {
+      "source_path": "crates/fsqlite-core/src/connection/incremental_time_travel_tests.rs",
+      "test_name": "explicit_commit_capture_stays_bounded_through_32_mib",
+      "reason": "32 MiB release-mode production-capture regression",
+      "cfg_condition": null,
+      "kind": "performance",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Not compiled: connection/incremental_time_travel_tests.rs is not declared as a module, so this test cannot run until it is wired in. Then run it in release mode with --ignored --nocapture and retain source-bound output; it does not replace gh494_memory_commit_scaling.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/bd_7zs8a_stock_wal_lifetime_probe.rs",
+      "test_name": "stock_open_close_while_we_hold_the_database",
+      "reason": "bd-7zs8a diagnosis probe; prints WAL companion lifetime, run explicitly",
+      "cfg_condition": null,
+      "kind": "diagnostic",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Run the exact ignored probe with --nocapture only for investigation; convert any conclusion into an asserted keeper or retained immutable artifact before release use.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/bd_lryih_scalar_case_when_short_circuit.rs",
+      "test_name": "bd_k5isc_contact_stats_benchmark_vs_stock_sqlite",
+      "reason": "manual paired benchmark for bd-k5isc vs stock rusqlite 3.54.1; run with -- --ignored --nocapture",
+      "cfg_condition": null,
+      "kind": "performance",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Run the exact measurement and retain source-bound output with commit, executable identity, toolchain, host, profile, RUSTFLAGS, and workload parameters before any numeric claim. This measurement does not replace the canonical release performance gate.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/bd_orwh0_statement_shape_busy_timeout.rs",
+      "test_name": "bd_11sz4_stress_parallel_harness",
+      "reason": "bd-11sz4 stress harness; load-dependent, see doc comment",
+      "cfg_condition": null,
+      "kind": "diagnostic",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Load-dependent stress harness that classifies child failures and prints a summary without asserting; a clean run means nothing without a known-bad control failing in the same window. It cannot satisfy release acceptance; convert findings into asserted keepers.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/bd_orwh0_statement_shape_busy_timeout.rs",
+      "test_name": "bd_11sz4_stress_writer_keeps_recreated_index",
+      "reason": "bd-11sz4 stress run; driven by bd_11sz4_stress_parallel_harness",
+      "cfg_condition": null,
+      "kind": "diagnostic",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "One timing-seeded stress run, meaningful only inside bd_11sz4_stress_parallel_harness, which spawns and classifies it; a standalone run cannot satisfy release acceptance.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/bd_orwh0_statement_shape_busy_timeout.rs",
+      "test_name": "statement_shape_busy_table",
+      "reason": "bd-orwh0 characterisation probe; prints the whole table, run explicitly",
+      "cfg_condition": null,
+      "kind": "diagnostic",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Run the exact ignored probe with --nocapture only for investigation; convert any conclusion into an asserted keeper or retained immutable artifact before release use.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/bd_pa8e5_clean_close_probe.rs",
+      "test_name": "does_the_corruption_survive_a_clean_close",
+      "reason": "bd-pa8e5 confound check; compares dirty-read and clean-close verdicts",
+      "cfg_condition": null,
+      "kind": "diagnostic",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Run the exact ignored probe with --nocapture only for investigation; convert any conclusion into an asserted keeper or retained immutable artifact before release use.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/bd_pa8e5_index_maintenance_probe.rs",
+      "test_name": "does_index_maintenance_race_the_checkpoint",
+      "reason": "bd-pa8e5 isolation probe; prints stock integrity_check verdicts",
+      "cfg_condition": null,
+      "kind": "diagnostic",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Run the exact ignored probe with --nocapture only for investigation; convert any conclusion into an asserted keeper or retained immutable artifact before release use.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/bd_pa8e5_index_maintenance_probe.rs",
+      "test_name": "one_create_index_while_the_table_is_live",
+      "reason": "bd-pa8e5 isolation probe; prints stock integrity_check verdicts",
+      "cfg_condition": null,
+      "kind": "diagnostic",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Run the exact ignored probe with --nocapture only for investigation; convert any conclusion into an asserted keeper or retained immutable artifact before release use.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/bd_pa8e5_malformed_index_probe.rs",
+      "test_name": "which_side_diverged_when_the_index_goes_malformed",
+      "reason": "bd-pa8e5 diagnosis probe; reproduces only with DDL armed for retry",
+      "cfg_condition": null,
+      "kind": "diagnostic",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Run the exact ignored probe with --nocapture only for investigation; convert any conclusion into an asserted keeper or retained immutable artifact before release use.",
+        "receipt": null
+      }
+    },
+    {
       "source_path": "crates/fsqlite-core/tests/bd_qgh42_freelist_reopen_repro.rs",
       "test_name": "fresh_open_after_delete_grows_freelist_of_vacuumed_db_bd_qgh42",
       "reason": "bd-qgh42 negative repro probe (heavy); plain VACUUM/DELETE reopens fine",
@@ -159,6 +291,84 @@
       "policy": "exempt",
       "evidence": {
         "requirement": "Historical negative-reproduction probe only; it does not reproduce the archive-reconstruct failure and cannot satisfy release acceptance for bd-qgh42.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/bd_rnw24_correlated_expr_seek_keys.rs",
+      "test_name": "bd_rnw24_same_invocation_ab_vs_stock",
+      "reason": "perf benchmark \u2014 run explicitly under --profile release-perf",
+      "cfg_condition": null,
+      "kind": "performance",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Run this exact ignored benchmark under --profile release-perf --nocapture and retain output with commit, toolchain, host, and RUSTFLAGS before citing a numeric result.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/bd_trigger_temp_ctas_oracle.rs",
+      "test_name": "bd_s7bjg_temp_ctas_300k_ab_live",
+      "reason": "bd-s7bjg live 300k-row release-perf A/B probe vs bundled rusqlite",
+      "cfg_condition": null,
+      "kind": "performance",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Run this exact ignored benchmark under --profile release-perf --nocapture and retain output with commit, toolchain, host, and RUSTFLAGS before citing a numeric result.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/bd_udetu_busy_source_probe.rs",
+      "test_name": "locate_the_instant_busy",
+      "reason": "bd-udetu source-localisation probe; run explicitly with RUST_LOG",
+      "cfg_condition": null,
+      "kind": "diagnostic",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Run the exact ignored probe with --nocapture only for investigation; convert any conclusion into an asserted keeper or retained immutable artifact before release use.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/bd_udetu_busy_timeout_probe.rs",
+      "test_name": "busy_timeout_is_honoured_on_begin_concurrent",
+      "reason": "bd-udetu characterisation probe; prints timings, run explicitly",
+      "cfg_condition": null,
+      "kind": "diagnostic",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Run the exact ignored probe with --nocapture only for investigation; convert any conclusion into an asserted keeper or retained immutable artifact before release use.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/bd_udetu_checkpoint_busy_probe.rs",
+      "test_name": "checkpoint_contention_busy_latency",
+      "reason": "bd-udetu characterisation probe; prints a busy-latency distribution, run explicitly",
+      "cfg_condition": null,
+      "kind": "diagnostic",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Run the exact ignored probe with --nocapture only for investigation; convert any conclusion into an asserted keeper or retained immutable artifact before release use.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/btree_page_geometry_stress_oracle.rs",
+      "test_name": "gh521::gh521_index_uncommitted_abort_helper",
+      "reason": "subprocess entrypoint for gh521_index_balancing_survives_interrupted_transaction",
+      "cfg_condition": null,
+      "kind": "subprocess_helper",
+      "policy": "covered_by_parent",
+      "parent_tests": [
+        {
+          "source_path": "crates/fsqlite-core/tests/btree_page_geometry_stress_oracle.rs",
+          "test_name": "gh521::gh521_index_balancing_survives_interrupted_transaction"
+        }
+      ],
+      "evidence": {
+        "requirement": "Designated parent exits 0 after validating that the helper was killed by a signal mid transaction, the stock and reopened FrankenSQLite reads, and stock integrity_check; standalone helper execution is not acceptance evidence.",
         "receipt": null
       }
     },
@@ -239,6 +449,18 @@
       }
     },
     {
+      "source_path": "crates/fsqlite-core/tests/create_index_sorted_bulk_build_oracle.rs",
+      "test_name": "bd_imwu9_gh489_expression_index_1m_ab_live",
+      "reason": "live release-perf A/B benchmark for bd-imwu9 (GH#489)",
+      "cfg_condition": null,
+      "kind": "performance",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Run this exact ignored benchmark under --profile release-perf --nocapture and retain output with commit, toolchain, host, and RUSTFLAGS before citing a numeric result.",
+        "receipt": null
+      }
+    },
+    {
       "source_path": "crates/fsqlite-core/tests/fast_path_separation.rs",
       "test_name": "manual_profile_bench_shape_prepared_direct_insert_1000",
       "reason": "manual perf probe for operation_baseline_bench batch insert shape",
@@ -287,6 +509,18 @@
       }
     },
     {
+      "source_path": "crates/fsqlite-core/tests/fk_insert_conflict_oracle.rs",
+      "test_name": "bd_5ofes_multirow_insert_fk_ab_live",
+      "reason": "live release-perf A/B benchmark for bd-5ofes (GH#496)",
+      "cfg_condition": null,
+      "kind": "performance",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Run this exact ignored benchmark under --profile release-perf --nocapture and retain output with commit, toolchain, host, and RUSTFLAGS before citing a numeric result.",
+        "receipt": null
+      }
+    },
+    {
       "source_path": "crates/fsqlite-core/tests/gh409_read_after_commit_scaling.rs",
       "test_name": "gh409_probe_access_path_for_unique_column_equality",
       "reason": "GH#409 access-path probe; run with --ignored --nocapture",
@@ -307,6 +541,54 @@
       "policy": "exempt",
       "evidence": {
         "requirement": "Run only for first-read profiling; retain source, host, toolchain, workload, and output before citing observations. This probe cannot replace a release acceptance gate.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/gh419_correlated_exists_probe_compile_count.rs",
+      "test_name": "bd_m2tjm_gh419_sudoku_ab_live",
+      "reason": "live release-perf A/B benchmark for bd-m2tjm (GH#419)",
+      "cfg_condition": null,
+      "kind": "performance",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Run this exact ignored benchmark under --profile release-perf --nocapture and retain output with commit, toolchain, host, and RUSTFLAGS before citing a numeric result.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/gh434_keyed_dml.rs",
+      "test_name": "gh434_keyed_dml_scaling",
+      "reason": "GH-434: wall-clock scaling check; run in release mode with --ignored --nocapture",
+      "cfg_condition": null,
+      "kind": "performance",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Run this exact ignored scaling check with --release --nocapture and retain source, host, toolchain, flags, and every reported stage; its coarse wall-clock bound does not establish a win against stock SQLite.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/gh493_schema_only_cte.rs",
+      "test_name": "gh493_isolated_profile",
+      "reason": "explicit before/after profile; each sample uses a fresh subprocess",
+      "cfg_condition": null,
+      "kind": "performance",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Run the exact measurement and retain source-bound output with commit, executable identity, toolchain, host, profile, RUSTFLAGS, and workload parameters before any numeric claim. This measurement does not replace the canonical release performance gate.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/gh493_schema_only_cte.rs",
+      "test_name": "gh493_measurement_child",
+      "reason": "isolated measurement entry point; use gh493_isolated_profile",
+      "cfg_condition": null,
+      "kind": "performance",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Run only through gh493_isolated_profile, which spawns this entry point in a fresh process per sample; standalone execution is not a measurement and cannot satisfy release acceptance.",
         "receipt": null
       }
     },
@@ -391,6 +673,150 @@
       "policy": "exempt",
       "evidence": {
         "requirement": "Run this exact ignored probe with identical optimized baseline/candidate flags and live stock SQLite in each invocation, alternate saved binaries in ABBA order, and retain source, host, toolchain, configuration, raw batch timings and completed-work checks before citing performance.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/gh525_snapshot_read_cache.rs",
+      "test_name": "gh525_profile_child",
+      "reason": "isolated GH525 profile child; run separately for each engine/shape/cache budget",
+      "cfg_condition": "feature=\"native\"",
+      "kind": "performance",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Operator-run profile child: run each engine, shape, and cache-budget combination in a fresh process against a fixture from gh525_profile_fixture, and retain the JSON records with commit, toolchain, host, and RUSTFLAGS before citing a result. This measurement does not replace the canonical release performance gate.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/gh525_snapshot_read_cache.rs",
+      "test_name": "gh525_profile_fixture",
+      "reason": "explicit large stock-SQLite fixture generation for isolated GH525 profiles",
+      "cfg_condition": "feature=\"native\"",
+      "kind": "artifact_generation",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Operator-run fixture generation for the GH525 profiles; record the fixture's row count and content hash with the profile results. Generation is not release acceptance evidence.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/gh526_trigger_when_composite_exists.rs",
+      "test_name": "composite_trigger_when_benchmark_against_stock",
+      "reason": "file-backed performance comparison; run explicitly in release mode",
+      "cfg_condition": null,
+      "kind": "performance",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Run the exact measurement and retain source-bound output with commit, executable identity, toolchain, host, profile, RUSTFLAGS, and workload parameters before any numeric claim. This measurement does not replace the canonical release performance gate.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/index_seek_random_differential.rs",
+      "test_name": "dump_seed",
+      "reason": "debug helper",
+      "cfg_condition": null,
+      "kind": "diagnostic",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "None; this debug helper prints one seed's schema, rows, and queries, asserts nothing, and cannot satisfy release acceptance.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/join_aggregate_lookup_oracle.rs",
+      "test_name": "bd_knibh_join3_secidx_30k_live_vs_sqlite",
+      "reason": "live release-perf A/B benchmark for bd-knibh (join3_secidx_30k)",
+      "cfg_condition": null,
+      "kind": "performance",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Run this exact ignored benchmark under --profile release-perf --nocapture and retain output with commit, toolchain, host, and RUSTFLAGS before citing a numeric result.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/memory_mirror_snapshot_differential.rs",
+      "test_name": "memory_connection_reads_match_stock_across_random_histories",
+      "reason": "pre-existing :memory: page-accounting and attached-database bugs (see doc comment)",
+      "cfg_condition": null,
+      "kind": "known_bug",
+      "policy": "block_release",
+      "evidence": {
+        "requirement": "Blocks release until the :memory: page leaks after page splits in explicit transactions and the attached :memory: committed-row loss in this test's doc comment are fixed and this exact differential passes without its ignore.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/memory_mirror_snapshot_differential.rs",
+      "test_name": "memory_connection_reads_match_stock_across_random_histories_with_known_bug_shapes",
+      "reason": "pre-existing :memory: page-accounting bugs (see doc comment)",
+      "cfg_condition": null,
+      "kind": "known_bug",
+      "policy": "block_release",
+      "evidence": {
+        "requirement": "Blocks release until the :memory: page leaks in this test's doc comment (page splits and CREATE INDEX in explicit transactions, overflow pages on DELETE) are fixed and this exact differential passes without its ignore.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/temp_table_upsert_rowid_conflict_oracle.rs",
+      "test_name": "temp_conflict_resolution_contract",
+      "reason": "bd-5bq6u conflict-resolution contract probe; prints a characterisation",
+      "cfg_condition": null,
+      "kind": "diagnostic",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Run the exact ignored probe with --nocapture only for investigation; convert any conclusion into an asserted keeper or retained immutable artifact before release use.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/temp_table_upsert_rowid_conflict_oracle.rs",
+      "test_name": "temp_statement_atomicity_blast_radius",
+      "reason": "bd-5bq6u blast-radius probe; prints a characterisation, run explicitly",
+      "cfg_condition": null,
+      "kind": "diagnostic",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Run the exact ignored probe with --nocapture only for investigation; convert any conclusion into an asserted keeper or retained immutable artifact before release use.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/temp_table_upsert_rowid_conflict_oracle.rs",
+      "test_name": "temp_statement_atomicity_inside_explicit_transaction",
+      "reason": "bd-5bq6u autocommit-vs-transaction probe; prints a characterisation",
+      "cfg_condition": null,
+      "kind": "diagnostic",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Run the exact ignored probe with --nocapture only for investigation; convert any conclusion into an asserted keeper or retained immutable artifact before release use.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/temp_table_upsert_rowid_conflict_oracle.rs",
+      "test_name": "temp_table_constraint_lane_diagnostic",
+      "reason": "bd-29phg diagnostic ladder; prints a characterisation, run explicitly",
+      "cfg_condition": null,
+      "kind": "diagnostic",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Run the exact ignored probe with --nocapture only for investigation; convert any conclusion into an asserted keeper or retained immutable artifact before release use.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-core/tests/temp_table_upsert_rowid_conflict_oracle.rs",
+      "test_name": "temp_vs_main_upsert_program_dump",
+      "reason": "bd-29phg program dump; prints evidence, run explicitly",
+      "cfg_condition": null,
+      "kind": "diagnostic",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Run the exact ignored probe with --nocapture only for investigation; convert any conclusion into an asserted keeper or retained immutable artifact before release use.",
         "receipt": null
       }
     },
@@ -1239,6 +1665,18 @@
       }
     },
     {
+      "source_path": "crates/fsqlite-e2e/tests/stock_file_variant_matrix.rs",
+      "test_name": "database_past_the_lock_byte_page",
+      "reason": "writes ~3 GB of temporary files; run explicitly",
+      "cfg_condition": null,
+      "kind": "stress",
+      "policy": "run_for_release",
+      "evidence": {
+        "requirement": "Exact opt-in test exits 0 at the release commit with about 3 GB of free temporary space; immutable receipt records platform, toolchain, temporary filesystem, and assertion summary.",
+        "receipt": null
+      }
+    },
+    {
       "source_path": "crates/fsqlite-e2e/tests/swarm_writer_harness.rs",
       "test_name": "swarm_writer_harness",
       "reason": "long-running multi-process harness; run with --ignored",
@@ -1479,8 +1917,30 @@
       }
     },
     {
+      "source_path": "crates/fsqlite-harness/tests/shm_interop.rs",
+      "test_name": "shm_growth_child",
+      "reason": "subprocess entry point; the SHM growth parent tests run it explicitly",
+      "cfg_condition": "unix",
+      "kind": "subprocess_helper",
+      "policy": "covered_by_parent",
+      "parent_tests": [
+        {
+          "source_path": "crates/fsqlite-harness/tests/shm_interop.rs",
+          "test_name": "test_shm_growth_preserves_stock_wal_reader_and_mapping_aliases"
+        },
+        {
+          "source_path": "crates/fsqlite-harness/tests/shm_interop.rs",
+          "test_name": "test_staged_wal_family_shm_growth_failure_and_recovery"
+        }
+      ],
+      "evidence": {
+        "requirement": "Exact designated Unix parents must pass, validating each child's role marker, the stock reader's view across SHM growth, and the staged WAL family's failure and recovery; standalone helper execution is not acceptance evidence.",
+        "receipt": null
+      }
+    },
+    {
       "source_path": "crates/fsqlite-mvcc/src/begin_concurrent.rs",
-      "test_name": "tests::bench_active_edge_index_build",
+      "test_name": "tests::bench_active_candidate_scan_against_the_index",
       "reason": "microbench \u2014 run manually",
       "cfg_condition": "test",
       "kind": "performance",
@@ -1863,6 +2323,30 @@
       }
     },
     {
+      "source_path": "crates/fsqlite-vfs/src/namespace.rs",
+      "test_name": "tests::trusted_group_cross_uid_reopen_and_safety",
+      "reason": "requires root and Linux setpriv for real cross-UID credentials",
+      "cfg_condition": "all(target_os=\"linux\",test)",
+      "kind": "environment_specific",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Run as root on Linux with setpriv available, by exact name with --ignored, and retain commit, toolchain, kernel, and the assertion summary before citing it; hosts without that capability are exempt.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite-vfs/src/unix.rs",
+      "test_name": "tests::shm_506_private_tmpfs_enospc_preserves_readers_and_recovers",
+      "reason": "requires a private user/mount namespace; never fills a shared filesystem",
+      "cfg_condition": "all(target_os=\"linux\",test)",
+      "kind": "environment_specific",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Run on a Linux host that permits unprivileged user and mount namespaces, by exact name with --ignored --nocapture, and retain commit, toolchain, kernel, and the assertion summary before citing it; hosts without that capability are exempt.",
+        "receipt": null
+      }
+    },
+    {
       "source_path": "crates/fsqlite-wal/src/wal.rs",
       "test_name": "tests::wal_frame_scratch_benchmark_report",
       "reason": "benchmark evidence only",
@@ -1977,6 +2461,18 @@
       }
     },
     {
+      "source_path": "crates/fsqlite/tests/eq_rowid_bounded_seek_oracle.rs",
+      "test_name": "eq_rowid_bounded_covering_count_ab_live",
+      "reason": "bd-qrn03 live A/B probe vs bundled rusqlite; run under --profile release-perf",
+      "cfg_condition": null,
+      "kind": "performance",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Run this exact ignored benchmark under --profile release-perf --nocapture and retain output with commit, toolchain, host, and RUSTFLAGS before citing a numeric result.",
+        "receipt": null
+      }
+    },
+    {
       "source_path": "crates/fsqlite/tests/eq_seek_exact_profile.rs",
       "test_name": "eq_seek_absent_key",
       "reason": "profile; run under --profile release-perf",
@@ -2045,6 +2541,18 @@
       "policy": "exempt",
       "evidence": {
         "requirement": "Run the exact measurement and retain source-bound output with commit, executable identity, toolchain, host, profile, RUSTFLAGS, and workload parameters before any numeric claim. This measurement does not replace the canonical release performance gate.",
+        "receipt": null
+      }
+    },
+    {
+      "source_path": "crates/fsqlite/tests/in_list_composite_probe_oracle.rs",
+      "test_name": "bd_mdnfh_in_list_order_by_ab_live",
+      "reason": "live 200k-row A/B benchmark for bd-odxzh + bd-mdnfh; run with --profile release-perf -- --ignored --nocapture",
+      "cfg_condition": null,
+      "kind": "performance",
+      "policy": "exempt",
+      "evidence": {
+        "requirement": "Run this exact ignored benchmark under --profile release-perf --nocapture and retain output with commit, toolchain, host, and RUSTFLAGS before citing a numeric result.",
         "receipt": null
       }
     },
