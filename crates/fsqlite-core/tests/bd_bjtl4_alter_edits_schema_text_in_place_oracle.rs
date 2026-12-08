@@ -236,74 +236,223 @@ async fn compare_schema(
     compare(f, r, label, &[MASTER, TEMP_MASTER, INTEGRITY], failures).await;
 }
 
+/// Run every scenario on both sides, each on its own pair of files named with
+/// `tag`, recording every difference. Returns how many ALTER statements ran.
+async fn run_scenarios(
+    dir: &std::path::Path,
+    tag: &str,
+    scenarios: &[Scenario],
+    failures: &mut Vec<String>,
+) -> usize {
+    let mut alters = 0_usize;
+    for (n, scenario) in scenarios.iter().enumerate() {
+        let fpath = dir.join(format!("frank{tag}{n}.db"));
+        let spath = dir.join(format!("stock{tag}{n}.db"));
+        let f = Connection::open(fpath.to_str().expect("utf-8 path"))
+            .await
+            .expect("open");
+        let r = rusqlite::Connection::open(&spath).expect("stock open");
+        for sql in scenario.statements {
+            let fo = f.execute(sql).await.map(|_| ()).map_err(|e| e.to_string());
+            let so = r.execute_batch(sql).map_err(|e| e.to_string());
+            if fo.is_ok() != so.is_ok() {
+                failures.push(format!(
+                    "[{}] `{sql}`: frank {fo:?} vs stock {so:?}",
+                    scenario.name
+                ));
+            }
+            let label = format!("[{}] after `{sql}`", scenario.name);
+            if sql.trim_start().to_ascii_uppercase().starts_with("ALTER") {
+                alters += 1;
+                compare_schema(&f, &r, &label, failures).await;
+            } else {
+                compare(&f, &r, &label, &[INTEGRITY], failures).await;
+            }
+        }
+        let reads: Vec<&str> = scenario.reads.iter().copied().chain([INTEGRITY]).collect();
+        compare(&f, &r, &format!("[{}]", scenario.name), &reads, failures).await;
+        f.close().await.expect("close");
+
+        // The edited text is what was persisted: FrankenSQLite reopens its
+        // file to the same schema text and rows. (TEMP objects end with the
+        // connection, on both sides.)
+        let f = Connection::open(fpath.to_str().expect("utf-8 path"))
+            .await
+            .expect("reopen");
+        let fv = frank(&f, MASTER).await;
+        let sv = stock(&r, MASTER);
+        if fv != sv {
+            failures.push(format!(
+                "[{}] after reopen `{MASTER}`:\n  frank {fv:?}\n  stock {sv:?}",
+                scenario.name
+            ));
+        }
+        f.close().await.expect("close");
+
+        // Stock opens FrankenSQLite's file and finds it intact.
+        let s2 = rusqlite::Connection::open(&fpath).expect("stock opens frank's file");
+        let check = stock(&s2, INTEGRITY);
+        if check != [["'ok'"]] {
+            failures.push(format!(
+                "[{}] stock integrity_check of frank's file: {check:?}",
+                scenario.name
+            ));
+        }
+    }
+    alters
+}
+
 #[test]
 fn alter_table_edits_the_stored_schema_text_in_place_like_stock() {
     asupersync::test_utils::run_test(|| async {
         let dir = tempfile::tempdir().expect("temp dir");
         let mut failures = Vec::new();
-        let mut alters = 0_usize;
-        for (n, scenario) in SCENARIOS.iter().enumerate() {
-            let fpath = dir.path().join(format!("frank{n}.db"));
-            let spath = dir.path().join(format!("stock{n}.db"));
-            let f = Connection::open(fpath.to_str().expect("utf-8 path"))
-                .await
-                .expect("open");
-            let r = rusqlite::Connection::open(&spath).expect("stock open");
-            for sql in scenario.statements {
-                let fo = f.execute(sql).await.map(|_| ()).map_err(|e| e.to_string());
-                let so = r.execute_batch(sql).map_err(|e| e.to_string());
-                if fo.is_ok() != so.is_ok() {
-                    failures.push(format!(
-                        "[{}] `{sql}`: frank {fo:?} vs stock {so:?}",
-                        scenario.name
-                    ));
-                }
-                let label = format!("[{}] after `{sql}`", scenario.name);
-                if sql.trim_start().to_ascii_uppercase().starts_with("ALTER") {
-                    alters += 1;
-                    compare_schema(&f, &r, &label, &mut failures).await;
-                } else {
-                    compare(&f, &r, &label, &[INTEGRITY], &mut failures).await;
-                }
-            }
-            let reads: Vec<&str> = scenario.reads.iter().copied().chain([INTEGRITY]).collect();
-            compare(
-                &f,
-                &r,
-                &format!("[{}]", scenario.name),
-                &reads,
-                &mut failures,
-            )
-            .await;
-            f.close().await.expect("close");
-
-            // The edited text is what was persisted: FrankenSQLite reopens its
-            // file to the same schema text and rows. (TEMP objects end with the
-            // connection, on both sides.)
-            let f = Connection::open(fpath.to_str().expect("utf-8 path"))
-                .await
-                .expect("reopen");
-            let fv = frank(&f, MASTER).await;
-            let sv = stock(&r, MASTER);
-            if fv != sv {
-                failures.push(format!(
-                    "[{}] after reopen `{MASTER}`:\n  frank {fv:?}\n  stock {sv:?}",
-                    scenario.name
-                ));
-            }
-            f.close().await.expect("close");
-
-            // Stock opens FrankenSQLite's file and finds it intact.
-            let s2 = rusqlite::Connection::open(&fpath).expect("stock opens frank's file");
-            let check = stock(&s2, INTEGRITY);
-            if check != [["'ok'"]] {
-                failures.push(format!(
-                    "[{}] stock integrity_check of frank's file: {check:?}",
-                    scenario.name
-                ));
-            }
-        }
+        let alters = run_scenarios(dir.path(), "", SCENARIOS, &mut failures).await;
         assert_eq!(alters, 31, "every scenario's ALTER statements ran");
+        assert!(
+            failures.is_empty(),
+            "{} differences from SQLite:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    });
+}
+
+const COLLATED_TABLE: &str =
+    "CREATE TABLE t ( a INTEGER PRIMARY KEY , b TEXT , c TEXT COLLATE NOCASE , d INT )";
+const COLLATED_ROWS: &str =
+    "INSERT INTO t VALUES (1, 'x', 'Apple', 1), (2, 'y', 'apple', -1), (3, NULL, 'BANANA', 2)";
+
+/// bd-1q178: indexes whose keys include a column declared with a COLLATE.
+const COLLATED_INDEX_SCENARIOS: &[Scenario] = &[
+    Scenario {
+        name: "a rename that does not touch the index",
+        statements: &[
+            COLLATED_TABLE,
+            COLLATED_ROWS,
+            "CREATE INDEX tc ON t(c)",
+            "CREATE INDEX tb ON t(b)",
+            "ALTER TABLE t RENAME COLUMN b TO bb",
+        ],
+        reads: &["SELECT a FROM t WHERE c = 'APPLE' ORDER BY a"],
+    },
+    Scenario {
+        name: "renaming the collated key, then the other key",
+        statements: &[
+            COLLATED_TABLE,
+            COLLATED_ROWS,
+            "CREATE INDEX tcd ON t(c, d)",
+            "ALTER TABLE t RENAME COLUMN c TO cc",
+            "ALTER TABLE t RENAME COLUMN d TO dd",
+        ],
+        reads: &["SELECT a FROM t WHERE cc = 'APPLE' ORDER BY a"],
+    },
+    Scenario {
+        // An explicit COLLATE on a key of a collated column stays.
+        name: "explicit and inherited collations in one index",
+        statements: &[
+            "CREATE TABLE m(x TEXT COLLATE NOCASE, y TEXT COLLATE RTRIM, z)",
+            "INSERT INTO m VALUES ('A', 'b ', 1), ('a', 'b', 2)",
+            "CREATE INDEX mi ON m(x, y COLLATE RTRIM DESC, z)",
+            "CREATE INDEX mx ON m(x COLLATE NOCASE, z)",
+            "ALTER TABLE m RENAME COLUMN z TO zz",
+        ],
+        reads: &["SELECT zz FROM m WHERE x = 'A' AND y = 'b' ORDER BY zz"],
+    },
+    Scenario {
+        name: "comments and spacing in the index text",
+        statements: &[
+            COLLATED_TABLE,
+            COLLATED_ROWS,
+            "CREATE INDEX  tw ON t ( c /* key */ , d )",
+            "ALTER TABLE t RENAME COLUMN d TO dd",
+        ],
+        reads: &["SELECT a FROM t WHERE c = 'apple' ORDER BY dd"],
+    },
+    Scenario {
+        name: "partial and expression indexes",
+        statements: &[
+            COLLATED_TABLE,
+            COLLATED_ROWS,
+            "CREATE INDEX tp ON t(c) WHERE d > 0",
+            "CREATE INDEX te ON t(c, lower(b))",
+            "ALTER TABLE t RENAME COLUMN d TO dd",
+            "ALTER TABLE t RENAME COLUMN b TO bb",
+        ],
+        reads: &["SELECT a FROM t WHERE c = 'apple' AND dd > 0"],
+    },
+    Scenario {
+        name: "RENAME TO, then quoted column renames",
+        statements: &[
+            COLLATED_TABLE,
+            COLLATED_ROWS,
+            "CREATE INDEX tc ON t(c)",
+            "CREATE UNIQUE INDEX tu ON t(c, \"d\")",
+            "ALTER TABLE t RENAME TO \"t two\"",
+            "ALTER TABLE \"t two\" RENAME COLUMN c TO [c c]",
+            "ALTER TABLE \"t two\" RENAME COLUMN d TO \"d d\"",
+        ],
+        reads: &["SELECT * FROM \"t two\" ORDER BY 1"],
+    },
+    Scenario {
+        name: "a column named like its table",
+        statements: &[
+            "CREATE TABLE s(s TEXT COLLATE NOCASE, v)",
+            "INSERT INTO s VALUES ('Q', 1)",
+            "CREATE INDEX si ON s(s)",
+            "ALTER TABLE s RENAME TO s2",
+            "ALTER TABLE s2 RENAME COLUMN s TO u",
+        ],
+        reads: &["SELECT v FROM s2 WHERE u = 'q'"],
+    },
+    Scenario {
+        name: "ADD and DROP COLUMN, then a rename",
+        statements: &[
+            COLLATED_TABLE,
+            COLLATED_ROWS,
+            "CREATE INDEX tc ON t(c)",
+            "ALTER TABLE t ADD COLUMN e",
+            "ALTER TABLE t DROP COLUMN d",
+            "ALTER TABLE t RENAME COLUMN e TO ee",
+        ],
+        reads: &["SELECT * FROM t ORDER BY 1"],
+    },
+    Scenario {
+        name: "TEMP table",
+        statements: &[
+            "CREATE TEMP TABLE tt(a INTEGER PRIMARY KEY, c TEXT COLLATE NOCASE, d)",
+            "INSERT INTO tt VALUES (1, 'Kiwi', 5)",
+            "CREATE INDEX ti ON tt(c)",
+            "CREATE INDEX tj ON tt(c COLLATE NOCASE, d)",
+            "ALTER TABLE tt RENAME COLUMN d TO dd",
+            "ALTER TABLE tt RENAME TO tt2",
+        ],
+        reads: &["SELECT a FROM tt2 WHERE c = 'KIWI'"],
+    },
+];
+
+/// bd-1q178: an index over a column declared with a COLLATE keeps its stored
+/// text through RENAME COLUMN and RENAME TO, as in stock. The rename path
+/// checked its in-place edit against a rendering of the index schema, which
+/// spells each key's inherited collation (`t(c COLLATE NOCASE)` for
+/// `CREATE INDEX tc ON t(c)`). The check failed and the rendering was
+/// stored, so the inherited COLLATE was added and comments, spacing and
+/// RENAME TO's quoting were lost, even when the rename did not touch the
+/// index. The scenarios also keep an explicit COLLATE on such a key, which a
+/// fix that dropped inherited-looking collations would lose.
+#[test]
+fn renames_keep_the_stored_text_of_indexes_over_collated_columns() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut failures = Vec::new();
+        let alters = run_scenarios(
+            dir.path(),
+            "_collated",
+            COLLATED_INDEX_SCENARIOS,
+            &mut failures,
+        )
+        .await;
+        assert_eq!(alters, 17, "every scenario's ALTER statements ran");
         assert!(
             failures.is_empty(),
             "{} differences from SQLite:\n{}",

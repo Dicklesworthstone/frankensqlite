@@ -96211,10 +96211,11 @@ impl Connection {
             let mut temp_sql = self.temp_table_sql.borrow_mut();
             temp_sql.insert(new_schema.root_page, create_sql);
             if let Some(rename) = index_text_rename {
+                let renames_table = matches!(alter.action, AlterTableAction::RenameTo(_));
                 for index in &new_schema.indexes {
                     if let Some(sql) = temp_sql.get_mut(&index.root_page) {
                         let rendered = render_create_index_sql(index, &new_schema.name);
-                        *sql = rename.apply(Some(sql.as_str()), rendered);
+                        *sql = rename.apply_to_index(Some(sql.as_str()), renames_table, rendered);
                     }
                 }
             }
@@ -96284,7 +96285,8 @@ impl Connection {
                     if self.index_is_implicit_autoindex(&index.name, new_name) {
                         continue;
                     }
-                    let idx_sql = self.index_sql_after_rename(index, new_name, index_text_rename);
+                    let idx_sql =
+                        self.index_sql_after_rename(index, new_name, index_text_rename, true);
                     self.update_sqlite_master_typed_tbl_name_and_sql(
                         "index",
                         &index.name,
@@ -96308,8 +96310,12 @@ impl Connection {
                     if self.index_is_implicit_autoindex(&index.name, &new_schema.name) {
                         continue;
                     }
-                    let idx_sql =
-                        self.index_sql_after_rename(index, &new_schema.name, index_text_rename);
+                    let idx_sql = self.index_sql_after_rename(
+                        index,
+                        &new_schema.name,
+                        index_text_rename,
+                        false,
+                    );
                     self.update_sqlite_master_typed_sql("index", &index.name, &idx_sql)
                         .await?;
                 }
@@ -96597,11 +96603,13 @@ impl Connection {
 
     /// bd-bjtl4: an index's stored text after an ALTER rename: the stored
     /// text with the rename edited in as stock does, else the rendering.
+    /// `renames_table` says whether the rename is RENAME TO.
     fn index_sql_after_rename(
         &self,
         index: &IndexSchema,
         table_name: &str,
         rename: Option<SchemaTextRename<'_>>,
+        renames_table: bool,
     ) -> String {
         let rendered = render_create_index_sql(index, table_name);
         let Some(rename) = rename else {
@@ -96612,7 +96620,7 @@ impl Connection {
             .borrow()
             .get(&index.name.to_ascii_lowercase())
             .cloned();
-        rename.apply(original.as_deref(), rendered)
+        rename.apply_to_index(original.as_deref(), renames_table, rendered)
     }
 
     /// bd-bjtl4: a view's stored text, before an ALTER rewrites it.
@@ -160136,6 +160144,56 @@ impl SchemaTextRename<'_> {
             .and_then(|original| edit_schema_text_for_rename(original, &rendered, self))
             .unwrap_or(rendered)
     }
+
+    /// bd-1q178: [`Self::apply`] for a stored CREATE INDEX text. The edit is
+    /// checked against the stored statement with the rename applied to its
+    /// own syntax tree, as the CREATE TABLE path does. `rendered` comes from
+    /// the index schema, which spells every key's effective collation (a bare
+    /// column inherits its declared one, `c COLLATE NOCASE`), so checking
+    /// against it rejected the edit of every index over a collated column
+    /// and stored the rendering. `rendered` stays the fallback.
+    fn apply_to_index(
+        self,
+        original: Option<&str>,
+        renames_table: bool,
+        rendered: String,
+    ) -> String {
+        original
+            .and_then(|original| {
+                let renamed = create_index_sql_with_rename(original, self, renames_table)?;
+                edit_schema_text_for_rename(original, &renamed, self)
+            })
+            .unwrap_or(rendered)
+    }
+}
+
+/// bd-1q178: the stored CREATE INDEX text `original` with `rename` applied to
+/// its syntax tree: the table name when `renames_table`, else every reference
+/// to the renamed column in the keys and the WHERE clause. `None` when
+/// `original` is not one CREATE INDEX (on the renamed table, for a table
+/// rename).
+fn create_index_sql_with_rename(
+    original: &str,
+    rename: SchemaTextRename<'_>,
+    renames_table: bool,
+) -> Option<String> {
+    let Ok(Statement::CreateIndex(mut create)) = parse_single_statement(original) else {
+        return None;
+    };
+    if renames_table {
+        if !create.table.eq_ignore_ascii_case(rename.old) {
+            return None;
+        }
+        rename.new.clone_into(&mut create.table);
+    } else {
+        for indexed in &mut create.columns {
+            let _ = rename_indexed_column_identifier(indexed, rename.old, rename.new);
+        }
+        if let Some(predicate) = &mut create.where_clause {
+            let _ = rename_column_refs_in_expr(predicate, rename.old, rename.new);
+        }
+    }
+    Some(create.to_string())
 }
 
 /// The identifier tokens of `sql`, each as its byte range and its name.
