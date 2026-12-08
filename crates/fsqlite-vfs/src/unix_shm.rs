@@ -82,9 +82,30 @@ pub fn ensure_shm_backing(file: &File, target_len: u64) -> io::Result<ShmBacking
 /// allocate the prefix, and where that is not possible extend the file
 /// sparsely, exactly as releases up to 0.4.10 did at the same site.
 pub fn ensure_shm_backing_or_sparse(file: &File, target_len: u64) -> io::Result<ShmBacking> {
-    let backing = ensure_proven_or_allocated(file, target_len)?;
+    ensure_shm_backing_or_sparse_with_known_len(file, target_len, None)
+}
+
+/// Same policy as [`ensure_shm_backing_or_sparse`], when the caller just
+/// observed the descriptor's length (`known_len`) under the SHM mutex.
+///
+/// If `known_len < target_len`, the file is guaranteed shorter than the target
+/// prefix so we can skip the redundant `fstat` inside [`shm_backing_is_allocated`]
+/// and proceed directly to allocation.
+pub fn ensure_shm_backing_or_sparse_with_known_len(
+    file: &File,
+    target_len: u64,
+    known_len: Option<u64>,
+) -> io::Result<ShmBacking> {
+    let backing = if known_len.is_some_and(|len| len < target_len) {
+        ensure_shm_backing(file, target_len)?
+    } else {
+        ensure_proven_or_allocated(file, target_len)?
+    };
     if backing == ShmBacking::Sparse {
-        let current_len = file.metadata()?.len();
+        let current_len = match known_len {
+            Some(len) => len,
+            None => file.metadata()?.len(),
+        };
         if current_len < target_len {
             macos_preallocate_before_set_len(file, current_len, target_len)?;
             file.set_len(target_len)?;

@@ -2093,6 +2093,16 @@ impl VdbeProgram {
         self.parallel_aggregate.as_deref()
     }
 
+    /// Whether executing this program can make use of `parallel_workers > 1`
+    /// (either a proven parallel aggregate plan or an `Opcode::Count` B-tree
+    /// count). Programs that return `false` never inspect a worker count above
+    /// 1, letting `Connection` defer Linux cgroup `available_parallelism()`
+    /// probes on short-lived opens (`bd-w4pr1.13.10`).
+    #[must_use]
+    pub fn may_use_parallel_workers(&self) -> bool {
+        self.parallel_aggregate.is_some() || self.ops.iter().any(|op| op.opcode == Opcode::Count)
+    }
+
     /// Disassemble the program to a human-readable string.
     ///
     /// Output format matches SQLite's `EXPLAIN` output:

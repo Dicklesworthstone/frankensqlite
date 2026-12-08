@@ -3127,9 +3127,22 @@ impl PageSlot {
 /// Cache *hits* acquire a per-slot [`Mutex`] to access page data — much
 /// finer-grained than the per-shard mutex of [`ShardedPageCache`]'s
 /// overflow path.
+/// Log2 of the number of [`PageSlot`]s per lazily initialized chunk in
+/// [`FlatPageSlots`] (`128` slots ≈ 13.3 KiB per chunk, `bd-w4pr1.13.10`).
+///
+/// Opening a large database sets the logical flat-slot capacity to 16,384,
+/// which eagerly allocated 1.7 MiB (414 page faults, ~1 ms, ~3M instructions)
+/// even when the connection only ever read page 1 (`SELECT 1`). Backing the
+/// power-of-two slot table with `OnceLock`-guarded 128-slot chunks preserves
+/// full 16,384-slot lock-free lookup capacity while allocating only ~2 KiB at
+/// open and ~13 KiB per touched chunk.
+const FLAT_SLOTS_CHUNK_SHIFT: usize = 7;
+const FLAT_SLOTS_CHUNK_LEN: usize = 1 << FLAT_SLOTS_CHUNK_SHIFT;
+const FLAT_SLOTS_CHUNK_MASK: usize = FLAT_SLOTS_CHUNK_LEN - 1;
+
 struct FlatPageSlots {
-    slots: Box<[PageSlot]>,
-    /// `slots.len() - 1` (capacity is always a power of two).
+    chunks: Box<[OnceLock<Box<[PageSlot]>>]>,
+    /// `capacity - 1` (capacity is always a power of two >= `FLAT_SLOTS_MIN_CAPACITY`).
     mask: usize,
     /// One bit per slot: bit `idx % 64` of word `idx / 64` is set while slot
     /// `idx` holds a page (bd-w4pr1.13.18, lever FS1).
@@ -3170,15 +3183,13 @@ impl FlatPageSlots {
     /// the next power of two, clamped to [`FLAT_SLOTS_MIN_CAPACITY`]).
     fn new(capacity: usize) -> Self {
         let capacity = capacity.next_power_of_two().max(FLAT_SLOTS_MIN_CAPACITY);
-        let slots: Vec<PageSlot> = (0..capacity)
-            .map(|_| PageSlot {
-                pgno: AtomicU32::new(SLOT_EMPTY),
-                data: Mutex::new(None),
-            })
-            .collect();
+        debug_assert_eq!(capacity % FLAT_SLOTS_CHUNK_LEN, 0);
+        let chunk_count = capacity >> FLAT_SLOTS_CHUNK_SHIFT;
+        let chunks: Vec<OnceLock<Box<[PageSlot]>>> =
+            (0..chunk_count).map(|_| OnceLock::new()).collect();
         Self {
             mask: capacity - 1,
-            slots: slots.into_boxed_slice(),
+            chunks: chunks.into_boxed_slice(),
             occupied: (0..capacity.div_ceil(64))
                 .map(|_| AtomicU64::new(0))
                 .collect(),
@@ -3190,6 +3201,55 @@ impl FlatPageSlots {
             admits: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
         }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    const fn capacity(&self) -> usize {
+        self.mask + 1
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_chunk() -> Box<[PageSlot]> {
+        (0..FLAT_SLOTS_CHUNK_LEN)
+            .map(|_| PageSlot {
+                pgno: AtomicU32::new(SLOT_EMPTY),
+                data: Mutex::new(None),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    }
+
+    #[inline]
+    fn get_slot(&self, idx: usize) -> Option<&PageSlot> {
+        let chunk = self.chunks[idx >> FLAT_SLOTS_CHUNK_SHIFT].get()?;
+        Some(&chunk[idx & FLAT_SLOTS_CHUNK_MASK])
+    }
+
+    #[inline]
+    fn get_or_init_slot(&self, idx: usize) -> &PageSlot {
+        let chunk = self.chunks[idx >> FLAT_SLOTS_CHUNK_SHIFT].get_or_init(Self::alloc_chunk);
+        &chunk[idx & FLAT_SLOTS_CHUNK_MASK]
+    }
+
+    #[inline]
+    fn iter_initialized_slots(&self) -> impl Iterator<Item = &PageSlot> {
+        self.chunks
+            .iter()
+            .filter_map(OnceLock::get)
+            .flat_map(|chunk| chunk.iter())
+    }
+
+    #[cfg(test)]
+    fn slot_pgno_or_empty(&self, idx: usize, ordering: Ordering) -> u32 {
+        self.get_slot(idx)
+            .map_or(SLOT_EMPTY, |slot| slot.pgno.load(ordering))
+    }
+
+    #[cfg(test)]
+    fn allocated_chunk_count(&self) -> usize {
+        self.chunks.iter().filter(|c| c.get().is_some()).count()
     }
 
     /// Multiplicative hash of a page number → starting slot index.
@@ -3237,7 +3297,10 @@ impl FlatPageSlots {
             while bits != 0 {
                 let idx = word * 64 + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
-                let raw_page_no = self.slots[idx].pgno.load(Ordering::Relaxed);
+                let Some(slot) = self.get_slot(idx) else {
+                    continue;
+                };
+                let raw_page_no = slot.pgno.load(Ordering::Relaxed);
                 if raw_page_no == SLOT_TOMBSTONE {
                     continue;
                 }
@@ -3267,7 +3330,8 @@ impl FlatPageSlots {
         let start = self.hash_pgno(pgno);
         for i in 0..MAX_PROBE_LENGTH {
             let idx = (start + i) & self.mask;
-            let slot_pgno = self.slots[idx].pgno.load(Ordering::Acquire);
+            let slot = self.get_slot(idx)?;
+            let slot_pgno = slot.pgno.load(Ordering::Acquire);
             if slot_pgno == pgno {
                 return Some(idx);
             }
@@ -3293,15 +3357,19 @@ impl FlatPageSlots {
         let Some(idx) = self.find_slot(page_no) else {
             return false;
         };
-        let data = self.slots[idx].data.lock();
-        self.slots[idx].pgno.load(Ordering::Acquire) == page_no.get() && data.is_some()
+        let Some(slot) = self.get_slot(idx) else {
+            return false;
+        };
+        let data = slot.data.lock();
+        slot.pgno.load(Ordering::Acquire) == page_no.get() && data.is_some()
     }
 
     /// Get page data as an owned copy.
     fn get_copy(&self, page_no: PageNumber) -> Option<Vec<u8>> {
         let idx = self.find_slot(page_no)?;
-        let guard = self.slots[idx].data.lock();
-        if self.slots[idx].pgno.load(Ordering::Acquire) != page_no.get() {
+        let slot = self.get_slot(idx)?;
+        let guard = slot.data.lock();
+        if slot.pgno.load(Ordering::Acquire) != page_no.get() {
             return None;
         }
         self.hits.fetch_add(1, Ordering::Relaxed);
@@ -3315,10 +3383,11 @@ impl FlatPageSlots {
         barrier: &std::sync::Barrier,
     ) -> Option<Vec<u8>> {
         let idx = self.find_slot(page_no)?;
+        let slot = self.get_slot(idx)?;
         barrier.wait();
         barrier.wait();
-        let guard = self.slots[idx].data.lock();
-        if self.slots[idx].pgno.load(Ordering::Acquire) != page_no.get() {
+        let guard = slot.data.lock();
+        if slot.pgno.load(Ordering::Acquire) != page_no.get() {
             return None;
         }
         guard.as_ref().map(|entry| entry.as_slice().to_vec())
@@ -3328,8 +3397,9 @@ impl FlatPageSlots {
     #[inline]
     fn get_shared_bytes(&self, page_no: PageNumber) -> Option<Arc<[u8]>> {
         let idx = self.find_slot(page_no)?;
-        let mut guard = self.slots[idx].data.lock();
-        if self.slots[idx].pgno.load(Ordering::Acquire) != page_no.get() {
+        let slot = self.get_slot(idx)?;
+        let mut guard = slot.data.lock();
+        if slot.pgno.load(Ordering::Acquire) != page_no.get() {
             return None;
         }
         self.hits.fetch_add(1, Ordering::Relaxed);
@@ -3338,18 +3408,21 @@ impl FlatPageSlots {
 
     #[inline]
     fn prefetch_slot(&self, idx: usize) {
-        let slot = &self.slots[idx & self.mask];
-        prefetch_l1_read(std::ptr::from_ref(slot));
+        if let Some(slot) = self.get_slot(idx & self.mask) {
+            prefetch_l1_read(std::ptr::from_ref(slot));
+        }
     }
 
     /// Prefetch every cache line of slot `idx` (its page number, payload lock
     /// and entry span two or three lines).
     #[inline]
     fn prefetch_slot_lines(&self, idx: usize) {
-        let start = std::ptr::from_ref(&self.slots[idx & self.mask]).cast::<u8>();
-        prefetch_l1_read(start);
-        prefetch_l1_read(start.wrapping_add(64));
-        prefetch_l1_read(start.wrapping_add(std::mem::size_of::<PageSlot>() - 1));
+        if let Some(slot) = self.get_slot(idx & self.mask) {
+            let start = std::ptr::from_ref(slot).cast::<u8>();
+            prefetch_l1_read(start);
+            prefetch_l1_read(start.wrapping_add(64));
+            prefetch_l1_read(start.wrapping_add(std::mem::size_of::<PageSlot>() - 1));
+        }
     }
 
     /// The first slot after `idx` whose [`Self::occupied`] bit is set, looking
@@ -3379,7 +3452,9 @@ impl FlatPageSlots {
 
         for probe in 0..MAX_PROBE_LENGTH {
             let idx = (start + probe) & self.mask;
-            let slot = &self.slots[idx];
+            let Some(slot) = self.get_slot(idx) else {
+                return;
+            };
             let slot_pgno = slot.pgno.load(Ordering::Acquire);
             if slot_pgno == pgno {
                 self.prefetch_slot(idx);
@@ -3432,13 +3507,19 @@ impl FlatPageSlots {
 
             for i in 0..MAX_PROBE_LENGTH {
                 let idx = (start + i) & self.mask;
-                let slot_pgno = self.slots[idx].pgno.load(Ordering::Acquire);
+                let Some(slot) = self.get_slot(idx) else {
+                    if first_available.is_none() {
+                        first_available = Some((idx, SLOT_EMPTY));
+                    }
+                    break; // Unallocated chunk => SLOT_EMPTY => end of probe chain.
+                };
+                let slot_pgno = slot.pgno.load(Ordering::Acquire);
 
                 if slot_pgno == pgno {
                     // Already present — update data. Re-probe if eviction or
                     // reuse changed slot ownership before the payload lock.
-                    let mut data = self.slots[idx].data.lock();
-                    if self.slots[idx].pgno.load(Ordering::Acquire) != pgno {
+                    let mut data = slot.data.lock();
+                    if slot.pgno.load(Ordering::Acquire) != pgno {
                         continue;
                     }
                     *data = Some(if dirty {
@@ -3466,8 +3547,9 @@ impl FlatPageSlots {
 
             // Hold the payload lock before publishing pgno: readers that
             // observe the new page number must block until bytes are installed.
-            let mut data_guard = self.slots[avail_idx].data.lock();
-            if self.slots[avail_idx]
+            let slot = self.get_or_init_slot(avail_idx);
+            let mut data_guard = slot.data.lock();
+            if slot
                 .pgno
                 .compare_exchange(expected, pgno, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
@@ -3495,12 +3577,15 @@ impl FlatPageSlots {
         let Some(idx) = self.find_slot(page_no) else {
             return false;
         };
+        let Some(slot) = self.get_slot(idx) else {
+            return false;
+        };
         let pgno = page_no.get();
-        let mut data = self.slots[idx].data.lock();
-        if self.slots[idx].pgno.load(Ordering::Acquire) != pgno {
+        let mut data = slot.data.lock();
+        if slot.pgno.load(Ordering::Acquire) != pgno {
             return false;
         }
-        if self.slots[idx]
+        if slot
             .pgno
             .compare_exchange(pgno, SLOT_TOMBSTONE, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
@@ -3534,7 +3619,10 @@ impl FlatPageSlots {
         page_no: PageNumber,
         pool: &PageBufPool,
     ) -> Option<PageBuf> {
-        if self.slots[idx].pgno.load(Ordering::Acquire) == page_no.get() {
+        if self
+            .get_slot(idx)
+            .is_some_and(|slot| slot.pgno.load(Ordering::Acquire) == page_no.get())
+        {
             self.take_if_clean_in_slot(idx, page_no, pool)
         } else {
             self.take_if_clean_from_pool(page_no, pool)
@@ -3547,15 +3635,16 @@ impl FlatPageSlots {
         page_no: PageNumber,
         pool: &PageBufPool,
     ) -> Option<PageBuf> {
+        let slot = self.get_slot(idx)?;
         let pgno = page_no.get();
-        let mut data = self.slots[idx].data.lock();
+        let mut data = slot.data.lock();
         let reclaimable = data
             .as_ref()
             .is_some_and(|entry| !entry.is_dirty() && entry.buf.returns_to_pool(pool));
-        if self.slots[idx].pgno.load(Ordering::Acquire) != pgno || !reclaimable {
+        if slot.pgno.load(Ordering::Acquire) != pgno || !reclaimable {
             return None;
         }
-        if self.slots[idx]
+        if slot
             .pgno
             .compare_exchange(pgno, SLOT_TOMBSTONE, Ordering::AcqRel, Ordering::Relaxed)
             .is_err()
@@ -3577,10 +3666,11 @@ impl FlatPageSlots {
     fn remove_any_page(&self) -> Option<PageNumber> {
         let start = self.eviction_cursor.fetch_add(1, Ordering::Relaxed);
         self.find_map_occupied_from(start, |idx, page_no| {
+            let slot = self.get_slot(idx)?;
             let slot_pgno = page_no.get();
-            let mut data = self.slots[idx].data.lock();
-            if self.slots[idx].pgno.load(Ordering::Acquire) != slot_pgno
-                || self.slots[idx]
+            let mut data = slot.data.lock();
+            if slot.pgno.load(Ordering::Acquire) != slot_pgno
+                || slot
                     .pgno
                     .compare_exchange(
                         slot_pgno,
@@ -3615,25 +3705,32 @@ impl FlatPageSlots {
             return 0;
         }
         let mut removed = 0_usize;
-        for (idx, slot) in self.slots.iter().enumerate() {
-            // Pre-filter with Relaxed load: the AcqRel RMW is expensive on
-            // every slot even when the slot is already empty, which is the
-            // dominant shape for a mostly-drained flat table.
-            let observed = slot.pgno.load(Ordering::Relaxed);
-            if observed == SLOT_EMPTY {
+        for (chunk_idx, cell) in self.chunks.iter().enumerate() {
+            let Some(chunk) = cell.get() else {
                 continue;
-            }
-            let pgno = slot.pgno.swap(SLOT_EMPTY, Ordering::AcqRel);
-            if pgno != SLOT_EMPTY && pgno != SLOT_TOMBSTONE {
-                let mut data = slot.data.lock();
-                let _ = data.take();
-                // An insert that won the slot after the swap set its bit
-                // under this lock; keep the bit for its page number.
-                if slot.pgno.load(Ordering::Acquire) == SLOT_EMPTY {
-                    self.mark_vacant(idx);
+            };
+            let base = chunk_idx << FLAT_SLOTS_CHUNK_SHIFT;
+            for (offset, slot) in chunk.iter().enumerate() {
+                // Pre-filter with Relaxed load: the AcqRel RMW is expensive on
+                // every slot even when the slot is already empty, which is the
+                // dominant shape for a mostly-drained flat table.
+                let observed = slot.pgno.load(Ordering::Relaxed);
+                if observed == SLOT_EMPTY {
+                    continue;
                 }
-                drop(data);
-                removed += 1;
+                let idx = base + offset;
+                let pgno = slot.pgno.swap(SLOT_EMPTY, Ordering::AcqRel);
+                if pgno != SLOT_EMPTY && pgno != SLOT_TOMBSTONE {
+                    let mut data = slot.data.lock();
+                    let _ = data.take();
+                    // An insert that won the slot after the swap set its bit
+                    // under this lock; keep the bit for its page number.
+                    if slot.pgno.load(Ordering::Acquire) == SLOT_EMPTY {
+                        self.mark_vacant(idx);
+                    }
+                    drop(data);
+                    removed += 1;
+                }
             }
         }
         self.count.store(0, Ordering::Relaxed);
@@ -3650,8 +3747,7 @@ impl FlatPageSlots {
     }
 
     fn resident_pages(&self) -> Vec<PageNumber> {
-        self.slots
-            .iter()
+        self.iter_initialized_slots()
             .filter_map(PageSlot::stable_snapshot)
             .map(|snapshot| snapshot.page_no)
             .collect()
@@ -4517,9 +4613,11 @@ impl ShardedPageCache {
             return;
         }
 
-        if let Some(slot_idx) = self.flat_slots.find_slot(page_no) {
-            let guard = self.flat_slots.slots[slot_idx].data.lock();
-            if self.flat_slots.slots[slot_idx].pgno.load(Ordering::Acquire) == page_no.get()
+        if let Some(slot_idx) = self.flat_slots.find_slot(page_no)
+            && let Some(slot) = self.flat_slots.get_slot(slot_idx)
+        {
+            let guard = slot.data.lock();
+            if slot.pgno.load(Ordering::Acquire) == page_no.get()
                 && let Some(ref entry) = *guard
             {
                 entry.record_access();
@@ -4547,9 +4645,11 @@ impl ShardedPageCache {
             return;
         }
 
-        if let Some(slot_idx) = self.flat_slots.find_slot(page_no) {
-            let guard = self.flat_slots.slots[slot_idx].data.lock();
-            if self.flat_slots.slots[slot_idx].pgno.load(Ordering::Acquire) == page_no.get()
+        if let Some(slot_idx) = self.flat_slots.find_slot(page_no)
+            && let Some(slot) = self.flat_slots.get_slot(slot_idx)
+        {
+            let guard = slot.data.lock();
+            if slot.pgno.load(Ordering::Acquire) == page_no.get()
                 && let Some(ref entry) = *guard
                 && entry.matches_write_snapshot(snapshot)
             {
@@ -4578,9 +4678,11 @@ impl ShardedPageCache {
             return Some(entry.page_write_snapshot());
         }
 
-        if let Some(slot_idx) = self.flat_slots.find_slot(page_no) {
-            let mut guard = self.flat_slots.slots[slot_idx].data.lock();
-            if self.flat_slots.slots[slot_idx].pgno.load(Ordering::Acquire) == page_no.get()
+        if let Some(slot_idx) = self.flat_slots.find_slot(page_no)
+            && let Some(slot) = self.flat_slots.get_slot(slot_idx)
+        {
+            let mut guard = slot.data.lock();
+            if slot.pgno.load(Ordering::Acquire) == page_no.get()
                 && let Some(ref mut entry) = *guard
             {
                 self.flat_slots.hits.fetch_add(1, Ordering::Relaxed);
@@ -4899,9 +5001,11 @@ impl ShardedPageCache {
             return result;
         }
         // Flat slots (bd-eorms) — find_slot is lock-free; data Mutex on hit only
-        if let Some(slot_idx) = self.flat_slots.find_slot(page_no) {
-            let guard = self.flat_slots.slots[slot_idx].data.lock();
-            if self.flat_slots.slots[slot_idx].pgno.load(Ordering::Acquire) == page_no.get()
+        if let Some(slot_idx) = self.flat_slots.find_slot(page_no)
+            && let Some(slot) = self.flat_slots.get_slot(slot_idx)
+        {
+            let guard = slot.data.lock();
+            if slot.pgno.load(Ordering::Acquire) == page_no.get()
                 && let Some(ref buf) = *guard
             {
                 self.flat_slots.hits.fetch_add(1, Ordering::Relaxed);
@@ -4941,9 +5045,11 @@ impl ShardedPageCache {
             return result;
         }
         // Flat slots (bd-eorms)
-        if let Some(slot_idx) = self.flat_slots.find_slot(page_no) {
-            let mut guard = self.flat_slots.slots[slot_idx].data.lock();
-            if self.flat_slots.slots[slot_idx].pgno.load(Ordering::Acquire) == page_no.get()
+        if let Some(slot_idx) = self.flat_slots.find_slot(page_no)
+            && let Some(slot) = self.flat_slots.get_slot(slot_idx)
+        {
+            let mut guard = slot.data.lock();
+            if slot.pgno.load(Ordering::Acquire) == page_no.get()
                 && let Some(ref mut buf) = *guard
             {
                 self.flat_slots.hits.fetch_add(1, Ordering::Relaxed);
@@ -5739,8 +5845,7 @@ impl ShardedPageCache {
         let mut total_pages = self.flat_slots.len();
         let flat_snapshots: Vec<PageCachePageSnapshot> = self
             .flat_slots
-            .slots
-            .iter()
+            .iter_initialized_slots()
             .filter_map(PageSlot::stable_snapshot)
             .collect();
         let capture_queue_snapshot = {
@@ -5836,8 +5941,7 @@ impl ShardedPageCache {
         } else {
             snapshots.extend(
                 self.flat_slots
-                    .slots
-                    .iter()
+                    .iter_initialized_slots()
                     .filter_map(PageSlot::stable_snapshot),
             );
 
@@ -5911,8 +6015,7 @@ impl ShardedPageCache {
 
         for snapshot in self
             .flat_slots
-            .slots
-            .iter()
+            .iter_initialized_slots()
             .filter_map(PageSlot::stable_snapshot)
         {
             let idx = self.shard_index(snapshot.page_no);
@@ -9066,8 +9169,7 @@ mod tests {
 
         let flat_residents = cache
             .flat_slots
-            .slots
-            .iter()
+            .iter_initialized_slots()
             .filter_map(PageSlot::stable_snapshot)
             .filter(|snapshot| snapshot.page_no == page_no)
             .count();
@@ -9565,7 +9667,7 @@ mod tests {
     #[test]
     fn test_bd_w4pr1_13_18_forgotten_pages_from_one_flat_sweep_probe_short() {
         let flat = FlatPageSlots::new(16_384);
-        assert_eq!(flat.slots.len(), 16_384);
+        assert_eq!(flat.capacity(), 16_384);
         let universe: Vec<PageNumber> = (1..=8_300_u32)
             .map(|page| PageNumber::new(page).unwrap())
             .collect();
@@ -9636,8 +9738,8 @@ mod tests {
     /// and `count` is its population.
     fn bd_w4pr1_13_18_assert_bits_match(slots: &FlatPageSlots, context: &str) {
         let mut holding = 0_usize;
-        for idx in 0..slots.slots.len() {
-            let raw = slots.slots[idx].pgno.load(Ordering::Acquire);
+        for idx in 0..slots.capacity() {
+            let raw = slots.slot_pgno_or_empty(idx, Ordering::Acquire);
             let holds_page = raw != SLOT_EMPTY && raw != SLOT_TOMBSTONE;
             holding += usize::from(holds_page);
             assert_eq!(
@@ -9660,9 +9762,9 @@ mod tests {
     /// once.
     fn bd_w4pr1_13_18_linear_walk(slots: &FlatPageSlots, start: usize) -> Vec<(usize, PageNumber)> {
         let mut seen = Vec::new();
-        for offset in 0..slots.slots.len() {
+        for offset in 0..slots.capacity() {
             let idx = start.wrapping_add(offset) & slots.mask;
-            let raw = slots.slots[idx].pgno.load(Ordering::Relaxed);
+            let raw = slots.slot_pgno_or_empty(idx, Ordering::Relaxed);
             if raw == SLOT_EMPTY || raw == SLOT_TOMBSTONE {
                 continue;
             }
@@ -9706,7 +9808,7 @@ mod tests {
         let pool = PageBufPool::new(PageSize::DEFAULT, 2_048);
         let foreign_pool = PageBufPool::new(PageSize::DEFAULT, 2_048);
         let slots = FlatPageSlots::new(FLAT_SLOTS_MIN_CAPACITY);
-        let capacity = slots.slots.len();
+        let capacity = slots.capacity();
         assert_eq!(capacity, FLAT_SLOTS_MIN_CAPACITY);
         assert_eq!(slots.occupied.len(), capacity / 64);
         let mut counts = [0_usize; 9];
@@ -9828,7 +9930,7 @@ mod tests {
                 let _ = slots.try_insert(page, pool.acquire().unwrap());
             }
             bd_w4pr1_13_18_assert_bits_match(&slots, "next_occupied_after table");
-            for idx in 0..slots.slots.len() {
+            for idx in 0..slots.capacity() {
                 assert_eq!(
                     slots.next_occupied_after(idx),
                     reference(&slots, idx),
@@ -9837,7 +9939,7 @@ mod tests {
             }
         }
         let crafted = FlatPageSlots::new(FLAT_SLOTS_MIN_CAPACITY);
-        let last = crafted.slots.len() - 1;
+        let last = crafted.capacity() - 1;
         let page_at = |slot: usize| {
             (1..=1_000_000_u32)
                 .map(|page| PageNumber::new(page).unwrap())
@@ -9872,9 +9974,9 @@ mod tests {
                 .flat_slots
                 .eviction_cursor
                 .fetch_add(1, Ordering::Relaxed);
-            for offset in 0..cache.flat_slots.slots.len() {
+            for offset in 0..cache.flat_slots.capacity() {
                 let idx = start.wrapping_add(offset) & cache.flat_slots.mask;
-                let raw = cache.flat_slots.slots[idx].pgno.load(Ordering::Relaxed);
+                let raw = cache.flat_slots.slot_pgno_or_empty(idx, Ordering::Relaxed);
                 if raw == SLOT_EMPTY || raw == SLOT_TOMBSTONE {
                     continue;
                 }
@@ -11543,14 +11645,17 @@ mod tests {
         assert!(slots.try_insert(old_page, old_buf).unwrap());
 
         let slot_idx = slots.find_slot(old_page).unwrap();
-        let slot = &slots.slots[slot_idx];
+        let slot = slots.get_slot(slot_idx).unwrap();
         let mut guard = slot.data.lock();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
         let slots_for_thread = std::sync::Arc::clone(&slots);
         let barrier_for_thread = std::sync::Arc::clone(&barrier);
 
         let handle = std::thread::spawn(move || {
-            slots_for_thread.slots[slot_idx].stable_snapshot_with_barrier(&barrier_for_thread)
+            slots_for_thread
+                .get_slot(slot_idx)
+                .unwrap()
+                .stable_snapshot_with_barrier(&barrier_for_thread)
         });
 
         barrier.wait();
@@ -11575,7 +11680,7 @@ mod tests {
         let slots = std::sync::Arc::new(FlatPageSlots::new(8));
         let page_no = PageNumber::ONE;
         let slot_idx = slots.hash_pgno(page_no.get());
-        let slot = &slots.slots[slot_idx];
+        let slot = slots.get_or_init_slot(slot_idx);
         let guard = slot.data.lock();
         let start = std::sync::Arc::new(std::sync::Barrier::new(2));
         let thread_slots = std::sync::Arc::clone(&slots);
@@ -12668,9 +12773,14 @@ mod tests {
         let cache = ShardedPageCache::with_max_buffers(PageSize::DEFAULT, DEFAULT_PAGE_BUFFER_MAX);
 
         assert_eq!(
-            cache.flat_slots.slots.len(),
+            cache.flat_slots.capacity(),
             FLAT_SLOTS_TARGET_CAPACITY,
             "flat-slot front-cache should stay bounded even when the buffer pool ceiling is large"
+        );
+        assert_eq!(
+            cache.flat_slots.allocated_chunk_count(),
+            0,
+            "flat-slot chunks should allocate lazily instead of eagerly faulting 1.7 MiB on open"
         );
     }
 
@@ -12683,10 +12793,11 @@ mod tests {
         );
 
         assert_eq!(
-            cache.flat_slots.slots.len(),
+            cache.flat_slots.capacity(),
             FLAT_SLOTS_MIN_CAPACITY,
             "tiny databases should not allocate the full flat-slot target on open"
         );
+        assert_eq!(cache.flat_slots.allocated_chunk_count(), 0);
     }
 
     #[test]
@@ -12698,9 +12809,20 @@ mod tests {
         );
 
         assert_eq!(
-            cache.flat_slots.slots.len(),
+            cache.flat_slots.capacity(),
             FLAT_SLOTS_TARGET_CAPACITY,
             "large databases should still get the full lock-free front-cache cap"
+        );
+        assert_eq!(
+            cache.flat_slots.allocated_chunk_count(),
+            0,
+            "large-DB open must not eagerly allocate all 128 flat-slot chunks before caching pages"
+        );
+        cache.insert_buffer(PageNumber::ONE, PageBuf::new(PageSize::DEFAULT));
+        assert_eq!(
+            cache.flat_slots.allocated_chunk_count(),
+            1,
+            "caching page 1 alone should initialize only one 128-slot chunk"
         );
     }
 
@@ -14244,8 +14366,7 @@ mod tests {
         );
         assert!(
             slots
-                .slots
-                .iter()
+                .iter_initialized_slots()
                 .all(|slot| slot.pgno.load(Ordering::Acquire) == SLOT_EMPTY),
             "clear should restore every flat slot to the empty sentinel"
         );

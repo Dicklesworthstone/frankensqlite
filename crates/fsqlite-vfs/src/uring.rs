@@ -1944,6 +1944,10 @@ impl VfsFile for IoUringFile {
         self.inner.claim_wal_lifetime_before_join(cx)
     }
 
+    fn promote_held_shared_to_wal_lifetime_claim(&mut self) -> Result<bool> {
+        self.inner.promote_held_shared_to_wal_lifetime_claim()
+    }
+
     fn mvcc_shm_map(&mut self, cx: &Cx, payload_bytes: u64, create: bool) -> Result<ShmRegion> {
         self.inner.mvcc_shm_map(cx, payload_bytes, create)
     }

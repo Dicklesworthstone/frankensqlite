@@ -780,7 +780,7 @@ impl Connection {
             true,
             false,
             Vec::new(),
-            Some(self.statement_parallel_workers()),
+            Some(self.statement_parallel_workers_for_program(&plan.program)),
             false,
         );
         let mut engine = match prepared {

@@ -1004,7 +1004,9 @@ struct RingBuf {
 impl RingBuf {
     fn new(capacity: usize) -> Self {
         Self {
-            buf: Vec::with_capacity(capacity),
+            // Allocate lazily on first push so short-lived read-only opens do
+            // not eagerly reserve and zero a 1024-entry conflict buffer.
+            buf: Vec::new(),
             capacity,
             head: 0,
             len: 0,

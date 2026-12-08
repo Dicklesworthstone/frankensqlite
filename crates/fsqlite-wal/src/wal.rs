@@ -1041,6 +1041,46 @@ impl<F: VfsFile> WalFile<F> {
     /// callers must refuse reads until a later validated rebinding succeeds.
     /// This never creates, truncates, or writes the WAL file.
     pub async fn rebuild_state_from_file(&mut self, cx: &Cx) -> Result<()> {
+        self.rebuild_state_from_file_with_options(cx, true, None)
+            .await
+    }
+
+    /// Rebuild internal state while the caller already holds the exclusive WAL
+    /// write/recovery lock (`bd-w4pr1.13.10`).
+    ///
+    /// Attempt 1 skips the advisory WAL header lock (`lock_first_attempt = false`).
+    /// When the handle is already headerless and `observed_file_size == Some(0)`
+    /// was proved under that same lock on the same inode, records the fresh
+    /// empty headerless observation directly without re-reading the 0-byte file.
+    pub async fn rebuild_state_from_file_under_write_lock(
+        &mut self,
+        cx: &Cx,
+        observed_file_size: Option<u64>,
+    ) -> Result<()> {
+        self.rebuild_state_from_file_with_options(cx, false, observed_file_size)
+            .await
+    }
+
+    /// Record a freshly observed empty (0-byte) headerless WAL state without
+    /// re-probing disk, for callers that just proved the same inode has size 0
+    /// under the active reader/recovery boundary (`bd-w4pr1.13.10`).
+    pub fn note_observed_empty_headerless(&mut self) {
+        self.last_fsynced_frame_count = 0;
+        self.frame_headers.clear();
+        self.stale_tail = None;
+        self.last_scan_stop = None;
+        self.frame_count = 0;
+        self.last_commit = None;
+        self.headerless_observation = Some(next_headerless_observation());
+        log_replay_decision("rebuild", 0, 0, "headerless_observed_zero_no_frames");
+    }
+
+    async fn rebuild_state_from_file_with_options(
+        &mut self,
+        cx: &Cx,
+        lock_first_attempt: bool,
+        observed_file_size: Option<u64>,
+    ) -> Result<()> {
         // Generation changes, shrink, and explicit native index recovery must
         // fully revalidate this descriptor. Its prior sync watermark cannot
         // authorize frames in the rebuilt view, so clear it
@@ -1051,9 +1091,23 @@ impl<F: VfsFile> WalFile<F> {
         self.stale_tail = None;
         self.last_scan_stop = None;
 
+        if self.headerless_observation.is_some() && observed_file_size == Some(0) {
+            self.frame_count = 0;
+            self.last_commit = None;
+            self.headerless_observation = Some(next_headerless_observation());
+            log_replay_decision("rebuild", 0, 0, "headerless_observed_zero_no_frames");
+            return Ok(());
+        }
+
         // A torn read of an in-progress header rewrite is retried (bd-mlz2t).
-        let Some((header, header_checksum)) =
-            read_wal_header_torn_tolerant(&self.file, cx, "rebuild", self.frame_count).await?
+        let Some((header, header_checksum)) = read_wal_header_torn_tolerant_with_lock_policy(
+            &self.file,
+            cx,
+            "rebuild",
+            self.frame_count,
+            lock_first_attempt,
+        )
+        .await?
         else {
             // Shorter than a header: no frames, as stock SQLite reads it
             // (bd-yxqs9). The previous view's frames are gone with it.

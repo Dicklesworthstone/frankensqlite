@@ -3807,7 +3807,7 @@ impl Default for RuntimeConfig {
 /// Process-global runtime handle shared by all database regions.
 pub struct RuntimeContext {
     runtime_id: u64,
-    config: RuntimeConfig,
+    config: OnceLock<RuntimeConfig>,
     root_cx: Cx,
     #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
     native_runtime_handle: Option<asupersync::runtime::RuntimeHandle>,
@@ -3828,7 +3828,7 @@ impl std::fmt::Debug for RuntimeContext {
         let mut debug = f.debug_struct("RuntimeContext");
         debug
             .field("runtime_id", &self.runtime_id)
-            .field("config", &self.config)
+            .field("config", &self.config.get())
             .field("root_cx", &self.root_cx);
         #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
         debug.field(
@@ -3845,6 +3845,12 @@ impl std::fmt::Debug for RuntimeContext {
 }
 
 impl RuntimeContext {
+    fn once_config(config: RuntimeConfig) -> OnceLock<RuntimeConfig> {
+        let cell = OnceLock::new();
+        let _ = cell.set(config);
+        cell
+    }
+
     fn detached_root_cx() -> Cx {
         Cx::detached_rebind().with_trace_context(next_trace_id(), 0, 0)
     }
@@ -3876,7 +3882,23 @@ impl RuntimeContext {
     pub fn new(config: RuntimeConfig) -> Self {
         Self {
             runtime_id: NEXT_RUNTIME_ID.fetch_add(1, AtomicOrdering::Relaxed),
-            config,
+            config: Self::once_config(config),
+            root_cx: Self::detached_root_cx(),
+            #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+            native_runtime_handle: Self::current_native_runtime_handle(),
+            #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+            io_native_cx: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Create a runtime context with lazily initialized default configuration,
+    /// avoiding eager Linux cgroup `available_parallelism()` probes on open
+    /// when callers never inspect [`Self::config`] (`bd-w4pr1.13.10`).
+    #[must_use]
+    fn new_lazy_default() -> Self {
+        Self {
+            runtime_id: NEXT_RUNTIME_ID.fetch_add(1, AtomicOrdering::Relaxed),
+            config: OnceLock::new(),
             root_cx: Self::detached_root_cx(),
             #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
             native_runtime_handle: Self::current_native_runtime_handle(),
@@ -3901,7 +3923,20 @@ impl RuntimeContext {
     fn new_process_global(config: RuntimeConfig) -> Self {
         Self {
             runtime_id: NEXT_RUNTIME_ID.fetch_add(1, AtomicOrdering::Relaxed),
-            config,
+            config: Self::once_config(config),
+            root_cx: Self::detached_root_cx(),
+            #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+            native_runtime_handle: None,
+            #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+            io_native_cx: std::sync::OnceLock::new(),
+        }
+    }
+
+    #[must_use]
+    fn new_process_global_lazy_default() -> Self {
+        Self {
+            runtime_id: NEXT_RUNTIME_ID.fetch_add(1, AtomicOrdering::Relaxed),
+            config: OnceLock::new(),
             root_cx: Self::detached_root_cx(),
             #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
             native_runtime_handle: None,
@@ -3919,7 +3954,7 @@ impl RuntimeContext {
     pub fn new_with_root_cx(config: RuntimeConfig, root_cx: &Cx) -> Self {
         Self {
             runtime_id: NEXT_RUNTIME_ID.fetch_add(1, AtomicOrdering::Relaxed),
-            config,
+            config: Self::once_config(config),
             root_cx: Self::derived_root_cx(root_cx),
             #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
             native_runtime_handle: Self::current_native_runtime_handle(),
@@ -4009,8 +4044,8 @@ impl RuntimeContext {
 
     /// Access the runtime configuration.
     #[must_use]
-    pub const fn config(&self) -> &RuntimeConfig {
-        &self.config
+    pub fn config(&self) -> &RuntimeConfig {
+        self.config.get_or_init(RuntimeConfig::default)
     }
 
     /// Return the active process-global runtime context.
@@ -4022,7 +4057,7 @@ impl RuntimeContext {
 
 impl Default for RuntimeContext {
     fn default() -> Self {
-        Self::new(RuntimeConfig::default())
+        Self::new_lazy_default()
     }
 }
 
@@ -4033,7 +4068,7 @@ fn global_runtime_context() -> Arc<RuntimeContext> {
     let slot = GLOBAL_RUNTIME_CONTEXT.get_or_init(|| Mutex::new(None));
     let mut guard = lock_unpoisoned(slot);
     Arc::clone(guard.get_or_insert_with(|| {
-        Arc::new(RuntimeContext::new_process_global(RuntimeConfig::default()))
+        Arc::new(RuntimeContext::new_process_global_lazy_default())
     }))
 }
 
@@ -4500,8 +4535,11 @@ impl PagerBackend {
         {
             let vfs = UnixVfs::new();
             let path = Path::new(path);
-            vfs.access(cx, path, AccessFlags::EXISTS).unwrap_or(false)
-                && !vfs.access(cx, path, AccessFlags::READWRITE).unwrap_or(true)
+            // Check READWRITE first: an existing writable file (the dominant
+            // case) short-circuits in a single access(R_OK|W_OK) syscall
+            // instead of issuing F_OK followed by R_OK|W_OK (bd-w4pr1.13.10).
+            !vfs.access(cx, path, AccessFlags::READWRITE).unwrap_or(true)
+                && vfs.access(cx, path, AccessFlags::EXISTS).unwrap_or(false)
         }
 
         #[cfg(not(all(feature = "native", unix)))]
@@ -4511,32 +4549,38 @@ impl PagerBackend {
         }
     }
 
-    /// bd-reality-check-1022-llk6g.35: whether an existing `-wal` or `-shm`
-    /// companion for `path` exists on disk and cannot be opened for writing.
+    /// bd-reality-check-1022-llk6g.35: probe `-wal` and `-shm` companions for
+    /// `path`, returning `(any_readonly, shm_existed)`.
     ///
-    /// Uses `access(2)` only (never opens a probe descriptor). Callers keep
-    /// the read-only fallback only when the opened database is actually in WAL
-    /// mode, so a stray read-only `-wal`/`-shm` beside a rollback-journal file
-    /// does not downgrade a writable rollback open.
-    fn wal_companion_is_read_only(path: &str, cx: &Cx) -> bool {
+    /// Uses `access(2)` only (never opens a probe descriptor). Returning
+    /// `shm_existed` also lets connection bootstrap avoid a redundant second
+    /// `stat(-shm)` when deciding whether to request first-attach EXCLUSIVE DMS
+    /// (`bd-w4pr1.13.10`). Callers keep the read-only fallback only when the
+    /// opened database is actually in WAL mode, so a stray read-only
+    /// `-wal`/`-shm` beside a rollback-journal file does not downgrade a
+    /// writable rollback open.
+    fn probe_wal_companions(path: &str, cx: &Cx) -> (bool, bool) {
         #[cfg(all(feature = "native", unix))]
         {
             let vfs = UnixVfs::new();
             let wal_path = PathBuf::from(format!("{path}-wal"));
             let shm_path = PathBuf::from(format!("{path}-shm"));
-            [wal_path, shm_path].iter().any(|companion| {
-                vfs.access(cx, companion, AccessFlags::EXISTS)
-                    .unwrap_or(false)
-                    && !vfs
-                        .access(cx, companion, AccessFlags::READWRITE)
-                        .unwrap_or(true)
-            })
+            let wal_readonly = vfs.access(cx, &wal_path, AccessFlags::EXISTS).unwrap_or(false)
+                && !vfs
+                    .access(cx, &wal_path, AccessFlags::READWRITE)
+                    .unwrap_or(true);
+            let shm_existed = vfs.access(cx, &shm_path, AccessFlags::EXISTS).unwrap_or(false);
+            let shm_readonly = shm_existed
+                && !vfs
+                    .access(cx, &shm_path, AccessFlags::READWRITE)
+                    .unwrap_or(true);
+            (wal_readonly || shm_readonly, shm_existed)
         }
 
         #[cfg(not(all(feature = "native", unix)))]
         {
             let _ = (path, cx);
-            false
+            (false, true)
         }
     }
 
@@ -5446,15 +5490,16 @@ impl PagerBackend {
                 } else {
                     ConnectionPagerOpenMode::CreateIfMissing
                 };
-                let pager = SimplePager::open_for_connection_with_cx_and_page_buffer_max(
-                    cx,
-                    vfs,
-                    &db_path,
-                    requested_page_size,
-                    page_buffer_max,
-                    mode,
-                )
-                .await?;
+                let pager =
+                    SimplePager::open_for_connection_resolved_path_with_cx_and_page_buffer_max(
+                        cx,
+                        vfs,
+                        &db_path,
+                        requested_page_size,
+                        page_buffer_max,
+                        mode,
+                    )
+                    .await?;
                 Ok(Self::IoUring(Arc::new(pager)))
             }
             #[cfg(all(feature = "native", unix, not(target_os = "linux")))]
@@ -5466,15 +5511,16 @@ impl PagerBackend {
                 } else {
                     ConnectionPagerOpenMode::CreateIfMissing
                 };
-                let pager = SimplePager::open_for_connection_with_cx_and_page_buffer_max(
-                    cx,
-                    vfs,
-                    &db_path,
-                    requested_page_size,
-                    page_buffer_max,
-                    mode,
-                )
-                .await?;
+                let pager =
+                    SimplePager::open_for_connection_resolved_path_with_cx_and_page_buffer_max(
+                        cx,
+                        vfs,
+                        &db_path,
+                        requested_page_size,
+                        page_buffer_max,
+                        mode,
+                    )
+                    .await?;
                 Ok(Self::Unix(Arc::new(pager)))
             }
             #[cfg(all(feature = "native", target_os = "windows"))]
@@ -5486,15 +5532,16 @@ impl PagerBackend {
                 } else {
                     ConnectionPagerOpenMode::CreateIfMissing
                 };
-                let pager = SimplePager::open_for_connection_with_cx_and_page_buffer_max(
-                    cx,
-                    vfs,
-                    &db_path,
-                    requested_page_size,
-                    page_buffer_max,
-                    mode,
-                )
-                .await?;
+                let pager =
+                    SimplePager::open_for_connection_resolved_path_with_cx_and_page_buffer_max(
+                        cx,
+                        vfs,
+                        &db_path,
+                        requested_page_size,
+                        page_buffer_max,
+                        mode,
+                    )
+                    .await?;
                 Ok(Self::Windows(Arc::new(pager)))
             }
             #[cfg(any(not(feature = "native"), not(any(unix, target_os = "windows"))))]
@@ -5518,45 +5565,48 @@ impl PagerBackend {
         {
             let vfs = IoUringVfs::new();
             let db_path = PathBuf::from(path);
-            let pager = SimplePager::open_for_connection_with_cx_and_page_buffer_max(
-                cx,
-                vfs,
-                &db_path,
-                PageSize::DEFAULT,
-                page_buffer_max,
-                ConnectionPagerOpenMode::ExistingOnly(expected_identity),
-            )
-            .await?;
+            let pager =
+                SimplePager::open_for_connection_resolved_path_with_cx_and_page_buffer_max(
+                    cx,
+                    vfs,
+                    &db_path,
+                    PageSize::DEFAULT,
+                    page_buffer_max,
+                    ConnectionPagerOpenMode::ExistingOnly(expected_identity),
+                )
+                .await?;
             Ok(Self::IoUring(Arc::new(pager)))
         }
         #[cfg(all(feature = "native", unix, not(target_os = "linux")))]
         {
             let vfs = UnixVfs::new();
             let db_path = PathBuf::from(path);
-            let pager = SimplePager::open_for_connection_with_cx_and_page_buffer_max(
-                cx,
-                vfs,
-                &db_path,
-                PageSize::DEFAULT,
-                page_buffer_max,
-                ConnectionPagerOpenMode::ExistingOnly(expected_identity),
-            )
-            .await?;
+            let pager =
+                SimplePager::open_for_connection_resolved_path_with_cx_and_page_buffer_max(
+                    cx,
+                    vfs,
+                    &db_path,
+                    PageSize::DEFAULT,
+                    page_buffer_max,
+                    ConnectionPagerOpenMode::ExistingOnly(expected_identity),
+                )
+                .await?;
             Ok(Self::Unix(Arc::new(pager)))
         }
         #[cfg(all(feature = "native", target_os = "windows"))]
         {
             let vfs = fsqlite_vfs::WindowsVfs::new();
             let db_path = PathBuf::from(path);
-            let pager = SimplePager::open_for_connection_with_cx_and_page_buffer_max(
-                cx,
-                vfs,
-                &db_path,
-                PageSize::DEFAULT,
-                page_buffer_max,
-                ConnectionPagerOpenMode::ExistingOnly(expected_identity),
-            )
-            .await?;
+            let pager =
+                SimplePager::open_for_connection_resolved_path_with_cx_and_page_buffer_max(
+                    cx,
+                    vfs,
+                    &db_path,
+                    PageSize::DEFAULT,
+                    page_buffer_max,
+                    ConnectionPagerOpenMode::ExistingOnly(expected_identity),
+                )
+                .await?;
             Ok(Self::Windows(Arc::new(pager)))
         }
         #[cfg(any(not(feature = "native"), not(any(unix, target_os = "windows"))))]
@@ -5600,15 +5650,16 @@ impl PagerBackend {
         {
             let vfs = IoUringVfs::new();
             let db_path = PathBuf::from(path);
-            let mut pager = SimplePager::open_for_connection_with_cx_and_page_buffer_max(
-                cx,
-                vfs,
-                &db_path,
-                PageSize::DEFAULT,
-                page_buffer_max,
-                mode,
-            )
-            .await?;
+            let mut pager =
+                SimplePager::open_for_connection_resolved_path_with_cx_and_page_buffer_max(
+                    cx,
+                    vfs,
+                    &db_path,
+                    PageSize::DEFAULT,
+                    page_buffer_max,
+                    mode,
+                )
+                .await?;
             let _ = pager.enable_single_connection_cache_fast_path();
             Ok(Self::IoUring(Arc::new(pager)))
         }
@@ -5616,15 +5667,16 @@ impl PagerBackend {
         {
             let vfs = UnixVfs::new();
             let db_path = PathBuf::from(path);
-            let mut pager = SimplePager::open_for_connection_with_cx_and_page_buffer_max(
-                cx,
-                vfs,
-                &db_path,
-                PageSize::DEFAULT,
-                page_buffer_max,
-                mode,
-            )
-            .await?;
+            let mut pager =
+                SimplePager::open_for_connection_resolved_path_with_cx_and_page_buffer_max(
+                    cx,
+                    vfs,
+                    &db_path,
+                    PageSize::DEFAULT,
+                    page_buffer_max,
+                    mode,
+                )
+                .await?;
             let _ = pager.enable_single_connection_cache_fast_path();
             Ok(Self::Unix(Arc::new(pager)))
         }
@@ -5632,15 +5684,16 @@ impl PagerBackend {
         {
             let vfs = fsqlite_vfs::WindowsVfs::new();
             let db_path = PathBuf::from(path);
-            let mut pager = SimplePager::open_for_connection_with_cx_and_page_buffer_max(
-                cx,
-                vfs,
-                &db_path,
-                PageSize::DEFAULT,
-                page_buffer_max,
-                mode,
-            )
-            .await?;
+            let mut pager =
+                SimplePager::open_for_connection_resolved_path_with_cx_and_page_buffer_max(
+                    cx,
+                    vfs,
+                    &db_path,
+                    PageSize::DEFAULT,
+                    page_buffer_max,
+                    mode,
+                )
+                .await?;
             let _ = pager.enable_single_connection_cache_fast_path();
             Ok(Self::Windows(Arc::new(pager)))
         }
@@ -5906,6 +5959,34 @@ impl PagerBackend {
     async fn begin(&self, cx: &Cx, mode: TransactionMode) -> Result<TransactionKind> {
         let mut none = None;
         self.begin_reusing(cx, mode, &mut none).await
+    }
+
+    /// Begin the initial open-time read-only reload transaction while borrowing
+    /// the pager's `Open` maintenance lease for WAL-index recovery
+    /// (`bd-w4pr1.13.10`).
+    #[cfg(all(feature = "native", unix))]
+    async fn begin_read_only_for_open(&self, cx: &Cx) -> Result<TransactionKind> {
+        match self {
+            Self::Memory(p) => p
+                .begin_read_only_for_open(cx)
+                .await
+                .map(TransactionKind::Memory),
+            #[cfg(all(feature = "native", target_os = "linux"))]
+            Self::IoUring(p) => p
+                .begin_read_only_for_open(cx)
+                .await
+                .map(TransactionKind::IoUring),
+            #[cfg(all(feature = "native", unix))]
+            Self::Unix(p) => p
+                .begin_read_only_for_open(cx)
+                .await
+                .map(TransactionKind::Unix),
+            #[cfg(all(feature = "native", target_os = "windows"))]
+            Self::Windows(p) => p
+                .begin_read_only_for_open(cx)
+                .await
+                .map(TransactionKind::Windows),
+        }
     }
 
     /// Begin a new transaction, reusing a clean finished `TransactionKind`
@@ -6215,6 +6296,18 @@ impl PagerBackend {
             Self::Unix(p) => p.downgrade_to_readonly_shm(),
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => p.downgrade_to_readonly_shm(),
+        }
+    }
+
+    fn has_wal_backend(&self) -> bool {
+        match self {
+            Self::Memory(p) => p.has_wal_backend(),
+            #[cfg(all(feature = "native", target_os = "linux"))]
+            Self::IoUring(p) => p.has_wal_backend(),
+            #[cfg(all(feature = "native", unix))]
+            Self::Unix(p) => p.has_wal_backend(),
+            #[cfg(all(feature = "native", target_os = "windows"))]
+            Self::Windows(p) => p.has_wal_backend(),
         }
     }
 
@@ -7205,9 +7298,18 @@ where
     V: Vfs + Send + Sync + 'static,
     V::File: Send + Sync + 'static,
 {
-    let opened_wal = match pager.take_bootstrap_wal_probe(wal_path) {
-        Some(wal) => Some(wal),
-        None => open_valid_wal_for_install(pager, &vfs, cx, wal_path, true).await?,
+    let (opened_wal, wal_existed) = match pager.take_bootstrap_wal_probe(wal_path) {
+        Some(wal) => (Some(wal), true),
+        None => {
+            if vfs.access(cx, wal_path, AccessFlags::EXISTS)? {
+                (
+                    open_valid_wal_for_install(pager, &vfs, cx, wal_path, true).await?,
+                    true,
+                )
+            } else {
+                (None, false)
+            }
+        }
     };
     if let Some(wal) = opened_wal {
         if wal_needs_live_fec_repair(&wal, &vfs, pager, wal_path)
@@ -7220,19 +7322,35 @@ where
             return install_opened_wal_backend(pager, cx, vfs, wal_path, wal, true);
         }
     }
-    // bd-reality-check-1022-llk6g.5.6: in a database that is already in WAL
-    // mode, a WAL shorter than its header beside a `-shm` has no frames, as
-    // stock reads it, and its next writer writes the header under the append
-    // gate. Initializing it here takes EXCLUSIVE on the main file, which any
-    // peer's open transaction blocks (a stock reader included), so the open
-    // waited out the bootstrap retry (~35 s). A database entering WAL mode is
-    // changing its file format, which is whole-image maintenance anyway; the
-    // zero-byte WAL an earlier exit from WAL mode left is initialized as before.
+    // bd-reality-check-1022-llk6g.5.6 & bd-w4pr1.13.10: in a database that is
+    // already in WAL mode, a missing or zero-byte WAL (or a WAL shorter than
+    // its header beside a `-shm`) has no frames, as stock reads it, and its
+    // next writer writes the header and syncs the parent directory
+    // (UNIXFILE_DIRSYNC) under the append gate. Initializing it eagerly under
+    // `with_wal_initialization` takes EXCLUSIVE on the main file (which any
+    // peer's open transaction blocks) and pays pwrite64 + fdatasync(-wal) +
+    // fsync(parent_dir) on every read-only open of a cleanly closed WAL DB.
+    // A database entering WAL mode (`pager.journal_mode() != JournalMode::Wal`)
+    // is changing its file format and keeps fenced initialization as before.
     if pager.journal_mode() == JournalMode::Wal
-        && let Some(wal) =
-            open_headerless_wal_for_install(&vfs, cx, wal_path, pager.page_size().get())?
+        && let Some(wal) = open_or_create_headerless_wal_for_install(
+            pager,
+            &vfs,
+            cx,
+            wal_path,
+            pager.page_size().get(),
+            wal_existed,
+        )
+        .await?
     {
-        return install_opened_wal_backend(pager, cx, vfs, wal_path, wal, true);
+        if !wal.is_headerless()
+            && wal_needs_live_fec_repair(&wal, &vfs, pager, wal_path)
+            && !wal_scan_stop_is_live_writers_tail(pager, &vfs, cx, wal_path, &wal).await
+        {
+            let _ = wal.close(cx);
+        } else {
+            return install_opened_wal_backend(pager, cx, vfs, wal_path, wal, true);
+        }
     }
     let mut state = (
         vfs,
@@ -7577,6 +7695,77 @@ fn open_headerless_wal_for_install<V: Vfs>(
         return Ok(None);
     }
     Ok(Some(WalFile::open_headerless(file, page_size)))
+}
+
+/// bd-w4pr1.13.10: open an existing header-less WAL beside `-shm`, OR for a
+/// cleanly closed already-WAL-mode native Unix database (`-wal` missing or
+/// 0-byte with no `-journal`), pin WAL mode via the main-file WAL-lifetime
+/// SHARED claim and open/create a 0-byte header-less `-wal` without
+/// `pwrite64`, `fdatasync(-wal)`, or `fsync(parent_dir)`.
+///
+/// The first writer's `bind_header_for_first_append` under `WAL_WRITE_LOCK`
+/// writes and syncs the 32-byte header and calls `sync_parent_directory`
+/// (`UNIXFILE_DIRSYNC`) before any frame can be committed. Non-empty short
+/// WALs without `-shm` (`0 < len < 32`, torn WAL) and corrupt header-sized
+/// WALs still return `Ok(None)` and take fenced `with_wal_initialization`.
+async fn open_or_create_headerless_wal_for_install<V>(
+    pager: &Arc<SimplePager<V>>,
+    vfs: &V,
+    cx: &Cx,
+    wal_path: &Path,
+    page_size: u32,
+    wal_existed: bool,
+) -> Result<Option<WalFile<V::File>>>
+where
+    V: Vfs + Send + Sync + 'static,
+    V::File: Send + Sync + 'static,
+{
+    if !cfg!(all(feature = "native", unix)) || vfs.is_memory() {
+        return Ok(None);
+    }
+    if wal_existed {
+        if let Some(wal) = open_headerless_wal_for_install(vfs, cx, wal_path, page_size)? {
+            return Ok(Some(wal));
+        }
+        // Without a `-shm`, only a strictly 0-byte `-wal` is safe to bind
+        // header-lessly; any non-empty short or corrupt WAL must fall through
+        // to fenced `with_wal_initialization`.
+        let (mut existing, _) =
+            vfs.open(cx, Some(wal_path), VfsOpenFlags::READWRITE | VfsOpenFlags::WAL)?;
+        let len = existing.file_size(cx)?;
+        let _ = existing.close(cx);
+        if len != 0 {
+            return Ok(None);
+        }
+    }
+    let Some(db_path) = wal_path.to_str().and_then(|wal| wal.strip_suffix("-wal")) else {
+        return Ok(None);
+    };
+    let claimed = match pager.claim_wal_lifetime_if_wal(cx).await {
+        Ok(claimed) => claimed,
+        Err(FrankenError::Busy | FrankenError::BusyRecovery) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !claimed {
+        return Ok(None);
+    }
+    let journal_path = PathBuf::from(format!("{db_path}-journal"));
+    if vfs.access(cx, &journal_path, AccessFlags::EXISTS)? {
+        return Ok(None);
+    }
+    let create_flags = VfsOpenFlags::READWRITE | VfsOpenFlags::CREATE | VfsOpenFlags::WAL;
+    let (mut file, _) = vfs.open(cx, Some(wal_path), create_flags)?;
+    let len = file.file_size(cx)?;
+    if len == 0 {
+        return Ok(Some(WalFile::open_headerless(file, page_size)));
+    }
+    let _ = file.close(cx);
+    if len >= u64::try_from(fsqlite_wal::WAL_HEADER_SIZE).unwrap_or(32) {
+        // A racing peer populated a WAL before our CREATE open: adopt it if
+        // valid without forcing an EXCLUSIVE wait on `with_wal_initialization`.
+        return open_valid_wal_for_install(pager, vfs, cx, wal_path, true).await;
+    }
+    Ok(None)
 }
 
 /// GH#515: whether a read-only open of a header-less WAL finds no `-shm` to
@@ -12116,7 +12305,10 @@ impl PreparedStatement<'_> {
             false,
             true,
             Vec::new(),
-            Some(self.conn.statement_parallel_workers()),
+            Some(
+                self.conn
+                    .statement_parallel_workers_for_program(self.program.as_ref()),
+            ),
             false,
         );
         let ((result, txn_back), mut engine_back) = execute_table_program_with_db(
@@ -12468,7 +12660,10 @@ impl PreparedStatement<'_> {
                 invalidate_memdb_count_shortcuts_on_success,
                 true,
                 Vec::new(),
-                Some(self.conn.statement_parallel_workers()),
+                Some(
+                self.conn
+                    .statement_parallel_workers_for_program(self.program.as_ref()),
+            ),
                 false,
             );
             let ((result, txn_back), engine_back) = execute_table_program_with_db(
@@ -12522,7 +12717,10 @@ impl PreparedStatement<'_> {
                 invalidate_memdb_count_shortcuts_on_success,
                 true,
                 Vec::new(),
-                Some(self.conn.statement_parallel_workers()),
+                Some(
+                self.conn
+                    .statement_parallel_workers_for_program(self.program.as_ref()),
+            ),
                 false,
             );
             let ((result, txn_back), engine_back) = execute_table_program_with_db(
@@ -17834,10 +18032,12 @@ pub struct Connection {
     /// byte-exact parity with the stock CLI; a follow-up PRAGMA flips it.
     dqs_enabled: Cell<bool>,
     /// bd-w4pr1.13.11: threads one scan of an autocommit read may use, the
-    /// connection's own included ([`default_parallel_workers`] by default; 1
-    /// keeps every scan on the connection's thread). Controlled by
-    /// `PRAGMA fsqlite.parallel_workers`.
-    parallel_workers: Cell<usize>,
+    /// connection's own included (`None` resolves lazily to
+    /// [`default_parallel_workers`] only when a statement can use parallel
+    /// workers or `PRAGMA fsqlite.parallel_workers` is queried, avoiding
+    /// Linux cgroup syscalls on short-lived opens; `Some(1)` keeps every scan
+    /// on the connection's thread). Controlled by `PRAGMA fsqlite.parallel_workers`.
+    parallel_workers: Cell<Option<usize>>,
     /// Live telemetry counters for `PRAGMA temp_store` temporary file and
     /// memory allocations (bd-dwjnq.5 / bd-dwjnq.6).
     temp_store_stats: Arc<TempStoreStats>,
@@ -20395,7 +20595,7 @@ impl Connection {
             txn_replay: TxnReplayState::default(),
             concurrent_mode_default: RefCell::new(true),
             dqs_enabled: Cell::new(true),
-            parallel_workers: Cell::new(default_parallel_workers()),
+            parallel_workers: Cell::new(None),
             temp_store_stats: Arc::new(TempStoreStats::new()),
             temp_store_directory: RefCell::new(None),
             custom_temp_file_backend: RefCell::new(None),
@@ -20555,11 +20755,13 @@ impl Connection {
             fail_live_vtab_drop_after_stage_once: Cell::new(false),
             live_vtab_callback_depth: Cell::new(0),
             live_vtab_callbacks: Cell::new(0),
-            parse_cache: RefCell::new(LruCache::new(default_statement_cache_capacity())),
+            parse_cache: RefCell::new(LruCache::sparse(default_statement_cache_capacity())),
             parse_cache_cookie: RefCell::new(0),
-            compiled_cache: RefCell::new(LruCache::new(default_statement_cache_capacity())),
+            compiled_cache: RefCell::new(LruCache::sparse(default_statement_cache_capacity())),
             compiled_cache_mutation_epoch: Cell::new(0),
-            validated_statements: RefCell::new(LruCache::new(validated_statement_cache_capacity())),
+            validated_statements: RefCell::new(LruCache::sparse(
+                validated_statement_cache_capacity(),
+            )),
             top_level_statement: RefCell::new(None),
             source_sql_stack: RefCell::new(Vec::new()),
             validated_statement_hits: Cell::new(0),
@@ -20572,15 +20774,15 @@ impl Connection {
             scalar_subquery_row_value_context: Cell::new(false),
             returning_first_row_columns: RefCell::new(None),
             returning_fold_spared_target: RefCell::new(None),
-            prepared_cache: RefCell::new(LruCache::new(default_statement_cache_capacity())),
+            prepared_cache: RefCell::new(LruCache::sparse(default_statement_cache_capacity())),
             trigger_body_templates: RefCell::new(Vec::new()),
             trigger_when_templates: RefCell::new(Vec::new()),
             trigger_frame_schemas: RefCell::new(None),
             trigger_relation_checks: RefCell::new(TriggerRelationChecks::default()),
             statement_reuse_trace: RefCell::new(StatementReuseTraceState::default()),
-            planner_directive_cache: RefCell::new(
-                LruCache::new(default_statement_cache_capacity()),
-            ),
+            planner_directive_cache: RefCell::new(LruCache::sparse(
+                default_statement_cache_capacity(),
+            )),
             stat1_hints_cache: RefCell::new(None),
             optimize_maybe_reanalyze_tables: RefCell::new(HashSet::new()),
             prepared_indexed_equality_cache: RefCell::new(HashMap::new()),
@@ -20665,18 +20867,37 @@ impl Connection {
             }
             conn.apply_current_synchronous_to_pager()?;
             // Bind/recover native WAL state while the exact bootstrap Open
-            // lease is still available, before schema loading begins a read.
-            #[cfg(all(feature = "native", unix))]
-            let refreshed_at_open = if !conn.pager.is_memory() {
-                conn.pager.refresh_published_snapshot(&op_cx).await?;
-                true
-            } else {
-                false
-            };
-            #[cfg(not(all(feature = "native", unix)))]
-            let refreshed_at_open = false;
+            // lease is still available, combining snapshot refresh and schema
+            // load into a single read transaction (`bd-w4pr1.13.10`).
             // Explicitly load schema only — never hydrate row data.
-            conn.reload_memdb_from_pager_at_open(&op_cx, false, refreshed_at_open)
+            #[cfg(all(feature = "native", unix))]
+            if !conn.pager.is_memory() {
+                if hot_path_profile_enabled() {
+                    FSQLITE_MEMDB_PAGER_RELOADS.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+                let mut txn = conn.pager.begin_read_only_for_open(&op_cx).await?;
+                let Some(txn_visible_commit_seq) = txn.published_visible_commit_seq_hint() else {
+                    let _ = txn.rollback(&op_cx).await;
+                    return Err(FrankenError::Internal(
+                        "pager reload transaction did not expose its bound visibility sequence"
+                            .to_owned(),
+                    ));
+                };
+                conn.reload_memdb_from_txn_with_mode(
+                    &op_cx,
+                    &mut txn,
+                    txn_visible_commit_seq,
+                    false,
+                    true,
+                )
+                .await?;
+                conn.publish_committed_schema_cookie(conn.schema_cookie());
+            } else {
+                conn.reload_memdb_from_pager_with_mode(&op_cx, false)
+                    .await?;
+            }
+            #[cfg(not(all(feature = "native", unix)))]
+            conn.reload_memdb_from_pager_with_mode(&op_cx, false)
                 .await?;
             conn.bootstrap_cache_size_from_storage()?;
             conn.align_commit_clock_floor(*conn.memdb_visible_commit_seq.borrow());
@@ -20790,12 +21011,15 @@ impl Connection {
 
         let bootstrap_cx = env.bootstrap_cx();
         let path = PagerBackend::resolve_stable_database_path(&path, &bootstrap_cx)?;
+        let mut known_shm_absent = false;
         if expected_identity.is_none() {
             if PagerBackend::database_file_is_read_only(&path, &bootstrap_cx) {
                 // Stock's SQLITE_OPEN_READWRITE falls back to read-only too.
                 return Self::open_read_only_fallback_with_env(path, env).await;
             }
-            if PagerBackend::wal_companion_is_read_only(&path, &bootstrap_cx) {
+            let (companion_ro, shm_existed) = PagerBackend::probe_wal_companions(&path, &bootstrap_cx);
+            known_shm_absent = !shm_existed;
+            if companion_ro {
                 // bd-reality-check-1022-llk6g.35: when a WAL database's `-shm`
                 // or `-wal` sidecar is unwritable (e.g. 0444 `-shm` beside a
                 // writable main file), stock falls back to a read-only WAL
@@ -20835,6 +21059,7 @@ impl Connection {
                 pager,
                 false,
                 Some((key_envelope_path, false)),
+                known_shm_absent,
             )
             .await;
         }
@@ -20847,7 +21072,7 @@ impl Connection {
             )
         })
         .await?;
-        Self::open_with_env_and_pager(path, env, pager, false).await
+        Self::open_with_env_and_pager_impl(path, env, pager, false, None, known_shm_absent).await
     }
 
     /// Open a connection with an explicit runtime environment and requested
@@ -20884,13 +21109,16 @@ impl Connection {
                 Err(_) => false,
             }
         };
+        let mut known_shm_absent = false;
         if !storage_was_empty {
             if PagerBackend::database_file_is_read_only(&path, &bootstrap_cx) {
                 // Like stock, an unwritable existing database opens read-only
                 // (writes fail with SQLITE_READONLY) instead of failing the open.
                 return Self::open_read_only_fallback_with_env(path, env).await;
             }
-            if PagerBackend::wal_companion_is_read_only(&path, &bootstrap_cx) {
+            let (companion_ro, shm_existed) = PagerBackend::probe_wal_companions(&path, &bootstrap_cx);
+            known_shm_absent = !shm_existed;
+            if companion_ro {
                 // bd-reality-check-1022-llk6g.35: mirror stock's read-only
                 // fallback when an existing WAL database's `-shm` or `-wal`
                 // sidecar is unwritable, without downgrading rollback files
@@ -20927,6 +21155,7 @@ impl Connection {
                     pager,
                     false,
                     Some((key_envelope_path.clone(), false)),
+                    known_shm_absent,
                 )
                 .await
             })
@@ -20942,7 +21171,15 @@ impl Connection {
                 env.memory_vfs_config(),
             )
             .await?;
-            Self::open_with_env_and_pager(path.clone(), env.clone(), pager, storage_was_empty).await
+            Self::open_with_env_and_pager_impl(
+                path.clone(),
+                env.clone(),
+                pager,
+                storage_was_empty,
+                None,
+                known_shm_absent,
+            )
+            .await
         })
         .await
     }
@@ -21002,7 +21239,7 @@ impl Connection {
         pager: PagerBackend,
         storage_was_empty: bool,
     ) -> Result<Self> {
-        Self::open_with_env_and_pager_impl(path, env, pager, storage_was_empty, None).await
+        Self::open_with_env_and_pager_impl(path, env, pager, storage_was_empty, None, false).await
     }
 
     async fn open_with_env_and_pager_impl(
@@ -21011,9 +21248,12 @@ impl Connection {
         pager: PagerBackend,
         storage_was_empty: bool,
         locked_key_envelope: Option<(PathBuf, bool)>,
+        known_shm_absent: bool,
     ) -> Result<Self> {
         #[cfg(not(all(not(target_arch = "wasm32"), feature = "native")))]
         let _ = locked_key_envelope;
+        #[cfg(not(feature = "native"))]
+        let _ = known_shm_absent;
         pager.install_commit_page_relocator()?;
         let mut attach_env = env.clone();
         attach_env.bootstrap_cx_override = None;
@@ -21169,7 +21409,7 @@ impl Connection {
             txn_replay: TxnReplayState::default(),
             concurrent_mode_default: RefCell::new(true),
             dqs_enabled: Cell::new(true),
-            parallel_workers: Cell::new(default_parallel_workers()),
+            parallel_workers: Cell::new(None),
             temp_store_stats: Arc::new(TempStoreStats::new()),
             temp_store_directory: RefCell::new(None),
             custom_temp_file_backend: RefCell::new(None),
@@ -21346,12 +21586,14 @@ impl Connection {
             live_vtab_callback_depth: Cell::new(0),
             live_vtab_callbacks: Cell::new(0),
             // Parse cache (br-legjy.7.3)
-            parse_cache: RefCell::new(LruCache::new(default_statement_cache_capacity())),
+            parse_cache: RefCell::new(LruCache::sparse(default_statement_cache_capacity())),
             parse_cache_cookie: RefCell::new(0),
             // Compiled bytecode cache (bd-1dp9.6.7.2.2)
-            compiled_cache: RefCell::new(LruCache::new(default_statement_cache_capacity())),
+            compiled_cache: RefCell::new(LruCache::sparse(default_statement_cache_capacity())),
             compiled_cache_mutation_epoch: Cell::new(0),
-            validated_statements: RefCell::new(LruCache::new(validated_statement_cache_capacity())),
+            validated_statements: RefCell::new(LruCache::sparse(
+                validated_statement_cache_capacity(),
+            )),
             top_level_statement: RefCell::new(None),
             source_sql_stack: RefCell::new(Vec::new()),
             validated_statement_hits: Cell::new(0),
@@ -21364,15 +21606,15 @@ impl Connection {
             scalar_subquery_row_value_context: Cell::new(false),
             returning_first_row_columns: RefCell::new(None),
             returning_fold_spared_target: RefCell::new(None),
-            prepared_cache: RefCell::new(LruCache::new(default_statement_cache_capacity())),
+            prepared_cache: RefCell::new(LruCache::sparse(default_statement_cache_capacity())),
             trigger_body_templates: RefCell::new(Vec::new()),
             trigger_when_templates: RefCell::new(Vec::new()),
             trigger_frame_schemas: RefCell::new(None),
             trigger_relation_checks: RefCell::new(TriggerRelationChecks::default()),
             statement_reuse_trace: RefCell::new(StatementReuseTraceState::default()),
-            planner_directive_cache: RefCell::new(
-                LruCache::new(default_statement_cache_capacity()),
-            ),
+            planner_directive_cache: RefCell::new(LruCache::sparse(
+                default_statement_cache_capacity(),
+            )),
             stat1_hints_cache: RefCell::new(None),
             optimize_maybe_reanalyze_tables: RefCell::new(HashSet::new()),
             prepared_indexed_equality_cache: RefCell::new(HashMap::new()),
@@ -21472,7 +21714,8 @@ impl Connection {
             let fresh_shm_requested = !hole_reclaim_requested
                 && !pager_is_memory
                 && !conn.pager.is_readonly()
-                && !std::path::Path::new(&format!("{}-shm", conn.path)).exists()
+                && (known_shm_absent
+                    || !std::path::Path::new(&format!("{}-shm", conn.path)).exists())
                 && conn
                     .pager
                     .request_first_attach_exclusive(&op_cx)
@@ -21486,31 +21729,62 @@ impl Connection {
             conn.apply_cache_size_to_pager(conn.pragma_state.borrow().cache_size)?;
             conn.apply_current_journal_mode_to_pager().await?;
             conn.apply_current_synchronous_to_pager()?;
+            // 5D.4 (bd-3bsn) + bd-w4pr1.13.10: On native Unix file-backed opens,
+            // combine the initial snapshot refresh (which runs WAL-index
+            // recovery under the borrowed `Open` maintenance lease and any
+            // first-attach EXCLUSIVE DMS claim) and the initial MemDB schema
+            // reload into a single read transaction, downgrading the DMS claim
+            // right after recovery succeeds.
             #[cfg(all(feature = "native", unix))]
-            let refreshed_at_open = if !conn.pager.is_memory() {
-                conn.pager.refresh_published_snapshot(&op_cx).await?;
-                true
-            } else {
-                false
-            };
-            #[cfg(not(all(feature = "native", unix)))]
-            let refreshed_at_open = false;
-            // bd-ot56g: the fresh `-shm`'s recovery ran above under the claim.
-            // A claim that cannot be downgraded would keep every other opener
-            // out until this connection closes, so it fails the open instead.
-            #[cfg(feature = "native")]
-            if fresh_shm_requested {
-                conn.pager.end_first_attach_exclusive(&op_cx).await?;
-            }
-            // 5D.4 (bd-3bsn): Load initial state from pager instead of compat_persist.
-            // Fresh private `:memory:` opens start from the same empty MemDatabase
-            // state that an empty page-1 reload would produce, so avoid the pager
-            // read transaction on the benchmark-critical setup path. Imported
-            // memory images pass `storage_was_empty = false` and still hydrate.
-            if !pager_is_memory || !storage_was_empty {
+            if !pager_is_memory {
                 let hydrate_rows = conn.should_eagerly_hydrate_memdb_rows();
-                conn.reload_memdb_from_pager_at_open(&op_cx, hydrate_rows, refreshed_at_open)
+                if hot_path_profile_enabled() {
+                    FSQLITE_MEMDB_PAGER_RELOADS.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+                let mut txn = conn.pager.begin_read_only_for_open(&op_cx).await?;
+                // bd-ot56g: the fresh `-shm`'s recovery ran above under the
+                // claim. A claim that cannot be downgraded would keep every
+                // other opener out until this connection closes, so fail the
+                // open instead.
+                if fresh_shm_requested
+                    && let Err(err) = conn.pager.end_first_attach_exclusive(&op_cx).await
+                {
+                    let _ = txn.rollback(&op_cx).await;
+                    return Err(err);
+                }
+                let Some(txn_visible_commit_seq) = txn.published_visible_commit_seq_hint() else {
+                    let _ = txn.rollback(&op_cx).await;
+                    return Err(FrankenError::Internal(
+                        "pager reload transaction did not expose its bound visibility sequence"
+                            .to_owned(),
+                    ));
+                };
+                conn.reload_memdb_from_txn_with_mode(
+                    &op_cx,
+                    &mut txn,
+                    txn_visible_commit_seq,
+                    conn.pager_reload_may_hydrate_rows(hydrate_rows),
+                    true,
+                )
+                .await?;
+                conn.publish_committed_schema_cookie(conn.schema_cookie());
+            } else if !storage_was_empty {
+                let hydrate_rows = conn.should_eagerly_hydrate_memdb_rows();
+                conn.reload_memdb_from_pager_with_mode(&op_cx, hydrate_rows)
                     .await?;
+            }
+            #[cfg(not(all(feature = "native", unix)))]
+            {
+                // bd-ot56g: downgrade the fresh-`-shm` claim if requested.
+                #[cfg(feature = "native")]
+                if fresh_shm_requested {
+                    conn.pager.end_first_attach_exclusive(&op_cx).await?;
+                }
+                if !pager_is_memory || !storage_was_empty {
+                    let hydrate_rows = conn.should_eagerly_hydrate_memdb_rows();
+                    conn.reload_memdb_from_pager_with_mode(&op_cx, hydrate_rows)
+                        .await?;
+                }
             }
             conn.bootstrap_cache_size_from_storage()?;
             conn.align_commit_clock_floor(*conn.memdb_visible_commit_seq.borrow());
@@ -32995,17 +33269,38 @@ impl Connection {
         }
     }
 
+    /// Resolve and cache this connection's effective `PRAGMA fsqlite.parallel_workers`
+    /// ceiling, lazily calling [`default_parallel_workers`] only on first need
+    /// (`bd-w4pr1.13.10`).
+    fn resolve_parallel_workers(&self) -> usize {
+        if let Some(workers) = self.parallel_workers.get() {
+            workers
+        } else {
+            let workers = default_parallel_workers();
+            self.parallel_workers.set(Some(workers));
+            workers
+        }
+    }
+
     /// Threads a scan of the statement about to run may use (bd-w4pr1.13.11):
-    /// `PRAGMA fsqlite.parallel_workers` for an autocommit statement, 0 inside
-    /// an explicit transaction, whose reads may need conflict tracking and
-    /// whose own writes a snapshot reader would not see: there every scan
-    /// stays on the statement's cursors, a one-thread snapshot count
-    /// included (bd-read-miss-path-cost-w8msq).
-    fn statement_parallel_workers(&self) -> usize {
+    /// `PRAGMA fsqlite.parallel_workers` for an autocommit statement whose
+    /// program can run a parallel scan (`parallel_aggregate` or `Opcode::Count`),
+    /// 1 for autocommit statements with no parallel scan (so `snapshot_scan_reader`
+    /// remains enabled without triggering Linux cgroup `available_parallelism`
+    /// probes on short-lived opens, `bd-w4pr1.13.10`), and 0 inside an explicit
+    /// transaction, whose reads may need conflict tracking and whose own writes
+    /// a snapshot reader would not see: there every scan stays on the
+    /// statement's cursors, a one-thread snapshot count included
+    /// (bd-read-miss-path-cost-w8msq).
+    fn statement_parallel_workers_for_program(&self, program: &VdbeProgram) -> usize {
         if self.in_transaction.get() || self.concurrent_txn.get() {
             0
+        } else if let Some(workers) = self.parallel_workers.get() {
+            workers
+        } else if program.may_use_parallel_workers() {
+            self.resolve_parallel_workers()
         } else {
-            self.parallel_workers.get()
+            1
         }
     }
 
@@ -109709,7 +110004,7 @@ impl Connection {
                     if set_count > threads_set_count_before {
                         let aux = usize::try_from(threads.max(0)).unwrap_or(0);
                         self.parallel_workers
-                            .set(1_usize.saturating_add(aux).min(MAX_PARALLEL_WORKERS));
+                            .set(Some(1_usize.saturating_add(aux).min(MAX_PARALLEL_WORKERS)));
                     }
                 }
                 _ => {}
@@ -109902,11 +110197,11 @@ impl Connection {
                 if let Some(ref val) = pragma.value {
                     let raw = parse_pragma_nonnegative_usize(val, "fsqlite.parallel_workers")?;
                     self.parallel_workers
-                        .set(raw.clamp(1, MAX_PARALLEL_WORKERS));
+                        .set(Some(raw.clamp(1, MAX_PARALLEL_WORKERS)));
                 }
                 Ok(vec![Row {
                     values: vec![SqliteValue::Integer(
-                        i64::try_from(self.parallel_workers.get()).unwrap_or(i64::MAX),
+                        i64::try_from(self.resolve_parallel_workers()).unwrap_or(i64::MAX),
                     )],
                 }])
             }
@@ -112933,15 +113228,20 @@ impl Connection {
         };
 
         if requested_mode == JournalMode::Wal {
-            match self.pager.set_journal_mode(&cx, JournalMode::Wal).await {
-                Ok(_) => Ok(()),
-                Err(FrankenError::Unsupported) => {
-                    self.pager.install_wal_backend(&cx, &self.path).await?;
-                    self.pager.set_journal_mode(&cx, JournalMode::Wal).await?;
-                    Ok(())
-                }
-                Err(err) => Err(err),
-            }?;
+            if !self.pager.has_wal_backend() {
+                self.pager.install_wal_backend(&cx, &self.path).await?;
+                self.pager.set_journal_mode(&cx, JournalMode::Wal).await?;
+            } else {
+                match self.pager.set_journal_mode(&cx, JournalMode::Wal).await {
+                    Ok(_) => Ok(()),
+                    Err(FrankenError::Unsupported) => {
+                        self.pager.install_wal_backend(&cx, &self.path).await?;
+                        self.pager.set_journal_mode(&cx, JournalMode::Wal).await?;
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                }?;
+            }
             #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
             self.ensure_wal_fec_pipeline(&cx).await?;
             Ok(())
@@ -138346,7 +138646,7 @@ impl Connection {
             allow_retained_cursor_reuse,
             false,
             vtab_instances,
-            Some(self.statement_parallel_workers()),
+            Some(self.statement_parallel_workers_for_program(program)),
             stage_write_on_replace_victims,
         );
         let ((result, txn_back), mut engine_back) = execute_table_program_with_db(
@@ -138547,7 +138847,7 @@ impl Connection {
                 invalidate_memdb_count_shortcuts_on_success,
                 false,
                 Vec::new(),
-                Some(self.statement_parallel_workers()),
+                Some(self.statement_parallel_workers_for_program(program)),
                 false,
             );
             let mut engine = match prepared {
@@ -139315,42 +139615,15 @@ impl Connection {
         hydrate_rows && self.retained_autocommit_txn.borrow().is_none()
     }
 
-    async fn reload_memdb_from_pager_at_open(
-        &self,
-        cx: &Cx,
-        hydrate_rows: bool,
-        refreshed_at_open: bool,
-    ) -> Result<Option<DatabaseHeader>> {
-        if hot_path_profile_enabled() {
-            FSQLITE_MEMDB_PAGER_RELOADS.fetch_add(1, AtomicOrdering::Relaxed);
-        }
-        // When open bootstrap just ran `pager.refresh_published_snapshot` for
-        // a WAL database, skip the redundant `bind_pager_publication` refresh
-        // immediately before `begin_reload_txn_repairing_empty_page_one` (which
-        // acquires its own transactionally consistent read snapshot).
-        let skip_prebind =
-            refreshed_at_open && !self.pager.is_memory() && self.pager.journal_mode() == JournalMode::Wal;
-        self.reload_memdb_from_pager_with_mode_impl(cx, hydrate_rows, skip_prebind)
-            .await
-    }
-
     #[allow(clippy::too_many_lines)]
     async fn reload_memdb_from_pager_with_mode(
         &self,
         cx: &Cx,
         hydrate_rows: bool,
     ) -> Result<Option<DatabaseHeader>> {
-        self.reload_memdb_from_pager_with_mode_impl(cx, hydrate_rows, false)
-            .await
-    }
-
-    #[allow(clippy::too_many_lines)]
-    async fn reload_memdb_from_pager_with_mode_impl(
-        &self,
-        cx: &Cx,
-        hydrate_rows: bool,
-        skip_prebind: bool,
-    ) -> Result<Option<DatabaseHeader>> {
+        if hot_path_profile_enabled() {
+            FSQLITE_MEMDB_PAGER_RELOADS.fetch_add(1, AtomicOrdering::Relaxed);
+        }
         let hydrate_rows = self.pager_reload_may_hydrate_rows(hydrate_rows);
         let _record_profile_scope = enter_record_profile_scope(RecordProfileScope::CoreConnection);
         // ORCHESTRATOR RULING (2) (bd-dk9ra, release endgame): the reload
@@ -139364,11 +139637,7 @@ impl Connection {
         // than the live WAL is stale by definition, so the reload proceeds
         // on the transaction's observed sequence with a receipt instead of
         // erroring.
-        let bound_publication = if skip_prebind {
-            None
-        } else {
-            Some(self.bind_pager_publication(cx, "memdb_reload").await?)
-        };
+        let bound_publication = self.bind_pager_publication(cx, "memdb_reload").await?;
 
         // Open a read transaction to see the committed state.
         let mut txn = self.begin_reload_txn_repairing_empty_page_one(cx).await?;
@@ -139378,9 +139647,7 @@ impl Connection {
                 "pager reload transaction did not expose its bound visibility sequence".to_owned(),
             ));
         };
-        if let Some(bound_publication) = bound_publication
-            && txn_visible_commit_seq < bound_publication.snapshot.visible_commit_seq
-        {
+        if txn_visible_commit_seq < bound_publication.snapshot.visible_commit_seq {
             tracing::warn!(
                 target: "fsqlite.snapshot_publication",
                 bound_seq = bound_publication.snapshot.visible_commit_seq.get(),
@@ -273616,6 +273883,269 @@ mod tests {
                 before_adopt,
                 "adopting an existing valid WAL creates nothing and syncs no directory"
             );
+        });
+    }
+
+    /// bd-w4pr1.13.10: opening a cleanly closed native WAL-mode database opens
+    /// a 0-byte header-less `-wal` without writing a header or syncing the
+    /// parent directory, while the first committed write under `WAL_WRITE_LOCK`
+    /// writes the header and syncs the parent directory (`UNIXFILE_DIRSYNC`)
+    /// exactly once before committing.
+    #[cfg(all(feature = "native", unix))]
+    #[test]
+    fn test_bd_w4pr1_13_10_lazy_headerless_wal_open_defers_dirsync_until_first_write() {
+        use fsqlite_pager::{JournalMode, MvccPager as _, TransactionHandle as _};
+
+        #[derive(Clone)]
+        struct UnixDirSyncProbeVfs {
+            inner: UnixVfs,
+            synced_directories: Arc<std::sync::Mutex<Vec<PathBuf>>>,
+        }
+
+        impl Vfs for UnixDirSyncProbeVfs {
+            type File = fsqlite_vfs::UnixFile;
+
+            fn name(&self) -> &'static str {
+                "unix_dirsync_probe"
+            }
+
+            fn is_memory(&self) -> bool {
+                false
+            }
+
+            fn open(
+                &self,
+                cx: &Cx,
+                path: Option<&Path>,
+                flags: VfsOpenFlags,
+            ) -> std::result::Result<(Self::File, VfsOpenFlags), FrankenError> {
+                self.inner.open(cx, path, flags)
+            }
+
+            fn delete(
+                &self,
+                cx: &Cx,
+                path: &Path,
+                sync_dir: bool,
+            ) -> std::result::Result<(), FrankenError> {
+                self.inner.delete(cx, path, sync_dir)
+            }
+
+            fn sync_parent_directory(
+                &self,
+                cx: &Cx,
+                path: &Path,
+            ) -> std::result::Result<(), FrankenError> {
+                self.synced_directories
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(path.to_path_buf());
+                self.inner.sync_parent_directory(cx, path)
+            }
+
+            fn access(
+                &self,
+                cx: &Cx,
+                path: &Path,
+                flags: AccessFlags,
+            ) -> std::result::Result<bool, FrankenError> {
+                self.inner.access(cx, path, flags)
+            }
+
+            fn path_entry_exists(
+                &self,
+                cx: &Cx,
+                path: &Path,
+            ) -> std::result::Result<bool, FrankenError> {
+                self.inner.path_entry_exists(cx, path)
+            }
+
+            fn path_file_identity(
+                &self,
+                cx: &Cx,
+                path: &Path,
+            ) -> std::result::Result<Option<FileIdentity>, FrankenError> {
+                self.inner.path_file_identity(cx, path)
+            }
+
+            fn path_file_identity_and_size(
+                &self,
+                cx: &Cx,
+                path: &Path,
+            ) -> std::result::Result<Option<(FileIdentity, Option<u64>)>, FrankenError> {
+                self.inner.path_file_identity_and_size(cx, path)
+            }
+
+            fn probe_foreign_wal_participation(
+                &self,
+                cx: &Cx,
+                db_path: &Path,
+            ) -> std::result::Result<fsqlite_vfs::ForeignWalParticipation, FrankenError> {
+                self.inner.probe_foreign_wal_participation(cx, db_path)
+            }
+
+            fn probe_foreign_shm_attachment(
+                &self,
+                cx: &Cx,
+                db_path: &Path,
+            ) -> std::result::Result<fsqlite_vfs::ForeignWalParticipation, FrankenError> {
+                self.inner.probe_foreign_shm_attachment(cx, db_path)
+            }
+
+            fn full_pathname(
+                &self,
+                cx: &Cx,
+                path: &Path,
+            ) -> std::result::Result<PathBuf, FrankenError> {
+                self.inner.full_pathname(cx, path)
+            }
+
+            fn randomness(&self, cx: &Cx, buf: &mut [u8]) {
+                self.inner.randomness(cx, buf);
+            }
+
+            fn current_time(&self, cx: &Cx) -> f64 {
+                self.inner.current_time(cx)
+            }
+        }
+
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let db_path = dir.path().join("lazy_wal_dirsync.db");
+            let db_str = db_path.to_str().expect("utf8 db path").to_owned();
+            let wal_path = wal_path_for_db_path(&db_str);
+            let shm_path = PathBuf::from(format!("{db_str}-shm"));
+
+            // Seed a cleanly closed WAL-mode database on disk.
+            let seed = Connection::open(&db_str).await.expect("seed open");
+            seed.execute("PRAGMA journal_mode=WAL")
+                .await
+                .expect("set WAL");
+            seed.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+                .await
+                .expect("create");
+            seed.execute("INSERT INTO t VALUES (1, 'seed')")
+                .await
+                .expect("insert");
+            seed.close().await.expect("clean close");
+            assert!(
+                !wal_path.exists() && !shm_path.exists(),
+                "clean close must leave no -wal or -shm"
+            );
+
+            let cx = Cx::new();
+            let vfs = UnixDirSyncProbeVfs {
+                inner: UnixVfs::new(),
+                synced_directories: Arc::default(),
+            };
+            let synced = || {
+                vfs.synced_directories
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            };
+
+            let pager = Arc::new(
+                SimplePager::open_with_cx(&cx, vfs.clone(), &db_path, PageSize::DEFAULT)
+                    .await
+                    .expect("open cleanly closed WAL pager"),
+            );
+            assert_eq!(pager.journal_mode(), JournalMode::Wal);
+            super::install_wal_backend_with_vfs(&pager, vfs.clone(), &cx, &wal_path)
+                .await
+                .expect("lazy headerless WAL install");
+            pager
+                .refresh_published_snapshot(&cx)
+                .await
+                .expect("refresh snapshot over headerless WAL");
+
+            assert_eq!(
+                std::fs::metadata(&wal_path)
+                    .expect("-wal exists after install")
+                    .len(),
+                0,
+                "opening a cleanly closed WAL database must leave -wal at 0 bytes"
+            );
+            assert!(
+                synced().is_empty(),
+                "read-only open of cleanly closed WAL database must not sync parent dir: {:?}",
+                synced()
+            );
+
+            // A read transaction must not materialize a WAL header or sync parent dir.
+            let mut rtxn = pager
+                .begin(&cx, TransactionMode::ReadOnly)
+                .await
+                .expect("begin read txn");
+            let page1 = rtxn.get_page(&cx, PageNumber::ONE).await.expect("read page 1");
+            rtxn.rollback(&cx).await.expect("rollback read txn");
+            assert_eq!(
+                std::fs::metadata(&wal_path).expect("-wal meta").len(),
+                0,
+                "read transaction must keep -wal headerless"
+            );
+            assert!(
+                synced().is_empty(),
+                "read transaction must not sync parent dir: {:?}",
+                synced()
+            );
+
+            // First write transaction must write the WAL header AND call
+            // sync_parent_directory (UNIXFILE_DIRSYNC) before committing.
+            let mut wtxn1 = pager
+                .begin(&cx, TransactionMode::Immediate)
+                .await
+                .expect("begin first write txn");
+            let mut updated = page1.as_ref().to_vec();
+            // Bump SQLite's user_version header field (bytes 60..64) to dirtily commit page 1.
+            updated[60..64].copy_from_slice(&1_u32.to_be_bytes());
+            wtxn1
+                .write_page(&cx, PageNumber::ONE, &updated)
+                .await
+                .expect("stage page 1");
+            wtxn1.commit(&cx).await.expect("commit first write txn");
+
+            assert!(
+                std::fs::metadata(&wal_path).expect("-wal meta").len()
+                    > u64::try_from(fsqlite_wal::WAL_HEADER_SIZE).unwrap_or(32),
+                "first commit must materialize WAL header and frame"
+            );
+            assert_eq!(
+                synced(),
+                vec![wal_path.clone()],
+                "first write into a lazily opened headerless WAL must sync parent dir once (UNIXFILE_DIRSYNC)"
+            );
+
+            // A subsequent write commit in the same WAL generation must not re-sync parent dir.
+            let mut wtxn2 = pager
+                .begin(&cx, TransactionMode::Immediate)
+                .await
+                .expect("begin second write txn");
+            updated[60..64].copy_from_slice(&2_u32.to_be_bytes());
+            wtxn2
+                .write_page(&cx, PageNumber::ONE, &updated)
+                .await
+                .expect("stage page 1 second commit");
+            wtxn2.commit(&cx).await.expect("commit second write txn");
+            assert_eq!(
+                synced().len(),
+                1,
+                "second commit into an already-headed WAL must not re-sync parent dir"
+            );
+
+            drop(pager);
+
+            // Verify a fresh Connection sees the committed user_version and seed row.
+            let verify = Connection::open(&db_str).await.expect("verify reopen");
+            let uv = verify
+                .query("PRAGMA user_version")
+                .await
+                .expect("read user_version");
+            assert_eq!(uv[0].values()[0], SqliteValue::Integer(2));
+            let rows = verify.query("SELECT id, v FROM t").await.expect("read t");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].values()[0], SqliteValue::Integer(1));
+            verify.close().await.expect("verify close");
         });
     }
 

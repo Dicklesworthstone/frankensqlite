@@ -494,6 +494,17 @@ pub trait WalBackend: Send + Sync {
     /// backends that do not check the path ignore it.
     fn note_begin_wal_path_identity(&mut self, _identity: Option<fsqlite_vfs::FileIdentity>) {}
 
+    /// Same as [`Self::note_begin_wal_path_identity`], additionally carrying
+    /// the `-wal` file size observed by the same `stat` syscall so a headerless
+    /// 0-byte WAL handle does not need to re-lock and re-read 32 bytes from an
+    /// empty file (`bd-w4pr1.13.10`).
+    fn note_begin_wal_path_identity_and_size(
+        &mut self,
+        identity: Option<(fsqlite_vfs::FileIdentity, Option<u64>)>,
+    ) {
+        self.note_begin_wal_path_identity(identity.map(|(id, _)| id));
+    }
+
     /// The commit the pager just published through this backend covered WAL
     /// frames `wal_frame_start..=wal_frame_end`, its certificate reached the
     /// sidecar, and the bytes appended for those frames are exactly the bytes
@@ -777,6 +788,16 @@ pub trait WalBackend: Send + Sync {
             }
             result
         })
+    }
+
+    /// Whether [`Self::try_append_frames_tracked_sync`] can append `frames`
+    /// inline under the currently held append gate without falling back to the
+    /// async path. Callers must check this before persisting a sync commit
+    /// certificate so oversized batches (for example batches exceeding
+    /// `WAL_APPEND_BUFFER_BYTES` or crossing past WAL-index region 0) fall back
+    /// cleanly to the async commit path instead of stranding a certificate.
+    fn can_try_append_frames_tracked_sync(&self, _frames: &[WalFrameRef<'_>]) -> bool {
+        false
     }
 
     /// Synchronous fast path for [`Self::append_frames_tracked`] (`bd-ih8ak`

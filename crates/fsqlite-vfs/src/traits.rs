@@ -1940,6 +1940,13 @@ pub trait VfsFile: Send + Sync {
         Ok(false)
     }
 
+    /// Promote an already-held `LockLevel::Shared` lock on the main database
+    /// file into the WAL-lifetime read claim without releasing and reacquiring
+    /// `SHARED` (`bd-w4pr1.13.10`). Returns `true` when the claim is held.
+    fn promote_held_shared_to_wal_lifetime_claim(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Return the sector size for this file.
     ///
     /// The sector size is the minimum write granularity for the underlying

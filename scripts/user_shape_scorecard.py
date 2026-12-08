@@ -84,6 +84,7 @@ INSERT INTO v2 SELECT (value*17)%5000, value FROM generate_series(1,5000);
 SELECT count(*) FROM p;
 """
 READS = {
+    "open": "SELECT 1;",
     "scan_filter_agg": "SELECT count(*), sum(a) FROM t WHERE a > 500;",
     "group_by_1000_groups": "SELECT count(*), sum(n) FROM (SELECT a, count(*) n FROM t GROUP BY a);",
     "rowid_lookups_200k": "SELECT count(*), sum(t.a) FROM p CROSS JOIN t WHERE t.id = p.k;",

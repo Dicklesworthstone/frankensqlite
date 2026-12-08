@@ -10366,6 +10366,47 @@ where
     }
 }
 
+/// Like [`with_main_shared_lock`], except `operation` returns `(value, promote_wal_lifetime)`.
+/// When `promote_wal_lifetime` is `true`, promotes the still-held `SHARED` lock
+/// directly into the file handle's WAL-lifetime read claim before restoring the
+/// snapshot attempt (`bd-w4pr1.13.10`).
+async fn with_main_shared_lock_promoting_wal_lifetime<F, S, T>(
+    cx: &Cx,
+    queue: &Arc<GroupCommitQueue>,
+    db_file: &SharedDbFile<F>,
+    state: &mut S,
+    operation: impl for<'a> FnOnce(&'a Cx, &'a F, &'a mut S) -> LocalPagerFuture<'a, (T, bool)>,
+) -> Result<T>
+where
+    F: VfsFile + 'static,
+{
+    let mut attempt = BeginExternalLockState::new(queue, Arc::clone(db_file), cx);
+    attempt.acquire_snapshot(cx).await?;
+    let file = shared_db_file_read(db_file, cx).await?;
+    let operation_result = operation(cx, &*file, state).await;
+    drop(file);
+    let operation_result = match operation_result {
+        Ok((value, true)) => {
+            let mut file = shared_db_file_write(db_file, cx).await?;
+            match file.promote_held_shared_to_wal_lifetime_claim() {
+                Ok(_) => Ok(value),
+                Err(error) => Err(error),
+            }
+        }
+        Ok((value, false)) => Ok(value),
+        Err(error) => Err(error),
+    };
+    let unlock_result = attempt.restore().await;
+    drop(attempt);
+    match (operation_result, unlock_result) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+        (Err(operation_error), Err(unlock_error)) => Err(FrankenError::internal(format!(
+            "database snapshot failed and could not release the main-file SHARED lock: operation={operation_error}; unlock={unlock_error}"
+        ))),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Immutable committed-state snapshot (bd-db300.5.3.3.1 / Card 1: M6)
 // ---------------------------------------------------------------------------
@@ -10510,6 +10551,9 @@ async fn observe_wal_refresh_signature<V: Vfs>(
 struct BeginSignatureObservation {
     /// The `-wal` path's identity, for the WAL backend's path check.
     wal_identity: FileIdentity,
+    /// Optional `-wal` file size returned by the same `stat` syscall
+    /// (`bd-w4pr1.13.10`).
+    wal_size: Option<u64>,
 }
 
 /// bd-sz9j5: a joiner of a live namespace generation takes its WAL-lifetime
@@ -11218,7 +11262,7 @@ struct RefreshPublication<'a> {
     snapshot: &'a RwLock<Arc<PagerCommittedSnapshot>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct VisibleCommitProbe {
     visible_commit_seq: CommitSeq,
     file_size: u64,
@@ -11229,6 +11273,10 @@ struct VisibleCommitProbe {
     wal_visible_commit_count: u64,
     native_db_size: Option<u32>,
     disk_header_requests_wal: bool,
+    /// When `committed_metadata_needs_refresh` already guarantees a full page-1
+    /// read and the WAL has no visible frames, read page 1 once here and reuse
+    /// its first 100 bytes as the base header (`bd-w4pr1.13.10`).
+    preloaded_page1: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12906,6 +12954,18 @@ impl<F: VfsFile> PagerInner<F> {
         wal_backend: &SharedWalBackend,
         page_no: PageNumber,
     ) -> Result<Vec<u8>> {
+        self.read_committed_page_copy_with_known_file_size(cx, cache, wal_backend, page_no, None)
+            .await
+    }
+
+    async fn read_committed_page_copy_with_known_file_size(
+        &self,
+        cx: &Cx,
+        cache: &ShardedPageCache,
+        wal_backend: &SharedWalBackend,
+        page_no: PageNumber,
+        known_file_size: Option<u64>,
+    ) -> Result<Vec<u8>> {
         // bd-db300.3.8.7: try shared-lock path first for WAL reads.
         if self.journal_mode == JournalMode::Wal
             && let Some(data) = read_page_from_wal_backend(wal_backend, cx, page_no).await?
@@ -12927,7 +12987,10 @@ impl<F: VfsFile> PagerInner<F> {
         let page_size = self.page_size.as_usize();
         let offset = u64::from(page_no.get().saturating_sub(1)) * page_size as u64;
         let db_file = shared_db_file_read(&self.db_file, cx).await?;
-        let file_size = db_file.file_size(cx)?;
+        let file_size = match known_file_size {
+            Some(size) => size,
+            None => db_file.file_size(cx)?,
+        };
         if page_no == PageNumber::ONE && self.serves_zero_length_main_file(file_size) {
             return zero_length_main_file_page_one(self.page_size);
         }
@@ -13115,38 +13178,75 @@ impl<F: VfsFile> PagerInner<F> {
             && wal_generation.is_some()
             && self.committed_wal_generation == wal_generation
             && !self.image_replaced_by_peer();
-        let (base_commit_seq, raw_base_change_counter, disk_header_requests_wal) =
-            if cached_wal_base_is_current {
-                (
-                    previous_base_commit_seq,
-                    self.committed_db_change_counter,
-                    false,
-                )
+        let (
+            base_commit_seq,
+            raw_base_change_counter,
+            disk_header_requests_wal,
+            preloaded_page1,
+        ) = if cached_wal_base_is_current {
+            (
+                previous_base_commit_seq,
+                self.committed_db_change_counter,
+                false,
+                None,
+            )
+        } else {
+            // When `committed_metadata_needs_refresh` already forces a full
+            // page-1 refresh and the WAL has no visible frames (e.g. cold open
+            // of a cleanly closed WAL database), read page 1 once and extract
+            // its 100-byte header instead of issuing pread(100) + pread(4096)
+            // back to back (`bd-w4pr1.13.10`).
+            let page_size = self.page_size.as_usize();
+            let (base_header_bytes, preloaded_page1) = if self.committed_metadata_needs_refresh
+                && self.journal_mode == JournalMode::Wal
+                && physical_wal_visible_commit_count == 0
+                && !self.serves_zero_length_main_file(file_size)
+                && file_size >= page_size as u64
+            {
+                let mut page1 = vec![0_u8; page_size];
+                let db_file = shared_db_file_read(&self.db_file, cx).await?;
+                let bytes_read =
+                    cipher_read_page(cx, &*db_file, &self.page_cipher, 1, &mut page1).await?;
+                if bytes_read < page_size {
+                    return Err(FrankenError::DatabaseCorrupt {
+                        detail: format!(
+                            "short read fetching committed page 1: got {bytes_read} of {page_size}"
+                        ),
+                    });
+                }
+                let mut header_bytes = [0_u8; DATABASE_HEADER_SIZE];
+                header_bytes.copy_from_slice(&page1[..DATABASE_HEADER_SIZE]);
+                (header_bytes, Some(page1))
             } else {
-                let base_header_bytes = self.read_database_file_header_bytes(cx, file_size).await?;
-                let base_header = DatabaseHeader::from_bytes(&base_header_bytes).map_err(|error| {
-                    error.to_franken_error(if self.journal_mode == JournalMode::Wal {
-                        "invalid database-file header during WAL refresh"
-                    } else {
-                        "invalid database header during pager refresh"
-                    })
-                })?;
-                let raw_base_change_counter = base_header.change_counter;
-                let disk_header_requests_wal = self.journal_mode != JournalMode::Wal
-                    && (base_header.write_version == 2 || base_header.read_version == 2);
-                let previous_raw_change_counter =
-                    u32::try_from(previous_db_change_counter).map_err(|_| {
-                        FrankenError::internal("cached database change counter did not fit u32")
-                    })?;
-                let base_commit_seq = previous_base_commit_seq.saturating_add(u64::from(
-                    raw_base_change_counter.wrapping_sub(previous_raw_change_counter),
-                ));
                 (
-                    base_commit_seq,
-                    u64::from(raw_base_change_counter),
-                    disk_header_requests_wal,
+                    self.read_database_file_header_bytes(cx, file_size).await?,
+                    None,
                 )
             };
+            let base_header = DatabaseHeader::from_bytes(&base_header_bytes).map_err(|error| {
+                error.to_franken_error(if self.journal_mode == JournalMode::Wal {
+                    "invalid database-file header during WAL refresh"
+                } else {
+                    "invalid database header during pager refresh"
+                })
+            })?;
+            let raw_base_change_counter = base_header.change_counter;
+            let disk_header_requests_wal = self.journal_mode != JournalMode::Wal
+                && (base_header.write_version == 2 || base_header.read_version == 2);
+            let previous_raw_change_counter =
+                u32::try_from(previous_db_change_counter).map_err(|_| {
+                    FrankenError::internal("cached database change counter did not fit u32")
+                })?;
+            let base_commit_seq = previous_base_commit_seq.saturating_add(u64::from(
+                raw_base_change_counter.wrapping_sub(previous_raw_change_counter),
+            ));
+            (
+                base_commit_seq,
+                u64::from(raw_base_change_counter),
+                disk_header_requests_wal,
+                preloaded_page1,
+            )
+        };
         let low_u32 = |value: u64| u32::try_from(value & u64::from(u32::MAX)).expect("masked to u32");
         // A parallel WAL group may collapse multiple logical commits behind a
         // single physical marker. A current-generation certificate can widen
@@ -13231,6 +13331,7 @@ impl<F: VfsFile> PagerInner<F> {
             wal_visible_commit_count,
             native_db_size,
             disk_header_requests_wal,
+            preloaded_page1,
         })
     }
 
@@ -13417,10 +13518,20 @@ impl<F: VfsFile> PagerInner<F> {
         // identity fields only after every awaited page/freelist read below
         // succeeds, so cancellation cannot make a partial refresh look
         // accepted to the next transaction.
+        let mut preloaded_page1 = probe.preloaded_page1;
         let full_refresh_result = (async {
-            let page1 = self
-                .read_committed_page_copy(cx, cache, wal_backend, PageNumber::ONE)
-                .await?;
+            let page1 = if let Some(page1) = preloaded_page1.take() {
+                page1
+            } else {
+                self.read_committed_page_copy_with_known_file_size(
+                    cx,
+                    cache,
+                    wal_backend,
+                    PageNumber::ONE,
+                    Some(probe.file_size),
+                )
+                .await?
+            };
             if page1.len() < DATABASE_HEADER_SIZE {
                 return Err(FrankenError::DatabaseCorrupt {
                     detail: format!(
@@ -13451,9 +13562,9 @@ impl<F: VfsFile> PagerInner<F> {
             // page_count stale even when the stale marker is not set.  Using
             // max(header, file) ensures newly-committed pages are visible and
             // avoids BusySnapshot errors on startup (see GH issue #49).
-            let file_size = shared_db_file_read(&self.db_file, cx)
-                .await?
-                .file_size(cx)?;
+            // Reuse `probe.file_size` measured under the same snapshot lock
+            // above (bd-w4pr1.13.10).
+            let file_size = probe.file_size;
             let file_derived = header
                 .page_count_from_file_size(file_size)
                 .unwrap_or(header.page_count);
@@ -13487,10 +13598,11 @@ impl<F: VfsFile> PagerInner<F> {
                 dropped,
                 header.reserved_per_page,
                 PointerMapState::from_header(header.largest_root_page, header.incremental_vacuum),
+                page1,
             ))
         })
         .await;
-        let (db_size, freelist, freelist_entries_dropped, reserved_per_page, pointer_map) =
+        let (db_size, freelist, freelist_entries_dropped, reserved_per_page, pointer_map, page1) =
             match full_refresh_result {
                 Ok(refreshed) => refreshed,
                 Err(err) => return Err(err),
@@ -13605,6 +13717,17 @@ impl<F: VfsFile> PagerInner<F> {
             image_replaced || probe.visible_commit_seq != self.commit_seq || probe.durable_identity_changed;
         if page_cache_invalidated {
             cache.clear();
+        }
+        // Cache the freshly-verified committed page 1 so the immediately
+        // following open/schema reload serves page 1 from the buffer pool
+        // instead of issuing a second 4 KiB pread64 (`bd-w4pr1.13.10`).
+        if page1.len() == self.page_size.as_usize()
+            && !self.serves_zero_length_main_file(probe.file_size)
+            && probe.file_size >= u64::from(self.page_size.get())
+            && let Ok(mut buf) = cache.pool().acquire()
+        {
+            buf.as_mut_slice().copy_from_slice(&page1);
+            cache.insert_buffer(PageNumber::ONE, buf);
         }
         // Cross-process monotonicity (bd-rjc): an external WAL checkpoint of our
         // own already-committed frames is durability-increasing and
@@ -20377,6 +20500,7 @@ struct ReadWriteOpenPolicy {
     expected_identity: Option<FileIdentity>,
     finish_namespace_bootstrap: bool,
     defer_locked_header: bool,
+    path_already_canonical: bool,
 }
 
 /// Pager-open intent used by the SQL connection layer while it retains the
@@ -21351,15 +21475,54 @@ where
         mode: TransactionMode,
         recycled: &mut Option<Box<SimpleTransaction<V>>>,
     ) -> Result<Box<SimpleTransaction<V>>> {
+        self.begin_boxed_reusing_impl(cx, mode, recycled, false)
+            .await
+    }
+
+    /// Begin the initial open-time read-only reload transaction while borrowing
+    /// the pager's `Open` maintenance lease for WAL-index recovery
+    /// (`bd-w4pr1.13.10`). This combines the open snapshot refresh and schema
+    /// reload into a single read transaction instead of acquiring and releasing
+    /// `READ_LOCK(0)` twice on every connection open.
+    #[allow(clippy::await_holding_lock)]
+    pub async fn begin_read_only_for_open(&self, cx: &Cx) -> Result<Box<SimpleTransaction<V>>> {
+        let mut none = None;
+        self.begin_boxed_reusing_impl(cx, TransactionMode::ReadOnly, &mut none, true)
+            .await
+    }
+
+    #[allow(clippy::await_holding_lock, clippy::too_many_lines)]
+    async fn begin_boxed_reusing_impl(
+        &self,
+        cx: &Cx,
+        mode: TransactionMode,
+        recycled: &mut Option<Box<SimpleTransaction<V>>>,
+        borrow_open_lease: bool,
+    ) -> Result<Box<SimpleTransaction<V>>> {
             let operation_cx = pager_busy_wait_cx(cx, &self.inner)?;
             let cx = &operation_cx;
+            if borrow_open_lease {
+                settle_pending_group_commit_finalization(&self.group_commit_queue).await?;
+            }
+            // Match `refresh_published_snapshot`'s lock order: `maintenance_open_lease`
+            // before `inner`.
+            let mut open_lease_slot = if borrow_open_lease {
+                Some(
+                    self.maintenance_open_lease
+                        .lock()
+                        .map_err(|_| FrankenError::internal("pager open-lease lock poisoned"))?,
+                )
+            } else {
+                None
+            };
             let mut inner = self
                 .inner
                 .lock()
                 .map_err(|_| FrankenError::internal("SimplePager lock poisoned"))?;
-            if self
-                .group_commit_queue
-                .has_process_root_finalization_attempt()
+            if !borrow_open_lease
+                && self
+                    .group_commit_queue
+                    .has_process_root_finalization_attempt()
             {
                 let begin_handle_key = shared_db_file_key(&inner.db_file);
                 drop(inner);
@@ -21409,10 +21572,23 @@ where
             } else {
                 None
             };
-            let mut maintenance_lease = Some(
-                self.maintenance_gate
-                    .enter_transaction_with_recovery_owner(expected_recovery_owner)?,
-            );
+            let will_borrow_open_lease = borrow_open_lease
+                && !self.vfs.is_memory()
+                && inner.active_transactions == 0
+                && open_lease_slot
+                    .as_ref()
+                    .is_some_and(|slot| slot.is_some());
+            if !will_borrow_open_lease {
+                drop(open_lease_slot.take());
+            }
+            let mut maintenance_lease = if will_borrow_open_lease {
+                None
+            } else {
+                Some(
+                    self.maintenance_gate
+                        .enter_transaction_with_recovery_owner(expected_recovery_owner)?,
+                )
+            };
             if inner.checkpoint_active {
                 let active_transactions = inner.active_transactions;
                 let checkpoint_active = inner.checkpoint_active;
@@ -21606,6 +21782,23 @@ where
             } else {
                 None
             };
+            let initial_lease = if will_borrow_open_lease {
+                let open_lease = open_lease_slot
+                    .as_mut()
+                    .and_then(|slot| slot.take())
+                    .ok_or(FrankenError::BusyRecovery)?;
+                if !matches!(open_lease.kind, PagerMaintenanceLeaseKind::Open) {
+                    if let Some(slot) = open_lease_slot.as_mut() {
+                        **slot = Some(open_lease);
+                    }
+                    return Err(FrankenError::BusyRecovery);
+                }
+                open_lease
+            } else {
+                maintenance_lease
+                    .take()
+                    .expect("file begin must own its transaction maintenance lease")
+            };
             // Declared after `inner` for the same publication-before-visibility
             // rule as the memory-backed path above.
             let mut admission = BeginAdmission::new(
@@ -21613,29 +21806,85 @@ where
                 Arc::clone(&self.inner),
                 Arc::clone(&inner.db_file),
                 Arc::clone(&self.writer_idle),
-                maintenance_lease
-                    .take()
-                    .expect("file begin must own its transaction maintenance lease"),
+                initial_lease,
                 logical_transition_claim,
                 cx,
             );
             let commit_seq_before_refresh = inner.commit_seq;
             let (committed_refresh, journal_visibility_invalidation) =
                 if active_transactions_before_begin == 0 {
-                    let maintenance_lease =
-                        admission.maintenance_lease.as_mut().ok_or_else(|| {
-                            FrankenError::internal(
-                                "file begin admission lost its maintenance lease before refresh",
-                            )
+                    let refresh_result = {
+                        let maintenance_lease =
+                            admission.maintenance_lease.as_mut().ok_or_else(|| {
+                                FrankenError::internal(
+                                    "file begin admission lost its maintenance lease before refresh",
+                                )
+                            })?;
+                        self.refresh_runtime_committed_state(
+                            cx,
+                            maintenance_lease,
+                            &mut inner,
+                            Some(&mut admission.external_lock),
+                            eager_writer,
+                        )
+                        .await
+                    };
+                    if will_borrow_open_lease {
+                        let open_slot = open_lease_slot.as_mut().ok_or_else(|| {
+                            FrankenError::internal("open begin lost its open-lease guard")
                         })?;
-                    self.refresh_runtime_committed_state(
-                        cx,
-                        maintenance_lease,
-                        &mut inner,
-                        Some(&mut admission.external_lock),
-                        eager_writer,
-                    )
-                    .await?
+                        match refresh_result {
+                            Ok(refreshed) => {
+                                match self
+                                    .maintenance_gate
+                                    .enter_transaction_with_recovery_owner(None)
+                                {
+                                    Ok(txn_lease) => {
+                                        let restored_open =
+                                            admission.maintenance_lease.replace(txn_lease);
+                                        if open_slot.is_some()
+                                            || restored_open.as_ref().is_none_or(|lease| {
+                                                !matches!(
+                                                    lease.kind,
+                                                    PagerMaintenanceLeaseKind::Open
+                                                )
+                                            })
+                                        {
+                                            return Err(FrankenError::BusyRecovery);
+                                        }
+                                        **open_slot = restored_open;
+                                        drop(open_lease_slot.take());
+                                        refreshed
+                                    }
+                                    Err(err) => {
+                                        let restore_result = admission
+                                            .restore_refresh_admission(open_slot, true)
+                                            .await;
+                                        return match restore_result {
+                                            Ok(()) => Err(err),
+                                            Err(restore_err) => Err(FrankenError::internal(
+                                                format!(
+                                                    "open begin transaction admission failed: admission={err}; restoration={restore_err}"
+                                                ),
+                                            )),
+                                        };
+                                    }
+                                }
+                            }
+                            Err(refresh_err) => {
+                                let restore_result =
+                                    admission.restore_refresh_admission(open_slot, true).await;
+                                return match restore_result {
+                                    Ok(()) => Err(refresh_err),
+                                    Err(restore_err) => Err(FrankenError::internal(format!(
+                                        "open begin refresh failed: refresh={refresh_err}; restoration={restore_err}"
+                                    ))),
+                                };
+                            }
+                        }
+                    } else {
+                        refresh_result?
+                    }
                 } else {
                     (
                         CommittedStateRefresh {
@@ -22935,6 +23184,12 @@ where
                 "WAL initialization failed: operation={operation}; external_unlock={restoration}"
             ))),
         }
+    }
+
+    /// Whether a WAL backend is currently installed on this pager.
+    #[must_use]
+    pub fn has_wal_backend(&self) -> bool {
+        has_wal_backend(&self.wal_backend).unwrap_or(false)
     }
 
     /// Install a concrete WAL backend while preserving ownership on failure.
@@ -24950,17 +25205,28 @@ where
         .await
     }
 
-    /// The `-wal` path's identity, probed at a begin of a file-backed WAL-mode
-    /// pager: the begin's once-per-transaction path probe.
+    /// The `-wal` path's identity (and optional size from the same `stat`),
+    /// probed at a begin of a file-backed WAL-mode pager: the begin's
+    /// once-per-transaction path probe.
+    fn begin_wal_path_identity_and_size(
+        &self,
+        cx: &Cx,
+        inner: &PagerInner<V::File>,
+    ) -> Result<Option<(FileIdentity, Option<u64>)>> {
+        if inner.journal_mode != JournalMode::Wal || self.vfs.is_memory() {
+            return Ok(None);
+        }
+        self.vfs.path_file_identity_and_size(cx, &self.wal_path)
+    }
+
     fn begin_wal_path_identity(
         &self,
         cx: &Cx,
         inner: &PagerInner<V::File>,
     ) -> Result<Option<FileIdentity>> {
-        if inner.journal_mode != JournalMode::Wal || self.vfs.is_memory() {
-            return Ok(None);
-        }
-        self.vfs.path_file_identity(cx, &self.wal_path)
+        Ok(self
+            .begin_wal_path_identity_and_size(cx, inner)?
+            .map(|(identity, _)| identity))
     }
 
     /// The refresh signature of the WAL-index header this begin's reader
@@ -25152,6 +25418,11 @@ where
                 self.validate_namespace_binding_locked(&mut inner)?;
                 inner.adopt_orphaned_rollback_journal_recovery()?;
             }
+            #[cfg(all(feature = "native", any(unix, windows)))]
+            let _path_proof = self
+                .namespace_binding
+                .as_ref()
+                .map(DatabaseNamespaceBinding::hold_transaction_proof);
             if inner.active_transactions > 0 || inner.checkpoint_active {
                 return if inner.rollback_journal_recovery_state.is_pending() {
                     Err(FrankenError::BusyRecovery)
@@ -25179,10 +25450,19 @@ where
         };
         // The header stays the pre-refresh one; the commit sequence is the
         // refreshed one, which later local commits must differ from.
-        inner.wal_refresh_signature = pre_refresh_signature.map(|signature| WalRefreshSignature {
-            commit_seq: inner.commit_seq,
-            ..signature
-        });
+        // When `returning_open == true`, `pre_refresh_signature` was skipped
+        // before the refresh; keep the fresh bound signature populated by
+        // `refresh_committed_state_unless_unchanged` instead of clobbering it
+        // with `None` (bd-w4pr1.13.10), so the immediately following open
+        // schema reload hits the unchanged fast path without re-reading the
+        // database header.
+        if !returning_open {
+            inner.wal_refresh_signature =
+                pre_refresh_signature.map(|signature| WalRefreshSignature {
+                    commit_seq: inner.commit_seq,
+                    ..signature
+                });
+        }
 
         let clear_published_pages = had_recovery_pending
             || journal_visibility_invalidation
@@ -26289,7 +26569,8 @@ where
             may_rebuild_index: inner.access_mode.may_rebuild_wal_index(),
             cached_wal_index_header: Arc::clone(&inner.cached_wal_index_header),
         };
-        let observed_wal_identity = observed.map(|observed| observed.wal_identity);
+        let observed_wal_identity_and_size =
+            observed.map(|observed| (observed.wal_identity, observed.wal_size));
         match source.acquire_reader_into(cx, external_lock, true).await? {
             WalNativeReadOutcome::Ready => {}
             outcome => return Ok(outcome),
@@ -26310,7 +26591,7 @@ where
         // Always set, `None` included, so no other begin's observation
         // reaches this one's path check. It names `<db_path>-wal`, the path
         // `current_wal_refresh_signature` states.
-        wal.note_begin_wal_path_identity(observed_wal_identity);
+        wal.note_begin_wal_path_identity_and_size(observed_wal_identity_and_size);
         let outcome = match wal.try_begin_native_read_sync(cx, binding) {
             Ok(result) => result?,
             Err(binding) => wal.begin_native_read(cx, binding).await?,
@@ -26516,10 +26797,20 @@ where
             drop(cleanup_mask);
             drop(recovery_guard);
             drop(rebuild_drain);
-            external_lock.acquire_snapshot(cx).await?;
+            let wal_lifetime_held = external_lock
+                .acquire_snapshot_reporting_wal_lifetime(cx)
+                .await?;
             self.validate_namespace_binding_locked(inner)?;
-            let journal_path = Self::journal_path(&self.db_path);
-            Self::verify_readonly_rollback_journal_state(cx, &*self.vfs, &journal_path).await?;
+            let skip_post_recovery_journal_probe = wal_lifetime_held
+                && inner.journal_mode == JournalMode::Wal
+                && !inner.rollback_journal_recovery_state.is_pending()
+                && !inner.access_mode.is_readonly()
+                && !self.vfs.is_memory();
+            if !skip_post_recovery_journal_probe {
+                let journal_path = Self::journal_path(&self.db_path);
+                Self::verify_readonly_rollback_journal_state(cx, &*self.vfs, &journal_path)
+                    .await?;
+            }
             recovered_once = true;
         }
     }
@@ -26739,14 +27030,18 @@ where
         // half of the refresh signature is the one the reader admission below
         // reads, locks its slot for and revalidates (bd-w4pr1.7): a separate
         // observation before admission read the same header a second time.
-        let wal_identity = self.begin_wal_path_identity(cx, inner)?;
+        let wal_identity_and_size = self.begin_wal_path_identity_and_size(cx, inner)?;
+        let wal_identity = wal_identity_and_size.map(|(identity, _)| identity);
         let refresh_result = match self.prepare_runtime_native_reader(
             cx,
             maintenance_lease,
             inner,
             external_lock,
             reserve_writer,
-            wal_identity.map(|wal_identity| BeginSignatureObservation { wal_identity }),
+            wal_identity_and_size.map(|(wal_identity, wal_size)| BeginSignatureObservation {
+                wal_identity,
+                wal_size,
+            }),
         ).await {
             Ok(()) => {
                 let bound_signature =
@@ -26788,6 +27083,53 @@ where
         page_buffer_max: Option<usize>,
         mode: ConnectionPagerOpenMode,
     ) -> Result<Self> {
+        Self::open_for_connection_with_path_policy(
+            cx,
+            vfs,
+            path,
+            requested_page_size,
+            page_buffer_max,
+            mode,
+            false,
+        )
+        .await
+    }
+
+    /// Like [`Self::open_for_connection_with_cx_and_page_buffer_max`], for
+    /// callers that have already canonicalized `path` through the platform VFS
+    /// (`bd-w4pr1.13.10`), avoiding a redundant second `canonicalize()` walk.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_lines)]
+    pub async fn open_for_connection_resolved_path_with_cx_and_page_buffer_max(
+        cx: &Cx,
+        vfs: V,
+        path: &Path,
+        requested_page_size: PageSize,
+        page_buffer_max: Option<usize>,
+        mode: ConnectionPagerOpenMode,
+    ) -> Result<Self> {
+        Self::open_for_connection_with_path_policy(
+            cx,
+            vfs,
+            path,
+            requested_page_size,
+            page_buffer_max,
+            mode,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn open_for_connection_with_path_policy(
+        cx: &Cx,
+        vfs: V,
+        path: &Path,
+        requested_page_size: PageSize,
+        page_buffer_max: Option<usize>,
+        mode: ConnectionPagerOpenMode,
+        path_already_canonical: bool,
+    ) -> Result<Self> {
         match mode {
             ConnectionPagerOpenMode::CreateIfMissing => {
                 Self::open_readwrite_with_cx_and_page_buffer_max(
@@ -26801,6 +27143,7 @@ where
                         expected_identity: None,
                         finish_namespace_bootstrap: false,
                         defer_locked_header: false,
+                        path_already_canonical,
                     },
                 )
                 .await
@@ -26817,6 +27160,7 @@ where
                         expected_identity,
                         finish_namespace_bootstrap: false,
                         defer_locked_header: false,
+                        path_already_canonical,
                     },
                 )
                 .await
@@ -26833,6 +27177,7 @@ where
                         expected_identity: Some(expected_identity),
                         finish_namespace_bootstrap: false,
                         defer_locked_header: false,
+                        path_already_canonical,
                     },
                 )
                 .await
@@ -26850,6 +27195,7 @@ where
                         finish_bootstrap: false,
                     },
                     false,
+                    path_already_canonical,
                 )
                 .await?;
                 if matches!(mode, ConnectionPagerOpenMode::ReadOnlyWithWalIndexRecovery(_)) {
@@ -26869,6 +27215,7 @@ where
                     page_buffer_max,
                     ReadOnlyAdmission::Immutable,
                     false,
+                    path_already_canonical,
                 )
                 .await
             }
@@ -26920,6 +27267,7 @@ where
                 expected_identity: None,
                 finish_namespace_bootstrap: true,
                 defer_locked_header: false,
+                path_already_canonical: false,
             },
         )
         .await
@@ -26952,6 +27300,7 @@ where
                 expected_identity: Some(expected_identity),
                 finish_namespace_bootstrap: true,
                 defer_locked_header: false,
+                path_already_canonical: false,
             },
         )
         .await
@@ -26985,6 +27334,7 @@ where
                 expected_identity,
                 finish_namespace_bootstrap: true,
                 defer_locked_header: false,
+                path_already_canonical: false,
             },
         )
         .await
@@ -27004,9 +27354,14 @@ where
             expected_identity,
             finish_namespace_bootstrap,
             defer_locked_header,
+            path_already_canonical,
         } = policy;
         let vfs = Arc::new(vfs);
-        let db_path = vfs.full_pathname(cx, path)?;
+        let db_path = if path_already_canonical {
+            path.to_path_buf()
+        } else {
+            vfs.full_pathname(cx, path)?
+        };
         // A lexical path gate runs before namespace admission or file open so
         // a prior caller cannot leave process-root finalization work while a
         // replacement opener begins inspecting the same name.
@@ -27159,9 +27514,10 @@ where
             let binding = if replace_quiescent_namespace_record {
                 pending.bind_replacing_quiescent_record(identity)?
             } else {
-                pending.bind(identity)?
+                let binding = pending.bind(identity)?;
+                binding.validate_path_identity()?;
+                binding
             };
-            binding.validate_path_identity()?;
             Some(binding)
         } else {
             None
@@ -27336,24 +27692,33 @@ where
                         continue;
                     }
 
+                    let promote_wal_lifetime = path_already_canonical && !vfs.is_memory();
                     let mut snapshot_state = (
                         Arc::clone(&vfs),
                         journal_path.clone(),
                         accept_proven_non_hot_leftover,
                         disposition,
                         db_path.clone(),
+                        promote_wal_lifetime,
                     );
-                    let snapshot = with_main_shared_lock(
+                    let snapshot = with_main_shared_lock_promoting_wal_lifetime(
                     cx,
                     &group_commit_queue,
                     &db_file,
                     &mut snapshot_state,
                     |cx, db_file, state| {
-                    let (vfs, journal_path, accept_non_hot, disposition, db_path) = state;
+                    let (
+                        vfs,
+                        journal_path,
+                        accept_non_hot,
+                        disposition,
+                        db_path,
+                        promote_wal_lifetime,
+                    ) = state;
                     Box::pin(async move {
                     if vfs.access(cx, journal_path, AccessFlags::EXISTS)? {
                         if !*accept_non_hot {
-                            return Ok(None);
+                            return Ok((None, false));
                         }
                         match Self::verify_readonly_rollback_journal_state(
                             cx,
@@ -27362,7 +27727,7 @@ where
                         )
                         .await {
                             Ok(()) => {}
-                            Err(FrankenError::BusyRecovery) => return Ok(None),
+                            Err(FrankenError::BusyRecovery) => return Ok((None, false)),
                             Err(error) => return Err(error),
                         }
                     }
@@ -27375,6 +27740,7 @@ where
                             path: db_path.clone(),
                         });
                     }
+                    let mut should_promote_wal = false;
                     let header_bytes = if file_size >= DATABASE_HEADER_SIZE as u64 {
                         let mut header_bytes = [0_u8; DATABASE_HEADER_SIZE];
                         let bytes_read = db_file.read_fully(cx, &mut header_bytes, 0).await?;
@@ -27385,11 +27751,24 @@ where
                                 ),
                             });
                         }
+                        // Under this unbroken main-file SHARED lock we have
+                        // already verified `-journal` absent and read a WAL-mode
+                        // header (bytes 18/19 == 2). Promote the held SHARED lock
+                        // directly into the WAL-lifetime read claim so connection
+                        // WAL install does not release SHARED only to re-lock and
+                        // re-read the header 6 syscalls later (`bd-w4pr1.13.10`).
+                        if *promote_wal_lifetime
+                            && !*accept_non_hot
+                            && header_bytes[18] == 2
+                            && header_bytes[19] == 2
+                        {
+                            should_promote_wal = true;
+                        }
                         Some(header_bytes)
                     } else {
                         None
                     };
-                    Ok(Some((file_size, header_bytes)))
+                    Ok((Some((file_size, header_bytes)), should_promote_wal))
                     })
                 })
                 .await?;
@@ -27944,6 +28323,7 @@ where
                 finish_bootstrap: true,
             },
             false,
+            false,
         )
         .await
     }
@@ -27972,6 +28352,7 @@ where
                 finish_bootstrap: true,
             },
             false,
+            false,
         )
         .await
     }
@@ -27986,10 +28367,15 @@ where
         page_buffer_max: Option<usize>,
         admission: ReadOnlyAdmission,
         defer_locked_header: bool,
+        path_already_canonical: bool,
     ) -> Result<Self> {
         let immutable = admission == ReadOnlyAdmission::Immutable;
         let vfs = Arc::new(vfs);
-        let db_path = vfs.full_pathname(cx, path)?;
+        let db_path = if path_already_canonical {
+            path.to_path_buf()
+        } else {
+            vfs.full_pathname(cx, path)?
+        };
         if !vfs.is_memory() {
             settle_process_root_finalizations_for_path(&db_path).await?;
         }
@@ -28537,6 +28923,7 @@ where
                     finish_bootstrap: false,
                 },
                 true,
+                false,
             )
             .await
         } else {
@@ -28551,6 +28938,7 @@ where
                     expected_identity,
                     finish_namespace_bootstrap: false,
                     defer_locked_header: true,
+                    path_already_canonical: false,
                 },
             )
             .await
@@ -37921,6 +38309,14 @@ where
                     }
                 }
 
+                if !wal.can_try_append_frames_tracked_sync(&frame_refs) {
+                    drop(append_gate);
+                    drop(wal_guard);
+                    let _ = unlock_append_gate(&self.db_file, &durability_cx);
+                    abort_sole_flush(&self.group_commit_queue);
+                    return None;
+                }
+
                 let wal_frame_payload_digest = if let [only] = frame_refs.as_slice() {
                     fsqlite_wal::single_frame_xxh3_128_digest(
                         PageNumber::new(only.page_number)
@@ -44294,6 +44690,23 @@ where
             .hole_marker_published
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+    }
+
+    /// bd-w4pr1.13.10: acquire the main-file WAL-lifetime SHARED claim and
+    /// re-verify under that lock that the on-disk header still declares WAL
+    /// mode (bytes 18/19 == 2). Returns `Ok(true)` once the claim is held,
+    /// excluding any concurrent `EXCLUSIVE` closer or `PRAGMA journal_mode`
+    /// exit without blocking concurrent WAL readers or writers.
+    pub async fn claim_wal_lifetime_if_wal(&self, cx: &Cx) -> Result<bool> {
+        let db_file = {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_| FrankenError::internal("SimplePager lock poisoned"))?;
+            Arc::clone(&inner.db_file)
+        };
+        let mut file = shared_db_file_write(&db_file, cx).await?;
+        file.claim_wal_lifetime_before_join(cx)
     }
 
     /// bd-ioq6x: ask the main-file handle to make its FIRST `-shm`

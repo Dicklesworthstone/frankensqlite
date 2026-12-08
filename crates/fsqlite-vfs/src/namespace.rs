@@ -40,7 +40,7 @@ use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use advisory_lock::{AdvisoryFileLock, FileLockError, FileLockMode};
@@ -124,6 +124,9 @@ enum PendingLease {
     NewShared {
         gate: File,
         use_file: File,
+        /// Cached length of `use_file` observed while holding `LOCK_EX` on
+        /// `use_file` (`u64::MAX` = not yet observed, `bd-w4pr1.13.10`).
+        known_use_len: AtomicU64,
     },
     JoinShared {
         gate: File,
@@ -269,7 +272,11 @@ impl PendingNamespaceOpen {
             }
             NamespaceOpenIntent::Shared => {
                 match AdvisoryFileLock::try_lock(&use_file, FileLockMode::Exclusive) {
-                    Ok(()) => PendingLease::NewShared { gate, use_file },
+                    Ok(()) => PendingLease::NewShared {
+                        gate,
+                        use_file,
+                        known_use_len: AtomicU64::new(u64::MAX),
+                    },
                     Err(FileLockError::AlreadyLocked) => {
                         // bd-sz9j5: probe before taking `use` shared. Until
                         // then this descriptor holds no namespace lock, so a
@@ -385,7 +392,15 @@ impl PendingNamespaceOpen {
     /// record; joined/live namespaces are never reported as quiescent.
     pub fn has_quiescent_record_bytes(&self) -> Result<bool> {
         match self.lease.as_ref() {
-            Some(PendingLease::NewShared { use_file, .. }) => Ok(use_file.metadata()?.len() != 0),
+            Some(PendingLease::NewShared {
+                use_file,
+                known_use_len,
+                ..
+            }) => {
+                let len = use_file.metadata()?.len();
+                known_use_len.store(len, Ordering::Relaxed);
+                Ok(len != 0)
+            }
             _ => Ok(false),
         }
     }
@@ -484,21 +499,33 @@ impl PendingNamespaceOpen {
             .take()
             .ok_or_else(|| FrankenError::internal("namespace admission already consumed"))?;
 
+        let mut observed_main_zero_len: Option<bool> = None;
         let state = match lease {
-            PendingLease::NewShared { gate, mut use_file } => {
+            PendingLease::NewShared {
+                gate,
+                mut use_file,
+                known_use_len,
+            } => {
+                let cached_len = known_use_len.into_inner();
+                let known_len = (cached_len != u64::MAX).then_some(cached_len);
                 let write_result = match bind_mode {
                     NamespaceBindMode::PreserveRecord => {
-                        write_identity_record(&mut use_file, &self.stable_path, identity)
+                        write_identity_record(&mut use_file, &self.stable_path, identity, known_len)
+                            .map(|()| None)
                     }
                     NamespaceBindMode::ReplaceQuiescentRecord => replace_quiescent_identity_record(
                         &mut use_file,
                         &self.stable_path,
                         identity,
+                        known_len,
                     ),
                 };
-                if let Err(error) = write_result {
-                    release_namespace_locks(&gate, &use_file);
-                    return Err(error);
+                match write_result {
+                    Ok(main_zero_len) => observed_main_zero_len = main_zero_len,
+                    Err(error) => {
+                        release_namespace_locks(&gate, &use_file);
+                        return Err(error);
+                    }
                 }
                 // Keep a new generation exclusive through pager
                 // initialization.  Otherwise a peer could join a freshly
@@ -539,7 +566,7 @@ impl PendingNamespaceOpen {
                     return Err(cannot_open(&self.stable_path));
                 }
                 if let Err(error) =
-                    write_identity_record(&mut use_file, &self.stable_path, identity)
+                    write_identity_record(&mut use_file, &self.stable_path, identity, None)
                 {
                     release_namespace_locks(&gate, &use_file);
                     return Err(error);
@@ -557,7 +584,8 @@ impl PendingNamespaceOpen {
         // GH#416: an identity read from a still-empty main file may be a
         // filesystem placeholder; remember that so exactly one materialization
         // can be adopted later instead of being classified as a supersession.
-        let provisional_identity = main_file_is_zero_length(&self.stable_path);
+        let provisional_identity =
+            observed_main_zero_len.unwrap_or_else(|| main_file_is_zero_length(&self.stable_path));
         let stable_path = std::mem::take(&mut self.stable_path);
         #[cfg(target_os = "linux")]
         let stable_path_cstr = crate::unix::path_to_cstring(&stable_path);
@@ -579,7 +607,7 @@ impl Drop for PendingNamespaceOpen {
             return;
         };
         let (gate, use_file) = match lease {
-            PendingLease::NewShared { gate, use_file }
+            PendingLease::NewShared { gate, use_file, .. }
             | PendingLease::JoinShared { gate, use_file, .. }
             | PendingLease::BootstrapExclusive { gate, use_file } => (gate, use_file),
             // Sidecar-less admission holds no files and no locks.
@@ -2723,6 +2751,14 @@ fn validate_generation_path_identity(
     database_path: &Path,
     expected_identity: FileIdentity,
 ) -> Result<()> {
+    let _ = validate_generation_path_identity_reporting_zero_len(database_path, expected_identity)?;
+    Ok(())
+}
+
+fn validate_generation_path_identity_reporting_zero_len(
+    database_path: &Path,
+    expected_identity: FileIdentity,
+) -> Result<Option<bool>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
@@ -2736,7 +2772,7 @@ fn validate_generation_path_identity(
         if current != expected_identity {
             return Err(cannot_open(database_path));
         }
-        Ok(())
+        Ok(Some(metadata.len() == 0))
     }
 
     #[cfg(windows)]
@@ -2747,7 +2783,7 @@ fn validate_generation_path_identity(
         {
             return Err(cannot_open(database_path));
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -2755,15 +2791,20 @@ fn write_identity_record(
     file: &mut File,
     database_path: &Path,
     identity: FileIdentity,
+    known_len: Option<u64>,
 ) -> Result<()> {
     // Preserve the exact transition ledger while this generation remains
     // current. Once a namespace record exists, ordinary admission may only
     // reopen that identity; every replacement must use the transition guard.
     // This also makes a guard dropped during caller-owned mutation fail closed
     // instead of silently rebinding the namespace to the pathname it finds.
-    let existing_len = file.metadata()?.len();
+    let existing_len = match known_len {
+        Some(len) => len,
+        None => file.metadata()?.len(),
+    };
     if existing_len != 0 {
-        let state = read_namespace_record_state(file, database_path, false)?;
+        let state =
+            read_namespace_record_state_with_len(file, database_path, false, Some(existing_len))?;
         if state.current_identity != identity {
             return Err(cannot_open(database_path));
         }
@@ -2777,18 +2818,23 @@ fn replace_quiescent_identity_record(
     file: &mut File,
     database_path: &Path,
     identity: FileIdentity,
-) -> Result<()> {
+    known_len: Option<u64>,
+) -> Result<Option<bool>> {
     // `NewShared` holds both `gate` and `use` exclusively. Revalidate the
     // caller's already-open main generation against the stable pathname before
     // discarding copied/corrupt machine-local namespace state. A valid,
     // terminal transition ledger is safe to collapse in a copied namespace;
     // incomplete or malformed transition evidence must remain fail-closed.
-    let existing_len = file.metadata()?.len();
-    validate_generation_path_identity(database_path, identity)?;
+    let existing_len = match known_len {
+        Some(len) => len,
+        None => file.metadata()?.len(),
+    };
+    let main_zero_len =
+        validate_generation_path_identity_reporting_zero_len(database_path, identity)?;
     if existing_len >= RECORD_BYTES as u64 {
-        match read_namespace_record_state(file, database_path, false) {
+        match read_namespace_record_state_with_len(file, database_path, false, Some(existing_len)) {
             Ok(state) if state.current_identity == identity => {
-                return Ok(());
+                return Ok(main_zero_len);
             }
             Ok(_) => {}
             Err(FrankenError::CannotOpen { .. }) if existing_len <= RECORD_BYTES as u64 => {}
@@ -2796,7 +2842,8 @@ fn replace_quiescent_identity_record(
             Err(error) => return Err(error),
         }
     }
-    write_fresh_identity_record(file, identity)
+    write_fresh_identity_record(file, identity)?;
+    Ok(main_zero_len)
 }
 
 /// GH#416: republish a namespace record whose identity was captured from a
@@ -2854,14 +2901,37 @@ fn read_namespace_record_state(
     database_path: &Path,
     allow_interrupted_tail: bool,
 ) -> Result<NamespaceRecordState> {
-    let file_len = file.metadata()?.len();
+    read_namespace_record_state_with_len(file, database_path, allow_interrupted_tail, None)
+}
+
+fn read_namespace_record_state_with_len(
+    file: &mut File,
+    database_path: &Path,
+    allow_interrupted_tail: bool,
+    known_len: Option<u64>,
+) -> Result<NamespaceRecordState> {
+    let file_len = match known_len {
+        Some(len) => len,
+        None => file.metadata()?.len(),
+    };
     if file_len < RECORD_BYTES as u64 {
         return Err(cannot_open(database_path));
     }
 
     let mut record = [0_u8; RECORD_BYTES];
-    file.seek(SeekFrom::Start(0))?;
-    file.read_exact(&mut record)?;
+    #[cfg(unix)]
+    if file_len == RECORD_BYTES as u64 {
+        use std::os::unix::fs::FileExt as _;
+        file.read_exact_at(&mut record, 0)?;
+    } else {
+        file.seek(SeekFrom::Start(0))?;
+        file.read_exact(&mut record)?;
+    }
+    #[cfg(not(unix))]
+    {
+        file.seek(SeekFrom::Start(0))?;
+        file.read_exact(&mut record)?;
+    }
     if record[..8] != RECORD_MAGIC
         || record[8] != RECORD_VERSION
         || record[9 + IDENTITY_BYTES..].iter().any(|byte| *byte != 0)

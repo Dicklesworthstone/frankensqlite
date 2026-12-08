@@ -561,9 +561,18 @@ fn main() {
 }
 
 /// Run `shell` on a thread with [`SHELL_THREAD_STACK_BYTES`] of stack and
-/// return what it returns. If that thread cannot be started, `shell` runs on
-/// the calling thread instead.
+/// return what it returns. If the calling thread already has at least half of
+/// [`SHELL_THREAD_STACK_BYTES`] available (e.g. a Linux main thread under a
+/// standard 8 MiB `RLIMIT_STACK`, `bd-w4pr1.13.10`), run directly on the
+/// calling thread to avoid spawning a thread and allocating a second glibc
+/// malloc arena on every CLI invocation. If a fallback thread cannot be
+/// started, `shell` runs on the calling thread instead.
 fn run_on_shell_thread<R: Send + 'static>(shell: fn() -> R) -> R {
+    if fsqlite_core::native_stack::remaining()
+        .is_some_and(|remaining| remaining >= SHELL_THREAD_STACK_BYTES / 2)
+    {
+        return shell();
+    }
     match std::thread::Builder::new()
         .name("shell".to_owned())
         .stack_size(SHELL_THREAD_STACK_BYTES)
@@ -687,8 +696,10 @@ const fn enable_ansi_escape_processing() -> bool {
 
 fn shell_runtime_builder() -> asupersync::runtime::RuntimeBuilder {
     // Native WAL repair and file I/O share this caller-owned pool. Keep it
-    // bounded, and retain it until the shell has awaited connection shutdown.
-    asupersync::runtime::RuntimeBuilder::current_thread().blocking_threads(1, 2)
+    // bounded and on-demand (min 0, max 2) so one-shot read invocations avoid
+    // eagerly spawning an unused blocking worker thread (bd-w4pr1.13.10), while
+    // retaining `blocking_handle().is_some()` for WAL-FEC and awaiting shutdown.
+    asupersync::runtime::RuntimeBuilder::current_thread().blocking_threads(0, 2)
 }
 
 #[cfg(test)]
@@ -760,9 +771,8 @@ where
     // io_uring driver spawner that outlives the connection. The default
     // process-global env deliberately has no runtime handle, so plain
     // Connection::open keeps the Unix fallback; this is the opt-in surface.
-    let mut cli_runtime_env = fsqlite::ConnectionEnv::new(std::sync::Arc::new(
-        fsqlite::RuntimeContext::new(fsqlite::RuntimeConfig::default()),
-    ));
+    let mut cli_runtime_env =
+        fsqlite::ConnectionEnv::new(std::sync::Arc::new(fsqlite::RuntimeContext::default()));
     // bd-bjm5d: the shell drives its connection from block_on on this
     // current-thread runtime, so every open and operation is serialized on
     // one dedicated thread. Page-sized reads and writes may therefore run
