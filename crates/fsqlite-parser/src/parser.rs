@@ -433,7 +433,10 @@ impl Parser {
         // Ordinary SQL does not need a second copy of its source text. A
         // keyword used as a bare DEFAULT stores its spelling (bd-zmt2x); a
         // column's declared type is its type's source text (bd-v41ro), and a
-        // CAST reads its affinity from its type's text (bd-eqzqs).
+        // CAST reads its affinity from its type's text (bd-eqzqs). A keyword
+        // that can stand as a name keeps its spelling as one (bd-iz94l):
+        // reserved words cannot, so `INSERT INTO t VALUES (..)` and
+        // `SELECT a FROM t WHERE ..` keep no copy.
         let needs_source = self
             .tokens
             .iter()
@@ -448,7 +451,7 @@ impl Parser {
                     .tokens
                     .get(index + 1)
                     .is_some_and(|next| is_default_id_keyword(&next.kind)),
-                _ => false,
+                ref kind => keyword_may_be_a_name(kind),
             });
         if needs_source {
             self.source_sql = Some(sql.to_owned());
@@ -832,7 +835,7 @@ impl Parser {
                 Ok(s)
             }
             ref k if starts_post_dot_identifier(k) => {
-                let s = kw_to_str(k);
+                let s = self.current_keyword_name();
                 self.advance();
                 Ok(s)
             }
@@ -851,7 +854,7 @@ impl Parser {
                 Ok(s)
             }
             ref k if starts_table_star_qualifier(k) => {
-                let s = kw_to_str(k);
+                let s = self.current_keyword_name();
                 self.advance();
                 Ok(s)
             }
@@ -870,7 +873,7 @@ impl Parser {
                 Ok(s)
             }
             ref k if starts_bare_window_name(k) => {
-                let s = kw_to_str(k);
+                let s = self.current_keyword_name();
                 self.advance();
                 Ok(s)
             }
@@ -952,7 +955,7 @@ impl Parser {
                 Ok(s)
             }
             ref k if starts_explicit_alias_name(k) => {
-                let s = kw_to_str(k);
+                let s = self.current_keyword_name();
                 self.advance();
                 Ok(s)
             }
@@ -2544,6 +2547,23 @@ impl Parser {
         })
     }
 
+    /// A keyword token standing as a name, as written: stock keeps an
+    /// identifier's text (bd-iz94l). Without the source (a caller-built token
+    /// stream) its lowercase spelling stands in.
+    pub(crate) fn keyword_name(&self, keyword: &TokenKind, span: Span) -> String {
+        self.source_sql
+            .as_deref()
+            .and_then(|sql| sql.get(span.start as usize..span.end as usize))
+            .map_or_else(|| kw_to_str(keyword), str::to_owned)
+    }
+
+    /// [`Self::keyword_name`] of the current token.
+    fn current_keyword_name(&self) -> String {
+        self.tokens.get(self.pos).map_or_else(String::new, |token| {
+            self.keyword_name(&token.kind, token.span)
+        })
+    }
+
     /// A keyword token as written. Without the source (a caller-built token
     /// stream) its canonical spelling stands in.
     fn keyword_spelling(&self, keyword: &TokenKind, span: Span) -> String {
@@ -3852,6 +3872,15 @@ fn starts_table_alias(k: &TokenKind) -> bool {
                 | TokenKind::KwOuter
                 | TokenKind::KwRight
         )
+}
+
+/// Whether a keyword token can stand as a name somewhere: after a dot, as an
+/// alias, a table-star qualifier or a bare window name.
+fn keyword_may_be_a_name(k: &TokenKind) -> bool {
+    k.keyword_str().is_some()
+        && (starts_post_dot_identifier(k)
+            || starts_table_star_qualifier(k)
+            || starts_bare_window_name(k))
 }
 
 pub(crate) fn kw_to_str(k: &TokenKind) -> String {
@@ -5865,18 +5894,26 @@ mod tests {
 
     #[test]
     fn over_implicit_alias_disambiguation_is_preserved_at_real_boundaries() {
-        for sql in ["SELECT sum(1) OVER, 2", "SELECT sum(1) OVER FROM t"] {
+        // The alias keeps the keyword's written spelling (bd-iz94l).
+        for (sql, spelling) in [
+            ("SELECT sum(1) OVER, 2", "OVER"),
+            ("SELECT sum(1) OVER FROM t", "OVER"),
+            ("SELECT sum(1) over FROM t", "over"),
+        ] {
             let select = parse_full_select(sql);
             let SelectCore::Select { columns, .. } = &select.body.select else {
                 panic!("expected SELECT core for `{sql}`");
             };
-            assert!(matches!(
-                columns.first(),
-                Some(ResultColumn::Expr {
-                    expr: Expr::FunctionCall { over: None, .. },
-                    alias: Some(alias),
-                }) if alias == "over"
-            ));
+            assert!(
+                matches!(
+                    columns.first(),
+                    Some(ResultColumn::Expr {
+                        expr: Expr::FunctionCall { over: None, .. },
+                        alias: Some(alias),
+                    }) if alias == spelling
+                ),
+                "`{sql}`: {columns:?}"
+            );
         }
     }
 
@@ -5940,6 +5977,64 @@ mod tests {
     fn delete_from() {
         let stmt = parse_one("DELETE FROM t WHERE id = 1");
         assert!(matches!(stmt, Statement::Delete(_)));
+    }
+
+    #[test]
+    fn keyword_names_keep_their_spelling() {
+        // bd-iz94l: stock reads an identifier's text whatever its token kind.
+        let Statement::CreateTable(ct) = parse_one("CREATE TABLE Action(Key INT, Temp TEXT)")
+        else {
+            unreachable!("expected CreateTable");
+        };
+        assert_eq!(ct.name.name, "Action");
+        let CreateTableBody::Columns { columns, .. } = ct.body else {
+            unreachable!("expected column defs");
+        };
+        let names: Vec<&str> = columns.iter().map(|column| column.name.as_str()).collect();
+        assert_eq!(names, ["Key", "Temp"]);
+
+        let select = parse_full_select(
+            "SELECT Abort.*, TEMP.Abort.Key, 1 AS Desc FROM TEMP.tt AS Abort WINDOW Rows AS ()",
+        );
+        let SelectCore::Select {
+            columns, windows, ..
+        } = &select.body.select
+        else {
+            panic!("expected SELECT core");
+        };
+        assert!(
+            matches!(
+                columns.as_slice(),
+                [
+                    ResultColumn::TableStar(star),
+                    ResultColumn::Expr { expr: Expr::Column(column, _), alias: None },
+                    ResultColumn::Expr { alias: Some(alias), .. },
+                ] if star == &QualifiedName::bare("Abort")
+                    && column.schema.as_deref() == Some("TEMP")
+                    && column.table.as_deref() == Some("Abort")
+                    && column.column.as_ref() == "Key"
+                    && alias == "Desc"
+            ),
+            "{columns:?}"
+        );
+        assert!(
+            matches!(windows.as_slice(), [window] if window.name == "Rows"),
+            "{windows:?}"
+        );
+
+        // A name spelled in lowercase stays so: the spelling is the text,
+        // not the keyword's canonical form.
+        let Statement::CreateTable(ct) = parse_one("create table action(key int)") else {
+            unreachable!("expected CreateTable");
+        };
+        assert_eq!(ct.name.name, "action");
+
+        // Statements with no keyword that could stand as a name keep no copy
+        // of their text.
+        for sql in ["INSERT INTO t VALUES (1, 2)", "SELECT a FROM t WHERE a = 1"] {
+            assert!(Parser::from_sql(sql).source_sql.is_none(), "{sql}");
+        }
+        assert!(Parser::from_sql("SELECT Key FROM t").source_sql.is_some());
     }
 
     #[test]

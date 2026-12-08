@@ -2162,7 +2162,7 @@ impl<'a> ParseMachine<'a> {
             let name = match &kind {
                 TokenKind::Id(name) | TokenKind::QuotedId(name, _) => Arc::clone(name),
                 TokenKind::String(name) => Arc::<str>::from(name.as_str()),
-                keyword => Arc::<str>::from(kw_to_str(keyword)),
+                keyword => Arc::<str>::from(self.parser.keyword_name(keyword, token_span)),
             };
             return self.identifier_or_function(name, token_span, min_bp);
         }
@@ -2424,11 +2424,11 @@ impl<'a> ParseMachine<'a> {
             | TokenKind::KwRegexp
             | TokenKind::KwRollback
             | TokenKind::KwWith) => {
-                let name = Arc::<str>::from(kw_to_str(&kind));
+                let name = Arc::<str>::from(self.parser.keyword_name(&kind, token_span));
                 return self.identifier_or_function(name, token_span, min_bp);
             }
             kind if is_nonreserved_kw(&kind) => {
-                let name = Arc::<str>::from(kw_to_str(&kind));
+                let name = Arc::<str>::from(self.parser.keyword_name(&kind, token_span));
                 return self.identifier_or_function(name, token_span, min_bp);
             }
             TokenKind::Error(msg) => {
@@ -2474,7 +2474,9 @@ impl<'a> ParseMachine<'a> {
             let mid = match &mid_token.kind {
                 TokenKind::Id(mid) | TokenKind::QuotedId(mid, _) => Arc::clone(mid),
                 TokenKind::String(mid) => Arc::<str>::from(mid.as_str()),
-                kind if starts_post_dot_identifier(kind) => Arc::<str>::from(kw_to_str(kind)),
+                kind if starts_post_dot_identifier(kind) => {
+                    Arc::<str>::from(self.parser.keyword_name(kind, mid_token.span))
+                }
                 _ => {
                     return Err(ParseError::unexpected_at(
                         format!("expected column name after '.', got {:?}", mid_token.kind),
@@ -2499,7 +2501,9 @@ impl<'a> ParseMachine<'a> {
                 let column = match &column_token.kind {
                     TokenKind::Id(column) | TokenKind::QuotedId(column, _) => Arc::clone(column),
                     TokenKind::String(column) => Arc::<str>::from(column.as_str()),
-                    kind if starts_post_dot_identifier(kind) => Arc::<str>::from(kw_to_str(kind)),
+                    kind if starts_post_dot_identifier(kind) => {
+                        Arc::<str>::from(self.parser.keyword_name(kind, column_token.span))
+                    }
                     _ => {
                         return Err(ParseError::unexpected_at(
                             format!(
@@ -4258,7 +4262,7 @@ impl Parser {
             let name = match &kind {
                 TokenKind::Id(name) | TokenKind::QuotedId(name, _) => Arc::clone(name),
                 TokenKind::String(name) => Arc::<str>::from(name.as_str()),
-                keyword => Arc::<str>::from(kw_to_str(keyword)),
+                keyword => Arc::<str>::from(self.keyword_name(keyword, token_span)),
             };
             return self.parse_ident_expr(name, token_span);
         }
@@ -4549,7 +4553,7 @@ impl Parser {
             // In SQL, non-reserved keywords (like KEY, MATCH, FIRST, etc.)
             // can be used as column names without quoting.
             k if is_nonreserved_kw(&k) => {
-                let name = kw_to_str(&k);
+                let name = self.keyword_name(&k, token_span);
                 self.parse_ident_expr(name, token_span)
             }
 
@@ -4592,7 +4596,9 @@ impl Parser {
             let mid_name = match &mid_tok.kind {
                 TokenKind::Id(c) | TokenKind::QuotedId(c, _) => Arc::clone(c),
                 TokenKind::String(c) => Arc::<str>::from(c.as_str()),
-                k if starts_post_dot_identifier(k) => Arc::<str>::from(kw_to_str(k)),
+                k if starts_post_dot_identifier(k) => {
+                    Arc::<str>::from(self.keyword_name(k, mid_tok.span))
+                }
                 _ => {
                     return Err(ParseError::unexpected_at(
                         format!("expected column name after '.', got {:?}", mid_tok.kind),
@@ -4611,7 +4617,9 @@ impl Parser {
                 let col_name = match &col_tok.kind {
                     TokenKind::Id(c) | TokenKind::QuotedId(c, _) => Arc::clone(c),
                     TokenKind::String(c) => Arc::<str>::from(c.as_str()),
-                    k if starts_post_dot_identifier(k) => Arc::<str>::from(kw_to_str(k)),
+                    k if starts_post_dot_identifier(k) => {
+                        Arc::<str>::from(self.keyword_name(k, col_tok.span))
+                    }
                     _ => {
                         return Err(ParseError::unexpected_at(
                             format!("expected column name after '.', got {:?}", col_tok.kind),
