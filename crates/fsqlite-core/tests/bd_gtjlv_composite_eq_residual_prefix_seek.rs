@@ -74,6 +74,17 @@ const QUERIES: &[(&str, usize)] = &[
     // bd-j7m37. (Pinned at 1 while fsqlite picked m_ak and probed `a` alone.)
     ("SELECT id, v FROM m WHERE a = 1 AND x = 7 AND v > 0", 2),
     ("SELECT id, v FROM m WHERE a = 1 AND x = '7' AND v > 0", 2),
+    // The leading term probes alone when the second cannot seek: a comparison
+    // under NOCASE against a BINARY key, and a non-constant operand. Stock
+    // 3.54.1 plans `SEARCH n USING INDEX n_ak (a=?)` for both.
+    (
+        "SELECT id, v FROM n WHERE a = 1 AND k = 'K1' COLLATE NOCASE AND v IS NOT NULL",
+        1,
+    ),
+    (
+        "SELECT id, v FROM n WHERE a = 1 AND k = v AND v IS NOT NULL",
+        1,
+    ),
 ];
 
 async fn rows_f(conn: &Connection, sql: &str) -> Vec<Vec<String>> {
