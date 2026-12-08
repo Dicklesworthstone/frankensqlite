@@ -767,3 +767,296 @@ fn bd_drb18_a_loaded_trigger_binds_its_variables_as_null_like_stock() {
         conn.close().await.unwrap();
     });
 }
+
+/// bd-zwopm: outside TEMP, stock's sqlite3FinishTrigger refuses a FROM source
+/// qualified with any database but the trigger's own, wherever the body or
+/// WHEN names it, with the database as written. fsqlite stored such
+/// triggers: the file it wrote was "malformed" to stock, and the trigger
+/// failed when it fired. One walk reports the first of this and a variable
+/// (bd-drb18): steps, then WHEN; an UPDATE's SET before its FROM; a SELECT's
+/// FROM before its expressions. A trigger in an attached database judges
+/// against that database. Controls: `main.t` and `MAIN.t` in a main trigger,
+/// `aux.at` in an aux trigger, a TEMP trigger reading `aux.at` (it fires).
+#[test]
+fn bd_zwopm_a_persistent_trigger_naming_another_database_is_refused_like_stock() {
+    assert_script_matches_stock(&[
+        ("ATTACH ':memory:' AS aux", OK),
+        ("CREATE TABLE aux.at(x)", OK),
+        ("INSERT INTO aux.at VALUES (5)", OK),
+        ("CREATE TABLE aux.alog(y)", OK),
+        ("CREATE TABLE t(a)", OK),
+        ("CREATE TABLE log(x UNIQUE)", OK),
+        ("CREATE TEMP TABLE tt(z)", OK),
+        (
+            "CREATE TRIGGER d1 AFTER INSERT ON t BEGIN INSERT INTO log SELECT z FROM temp.tt; END",
+            "error: trigger d1 cannot reference objects in database temp",
+        ),
+        (
+            "CREATE TRIGGER d2 AFTER INSERT ON t BEGIN INSERT INTO log SELECT x FROM aux.at; END",
+            "error: trigger d2 cannot reference objects in database aux",
+        ),
+        (
+            "CREATE TRIGGER d3 AFTER INSERT ON t BEGIN \
+             INSERT INTO log VALUES ((SELECT z FROM temp.tt)); END",
+            "error: trigger d3 cannot reference objects in database temp",
+        ),
+        (
+            "CREATE TRIGGER d4 AFTER INSERT ON t WHEN EXISTS (SELECT 1 FROM temp.tt) BEGIN \
+             SELECT 1; END",
+            "error: trigger d4 cannot reference objects in database temp",
+        ),
+        (
+            "CREATE TRIGGER d5 AFTER INSERT ON t BEGIN \
+             UPDATE log SET x = (SELECT z FROM temp.tt); END",
+            "error: trigger d5 cannot reference objects in database temp",
+        ),
+        (
+            "CREATE TRIGGER d6 AFTER INSERT ON t BEGIN UPDATE log SET x = tt.z FROM temp.tt; END",
+            "error: trigger d6 cannot reference objects in database temp",
+        ),
+        (
+            "CREATE TRIGGER d7 AFTER INSERT ON t BEGIN \
+             DELETE FROM log WHERE x IN (SELECT z FROM temp.tt); END",
+            "error: trigger d7 cannot reference objects in database temp",
+        ),
+        (
+            "CREATE TRIGGER d8 AFTER INSERT ON t BEGIN INSERT INTO log SELECT q FROM nosuchdb.q; END",
+            "error: trigger d8 cannot reference objects in database nosuchdb",
+        ),
+        (
+            "CREATE TRIGGER d9 AFTER INSERT ON t BEGIN \
+             INSERT INTO log WITH c AS (SELECT z FROM temp.tt) SELECT z FROM c; END",
+            "error: trigger d9 cannot reference objects in database temp",
+        ),
+        (
+            "CREATE TRIGGER d10 AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a) \
+             ON CONFLICT (x) DO UPDATE SET x = (SELECT z FROM temp.tt); END",
+            "error: trigger d10 cannot reference objects in database temp",
+        ),
+        // The name as written. (A keyword spelled so, `TEMP.tt`, is the
+        // parser's lowercasing of keyword identifiers: bd-iz94l's keeper.)
+        (
+            "CREATE TRIGGER d11 AFTER INSERT ON t BEGIN SELECT * FROM t JOIN NoSuch.q ON 1; END",
+            "error: trigger d11 cannot reference objects in database NoSuch",
+        ),
+        // The first refusal of one walk.
+        (
+            "CREATE TRIGGER m1 AFTER INSERT ON t BEGIN INSERT INTO log SELECT ? FROM temp.tt; END",
+            "error: trigger m1 cannot reference objects in database temp",
+        ),
+        (
+            "CREATE TRIGGER m2 AFTER INSERT ON t BEGIN UPDATE log SET x = ? FROM temp.tt; END",
+            VARIABLES,
+        ),
+        (
+            "CREATE TRIGGER m3 AFTER INSERT ON t WHEN ? BEGIN \
+             INSERT INTO log SELECT z FROM temp.tt; END",
+            "error: trigger m3 cannot reference objects in database temp",
+        ),
+        (
+            "CREATE TRIGGER m4 AFTER INSERT ON t WHEN (SELECT 1 FROM temp.tt) BEGIN SELECT ?; END",
+            VARIABLES,
+        ),
+        (
+            "CREATE TRIGGER m5 AFTER INSERT ON t BEGIN \
+             SELECT ?; INSERT INTO log SELECT z FROM temp.tt; END",
+            VARIABLES,
+        ),
+        // A trigger in an attached database belongs to that database.
+        (
+            "CREATE TRIGGER aux.a1 AFTER INSERT ON at BEGIN \
+             INSERT INTO alog SELECT a FROM main.t; END",
+            "error: trigger a1 cannot reference objects in database main",
+        ),
+        (
+            "CREATE TRIGGER aux.a2 AFTER INSERT ON at BEGIN \
+             INSERT INTO alog SELECT z FROM temp.tt; END",
+            "error: trigger a2 cannot reference objects in database temp",
+        ),
+        (
+            "CREATE TRIGGER aux.a3 AFTER INSERT ON at BEGIN \
+             INSERT INTO alog SELECT x FROM aux.at; END",
+            OK,
+        ),
+        // Controls.
+        (
+            "CREATE TRIGGER c1 AFTER INSERT ON t BEGIN INSERT INTO log SELECT a FROM main.t; END",
+            OK,
+        ),
+        (
+            "CREATE TRIGGER c2 AFTER INSERT ON t BEGIN \
+             INSERT INTO log SELECT a + 10 FROM MAIN.t WHERE a > 100; END",
+            OK,
+        ),
+        (
+            "CREATE TEMP TRIGGER c3 AFTER INSERT ON t BEGIN INSERT INTO tt SELECT x FROM aux.at; END",
+            OK,
+        ),
+        ("INSERT INTO t VALUES (1)", OK),
+        ("SELECT x FROM log", "rows=[[\"1\"]]"),
+        ("SELECT z FROM tt", "rows=[[\"5\"]]"),
+        (
+            "SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name",
+            "rows=[[\"'c1'\"], [\"'c2'\"]]",
+        ),
+        (
+            "SELECT name FROM aux.sqlite_master WHERE type = 'trigger'",
+            "rows=[[\"'a3'\"]]",
+        ),
+        (
+            "SELECT name FROM sqlite_temp_master WHERE type = 'trigger'",
+            "rows=[[\"'c3'\"]]",
+        ),
+    ]);
+}
+
+/// bd-zwopm: the database refusal and bd-drb18's variables refusal come from
+/// one DbFixer walk, so which one a body draws is the first it meets in
+/// stock's order: a SELECT's FROM items and their ON clauses, then its CTEs,
+/// its expressions, its FROM subqueries; compound arms (and the rows of a
+/// VALUES holding a subquery) right to left; an IN operand before its
+/// subquery; a parenthesized join that opens the FROM list as part of that
+/// list. A per-part check (sources first, then variables) gets n1, n2, n5-n10
+/// and n13 wrong. A multi-row VALUES whose later rows are constant codes them
+/// into a coroutine as it parses, so a `?` there never meets the walk: stock
+/// stores v1, v2 and v5-v8, and the trigger reads that parameter as NULL when
+/// it fires.
+#[test]
+fn bd_zwopm_the_first_refusal_follows_stock_dbfixer_walk_order() {
+    assert_script_matches_stock(&[
+        ("CREATE TABLE t(a)", OK),
+        ("CREATE TABLE log(x)", OK),
+        ("CREATE TEMP TABLE tt(z)", OK),
+        (
+            "CREATE TRIGGER n1 AFTER INSERT ON t BEGIN \
+             INSERT INTO log SELECT ? FROM (SELECT z FROM temp.tt); END",
+            VARIABLES,
+        ),
+        (
+            "CREATE TRIGGER n2 AFTER INSERT ON t BEGIN \
+             INSERT INTO log SELECT ?, (SELECT z FROM temp.tt); END",
+            VARIABLES,
+        ),
+        (
+            "CREATE TRIGGER n3 AFTER INSERT ON t BEGIN \
+             INSERT INTO log SELECT (SELECT z FROM temp.tt), ?; END",
+            "error: trigger n3 cannot reference objects in database temp",
+        ),
+        (
+            "CREATE TRIGGER n4 AFTER INSERT ON t BEGIN \
+             INSERT INTO log SELECT a FROM t WHERE ? UNION ALL SELECT z FROM temp.tt; END",
+            "error: trigger n4 cannot reference objects in database temp",
+        ),
+        (
+            "CREATE TRIGGER n5 AFTER INSERT ON t BEGIN \
+             INSERT INTO log SELECT z FROM temp.tt UNION ALL SELECT ?; END",
+            VARIABLES,
+        ),
+        (
+            "CREATE TRIGGER n6 AFTER INSERT ON t BEGIN \
+             INSERT INTO log VALUES (?), ((SELECT z FROM temp.tt)); END",
+            "error: trigger n6 cannot reference objects in database temp",
+        ),
+        (
+            "CREATE TRIGGER n7 AFTER INSERT ON t BEGIN \
+             INSERT INTO log VALUES ((SELECT z FROM temp.tt)), (?); END",
+            VARIABLES,
+        ),
+        (
+            "CREATE TRIGGER n8 AFTER INSERT ON t BEGIN \
+             SELECT 1 FROM t JOIN (SELECT 1) ON ? JOIN temp.tt; END",
+            VARIABLES,
+        ),
+        (
+            "CREATE TRIGGER n9 AFTER INSERT ON t BEGIN \
+             DELETE FROM log WHERE ? AND x IN (SELECT z FROM temp.tt); END",
+            VARIABLES,
+        ),
+        (
+            "CREATE TRIGGER n10 AFTER INSERT ON t BEGIN \
+             DELETE FROM log WHERE ? IN (SELECT z FROM temp.tt); END",
+            VARIABLES,
+        ),
+        (
+            "CREATE TRIGGER n11 AFTER INSERT ON t BEGIN \
+             INSERT INTO log WITH c AS (SELECT ?) SELECT z FROM temp.tt; END",
+            "error: trigger n11 cannot reference objects in database temp",
+        ),
+        (
+            "CREATE TRIGGER n12 AFTER INSERT ON t BEGIN \
+             INSERT INTO log WITH c AS (SELECT z FROM temp.tt) SELECT ? FROM c; END",
+            "error: trigger n12 cannot reference objects in database temp",
+        ),
+        (
+            "CREATE TRIGGER n13 AFTER INSERT ON t BEGIN \
+             SELECT 1 FROM (SELECT 1 FROM temp.tt) WHERE ?; END",
+            VARIABLES,
+        ),
+        (
+            "CREATE TRIGGER n14 AFTER INSERT ON t BEGIN SELECT 1 FROM t JOIN temp.tt ON ?; END",
+            "error: trigger n14 cannot reference objects in database temp",
+        ),
+        (
+            "CREATE TRIGGER n15 AFTER INSERT ON t BEGIN \
+             UPDATE log SET x = 1 FROM (SELECT ? AS q) JOIN temp.tt ON 1; END",
+            "error: trigger n15 cannot reference objects in database temp",
+        ),
+        (
+            "CREATE TRIGGER n16 AFTER INSERT ON t BEGIN \
+             SELECT 1 FROM (t JOIN temp.tt ON 1) WHERE ?; END",
+            "error: trigger n16 cannot reference objects in database temp",
+        ),
+        (
+            "CREATE TRIGGER n17 AFTER INSERT ON t BEGIN SELECT 1 FROM t, (SELECT ?), temp.tt; END",
+            "error: trigger n17 cannot reference objects in database temp",
+        ),
+        (
+            "CREATE TRIGGER n18 AFTER INSERT ON t BEGIN INSERT INTO log VALUES (?), (1); END",
+            VARIABLES,
+        ),
+        // Coroutine rows.
+        (
+            "CREATE TRIGGER v1 AFTER INSERT ON t BEGIN INSERT INTO log VALUES (1), (?); END",
+            OK,
+        ),
+        (
+            "CREATE TRIGGER v2 AFTER INSERT ON t BEGIN INSERT INTO log VALUES (1), (2), (?); END",
+            OK,
+        ),
+        (
+            "CREATE TRIGGER v3 AFTER INSERT ON t BEGIN \
+             INSERT INTO log VALUES (1), (?), ((SELECT z FROM temp.tt)); END",
+            "error: trigger v3 cannot reference objects in database temp",
+        ),
+        (
+            "CREATE TRIGGER v4 AFTER INSERT ON t BEGIN INSERT INTO log VALUES ((SELECT 5)), (?); END",
+            VARIABLES,
+        ),
+        (
+            "CREATE TRIGGER v5 AFTER INSERT ON t BEGIN SELECT * FROM (VALUES (1), (?)); END",
+            OK,
+        ),
+        (
+            "CREATE TRIGGER v6 AFTER INSERT ON t BEGIN \
+             INSERT INTO log SELECT 1 UNION ALL VALUES (1), (?); END",
+            OK,
+        ),
+        (
+            "CREATE TRIGGER v7 AFTER INSERT ON t WHEN 1 IN (VALUES (1), (?)) BEGIN SELECT 1; END",
+            OK,
+        ),
+        (
+            "CREATE TRIGGER v8 AFTER INSERT ON t BEGIN INSERT INTO log VALUES (1), (?), (3); END",
+            OK,
+        ),
+        ("INSERT INTO t VALUES (9)", OK),
+        (
+            "SELECT count(*), count(x), sum(x) FROM log",
+            "rows=[[\"11\", \"7\", \"10\"]]",
+        ),
+        (
+            "SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name",
+            "rows=[[\"'v1'\"], [\"'v2'\"], [\"'v5'\"], [\"'v6'\"], [\"'v7'\"], [\"'v8'\"]]",
+        ),
+    ]);
+}

@@ -92,7 +92,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDequ
 use std::future::Future;
 use std::hash::Hash;
 use std::num::NonZeroUsize;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
@@ -101364,16 +101364,29 @@ impl Connection {
                     .to_owned(),
             ));
         }
-        // bd-drb18: sqlite3FinishTrigger's DbFixer then refuses a bind
-        // parameter in any step or the WHEN clause, TEMP trigger or not. Only
-        // a schema load turns one into NULL, and loading never comes here.
-        let mut when = stmt.when.clone();
-        let mut body = stmt.body.clone();
-        if null_trigger_variables(when.as_mut(), &mut body) {
-            return Err(FrankenError::FunctionError(
-                "trigger cannot use variables".to_owned(),
-            ));
-        }
+        // bd-drb18, bd-zwopm: sqlite3FinishTrigger's DbFixer then refuses,
+        // first met first, a bind parameter in any step or the WHEN clause,
+        // TEMP trigger or not (not one in a VALUES row the parse coded into a
+        // coroutine: stock stores that trigger, and its reload binds NULL),
+        // and outside TEMP a source in another database. A trigger delegated
+        // to an attached connection belongs to that database, under the alias
+        // it was attached as. Only a schema load turns a parameter into NULL,
+        // and loading never comes here.
+        let owner_schema = (!is_temp_trigger).then(|| {
+            self.attach_env
+                .attached_as
+                .as_deref()
+                .or(stmt.name.schema.as_deref())
+                .unwrap_or("main")
+        });
+        let function_registry = Arc::clone(&self.func_registry.borrow());
+        validate_create_trigger_fixer(
+            stmt.when.as_ref(),
+            &stmt.body,
+            trigger_name,
+            owner_schema,
+            &function_registry,
+        )?;
         Ok(Some((is_temp_trigger, bound_table_schema)))
     }
 
@@ -160641,13 +160654,7 @@ fn visit_select_core_qualified_names(
                 visit_result_column_qualified_names(column, f)?;
             }
             if let Some(from_clause) = from {
-                visit_table_or_subquery_qualified_names(&from_clause.source, f)?;
-                for join in &from_clause.joins {
-                    visit_table_or_subquery_qualified_names(&join.table, f)?;
-                    if let Some(JoinConstraint::On(expr)) = &join.constraint {
-                        visit_expr_qualified_names(expr, f)?;
-                    }
-                }
+                visit_from_qualified_names(from_clause, f)?;
             }
             if let Some(expr) = where_clause {
                 visit_expr_qualified_names(expr, f)?;
@@ -160686,17 +160693,22 @@ fn visit_table_or_subquery_qualified_names(
             }
             Ok(())
         }
-        TableOrSubquery::ParenJoin(from) => {
-            visit_table_or_subquery_qualified_names(&from.source, f)?;
-            for join in &from.joins {
-                visit_table_or_subquery_qualified_names(&join.table, f)?;
-                if let Some(JoinConstraint::On(expr)) = &join.constraint {
-                    visit_expr_qualified_names(expr, f)?;
-                }
-            }
-            Ok(())
+        TableOrSubquery::ParenJoin(from) => visit_from_qualified_names(from, f),
+    }
+}
+
+fn visit_from_qualified_names(
+    from: &FromClause,
+    f: &mut impl FnMut(&QualifiedName) -> Result<()>,
+) -> Result<()> {
+    visit_table_or_subquery_qualified_names(&from.source, f)?;
+    for join in &from.joins {
+        visit_table_or_subquery_qualified_names(&join.table, f)?;
+        if let Some(JoinConstraint::On(expr)) = &join.constraint {
+            visit_expr_qualified_names(expr, f)?;
         }
     }
+    Ok(())
 }
 
 fn visit_result_column_qualified_names(
@@ -169843,16 +169855,14 @@ const UNPLACED_AGGREGATE_WALK_SITE: AggregateWalkSite = AggregateWalkSite {
 
 type ExprWalkVisit<'v> = dyn FnMut(&mut Expr, AggregateWalkSite) -> bool + 'v;
 
-/// Stock's DbFixer over a trigger's WHEN clause and body steps
-/// (sqlite3FixExpr, sqlite3FixTriggerStep): turns every bind parameter into
-/// NULL, as a schema load does, and reports whether there was one, which
-/// CREATE TRIGGER refuses ("trigger cannot use variables", bd-drb18).
-fn null_trigger_variables(when: Option<&mut Expr>, body: &mut [Statement]) -> bool {
-    let mut found = false;
+/// Stock's DbFixer over a loaded trigger's WHEN clause and body steps
+/// (sqlite3FixExpr, sqlite3FixTriggerStep under `db->init.busy`): turns every
+/// bind parameter into NULL, as a schema load does (bd-drb18). CREATE
+/// TRIGGER refuses them instead ([`validate_create_trigger_fixer`]).
+fn null_trigger_variables(when: Option<&mut Expr>, body: &mut [Statement]) {
     let mut visit = |expr: &mut Expr, _: AggregateWalkSite| {
         if let Expr::Placeholder(_, span) = expr {
             *expr = Expr::Literal(Literal::Null, *span);
-            found = true;
         }
         true
     };
@@ -169862,7 +169872,507 @@ fn null_trigger_variables(when: Option<&mut Expr>, body: &mut [Statement]) -> bo
     for step in body {
         walk_statement_exprs_mut(step, &mut visit);
     }
-    found
+}
+
+/// Stock's DbFixer as sqlite3FinishTrigger runs it on a new trigger
+/// (sqlite3FixTriggerStep over the steps, then sqlite3FixExpr on WHEN), up
+/// to its first refusal in its walk order ([`DbFixerWalk`]). Any trigger is
+/// refused a bind parameter ("trigger cannot use variables", bd-drb18).
+/// Outside TEMP (`owner_schema` is `None` for a TEMP trigger, stock's
+/// `bTemp`) a FROM source qualified with another database is refused too,
+/// naming it as written ("trigger t1 cannot reference objects in database
+/// temp", bd-zwopm).
+fn validate_create_trigger_fixer(
+    when: Option<&Expr>,
+    body: &[Statement],
+    trigger_name: &str,
+    owner_schema: Option<&str>,
+    function_registry: &FunctionRegistry,
+) -> Result<()> {
+    let mut fixer = DbFixerWalk {
+        function_registry,
+        on_event: |event: DbFixerEvent<'_>| match event {
+            DbFixerEvent::QualifiedSource(schema)
+                if owner_schema.is_some_and(|owner| !schema.eq_ignore_ascii_case(owner)) =>
+            {
+                ControlFlow::Break(FrankenError::FunctionError(format!(
+                    "trigger {trigger_name} cannot reference objects in database {schema}"
+                )))
+            }
+            DbFixerEvent::Variable => ControlFlow::Break(FrankenError::FunctionError(
+                "trigger cannot use variables".to_owned(),
+            )),
+            DbFixerEvent::QualifiedSource(_) | DbFixerEvent::With => ControlFlow::Continue(()),
+        },
+    };
+    match fixer.trigger(when, body) {
+        ControlFlow::Break(error) => Err(error),
+        ControlFlow::Continue(()) => Ok(()),
+    }
+}
+
+/// What stock's DbFixer meets on its walk (fixSelectCb, fixExprCb), as
+/// [`DbFixerWalk`] reports it.
+#[derive(Clone, Copy)]
+enum DbFixerEvent<'s> {
+    /// A FROM item, or the table of `x IN table`, qualified with this
+    /// database name as written.
+    QualifiedSource(&'s str),
+    /// A bind parameter.
+    Variable,
+    /// A WITH clause: from it on, stock's parse is in its sticky `bHasWith`.
+    With,
+}
+
+/// Stock's DbFixer walk over trigger steps and expressions, reporting each
+/// [`DbFixerEvent`] in order until `on_event` breaks (bd-zwopm). A step's
+/// parts go as sqlite3FixTriggerStep takes them: the SELECT (a step's, or an
+/// INSERT's source), the WHERE, the SET values, the FROM, then each upsert's
+/// target, target WHERE, SET values and WHERE. A SELECT goes as
+/// sqlite3WalkSelect takes it: its arms right to left; in each arm the FROM
+/// items with their ON clauses (fixSelectCb), the CTEs if it holds them, its
+/// expressions, then its FROM subqueries and table-function arguments.
+/// Expressions go in pre-order, an aggregate's ORDER BY before its
+/// arguments, a LIKE's pattern before its operand. A multi-row VALUES row
+/// that sqlite3MultiValues() codes into a coroutine at once never joins the
+/// tree, so the walk does not see it.
+struct DbFixerWalk<'r, F> {
+    function_registry: &'r FunctionRegistry,
+    on_event: F,
+}
+
+/// One arm of a SELECT as the walk takes it: a core, or one VALUES row kept
+/// as a UNION ALL core.
+enum DbFixerArm<'s> {
+    Core(&'s SelectCore),
+    Row(&'s [Expr]),
+}
+
+impl<'r> DbFixerWalk<'r, fn(DbFixerEvent<'_>) -> ControlFlow<()>> {
+    /// A walk that breaks at the first WITH clause.
+    fn with_scan(function_registry: &'r FunctionRegistry) -> Self {
+        Self {
+            function_registry,
+            on_event: |event| match event {
+                DbFixerEvent::With => ControlFlow::Break(()),
+                DbFixerEvent::QualifiedSource(_) | DbFixerEvent::Variable => {
+                    ControlFlow::Continue(())
+                }
+            },
+        }
+    }
+}
+
+impl<B, F> DbFixerWalk<'_, F>
+where
+    F: FnMut(DbFixerEvent<'_>) -> ControlFlow<B>,
+{
+    /// A trigger's steps, then its WHEN clause (sqlite3FinishTrigger).
+    fn trigger(&mut self, when: Option<&Expr>, body: &[Statement]) -> ControlFlow<B> {
+        // The WHEN clause is parsed before the body, so a WITH clause there
+        // already counts for the steps' VALUES rows.
+        let mut with_parsed = when.is_some_and(|when| {
+            DbFixerWalk::with_scan(self.function_registry)
+                .expr(when)
+                .is_break()
+        });
+        for step in body {
+            self.step(step, with_parsed)?;
+            with_parsed = with_parsed
+                || DbFixerWalk::with_scan(self.function_registry)
+                    .step(step, true)
+                    .is_break();
+        }
+        self.opt_expr(when)
+    }
+
+    /// One trigger step. `with_parsed`: a WITH clause came before the step in
+    /// the statement text, which the parser does not record for INSERT
+    /// VALUES rows.
+    fn step(&mut self, step: &Statement, with_parsed: bool) -> ControlFlow<B> {
+        match step {
+            Statement::Select(select) => self.select(select),
+            Statement::Insert(insert) => {
+                self.statement_with(insert.with.as_ref())?;
+                match &insert.source {
+                    InsertSource::Values(rows) => {
+                        let sticky_with_from = if with_parsed {
+                            Some(0)
+                        } else {
+                            rows.iter().position(|row| {
+                                row.iter().any(|expr| {
+                                    DbFixerWalk::with_scan(self.function_registry)
+                                        .expr(expr)
+                                        .is_break()
+                                })
+                            })
+                        };
+                        let kept = values_rows_kept_as_union_all_cores(
+                            rows,
+                            sticky_with_from,
+                            self.function_registry,
+                        );
+                        for row in kept.iter().rev().filter_map(|&index| rows.get(index)) {
+                            self.exprs(row)?;
+                        }
+                    }
+                    InsertSource::Select(select) => self.select(select)?,
+                    InsertSource::DefaultValues => {}
+                }
+                for upsert in &insert.upsert {
+                    if let Some(target) = &upsert.target {
+                        for indexed in &target.columns {
+                            self.expr(&indexed.expr)?;
+                        }
+                        self.opt_expr(target.where_clause.as_ref())?;
+                    }
+                    if let fsqlite_ast::UpsertAction::Update {
+                        assignments,
+                        where_clause,
+                    } = &upsert.action
+                    {
+                        for assignment in assignments {
+                            self.expr(&assignment.value)?;
+                        }
+                        self.opt_expr(where_clause.as_deref())?;
+                    }
+                }
+                self.dml_tail(&[], None, &insert.returning)
+            }
+            Statement::Update(update) => {
+                self.statement_with(update.with.as_ref())?;
+                self.opt_expr(update.where_clause.as_ref())?;
+                for assignment in &update.assignments {
+                    self.expr(&assignment.value)?;
+                }
+                if let Some(from) = &update.from {
+                    self.source_items(from)?;
+                    self.source_subqueries(from)?;
+                }
+                self.dml_tail(&update.order_by, update.limit.as_ref(), &update.returning)
+            }
+            Statement::Delete(delete) => {
+                self.statement_with(delete.with.as_ref())?;
+                self.opt_expr(delete.where_clause.as_ref())?;
+                self.dml_tail(&delete.order_by, delete.limit.as_ref(), &delete.returning)
+            }
+            _ => ControlFlow::Continue(()),
+        }
+    }
+
+    /// A WITH clause written before INSERT, UPDATE or DELETE, which a stock
+    /// trigger body does not parse.
+    fn statement_with(&mut self, with: Option<&fsqlite_ast::WithClause>) -> ControlFlow<B> {
+        if let Some(with) = with {
+            (self.on_event)(DbFixerEvent::With)?;
+            for cte in &with.ctes {
+                self.select(&cte.query)?;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// ORDER BY, LIMIT and RETURNING of a DML step, which a stock trigger
+    /// body does not parse.
+    fn dml_tail(
+        &mut self,
+        order_by: &[OrderingTerm],
+        limit: Option<&LimitClause>,
+        returning: &[ResultColumn],
+    ) -> ControlFlow<B> {
+        for term in order_by {
+            self.expr(&term.expr)?;
+        }
+        if let Some(limit) = limit {
+            self.limit(limit)?;
+        }
+        self.result_columns(returning)
+    }
+
+    fn select(&mut self, select: &SelectStatement) -> ControlFlow<B> {
+        if select.with.is_some() {
+            (self.on_event)(DbFixerEvent::With)?;
+        }
+        let mut arms = Vec::new();
+        for core in std::iter::once(&select.body.select)
+            .chain(select.body.compounds.iter().map(|(_, core)| core))
+        {
+            match core {
+                SelectCore::Select { .. } => arms.push(DbFixerArm::Core(core)),
+                SelectCore::Values(values) => {
+                    // The rows the parse kept, even when executing the CREATE
+                    // froze the clause by the schema-parse rule (all rows).
+                    let kept = values_rows_kept_as_union_all_cores(
+                        values.rows(),
+                        values.force_union_all_from(),
+                        self.function_registry,
+                    );
+                    arms.extend(
+                        kept.iter()
+                            .filter_map(|&index| values.rows().get(index))
+                            .map(|row| DbFixerArm::Row(row.as_slice())),
+                    );
+                }
+            }
+        }
+        let head = arms.len().saturating_sub(1);
+        for (index, arm) in arms.iter().enumerate().rev() {
+            self.arm(arm, (index == head).then_some(select))?;
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// One arm; `head` is the statement whose WITH, ORDER BY and LIMIT the
+    /// rightmost arm holds.
+    fn arm(&mut self, arm: &DbFixerArm<'_>, head: Option<&SelectStatement>) -> ControlFlow<B> {
+        let from = match arm {
+            DbFixerArm::Core(SelectCore::Select { from, .. }) => from.as_ref(),
+            DbFixerArm::Core(SelectCore::Values(_)) | DbFixerArm::Row(_) => None,
+        };
+        if let Some(from) = from {
+            self.source_items(from)?;
+        }
+        if let Some(with) = head.and_then(|select| select.with.as_ref()) {
+            for cte in &with.ctes {
+                self.select(&cte.query)?;
+            }
+        }
+        match arm {
+            DbFixerArm::Core(SelectCore::Select {
+                columns,
+                where_clause,
+                group_by,
+                having,
+                ..
+            }) => {
+                self.result_columns(columns)?;
+                self.opt_expr(where_clause.as_deref())?;
+                self.exprs(group_by)?;
+                self.opt_expr(having.as_deref())?;
+            }
+            DbFixerArm::Core(SelectCore::Values(values)) => {
+                for row in values.rows() {
+                    self.exprs(row)?;
+                }
+            }
+            DbFixerArm::Row(row) => self.exprs(row)?,
+        }
+        if let Some(head) = head {
+            for term in &head.order_by {
+                self.expr(&term.expr)?;
+            }
+            if let Some(limit) = &head.limit {
+                self.limit(limit)?;
+            }
+        }
+        if let DbFixerArm::Core(SelectCore::Select { windows, .. }) = arm {
+            for window in windows {
+                self.window(Some(&window.spec), None)?;
+            }
+        }
+        if let Some(from) = from {
+            self.source_subqueries(from)?;
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// fixSelectCb's loop: each FROM item's database, then its ON clause.
+    fn source_items(&mut self, from: &FromClause) -> ControlFlow<B> {
+        self.source_item(&from.source, true)?;
+        for join in &from.joins {
+            self.source_item(&join.table, false)?;
+            if let Some(JoinConstraint::On(expr)) = &join.constraint {
+                self.expr(expr)?;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn source_item(&mut self, item: &TableOrSubquery, first: bool) -> ControlFlow<B> {
+        match item {
+            TableOrSubquery::Table { name, .. } => self.qualified(name.schema.as_deref()),
+            TableOrSubquery::TableFunction { schema, .. } => self.qualified(schema.as_deref()),
+            TableOrSubquery::ParenJoin(inner) if paren_join_is_flattened(inner, first) => {
+                self.source_items(inner)
+            }
+            TableOrSubquery::Subquery { .. } | TableOrSubquery::ParenJoin(_) => {
+                ControlFlow::Continue(())
+            }
+        }
+    }
+
+    /// sqlite3WalkSelectFrom: FROM subqueries and table-function arguments.
+    fn source_subqueries(&mut self, from: &FromClause) -> ControlFlow<B> {
+        self.source_item_subqueries(&from.source, true)?;
+        for join in &from.joins {
+            self.source_item_subqueries(&join.table, false)?;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn source_item_subqueries(&mut self, item: &TableOrSubquery, first: bool) -> ControlFlow<B> {
+        match item {
+            TableOrSubquery::Table { .. } => ControlFlow::Continue(()),
+            TableOrSubquery::Subquery { query, .. } => self.select(query),
+            TableOrSubquery::TableFunction { args, .. } => self.exprs(args),
+            TableOrSubquery::ParenJoin(inner) if paren_join_is_flattened(inner, first) => {
+                self.source_subqueries(inner)
+            }
+            // Stock makes it `SELECT * FROM (inner)`.
+            TableOrSubquery::ParenJoin(inner) => {
+                self.source_items(inner)?;
+                self.source_subqueries(inner)
+            }
+        }
+    }
+
+    fn qualified(&mut self, schema: Option<&str>) -> ControlFlow<B> {
+        schema.map_or(ControlFlow::Continue(()), |schema| {
+            (self.on_event)(DbFixerEvent::QualifiedSource(schema))
+        })
+    }
+
+    fn result_columns(&mut self, columns: &[ResultColumn]) -> ControlFlow<B> {
+        for column in columns {
+            if let ResultColumn::Expr { expr, .. } = column {
+                self.expr(expr)?;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn limit(&mut self, limit: &LimitClause) -> ControlFlow<B> {
+        self.expr(&limit.limit)?;
+        self.opt_expr(limit.offset.as_ref())
+    }
+
+    /// walkWindowList: ORDER BY, PARTITION BY, FILTER, then the frame bounds.
+    fn window(
+        &mut self,
+        spec: Option<&fsqlite_ast::WindowSpec>,
+        filter: Option<&Expr>,
+    ) -> ControlFlow<B> {
+        if let Some(spec) = spec {
+            for term in &spec.order_by {
+                self.expr(&term.expr)?;
+            }
+            self.exprs(&spec.partition_by)?;
+        }
+        self.opt_expr(filter)?;
+        if let Some(frame) = spec.and_then(|spec| spec.frame.as_ref()) {
+            for bound in std::iter::once(&frame.start).chain(frame.end.as_ref()) {
+                if let fsqlite_ast::FrameBound::Preceding(expr)
+                | fsqlite_ast::FrameBound::Following(expr) = bound
+                {
+                    self.expr(expr)?;
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn exprs(&mut self, exprs: &[Expr]) -> ControlFlow<B> {
+        for expr in exprs {
+            self.expr(expr)?;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn opt_expr(&mut self, expr: Option<&Expr>) -> ControlFlow<B> {
+        expr.map_or(ControlFlow::Continue(()), |expr| self.expr(expr))
+    }
+
+    fn expr(&mut self, expr: &Expr) -> ControlFlow<B> {
+        match expr {
+            Expr::Placeholder(_, _) => (self.on_event)(DbFixerEvent::Variable),
+            Expr::BoundOuterValue { .. } | Expr::Literal(_, _) | Expr::Column(_, _) => {
+                ControlFlow::Continue(())
+            }
+            Expr::Raise { message, .. } => self.opt_expr(message.as_deref()),
+            Expr::BinaryOp { left, right, .. } => {
+                self.expr(left)?;
+                self.expr(right)
+            }
+            Expr::UnaryOp { expr, .. }
+            | Expr::IsNull { expr, .. }
+            | Expr::Cast { expr, .. }
+            | Expr::Collate { expr, .. } => self.expr(expr),
+            Expr::Between {
+                expr, low, high, ..
+            } => {
+                self.expr(expr)?;
+                self.expr(low)?;
+                self.expr(high)
+            }
+            Expr::In { expr, set, .. } => {
+                self.expr(expr)?;
+                match set {
+                    InSet::List(exprs) => self.exprs(exprs),
+                    InSet::Subquery(subquery) => self.select(subquery),
+                    InSet::Table(name) => self.qualified(name.schema.as_deref()),
+                }
+            }
+            // Stock calls like(pattern, operand, escape).
+            Expr::Like {
+                expr,
+                pattern,
+                escape,
+                ..
+            } => {
+                self.expr(pattern)?;
+                self.expr(expr)?;
+                self.opt_expr(escape.as_deref())
+            }
+            Expr::Case {
+                operand,
+                whens,
+                else_expr,
+                ..
+            } => {
+                self.opt_expr(operand.as_deref())?;
+                for (when_expr, then_expr) in whens {
+                    self.expr(when_expr)?;
+                    self.expr(then_expr)?;
+                }
+                self.opt_expr(else_expr.as_deref())
+            }
+            Expr::Exists { subquery, .. } | Expr::Subquery(subquery, _) => self.select(subquery),
+            Expr::FunctionCall {
+                args,
+                order_by,
+                filter,
+                over,
+                ..
+            } => {
+                for term in order_by {
+                    self.expr(&term.expr)?;
+                }
+                if let FunctionArgs::List(args) = args {
+                    self.exprs(args)?;
+                }
+                self.window(over.as_ref(), filter.as_deref())
+            }
+            Expr::JsonAccess { expr, path, .. } => {
+                self.expr(expr)?;
+                self.expr(path)
+            }
+            Expr::RowValue(exprs, _) => self.exprs(exprs),
+        }
+    }
+}
+
+/// Whether stock's parser splices a parenthesized join's items into the
+/// enclosing FROM list rather than wrapping them as `SELECT * FROM (...)`:
+/// when it opens the list, or when it holds a single item.
+fn paren_join_is_flattened(inner: &FromClause, first: bool) -> bool {
+    fn item_count(from: &FromClause) -> usize {
+        let source = match &from.source {
+            TableOrSubquery::ParenJoin(inner) => item_count(inner),
+            _ => 1,
+        };
+        source + from.joins.len()
+    }
+    first || item_count(inner) == 1
 }
 
 /// Visit every expression of `stmt` (SELECT, INSERT, UPDATE, DELETE) in one
@@ -201863,13 +202373,31 @@ fn deferred_values_donor_row_index(
     values: &ValuesClause,
     function_registry: &FunctionRegistry,
 ) -> Option<usize> {
-    let rows = values.rows();
-    if rows.is_empty() {
-        return None;
-    }
+    values_rows_kept_as_union_all_cores(
+        values.rows(),
+        values.force_union_all_from(),
+        function_registry,
+    )
+    .last()
+    .copied()
+}
 
-    let force_union_all_from = values.force_union_all_from();
-    let mut donor_index = 0;
+/// The rows of a multi-row VALUES that stock's sqlite3MultiValues() keeps in
+/// the parse tree as UNION ALL cores, in order: the first row, and each later
+/// row that a sticky WITH (`force_union_all_from`), a non-constant row, or a
+/// root that cannot start a coroutine sends down that path. Every other row
+/// is coded into the coroutine at once and dropped from the tree, so a later
+/// walk of it (the trigger DbFixer, bd-zwopm) never sees it. The last kept
+/// row donates the clause's comparison metadata.
+fn values_rows_kept_as_union_all_cores(
+    rows: &[Vec<Expr>],
+    force_union_all_from: Option<usize>,
+    function_registry: &FunctionRegistry,
+) -> Vec<usize> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let mut kept = vec![0];
     let mut coroutine_active = false;
     for row_index in 1..rows.len() {
         let sticky_with_forces_union =
@@ -201878,10 +202406,11 @@ fn deferred_values_donor_row_index(
             rows.get(row_index).expect("VALUES row index is in bounds"),
             function_registry,
         );
+        let root_index = *kept.last().expect("the first VALUES row is kept");
         let current_root_allows_coroutine = coroutine_active
             || values_row_is_constant_without_affinity(
-                rows.get(donor_index)
-                    .expect("VALUES donor index is in bounds"),
+                rows.get(root_index)
+                    .expect("VALUES root index is in bounds"),
                 function_registry,
             );
 
@@ -201889,13 +202418,13 @@ fn deferred_values_donor_row_index(
             // sqlite3MultiValues() appends this row as the rightmost UNION ALL
             // core. A later constant/no-affinity row may start a new coroutine
             // wrapper and retain this row as its donor.
-            donor_index = row_index;
+            kept.push(row_index);
             coroutine_active = false;
         } else {
             coroutine_active = true;
         }
     }
-    Some(donor_index)
+    kept
 }
 
 fn values_row_is_query_constant(row: &[Expr], function_registry: &FunctionRegistry) -> bool {

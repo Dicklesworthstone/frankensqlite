@@ -1859,7 +1859,7 @@ pub enum CompoundOp {
 /// `UNION ALL` path. That choice determines which row donates comparison
 /// affinity and collation metadata. Parsing records the first row forced onto
 /// the `UNION ALL` path; execution later freezes the concrete donor after
-/// consulting the active function registry.
+/// consulting the active function registry, keeping the parse record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ValuesRepresentation {
     /// Donor selection has not yet consulted the active function registry.
@@ -1873,6 +1873,10 @@ pub enum ValuesRepresentation {
         /// Row donating comparison metadata, or `None` for an empty
         /// programmatically constructed clause.
         donor_row: Option<usize>,
+        /// The parse record, unchanged: a walk of the tree the parser built
+        /// (stock's trigger DbFixer, bd-zwopm) needs it after a CREATE
+        /// statement froze the clause by the schema-parse rule.
+        force_union_all_from: Option<usize>,
     },
 }
 
@@ -1920,14 +1924,17 @@ impl ValuesClause {
         self.representation
     }
 
-    /// Return the first parser-forced `UNION ALL` row while still deferred.
+    /// Return the first parser-forced `UNION ALL` row, deferred or frozen.
     #[must_use]
     pub const fn force_union_all_from(&self) -> Option<usize> {
         match self.representation {
             ValuesRepresentation::Deferred {
                 force_union_all_from,
+            }
+            | ValuesRepresentation::Frozen {
+                force_union_all_from,
+                ..
             } => force_union_all_from,
-            ValuesRepresentation::Frozen { .. } => None,
         }
     }
 
@@ -1954,14 +1961,17 @@ impl ValuesClause {
             donor_row.is_none_or(|index| index < self.rows.len()),
             "VALUES donor row must be present"
         );
-        self.representation = ValuesRepresentation::Frozen { donor_row };
+        self.representation = ValuesRepresentation::Frozen {
+            donor_row,
+            force_union_all_from: self.force_union_all_from(),
+        };
     }
 
     /// Return the frozen donor row index, if one exists.
     #[must_use]
     pub const fn donor_row_index(&self) -> Option<usize> {
         match self.representation {
-            ValuesRepresentation::Frozen { donor_row } => donor_row,
+            ValuesRepresentation::Frozen { donor_row, .. } => donor_row,
             ValuesRepresentation::Deferred { .. } => None,
         }
     }
@@ -3349,12 +3359,16 @@ mod tests {
         values.freeze_donor_row(Some(1));
 
         assert!(values.is_frozen());
-        assert_eq!(values.force_union_all_from(), None);
+        // Freezing decides the donor and keeps the parse record (bd-zwopm).
+        assert_eq!(values.force_union_all_from(), Some(1));
         assert_eq!(values.donor_row_index(), Some(1));
         assert_eq!(values.donor_row(), Some(replacement[1].as_slice()));
         assert_eq!(
             values.representation(),
-            ValuesRepresentation::Frozen { donor_row: Some(1) }
+            ValuesRepresentation::Frozen {
+                donor_row: Some(1),
+                force_union_all_from: Some(1),
+            }
         );
         assert_eq!(values.clone().into_rows(), replacement);
     }
