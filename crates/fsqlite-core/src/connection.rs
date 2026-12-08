@@ -119017,14 +119017,17 @@ impl Connection {
                         // and no root page — at its canonical ordinal: the one
                         // auto-index number missing from the persisted set, spliced
                         // into creation order so the reversal matches stock's
-                        // ordering. (GH #344 / bd-sn184)
+                        // ordering. (GH #344 / bd-sn184) CREATE TABLE builds the
+                        // key, so it precedes every CREATE INDEX (no ordinal) as
+                        // well as every later auto-index, the order the conflict
+                        // checks use (without_rowid_conflict_checks).
                         if let Some(pk_ordinal) = without_rowid_pk_ordinal(t) {
                             let name = format!("sqlite_autoindex_{}_{pk_ordinal}", t.name);
                             let pos = entries
                                 .iter()
                                 .position(|(nm, _, _, _, _)| {
                                     parse_autoindex_ordinal(nm, &t.name)
-                                        .is_some_and(|o| o > pk_ordinal)
+                                        .is_none_or(|o| o > pk_ordinal)
                                 })
                                 .unwrap_or(entries.len());
                             let replace = t.without_rowid_pk_conflict == Some(fsqlite_ast::ConflictAction::Replace);
