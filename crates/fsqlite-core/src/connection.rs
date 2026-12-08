@@ -39169,7 +39169,7 @@ impl Connection {
         params: Option<&[SqliteValue]>,
     ) -> Result<()> {
         let mut bound = clause.clone();
-        let mut bind_state = BindParamState::default();
+        let mut bind_state = BindParamState::for_caller_params(params);
         let params = params.unwrap_or_default();
         for expr in bound.expressions_in_sql_order_mut() {
             bind_placeholders_in_expr(expr, &mut bind_state, params)?;
@@ -207491,6 +207491,11 @@ struct BindParamState {
     next_index: i32,
     named_indices: HashMap<NamedPlaceholderKey, i32>,
     function_registry: Option<Arc<FunctionRegistry>>,
+    /// The caller bound nothing (`query(sql)`, not `query_with_params`): a
+    /// slot past the empty bind list reads NULL, as the VDBE `Variable`
+    /// opcode and stock read an unbound parameter. An explicit bind list that
+    /// is too short still reports the index out of range.
+    unbound_reads_null: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -207505,11 +207510,21 @@ impl Default for BindParamState {
             next_index: 1,
             named_indices: HashMap::new(),
             function_registry: None,
+            unbound_reads_null: false,
         }
     }
 }
 
 impl BindParamState {
+    /// A state for binding `params` as the caller passed them: `None` (no
+    /// bind list at all) makes every slot read NULL.
+    fn for_caller_params(params: Option<&[SqliteValue]>) -> Self {
+        Self {
+            unbound_reads_null: params.is_none(),
+            ..Self::default()
+        }
+    }
+
     fn claim_anonymous(&mut self) -> Result<i32> {
         let index = self.next_index;
         if index <= 0 || u32::try_from(index).map_or(true, |n| n > MAX_VARIABLE_NUMBER) {
@@ -208093,9 +208108,9 @@ fn bind_placeholders_in_select_for_fallback(
     select: &SelectStatement,
     params: Option<&[SqliteValue]>,
 ) -> Result<SelectStatement> {
+    let mut bind_state = BindParamState::for_caller_params(params);
     let params = params.unwrap_or_default();
     let mut bound = select.clone();
-    let mut bind_state = BindParamState::default();
     bind_placeholders_in_select_statement(&mut bound, &mut bind_state, params)?;
     // Fallback evaluators apply LIMIT/OFFSET after materialization rather than
     // executing VDBE `MustBeInt`. Re-run the lossless-integer check after
@@ -208133,13 +208148,14 @@ fn bind_placeholder_to_literal(
         what: "bind parameter index".to_owned(),
         value: param_index.to_string(),
     })?;
-    if one_based == 0 || one_based > params.len() {
-        return Err(FrankenError::OutOfRange {
+    match one_based.checked_sub(1).map(|slot| params.get(slot)) {
+        Some(Some(value)) => Ok(sqlite_value_to_literal(value)),
+        Some(None) if bind_state.unbound_reads_null => Ok(Literal::Null),
+        _ => Err(FrankenError::OutOfRange {
             what: "bind parameter index".to_owned(),
             value: param_index.to_string(),
-        });
+        }),
     }
-    Ok(sqlite_value_to_literal(&params[one_based - 1]))
 }
 
 fn eval_numbered_placeholder_param(
@@ -208155,19 +208171,17 @@ fn eval_numbered_placeholder_param(
         what: "bind parameter index".to_owned(),
         value: index.to_string(),
     })?;
-    let Some(params) = params else {
-        return Err(FrankenError::OutOfRange {
-            what: "bind parameter index".to_owned(),
-            value: index.to_string(),
-        });
+    let out_of_range = || FrankenError::OutOfRange {
+        what: "bind parameter index".to_owned(),
+        value: index.to_string(),
     };
-    if one_based == 0 || one_based > params.len() {
-        return Err(FrankenError::OutOfRange {
-            what: "bind parameter index".to_owned(),
-            value: index.to_string(),
-        });
-    }
-    Ok(params[one_based - 1].clone())
+    let slot = one_based.checked_sub(1).ok_or_else(out_of_range)?;
+    // No bind list at all (`query(sql)`): an unbound slot reads NULL, as the
+    // VDBE `Variable` opcode and stock read it.
+    let Some(params) = params else {
+        return Ok(SqliteValue::Null);
+    };
+    params.get(slot).cloned().ok_or_else(out_of_range)
 }
 
 /// bd-fpr5g lever N1: the zero-based parameter slots of a VALUES row whose
@@ -364843,13 +364857,24 @@ mod pager_routing_tests {
                                       FROM empty_t AS a \
                                       LEFT JOIN empty_t AS b ON a.id = b.id \
                                       LIMIT ?";
+            // With no bind list the parameter is unbound and reads NULL, as in
+            // stock and on the VDBE path: datatype mismatch (bd-d8ftu). One
+            // explicit bind short of the slot is still out of range.
             let missing_error = fconn
                 .query(fallback_limit_sql)
                 .await
-                .expect_err("fallback LIMIT must reject an unbound parameter");
+                .expect_err("fallback LIMIT must reject an unbound (NULL) parameter");
             assert!(
-                matches!(missing_error, FrankenError::OutOfRange { .. }),
-                "unexpected missing fallback LIMIT parameter error: {missing_error}"
+                matches!(missing_error, FrankenError::DatatypeMismatch),
+                "unexpected unbound fallback LIMIT parameter error: {missing_error}"
+            );
+            let short_error = fconn
+                .query_with_params(fallback_limit_sql, &[])
+                .await
+                .expect_err("fallback LIMIT must reject a missing explicit bind");
+            assert!(
+                matches!(short_error, FrankenError::OutOfRange { .. }),
+                "unexpected short-list fallback LIMIT parameter error: {short_error}"
             );
             for invalid in [
                 SqliteValue::Null,
