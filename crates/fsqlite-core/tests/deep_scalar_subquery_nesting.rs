@@ -9,6 +9,13 @@
 //! correctly or fail with a typed error, and none may crash, whether the
 //! statement runs through `query` or through `prepare`.
 //!
+//! The same holds for every other statement that carries the chain: INSERT
+//! (VALUES, SELECT, upsert), RETURNING, CREATE TABLE ... AS, EXPLAIN and
+//! EXPLAIN QUERY PLAN, a trigger body (created, then fired), UPDATE, DELETE,
+//! and reading a view whose body nests it. Those aborted a 2 MiB thread at
+//! 700 levels after the SELECT itself was fixed, because each was cloned
+//! before any checkpoint sized for its nesting.
+//!
 //! Stock SQLite refuses this chain much earlier: 3.54 answers 43 levels and
 //! refuses 44 with the same message, because it adds the heights of nested
 //! SELECTs together while resolving names. The shallow cases here are
@@ -117,16 +124,65 @@ enum Shape {
     /// `SELECT x FROM (SELECT x FROM (... (SELECT 7 AS x) ...))`: nested
     /// derived tables rather than scalar subqueries.
     Derived,
+    // Other statement kinds carrying the plain chain `S`. Each used to abort
+    // a 2 MiB thread at 700 levels: the statement was cloned before any
+    // checkpoint sized for its nesting.
+    /// `INSERT INTO t(k, v) VALUES (10, S)`, then reads row 10.
+    InsertValues,
+    /// `INSERT INTO t(k, v) SELECT 11, S`, then reads row 11.
+    InsertSelect,
+    /// An upsert whose `DO UPDATE SET v = S` rewrites row 1.
+    Upsert,
+    /// `INSERT ... RETURNING S`.
+    Returning,
+    /// `CREATE TABLE u AS SELECT S AS x`, then reads `u`.
+    CreateTableAs,
+    /// `EXPLAIN SELECT S`.
+    Explain,
+    /// `EXPLAIN QUERY PLAN SELECT S`.
+    ExplainQueryPlan,
+    /// A trigger whose body runs `UPDATE t SET v = S`, created and then
+    /// fired by an insert.
+    Trigger,
+    /// `CREATE VIEW dv AS SELECT S AS x`, then `SELECT x FROM dv`: the read
+    /// is shallow in its text and deep through the view.
+    ViewRead,
+    /// `UPDATE t SET v = S WHERE k = 3`.
+    Update,
+    /// `DELETE FROM t WHERE S`, which deletes every row.
+    Delete,
 }
 
+/// The table the statement kinds work on.
+const TABLE_T: &[&str] = &[
+    "CREATE TABLE t(k INTEGER PRIMARY KEY, v INTEGER);",
+    "INSERT INTO t(k, v) VALUES (1, 5), (2, 7), (3, 9);",
+];
+
 impl Shape {
-    const ALL: [Self; 6] = [
+    /// The SELECT shapes.
+    const SELECTS: [Self; 6] = [
         Self::Plain,
         Self::Counting,
         Self::TableWhere,
         Self::Exists,
         Self::InSubquery,
         Self::Derived,
+    ];
+
+    /// The other statement kinds.
+    const STATEMENTS: [Self; 11] = [
+        Self::InsertValues,
+        Self::InsertSelect,
+        Self::Upsert,
+        Self::Returning,
+        Self::CreateTableAs,
+        Self::Explain,
+        Self::ExplainQueryPlan,
+        Self::Trigger,
+        Self::ViewRead,
+        Self::Update,
+        Self::Delete,
     ];
 
     fn label(self) -> &'static str {
@@ -137,23 +193,93 @@ impl Shape {
             Self::Exists => "exists",
             Self::InSubquery => "in-subquery",
             Self::Derived => "derived",
+            Self::InsertValues => "insert-values",
+            Self::InsertSelect => "insert-select",
+            Self::Upsert => "upsert",
+            Self::Returning => "returning",
+            Self::CreateTableAs => "create-table-as",
+            Self::Explain => "explain",
+            Self::ExplainQueryPlan => "explain-query-plan",
+            Self::Trigger => "trigger",
+            Self::ViewRead => "view-read",
+            Self::Update => "update",
+            Self::Delete => "delete",
         }
     }
 
     fn parse(text: &str) -> Self {
-        Self::ALL
+        Self::SELECTS
             .into_iter()
+            .chain(Self::STATEMENTS)
             .find(|shape| shape.label() == text)
             .unwrap_or_else(|| panic!("bad shape {text:?}"))
     }
 
     fn setup(self) -> &'static [&'static str] {
         match self {
-            Self::Plain | Self::Counting | Self::Exists | Self::InSubquery | Self::Derived => &[],
-            Self::TableWhere => &[
-                "CREATE TABLE t(k INTEGER PRIMARY KEY, v INTEGER);",
-                "INSERT INTO t(k, v) VALUES (1, 5), (2, 7), (3, 9);",
-            ],
+            Self::Plain
+            | Self::Counting
+            | Self::Exists
+            | Self::InSubquery
+            | Self::Derived
+            | Self::CreateTableAs
+            | Self::Explain
+            | Self::ExplainQueryPlan
+            | Self::ViewRead => &[],
+            Self::TableWhere
+            | Self::InsertValues
+            | Self::InsertSelect
+            | Self::Upsert
+            | Self::Returning
+            | Self::Trigger
+            | Self::Update
+            | Self::Delete => TABLE_T,
+        }
+    }
+
+    /// Whether the deep statement itself returns the rows to check.
+    fn returns_rows(self) -> bool {
+        Self::SELECTS.contains(&self)
+            || matches!(
+                self,
+                Self::Returning | Self::Explain | Self::ExplainQueryPlan
+            )
+    }
+
+    /// Statements run after the deep one succeeds, before [`Self::check`].
+    fn after(self) -> &'static [&'static str] {
+        match self {
+            Self::Trigger => &["INSERT INTO t(k, v) VALUES (4, 0);"],
+            _ => &[],
+        }
+    }
+
+    /// The query whose rows show what a deep statement that returns no rows
+    /// did. It runs through the case's API, so a view read is prepared or
+    /// queried like any deep statement.
+    fn check(self) -> Option<&'static str> {
+        match self {
+            Self::InsertValues => Some("SELECT v FROM t WHERE k = 10;"),
+            Self::InsertSelect => Some("SELECT v FROM t WHERE k = 11;"),
+            Self::Upsert => Some("SELECT v FROM t WHERE k = 1;"),
+            Self::CreateTableAs => Some("SELECT x FROM u;"),
+            Self::Trigger => Some("SELECT v FROM t WHERE k = 4;"),
+            Self::ViewRead => Some("SELECT x FROM dv;"),
+            Self::Update => Some("SELECT v FROM t WHERE k = 3;"),
+            Self::Delete => Some("SELECT count(*) FROM t;"),
+            _ => None,
+        }
+    }
+
+    /// The rows to compare, from what the statement or its check returned:
+    /// an EXPLAIN's listing differs between engines, so it counts as one
+    /// `explained` row when it is not empty.
+    fn summarize(self, rows: Vec<String>) -> Vec<String> {
+        match self {
+            Self::Explain | Self::ExplainQueryPlan if !rows.is_empty() => {
+                vec!["explained".to_owned()]
+            }
+            _ => rows,
         }
     }
 
@@ -182,16 +308,56 @@ impl Shape {
                 "SELECT x FROM {};",
                 nest("(SELECT x FROM ", "(SELECT 7 AS x)")
             ),
+            Self::InsertValues => format!(
+                "INSERT INTO t(k, v) VALUES (10, {});",
+                nest("(SELECT ", "7")
+            ),
+            Self::InsertSelect => {
+                format!("INSERT INTO t(k, v) SELECT 11, {};", nest("(SELECT ", "7"))
+            }
+            Self::Upsert => format!(
+                "INSERT INTO t(k, v) VALUES (1, 0) ON CONFLICT(k) DO UPDATE SET v = {};",
+                nest("(SELECT ", "7")
+            ),
+            Self::Returning => format!(
+                "INSERT INTO t(k, v) VALUES (12, 0) RETURNING {};",
+                nest("(SELECT ", "7")
+            ),
+            Self::CreateTableAs => {
+                format!("CREATE TABLE u AS SELECT {} AS x;", nest("(SELECT ", "7"))
+            }
+            Self::Explain => format!("EXPLAIN SELECT {};", nest("(SELECT ", "7")),
+            Self::ExplainQueryPlan => {
+                format!("EXPLAIN QUERY PLAN SELECT {};", nest("(SELECT ", "7"))
+            }
+            Self::Trigger => format!(
+                "CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE t SET v = {} WHERE k = new.k; END;",
+                nest("(SELECT ", "7")
+            ),
+            Self::ViewRead => format!("CREATE VIEW dv AS SELECT {} AS x;", nest("(SELECT ", "7")),
+            Self::Update => format!("UPDATE t SET v = {} WHERE k = 3;", nest("(SELECT ", "7")),
+            Self::Delete => format!("DELETE FROM t WHERE {};", nest("(SELECT ", "7")),
         }
     }
 
     /// What fsqlite must answer at `depth`, one rendered row per element.
     fn expected(self, depth: usize) -> Vec<String> {
         match self {
-            Self::Plain | Self::Derived => vec!["int:7".to_owned()],
+            Self::Plain
+            | Self::Derived
+            | Self::InsertValues
+            | Self::InsertSelect
+            | Self::Upsert
+            | Self::Returning
+            | Self::CreateTableAs
+            | Self::Trigger
+            | Self::ViewRead
+            | Self::Update => vec!["int:7".to_owned()],
             Self::Counting => vec![format!("int:{depth}")],
             Self::TableWhere => vec!["int:2".to_owned()],
             Self::Exists | Self::InSubquery => vec!["int:1".to_owned()],
+            Self::Explain | Self::ExplainQueryPlan => vec!["explained".to_owned()],
+            Self::Delete => vec!["int:0".to_owned()],
         }
     }
 }
@@ -276,19 +442,40 @@ fn run_case(shape: Shape, depth: usize, api: Api) -> Outcome {
                 .block_on(conn.execute(statement))
                 .unwrap_or_else(|error| panic!("setup `{statement}` failed: {error:?}"));
         }
-        let sql = shape.statement(depth);
-        let result = match api {
-            Api::Query => runtime.block_on(conn.query(&sql)),
-            Api::Prepared => runtime
-                .block_on(conn.prepare(&sql))
-                .and_then(|statement| runtime.block_on(statement.query())),
+        // Run `sql` through the case's API: its rows, or none for a
+        // statement that returns none.
+        let run = |sql: &str, rows: bool| -> Result<Vec<String>, FrankenError> {
+            let rows = match (api, rows) {
+                (Api::Query, true) => runtime.block_on(conn.query(sql))?,
+                (Api::Query, false) => runtime.block_on(conn.execute(sql)).map(|_| Vec::new())?,
+                (Api::Prepared, true) => {
+                    let statement = runtime.block_on(conn.prepare(sql))?;
+                    runtime.block_on(statement.query())?
+                }
+                (Api::Prepared, false) => {
+                    let statement = runtime.block_on(conn.prepare(sql))?;
+                    runtime.block_on(statement.execute()).map(|_| Vec::new())?
+                }
+            };
+            Ok(rows
+                .iter()
+                .flat_map(|row| row.values().iter().map(render).collect::<Vec<_>>())
+                .collect())
         };
+        let sql = shape.statement(depth);
+        let result = run(&sql, shape.returns_rows()).and_then(|rows| {
+            let Some(check) = shape.check() else {
+                return Ok(rows);
+            };
+            for statement in shape.after() {
+                runtime
+                    .block_on(conn.execute(statement))
+                    .unwrap_or_else(|error| panic!("`{statement}` failed: {error:?}"));
+            }
+            run(check, true)
+        });
         let outcome = match result {
-            Ok(rows) => Outcome::Rows(
-                rows.iter()
-                    .flat_map(|row| row.values().iter().map(render).collect::<Vec<_>>())
-                    .collect(),
-            ),
+            Ok(rows) => Outcome::Rows(shape.summarize(rows)),
             Err(error) => Outcome::Refused(refusal_text(&error)),
         };
         // The connection is still usable after a deep statement.
@@ -384,7 +571,9 @@ fn run_child(case: &Case) -> Result<(), String> {
         ));
     };
     println!("{spec}: {line}");
-    let result = line.rsplit_once(" (").map_or(line.as_str(), |(head, _)| head);
+    let result = line
+        .rsplit_once(" (")
+        .map_or(line.as_str(), |(head, _)| head);
     let actual = if let Some(rows) = result.strip_prefix("rows ") {
         Outcome::Rows(if rows.is_empty() {
             Vec::new()
@@ -490,16 +679,24 @@ fn stock(shape: Shape, depth: usize) -> Outcome {
     for statement in shape.setup() {
         conn.execute_batch(statement).expect("stock setup");
     }
-    let sql = shape.statement(depth);
-    let mut statement = match conn.prepare(&sql) {
-        Ok(statement) => statement,
-        Err(error) => return Outcome::Refused(stock_message(&error)),
+    let run = |sql: &str| -> rusqlite::Result<Vec<String>> {
+        let mut statement = conn.prepare(sql)?;
+        let values = statement
+            .query_map([], |row| row.get::<_, rusqlite::types::Value>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(values.iter().map(render_stock).collect())
     };
-    let rows = statement
-        .query_map([], |row| row.get::<_, rusqlite::types::Value>(0))
-        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>());
-    match rows {
-        Ok(values) => Outcome::Rows(values.iter().map(render_stock).collect()),
+    let result = run(&shape.statement(depth)).and_then(|rows| {
+        let Some(check) = shape.check() else {
+            return Ok(rows);
+        };
+        for statement in shape.after() {
+            conn.execute_batch(statement).expect("stock follow-up");
+        }
+        run(check)
+    });
+    match result {
+        Ok(rows) => Outcome::Rows(shape.summarize(rows)),
         Err(error) => Outcome::Refused(stock_message(&error)),
     }
 }
@@ -551,9 +748,12 @@ fn main() {
         });
     }
 
-    // 2. The other shapes at the depth that used to crash.
+    // 2. The other SELECT shapes at the depth that used to crash.
     for placement in placements {
-        for shape in Shape::ALL.into_iter().filter(|&shape| shape != Shape::Plain) {
+        for shape in Shape::SELECTS
+            .into_iter()
+            .filter(|&shape| shape != Shape::Plain)
+        {
             cases.push(Case {
                 placement,
                 shape,
@@ -564,9 +764,52 @@ fn main() {
         }
     }
 
-    // 3. Shallow nesting answers exactly what stock answers, at depths stock
+    // 3. The other statement kinds, each carrying the plain chain: answered
+    //    at the deepest admitted nesting and refused past it, on the main
+    //    thread and on a 2 MiB thread. 700 levels used to abort a 2 MiB
+    //    thread in every one of them except UPDATE and DELETE, which are
+    //    measured the same way.
+    for shape in Shape::STATEMENTS {
+        // EXPLAIN QUERY PLAN takes minutes from 400 levels on (its cost is
+        // cubic in the nesting); it shares its statement variant with
+        // EXPLAIN, which carries the deep case.
+        let answered = if shape == Shape::ExplainQueryPlan {
+            100
+        } else {
+            DEEPEST_ADMITTED
+        };
+        let shape_placements = if matches!(shape, Shape::Update | Shape::Delete) {
+            &placements[1..]
+        } else {
+            &placements[..]
+        };
+        for &placement in shape_placements {
+            for depth in [answered, DEEPEST_ADMITTED + 1] {
+                cases.push(Case {
+                    placement,
+                    shape,
+                    depth,
+                    api: Api::Query,
+                    expected: expected_outcome(shape, depth),
+                });
+            }
+        }
+    }
+    // Some of them through prepared statements (`prepare` of EXPLAIN is not
+    // supported).
+    for shape in [Shape::InsertValues, Shape::CreateTableAs, Shape::ViewRead] {
+        cases.push(Case {
+            placement: small,
+            shape,
+            depth: DEEPEST_ADMITTED,
+            api: Api::Prepared,
+            expected: expected_outcome(shape, DEEPEST_ADMITTED),
+        });
+    }
+
+    // 4. Shallow nesting answers exactly what stock answers, at depths stock
     //    itself admits (it refuses the plain chain from 44 levels on).
-    for shape in Shape::ALL {
+    for shape in Shape::SELECTS.into_iter().chain(Shape::STATEMENTS) {
         for depth in [1, 2, 10, 20] {
             let expected = stock(shape, depth);
             assert_eq!(

@@ -1063,6 +1063,53 @@ fn with_select_stack_reserve<'a, T>(
     }
 }
 
+impl Connection {
+    /// The sized native-stack reserve for executing or preparing
+    /// `statement`, of any kind, when it nests more than
+    /// `SHALLOW_SELECT_NESTING` SELECTs, counting the bodies of the stored
+    /// views it reads; `None` for a shallower statement (see
+    /// `select_nesting_stack`).
+    fn deep_statement_stack_reserve(&self, statement: &Statement) -> Option<(usize, usize)> {
+        let (red_zone, segment) = (
+            VIEW_BODY_EXECUTION_STACK_RED_ZONE_BYTES,
+            VIEW_BODY_EXECUTION_STACK_SEGMENT_BYTES,
+        );
+        let catalog = match (self.views.try_borrow(), self.views_by_name.try_borrow()) {
+            (Ok(views), Ok(views_by_name)) if !views_by_name.is_empty() => {
+                Some((views, views_by_name))
+            }
+            // No stored views, or the view catalog is being replaced further
+            // up this stack.
+            _ => None,
+        };
+        let Some((views, views_by_name)) = &catalog else {
+            return select_nesting_stack::deep_statement_stack_reserve(
+                statement,
+                |_| None,
+                red_zone,
+                segment,
+            );
+        };
+        select_nesting_stack::deep_statement_stack_reserve(
+            statement,
+            |name| {
+                let scope = match name.schema.as_deref() {
+                    None => PragmaSchemaScope::Unqualified,
+                    Some(schema) if schema.eq_ignore_ascii_case("main") => PragmaSchemaScope::Main,
+                    Some(schema) if schema.eq_ignore_ascii_case("temp") => PragmaSchemaScope::Temp,
+                    // An attached database's views belong to its own
+                    // connection.
+                    Some(_) => return None,
+                };
+                let index = scoped_catalog_position(views_by_name, &name.name, scope)?;
+                views.get(index).map(|view| (index, &view.query))
+            },
+            red_zone,
+            segment,
+        )
+    }
+}
+
 thread_local! {
     /// bd-5haia: stored views whose result-column names
     /// `Connection::named_relation_result_column_names` is inferring on this
@@ -11015,6 +11062,7 @@ struct PreparedStatementTemplate {
     column_names: Vec<String>,
     prepared_query_fast_path: Option<PreparedQueryFastPath>,
     may_observe_change_tracking: bool,
+    deep_stack_reserve: Option<(usize, usize)>,
 }
 
 impl PreparedStatementTemplate {
@@ -11039,6 +11087,7 @@ impl PreparedStatementTemplate {
             column_names: stmt.column_names.clone(),
             prepared_query_fast_path: stmt.prepared_query_fast_path.clone(),
             may_observe_change_tracking: stmt.may_observe_change_tracking,
+            deep_stack_reserve: stmt.deep_stack_reserve,
         }
     }
 
@@ -11118,6 +11167,7 @@ impl PreparedStatementTemplate {
             column_names: self.column_names.clone(),
             prepared_query_fast_path: self.prepared_query_fast_path.clone(),
             may_observe_change_tracking: self.may_observe_change_tracking,
+            deep_stack_reserve: self.deep_stack_reserve,
             reprepared: RefCell::new(None),
             reprepare_generation: Cell::new(0),
             conn,
@@ -11185,6 +11235,11 @@ pub struct PreparedStatement<'conn> {
     /// True when the prepared statement tree may read connection-scoped SQL
     /// change-tracking state like `changes()` or `last_insert_rowid()`.
     may_observe_change_tracking: bool,
+    /// The native-stack reserve sized for this statement's SELECT nesting,
+    /// measured once when it was prepared (`Connection::deep_statement_stack_reserve`);
+    /// `None` for a statement of no more than `SHALLOW_SELECT_NESTING`
+    /// levels, which executes exactly as before.
+    deep_stack_reserve: Option<(usize, usize)>,
     /// bd-tj811: the statement this handle was re-prepared into after a
     /// schema change. Like the VM stock `sqlite3_step` swaps into the handle,
     /// it replaces this one for every later execution and for the result
@@ -12011,6 +12066,7 @@ impl PreparedStatement<'_> {
             column_names: self.column_names.clone(),
             prepared_query_fast_path: self.prepared_query_fast_path.clone(),
             may_observe_change_tracking: self.may_observe_change_tracking,
+            deep_stack_reserve: self.deep_stack_reserve,
             reprepared: RefCell::new(None),
             reprepare_generation: Cell::new(0),
             conn: self.conn,
@@ -13326,6 +13382,10 @@ struct TriggerDef {
     dqs_quoted_body_spans: Vec<DqsQuotedSpanList>,
     temporary: bool,
     create_sql: String,
+    /// The native-stack reserve each firing binds and runs `body` on when a
+    /// body statement nests SELECTs deeply; `None` for any other trigger,
+    /// which fires on the caller's stack (GH#414).
+    body_stack_reserve: Option<(usize, usize)>,
 }
 
 impl TriggerDef {
@@ -13337,6 +13397,11 @@ impl TriggerDef {
         let mut body = stmt.body.clone();
         let (dqs_quoted_when_spans, dqs_quoted_body_spans) =
             Self::collect_dqs_quoted_spans(when_clause.as_mut(), &mut body, &create_sql);
+        let body_stack_reserve = select_nesting_stack::deep_trigger_body_stack_reserve(
+            &body,
+            VIEW_BODY_EXECUTION_STACK_RED_ZONE_BYTES,
+            VIEW_BODY_EXECUTION_STACK_SEGMENT_BYTES,
+        );
         Self {
             name: stmt.name.name.clone(),
             table_name: stmt.table.clone(),
@@ -13351,6 +13416,17 @@ impl TriggerDef {
             dqs_quoted_body_spans,
             temporary: stmt.temporary,
             create_sql,
+            body_stack_reserve,
+        }
+    }
+
+    /// Runs `run`, which binds or checks this trigger's body, on
+    /// [`Self::body_stack_reserve`] when the body nests SELECTs deeply:
+    /// binding clones and rewrites each body statement recursively.
+    fn with_body_stack_reserve<R>(&self, run: impl FnOnce() -> R) -> R {
+        match self.body_stack_reserve {
+            Some((red_zone, segment)) => run_with_native_stack_reserve(red_zone, segment, run),
+            None => run(),
         }
     }
 
@@ -17457,21 +17533,30 @@ impl<T> FallbackStatementFuture<'_, T> {
         self
     }
 
-    /// [`Self::with_native_stack_reserve`] sized for `statement`: a SELECT
-    /// (or CREATE VIEW) that nests SELECTs deeply polls with a red zone that
-    /// grows with its nesting (see `select_nesting_stack`).
+    /// [`Self::with_native_stack_reserve`] sized for `statement`: a
+    /// statement of any kind that nests SELECTs deeply (directly or through
+    /// the stored views it reads) polls with a red zone that grows with its
+    /// nesting (see `select_nesting_stack`), even when
+    /// `reserve_native_stack` is false. A shallower one polls with the plain
+    /// reserve when `reserve_native_stack` is true and on the caller's stack
+    /// otherwise.
     fn with_statement_native_stack_reserve(
-        mut self,
+        self,
         reserve_native_stack: bool,
         statement: &Statement,
     ) -> Self {
-        self.native_stack_reserve = reserve_native_stack.then(|| {
-            select_nesting_stack::statement_stack_reserve(
-                statement,
-                VIEW_BODY_EXECUTION_STACK_RED_ZONE_BYTES,
-                VIEW_BODY_EXECUTION_STACK_SEGMENT_BYTES,
-            )
-        });
+        let deep_stack_reserve = self.conn.deep_statement_stack_reserve(statement);
+        self.with_native_stack_reserve(reserve_native_stack)
+            .with_deep_stack_reserve(deep_stack_reserve)
+    }
+
+    /// Polls with `deep_stack_reserve`, the reserve sized for a statement
+    /// that nests SELECTs deeply (`Connection::deep_statement_stack_reserve`),
+    /// when there is one; `None` keeps the reserve chosen so far.
+    fn with_deep_stack_reserve(mut self, deep_stack_reserve: Option<(usize, usize)>) -> Self {
+        if deep_stack_reserve.is_some() {
+            self.native_stack_reserve = deep_stack_reserve;
+        }
         self
     }
 }
@@ -37365,28 +37450,27 @@ impl Connection {
         // Preparing rewrites, validates, clones and prints the statement, and
         // each of those recurses through every SELECT it nests, so the rest
         // of the preparation polls with a native-stack reserve sized from the
-        // parsed statement (see `select_nesting_stack`). The parse itself is
-        // iterative.
+        // parsed statement and the views it reads (see
+        // `select_nesting_stack`). The parse itself is iterative. Executing
+        // the prepared statement recurses the same way, so it keeps the
+        // reserve for its executions.
         let first_parse = self.parse_for_prepare(sql);
-        let (red_zone, segment) = first_parse.as_ref().map_or(
-            (
-                VIEW_BODY_EXECUTION_STACK_RED_ZONE_BYTES,
-                VIEW_BODY_EXECUTION_STACK_SEGMENT_BYTES,
-            ),
-            |statement| {
-                select_nesting_stack::statement_stack_reserve(
-                    statement,
-                    VIEW_BODY_EXECUTION_STACK_RED_ZONE_BYTES,
-                    VIEW_BODY_EXECUTION_STACK_SEGMENT_BYTES,
-                )
-            },
-        );
-        StackReservedFuture {
+        let deep_stack_reserve = first_parse
+            .as_ref()
+            .ok()
+            .and_then(|statement| self.deep_statement_stack_reserve(statement));
+        let (red_zone, segment) = deep_stack_reserve.unwrap_or((
+            VIEW_BODY_EXECUTION_STACK_RED_ZONE_BYTES,
+            VIEW_BODY_EXECUTION_STACK_SEGMENT_BYTES,
+        ));
+        let mut prepared = StackReservedFuture {
             future: Box::pin(self.prepare_parsed(sql, original_sql, name_source, first_parse)),
             red_zone,
             segment,
         }
-        .await
+        .await?;
+        prepared.deep_stack_reserve = deep_stack_reserve;
+        Ok(prepared)
     }
 
     /// Parse `sql` for [`Self::prepare_uncached`], through the parse cache.
@@ -41846,6 +41930,7 @@ impl Connection {
                 )
             }
         }))
+        .with_deep_stack_reserve(stmt.deep_stack_reserve)
     }
 
     /// bd-nnnd8: step a prepared schema or control statement. It runs from the
@@ -42232,6 +42317,7 @@ impl Connection {
             Ok(rows)
         }))
         .with_native_stack_reserve(stmt.dml_dispatch.is_none())
+        .with_deep_stack_reserve(stmt.deep_stack_reserve)
         .await
     }
 
@@ -42394,6 +42480,7 @@ impl Connection {
             }
         }))
         .with_native_stack_reserve(stmt.dml_dispatch.is_none())
+        .with_deep_stack_reserve(stmt.deep_stack_reserve)
         .await
     }
 
@@ -42666,6 +42753,7 @@ impl Connection {
             row_result
         }))
         .with_native_stack_reserve(stmt.dml_dispatch.is_none())
+        .with_deep_stack_reserve(stmt.deep_stack_reserve)
         .await
     }
 
@@ -52443,11 +52531,12 @@ impl Connection {
         // view flattening/materialization, scalar/EXISTS/IN subqueries, derived
         // tables, CTEs, or compound arms) polls with at least
         // VIEW_BODY_EXECUTION_STACK_RED_ZONE_BYTES of native stack so nested
-        // SELECT re-entry never overflows the caller's thread stack, and with
-        // more when the statement nests SELECTs deeply, since one level's
-        // clones and walks recurse through every SELECT below it
-        // (see `select_nesting_stack`). Trigger
-        // and FK-cascade DML (`INSERT`/`UPDATE`/`DELETE`) keep
+        // SELECT re-entry never overflows the caller's thread stack. A
+        // statement of any kind that nests SELECTs deeply, directly or
+        // through the views it reads, polls with more, sized for its nesting,
+        // since cloning, validating and compiling it recurse through every
+        // SELECT below it (see `select_nesting_stack`). Shallow trigger and
+        // FK-cascade DML (`INSERT`/`UPDATE`/`DELETE`) keep
         // `reserve_native_stack = false` so GH#414's
         // `ensure_native_stack_headroom` measures real per-level native stack
         // consumption on the caller's thread.
@@ -63735,6 +63824,7 @@ impl Connection {
             may_observe_change_tracking: false,
             reprepared: RefCell::new(None),
             reprepare_generation: Cell::new(0),
+            deep_stack_reserve: None,
             conn: self,
         })
     }
@@ -64060,6 +64150,7 @@ impl Connection {
             may_observe_change_tracking,
             reprepared: RefCell::new(None),
             reprepare_generation: Cell::new(0),
+            deep_stack_reserve: None,
             conn: self,
         })
     }
@@ -64108,6 +64199,7 @@ impl Connection {
             may_observe_change_tracking,
             reprepared: RefCell::new(None),
             reprepare_generation: Cell::new(0),
+            deep_stack_reserve: None,
             conn: self,
         })
     }
@@ -64253,6 +64345,7 @@ impl Connection {
                     may_observe_change_tracking,
                     reprepared: RefCell::new(None),
                     reprepare_generation: Cell::new(0),
+                    deep_stack_reserve: None,
                     conn: self,
                 })
             }
@@ -64322,6 +64415,7 @@ impl Connection {
                     may_observe_change_tracking,
                     reprepared: RefCell::new(None),
                     reprepare_generation: Cell::new(0),
+                    deep_stack_reserve: None,
                     conn: self,
                 })
             }
@@ -64433,6 +64527,7 @@ impl Connection {
                         may_observe_change_tracking,
                         reprepared: RefCell::new(None),
                         reprepare_generation: Cell::new(0),
+                        deep_stack_reserve: None,
                         conn: self,
                     })
                 } else {
@@ -64463,6 +64558,7 @@ impl Connection {
                         may_observe_change_tracking,
                         reprepared: RefCell::new(None),
                         reprepare_generation: Cell::new(0),
+                        deep_stack_reserve: None,
                         conn: self,
                     })
                 }
@@ -64520,6 +64616,7 @@ impl Connection {
                         may_observe_change_tracking,
                         reprepared: RefCell::new(None),
                         reprepare_generation: Cell::new(0),
+                        deep_stack_reserve: None,
                         conn: self,
                     })
                 } else {
@@ -64547,6 +64644,7 @@ impl Connection {
                         may_observe_change_tracking,
                         reprepared: RefCell::new(None),
                         reprepare_generation: Cell::new(0),
+                        deep_stack_reserve: None,
                         conn: self,
                     })
                 }
@@ -64604,6 +64702,7 @@ impl Connection {
                         may_observe_change_tracking,
                         reprepared: RefCell::new(None),
                         reprepare_generation: Cell::new(0),
+                        deep_stack_reserve: None,
                         conn: self,
                     })
                 } else {
@@ -64631,6 +64730,7 @@ impl Connection {
                         may_observe_change_tracking,
                         reprepared: RefCell::new(None),
                         reprepare_generation: Cell::new(0),
+                        deep_stack_reserve: None,
                         conn: self,
                     })
                 }
@@ -64657,6 +64757,7 @@ impl Connection {
                 may_observe_change_tracking,
                 reprepared: RefCell::new(None),
                 reprepare_generation: Cell::new(0),
+                deep_stack_reserve: None,
                 conn: self,
             }),
             // Schema and control statements never reach here (bd-nnnd8,
@@ -98430,7 +98531,9 @@ impl Connection {
                 return Ok(());
             }
         }
-        self.validate_trigger_relations(trigger, recursive_triggers, compiled)?;
+        trigger.with_body_stack_reserve(|| {
+            self.validate_trigger_relations(trigger, recursive_triggers, compiled)
+        })?;
         if !trigger.temporary {
             let mut checks = self.trigger_relation_checks.borrow_mut();
             if checks.schema_generation != schema_generation {
@@ -99523,6 +99626,50 @@ impl Connection {
     /// takes a [`TriggerBodyTemplate`] that applied it when it bound. A
     /// template's statement may run through its kernel (bd-fpr5g lever 3b,
     /// see [`Self::execute_trigger_template_statement`]).
+    /// Binds `trigger`'s body statement `index` (`stmt`) to `frame` and
+    /// executes it. Binding clones and rewrites the statement recursively
+    /// before its execution reaches a checkpoint of its own, so a trigger
+    /// whose body nests SELECTs deeply does both on the reserve sized for
+    /// that nesting (`TriggerDef::body_stack_reserve`); any other trigger
+    /// stays on the caller's stack, where GH#414's headroom check measures it.
+    async fn run_trigger_body_statement(
+        &self,
+        trigger: &Arc<TriggerDef>,
+        index: usize,
+        stmt: &Statement,
+        frame: &TriggerFrame<'_>,
+        pin_main_relations: bool,
+        bound_params: &mut SmallVec<[SqliteValue; 4]>,
+    ) -> Result<TriggerStatementOutcome> {
+        let run = async {
+            let bound_stmt = self.bound_trigger_body_statement(
+                trigger,
+                index,
+                stmt,
+                frame,
+                pin_main_relations,
+                bound_params,
+            );
+            self.execute_bound_trigger_statement(
+                bound_stmt.statement(),
+                bound_stmt.template(),
+                &bound_params[..],
+            )
+            .await
+        };
+        match trigger.body_stack_reserve {
+            Some((red_zone, segment)) => {
+                StackReservedFuture {
+                    future: Box::pin(run),
+                    red_zone,
+                    segment,
+                }
+                .await
+            }
+            None => run.await,
+        }
+    }
+
     async fn execute_bound_trigger_statement(
         &self,
         statement: &Statement,
@@ -99848,19 +99995,14 @@ impl Connection {
             // frame (see TriggerChangeTrackingRestoreGuard).
             let _change_tracking_guard = TriggerChangeTrackingRestoreGuard::new(self);
             for (index, stmt) in trigger.body.iter().enumerate() {
-                let bound_stmt = self.bound_trigger_body_statement(
-                    &trigger,
-                    index,
-                    stmt,
-                    &base_frame,
-                    pin_main_relations,
-                    &mut bound_params,
-                );
                 match self
-                    .execute_bound_trigger_statement(
-                        bound_stmt.statement(),
-                        bound_stmt.template(),
-                        &bound_params,
+                    .run_trigger_body_statement(
+                        &trigger,
+                        index,
+                        stmt,
+                        &base_frame,
+                        pin_main_relations,
+                        &mut bound_params,
                     )
                     .await
                     .map_err(|error| trigger_body_missing_table_error(error, &trigger, stmt))?
@@ -99993,19 +100135,14 @@ impl Connection {
             // frame (see TriggerChangeTrackingRestoreGuard).
             let _change_tracking_guard = TriggerChangeTrackingRestoreGuard::new(self);
             for (index, stmt) in trigger.body.iter().enumerate() {
-                let bound_stmt = self.bound_trigger_body_statement(
-                    trigger,
-                    index,
-                    stmt,
-                    base_frame,
-                    pin_main_relations,
-                    &mut bound_params,
-                );
                 match self
-                    .execute_bound_trigger_statement(
-                        bound_stmt.statement(),
-                        bound_stmt.template(),
-                        &bound_params,
+                    .run_trigger_body_statement(
+                        trigger,
+                        index,
+                        stmt,
+                        base_frame,
+                        pin_main_relations,
+                        &mut bound_params,
                     )
                     .await
                     .map_err(|error| trigger_body_missing_table_error(error, trigger, stmt))?
@@ -100563,19 +100700,14 @@ impl Connection {
             // TriggerChangeTrackingRestoreGuard).
             let _change_tracking_guard = TriggerChangeTrackingRestoreGuard::new(self);
             for (index, stmt) in trigger.body.iter().enumerate() {
-                let bound_stmt = self.bound_trigger_body_statement(
-                    &trigger,
-                    index,
-                    stmt,
-                    &base_frame,
-                    pin_main_relations,
-                    &mut bound_params,
-                );
                 match self
-                    .execute_bound_trigger_statement(
-                        bound_stmt.statement(),
-                        bound_stmt.template(),
-                        &bound_params,
+                    .run_trigger_body_statement(
+                        &trigger,
+                        index,
+                        stmt,
+                        &base_frame,
+                        pin_main_relations,
+                        &mut bound_params,
                     )
                     .await
                     .map_err(|error| trigger_body_missing_table_error(error, &trigger, stmt))?
