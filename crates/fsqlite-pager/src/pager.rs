@@ -31731,6 +31731,10 @@ struct SavepointSnapshot {
     freelist: Vec<PageNumber>,
     allocated_from_freelist: Vec<PageNumber>,
     allocated_from_eof: Vec<PageNumber>,
+    /// bd-wi3bz: the `allocated_from_eof` log as it grew past the savepoint
+    /// when an auto-vacuum truncation has since shrunk the live one. Carried
+    /// by a sealed snapshot, whose journal is gone.
+    eof_allocations_before_truncation: Option<Vec<PageNumber>>,
 }
 
 enum SavepointUndo {
@@ -31744,6 +31748,11 @@ enum SavepointUndo {
         zeroed_trunks: PagePageSet,
     },
     Freelist(Vec<PageNumber>),
+    /// bd-wi3bz: `allocated_from_eof` before an auto-vacuum truncation dropped
+    /// its pages above the new size. Everywhere else the log only grows inside
+    /// a savepoint's interval, so the earliest such entry still holds the
+    /// savepoint's prefix and every page taken from end of file since.
+    EofAllocations(Vec<PageNumber>),
 }
 
 #[derive(Default)]
@@ -33842,6 +33851,20 @@ where
         }
     }
 
+    /// The before-image of the first auto-vacuum truncation of
+    /// `allocated_from_eof` journaled since `undo_offset`, if any: the log as
+    /// it grew since then.
+    fn journaled_eof_allocations(&self, undo_offset: usize) -> Option<&[PageNumber]> {
+        self.savepoint_journal
+            .undo
+            .get(undo_offset..)?
+            .iter()
+            .find_map(|undo| match undo {
+                SavepointUndo::EofAllocations(pages) => Some(pages.as_slice()),
+                _ => None,
+            })
+    }
+
     fn savepoint_snapshot(
         &self,
         entry: &SavepointEntry,
@@ -33850,6 +33873,7 @@ where
         if let Some(snapshot) = &entry.commit_snapshot {
             return Ok(snapshot.clone());
         }
+        let eof_allocations_before_truncation = self.journaled_eof_allocations(entry.undo_offset);
         let mut snapshot = SavepointSnapshot {
             write_set: self
                 .write_set
@@ -33869,11 +33893,13 @@ where
                 .get(..entry.allocated_from_freelist_len)
                 .ok_or_else(|| FrankenError::internal("savepoint freelist frontier lost"))?
                 .to_vec(),
-            allocated_from_eof: self
-                .allocated_from_eof
+            allocated_from_eof: eof_allocations_before_truncation
+                .unwrap_or(&self.allocated_from_eof)
                 .get(..entry.allocated_from_eof_len)
                 .ok_or_else(|| FrankenError::internal("savepoint EOF frontier lost"))?
                 .to_vec(),
+            eof_allocations_before_truncation: eof_allocations_before_truncation
+                .map(<[PageNumber]>::to_vec),
         };
         for undo in self.savepoint_journal.undo[entry.undo_offset..].iter().rev() {
             match undo {
@@ -33900,6 +33926,8 @@ where
                 SavepointUndo::Freelist(pages) => {
                     snapshot.freelist.clone_from(pages);
                 }
+                // Read above, through `journaled_eof_allocations`.
+                SavepointUndo::EofAllocations(_) => {}
             }
         }
         Ok(snapshot)
@@ -45355,13 +45383,36 @@ where
         restored_sorted.sort_unstable();
         let restored_freed_index = snapshot.freed_pages.iter().copied().collect();
 
+        // The pages this transaction took from end of file after the
+        // savepoint. Without an auto-vacuum truncation since, that is the
+        // suffix past the restored prefix. A truncation (bd-wi3bz) dropped
+        // some of them from `allocated_from_eof` and later allocations can
+        // reuse their numbers: then it is every page of the journaled log or
+        // the live one that the restored prefix does not hold.
+        let post_savepoint_eof: Vec<PageNumber> = match (
+            snapshot.eof_allocations_before_truncation.as_deref(),
+            self.allocated_from_eof
+                .strip_prefix(snapshot.allocated_from_eof.as_slice()),
+        ) {
+            (None, Some(grown)) => grown.to_vec(),
+            (journaled, _) => {
+                let restored: PagePageSet = snapshot.allocated_from_eof.iter().copied().collect();
+                let mut pages: Vec<PageNumber> = journaled
+                    .unwrap_or_default()
+                    .iter()
+                    .chain(&self.allocated_from_eof)
+                    .copied()
+                    .filter(|page| !restored.contains(page))
+                    .collect();
+                pages.sort_unstable();
+                pages.dedup();
+                pages
+            }
+        };
+
         // Track pages that were allocated after the savepoint so that get_page
         // can return zeros for them instead of BusySnapshot error.
-        for page_no in self
-            .allocated_from_eof
-            .iter()
-            .skip(snapshot.allocated_from_eof.len())
-        {
+        for page_no in &post_savepoint_eof {
             self.rolled_back_pages.insert(*page_no);
         }
         for page_no in self
@@ -45393,7 +45444,6 @@ where
                 // are reused first by allocate_page and reach the freelist
                 // only at transaction end, when no live tree reference can
                 // persist.
-                let eof_start = snapshot.allocated_from_eof.len();
                 let freelist_start = snapshot.allocated_from_freelist.len();
                 let lease: Vec<PageNumber> = std::mem::take(&mut self.page_lease);
                 for page in &lease {
@@ -45405,7 +45455,8 @@ where
                     );
                 }
                 self.savepoint_quarantined_allocations.extend(lease);
-                let eof: Vec<PageNumber> = self.allocated_from_eof.drain(eof_start..).collect();
+                // `allocated_from_eof` takes the snapshot's prefix below.
+                let eof = post_savepoint_eof;
                 for page in &eof {
                     alloc_ledger(
                         std::ptr::from_ref(self) as usize,
@@ -45758,6 +45809,18 @@ where
             }
         }
         self.set_truncated_db_size(Some(new_db_size));
+        if self.journals_savepoint_mutations()
+            && self
+                .allocated_from_eof
+                .iter()
+                .any(|page| page.get() > new_db_size)
+        {
+            self.savepoint_journal
+                .undo
+                .push(SavepointUndo::EofAllocations(
+                    self.allocated_from_eof.clone(),
+                ));
+        }
         self.allocated_from_eof
             .retain(|page| page.get() <= new_db_size);
         self.vacuum_override_freelist = Some(remaining_freelist);
@@ -58594,6 +58657,49 @@ mod tests {
             txn.rollback_to_savepoint(&cx, "outer").unwrap();
             assert_eq!(txn.get_page(&cx, page).await.unwrap().as_bytes()[0], 0x11);
             txn.rollback(&cx).await.unwrap();
+        });
+    }
+
+    /// bd-wi3bz: an auto-vacuum truncation drops end-of-file allocations from
+    /// `allocated_from_eof`, including ones a savepoint taken earlier counts in
+    /// its prefix. Rolling back to that savepoint, directly or after the
+    /// commit seal, must restore its prefix and its pages and treat the later
+    /// allocation as rolled back (the truncation left "savepoint EOF frontier
+    /// lost").
+    #[test]
+    fn test_savepoint_survives_auto_vacuum_truncation() {
+        asupersync::test_utils::run_test(|| async {
+            let cx = Cx::new();
+            for sealed in [false, true] {
+                let (pager, _) = test_pager().await;
+                let mut txn = pager.begin(&cx, TransactionMode::Concurrent).await.unwrap();
+                let low = txn.allocate_page(&cx).await.unwrap();
+                txn.write_page(&cx, low, &sample_page(0x11)).await.unwrap();
+                let high = txn.allocate_page(&cx).await.unwrap();
+                txn.write_page(&cx, high, &sample_page(0x22)).await.unwrap();
+                txn.savepoint(&cx, "s").unwrap();
+                let later = txn.allocate_page(&cx).await.unwrap();
+                txn.write_page(&cx, later, &sample_page(0x33))
+                    .await
+                    .unwrap();
+                txn.apply_auto_vacuum_truncation(low.get(), Vec::new(), &[])
+                    .unwrap();
+                assert_eq!(txn.allocated_from_eof, vec![low], "sealed={sealed}");
+                if sealed {
+                    txn.seal_savepoints_for_commit().unwrap();
+                }
+                txn.rollback_to_savepoint(&cx, "s").unwrap();
+                assert_eq!(txn.allocated_from_eof, vec![low, high], "sealed={sealed}");
+                assert_eq!(txn.truncated_db_size(), None, "sealed={sealed}");
+                assert_eq!(
+                    txn.get_page(&cx, high).await.unwrap().as_bytes()[0],
+                    0x22,
+                    "sealed={sealed}"
+                );
+                assert!(txn.rolled_back_pages.contains(&later), "sealed={sealed}");
+                assert!(!txn.rolled_back_pages.contains(&high), "sealed={sealed}");
+                txn.rollback(&cx).await.unwrap();
+            }
         });
     }
 

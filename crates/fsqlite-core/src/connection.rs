@@ -356,7 +356,9 @@ use fsqlite_mvcc::{
     SsiDecisionQuery,
     SsiDecisionType, SsiEProcessConfig, SsiEProcessGate, SsiEProcessSnapshot, SsiEvidenceLedger,
     VersionStore, concurrent_abort, concurrent_clear_page_state, concurrent_commit_read_only,
-    concurrent_rollback_to_savepoint, concurrent_savepoint, concurrent_track_write_conflict_page,
+    concurrent_page_is_freed, concurrent_prepare_write_page, concurrent_rollback_to_savepoint,
+    concurrent_savepoint, concurrent_stage_prepared_write_marker,
+    concurrent_track_write_conflict_page,
     finalize_prepared_concurrent_commit_with_ssi, flat_combining_metrics,
     morsel_parallel_insert::MorselScheduler, prepare_concurrent_commit_fcw_only,
     prepare_concurrent_commit_with_ssi, publication_epoch, record_registry_commit_lock_hold,
@@ -89457,11 +89459,46 @@ impl Connection {
                     &outcome.relocated_src_pages,
                 )?;
             }
-            Ok(())
+            self.note_concurrent_pages_refilled(&outcome.relocated_dst_pages)
         })
         .await?;
 
         Ok(Vec::new())
+    }
+
+    /// bd-9bxs9: PRAGMA incremental_vacuum compacts through the pager
+    /// transaction, not the VDBE, so the concurrent session's handle still
+    /// marks each free slot it refilled with a relocated page as freed by this
+    /// transaction, and a later B-tree read of that page is refused. Mark the
+    /// slot written instead, as the VDBE does when it reuses a page it freed.
+    fn note_concurrent_pages_refilled(&self, pages: &[PageNumber]) -> Result<()> {
+        if pages.is_empty() {
+            return Ok(());
+        }
+        let Some(session_id) = *self.concurrent_session_id.borrow() else {
+            return Ok(());
+        };
+        let registry = lock_unpoisoned(&self.concurrent_registry);
+        let mut handle = registry.get_mut(session_id).ok_or_else(|| {
+            FrankenError::Internal(
+                "concurrent transaction missing session after incremental_vacuum".to_owned(),
+            )
+        })?;
+        for &page in pages {
+            if !concurrent_page_is_freed(&handle, page) {
+                continue;
+            }
+            concurrent_prepare_write_page(&mut handle, &self.concurrent_lock_table, page)
+                .and_then(|()| concurrent_stage_prepared_write_marker(&mut handle, page))
+                .map_err(|error| match error {
+                    MvccError::Busy => FrankenError::Busy,
+                    other => FrankenError::Internal(format!(
+                        "incremental_vacuum could not mark refilled page {} written: {other}",
+                        page.get()
+                    )),
+                })?;
+        }
+        Ok(())
     }
 
     /// Update the `rootpage` column of the `sqlite_master` row currently

@@ -932,6 +932,22 @@ fn alter_rename_refuses_broken_trigger_and_preserves_stock_file() {
     assert_eq!(stock_contents(&fsq), stock_contents(&stock));
 }
 
+/// Auto-vacuum variants on small pages, so a few hundred bytes of row overflow.
+const FULL: &str = "PRAGMA page_size = 1024; PRAGMA auto_vacuum = FULL;";
+const INCREMENTAL: &str = "PRAGMA page_size = 1024; PRAGMA auto_vacuum = INCREMENTAL;";
+/// Every page an auto-vacuum pass reclaims leaves the freelist, whatever the
+/// B-tree layout; a pass that did not run leaves them on it.
+const FREELIST: &[&str] = &["PRAGMA freelist_count"];
+
+/// `n` rows of `t(x INTEGER PRIMARY KEY, y TEXT)` with 300-byte texts.
+fn av_table(n: u32) -> String {
+    format!(
+        "CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+         {}INSERT INTO t SELECT x, printf('%.*c', 300, 'a') || x FROM c;",
+        rows(n)
+    )
+}
+
 #[test]
 fn auto_vacuum_databases_accept_writes_and_pass_stock_integrity_check() {
     for (name, setup) in [
@@ -948,7 +964,8 @@ fn auto_vacuum_databases_accept_writes_and_pass_stock_integrity_check() {
 
 /// bd-cdkqx: on an auto-vacuum database a transaction can allocate a page past
 /// the committed end and free it again before commit (an index whose cells
-/// overflow, rebalanced by a multi-row DELETE). The pointer-map compaction,
+/// overflow, rebalanced by a multi-row DELETE; rows grown into overflow pages
+/// and shrunk back). The pointer-map compaction,
 /// at a FULL commit or at PRAGMA incremental_vacuum in the same transaction,
 /// took that page for a live one and failed with "database disk image is
 /// malformed: refusing to relocate page N with pointer-map type FreePage".
@@ -956,10 +973,7 @@ fn auto_vacuum_databases_accept_writes_and_pass_stock_integrity_check() {
 /// compaction would not pass.
 #[test]
 fn auto_vacuum_writes_that_free_a_page_past_the_end() {
-    const FULL: &str = "PRAGMA page_size = 1024; PRAGMA auto_vacuum = FULL;";
-    const INCREMENTAL: &str = "PRAGMA page_size = 1024; PRAGMA auto_vacuum = INCREMENTAL;";
     const ACCOUNTING: &[&str] = &["PRAGMA page_count", "PRAGMA freelist_count"];
-    const FREELIST: &[&str] = &["PRAGMA freelist_count"];
     let table = "CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT);";
     let fill = format!(
         "{}INSERT INTO t(body) SELECT printf('%.*c', 400, 'a') || x FROM c;",
@@ -995,8 +1009,91 @@ fn auto_vacuum_writes_that_free_a_page_past_the_end() {
             "BEGIN; DELETE FROM t; PRAGMA incremental_vacuum; COMMIT;",
             ACCOUNTING,
         ),
+        // No index: rows grown into overflow pages and shrunk back in one
+        // transaction free the pages it allocated past the end.
+        (
+            "full_update_grow_then_shrink",
+            FULL,
+            av_table(60),
+            "BEGIN; UPDATE t SET y = printf('%.*c', 2000, 'g') WHERE x % 5 = 0;
+             UPDATE t SET y = 's' WHERE x % 5 = 0; COMMIT;",
+            FREELIST,
+        ),
     ] {
         let mut case = Case::new(name, setup, schema, writes);
+        case.same_pragmas = same_pragmas;
+        run_case(&case);
+    }
+}
+
+/// bd-wi3bz: an auto-vacuum truncation inside an open savepoint (the FULL pass
+/// at COMMIT or at the RELEASE that ends the transaction, or PRAGMA
+/// incremental_vacuum later rolled back) dropped end-of-file allocations the
+/// savepoint counted, and COMMIT or ROLLBACK TO failed with "internal error:
+/// savepoint EOF frontier lost". The 3000-byte row allocates overflow pages at
+/// the end of the file before the savepoint.
+#[test]
+fn auto_vacuum_truncation_inside_an_open_savepoint() {
+    let grow = "INSERT INTO t VALUES (200, printf('%.*c', 3000, 'b'));";
+    for (name, setup, writes) in [
+        (
+            "full_commit_with_the_savepoint_open",
+            FULL,
+            format!("BEGIN; {grow} SAVEPOINT s; DELETE FROM t WHERE x < 20; COMMIT;"),
+        ),
+        (
+            "full_release_of_the_outermost_savepoint",
+            FULL,
+            format!("SAVEPOINT s; {grow} SAVEPOINT u; DELETE FROM t WHERE x < 20; RELEASE s;"),
+        ),
+        (
+            "incremental_vacuum_rolled_back",
+            INCREMENTAL,
+            format!(
+                "BEGIN; {grow} SAVEPOINT s; DELETE FROM t WHERE x < 20; PRAGMA incremental_vacuum;
+                 ROLLBACK TO s; COMMIT;"
+            ),
+        ),
+        (
+            "incremental_vacuum_rolled_back_then_growth",
+            INCREMENTAL,
+            format!(
+                "BEGIN; {grow} SAVEPOINT s; DELETE FROM t WHERE x < 20; PRAGMA incremental_vacuum;
+                 ROLLBACK TO s; INSERT INTO t VALUES (201, printf('%.*c', 3000, 'c')); COMMIT;"
+            ),
+        ),
+    ] {
+        let mut case = Case::new(name, setup, av_table(30), &writes);
+        case.same_pragmas = FREELIST;
+        run_case(&case);
+    }
+}
+
+/// bd-9bxs9: PRAGMA incremental_vacuum in a write transaction moves live pages
+/// into the slots the transaction's DELETE freed. A later read of one of them
+/// in the same transaction failed with "page N was freed earlier in
+/// concurrent transaction M".
+#[test]
+fn auto_vacuum_reads_after_incremental_vacuum_in_a_transaction() {
+    // A partial pass leaves a layout-dependent number of free pages.
+    const NO_PRAGMAS: &[&str] = &[];
+    let delete = "BEGIN; DELETE FROM t WHERE x BETWEEN 10 AND 40;";
+    for (name, writes, same_pragmas) in [
+        (
+            "update_after_the_whole_vacuum",
+            format!("{delete} PRAGMA incremental_vacuum; UPDATE t SET y = 'u' || y; COMMIT;"),
+            FREELIST,
+        ),
+        (
+            "read_and_insert_after_a_partial_vacuum",
+            format!(
+                "{delete} PRAGMA incremental_vacuum(3);
+                 INSERT INTO t SELECT x + 100, y FROM t WHERE y LIKE '%5'; COMMIT;"
+            ),
+            NO_PRAGMAS,
+        ),
+    ] {
+        let mut case = Case::new(name, INCREMENTAL, av_table(60), &writes);
         case.same_pragmas = same_pragmas;
         run_case(&case);
     }

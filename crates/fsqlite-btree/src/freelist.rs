@@ -628,6 +628,9 @@ pub struct AutoVacuumOutcome {
     pub remaining_freelist: Vec<PageNumber>,
     /// Source page numbers that were relocated away from the tail.
     pub relocated_src_pages: Vec<PageNumber>,
+    /// The free slots those pages moved into, in the same order: pages the
+    /// caller freed that now hold live content again.
+    pub relocated_dst_pages: Vec<PageNumber>,
 }
 
 /// Execute SQLite's `auto_vacuum = FULL` compaction pass over `io`, relocating
@@ -659,6 +662,7 @@ pub async fn ptrmap_compact_full<P: PageReader + PageWriter>(
             pages_reclaimed: 0,
             remaining_freelist: Vec::new(),
             relocated_src_pages: Vec::new(),
+            relocated_dst_pages: Vec::new(),
         });
     }
 
@@ -678,6 +682,7 @@ pub async fn ptrmap_compact_full<P: PageReader + PageWriter>(
             pages_reclaimed: 0,
             remaining_freelist: remaining,
             relocated_src_pages: Vec::new(),
+            relocated_dst_pages: Vec::new(),
         });
     }
 
@@ -724,12 +729,14 @@ pub async fn ptrmap_compact_full<P: PageReader + PageWriter>(
 
     let mut remaining_freelist: Vec<PageNumber> = free_slots[live_tail.len()..].to_vec();
     remaining_freelist.sort_unstable_by_key(|p| std::cmp::Reverse(p.get()));
+    free_slots.truncate(live_tail.len());
 
     Ok(AutoVacuumOutcome {
         new_db_size: final_db_size,
         pages_reclaimed: orig_db_size.saturating_sub(final_db_size),
         remaining_freelist,
         relocated_src_pages,
+        relocated_dst_pages: free_slots,
     })
 }
 
@@ -761,6 +768,7 @@ pub async fn ptrmap_compact_incremental<P: PageReader + PageWriter>(
     let mut cur_db_size = orig_db_size;
     let mut steps_done = 0_u32;
     let mut relocated_src_pages = Vec::new();
+    let mut relocated_dst_pages = Vec::new();
 
     while !free_set.is_empty() && cur_db_size > floor && (max_pages == 0 || steps_done < max_pages)
     {
@@ -797,6 +805,7 @@ pub async fn ptrmap_compact_incremental<P: PageReader + PageWriter>(
             ptrmap_relocate_page(cx, io, src, dst, usable_size).await?;
             free_set.remove(&dst_raw);
             relocated_src_pages.push(src);
+            relocated_dst_pages.push(dst);
         }
         cur_db_size -= 1;
         steps_done += 1;
@@ -827,6 +836,7 @@ pub async fn ptrmap_compact_incremental<P: PageReader + PageWriter>(
         pages_reclaimed: orig_db_size.saturating_sub(cur_db_size),
         remaining_freelist,
         relocated_src_pages,
+        relocated_dst_pages,
     })
 }
 
@@ -2292,6 +2302,16 @@ mod tests {
             .await
             .expect("incremental vacuum 5");
             assert!(inc.new_db_size < after_delete_size);
+            // bd-9bxs9: each relocation names the free slot it filled.
+            assert_eq!(inc.relocated_dst_pages.len(), inc.relocated_src_pages.len());
+            for dst in &inc.relocated_dst_pages {
+                assert!(
+                    free_after_delete.contains(dst)
+                        && dst.get() <= inc.new_db_size
+                        && !inc.remaining_freelist.contains(dst),
+                    "incremental vacuum destination {dst:?} must be a free slot it used"
+                );
+            }
             store.truncate_to_db_size(inc.new_db_size, inc.remaining_freelist.clone());
             ptrmap_verify_all_invariants(
                 &cx,
@@ -2323,6 +2343,16 @@ mod tests {
                 full.new_db_size
             );
             assert!(full.remaining_freelist.is_empty());
+            assert_eq!(
+                full.relocated_dst_pages.len(),
+                full.relocated_src_pages.len()
+            );
+            for dst in &full.relocated_dst_pages {
+                assert!(
+                    inc.remaining_freelist.contains(dst) && dst.get() <= full.new_db_size,
+                    "full vacuum destination {dst:?} must be a free slot it used"
+                );
+            }
             store.truncate_to_db_size(full.new_db_size, full.remaining_freelist.clone());
             ptrmap_verify_all_invariants(
                 &cx,
