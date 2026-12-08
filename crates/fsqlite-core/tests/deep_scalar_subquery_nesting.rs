@@ -1,0 +1,599 @@
+//! Nested scalar subqueries must never overflow the native stack.
+//!
+//! `SELECT (SELECT (SELECT ... 7 ...))` nested about 400 deep used to abort
+//! the whole process with a stack overflow on any 8 MiB stack (a main thread
+//! or a spawned thread alike), while a 512 MiB thread answered 7: the engine
+//! ran out of native stack, the statement was fine. The parser admits 999
+//! nested subqueries and refuses the 1000th with "Expression tree is too
+//! large (maximum depth 1000)", so every depth up to 999 must either answer
+//! correctly or fail with a typed error, and none may crash, whether the
+//! statement runs through `query` or through `prepare`.
+//!
+//! Stock SQLite refuses this chain much earlier: 3.54 answers 43 levels and
+//! refuses 44 with the same message, because it adds the heights of nested
+//! SELECTs together while resolving names. The shallow cases here are
+//! compared with stock (the bundled rusqlite oracle); the deep ones check
+//! fsqlite's own answer, which must be the value every level computes.
+//!
+//! This target has no harness, so it can run cases on the process's real
+//! main thread as well as on small spawned threads. Every case runs in its
+//! own child process (this binary, re-run with an environment variable): a
+//! stack overflow aborts only that child, and the parent reports the case and
+//! the child's exit status.
+
+use std::fmt::Write as _;
+use std::io::Read as _;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use fsqlite_core::connection::Connection;
+use fsqlite_error::FrankenError;
+use fsqlite_types::value::SqliteValue;
+
+/// Set in a child's environment to `PLACEMENT SHAPE DEPTH API`.
+const CHILD_ENV: &str = "FSQLITE_DEEP_SCALAR_SUBQUERY_CHILD";
+/// Every child line the parent reads starts with this.
+const RESULT_PREFIX: &str = "deep-scalar-subquery result: ";
+const MIB: usize = 1024 * 1024;
+/// The main thread runs under this soft `RLIMIT_STACK` on Linux, the size of
+/// the default limit almost every distribution ships.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const MAIN_THREAD_STACK_BYTES: usize = 8 * MIB;
+/// Rust's default spawned-thread stack.
+const SMALL_THREAD_STACK_BYTES: usize = 2 * MIB;
+/// A child that runs longer than this has hung.
+const CHILD_TIMEOUT: Duration = Duration::from_mins(15);
+/// Deepest nesting the parser admits (`SQLITE_MAX_EXPR_DEPTH` - 1).
+const DEEPEST_ADMITTED: usize = 999;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placement {
+    /// The process's own main thread.
+    Main,
+    /// A spawned thread with exactly this many bytes of stack.
+    Thread(usize),
+}
+
+impl Placement {
+    fn label(self) -> String {
+        match self {
+            Self::Main => "main".to_owned(),
+            Self::Thread(bytes) => format!("thread:{bytes}"),
+        }
+    }
+
+    fn parse(text: &str) -> Self {
+        if text == "main" {
+            return Self::Main;
+        }
+        let bytes = text
+            .strip_prefix("thread:")
+            .and_then(|bytes| bytes.parse().ok())
+            .unwrap_or_else(|| panic!("bad placement {text:?}"));
+        Self::Thread(bytes)
+    }
+}
+
+/// How a case runs its statement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Api {
+    /// `Connection::query`.
+    Query,
+    /// `Connection::prepare`, then `PreparedStatement::query`.
+    Prepared,
+}
+
+impl Api {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Query => "query",
+            Self::Prepared => "prepared",
+        }
+    }
+
+    fn parse(text: &str) -> Self {
+        [Self::Query, Self::Prepared]
+            .into_iter()
+            .find(|api| api.label() == text)
+            .unwrap_or_else(|| panic!("bad api {text:?}"))
+    }
+}
+
+/// The statement shapes, each nesting `depth` subqueries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    /// `SELECT (SELECT (... (SELECT 7) ...))`: the reported shape.
+    Plain,
+    /// `SELECT 1 + (SELECT 1 + (... (SELECT 0) ...))`: every level adds one,
+    /// so the answer proves each level ran exactly once.
+    Counting,
+    /// The plain chain as a table-backed WHERE operand, whose innermost
+    /// level reads the table.
+    TableWhere,
+    /// `SELECT EXISTS (SELECT EXISTS (... (SELECT 1) ...))`.
+    Exists,
+    /// `SELECT 7 IN (SELECT (SELECT (... (SELECT 7) ...)))`.
+    InSubquery,
+    /// `SELECT x FROM (SELECT x FROM (... (SELECT 7 AS x) ...))`: nested
+    /// derived tables rather than scalar subqueries.
+    Derived,
+}
+
+impl Shape {
+    const ALL: [Self; 6] = [
+        Self::Plain,
+        Self::Counting,
+        Self::TableWhere,
+        Self::Exists,
+        Self::InSubquery,
+        Self::Derived,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Plain => "plain",
+            Self::Counting => "counting",
+            Self::TableWhere => "table-where",
+            Self::Exists => "exists",
+            Self::InSubquery => "in-subquery",
+            Self::Derived => "derived",
+        }
+    }
+
+    fn parse(text: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|shape| shape.label() == text)
+            .unwrap_or_else(|| panic!("bad shape {text:?}"))
+    }
+
+    fn setup(self) -> &'static [&'static str] {
+        match self {
+            Self::Plain | Self::Counting | Self::Exists | Self::InSubquery | Self::Derived => &[],
+            Self::TableWhere => &[
+                "CREATE TABLE t(k INTEGER PRIMARY KEY, v INTEGER);",
+                "INSERT INTO t(k, v) VALUES (1, 5), (2, 7), (3, 9);",
+            ],
+        }
+    }
+
+    fn statement(self, depth: usize) -> String {
+        let nest = |open: &str, leaf: &str| {
+            let mut sql = String::with_capacity(depth * (open.len() + 1) + leaf.len());
+            for _ in 0..depth {
+                sql.push_str(open);
+            }
+            sql.push_str(leaf);
+            for _ in 0..depth {
+                sql.push(')');
+            }
+            sql
+        };
+        match self {
+            Self::Plain => format!("SELECT {};", nest("(SELECT ", "7")),
+            Self::Counting => format!("SELECT {};", nest("(SELECT 1 + ", "0")),
+            Self::TableWhere => format!(
+                "SELECT k FROM t WHERE v = {} ORDER BY k;",
+                nest("(SELECT ", "(SELECT max(v) - 2 FROM t)")
+            ),
+            Self::Exists => format!("SELECT {};", nest("EXISTS (SELECT ", "1")),
+            Self::InSubquery => format!("SELECT 7 IN {};", nest("(SELECT ", "7")),
+            Self::Derived => format!(
+                "SELECT x FROM {};",
+                nest("(SELECT x FROM ", "(SELECT 7 AS x)")
+            ),
+        }
+    }
+
+    /// What fsqlite must answer at `depth`, one rendered row per element.
+    fn expected(self, depth: usize) -> Vec<String> {
+        match self {
+            Self::Plain | Self::Derived => vec!["int:7".to_owned()],
+            Self::Counting => vec![format!("int:{depth}")],
+            Self::TableWhere => vec!["int:2".to_owned()],
+            Self::Exists | Self::InSubquery => vec!["int:1".to_owned()],
+        }
+    }
+}
+
+fn render(value: &SqliteValue) -> String {
+    match value {
+        SqliteValue::Null => "NULL".to_owned(),
+        SqliteValue::Integer(n) => format!("int:{n}"),
+        SqliteValue::Float(f) => format!("real:{f}"),
+        SqliteValue::Text(s) => format!("text:{s}"),
+        SqliteValue::Blob(b) => format!("blob:{b:02X?}"),
+    }
+}
+
+fn render_stock(value: &rusqlite::types::Value) -> String {
+    match value {
+        rusqlite::types::Value::Null => "NULL".to_owned(),
+        rusqlite::types::Value::Integer(n) => format!("int:{n}"),
+        rusqlite::types::Value::Real(f) => format!("real:{f}"),
+        rusqlite::types::Value::Text(s) => format!("text:{s}"),
+        rusqlite::types::Value::Blob(b) => format!("blob:{b:02X?}"),
+    }
+}
+
+/// What one child reports: the rendered rows, or the error's text.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Rows(Vec<String>),
+    Refused(String),
+}
+
+/// Run the case on this process's main thread or on a spawned thread, and
+/// print one result line. Never returns on a stack overflow: the process
+/// aborts, which is what the parent is looking for.
+fn child(spec: &str) {
+    let mut fields = spec.split(' ');
+    let (Some(placement), Some(shape), Some(depth), Some(api), None) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) else {
+        panic!("bad child spec {spec:?}");
+    };
+    let placement = Placement::parse(placement);
+    let shape = Shape::parse(shape);
+    let depth: usize = depth.parse().expect("depth");
+    let api = Api::parse(api);
+    let started = Instant::now();
+    let outcome = match placement {
+        Placement::Main => run_case(shape, depth, api),
+        Placement::Thread(bytes) => std::thread::Builder::new()
+            .name("deep-scalar-subquery".to_owned())
+            .stack_size(bytes)
+            .spawn(move || run_case(shape, depth, api))
+            .expect("spawn the case thread")
+            .join()
+            .expect("the case thread panicked"),
+    };
+    let line = match outcome {
+        Outcome::Rows(rows) => format!("rows {}", rows.join(",")),
+        Outcome::Refused(message) => format!("refused {message}"),
+    };
+    println!(
+        "{RESULT_PREFIX}{line} ({} ms)",
+        started.elapsed().as_millis()
+    );
+}
+
+fn run_case(shape: Shape, depth: usize, api: Api) -> Outcome {
+    let dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    tracing::dispatcher::with_default(&dispatch, || {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("current-thread runtime");
+        let conn = runtime
+            .block_on(Connection::open(":memory:"))
+            .expect("open an in-memory connection");
+        for statement in shape.setup() {
+            runtime
+                .block_on(conn.execute(statement))
+                .unwrap_or_else(|error| panic!("setup `{statement}` failed: {error:?}"));
+        }
+        let sql = shape.statement(depth);
+        let result = match api {
+            Api::Query => runtime.block_on(conn.query(&sql)),
+            Api::Prepared => runtime
+                .block_on(conn.prepare(&sql))
+                .and_then(|statement| runtime.block_on(statement.query())),
+        };
+        let outcome = match result {
+            Ok(rows) => Outcome::Rows(
+                rows.iter()
+                    .flat_map(|row| row.values().iter().map(render).collect::<Vec<_>>())
+                    .collect(),
+            ),
+            Err(error) => Outcome::Refused(refusal_text(&error)),
+        };
+        // The connection is still usable after a deep statement.
+        let rows = runtime
+            .block_on(conn.query("SELECT 41 + 1;"))
+            .expect("a plain statement after the deep one");
+        assert_eq!(rows.len(), 1, "one row from SELECT 41 + 1");
+        assert_eq!(render(&rows[0].values()[0]), "int:42");
+        outcome
+    })
+}
+
+fn refusal_text(error: &FrankenError) -> String {
+    match error {
+        FrankenError::ExpressionTooDeep { max } => {
+            format!("Expression tree is too large (maximum depth {max})")
+        }
+        other => format!("{other} [{other:?}]"),
+    }
+}
+
+/// One case for a child process, and what it must report.
+struct Case {
+    placement: Placement,
+    shape: Shape,
+    depth: usize,
+    api: Api,
+    expected: Outcome,
+}
+
+impl Case {
+    fn spec(&self) -> String {
+        format!(
+            "{} {} {} {}",
+            self.placement.label(),
+            self.shape.label(),
+            self.depth,
+            self.api.label()
+        )
+    }
+}
+
+/// Run `case` in a child process. `Err` describes a crash, a hang, a missing
+/// result or a wrong one.
+fn run_child(case: &Case) -> Result<(), String> {
+    let spec = case.spec();
+    let mut command = Command::new(std::env::current_exe().expect("this test's path"));
+    command
+        .env(CHILD_ENV, &spec)
+        // Spawned threads in a child get exactly the size the case names.
+        .env_remove("RUST_MIN_STACK")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .unwrap_or_else(|error| panic!("start child `{spec}`: {error}"));
+    let mut out = child.stdout.take().expect("piped stdout");
+    let mut err = child.stderr.take().expect("piped stderr");
+    let out_reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = out.read_to_string(&mut text);
+        text
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = err.read_to_string(&mut text);
+        text
+    });
+    let deadline = Instant::now() + CHILD_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                let kill = child.kill();
+                let wait = child.wait();
+                return Err(format!(
+                    "`{spec}` did not finish within {CHILD_TIMEOUT:?}: {kill:?} {wait:?}"
+                ));
+            }
+            Err(error) => panic!("wait for case `{spec}`: {error}"),
+        }
+    };
+    let stdout = out_reader.join().expect("stdout reader");
+    let stderr = err_reader.join().expect("stderr reader");
+    let line = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix(RESULT_PREFIX))
+        .map(str::to_owned);
+    let (true, Some(line)) = (status.success(), line) else {
+        return Err(format!(
+            "`{spec}` crashed or failed: {status}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+        ));
+    };
+    println!("{spec}: {line}");
+    let result = line.rsplit_once(" (").map_or(line.as_str(), |(head, _)| head);
+    let actual = if let Some(rows) = result.strip_prefix("rows ") {
+        Outcome::Rows(if rows.is_empty() {
+            Vec::new()
+        } else {
+            rows.split(',').map(str::to_owned).collect()
+        })
+    } else if let Some(message) = result.strip_prefix("refused ") {
+        Outcome::Refused(message.to_owned())
+    } else {
+        return Err(format!("`{spec}` printed an unreadable result: {line:?}"));
+    };
+    if actual == case.expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "`{spec}`: got {actual:?}, expected {:?}",
+            case.expected
+        ))
+    }
+}
+
+/// Give every child's main thread an 8 MiB soft `RLIMIT_STACK` (or the hard
+/// limit, if that is lower), which the kernel applies to a main stack at
+/// exec. Linux only; elsewhere the platform's default main stack stands.
+/// Spawned threads are sized explicitly and do not depend on it.
+fn limit_children_main_stack() {
+    #[cfg(target_os = "linux")]
+    {
+        use nix::sys::resource::{RLIM_INFINITY, Resource, getrlimit, setrlimit};
+        let (_, hard) = getrlimit(Resource::RLIMIT_STACK).expect("read RLIMIT_STACK");
+        let wanted = MAIN_THREAD_STACK_BYTES as u64;
+        let limit = if hard == RLIM_INFINITY {
+            wanted
+        } else {
+            wanted.min(hard)
+        };
+        setrlimit(Resource::RLIMIT_STACK, limit, hard).expect("set RLIMIT_STACK");
+    }
+}
+
+/// Children run at most this many at a time.
+const PARALLEL_CHILDREN: usize = 4;
+
+/// Run every case, [`PARALLEL_CHILDREN`] at a time, and return the failures.
+fn run_cases(cases: &[Case]) -> Vec<String> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failures = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..PARALLEL_CHILDREN {
+            scope.spawn(|| {
+                while let Some(case) =
+                    cases.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                {
+                    if let Err(failure) = run_child(case) {
+                        failures.lock().expect("failure list").push(failure);
+                    }
+                }
+            });
+        }
+    });
+    failures.into_inner().expect("failure list")
+}
+
+/// Whether fsqlite's parser admits `shape` at `depth`. Past
+/// `SQLITE_MAX_EXPR_DEPTH` it refuses with the typed expression-depth error;
+/// the counting shape costs two levels of height per subquery, so it reaches
+/// the limit at about half the plain shape's depth. Parsed on a big thread so
+/// the answer never depends on this process's own stack.
+fn parser_admits(shape: Shape, depth: usize) -> bool {
+    let sql = shape.statement(depth);
+    std::thread::Builder::new()
+        .name("deep-scalar-subquery-parse".to_owned())
+        .stack_size(256 * MIB)
+        .spawn(move || {
+            let (statements, errors) = fsqlite_parser::Parser::from_sql(&sql).parse_all();
+            match errors.first() {
+                None => {
+                    assert_eq!(statements.len(), 1, "one statement");
+                    true
+                }
+                Some(error) if error.is_expression_too_deep() => false,
+                Some(error) => panic!("{shape:?} at depth {depth} does not parse: {error:?}"),
+            }
+        })
+        .expect("spawn the parse thread")
+        .join()
+        .expect("the parse thread panicked")
+}
+
+/// What fsqlite must do with `shape` at `depth`: answer with every level
+/// applied when the parser admits it, otherwise refuse with the typed error.
+fn expected_outcome(shape: Shape, depth: usize) -> Outcome {
+    if parser_admits(shape, depth) {
+        Outcome::Rows(shape.expected(depth))
+    } else {
+        Outcome::Refused("Expression tree is too large (maximum depth 1000)".to_owned())
+    }
+}
+
+/// What stock SQLite answers for `shape` at `depth`, or its error text.
+fn stock(shape: Shape, depth: usize) -> Outcome {
+    let conn = rusqlite::Connection::open_in_memory().expect("open stock SQLite");
+    for statement in shape.setup() {
+        conn.execute_batch(statement).expect("stock setup");
+    }
+    let sql = shape.statement(depth);
+    let mut statement = match conn.prepare(&sql) {
+        Ok(statement) => statement,
+        Err(error) => return Outcome::Refused(stock_message(&error)),
+    };
+    let rows = statement
+        .query_map([], |row| row.get::<_, rusqlite::types::Value>(0))
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>());
+    match rows {
+        Ok(values) => Outcome::Rows(values.iter().map(render_stock).collect()),
+        Err(error) => Outcome::Refused(stock_message(&error)),
+    }
+}
+
+fn stock_message(error: &rusqlite::Error) -> String {
+    match error {
+        rusqlite::Error::SqliteFailure(_, Some(message)) => message.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn main() {
+    if let Ok(spec) = std::env::var(CHILD_ENV) {
+        child(&spec);
+        return;
+    }
+    limit_children_main_stack();
+    let small = Placement::Thread(SMALL_THREAD_STACK_BYTES);
+    let placements = [Placement::Main, small];
+    let mut cases = Vec::new();
+
+    // The parser's boundary for the reported shape, which the ladder
+    // straddles.
+    assert!(parser_admits(Shape::Plain, DEEPEST_ADMITTED));
+    assert!(!parser_admits(Shape::Plain, DEEPEST_ADMITTED + 1));
+
+    // 1. The ladder, on the main thread and on a 2 MiB thread: answered with
+    //    every level applied, or refused with the typed error past the
+    //    parser's limit. 400 levels used to abort any 8 MiB stack.
+    for placement in placements {
+        for depth in [100, 400, DEEPEST_ADMITTED, DEEPEST_ADMITTED + 1, 2000] {
+            cases.push(Case {
+                placement,
+                shape: Shape::Plain,
+                depth,
+                api: Api::Query,
+                expected: expected_outcome(Shape::Plain, depth),
+            });
+        }
+    }
+    // The same through a prepared statement.
+    for depth in [400, DEEPEST_ADMITTED, 2000] {
+        cases.push(Case {
+            placement: small,
+            shape: Shape::Plain,
+            depth,
+            api: Api::Prepared,
+            expected: expected_outcome(Shape::Plain, depth),
+        });
+    }
+
+    // 2. The other shapes at the depth that used to crash.
+    for placement in placements {
+        for shape in Shape::ALL.into_iter().filter(|&shape| shape != Shape::Plain) {
+            cases.push(Case {
+                placement,
+                shape,
+                depth: 400,
+                api: Api::Query,
+                expected: expected_outcome(shape, 400),
+            });
+        }
+    }
+
+    // 3. Shallow nesting answers exactly what stock answers, at depths stock
+    //    itself admits (it refuses the plain chain from 44 levels on).
+    for shape in Shape::ALL {
+        for depth in [1, 2, 10, 20] {
+            let expected = stock(shape, depth);
+            assert_eq!(
+                expected,
+                Outcome::Rows(shape.expected(depth)),
+                "stock's answer for {shape:?} at depth {depth}"
+            );
+            cases.push(Case {
+                placement: small,
+                shape,
+                depth,
+                api: Api::Query,
+                expected,
+            });
+        }
+    }
+
+    let failures = run_cases(&cases);
+    let mut report = String::new();
+    for failure in &failures {
+        let _ = writeln!(report, "  {failure}");
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {} deep subquery cases failed:\n{report}",
+        failures.len(),
+        cases.len()
+    );
+    println!("deep_scalar_subquery_nesting: {} cases ok", cases.len());
+}

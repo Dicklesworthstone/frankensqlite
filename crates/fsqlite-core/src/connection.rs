@@ -54,6 +54,7 @@ enum LiteralParamAdmission {
 }
 mod pragma_maintenance;
 mod qualified_column_binding;
+mod select_nesting_stack;
 mod txn_replay;
 
 use txn_replay::{ReplayCallKind, ReplayLeave, TxnReplayState};
@@ -1011,6 +1012,8 @@ fn run_with_native_stack_reserve<R>(red_zone: usize, segment: usize, run: impl F
 /// `ensure_native_stack_headroom` measures real per-level stack consumption.
 struct StackReservedFuture<'a, T> {
     future: Pin<Box<dyn Future<Output = T> + 'a>>,
+    red_zone: usize,
+    segment: usize,
 }
 
 impl<T> Future for StackReservedFuture<'_, T> {
@@ -1020,12 +1023,9 @@ impl<T> Future for StackReservedFuture<'_, T> {
         self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
-        let future = &mut self.get_mut().future;
-        run_with_native_stack_reserve(
-            VIEW_BODY_EXECUTION_STACK_RED_ZONE_BYTES,
-            VIEW_BODY_EXECUTION_STACK_SEGMENT_BYTES,
-            || future.as_mut().poll(cx),
-        )
+        let this = self.get_mut();
+        let future = &mut this.future;
+        run_with_native_stack_reserve(this.red_zone, this.segment, || future.as_mut().poll(cx))
     }
 }
 
@@ -1036,7 +1036,31 @@ impl<T> Future for StackReservedFuture<'_, T> {
 fn with_statement_stack_reserve<'a, T>(
     future: Pin<Box<dyn Future<Output = T> + 'a>>,
 ) -> StackReservedFuture<'a, T> {
-    StackReservedFuture { future }
+    StackReservedFuture {
+        future,
+        red_zone: VIEW_BODY_EXECUTION_STACK_RED_ZONE_BYTES,
+        segment: VIEW_BODY_EXECUTION_STACK_SEGMENT_BYTES,
+    }
+}
+
+/// [`with_statement_stack_reserve`] for a future that executes `select`: a
+/// statement that nests SELECTs deeply polls with a red zone sized for its
+/// nesting (see `select_nesting_stack`).
+#[inline]
+fn with_select_stack_reserve<'a, T>(
+    select: &SelectStatement,
+    future: Pin<Box<dyn Future<Output = T> + 'a>>,
+) -> StackReservedFuture<'a, T> {
+    let (red_zone, segment) = select_nesting_stack::select_stack_reserve(
+        select,
+        VIEW_BODY_EXECUTION_STACK_RED_ZONE_BYTES,
+        VIEW_BODY_EXECUTION_STACK_SEGMENT_BYTES,
+    );
+    StackReservedFuture {
+        future,
+        red_zone,
+        segment,
+    }
 }
 
 thread_local! {
@@ -17216,13 +17240,40 @@ impl Drop for FallbackStatementGuard<'_> {
 struct FallbackStatementFuture<'a, T> {
     conn: &'a Connection,
     statement_id: Option<u64>,
-    reserve_native_stack: bool,
+    /// `(red zone, segment)` to poll with (`run_with_native_stack_reserve`),
+    /// or `None` to poll on the caller's stack as it is.
+    native_stack_reserve: Option<(usize, usize)>,
     inner: Pin<Box<dyn Future<Output = T> + 'a>>,
 }
 
 impl<T> FallbackStatementFuture<'_, T> {
     const fn with_native_stack_reserve(mut self, reserve_native_stack: bool) -> Self {
-        self.reserve_native_stack = reserve_native_stack;
+        self.native_stack_reserve = if reserve_native_stack {
+            Some((
+                VIEW_BODY_EXECUTION_STACK_RED_ZONE_BYTES,
+                VIEW_BODY_EXECUTION_STACK_SEGMENT_BYTES,
+            ))
+        } else {
+            None
+        };
+        self
+    }
+
+    /// [`Self::with_native_stack_reserve`] sized for `statement`: a SELECT
+    /// (or CREATE VIEW) that nests SELECTs deeply polls with a red zone that
+    /// grows with its nesting (see `select_nesting_stack`).
+    fn with_statement_native_stack_reserve(
+        mut self,
+        reserve_native_stack: bool,
+        statement: &Statement,
+    ) -> Self {
+        self.native_stack_reserve = reserve_native_stack.then(|| {
+            select_nesting_stack::statement_stack_reserve(
+                statement,
+                VIEW_BODY_EXECUTION_STACK_RED_ZONE_BYTES,
+                VIEW_BODY_EXECUTION_STACK_SEGMENT_BYTES,
+            )
+        });
         self
     }
 }
@@ -17243,12 +17294,8 @@ impl<T> Future for FallbackStatementFuture<'_, T> {
             slot: &this.conn.fallback_statement_id,
             previous,
         };
-        if this.reserve_native_stack {
-            run_with_native_stack_reserve(
-                VIEW_BODY_EXECUTION_STACK_RED_ZONE_BYTES,
-                VIEW_BODY_EXECUTION_STACK_SEGMENT_BYTES,
-                || this.inner.as_mut().poll(cx),
-            )
+        if let Some((red_zone, segment)) = this.native_stack_reserve {
+            run_with_native_stack_reserve(red_zone, segment, || this.inner.as_mut().poll(cx))
         } else {
             this.inner.as_mut().poll(cx)
         }
@@ -31688,7 +31735,7 @@ impl Connection {
         FallbackStatementFuture {
             conn: self,
             statement_id: None,
-            reserve_native_stack: false,
+            native_stack_reserve: None,
             inner,
         }
     }
@@ -37020,22 +37067,64 @@ impl Connection {
         } else {
             Some(self.cached_parse_single(original_sql)?)
         };
+        // Preparing rewrites, validates, clones and prints the statement, and
+        // each of those recurses through every SELECT it nests, so the rest
+        // of the preparation polls with a native-stack reserve sized from the
+        // parsed statement (see `select_nesting_stack`). The parse itself is
+        // iterative.
+        let first_parse = self.parse_for_prepare(sql);
+        let (red_zone, segment) = first_parse.as_ref().map_or(
+            (
+                VIEW_BODY_EXECUTION_STACK_RED_ZONE_BYTES,
+                VIEW_BODY_EXECUTION_STACK_SEGMENT_BYTES,
+            ),
+            |statement| {
+                select_nesting_stack::statement_stack_reserve(
+                    statement,
+                    VIEW_BODY_EXECUTION_STACK_RED_ZONE_BYTES,
+                    VIEW_BODY_EXECUTION_STACK_SEGMENT_BYTES,
+                )
+            },
+        );
+        StackReservedFuture {
+            future: Box::pin(self.prepare_parsed(sql, original_sql, name_source, first_parse)),
+            red_zone,
+            segment,
+        }
+        .await
+    }
+
+    /// Parse `sql` for [`Self::prepare_uncached`], through the parse cache.
+    fn parse_for_prepare(&self, sql: &str) -> Result<Arc<Statement>> {
+        let parse_span = tracing::enabled!(target: "fsqlite.parse", tracing::Level::TRACE).then(|| {
+            let span = tracing::span!(
+                target: "fsqlite.parse",
+                tracing::Level::TRACE,
+                "parse",
+                parse_mode = "prepare_single",
+                sql_len = sql.len()
+            );
+            record_trace_span_created();
+            span
+        });
+        let _parse_guard = parse_span.as_ref().map(tracing::Span::enter);
+        self.cached_parse_single(sql)
+    }
+
+    /// [`Self::prepare_uncached`] after its first parse, `first_parse`.
+    /// A later attempt of the registry-stability loop parses again.
+    async fn prepare_parsed(
+        &self,
+        sql: &str,
+        original_sql: &str,
+        name_source: Option<Arc<Statement>>,
+        first_parse: Result<Arc<Statement>>,
+    ) -> Result<PreparedStatement<'_>> {
+        let mut first_parse = Some(first_parse);
         for attempt in 0..FUNCTION_REGISTRY_STABILITY_ATTEMPTS {
-            let parsed = {
-                let parse_span = tracing::enabled!(target: "fsqlite.parse", tracing::Level::TRACE)
-                    .then(|| {
-                        let span = tracing::span!(
-                            target: "fsqlite.parse",
-                            tracing::Level::TRACE,
-                            "parse",
-                            parse_mode = "prepare_single",
-                            sql_len = sql.len()
-                        );
-                        record_trace_span_created();
-                        span
-                    });
-                let _parse_guard = parse_span.as_ref().map(tracing::Span::enter);
-                self.cached_parse_single(sql)?
+            let parsed = match first_parse.take() {
+                Some(parsed) => parsed?,
+                None => self.parse_for_prepare(sql)?,
             };
             // bd-nnnd8: a schema or control statement runs from its text at
             // each step, so none of the query preparation below applies.
@@ -52025,7 +52114,10 @@ impl Connection {
         // view flattening/materialization, scalar/EXISTS/IN subqueries, derived
         // tables, CTEs, or compound arms) polls with at least
         // VIEW_BODY_EXECUTION_STACK_RED_ZONE_BYTES of native stack so nested
-        // SELECT re-entry never overflows the caller's thread stack. Trigger
+        // SELECT re-entry never overflows the caller's thread stack, and with
+        // more when the statement nests SELECTs deeply, since one level's
+        // clones and walks recurse through every SELECT below it
+        // (see `select_nesting_stack`). Trigger
         // and FK-cascade DML (`INSERT`/`UPDATE`/`DELETE`) keep
         // `reserve_native_stack = false` so GH#414's
         // `ensure_native_stack_headroom` measures real per-level native stack
@@ -52264,7 +52356,7 @@ impl Connection {
             }
             result
         }))
-        .with_native_stack_reserve(reserve_native_stack)
+        .with_statement_native_stack_reserve(reserve_native_stack, statement)
     }
 
     /// One attempt of a statement. Awaited inline (through `lean_future`) by
@@ -120736,9 +120828,10 @@ impl Connection {
                         SelectCore::Select { from: Some(_), .. }
                     )
                 {
-                    with_statement_stack_reserve(Box::pin(
-                        self.execute_select_via_memdb_fallback(&select, params),
-                    ))
+                    with_select_stack_reserve(
+                        &select,
+                        Box::pin(self.execute_select_via_memdb_fallback(&select, params)),
+                    )
                     .await
                 } else {
                     self.execute_statement(&Statement::Select(select), params)
@@ -128359,9 +128452,10 @@ impl Connection {
             };
             if let Some(target_schema) = attached_schema {
                 if select_references_allowed_local_tables(&stripped, &cte_names) {
-                    return with_statement_stack_reserve(Box::pin(
-                        self.execute_select_via_memdb_fallback(&stripped, params),
-                    ))
+                    return with_select_stack_reserve(
+                        &stripped,
+                        Box::pin(self.execute_select_via_memdb_fallback(&stripped, params)),
+                    )
                     .await;
                 }
                 // T1.5: the stripped query references ONLY the attached
@@ -131226,9 +131320,10 @@ impl Connection {
                     .await
             }
             RecursiveCteArmExecutionPlan::Statement(select) => {
-                with_statement_stack_reserve(Box::pin(
-                    self.execute_select_via_memdb_fallback(select, params),
-                ))
+                with_select_stack_reserve(
+                    select,
+                    Box::pin(self.execute_select_via_memdb_fallback(select, params)),
+                )
                 .await
             }
         }

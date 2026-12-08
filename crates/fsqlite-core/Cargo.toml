@@ -123,6 +123,11 @@ workspace = true
 name = "native_stack_main_thread"
 harness = false
 
+# Deep nested scalar subqueries on a main thread and on a small spawned thread.
+[[test]]
+name = "deep_scalar_subquery_nesting"
+harness = false
+
 [[bench]]
 name = "symbol_ops"
 harness = false
