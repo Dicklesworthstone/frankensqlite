@@ -493,6 +493,20 @@ DELETE FROM t WHERE id % 11 = 0;",
             ),
             DML,
         ),
+        // bd-l4n76: the table-constraint spelling DB Browser for SQLite
+        // writes for every table made in its GUI. The DML's inserts take ids
+        // 301 and 302 from sqlite_sequence, not 291 and 292.
+        Case::new(
+            "autoincrement_table_constraint",
+            "",
+            format!(
+                r#"CREATE TABLE "t" ("id" INTEGER, "a" TEXT, "b" BLOB, PRIMARY KEY("id" AUTOINCREMENT));
+                 {}INSERT INTO t(a, b) SELECT printf('v%05d', x), x'01' FROM c;
+                 DELETE FROM t WHERE id > 290;"#,
+                rows(300)
+            ),
+            DML,
+        ),
         Case::new(
             "partial_and_expression_indexes",
             "",

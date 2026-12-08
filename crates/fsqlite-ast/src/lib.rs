@@ -2387,6 +2387,9 @@ pub enum TableConstraintKind {
     PrimaryKey {
         columns: Vec<IndexedColumn>,
         conflict: Option<ConflictAction>,
+        /// `PRIMARY KEY (a AUTOINCREMENT)`: SQLite's grammar takes the keyword
+        /// after the column list (DB Browser for SQLite writes this form).
+        autoincrement: bool,
     },
     Unique {
         columns: Vec<IndexedColumn>,

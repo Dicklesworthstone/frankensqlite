@@ -2206,9 +2206,16 @@ impl fmt::Display for TableConstraint {
 impl fmt::Display for TableConstraintKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::PrimaryKey { columns, conflict } => {
+            Self::PrimaryKey {
+                columns,
+                conflict,
+                autoincrement,
+            } => {
                 f.write_str("PRIMARY KEY (")?;
                 comma_list(f, columns)?;
+                if *autoincrement {
+                    f.write_str(" AUTOINCREMENT")?;
+                }
                 f.write_str(")")?;
                 if let Some(action) = conflict {
                     write!(f, " ON CONFLICT {action}")?;

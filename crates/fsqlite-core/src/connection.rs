@@ -92689,100 +92689,91 @@ impl Connection {
                 columns,
                 constraints,
             } => {
-                // Detect INTEGER PRIMARY KEY column (rowid alias) and whether
-                // it carries AUTOINCREMENT.
-                let mut is_autoincrement = false;
-                let table_pk_rowid = constraints.iter().find_map(|constraint| {
-                    let TableConstraintKind::PrimaryKey {
-                        columns: pk_columns,
-                        conflict,
-                    } = &constraint.kind
-                    else {
+                // Detect the INTEGER PRIMARY KEY column (rowid alias). A
+                // one-term table PRIMARY KEY on an exactly-INTEGER column is
+                // one whatever the term's sort order (sqlite3AddPrimaryKey).
+                let table_pk_alias = |pk_columns: &[fsqlite_ast::IndexedColumn]| {
+                    let [term] = pk_columns else {
                         return None;
                     };
-                    if pk_columns.len() != 1 || create.without_rowid {
-                        return None;
-                    }
-                    let column_name = normalize_indexed_column_term(&pk_columns[0])?.column_name;
+                    let column_name = normalize_indexed_column_term(term)?.column_name;
                     let index = columns
                         .iter()
                         .position(|col| col.name.eq_ignore_ascii_case(&column_name))?;
-                    column_def_is_exact_integer(&columns[index]).then_some((index, *conflict))
-                });
+                    column_def_is_exact_integer(&columns[index]).then_some(index)
+                };
+                let table_pk_rowid = if create.without_rowid {
+                    None
+                } else {
+                    constraints.iter().find_map(|constraint| {
+                        let TableConstraintKind::PrimaryKey {
+                            columns: pk_columns,
+                            conflict,
+                            ..
+                        } = &constraint.kind
+                        else {
+                            return None;
+                        };
+                        table_pk_alias(pk_columns).map(|index| (index, *conflict))
+                    })
+                };
                 let table_pk_rowid_col_idx = table_pk_rowid.map(|(index, _)| index);
                 let rowid_col_idx = columns
                     .iter()
-                    .enumerate()
-                    .find_map(|(i, col)| {
-                        let is_integer = column_def_is_exact_integer(col);
-                        let pk = col.constraints.iter().find_map(|c| {
-                            if let ColumnConstraintKind::PrimaryKey {
-                                autoincrement,
-                                direction,
-                                ..
-                            } = c.kind
-                            {
-                                if direction != Some(fsqlite_ast::SortDirection::Desc) {
-                                    Some(autoincrement)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        });
-                        if is_integer && pk.is_some() {
-                            is_autoincrement = pk.unwrap_or(false);
-                            Some(i)
-                        } else {
-                            None
-                        }
+                    .position(|col| {
+                        column_def_is_exact_integer(col)
+                            && col.constraints.iter().any(|c| {
+                                matches!(
+                                    c.kind,
+                                    ColumnConstraintKind::PrimaryKey { direction, .. }
+                                        if direction != Some(fsqlite_ast::SortDirection::Desc)
+                                )
+                            })
                     })
                     .or(table_pk_rowid_col_idx);
-                // AUTOINCREMENT is only legal on a genuine INTEGER PRIMARY KEY
-                // rowid alias. `rowid_col_idx` already encodes that rule (exact
-                // `INTEGER` type, ascending PK), so a column carrying
-                // AUTOINCREMENT that is not that alias (e.g. TEXT PRIMARY KEY
-                // AUTOINCREMENT, or `... DESC AUTOINCREMENT`) is rejected
-                // (bd-z8pzx).
-                let autoincrement_col_idx = columns.iter().position(|col| {
-                    col.constraints.iter().any(|c| {
-                        matches!(
-                            c.kind,
+                // AUTOINCREMENT is only legal on a rowid alias: a column
+                // PRIMARY KEY on an exactly-INTEGER column that is not DESC
+                // (bd-z8pzx), or a one-term table PRIMARY KEY on one
+                // (`PRIMARY KEY (id AUTOINCREMENT)`, bd-l4n76). SQLite decides
+                // it in sqlite3AddPrimaryKey, before WITHOUT ROWID is known,
+                // and only for the first PRIMARY KEY in parse order (column
+                // constraints precede table constraints): a second one is
+                // "more than one primary key", checked below.
+                let first_primary_key = columns
+                    .iter()
+                    .find_map(|col| {
+                        col.constraints.iter().find_map(|c| match c.kind {
                             ColumnConstraintKind::PrimaryKey {
-                                autoincrement: true,
+                                direction,
+                                autoincrement,
                                 ..
-                            }
-                        )
+                            } => Some((
+                                autoincrement,
+                                column_def_is_exact_integer(col)
+                                    && direction != Some(fsqlite_ast::SortDirection::Desc),
+                            )),
+                            _ => None,
+                        })
                     })
-                });
-                if let Some(ai_idx) = autoincrement_col_idx
-                    && rowid_col_idx != Some(ai_idx)
-                {
-                    return Err(FrankenError::FunctionError(
-                        "AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY".to_owned(),
-                    ));
-                }
-                let has_primary_key = rowid_col_idx.is_some()
-                    || columns.iter().any(|col| {
-                        col.constraints
-                            .iter()
-                            .any(|c| matches!(c.kind, ColumnConstraintKind::PrimaryKey { .. }))
-                    })
-                    || constraints
-                        .iter()
-                        .any(|tc| matches!(tc.kind, TableConstraintKind::PrimaryKey { .. }));
-                if create.without_rowid && !has_primary_key {
-                    // Stock's text (sqlite3EndTable), under SQLITE_ERROR.
-                    return Err(FrankenError::FunctionError(format!(
-                        "PRIMARY KEY missing on table {table_name}"
-                    )));
-                }
-                if create.without_rowid && is_autoincrement {
-                    return Err(FrankenError::NotImplemented(
-                        "AUTOINCREMENT on WITHOUT ROWID tables is not yet supported".to_owned(),
-                    ));
-                }
+                    .or_else(|| {
+                        constraints.iter().find_map(|tc| match &tc.kind {
+                            TableConstraintKind::PrimaryKey {
+                                columns: pk_columns,
+                                autoincrement,
+                                ..
+                            } => Some((*autoincrement, table_pk_alias(pk_columns).is_some())),
+                            _ => None,
+                        })
+                    });
+                let is_autoincrement = match first_primary_key {
+                    Some((true, true)) => true,
+                    Some((true, false)) => {
+                        return Err(FrankenError::FunctionError(
+                            "AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY".to_owned(),
+                        ));
+                    }
+                    _ => false,
+                };
                 let primary_key_constraints = collect_primary_key_constraints(columns, constraints);
 
                 let col_infos: Vec<ColumnInfo> = columns
@@ -92963,18 +92954,6 @@ impl Connection {
                         )));
                     }
                 }
-                // SQLite rejects a table whose every column is GENERATED at
-                // CREATE time ("must have at least one non-generated column"),
-                // rather than only failing later at INSERT. bd-...-lc80p.
-                if !col_infos.is_empty()
-                    && col_infos
-                        .iter()
-                        .all(|column| column.generated_expr.is_some())
-                {
-                    return Err(FrankenError::FunctionError(
-                        "must have at least one non-generated column".to_owned(),
-                    ));
-                }
                 // A table may declare at most one PRIMARY KEY: count column-level
                 // PKs plus table-level PKs (a single composite table-level PK is
                 // one). More than one -> "table \"<t>\" has more than one primary
@@ -93065,6 +93044,36 @@ impl Connection {
                         },
                     )?
                 };
+
+                // sqlite3EndTable checks WITHOUT ROWID after the STRICT
+                // datatypes and every parse-time error above, AUTOINCREMENT
+                // first; both under SQLITE_ERROR with stock's text (bd-l4n76).
+                if create.without_rowid {
+                    if is_autoincrement {
+                        return Err(FrankenError::FunctionError(
+                            "AUTOINCREMENT not allowed on WITHOUT ROWID tables".to_owned(),
+                        ));
+                    }
+                    if column_pk_count + table_pk_count == 0 {
+                        return Err(FrankenError::FunctionError(format!(
+                            "PRIMARY KEY missing on table {table_name}"
+                        )));
+                    }
+                }
+                // SQLite rejects a table whose every column is GENERATED at
+                // CREATE time ("must have at least one non-generated column"),
+                // rather than only failing later at INSERT. bd-...-lc80p.
+                // sqlite3EndTable raises it after the WITHOUT ROWID checks, and
+                // it replaces any CHECK or generated-expression error below.
+                if !col_infos.is_empty()
+                    && col_infos
+                        .iter()
+                        .all(|column| column.generated_expr.is_some())
+                {
+                    return Err(FrankenError::FunctionError(
+                        "must have at least one non-generated column".to_owned(),
+                    ));
+                }
 
                 // CHECK constraints and GENERATED column expressions may not
                 // contain a subquery or reference unknown/prohibited columns

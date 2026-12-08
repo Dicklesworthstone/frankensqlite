@@ -3688,10 +3688,14 @@ pub fn is_autoincrement_table_sql(sql: &str) -> bool {
 }
 
 pub(crate) fn autoincrement_from_create_table_statement(create: &CreateTableStatement) -> bool {
-    let CreateTableBody::Columns { columns, .. } = &create.body else {
+    let CreateTableBody::Columns {
+        columns,
+        constraints,
+    } = &create.body
+    else {
         return false;
     };
-    columns.iter().any(|col| {
+    let column_level = columns.iter().any(|col| {
         column_def_is_exact_integer(col)
             && col.constraints.iter().any(|constraint| {
                 matches!(
@@ -3703,7 +3707,36 @@ pub(crate) fn autoincrement_from_create_table_statement(create: &CreateTableStat
                     } if *direction != Some(SortDirection::Desc)
                 )
             })
-    })
+    });
+    // `PRIMARY KEY (id AUTOINCREMENT)` (bd-l4n76): SQLite makes a one-term
+    // table PRIMARY KEY on an exactly-INTEGER column the rowid alias whatever
+    // the term's sort order, and keeps its AUTOINCREMENT.
+    column_level
+        || constraints.iter().any(|constraint| match &constraint.kind {
+            TableConstraintKind::PrimaryKey {
+                columns: pk_columns,
+                autoincrement: true,
+                ..
+            } => table_primary_key_alias_column(columns, pk_columns).is_some(),
+            _ => false,
+        })
+}
+
+/// The column a table-level PRIMARY KEY makes the rowid alias when the table
+/// has a rowid: one term naming a column whose declared type is exactly
+/// INTEGER (sqlite3AddPrimaryKey; a table constraint's term may be DESC).
+pub(crate) fn table_primary_key_alias_column(
+    columns: &[fsqlite_ast::ColumnDef],
+    pk_columns: &[fsqlite_ast::IndexedColumn],
+) -> Option<usize> {
+    let [term] = pk_columns else {
+        return None;
+    };
+    let name = indexed_column_name(term)?;
+    let index = columns
+        .iter()
+        .position(|col| col.name.eq_ignore_ascii_case(name))?;
+    column_def_is_exact_integer(&columns[index]).then_some(index)
 }
 
 /// Extract CHECK constraint expressions from a CREATE TABLE SQL string.
@@ -4252,6 +4285,7 @@ pub(crate) fn columns_from_create_table_statement(
                 TableConstraintKind::PrimaryKey {
                     columns: pk_columns,
                     conflict,
+                    ..
                 } if pk_columns.len() == 1 => {
                     let Some(column_name) = indexed_column_name(&pk_columns[0]) else {
                         continue;
@@ -6561,6 +6595,28 @@ PRAGMA integrity_check;
         assert!(!is_autoincrement_table_sql(
             "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)"
         ));
+    }
+
+    #[test]
+    fn test_is_autoincrement_table_sql_reads_table_primary_key_form_bd_l4n76() {
+        // DB Browser for SQLite's form, any sort order or collation.
+        for sql in [
+            r#"CREATE TABLE "t" ("id" INTEGER, "v" TEXT, PRIMARY KEY("id" AUTOINCREMENT))"#,
+            "CREATE TABLE t(id INTEGER, v, PRIMARY KEY(id DESC AUTOINCREMENT))",
+            "CREATE TABLE t(id integer, v, PRIMARY KEY(id COLLATE nocase AUTOINCREMENT))",
+            "CREATE TABLE t(v, id INTEGER, CONSTRAINT pk PRIMARY KEY(id AUTOINCREMENT) ON CONFLICT REPLACE)",
+        ] {
+            assert!(is_autoincrement_table_sql(sql), "{sql}");
+        }
+        // Not a rowid alias, or no keyword: no AUTOINCREMENT sequence.
+        for sql in [
+            "CREATE TABLE t(id INTEGER, v, PRIMARY KEY(id))",
+            "CREATE TABLE t(id INT, v, PRIMARY KEY(id AUTOINCREMENT))",
+            "CREATE TABLE t(id INTEGER, v, PRIMARY KEY(id, v AUTOINCREMENT))",
+            "CREATE TABLE t(id INTEGER, v, PRIMARY KEY(nope AUTOINCREMENT))",
+        ] {
+            assert!(!is_autoincrement_table_sql(sql), "{sql}");
+        }
     }
 
     #[test]

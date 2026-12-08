@@ -2635,9 +2635,16 @@ impl Parser {
             self.expect_kw(&TokenKind::KwKey)?;
             self.expect_token(&TokenKind::LeftParen)?;
             let columns = self.parse_comma_sep(Self::parse_indexed_column)?;
+            // SQLite's `tcons ::= PRIMARY KEY LP sortlist autoinc RP onconf`:
+            // AUTOINCREMENT may close the column list (bd-l4n76).
+            let autoincrement = self.eat_kw(&TokenKind::KwAutoincrement);
             self.expect_token(&TokenKind::RightParen)?;
             let conflict = self.parse_on_conflict()?;
-            TableConstraintKind::PrimaryKey { columns, conflict }
+            TableConstraintKind::PrimaryKey {
+                columns,
+                conflict,
+                autoincrement,
+            }
         } else if self.eat_kw(&TokenKind::KwUnique) {
             self.expect_token(&TokenKind::LeftParen)?;
             let columns = self.parse_comma_sep(Self::parse_indexed_column)?;
@@ -8921,6 +8928,89 @@ mod tests {
             }
         } else {
             unreachable!("expected CreateTable");
+        }
+    }
+
+    #[test]
+    fn test_table_primary_key_autoincrement_bd_l4n76() {
+        // SQLite's `tcons ::= PRIMARY KEY LP sortlist autoinc RP onconf`; DB
+        // Browser for SQLite writes `PRIMARY KEY("id" AUTOINCREMENT)`.
+        let table_pk = |sql: &str| {
+            let Statement::CreateTable(ct) = parse_one(sql) else {
+                panic!("expected CreateTable: {sql}");
+            };
+            let CreateTableBody::Columns { constraints, .. } = ct.body else {
+                panic!("expected Columns body: {sql}");
+            };
+            constraints
+                .into_iter()
+                .find_map(|c| match c.kind {
+                    TableConstraintKind::PrimaryKey {
+                        columns,
+                        conflict,
+                        autoincrement,
+                    } => Some((columns, conflict, autoincrement)),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no table PRIMARY KEY: {sql}"))
+        };
+        let (columns, conflict, autoincrement) = table_pk(
+            r#"CREATE TABLE "t" ("id" INTEGER, "v" TEXT, PRIMARY KEY("id" AUTOINCREMENT))"#,
+        );
+        assert_eq!(columns.len(), 1);
+        assert_eq!(conflict, None);
+        assert!(autoincrement);
+        let (columns, conflict, autoincrement) = table_pk(
+            "CREATE TABLE t(a INTEGER, b, PRIMARY KEY(a DESC AUTOINCREMENT) ON CONFLICT REPLACE)",
+        );
+        assert_eq!(columns[0].direction, Some(SortDirection::Desc));
+        assert_eq!(conflict, Some(ConflictAction::Replace));
+        assert!(autoincrement);
+        let (columns, _, autoincrement) =
+            table_pk("CREATE TABLE t(a INTEGER, b, PRIMARY KEY(a, b))");
+        assert_eq!(columns.len(), 2);
+        assert!(!autoincrement, "no keyword, no flag");
+
+        // Displayed with the keyword inside the list, and that text parses
+        // back to the same statement.
+        let rendered =
+            parse_one("CREATE TABLE t(a INTEGER, b, PRIMARY KEY(a COLLATE nocase AUTOINCREMENT))")
+                .to_string();
+        assert!(rendered.contains(" AUTOINCREMENT)"), "{rendered}");
+        assert!(table_pk(rendered.as_str()).2, "{rendered}");
+        assert_eq!(parse_one(&rendered).to_string(), rendered);
+
+        // Anywhere else the keyword is a syntax error, as in SQLite.
+        for (sql, near) in [
+            (
+                "CREATE TABLE t(a INTEGER, b, PRIMARY KEY(a) AUTOINCREMENT)",
+                "AUTOINCREMENT",
+            ),
+            (
+                "CREATE TABLE t(a INTEGER, b, PRIMARY KEY(a AUTOINCREMENT AUTOINCREMENT))",
+                "AUTOINCREMENT))",
+            ),
+            (
+                "CREATE TABLE t(a INTEGER, b, PRIMARY KEY(a AUTOINCREMENT, b))",
+                ", b))",
+            ),
+            (
+                "CREATE TABLE t(a INTEGER, b, UNIQUE(b AUTOINCREMENT))",
+                "AUTOINCREMENT",
+            ),
+            (
+                "CREATE TABLE t(a INTEGER, b, PRIMARY KEY(AUTOINCREMENT))",
+                "AUTOINCREMENT",
+            ),
+        ] {
+            let mut p = Parser::from_sql(sql);
+            let (_, errs) = p.parse_all();
+            let err = errs
+                .first()
+                .unwrap_or_else(|| panic!("must not parse: {sql}"));
+            assert_eq!(err.kind, ParseErrorKind::UnexpectedToken, "{sql}");
+            let offset = usize::try_from(err.span.start).expect("offset fits usize");
+            assert!(sql[offset..].starts_with(near), "{sql}: error at {offset}");
         }
     }
 
