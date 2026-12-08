@@ -157509,6 +157509,36 @@ fn validate_function_call_resolution(
     }
 }
 
+/// The checks SQLite's parser makes on a function call: a window call takes
+/// no DISTINCT (`sqlite3WindowAttach`) and, given arguments, no ORDER BY
+/// (`sqlite3ExprAddFunctionOrderBy`). A CREATE VIEW body gets only these;
+/// the function's existence, arity, FILTER and ORDER BY rules wait until the
+/// view is used, when stock resolves it (bd-ink35).
+fn validate_function_call_parse_header(
+    name: &str,
+    args: &FunctionArgs,
+    distinct: bool,
+    order_by: &[OrderingTerm],
+    over: Option<&WindowSpec>,
+    offending_span: Span,
+) -> Result<()> {
+    if over.is_none() {
+        return Ok(());
+    }
+    if distinct {
+        return Err(FrankenError::FunctionError(
+            "DISTINCT is not supported for window functions".to_owned(),
+        ));
+    }
+    if !order_by.is_empty() && matches!(args, FunctionArgs::List(values) if !values.is_empty()) {
+        mark_error_offset(offending_span);
+        return Err(FrankenError::FunctionError(format!(
+            "ORDER BY may not be used with non-aggregate {name}()"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_function_call_header(
     name: &str,
     args: &FunctionArgs,
@@ -209180,11 +209210,19 @@ impl<'a> SelectStructureResolver<'a> {
         over: Option<&WindowSpec>,
         span: Span,
     ) -> Result<()> {
+        // bd-ink35: stock resolves a view body's calls when the view is used,
+        // so creating it checks only what stock's parser checks.
+        if self.view_definition_mode {
+            return validate_function_call_parse_header(name, args, distinct, order_by, over, span);
+        }
         if let Err(err) =
             validate_function_call_header(name, args, distinct, order_by, filter, over, span)
         {
-            if !self.view_definition_mode
-                && !self.column_reference_preflight_completed
+            // bd-zki6v: when column-reference preflight was skipped for a
+            // simple SELECT, resolve table and column names on the cold error
+            // path before surfacing a function error so e.g. `SELECT nosuchfn(d)`
+            // and `SELECT abs(d, 1)` report `no such column: d`.
+            if !self.column_reference_preflight_completed
                 && let Some(root) = self.enclosing_selects.first()
             {
                 SelectRelationResolver::new(self.connection).validate_select(root)?;

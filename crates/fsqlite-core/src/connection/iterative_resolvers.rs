@@ -3525,6 +3525,21 @@ impl<'a> SelectStructureResolver<'a> {
         }])
     }
 
+    /// The WINDOW definitions an OVER clause builds on. Stock looks its base
+    /// window up when it resolves the call, which a view body waits for until
+    /// it is used; the WINDOW clause's own chain is checked when it is parsed
+    /// (`validate_named_window_definitions`, bd-ink35).
+    fn over_clause_definitions(
+        &self,
+        window: &'a WindowSpec,
+        named_windows: &'a [fsqlite_ast::WindowDef],
+    ) -> Result<Vec<&'a WindowSpec>> {
+        if self.view_definition_mode {
+            return Ok(Vec::new());
+        }
+        resolved_window_spec_chain(window, named_windows)
+    }
+
     #[allow(clippy::too_many_lines)]
     fn run_struct_tasks_iter(&mut self, mut stack: Vec<StructTask<'a>>) -> Result<()> {
         let initial_row_value_ctx = self.connection.scalar_subquery_row_value_context.get();
@@ -3891,6 +3906,25 @@ impl<'a> SelectStructureResolver<'a> {
                             })
                             .collect::<Vec<_>>();
                         validate_named_window_definitions(&named_specs)?;
+                        // bd-ink35: a view body's OVER clauses do not reach
+                        // the definitions they name, so give each definition's
+                        // expressions the parse-time checks here.
+                        if self.view_definition_mode {
+                            for definition in named_windows.iter().rev() {
+                                for term in definition.spec.order_by.iter().rev() {
+                                    stack.push(StructTask::Expr {
+                                        expr: &term.expr,
+                                        named_windows,
+                                    });
+                                }
+                                for expr in definition.spec.partition_by.iter().rev() {
+                                    stack.push(StructTask::Expr {
+                                        expr,
+                                        named_windows,
+                                    });
+                                }
+                            }
+                        }
                     }
                     StructTask::FromSources(from) => {
                         for join in from.joins.iter().rev() {
@@ -4017,23 +4051,31 @@ impl<'a> SelectStructureResolver<'a> {
                             });
                         }
                     }
+                    // A view body's row values and widths are checked when it
+                    // is used (bd-ink35).
                     StructTask::AfterScalarSubquery(query) => {
-                        if !self.connection.scalar_subquery_row_value_context.get() {
+                        if !self.view_definition_mode
+                            && !self.connection.scalar_subquery_row_value_context.get()
+                        {
                             self.connection
                                 .validate_scalar_subquery_column_count(query)?;
                         }
                     }
                     StructTask::AfterInSubquery { expr, query } => {
-                        if !is_correlated_subquery_with_schema(
-                            query,
-                            &self.connection.schema.borrow(),
-                        ) {
+                        if !self.view_definition_mode
+                            && !is_correlated_subquery_with_schema(
+                                query,
+                                &self.connection.schema.borrow(),
+                            )
+                        {
                             self.connection
                                 .validate_in_subquery_column_count(expr, query)?;
                         }
                     }
                     StructTask::AfterInList { expr, values } => {
-                        self.connection.validate_in_list_lhs_shape(expr, values)?;
+                        if !self.view_definition_mode {
+                            self.connection.validate_in_list_lhs_shape(expr, values)?;
+                        }
                     }
                     StructTask::Expr {
                         expr,
@@ -4072,17 +4114,19 @@ impl<'a> SelectStructureResolver<'a> {
                                         _ => 1,
                                     }
                                 };
-                                if matches!(
-                                    op,
-                                    BinaryOp::Eq
-                                        | BinaryOp::Ne
-                                        | BinaryOp::Lt
-                                        | BinaryOp::Le
-                                        | BinaryOp::Gt
-                                        | BinaryOp::Ge
-                                        | BinaryOp::Is
-                                        | BinaryOp::IsNot
-                                ) {
+                                if !self.view_definition_mode
+                                    && matches!(
+                                        op,
+                                        BinaryOp::Eq
+                                            | BinaryOp::Ne
+                                            | BinaryOp::Lt
+                                            | BinaryOp::Le
+                                            | BinaryOp::Gt
+                                            | BinaryOp::Ge
+                                            | BinaryOp::Is
+                                            | BinaryOp::IsNot
+                                    )
+                                {
                                     let left_multicol_sub =
                                         matches!(left.as_ref(), Expr::Subquery(_, _))
                                             && operand_width(left) > 1;
@@ -4168,7 +4212,9 @@ impl<'a> SelectStructureResolver<'a> {
                                 if matches!(set, InSet::List(values) if values.is_empty()) {
                                     continue;
                                 }
-                                if let InSet::List(values) = set {
+                                if !self.view_definition_mode
+                                    && let InSet::List(values) = set
+                                {
                                     self.connection
                                         .validate_in_list_early_row_misuse(expr, values)?;
                                 }
@@ -4296,7 +4342,7 @@ impl<'a> SelectStructureResolver<'a> {
                                     *span,
                                 )?;
                                 if let Some(window) = over {
-                                    let chain = resolved_window_spec_chain(window, named_windows)?;
+                                    let chain = self.over_clause_definitions(window, named_windows)?;
                                     let mut push_win = |w: &'a WindowSpec| {
                                         for term in w.order_by.iter().rev() {
                                             stack.push(StructTask::Expr {
@@ -4543,7 +4589,7 @@ impl<'a> SelectStructureResolver<'a> {
                                 )?;
                                 if let Some(window) = over {
                                     let chain =
-                                        resolved_window_spec_chain(window, ctx.named_windows)?;
+                                        self.over_clause_definitions(window, ctx.named_windows)?;
                                     let mut push_win = |w: &'a WindowSpec| {
                                         for term in w.order_by.iter().rev() {
                                             stack.push(StructTask::OrderExpr {
