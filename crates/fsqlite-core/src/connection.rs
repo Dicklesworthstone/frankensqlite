@@ -102154,6 +102154,16 @@ impl Connection {
             return Ok(());
         }
         let fk_defs = table.foreign_keys.clone();
+        // SQLite looks a child key up as the child row stores it: the child
+        // column's affinity applies first, then the parent key's. An INSERT's
+        // or UPDATE's row image can predate the child column's affinity, so
+        // it is applied here (on a stored row it changes nothing): a child
+        // INTEGER '01' is stored, and looked up, as 1.
+        let child_affinities: SmallVec<[TypeAffinity; 16]> = table
+            .columns
+            .iter()
+            .map(|column| affinity_char_to_type(column.affinity))
+            .collect();
         drop(schema);
 
         if self.statement_fk_validation_depth.get() > 0
@@ -102196,13 +102206,23 @@ impl Connection {
             if keys.is_some_and(|keys| !keys.contains(&key_index)) {
                 continue;
             }
-            // Collect child column values for this FK.
-            let fk_values = fk
+            // Collect child column values for this FK, as the child stores
+            // them.
+            let stored = fk
                 .child_columns
                 .iter()
-                .map(|&idx| row_values.get(idx))
-                .collect::<Option<Vec<_>>>()
+                .map(|&idx| {
+                    let affinity = child_affinities
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(TypeAffinity::Blob);
+                    row_values
+                        .get(idx)
+                        .map(|value| coerce_child_fk_value_cow(value, affinity))
+                })
+                .collect::<Option<SmallVec<[_; 2]>>>()
                 .ok_or(FrankenError::ForeignKeyViolation)?;
+            let fk_values: Vec<&SqliteValue> = stored.iter().map(|value| &**value).collect();
 
             // NULL in any FK column means the constraint is satisfied (SQL
             // standard: a partially-NULL FK does not require a parent match).
