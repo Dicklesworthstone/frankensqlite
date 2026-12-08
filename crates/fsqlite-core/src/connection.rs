@@ -38469,6 +38469,20 @@ impl Connection {
         Some((cached_entry, dispatch))
     }
 
+    /// Record a prepared-template cache lookup for the literal-parameterized
+    /// direct-insert routes (`bd-cc0yk`). Mirrors `prepare_after_background_status`
+    /// while remaining zero-cost when hot-path profiling is disabled.
+    #[inline]
+    fn record_literal_prepared_cache_lookup(hit: bool) {
+        if hot_path_profile_enabled() {
+            if hit {
+                FSQLITE_PREPARED_CACHE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+            } else {
+                FSQLITE_PREPARED_CACHE_MISSES.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+        }
+    }
+
     /// Execute a recognized single-row literal `INSERT` through the cached
     /// `PreparedDirectSimpleInsert` lane for `query_literal_statement_parameterized`,
     /// returning the same concrete `FallbackStatementFuture<Result<Vec<Row>>>`
@@ -38487,10 +38501,13 @@ impl Connection {
                 if self.in_transaction.get() && self.active_txn.borrow().is_some() {
                     drop(cached_entry);
                     return self.with_fallback_statement(Box::pin(async move {
-                        if let Some(_affected) = self
+                        let outcome = self
                             .execute_cached_literal_direct_insert_in_txn(&dispatch, parameterized)
-                            .await?
-                        {
+                            .await;
+                        if !matches!(outcome, Ok(None)) {
+                            Self::record_literal_prepared_cache_lookup(true);
+                        }
+                        if outcome?.is_some() {
                             return Ok(Vec::new());
                         }
                         Box::pin(self.execute_literal_insert_general_query_fallback(parameterized))
@@ -38502,14 +38519,17 @@ impl Connection {
                     && self.active_txn.borrow().is_none()
                 {
                     return self.with_fallback_statement(Box::pin(async move {
-                        if let Some(_affected) = self
+                        let outcome = self
                             .execute_cached_literal_direct_insert_autocommit(
                                 cached_entry,
                                 &dispatch,
                                 parameterized,
                             )
-                            .await?
-                        {
+                            .await;
+                        if !matches!(outcome, Ok(None)) {
+                            Self::record_literal_prepared_cache_lookup(true);
+                        }
+                        if outcome?.is_some() {
                             return Ok(Vec::new());
                         }
                         Box::pin(self.execute_literal_insert_general_query_fallback(parameterized))
@@ -38518,13 +38538,16 @@ impl Connection {
                 }
             }
             return self.with_fallback_statement(Box::pin(async move {
-                if let Some(_affected) = self
+                let outcome = self
                     .try_execute_literal_insert_via_prepared_stmt_slow(
                         Some(cached_entry),
                         parameterized,
                     )
-                    .await?
-                {
+                    .await;
+                if !matches!(outcome, Ok(None)) {
+                    Self::record_literal_prepared_cache_lookup(true);
+                }
+                if outcome?.is_some() {
                     return Ok(Vec::new());
                 }
                 self.execute_literal_insert_general_query_fallback(parameterized)
@@ -38532,10 +38555,13 @@ impl Connection {
             }));
         }
         self.with_fallback_statement(Box::pin(async move {
-            if let Some(_affected) = self
+            let outcome = self
                 .try_execute_literal_insert_via_prepared_stmt_slow(None, parameterized)
-                .await?
-            {
+                .await;
+            if !matches!(outcome, Ok(None)) {
+                Self::record_literal_prepared_cache_lookup(false);
+            }
+            if outcome?.is_some() {
                 return Ok(Vec::new());
             }
             self.execute_literal_insert_general_query_fallback(parameterized)
@@ -38698,6 +38724,7 @@ impl Connection {
                     MvccError::Busy => FrankenError::Busy,
                     _ => FrankenError::Internal(format!("MVCC begin failed: {error}")),
                 };
+                Self::record_literal_prepared_cache_lookup(true);
                 return Outcome::Handoff(Handoff::RollbackError {
                     cached_entry,
                     error: mapped,
@@ -38721,6 +38748,7 @@ impl Connection {
         self.concurrent_txn.set(true);
 
         if hot_path_profile_enabled() {
+            FSQLITE_PREPARED_CACHE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
             FSQLITE_FAST_PATH_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
             FSQLITE_PREPARED_INSERT_FAST_LANE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
             FSQLITE_PREPARED_DIRECT_INSERT_AUTOCOMMIT_EXECUTIONS
@@ -39577,6 +39605,7 @@ impl Connection {
         ) {
             Ok(SyncDirectInsertOutcome::Completed(last_insert_rowid)) => {
                 if profile_enabled {
+                    FSQLITE_PREPARED_CACHE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
                     FSQLITE_FAST_PATH_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
                     FSQLITE_PREPARED_INSERT_FAST_LANE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
                 }
@@ -39602,6 +39631,7 @@ impl Connection {
             Ok(SyncDirectInsertOutcome::Fallback) | Err(FrankenError::NotImplemented(_)) => None,
             Err(error) => {
                 if profile_enabled {
+                    FSQLITE_PREPARED_CACHE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
                     FSQLITE_FAST_PATH_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
                     FSQLITE_PREPARED_INSERT_FAST_LANE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
                 }
@@ -39902,6 +39932,7 @@ impl Connection {
         self.refresh_parse_cache_if_needed(sql);
         let key = self.prepared_cache_key(sql);
         let cached = self.lookup_prepared_cache(key, sql);
+        let had_cached = cached.is_some();
         let outcome = if let Some(cached_entry) = cached {
             if let Some(dispatch) = self.cached_entry_direct_simple_insert_dispatch(&cached_entry) {
                 if self.in_transaction.get() && self.active_txn.borrow().is_some() {
@@ -39936,6 +39967,9 @@ impl Connection {
             Box::pin(self.try_execute_literal_insert_via_prepared_stmt_slow(None, parameterized))
                 .await
         };
+        if !matches!(outcome, Ok(None)) {
+            Self::record_literal_prepared_cache_lookup(had_cached);
+        }
         if let Err(error) = outcome {
             if let Some(offset) = take_error_byte_offset() {
                 set_error_byte_offset(parameterized.original_offset(offset));
