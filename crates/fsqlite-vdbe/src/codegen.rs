@@ -26891,6 +26891,242 @@ fn stock_preferred_equality_index<'t, 'e>(
     best.map(|(_, candidate)| candidate)
 }
 
+/// Stock's `rRun` for reading all of `index` in key order without
+/// sqlite_stat1 data ("Full scan via index" in `whereLoopAddBtree`):
+/// `rSize + 1 + 15 * szIdxRow / szTabRow` over the default 1,048,576 rows, and
+/// a table lookup per row unless the index covers the statement. `tg(g)` of
+/// the bd-af27p table costs 224 and `tgv(g, v)` 225, as the pinned driver's
+/// EXPLAIN QUERY PLAN prints them.
+fn stock_index_full_scan_cost(table: &TableSchema, index: &IndexSchema, covering: bool) -> i16 {
+    const TABLE_ROWS: i16 = 200;
+    let scan = TABLE_ROWS
+        + 1
+        + (15 * stock_index_row_log_est(index, table)) / stock_table_row_log_est(table);
+    if covering {
+        scan
+    } else {
+        stock_log_est_add(scan, TABLE_ROWS + 16)
+    }
+}
+
+/// Whether every column of `table` that `expr` reads is one stock's planner
+/// counts as stored in `index`: a key column of the index, the rowid, or the
+/// INTEGER PRIMARY KEY. A generated column counts as reading every column, as
+/// `sqlite3ExprColUsed` reports it. A name that is not a column of `table` is
+/// not this scan's to cover. A subquery or a window counts as reading columns
+/// the index lacks.
+fn index_stores_expr_columns(
+    expr: &Expr,
+    table: &TableSchema,
+    table_alias: Option<&str>,
+    index: &IndexSchema,
+) -> bool {
+    let stores = |inner: &Expr| index_stores_expr_columns(inner, table, table_alias, index);
+    match expr {
+        Expr::Column(col_ref, _) => {
+            if col_ref
+                .table
+                .as_deref()
+                .is_some_and(|qualifier| !matches_table_or_alias(qualifier, table, table_alias))
+            {
+                return true;
+            }
+            table.column_index(&col_ref.column).is_none_or(|column| {
+                let info = &table.columns[column];
+                info.is_ipk
+                    || (info.generated_expr.is_none()
+                        && index_key_position_of(index, table, column).is_some())
+            })
+        }
+        Expr::Literal(..)
+        | Expr::BoundOuterValue { .. }
+        | Expr::Placeholder(..)
+        | Expr::Raise { message: None, .. } => true,
+        Expr::Raise {
+            message: Some(message),
+            ..
+        } => stores(message),
+        Expr::BinaryOp { left, right, .. } => stores(left) && stores(right),
+        Expr::UnaryOp { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Collate { expr, .. }
+        | Expr::IsNull { expr, .. } => stores(expr),
+        Expr::Between {
+            expr, low, high, ..
+        } => stores(expr) && stores(low) && stores(high),
+        Expr::In { expr, set, .. } => {
+            stores(expr)
+                && match set {
+                    fsqlite_ast::InSet::List(values) => values.iter().all(stores),
+                    fsqlite_ast::InSet::Table(_) | fsqlite_ast::InSet::Subquery(_) => false,
+                }
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => stores(expr) && stores(pattern) && escape.as_deref().is_none_or(stores),
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            operand.as_deref().is_none_or(stores)
+                && whens
+                    .iter()
+                    .all(|(when_expr, then_expr)| stores(when_expr) && stores(then_expr))
+                && else_expr.as_deref().is_none_or(stores)
+        }
+        Expr::FunctionCall {
+            args,
+            order_by,
+            filter,
+            over,
+            ..
+        } => {
+            over.is_none()
+                && match args {
+                    FunctionArgs::Star => true,
+                    FunctionArgs::List(values) => values.iter().all(stores),
+                }
+                && order_by.iter().all(|term| stores(&term.expr))
+                && filter.as_deref().is_none_or(stores)
+        }
+        Expr::JsonAccess { expr, path, .. } => stores(expr) && stores(path),
+        Expr::RowValue(values, _) => values.iter().all(stores),
+        Expr::Exists { .. } | Expr::Subquery(..) => false,
+    }
+}
+
+/// Whether rows read in `index`'s order (forward when `reverse == false`,
+/// backward via `Last`/`Prev` when `reverse == true`) arrive grouped by
+/// `group_by_keys`, past an equality prefix of `prefix_len` key columns: each
+/// key is a plain BINARY column pinned by the prefix or one of the index's
+/// next BINARY keys. The keys `order_by` names come first, in order, matching
+/// each key term's effective direction (`key_term_descending ^ reverse`); the
+/// rest fill the following index positions in any order and direction. Groups
+/// then form as rows arrive, in index order (bd-gazf2 / bd-vbqub), so a LIMIT
+/// ends the walk after its last group.
+fn index_groups_keys_in_order_dir(
+    index: &IndexSchema,
+    table: &TableSchema,
+    group_by_keys: &[GroupByKey],
+    order_by: &[OrderingTerm],
+    prefix_len: usize,
+    reverse: bool,
+) -> bool {
+    let is_binary =
+        |collation: Option<&str>| collation.is_none_or(|name| name.eq_ignore_ascii_case("BINARY"));
+    if !index.has_plain_column_key() {
+        return false;
+    }
+    let mut next_key = prefix_len;
+    let mut free_positions = Vec::new();
+    for (key_pos, key) in group_by_keys.iter().enumerate() {
+        let GroupByKey::Column(column) = key else {
+            return false;
+        };
+        let Some(position) = index_key_position_of(index, table, *column)
+            .and_then(|position| usize::try_from(position).ok())
+        else {
+            return false;
+        };
+        if !is_binary(table.columns[*column].collation.as_deref()) {
+            return false;
+        }
+        if position < prefix_len {
+            continue;
+        }
+        if !is_binary(index.key_term_collation(position)) {
+            return false;
+        }
+        if let Some(term) = order_by.get(key_pos) {
+            if term.nulls.is_some() || position != next_key {
+                return false;
+            }
+            let want_desc = matches!(term.direction, Some(SortDirection::Desc));
+            let effective_desc = index.key_term_descending(position) ^ reverse;
+            if effective_desc != want_desc {
+                return false;
+            }
+            next_key += 1;
+        } else {
+            free_positions.push(position);
+        }
+    }
+    // The keys past the ORDER BY fill the next index positions in any order:
+    // rows equal on all of them are still adjacent.
+    free_positions.sort_unstable();
+    free_positions.dedup();
+    free_positions
+        .iter()
+        .enumerate()
+        .all(|(offset, &position)| position == next_key + offset)
+}
+
+/// The direction in which reading `index` groups `group_by_keys` (see
+/// [`index_groups_keys_in_order_dir`]): `Some(false)` forward, `Some(true)`
+/// backward, `None` when neither does.
+fn index_groups_keys_in_order(
+    index: &IndexSchema,
+    table: &TableSchema,
+    group_by_keys: &[GroupByKey],
+    order_by: &[OrderingTerm],
+    prefix_len: usize,
+) -> Option<bool> {
+    [false, true].into_iter().find(|&reverse| {
+        index_groups_keys_in_order_dir(index, table, group_by_keys, order_by, prefix_len, reverse)
+    })
+}
+
+/// The index stock's planner reads whole to answer a GROUP BY on `table` with
+/// no usable WHERE term, and whether it reads it backward (bd-af27p). Stock
+/// adds a full-scan loop for every index holding a GROUP BY column, and one
+/// whose order groups the keys needs no sort, so with no WHERE it beats the
+/// table scan and its sort (about 253) and every other unordered loop. Among
+/// those the lowest [`stock_index_full_scan_cost`] wins, and on a tie the
+/// newest index, which stock (keeping `Table.pIndex` newest first) costs
+/// first. `covering` says whether an index stores every column the statement
+/// reads. Only plain, non-partial indexes group, and only keys that are
+/// columns.
+fn stock_group_walk_index<'t>(
+    table: &'t TableSchema,
+    group_by_keys: &[GroupByKey],
+    order_by: &[OrderingTerm],
+    required_index: Option<&str>,
+    covering: impl Fn(&IndexSchema) -> bool,
+) -> Option<(&'t IndexSchema, bool)> {
+    let mut best: Option<(i16, &'t IndexSchema, bool)> = None;
+    for index in table.indexes.iter().rev() {
+        if !index_matches_required(index, required_index) || !index.supports_direct_column_lookup()
+        {
+            continue;
+        }
+        let Some(reverse) = index_groups_keys_in_order(index, table, group_by_keys, order_by, 0)
+        else {
+            continue;
+        };
+        let cost = stock_index_full_scan_cost(table, index, covering(index));
+        if best.is_none_or(|(best_cost, _, _)| cost < best_cost) {
+            best = Some((cost, index, reverse));
+        }
+    }
+    best.map(|(_, index, reverse)| (index, reverse))
+}
+
+/// A sort-only key of a GROUP BY sorter that takes the order of an index walk
+/// stock makes and fsqlite does not (bd-af27p): an index key column past the
+/// GROUP BY keys, or the rowid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupWalkSortKey {
+    /// A table column, read from the row.
+    Column(usize),
+    /// The row's rowid.
+    Rowid,
+}
+
 /// Choose the secondary index stock SQLite 3.54.1 picks for a single-table
 /// plain equality SELECT without `sqlite_stat1` stats (bd-j7m37).
 ///
@@ -35055,7 +35291,7 @@ fn codegen_select_group_by_aggregate(
         );
     }
 
-    let (mut output_cols, group_by_keys, mut agg_columns, mut agg_exprs) =
+    let (mut output_cols, mut group_by_keys, mut agg_columns, mut agg_exprs) =
         parse_group_by_output(columns, table, table_alias, group_by)?;
 
     // Collect aggregates from the HAVING clause that are not in the SELECT list.
@@ -35130,17 +35366,189 @@ fn codegen_select_group_by_aggregate(
         }
     }
 
-    // Row layout: keys, shared columns, optional rowid, expressions, FILTER
-    // booleans, bare columns. Streamed groups use the identical register layout.
+    // Only row-independent extra arguments can be loaded directly at AggStep.
+    let extra_reads_no_row = |expr: &Expr| {
+        matches!(
+            expr,
+            Expr::Literal(..) | Expr::Placeholder(..) | Expr::BoundOuterValue { .. }
+        )
+    };
+
+    // A grouping whose every input value an index entry stores can read the
+    // index alone: plain-column group keys, and COUNT(*) or plain-column
+    // aggregate arguments. Omit the table cursor only when the row source
+    // also enforces the complete WHERE. Equality-prefix coverage counts
+    // distinct WHERE conjuncts, so repeated index keys cannot hide a
+    // residual. TEXT and INTEGER columns only: their index values read back
+    // as the table's do.
+    let index_fed_aggregates = !output_cols
+        .iter()
+        .any(|col| matches!(col, GroupByOutputCol::NonGroupedColumn { .. }))
+        && agg_columns.iter().all(|agg| {
+            let count_star = agg.name.eq_ignore_ascii_case("count")
+                && agg.num_args == 0
+                && agg.arg_col_index.is_none();
+            (count_star || agg.arg_col_index.is_some())
+                && !agg.arg_is_rowid
+                && agg.arg_expr.is_none()
+                && agg
+                    .extra_args
+                    .iter()
+                    .all(|expr| extra_reads_no_row(expr) || extra_column(expr).is_some())
+                && agg.filter.is_none()
+                && agg.wrapper_expr.is_none()
+                && agg.multi_agg_indices.is_empty()
+                && agg.bare_expr.is_none()
+        });
+    let index_stores_column = |index: &IndexSchema, column: usize| {
+        table.columns[column].generated_expr.is_none()
+            && matches!(table.columns[column].affinity, 'B' | 'D')
+            && index_key_position_of(index, table, column).is_some()
+    };
+    let covers_grouping_keys = |index: &IndexSchema, keys: &[GroupByKey]| {
+        index_fed_aggregates
+            && keys.iter().all(|key| {
+                matches!(key, GroupByKey::Column(column) if index_stores_column(index, *column))
+            })
+            && agg_arg_table_cols
+                .iter()
+                .all(|&column| index_stores_column(index, column))
+    };
+
+    // bd-af27p: with no WHERE, stock answers a GROUP BY by walking the index
+    // its planner prefers among those whose order groups the keys
+    // (`stock_group_walk_index`), and the walk's order shows: in the order of
+    // the groups, in the row a bare column reads, and in the order an
+    // order-sensitive aggregate (group_concat, a REAL sum) steps its rows.
+    // fsqlite walks that index only when the grouping reads the index alone,
+    // or under a LIMIT or INDEXED BY: a walk that looks up the table for every
+    // row costs several times the scan and sort. Otherwise the sorter takes the
+    // walk's order. The GROUP BY keys go in the index's key order, each in the
+    // direction the walk reads it, and sort-only keys follow for the index's
+    // remaining key columns (with their collations) and, for a backward walk,
+    // the rowid. The sorter keeps rows that tie on all of its keys in scan
+    // order, which is the rowid order a forward walk reads them in.
+    let stock_covering = |index: &IndexSchema| {
+        let stores = |expr: &Expr| index_stores_expr_columns(expr, table, table_alias, index);
+        columns.iter().all(|column| match column {
+            ResultColumn::Expr { expr, .. } => stores(expr),
+            ResultColumn::Star | ResultColumn::TableStar(_) => {
+                table.columns.iter().enumerate().all(|(position, info)| {
+                    info.is_ipk
+                        || (info.generated_expr.is_none()
+                            && index_key_position_of(index, table, position).is_some())
+                })
+            }
+        }) && group_by.iter().all(stores)
+            && having.is_none_or(stores)
+            && where_clause.is_none_or(stores)
+            && order_by.iter().all(|term| stores(&term.expr))
+    };
+    let stock_walk = (allow_index_seek && !table.without_rowid)
+        .then(|| {
+            stock_group_walk_index(
+                table,
+                &group_by_keys,
+                effective_order_by,
+                required_index,
+                stock_covering,
+            )
+        })
+        .flatten();
+    let emulated_walk = stock_walk.filter(|(index, _)| {
+        where_clause.is_none()
+            && limit_clause.is_none()
+            && required_index.is_none()
+            && !covers_grouping_keys(index, &group_by_keys)
+    });
+    let mut group_key_desc: Vec<bool> = (0..num_group_keys)
+        .map(|key| {
+            effective_order_by
+                .get(key)
+                .is_some_and(|term| matches!(term.direction, Some(SortDirection::Desc)))
+        })
+        .collect();
+    let mut walk_sort_keys: Vec<(GroupWalkSortKey, bool, Option<&str>)> = Vec::new();
+    if let Some((index, reverse)) = emulated_walk {
+        let key_position = |key: &GroupByKey| match key {
+            GroupByKey::Column(column) => index_key_position_of(index, table, *column)
+                .and_then(|position| usize::try_from(position).ok()),
+            GroupByKey::Expression(_) => None,
+        };
+        // A stable sort: keys at one index position keep their clause order,
+        // and so the ORDER BY prefix the walk satisfies stays the prefix.
+        let mut order: Vec<usize> = (0..num_group_keys).collect();
+        order.sort_by_key(|&key| key_position(&group_by_keys[key]));
+        if order.iter().enumerate().any(|(slot, &key)| slot != key) {
+            let permuted: Vec<Expr> = order.iter().map(|&key| group_by[key].clone()).collect();
+            let (permuted_output_cols, permuted_keys, _, _) =
+                parse_group_by_output(columns, table, table_alias, &permuted)?;
+            output_cols = permuted_output_cols;
+            group_by_keys = permuted_keys;
+        }
+        let positions: Vec<usize> = group_by_keys.iter().filter_map(key_position).collect();
+        debug_assert_eq!(
+            positions.len(),
+            num_group_keys,
+            "a walkable key is an index column"
+        );
+        group_key_desc = positions
+            .iter()
+            .map(|&position| index.key_term_descending(position) ^ reverse)
+            .collect();
+        for position in 0..index.key_term_count() {
+            if positions.contains(&position) {
+                continue;
+            }
+            let Some(column) = index.key_term_column(table, position) else {
+                continue;
+            };
+            let collation = index
+                .key_term_collation(position)
+                .or(table.columns[column].collation.as_deref());
+            let key = if table.columns[column].is_ipk {
+                GroupWalkSortKey::Rowid
+            } else {
+                GroupWalkSortKey::Column(column)
+            };
+            walk_sort_keys.push((
+                key,
+                index.key_term_descending(position) ^ reverse,
+                collation,
+            ));
+        }
+        if reverse {
+            walk_sort_keys.push((GroupWalkSortKey::Rowid, true, None));
+        }
+    }
+    let num_key_slots = num_group_keys + walk_sort_keys.len();
+    let covers_grouping = |index: &IndexSchema| covers_grouping_keys(index, &group_by_keys);
+    let groups_in_index_order_dir = |index: &IndexSchema, prefix_len: usize, reverse: bool| {
+        index_groups_keys_in_order_dir(
+            index,
+            table,
+            &group_by_keys,
+            effective_order_by,
+            prefix_len,
+            reverse,
+        )
+    };
+    let groups_in_index_order = |index: &IndexSchema, prefix_len: usize| {
+        index_groups_keys_in_order(index, table, &group_by_keys, effective_order_by, prefix_len)
+    };
+
+    // Row layout: keys, a walk's sort-only keys, shared columns, optional
+    // rowid, expressions, FILTER booleans, bare columns. Streamed groups use
+    // the identical register layout.
     let column_slot = |ci| {
         agg_arg_table_cols
             .iter()
             .position(|&x| x == ci)
-            .map(|pos| num_group_keys + pos)
+            .map(|pos| num_key_slots + pos)
             .expect("every aggregate column has a shared slot")
     };
     let needs_rowid = agg_columns.iter().any(|a| a.arg_is_rowid);
-    let rowid_slot = num_group_keys + agg_arg_table_cols.len();
+    let rowid_slot = num_key_slots + agg_arg_table_cols.len();
     let expr_start = rowid_slot + usize::from(needs_rowid);
     let mut arg_exprs = Vec::new();
     let mut agg_sorter_col = Vec::with_capacity(num_aggs);
@@ -35157,11 +35565,7 @@ fn codegen_select_group_by_aggregate(
         };
         agg_sorter_col.push(first);
         for expr in &agg.extra_args {
-            // Only row-independent values can be loaded directly at AggStep.
-            let slot = if matches!(
-                expr,
-                Expr::Literal(..) | Expr::Placeholder(..) | Expr::BoundOuterValue { .. }
-            ) {
+            let slot = if extra_reads_no_row(expr) {
                 None
             } else if let Some(ci) = extra_column(expr) {
                 Some(column_slot(ci))
@@ -35229,109 +35633,6 @@ fn codegen_select_group_by_aggregate(
     } else {
         None
     };
-    // A grouping whose every input value an index entry stores can read the
-    // index alone: plain-column group keys, and COUNT(*) or plain-column
-    // aggregate arguments. Omit the table cursor only when the row source
-    // also enforces the complete WHERE. Equality-prefix coverage counts
-    // distinct WHERE conjuncts, so repeated index keys cannot hide a
-    // residual. TEXT and INTEGER columns only: their index values read back
-    // as the table's do.
-    let index_fed_aggregates = num_nongrouped == 0
-        && arg_exprs.is_empty()
-        && agg_columns.iter().all(|agg| {
-            let count_star = agg.name.eq_ignore_ascii_case("count")
-                && agg.num_args == 0
-                && agg.arg_col_index.is_none();
-            (count_star || agg.arg_col_index.is_some())
-                && !agg.arg_is_rowid
-                && agg.filter.is_none()
-                && agg.wrapper_expr.is_none()
-                && agg.multi_agg_indices.is_empty()
-                && agg.bare_expr.is_none()
-        });
-    let index_stores_column = |index: &IndexSchema, column: usize| {
-        table.columns[column].generated_expr.is_none()
-            && matches!(table.columns[column].affinity, 'B' | 'D')
-            && index_key_position_of(index, table, column).is_some()
-    };
-    let covers_grouping = |index: &IndexSchema| {
-        index_fed_aggregates
-            && group_by_keys.iter().all(|key| {
-                matches!(key, GroupByKey::Column(column) if index_stores_column(index, *column))
-            })
-            && agg_arg_table_cols
-                .iter()
-                .all(|&column| index_stores_column(index, column))
-    };
-    // Whether rows read in `index`'s order (forward when `reverse == false`,
-    // backward via `Last`/`Prev` when `reverse == true`) arrive grouped, past
-    // an equality prefix of `prefix_len` key columns: each GROUP BY key is a
-    // plain BINARY column pinned by the prefix or one of the index's next
-    // BINARY keys. The keys `effective_order_by` names come first, in order,
-    // matching each key term's effective direction (`key_term_descending ^
-    // reverse`); the rest fill the following index positions in any order and
-    // direction. Groups then form as rows arrive, in index order (bd-gazf2 /
-    // bd-vbqub), so a LIMIT ends the walk after its last group.
-    let groups_in_index_order_dir =
-        |index: &IndexSchema, prefix_len: usize, reverse: bool| {
-            let is_binary = |collation: Option<&str>| {
-                collation.is_none_or(|name| name.eq_ignore_ascii_case("BINARY"))
-            };
-            if !index.has_plain_column_key() {
-                return false;
-            }
-            let mut next_key = prefix_len;
-            let mut free_positions = Vec::new();
-            for (key_pos, key) in group_by_keys.iter().enumerate() {
-                let GroupByKey::Column(column) = key else {
-                    return false;
-                };
-                let Some(position) = index_key_position_of(index, table, *column)
-                    .and_then(|position| usize::try_from(position).ok())
-                else {
-                    return false;
-                };
-                if !is_binary(table.columns[*column].collation.as_deref()) {
-                    return false;
-                }
-                if position < prefix_len {
-                    continue;
-                }
-                if !is_binary(index.key_term_collation(position)) {
-                    return false;
-                }
-                if let Some(term) = effective_order_by.get(key_pos) {
-                    if term.nulls.is_some() || position != next_key {
-                        return false;
-                    }
-                    let want_desc = matches!(term.direction, Some(SortDirection::Desc));
-                    let effective_desc = index.key_term_descending(position) ^ reverse;
-                    if effective_desc != want_desc {
-                        return false;
-                    }
-                    next_key += 1;
-                } else {
-                    free_positions.push(position);
-                }
-            }
-            // The keys past the ORDER BY fill the next index positions in any
-            // order: rows equal on all of them are still adjacent.
-            free_positions.sort_unstable();
-            free_positions.dedup();
-            free_positions
-                .iter()
-                .enumerate()
-                .all(|(offset, &position)| position == next_key + offset)
-        };
-    let groups_in_index_order = |index: &IndexSchema, prefix_len: usize| {
-        if groups_in_index_order_dir(index, prefix_len, false) {
-            Some(false)
-        } else if groups_in_index_order_dir(index, prefix_len, true) {
-            Some(true)
-        } else {
-            None
-        }
-    };
     // A range on an index's leading key (`WHERE a < 20`, `created > ?1`)
     // walks that range instead of the whole table, as stock's `SEARCH t USING
     // INDEX (a<?)` does. The rows feed the same grouping sorter and the whole
@@ -35380,29 +35681,22 @@ fn codegen_select_group_by_aggregate(
     let index_range_stream_dir =
         index_range_input.and_then(|(index, _)| groups_in_index_order(index, 0));
     let index_range_reverse = index_range_stream_dir == Some(true);
-    // With no seek, an index whose order groups the keys (forward or reverse)
-    // can still feed the grouping, read whole in order: it pays when the index
-    // covers the query (no table read at all) or a LIMIT ends the walk after
-    // its last group. Under `INDEXED BY`, prefer walking the forced index when
-    // it groups in order. The whole WHERE filters each row.
+    // With no seek, the index stock walks (`stock_walk`, bd-af27p) can still
+    // feed the grouping, read whole in order: it pays when the index covers
+    // the query (no table read at all) or a LIMIT ends the walk after its last
+    // group. Under `INDEXED BY`, walk the forced index when it groups in order.
+    // The whole WHERE filters each row.
     let index_walk_input = if allow_index_seek
         && !table.without_rowid
         && index_eq_seek.is_none()
         && index_in_seek.is_none()
         && index_range_input.is_none()
     {
-        let walkable = || {
-            table.indexes.iter().filter_map(|index| {
-                (index_matches_required(index, required_index)
-                    && index.supports_direct_column_lookup())
-                .then(|| groups_in_index_order(index, 0).map(|reverse| (index, reverse)))
-                .flatten()
-            })
-        };
-        walkable()
-            .find(|(index, _)| where_clause.is_none() && covers_grouping(index))
-            .or_else(|| limit_clause.and_then(|_| walkable().next()))
-            .or_else(|| required_index.and_then(|_| walkable().next()))
+        stock_walk.filter(|(index, _)| {
+            (where_clause.is_none() && covers_grouping(index))
+                || limit_clause.is_some()
+                || required_index.is_some()
+        })
     } else {
         None
     };
@@ -35465,24 +35759,32 @@ fn codegen_select_group_by_aggregate(
         || index_walk_index.is_some()
         || groups_in_rowid_order;
     if !streams_groups {
-        // Open sorter: p2 = number of key columns (for sorting by group keys).
-        let sort_order: String = (0..num_group_keys)
-            .map(|i| {
-                if effective_order_by
-                    .get(i)
-                    .is_some_and(|term| matches!(term.direction, Some(SortDirection::Desc)))
-                {
-                    '-'
-                } else {
-                    '+'
-                }
-            })
+        // Open sorter: p2 = number of key columns (the group keys, then the
+        // walk's sort-only keys, bd-af27p), with their collations when a
+        // sort-only key has one (the group keys of a walk are BINARY).
+        let mut sort_order: String = group_key_desc
+            .iter()
+            .chain(walk_sort_keys.iter().map(|(_, desc, _)| desc))
+            .map(|&desc| if desc { '-' } else { '+' })
             .collect();
+        if walk_sort_keys.iter().any(|(_, _, collation)| {
+            collation.is_some_and(|name| !name.eq_ignore_ascii_case("BINARY"))
+        }) {
+            let collations: Vec<&str> = std::iter::repeat_n("", num_group_keys)
+                .chain(
+                    walk_sort_keys
+                        .iter()
+                        .map(|(_, _, collation)| collation.unwrap_or("")),
+                )
+                .collect();
+            sort_order.push('|');
+            sort_order.push_str(&collations.join(","));
+        }
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         b.emit_op(
             Opcode::SorterOpen,
             sorter_cursor,
-            num_group_keys as i32,
+            num_key_slots as i32,
             0,
             P4::Str(sort_order),
             0,
@@ -35575,18 +35877,18 @@ fn codegen_select_group_by_aggregate(
     // Aggregates step during the scan instead of after the sort, so only those
     // whose step cannot fail or reach outside its state qualify, which
     // `HashAggOpen` checks again on the functions the program runs. No HAVING,
-    // bare column, FILTER, DESC order or collated key; and no min()/max()
-    // beside a key whose spellings can differ (bd-36aed's tracking is the
-    // sorted plan's).
+    // bare column, FILTER, DESC order or collated key; no min()/max() beside
+    // a key whose spellings can differ (bd-36aed's tracking is the sorted
+    // plan's); and no sort-only key of a walk's order (bd-af27p), since the
+    // hash scan steps each group's rows in rowid order.
     let hash_groups = !streams_groups
         && input_index.is_none()
         && having.is_none()
         && num_nongrouped == 0
         && agg_columns.iter().all(admits_hash_grouping)
         && !key_spelling_tracked
-        && !effective_order_by
-            .iter()
-            .any(|term| matches!(term.direction, Some(SortDirection::Desc)))
+        && !group_key_desc.contains(&true)
+        && walk_sort_keys.is_empty()
         && group_by_keys.iter().all(|key| {
             match key {
                 GroupByKey::Column(column) => table.columns[*column].collation.as_deref(),
@@ -35745,6 +36047,27 @@ fn codegen_select_group_by_aggregate(
                 }
                 GroupByKey::Expression(expr) => {
                     emit_expr(b, expr, reg, Some(&scan_ctx));
+                }
+            }
+            reg += 1;
+        }
+        // bd-af27p: the walk's sort-only keys, read from the table row (a
+        // sorter that takes a walk's order has no index input).
+        for &(key, _, _) in &walk_sort_keys {
+            match key {
+                GroupWalkSortKey::Column(col_idx) => {
+                    emit_table_column_read(
+                        b,
+                        cursor,
+                        table,
+                        table_alias,
+                        Some(schema),
+                        col_idx,
+                        reg,
+                    );
+                }
+                GroupWalkSortKey::Rowid => {
+                    b.emit_op(Opcode::Rowid, cursor, reg, 0, P4::None, 0);
                 }
             }
             reg += 1;
