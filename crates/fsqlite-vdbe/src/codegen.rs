@@ -1973,6 +1973,28 @@ fn upsert_expr_affinity(
     }
 }
 
+/// Whether an UPSERT operand carries an affinity of its own: an `excluded.*`
+/// column does not (see [`upsert_expr_affinity`]); anything else follows
+/// [`expr_has_declared_affinity`] against the existing row.
+fn upsert_expr_has_declared_affinity(
+    expr: &Expr,
+    existing_ctx: &ScanCtx<'_>,
+    table: &TableSchema,
+) -> bool {
+    match strip_collate_wrappers(expr) {
+        Expr::Column(col_ref, _)
+            if is_upsert_excluded_pseudo_table(col_ref, table, existing_ctx.table_alias) =>
+        {
+            false
+        }
+        _ => expr_has_declared_affinity(expr, Some(existing_ctx)),
+    }
+}
+
+/// Comparison `p5` affinity inside DO UPDATE SET/WHERE. Two declared
+/// non-numeric operands, such as a TEXT column against a typeless or BLOB
+/// column, compare without conversion, as in [`comparison_affinity_p5`]
+/// (bd-ach07: `a = d` with `a` = '1' and `d` = 1 is false).
 fn upsert_comparison_affinity(
     left: &Expr,
     right: &Expr,
@@ -1980,9 +2002,11 @@ fn upsert_comparison_affinity(
     excluded_ctx: &ScanCtx<'_>,
     table: &TableSchema,
 ) -> u16 {
-    combine_comparison_affinity(
+    combine_declared_comparison_affinity(
         upsert_expr_affinity(left, existing_ctx, excluded_ctx, table),
+        upsert_expr_has_declared_affinity(left, existing_ctx, table),
         upsert_expr_affinity(right, existing_ctx, excluded_ctx, table),
+        upsert_expr_has_declared_affinity(right, existing_ctx, table),
     )
 }
 
@@ -56961,17 +56985,16 @@ fn emit_expr_with_fallback(
             if let Some(op_expr) = operand {
                 let r_op = b.alloc_temp();
                 emit_expr_with_fallback(b, op_expr, r_op, inner_ctx, outer_ctx);
-                let op_aff = fallback_expr_affinity(op_expr, inner_ctx, outer_ctx);
                 for (when_expr, then_expr) in whens {
                     let r_when = b.alloc_temp();
                     emit_expr_with_fallback(b, when_expr, r_when, inner_ctx, outer_ctx);
                     let next = b.emit_label();
                     // Simple CASE desugars to `operand = when`; apply comparison
-                    // affinity like a plain `=` would (bd-w4r25).
-                    let cmp_aff = combine_comparison_affinity(
-                        op_aff,
-                        fallback_expr_affinity(when_expr, inner_ctx, outer_ctx),
-                    );
+                    // affinity like a plain `=` would (bd-w4r25), including the
+                    // declared-operand rule: a TEXT column against a typeless
+                    // column converts nothing (bd-ach07).
+                    let cmp_aff =
+                        fallback_comparison_affinity_p5(op_expr, when_expr, inner_ctx, outer_ctx);
                     let comparison_collation =
                         fallback_comparison_collation(op_expr, when_expr, inner_ctx, outer_ctx)
                             .map_or(P4::None, P4::Collation);
