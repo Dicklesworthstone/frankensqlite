@@ -25,7 +25,6 @@ use fsqlite_vfs::{FileIdentity, Vfs, host_fs};
 
 use crate::compat_persist::SqliteMasterEntry;
 
-pub(crate) const ATTACHED_SCHEMA_UNSUPPORTED: &str = "VACUUM on attached schemas";
 pub(crate) const NON_TEXT_FILENAME: &str = "non-text filename";
 
 #[cfg_attr(

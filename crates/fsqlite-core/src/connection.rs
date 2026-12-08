@@ -57201,8 +57201,15 @@ impl Connection {
             // Plain VACUUM rewrites the source in place and stays rejected, but
             // VACUUM INTO only READS the source and writes a NEW target file —
             // stock SQLite permits it on a read-only / mode=ro source.
-            // bd-n7ypv / GH#342.
-            || matches!(statement, Statement::Vacuum(v) if v.into.is_none()));
+            // bd-n7ypv / GH#342. bd-mxssn: VACUUM of an attached schema
+            // rewrites that schema only (`execute_vacuum_main` refuses it if
+            // that one is read-only), and VACUUM temp writes nothing.
+            || matches!(
+                statement,
+                Statement::Vacuum(v)
+                    if v.into.is_none()
+                        && v.schema.as_deref().is_none_or(|s| s.eq_ignore_ascii_case("main"))
+            ));
         if statement_writes_main && self.readonly_shm && !self.pager.is_readonly() {
             boxed_future(|| self.sync_external_wal_switch_if_needed(cx)).await?;
         }
@@ -97689,6 +97696,9 @@ impl Connection {
         vacuum_stmt: &fsqlite_ast::VacuumStatement,
         params: Option<&[SqliteValue]>,
     ) -> Result<()> {
+        if vacuum_targets_temp_schema(vacuum_stmt) {
+            return Ok(());
+        }
         if let Some(schema) = vacuum_stmt.schema.as_deref()
             && !schema.eq_ignore_ascii_case("main")
         {
@@ -97702,16 +97712,8 @@ impl Connection {
                     .map(|attached| attached.schema.clone())
             };
             let Some(attached_schema) = attached_schema else {
-                // "temp" is a real schema (stock VACUUMs it successfully); frank
-                // does not yet VACUUM the temp schema, so keep the unsupported
-                // signal there rather than falsely claiming it is unknown. Any
-                // OTHER unmatched name is "unknown database <schema>" in stock,
+                // An unmatched name is "unknown database <schema>" in stock,
                 // not an unsupported-feature error. bd-errmsg-batch3.
-                if schema.eq_ignore_ascii_case("temp") {
-                    return Err(FrankenError::not_implemented(
-                        crate::vacuum::ATTACHED_SCHEMA_UNSUPPORTED,
-                    ));
-                }
                 return Err(FrankenError::function_error(format!(
                     "unknown database {schema}"
                 )));
@@ -97740,6 +97742,11 @@ impl Connection {
         if self.in_transaction.get() || !self.savepoints.borrow().is_empty() {
             return Err(FrankenError::VacuumWithinTransaction);
         }
+        // A read-only main attaches databases read-only too, so a plain
+        // VACUUM of one gets here (bd-mxssn).
+        if vacuum_stmt.into.is_none() && self.pager.is_readonly() {
+            return Err(FrankenError::ReadOnly);
+        }
         if !self.pager.uses_host_filesystem() && !self.pager.is_memory() {
             return Err(FrankenError::Unsupported);
         }
@@ -97750,8 +97757,7 @@ impl Connection {
         // trip quiesce_pager_export_state's "no active txn" precondition with
         // Busy. A VACUUM INTO only reads the source, and a read-only pager can
         // hold no pending writes, so releasing that snapshot is lossless. Plain
-        // VACUUM never reaches here on a read-only connection (rejected upstream
-        // at the read-only statement guard).
+        // VACUUM of a read-only database was refused above.
         if self.pager.is_readonly() {
             let retained_read_snapshot = self.active_txn.borrow_mut().take();
             if let Some(mut txn) = retained_read_snapshot {
@@ -190939,6 +190945,17 @@ fn multi_row_values_keeps_sf_multi_value(
     sf_multi_value
 }
 
+/// bd-mxssn: stock's `sqlite3Vacuum` codes no `OP_Vacuum` for the temp schema
+/// (`if( iDb!=1 )`), so `VACUUM temp [INTO expr]` is a no-op: it opens no
+/// transaction, never evaluates the INTO expression, and runs inside an
+/// explicit transaction, under `query_only` and on a read-only connection.
+fn vacuum_targets_temp_schema(vacuum: &fsqlite_ast::VacuumStatement) -> bool {
+    vacuum
+        .schema
+        .as_deref()
+        .is_some_and(|schema| schema.eq_ignore_ascii_case("temp"))
+}
+
 fn statement_writes_under_query_only(statement: &Statement) -> bool {
     matches!(
         statement,
@@ -190954,7 +190971,9 @@ fn statement_writes_under_query_only(statement: &Statement) -> bool {
             | Statement::CreateIndex(_)
             | Statement::Analyze(_)
             | Statement::Reindex(_)
-            | Statement::Vacuum(_)
+    ) || matches!(
+        statement,
+        Statement::Vacuum(vacuum) if !vacuum_targets_temp_schema(vacuum)
     ) || matches!(
         statement,
         Statement::Pragma(pragma)
