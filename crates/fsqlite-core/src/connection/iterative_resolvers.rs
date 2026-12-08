@@ -1231,6 +1231,15 @@ enum ColValTask<'s> {
         scope: Rc<SelectColumnReferenceScope>,
     },
     FromSources(&'s FromClause),
+    /// bd-9v41v: a parenthesized join after the first item of its FROM list.
+    /// One of several items is an SF_NestedFrom subquery in stock's parser (a
+    /// leading one is flattened into the list, and one of a single item is
+    /// that item). Like any FROM subquery it is resolved before the enclosing
+    /// query's own terms: its sources, then its ON terms and table-function
+    /// arguments against its own items only. A column an enclosing sibling
+    /// also has is not ambiguous there, and one only a sibling has is missing.
+    NestedFrom(&'s FromClause),
+    NestedFromTerms(&'s FromClause),
     SourceRelation(&'s TableOrSubquery),
     JoinOn {
         from: &'s FromClause,
@@ -2445,9 +2454,34 @@ impl<'select> SelectColumnReferenceResolver<'_, 'select> {
                 }
                 ColValTask::FromSources(from) => {
                     for join in from.joins.iter().rev() {
-                        stack.push(ColValTask::SourceRelation(&join.table));
+                        stack.push(match &join.table {
+                            TableOrSubquery::ParenJoin(nested) => ColValTask::NestedFrom(nested),
+                            source => ColValTask::SourceRelation(source),
+                        });
                     }
                     stack.push(ColValTask::SourceRelation(&from.source));
+                }
+                ColValTask::NestedFrom(nested) => {
+                    let from = unwrap_single_item_paren_join(nested);
+                    if !from.joins.is_empty() {
+                        stack.push(ColValTask::NestedFromTerms(from));
+                    }
+                    stack.push(ColValTask::FromSources(from));
+                }
+                ColValTask::NestedFromTerms(from) => {
+                    let connection = self.connection;
+                    let mut scope = SelectColumnReferenceScope::new_dml_scope(
+                        std::ptr::from_ref(from).addr(),
+                    );
+                    scope.extend_with_from(connection, from, &mut |source| {
+                        self.metadata_source_column_names(source)
+                    })?;
+                    let scope = Rc::new(scope);
+                    stack.push(ColValTask::TableFuncArgs {
+                        from,
+                        scope: Rc::clone(&scope),
+                    });
+                    stack.push(ColValTask::JoinOn { from, scope });
                 }
                 ColValTask::SourceRelation(source) => match source {
                     TableOrSubquery::Table { name, .. } => {
@@ -2513,6 +2547,8 @@ impl<'select> SelectColumnReferenceResolver<'_, 'select> {
                         stack.push(ColValTask::FromSources(from));
                     }
                 },
+                // A leading parenthesized join is part of this list; a later
+                // one was resolved as its own subquery (`NestedFrom`).
                 ColValTask::JoinOn { from, scope } => {
                     for join in from.joins.iter().rev() {
                         if let Some(JoinConstraint::On(predicate)) = &join.constraint {
@@ -2520,12 +2556,6 @@ impl<'select> SelectColumnReferenceResolver<'_, 'select> {
                                 expr: predicate,
                                 scope: Rc::clone(&scope),
                                 alias_use: SelectOutputAliasUse::JoinOn,
-                            });
-                        }
-                        if let TableOrSubquery::ParenJoin(nested) = &join.table {
-                            stack.push(ColValTask::JoinOn {
-                                from: nested,
-                                scope: Rc::clone(&scope),
                             });
                         }
                     }
@@ -2538,6 +2568,13 @@ impl<'select> SelectColumnReferenceResolver<'_, 'select> {
                 }
                 ColValTask::TableFuncArgs { from, scope } => {
                     for join in from.joins.iter().rev() {
+                        // As for the ON terms, a later parenthesized join of
+                        // several items has its own arguments.
+                        if let TableOrSubquery::ParenJoin(nested) = &join.table
+                            && !unwrap_single_item_paren_join(nested).joins.is_empty()
+                        {
+                            continue;
+                        }
                         stack.push(ColValTask::SourceTableFuncArgs {
                             source: &join.table,
                             scope: Rc::clone(&scope),

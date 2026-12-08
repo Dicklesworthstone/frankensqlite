@@ -33,7 +33,12 @@ async fn frank_rows(conn: &Connection, sql: &str) -> Result<Vec<Vec<String>>, St
 }
 
 fn sqlite_rows(conn: &rusqlite::Connection, sql: &str) -> Result<Vec<Vec<String>>, String> {
-    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    // rusqlite's display of an error that carries an offset adds the statement
+    // and the offset to SQLite's own message.
+    let mut stmt = conn.prepare(sql).map_err(|e| match e {
+        rusqlite::Error::SqlInputError { msg, .. } => msg,
+        other => other.to_string(),
+    })?;
     let n = stmt.column_count();
     stmt.query_map([], |row| {
         let mut out = Vec::with_capacity(n);
@@ -274,5 +279,211 @@ fn join_aggregate_over_left_join() {
             "join_aggregate_over_left_join",
         )
         .await;
+    });
+}
+
+const NESTED_FROM_SETUP: &[&str] = &[
+    "CREATE TABLE ab(w, id)",
+    "INSERT INTO ab VALUES (3, 1), (4, 2)",
+    "CREATE TABLE b(w)",
+    "INSERT INTO b VALUES (7)",
+    "CREATE TABLE t(x)",
+    "INSERT INTO t VALUES (1)",
+];
+
+/// What a bd-9v41v query does in sqlite3 3.54.1: its rows (compared live),
+/// or the exact message it is refused with at prepare.
+#[derive(Clone, Copy)]
+enum NestedFromExpect {
+    Answers,
+    Refused(&'static str),
+}
+
+const NESTED_FROM_CASES: &[(&str, NestedFromExpect)] = &[
+    // The ON terms of a parenthesized join after the first FROM item see
+    // only its own items: `w` is b.w, not ambiguous with ab.w, whatever
+    // makes the query take the full name check (a subquery item or an ON
+    // subquery, GROUP BY, a CTE, a compound, an IN subquery).
+    (
+        "SELECT ab.id FROM ab, (b JOIN (SELECT 1 AS q) AS s ON w = 7) ORDER BY 1",
+        NestedFromExpect::Answers,
+    ),
+    (
+        "SELECT count(*) FROM ab, (b JOIN t ON EXISTS (SELECT 1 WHERE w = 7))",
+        NestedFromExpect::Answers,
+    ),
+    (
+        "SELECT ab.id, count(*) FROM ab, (b JOIN t ON w = 7) GROUP BY ab.id ORDER BY 1",
+        NestedFromExpect::Answers,
+    ),
+    (
+        "WITH k AS (SELECT 1) SELECT count(*) FROM ab, (b JOIN t ON w = 7)",
+        NestedFromExpect::Answers,
+    ),
+    (
+        "SELECT count(*) FROM ab, (b JOIN t ON w = 7) UNION ALL SELECT 5",
+        NestedFromExpect::Answers,
+    ),
+    (
+        "SELECT ab.id FROM ab, (b JOIN t ON w = 7) WHERE ab.id IN (SELECT 1) ORDER BY 1",
+        NestedFromExpect::Answers,
+    ),
+    (
+        "SELECT count(*) FROM ab, (b JOIN t ON t.x = 1 JOIN (SELECT 1 AS q) AS s ON w = 7)",
+        NestedFromExpect::Answers,
+    ),
+    (
+        "SELECT count(*) FROM ab, (b JOIN (t JOIN (SELECT 1 AS q) AS s ON x = 1) ON w = 7)",
+        NestedFromExpect::Answers,
+    ),
+    (
+        "SELECT count(*) FROM ab, ((b JOIN t ON w = 7)) GROUP BY ab.id",
+        NestedFromExpect::Answers,
+    ),
+    (
+        "SELECT count(*) FROM ab JOIN (b JOIN t ON w = 3) ON ab.w = 3 GROUP BY ab.id",
+        NestedFromExpect::Answers,
+    ),
+    (
+        "SELECT count(*) FROM ab, (b JOIN json_each('[1]') AS j ON w = 7) GROUP BY ab.id",
+        NestedFromExpect::Answers,
+    ),
+    // It is resolved before the enclosing query's own terms, and a column
+    // or table-function argument only a sibling has is missing there.
+    (
+        "SELECT nope FROM ab, (b JOIN t ON zz = 1) GROUP BY 1",
+        NestedFromExpect::Refused("no such column: zz"),
+    ),
+    (
+        "SELECT count(*) FROM ab, (b JOIN t ON w = 7 AND ab.id = 1) GROUP BY ab.id",
+        NestedFromExpect::Refused("no such column: ab.id"),
+    ),
+    (
+        "SELECT count(*) FROM ab, (b JOIN json_each(ab.id) AS j) GROUP BY ab.id",
+        NestedFromExpect::Refused("no such column: ab.id"),
+    ),
+    // Controls: an enclosing query's column still answers inside it; a
+    // leading parenthesized join is part of the FROM list (its ON sees ab);
+    // the enclosing query's own terms see every item.
+    (
+        "SELECT ab.id, (SELECT count(*) FROM (SELECT 1) AS u, (b JOIN t ON w = ab.w + 4)) \
+         FROM ab ORDER BY 1",
+        NestedFromExpect::Answers,
+    ),
+    (
+        "SELECT count(*) FROM ab, (b JOIN t ON w = 7)",
+        NestedFromExpect::Answers,
+    ),
+    (
+        "SELECT count(*) FROM (b JOIN t ON w = 7), ab GROUP BY ab.id",
+        NestedFromExpect::Refused("ambiguous column name: w"),
+    ),
+    (
+        "SELECT count(*) FROM ab, (b JOIN t ON ab.w = 3) GROUP BY ab.id",
+        NestedFromExpect::Refused("no such column: ab.w"),
+    ),
+    (
+        "SELECT count(*) FROM ab, (b JOIN t ON id = 1) GROUP BY ab.id",
+        NestedFromExpect::Refused("no such column: id"),
+    ),
+    (
+        "SELECT ab.id FROM ab, (b JOIN t ON b.w = 7) WHERE w = 3 GROUP BY ab.id",
+        NestedFromExpect::Refused("ambiguous column name: w"),
+    ),
+    (
+        "SELECT ab.id, w FROM ab JOIN (b JOIN (SELECT 2 AS w) AS s ON s.w = 2) ON 1 GROUP BY 1",
+        NestedFromExpect::Refused("ambiguous column name: w"),
+    ),
+];
+
+/// Runs `sql` on a fresh fsqlite connection at `path` after the setup, ad
+/// hoc or prepared; a refusal after a successful prepare is marked (stock
+/// refuses at prepare).
+async fn nested_from_frank(
+    path: &str,
+    prepared: bool,
+    sql: &str,
+) -> Result<Vec<Vec<String>>, String> {
+    let f = Connection::open(path).await.expect("open frank");
+    for statement in NESTED_FROM_SETUP {
+        f.execute(statement)
+            .await
+            .unwrap_or_else(|e| panic!("frank setup `{statement}`: {e}"));
+    }
+    if !prepared {
+        return frank_rows(&f, sql).await;
+    }
+    let statement = f.prepare(sql).await.map_err(|e| e.to_string())?;
+    let rows = statement
+        .query()
+        .await
+        .map_err(|e| format!("refused after prepare: {e}"))?;
+    Ok(rows
+        .iter()
+        .map(|row| row.values().iter().map(render_frank).collect())
+        .collect())
+}
+
+/// bd-9v41v: a parenthesized join after the first FROM item is a subquery
+/// in SQLite's parser (SF_NestedFrom), so its ON terms and table-function
+/// arguments resolve against its own items, before the enclosing query's
+/// terms. fsqlite's name check resolved them against the whole FROM: a
+/// column the nested join and an enclosing sibling both have was
+/// "ambiguous" wherever the check runs, and a sibling's column was found.
+/// Each query runs in memory and on disk, ad hoc and prepared, against
+/// rusqlite live (exact rows or message); the controls keep a leading
+/// parenthesized join and the enclosing query's terms seeing every item.
+#[test]
+fn nested_paren_join_terms_resolve_against_their_own_items_bd_9v41v() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let r = rusqlite::Connection::open_in_memory().expect("open rusqlite");
+        for statement in NESTED_FROM_SETUP {
+            r.execute_batch(statement)
+                .unwrap_or_else(|e| panic!("rusqlite setup `{statement}`: {e}"));
+        }
+        let mut failures = Vec::new();
+        for (index, (sql, expect)) in NESTED_FROM_CASES.iter().enumerate() {
+            let stock = sqlite_rows(&r, sql);
+            let pinned = match (expect, &stock) {
+                (NestedFromExpect::Answers, Ok(_)) => true,
+                (NestedFromExpect::Refused(message), Err(got)) => got == message,
+                _ => false,
+            };
+            if !pinned {
+                failures.push(format!("STOCK DRIFT `{sql}`: stock {stock:?}"));
+            }
+            for (mode, path, prepared) in [
+                ("memory/adhoc", ":memory:".to_owned(), false),
+                ("memory/prepared", ":memory:".to_owned(), true),
+                (
+                    "file/adhoc",
+                    dir.path()
+                        .join(format!("nested_from_{index}_a.db"))
+                        .to_string_lossy()
+                        .into_owned(),
+                    false,
+                ),
+                (
+                    "file/prepared",
+                    dir.path()
+                        .join(format!("nested_from_{index}_p.db"))
+                        .to_string_lossy()
+                        .into_owned(),
+                    true,
+                ),
+            ] {
+                let frank = nested_from_frank(&path, prepared, sql).await;
+                if frank != stock {
+                    failures.push(format!("{mode} `{sql}`: frank {frank:?}, stock {stock:?}"));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "bd-9v41v: {} failure(s)\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
     });
 }
