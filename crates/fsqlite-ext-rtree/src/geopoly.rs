@@ -21,6 +21,9 @@ const GEOPOLY_MIN_BLOB_BYTES: usize = 4 + 6 * 4;
 /// `geopoly_regular()` never makes more vertices than this.
 const GEOPOLY_REGULAR_MAX_SIDES: usize = 1000;
 
+/// `geopoly_regular()` makes no polygon with a circumradius this large.
+const GEOPOLY_REGULAR_MAX_RADIUS: f64 = 1e300;
+
 /// Stock's `GEOPOLY_PI` (3.1415926535897932385) as a double.
 const GEOPOLY_PI: f64 = std::f64::consts::PI;
 
@@ -451,15 +454,17 @@ fn geopoly_sine(r: f64) -> f64 {
 /// Stock `geopoly_regular(X, Y, R, N)`: a regular `N`-gon around `(X, Y)`.
 ///
 /// The circumradius is `R`, computed with stock's sine approximation, so a
-/// unit square's vertices sit at 1.00007. Empty when `N < 3` or `R <= 0`; `N`
-/// is capped at 1000.
+/// unit square's vertices sit at 1.00007. Empty when `N < 3`, `R <= 0` or
+/// `R >= 1e300`; `N` is capped at 1000.
 #[must_use]
 #[allow(clippy::suboptimal_flops)] // stock computes the vertices unfused
-pub fn geopoly_regular(center_x: f64, center_y: f64, radius: f64, sides: usize) -> Vec<Point> {
-    if sides < 3 || radius <= 0.0 {
+pub fn geopoly_regular(center_x: f64, center_y: f64, radius: f64, sides: i64) -> Vec<Point> {
+    if sides < 3 || radius <= 0.0 || radius >= GEOPOLY_REGULAR_MAX_RADIUS {
         return Vec::new();
     }
-    let sides = sides.min(GEOPOLY_REGULAR_MAX_SIDES);
+    let sides = usize::try_from(sides)
+        .unwrap_or(usize::MAX)
+        .min(GEOPOLY_REGULAR_MAX_SIDES);
     (0..sides)
         .map(|index| {
             let angle = 2.0 * GEOPOLY_PI * index as f64 / sides as f64;
@@ -1023,17 +1028,15 @@ impl ScalarFunction for GeopolyXformFunc {
     }
 }
 
-/// `geopoly_regular(X, Y, R, N)`: a regular polygon blob, or NULL when `N < 3`
-/// or `R <= 0`.
+/// `geopoly_regular(X, Y, R, N)`: a regular polygon blob, or NULL when `N < 3`,
+/// `R <= 0` or `R >= 1e300`.
 pub struct GeopolyRegularFunc;
 
 impl ScalarFunction for GeopolyRegularFunc {
     fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
-        // Stock reads N with `sqlite3_value_int()`, which truncates to 32 bits.
-        let sides = args.get(3).map_or(0, |value| value.to_integer() as i32);
-        let Ok(sides) = usize::try_from(sides) else {
-            return Ok(SqliteValue::Null);
-        };
+        // Stock reads N with `sqlite3_value_int64()` (3.54; earlier releases
+        // truncated it to 32 bits with `sqlite3_value_int()`).
+        let sides = args.get(3).map_or(0, SqliteValue::to_integer);
         let vertices = geopoly_regular(
             float_arg(args, 0),
             float_arg(args, 1),
@@ -1391,6 +1394,8 @@ mod tests {
         assert_eq!(geopoly_regular(0.0, 0.0, 1.0, 2000).len(), 1000);
         assert!(geopoly_regular(0.0, 0.0, 1.0, 2).is_empty());
         assert!(geopoly_regular(0.0, 0.0, 0.0, 4).is_empty());
+        assert!(geopoly_regular(0.0, 0.0, 1e300, 4).is_empty());
+        assert_eq!(geopoly_regular(0.0, 0.0, 1.0, i64::MAX).len(), 1000);
         assert_eq!(
             geopoly_area(&geopoly_regular(0.0, 0.0, 1.0, 1000)),
             3.141_555_217_559_613_3

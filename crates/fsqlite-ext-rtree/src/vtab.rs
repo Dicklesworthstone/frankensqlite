@@ -20,7 +20,7 @@ use fsqlite_types::{SqliteValue, TypeAffinity, cx::Cx};
 
 use crate::stock::{
     Cell, ConstraintTest, NodeShape, RTREE_DEFAULT_ROWEST, RowidRow, SearchConstraint, SearchHit,
-    ShadowChanges, StockTree, rtree_value_down, rtree_value_up,
+    ShadowChanges, StockTree, rtree_value_down, rtree_value_int32, rtree_value_up,
 };
 use crate::{MAX_DIMENSIONS, RtreeCoordType, RtreeGeometry};
 
@@ -69,83 +69,120 @@ fn unquote_identifier(raw: &str) -> String {
         .to_owned()
 }
 
-fn parse_rtree_module_args(args: &[&str]) -> Result<ParsedRtreeModuleArgs> {
-    // Module args are `id, <min0 max0 pairs...>, [+aux TYPE ...]`. The id is
-    // argv[0]; every following bare column is a coordinate, and every column
-    // whose declaration begins with `+` is an auxiliary (non-indexed) column.
-    // SQLite requires all auxiliary columns to come last.
-    let Some((id_arg, rest)) = args.split_first() else {
-        return Err(FrankenError::function_error(
-            "Too few columns for an rtree table",
-        ));
-    };
+/// Most module arguments stock's `rtreeInit` takes (`RTREE_MAX_AUX_COLUMN`).
+const MAX_MODULE_ARGUMENTS: usize = 100;
 
-    let mut coord_names: Vec<String> = Vec::new();
-    let mut aux_names: Vec<String> = Vec::new();
-    for arg in rest {
-        if let Some(aux) = arg.trim().strip_prefix('+') {
-            // Auxiliary column: the name is the first whitespace-delimited token;
-            // any trailing declared type is accepted but does not affect the NONE
-            // affinity SQLite gives auxiliary rtree columns.
-            aux_names.push(unquote_identifier(
-                aux.split_whitespace().next().unwrap_or(""),
-            ));
-        } else if aux_names.is_empty() {
-            coord_names.push(unquote_identifier(arg));
+/// The first SQL token of a module argument, the part stock's
+/// `rtreeTokenLength` (`sqlite3GetToken`) names a column by: a quoted name
+/// through its closing quote (a doubled quote stays inside), a bracketed name
+/// through the first `]`, or a bare identifier. An argument that starts with
+/// anything else is returned whole.
+fn rtree_argument_token(arg: &str) -> &str {
+    let arg = arg.trim_start();
+    let bytes = arg.as_bytes();
+    let is_identifier_byte =
+        |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80;
+    let end = match bytes.first() {
+        Some(&quote @ (b'"' | b'\'' | b'`')) => {
+            let mut index = 1;
+            loop {
+                match bytes.get(index) {
+                    None => break bytes.len(),
+                    Some(&byte) if byte != quote => index += 1,
+                    Some(_) if bytes.get(index + 1) == Some(&quote) => index += 2,
+                    Some(_) => break index + 1,
+                }
+            }
+        }
+        Some(b'[') => bytes
+            .iter()
+            .position(|&byte| byte == b']')
+            .map_or(bytes.len(), |close| close + 1),
+        Some(&byte) if byte.is_ascii_alphabetic() || byte == b'_' || byte >= 0x80 => bytes
+            .iter()
+            .position(|&byte| !(is_identifier_byte(byte) || byte == b'$'))
+            .unwrap_or(bytes.len()),
+        _ => return arg.trim_end(),
+    };
+    &arg[..end]
+}
+
+/// A column name from its token, dequoted like `sqlite3Dequote`: the outer
+/// quotes (or brackets) go and a doubled quote stands for one.
+fn rtree_column_name(token: &str) -> String {
+    let mut chars = token.chars().peekable();
+    let close = match chars.peek().copied() {
+        Some('[') => ']',
+        Some(quote @ ('"' | '\'' | '`')) => quote,
+        _ => return token.to_owned(),
+    };
+    chars.next();
+    let mut name = String::with_capacity(token.len());
+    while let Some(ch) = chars.next() {
+        if ch != close {
+            name.push(ch);
+        } else if chars.next_if_eq(&close).is_some() {
+            name.push(close);
         } else {
-            return Err(FrankenError::function_error(
-                "Auxiliary rtree columns must be last",
-            ));
+            break;
+        }
+    }
+    name
+}
+
+/// Stock's `rtreeInit`: the argument count first (3 to 100); then the
+/// declared table `x(id, <coordinates...>, [+aux ...])`, each column named by
+/// the first token of its argument, auxiliary columns last and no name twice;
+/// then the coordinate count (1 to 5 pairs). The rest of an argument, a
+/// declared type say, is ignored.
+fn parse_rtree_module_args(args: &[&str]) -> Result<ParsedRtreeModuleArgs> {
+    let refuse = |message: &str| Err(FrankenError::function_error(message));
+    if args.len() < 3 {
+        return refuse("Too few columns for an rtree table");
+    }
+    if args.len() > MAX_MODULE_ARGUMENTS {
+        return refuse("Too many columns for an rtree table");
+    }
+    let mut column_names = Vec::with_capacity(args.len());
+    let mut coordinates = 0;
+    for (index, arg) in args.iter().enumerate() {
+        match arg.trim_start().strip_prefix('+') {
+            Some(aux) if index > 0 => {
+                column_names.push(rtree_column_name(rtree_argument_token(aux)));
+            }
+            _ if column_names.len() > 1 + coordinates => {
+                return refuse("Auxiliary rtree columns must be last");
+            }
+            _ => {
+                coordinates += usize::from(index > 0);
+                column_names.push(rtree_column_name(rtree_argument_token(arg)));
+            }
         }
     }
 
-    // Need the id column plus at least one complete coordinate pair.
-    if coord_names.len() < 2 {
-        return Err(FrankenError::function_error(
-            "Too few columns for an rtree table",
-        ));
-    }
-    if !coord_names.len().is_multiple_of(2) {
-        return Err(FrankenError::function_error(
-            "Wrong number of columns for an rtree table",
-        ));
-    }
-    let dimensions = coord_names.len() / 2;
-    if dimensions > MAX_DIMENSIONS {
-        return Err(FrankenError::function_error(
-            "Too many columns for an rtree table",
-        ));
-    }
-
-    let aux_count = aux_names.len();
-    let mut column_names = Vec::with_capacity(1 + coord_names.len() + aux_count);
-    column_names.push(unquote_identifier(id_arg));
-    column_names.extend(coord_names);
-    column_names.extend(aux_names);
-
+    // sqlite3_declare_vtab refuses a name used twice (ASCII case folded).
     let mut seen = HashSet::new();
     for column in &column_names {
-        if column.is_empty() {
-            return Err(FrankenError::function_error(
-                "rtree column names must not be empty",
-            ));
-        }
-        if column.contains('=') {
-            return Err(FrankenError::function_error(
-                "rtree does not support option assignments in module arguments",
-            ));
-        }
         if !seen.insert(column.to_ascii_lowercase()) {
             return Err(FrankenError::function_error(format!(
-                "rtree column '{column}' is declared more than once",
+                "duplicate column name: {column}"
             )));
         }
     }
 
+    if coordinates < 2 {
+        return refuse("Too few columns for an rtree table");
+    }
+    if coordinates > MAX_DIMENSIONS * 2 {
+        return refuse("Too many columns for an rtree table");
+    }
+    if !coordinates.is_multiple_of(2) {
+        return refuse("Wrong number of columns for an rtree table");
+    }
     Ok(ParsedRtreeModuleArgs {
+        aux_count: column_names.len() - 1 - coordinates,
         column_names,
-        dimensions,
-        aux_count,
+        dimensions: coordinates / 2,
     })
 }
 
@@ -507,9 +544,9 @@ impl RtreeVirtualTable {
     }
 
     /// The new entry's box from its coordinate values, rounded outward to
-    /// `f32` (`rtreeValueDown` / `rtreeValueUp`) or truncated to `i32`
-    /// (`sqlite3_value_int`), rejecting a pair whose low end exceeds its
-    /// high end.
+    /// `f32` (`rtreeValueDown` / `rtreeValueUp`) or capped to the `i32` range
+    /// (`rtreeValueInt32`), rejecting a pair whose low end exceeds its high
+    /// end.
     fn coordinate_cell(&self, values: &[SqliteValue]) -> Result<Cell> {
         let mut cell = Cell::new(0);
         for dim in 0..self.dimensions {
@@ -525,7 +562,10 @@ impl RtreeVirtualTable {
                     lo > hi
                 }
                 RtreeCoordType::Int32 => {
-                    let (lo, hi) = (lo.to_integer() as i32, hi.to_integer() as i32);
+                    let (lo, hi) = (
+                        rtree_value_int32(lo.to_integer()),
+                        rtree_value_int32(hi.to_integer()),
+                    );
                     cell.coords[dim * 2] = lo as u32;
                     cell.coords[dim * 2 + 1] = hi as u32;
                     lo > hi

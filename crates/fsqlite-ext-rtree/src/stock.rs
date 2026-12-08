@@ -55,6 +55,14 @@ pub fn rtree_value_up(d: f64) -> f32 {
     if f64::from(f) < d { f.next_up() } else { f }
 }
 
+/// An `rtree_i32` coordinate from its 64-bit integer value, capped to the
+/// `i32` range (`rtreeValueInt32`; releases before 3.54 truncated it with
+/// `sqlite3_value_int`).
+#[must_use]
+pub fn rtree_value_int32(value: i64) -> i32 {
+    i32::try_from(value).unwrap_or(if value < 0 { i32::MIN } else { i32::MAX })
+}
+
 #[cfg(test)]
 #[test]
 fn outward_rounding_matches_stock_for_inexact_and_extreme_coordinates() {
