@@ -99628,14 +99628,6 @@ impl Connection {
                 "temporary trigger may not have qualified name".to_owned(),
             ));
         }
-        // Stock reserves "sqlite_"-prefixed object names for internal use.
-        // bd-errmsg-parity-batch2-g8v6e.
-        if trigger_name.len() >= 7 && trigger_name.as_bytes()[..7].eq_ignore_ascii_case(b"sqlite_")
-        {
-            return Err(FrankenError::FunctionError(format!(
-                "object name reserved for internal use: {trigger_name}"
-            )));
-        }
         let table_name = &stmt.table;
         // TEMP's catalog is a TEMP table too (bd-tnyui).
         let temp_target_exists = self.table_exists_for_scope(table_name, PragmaSchemaScope::Temp)
@@ -99739,9 +99731,7 @@ impl Connection {
             )
         };
         // bd-tnyui: a sqlite_ table, or the catalog (which exists in stock
-        // under each of its spellings), is a system table. Stock refuses a
-        // trigger on one after the "already exists" check and before the
-        // timing checks below.
+        // under each of its spellings), is a system table.
         let catalog_scope = stmt.table_schema.as_deref().or(if is_temp_trigger {
             None
         } else {
@@ -99752,38 +99742,38 @@ impl Connection {
         } else {
             !view_exists && ddl_catalog_table(catalog_scope, table_name).is_some()
         };
-        // INSTEAD OF triggers attach to a VIEW (making it writable); BEFORE/AFTER
-        // triggers attach to a base table. bd-ffkpv.
-        if !system_target && stmt.timing == fsqlite_ast::TriggerTiming::InsteadOf {
-            if table_exists {
-                return Err(FrankenError::FunctionError(format!(
-                    "cannot create INSTEAD OF trigger on table: {table_name}"
-                )));
-            }
-            if !view_exists {
-                return Err(FrankenError::NoSuchTable {
-                    name: missing_table_label,
-                });
-            }
-        } else if !system_target {
-            if view_exists && !table_exists {
-                // Stock names the ACTUAL timing keyword; a trigger with no
-                // BEFORE/AFTER keyword defaults to BEFORE.
-                let timing_word = match stmt.timing {
-                    fsqlite_ast::TriggerTiming::After => "AFTER",
-                    _ => "BEFORE",
-                };
-                return Err(FrankenError::FunctionError(format!(
-                    "cannot create {timing_word} trigger on view: {table_name}"
-                )));
-            }
-            if !table_exists {
-                return Err(FrankenError::NoSuchTable {
-                    name: missing_table_label,
-                });
+        // The checks below run in stock's sqlite3BeginTrigger order (bd-p57kz):
+        // the target lookup, a virtual table, the reserved trigger name,
+        // "already exists" (which IF NOT EXISTS turns into a no-op), a system
+        // table, then the view and INSTEAD OF checks.
+        if !table_exists && !view_exists && !system_target {
+            return Err(FrankenError::NoSuchTable {
+                name: missing_table_label,
+            });
+        }
+        // Stock refuses a trigger on a virtual table, also while loading a
+        // schema, so a file holding one opens in neither engine.
+        if table_exists {
+            let is_virtual = if is_builtin_schema(&bound_table_schema) {
+                self.table_name_is_virtual(table_name)
+            } else {
+                self.with_attached_connection(&bound_table_schema, |conn| {
+                    Ok(conn.table_name_is_virtual(table_name))
+                })?
+            };
+            if is_virtual {
+                return Err(FrankenError::FunctionError(
+                    "cannot create triggers on virtual tables".to_owned(),
+                ));
             }
         }
-
+        // Stock reserves "sqlite_"-prefixed object names for internal use
+        // (bd-errmsg-parity-batch2-g8v6e).
+        if has_sqlite_prefix(trigger_name) {
+            return Err(FrankenError::FunctionError(format!(
+                "object name reserved for internal use: {trigger_name}"
+            )));
+        }
         let trigger_scope = if is_temp_trigger {
             PragmaSchemaScope::Temp
         } else {
@@ -99804,6 +99794,25 @@ impl Connection {
             return Err(FrankenError::FunctionError(
                 "cannot create trigger on system table".to_owned(),
             ));
+        }
+        // INSTEAD OF triggers attach to a VIEW (making it writable); BEFORE/AFTER
+        // triggers attach to a base table. bd-ffkpv.
+        if stmt.timing == fsqlite_ast::TriggerTiming::InsteadOf {
+            if table_exists {
+                return Err(FrankenError::FunctionError(format!(
+                    "cannot create INSTEAD OF trigger on table: {table_name}"
+                )));
+            }
+        } else if view_exists && !table_exists {
+            // Stock names the ACTUAL timing keyword; a trigger with no
+            // BEFORE/AFTER keyword defaults to BEFORE.
+            let timing_word = match stmt.timing {
+                fsqlite_ast::TriggerTiming::After => "AFTER",
+                _ => "BEFORE",
+            };
+            return Err(FrankenError::FunctionError(format!(
+                "cannot create {timing_word} trigger on view: {table_name}"
+            )));
         }
 
         // bd-82fon: stock refuses a qualified INSERT, UPDATE or DELETE target
