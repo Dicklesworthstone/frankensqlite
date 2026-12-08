@@ -451,6 +451,65 @@ fn unistr_quote_preserves_raw_text_and_control_escapes() {
 }
 
 #[test]
+fn unistr_writes_escape_values_and_raw_bytes_like_stock() {
+    // bd-09qmg; each backslash is char(92). Stock writes an escape's value
+    // unchecked (a surrogate in three bytes, a pair kept apart, a value past
+    // U+10FFFF with its low 21 bits), stops decoding at an embedded NUL, and
+    // reads BLOB and non-UTF-8 TEXT as bytes. Ordinary escapes are controls.
+    asupersync::test_utils::run_test(|| async {
+        let (f, r) = setup(&[
+            "CREATE TABLE src(id INTEGER PRIMARY KEY, x)",
+            "INSERT INTO src VALUES (1, char(92) || 'uD800'), \
+             (2, CAST(X'41FF5C7530303432' AS TEXT)), (3, X'41FF5C7530303432'), \
+             (4, 'a' || char(0) || char(92) || 'u0041'), (5, char(92) || 'u0041')",
+        ])
+        .await;
+        for (value, expected) in [
+            ("char(92) || 'D800'", "EDA080"),
+            ("char(92) || 'uDFFF'", "EDBFBF"),
+            ("char(92) || 'uD83D' || char(92) || 'uDE00'", "EDA0BDEDB880"),
+            ("char(92) || 'U00110000'", "F4908080"),
+            ("char(92) || 'UFFFFFFFF'", "F7BFBFBF"),
+            ("char(92) || '+FFFFFF'", "F7BFBFBF"),
+            ("'a' || char(0) || char(92) || 'u0041'", "61005C7530303431"),
+            ("CAST(X'41FF5C7530303432' AS TEXT)", "41FF42"),
+            ("X'41FF5C7530303432'", "41FF42"),
+            ("CAST(X'FF5C5C' AS TEXT)", "FF5C"),
+            (
+                "char(92) || 'u00e9' || char(92) || '0041' || char(92) || '+000042'",
+                "C3A94142",
+            ),
+            ("char(92) || 'U0001F600'", "F09F9880"),
+        ] {
+            assert_text_bytes(&f, &r, &format!("unistr({value})"), expected).await;
+        }
+        check(
+            &f,
+            &r,
+            &["SELECT id, typeof(unistr(x)), hex(unistr(x)) FROM src ORDER BY id"],
+            "unistr over a stored column",
+        )
+        .await;
+        // Malformed escapes are still refused, with stock's message.
+        for value in [
+            "char(92)",
+            "'ab' || char(92)",
+            "char(92) || 'u00' || char(0) || '41'",
+            "char(92) || 'U0011000'",
+        ] {
+            let sql = format!("SELECT unistr({value})");
+            let stock = sqlite_rows(&r, &sql).expect_err("stock refuses");
+            assert!(
+                stock.contains("invalid Unicode escape"),
+                "stock oracle changed: {sql}: {stock}"
+            );
+            let frank = frank_rows(&f, &sql).await.expect_err("frank refuses");
+            assert!(frank.contains("invalid Unicode escape"), "{sql}: {frank}");
+        }
+    });
+}
+
+#[test]
 fn formatted_raw_text_survives_storage_and_reopen() {
     asupersync::test_utils::run_test(|| async {
         let dir = tempfile::tempdir().expect("temporary raw TEXT database");

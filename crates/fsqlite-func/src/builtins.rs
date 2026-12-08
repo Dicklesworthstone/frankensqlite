@@ -295,6 +295,37 @@ impl ScalarFunction for AbsFunc {
 
 // ── char(X1, X2, ...) ────────────────────────────────────────────────────
 
+/// Appends `value` as SQLite's `sqlite3AppendOneUtf8Character` writes it.
+///
+/// The 1- to 4-byte UTF-8 pattern is used with no validity check: a surrogate
+/// takes three bytes and a value past U+10FFFF keeps its low 21 bits in four.
+/// char() and unistr() both write code points this way.
+fn push_unchecked_utf8(bytes: &mut Vec<u8>, value: u32) {
+    // Every piece is masked to its field first, so its low byte is all of it.
+    let piece = |bits: u32| bits.to_le_bytes()[0];
+    if value < 0x80 {
+        bytes.push(piece(value));
+    } else if value < 0x800 {
+        bytes.extend_from_slice(&[
+            0xC0 | piece((value >> 6) & 0x1F),
+            0x80 | piece(value & 0x3F),
+        ]);
+    } else if value < 0x1_0000 {
+        bytes.extend_from_slice(&[
+            0xE0 | piece((value >> 12) & 0x0F),
+            0x80 | piece((value >> 6) & 0x3F),
+            0x80 | piece(value & 0x3F),
+        ]);
+    } else {
+        bytes.extend_from_slice(&[
+            0xF0 | piece((value >> 18) & 0x07),
+            0x80 | piece((value >> 12) & 0x3F),
+            0x80 | piece((value >> 6) & 0x3F),
+            0x80 | piece(value & 0x3F),
+        ]);
+    }
+}
+
 pub struct CharFunc;
 
 impl ScalarFunction for CharFunc {
@@ -313,24 +344,7 @@ impl ScalarFunction for CharFunc {
             } else {
                 0xFFFD
             };
-            if c < 0x80 {
-                bytes.push(c as u8);
-            } else if c < 0x800 {
-                bytes.extend_from_slice(&[0xC0 | (c >> 6) as u8, 0x80 | (c & 0x3F) as u8]);
-            } else if c < 0x1_0000 {
-                bytes.extend_from_slice(&[
-                    0xE0 | (c >> 12) as u8,
-                    0x80 | ((c >> 6) & 0x3F) as u8,
-                    0x80 | (c & 0x3F) as u8,
-                ]);
-            } else {
-                bytes.extend_from_slice(&[
-                    0xF0 | (c >> 18) as u8,
-                    0x80 | ((c >> 12) & 0x3F) as u8,
-                    0x80 | ((c >> 6) & 0x3F) as u8,
-                    0x80 | (c & 0x3F) as u8,
-                ]);
-            }
+            push_unchecked_utf8(&mut bytes, c);
         }
         Ok(SqliteValue::Text(SmallText::from_bytes(&bytes)))
     }
@@ -2476,22 +2490,19 @@ pub struct UnistrFunc;
 
 const INVALID_UNISTR_ESCAPE: &str = "invalid Unicode escape";
 
-fn decode_unistr_escape(chars: &mut std::str::Chars<'_>, digits: usize) -> Result<char> {
-    let mut lookahead = chars.clone();
-    let mut codepoint = 0u32;
-    for _ in 0..digits {
-        let Some(ch) = lookahead.next() else {
-            return Err(FrankenError::function_error(INVALID_UNISTR_ESCAPE));
-        };
-        let Some(digit) = hex_digit(ch) else {
-            return Err(FrankenError::function_error(INVALID_UNISTR_ESCAPE));
-        };
-        codepoint = (codepoint << 4) | u32::from(digit);
-    }
-    for _ in 0..digits {
-        let _digit = chars.next();
-    }
-    char::from_u32(codepoint).ok_or_else(|| FrankenError::function_error(INVALID_UNISTR_ESCAPE))
+/// The value of the `count` ASCII hex digits at `bytes[start..]`, as SQLite's
+/// `isNHex` reads them. A digit past the end reads the argument's NUL
+/// terminator in stock, so it refuses like any other non-digit.
+fn unistr_hex_value(bytes: &[u8], start: usize, count: usize) -> Result<u32> {
+    let digits = start
+        .checked_add(count)
+        .and_then(|end| bytes.get(start..end))
+        .ok_or_else(|| FrankenError::function_error(INVALID_UNISTR_ESCAPE))?;
+    digits.iter().try_fold(0_u32, |value, &byte| {
+        hex_digit(char::from(byte))
+            .map(|digit| (value << 4) | u32::from(digit))
+            .ok_or_else(|| FrankenError::function_error(INVALID_UNISTR_ESCAPE))
+    })
 }
 
 impl ScalarFunction for UnistrFunc {
@@ -2499,39 +2510,44 @@ impl ScalarFunction for UnistrFunc {
         if args[0].is_null() {
             return Ok(SqliteValue::Null);
         }
-        let input = text_arg(&args[0]);
-        let mut result = String::with_capacity(input.len());
-        let mut chars = input.as_ref().chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\\' {
-                // C SQLite: \\ is an escaped backslash literal.
-                if chars.as_str().starts_with('\\') {
-                    let _ = chars.next();
-                    result.push('\\');
+        // SQLite's unistrFunc walks the argument's TEXT bytes, so BLOB and
+        // non-UTF-8 TEXT bytes pass through unchanged. It finds each
+        // backslash with strchr: an embedded NUL ends the scan, and the rest,
+        // NUL included, is copied as it is. An escape's value is written with
+        // no validity check (`push_unchecked_utf8`), so a surrogate pair stays
+        // two three-byte sequences (bd-09qmg).
+        let input = args[0].text_bytes();
+        let input = input.as_ref();
+        let mut out = Vec::with_capacity(input.len());
+        let mut i = 0;
+        while let Some(offset) = input[i..]
+            .iter()
+            .position(|&byte| byte == b'\\' || byte == 0)
+        {
+            if input[i + offset] == 0 {
+                break;
+            }
+            out.extend_from_slice(&input[i..i + offset]);
+            i += offset;
+            // At a backslash: a doubled backslash, four bare hex digits, or
+            // the `+`, `u` and `U` markers with six, four and eight digits.
+            let (skip, count) = match input.get(i + 1) {
+                Some(b'\\') => {
+                    out.push(b'\\');
+                    i += 2;
                     continue;
                 }
-                let digits = if chars.as_str().starts_with('+') {
-                    // \+XXXXXX
-                    let _plus = chars.next();
-                    6
-                } else if chars.as_str().starts_with('u') {
-                    // \uXXXX
-                    let _marker = chars.next();
-                    4
-                } else if chars.as_str().starts_with('U') {
-                    // \UXXXXXXXX
-                    let _marker = chars.next();
-                    8
-                } else {
-                    // \XXXX
-                    4
-                };
-                result.push(decode_unistr_escape(&mut chars, digits)?);
-                continue;
-            }
-            result.push(ch);
+                Some(byte) if byte.is_ascii_hexdigit() => (1, 4),
+                Some(b'+') => (2, 6),
+                Some(b'u') => (2, 4),
+                Some(b'U') => (2, 8),
+                _ => return Err(FrankenError::function_error(INVALID_UNISTR_ESCAPE)),
+            };
+            push_unchecked_utf8(&mut out, unistr_hex_value(input, i + skip, count)?);
+            i += skip + count;
         }
-        Ok(SqliteValue::Text(SmallText::from_string(result)))
+        out.extend_from_slice(&input[i..]);
+        Ok(text_from_bytes(out))
     }
 
     fn num_args(&self) -> i32 {
@@ -6258,23 +6274,75 @@ mod tests {
         );
     }
 
+    /// `input` with each `~` turned into a backslash, so these test inputs
+    /// spell escapes without writing them as Rust escape sequences.
+    fn unistr_input(input: &[u8]) -> Vec<u8> {
+        input
+            .iter()
+            .map(|&byte| if byte == b'~' { b'\\' } else { byte })
+            .collect()
+    }
+
     #[test]
     fn test_unistr_invalid_escape_returns_error() {
+        // Each refused by SQLite 3.54.1's unistr() too.
         for input in [
-            "\\u12xz",
-            "\\12xz",
-            "\\+00xz",
-            "\\",
-            "\\x",
-            "\\U00110000",
-            "\\D800",
+            &b"~u12xz"[..],
+            b"~12xz",
+            b"~+00xz",
+            b"~",
+            b"ab~",
+            b"~x",
+            b"~+12345",
+            b"~U0011000",
+            // A NUL inside the digits is a non-digit to isNHex.
+            b"~u00\x0041",
         ] {
+            let input = unistr_input(input);
             let err = invoke1(
                 &UnistrFunc,
-                SqliteValue::Text(SmallText::from_string(input)),
+                SqliteValue::Text(SmallText::from_bytes(&input)),
             )
             .unwrap_err();
-            assert_eq!(err.to_string(), INVALID_UNISTR_ESCAPE);
+            assert_eq!(err.to_string(), INVALID_UNISTR_ESCAPE, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn test_unistr_writes_raw_bytes_like_stock() {
+        // SQLite 3.54.1's hex(unistr(...)) for each input (bd-09qmg).
+        let text = |bytes: &[u8]| SqliteValue::Text(SmallText::from_bytes(&unistr_input(bytes)));
+        for (input, expected) in [
+            // Values are written unchecked: surrogates, a pair kept apart, and
+            // values past U+10FFFF with their low 21 bits.
+            (text(b"~D800"), &b"\xED\xA0\x80"[..]),
+            (text(b"~uDFFF"), b"\xED\xBF\xBF"),
+            (text(b"~uD83D~uDE00"), b"\xED\xA0\xBD\xED\xB8\x80"),
+            (text(b"~U00110000"), b"\xF4\x90\x80\x80"),
+            (text(b"~UFFFFFFFF"), b"\xF7\xBF\xBF\xBF"),
+            (text(b"~+FFFFFF"), b"\xF7\xBF\xBF\xBF"),
+            (text(b"~+10FFFF"), b"\xF4\x8F\xBF\xBF"),
+            (text(b"~u00e9~u0000"), b"\xC3\xA9\x00"),
+            // An embedded NUL ends the scan; the rest is copied unchanged.
+            (text(b"a\x00~u0041"), b"a\x00\\u0041"),
+            (text(b"~u0041\x00~u0042"), b"A\x00\\u0042"),
+            // Non-UTF-8 TEXT and BLOB bytes pass through.
+            (text(b"A\xFF~u0042"), b"A\xFFB"),
+            (text(b"\xFF~~"), b"\xFF\\"),
+            (
+                SqliteValue::Blob(Arc::from(&b"A\xFF\\u0042"[..])),
+                b"A\xFFB",
+            ),
+            (SqliteValue::Integer(12), b"12"),
+            (SqliteValue::Float(1.5), b"1.5"),
+            (text(b""), b""),
+        ] {
+            let result = invoke1(&UnistrFunc, input.clone()).unwrap();
+            assert!(
+                matches!(result, SqliteValue::Text(_)),
+                "{input:?} -> {result:?}"
+            );
+            assert_eq!(result.text_bytes().as_ref(), expected, "{input:?}");
         }
     }
 
