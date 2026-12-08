@@ -626,6 +626,11 @@ fn contains_expr_leaf_walk(mut stack: Vec<DeepSubqueryItem<'_>>, leaf: ExprLeaf)
                 push_window_spec_exprs(window, &mut stack, DeepSubqueryItem::Expr);
             }
             DeepSubqueryItem::Expr(expr) => match expr {
+                _ if leaf == ExprLeaf::RowValueSubquery
+                    && may_compare_subquery_as_row_value(expr) =>
+                {
+                    return true;
+                }
                 Expr::Placeholder(kind, _)
                     if leaf == ExprLeaf::Placeholder
                         || (leaf == ExprLeaf::UnnumberedPlaceholder
@@ -2902,22 +2907,453 @@ fn can_fold_inner_select_bottom_up(select: &SelectStatement) -> bool {
         && matches!(&select.body.select, SelectCore::Select { .. })
 }
 
+/// Run a subquery the rewrite folds. It executes now, so the rewrite of its own
+/// statement is an execution's, not a prepare's (`prepare_subquery_rewrite`).
+async fn run_folded_subquery(
+    conn: &Connection,
+    select: SelectStatement,
+    params: Option<&[SqliteValue]>,
+) -> Result<Vec<Row>> {
+    conn.checkpoint_now()?;
+    let _executing = BoolCellRestoreGuard::new(&conn.prepare_subquery_rewrite, false);
+    conn.execute_statement(&Statement::Select(select), params)
+        .await
+}
+
+/// Whether SQLite keeps only one operand of the `AND` / `OR` `expr`
+/// (`sqlite3ExprSimplifiedAndOr`), and then whether it is the left one.
+fn kept_and_or_operand_is_left(expr: &Expr) -> Option<bool> {
+    let Expr::BinaryOp {
+        left,
+        op: BinaryOp::And | BinaryOp::Or,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    let kept = expr.simplified_and_or();
+    (!std::ptr::eq(kept, expr)).then(|| std::ptr::eq(kept, left.simplified_and_or()))
+}
+
+const fn compares_operands(op: BinaryOp) -> bool {
+    matches!(
+        op,
+        BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge
+            | BinaryOp::Is
+            | BinaryOp::IsNot
+    )
+}
+
+/// Whether the text of `expr`, a comparison, BETWEEN or simple CASE, may
+/// compare a subquery as a row value. [`take_row_value_operands`] decides with
+/// the schema at hand.
+fn may_compare_subquery_as_row_value(expr: &Expr) -> bool {
+    let is_subquery = |operand: &Expr| matches!(operand, Expr::Subquery(..));
+    let may_be_row_value = |operand: &Expr| match operand {
+        Expr::RowValue(values, _) => values.len() > 1,
+        Expr::Subquery(select, _) => {
+            !select.body.compounds.is_empty()
+                || !matches!(
+                    &select.body.select,
+                    SelectCore::Select { columns, .. }
+                        if matches!(columns.as_slice(), [ResultColumn::Expr { .. }])
+                )
+        }
+        _ => false,
+    };
+    match expr {
+        Expr::BinaryOp {
+            left, op, right, ..
+        } if compares_operands(*op) => {
+            (is_subquery(left) || is_subquery(right))
+                && (may_be_row_value(left) || may_be_row_value(right))
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            let operands = [&**expr, &**low, &**high];
+            operands.into_iter().any(is_subquery) && operands.into_iter().any(may_be_row_value)
+        }
+        Expr::Case {
+            operand: Some(operand),
+            whens,
+            ..
+        } => {
+            let mut operands = std::iter::once(&**operand).chain(whens.iter().map(|(when, _)| when));
+            operands.clone().any(is_subquery) && operands.any(may_be_row_value)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a comparison, BETWEEN or simple CASE operand may be a row value:
+/// an explicit one, or a subquery of more than one column. This rewrite
+/// carries no CTE scope, so `select_result_column_count` under-counts a
+/// `SELECT *` subquery over an out-of-scope CTE to 1. Fail OPEN: a
+/// wildcard-projecting subquery's true width may be >1, so it counts as
+/// row-value-capable rather than forcing the scalar rule (and a false arity
+/// error) on the other operand (bd-wpiq6 M8). Explicit-column widths stay
+/// authoritative.
+fn operand_may_be_row_value(conn: &Connection, expr: &Expr) -> bool {
+    match expr {
+        Expr::RowValue(values, _) => values.len() > 1,
+        Expr::Subquery(sub, _) => {
+            select_projects_wildcard(sub)
+                || conn.select_result_column_count(sub, &[], &mut Vec::new()) > 1
+        }
+        _ => false,
+    }
+}
+
+/// The operands of a comparison, BETWEEN or simple CASE, in text order; none
+/// for any other expression.
+fn comparison_operands_mut(expr: &mut Expr) -> SmallVec<[&mut Expr; 3]> {
+    let mut operands = SmallVec::new();
+    match expr {
+        Expr::BinaryOp {
+            left, op, right, ..
+        } if compares_operands(*op) => {
+            operands.push(&mut **left);
+            operands.push(&mut **right);
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            operands.push(&mut **expr);
+            operands.push(&mut **low);
+            operands.push(&mut **high);
+        }
+        Expr::Case {
+            operand: Some(operand),
+            whens,
+            ..
+        } => {
+            operands.push(&mut **operand);
+            operands.extend(whens.iter_mut().map(|(when, _)| when));
+        }
+        _ => {}
+    }
+    operands
+}
+
+/// A subquery operand [`take_row_value_operands`] took out of its comparison.
+type RowValueOperand = (Box<SelectStatement>, Span);
+
+/// bd-sxsf7 / bd-liseu: take each subquery operand of `expr`, a comparison,
+/// BETWEEN or simple CASE, that it compares as a row value and that stock runs
+/// once: an uncorrelated one `runs_now` accepts, beside another operand that
+/// may be a row value. Only an operand that IS the subquery faces a row value;
+/// one deeper down (a CASE arm, a function argument) stands where one value is
+/// expected. An empty row value, which the parser never produces, holds each
+/// place for [`put_row_value_operands`].
+///
+/// Stock runs such a subquery once and compares its columns
+/// (`TK_SELECT_COLUMN`). The row-value lowering would split it into one copy
+/// per column, each run on its own, and those could read different rows: a
+/// bare column beside an aggregate, DISTINCT, a volatile ORDER BY.
+fn take_row_value_operands(
+    expr: &mut Expr,
+    conn: &Connection,
+    runs_now: impl Fn(&SelectStatement) -> bool,
+    taken: &mut Vec<RowValueOperand>,
+) {
+    if !may_compare_subquery_as_row_value(expr) {
+        return;
+    }
+    // A comparison's operand faces the other one; in a BETWEEN or a CASE one
+    // row value makes every operand a row value.
+    let faces_other_operand = matches!(expr, Expr::BinaryOp { .. });
+    let mut operands = comparison_operands_mut(expr);
+    let row_values: SmallVec<[bool; 3]> = operands
+        .iter()
+        .map(|operand| operand_may_be_row_value(conn, operand))
+        .collect();
+    for (index, operand) in operands.iter_mut().enumerate() {
+        let faces_row_value = if faces_other_operand {
+            row_values[1 - index]
+        } else {
+            row_values.contains(&true)
+        };
+        let Expr::Subquery(select, span) = &mut **operand else {
+            continue;
+        };
+        if !faces_row_value || !runs_now(select) {
+            continue;
+        }
+        let span = *span;
+        let Expr::Subquery(select, _) =
+            std::mem::replace(&mut **operand, Expr::RowValue(Vec::new(), span))
+        else {
+            unreachable!("the operand was just matched as a subquery");
+        };
+        taken.push((select, span));
+    }
+}
+
+/// Put `values` into the places [`take_row_value_operands`] left in `expr`.
+fn put_row_value_operands(expr: &mut Expr, values: &mut impl Iterator<Item = Expr>) {
+    for operand in comparison_operands_mut(expr) {
+        if matches!(operand, Expr::RowValue(items, _) if items.is_empty()) {
+            *operand = values.next().expect("one value per taken operand");
+        }
+    }
+}
+
+/// Whether stock runs `select`, a row-value operand, once for the statement.
+fn row_value_operand_is_uncorrelated(conn: &Connection, select: &SelectStatement) -> bool {
+    !conn.returning_fold_spares(select)
+        && (!select_contains_any_column_ref_iter(select)
+            || !rewrite_probe_is_correlated(conn, select))
+}
+
+fn push_mut_order_and_limit<'a>(
+    order_by: &'a mut [OrderingTerm],
+    limit: Option<&'a mut LimitClause>,
+    stack: &mut Vec<MutAstTask<'a>>,
+) {
+    if let Some(limit) = limit {
+        stack.extend(limit.offset.as_mut().map(MutAstTask::Expr));
+        stack.push(MutAstTask::Expr(&mut limit.limit));
+    }
+    stack.extend(
+        order_by
+            .iter_mut()
+            .rev()
+            .map(|term| MutAstTask::Expr(&mut term.expr)),
+    );
+}
+
+/// Visit every expression of a SELECT, INSERT, UPDATE or DELETE whose row-value
+/// operands [`fold_kept_row_value_operands`] folds, an enclosing expression
+/// first. Left out: an operand of an `AND` / `OR` stock never codes, a DML
+/// statement's RETURNING list (its fold waits for the first row, bd-j9tg3),
+/// and everything under a WITH clause: a subquery there may name one of its
+/// CTEs, which a statement run on its own cannot see.
+fn walk_kept_expressions(statement: &mut Statement, mut visit: impl FnMut(&mut Expr)) {
+    let mut stack: Vec<MutAstTask<'_>> = Vec::new();
+    match statement {
+        Statement::Select(select) => stack.push(MutAstTask::Select(select)),
+        Statement::Insert(insert) if insert.with.is_none() => {
+            match &mut insert.source {
+                InsertSource::Values(rows) => {
+                    stack.extend(rows.iter_mut().flatten().map(MutAstTask::Expr));
+                }
+                InsertSource::Select(select) => stack.push(MutAstTask::Select(select)),
+                InsertSource::DefaultValues => {}
+            }
+            for upsert in &mut insert.upsert {
+                if let Some(target) = &mut upsert.target {
+                    stack.extend(target.where_clause.as_mut().map(MutAstTask::Expr));
+                }
+                if let fsqlite_ast::UpsertAction::Update {
+                    assignments,
+                    where_clause,
+                } = &mut upsert.action
+                {
+                    stack.extend(
+                        assignments
+                            .iter_mut()
+                            .map(|assignment| MutAstTask::Expr(&mut assignment.value)),
+                    );
+                    stack.extend(where_clause.as_deref_mut().map(MutAstTask::Expr));
+                }
+            }
+        }
+        Statement::Update(update) if update.with.is_none() => {
+            stack.extend(
+                update
+                    .assignments
+                    .iter_mut()
+                    .map(|assignment| MutAstTask::Expr(&mut assignment.value)),
+            );
+            stack.extend(update.from.as_mut().map(MutAstTask::From));
+            stack.extend(update.where_clause.as_mut().map(MutAstTask::Expr));
+            push_mut_order_and_limit(&mut update.order_by, update.limit.as_mut(), &mut stack);
+        }
+        Statement::Delete(delete) if delete.with.is_none() => {
+            stack.extend(delete.where_clause.as_mut().map(MutAstTask::Expr));
+            push_mut_order_and_limit(&mut delete.order_by, delete.limit.as_mut(), &mut stack);
+        }
+        _ => {}
+    }
+    while let Some(task) = stack.pop() {
+        match task {
+            MutAstTask::Select(select) => {
+                if select.with.is_some() {
+                    continue;
+                }
+                push_mut_order_and_limit(&mut select.order_by, select.limit.as_mut(), &mut stack);
+                for (_, core) in select.body.compounds.iter_mut().rev() {
+                    stack.push(MutAstTask::Core(core));
+                }
+                stack.push(MutAstTask::Core(&mut select.body.select));
+            }
+            MutAstTask::Core(core) => push_mut_select_core_children(core, &mut stack),
+            MutAstTask::From(from) => push_mut_from_children(from, &mut stack),
+            MutAstTask::Source(source) => match source {
+                TableOrSubquery::Table { .. } => {}
+                TableOrSubquery::Subquery { query, .. } => stack.push(MutAstTask::Select(query)),
+                TableOrSubquery::TableFunction { args, .. } => {
+                    stack.extend(args.iter_mut().rev().map(MutAstTask::Expr));
+                }
+                TableOrSubquery::ParenJoin(from) => stack.push(MutAstTask::From(from)),
+            },
+            MutAstTask::Window(window) => push_mut_window_exprs(window, &mut stack),
+            MutAstTask::Expr(expr) => {
+                if expr.and_folds_to_zero() {
+                    continue;
+                }
+                visit(expr);
+                match (kept_and_or_operand_is_left(expr), expr) {
+                    (Some(true), Expr::BinaryOp { left: kept, .. })
+                    | (Some(false), Expr::BinaryOp { right: kept, .. }) => {
+                        stack.push(MutAstTask::Expr(kept));
+                    }
+                    (_, expr) => push_mut_expr_children(expr, &mut stack),
+                }
+            }
+            MutAstTask::PopScope => {}
+        }
+    }
+}
+
+/// Take every row-value operand [`walk_kept_expressions`] reaches in
+/// `statement` that stock runs once.
+fn take_kept_row_value_operands(
+    statement: &mut Statement,
+    conn: &Connection,
+) -> Vec<RowValueOperand> {
+    let mut taken = Vec::new();
+    if statement_contains_expr_leaf(statement, ExprLeaf::RowValueSubquery) {
+        let runs_once = |select: &SelectStatement| row_value_operand_is_uncorrelated(conn, select);
+        walk_kept_expressions(statement, |expr| {
+            take_row_value_operands(expr, conn, runs_once, &mut taken);
+        });
+    }
+    taken
+}
+
+/// Whether `statement`, a SELECT rewritten by a prepare, compares a subquery as
+/// a row value that each execution must run once (bd-liseu). The widths are
+/// checked here all the same: stock refuses a misused row value at prepare.
+pub(super) fn keeps_row_value_operand(statement: &Statement, conn: &Connection) -> Result<bool> {
+    if !matches!(statement, Statement::Select(_))
+        || !statement_contains_expr_leaf(statement, ExprLeaf::RowValueSubquery)
+    {
+        return Ok(false);
+    }
+    let mut sized = statement.clone();
+    let taken = take_kept_row_value_operands(&mut sized, conn);
+    if taken.is_empty() {
+        return Ok(false);
+    }
+    let mut stand_ins = taken.into_iter().map(|(select, span)| {
+        match conn.select_result_column_count(&select, &[], &mut Vec::new()) {
+            0 => Expr::Subquery(select, span),
+            1 => dummy_null_expr(),
+            width => Expr::RowValue(vec![dummy_null_expr(); width], span),
+        }
+    });
+    walk_kept_expressions(&mut sized, |expr| {
+        put_row_value_operands(expr, &mut stand_ins);
+    });
+    fsqlite_ast::row_value::check_statement_row_values(&sized)
+        .map_err(|misused| FrankenError::FunctionError(misused.to_string()))?;
+    Ok(true)
+}
+
+/// bd-sxsf7 / bd-liseu: run each row-value operand the subquery rewrite left in
+/// `statement` once and put the row value of its first row in its place.
+///
+/// These operands stand where a row may never reach them: under an `AND` /
+/// `OR`, in a grouped HAVING, inside a correlated subquery. Stock then never
+/// runs them, so one whose evaluation fails stays as it is written: the
+/// lowering splits it, and it fails when a row does reach it.
+pub(super) async fn fold_kept_row_value_operands(
+    statement: &mut Statement,
+    conn: &Connection,
+    params: Option<&[SqliteValue]>,
+) -> Result<()> {
+    let taken = take_kept_row_value_operands(statement, conn);
+    if taken.is_empty() {
+        return Ok(());
+    }
+    let mut values = Vec::with_capacity(taken.len());
+    for (select, span) in taken {
+        let root = RewriteRoot::RowValueOperand((select.clone(), span));
+        match Box::pin(rewrite_bottom_up(root, conn, false, params)).await {
+            Ok(value) => values.push(value),
+            Err(error)
+                if matches!(
+                    error.error_code(),
+                    ErrorCode::Error | ErrorCode::TooBig | ErrorCode::Mismatch | ErrorCode::Range
+                ) =>
+            {
+                values.push(Expr::Subquery(select, span));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let mut values = values.into_iter();
+    walk_kept_expressions(statement, |expr| put_row_value_operands(expr, &mut values));
+    Ok(())
+}
+
 /// Iterative, bottom-up replacement for `rewrite_in_expr`.
 ///
 /// Walks arbitrarily deep expressions and nested uncorrelated scalar / `EXISTS`
 /// / `IN` subqueries on an explicit heap stack without Rust call-stack
 /// recursion, folding innermost uncorrelated subqueries first so every
 /// `Connection::execute_statement` call runs flat at depth 1.
-#[allow(clippy::too_many_lines)]
 pub(super) async fn rewrite_expr_bottom_up(
     root: &mut Expr,
     conn: &Connection,
     rewrite_in_subqueries: bool,
     params: Option<&[SqliteValue]>,
 ) -> Result<()> {
+    let owned_root = RewriteRoot::Expr(std::mem::replace(root, dummy_null_expr()));
+    *root = rewrite_bottom_up(owned_root, conn, rewrite_in_subqueries, params).await?;
+    Ok(())
+}
+
+/// What [`rewrite_bottom_up`] rewrites into one expression.
+enum RewriteRoot {
+    Expr(Expr),
+    /// A subquery compared as a row value, run once (bd-liseu).
+    RowValueOperand(RowValueOperand),
+}
+
+#[allow(clippy::too_many_lines)]
+async fn rewrite_bottom_up(
+    root: RewriteRoot,
+    conn: &Connection,
+    rewrite_in_subqueries: bool,
+    params: Option<&[SqliteValue]>,
+) -> Result<Expr> {
     enum Task {
         EvalExpr(Expr, SubqueryRewriteHints),
         EvalSelectCoreForProbe(SelectStatement, SubqueryRewriteHints),
+        /// Runs a subquery compared as a row value once (bd-liseu).
+        EvalRowValueOperand(RowValueOperand, SubqueryRewriteHints),
+        FinishRowValueOperand(RowValueOperand),
+        /// Puts the row values of its operands back into a comparison, BETWEEN
+        /// or simple CASE, and rewrites the rest of it.
+        ResumeRowValueNode {
+            expr: Expr,
+            operand_count: usize,
+            hints: SubqueryRewriteHints,
+        },
+        /// Puts the operands a prepare leaves to its executions back as they
+        /// are written.
+        KeepRowValueOperands(Vec<RowValueOperand>),
+        /// Checks and lowers such a node: the width of its operands is known
+        /// now, and codegen compares single values (bd-sxsf7).
+        LowerRowValueNode,
         SetRowValueCtx(bool),
         FinishBinary {
             op: BinaryOp,
@@ -3084,7 +3520,6 @@ pub(super) async fn rewrite_expr_bottom_up(
         conn.scalar_subquery_row_value_context.get(),
     );
 
-    let owned_root = std::mem::replace(root, dummy_null_expr());
     let initial_hints = SubqueryRewriteHints {
         rewrite_in_subqueries,
         nested_subquery_depth: 0,
@@ -3092,7 +3527,12 @@ pub(super) async fn rewrite_expr_bottom_up(
         proven_no_placeholders: false,
         proven_no_dml_state_fn: false,
     };
-    let mut tasks: Vec<Task> = vec![Task::EvalExpr(owned_root, initial_hints)];
+    let mut tasks: Vec<Task> = vec![match root {
+        RewriteRoot::Expr(expr) => Task::EvalExpr(expr, initial_hints),
+        RewriteRoot::RowValueOperand(operand) => {
+            Task::EvalRowValueOperand(operand, initial_hints)
+        }
+    }];
     let mut out_exprs: Vec<Expr> = Vec::new();
     let mut out_selects: Vec<SelectStatement> = Vec::new();
     let mut steps = 0_usize;
@@ -3103,7 +3543,86 @@ pub(super) async fn rewrite_expr_bottom_up(
             Task::SetRowValueCtx(val) => {
                 conn.scalar_subquery_row_value_context.set(val);
             }
-            Task::EvalExpr(expr, hints) => {
+            Task::EvalRowValueOperand((select, span), hints) => {
+                let mut probe = (*select).clone();
+                conn.limit_probe_to_its_first_row(&mut probe);
+                let sub_fromless =
+                    matches!(&probe.body.select, SelectCore::Select { from: None, .. });
+                let inner_hints = SubqueryRewriteHints {
+                    rewrite_in_subqueries: false,
+                    nested_subquery_depth: hints.nested_subquery_depth.saturating_add(1),
+                    proven_uncorrelated_fromless: sub_fromless,
+                    proven_no_placeholders: hints.proven_no_placeholders || params.is_none(),
+                    proven_no_dml_state_fn: true,
+                };
+                let prev_ctx = conn.scalar_subquery_row_value_context.get();
+                tasks.push(Task::SetRowValueCtx(prev_ctx));
+                tasks.push(Task::FinishRowValueOperand((select, span)));
+                if can_fold_inner_select_bottom_up(&probe) {
+                    tasks.push(Task::EvalSelectCoreForProbe(probe, inner_hints));
+                } else {
+                    out_selects.push(probe);
+                }
+                tasks.push(Task::SetRowValueCtx(false));
+            }
+            Task::FinishRowValueOperand((select, span)) => {
+                let probe = out_selects.pop().expect("row-value operand probe");
+                let rows = run_folded_subquery(conn, probe, params).await?;
+                // Each field keeps its comparison affinity and no collation, as
+                // the per-row evaluator reads the operand (bd-9sp6f).
+                out_exprs.push(conn.materialize_scalar_subquery_in_operand(&select, rows, span)?);
+            }
+            Task::ResumeRowValueNode {
+                mut expr,
+                operand_count,
+                hints,
+            } => {
+                let values = out_exprs.split_off(out_exprs.len() - operand_count);
+                put_row_value_operands(&mut expr, &mut values.into_iter());
+                tasks.push(Task::LowerRowValueNode);
+                tasks.push(Task::EvalExpr(expr, hints));
+            }
+            Task::KeepRowValueOperands(operands) => {
+                let expr = out_exprs.last_mut().expect("row-value comparison");
+                let mut as_written = operands
+                    .into_iter()
+                    .map(|(select, span)| Expr::Subquery(select, span));
+                put_row_value_operands(expr, &mut as_written);
+            }
+            Task::LowerRowValueNode => {
+                let expr = out_exprs.last_mut().expect("row-value comparison");
+                fsqlite_ast::row_value::check_and_lower_row_values_in_expr(expr)
+                    .map_err(|misused| FrankenError::FunctionError(misused.to_string()))?;
+            }
+            Task::EvalExpr(mut expr, hints) => {
+                let mut operands = Vec::new();
+                take_row_value_operands(
+                    &mut expr,
+                    conn,
+                    |select| {
+                        hints.proven_uncorrelated_fromless
+                            || row_value_operand_is_uncorrelated(conn, select)
+                    },
+                    &mut operands,
+                );
+                if !operands.is_empty() && conn.prepare_subquery_rewrite.get() {
+                    // A prepare leaves them to each execution, with that
+                    // execution's parameters and data.
+                    tasks.push(Task::KeepRowValueOperands(operands));
+                    tasks.push(Task::EvalExpr(expr, hints));
+                    continue;
+                }
+                if !operands.is_empty() {
+                    tasks.push(Task::ResumeRowValueNode {
+                        expr,
+                        operand_count: operands.len(),
+                        hints,
+                    });
+                    for operand in operands.into_iter().rev() {
+                        tasks.push(Task::EvalRowValueOperand(operand, hints));
+                    }
+                    continue;
+                }
                 // Only the integer literal 0 triggers this parse-time fold
                 // (sqlite3ExprAnd, also through nested ANDs and only with no
                 // function call outside a subquery: `(a = 1 AND 0) AND (SELECT
@@ -3124,18 +3643,7 @@ pub(super) async fn rewrite_expr_bottom_up(
                 // only the kept operand; every evaluator drops the rest the same
                 // way. Names in the dropped operand are still resolved, as stock
                 // resolves them.
-                let kept_left = match &expr {
-                    Expr::BinaryOp {
-                        left,
-                        op: BinaryOp::And | BinaryOp::Or,
-                        ..
-                    } => {
-                        let kept = expr.simplified_and_or();
-                        (!std::ptr::eq(kept, &raw const expr))
-                            .then(|| std::ptr::eq(kept, left.simplified_and_or()))
-                    }
-                    _ => None,
-                };
+                let kept_left = kept_and_or_operand_is_left(&expr);
 
                 match expr {
                     Expr::BinaryOp {
@@ -3427,23 +3935,10 @@ pub(super) async fn rewrite_expr_bottom_up(
                         right,
                         span,
                     } => {
-                        let operand_width = |e: &Expr| -> usize {
-                            match e {
-                                Expr::RowValue(values, _) => values.len(),
-                                Expr::Subquery(sub, _) => {
-                                    conn.select_result_column_count(sub, &[], &mut Vec::new())
-                                }
-                                _ => 1,
-                            }
-                        };
-                        let operand_may_be_row_value = |e: &Expr| -> bool {
-                            operand_width(e) > 1
-                                || matches!(e, Expr::Subquery(sub, _) if select_projects_wildcard(sub))
-                        };
                         let left_faces_row_value = matches!(left.as_ref(), Expr::Subquery(_, _))
-                            && operand_may_be_row_value(&right);
+                            && operand_may_be_row_value(conn, &right);
                         let right_faces_row_value = matches!(right.as_ref(), Expr::Subquery(_, _))
-                            && operand_may_be_row_value(&left);
+                            && operand_may_be_row_value(conn, &left);
                         let prev_ctx = conn.scalar_subquery_row_value_context.get();
                         tasks.push(Task::FinishBinary { op, span });
                         tasks.push(Task::SetRowValueCtx(prev_ctx));
@@ -4016,11 +4511,8 @@ pub(super) async fn rewrite_expr_bottom_up(
                 span,
                 hints,
             } => {
-                conn.checkpoint_now()?;
                 let sub = out_selects.pop().expect("eager IN subquery");
-                let rows = conn
-                    .execute_statement(&Statement::Select(sub.clone()), params)
-                    .await?;
+                let rows = run_folded_subquery(conn, sub.clone(), params).await?;
                 if rows.is_empty() {
                     tasks.push(Task::FinishInEmpty { not, span });
                     tasks.push(Task::EvalExpr(*lhs, hints));
@@ -4052,25 +4544,19 @@ pub(super) async fn rewrite_expr_bottom_up(
                 ));
             }
             Task::FinishExists { not, span } => {
-                conn.checkpoint_now()?;
                 let probe = out_selects.pop().expect("exists probe");
-                let rows = conn
-                    .execute_statement(&Statement::Select(probe), params)
-                    .await?;
+                let rows = run_folded_subquery(conn, probe, params).await?;
                 let exists = !rows.is_empty();
                 let result = if not { !exists } else { exists };
                 out_exprs.push(Expr::Literal(Literal::Integer(i64::from(result)), span));
             }
             Task::FinishScalarSubquery { span } => {
-                conn.checkpoint_now()?;
                 let probe = out_selects.pop().expect("scalar subquery probe");
                 let folded_affinity = {
                     let schemas = conn.schema.borrow().clone();
                     conn.scalar_subquery_result_affinity_for_connection(&probe, &schemas)
                 };
-                let rows = conn
-                    .execute_statement(&Statement::Select(probe), params)
-                    .await?;
+                let rows = run_folded_subquery(conn, probe, params).await?;
                 let val = rows
                     .into_iter()
                     .next()
@@ -4091,8 +4577,7 @@ pub(super) async fn rewrite_expr_bottom_up(
         }
     }
 
-    *root = out_exprs.pop().unwrap_or_else(dummy_null_expr);
-    Ok(())
+    Ok(out_exprs.pop().unwrap_or_else(dummy_null_expr))
 }
 
 // ---------------------------------------------------------------------------

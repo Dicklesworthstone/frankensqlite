@@ -28,6 +28,11 @@
 //!   `SET` value for one column, a `VALUES` item, an element of another row
 //!   value, and so on.
 //!
+//! An UPDATE, a DELETE, a one-row INSERT, a RETURNING list and an upsert
+//! resolve their own expressions before the `*` of a subquery among them is
+//! expanded, so the first rule sizes such a subquery by its text there, a `*`
+//! counting as one column (bd-sxsf7).
+//!
 //! One position takes more: stock's WHERE analysis (`exprAnalyze` in where.c)
 //! splits a top-level AND conjunct `X = Y` or `X IS Y` of a WHERE or ON clause,
 //! whose operands are row values of one size and not both subqueries, into
@@ -38,7 +43,9 @@
 //! Some row values are left as they are, for the paths that handle them: the
 //! left side of `IN` and the list rows beside it, `SET (a, b) = (...)`, and a
 //! comparison or simple `CASE` with a subquery whose width is not known from
-//! its text (`SELECT *`, a compound, `VALUES`).
+//! its text (`SELECT *`, a compound, `VALUES`). The connection's subquery
+//! rewrite runs an uncorrelated subquery operand once first and compares the
+//! row value of its first row (bd-sxsf7, bd-liseu).
 
 use std::fmt;
 
@@ -104,6 +111,23 @@ pub fn check_and_lower_row_values_in_expr(expr: &mut Expr) -> Result<(), RowValu
         lower_expr(expr);
     }
     Ok(())
+}
+
+/// [`check_and_lower_row_values_in_expr`] for an expression that stock
+/// resolves before it expands the `*` of a subquery in it, a trigger's WHEN
+/// (bd-sxsf7): a comparison or `BETWEEN` there sizes such a subquery operand
+/// by its text, a `*` counting as one column.
+///
+/// # Errors
+///
+/// [`RowValueMisused`], as [`check_and_lower_row_values_in_expr`] reports
+/// it, and for a subquery operand whose written size differs from the other
+/// operand's. `expr` is left unchanged then.
+pub fn check_and_lower_unexpanded_row_values_in_expr(
+    expr: &mut Expr,
+) -> Result<(), RowValueMisused> {
+    check_written_sizes(expr)?;
+    check_and_lower_row_values_in_expr(expr)
 }
 
 /// Rewrite every row-value comparison of `expr` without checking for misuse:
@@ -187,6 +211,30 @@ fn case_operand_lowers(operand: &Expr, whens: &[(Expr, Expr)]) -> bool {
 fn splits_into_terms(left: &Expr, right: &Expr) -> bool {
     equal_vector_sizes(&[vector_size(left), vector_size(right)]) == Some(true)
         && !(matches!(left, Expr::Subquery(..)) && matches!(right, Expr::Subquery(..)))
+}
+
+/// A subquery's column count before its `*` is expanded: the result list of
+/// its last SELECT as written (`x.pSelect->pEList->nExpr`; a compound's
+/// `x.pSelect` is its rightmost SELECT), a `*` or `table.*` counting as one.
+fn written_subquery_width(select: &SelectStatement) -> usize {
+    let last = select
+        .body
+        .compounds
+        .last()
+        .map_or(&select.body.select, |(_, core)| core);
+    match last {
+        SelectCore::Select { columns, .. } => columns.len(),
+        SelectCore::Values(values) => values.rows().last().map_or(0, Vec::len),
+    }
+}
+
+/// `sqlite3ExprVectorSize` before any `*` is expanded.
+fn written_vector_size(expr: &Expr) -> usize {
+    match expr {
+        Expr::RowValue(items, _) => items.len(),
+        Expr::Subquery(select, _) => written_subquery_width(select),
+        _ => 1,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -339,6 +387,114 @@ fn check_scalar(expr: &Expr) -> Check {
         | Expr::Column(..)
         | Expr::Placeholder(..) => Ok(false),
     }
+}
+
+/// bd-sxsf7: `expr` is one stock resolves before it expands the `*` of a
+/// subquery in it. Stock's resolver tests the operand sizes of a comparison
+/// or `BETWEEN` when it reaches the node, before it reaches the subquery
+/// below (resolveExprStep). A SELECT statement expands every `*` first,
+/// nested ones included (sqlite3SelectPrep), and so does a subquery the
+/// resolver reaches (resolveSelectStep). An UPDATE, a DELETE, a one-row
+/// INSERT, a RETURNING list, an upsert and a trigger's WHEN resolve their
+/// own expressions directly, so a subquery operand there has the size its
+/// text gives ([`written_vector_size`]): `(a, b) = (SELECT * FROM t)` is
+/// misuse whatever `t`'s width. A simple `CASE` and `IN` are not tested
+/// there, and nothing below a subquery is.
+fn check_written_sizes(expr: &Expr) -> Result<(), RowValueMisused> {
+    match expr {
+        Expr::BinaryOp {
+            left, op, right, ..
+        } => {
+            if is_comparison(*op) && written_vector_size(left) != written_vector_size(right) {
+                return Err(RowValueMisused);
+            }
+            check_written_sizes(left)?;
+            check_written_sizes(right)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            let size = written_vector_size(expr);
+            if written_vector_size(low) != size || written_vector_size(high) != size {
+                return Err(RowValueMisused);
+            }
+            check_written_sizes(expr)?;
+            check_written_sizes(low)?;
+            check_written_sizes(high)
+        }
+        Expr::In { expr, set, .. } => {
+            check_written_sizes(expr)?;
+            if let InSet::List(items) = set {
+                items.iter().try_for_each(check_written_sizes)?;
+            }
+            Ok(())
+        }
+        Expr::Case {
+            operand,
+            whens,
+            else_expr,
+            ..
+        } => {
+            if let Some(operand) = operand {
+                check_written_sizes(operand)?;
+            }
+            for (when, then) in whens {
+                check_written_sizes(when)?;
+                check_written_sizes(then)?;
+            }
+            else_expr.as_deref().map_or(Ok(()), check_written_sizes)
+        }
+        Expr::UnaryOp { expr, .. }
+        | Expr::IsNull { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Collate { expr, .. } => check_written_sizes(expr),
+        Expr::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            check_written_sizes(expr)?;
+            check_written_sizes(pattern)?;
+            escape.as_deref().map_or(Ok(()), check_written_sizes)
+        }
+        Expr::JsonAccess { expr, path, .. } => {
+            check_written_sizes(expr)?;
+            check_written_sizes(path)
+        }
+        Expr::FunctionCall {
+            args,
+            order_by,
+            filter,
+            ..
+        } => {
+            if let FunctionArgs::List(args) = args {
+                args.iter().try_for_each(check_written_sizes)?;
+            }
+            for term in order_by {
+                check_written_sizes(&term.expr)?;
+            }
+            filter.as_deref().map_or(Ok(()), check_written_sizes)
+        }
+        Expr::RowValue(items, _) => items.iter().try_for_each(check_written_sizes),
+        Expr::Raise { message, .. } => message.as_deref().map_or(Ok(()), check_written_sizes),
+        Expr::Exists { .. }
+        | Expr::Subquery(..)
+        | Expr::Literal(..)
+        | Expr::BoundOuterValue { .. }
+        | Expr::Column(..)
+        | Expr::Placeholder(..) => Ok(()),
+    }
+}
+
+/// [`check_written_sizes`] over a RETURNING list.
+fn check_written_result_columns(columns: &[ResultColumn]) -> Result<(), RowValueMisused> {
+    for column in columns {
+        if let ResultColumn::Expr { expr, .. } = column {
+            check_written_sizes(expr)?;
+        }
+    }
+    Ok(())
 }
 
 /// `expr` is a WHERE or ON clause. Each top-level AND conjunct that stock's
@@ -618,9 +774,11 @@ fn check_upsert(upsert: &UpsertClause) -> Check {
     let mut changed = false;
     if let Some(target) = &upsert.target {
         for column in &target.columns {
+            check_written_sizes(&column.expr)?;
             changed |= check_scalar(&column.expr)?;
         }
         if let Some(expr) = &target.where_clause {
+            check_written_sizes(expr)?;
             changed |= check_scalar(expr)?;
         }
     }
@@ -629,8 +787,12 @@ fn check_upsert(upsert: &UpsertClause) -> Check {
         where_clause,
     } = &upsert.action
     {
+        for assignment in assignments {
+            check_written_sizes(&assignment.value)?;
+        }
         changed |= check_assignments(assignments)?;
         if let Some(expr) = where_clause {
+            check_written_sizes(expr)?;
             changed |= check_scalar(expr)?;
         }
     }
@@ -641,6 +803,11 @@ fn check_insert(insert: &InsertStatement) -> Check {
     let mut changed = check_with(insert.with.as_ref())?;
     match &insert.source {
         InsertSource::Values(rows) => {
+            // Rows after the first make the VALUES a SELECT, which expands
+            // its `*` first (bd-sxsf7).
+            if let [row] = rows.as_slice() {
+                row.iter().try_for_each(check_written_sizes)?;
+            }
             for expr in rows.iter().flatten() {
                 changed |= check_scalar(expr)?;
             }
@@ -651,11 +818,27 @@ fn check_insert(insert: &InsertStatement) -> Check {
     for upsert in &insert.upsert {
         changed |= check_upsert(upsert)?;
     }
+    check_written_result_columns(&insert.returning)?;
     Ok(changed | check_result_columns(&insert.returning)?)
 }
 
 fn check_update(update: &UpdateStatement) -> Check {
     let mut changed = check_with(update.with.as_ref())?;
+    // bd-sxsf7: an UPDATE ... FROM codes its SET values and WHERE in a SELECT
+    // (sqlite3Update's nChangeFrom), and an ORDER BY or LIMIT moves the WHERE
+    // into one (sqlite3LimitWhere); a SELECT expands its `*` first.
+    if update.from.is_none() {
+        for assignment in &update.assignments {
+            check_written_sizes(&assignment.value)?;
+        }
+        if update.order_by.is_empty()
+            && update.limit.is_none()
+            && let Some(expr) = &update.where_clause
+        {
+            check_written_sizes(expr)?;
+        }
+    }
+    check_written_result_columns(&update.returning)?;
     changed |= check_assignments(&update.assignments)?;
     if let Some(from) = &update.from {
         changed |= check_from(from)?;
@@ -670,6 +853,14 @@ fn check_update(update: &UpdateStatement) -> Check {
 
 fn check_delete(delete: &DeleteStatement) -> Check {
     let mut changed = check_with(delete.with.as_ref())?;
+    // bd-sxsf7: as in an UPDATE without FROM.
+    if delete.order_by.is_empty()
+        && delete.limit.is_none()
+        && let Some(expr) = &delete.where_clause
+    {
+        check_written_sizes(expr)?;
+    }
+    check_written_result_columns(&delete.returning)?;
     if let Some(expr) = &delete.where_clause {
         changed |= check_where(expr)?;
     }
@@ -1278,7 +1469,7 @@ fn lower_statement(statement: &mut Statement) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ColumnRef, SelectBody};
+    use crate::{ColumnRef, CompoundOp, SelectBody};
 
     fn int(value: i64) -> Expr {
         Expr::Literal(Literal::Integer(value), Span::ZERO)
@@ -1501,6 +1692,97 @@ mod tests {
             Expr::Subquery(Box::new(star), Span::ZERO),
         );
         assert_eq!(lowered(unknown.clone()), Ok(unknown));
+    }
+
+    #[test]
+    fn unexpanded_positions_size_a_star_subquery_by_its_text() {
+        // bd-sxsf7: `(SELECT *, ...)` before its `*` is expanded.
+        let star_select = |rest: Vec<Expr>| {
+            let mut select = select_of(rest);
+            if let SelectCore::Select { columns, .. } = &mut select.body.select {
+                columns.insert(0, ResultColumn::Star);
+            }
+            select
+        };
+        let star = |rest: Vec<Expr>| Expr::Subquery(Box::new(star_select(rest)), Span::ZERO);
+        let pair = || row(vec![col("a"), col("n")]);
+        let eq = cmp(pair(), BinaryOp::Eq, star(Vec::new()));
+        // One written column against two; a SELECT statement's check leaves
+        // the width to the expansion instead.
+        assert_eq!(check_written_sizes(&eq), Err(RowValueMisused));
+        assert_eq!(check_scalar(&eq), Ok(false));
+        // `*, 1` is two written columns, and two `*` subqueries one each.
+        assert_eq!(
+            check_written_sizes(&cmp(pair(), BinaryOp::Eq, star(vec![int(1)]))),
+            Ok(())
+        );
+        assert_eq!(
+            check_written_sizes(&cmp(star(Vec::new()), BinaryOp::Eq, star(Vec::new()))),
+            Ok(())
+        );
+        // Below NOT, and as a BETWEEN bound.
+        let not_eq = Expr::UnaryOp {
+            op: UnaryOp::Not,
+            expr: Box::new(eq.clone()),
+            span: Span::ZERO,
+        };
+        assert_eq!(check_written_sizes(&not_eq), Err(RowValueMisused));
+        let between = |low: Expr| Expr::Between {
+            expr: Box::new(pair()),
+            low: Box::new(low),
+            high: Box::new(row(vec![int(9), int(9)])),
+            not: false,
+            span: Span::ZERO,
+        };
+        assert_eq!(
+            check_written_sizes(&between(star(Vec::new()))),
+            Err(RowValueMisused)
+        );
+        assert_eq!(
+            check_written_sizes(&between(row(vec![int(1), int(1)]))),
+            Ok(())
+        );
+        // A compound has the written width of its last SELECT.
+        let compound_eq = |mut first: SelectStatement, last: SelectStatement| {
+            first
+                .body
+                .compounds
+                .push((CompoundOp::Union, last.body.select));
+            cmp(
+                pair(),
+                BinaryOp::Eq,
+                Expr::Subquery(Box::new(first), Span::ZERO),
+            )
+        };
+        assert_eq!(
+            check_written_sizes(&compound_eq(
+                select_of(vec![int(2), int(3)]),
+                star_select(Vec::new())
+            )),
+            Err(RowValueMisused)
+        );
+        assert_eq!(
+            check_written_sizes(&compound_eq(
+                star_select(Vec::new()),
+                select_of(vec![int(2), int(3)])
+            )),
+            Ok(())
+        );
+        // Not tested there: a vector IN, and a comparison inside a subquery,
+        // which is expanded before its own expressions are resolved.
+        let vector_in = Expr::In {
+            expr: Box::new(pair()),
+            set: InSet::Subquery(Box::new(star_select(Vec::new()))),
+            not: false,
+            span: Span::ZERO,
+        };
+        assert_eq!(check_written_sizes(&vector_in), Ok(()));
+        let nested = Expr::Exists {
+            subquery: Box::new(select_of(vec![eq])),
+            not: false,
+            span: Span::ZERO,
+        };
+        assert_eq!(check_written_sizes(&nested), Ok(()));
     }
 
     #[test]

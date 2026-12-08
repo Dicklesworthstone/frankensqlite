@@ -14953,8 +14953,9 @@ async fn trigger_when_matches_slow(
 ) -> Result<bool> {
     let mut bound_expr = expr.clone();
     // bd-s7gqh: a WHEN clause is not a statement, so it does not pass the
-    // statement rewrite stage; check and expand its row values here.
-    fsqlite_ast::row_value::check_and_lower_row_values_in_expr(&mut bound_expr)
+    // statement rewrite stage; check and expand its row values here. Stock
+    // resolves it before it expands a subquery's `*` (bd-sxsf7).
+    fsqlite_ast::row_value::check_and_lower_unexpanded_row_values_in_expr(&mut bound_expr)
         .map_err(|misused| FrankenError::FunctionError(misused.to_string()))?;
     // bd-f5s4w: see `bind_trigger_body_statement`.
     if pin_main_relations {
@@ -60511,16 +60512,61 @@ impl Connection {
         // without a row value is only walked, not cloned. The expansion
         // repeats operands, so placeholders are numbered first, in text order
         // as stock numbers them: a repeated `?` would take a new number.
-        if fsqlite_ast::row_value::check_statement_row_values(statement)
-            .map_err(|misused| FrankenError::FunctionError(misused.to_string()))?
-        {
-            let mut lowered = number_statement_placeholders(statement)?;
-            fsqlite_ast::row_value::lower_row_values_in_statement(&mut lowered);
-            let rewritten = Box::pin(self.rewrite_subquery_statement(&lowered, params))
-                .await?
-                .into_owned();
-            return Ok(Cow::Owned(rewritten));
+        // A comparison with a `SELECT *`, compound or VALUES subquery is not
+        // expanded, since its text does not give the width, but it may compare
+        // row values all the same (bd-sxsf7).
+        let row_values = fsqlite_ast::row_value::check_statement_row_values(statement)
+            .map_err(|misused| FrankenError::FunctionError(misused.to_string()))?;
+        if row_values || statement_contains_expr_leaf(statement, ExprLeaf::RowValueSubquery) {
+            let mut numbered = number_statement_placeholders(statement)?;
+            // bd-sxsf7 / bd-liseu: a statement with a subquery is rewritten
+            // first, so an uncorrelated subquery that a comparison reads as a
+            // row value runs once and becomes the row value of its first row
+            // before the lowering splits what is left, a correlated subquery,
+            // into one copy per column. The rewrite also gives a `*`, compound
+            // or VALUES subquery its width, so the statement is checked again.
+            if statement_contains_rewritable_subquery(&numbered) {
+                let mut rewritten = Box::pin(self.rewrite_statement_subqueries(&numbered, params))
+                    .await?
+                    .into_owned();
+                // The rewrite leaves some subqueries for later: one under an
+                // AND / OR, a grouped HAVING's, an expression-only SELECT's,
+                // and everything inside a correlated subquery. Their row-value
+                // operands still run once, here. A prepare leaves every one as
+                // written: each execution runs this stage with its own
+                // parameters and data (see `compile_and_wrap`), and a value
+                // folded now would outlive a change to the data.
+                if !self.prepare_subquery_rewrite.get() {
+                    Box::pin(fold_kept_row_value_operands(&mut rewritten, self, params)).await?;
+                } else if keeps_row_value_operand(&rewritten, self)? {
+                    return Ok(Cow::Owned(rewritten));
+                }
+                if fsqlite_ast::row_value::check_statement_row_values(&rewritten)
+                    .map_err(|misused| FrankenError::FunctionError(misused.to_string()))?
+                {
+                    fsqlite_ast::row_value::lower_row_values_in_statement(&mut rewritten);
+                }
+                return Ok(Cow::Owned(rewritten));
+            }
+            if row_values {
+                fsqlite_ast::row_value::lower_row_values_in_statement(&mut numbered);
+                let rewritten = Box::pin(self.rewrite_subquery_statement(&numbered, params))
+                    .await?
+                    .into_owned();
+                return Ok(Cow::Owned(rewritten));
+            }
         }
+        self.rewrite_statement_subqueries(statement, params).await
+    }
+
+    /// [`Self::rewrite_subquery_statement`] past its row-value stage: the
+    /// statement-shape rewrites (leading parenthesized joins, grouped cores,
+    /// outer result aliases), then the subquery folds.
+    async fn rewrite_statement_subqueries<'a>(
+        &self,
+        statement: &'a Statement,
+        params: Option<&[SqliteValue]>,
+    ) -> Result<Cow<'a, Statement>> {
         // bd-1ht9p: a leading parenthesized join is an ordinary join list.
         if let Statement::Select(select) = statement
             && select_has_leading_paren_join(select)
@@ -68604,9 +68650,14 @@ impl Connection {
                 may_observe_change_tracking,
             );
         }
+        // bd-liseu: a row-value subquery operand the prepare's rewrite kept as
+        // written runs once per execution, in that execution's rewrite.
+        let keeps_row_values = keeps_row_value_operand(statement, self)?;
         match statement {
-            Statement::Select(_) if self.prepared_select_requires_dispatch(statement) => self
-                .deferred_prepared_select(
+            Statement::Select(_)
+                if keeps_row_values || self.prepared_select_requires_dispatch(statement) =>
+            {
+                self.deferred_prepared_select(
                     sql,
                     original_sql,
                     statement,
@@ -68615,7 +68666,8 @@ impl Connection {
                     prepared_column_names,
                     prepared_query_fast_path,
                     may_observe_change_tracking,
-                ),
+                )
+            }
             Statement::Select(select) if is_expression_only_select(select) => {
                 let compile_registry = registry
                     .as_ref()
@@ -169886,6 +169938,9 @@ enum ExprLeaf {
     /// An `AND` / `OR` with a constant operand, which a coder or a filter fold
     /// may reduce to one operand (bd-1bque).
     ConstantAndOrOperand,
+    /// A comparison, BETWEEN or simple CASE whose text may compare a subquery
+    /// as a row value (bd-liseu).
+    RowValueSubquery,
 }
 
 fn select_contains_expr_leaf(select: &SelectStatement, leaf: ExprLeaf) -> bool {
@@ -224888,11 +224943,8 @@ fn eval_join_row_value_comparison(
     let left_elems = row_value_operand_elements(left_expr);
     let right_elems = row_value_operand_elements(right_expr);
     if left_elems.len() != right_elems.len() {
-        return Err(FrankenError::function_error(format!(
-            "row value comparison operands have mismatched widths ({} vs {})",
-            left_elems.len(),
-            right_elems.len()
-        )));
+        // Stock's resolver rejects operands of different sizes (bd-sxsf7).
+        return Err(FrankenError::function_error("row value misused"));
     }
     let left_vals = left_elems
         .iter()
