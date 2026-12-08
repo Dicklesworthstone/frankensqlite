@@ -570,25 +570,24 @@ fn sqlite_value_to_callback_bytes(value: &SqliteValue) -> Vec<u8> {
     bytes
 }
 
-unsafe fn cache_stmt_text_bytes(stmt: *mut Sqlite3Stmt, i_col: c_int, text: Vec<u8>) -> *const u8 {
-    let s = &mut *stmt;
-    let mut cached = text;
-    cached.push(0);
-
-    if (i_col as usize) < s.text_cache.len() {
-        s.text_cache[i_col as usize] = Some(cached);
-        return s.text_cache[i_col as usize]
-            .as_ref()
-            .map_or(std::ptr::null(), Vec::as_ptr);
+/// The NUL-terminated text of `value`, column `i_col` of the current row,
+/// built on first use and kept until the next step, reset or finalize. A
+/// repeated call returns that same buffer: stock's sqlite3_column_text
+/// pointer stays valid until then, and replacing the buffer freed the one an
+/// earlier call had returned (bd-ava5f).
+unsafe fn cache_stmt_text_bytes(
+    stmt: *mut Sqlite3Stmt,
+    i_col: c_int,
+    value: &SqliteValue,
+) -> *const u8 {
+    let cache = &mut (*stmt).text_cache;
+    let index = i_col as usize;
+    if cache.len() <= index {
+        cache.resize(index + 1, None);
     }
-
-    while s.text_cache.len() <= i_col as usize {
-        s.text_cache.push(None);
-    }
-    s.text_cache[i_col as usize] = Some(cached);
-    s.text_cache[i_col as usize]
-        .as_ref()
-        .map_or(std::ptr::null(), Vec::as_ptr)
+    cache[index]
+        .get_or_insert_with(|| sqlite_value_to_callback_bytes(value))
+        .as_ptr()
 }
 
 fn sqlite_value_to_text_bytes(value: &SqliteValue) -> Vec<u8> {
@@ -1668,12 +1667,12 @@ pub unsafe extern "C" fn sqlite3_column_text(
         return std::ptr::null();
     }
 
-    let text = match current_value_ref(stmt, i_col) {
+    let value = match current_value_ref(stmt, i_col) {
         Some(SqliteValue::Null) | None => return std::ptr::null(),
-        Some(value) => sqlite_value_to_text_bytes(value),
+        Some(value) => value,
     };
 
-    cache_stmt_text_bytes(stmt, i_col, text).cast()
+    cache_stmt_text_bytes(stmt, i_col, value).cast()
 }
 
 /// Get a blob pointer from column `i_col`.
@@ -1710,7 +1709,7 @@ pub unsafe extern "C" fn sqlite3_column_blob(
             }
         }
         Some(value @ (SqliteValue::Integer(_) | SqliteValue::Float(_))) => {
-            cache_stmt_text_bytes(stmt, i_col, sqlite_value_to_text_bytes(value)).cast()
+            cache_stmt_text_bytes(stmt, i_col, value).cast()
         }
         _ => std::ptr::null(),
     }
@@ -2418,6 +2417,60 @@ mod tests {
                 std::slice::from_raw_parts(float_blob.cast::<u8>(), float_len),
                 b"3.5"
             );
+
+            sqlite3_finalize(stmt);
+            sqlite3_close(db);
+        }
+    }
+
+    /// bd-ava5f: reading a column as text again in the same row returns the
+    /// buffer the first call returned, as stock does (the pointer stays
+    /// valid until the next step, reset or finalize). The old code built a
+    /// new buffer before dropping the first, so its second pointer always
+    /// differed and the first one dangled.
+    #[test]
+    fn test_repeated_column_text_keeps_the_first_pointer() {
+        unsafe {
+            let db = open_memory();
+
+            let sql =
+                CString::new("SELECT 'abc', 42, 3.5 UNION ALL SELECT 'xyz', 7, 0.25;").unwrap();
+            let mut stmt: *mut Sqlite3Stmt = ptr::null_mut();
+            assert_eq!(
+                sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut()),
+                SQLITE_OK
+            );
+
+            for (texts, numbers) in [
+                (["abc", "42", "3.5"], [42, 3]),
+                (["xyz", "7", "0.25"], [7, 0]),
+            ] {
+                assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+                let first: Vec<*const c_char> =
+                    (0..3).map(|i| sqlite3_column_text(stmt, i)).collect();
+                for (i, expected) in texts.iter().enumerate() {
+                    let i_col = i as c_int;
+                    assert_eq!(
+                        sqlite3_column_text(stmt, i_col),
+                        first[i],
+                        "text twice, col {i}"
+                    );
+                    assert_eq!(CStr::from_ptr(first[i]).to_bytes(), expected.as_bytes());
+                    assert_eq!(sqlite3_column_bytes(stmt, i_col) as usize, expected.len());
+                }
+                // A number read as text, then as a blob, is the same buffer.
+                for (i, (&pointer, expected)) in first.iter().zip(texts).enumerate().skip(1) {
+                    assert_eq!(
+                        sqlite3_column_blob(stmt, i as c_int).cast::<c_char>(),
+                        pointer,
+                        "blob after text, col {i}"
+                    );
+                    assert_eq!(CStr::from_ptr(pointer).to_bytes(), expected.as_bytes());
+                }
+                assert_eq!(sqlite3_column_int(stmt, 1), numbers[0]);
+                assert_eq!(sqlite3_column_int(stmt, 2), numbers[1]);
+            }
+            assert_eq!(sqlite3_step(stmt), SQLITE_DONE);
 
             sqlite3_finalize(stmt);
             sqlite3_close(db);
