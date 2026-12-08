@@ -10166,6 +10166,17 @@ impl TableRowSink<'_, '_> {
 /// source name (alias or table name) and its named output columns.
 type ResolvedViewFromSource = (Option<String>, Vec<(String, ViewColumnType)>);
 
+/// The column names of one FROM clause that its statement's bare result
+/// columns are named by, each expansion read once however many columns name it
+/// (bd-g2cjb).
+#[derive(Default)]
+struct BoundSourceNames {
+    /// The whole FROM's, for an unqualified reference.
+    unqualified: Option<Vec<String>>,
+    /// Those of the source a qualifier names, `None` when it names none.
+    named: HashMap<QualifiedName, Option<Vec<String>>>,
+}
+
 #[derive(Clone, Default)]
 struct ViewColumnType {
     declaration: Option<String>,
@@ -61982,6 +61993,15 @@ impl Connection {
                 sql,
             );
         }
+        // A column, even under COLLATE or `likely()`, takes its declared
+        // name over that text (bd-g2cjb).
+        self.resolve_bare_column_result_names(
+            select_stmt,
+            &mut col_names,
+            &result_column_widths,
+            &[],
+            &mut Vec::new(),
+        );
         // Derive each column's affinity from the SELECT result-column decltype
         // (via the AST), matching C SQLite CTAS. Sniffing the first materialized
         // value instead coerced mixed storage classes to one affinity, e.g.
@@ -68505,6 +68525,17 @@ impl Connection {
             let _orig_sql = name_source.map(|_| self.enter_source_sql(Arc::from(original_sql)));
             result_column_widths = self.prepared_statement_column_names(source_statement).1;
         }
+        // A bare column takes its declared name, resolved against the
+        // statement as written (bd-g2cjb).
+        if let Statement::Select(source_select) = source_statement {
+            self.resolve_bare_column_result_names(
+                source_select,
+                &mut prepared_column_names,
+                &result_column_widths,
+                &[],
+                &mut Vec::new(),
+            );
+        }
         let (full_column_names, short_column_names) = {
             let state = self.pragma_state.borrow();
             (state.full_column_names, state.short_column_names)
@@ -74949,13 +74980,54 @@ impl Connection {
                 }
                 ResultColumn::Expr { expr, alias } => names.push(match (alias, expr) {
                     (Some(alias), _) => alias.clone(),
-                    (None, Expr::Column(column_ref, _)) => column_ref.column.to_string(),
+                    // The target's declared name, as a resolved SELECT names
+                    // it (bd-g2cjb).
+                    (None, Expr::Column(column_ref, _)) => self
+                        .returning_column_declared_name(column_ref, table)
+                        .unwrap_or_else(|| column_ref.column.to_string()),
                     (None, other) => other.to_string(),
                 }),
             }
             widths.push(names.len() - start);
         }
         (names, widths)
+    }
+
+    /// The declared name of the DML target `table`'s column that
+    /// `column_ref` names, or for a rowid alias its INTEGER PRIMARY KEY
+    /// column, else `rowid`. `None` for a reference qualified by another
+    /// source (an `UPDATE ... FROM` table).
+    fn returning_column_declared_name(
+        &self,
+        column_ref: &fsqlite_ast::ColumnRef,
+        table: &str,
+    ) -> Option<String> {
+        if column_ref
+            .table
+            .as_deref()
+            .is_some_and(|qualifier| !qualifier.eq_ignore_ascii_case(table))
+        {
+            return None;
+        }
+        let written = column_ref.column.as_ref();
+        let schema = self.schema.borrow();
+        let target = schema
+            .iter()
+            .find(|candidate| candidate.name.eq_ignore_ascii_case(table))?;
+        if let Some(column) = target
+            .columns
+            .iter()
+            .find(|column| column.name.eq_ignore_ascii_case(written))
+        {
+            return Some(column.name.clone());
+        }
+        (is_rowid_alias(written) && !target.without_rowid).then(|| {
+            target
+                .columns
+                .iter()
+                .find(|column| column.is_ipk)
+                .map_or_else(|| "rowid".to_owned(), |column| column.name.clone())
+        })
     }
 
     fn select_result_column_names(
@@ -75064,6 +75136,247 @@ impl Connection {
         (resolved, widths)
     }
 
+    /// [`Self::select_result_column_names_with_widths`] as stock names the
+    /// columns of a statement it has resolved: the result header
+    /// (sqlite3GenerateColumnNames), and a view's or `CREATE TABLE ... AS`
+    /// table's columns (sqlite3ColumnsFromExprList after
+    /// sqlite3SelectPrep). An unaliased bare column reference takes the
+    /// declared name of the column it binds to (`SELECT A FROM t(a)` is
+    /// `a`), and a rowid alias the table's INTEGER PRIMARY KEY column, else
+    /// `rowid` (bd-g2cjb). A FROM subquery's or CTE's own columns are named
+    /// before resolution and keep the written spelling; the function above
+    /// names those.
+    fn resolved_select_result_column_names(
+        &self,
+        select: &SelectStatement,
+        outer_ctes: &[&[fsqlite_ast::Cte]],
+        active_ctes: &mut Vec<usize>,
+    ) -> (Vec<String>, Vec<usize>) {
+        self.with_warmed_source_names(select, true, outer_ctes, active_ctes, |active_ctes| {
+            let (mut names, widths) =
+                self.select_result_column_names_with_widths_direct(select, outer_ctes, active_ctes);
+            self.bind_bare_column_result_names(
+                select,
+                &mut names,
+                &widths,
+                outer_ctes,
+                active_ctes,
+            );
+            (names, widths)
+        })
+    }
+
+    /// Rename `names` (`widths[i]` of them per result column of `select`)
+    /// as [`Self::resolved_select_result_column_names`] does. A prepared
+    /// statement applies it to the statement as written, since a rewrite
+    /// can flatten a FROM subquery whose columns keep the written spelling.
+    fn resolve_bare_column_result_names(
+        &self,
+        select: &SelectStatement,
+        names: &mut [String],
+        widths: &[usize],
+        outer_ctes: &[&[fsqlite_ast::Cte]],
+        active_ctes: &mut Vec<usize>,
+    ) {
+        self.with_warmed_source_names(select, true, outer_ctes, active_ctes, |active_ctes| {
+            self.bind_bare_column_result_names(select, names, widths, outer_ctes, active_ctes);
+        });
+    }
+
+    /// The renaming itself, once the names of `select`'s sources are at hand.
+    fn bind_bare_column_result_names(
+        &self,
+        select: &SelectStatement,
+        names: &mut [String],
+        widths: &[usize],
+        outer_ctes: &[&[fsqlite_ast::Cte]],
+        active_ctes: &mut Vec<usize>,
+    ) {
+        let SelectCore::Select {
+            columns,
+            from: Some(from),
+            ..
+        } = &select.body.select
+        else {
+            return;
+        };
+        if widths.len() != columns.len() || widths.iter().sum::<usize>() != names.len() {
+            return;
+        }
+        let mut visible_ctes = Cow::Borrowed(outer_ctes);
+        if let Some(with) = &select.with {
+            visible_ctes.to_mut().push(&with.ctes);
+        }
+        let mut source_names = BoundSourceNames::default();
+        let mut position = 0;
+        for (column, &width) in columns.iter().zip(widths) {
+            if width == 1
+                && let ResultColumn::Expr { expr, alias: None } = column
+                && let Expr::Column(col_ref, _) = self.skip_collate_and_likely(expr)
+                && let Some(name) = self.bound_column_declared_name(
+                    col_ref,
+                    from,
+                    &visible_ctes,
+                    active_ctes,
+                    &mut source_names,
+                )
+            {
+                names[position] = name;
+            }
+            position += width;
+        }
+    }
+
+    /// `expr` without the COLLATE and `likely()` / `unlikely()` /
+    /// `likelihood()` wrappers that stock's sqlite3ExprSkipCollateAndLikely
+    /// looks through when it names a view's or CREATE TABLE AS table's
+    /// column (`likely(A)` names it `a`). A result header names a wrapped
+    /// column by its text instead; the source-text overlay restores that.
+    fn skip_collate_and_likely<'e>(&self, mut expr: &'e Expr) -> &'e Expr {
+        loop {
+            match expr {
+                Expr::Collate { expr: inner, .. } => expr = inner,
+                Expr::FunctionCall {
+                    name,
+                    args: FunctionArgs::List(args),
+                    distinct: false,
+                    order_by,
+                    filter: None,
+                    over: None,
+                    ..
+                } if order_by.is_empty()
+                    && !self.scalar_function_overridden.get()
+                    && (((name.eq_ignore_ascii_case("likely")
+                        || name.eq_ignore_ascii_case("unlikely"))
+                        && args.len() == 1)
+                        || (name.eq_ignore_ascii_case("likelihood") && args.len() == 2)) =>
+                {
+                    expr = &args[0];
+                }
+                _ => return expr,
+            }
+        }
+    }
+
+    /// The declared name of the `from` column that `col_ref` binds to; for a
+    /// rowid alias that no source column claims, the bound table's INTEGER
+    /// PRIMARY KEY column or `rowid`. `None` when nothing in `from` claims
+    /// it (a hidden column, or a reference stock refuses).
+    fn bound_column_declared_name(
+        &self,
+        col_ref: &fsqlite_ast::ColumnRef,
+        from: &FromClause,
+        visible_ctes: &[&[fsqlite_ast::Cte]],
+        active_ctes: &mut Vec<usize>,
+        source_names: &mut BoundSourceNames,
+    ) -> Option<String> {
+        let written = col_ref.column.as_ref();
+        let qualifier = col_ref.table.as_deref().map(|table| QualifiedName {
+            schema: col_ref.schema.as_deref().map(str::to_owned),
+            name: table.to_owned(),
+        });
+        let candidates = match &qualifier {
+            Some(source_name) => source_names
+                .named
+                .entry(source_name.clone())
+                .or_insert_with(|| {
+                    self.named_source_result_column_names(
+                        from,
+                        source_name,
+                        visible_ctes,
+                        active_ctes,
+                    )
+                })
+                .as_ref()?,
+            None => source_names.unqualified.get_or_insert_with(|| {
+                self.from_clause_result_column_names(from, visible_ctes, active_ctes)
+            }),
+        };
+        let declared = candidates
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(written))
+            .cloned();
+        if declared.is_some() || !is_rowid_alias(written) {
+            return declared;
+        }
+        // An unqualified rowid alias over several sources is ambiguous.
+        let source = match &qualifier {
+            Some(source_name) => find_named_source(from, source_name)?,
+            None if from.joins.is_empty() => &from.source,
+            None => return None,
+        };
+        let TableOrSubquery::Table { name, .. } = source else {
+            return None;
+        };
+        if name.schema.is_none() && find_cte_definition(visible_ctes, &name.name).is_some() {
+            return None;
+        }
+        self.table_rowid_alias_result_name(name)
+    }
+
+    /// What stock names a rowid alias of the rowid table `name`: its INTEGER
+    /// PRIMARY KEY column, else `rowid`. `None` for a view or a WITHOUT
+    /// ROWID table.
+    fn table_rowid_alias_result_name(&self, name: &QualifiedName) -> Option<String> {
+        self.with_rowid_table_schema(name, &|table| {
+            table
+                .columns
+                .iter()
+                .find(|column| column.is_ipk)
+                .map_or_else(|| "rowid".to_owned(), |column| column.name.clone())
+        })
+    }
+
+    /// The type stock's columnType gives a rowid alias of the rowid table
+    /// `name`: its INTEGER PRIMARY KEY column's declaration, else
+    /// `INTEGER`. `None` for a view or a WITHOUT ROWID table.
+    fn table_rowid_alias_decltype(&self, name: &QualifiedName) -> Option<ViewColumnType> {
+        self.with_rowid_table_schema(name, &|table| {
+            table
+                .columns
+                .iter()
+                .find(|column| column.is_ipk)
+                .map_or_else(
+                    || ViewColumnType {
+                        declaration: Some("INTEGER".to_owned()),
+                        affinity: Some(TypeAffinity::Integer),
+                    },
+                    ViewColumnType::from_column,
+                )
+        })
+    }
+
+    /// `read` over the schema of the rowid table `name`: TEMP before MAIN
+    /// when unqualified, an attachment's table on its own connection.
+    /// `None` for a view or a WITHOUT ROWID table.
+    fn with_rowid_table_schema<T>(
+        &self,
+        name: &QualifiedName,
+        read: &dyn Fn(&TableSchema) -> T,
+    ) -> Option<T> {
+        let scope = match name.schema.as_deref() {
+            None if self.table_exists_for_scope(&name.name, PragmaSchemaScope::Temp) => {
+                PragmaSchemaScope::Temp
+            }
+            None => PragmaSchemaScope::Main,
+            Some(schema) if schema.eq_ignore_ascii_case("main") => PragmaSchemaScope::Main,
+            Some(schema) if schema.eq_ignore_ascii_case("temp") => PragmaSchemaScope::Temp,
+            Some(schema) => {
+                return self
+                    .with_attached_connection(schema, |attached| {
+                        Ok(attached
+                            .with_rowid_table_schema(&QualifiedName::bare(name.name.clone()), read))
+                    })
+                    .ok()
+                    .flatten();
+            }
+        };
+        self.with_local_table_schema(&name.name, scope, |table| {
+            (!table.without_rowid).then(|| read(table))
+        })
+        .flatten()
+    }
+
     /// Resolve the source declarations and expression affinities that
     /// `PRAGMA table_info(<view>)` uses for each output column.
     fn view_result_column_decltypes<'view>(
@@ -75129,11 +75442,92 @@ impl Connection {
                     }
                 }
                 ResultColumn::Expr { expr, .. } => {
-                    out.push(Self::resolve_view_expr_decltype(expr, &sources, &joined_columns));
+                    // A COLLATE keeps only the affinity, as for any column.
+                    let mut collated = false;
+                    let mut inner = expr;
+                    while let Expr::Collate { expr: wrapped, .. } = inner {
+                        collated = true;
+                        inner = wrapped;
+                    }
+                    let rowid_alias_type = match (inner, from) {
+                        (Expr::Column(col_ref, _), Some(from_clause)) => self
+                            .view_rowid_alias_decltype(
+                                col_ref,
+                                from_clause,
+                                &visible_ctes,
+                                &sources,
+                                &joined_columns,
+                            )
+                            .map(|column_type| {
+                                if collated {
+                                    ViewColumnType {
+                                        declaration: None,
+                                        affinity: column_type.affinity,
+                                    }
+                                } else {
+                                    column_type
+                                }
+                            }),
+                        _ => None,
+                    };
+                    out.push(rowid_alias_type.unwrap_or_else(|| {
+                        Self::resolve_view_expr_decltype(expr, &sources, &joined_columns)
+                    }));
                 }
             }
         }
         out
+    }
+
+    /// The type of a rowid alias that no FROM column claims, as stock's
+    /// columnType reads it: the bound table's INTEGER PRIMARY KEY
+    /// declaration, else `INTEGER` (bd-g2cjb). `None` for any other
+    /// reference.
+    fn view_rowid_alias_decltype(
+        &self,
+        col_ref: &ColumnRef,
+        from: &FromClause,
+        visible_ctes: &[&[fsqlite_ast::Cte]],
+        sources: &[ResolvedViewFromSource],
+        joined_columns: &[(String, ViewColumnType)],
+    ) -> Option<ViewColumnType> {
+        let written = col_ref.column.as_ref();
+        if !is_rowid_alias(written) {
+            return None;
+        }
+        let claims = |columns: &[(String, ViewColumnType)]| {
+            columns
+                .iter()
+                .any(|(column, _)| column.eq_ignore_ascii_case(written))
+        };
+        let source = match col_ref.table.as_deref() {
+            Some(qualifier) => {
+                if sources.iter().any(|(name, columns)| {
+                    name.as_deref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(qualifier))
+                        && claims(columns)
+                }) {
+                    return None;
+                }
+                find_named_source(
+                    from,
+                    &QualifiedName {
+                        schema: col_ref.schema.as_deref().map(str::to_owned),
+                        name: qualifier.to_owned(),
+                    },
+                )?
+            }
+            // An unqualified rowid alias over several sources is ambiguous.
+            None if from.joins.is_empty() && !claims(joined_columns) => &from.source,
+            None => return None,
+        };
+        let TableOrSubquery::Table { name, .. } = source else {
+            return None;
+        };
+        if name.schema.is_none() && find_cte_definition(visible_ctes, &name.name).is_some() {
+            return None;
+        }
+        self.table_rowid_alias_decltype(name)
     }
 
     /// Resolve one FROM source to (effective name, columns-with-decltypes). Base
@@ -75374,7 +75768,8 @@ impl Connection {
     fn view_metadata_names(&self, view: &ViewDef, query: &SelectStatement) -> Vec<String> {
         let columns = if view.columns.is_empty() {
             let _view_sql = self.enter_source_sql(Arc::clone(&view.create_sql));
-            self.select_result_column_names(query, &[], &mut Vec::new())
+            self.resolved_select_result_column_names(query, &[], &mut Vec::new())
+                .0
         } else {
             view.columns.clone()
         };
@@ -77279,7 +77674,8 @@ impl Connection {
         self.resolve_view_query_dqs(&dqs_quoted_spans, &create_sql, &mut query, None);
         let _view_sql = self.enter_source_sql(create_sql);
         Some(Self::deduplicate_relation_column_names(
-            self.select_result_column_names(&query, &[], active_ctes),
+            self.resolved_select_result_column_names(&query, &[], active_ctes)
+                .0,
         ))
     }
 
@@ -107469,7 +107865,9 @@ impl Connection {
         }
         self.resolve_view_query_dqs(&dqs_quoted_spans, &create_sql, &mut query, None);
         let _view_sql = self.enter_source_sql(create_sql);
-        Ok(self.select_result_column_names(&query, &[], &mut Vec::new()))
+        Ok(self
+            .resolved_select_result_column_names(&query, &[], &mut Vec::new())
+            .0)
     }
 
     /// bd-oma57: the affinity of each column of a view's table entry, which
@@ -110035,11 +110433,12 @@ impl Connection {
                         let _view_sql = self.enter_source_sql(Arc::clone(&view.create_sql));
                         let inferred_col_names = view.columns.is_empty().then(|| {
                             Self::deduplicate_relation_column_names(
-                                self.select_result_column_names(
+                                self.resolved_select_result_column_names(
                                     &executable_view_query,
                                     &[],
                                     &mut Vec::new(),
-                                ),
+                                )
+                                .0,
                             )
                         });
                         let view_rows = self
@@ -176503,33 +176902,6 @@ fn is_correlated_subquery_with_schema_context(
         &CteScopes::new(),
     );
     probed != *subquery
-}
-
-/// Names available to qualified-column binding directly from a view's
-/// declaration or projection. A wildcard or unnamed expression is opaque.
-fn view_output_column_names(view: &ViewDef) -> Option<Vec<String>> {
-    if !view.columns.is_empty() {
-        return Some(view.columns.clone());
-    }
-    let SelectCore::Select { columns, .. } = &view.query.body.select else {
-        return None;
-    };
-    let mut names = Vec::with_capacity(columns.len());
-    for column in columns {
-        match column {
-            ResultColumn::Expr {
-                alias: Some(alias), ..
-            } => names.push(alias.clone()),
-            ResultColumn::Expr {
-                expr: Expr::Column(column_ref, _),
-                ..
-            } => names.push(column_ref.column.to_string()),
-            ResultColumn::Expr { .. } | ResultColumn::Star | ResultColumn::TableStar(_) => {
-                return None;
-            }
-        }
-    }
-    Some(names)
 }
 
 /// bd-2fong: correlation verdict for the eager subquery-rewrite decision.

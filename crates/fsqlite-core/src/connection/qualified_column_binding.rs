@@ -332,28 +332,29 @@ impl Connection {
         }
         let index = self.view_index_for_scope(name, scope)?;
         let view = self.views.borrow().get(index)?.clone();
-        let columns = view
-            .dqs_quoted_spans
-            .is_empty()
-            .then(|| view_output_column_names(&view))
-            .flatten()
-            .or_else(|| {
-                let mut query = view.query.clone();
-                if !view.temporary {
-                    qualify_persistent_view_relations(&mut query);
-                }
-                self.resolve_view_query_dqs(
-                    &view.dqs_quoted_spans,
-                    &view.create_sql,
-                    &mut query,
-                    None,
-                );
-                let _view_sql = self.enter_source_sql(Arc::clone(&view.create_sql));
-                let resolved = Self::deduplicate_relation_column_names(
-                    self.select_result_column_names(&query, &[], &mut Vec::new()),
-                );
-                (!resolved.is_empty()).then_some(resolved)
-            });
+        // A view without a column list names its columns after resolving its
+        // body: `main.w.id` reads `CREATE VIEW w AS SELECT rowid FROM t(id
+        // INTEGER PRIMARY KEY)` (bd-g2cjb).
+        let columns = if view.columns.is_empty() {
+            let mut query = view.query.clone();
+            if !view.temporary {
+                qualify_persistent_view_relations(&mut query);
+            }
+            self.resolve_view_query_dqs(
+                &view.dqs_quoted_spans,
+                &view.create_sql,
+                &mut query,
+                None,
+            );
+            let _view_sql = self.enter_source_sql(Arc::clone(&view.create_sql));
+            let resolved = Self::deduplicate_relation_column_names(
+                self.resolved_select_result_column_names(&query, &[], &mut Vec::new())
+                    .0,
+            );
+            (!resolved.is_empty()).then_some(resolved)
+        } else {
+            Some(view.columns.clone())
+        };
         Some(QualifiedColumnRelation {
             name: Some(view.name.clone()),
             ..QualifiedColumnRelation::opaque(database, columns)

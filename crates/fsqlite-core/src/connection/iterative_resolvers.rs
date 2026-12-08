@@ -1521,6 +1521,7 @@ impl<'select> SelectColumnReferenceResolver<'_, 'select> {
             }
         };
 
+        let mut resolved_view_names = WarmedResultColumnNames::new(connection);
         let mut frames: Vec<MetaViewFrame> = Vec::new();
         self.view_state
             .borrow_mut()
@@ -1576,7 +1577,22 @@ impl<'select> SelectColumnReferenceResolver<'_, 'select> {
                                     ));
                                 }
                             }
-                            child.compute_select_column_names_cached(&finished.query)?
+                            let mut metadata =
+                                child.compute_select_column_names_cached(&finished.query)?;
+                            // A view names its columns after resolving its
+                            // body, so a bare column binds by its declared
+                            // name and a rowid alias by the table's INTEGER
+                            // PRIMARY KEY column: `CREATE VIEW w AS SELECT
+                            // rowid FROM t(id INTEGER PRIMARY KEY)` has a
+                            // column `id` and no `rowid` (bd-g2cjb). The names
+                            // above keep the written spelling, as a FROM
+                            // subquery's do.
+                            connection.resolve_view_body_result_names(
+                                &finished.query,
+                                &mut metadata.names,
+                                &mut resolved_view_names,
+                            );
+                            metadata
                         };
                         let mut state = self.view_state.borrow_mut();
                         state.metadata_active.remove(&finished.metadata_key);
@@ -6559,9 +6575,17 @@ impl<'a> CteResultMetadataResolver<'a> {
                 AffinityStep::Expr(expr) => match expr {
                     Expr::BoundOuterValue { affinity, .. } => break *affinity,
                     Expr::Column(column, _) => {
-                        break cte_lookup_column_metadata(active_from, column)
+                        break match cte_lookup_column_metadata(active_from, column)
                             .or_else(|| cte_lookup_column_metadata(active_outer, column))
-                            .and_then(|metadata| metadata.affinity);
+                        {
+                            Some(metadata) => metadata.affinity,
+                            // A rowid no source column claims is the integer
+                            // key (stock's sqlite3ExprAffinity: INTEGER for
+                            // iColumn < 0), so `CREATE TABLE c AS SELECT
+                            // rowid FROM t` declares it INT (bd-g2cjb).
+                            None if is_rowid_alias(&column.column) => Some(TypeAffinity::Integer),
+                            None => None,
+                        };
                     }
                     Expr::Cast { type_name, .. } => break Some(type_name.cast_affinity()),
                     Expr::Collate { expr: inner, .. } => {
@@ -6729,24 +6753,63 @@ impl<'a> CteResultMetadataResolver<'a> {
 
 #[derive(Default)]
 pub(super) struct WarmedResultColumnNames {
+    /// Address of the connection whose views `views` names. An attached
+    /// database's connection walks its own views into its own cache.
+    connection: usize,
     pub(super) views: HashMap<String, Vec<String>>,
     pub(super) ctes: HashMap<usize, Vec<String>>,
     pub(super) selects: HashMap<usize, Vec<String>>,
+    /// The view bodies whose CTEs and subqueries `ctes` and `selects` name by
+    /// address, kept so that no later body can take one of those addresses
+    /// and with it another view's column names.
+    #[allow(clippy::vec_box)] // the box is what keeps each body's address
+    view_queries: Vec<Box<SelectStatement>>,
+}
+
+impl WarmedResultColumnNames {
+    fn new(connection: &Connection) -> Self {
+        Self {
+            connection: std::ptr::from_ref(connection).addr(),
+            ..Self::default()
+        }
+    }
+
+    /// Forget everything but the views' names, which no statement's address
+    /// keys, once the statement the cache was filled for is done with.
+    fn keep_only_views(&mut self) {
+        self.ctes.clear();
+        self.selects.clear();
+        self.view_queries.clear();
+    }
+
+    /// `read` with this cache answering the name lookups. The cache another
+    /// connection had installed answers again afterwards.
+    fn installed<T>(&mut self, read: impl FnOnce() -> T) -> T {
+        struct Restore<'c> {
+            cache: &'c mut WarmedResultColumnNames,
+            outer: Option<WarmedResultColumnNames>,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                let installed =
+                    WARMED_RESULT_COL_NAMES.with(|cell| cell.replace(self.outer.take()));
+                if let Some(installed) = installed {
+                    *self.cache = installed;
+                }
+            }
+        }
+        let taken = std::mem::take(self);
+        let _restore = Restore {
+            outer: WARMED_RESULT_COL_NAMES.with(|cell| cell.replace(Some(taken))),
+            cache: self,
+        };
+        read()
+    }
 }
 
 thread_local! {
     static WARMED_RESULT_COL_NAMES: RefCell<Option<WarmedResultColumnNames>> =
         const { RefCell::new(None) };
-}
-
-struct WarmedResultColNamesGuard;
-
-impl Drop for WarmedResultColNamesGuard {
-    fn drop(&mut self) {
-        WARMED_RESULT_COL_NAMES.with(|cell| {
-            *cell.borrow_mut() = None;
-        });
-    }
 }
 
 pub(super) fn lookup_warmed_view_column_names(
@@ -6780,7 +6843,12 @@ pub(super) fn lookup_warmed_select_column_names(select: &SelectStatement) -> Opt
 }
 
 enum NameWarmTask<'a> {
-    EnterSelect(&'a SelectStatement),
+    /// `resolved`: the statement's own columns are named after resolution
+    /// ([`Connection::resolved_select_result_column_names`]).
+    EnterSelect {
+        select: &'a SelectStatement,
+        resolved: bool,
+    },
     RestoreCtes(usize),
     FinishSelect(&'a SelectStatement),
     InspectFrom(&'a FromClause),
@@ -6804,7 +6872,8 @@ struct NameViewFrame {
     index: usize,
     view_key: String,
     create_sql: Arc<str>,
-    query: SelectStatement,
+    /// Boxed so that the address its names are kept by survives the frame.
+    query: Box<SelectStatement>,
 }
 
 impl Connection {
@@ -6814,60 +6883,121 @@ impl Connection {
         outer_ctes: &[&[fsqlite_ast::Cte]],
         active_ctes: &mut Vec<usize>,
     ) -> (Vec<String>, Vec<usize>) {
-        let already_warm = WARMED_RESULT_COL_NAMES.with(|cell| cell.borrow().is_some());
-        if already_warm {
-            return self.select_result_column_names_with_widths_direct(
-                select,
-                outer_ctes,
-                active_ctes,
-            );
-        }
-        let needs_from = matches!(
-            &select.body.select,
-            SelectCore::Select {
-                columns,
-                from: Some(_),
-                ..
-            } if columns
-                .iter()
-                .any(|c| matches!(c, ResultColumn::Star | ResultColumn::TableStar(_)))
-        );
-        if !needs_from {
-            return self.select_result_column_names_with_widths_direct(
-                select,
-                outer_ctes,
-                active_ctes,
-            );
-        }
-        let cache = self.warm_result_column_names_cache(select, outer_ctes, active_ctes);
-        WARMED_RESULT_COL_NAMES.with(|cell| {
-            *cell.borrow_mut() = Some(cache);
+        self.with_warmed_source_names(select, false, outer_ctes, active_ctes, |active_ctes| {
+            self.select_result_column_names_with_widths_direct(select, outer_ctes, active_ctes)
+        })
+    }
+
+    /// `name`, which names `select`'s columns, with the names of the views,
+    /// CTEs and subqueries its FROM reads computed beforehand, so that a
+    /// chain of them is not walked on the native stack. `resolved` as in
+    /// [`NameWarmTask::EnterSelect`].
+    pub(super) fn with_warmed_source_names<T>(
+        &self,
+        select: &SelectStatement,
+        resolved: bool,
+        outer_ctes: &[&[fsqlite_ast::Cte]],
+        active_ctes: &mut Vec<usize>,
+        name: impl FnOnce(&mut Vec<usize>) -> T,
+    ) -> T {
+        let this_connection = std::ptr::from_ref(self).addr();
+        let already_warm = WARMED_RESULT_COL_NAMES.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .is_some_and(|cache| cache.connection == this_connection)
         });
-        let _guard = WarmedResultColNamesGuard;
-        self.select_result_column_names_with_widths_direct(select, outer_ctes, active_ctes)
+        if already_warm
+            || !self.naming_reads_from_sources(select, resolved)
+            || self.reads_only_local_tables(select, outer_ctes)
+        {
+            return name(active_ctes);
+        }
+        let mut cache = WarmedResultColumnNames::new(self);
+        self.warm_result_column_names_cache(select, resolved, outer_ctes, active_ctes, &mut cache);
+        cache.installed(|| name(active_ctes))
+    }
+
+    /// [`Self::resolve_bare_column_result_names`] of a view body, for a caller
+    /// that names a chain of views innermost first: `cache` keeps the names
+    /// of the views already met, so each is walked once.
+    fn resolve_view_body_result_names(
+        &self,
+        body: &SelectStatement,
+        names: &mut [String],
+        cache: &mut WarmedResultColumnNames,
+    ) {
+        if !self.naming_reads_from_sources(body, true) {
+            return;
+        }
+        self.warm_result_column_names_cache(body, true, &[], &[], cache);
+        cache.installed(|| {
+            let (_, widths) =
+                self.select_result_column_names_with_widths_direct(body, &[], &mut Vec::new());
+            self.resolve_bare_column_result_names(body, names, &widths, &[], &mut Vec::new());
+        });
+        cache.keep_only_views();
+    }
+
+    /// Whether naming `select`'s columns takes the names of its FROM sources:
+    /// for a `*`, and for a bare column when the statement is named after
+    /// resolution (bd-g2cjb).
+    fn naming_reads_from_sources(&self, select: &SelectStatement, resolved: bool) -> bool {
+        let SelectCore::Select {
+            columns,
+            from: Some(_),
+            ..
+        } = &select.body.select
+        else {
+            return false;
+        };
+        columns.iter().any(|column| match column {
+            ResultColumn::Star | ResultColumn::TableStar(_) => true,
+            ResultColumn::Expr { expr, alias: None } => {
+                resolved && matches!(self.skip_collate_and_likely(expr), Expr::Column(_, _))
+            }
+            ResultColumn::Expr { alias: Some(_), .. } => false,
+        })
+    }
+
+    /// Whether `select`'s FROM is a plain list of tables on a connection
+    /// without views: nothing in it has names to compute beforehand.
+    fn reads_only_local_tables(
+        &self,
+        select: &SelectStatement,
+        outer_ctes: &[&[fsqlite_ast::Cte]],
+    ) -> bool {
+        let SelectCore::Select {
+            from: Some(from), ..
+        } = &select.body.select
+        else {
+            return true;
+        };
+        select.with.is_none()
+            && outer_ctes.is_empty()
+            && self.views.borrow().is_empty()
+            && std::iter::once(&from.source)
+                .chain(from.joins.iter().map(|join| &join.table))
+                .all(|source| matches!(source, TableOrSubquery::Table { .. }))
     }
 
     fn warm_result_column_names_cache(
         &self,
         root: &SelectStatement,
+        resolved: bool,
         outer_ctes: &[&[fsqlite_ast::Cte]],
         initial_active_ctes: &[usize],
-    ) -> WarmedResultColumnNames {
-        let mut cache = WarmedResultColumnNames::default();
+        cache: &mut WarmedResultColumnNames,
+    ) {
         let mut active_view_keys: HashSet<String> = HashSet::new();
-        loop {
-            match self.run_name_warm_pass(
-                root,
-                outer_ctes,
-                initial_active_ctes,
-                &mut cache,
-                &active_view_keys,
-            ) {
-                NameWarmOutcome::Done => return cache,
-                NameWarmOutcome::NeedView(view_index) => {
-                    self.drain_pending_name_view(view_index, &mut cache, &mut active_view_keys);
-                }
-            }
+        while let NameWarmOutcome::NeedView(view_index) = self.run_name_warm_pass(
+            root,
+            resolved,
+            outer_ctes,
+            initial_active_ctes,
+            cache,
+            &active_view_keys,
+        ) {
+            self.drain_pending_name_view(view_index, cache, &mut active_view_keys);
         }
     }
 
@@ -6887,7 +7017,7 @@ impl Connection {
             index,
             view_key: format!("{self:p}:{index}"),
             create_sql,
-            query,
+            query: Box::new(query),
         })
     }
 
@@ -6909,7 +7039,7 @@ impl Connection {
         while let Some(top) = frames.last() {
             let outcome = {
                 let _view_sql = self.enter_source_sql(Arc::clone(&top.create_sql));
-                self.run_name_warm_pass(&top.query, &[], &[], cache, active_view_keys)
+                self.run_name_warm_pass(&top.query, true, &[], &[], cache, active_view_keys)
             };
             match outcome {
                 NameWarmOutcome::NeedView(next_index) => {
@@ -6927,38 +7057,24 @@ impl Connection {
                     let finished = frames.pop().expect("name view frame present");
                     let names = {
                         let _view_sql = self.enter_source_sql(Arc::clone(&finished.create_sql));
-                        let _ = self.run_name_warm_pass(
-                            &finished.query,
-                            &[],
-                            &[],
-                            cache,
-                            active_view_keys,
-                        );
-                        // Compute using the already-populated cache temporarily installed.
-                        let taken = std::mem::take(cache);
-                        WARMED_RESULT_COL_NAMES.with(|cell| {
-                            *cell.borrow_mut() = Some(taken);
-                        });
-                        let computed = {
-                            let _guard = WarmedResultColNamesGuard;
+                        // A view names its columns after resolving its body
+                        // (bd-g2cjb). The pass above filled the cache with
+                        // every name that takes.
+                        cache.installed(|| {
                             let _inf = ViewColumnNameInference::enter(self, finished.index);
-                            let raw = self
-                                .select_result_column_names_with_widths_direct(
+                            Self::deduplicate_relation_column_names(
+                                self.resolved_select_result_column_names(
                                     &finished.query,
                                     &[],
                                     &mut Vec::new(),
                                 )
-                                .0;
-                            let restored = WARMED_RESULT_COL_NAMES
-                                .with(|cell| cell.borrow_mut().take())
-                                .unwrap_or_default();
-                            *cache = restored;
-                            Self::deduplicate_relation_column_names(raw)
-                        };
-                        computed
+                                .0,
+                            )
+                        })
                     };
                     active_view_keys.remove(&finished.view_key);
                     cache.views.insert(finished.view_key, names);
+                    cache.view_queries.push(finished.query);
                 }
             }
         }
@@ -6967,6 +7083,7 @@ impl Connection {
     fn run_name_warm_pass<'a>(
         &self,
         root: &'a SelectStatement,
+        root_resolved: bool,
         outer_ctes: &[&'a [fsqlite_ast::Cte]],
         initial_active_ctes: &[usize],
         cache: &mut WarmedResultColumnNames,
@@ -6974,14 +7091,17 @@ impl Connection {
     ) -> NameWarmOutcome {
         let mut visible_ctes: Vec<&'a [fsqlite_ast::Cte]> = outer_ctes.to_vec();
         let mut active_ctes: Vec<usize> = initial_active_ctes.to_vec();
-        let mut stack = vec![NameWarmTask::EnterSelect(root)];
+        let mut stack = vec![NameWarmTask::EnterSelect {
+            select: root,
+            resolved: root_resolved,
+        }];
 
         while let Some(task) = stack.pop() {
             match task {
                 NameWarmTask::RestoreCtes(depth) => {
                     visible_ctes.truncate(depth);
                 }
-                NameWarmTask::EnterSelect(select) => {
+                NameWarmTask::EnterSelect { select, resolved } => {
                     let key = std::ptr::from_ref(select).addr();
                     if cache.selects.contains_key(&key) {
                         continue;
@@ -6993,13 +7113,9 @@ impl Connection {
                     }
                     stack.push(NameWarmTask::FinishSelect(select));
                     if let SelectCore::Select {
-                        columns,
-                        from: Some(from),
-                        ..
+                        from: Some(from), ..
                     } = &select.body.select
-                        && columns
-                            .iter()
-                            .any(|c| matches!(c, ResultColumn::Star | ResultColumn::TableStar(_)))
+                        && self.naming_reads_from_sources(select, resolved)
                     {
                         stack.push(NameWarmTask::InspectFrom(from));
                     }
@@ -7009,25 +7125,13 @@ impl Connection {
                     if cache.selects.contains_key(&key) {
                         continue;
                     }
-                    let taken = std::mem::take(cache);
-                    WARMED_RESULT_COL_NAMES.with(|cell| {
-                        *cell.borrow_mut() = Some(taken);
+                    let (names, _) = cache.installed(|| {
+                        self.select_result_column_names_with_widths_direct(
+                            select,
+                            &visible_ctes,
+                            &mut active_ctes,
+                        )
                     });
-                    let names = {
-                        let _guard = WarmedResultColNamesGuard;
-                        let res = self
-                            .select_result_column_names_with_widths_direct(
-                                select,
-                                &visible_ctes,
-                                &mut active_ctes,
-                            )
-                            .0;
-                        let restored = WARMED_RESULT_COL_NAMES
-                            .with(|cell| cell.borrow_mut().take())
-                            .unwrap_or_default();
-                        *cache = restored;
-                        res
-                    };
                     cache.selects.insert(key, names);
                 }
                 NameWarmTask::InspectFrom(from) => {
@@ -7087,7 +7191,10 @@ impl Connection {
                         }
                     }
                     TableOrSubquery::Subquery { query, .. } => {
-                        stack.push(NameWarmTask::EnterSelect(query));
+                        stack.push(NameWarmTask::EnterSelect {
+                            select: query,
+                            resolved: false,
+                        });
                     }
                     TableOrSubquery::ParenJoin(from) => {
                         stack.push(NameWarmTask::InspectFrom(from));
@@ -7105,7 +7212,10 @@ impl Connection {
                     active_ctes.push(definition);
                     let hidden_ctes = visible_ctes.split_off(owner + 1);
                     stack.push(NameWarmTask::FinishCte { cte, hidden_ctes });
-                    stack.push(NameWarmTask::EnterSelect(&cte.query));
+                    stack.push(NameWarmTask::EnterSelect {
+                        select: &cte.query,
+                        resolved: false,
+                    });
                 }
                 NameWarmTask::FinishCte { cte, hidden_ctes } => {
                     let definition = std::ptr::from_ref(cte).addr();
