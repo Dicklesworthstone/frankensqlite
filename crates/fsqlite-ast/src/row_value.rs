@@ -44,9 +44,9 @@ use std::fmt;
 
 use crate::{
     Assignment, AssignmentTarget, BinaryOp, DeleteStatement, Expr, FrameBound, FromClause,
-    FunctionArgs, InSet, InsertSource, InsertStatement, JoinConstraint, LimitClause, OrderingTerm,
-    ResultColumn, SelectCore, SelectStatement, Span, Statement, TableOrSubquery, UpdateStatement,
-    UpsertAction, UpsertClause, WindowSpec, WithClause,
+    FunctionArgs, InSet, InsertSource, InsertStatement, JoinConstraint, LimitClause, Literal,
+    OrderingTerm, ResultColumn, SelectCore, SelectStatement, Span, Statement, TableOrSubquery,
+    UnaryOp, UpdateStatement, UpsertAction, UpsertClause, WindowSpec, WithClause,
 };
 
 /// SQLite's `row value misused`: a row value of the wrong size, or in a place
@@ -684,13 +684,184 @@ fn check_delete(delete: &DeleteStatement) -> Check {
 /// `select` cut down to its `index`-th result column. FROM, WHERE, ORDER BY
 /// and LIMIT stay, so every column is read from the same first row and an
 /// outer reference still correlates.
+///
+/// An ORDER BY or GROUP BY term that names a result column is replaced
+/// first, while the whole list is still there (bd-gqh0s): the cut list holds
+/// one column, so `ORDER BY 2` would be out of range and `ORDER BY alias`
+/// would name a column the projection no longer has, or read as a table
+/// column. See [`result_reference_copy`].
 fn project_subquery_column(select: &SelectStatement, index: usize) -> SelectStatement {
     let mut projected = select.clone();
-    if let SelectCore::Select { columns, .. } = &mut projected.body.select {
-        let column = columns.swap_remove(index);
+    let SelectStatement { body, order_by, .. } = &mut projected;
+    if let SelectCore::Select {
+        columns, group_by, ..
+    } = &mut body.select
+    {
+        for term in order_by.iter_mut() {
+            if let Some(copy) = result_reference_copy(columns, &term.expr, true) {
+                term.expr = copy;
+            }
+        }
+        for term in group_by.iter_mut() {
+            if let Some(copy) = result_reference_copy(columns, term, false) {
+                *term = copy;
+            }
+        }
+        let mut column = columns.swap_remove(index);
+        // Every ORDER BY term that named an alias is a copy now. A copy that
+        // is a bare name equal to this column's alias was a source column
+        // where stock resolved it, and would read as the alias here; the
+        // projection's own alias is never needed for a top-level ORDER BY
+        // term after the rewrite, and elsewhere a source column comes first.
+        if let ResultColumn::Expr { alias, .. } = &mut column
+            && alias.as_deref().is_some_and(|name| {
+                order_by
+                    .iter()
+                    .any(|term| bare_name_is(strip_collate(&term.expr), name))
+            })
+        {
+            *alias = None;
+        }
         *columns = vec![column];
     }
     projected
+}
+
+/// `expr` below its COLLATE wrappers (`sqlite3ExprSkipCollate`).
+fn strip_collate(mut expr: &Expr) -> &Expr {
+    while let Expr::Collate { expr: inner, .. } = expr {
+        expr = inner;
+    }
+    expr
+}
+
+/// Whether `expr` is an unqualified column name equal to `name`, ASCII case
+/// ignored (`sqlite3_stricmp`).
+fn bare_name_is(expr: &Expr, name: &str) -> bool {
+    matches!(
+        expr,
+        Expr::Column(column, _)
+            if column.schema.is_none()
+                && column.table.is_none()
+                && column.column.eq_ignore_ascii_case(name)
+    )
+}
+
+/// `sqlite3ExprIsInteger` as stock's `resolveOrderGroupBy` calls it on a
+/// term below its COLLATE wrappers: unary `+` / `-` over an integer literal
+/// that fits a 32-bit int.
+fn ordinal_value(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::Literal(Literal::Integer(value), _) => {
+            (0..=i64::from(i32::MAX)).contains(value).then_some(*value)
+        }
+        Expr::UnaryOp {
+            op: UnaryOp::Plus,
+            expr,
+            ..
+        } => ordinal_value(expr),
+        Expr::UnaryOp {
+            op: UnaryOp::Negate,
+            expr,
+            ..
+        } => ordinal_value(expr).map(|value| -value),
+        _ => None,
+    }
+}
+
+/// Whether `expr`, standing as an ORDER BY or GROUP BY term, could read as
+/// an ordinal: below its COLLATE wrappers, unary `+` / `-` over any integer
+/// literal, or an `AND` with such a zero operand, which stock's parser folds
+/// to `0`. Wider than [`ordinal_value`] on purpose: every such expression is
+/// a constant, and the answer only decides where a constant stands in for
+/// one.
+fn reads_as_ordinal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Collate { expr, .. }
+        | Expr::UnaryOp {
+            op: UnaryOp::Plus | UnaryOp::Negate,
+            expr,
+            ..
+        } => reads_as_ordinal(expr),
+        Expr::Literal(Literal::Integer(_), _) => true,
+        Expr::BinaryOp {
+            left,
+            op: BinaryOp::And,
+            right,
+            ..
+        } => folds_to_zero(left) || folds_to_zero(right),
+        _ => false,
+    }
+}
+
+/// Whether stock's parser folds `expr` to the integer `0`: the literal, or an
+/// `AND` with such an operand (`sqlite3ExprAnd`).
+fn folds_to_zero(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(Literal::Integer(0), _) => true,
+        Expr::BinaryOp {
+            left,
+            op: BinaryOp::And,
+            right,
+            ..
+        } => folds_to_zero(left) || folds_to_zero(right),
+        _ => false,
+    }
+}
+
+/// bd-gqh0s: what an ORDER BY (`in_order_by`) or GROUP BY term of a
+/// subquery becomes when it names one of the subquery's result `columns`
+/// (all expressions), as stock's `resolveOrderGroupBy` finds that column:
+/// below the term's COLLATE wrappers, an ordinal in `1..=columns.len()`, or,
+/// in ORDER BY only, a bare name equal to a result alias (`resolveAsName`,
+/// the first such column; it comes before any source column). Stock's
+/// `resolveAlias` then puts a copy of the column's expression in the term's
+/// place, under the term's outermost COLLATE.
+///
+/// A copy that would itself read as an ordinal where it stands is a
+/// constant, and a constant key neither orders rows nor splits groups, so a
+/// NULL stands for it.
+///
+/// `None` for a term that names no result column. Stock resolves such a
+/// term as an expression, as the projection does, and an out-of-range
+/// ordinal stays an error. A result alias inside a larger term, or as a
+/// GROUP BY, WHERE or HAVING name, comes after the source columns in stock,
+/// which the AST cannot see. It stays as written: a source column of that
+/// name answers as in stock, any other name is an error in the projection.
+fn result_reference_copy(columns: &[ResultColumn], term: &Expr, in_order_by: bool) -> Option<Expr> {
+    let inner = strip_collate(term);
+    let alias_position = || {
+        columns.iter().position(|column| {
+            matches!(
+                column,
+                ResultColumn::Expr { alias: Some(alias), .. } if bare_name_is(inner, alias)
+            )
+        })
+    };
+    let named = in_order_by.then(alias_position).flatten().or_else(|| {
+        usize::try_from(ordinal_value(inner)?)
+            .ok()?
+            .checked_sub(1)
+            .filter(|&position| position < columns.len())
+    })?;
+    let ResultColumn::Expr { expr, .. } = &columns[named] else {
+        return None;
+    };
+    let copy = if reads_as_ordinal(expr) {
+        Expr::Literal(Literal::Null, expr.span())
+    } else {
+        expr.clone()
+    };
+    Some(match term {
+        Expr::Collate {
+            collation, span, ..
+        } => Expr::Collate {
+            expr: Box::new(copy),
+            collation: collation.clone(),
+            span: *span,
+        },
+        _ => copy,
+    })
 }
 
 /// The elements of a row-value operand of known size: a row value's items,
@@ -1106,7 +1277,7 @@ fn lower_statement(statement: &mut Statement) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ColumnRef, Literal, SelectBody};
+    use crate::{ColumnRef, SelectBody};
 
     fn int(value: i64) -> Expr {
         Expr::Literal(Literal::Integer(value), Span::ZERO)
@@ -1401,5 +1572,239 @@ mod tests {
         // An element pair whose sizes differ is misuse even in a conjunct.
         let uneven = cmp(nested(col("a")), BinaryOp::Eq, row(vec![col("a"), int(1)]));
         assert_eq!(check_where(&uneven), Err(RowValueMisused));
+    }
+
+    fn collate(expr: Expr, collation: &str) -> Expr {
+        Expr::Collate {
+            expr: Box::new(expr),
+            collation: collation.to_owned(),
+            span: Span::ZERO,
+        }
+    }
+
+    fn unary(op: UnaryOp, expr: Expr) -> Expr {
+        Expr::UnaryOp {
+            op,
+            expr: Box::new(expr),
+            span: Span::ZERO,
+        }
+    }
+
+    fn qualified(table: &str, column: &str) -> Expr {
+        Expr::Column(
+            ColumnRef {
+                schema: None,
+                table: Some(table.into()),
+                column: column.into(),
+            },
+            Span::ZERO,
+        )
+    }
+
+    /// A subquery whose result columns are `columns` (expression, alias),
+    /// with these ORDER BY and GROUP BY terms.
+    fn ordered_select(
+        columns: &[(Expr, Option<&str>)],
+        order_by: &[Expr],
+        group_by: &[Expr],
+    ) -> SelectStatement {
+        let mut select = select_of(Vec::new());
+        if let SelectCore::Select {
+            columns: list,
+            group_by: groups,
+            ..
+        } = &mut select.body.select
+        {
+            *list = columns
+                .iter()
+                .map(|(expr, alias)| ResultColumn::Expr {
+                    expr: expr.clone(),
+                    alias: alias.map(str::to_owned),
+                })
+                .collect();
+            *groups = group_by.to_vec();
+        }
+        select.order_by = order_by
+            .iter()
+            .map(|expr| OrderingTerm {
+                expr: expr.clone(),
+                direction: None,
+                nulls: None,
+            })
+            .collect();
+        select
+    }
+
+    /// The ORDER BY and GROUP BY terms and the result column of projection
+    /// `index` of `select`.
+    fn projection_parts(
+        select: &SelectStatement,
+        index: usize,
+    ) -> (Vec<Expr>, Vec<Expr>, ResultColumn) {
+        let projected = project_subquery_column(select, index);
+        let SelectCore::Select {
+            columns, group_by, ..
+        } = &projected.body.select
+        else {
+            unreachable!("a projection keeps its SELECT core");
+        };
+        assert_eq!(columns.len(), 1);
+        (
+            projected
+                .order_by
+                .iter()
+                .map(|term| term.expr.clone())
+                .collect(),
+            group_by.clone(),
+            columns[0].clone(),
+        )
+    }
+
+    fn result(expr: Expr, alias: Option<&str>) -> ResultColumn {
+        ResultColumn::Expr {
+            expr,
+            alias: alias.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn projection_reads_ordinals_against_the_whole_result_list() {
+        // (SELECT x, y ... ORDER BY 2 GROUP BY 1): both projections order by
+        // y and group by x, which a one-column list could not name.
+        let columns = [(col("x"), None), (col("y"), None)];
+        let select = ordered_select(&columns, &[int(2)], &[int(1)]);
+        for index in 0..2 {
+            let (order_by, group_by, _) = projection_parts(&select, index);
+            assert_eq!(order_by, vec![col("y")]);
+            assert_eq!(group_by, vec![col("x")]);
+        }
+        // Unary signs fold as in sqlite3ExprIsInteger (-(-2) is 2), and the
+        // term's outermost COLLATE wraps the copy; an inner one is dropped.
+        let signed = [
+            unary(UnaryOp::Plus, unary(UnaryOp::Plus, int(2))),
+            unary(UnaryOp::Negate, unary(UnaryOp::Negate, int(2))),
+            collate(collate(int(2), "rtrim"), "nocase"),
+        ];
+        let select = ordered_select(&columns, &signed, &[collate(int(1), "nocase")]);
+        let (order_by, group_by, _) = projection_parts(&select, 0);
+        assert_eq!(
+            order_by,
+            vec![col("y"), col("y"), collate(col("y"), "nocase")]
+        );
+        assert_eq!(group_by, vec![collate(col("x"), "nocase")]);
+    }
+
+    #[test]
+    fn projection_leaves_terms_that_name_no_result_column() {
+        // Out of range (0, 3, -2), past a 32-bit int (a constant in stock),
+        // a sign over a COLLATE (a constant too) and a plain expression stay
+        // as written: the projection reports the range error or orders by
+        // the constant, as stock does.
+        let columns = [(col("x"), Some("p")), (col("y"), Some("q"))];
+        let kept = [
+            int(0),
+            int(3),
+            unary(UnaryOp::Negate, int(2)),
+            int(2_147_483_648),
+            unary(UnaryOp::Plus, collate(int(2), "nocase")),
+            cmp(col("x"), BinaryOp::Add, int(1)),
+        ];
+        let select = ordered_select(&columns, &kept, &kept);
+        let (order_by, group_by, column) = projection_parts(&select, 1);
+        assert_eq!(order_by, kept.to_vec());
+        assert_eq!(group_by, kept.to_vec());
+        assert_eq!(column, result(col("y"), Some("q")));
+        // An alias in a larger term, a qualified name, and a GROUP BY name
+        // resolve after the source columns in stock: not rewritten.
+        let nested = cmp(
+            col("q"),
+            BinaryOp::Concat,
+            Expr::Literal(Literal::String(String::new()), Span::ZERO),
+        );
+        let names = [nested, qualified("t", "q")];
+        let select = ordered_select(&columns, &names, &[col("q")]);
+        let (order_by, group_by, _) = projection_parts(&select, 0);
+        assert_eq!(order_by, names.to_vec());
+        assert_eq!(group_by, vec![col("q")]);
+    }
+
+    #[test]
+    fn projection_reads_order_by_aliases_before_source_columns() {
+        // (SELECT x AS y, y AS x ... ORDER BY x): the alias x names result 2,
+        // whose expression is the source column y.
+        let columns = [(col("x"), Some("y")), (col("y"), Some("x"))];
+        let select = ordered_select(&columns, &[collate(col("X"), "nocase")], &[]);
+        let (order_by, _, first) = projection_parts(&select, 0);
+        assert_eq!(order_by, vec![collate(col("y"), "nocase")]);
+        // The copy names the source column y, which the first projection's
+        // own alias y would capture: that alias goes.
+        assert_eq!(first, result(col("x"), None));
+        let (order_by, _, second) = projection_parts(&select, 1);
+        assert_eq!(order_by, vec![collate(col("y"), "nocase")]);
+        assert_eq!(second, result(col("y"), Some("x")));
+        // The first column with the alias wins.
+        let twice = [(col("a"), Some("k")), (col("b"), Some("k"))];
+        let select = ordered_select(&twice, &[col("k")], &[]);
+        assert_eq!(projection_parts(&select, 1).0, vec![col("a")]);
+    }
+
+    #[test]
+    fn projection_keeps_a_constant_copy_from_reading_as_an_ordinal() {
+        // (SELECT 1, y ... ORDER BY 1, 2 GROUP BY 1): the copy of the
+        // constant 1 would name the projection's own column; it orders and
+        // groups as a constant, which NULL does too. A string constant is no
+        // ordinal and is copied as it is.
+        let text = Expr::Literal(Literal::String("k".to_owned()), Span::ZERO);
+        let columns = [
+            (int(1), None),
+            (col("y"), None),
+            (unary(UnaryOp::Negate, int(7)), None),
+            (cmp(int(0), BinaryOp::And, col("y")), None),
+            (text.clone(), None),
+        ];
+        let select = ordered_select(
+            &columns,
+            &[int(1), int(2), int(3), int(4), int(5)],
+            &[int(1)],
+        );
+        let null = Expr::Literal(Literal::Null, Span::ZERO);
+        let (order_by, group_by, _) = projection_parts(&select, 1);
+        assert_eq!(
+            order_by,
+            vec![null.clone(), col("y"), null.clone(), null.clone(), text]
+        );
+        assert_eq!(group_by, vec![null]);
+    }
+
+    #[test]
+    fn lowered_subquery_comparison_uses_the_rewritten_projections() {
+        // (a, b) = (SELECT x, y ... ORDER BY 2): each element's subquery
+        // orders by y.
+        let columns = [(col("x"), None), (col("y"), None)];
+        let select = ordered_select(&columns, &[int(2)], &[]);
+        let lowered_expr = lowered(cmp(
+            row(vec![col("a"), col("b")]),
+            BinaryOp::Eq,
+            Expr::Subquery(Box::new(select.clone()), Span::ZERO),
+        ))
+        .unwrap();
+        let element = |index| {
+            Expr::Subquery(
+                Box::new(project_subquery_column(&select, index)),
+                Span::ZERO,
+            )
+        };
+        assert_eq!(
+            lowered_expr,
+            cmp(
+                cmp(col("a"), BinaryOp::Eq, element(0)),
+                BinaryOp::And,
+                cmp(col("b"), BinaryOp::Eq, element(1)),
+            )
+        );
+        let Expr::Subquery(first, _) = element(0) else {
+            unreachable!();
+        };
+        assert_eq!(first.order_by[0].expr, col("y"));
     }
 }
