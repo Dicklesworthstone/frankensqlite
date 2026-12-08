@@ -92644,9 +92644,37 @@ impl Connection {
                 && self.shadowed_main_tables.borrow().values().any(names_index))
     }
 
+    /// Stock's sqlite3CheckObjectName for the name of a new table, view,
+    /// index or trigger, or a table's new name: a name beginning with
+    /// `sqlite_` (any case) is reserved for internal use. `PRAGMA
+    /// writable_schema` lifts that on a stock connection outside
+    /// SQLITE_DBCONFIG_DEFENSIVE, which is sqlite3_open's default (fsqlite has
+    /// no defensive mode), and a stock `.dump` of a database with an
+    /// AUTOINCREMENT table restores `sqlite_sequence` that way (bd-c6tcg).
+    fn check_object_name(&self, name: &str) -> Result<()> {
+        if has_sqlite_prefix(name) && !self.pragma_state.borrow().writable_schema {
+            return Err(reserved_object_name_error(name));
+        }
+        Ok(())
+    }
+
+    /// [`Self::check_object_name`] for a table, view or index in `scope`. The
+    /// TEMP catalog's names stay reserved outside TEMP: stock would store an
+    /// ordinary relation of that name there, but fsqlite resolves those names
+    /// to the TEMP catalog. The callers then refuse the catalog's own name,
+    /// which stock's sqlite3FindTable finds in every schema.
+    fn check_relation_name(&self, name: &str, scope: PragmaSchemaScope) -> Result<()> {
+        self.check_object_name(name)?;
+        if scope != PragmaSchemaScope::Temp && canonical_sqlite_temp_schema_name(name).is_some() {
+            return Err(reserved_object_name_error(name));
+        }
+        Ok(())
+    }
+
     /// The checks stock's sqlite3StartTable makes on a CREATE TABLE's name
     /// before it builds anything, in its order: a TEMP table's qualifier, a
-    /// reserved name, a table or view of the name, an index of the name.
+    /// reserved name ([`Self::check_relation_name`]), the catalog, a table or
+    /// view of the name, an index of the name.
     /// `Ok(true)` when IF NOT EXISTS met a table or view of the name, so the
     /// statement does nothing. Preparing the statement runs them too, where
     /// stock raises them (bd-nnnd8). CREATE VIRTUAL TABLE makes the same
@@ -92673,22 +92701,31 @@ impl Connection {
             ));
         }
 
-        // Stock SQLite reserves object names beginning with "sqlite_" (case-
-        // insensitive) for internal use; a user CREATE with such a name fails
-        // before the existence check (so even IF NOT EXISTS errors). Internal
-        // tables (sqlite_sequence, sqlite_stat1) are built directly and reload
-        // uses a separate parser, so neither reaches this user-CREATE path.
-        if table_name.len() >= 7 && table_name.as_bytes()[..7].eq_ignore_ascii_case(b"sqlite_") {
-            return Err(FrankenError::FunctionError(format!(
-                "object name reserved for internal use: {table_name}"
-            )));
-        }
-
         let target_is_temp = temporary
             || name
                 .schema
                 .as_deref()
                 .is_some_and(|s| s.eq_ignore_ascii_case("temp"));
+        let target_scope = if target_is_temp {
+            PragmaSchemaScope::Temp
+        } else {
+            PragmaSchemaScope::Main
+        };
+
+        // A reserved name fails before the existence check, so even IF NOT
+        // EXISTS errors. Internal tables (sqlite_sequence, sqlite_stat1) are
+        // built directly and reload uses a separate parser, so neither
+        // reaches this user-CREATE path. Past it (writable_schema), the
+        // catalog exists in every schema.
+        self.check_relation_name(table_name, target_scope)?;
+        if is_schema_relation_in_scope(table_name, target_scope) {
+            if if_not_exists {
+                return Ok(true);
+            }
+            return Err(FrankenError::FunctionError(format!(
+                "table {table_name} already exists",
+            )));
+        }
         let name_lc = table_name.to_ascii_lowercase();
 
         // Check for duplicate table names within the *target* namespace only.
@@ -92724,11 +92761,6 @@ impl Connection {
         // an existing view's name (bd-8yhe3). IF NOT EXISTS silences the clash
         // regardless of the existing object's kind, matching SQLite. A TEMP
         // table lives in a separate namespace and may shadow a main view.
-        let target_scope = if target_is_temp {
-            PragmaSchemaScope::Temp
-        } else {
-            PragmaSchemaScope::Main
-        };
         if self
             .view_index_for_scope(table_name, target_scope)
             .is_some()
@@ -93858,10 +93890,12 @@ impl Connection {
         // dropped" (this beats IF EXISTS, and DROP VIEW on sqlite_master reports
         // the same). The catalogs are synthesized (not in `schema`), so each
         // spelling of them is resolved to its stored name; other
-        // sqlite_-prefixed tables (e.g. sqlite_sequence) are protected only when
-        // they actually exist, and the statistics tables and sqlite_parameters
-        // not at all (tableMayNotBeDropped, bd-tnyui). Indexes and triggers use
-        // different rules, so only guard TABLE/VIEW drops.
+        // sqlite_-prefixed tables (e.g. sqlite_sequence), and the views
+        // writable_schema lets a script create (bd-c6tcg), are protected only
+        // when they actually exist, and the statistics tables and
+        // sqlite_parameters not at all (tableMayNotBeDropped, bd-tnyui).
+        // Indexes and triggers use different rules, so only guard TABLE/VIEW
+        // drops.
         if matches!(
             drop_stmt.object_type,
             DropObjectType::Table | DropObjectType::View
@@ -93877,7 +93911,18 @@ impl Connection {
                     .borrow()
                     .iter()
                     .find(|t| t.name.eq_ignore_ascii_case(obj_name))
-                    .map(|t| t.name.clone());
+                    .map(|t| t.name.clone())
+                    .or_else(|| {
+                        let scope = match drop_stmt.name.schema.as_deref() {
+                            Some(schema) if schema.eq_ignore_ascii_case("temp") => {
+                                PragmaSchemaScope::Temp
+                            }
+                            Some(_) => PragmaSchemaScope::Main,
+                            None => PragmaSchemaScope::Unqualified,
+                        };
+                        let view = self.view_index_for_scope(obj_name, scope)?;
+                        Some(self.views.borrow().get(view)?.name.clone())
+                    });
                 if let Some(canonical) = canonical {
                     return Err(FrankenError::FunctionError(format!(
                         "table {canonical} may not be dropped"
@@ -94816,14 +94861,17 @@ impl Connection {
     /// otherwise), as stock's `sqlite3FindTable`/`sqlite3FindIndex` lookups in
     /// that one database decide it: a TEMP table does not block a MAIN
     /// table's new name, nor the reverse. Case-insensitive, so the object's
-    /// own name collides too.
+    /// own name collides too, and so does the catalog, which sqlite3FindTable
+    /// finds in every schema ("there is already another table or index with
+    /// this name: sqlite_master", before the reserved-name check; bd-c6tcg).
     fn alter_rename_target_conflicts(&self, in_temp_schema: bool, new_name: &str) -> bool {
         let scope = if in_temp_schema {
             PragmaSchemaScope::Temp
         } else {
             PragmaSchemaScope::Main
         };
-        self.table_exists_for_scope(new_name, scope)
+        is_schema_relation_in_scope(new_name, scope)
+            || self.table_exists_for_scope(new_name, scope)
             || self.index_exists_for_scope(new_name, scope)
             || self.view_index_for_scope(new_name, scope).is_some()
     }
@@ -94831,10 +94879,11 @@ impl Connection {
     /// Stock's `isAlterableTable` and `sqlite3CheckObjectName` for ALTER TABLE
     /// on the table stored as `table_name`. No ALTER action may change a table
     /// whose name begins with `sqlite_` ("table X may not be altered"), and
-    /// RENAME TO may not take such a name ("object name reserved for internal
-    /// use: X"). Before either, stock reports a RENAME TO onto an existing
-    /// name. Altering `sqlite_sequence` would break AUTOINCREMENT, and
-    /// dropping one of its columns leaves rows the schema cannot hold.
+    /// RENAME TO may not take such a name ([`Self::check_object_name`]: not
+    /// lifted for the table being altered, which writable_schema leaves
+    /// unalterable). Before either, stock reports a RENAME TO onto an
+    /// existing name. Altering `sqlite_sequence` would break AUTOINCREMENT,
+    /// and dropping one of its columns leaves rows the schema cannot hold.
     fn alter_reserved_name_error(
         &self,
         table_name: &str,
@@ -94855,12 +94904,17 @@ impl Connection {
         {
             return Some(alter_rename_conflict_error(new_name));
         }
-        Some(FrankenError::FunctionError(match new_name {
-            Some(new_name) if !internal_table => {
-                format!("object name reserved for internal use: {new_name}")
-            }
-            _ => format!("table {table_name} may not be altered"),
-        }))
+        if internal_table {
+            return Some(FrankenError::FunctionError(format!(
+                "table {table_name} may not be altered"
+            )));
+        }
+        let scope = if alters_temp_table {
+            PragmaSchemaScope::Temp
+        } else {
+            PragmaSchemaScope::Main
+        };
+        new_name.and_then(|new_name| self.check_relation_name(new_name, scope).err())
     }
 
     /// The error ALTER TABLE raises on the view at `view` in `self.views`. As
@@ -97284,7 +97338,8 @@ impl Connection {
     /// `openStatTable` deletes (bd-12zx7): every row for the whole database,
     /// `tbl=<name>` for a table, virtual table, system table or view (whose
     /// statistics are skipped after the delete), and `idx=<name>` for an
-    /// index.
+    /// index. A system table is any `sqlite_` table, as in stock's
+    /// analyzeOneTable, which writable_schema lets a user create (bd-c6tcg).
     fn resolve_analyze_plan(&self, target: Option<&QualifiedName>) -> Result<AnalyzePlan> {
         let main_tables = self.pragma_table_schemas_for_scope(PragmaSchemaScope::Main);
 
@@ -97306,8 +97361,7 @@ impl Connection {
                 .iter()
                 .find(|table| table.name.eq_ignore_ascii_case(&target.name))
             {
-                if is_internal_sqlite_table(&table.name) || self.table_name_is_virtual(&table.name)
-                {
+                if has_sqlite_prefix(&table.name) || self.table_name_is_virtual(&table.name) {
                     return Ok(skipped(&table.name));
                 }
                 return Ok(AnalyzePlan {
@@ -97329,12 +97383,19 @@ impl Connection {
                     .map(|index| (table.clone(), index.clone()))
             }) {
                 let clears = vec![Stat1Clear::Index(index.name.clone())];
-                return Ok(AnalyzePlan {
-                    targets: vec![AnalyzeTarget {
+                // An index of a system table (a `sqlite_` table's UNIQUE
+                // autoindex): skipped after the delete, like its table.
+                let targets = if has_sqlite_prefix(&table.name) {
+                    Vec::new()
+                } else {
+                    vec![AnalyzeTarget {
                         table,
                         indexes: vec![index],
                         include_table_row: false,
-                    }],
+                    }]
+                };
+                return Ok(AnalyzePlan {
+                    targets,
                     ensure_stat_table: true,
                     clears,
                 });
@@ -97362,7 +97423,7 @@ impl Connection {
         let targets = main_tables
             .into_iter()
             .filter(|table| {
-                !is_internal_sqlite_table(&table.name)
+                !has_sqlite_prefix(&table.name)
                     && table.root_page > 0
                     && !self.table_name_is_virtual(&table.name)
             })
@@ -98542,7 +98603,8 @@ impl Connection {
             .pragma_table_schemas_for_scope(PragmaSchemaScope::Main)
             .into_iter()
             .filter(|table| {
-                !is_internal_sqlite_table(&table.name)
+                // Stock does not scan system tables: any `sqlite_` table.
+                !has_sqlite_prefix(&table.name)
                     && table.root_page > 0
                     && !self.table_name_is_virtual(&table.name)
             })
@@ -98867,7 +98929,7 @@ impl Connection {
             if let Some(table) = main_tables
                 .iter()
                 .find(|table| table.name.eq_ignore_ascii_case(table_name))
-                && !is_internal_sqlite_table(&table.name)
+                && !has_sqlite_prefix(&table.name)
                 && table.root_page > 0
                 && !self.table_name_is_virtual(&table.name)
             {
@@ -99081,10 +99143,17 @@ impl Connection {
             // Stock reserves "sqlite_"-prefixed object names for internal use
             // (bd-errmsg-parity-batch2-g8v6e). sqlite3CheckObjectName runs once
             // the indexed table is known to be indexable, so a missing table, a
-            // view or a system table is reported first (bd-tnyui).
-            if has_sqlite_prefix(&index_name) {
+            // view or a system table is reported first (bd-tnyui). Past it
+            // (writable_schema), the catalog is a table of the name (bd-c6tcg).
+            let index_scope = if target_is_temp {
+                PragmaSchemaScope::Temp
+            } else {
+                PragmaSchemaScope::Main
+            };
+            self.check_relation_name(&index_name, index_scope)?;
+            if is_schema_relation_in_scope(&index_name, index_scope) {
                 return Err(FrankenError::FunctionError(format!(
-                    "object name reserved for internal use: {index_name}"
+                    "there is already a table named {index_name}"
                 )));
             }
             // An index cannot reuse the name of an existing table or view in the
@@ -99607,19 +99676,13 @@ impl Connection {
     }
 
     /// The checks stock's sqlite3CreateView makes before it builds anything: a
-    /// reserved name, a TEMP view's qualifier, a view, table or index of the
-    /// name, and a persistent view's references to another schema. `Ok(true)`
-    /// when IF NOT EXISTS met a view or table of the name, so the statement
-    /// does nothing. Preparing the statement runs them too (bd-nnnd8).
+    /// TEMP view's qualifier, a reserved name, the catalog, a view, table or
+    /// index of the name, and a persistent view's references to another
+    /// schema. `Ok(true)` when IF NOT EXISTS met a view or table of the name,
+    /// so the statement does nothing. Preparing the statement runs them too
+    /// (bd-nnnd8).
     fn create_view_name_check(&self, stmt: &fsqlite_ast::CreateViewStatement) -> Result<bool> {
         let view_name = &stmt.name.name;
-        // Stock reserves "sqlite_"-prefixed object names for internal use.
-        // bd-errmsg-parity-batch2-g8v6e.
-        if view_name.len() >= 7 && view_name.as_bytes()[..7].eq_ignore_ascii_case(b"sqlite_") {
-            return Err(FrankenError::FunctionError(format!(
-                "object name reserved for internal use: {view_name}"
-            )));
-        }
         let qualifier = stmt.name.schema.as_deref();
         if stmt.temporary && qualifier.is_some_and(|schema| !schema.eq_ignore_ascii_case("temp")) {
             return Err(FrankenError::FunctionError(
@@ -99633,6 +99696,19 @@ impl Connection {
         } else {
             PragmaSchemaScope::Main
         };
+        // Stock reserves "sqlite_"-prefixed object names for internal use
+        // (bd-errmsg-parity-batch2-g8v6e), checked after the TEMP qualifier as
+        // sqlite3StartTable does. Past it (writable_schema), the catalog is a
+        // table of the name (bd-c6tcg).
+        self.check_relation_name(view_name, target_scope)?;
+        if is_schema_relation_in_scope(view_name, target_scope) {
+            if stmt.if_not_exists {
+                return Ok(true);
+            }
+            return Err(FrankenError::FunctionError(format!(
+                "table {view_name} already exists"
+            )));
+        }
 
         if self.view_index_for_scope(view_name, target_scope).is_some() {
             if stmt.if_not_exists {
@@ -99874,18 +99950,16 @@ impl Connection {
                 ));
             }
         }
-        // Stock reserves "sqlite_"-prefixed object names for internal use
-        // (bd-errmsg-parity-batch2-g8v6e).
-        if has_sqlite_prefix(trigger_name) {
-            return Err(FrankenError::FunctionError(format!(
-                "object name reserved for internal use: {trigger_name}"
-            )));
-        }
         let trigger_scope = if is_temp_trigger {
             PragmaSchemaScope::Temp
         } else {
             PragmaSchemaScope::Main
         };
+        // Stock reserves "sqlite_"-prefixed object names for internal use
+        // (bd-errmsg-parity-batch2-g8v6e) unless writable_schema is on
+        // (bd-c6tcg). Triggers have their own namespace: the catalog's names
+        // do not collide.
+        self.check_object_name(trigger_name)?;
         if self
             .trigger_index_for_scope(trigger_name, trigger_scope)
             .is_some()
@@ -159546,6 +159620,11 @@ fn is_schema_relation_in_scope(name: &str, scope: PragmaSchemaScope) -> bool {
 /// CREATE INDEX and CREATE TRIGGER (bd-tnyui).
 fn has_sqlite_prefix(name: &str) -> bool {
     name.len() >= 7 && name.as_bytes()[..7].eq_ignore_ascii_case(b"sqlite_")
+}
+
+/// Stock's sqlite3CheckObjectName error for a reserved (`sqlite_`) name.
+fn reserved_object_name_error(name: &str) -> FrankenError {
+    FrankenError::FunctionError(format!("object name reserved for internal use: {name}"))
 }
 
 /// Stock's tableMayNotBeDropped for a `sqlite_` table: the statistics tables
