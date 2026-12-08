@@ -123,9 +123,10 @@ fn resolve_index_collations(
 /// DESC columns, with the first non-equal column deciding and ties falling
 /// through to key arity. `SqliteValue`'s `Ord` never yields "incomparable", so
 /// the cursor's value path never falls back to raw bytes and this mirror is
-/// exact. `index_insert` re-seeks on every insert, so even a divergent order
-/// could only change page layout, never corrupt the index; matching the
-/// comparator is what makes the rebuilt b-tree dense.
+/// exact. A divergent order still cannot corrupt the index: bd-buwy4's
+/// [`build_rebuilt_index_btree`] bulk-builds only keys the cursor's own
+/// comparator finds strictly ascending, and inserts any other sequence key by
+/// key, re-seeking each one.
 #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
 fn compare_rebuilt_index_key(
     lhs: &[SqliteValue],
@@ -155,6 +156,58 @@ fn compare_rebuilt_index_key(
         }
     }
     lhs.len().cmp(&rhs.len())
+}
+
+/// bd-buwy4: fill the fresh, empty index b-tree under `cursor` (a secondary
+/// index, or a WITHOUT ROWID table's primary-key b-tree) with `keys`, which
+/// [`compare_rebuilt_index_key`] has sorted.
+///
+/// Stock's VACUUM opens every destination index as a bulk cursor, so each
+/// rightmost insert leaves the left sibling full; `index_bulk_load_*` lays
+/// pages out the same way (CREATE INDEX already builds stock's layout with
+/// it). Inserting key by key instead splits each overfull leaf with the
+/// general balance, which left the rebuilt pages far emptier than stock's.
+///
+/// The bulk build never compares two keys, while `index_insert` re-seeks
+/// each one. So the bulk build runs only when the cursor's own comparator
+/// (the one every seek uses) orders each adjacent pair strictly ascending.
+/// Any other sequence (a collation redefined since the index was built, two
+/// keys equal under it) is inserted key by key, as before. So is every key
+/// of a UTF-16 database, which the engine's bulk build declines too.
+#[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+async fn build_rebuilt_index_btree<P: fsqlite_btree::PageWriter>(
+    cx: &Cx,
+    cursor: &mut fsqlite_btree::BtCursor<P>,
+    keys: &[Vec<SqliteValue>],
+    text_encoding: fsqlite_types::TextEncoding,
+) -> Result<()> {
+    let bulk = matches!(text_encoding, fsqlite_types::TextEncoding::Utf8)
+        && keys.windows(2).all(|pair| {
+            cursor.compare_index_key_prefixes(&pair[0], &pair[1]) == Some(std::cmp::Ordering::Less)
+        });
+    if bulk && cursor.index_root_is_empty_leaf(cx).await? {
+        let mut pending = keys.iter();
+        let stored = cursor
+            .index_bulk_load_pulled_keys(cx, |_| {
+                pending
+                    .next()
+                    .map(|key| serialize_record_with_encoding(key, text_encoding))
+            })
+            .await?;
+        if usize::try_from(stored).ok() != Some(keys.len()) {
+            return Err(FrankenError::internal(format!(
+                "index bulk build stored {stored} of {} keys",
+                keys.len()
+            )));
+        }
+        return Ok(());
+    }
+    for key in keys {
+        cursor
+            .index_insert(cx, &serialize_record_with_encoding(key, text_encoding))
+            .await?;
+    }
+    Ok(())
 }
 
 /// Select the SQL text persisted for an index entry in `sqlite_master`.
@@ -1599,20 +1652,14 @@ where
                     header_template.text_encoding,
                 )
             });
-            for values in &pk_rows {
-                // Rows are already physical PK-leading (reordered above), so the
-                // b-tree key is the leading `pk.indices.len()` columns and the
-                // serialized record matches C SQLite's on-disk WITHOUT ROWID
-                // layout. `MemDatabase` keys these rows under a synthetic counter
-                // assigned at load purely to index the map — not part of the row,
-                // and it never reaches the image.
-                cursor
-                    .index_insert(
-                        cx,
-                        &serialize_record_with_encoding(values, header_template.text_encoding),
-                    )
-                    .await?;
-            }
+            // Rows are already physical PK-leading (reordered above), so the
+            // b-tree key is the leading `pk.indices.len()` columns and the
+            // serialized record matches C SQLite's on-disk WITHOUT ROWID
+            // layout. `MemDatabase` keys these rows under a synthetic counter
+            // assigned at load purely to index the map — not part of the row,
+            // and it never reaches the image.
+            build_rebuilt_index_btree(cx, &mut cursor, &pk_rows, header_template.text_encoding)
+                .await?;
         } else {
             // Initialize the root page as an empty leaf table B-tree.
             init_leaf_table_page(cx, &mut txn, root_page, page_size_usize, usable_size).await?;
@@ -1825,7 +1872,9 @@ where
                     TransactionPageIo::new(&mut txn),
                     idx_root,
                     usable_size,
-                    true,
+                    // An index cursor (bd-buwy4: the bulk build refuses a
+                    // table cursor).
+                    false,
                     index_desc_flags,
                 );
                 // GH #304: use the source connection's registry for both the
@@ -1977,17 +2026,13 @@ where
                             header_template.text_encoding,
                         )
                     });
-                    for key_values in &index_keys {
-                        idx_cursor
-                            .index_insert(
-                                cx,
-                                &serialize_record_with_encoding(
-                                    key_values,
-                                    header_template.text_encoding,
-                                ),
-                            )
-                            .await?;
-                    }
+                    build_rebuilt_index_btree(
+                        cx,
+                        &mut idx_cursor,
+                        &index_keys,
+                        header_template.text_encoding,
+                    )
+                    .await?;
                 }
             }
 

@@ -3854,6 +3854,14 @@ impl BulkIndexPage {
         Ok(())
     }
 
+    /// Add a leaf cell in front of the page's other cells. The page can no
+    /// longer give back its last cell ([`Self::pop_last`]).
+    fn prepend(&mut self, body: &[u8]) -> Result<()> {
+        self.append(&[], body)?;
+        self.cell_offsets.rotate_right(1);
+        Ok(())
+    }
+
     /// Remove the cell appended last and return its encoded bytes.
     fn pop_last(&mut self) -> Result<Vec<u8>> {
         let offset = self.cell_offsets.pop().ok_or_else(|| {
@@ -10527,7 +10535,11 @@ impl<P: PageWriter> BtCursor<P> {
     /// does not fit a full leaf becomes the divider above it, and the interior
     /// levels are laid out the same way from those dividers, so no key is
     /// sought from the root and no page is balanced. Pages are filled as far
-    /// as their cells allow, which is what stock's index build leaves behind.
+    /// as their cells allow, which is what stock's index build leaves behind,
+    /// down to its end: stock starts a leaf with one key, gives it the key
+    /// before that as its divider, and fills the leaf to its left only once
+    /// the new one overflows. So the leaf before the last one stays a cell
+    /// short when the last leaf has room for the divider between them.
     ///
     /// The caller proves the order, and uniqueness for a UNIQUE index: this
     /// function never compares two keys. It writes nothing and returns an
@@ -10557,6 +10569,11 @@ impl<P: PageWriter> BtCursor<P> {
 
         let mut leaf =
             BulkIndexPage::new(self.page_size, self.usable_size, BtreePageType::LeafIndex);
+        // The leaf filled last, whose page is the last of `children`. It is
+        // written once the next leaf is full, or at the end of the build,
+        // which may take its last cell back.
+        let mut full_leaf =
+            BulkIndexPage::new(self.page_size, self.usable_size, BtreePageType::LeafIndex);
         let mut children: Vec<BulkIndexChild> = Vec::new();
         // The key that did not fit the leaf being filled. It becomes that
         // leaf's divider once a later key shows the leaf has a right sibling.
@@ -10571,14 +10588,8 @@ impl<P: PageWriter> BtCursor<P> {
                 .await?;
             stored += 1;
             if let Some(divider) = held_divider.take() {
-                cx.checkpoint().map_err(|_| FrankenError::Abort)?;
-                let page_no = self.pager.allocate_page(cx).await?;
-                let image = leaf.finish(None)?;
-                self.pager.write_page_data(cx, page_no, image).await?;
-                children.push(BulkIndexChild {
-                    page_no,
-                    divider_after: Some(divider),
-                });
+                self.bulk_index_end_leaf(cx, &mut leaf, &mut full_leaf, &mut children, divider)
+                    .await?;
             } else if !leaf.can_append(cell_body.len()) {
                 if leaf.cell_count() == 0 {
                     return Err(FrankenError::TooBig);
@@ -10592,24 +10603,27 @@ impl<P: PageWriter> BtCursor<P> {
         if stored == 0 {
             return Ok(0);
         }
-        if let Some(last_key) = held_divider.take() {
-            // The keys ended on the held one. A divider needs a leaf to its
-            // right, so the full leaf gives up its last cell as the divider
-            // and the held key becomes the last leaf.
-            if leaf.cell_count() < 2 {
-                return Err(FrankenError::internal(
-                    "index bulk load: a full leaf holds fewer than two cells",
-                ));
+        if let Some(divider) = held_divider.take() {
+            // The keys ended on the held one: the last leaf is empty until it
+            // takes that key below.
+            self.bulk_index_end_leaf(cx, &mut leaf, &mut full_leaf, &mut children, divider)
+                .await?;
+        }
+        if let Some(left) = children.last_mut() {
+            if let Some(divider) = left
+                .divider_after
+                .take_if(|divider| leaf.can_append(divider.len()))
+            {
+                if full_leaf.cell_count() < 2 {
+                    return Err(FrankenError::internal(
+                        "index bulk load: a full leaf holds fewer than two cells",
+                    ));
+                }
+                leaf.prepend(&divider)?;
+                left.divider_after = Some(full_leaf.pop_last()?);
             }
-            let divider = leaf.pop_last()?;
-            let page_no = self.pager.allocate_page(cx).await?;
-            let image = leaf.finish(None)?;
-            self.pager.write_page_data(cx, page_no, image).await?;
-            children.push(BulkIndexChild {
-                page_no,
-                divider_after: Some(divider),
-            });
-            leaf.append(&[], &last_key)?;
+            let image = full_leaf.finish(None)?;
+            self.pager.write_page_data(cx, left.page_no, image).await?;
         }
 
         let depth = if children.is_empty() {
@@ -10638,6 +10652,33 @@ impl<P: PageWriter> BtCursor<P> {
         self.last_known_depth = Some(depth);
         self.bump_row_image_epoch();
         Ok(stored)
+    }
+
+    /// End the bulk-loaded `leaf` at `divider`, the key after its last one:
+    /// give it a page, write the leaf before it, and keep it in `full_leaf`.
+    /// `leaf` is left empty.
+    async fn bulk_index_end_leaf(
+        &mut self,
+        cx: &Cx,
+        leaf: &mut BulkIndexPage,
+        full_leaf: &mut BulkIndexPage,
+        children: &mut Vec<BulkIndexChild>,
+        divider: Vec<u8>,
+    ) -> Result<()> {
+        cx.checkpoint().map_err(|_| FrankenError::Abort)?;
+        let page_no = self.pager.allocate_page(cx).await?;
+        if let Some(previous) = children.last() {
+            let image = full_leaf.finish(None)?;
+            self.pager
+                .write_page_data(cx, previous.page_no, image)
+                .await?;
+        }
+        std::mem::swap(leaf, full_leaf);
+        children.push(BulkIndexChild {
+            page_no,
+            divider_after: Some(divider),
+        });
+        Ok(())
     }
 
     /// Split one level of bulk-loaded index pages into the interior pages
