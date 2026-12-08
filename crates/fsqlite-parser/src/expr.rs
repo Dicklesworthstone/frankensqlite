@@ -666,6 +666,9 @@ enum ParseControl {
     },
     FromStart,
     FromSourceDone,
+    FromSourceOnDone {
+        source: TableOrSubquery,
+    },
     FromTableDone {
         build: FromBuild,
         join_type: JoinType,
@@ -3348,6 +3351,27 @@ impl<'a> ParseMachine<'a> {
             }
             ParseControl::FromSourceDone => {
                 let source = self.pop_table()?;
+                // SQLite's grammar takes an ON or USING clause after the first
+                // item as after any other, and refuses it there once the next
+                // token is known (`JoinClauseRequired`).
+                if self.parser.eat_kind(&TokenKind::KwOn) {
+                    self.controls
+                        .push(ParseControl::FromSourceOnDone { source });
+                    self.controls.push(ParseControl::ExprStart { min_bp: 0 });
+                    return Ok(());
+                }
+                if self.parser.eat_kind(&TokenKind::KwUsing) {
+                    self.parse_using_columns()?;
+                    self.parser.require_join_clause_before("USING");
+                }
+                self.continue_from(FromBuild {
+                    source,
+                    joins: Vec::new(),
+                })
+            }
+            ParseControl::FromSourceOnDone { source } => {
+                self.pop_expr()?;
+                self.parser.require_join_clause_before("ON");
                 self.continue_from(FromBuild {
                     source,
                     joins: Vec::new(),
@@ -3365,13 +3389,7 @@ impl<'a> ParseMachine<'a> {
                     return Ok(());
                 }
                 let constraint = if self.parser.eat_kind(&TokenKind::KwUsing) {
-                    self.parser.expect_token(&TokenKind::LeftParen)?;
-                    let mut columns = vec![self.parser.parse_identifier()?];
-                    while self.parser.eat_kind(&TokenKind::Comma) {
-                        columns.push(self.parser.parse_identifier()?);
-                    }
-                    self.parser.expect_token(&TokenKind::RightParen)?;
-                    Some(JoinConstraint::Using(columns))
+                    Some(JoinConstraint::Using(self.parse_using_columns()?))
                 } else {
                     None
                 };
@@ -3767,6 +3785,17 @@ impl<'a> ParseMachine<'a> {
             }));
         }
         Ok(())
+    }
+
+    /// The parenthesized column list of a USING clause, USING consumed.
+    fn parse_using_columns(&mut self) -> Result<Vec<String>, ParseError> {
+        self.parser.expect_token(&TokenKind::LeftParen)?;
+        let mut columns = vec![self.parser.parse_identifier()?];
+        while self.parser.eat_kind(&TokenKind::Comma) {
+            columns.push(self.parser.parse_identifier()?);
+        }
+        self.parser.expect_token(&TokenKind::RightParen)?;
+        Ok(columns)
     }
 
     fn append_join(
@@ -5462,15 +5491,20 @@ impl Parser {
 /// Parse a single expression from raw SQL text.
 pub fn parse_expr(sql: &str) -> Result<Expr, ParseError> {
     let mut parser = Parser::from_sql(sql);
-    let expr = parser.parse_expr()?;
-    let _ = parser.eat(&TokenKind::Semicolon);
-    if !parser.at_eof() {
-        return Err(parser.err_here(format!(
-            "unexpected token after expression: {:?}",
-            parser.peek_kind()
-        )));
-    }
-    Ok(expr)
+    let parsed = parser.parse_expr().and_then(|expr| {
+        let _ = parser.eat(&TokenKind::Semicolon);
+        if parser.at_eof() {
+            Ok(expr)
+        } else {
+            Err(parser.err_here(format!(
+                "unexpected token after expression: {:?}",
+                parser.peek_kind()
+            )))
+        }
+    });
+    // A subquery in the expression may hold a FROM clause whose first item
+    // took an ON or USING clause.
+    parser.settle_join_clause_required(parsed)
 }
 
 #[cfg(test)]

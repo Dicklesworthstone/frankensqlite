@@ -291,6 +291,22 @@ pub(crate) struct HeightTracked<T> {
     pub(crate) height: u32,
 }
 
+/// An ON or USING clause on the first item of a FROM clause. SQLite's
+/// grammar takes the clause after any FROM item and refuses it on the first
+/// one ("a JOIN clause is required before ON") when it reduces the item,
+/// which happens once the token after the clause turns out to continue the
+/// statement. A token that cannot continue it is a syntax error there
+/// instead, reported in place of the refusal; an error at a later token
+/// never is. So `INSERT INTO t SELECT * FROM s ON CONFLICT DO NOTHING` is a
+/// syntax error near "DO" (the upsert parsing ambiguity SQLite documents),
+/// and `... FROM s ON 1 ON CONFLICT DO NOTHING` is the refusal (bd-5o895).
+#[derive(Debug, Clone)]
+pub(crate) struct JoinClauseRequired {
+    /// Index in `tokens` of the token after the ON expression or USING list.
+    follower: usize,
+    error: ParseError,
+}
+
 pub struct Parser {
     pub(crate) tokens: Vec<Token>,
     // Older FrankenSQLite files may contain a table constraint followed by
@@ -312,6 +328,9 @@ pub struct Parser {
     pub(crate) errors: Vec<ParseError>,
     pub(crate) depth: u32,
     pub(crate) has_with: bool,
+    // The first refused first-item ON/USING of the statement being parsed,
+    // settled when its parse ends (settle_join_clause_required).
+    join_clause_required: Option<JoinClauseRequired>,
 }
 
 impl Parser {
@@ -351,6 +370,7 @@ impl Parser {
             errors: Vec::new(),
             depth: 0,
             has_with: false,
+            join_clause_required: None,
         }
     }
 
@@ -511,7 +531,9 @@ impl Parser {
         // change how later VALUES rows are represented. It must not leak into
         // the next statement parsed from the same token stream.
         self.has_with = false;
-        self.parse_statement_inner()
+        self.join_clause_required = None;
+        let parsed = self.parse_statement_inner();
+        self.settle_join_clause_required(parsed)
     }
 
     /// Parse the next top-level statement and return its ending byte offset in
@@ -666,6 +688,55 @@ impl Parser {
         let mut error = ParseError::at(msg, self.current());
         error.kind = ParseErrorKind::Semantic;
         error
+    }
+
+    /// Records the refusal of an ON or USING clause (`keyword`) on a FROM
+    /// clause's first item, the current token being the one after the clause.
+    /// Only the statement's first such clause counts: SQLite stops there.
+    pub(crate) fn require_join_clause_before(&mut self, keyword: &str) {
+        if self.join_clause_required.is_none() {
+            self.join_clause_required = Some(JoinClauseRequired {
+                follower: self.pos,
+                error: self.err_semantic(format!("a JOIN clause is required before {keyword}")),
+            });
+        }
+    }
+
+    /// Settles a recorded [`JoinClauseRequired`] once the parse that holds
+    /// it has ended. An error at an earlier token, or a syntax error at the
+    /// token after the clause, is reported as it is; a parse that stopped at
+    /// that token without reaching the statement's end is the caller's
+    /// missing-separator syntax error there; anything else (an error at a
+    /// later token, or a parse that went past it) is the refusal.
+    pub(crate) fn settle_join_clause_required<T>(
+        &mut self,
+        parsed: Result<T, ParseError>,
+    ) -> Result<T, ParseError> {
+        let Some(required) = self.join_clause_required.take() else {
+            return parsed;
+        };
+        let follower_start = self
+            .tokens
+            .get(required.follower)
+            .map_or(u32::MAX, |token| token.span.start);
+        match parsed {
+            Err(error)
+                if error.span.start < follower_start
+                    || (error.span.start == follower_start
+                        && error.kind == ParseErrorKind::UnexpectedToken) =>
+            {
+                Err(error)
+            }
+            Ok(_)
+                if self.pos == required.follower
+                    && !matches!(self.peek(), TokenKind::Semicolon | TokenKind::Eof) =>
+            {
+                Err(self.err_unexpected(
+                    "unexpected token after end of statement; expected ';' separator",
+                ))
+            }
+            _ => Err(required.error),
+        }
     }
 
     fn synchronize(&mut self) {
@@ -1735,12 +1806,14 @@ impl Parser {
         let mut clauses = Vec::new();
         while self.check_kw(&TokenKind::KwOn) && self.peek_nth(1) == &TokenKind::KwConflict {
             // SQLite 3.35+: a clause without a conflict target is only valid as
-            // the final ON CONFLICT clause of the INSERT.
+            // the final ON CONFLICT clause of the INSERT. Its grammar ends the
+            // clause list there, so a further ON is a syntax error near it
+            // (bd-6k8r5).
             if clauses
                 .last()
                 .is_some_and(|clause: &UpsertClause| clause.target.is_none())
             {
-                return Err(self.err_msg(
+                return Err(self.err_unexpected(
                     "ON CONFLICT clause without a conflict target must be the last ON CONFLICT clause",
                 ));
             }
@@ -3263,6 +3336,7 @@ fn parse_statements_with_scratch_inner(
         errors: std::mem::take(&mut scratch.errors),
         depth: 0,
         has_with: false,
+        join_clause_required: None,
     };
     parser.preserve_source_where_needed(sql);
     let (statements, errors) = parser.parse_all();
@@ -7945,6 +8019,137 @@ mod tests {
         } else {
             unreachable!("expected Insert");
         }
+    }
+
+    /// The first error `parse_all` reports for `sql`.
+    fn first_parse_error(sql: &str) -> ParseError {
+        let (_, errors) = Parser::from_sql(sql).parse_all();
+        errors
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| panic!("`{sql}` must not parse"))
+    }
+
+    /// The byte offset of the last `needle` in `sql`, as a span offset.
+    fn last_offset(sql: &str, needle: &str) -> u32 {
+        u32::try_from(sql.rfind(needle).expect("needle in sql")).expect("offset fits")
+    }
+
+    /// bd-5o895: an ON or USING clause on a FROM clause's first item is
+    /// SQLite's "a JOIN clause is required before ON|USING" when the token
+    /// after the clause continues the statement, and a syntax error at that
+    /// token when it cannot (so an INSERT ... SELECT whose FROM ends in an
+    /// item without a join constraint reads a following ON CONFLICT as that
+    /// item's ON, the upsert parsing ambiguity SQLite documents).
+    #[test]
+    fn test_first_from_item_on_or_using_needs_a_join_clause() {
+        for (sql, keyword) in [
+            ("SELECT * FROM s ON 1", "ON"),
+            ("SELECT * FROM s USING (a)", "USING"),
+            ("SELECT * FROM s ON 1 WHERE nope", "ON"),
+            (
+                "SELECT * FROM (SELECT 1) ON 1 ORDER BY 1 UNION SELECT 2",
+                "ON",
+            ),
+            ("SELECT * FROM s ON 1 CROSS", "ON"),
+            ("SELECT * FROM a, (s USING (a) JOIN t)", "USING"),
+            ("SELECT 1 IN (SELECT a FROM s ON 1)", "ON"),
+            ("WITH c AS (SELECT * FROM s ON 1) SELECT 1", "ON"),
+            (
+                "INSERT INTO t SELECT * FROM s ON 1 ON CONFLICT DO NOTHING",
+                "ON",
+            ),
+            ("INSERT INTO t SELECT * FROM s ON 1 RETURNING *", "ON"),
+            ("UPDATE t SET b = 1 FROM s ON 1 WHERE 1", "ON"),
+            (
+                "CREATE TRIGGER tr AFTER INSERT ON s BEGIN SELECT * FROM s ON 1; END",
+                "ON",
+            ),
+        ] {
+            let error = first_parse_error(sql);
+            assert_eq!(error.kind, ParseErrorKind::Semantic, "kind for `{sql}`");
+            assert_eq!(
+                error.message,
+                format!("a JOIN clause is required before {keyword}"),
+                "message for `{sql}`"
+            );
+        }
+        // The token after the clause cannot continue the statement there.
+        for (sql, near) in [
+            ("INSERT INTO t SELECT * FROM s ON CONFLICT DO NOTHING", "DO"),
+            (
+                "INSERT INTO t SELECT * FROM s AS x ON CONFLICT(a) DO UPDATE SET b = 1",
+                "DO",
+            ),
+            ("SELECT * FROM s ON 1 ON 2", "ON"),
+            ("SELECT * FROM s ON 1 RETURNING 1", "RETURNING"),
+            ("SELECT * FROM s ON 1 x", "x"),
+            ("SELECT * FROM s USING (a) ON 1", "ON"),
+            ("UPDATE t SET b = 1 FROM s ON 1 GROUP BY 1", "GROUP"),
+        ] {
+            let error = first_parse_error(sql);
+            assert_eq!(
+                error.kind,
+                ParseErrorKind::UnexpectedToken,
+                "kind for `{sql}`: {error:?}"
+            );
+            assert_eq!(
+                error.span.start,
+                last_offset(sql, near),
+                "anchor for `{sql}`"
+            );
+        }
+        // A later item takes its clause, and an INSERT ... SELECT whose FROM
+        // does not end in an item without one keeps its upsert.
+        parse_one("SELECT * FROM s, t ON s.a = t.a");
+        parse_one("SELECT * FROM s JOIN t USING (a)");
+        for sql in [
+            "INSERT INTO t SELECT * FROM s WHERE true ON CONFLICT DO NOTHING",
+            "INSERT INTO t SELECT * FROM s JOIN u ON 1 ON CONFLICT (a) DO NOTHING",
+            "INSERT INTO t SELECT * FROM s ORDER BY a ON CONFLICT DO NOTHING",
+        ] {
+            let Statement::Insert(insert) = parse_one(sql) else {
+                unreachable!("expected Insert for `{sql}`");
+            };
+            assert_eq!(insert.upsert.len(), 1, "upsert of `{sql}`");
+        }
+        // The refusal belongs to its statement; an expression parsed alone
+        // settles it as well.
+        let (statements, errors) = Parser::from_sql("SELECT * FROM s ON 1; SELECT 1").parse_all();
+        assert_eq!((statements.len(), errors.len()), (1, 1));
+        let error = crate::expr::parse_expr("(SELECT a FROM s ON 1)")
+            .expect_err("refused in an expression");
+        assert_eq!(error.message, "a JOIN clause is required before ON");
+    }
+
+    /// bd-6k8r5: SQLite's grammar ends the ON CONFLICT list at a clause
+    /// without a conflict target, so a further clause is a syntax error near
+    /// its ON (not an fsqlite-worded message).
+    #[test]
+    fn test_upsert_clause_after_a_targetless_one_is_a_syntax_error() {
+        for sql in [
+            "INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING ON CONFLICT (a) DO NOTHING",
+            "INSERT INTO t VALUES (1) ON CONFLICT DO UPDATE SET a = 2 WHERE a > 0 \
+             ON CONFLICT (a) DO NOTHING",
+        ] {
+            let error = first_parse_error(sql);
+            assert_eq!(
+                error.kind,
+                ParseErrorKind::UnexpectedToken,
+                "kind for `{sql}`"
+            );
+            assert_eq!(
+                error.span.start,
+                last_offset(sql, "ON CONFLICT"),
+                "anchor for `{sql}`"
+            );
+        }
+        let Statement::Insert(insert) =
+            parse_one("INSERT INTO t VALUES (1) ON CONFLICT (a) DO NOTHING ON CONFLICT DO NOTHING")
+        else {
+            unreachable!("expected Insert");
+        };
+        assert_eq!(insert.upsert.len(), 2);
     }
 
     #[test]
