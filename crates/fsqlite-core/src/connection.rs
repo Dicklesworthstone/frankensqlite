@@ -78272,7 +78272,8 @@ impl Connection {
         // Project the rowid alongside the row (rowid tables only; WITHOUT ROWID
         // tables and views have no rowid) so the aliases resolve without an
         // INTEGER PRIMARY KEY column, mirroring `collect_delete_trigger_rows`.
-        let is_rowid_table = !self.table_binding_resolves_to_view(&update.table.name) && {
+        let targets_view = self.table_binding_resolves_to_view(&update.table.name);
+        let is_rowid_table = !targets_view && {
             let schema = self.schema.borrow();
             schema
                 .iter()
@@ -78354,6 +78355,11 @@ impl Connection {
             .as_deref()
             .unwrap_or(table_name)
             .to_owned();
+        // bd-320n3: a SET value compares under the table's collations and
+        // affinities, as the program that writes the row does: NEW.n for
+        // `SET n = (a = 'ABC')` on a NOCASE column is 1, and `n = '0'` on an
+        // INTEGER column converts the text.
+        let eval_context = (!targets_view).then(|| self.table_row_eval_context(table));
         drop(visible_schema);
         drop(shadowed_schema);
 
@@ -78380,6 +78386,10 @@ impl Connection {
             update.assignments.clone()
         };
 
+        // The loop below evaluates synchronously, so the context covers
+        // exactly these SET values.
+        let _join_eval_collation_guard =
+            eval_context.map(JoinEvalCollationContextGuard::push_shared);
         let mut trigger_rows = Vec::with_capacity(matched_rows.len());
         for row in matched_rows {
             let values = row.values();
@@ -78918,7 +78928,7 @@ impl Connection {
         params: Option<&[SqliteValue]>,
     ) -> Result<Option<UpsertUpdatePlan>> {
         let table_name = &insert.table.name;
-        let (column_names, column_affinities, ipk_idx): (Vec<String>, Vec<char>, Option<usize>) = {
+        let (column_names, column_affinities, ipk_idx, eval_context) = {
             let schema = self.schema.borrow();
             let Some(table) = schema
                 .iter()
@@ -78927,11 +78937,21 @@ impl Connection {
                 return Ok(None);
             };
             (
-                table.columns.iter().map(|c| c.name.clone()).collect(),
-                table.columns.iter().map(|c| c.affinity).collect(),
+                table
+                    .columns
+                    .iter()
+                    .map(|c| c.name.clone())
+                    .collect::<Vec<_>>(),
+                table.columns.iter().map(|c| c.affinity).collect::<Vec<_>>(),
                 table.columns.iter().position(|c| c.is_ipk),
+                self.table_row_eval_context(table),
             )
         };
+        // bd-320n3: the SET values and the DO UPDATE WHERE compare under the
+        // table's collations and affinities, as the VDBE program does; this
+        // image decides whether the UPDATE triggers fire and what NEW holds.
+        // `excluded.*` becomes a literal below, so it carries no affinity, as
+        // stock's TK_REGISTER does.
 
         // Column map over the EXISTING row only. `excluded.*` references are
         // substituted to literals below (rather than added to the map) so that an
@@ -78986,7 +79006,7 @@ impl Connection {
                         substitute_excluded_columns_in_expr(&mut value_expr, &column_names, attempted);
                     }
                     let Ok(value) = self
-                        .eval_expr_with_subqueries(&value_expr, &old_values, &col_map, None)
+                        .eval_upsert_row_expr(&value_expr, &old_values, &col_map, &eval_context)
                         .await
                     else {
                         return Ok(None);
@@ -79012,7 +79032,7 @@ impl Connection {
                             );
                         }
                         let Ok(value) = self
-                            .eval_expr_with_subqueries(&value_expr, &old_values, &col_map, None)
+                            .eval_upsert_row_expr(&value_expr, &old_values, &col_map, &eval_context)
                             .await
                         else {
                             return Ok(None);
@@ -79030,7 +79050,7 @@ impl Connection {
                     substitute_excluded_columns_in_expr(&mut where_expr, &column_names, attempted);
                 }
                 let Ok(value) = self
-                    .eval_expr_with_subqueries(&where_expr, &old_values, &col_map, None)
+                    .eval_upsert_row_expr(&where_expr, &old_values, &col_map, &eval_context)
                     .await
                 else {
                     return Ok(None);
@@ -79041,6 +79061,33 @@ impl Connection {
         };
 
         Ok(Some((rowid, old_values, new_values, where_true)))
+    }
+
+    /// bd-320n3: evaluate an UPSERT DO UPDATE SET value or WHERE against the
+    /// existing row under `context`, the table's collations and affinities.
+    ///
+    /// Subqueries run first, with no context pushed, and are spliced in as
+    /// values; a comparison operand keeps its result column's affinity and
+    /// collation. The statement-free rest then evaluates synchronously, so the
+    /// context never spans an `.await`, where a nested statement or another
+    /// connection on this thread would read it. A shape the synchronous
+    /// evaluator rejects is evaluated as before, without the context.
+    async fn eval_upsert_row_expr(
+        &self,
+        expr: &Expr,
+        row: &[SqliteValue],
+        col_map: &[(String, String, bool)],
+        context: &Arc<JoinEvalCollationContext>,
+    ) -> Result<SqliteValue> {
+        if let Ok(inlined) = self.inline_subqueries_in_expr(expr, row, col_map).await {
+            let _join_eval_collation_guard =
+                JoinEvalCollationContextGuard::push_shared(Arc::clone(context));
+            if let Ok(value) = self.eval_join_expr_with_registry(&inlined, row, col_map) {
+                return Ok(value);
+            }
+        }
+        self.eval_expr_with_subqueries(expr, row, col_map, None)
+            .await
     }
 
     /// bd-bwm0x: Route a (single-row) upsert to the ON CONFLICT clause the VDBE
@@ -107493,7 +107540,12 @@ impl Connection {
         Ok(is_sqlite_truthy(&predicate_value))
     }
 
-    fn integrity_table_eval_context(&self, table: &TableSchema) -> Arc<JoinEvalCollationContext> {
+    /// The collation and affinity context for evaluating an expression against
+    /// one table's row: its declared columns, then an INTEGER slot for the
+    /// hidden rowid when the row carries one. Integrity checks re-evaluate
+    /// index terms under it, and trigger OLD/NEW images evaluate SET values
+    /// and the UPSERT DO UPDATE WHERE under it (bd-320n3).
+    fn table_row_eval_context(&self, table: &TableSchema) -> Arc<JoinEvalCollationContext> {
         let mut column_collations = table.columns.iter()
             .map(|column| normalize_column_collation(column.collation.as_deref()))
             .collect::<Vec<_>>();
@@ -108473,7 +108525,7 @@ impl Connection {
         }
         let table_root = page_number_from_schema_root(table.root_page, &table.name, "table")?;
         let encoding = self.db_text_encoding.get();
-        let context = self.integrity_table_eval_context(table);
+        let context = self.table_row_eval_context(table);
         let functions = Arc::clone(&self.func_registry.borrow());
         let aggregates = Arc::clone(&self.custom_aggregate_keys.borrow());
         let mut missing = Vec::new();
@@ -109013,7 +109065,8 @@ impl Connection {
                     byte_preserving: Vec<u8>,
                 }
 
-                let integrity_eval_collation_context = (!quick).then(|| self.integrity_table_eval_context(table));
+                let integrity_eval_collation_context =
+                    (!quick).then(|| self.table_row_eval_context(table));
                 let integrity_function_context = if quick {
                     None
                 } else {
