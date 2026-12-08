@@ -129314,6 +129314,17 @@ impl Connection {
         // reference that doesn't match a table column, look for a matching
         // SELECT-list alias and replace with the underlying expression.
         resolve_group_by_aliases(&mut group_by_exprs, &expanded_columns, &col_map);
+        // An ordinal or alias brings in the result expression as written, so
+        // a rowid alias it names maps to the INTEGER PRIMARY KEY column like
+        // the terms rewritten above (bd-jgs1f). The rewrite runs before the
+        // alias lookup as well because a table column, rowid aliases
+        // included, wins over a result alias in GROUP BY: `SELECT v AS oid
+        // ... GROUP BY oid` groups by the key.
+        if let Some(real_col) = &rowid_real_col {
+            for expr in &mut group_by_exprs {
+                rewrite_rowid_aliases_in_expr(expr, &table_schema, real_col);
+            }
+        }
         let keys_have_subqueries = group_by_exprs.iter().any(expr_has_any_subquery);
 
         let has_where = matches!(
