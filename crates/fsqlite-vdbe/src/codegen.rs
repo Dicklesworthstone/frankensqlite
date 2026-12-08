@@ -49169,8 +49169,9 @@ fn combine_declared_comparison_affinity(
 
 /// Whether `expr` carries an affinity of its own (SQLite's
 /// `sqlite3ExprAffinity` above `SQLITE_AFF_NONE`): a column resolved in scope,
-/// a CAST, a bound outer column value, or a scalar subquery whose result column
-/// has a non-BLOB affinity. Literals and computed expressions carry none.
+/// a CAST, a bound outer column value, or a scalar subquery whose first result
+/// is itself one of those, a typeless column included (bd-bsajz). Literals and
+/// computed expressions carry none.
 fn expr_has_declared_affinity(expr: &Expr, ctx: Option<&ScanCtx<'_>>) -> bool {
     match strip_collate_wrappers(expr) {
         Expr::BoundOuterValue { affinity, .. } => affinity.is_some(),
@@ -49180,7 +49181,7 @@ fn expr_has_declared_affinity(expr: &Expr, ctx: Option<&ScanCtx<'_>>) -> bool {
                 && ctx.is_some_and(|ctx| column_ref_resolves_in_ctx(col_ref, ctx))
         }
         Expr::Subquery(select, _) => {
-            matches!(scalar_subquery_affinity_in_scan(select, ctx), Some(aff) if aff != b'A')
+            scalar_subquery_affinity_in_scan(select, ctx).is_some_and(|result| result.declared)
         }
         _ => false,
     }
@@ -60623,7 +60624,7 @@ fn join_expr_affinity(expr: &Expr, tables: &[(&TableSchema, Option<&str>)]) -> u
             .unwrap_or(b'A'),
         Expr::Cast { type_name, .. } => type_name.cast_affinity() as u8,
         Expr::Subquery(select, _) => {
-            scalar_subquery_affinity_in_join(select, tables).unwrap_or(b'A')
+            scalar_subquery_affinity_in_join(select, tables).map_or(b'A', |result| result.code)
         }
         _ => b'A',
     }
@@ -60655,7 +60656,7 @@ fn join_expr_has_declared_affinity(expr: &Expr, tables: &[(&TableSchema, Option<
                 && table_has_column_or_rowid(table, &col_ref.column)
         }),
         Expr::Subquery(select, _) => {
-            matches!(scalar_subquery_affinity_in_join(select, tables), Some(aff) if aff != b'A')
+            scalar_subquery_affinity_in_join(select, tables).is_some_and(|result| result.declared)
         }
         _ => false,
     }
@@ -61510,29 +61511,70 @@ fn first_table_star_affinity(
     found
 }
 
+/// A result expression's comparison affinity code, and whether SQLite counts
+/// it as declared (`sqlite3ExprAffinity` above `SQLITE_AFF_NONE`).
+///
+/// A column of any type, a CAST and a bound outer column value are declared
+/// even when their code is BLOB (`b'A'`): a typeless column's affinity is
+/// `SQLITE_AFF_BLOB`. A literal or a computed expression is not. Two declared
+/// operands that are not numeric compare without conversion (bd-bsajz).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResultAffinity {
+    code: u8,
+    declared: bool,
+}
+
+impl ResultAffinity {
+    /// A literal or a computed expression.
+    const NONE: Self = Self {
+        code: b'A',
+        declared: false,
+    };
+
+    const fn declared(code: u8) -> Self {
+        Self {
+            code,
+            declared: true,
+        }
+    }
+
+    fn bound_outer(affinity: Option<TypeAffinity>) -> Self {
+        Self {
+            code: bound_outer_affinity_code(affinity),
+            declared: affinity.is_some(),
+        }
+    }
+}
+
 fn scoped_expr_affinity(
     expr: &Expr,
     scopes: &[&[AffinityTableBinding<'_>]],
     catalog: &[&TableSchema],
-) -> Option<u8> {
+) -> Option<ResultAffinity> {
     match strip_collate_wrappers(expr) {
-        Expr::BoundOuterValue { affinity, .. } => Some(bound_outer_affinity_code(*affinity)),
-        Expr::Column(column, _) => scoped_column_affinity(column, scopes),
-        Expr::Cast { type_name, .. } => Some(type_name.cast_affinity() as u8),
+        Expr::BoundOuterValue { affinity, .. } => Some(ResultAffinity::bound_outer(*affinity)),
+        Expr::Column(column, _) => {
+            scoped_column_affinity(column, scopes).map(ResultAffinity::declared)
+        }
+        Expr::Cast { type_name, .. } => {
+            Some(ResultAffinity::declared(type_name.cast_affinity() as u8))
+        }
         Expr::Subquery(select, _) => scalar_subquery_result_affinity(select, scopes, catalog),
         // Literals and every other computed expression have NONE affinity.
-        _ => Some(b'A'),
+        _ => Some(ResultAffinity::NONE),
     }
 }
 
-fn intrinsic_expr_affinity(expr: &Expr) -> Option<u8> {
+fn intrinsic_expr_affinity(expr: &Expr) -> Option<ResultAffinity> {
     match strip_collate_wrappers(expr) {
-        Expr::BoundOuterValue { affinity, .. } => Some(bound_outer_affinity_code(*affinity)),
+        Expr::BoundOuterValue { affinity, .. } => Some(ResultAffinity::bound_outer(*affinity)),
         Expr::Column(..) | Expr::Subquery(..) => None,
-        Expr::Cast { type_name, .. } => Some(type_name.cast_affinity() as u8),
+        Expr::Cast { type_name, .. } => {
+            Some(ResultAffinity::declared(type_name.cast_affinity() as u8))
+        }
         // Every other expression shape is computed and therefore has NONE
         // affinity even when it contains column references.
-        _ => Some(b'A'),
+        _ => Some(ResultAffinity::NONE),
     }
 }
 
@@ -61540,7 +61582,7 @@ fn select_core_first_result_affinity(
     core: &SelectCore,
     outer_scopes: &[&[AffinityTableBinding<'_>]],
     catalog: &[&TableSchema],
-) -> Option<u8> {
+) -> Option<ResultAffinity> {
     match core {
         SelectCore::Select { columns, from, .. } => {
             let local_scope = from.as_ref().and_then(|from| {
@@ -61562,10 +61604,14 @@ fn select_core_first_result_affinity(
             scopes.extend_from_slice(outer_scopes);
             match result {
                 ResultColumn::Expr { expr, .. } => scoped_expr_affinity(expr, &scopes, catalog),
-                ResultColumn::Star => local_scope.as_deref().and_then(first_star_affinity),
+                ResultColumn::Star => local_scope
+                    .as_deref()
+                    .and_then(first_star_affinity)
+                    .map(ResultAffinity::declared),
                 ResultColumn::TableStar(name) => local_scope
                     .as_deref()
-                    .and_then(|scope| first_table_star_affinity(name, scope)),
+                    .and_then(|scope| first_table_star_affinity(name, scope))
+                    .map(ResultAffinity::declared),
             }
         }
         SelectCore::Values(values) => {
@@ -61586,12 +61632,14 @@ fn select_core_first_result_affinity(
 /// result collation remains local to the SELECT.  Direct scalar codegen takes
 /// affinity from the parser-root SELECT, which is the rightmost compound arm.
 /// A VALUES core instead uses its frozen representation donor and declines to
-/// provide affinity while donor selection is still deferred.
+/// provide affinity while donor selection is still deferred. The result also
+/// says whether that affinity is declared: `(SELECT d FROM t)` over a typeless
+/// `d` is, `(SELECT +d FROM t)` and `(SELECT 1)` are not (bd-bsajz).
 fn scalar_subquery_result_affinity(
     select: &SelectStatement,
     outer_scopes: &[&[AffinityTableBinding<'_>]],
     catalog: &[&TableSchema],
-) -> Option<u8> {
+) -> Option<ResultAffinity> {
     let parser_root = select
         .body
         .compounds
@@ -61603,7 +61651,7 @@ fn scalar_subquery_result_affinity(
 fn scalar_subquery_affinity_in_scan(
     select: &SelectStatement,
     ctx: Option<&ScanCtx<'_>>,
-) -> Option<u8> {
+) -> Option<ResultAffinity> {
     let mut catalog = Vec::new();
     let scope = ctx.map(affinity_scope_from_scan);
     if let Some(ctx) = ctx {
@@ -61617,7 +61665,7 @@ fn scalar_subquery_affinity_with_fallback(
     select: &SelectStatement,
     inner: &ScanCtx<'_>,
     outer: Option<&ScanCtx<'_>>,
-) -> Option<u8> {
+) -> Option<ResultAffinity> {
     let inner_scope = affinity_scope_from_scan(inner);
     let outer_scope = outer.map(affinity_scope_from_scan);
     let mut scopes = vec![inner_scope.as_slice()];
@@ -61635,7 +61683,7 @@ fn scalar_subquery_affinity_with_fallback(
 fn scalar_subquery_affinity_in_join(
     select: &SelectStatement,
     tables: &[(&TableSchema, Option<&str>)],
-) -> Option<u8> {
+) -> Option<ResultAffinity> {
     let scope = tables
         .iter()
         .map(|(table, alias)| AffinityTableBinding {
@@ -61723,7 +61771,9 @@ fn expr_affinity(expr: &Expr, ctx: Option<&ScanCtx<'_>>) -> u8 {
         // Literals have NO column affinity for comparison purposes.
         // Per C SQLite: only TK_COLUMN and TK_CAST produce comparison affinity.
         Expr::Cast { type_name, .. } => type_name.cast_affinity() as u8,
-        Expr::Subquery(select, _) => scalar_subquery_affinity_in_scan(select, ctx).unwrap_or(b'A'),
+        Expr::Subquery(select, _) => {
+            scalar_subquery_affinity_in_scan(select, ctx).map_or(b'A', |result| result.code)
+        }
         _ => b'A', // BLOB/NONE affinity for literals and computed expressions
     }
 }
@@ -61762,9 +61812,8 @@ fn fallback_expr_affinity(expr: &Expr, inner: &ScanCtx<'_>, outer: Option<&ScanC
                 .filter(|outer| column_ref_resolves_in_ctx(col_ref, outer))
                 .map_or(b'A', |outer| expr_affinity(expr, Some(outer)))
         }
-        Expr::Subquery(select, _) => {
-            scalar_subquery_affinity_with_fallback(select, inner, outer).unwrap_or(b'A')
-        }
+        Expr::Subquery(select, _) => scalar_subquery_affinity_with_fallback(select, inner, outer)
+            .map_or(b'A', |result| result.code),
         // CAST has intrinsic affinity; every other computed expression has NONE.
         _ => expr_affinity(expr, Some(inner)),
     }
@@ -61782,10 +61831,8 @@ fn fallback_expr_has_declared_affinity(
             column_ref_resolves_in_ctx(col_ref, inner)
                 || outer.is_some_and(|outer| column_ref_resolves_in_ctx(col_ref, outer))
         }
-        Expr::Subquery(select, _) => matches!(
-            scalar_subquery_affinity_with_fallback(select, inner, outer),
-            Some(aff) if aff != b'A'
-        ),
+        Expr::Subquery(select, _) => scalar_subquery_affinity_with_fallback(select, inner, outer)
+            .is_some_and(|result| result.declared),
         _ => expr_has_declared_affinity(expr, Some(inner)),
     }
 }

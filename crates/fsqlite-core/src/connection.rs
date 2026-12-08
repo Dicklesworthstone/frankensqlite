@@ -212205,13 +212205,10 @@ fn fromless_comparison_affinity(left: &Expr, right: &Expr) -> Option<TypeAffinit
             affinity => ExprAffinity::Affinity(affinity),
         },
     };
-    match ComparisonAffinity::from_operands(operand(left), operand(right)) {
-        ComparisonAffinity::None | ComparisonAffinity::Blob => None,
-        ComparisonAffinity::Text => Some(TypeAffinity::Text),
-        ComparisonAffinity::Numeric | ComparisonAffinity::Integer | ComparisonAffinity::Real => {
-            Some(TypeAffinity::Numeric)
-        }
-    }
+    comparison_affinity_coercion(ComparisonAffinity::from_operands(
+        operand(left),
+        operand(right),
+    ))
 }
 
 fn fromless_comparison_metadata(left: &Expr, right: &Expr) -> (P4, u16) {
@@ -221966,6 +221963,30 @@ fn join_operand_expr_affinity(
     }
 }
 
+/// A bound outer value carrying `Some(Blob)`: it binds only a declared typeless
+/// column (GH#428, bd-bsajz), whose affinity SQLite counts as declared.
+fn is_declared_blob_donor(expr: &Expr) -> bool {
+    matches!(
+        strip_collate_wrappers(expr),
+        Expr::BoundOuterValue {
+            affinity: Some(TypeAffinity::Blob),
+            ..
+        }
+    )
+}
+
+/// The coercion a combined comparison affinity applies to both values: BLOB and
+/// none convert nothing, TEXT converts to text, every numeric class to NUMERIC.
+const fn comparison_affinity_coercion(affinity: ComparisonAffinity) -> Option<TypeAffinity> {
+    match affinity {
+        ComparisonAffinity::None | ComparisonAffinity::Blob => None,
+        ComparisonAffinity::Text => Some(TypeAffinity::Text),
+        ComparisonAffinity::Numeric | ComparisonAffinity::Integer | ComparisonAffinity::Real => {
+            Some(TypeAffinity::Numeric)
+        }
+    }
+}
+
 #[inline]
 fn expr_may_donate_comparison_affinity(expr: &Expr) -> bool {
     matches!(
@@ -222029,14 +222050,7 @@ fn compare_join_expr_values(
                 // A bound outer value binds `Some(Blob)` only for a declared
                 // typeless column (GH#428), so it takes the precise rule too.
                 let declared_blob_operand = |expr: &Expr| {
-                    is_declared_json_key(expr, col_map, context)
-                        || matches!(
-                            expr,
-                            Expr::BoundOuterValue {
-                                affinity: Some(TypeAffinity::Blob),
-                                ..
-                            }
-                        )
+                    is_declared_json_key(expr, col_map, context) || is_declared_blob_donor(expr)
                 };
                 if !declared_blob_operand(left_expr) && !declared_blob_operand(right_expr) {
                     return cmp_values_with_comparison_affinity(
@@ -222048,16 +222062,10 @@ fn compare_join_expr_values(
                         &context.registry,
                     );
                 }
-                let affinity = match ComparisonAffinity::from_operands(
+                let affinity = comparison_affinity_coercion(ComparisonAffinity::from_operands(
                     join_operand_expr_affinity(left_expr, col_map, context),
                     join_operand_expr_affinity(right_expr, col_map, context),
-                ) {
-                    ComparisonAffinity::None | ComparisonAffinity::Blob => None,
-                    ComparisonAffinity::Text => Some(TypeAffinity::Text),
-                    ComparisonAffinity::Numeric
-                    | ComparisonAffinity::Integer
-                    | ComparisonAffinity::Real => Some(TypeAffinity::Numeric),
-                };
+                ));
                 cmp_values_with_affinity(
                     left_value,
                     right_value,
