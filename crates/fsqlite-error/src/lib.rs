@@ -387,8 +387,10 @@ pub enum FrankenError {
     #[error("not implemented: {0}")]
     NotImplemented(String),
 
-    /// Abort due to callback.
-    #[error("callback requested query abort")]
+    /// The operation was aborted: an `sqlite3_exec` callback asked to stop, or
+    /// the operation's context was cancelled. The text is SQLite's for
+    /// `SQLITE_ABORT` (`sqlite3ErrStr`).
+    #[error("query aborted")]
     Abort,
 
     /// Authorization denied.
@@ -1443,10 +1445,9 @@ mod tests {
             FrankenError::NotImplemented("CTE".to_owned()).to_string(),
             "not implemented: CTE"
         );
-        assert_eq!(
-            FrankenError::Abort.to_string(),
-            "callback requested query abort"
-        );
+        // bd-koxnt: SQLite's sqlite3ErrStr(SQLITE_ABORT), which sqlite3_exec
+        // reports when a callback stops it.
+        assert_eq!(FrankenError::Abort.to_string(), "query aborted");
         assert_eq!(FrankenError::AuthDenied.to_string(), "authorization denied");
         assert_eq!(FrankenError::OutOfMemory.to_string(), "out of memory");
         assert_eq!(

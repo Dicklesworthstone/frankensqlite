@@ -3414,15 +3414,44 @@ mod tests {
             .unwrap();
             sqlite3_exec(db, sql.as_ptr(), None, ptr::null_mut(), ptr::null_mut());
 
+            // bd-koxnt: stock 3.54.1 (C driver on the amalgamation) returns
+            // SQLITE_ABORT and reports "query aborted" through both the errmsg
+            // out-parameter and sqlite3_errmsg, for one statement and for a batch
+            // whose second statement never runs.
+            for batch in ["SELECT * FROM t1;", "SELECT * FROM t1; SELECT 2"] {
+                let sql = CString::new(batch).unwrap();
+                let mut error = ptr::null_mut();
+                let rc = sqlite3_exec(
+                    db,
+                    sql.as_ptr(),
+                    Some(abort_cb),
+                    ptr::null_mut(),
+                    &mut error,
+                );
+                assert_eq!(rc, SQLITE_ABORT, "{batch}");
+                assert!(!error.is_null(), "{batch}");
+                assert_eq!(CStr::from_ptr(error).to_str().unwrap(), "query aborted");
+                sqlite3_free(error.cast());
+                assert_eq!(sqlite3_errcode(db), SQLITE_ABORT, "{batch}");
+                assert_eq!(
+                    CStr::from_ptr(sqlite3_errmsg(db)).to_str().unwrap(),
+                    "query aborted",
+                    "{batch}"
+                );
+            }
+
+            // A later successful exec clears the error (stock: errcode 0,
+            // "not an error") and leaves the out-parameter NULL.
             let sql = CString::new("SELECT * FROM t1;").unwrap();
-            let rc = sqlite3_exec(
-                db,
-                sql.as_ptr(),
-                Some(abort_cb),
-                ptr::null_mut(),
-                ptr::null_mut(),
+            let mut error = ptr::null_mut();
+            let rc = sqlite3_exec(db, sql.as_ptr(), None, ptr::null_mut(), &mut error);
+            assert_eq!(rc, SQLITE_OK);
+            assert!(error.is_null());
+            assert_eq!(sqlite3_errcode(db), SQLITE_OK);
+            assert_eq!(
+                CStr::from_ptr(sqlite3_errmsg(db)).to_str().unwrap(),
+                "not an error"
             );
-            assert_eq!(rc, SQLITE_ABORT);
 
             sqlite3_close(db);
         }
