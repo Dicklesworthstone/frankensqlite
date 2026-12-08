@@ -316,8 +316,9 @@ pub enum FrankenError {
     ExpressionTooDeep { max: usize },
 
     /// A SQL trigger or foreign-key action exceeded the shared trigger-program
-    /// recursion limit.
-    #[error("too many levels of trigger recursion")]
+    /// recursion limit. The text is stock SQLite 3.54.1's, from both of its
+    /// depth checks (`OP_Program` and `codeRowTrigger`).
+    #[error("triggers nested too deep")]
     TriggerRecursionDepthExceeded,
 
     /// A statement expands views nested more deeply than the engine's view
@@ -1620,7 +1621,7 @@ mod tests {
         );
         assert_eq!(
             FrankenError::TriggerRecursionDepthExceeded.to_string(),
-            "too many levels of trigger recursion"
+            "triggers nested too deep"
         );
         assert_eq!(
             FrankenError::ViewNestingTooDeep { max: 999 }.error_code(),

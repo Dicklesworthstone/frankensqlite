@@ -1029,7 +1029,8 @@ fn bd_5iud6_view_chain_nesting_three_subqueries_across_stack_sweep() {
 /// configured `MAX_TRIGGER_DEPTH` cap still fire cleanly with
 /// `FrankenError::TriggerRecursionDepthExceeded` on pinned 4 MiB and 1 MiB
 /// stacks — both for plain ping-pong triggers and for triggers whose bodies
-/// evaluate nested scalar subqueries.
+/// evaluate nested scalar subqueries. The error's text is the one stock
+/// SQLite 3.54.1 refuses the same script with (bd-d4lsf).
 #[test]
 fn bd_5iud6_preserves_gh414_recursive_trigger_depth_limit() {
     const NAME: &str = "bd_5iud6_preserves_gh414_recursive_trigger_depth_limit";
@@ -1047,25 +1048,37 @@ fn bd_5iud6_preserves_gh414_recursive_trigger_depth_limit() {
             "(SELECT (SELECT (SELECT (SELECT 1))))",
         ),
     ] {
+        let setup = [
+            "PRAGMA recursive_triggers = ON;".to_owned(),
+            "CREATE TABLE a (n INTEGER);".to_owned(),
+            "CREATE TABLE b (n INTEGER);".to_owned(),
+            "INSERT INTO a VALUES (0);".to_owned(),
+            "INSERT INTO b VALUES (0);".to_owned(),
+            format!(
+                "CREATE TRIGGER trg_a AFTER UPDATE ON a \
+                 BEGIN UPDATE b SET n = NEW.n + {delta_expr}; END;"
+            ),
+            format!(
+                "CREATE TRIGGER trg_b AFTER UPDATE ON b \
+                 BEGIN UPDATE a SET n = NEW.n + {delta_expr}; END;"
+            ),
+        ];
+        let stock = rusqlite::Connection::open_in_memory().expect("open stock");
+        for stmt in &setup {
+            stock
+                .execute_batch(stmt)
+                .unwrap_or_else(|error| panic!("{label}: stock setup `{stmt}` failed: {error}"));
+        }
+        let stock_message = stock_refusal(&stock, "UPDATE a SET n = 1;");
+        assert_eq!(
+            stock_message, "triggers nested too deep",
+            "{label}: stock premise"
+        );
         on_pinned_stack(stack_bytes, label, move |runtime| {
             let conn = runtime
                 .block_on(Connection::open(":memory:"))
                 .expect("open in-memory connection");
-            for stmt in [
-                "PRAGMA recursive_triggers = ON;",
-                "CREATE TABLE a (n INTEGER);",
-                "CREATE TABLE b (n INTEGER);",
-                "INSERT INTO a VALUES (0);",
-                "INSERT INTO b VALUES (0);",
-                &format!(
-                    "CREATE TRIGGER trg_a AFTER UPDATE ON a \
-                     BEGIN UPDATE b SET n = NEW.n + {delta_expr}; END;"
-                ),
-                &format!(
-                    "CREATE TRIGGER trg_b AFTER UPDATE ON b \
-                     BEGIN UPDATE a SET n = NEW.n + {delta_expr}; END;"
-                ),
-            ] {
+            for stmt in &setup {
                 runtime
                     .block_on(conn.execute(stmt))
                     .unwrap_or_else(|error| panic!("{label}: setup `{stmt}` failed: {error:?}"));
@@ -1079,8 +1092,8 @@ fn bd_5iud6_preserves_gh414_recursive_trigger_depth_limit() {
             );
             assert_eq!(
                 error.to_string(),
-                "too many levels of trigger recursion",
-                "{label}: unexpected trigger-depth error message"
+                stock_message,
+                "{label}: the trigger-depth error must read as stock's"
             );
             assert!(
                 !conn.in_transaction(),

@@ -326,7 +326,7 @@ pub enum TrampolineAdmission {
     SelfRecursionBlocked,
     /// Refused because the stack is already at the configured depth cap. The
     /// caller maps this to `FrankenError::TriggerRecursionDepthExceeded`
-    /// ("too many levels of trigger recursion").
+    /// ("triggers nested too deep").
     DepthExceeded,
     /// Refused because admitting the frame would exceed the Cx memory budget
     /// across all active frames. The caller maps this to SQLITE_NOMEM.

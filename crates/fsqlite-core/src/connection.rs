@@ -250237,7 +250237,7 @@ mod tests {
                     );
                     assert_eq!(
                         error.to_string(),
-                        "too many levels of trigger recursion",
+                        "triggers nested too deep",
                         "unexpected trigger-depth error"
                     );
                     assert!(
@@ -251712,7 +251712,7 @@ mod tests {
                         .expect_err("depth limit should fire");
                     let message = format!("{err}");
                     assert!(
-                        message.contains("too many levels of trigger recursion"),
+                        message.contains("triggers nested too deep"),
                         "unexpected error: {message}"
                     );
                 });
