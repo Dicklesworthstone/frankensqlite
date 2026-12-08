@@ -3171,33 +3171,43 @@ pub mod pragma {
         }
     }
 
+    /// Per-page cache metadata overhead in 64-bit SQLite 3.54.1.
+    ///
+    /// Equals `ROUND8(sizeof(MemPage))` and is added to `page_size` by
+    /// `numberOfCachePages()` and `sqlite3PcacheSetSpillsize()` when converting
+    /// negative KiB budgets into page counts (`(-1024 * N) / (page_size +
+    /// szExtra)`). At default `cache_size = -2000` and `page_size = 4096`, this
+    /// yields `483` pages (bd-8zi1b).
+    pub const SQLITE_PCACHE_EXTRA_BYTES: i64 = 136;
+
+    /// Upper clamp matching SQLite's `numberOfCachePages()` (`1_000_000_000`).
+    const SQLITE_PCACHE_MAX_PAGES: i64 = 1_000_000_000;
+
     /// Convert a cache-size suggestion into a resident-page target.
     ///
-    /// Following SQLite's numeric convention, a non-negative value is a literal page
-    /// count, a negative value is a budget of `-cache_size` KiB converted to
-    /// pages by dividing by the page size. FrankenSQLite uses `0` for the
-    /// per-page bookkeeping overhead C SQLite calls `szExtra` (a C-build malloc
-    /// artifact that must not be matched byte-for-byte), so the negative form
-    /// differs from stock by that constant — the *algebra* is what conforms
-    /// (GH #275 / bd-uaxab).
+    /// Following SQLite's `numberOfCachePages()` (`pcache.c`), a non-negative
+    /// value is a literal page count and a negative value is a `-cache_size`
+    /// KiB budget divided by `page_size + SQLITE_PCACHE_EXTRA_BYTES`, clamped
+    /// to `1_000_000_000` (GH #275 / bd-uaxab / bd-8zi1b).
     #[must_use]
     pub fn cache_pages_from_size(cache_size: i64, page_size: u32) -> i64 {
         if cache_size >= 0 {
             cache_size
         } else {
-            let page_bytes = i64::from(page_size).max(1);
-            cache_size.saturating_mul(-1024) / page_bytes
+            let page_bytes = i64::from(page_size).max(1) + SQLITE_PCACHE_EXTRA_BYTES;
+            (cache_size.saturating_mul(-1024) / page_bytes).min(SQLITE_PCACHE_MAX_PAGES)
         }
     }
 
-    /// `PRAGMA cache_spill [= N|ON|OFF]`. Per-connection (GH #275 / bd-uaxab).
+    /// `PRAGMA cache_spill [= N|ON|OFF]`. Per-connection (GH #275 / bd-uaxab / bd-8zi1b).
     /// A bare query emits one integer row: `0` when spilling is disabled, else
     /// `max(cache_pages, szSpill)`. An assignment emits NO rows (suppressed by
     /// the `has_value` gate in `pragma_result_columns`) and does two independent
     /// things, mirroring pragma.c: (1) `sqlite3GetInt32` sets the spill threshold
     /// — `n > 0` stores `n` pages, `n < 0` stores the `-n`-KiB budget converted to
-    /// pages, `n == 0` leaves it unchanged; (2) `sqlite3GetBoolean` sets the
-    /// enabled flag, defaulting to `n != 0` when the argument is not a recognized
+    /// pages via `(-1024 * n) / (page_size + SQLITE_PCACHE_EXTRA_BYTES)`,
+    /// `n == 0` leaves it unchanged; (2) `sqlite3GetBoolean` sets the enabled
+    /// flag, defaulting to `n != 0` when the argument is not a recognized
     /// boolean (so `= ON`/`= OFF` toggle without touching the threshold, while a
     /// bare number sets the threshold and enables spilling).
     fn apply_cache_spill(
@@ -3209,8 +3219,9 @@ pub mod pragma {
             if n > 0 {
                 state.cache_spill_pages = n;
             } else if n < 0 {
-                let page_bytes = i64::from(state.page_size).max(1);
-                state.cache_spill_pages = n.saturating_mul(-1024) / page_bytes;
+                let page_bytes = i64::from(state.page_size).max(1) + SQLITE_PCACHE_EXTRA_BYTES;
+                state.cache_spill_pages =
+                    (n.saturating_mul(-1024) / page_bytes).min(i64::from(i32::MAX));
             }
             state.cache_spill_enabled = parse_bool(expr).unwrap_or(n != 0);
         }
@@ -6015,10 +6026,33 @@ mod tests {
 
     #[test]
     fn test_connection_pragma_cache_spill_gh275() {
-        // GH #275: cache_spill bare query = 0 when disabled, else
-        // max(cache_pages, szSpill). A positive cache_size makes cache_pages
-        // exact (= that many pages), sidestepping the szExtra caveat.
+        // GH #275 / bd-8zi1b: cache_spill bare query = 0 when disabled, else
+        // max(cache_pages, szSpill), using SQLite's szExtra=136 per-page
+        // overhead for negative KiB budgets.
         use pragma::PragmaOutput::Int;
+        let mut default_state = pragma::ConnectionPragmaState::default();
+        assert_eq!(apply_sql(&mut default_state, "PRAGMA cache_spill"), Int(483));
+        assert_eq!(
+            apply_sql(&mut default_state, "PRAGMA cache_spill=-3000"),
+            Int(725)
+        );
+        for (page_size, expected) in [
+            (512_u32, 3160_i64),
+            (1024, 1765),
+            (2048, 937),
+            (4096, 483),
+            (8192, 245),
+            (16384, 123),
+            (32768, 62),
+            (65536, 31),
+        ] {
+            assert_eq!(
+                pragma::cache_pages_from_size(-2000, page_size),
+                expected,
+                "page_size={page_size}"
+            );
+        }
+
         let mut state = pragma::ConnectionPragmaState::default();
         assert_eq!(apply_sql(&mut state, "PRAGMA cache_size=1000"), Int(1000));
 

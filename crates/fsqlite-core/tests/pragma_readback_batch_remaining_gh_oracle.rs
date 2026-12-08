@@ -192,10 +192,18 @@ fn threads_readback_gh279() {
     });
 }
 
+/// Serializes `heap_limit_readback_gh280` (which temporarily sets SQLite's
+/// process-global `hard_heap_limit`) against sibling tests that allocate
+/// larger page buffers (e.g. `page_size = 65536`) in the same test binary.
+static PROCESS_HEAP_LIMIT_GUARD: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 /// #280: soft_heap_limit / hard_heap_limit set/get round-trip. These are
 /// process-global in both engines but each reads its own independent store.
 #[test]
 fn heap_limit_readback_gh280() {
+    let _guard = PROCESS_HEAP_LIMIT_GUARD
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     asupersync::test_utils::run_test(|| async {
         let f = Connection::open(":memory:").await.unwrap();
         let r = rusqlite::Connection::open_in_memory().unwrap();
@@ -203,6 +211,12 @@ fn heap_limit_readback_gh280() {
         agree_ordered(&f, &r, "PRAGMA soft_heap_limit").await; // 1000000
         exec_both(&f, &r, "PRAGMA hard_heap_limit=2000000").await;
         agree_ordered(&f, &r, "PRAGMA hard_heap_limit").await; // 2000000
+        // Restore unlimited heap limits so sibling tests in this process never
+        // observe a 2 MB hard cap (SQLITE_NOMEM on 64 KiB page-size checks).
+        exec_both(&f, &r, "PRAGMA hard_heap_limit=0").await;
+        agree_ordered(&f, &r, "PRAGMA hard_heap_limit").await; // 0
+        exec_both(&f, &r, "PRAGMA soft_heap_limit=0").await;
+        agree_ordered(&f, &r, "PRAGMA soft_heap_limit").await; // 0
     });
 }
 
@@ -1547,5 +1561,137 @@ fn full_and_short_column_names_and_analyze_limit_oracle_bd_e8ynp() {
     asupersync::test_utils::run_test(|| async {
         run_column_names_and_analyze_limit_oracle(false).await;
         run_column_names_and_analyze_limit_oracle(true).await;
+    });
+}
+
+async fn run_bd_8zi1b_pragmas_and_cache_spill_oracle(file_backed: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let mode = if file_backed { "file" } else { "mem" };
+    let (f, r) = if file_backed {
+        let f_path = dir.path().join("frank_bd_8zi1b.db");
+        let r_path = dir.path().join("stock_bd_8zi1b.db");
+        (
+            Connection::open(f_path.to_str().unwrap()).await.unwrap(),
+            rusqlite::Connection::open(&r_path).unwrap(),
+        )
+    } else {
+        (
+            Connection::open(":memory:").await.unwrap(),
+            rusqlite::Connection::open_in_memory().unwrap(),
+        )
+    };
+
+    // Bare queries on a fresh connection: all 7 pragmas in bd-8zi1b must match
+    // live rusqlite (SQLite 3.54.1), including cache_spill = 483.
+    for pragma in [
+        "PRAGMA fullfsync",
+        "PRAGMA legacy_alter_table",
+        "PRAGMA count_changes",
+        "PRAGMA full_column_names",
+        "PRAGMA short_column_names",
+        "PRAGMA empty_result_callbacks",
+        "PRAGMA cache_spill",
+    ] {
+        agree_outcome(&f, &r, &format!("{mode}_bare_{pragma}"), pragma).await;
+    }
+
+    // Non-default assignment + readback + restore for every boolean flag pragma
+    // in bd-8zi1b (assignments emit 0 rows; readbacks must never silently stay 0).
+    for (name, non_default, default_val) in [
+        ("fullfsync", "1", "0"),
+        ("legacy_alter_table", "1", "0"),
+        ("count_changes", "1", "0"),
+        ("full_column_names", "1", "0"),
+        ("short_column_names", "0", "1"),
+        ("empty_result_callbacks", "1", "0"),
+    ] {
+        let set_non_default = format!("PRAGMA {name} = {non_default}");
+        let bare = format!("PRAGMA {name}");
+        let set_default = format!("PRAGMA {name} = {default_val}");
+        agree_outcome(&f, &r, &format!("{mode}_set_nd_{name}"), &set_non_default).await;
+        agree_outcome(&f, &r, &format!("{mode}_get_nd_{name}"), &bare).await;
+        agree_outcome(&f, &r, &format!("{mode}_set_df_{name}"), &set_default).await;
+        agree_outcome(&f, &r, &format!("{mode}_get_df_{name}"), &bare).await;
+    }
+
+    // cache_spill algebra under default negative cache_size (-2000), smaller
+    // negative budgets, positive page counts, negative spill KiB budgets, and
+    // OFF / ON toggles.
+    for sql in [
+        "PRAGMA cache_spill",
+        "PRAGMA cache_spill = -100",
+        "PRAGMA cache_spill",
+        "PRAGMA cache_size = -1000",
+        "PRAGMA cache_spill",
+        "PRAGMA cache_size = -500",
+        "PRAGMA cache_spill",
+        "PRAGMA cache_size = -4",
+        "PRAGMA cache_spill",
+        "PRAGMA cache_size = 100",
+        "PRAGMA cache_spill",
+        "PRAGMA cache_size = -2000",
+        "PRAGMA cache_spill = -3000",
+        "PRAGMA cache_spill",
+        "PRAGMA cache_spill = OFF",
+        "PRAGMA cache_spill",
+        "PRAGMA cache_spill = ON",
+        "PRAGMA cache_spill",
+        "PRAGMA cache_spill = 0",
+        "PRAGMA cache_spill",
+        "PRAGMA cache_spill = 1",
+        "PRAGMA cache_spill",
+        "PRAGMA cache_size = 0",
+        "PRAGMA cache_spill = -1",
+        "PRAGMA cache_spill",
+    ] {
+        agree_outcome(&f, &r, &format!("{mode}_cs_{sql}"), sql).await;
+    }
+
+    drop(f);
+    drop(r);
+
+    // Verify exact szExtra=136 parity across all 8 SQLite page sizes.
+    for ps in [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536] {
+        let (pf, pr) = if file_backed {
+            let fp = dir.path().join(format!("frank_ps_{ps}.db"));
+            let rp = dir.path().join(format!("stock_ps_{ps}.db"));
+            (
+                Connection::open(fp.to_str().unwrap()).await.unwrap(),
+                rusqlite::Connection::open(&rp).unwrap(),
+            )
+        } else {
+            (
+                Connection::open(":memory:").await.unwrap(),
+                rusqlite::Connection::open_in_memory().unwrap(),
+            )
+        };
+        let set_ps = format!("PRAGMA page_size = {ps}");
+        exec_both(&pf, &pr, &set_ps).await;
+        agree_outcome(
+            &pf,
+            &pr,
+            &format!("{mode}_ps{ps}_before_tbl"),
+            "PRAGMA cache_spill",
+        )
+        .await;
+        exec_both(&pf, &pr, "CREATE TABLE t(x)").await;
+        agree_outcome(
+            &pf,
+            &pr,
+            &format!("{mode}_ps{ps}_after_tbl"),
+            "PRAGMA cache_spill",
+        )
+        .await;
+    }
+}
+
+#[test]
+fn bd_8zi1b_pragmas_and_cache_spill_oracle() {
+    let _guard = PROCESS_HEAP_LIMIT_GUARD
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    asupersync::test_utils::run_test(|| async {
+        run_bd_8zi1b_pragmas_and_cache_spill_oracle(false).await;
+        run_bd_8zi1b_pragmas_and_cache_spill_oracle(true).await;
     });
 }
