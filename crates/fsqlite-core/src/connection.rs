@@ -93852,20 +93852,22 @@ impl Connection {
 
         // Stock refuses to DROP a system table with "table <name> may not be
         // dropped" (this beats IF EXISTS, and DROP VIEW on sqlite_master reports
-        // the same). sqlite_master is synthesized (not in `schema`) so it is
-        // special-cased; other sqlite_-prefixed internal tables (e.g.
-        // sqlite_sequence) are protected only when they actually exist. Indexes
-        // and triggers use different rules, so only guard TABLE/VIEW drops.
+        // the same). The catalogs are synthesized (not in `schema`), so each
+        // spelling of them is resolved to its stored name; other
+        // sqlite_-prefixed tables (e.g. sqlite_sequence) are protected only when
+        // they actually exist, and the statistics tables and sqlite_parameters
+        // not at all (tableMayNotBeDropped, bd-tnyui). Indexes and triggers use
+        // different rules, so only guard TABLE/VIEW drops.
         if matches!(
             drop_stmt.object_type,
             DropObjectType::Table | DropObjectType::View
         ) {
-            if obj_name.eq_ignore_ascii_case("sqlite_master") {
-                return Err(FrankenError::FunctionError(
-                    "table sqlite_master may not be dropped".to_owned(),
-                ));
+            if let Some(catalog) = ddl_catalog_table(drop_stmt.name.schema.as_deref(), obj_name) {
+                return Err(FrankenError::FunctionError(format!(
+                    "table {catalog} may not be dropped"
+                )));
             }
-            if obj_name.len() >= 7 && obj_name.as_bytes()[..7].eq_ignore_ascii_case(b"sqlite_") {
+            if has_sqlite_prefix(obj_name) && !system_table_may_be_dropped(obj_name) {
                 let canonical = self
                     .schema
                     .borrow()
@@ -98904,14 +98906,6 @@ impl Connection {
     ) -> Result<Option<(TableSchema, fsqlite_vdbe::codegen::BoundExplicitIndex)>> {
         let table_name = &stmt.table;
         let index_name = stmt.name.name.clone();
-        // Stock reserves "sqlite_"-prefixed object names for internal use; a user
-        // CREATE INDEX with such a name fails before any other check.
-        // bd-errmsg-parity-batch2-g8v6e.
-        if index_name.len() >= 7 && index_name.as_bytes()[..7].eq_ignore_ascii_case(b"sqlite_") {
-            return Err(FrankenError::FunctionError(format!(
-                "object name reserved for internal use: {index_name}"
-            )));
-        }
         let target_is_temp = self
             .temp_table_names
             .borrow()
@@ -98947,10 +98941,17 @@ impl Connection {
         // Phase 1: Validate schema (with borrow)
         {
             let schema = self.schema.borrow();
-            schema
+            let Some(table) = schema
                 .iter()
                 .find(|t| t.name.eq_ignore_ascii_case(table_name))
-                .ok_or_else(|| FrankenError::NoSuchTable {
+            else {
+                // bd-tnyui: the catalog exists in stock, and may not be indexed.
+                if let Some(catalog) = ddl_catalog_table(stmt.name.schema.as_deref(), table_name) {
+                    return Err(FrankenError::FunctionError(format!(
+                        "table {catalog} may not be indexed"
+                    )));
+                }
+                return Err(FrankenError::NoSuchTable {
                     // Stock schema-qualifies the target table in CREATE INDEX
                     // "no such table" errors (unlike SELECT/DROP/ALTER): a bare
                     // index name defaults to the main schema, an `aux.i`
@@ -98960,7 +98961,26 @@ impl Connection {
                         stmt.name.schema.as_deref().unwrap_or("main"),
                         table_name
                     ),
-                })?;
+                });
+            };
+            // bd-tnyui: stock's sqlite3CreateIndex refuses every sqlite_ table
+            // (sqlite_stat1, sqlite_sequence) outside schema loading, before it
+            // looks at the index name, so IF NOT EXISTS does not spare it.
+            if has_sqlite_prefix(&table.name) {
+                return Err(FrankenError::FunctionError(format!(
+                    "table {} may not be indexed",
+                    table.name
+                )));
+            }
+            // Stock reserves "sqlite_"-prefixed object names for internal use
+            // (bd-errmsg-parity-batch2-g8v6e). sqlite3CheckObjectName runs once
+            // the indexed table is known to be indexable, so a missing table, a
+            // view or a system table is reported first (bd-tnyui).
+            if has_sqlite_prefix(&index_name) {
+                return Err(FrankenError::FunctionError(format!(
+                    "object name reserved for internal use: {index_name}"
+                )));
+            }
             // An index cannot reuse the name of an existing table or view in the
             // same schema namespace (`main` vs `temp`). C SQLite rejects this
             // unconditionally — IF NOT EXISTS only suppresses a collision with
@@ -99617,10 +99637,13 @@ impl Connection {
             )));
         }
         let table_name = &stmt.table;
+        // TEMP's catalog is a TEMP table too (bd-tnyui).
         let temp_target_exists = self.table_exists_for_scope(table_name, PragmaSchemaScope::Temp)
             || self
                 .view_index_for_scope(table_name, PragmaSchemaScope::Temp)
-                .is_some();
+                .is_some()
+            || ddl_catalog_table(stmt.table_schema.as_deref(), table_name)
+                == Some("sqlite_temp_master");
         let is_temp_trigger = stmt.temporary
             || stmt
                 .name
@@ -99715,9 +99738,23 @@ impl Connection {
                 format!("{trigger_db}.{table_name}"),
             )
         };
+        // bd-tnyui: a sqlite_ table, or the catalog (which exists in stock
+        // under each of its spellings), is a system table. Stock refuses a
+        // trigger on one after the "already exists" check and before the
+        // timing checks below.
+        let catalog_scope = stmt.table_schema.as_deref().or(if is_temp_trigger {
+            None
+        } else {
+            stmt.name.schema.as_deref()
+        });
+        let system_target = if table_exists {
+            has_sqlite_prefix(table_name)
+        } else {
+            !view_exists && ddl_catalog_table(catalog_scope, table_name).is_some()
+        };
         // INSTEAD OF triggers attach to a VIEW (making it writable); BEFORE/AFTER
         // triggers attach to a base table. bd-ffkpv.
-        if stmt.timing == fsqlite_ast::TriggerTiming::InsteadOf {
+        if !system_target && stmt.timing == fsqlite_ast::TriggerTiming::InsteadOf {
             if table_exists {
                 return Err(FrankenError::FunctionError(format!(
                     "cannot create INSTEAD OF trigger on table: {table_name}"
@@ -99728,7 +99765,7 @@ impl Connection {
                     name: missing_table_label,
                 });
             }
-        } else {
+        } else if !system_target {
             if view_exists && !table_exists {
                 // Stock names the ACTUAL timing keyword; a trigger with no
                 // BEFORE/AFTER keyword defaults to BEFORE.
@@ -99762,6 +99799,11 @@ impl Connection {
             return Err(FrankenError::FunctionError(format!(
                 "trigger {trigger_name} already exists"
             )));
+        }
+        if system_target {
+            return Err(FrankenError::FunctionError(
+                "cannot create trigger on system table".to_owned(),
+            ));
         }
 
         // bd-82fon: stock refuses a qualified INSERT, UPDATE or DELETE target
@@ -159354,6 +159396,44 @@ fn canonical_sqlite_temp_schema_name(name: &str) -> Option<&'static str> {
 fn is_schema_relation_in_scope(name: &str, scope: PragmaSchemaScope) -> bool {
     is_sqlite_schema_name(name)
         || (scope != PragmaSchemaScope::Main && canonical_sqlite_temp_schema_name(name).is_some())
+}
+
+/// Whether `name` is in stock's system-table namespace (`sqlite_` in any
+/// case), where DDL follows the rules of [`system_table_may_be_dropped`],
+/// CREATE INDEX and CREATE TRIGGER (bd-tnyui).
+fn has_sqlite_prefix(name: &str) -> bool {
+    name.len() >= 7 && name.as_bytes()[..7].eq_ignore_ascii_case(b"sqlite_")
+}
+
+/// Stock's tableMayNotBeDropped for a `sqlite_` table: the statistics tables
+/// (`sqlite_stat1`, `sqlite_stat4`, ...) and `sqlite_parameters` may be
+/// dropped, every other system table may not (bd-tnyui).
+fn system_table_may_be_dropped(name: &str) -> bool {
+    let rest = name.as_bytes().get(7..).unwrap_or_default();
+    (rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(b"stat"))
+        || (rest.len() >= 10 && rest[..10].eq_ignore_ascii_case(b"parameters"))
+}
+
+/// The catalog a DDL statement naming `name` under the qualifier `schema`
+/// resolves to in stock's sqlite3FindTable, by its stored name, which stock's
+/// DDL errors show (bd-tnyui). `sqlite_master` and `sqlite_schema` are the
+/// qualified (or MAIN's) catalog, TEMP's under `temp.`; `sqlite_temp_master`
+/// and `sqlite_temp_schema` are TEMP's, and name nothing under another
+/// qualifier.
+fn ddl_catalog_table(schema: Option<&str>, name: &str) -> Option<&'static str> {
+    let names_temp = schema.is_some_and(|schema| schema.eq_ignore_ascii_case("temp"));
+    if is_sqlite_schema_name(name) {
+        Some(if names_temp {
+            "sqlite_temp_master"
+        } else {
+            "sqlite_master"
+        })
+    } else if canonical_sqlite_temp_schema_name(name).is_some() && (schema.is_none() || names_temp)
+    {
+        Some("sqlite_temp_master")
+    } else {
+        None
+    }
 }
 
 fn find_cte_definition<'a>(
