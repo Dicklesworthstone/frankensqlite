@@ -125919,12 +125919,12 @@ impl Connection {
             return Ok(Vec::new());
         }
 
-        let mut outer_window_spec: Option<WindowSpec> = None;
+        let mut outer_window_spec: Option<(WindowSpec, Option<String>)> = None;
         let (mut rows, group_has_input_for_windows) = match &bound.body.select {
             SelectCore::Values(value_rows) => {
                 let mut rows = Vec::with_capacity(value_rows.len());
                 for value_row in value_rows {
-                    let mut row_window_spec: Option<WindowSpec> = None;
+                    let mut row_window_spec: Option<(WindowSpec, Option<String>)> = None;
                     let mut values = Vec::with_capacity(value_row.len());
                     for expr in value_row {
                         values.push(
@@ -126041,7 +126041,7 @@ impl Connection {
         expr: &Expr,
         named_windows: &NamedWindowSpecs<'_>,
         group_has_input: bool,
-        outer_window_spec: &mut Option<WindowSpec>,
+        outer_window_spec: &mut Option<(WindowSpec, Option<String>)>,
     ) -> Result<SqliteValue> {
         let mut rewritten = expr.clone();
         while expr_has_window_function(&rewritten) {
@@ -126056,7 +126056,7 @@ impl Connection {
                     "window expression could not expose its first window call".to_owned(),
                 )
             })?;
-            let (value, result_subtype, resolved_window) = self
+            let (value, result_subtype, resolved_window, ranking_function) = self
                 .eval_fromless_window_call(
                     &name,
                     &args,
@@ -126068,21 +126068,23 @@ impl Connection {
                 .await?;
             let shares_outer_stage = match outer_window_spec.as_ref() {
                 None => {
-                    *outer_window_spec = Some(resolved_window);
+                    *outer_window_spec = Some((resolved_window, ranking_function));
                     true
                 }
-                Some(first) => window_specs_share_outer_stage(
-                    WindowOuterStageSpec {
+                Some((first, first_ranking_function)) => window_specs_share_outer_stage(
+                    &WindowOuterStageSpec {
                         partition_by: &first.partition_by,
                         order_by_exprs: None,
                         order_by_terms: &first.order_by,
                         frame: first.frame.as_ref(),
+                        ranking_function: first_ranking_function.as_deref(),
                     },
-                    WindowOuterStageSpec {
+                    &WindowOuterStageSpec {
                         partition_by: &resolved_window.partition_by,
                         order_by_exprs: None,
                         order_by_terms: &resolved_window.order_by,
                         frame: resolved_window.frame.as_ref(),
+                        ranking_function: ranking_function.as_deref(),
                     },
                 ),
             };
@@ -126153,7 +126155,7 @@ impl Connection {
         window: &WindowSpec,
         named_windows: &NamedWindowSpecs<'_>,
         group_has_input: bool,
-    ) -> Result<(SqliteValue, u32, WindowSpec)> {
+    ) -> Result<(SqliteValue, u32, WindowSpec, Option<String>)> {
         let mut window = resolve_used_window_spec(window, named_windows)?;
         validate_window_frame_shape(&window)?;
         let quoted_args = self.window_args_quoting_varying_json(name, args);
@@ -126284,7 +126286,10 @@ impl Connection {
                 &arg_values,
             )?,
         };
-        Ok((value, result_subtype, window))
+        // The window's stage identity needs the frame stock imposes on a
+        // ranking or offset built-in, whose written frame was dropped above.
+        let ranking_function = (!frame_sensitive).then_some(upper);
+        Ok((value, result_subtype, window, ranking_function))
     }
 
     /// Execute a FROM-less aggregate SELECT like `SELECT COUNT(*), SUM(NULL)`.
@@ -131882,7 +131887,38 @@ impl Connection {
             )
         };
 
-        for (wi, info) in win_infos.iter().enumerate() {
+        // bd-z6adk: as in `execute_window_select`, the windows run in stock's
+        // stages, innermost first, each stage sorting the grouped rows from
+        // the order of the stage inside it; the rows come out in the
+        // outermost stage's order.
+        let window_stage_specs: Vec<WindowOuterStageSpec<'_>> = win_infos
+            .iter()
+            .map(|info| WindowOuterStageSpec {
+                partition_by: &info.partition_by_source,
+                order_by_exprs: Some(&info.order_by_source),
+                order_by_terms: &info.order_by,
+                frame: info.frame.as_ref(),
+                ranking_function: (!window_function_is_frame_sensitive(
+                    &info.name,
+                    info.is_builtin,
+                ))
+                .then_some(info.name.as_str()),
+            })
+            .collect();
+        let (window_stages, window_evaluation_order) = stock_window_stages(&window_stage_specs);
+        let mut first_window_row_order: Option<Vec<usize>> = None;
+        let mut inner_stage_rows: Option<Vec<usize>> = None;
+        let mut stage_rows: Option<(usize, Vec<usize>)> = None;
+
+        for &wi in &window_evaluation_order {
+            let info = &win_infos[wi];
+            let stage = window_stages[wi];
+            if stage_rows
+                .as_ref()
+                .is_some_and(|(rows_stage, _)| *rows_stage != stage)
+            {
+                inner_stage_rows = stage_rows.take().map(|(_, rows)| rows);
+            }
             let rewritten_ob = info.order_by.clone();
             let rewritten_pb = info.partition_by.clone();
             let rewritten_ob_collations: Vec<Option<String>> = info
@@ -131915,7 +131951,9 @@ impl Connection {
                 .collect::<Result<Vec<_>>>()?;
 
             // Sort grouped rows by partition + order.
-            let mut sorted_indices: Vec<usize> = (0..total_rows).collect();
+            let mut sorted_indices: Vec<usize> = inner_stage_rows
+                .clone()
+                .unwrap_or_else(|| (0..total_rows).collect());
             sorted_indices.sort_by(|&a, &b| {
                 for (k, (va, vb)) in partition_keys[a].iter().zip(&partition_keys[b]).enumerate() {
                     let coll = rewritten_pb_collations.get(k).and_then(|c| c.as_deref());
@@ -132338,7 +132376,16 @@ impl Connection {
                     window_results[wi][ri] = v.clone();
                 }
             }
+            if stage > 0 && stage_rows.is_none() {
+                stage_rows = Some((stage, sorted_indices.clone()));
+            }
+            if wi == 0 {
+                first_window_row_order = Some(sorted_indices);
+            }
         }
+        let output_order = first_window_row_order.ok_or_else(|| {
+            FrankenError::Internal("grouped window SELECT has no first-window row order".to_owned())
+        })?;
 
         // ── Phase 3: Assemble final result rows ────────────────────────────
 
@@ -132347,34 +132394,12 @@ impl Connection {
             .enumerate()
             .map(|(wi, info)| {
                 let base = builtin_window_result_json_subtype(&info.name, info.is_builtin);
-                if base == 0 {
-                    return 0;
-                }
-                if wi == 0
-                    || window_specs_share_outer_stage(
-                        WindowOuterStageSpec {
-                            partition_by: &win_infos[0].partition_by_source,
-                            order_by_exprs: Some(&win_infos[0].order_by_source),
-                            order_by_terms: &win_infos[0].order_by,
-                            frame: win_infos[0].frame.as_ref(),
-                        },
-                        WindowOuterStageSpec {
-                            partition_by: &info.partition_by_source,
-                            order_by_exprs: Some(&info.order_by_source),
-                            order_by_terms: &info.order_by,
-                            frame: info.frame.as_ref(),
-                        },
-                    )
-                {
-                    base
-                } else {
-                    0
-                }
+                if window_stages[wi] == 0 { base } else { 0 }
             })
             .collect();
 
         let mut result_rows: Vec<Row> = Vec::with_capacity(total_rows);
-        for ri in 0..total_rows {
+        for &ri in &output_order {
             let mut vals: Vec<SqliteValue> = Vec::with_capacity(col_kinds.len());
             for ck in &col_kinds {
                 match ck {
@@ -132436,7 +132461,11 @@ impl Connection {
             for &extra_index in &hidden_order_expr_indices {
                 let (alias, expr) = &extra_window_exprs[extra_index];
                 let grouped_value_index = grouped_columns.len() + extra_index;
-                for (row, grouped_values) in result_rows.iter_mut().zip(&row_values) {
+                // The result rows are in window order (bd-z6adk).
+                let grouped_rows_in_output_order = output_order.iter().map(|&ri| &row_values[ri]);
+                for (row, grouped_values) in
+                    result_rows.iter_mut().zip(grouped_rows_in_output_order)
+                {
                     row.values.push(
                         grouped_values
                             .get(grouped_value_index)
@@ -133030,9 +133059,38 @@ impl Connection {
                     .collect()
             })
             .collect();
+        // bd-z6adk: the windows run in stock's stages, innermost first, and a
+        // stage's sort starts from the rows of the stage inside it.
+        let window_stage_specs: Vec<WindowOuterStageSpec<'_>> = (0..win_funcs.len())
+            .map(|wi| WindowOuterStageSpec {
+                partition_by: &win_partition_by[wi],
+                order_by_exprs: None,
+                order_by_terms: &win_order_by[wi],
+                frame: win_frame_specs[wi].as_ref(),
+                ranking_function: (!window_function_is_frame_sensitive(
+                    &win_func_names[wi],
+                    win_is_builtin[wi],
+                ))
+                .then_some(win_func_names[wi].as_str()),
+            })
+            .collect();
+        let (window_stages, window_evaluation_order) = stock_window_stages(&window_stage_specs);
         let mut first_window_row_order: Option<Vec<usize>> = None;
+        // The rows of the stage inside the current one, in its order: where
+        // the current stage's sort starts (the scan order when `None`).
+        let mut inner_stage_rows: Option<Vec<usize>> = None;
+        // The current stage's sorted rows, kept for the stage outside it.
+        let mut stage_rows: Option<(usize, Vec<usize>)> = None;
 
-        for (wi, func) in win_funcs.iter().enumerate() {
+        for &wi in &window_evaluation_order {
+            let func = &win_funcs[wi];
+            let stage = window_stages[wi];
+            if stage_rows
+                .as_ref()
+                .is_some_and(|(rows_stage, _)| *rows_stage != stage)
+            {
+                inner_stage_rows = stage_rows.take().map(|(_, rows)| rows);
+            }
             // Build sorted row indices for this window function's spec.
             let pb = &win_partition_by[wi];
             let pb_coll = &win_partition_by_collations[wi];
@@ -133141,9 +133199,11 @@ impl Connection {
             let packed_keys =
                 PackedWindowSortKeys::new(&partition_keys, pb.len(), &order_keys, ob, total_rows);
             let (sorted_indices, partitions) = if let Some(packed_keys) = packed_keys {
-                packed_keys.sorted_rows_and_partitions()
+                packed_keys.sorted_rows_and_partitions(inner_stage_rows.as_deref())
             } else {
-                let mut sorted_indices: Vec<usize> = (0..total_rows).collect();
+                let mut sorted_indices: Vec<usize> = inner_stage_rows
+                    .clone()
+                    .unwrap_or_else(|| (0..total_rows).collect());
                 sorted_indices.sort_by(|&a, &b| {
                     for (k, (va, vb)) in partition_keys
                         .key(a)
@@ -133632,6 +133692,9 @@ impl Connection {
             }
 
             func_vals.check_complete()?;
+            if stage > 0 && stage_rows.is_none() {
+                stage_rows = Some((stage, sorted_indices.clone()));
+            }
             if wi == 0 {
                 first_window_row_order = Some(sorted_indices);
             }
@@ -133645,12 +133708,10 @@ impl Connection {
         drop(join_eval_collation_guard);
         drop(function_registry_guard);
 
-        // Result rows come out in the first window spec's partition/order
-        // (SQLite's implicit output ordering for window queries). That is the
-        // order the first window function's rows were sorted into above: the
-        // same keys and collations, from the same starting order, with a
-        // stable sort. Sorting every row a second time here gave the same
-        // permutation (bd-w4pr1.12).
+        // Result rows come out in the order of stock's outermost window stage:
+        // the first window's partition/order, ties in the inner stages' order
+        // (bd-z6adk). That is the order the first window function's rows were
+        // sorted into above, so no second sort is needed (bd-w4pr1.12).
         let output_order = first_window_row_order.ok_or_else(|| {
             FrankenError::Internal("window SELECT has no first-window row order".to_owned())
         })?;
@@ -133674,29 +133735,7 @@ impl Connection {
             .map(|wi| {
                 let base =
                     builtin_window_result_json_subtype(&win_func_names[wi], win_is_builtin[wi]);
-                if base == 0 {
-                    return 0;
-                }
-                if wi == 0
-                    || window_specs_share_outer_stage(
-                        WindowOuterStageSpec {
-                            partition_by: &win_partition_by[0],
-                            order_by_exprs: None,
-                            order_by_terms: &win_order_by[0],
-                            frame: win_frame_specs[0].as_ref(),
-                        },
-                        WindowOuterStageSpec {
-                            partition_by: &win_partition_by[wi],
-                            order_by_exprs: None,
-                            order_by_terms: &win_order_by[wi],
-                            frame: win_frame_specs[wi].as_ref(),
-                        },
-                    )
-                {
-                    base
-                } else {
-                    0
-                }
+                if window_stages[wi] == 0 { base } else { 0 }
             })
             .collect();
         // window_results is indexed by [func][raw_row_index].
@@ -154952,6 +154991,99 @@ struct WindowOuterStageSpec<'a> {
     order_by_exprs: Option<&'a [Expr]>,
     order_by_terms: &'a [OrderingTerm],
     frame: Option<&'a FrameSpec>,
+    /// The upper-case name of a built-in whose frame stock imposes in
+    /// `sqlite3WindowUpdate` (row_number, rank, dense_rank, percent_rank,
+    /// cume_dist, ntile, lead, lag: the functions
+    /// [`window_function_is_frame_sensitive`] rejects); `None` for any other
+    /// function and for a bare OVER clause.
+    ranking_function: Option<&'a str>,
+}
+
+/// A window's frame as stock compares two windows (`sqlite3WindowCompare`).
+struct StockWindowFrame {
+    frame_type: FrameType,
+    start: FrameBound,
+    end: FrameBound,
+    exclude: Option<FrameExclude>,
+}
+
+/// The frame of `frame` (written on a call of `ranking_function`) that stock
+/// compares: the frame `sqlite3WindowUpdate` imposes on a ranking or offset
+/// built-in, else the written frame (one without BETWEEN ends at the current
+/// row), else the implicit `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT
+/// ROW` that `sqlite3WindowAlloc` gives every window, with or without an
+/// ORDER BY.
+fn stock_window_frame(
+    frame: Option<&FrameSpec>,
+    ranking_function: Option<&str>,
+) -> StockWindowFrame {
+    let imposed = |frame_type: FrameType, start: FrameBound, end: FrameBound| StockWindowFrame {
+        frame_type,
+        start,
+        end,
+        exclude: None,
+    };
+    match ranking_function {
+        Some("ROW_NUMBER" | "LAG") => imposed(
+            FrameType::Rows,
+            FrameBound::UnboundedPreceding,
+            FrameBound::CurrentRow,
+        ),
+        Some("RANK" | "DENSE_RANK") => imposed(
+            FrameType::Range,
+            FrameBound::UnboundedPreceding,
+            FrameBound::CurrentRow,
+        ),
+        Some("PERCENT_RANK") => imposed(
+            FrameType::Groups,
+            FrameBound::CurrentRow,
+            FrameBound::UnboundedFollowing,
+        ),
+        Some("CUME_DIST") => imposed(
+            FrameType::Groups,
+            FrameBound::Following(Box::new(Expr::Literal(Literal::Integer(1), Span::ZERO))),
+            FrameBound::UnboundedFollowing,
+        ),
+        Some("NTILE") => imposed(
+            FrameType::Rows,
+            FrameBound::CurrentRow,
+            FrameBound::UnboundedFollowing,
+        ),
+        Some("LEAD") => imposed(
+            FrameType::Rows,
+            FrameBound::UnboundedPreceding,
+            FrameBound::UnboundedFollowing,
+        ),
+        _ => frame.map_or_else(
+            || {
+                imposed(
+                    FrameType::Range,
+                    FrameBound::UnboundedPreceding,
+                    FrameBound::CurrentRow,
+                )
+            },
+            |frame| StockWindowFrame {
+                frame_type: frame.frame_type,
+                start: frame.start.clone(),
+                end: frame.end.clone().unwrap_or(FrameBound::CurrentRow),
+                exclude: frame.exclude,
+            },
+        ),
+    }
+}
+
+/// Whether two window ORDER BY terms carry the same sort flags in stock's
+/// comparison (`sqlite3ExprListCompare`): no direction is ASC, and a NULLS
+/// clause counts only when it is not the direction's default.
+fn window_order_flags_match(left: &OrderingTerm, right: &OrderingTerm) -> bool {
+    let flags = |term: &OrderingTerm| {
+        let direction = term.direction.unwrap_or(SortDirection::Asc);
+        let nulls = term
+            .nulls
+            .unwrap_or_else(|| default_nulls_order(Some(direction)));
+        (direction, nulls)
+    };
+    flags(left) == flags(right)
 }
 
 fn frame_bounds_match(left: &FrameBound, right: &FrameBound) -> bool {
@@ -154969,10 +155101,12 @@ fn frame_bounds_match(left: &FrameBound, right: &FrameBound) -> bool {
 /// the first window into the outermost SELECT stage (`sqlite3WindowLink`),
 /// where their `JSON_SUBTYPE` reaches enclosing JSON constructors; windows with
 /// a different spec are rewritten into an inner subquery whose materialization
-/// drops the subtype (bd-0pj4x).
+/// drops the subtype (bd-0pj4x). The match is `sqlite3WindowCompare`'s
+/// without FILTER: ORDER BY sort flags as [`window_order_flags_match`] reads
+/// them and frames as [`stock_window_frame`] gives them (bd-z6adk).
 fn window_specs_share_outer_stage(
-    first: WindowOuterStageSpec<'_>,
-    other: WindowOuterStageSpec<'_>,
+    first: &WindowOuterStageSpec<'_>,
+    other: &WindowOuterStageSpec<'_>,
 ) -> bool {
     if first.partition_by.len() != other.partition_by.len()
         || first.order_by_terms.len() != other.order_by_terms.len()
@@ -154993,7 +155127,7 @@ fn window_specs_share_outer_stage(
         .zip(other.order_by_terms)
         .enumerate()
     {
-        if left_term.direction != right_term.direction || left_term.nulls != right_term.nulls {
+        if !window_order_flags_match(left_term, right_term) {
             return false;
         }
         let left_expr = first
@@ -155008,16 +155142,43 @@ fn window_specs_share_outer_stage(
             return false;
         }
     }
-    let first_default = default_window_frame(!first.order_by_terms.is_empty());
-    let other_default = default_window_frame(!other.order_by_terms.is_empty());
-    let lf = first.frame.unwrap_or(&first_default);
-    let rf = other.frame.unwrap_or(&other_default);
-    let left_end = lf.end.as_ref().unwrap_or(&FrameBound::CurrentRow);
-    let right_end = rf.end.as_ref().unwrap_or(&FrameBound::CurrentRow);
+    let lf = stock_window_frame(first.frame, first.ranking_function);
+    let rf = stock_window_frame(other.frame, other.ranking_function);
     lf.frame_type == rf.frame_type
         && lf.exclude == rf.exclude
         && frame_bounds_match(&lf.start, &rf.start)
-        && frame_bounds_match(left_end, right_end)
+        && frame_bounds_match(&lf.end, &rf.end)
+}
+
+/// Stock's stages for a SELECT's window functions (`sqlite3WindowRewrite`).
+/// The windows identical to the first ([`window_specs_share_outer_stage`])
+/// run in the outermost stage, over rows sorted by that window's PARTITION BY
+/// and ORDER BY. Every other window function is pushed into a subquery that
+/// is staged the same way by its first window, and so on. A stage therefore
+/// sorts the rows in the order of the stage inside it, and the sort is
+/// stable, so a stage's ties keep the inner stages' order and the innermost
+/// stage's keep the scan's.
+///
+/// Returns each window's stage (0 for the outermost) and the order stock
+/// evaluates them in: innermost stage first, and within a stage the last
+/// window first, since `sqlite3WindowLink` prepends each window to its
+/// stage's list. That order also decides which window's expression error is
+/// reported.
+fn stock_window_stages(windows: &[WindowOuterStageSpec<'_>]) -> (Vec<usize>, Vec<usize>) {
+    let mut stage_firsts: Vec<usize> = Vec::new();
+    let mut stages = Vec::with_capacity(windows.len());
+    for (index, window) in windows.iter().enumerate() {
+        let stage = stage_firsts
+            .iter()
+            .position(|&first| window_specs_share_outer_stage(&windows[first], window));
+        stages.push(stage.unwrap_or_else(|| {
+            stage_firsts.push(index);
+            stage_firsts.len() - 1
+        }));
+    }
+    let mut evaluation_order: Vec<usize> = (0..windows.len()).collect();
+    evaluation_order.sort_by_key(|&index| std::cmp::Reverse((stages[index], index)));
+    (stages, evaluation_order)
 }
 
 /// Replace the first window call in the current SELECT scope with a literal.
@@ -177973,17 +178134,19 @@ fn window_specs_match(a: &WindowSpec, b: &WindowSpec) -> bool {
     };
     same_reference
         && window_specs_share_outer_stage(
-            WindowOuterStageSpec {
+            &WindowOuterStageSpec {
                 partition_by: &a.partition_by,
                 order_by_exprs: None,
                 order_by_terms: &a.order_by,
                 frame: a.frame.as_ref(),
+                ranking_function: None,
             },
-            WindowOuterStageSpec {
+            &WindowOuterStageSpec {
                 partition_by: &b.partition_by,
                 order_by_exprs: None,
                 order_by_terms: &b.order_by,
                 frame: b.frame.as_ref(),
+                ranking_function: None,
             },
         )
 }
@@ -184089,18 +184252,22 @@ impl PackedWindowSortKeys {
         })
     }
 
-    /// The row numbers in sorted order (equal keys in row order, which is
-    /// how the comparator's stable sort leaves them) and the partitions:
-    /// the runs of sorted rows whose partition cells are equal.
-    fn sorted_rows_and_partitions(&self) -> (Vec<usize>, Vec<Vec<usize>>) {
+    /// The row numbers in sorted order and the partitions: the runs of sorted
+    /// rows whose partition cells are equal. Equal keys keep their order in
+    /// `start`, every row number once (row order when `None`), which is how
+    /// the comparator's stable sort leaves them.
+    fn sorted_rows_and_partitions(&self, start: Option<&[usize]>) -> (Vec<usize>, Vec<Vec<usize>>) {
         match self.stride {
-            1 => self.sorted_packed_rows::<1>(),
-            2 => self.sorted_packed_rows::<2>(),
-            3 => self.sorted_packed_rows::<3>(),
-            4 => self.sorted_packed_rows::<4>(),
+            1 => self.sorted_packed_rows::<1>(start),
+            2 => self.sorted_packed_rows::<2>(start),
+            3 => self.sorted_packed_rows::<3>(start),
+            4 => self.sorted_packed_rows::<4>(start),
             _ => {
                 let row_cells = |row: usize| &self.cells[row * self.stride..][..self.stride];
-                let mut rows: Vec<usize> = (0..self.cells.len() / self.stride).collect();
+                let mut rows: Vec<usize> = start.map_or_else(
+                    || (0..self.cells.len() / self.stride).collect(),
+                    <[usize]>::to_vec,
+                );
                 rows.sort_by(|&a, &b| row_cells(a).cmp(row_cells(b)));
                 packed_partition_runs(
                     rows.iter().map(|&row| (row_cells(row), row)),
@@ -184112,15 +184279,25 @@ impl PackedWindowSortKeys {
     }
 
     /// [`Self::sorted_rows_and_partitions`] for `K` cells a row: each row's
-    /// cells and its row number sort as one value, so the sort reads memory
-    /// in order and no comparison leaves the array. The row number is unique
-    /// and last, so the unstable sort gives the stable order.
-    fn sorted_packed_rows<const K: usize>(&self) -> (Vec<usize>, Vec<Vec<usize>>) {
+    /// cells and its position in the starting order sort as one value, so the
+    /// sort reads memory in order and no comparison leaves the array. The
+    /// position is unique and last, so the unstable sort gives the stable
+    /// order.
+    fn sorted_packed_rows<const K: usize>(
+        &self,
+        start: Option<&[usize]>,
+    ) -> (Vec<usize>, Vec<Vec<usize>>) {
         let (keyed_rows, _) = self.cells.as_chunks::<K>();
-        let mut keyed: Vec<([u64; K], usize)> = keyed_rows.iter().copied().zip(0..).collect();
+        let mut keyed: Vec<([u64; K], usize)> = start.map_or_else(
+            || keyed_rows.iter().copied().zip(0..).collect(),
+            |start| start.iter().map(|&row| keyed_rows[row]).zip(0..).collect(),
+        );
         keyed.sort_unstable();
+        let row_at = |position: usize| start.map_or(position, |start| start[position]);
         packed_partition_runs(
-            keyed.iter().map(|(cells, row)| (cells.as_slice(), *row)),
+            keyed
+                .iter()
+                .map(|(cells, position)| (cells.as_slice(), row_at(*position))),
             self.partition_cells,
             keyed.len(),
         )
@@ -184194,9 +184371,11 @@ mod packed_window_sort_key_tests {
         partition_keys: &[Vec<SqliteValue>],
         order_keys: &[Vec<SqliteValue>],
         order_by: &[OrderingTerm],
+        start: Option<&[usize]>,
     ) -> (Vec<usize>, Vec<Vec<usize>>) {
         let registry = CollationRegistry::default();
-        let mut sorted: Vec<usize> = (0..partition_keys.len()).collect();
+        let mut sorted: Vec<usize> =
+            start.map_or_else(|| (0..partition_keys.len()).collect(), <[usize]>::to_vec);
         sorted.sort_by(|&a, &b| general(partition_keys, order_keys, order_by, a, b));
         let mut partitions: Vec<Vec<usize>> = Vec::new();
         for &row in &sorted {
@@ -184383,11 +184562,28 @@ mod packed_window_sort_key_tests {
                 )
                 .expect("numeric keys are packed");
                 assert_eq!(
-                    keys.sorted_rows_and_partitions(),
-                    general_sort(&partition_keys, &order_keys, &order_by),
+                    keys.sorted_rows_and_partitions(None),
+                    general_sort(&partition_keys, &order_keys, &order_by, None),
                     "shape {partition_width}x{order_width} nulls={nulls} stride={}",
                     keys.stride,
                 );
+                // A window stage's sort starts from the inner stage's order
+                // (bd-z6adk): ties keep that order, not the row order. 31 is
+                // prime to the row count, so this visits every row once.
+                let start: Vec<usize> = (0..rows).map(|row| row * 31 % rows).collect();
+                let from_start = keys.sorted_rows_and_partitions(Some(&start));
+                assert_eq!(
+                    from_start,
+                    general_sort(&partition_keys, &order_keys, &order_by, Some(&start)),
+                    "shape {partition_width}x{order_width} nulls={nulls} from a start order",
+                );
+                if partition_width + order_width < 3 {
+                    assert_ne!(
+                        from_start.0,
+                        keys.sorted_rows_and_partitions(None).0,
+                        "shape {partition_width}x{order_width}: ties must follow the start order",
+                    );
+                }
             }
         }
     }
