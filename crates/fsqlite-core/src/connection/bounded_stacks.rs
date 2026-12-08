@@ -3206,8 +3206,12 @@ pub(super) async fn rewrite_expr_bottom_up(
                                     && grouped_ordered_distinct_safe;
                                 let spares = !hints.proven_no_dml_state_fn
                                     && conn.returning_fold_spares(&sub);
+                                // frankensim-kl17o: a subquery naming a
+                                // parameter is not materialized before the
+                                // binds are known. An execution with no bind
+                                // list folds it with NULLs (bd-384q6).
                                 let has_placeholders = !hints.proven_no_placeholders
-                                    && params.is_none()
+                                    && conn.subquery_binds_unknown(params)
                                     && select_contains_any_placeholder(&sub);
                                 let has_ordered_distinct_hazard =
                                     in_subquery_has_ordered_distinct_function_fallback_hazard(&sub);
@@ -3335,7 +3339,7 @@ pub(super) async fn rewrite_expr_bottom_up(
                             continue;
                         }
                         let has_placeholders = !hints.proven_no_placeholders
-                            && params.is_none()
+                            && conn.subquery_binds_unknown(params)
                             && select_contains_any_placeholder(&subquery);
                         if has_placeholders {
                             out_exprs.push(Expr::Exists {
@@ -3380,7 +3384,7 @@ pub(super) async fn rewrite_expr_bottom_up(
                             continue;
                         }
                         let has_placeholders = !hints.proven_no_placeholders
-                            && params.is_none()
+                            && conn.subquery_binds_unknown(params)
                             && select_contains_any_placeholder(&sub);
                         if has_placeholders {
                             out_exprs.push(Expr::Subquery(sub, span));

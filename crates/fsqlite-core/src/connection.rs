@@ -19735,6 +19735,14 @@ pub struct Connection {
     /// subquery in an expression is an error ("sub-select returns N columns -
     /// expected 1"), never a silent NULL.
     scalar_subquery_row_value_context: Cell<bool>,
+    /// bd-384q6: true while `prepare_parsed` runs the subquery rewrite for a
+    /// statement that will be compiled once and executed with whatever binds
+    /// each execution brings. There `params = None` means "not bound yet", so
+    /// a placeholder-bearing subquery must survive unfolded
+    /// (frankensim-kl17o). Everywhere else `params = None` is an execution
+    /// with no bind list (`query(sql)`), where every slot reads NULL, and the
+    /// subquery is folded like any other.
+    prepare_subquery_rewrite: Cell<bool>,
     /// bd-j9tg3: while a DML statement with RETURNING replays its rows one at
     /// a time, the RETURNING columns its first row folded (`Some(None)` until
     /// that row projects). Stock evaluates a RETURNING subquery that does not
@@ -21910,6 +21918,7 @@ impl Connection {
             bypass_compiled_cache: Cell::new(false),
             defer_grouped_ordered_distinct_in_rewrite: Cell::new(false),
             scalar_subquery_row_value_context: Cell::new(false),
+            prepare_subquery_rewrite: Cell::new(false),
             returning_first_row_columns: RefCell::new(None),
             returning_fold_spared_target: RefCell::new(None),
             prepared_cache: RefCell::new(LruCache::sparse(default_statement_cache_capacity())),
@@ -23229,6 +23238,7 @@ impl Connection {
             bypass_compiled_cache: Cell::new(false),
             defer_grouped_ordered_distinct_in_rewrite: Cell::new(false),
             scalar_subquery_row_value_context: Cell::new(false),
+            prepare_subquery_rewrite: Cell::new(false),
             returning_first_row_columns: RefCell::new(None),
             returning_fold_spared_target: RefCell::new(None),
             prepared_cache: RefCell::new(LruCache::sparse(default_statement_cache_capacity())),
@@ -40418,14 +40428,18 @@ impl Connection {
                     FSQLITE_REWRITE_CALLS.fetch_add(1, AtomicOrdering::Relaxed);
                 }
                 let start = profile_enabled.then(Instant::now);
-                let _defer_grouped_in_guard = BoolCellRestoreGuard::new(
-                    &self.defer_grouped_ordered_distinct_in_rewrite,
-                    true,
-                );
-                let rewrite_result = self
-                    .rewrite_subquery_statement(statement_snapshot.as_ref(), None)
-                    .await;
-                drop(_defer_grouped_in_guard);
+                let rewrite_result = {
+                    let _defer_grouped_in = BoolCellRestoreGuard::new(
+                        &self.defer_grouped_ordered_distinct_in_rewrite,
+                        true,
+                    );
+                    // bd-384q6: binds are not known yet; keep placeholder-
+                    // bearing subqueries unfolded for each execution.
+                    let _prepare_rewrite =
+                        BoolCellRestoreGuard::new(&self.prepare_subquery_rewrite, true);
+                    self.rewrite_subquery_statement(statement_snapshot.as_ref(), None)
+                        .await
+                };
                 if let Some(start) = start {
                     FSQLITE_REWRITE_TIME_NS.fetch_add(
                         u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -78031,6 +78045,15 @@ impl Connection {
             .borrow()
             .as_deref()
             .is_some_and(|target| subquery_final_from_names_table(select, target))
+    }
+
+    /// bd-384q6: whether the subquery rewrite running now has no binds to
+    /// read yet: `params` is `None` while `prepare_parsed` rewrites a
+    /// statement for later executions. An execution with no bind list
+    /// (`query(sql)`) also passes `None`, but its slots read NULL, so its
+    /// subqueries can be evaluated.
+    fn subquery_binds_unknown(&self, params: Option<&[SqliteValue]>) -> bool {
+        params.is_none() && self.prepare_subquery_rewrite.get()
     }
 
     /// An UPDATE's SET list flattened to (target column, value) pairs in order;
