@@ -94304,8 +94304,29 @@ impl Connection {
                 // bd-6potf, bd-j4lxw: the `SELECT * FROM <t>` stock's
                 // sqlite3EndTable runs as the statement steps codes the VIRTUAL
                 // columns; a loop among them or a RAISE they code fails it.
+                // Failing that, the first one, in column order, that compares
+                // under an unknown collation does (bd-0v5x2).
                 if let Some(error) = end_table_select_error(columns) {
                     return Err(FrankenError::FunctionError(error));
+                }
+                let mut virtual_exprs = columns
+                    .iter()
+                    .flat_map(|column| &column.constraints)
+                    .filter_map(|constraint| match &constraint.kind {
+                        ColumnConstraintKind::Generated { expr, storage }
+                            if *storage != Some(GeneratedStorage::Stored) =>
+                        {
+                            Some(expr)
+                        }
+                        _ => None,
+                    })
+                    .peekable();
+                if virtual_exprs.peek().is_some() {
+                    let collation_registry =
+                        lock_unpoisoned(self.collation_registry.as_ref()).clone();
+                    for expr in virtual_exprs {
+                        validate_expr_collation_consumers(self, expr, &collation_registry)?;
+                    }
                 }
                 if create.without_rowid {
                     self.without_rowid_pk_desc.borrow_mut().insert(

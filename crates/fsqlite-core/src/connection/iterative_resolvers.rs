@@ -5783,12 +5783,18 @@ fn run_collation_tasks_iter<'a>(
                             stack.push(CollationTask::BodyExpr(filter));
                         }
                         if let FunctionArgs::List(values) = args {
-                            if function_consumes_argument_collation(
-                                connection,
-                                name,
-                                args,
-                                over.as_ref(),
-                            ) {
+                            // Stock's min() and max() aggregates compare under
+                            // their argument's collation (SQLITE_FUNC_NEEDCOLL),
+                            // so coding one looks it up; a window call is
+                            // checked with its window (bd-0v5x2).
+                            if (unary_min_or_max && over.is_none())
+                                || function_consumes_argument_collation(
+                                    connection,
+                                    name,
+                                    args,
+                                    over.as_ref(),
+                                )
+                            {
                                 // Validate after distinct/order_by boundaries if any; when neither
                                 // is present (almost always), validate immediately.
                                 if !*distinct && (unary_min_or_max || order_by.is_empty()) {

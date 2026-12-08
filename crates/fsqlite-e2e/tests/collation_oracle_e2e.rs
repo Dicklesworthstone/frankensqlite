@@ -654,3 +654,197 @@ fn collation_in_subquery_alias_left_column_bd_5m2jf() {
         }
     });
 }
+
+fn stock_error_message(error: rusqlite::Error) -> String {
+    match error {
+        // rusqlite's Display appends "in <sql> at offset N" to a message
+        // stock reports with an error offset.
+        rusqlite::Error::SqliteFailure(_, Some(msg))
+        | rusqlite::Error::SqlInputError { msg, .. } => msg,
+        other => other.to_string(),
+    }
+}
+
+fn stock_outcome(conn: &rusqlite::Connection, sql: &str) -> Result<Vec<Vec<String>>, String> {
+    conn.prepare(sql).map_err(stock_error_message)?;
+    sqlite_rows(conn, sql)
+}
+
+/// bd-0v5x2 — stock's min() and max() aggregates compare under their
+/// argument's collation, so an unknown one fails the prepare wherever the
+/// aggregate is coded; fsqlite answered. Aggregates that use no collation, and
+/// known collations however spelled, still answer.
+#[test]
+fn collation_unknown_in_min_max_aggregate_argument_bd_0v5x2() {
+    asupersync::test_utils::run_test(|| async {
+        let (fconn, rconn) = setup(&[
+            "CREATE TABLE t(a, b TEXT)",
+            "INSERT INTO t VALUES (1, 'x'), (2, 'Y')",
+        ])
+        .await;
+        let refused = [
+            "SELECT max(b COLLATE nosuch) FROM t",
+            "SELECT min(b COLLATE nosuch) FROM t GROUP BY a",
+            "SELECT max(b COLLATE nosuch) FROM t WHERE 0",
+            "SELECT max(b COLLATE nosuch) FILTER (WHERE a > 5) FROM t",
+            "SELECT max(b COLLATE nosuch) FROM t HAVING 1",
+            "SELECT (SELECT min(b COLLATE nosuch) FROM t)",
+            "SELECT EXISTS (SELECT max(b COLLATE nosuch) FROM t)",
+            "SELECT max((b COLLATE nosuch) || 'q') FROM t",
+            "SELECT max(CAST(b COLLATE nosuch AS TEXT)) FROM t",
+            "SELECT min(DISTINCT b COLLATE nosuch) FROM t",
+            "SELECT max(b COLLATE nosuch) OVER () FROM t",
+            "SELECT max(b COLLATE nosuch, 'z') FROM t",
+        ];
+        let answered = [
+            (
+                "SELECT count(b COLLATE nosuch), group_concat(b COLLATE nosuch) FROM t",
+                "2 'x,Y'",
+            ),
+            (
+                "SELECT max(b COLLATE nocase), min(b COLLATE rtrim), max(b COLLATE \"NOCASE\") FROM t",
+                "'Y' 'Y' 'Y'",
+            ),
+            ("SELECT max(b) FROM t", "'x'"),
+        ];
+        let cases = refused
+            .into_iter()
+            .map(|q| (q, Err("no such collation sequence: nosuch".to_owned())))
+            .chain(
+                answered
+                    .into_iter()
+                    .map(|(q, row)| (q, Ok(vec![row.split(' ').map(str::to_owned).collect()]))),
+            );
+        let mut mismatches = Vec::new();
+        for (q, want) in cases {
+            let csql = stock_outcome(&rconn, q);
+            let frank = frank_rows(&fconn, q).await;
+            if csql != want || frank != want {
+                mismatches.push(format!(
+                    "`{q}`\n  frank: {frank:?}\n  csql:  {csql:?}\n  want:  {want:?}"
+                ));
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "{} mismatch(es)\n{}",
+            mismatches.len(),
+            mismatches.join("\n")
+        );
+    });
+}
+
+/// bd-0v5x2 — stock's CREATE TABLE ends by running `SELECT * FROM` the new
+/// table, which codes every VIRTUAL generated column, so one that compares
+/// under an unknown collation fails the statement (after any RAISE, then in
+/// column order) and leaves no table. A STORED column, or one that only
+/// carries the COLLATE, is created.
+#[test]
+fn collation_unknown_in_virtual_generated_column_bd_0v5x2() {
+    asupersync::test_utils::run_test(|| async {
+        let (fconn, rconn) = setup(&[]).await;
+        // (statement, the stock error it raises, or "" when it succeeds)
+        let cases = [
+            (
+                "CREATE TABLE g1(a, b AS (a COLLATE nosuch = 'x'))",
+                "no such collation sequence: nosuch",
+            ),
+            (
+                "CREATE TABLE g2(a, b AS (a COLLATE nosuch BETWEEN 'a' AND 'z'))",
+                "no such collation sequence: nosuch",
+            ),
+            (
+                "CREATE TABLE g3(a, b AS (CASE a COLLATE nosuch WHEN 'x' THEN 1 END))",
+                "no such collation sequence: nosuch",
+            ),
+            (
+                "CREATE TABLE g4(a, b AS (nullif(a COLLATE nosuch, 'x')))",
+                "no such collation sequence: nosuch",
+            ),
+            (
+                "CREATE TABLE g5(a, b AS (a COLLATE nosuch IN ('x', 'y')))",
+                "no such collation sequence: nosuch",
+            ),
+            (
+                "CREATE TABLE g6(a, b AS (a COLLATE nocase = 'X'), c AS (likely(a = 'x' COLLATE nosuch)))",
+                "no such collation sequence: nosuch",
+            ),
+            (
+                "CREATE TEMP TABLE g7(a, b AS (a COLLATE nosuch IS NOT 'x'))",
+                "no such collation sequence: nosuch",
+            ),
+            (
+                "CREATE TABLE g8(a, b AS (a COLLATE nosuch1 < 'x'), c AS (a COLLATE nosuch2 < 'x'))",
+                "no such collation sequence: nosuch1",
+            ),
+            (
+                "CREATE TABLE g9(a, b AS (a COLLATE nosuch < 'x'), c AS (RAISE(IGNORE)))",
+                "RAISE() may only be used within a trigger-program",
+            ),
+            (
+                "CREATE TABLE ok1(a, b AS (a COLLATE nosuch = 'x') STORED)",
+                "",
+            ),
+            ("CREATE TABLE ok2(a, b AS (a COLLATE nosuch))", ""),
+            ("CREATE TABLE ok3(a, b AS ((a COLLATE nosuch) || 'x'))", ""),
+            ("CREATE TABLE ok4(a, b AS (a COLLATE nocase = 'X'))", ""),
+        ];
+        let mut mismatches = Vec::new();
+        for (sql, error) in cases {
+            let want = if error.is_empty() {
+                Ok(())
+            } else {
+                Err(error.to_owned())
+            };
+            let frank = fconn
+                .execute(sql)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let csql = rconn.execute_batch(sql).map_err(stock_error_message);
+            if csql != want || frank != want {
+                mismatches.push(format!(
+                    "`{sql}`\n  frank: {frank:?}\n  csql:  {csql:?}\n  want:  {want:?}"
+                ));
+            }
+        }
+        for s in [
+            "INSERT INTO ok4(a) VALUES ('x')",
+            "INSERT INTO ok2(a) VALUES ('x')",
+        ] {
+            fconn
+                .execute(s)
+                .await
+                .unwrap_or_else(|e| panic!("frank `{s}`: {e}"));
+            rconn
+                .execute_batch(s)
+                .unwrap_or_else(|e| panic!("rusqlite `{s}`: {e}"));
+        }
+        for (q, want) in [
+            (
+                "SELECT name FROM sqlite_master UNION ALL SELECT name FROM sqlite_temp_master ORDER BY 1",
+                vec!["'ok1'", "'ok2'", "'ok3'", "'ok4'"],
+            ),
+            ("SELECT b FROM ok4", vec!["1"]),
+            ("SELECT b FROM ok2", vec!["'x'"]),
+        ] {
+            let want = Ok(want
+                .into_iter()
+                .map(|value| vec![value.to_owned()])
+                .collect::<Vec<_>>());
+            let csql = stock_outcome(&rconn, q);
+            let frank = frank_rows(&fconn, q).await;
+            if csql != want || frank != want {
+                mismatches.push(format!(
+                    "`{q}`\n  frank: {frank:?}\n  csql:  {csql:?}\n  want:  {want:?}"
+                ));
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "{} mismatch(es)\n{}",
+            mismatches.len(),
+            mismatches.join("\n")
+        );
+    });
+}
