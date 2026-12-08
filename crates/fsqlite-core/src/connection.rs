@@ -15088,7 +15088,13 @@ struct InboundForeignKey {
     child_columns: Vec<String>,
     parent_columns: Vec<usize>,
     parent_collations: Vec<Option<String>>,
+    parent_affinities: Vec<TypeAffinity>,
     predicate: String,
+    /// Whether a key column has another affinity in the child than in the
+    /// parent. Only then can a parent key copied into the child (ON UPDATE
+    /// CASCADE) be stored as a value that no longer finds the parent: TEXT
+    /// '01' copied into an INTEGER column is 1.
+    affinities_differ: bool,
 }
 
 impl InboundForeignKey {
@@ -15098,6 +15104,37 @@ impl InboundForeignKey {
             .map(|&i| row.get(i).cloned())
             .collect::<Option<_>>()
             .ok_or(FrankenError::ForeignKeyViolation)
+    }
+
+    /// The parent key of an UPDATE's new row image as the parent row stores
+    /// it. SQLite compares (`old.b IS new.b`) and copies (ON UPDATE CASCADE)
+    /// the key after the column's affinity: INTEGER '1.0' is the key 1.
+    fn new_parent_values(&self, row: &[SqliteValue]) -> Result<Vec<SqliteValue>> {
+        self.parent_columns
+            .iter()
+            .zip(&self.parent_affinities)
+            .map(|(&i, &affinity)| {
+                row.get(i)
+                    .map(|value| coerce_child_fk_value_cow(value, affinity).into_owned())
+            })
+            .collect::<Option<_>>()
+            .ok_or(FrankenError::ForeignKeyViolation)
+    }
+
+    /// Whether two keys of this foreign key are equal under the parent key's
+    /// collations.
+    fn keys_equal(
+        &self,
+        left: &[SqliteValue],
+        right: &[SqliteValue],
+        registry: &Mutex<CollationRegistry>,
+    ) -> bool {
+        left.iter()
+            .zip(right)
+            .zip(&self.parent_collations)
+            .all(|((left, right), coll)| {
+                cmp_sqlite_values_collated(left, right, coll.as_deref(), registry).is_eq()
+            })
     }
 
     fn matches(
@@ -15159,6 +15196,10 @@ enum FkUpdateAction {
         predicate: String,
         old_parent_values: Vec<SqliteValue>,
         new_parent_values: Vec<SqliteValue>,
+        /// The key's index in the child table's foreign keys when the copied
+        /// key can be stored as a value that no longer finds its parent; the
+        /// re-keyed children are then checked as an ordinary child UPDATE.
+        recheck_fk_index: Option<usize>,
     },
     SetNull {
         child_table: String,
@@ -103166,8 +103207,10 @@ impl Connection {
                 }
                 let mut parent_columns = Vec::with_capacity(names.len());
                 let mut parent_collations = Vec::with_capacity(names.len());
+                let mut parent_affinities = Vec::with_capacity(names.len());
                 let mut child_columns = Vec::with_capacity(names.len());
                 let mut terms = Vec::with_capacity(names.len());
+                let mut affinities_differ = false;
                 for (slot, (name, &cid)) in names.iter().zip(&fk.child_columns).enumerate() {
                     let pid = parent
                         .column_index(name)
@@ -103176,6 +103219,9 @@ impl Connection {
                         .columns
                         .get(cid)
                         .ok_or(FrankenError::ForeignKeyViolation)?;
+                    let parent_affinity = affinity_char_to_type(parent.columns[pid].affinity);
+                    affinities_differ |= affinity_char_to_type(column.affinity) != parent_affinity;
+                    parent_affinities.push(parent_affinity);
                     let collation = &parent.columns[pid].collation;
                     let parent_collation = collation.as_deref().unwrap_or("BINARY");
                     let mut term = quote_identifier(&column.name);
@@ -103200,7 +103246,9 @@ impl Connection {
                     child_columns,
                     parent_columns,
                     parent_collations,
+                    parent_affinities,
                     predicate: terms.join(" AND "),
+                    affinities_differ,
                 });
             }
         }
@@ -103670,6 +103718,34 @@ impl Connection {
         }
     }
 
+    /// bd-uj2un: check the children an ON UPDATE CASCADE re-keyed, as SQLite's
+    /// action trigger checks them in an ordinary child UPDATE. The copied key
+    /// takes the child column's affinity, so TEXT '01' copied into an INTEGER
+    /// column is stored as 1 and finds no parent '01'. The re-keyed rows are
+    /// those holding the new key (the predicate compares under the child
+    /// column's affinity); each is checked, or queued for the statement-end
+    /// or COMMIT check, exactly as a child row written by the statement.
+    async fn check_cascaded_child_keys(
+        &self,
+        child_table: &str,
+        predicate: &str,
+        new_parent_values: &[SqliteValue],
+        fk_index: usize,
+    ) -> Result<()> {
+        let sql = format!(
+            "SELECT * FROM {} WHERE {}",
+            quote_identifier(child_table),
+            predicate
+        );
+        let rows = self.fk_validation_query(&sql, new_parent_values).await?;
+        let keys = [fk_index];
+        for row in rows {
+            self.check_fk_parent_exists_for_keys(child_table, row.values(), Some(&keys))
+                .await?;
+        }
+        Ok(())
+    }
+
     /// bd-vcvn0: queue each `child_table` row an FK action left pointing at
     /// the parent key it acted on, for the statement-end parent check. Only a
     /// BEFORE trigger's RAISE(IGNORE) can skip the action's DELETE or UPDATE
@@ -103750,7 +103826,10 @@ impl Connection {
                 ..
             } = &reference;
             let old_parent_vals = reference.parent_values(old_values)?;
-            let new_parent_vals = reference.parent_values(new_values)?;
+            // bd-uj2un: the new key as the parent row stores it, so an
+            // INTEGER key set to '1.0' is unchanged (no action fires) and a
+            // cascade copies 1, not '1.0'.
+            let new_parent_vals = reference.new_parent_values(new_values)?;
 
             if old_parent_vals
                 .iter()
@@ -103759,12 +103838,7 @@ impl Connection {
                 continue;
             }
 
-            if reference.matches(
-                new_values,
-                &reference.parent_columns,
-                &old_parent_vals,
-                &self.collation_registry,
-            ) {
+            if reference.keys_equal(&new_parent_vals, &old_parent_vals, &self.collation_registry) {
                 continue;
             }
 
@@ -103810,6 +103884,9 @@ impl Connection {
                             predicate: predicate.clone(),
                             old_parent_values: old_parent_vals,
                             new_parent_values: new_parent_vals,
+                            recheck_fk_index: reference
+                                .affinities_differ
+                                .then_some(reference.fk_index),
                         });
                     }
                     fsqlite_vdbe::codegen::FkActionType::SetNull => {
@@ -103885,6 +103962,7 @@ impl Connection {
                 predicate,
                 old_parent_values,
                 new_parent_values,
+                recheck_fk_index,
             } => {
                 let set_parts: Vec<String> = child_columns
                     .iter()
@@ -103910,6 +103988,15 @@ impl Connection {
                     self.execute_with_params(&sql, &params).await
                 };
                 result?;
+                if let Some(fk_index) = *recheck_fk_index {
+                    self.check_cascaded_child_keys(
+                        child_table,
+                        predicate,
+                        new_parent_values,
+                        fk_index,
+                    )
+                    .await?;
+                }
                 self.queue_fk_action_survivors(
                     child_table,
                     child_columns,
