@@ -169,7 +169,26 @@ const UNINSPECTED_RUST_SOURCE_PATHS: &[&str] = &["crates/fsqlite-core/src/connec
 /// keeps this list exactly in sync with the tree.
 const PATH_REMAPPED_LIBRARY_SOURCES: &[&str] = &[
     "crates/fsqlite-core/src/policy_controller.rs",
+    "crates/fsqlite-core/src/replication_handoff.rs",
     "crates/fsqlite-parser/src/semantic_test.rs",
+    "crates/fsqlite-wal/src/bin/native/repair.rs",
+    "crates/fsqlite-wal/src/checkpoint_admission.rs",
+    "crates/fsqlite-wal/src/checkpoint_durability_tests.rs",
+    "crates/fsqlite-wal/src/checkpoint_executor_impl.rs",
+    "crates/fsqlite-wal/src/checkpoint_validation.rs",
+    "crates/fsqlite-wal/src/native_durability_copy.rs",
+    "crates/fsqlite-wal/src/native_pages/store_recovery.rs",
+    "crates/fsqlite-wal/src/native_pages/store_recovery_live_tests.rs",
+    "crates/fsqlite-wal/src/native_recovery_export_tests.rs",
+    "crates/fsqlite-wal/src/native_recovery_publication.rs",
+    "crates/fsqlite-wal/src/native_recovery_tests.rs",
+    "crates/fsqlite-wal/src/wal_fec_replay.rs",
+    "crates/fsqlite/src/compat/changeset_capture.rs",
+    "crates/fsqlite/src/compat/changeset_capture_tests.rs",
+    "crates/fsqlite/src/compat/changeset_delivery.rs",
+    "crates/fsqlite/src/compat/changeset_delivery_fanout.rs",
+    "crates/fsqlite/src/compat/changeset_dependencies.rs",
+    "crates/fsqlite/src/compat/changeset_outbox.rs",
 ];
 const SOURCE_INVENTORY_SOUNDNESS_LIMITATIONS: &[&str] = &[
     "attribute and opaque item-macro expansions are not compiler-audited",
@@ -2884,18 +2903,20 @@ fn canonical_runtime_test_name(source_path: &str, test_name: &str) -> Result<Str
             "test name must not be empty for source `{source_path}`"
         ));
     }
+    // A `#[path]`-remapped source is mounted under the module path of
+    // whichever module declares it, which this file-derived reconstruction
+    // cannot see. Refuse it instead of emitting a confidently wrong `--exact`
+    // filter that would select no tests. Check this before the path shape: a
+    // remapped file can live anywhere below `src/`, including `src/bin/`, and
+    // still be a library module.
+    if PATH_REMAPPED_LIBRARY_SOURCES.contains(&source_path) {
+        return Err(format!(
+            "library test source is mounted through a `#[path]` declaration and has no file-derived runtime module path: `{source_path}`"
+        ));
+    }
     match expected_test_target(source_path)? {
         CargoTestTarget::Integration(_) => Ok(test_name.to_owned()),
         CargoTestTarget::Library => {
-            // A `#[path]`-remapped source is mounted under the module path of
-            // whichever module declares it, which this file-derived
-            // reconstruction cannot see. Refuse it instead of emitting a
-            // confidently wrong `--exact` filter that would select no tests.
-            if PATH_REMAPPED_LIBRARY_SOURCES.contains(&source_path) {
-                return Err(format!(
-                    "library test source is mounted through a `#[path]` declaration and has no file-derived runtime module path: `{source_path}`"
-                ));
-            }
             // `expected_test_target` already proved the shape
             // `crates/<package>/src/<relative...>`.
             let components = source_path.split('/').collect::<Vec<_>>();
