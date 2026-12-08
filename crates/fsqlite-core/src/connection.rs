@@ -88908,7 +88908,13 @@ impl Connection {
         if txn.auto_vacuum_mode() != fsqlite_types::AutoVacuumMode::Full || !txn.is_writer() {
             return Ok(());
         }
-        let live_free = txn.live_freelist_pages();
+        // bd-cdkqx: the free set must cover the same extent as `live_db_size`,
+        // which counts pages this transaction allocated past the committed end.
+        // `live_freelist_pages` stops at the committed size, so a page
+        // allocated past it and freed again (an index rebalance during a
+        // multi-row DELETE) looked live to the compaction, which then refused
+        // to relocate a page whose pointer-map entry says FreePage.
+        let live_free = txn.live_integrity_freelist_pages();
         if live_free.is_empty() {
             return Ok(());
         }
@@ -89407,7 +89413,9 @@ impl Connection {
             if txn.auto_vacuum_mode() != fsqlite_types::AutoVacuumMode::Incremental {
                 return Ok(());
             }
-            let live_free = txn.live_freelist_pages();
+            // bd-cdkqx: the free set over the `live_db_size` extent, as in
+            // `maybe_run_auto_vacuum_full_before_commit`.
+            let live_free = txn.live_integrity_freelist_pages();
             if live_free.is_empty() {
                 return Ok(());
             }

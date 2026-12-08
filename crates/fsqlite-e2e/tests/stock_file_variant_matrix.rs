@@ -50,6 +50,9 @@ struct Case {
     expect_refusal: bool,
     /// Bytes reserved at the end of every page (checksum and encryption VFSes).
     reserved_bytes: u8,
+    /// Pragmas stock must read the same from the FrankenSQLite copy and the
+    /// stock replay: page accounting the writes determine, not a layout choice.
+    same_pragmas: &'static [&'static str],
 }
 
 impl Case {
@@ -62,6 +65,7 @@ impl Case {
             keep_wal_frames: false,
             expect_refusal: false,
             reserved_bytes: 0,
+            same_pragmas: &[],
         }
     }
 }
@@ -218,6 +222,21 @@ fn stock_integrity(path: &Path) -> String {
         .expect("integrity_check runs")
 }
 
+/// Run every statement of `sql` to completion through stock. `execute_batch`
+/// steps a statement once, and `PRAGMA incremental_vacuum` frees one page per
+/// step.
+fn stock_replay(path: &Path, sql: &str) -> rusqlite::Result<()> {
+    use rusqlite::fallible_iterator::FallibleIterator as _;
+
+    let conn = rusqlite::Connection::open(path)?;
+    let mut batch = rusqlite::Batch::new(&conn, sql);
+    while let Some(mut statement) = batch.next()? {
+        let mut rows = statement.raw_query();
+        while rows.next()?.is_some() {}
+    }
+    Ok(())
+}
+
 async fn fsqlite_write(path: &Path, sql: &str) -> Result<(), String> {
     let conn = fsqlite::Connection::open(path.to_str().unwrap())
         .await
@@ -290,9 +309,7 @@ fn run_case(case: &Case) {
         return;
     }
     result.unwrap_or_else(|error| panic!("[{}] FrankenSQLite writes failed: {error}", case.name));
-    rusqlite::Connection::open(&stock)
-        .unwrap()
-        .execute_batch(&case.writes)
+    stock_replay(&stock, &case.writes)
         .unwrap_or_else(|error| panic!("[{}] stock replay failed: {error}", case.name));
     assert_eq!(
         stock_integrity(&fsq),
@@ -331,6 +348,20 @@ fn run_case(case: &Case) {
             case.name,
             first_difference.map(|(ours, _)| ours),
             first_difference.map(|(_, theirs)| theirs)
+        );
+    }
+    for pragma in case.same_pragmas {
+        let read = |path: &Path| -> i64 {
+            rusqlite::Connection::open(path)
+                .unwrap()
+                .query_row(pragma, [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(
+            read(&fsq),
+            read(&stock),
+            "[{}] `{pragma}` of the FrankenSQLite-written file vs the stock replay",
+            case.name
         );
     }
 }
@@ -911,6 +942,62 @@ fn auto_vacuum_databases_accept_writes_and_pass_stock_integrity_check() {
         ),
     ] {
         let case = Case::new(name, setup, base_table(300, "randomblob(x % 700)"), DML);
+        run_case(&case);
+    }
+}
+
+/// bd-cdkqx: on an auto-vacuum database a transaction can allocate a page past
+/// the committed end and free it again before commit (an index whose cells
+/// overflow, rebalanced by a multi-row DELETE). The pointer-map compaction,
+/// at a FULL commit or at PRAGMA incremental_vacuum in the same transaction,
+/// took that page for a live one and failed with "database disk image is
+/// malformed: refusing to relocate page N with pointer-map type FreePage".
+/// The page accounting must then match stock's, so a fix that skipped the
+/// compaction would not pass.
+#[test]
+fn auto_vacuum_writes_that_free_a_page_past_the_end() {
+    const FULL: &str = "PRAGMA page_size = 1024; PRAGMA auto_vacuum = FULL;";
+    const INCREMENTAL: &str = "PRAGMA page_size = 1024; PRAGMA auto_vacuum = INCREMENTAL;";
+    const ACCOUNTING: &[&str] = &["PRAGMA page_count", "PRAGMA freelist_count"];
+    const FREELIST: &[&str] = &["PRAGMA freelist_count"];
+    let table = "CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT);";
+    let fill = format!(
+        "{}INSERT INTO t(body) SELECT printf('%.*c', 400, 'a') || x FROM c;",
+        rows(50)
+    );
+    let indexed = format!("{table} CREATE INDEX t_body ON t(body); {fill}");
+    for (name, setup, schema, writes, same_pragmas) in [
+        (
+            "full_delete_all",
+            FULL,
+            indexed.clone(),
+            "DELETE FROM t;",
+            ACCOUNTING,
+        ),
+        (
+            "full_delete_then_insert",
+            FULL,
+            indexed.clone(),
+            "BEGIN; DELETE FROM t WHERE id > 25; INSERT INTO t(body) VALUES ('x'); COMMIT;",
+            FREELIST,
+        ),
+        (
+            "full_create_index_then_delete",
+            FULL,
+            format!("{table} {fill}"),
+            "CREATE INDEX t_body ON t(body); DELETE FROM t WHERE id > 5;",
+            FREELIST,
+        ),
+        (
+            "incremental_vacuum_in_the_transaction",
+            INCREMENTAL,
+            indexed,
+            "BEGIN; DELETE FROM t; PRAGMA incremental_vacuum; COMMIT;",
+            ACCOUNTING,
+        ),
+    ] {
+        let mut case = Case::new(name, setup, schema, writes);
+        case.same_pragmas = same_pragmas;
         run_case(&case);
     }
 }

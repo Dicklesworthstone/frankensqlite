@@ -2107,7 +2107,9 @@ where
     // change_counter, and schema_cookie so sqlite3 validates the file.
     {
         if uses_pointer_map {
-            let live_free = txn.live_freelist_pages();
+            // bd-cdkqx: the free set over the `live_db_size` extent (see
+            // `Connection::maybe_run_auto_vacuum_full_before_commit`).
+            let live_free = txn.live_integrity_freelist_pages();
             if !live_free.is_empty() {
                 let orig_db_size = txn.live_db_size();
                 let outcome = fsqlite_btree::freelist::ptrmap_compact_full(
