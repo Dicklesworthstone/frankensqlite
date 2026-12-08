@@ -229,3 +229,155 @@ fn drop_primary_key_column_errors() {
         .await;
     });
 }
+
+fn stock_error_message(error: rusqlite::Error) -> String {
+    match error {
+        // rusqlite's Display appends "in <sql> at offset N" to a message
+        // stock reports with an error offset.
+        rusqlite::Error::SqliteFailure(_, Some(msg))
+        | rusqlite::Error::SqlInputError { msg, .. } => msg,
+        other => other.to_string(),
+    }
+}
+
+/// bd-ahv1m — stock's parser refuses a non-constant DEFAULT and an unknown
+/// collation as it reads ADD COLUMN's clauses, the first in declaration order,
+/// before the refusals ADD COLUMN raises itself (rowid alias, PRIMARY KEY,
+/// UNIQUE, NOT NULL, CHECK). Only a missing table, a reserved name and a
+/// duplicate column come first. Each statement runs on a fresh table in both
+/// engines; the outcome and the message must match.
+#[test]
+fn add_column_clause_errors_come_first_like_stock_bd_ahv1m() {
+    asupersync::test_utils::run_test(|| async {
+        let setup = [
+            "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT)",
+            "INSERT INTO t VALUES (1, 'x')",
+        ];
+        let mut mismatches = Vec::new();
+        for sql in [
+            "ALTER TABLE t ADD COLUMN c COLLATE nosuch",
+            "ALTER TABLE t ADD COLUMN c TEXT COLLATE nosuch DEFAULT 'q'",
+            "ALTER TABLE t ADD COLUMN c COLLATE nosuch PRIMARY KEY",
+            "ALTER TABLE t ADD COLUMN c COLLATE nosuch UNIQUE",
+            "ALTER TABLE t ADD COLUMN c NOT NULL COLLATE nosuch",
+            "ALTER TABLE t ADD COLUMN c AS (b || 'x') COLLATE nosuch",
+            "ALTER TABLE t ADD COLUMN c COLLATE nocase COLLATE nosuch",
+            "ALTER TABLE t ADD COLUMN rowid COLLATE nosuch",
+            "ALTER TABLE t ADD COLUMN c PRIMARY KEY DEFAULT (b)",
+            "ALTER TABLE t ADD COLUMN c UNIQUE DEFAULT (b)",
+            "ALTER TABLE t ADD COLUMN rowid DEFAULT (b)",
+            "ALTER TABLE t ADD COLUMN c DEFAULT (b) PRIMARY KEY",
+            "ALTER TABLE t ADD COLUMN c CHECK ((SELECT 1)) DEFAULT (b)",
+            "ALTER TABLE t ADD COLUMN c COLLATE nosuch DEFAULT (b)",
+            "ALTER TABLE t ADD COLUMN c DEFAULT (b) COLLATE nosuch",
+            // Raised before the column's clauses are read.
+            "ALTER TABLE t ADD COLUMN b COLLATE nosuch",
+            "ALTER TABLE nosuch ADD COLUMN c COLLATE nosuch",
+            "ALTER TABLE sqlite_master ADD COLUMN c COLLATE nosuch",
+            // Known collations, however spelled, are accepted.
+            "ALTER TABLE t ADD COLUMN c COLLATE \"NOCASE\"",
+            "ALTER TABLE t ADD COLUMN c COLLATE rtrim",
+            "ALTER TABLE t ADD COLUMN c COLLATE binary DEFAULT 'q'",
+        ] {
+            let f = Connection::open(":memory:").await.expect("open frank");
+            let r = rusqlite::Connection::open_in_memory().expect("open rusqlite");
+            for s in setup {
+                f.execute(s).await.expect("frank setup");
+                r.execute_batch(s).expect("rusqlite setup");
+            }
+            let frank = f.execute(sql).await.map(|_| ()).map_err(|e| e.to_string());
+            let csql = r.execute_batch(sql).map_err(stock_error_message);
+            if frank != csql {
+                mismatches.push(format!("`{sql}`\n  frank: {frank:?}\n  csql:  {csql:?}"));
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "{} mismatch(es)\n{}",
+            mismatches.len(),
+            mismatches.join("\n")
+        );
+    });
+}
+
+/// bd-ahv1m — of repeated COLLATE clauses the last applies to an added column,
+/// as in CREATE TABLE and as the stored text reads after a reopen. fsqlite
+/// took the first, so `c = 'b'` matched 'B' until the file was reopened.
+#[test]
+fn add_column_takes_the_last_collate_clause_bd_ahv1m() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("add_column_collate.db");
+        let path_str = path.to_string_lossy().into_owned();
+        let queries = [
+            ("SELECT count(*) FROM t WHERE c = 'b'", "0"),
+            ("SELECT count(*) FROM t WHERE d = 'b'", "1"),
+            ("SELECT (c = 'b') || '/' || (d = 'b') FROM t", "'0/1'"),
+        ];
+        let mut mismatches = Vec::new();
+        let r = rusqlite::Connection::open_in_memory().expect("open rusqlite");
+        let f = Connection::open(path_str.clone())
+            .await
+            .expect("open frank");
+        for s in [
+            "CREATE TABLE t(a)",
+            "INSERT INTO t VALUES ('A')",
+            "ALTER TABLE t ADD COLUMN c COLLATE nocase COLLATE binary DEFAULT 'B'",
+            "ALTER TABLE t ADD COLUMN d COLLATE binary COLLATE nocase DEFAULT 'B'",
+            "CREATE INDEX t_c ON t(c)",
+        ] {
+            f.execute(s)
+                .await
+                .unwrap_or_else(|e| panic!("frank `{s}`: {e}"));
+            r.execute_batch(s)
+                .unwrap_or_else(|e| panic!("rusqlite `{s}`: {e}"));
+        }
+        for (q, want) in queries {
+            let want = Ok(vec![vec![want.to_owned()]]);
+            let csql = sqlite_rows(&r, q);
+            let frank = frank_rows(&f, q).await;
+            if csql != want || frank != want {
+                mismatches.push(format!(
+                    "live `{q}`\n  frank: {frank:?}\n  csql:  {csql:?}\n  want:  {want:?}"
+                ));
+            }
+        }
+        f.close().await.expect("close frank");
+
+        let f = Connection::open(path_str.clone())
+            .await
+            .expect("reopen frank");
+        for (q, want) in queries {
+            let want = Ok(vec![vec![want.to_owned()]]);
+            let frank = frank_rows(&f, q).await;
+            if frank != want {
+                mismatches.push(format!(
+                    "reopened `{q}`\n  frank: {frank:?}\n  want:  {want:?}"
+                ));
+            }
+        }
+        f.close().await.expect("close reopened frank");
+
+        // Stock reads fsqlite's file the same way.
+        let stock = rusqlite::Connection::open(&path).expect("stock opens the file");
+        for (q, want) in queries {
+            let want = Ok(vec![vec![want.to_owned()]]);
+            let csql = sqlite_rows(&stock, q);
+            if csql != want {
+                mismatches.push(format!(
+                    "stock on the file `{q}`\n  csql: {csql:?}\n  want: {want:?}"
+                ));
+            }
+        }
+        let integrity: String = stock
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .expect("integrity_check");
+        assert_eq!(integrity, "ok");
+        assert!(
+            mismatches.is_empty(),
+            "{} mismatch(es)\n{}",
+            mismatches.len(),
+            mismatches.join("\n")
+        );
+    });
+}

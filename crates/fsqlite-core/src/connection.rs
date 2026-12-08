@@ -67608,7 +67608,7 @@ impl Connection {
             Self::alter_virtual_table_column_check(name, &alter.action)?;
         } else {
             self.with_local_table_schema(name, scope, |table| -> Result<()> {
-                Self::alter_table_column_check(table, &alter.action)?;
+                self.alter_table_column_check(table, &alter.action)?;
                 if let AlterTableAction::DropColumn(column) = &alter.action {
                     Self::drop_column_check(table, column)?;
                 }
@@ -94885,10 +94885,14 @@ impl Connection {
 
     /// The errors ALTER TABLE raises from `table`'s columns before it rewrites
     /// anything: RENAME or DROP COLUMN of a missing column, ADD COLUMN of an
-    /// existing one, and (on a table with a rowid) a column named after a
-    /// rowid alias. Preparing the statement raises them too, where stock's
-    /// parser does (bd-nnnd8).
-    fn alter_table_column_check(table: &TableSchema, action: &AlterTableAction) -> Result<()> {
+    /// existing one, the added column's clause errors, and (on a table with a
+    /// rowid) a column named after a rowid alias. Preparing the statement
+    /// raises them too, where stock's parser does (bd-nnnd8).
+    fn alter_table_column_check(
+        &self,
+        table: &TableSchema,
+        action: &AlterTableAction,
+    ) -> Result<()> {
         match action {
             AlterTableAction::RenameColumn { old, .. } | AlterTableAction::DropColumn(old)
                 if !table
@@ -94917,6 +94921,32 @@ impl Connection {
             | AlterTableAction::RenameColumn { .. }
             | AlterTableAction::AddColumn(_)
             | AlterTableAction::DropColumn(_) => {}
+        }
+        // Stock's parser refuses a non-constant DEFAULT (sqlite3AddDefaultValue)
+        // and an unknown collation (sqlite3AddCollateType) as it reads each of
+        // the column's clauses, so the first in declaration order is reported
+        // before any refusal of ADD COLUMN's own (bd-ahv1m).
+        if let AlterTableAction::AddColumn(column) = action {
+            for constraint in &column.constraints {
+                match &constraint.kind {
+                    ColumnConstraintKind::Default(default) => {
+                        self.validate_default_value_is_constant(&column.name, default)?;
+                    }
+                    ColumnConstraintKind::Collate(collation)
+                        if self
+                            .collation_registry
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .find(collation)
+                            .is_none() =>
+                    {
+                        return Err(FrankenError::function_error(format!(
+                            "no such collation sequence: {collation}"
+                        )));
+                    }
+                    _ => {}
+                }
+            }
         }
         // SQLite 3.54 (alter.c isRowidAlias): on a table with a rowid,
         // ALTER TABLE refuses to add, drop, or rename a column to or from a
@@ -95126,7 +95156,7 @@ impl Connection {
             {
                 return Err(error);
             }
-            Self::alter_table_column_check(table, &alter.action)?;
+            self.alter_table_column_check(table, &alter.action)?;
         }
 
         // Preserve the parsed CREATE TABLE constraint vectors instead of
@@ -95715,13 +95745,9 @@ impl Connection {
                         "cannot add a STORED column".to_owned(),
                     ));
                 }
-                let collation = col_def.constraints.iter().find_map(|constraint| {
-                    if let ColumnConstraintKind::Collate(name) = &constraint.kind {
-                        Some(name.clone())
-                    } else {
-                        None
-                    }
-                });
+                // The last COLLATE clause applies, as in CREATE TABLE and as
+                // the stored text reads after a reopen (bd-ahv1m).
+                let collation = column_def_declared_collation(col_def);
                 let column_check_constraints = col_def
                     .constraints
                     .iter()
