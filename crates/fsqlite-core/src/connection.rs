@@ -16687,6 +16687,15 @@ enum LiveVtabRegistryUndo {
         drop_id: u64,
         created_in_current_txn: bool,
     },
+    /// `ALTER TABLE <vtab> RENAME` moved the live instance (and its
+    /// transaction depth) from `old_key` to `new_key`. Rollback restores the
+    /// schema catalog from its snapshot, so the registry must move back with
+    /// it, or the old name resolves to a catalog entry with no live instance
+    /// and the new name stays taken (bd-7sw05).
+    Renamed {
+        old_key: String,
+        new_key: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29911,22 +29920,45 @@ impl Connection {
             .any(|txn_key| txn_key.table_name() == key)
     }
 
+    /// Whether the table now registered as `table_name` was created in the
+    /// current transaction, following renames back to the name it was
+    /// created under (bd-7sw05). A drop of the name, or a rename away from
+    /// it, vacated it, so an earlier `Created` under that name was a
+    /// different table.
     fn live_vtab_was_created_in_current_transaction(&self, table_name: &str) -> bool {
-        self.live_vtab_registry_undo
-            .borrow()
-            .iter()
-            .rev()
-            .find_map(|entry| match entry {
+        let undo = self.live_vtab_registry_undo.borrow();
+        let mut name = table_name;
+        for entry in undo.iter().rev() {
+            match entry {
                 LiveVtabRegistryUndo::Created {
                     table_name: created,
-                } if created == table_name => Some(true),
+                } if created == name => return true,
                 LiveVtabRegistryUndo::Dropped {
                     table_name: dropped,
                     ..
-                } if dropped == table_name => Some(false),
-                _ => None,
-            })
-            .unwrap_or(false)
+                } if dropped == name => return false,
+                LiveVtabRegistryUndo::Renamed { old_key, new_key } if new_key == name => {
+                    name = old_key;
+                }
+                LiveVtabRegistryUndo::Renamed { old_key, .. } if old_key == name => return false,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Records that `ALTER TABLE ... RENAME` moved a live instance from
+    /// `old_key` to `new_key`, so rollback can move it back (bd-7sw05).
+    fn note_live_vtab_renamed(&self, old_key: &str, new_key: &str) {
+        if !self.transactional_live_vtab_registry_active() {
+            return;
+        }
+        self.live_vtab_registry_undo
+            .borrow_mut()
+            .push(LiveVtabRegistryUndo::Renamed {
+                old_key: old_key.to_owned(),
+                new_key: new_key.to_owned(),
+            });
     }
 
     fn allocate_staged_dropped_vtab_id(&self) -> u64 {
@@ -30118,6 +30150,33 @@ impl Connection {
                     }) {
                         txns.insert(LiveVtabTxnKey::Live(table_name), watermark);
                     }
+                }
+                LiveVtabRegistryUndo::Renamed { old_key, new_key } => {
+                    self.clear_fts5_content_stamp(&old_key);
+                    self.clear_fts5_content_stamp(&new_key);
+                    {
+                        let mut txns = self.live_vtab_transactions.borrow_mut();
+                        if let Some(txn_depth) = txns.remove(&LiveVtabTxnKey::Live(new_key.clone()))
+                        {
+                            txns.insert(LiveVtabTxnKey::Live(old_key.clone()), txn_depth);
+                        }
+                    }
+                    // Undo entries pop in reverse, so a later DROP of the new
+                    // name has already put the instance back under `new_key`.
+                    // A missing instance was xDestroyed after a failed
+                    // xRollback; an earlier Created entry finishes draining it.
+                    let instance = self.vtab_instances.borrow_mut().remove(&new_key);
+                    let Some(instance) = instance else {
+                        continue;
+                    };
+                    let mut live_instances = self.vtab_instances.borrow_mut();
+                    if live_instances.contains_key(&old_key) {
+                        live_instances.insert(new_key, instance);
+                        return Err(FrankenError::Internal(format!(
+                            "virtual table {old_key} already exists during rename rollback"
+                        )));
+                    }
+                    live_instances.insert(old_key, instance);
                 }
             }
         }
@@ -97357,6 +97416,9 @@ impl Connection {
 
         // 3) Re-key the live virtual-table registry (keyed by UPPERCASE name).
         //    The Fts5Table instance stores no name, so re-keying is enough.
+        //    Rollback restores the catalog renamed in step 3 from its
+        //    snapshot, so the re-key is journaled for rollback to undo
+        //    (bd-7sw05).
         let old_key = old_name.to_ascii_uppercase();
         let new_key = new_name.to_ascii_uppercase();
         if old_key != new_key {
@@ -97371,19 +97433,23 @@ impl Connection {
             let txn_depth = self
                 .live_vtab_transactions
                 .borrow_mut()
-                .remove(&LiveVtabTxnKey::Live(old_key));
+                .remove(&LiveVtabTxnKey::Live(old_key.clone()));
             if let Some(txn_depth) = txn_depth {
                 self.live_vtab_transactions
                     .borrow_mut()
-                    .insert(LiveVtabTxnKey::Live(new_key), txn_depth);
+                    .insert(LiveVtabTxnKey::Live(new_key.clone()), txn_depth);
             }
+            self.note_live_vtab_renamed(&old_key, &new_key);
         }
 
         // 4) Re-key the shadow tables' rowid-alias / WITHOUT ROWID PK maps
         //    (keyed by lowercase name). `_data`/`_content`/`_docsize` carry an
         //    INTEGER PRIMARY KEY rowid alias; `_idx`/`_config` are WITHOUT
         //    ROWID. The generic rename path re-keys these for ordinary tables;
-        //    the shadows need the same treatment.
+        //    the shadows need the same treatment. The rowid-alias map is
+        //    restored by rollback; the PK-direction map is not, so, as in the
+        //    generic path (bd-w9r11), the old-name entry stays: a stale extra
+        //    entry is harmless, a missing one would read as ascending.
         for (old_shadow, new_def) in old_shadow_names.iter().zip(new_shadow_defs.iter()) {
             let old_shadow_key = old_shadow.to_ascii_lowercase();
             let new_shadow_key = new_def.name.to_ascii_lowercase();
@@ -97396,11 +97462,12 @@ impl Connection {
                     .borrow_mut()
                     .insert(new_shadow_key.clone(), idx);
             }
-            let removed_pk_desc = self
+            let renamed_pk_desc = self
                 .without_rowid_pk_desc
-                .borrow_mut()
-                .remove(&old_shadow_key);
-            if let Some(flags) = removed_pk_desc {
+                .borrow()
+                .get(&old_shadow_key)
+                .cloned();
+            if let Some(flags) = renamed_pk_desc {
                 self.without_rowid_pk_desc
                     .borrow_mut()
                     .insert(new_shadow_key, flags);
@@ -268643,6 +268710,47 @@ mod tests {
                 rows[0].values(),
                 &[SqliteValue::Integer(2), SqliteValue::Integer(17)]
             );
+        });
+    }
+
+    #[test]
+    fn test_live_vtab_created_check_follows_renames_bd_7sw05() {
+        fn created(name: &str) -> LiveVtabRegistryUndo {
+            LiveVtabRegistryUndo::Created {
+                table_name: name.to_owned(),
+            }
+        }
+        fn renamed(old_key: &str, new_key: &str) -> LiveVtabRegistryUndo {
+            LiveVtabRegistryUndo::Renamed {
+                old_key: old_key.to_owned(),
+                new_key: new_key.to_owned(),
+            }
+        }
+        asupersync::test_utils::run_test(|| async {
+            let connection = Connection::open(":memory:").await.unwrap();
+            let journal_says = |entries: Vec<LiveVtabRegistryUndo>, name: &str| {
+                *connection.live_vtab_registry_undo.borrow_mut() = entries;
+                connection.live_vtab_was_created_in_current_transaction(name)
+            };
+            // Created as A, renamed to B: B is that table.
+            assert!(journal_says(vec![created("A"), renamed("A", "B")], "B"));
+            // The rename vacated A; no table named A was created after it.
+            assert!(!journal_says(vec![created("A"), renamed("A", "B")], "A"));
+            // A second table created as A after the rename.
+            assert!(journal_says(
+                vec![created("A"), renamed("A", "B"), created("A")],
+                "A"
+            ));
+            // A pre-transaction table renamed A -> B -> C was never created.
+            assert!(!journal_says(
+                vec![renamed("A", "B"), renamed("B", "C")],
+                "C"
+            ));
+            assert!(journal_says(
+                vec![created("A"), renamed("A", "B"), renamed("B", "C")],
+                "C"
+            ));
+            connection.live_vtab_registry_undo.borrow_mut().clear();
         });
     }
 
