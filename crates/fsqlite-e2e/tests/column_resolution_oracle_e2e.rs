@@ -218,7 +218,8 @@ fn output_alias_in_where() {
     });
 }
 
-/// What one bd-r35it statement does in sqlite3 3.54.1.
+/// What one name-resolution case (bd-r35it, bd-4j8b4) does in sqlite3
+/// 3.54.1.
 #[derive(Clone, Copy)]
 enum R35Expect {
     /// Refused at prepare with exactly this message, changing nothing.
@@ -227,8 +228,8 @@ enum R35Expect {
     Answers,
 }
 
-/// One bd-r35it case: setup after the shared setup, whether the statement
-/// is a query (else it is executed), the statement, and stock's outcome.
+/// One case: setup after the shared setup, whether the statement is a query
+/// (else it is executed), the statement, and stock's outcome.
 struct R35Case {
     setup: &'static [&'static str],
     query: bool,
@@ -526,7 +527,7 @@ fn r35_stock(case: &R35Case) -> (R35Outcome, Result<Vec<Vec<String>>, String>) {
     let r = rusqlite::Connection::open_in_memory().expect("open rusqlite");
     for statement in R35_SETUP.iter().chain(case.setup) {
         r.execute_batch(statement)
-            .unwrap_or_else(|e| panic!("bd-r35it stock setup `{statement}`: {e}"));
+            .unwrap_or_else(|e| panic!("stock setup `{statement}` for `{}`: {e}", case.sql));
     }
     let outcome = if case.query {
         match sqlite_rows(&r, case.sql) {
@@ -553,7 +554,7 @@ async fn r35_frank(
     for statement in R35_SETUP.iter().chain(case.setup) {
         f.execute(statement)
             .await
-            .unwrap_or_else(|e| panic!("bd-r35it setup `{statement}` for `{}`: {e}", case.sql));
+            .unwrap_or_else(|e| panic!("setup `{statement}` for `{}`: {e}", case.sql));
     }
     let outcome = match (prepared, case.query) {
         (false, true) => match frank_rows(&f, case.sql).await {
@@ -598,58 +599,308 @@ async fn r35_frank(
 #[test]
 fn items_sharing_a_name_resolve_like_stock_bd_r35it() {
     asupersync::test_utils::run_test(|| async {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut failures = Vec::new();
-        for (index, case) in R35_CASES.iter().enumerate() {
-            let (stock, stock_state) = r35_stock(case);
-            let pinned = match (case.expect, &stock) {
-                (R35Expect::Refused(message), R35Outcome::Refused(got)) => got == message,
-                (R35Expect::Answers, R35Outcome::Rows(_)) => true,
-                _ => false,
-            };
-            if !pinned {
-                failures.push(format!("STOCK DRIFT `{}`: stock {stock:?}", case.sql));
+        check_resolution_cases("bd-r35it", R35_CASES).await;
+    });
+}
+
+/// Runs each case on rusqlite live and on fsqlite in memory and on disk,
+/// ad hoc and prepared: fsqlite's outcome and the table state after it must
+/// equal stock's, and stock must still give the case's pinned outcome.
+async fn check_resolution_cases(tag: &str, cases: &[R35Case]) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut failures = Vec::new();
+    for (index, case) in cases.iter().enumerate() {
+        let (stock, stock_state) = r35_stock(case);
+        let pinned = match (case.expect, &stock) {
+            (R35Expect::Refused(message), R35Outcome::Refused(got)) => got == message,
+            (R35Expect::Answers, R35Outcome::Rows(_)) => true,
+            _ => false,
+        };
+        if !pinned {
+            failures.push(format!("STOCK DRIFT `{}`: stock {stock:?}", case.sql));
+        }
+        for (mode, path, prepared) in [
+            ("memory/adhoc", ":memory:".to_owned(), false),
+            ("memory/prepared", ":memory:".to_owned(), true),
+            (
+                "file/adhoc",
+                dir.path()
+                    .join(format!("{tag}_{index}_a.db"))
+                    .to_string_lossy()
+                    .into_owned(),
+                false,
+            ),
+            (
+                "file/prepared",
+                dir.path()
+                    .join(format!("{tag}_{index}_p.db"))
+                    .to_string_lossy()
+                    .into_owned(),
+                true,
+            ),
+        ] {
+            let (outcome, state) = r35_frank(case, &path, prepared).await;
+            if outcome != stock {
+                failures.push(format!(
+                    "{mode} `{}`: frank {outcome:?}, stock {stock:?}",
+                    case.sql
+                ));
             }
-            for (mode, path, prepared) in [
-                ("memory/adhoc", ":memory:".to_owned(), false),
-                ("memory/prepared", ":memory:".to_owned(), true),
-                (
-                    "file/adhoc",
-                    dir.path()
-                        .join(format!("r35it_{index}_a.db"))
-                        .to_string_lossy()
-                        .into_owned(),
-                    false,
-                ),
-                (
-                    "file/prepared",
-                    dir.path()
-                        .join(format!("r35it_{index}_p.db"))
-                        .to_string_lossy()
-                        .into_owned(),
-                    true,
-                ),
-            ] {
-                let (outcome, state) = r35_frank(case, &path, prepared).await;
-                if outcome != stock {
-                    failures.push(format!(
-                        "{mode} `{}`: frank {outcome:?}, stock {stock:?}",
-                        case.sql
-                    ));
-                }
-                if state != stock_state {
-                    failures.push(format!(
-                        "{mode} `{}` then state: frank {state:?}, stock {stock_state:?}",
-                        case.sql
-                    ));
-                }
+            if state != stock_state {
+                failures.push(format!(
+                    "{mode} `{}` then state: frank {state:?}, stock {stock_state:?}",
+                    case.sql
+                ));
             }
         }
-        assert!(
-            failures.is_empty(),
-            "bd-r35it: {} failure(s)\n{}",
-            failures.len(),
-            failures.join("\n")
-        );
+    }
+    assert!(
+        failures.is_empty(),
+        "{tag}: {} failure(s)\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// bd-4j8b4: the tables the UPDATE ... FROM cases join, after the shared
+/// setup (whose `ab` holds `(3, 1)` and `b` holds `7`).
+const G4J_SETUP: &[&str] = &[
+    "CREATE TABLE c(w, n)",
+    "INSERT INTO c VALUES (7, 100)",
+    "CREATE TABLE t(x)",
+    "INSERT INTO t VALUES (1)",
+];
+
+/// The same with a target column named `true`.
+const G4J_TRUE_SETUP: &[&str] = &[
+    "CREATE TABLE t(x)",
+    "INSERT INTO t VALUES (1)",
+    "DROP TABLE ab",
+    "CREATE TABLE ab(w, id, \"true\")",
+    "INSERT INTO ab VALUES (3, 1, 0)",
+];
+
+const G4J_TRIGGER_TABLE: &[&str] = &[
+    "CREATE TABLE t(x)",
+    "INSERT INTO t VALUES (1)",
+    "CREATE TABLE tt(x)",
+];
+
+const G4J_TRIGGER_TARGET: &[&str] = &[
+    "CREATE TABLE t(x)",
+    "INSERT INTO t VALUES (1)",
+    "CREATE TABLE tt(x)",
+    "CREATE TRIGGER tr AFTER INSERT ON tt BEGIN \
+     UPDATE ab SET id = 9 FROM b JOIN t ON new.x = ab.id; END",
+];
+
+const G4J_TRIGGER_NEW: &[&str] = &[
+    "CREATE TABLE t(x)",
+    "INSERT INTO t VALUES (1)",
+    "CREATE TABLE tt(x)",
+    "CREATE TRIGGER tr AFTER INSERT ON tt BEGIN \
+     UPDATE ab SET id = 9 FROM b JOIN t ON new.x = 2 AND b.w = 7; END",
+];
+
+const fn g4x(sql: &'static str, expect: R35Expect) -> R35Case {
+    R35Case {
+        setup: G4J_SETUP,
+        query: false,
+        sql,
+        expect,
+    }
+}
+
+const fn g4with(setup: &'static [&'static str], sql: &'static str, expect: R35Expect) -> R35Case {
+    R35Case {
+        setup,
+        query: false,
+        sql,
+        expect,
+    }
+}
+
+const ANSWERS: R35Expect = R35Expect::Answers;
+
+const G4J_CASES: &[R35Case] = &[
+    // A reference only the UPDATE target answers, in the ON terms of a FROM
+    // of several items: stock refuses it at prepare.
+    g4x(
+        "UPDATE ab SET id = 9 FROM b JOIN c ON c.w = b.w AND ab.w = 3",
+        refused("no such column: ab.w"),
+    ),
+    g4x(
+        "UPDATE ab SET id = 9 FROM b JOIN t ON id = 1",
+        refused("no such column: id"),
+    ),
+    g4x(
+        "UPDATE ab AS z SET id = 9 FROM b JOIN t ON z.w = 3",
+        refused("no such column: z.w"),
+    ),
+    g4x(
+        "UPDATE ab SET id = 9 FROM b JOIN t ON main.ab.w = 3",
+        refused("no such column: main.ab.w"),
+    ),
+    g4x(
+        "UPDATE ab SET id = 9 FROM b JOIN t ON ab.rowid = 1",
+        refused("no such column: ab.rowid"),
+    ),
+    g4x(
+        "UPDATE ab SET id = 9 FROM b JOIN t ON (SELECT ab.w) = 3",
+        refused("no such column: ab.w"),
+    ),
+    g4x(
+        "UPDATE ab SET id = 9 FROM b JOIN t ON EXISTS (SELECT 1 WHERE ab.w = 3)",
+        refused("no such column: ab.w"),
+    ),
+    g4x(
+        "UPDATE ab SET id = 9 FROM b JOIN t ON id IN (SELECT 1)",
+        refused("no such column: id"),
+    ),
+    g4x(
+        "UPDATE ab SET id = 9 FROM b JOIN t ON t.x = ab.id",
+        refused("no such column: ab.id"),
+    ),
+    g4x(
+        "UPDATE ab SET id = 9 FROM b JOIN t ON t.x = 1 JOIN c ON ab.w = c.w",
+        refused("no such column: ab.w"),
+    ),
+    g4x(
+        "UPDATE ab SET id = 9 FROM wr JOIN t ON wr.k = 'k1' AND ab.id = 1",
+        refused("no such column: ab.id"),
+    ),
+    g4x(
+        "UPDATE ab SET id = 9 FROM (SELECT 1 AS q) AS s JOIN (SELECT 2 AS r) AS s2 ON rowid = 1",
+        refused("no such column: rowid"),
+    ),
+    g4x(
+        "UPDATE ab SET id = 9 FROM b JOIN t ON ab.w = 3 RETURNING *",
+        refused("no such column: ab.w"),
+    ),
+    // Stock's order: the SET column names, the ON terms, then the SET values
+    // and the WHERE.
+    g4x(
+        "UPDATE ab SET zz = 9 FROM b JOIN t ON ab.w = 3",
+        refused("no such column: zz"),
+    ),
+    g4x(
+        "UPDATE ab SET id = yy FROM b JOIN t ON ab.w = 3",
+        refused("no such column: ab.w"),
+    ),
+    g4x(
+        "UPDATE ab SET id = 9 FROM b JOIN t ON ab.w = 3 WHERE zz = 1",
+        refused("no such column: ab.w"),
+    ),
+    // A trigger body is checked when the statement that fires it compiles;
+    // CREATE TRIGGER accepts it.
+    g4with(
+        G4J_TRIGGER_TARGET,
+        "INSERT INTO tt VALUES (2)",
+        refused("no such column: ab.id"),
+    ),
+    g4with(
+        G4J_TRIGGER_TABLE,
+        "CREATE TRIGGER tr AFTER INSERT ON tt BEGIN \
+         UPDATE ab SET id = 9 FROM b JOIN t ON new.x = ab.id; END",
+        ANSWERS,
+    ),
+    // A column one FROM item has binds that item, though the target has it
+    // too: fsqlite called these ambiguous, or bound the target from a
+    // subquery.
+    g4x(
+        "UPDATE ab SET id = 9 FROM b JOIN (SELECT 1 AS q) AS s ON w = 7",
+        ANSWERS,
+    ),
+    g4x(
+        "UPDATE ab SET id = 9 FROM b JOIN (SELECT 1 AS q) AS s ON w = 3",
+        ANSWERS,
+    ),
+    g4x(
+        "UPDATE ab SET id = 9 FROM b JOIN (SELECT 1 AS q) AS s ON rowid = 1",
+        ANSWERS,
+    ),
+    g4x(
+        "UPDATE ab SET id = 9 FROM b JOIN t \
+         ON EXISTS (SELECT 1 FROM (SELECT 2 AS q2) WHERE q2 = 2 AND w = 7)",
+        ANSWERS,
+    ),
+    g4x(
+        "UPDATE ab SET id = 9 FROM t JOIN (SELECT 3 AS w) ON w = 3",
+        ANSWERS,
+    ),
+    g4x("UPDATE ab SET id = 9 FROM b AS ab JOIN t ON w = 7", ANSWERS),
+    g4x(
+        "UPDATE ab SET id = 9 FROM t JOIN b AS z ON w = 7 AND z.w = 7",
+        ANSWERS,
+    ),
+    g4x("UPDATE ab SET id = 9 FROM b JOIN t ON \"w\" = 7", ANSWERS),
+    // A double-quoted name nothing in sight answers is a string (DQS); TRUE
+    // is the literal.
+    g4x(
+        "UPDATE ab SET id = 9 FROM b JOIN t ON \"id\" = 'id'",
+        ANSWERS,
+    ),
+    g4x("UPDATE ab SET id = 9 FROM b JOIN t ON \"id\" = 1", ANSWERS),
+    g4with(
+        G4J_TRUE_SETUP,
+        "UPDATE ab SET id = 9 FROM b JOIN t ON true",
+        ANSWERS,
+    ),
+    g4with(
+        G4J_TRUE_SETUP,
+        "UPDATE ab SET id = 9 FROM b JOIN t ON \"true\" = 0",
+        ANSWERS,
+    ),
+    // Controls: the UPDATE's own terms see the target (a check hiding it
+    // everywhere fails these), ambiguity among the FROM items stays, a
+    // trigger's NEW and an inner item of the target's name answer.
+    g4x(
+        "UPDATE ab SET id = 9 FROM b JOIN c ON c.w = b.w WHERE ab.w = 3",
+        ANSWERS,
+    ),
+    g4x("UPDATE ab SET id = 9 FROM b, t WHERE ab.w = 3", ANSWERS),
+    g4x(
+        "UPDATE ab SET id = w FROM b JOIN (SELECT 1 AS q) AS s ON s.q = 1",
+        refused("ambiguous column name: w"),
+    ),
+    g4x(
+        "UPDATE ab SET id = 9 FROM b JOIN t ON t.x = 1 WHERE w = 3",
+        refused("ambiguous column name: w"),
+    ),
+    g4x(
+        "UPDATE ab SET id = 9 FROM b JOIN b AS b2 ON w = 7",
+        refused("ambiguous column name: w"),
+    ),
+    g4x(
+        "UPDATE ab SET id = 9 FROM b JOIN t ON zz = 1",
+        refused("no such column: zz"),
+    ),
+    g4x(
+        "UPDATE ab SET id = 9 FROM b JOIN t ON EXISTS (SELECT 1 FROM ab AS z WHERE z.w = 3)",
+        ANSWERS,
+    ),
+    g4x(
+        "UPDATE ab SET id = 9 FROM b JOIN t ON b.rowid = 1 AND x = 1",
+        ANSWERS,
+    ),
+    g4x(
+        "UPDATE wr SET x = 9 FROM b JOIN t ON rowid = 1",
+        refused("ambiguous column name: rowid"),
+    ),
+    g4with(G4J_TRIGGER_NEW, "INSERT INTO tt VALUES (2)", ANSWERS),
+];
+
+/// bd-4j8b4: SQLite's parser wraps an UPDATE's FROM of several items in a
+/// nested select, whose ON terms resolve without the UPDATE target.
+/// fsqlite let the target answer them: it updated rows where stock refuses
+/// (`ON ab.w = 3`, `ON id IN (...)`, a trigger body), bound a column a FROM
+/// item has to the target from a subquery or through TRUE, and called such a
+/// column ambiguous where stock binds the FROM item. Each case runs in
+/// memory and on disk, ad hoc and prepared, against rusqlite live, with
+/// exact messages and the table state after it.
+#[test]
+fn update_from_on_terms_resolve_without_the_target_like_stock_bd_4j8b4() {
+    asupersync::test_utils::run_test(|| async {
+        check_resolution_cases("bd-4j8b4", G4J_CASES).await;
     });
 }

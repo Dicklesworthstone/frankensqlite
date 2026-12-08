@@ -20,6 +20,11 @@
 //! two-part form cannot bind elsewhere. It also reports the unmatched and
 //! ambiguous cases with stock's messages, including a two-part
 //! `table.column` that matches same-named items from different databases.
+//!
+//! bd-4j8b4: the ON terms of an UPDATE's nested FROM (more than one item)
+//! resolve without the UPDATE target, which the resolvers downstream let
+//! answer. The binder refuses a reference only the target would answer and
+//! qualifies an unqualified one with the FROM item that has it.
 
 #[allow(clippy::wildcard_imports)]
 use super::*;
@@ -392,6 +397,7 @@ fn bind_schema_qualified_columns_with(
     if binder.three_part_refs == 0
         && !splits_table_star
         && binder.true_false_rewrites == 0
+        && binder.qualified_bare_refs == 0
         && binder.needs_alias.is_empty()
     {
         return Ok(None);
@@ -451,6 +457,19 @@ enum Lookup {
     Missing,
 }
 
+/// Where an unqualified column resolves when the walk reaches a scope whose
+/// DML target is hidden (bd-4j8b4).
+enum HiddenTargetLookup {
+    /// Resolved before that scope, or the target would not answer anyway:
+    /// the resolvers downstream agree with SQLite.
+    Elsewhere,
+    /// Only the hidden target would answer.
+    OnlyTheTarget,
+    /// One visible item answers, beside a target the resolvers downstream
+    /// would also count.
+    BesideTheTarget { scope: usize, id: usize },
+}
+
 enum TrueFalseLookup {
     /// Resolved to an unambiguous FROM/DML table column named `true` or `false`.
     Column,
@@ -477,6 +496,11 @@ struct BindingScope {
     /// A SELECT whose `*` / `name.*` this pass expands as selectExpander
     /// does (see [`star_expansion_ambiguity`]).
     expands_stars: bool,
+    /// bd-4j8b4: the DML target answers no lookup. SQLite's parser wraps an
+    /// UPDATE's FROM of more than one item (or a parenthesized join) in an
+    /// SF_NestedFrom subquery, whose ON terms and table-function arguments
+    /// resolve without the target.
+    hides_target: bool,
 }
 
 impl BindingScope {
@@ -488,7 +512,34 @@ impl BindingScope {
             false_alias: None,
             aliases_visible: false,
             expands_stars: false,
+            hides_target: false,
         }
+    }
+
+    /// The items a lookup in this scope sees.
+    fn visible_sources(&self) -> impl Iterator<Item = &BindingSource> {
+        self.sources
+            .iter()
+            .filter(move |source| !(self.hides_target && source.is_target))
+    }
+
+    /// The DML target, while it is hidden.
+    fn hidden_target(&self) -> Option<&BindingSource> {
+        if self.hides_target {
+            self.sources.iter().find(|source| source.is_target)
+        } else {
+            None
+        }
+    }
+
+    /// Whether an unqualified `column` resolves in this scope: an item has
+    /// it (or might: its columns are unknown), it names an item's rowid, or
+    /// it is a visible result alias.
+    fn answers_bare(&self, column: &str) -> bool {
+        self.visible_sources().any(|source| {
+            source.relation.has_column(column) != Some(false)
+                || source.relation.has_rowid_name(column)
+        }) || (self.aliases_visible && self.has_result_alias(column))
     }
 
     fn has_result_alias(&self, name: &str) -> bool {
@@ -527,6 +578,9 @@ struct QualifiedColumnBinder<'a> {
     next_id: usize,
     three_part_refs: usize,
     true_false_rewrites: usize,
+    /// Unqualified references the rewrite qualifies with the one visible
+    /// item that has them, beside a hidden DML target (bd-4j8b4).
+    qualified_bare_refs: usize,
     unresolved_relation: bool,
     error: Option<FrankenError>,
     /// First bare-column, two-part-missing, function, or unknown SET column
@@ -564,6 +618,7 @@ impl<'a> QualifiedColumnBinder<'a> {
             next_id: 0,
             three_part_refs: 0,
             true_false_rewrites: 0,
+            qualified_bare_refs: 0,
             unresolved_relation: false,
             error: None,
             earlier_non_three_part_error: None,
@@ -971,7 +1026,16 @@ impl<'a> QualifiedColumnBinder<'a> {
             self.fail_in_walk_order(FrankenError::AmbiguousColumn { name });
         }
         if let Some(from) = update.from.as_mut() {
+            // bd-4j8b4: that nested select's ON terms (and table-function
+            // arguments) cannot see the target.
+            let nested = update_from_is_nested(from);
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.hides_target = nested;
+            }
             self.join_exprs(from);
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.hides_target = false;
+            }
         }
         for (index, assignment) in update.assignments.iter_mut().enumerate() {
             self.expr(&mut assignment.value);
@@ -1596,11 +1660,7 @@ impl<'a> QualifiedColumnBinder<'a> {
 
     fn column(&mut self, column: &mut ColumnRef) {
         let Some(table) = column.table.clone() else {
-            if self.pass == BindPass::Bind && !self.bare_column_is_known(&column.column) {
-                self.note_non_three_part_error(FrankenError::NoSuchColumn {
-                    name: column.column.to_string(),
-                });
-            }
+            self.bare_column(column);
             return;
         };
         let Some(database) = column.schema.clone() else {
@@ -1632,22 +1692,119 @@ impl<'a> QualifiedColumnBinder<'a> {
         }
     }
 
-    fn bare_column_is_known(&self, column: &str) -> bool {
-        for scope in self.scopes.iter().rev() {
-            for source in &scope.sources {
-                match source.relation.has_column(column) {
-                    Some(true) | None => return true,
-                    Some(false) => {}
-                }
-                if source.relation.has_rowid_name(column) {
-                    return true;
+    /// An unqualified column. bd-4j8b4: when the walk reaches a scope whose
+    /// DML target is hidden, the resolvers downstream still let the target
+    /// answer. A column only the target has is an error here, and a column
+    /// one visible item has is qualified with that item, which the target
+    /// would otherwise make ambiguous (or capture, from a subquery).
+    fn bare_column(&mut self, column: &mut ColumnRef) {
+        match self.lookup_past_hidden_target(&column.column) {
+            HiddenTargetLookup::Elsewhere => {
+                if self.pass == BindPass::Bind && !self.bare_column_is_known(&column.column) {
+                    self.note_non_three_part_error(FrankenError::NoSuchColumn {
+                        name: column.column.to_string(),
+                    });
                 }
             }
-            if scope.aliases_visible && scope.has_result_alias(column) {
-                return true;
+            HiddenTargetLookup::OnlyTheTarget => {
+                if self.pass == BindPass::Bind {
+                    self.fail_in_walk_order(FrankenError::NoSuchColumn {
+                        name: column.column.to_string(),
+                    });
+                }
             }
+            HiddenTargetLookup::BesideTheTarget { scope, id } => match self.pass {
+                BindPass::Bind => {
+                    self.qualified_bare_refs += 1;
+                    if self.source(scope, id).addressed_as().is_some() {
+                        self.note_shared_name(scope, id);
+                    } else {
+                        // An unaliased subquery: give it a name to qualify by.
+                        self.needs_alias
+                            .entry(id)
+                            .or_insert_with(|| ("subquery".to_owned(), String::new()));
+                    }
+                }
+                BindPass::Rewrite => {
+                    let qualifier = self.final_name(self.source(scope, id));
+                    column.table = Some(Arc::from(qualifier));
+                }
+            },
         }
-        false
+    }
+
+    fn bare_column_is_known(&self, column: &str) -> bool {
+        self.scopes.iter().any(|scope| scope.answers_bare(column))
+    }
+
+    /// Where an unqualified `column` resolves, searching each query from the
+    /// innermost outward, when the search reaches a scope whose DML target
+    /// is hidden. Only the target being hidden makes this differ from what
+    /// the resolvers downstream find.
+    fn lookup_past_hidden_target(&self, column: &str) -> HiddenTargetLookup {
+        if !self.scopes.iter().any(|scope| scope.hides_target) {
+            return HiddenTargetLookup::Elsewhere;
+        }
+        for (scope_index, scope) in self.scopes.iter().enumerate().rev() {
+            let Some(target) = scope.hidden_target() else {
+                if scope.answers_bare(column) {
+                    return HiddenTargetLookup::Elsewhere;
+                }
+                continue;
+            };
+            if target.relation.has_column(column) == Some(false)
+                && !target.relation.has_rowid_name(column)
+            {
+                return HiddenTargetLookup::Elsewhere;
+            }
+            let mut definite = 0_usize;
+            let mut found = None;
+            for source in scope.visible_sources() {
+                match source.relation.has_column(column) {
+                    Some(true) => {
+                        if definite > 0 && source.coalesces(column) {
+                            continue;
+                        }
+                        definite += 1;
+                        found.get_or_insert(source.id);
+                    }
+                    Some(false) => {}
+                    // Columns unknown: whether it answers cannot be told.
+                    None => return HiddenTargetLookup::Elsewhere,
+                }
+            }
+            if definite == 0 {
+                let mut rowids = scope
+                    .visible_sources()
+                    .filter(|source| source.relation.has_rowid_name(column));
+                found = match (rowids.next(), rowids.next()) {
+                    (None, _) => return HiddenTargetLookup::OnlyTheTarget,
+                    (Some(only), None) => Some(only.id),
+                    (Some(_), Some(_)) => None,
+                };
+            }
+            return match found {
+                Some(id) if definite <= 1 => HiddenTargetLookup::BesideTheTarget {
+                    scope: scope_index,
+                    id,
+                },
+                // Ambiguous among the visible items, as downstream says too.
+                _ => HiddenTargetLookup::Elsewhere,
+            };
+        }
+        HiddenTargetLookup::Elsewhere
+    }
+
+    /// Whether `table` addresses a DML target that is hidden (bd-4j8b4).
+    fn qualifier_addresses_hidden_target(&self, table: &str) -> bool {
+        self.scopes
+            .iter()
+            .filter_map(BindingScope::hidden_target)
+            .any(|target| {
+                target
+                    .addressed_as()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(table))
+            })
     }
 
     fn two_part(&mut self, column: &mut ColumnRef, table: &str) {
@@ -1681,10 +1838,14 @@ impl<'a> QualifiedColumnBinder<'a> {
                     }
                     Lookup::Bound { .. } => {}
                     Lookup::Missing => {
-                        if !(self.in_upsert_update && table.eq_ignore_ascii_case("excluded")) {
-                            self.note_non_three_part_error(FrankenError::NoSuchColumn {
-                                name: format!("{table}.{}", column.column),
-                            });
+                        let name = format!("{table}.{}", column.column);
+                        if self.qualifier_addresses_hidden_target(table) {
+                            // bd-4j8b4: the resolvers downstream would bind
+                            // the target.
+                            self.fail_in_walk_order(FrankenError::NoSuchColumn { name });
+                        } else if !(self.in_upsert_update && table.eq_ignore_ascii_case("excluded"))
+                        {
+                            self.note_non_three_part_error(FrankenError::NoSuchColumn { name });
                         }
                     }
                 }
@@ -1732,7 +1893,7 @@ impl<'a> QualifiedColumnBinder<'a> {
             let mut found = None;
             let mut unknown = None;
             let mut addressed = Vec::new();
-            for source in &scope.sources {
+            for source in scope.visible_sources() {
                 if let Some(database) = database.as_deref()
                     && source.relation.database.as_deref() != Some(database)
                 {
@@ -1797,7 +1958,7 @@ impl<'a> QualifiedColumnBinder<'a> {
         };
         let col_name = if is_true { "true" } else { "false" };
         let mut definite = 0_usize;
-        for source in &scope.sources {
+        for source in scope.visible_sources() {
             if source.relation.exposes_true_or_false(is_true) {
                 if definite > 0 && source.coalesces(col_name) {
                     continue;
@@ -2605,10 +2766,10 @@ fn statement_needs_binding(statement: &Statement) -> bool {
                 .as_deref()
                 .unwrap_or(&update.table.name.name);
             with_needs_binding(update.with.as_ref())
-                || update
-                    .from
-                    .as_ref()
-                    .is_some_and(|from| from_needs_binding(from, Some(target)))
+                || update.from.as_ref().is_some_and(|from| {
+                    from_needs_binding(from, Some(target))
+                        || (update_from_is_nested(from) && from_has_join_terms(from))
+                })
                 || update
                     .assignments
                     .iter()
@@ -2714,6 +2875,40 @@ fn collect_from_names<'a>(from: &'a FromClause, names: &mut Vec<&'a str>) {
             }
         }
     }
+}
+
+/// bd-4j8b4: whether SQLite's parser wraps an UPDATE's FROM in an
+/// SF_NestedFrom subquery: more than one item, or a parenthesized join
+/// (which is that subquery even alone). Its ON terms and table-function
+/// arguments then resolve without the UPDATE target; the resolvers
+/// downstream join the target to the FROM's items and let it answer them.
+fn update_from_is_nested(from: &FromClause) -> bool {
+    !from.joins.is_empty() || matches!(from.source, TableOrSubquery::ParenJoin(_))
+}
+
+/// Whether a FROM clause has an ON constraint or a table-function argument,
+/// at any depth of parenthesized joins.
+fn from_has_join_terms(from: &FromClause) -> bool {
+    let mut stack = vec![from];
+    while let Some(cur) = stack.pop() {
+        if cur
+            .joins
+            .iter()
+            .any(|join| matches!(join.constraint, Some(JoinConstraint::On(_))))
+        {
+            return true;
+        }
+        for source in std::iter::once(&cur.source).chain(cur.joins.iter().map(|join| &join.table)) {
+            match source {
+                TableOrSubquery::TableFunction { args, .. } if !args.is_empty() => return true,
+                TableOrSubquery::ParenJoin(inner) => stack.push(inner),
+                TableOrSubquery::TableFunction { .. }
+                | TableOrSubquery::Table { .. }
+                | TableOrSubquery::Subquery { .. } => {}
+            }
+        }
+    }
+    false
 }
 
 enum NeedsBindingItem<'a> {
@@ -2950,9 +3145,9 @@ fn needs_binding_walk(root: NeedsBindingItem<'_>) -> bool {
 mod tests {
     use super::*;
 
-    /// MAIN `users(name)`, `t(x)`, `a(id, v)`, `b(w)`, `ab(w, id)` and the
-    /// WITHOUT ROWID `wr(k)`, TEMP `users(name)` and `tonly(x)`, attached
-    /// `aux.users(name)`.
+    /// MAIN `users(name)`, `t(x)`, `a(id, v)`, `b(w)`, `ab(w, id)`,
+    /// `tf("true", w)` and the WITHOUT ROWID `wr(k)`, TEMP `users(name)` and
+    /// `tonly(x)`, attached `aux.users(name)`.
     struct Catalog;
 
     impl QualifiedColumnCatalog for Catalog {
@@ -2973,6 +3168,7 @@ mod tests {
                 ("main", "a", &["id", "v"], true),
                 ("main", "b", &["w"], true),
                 ("main", "ab", &["w", "id"], true),
+                ("main", "tf", &["true", "w"], true),
                 ("main", "wr", &["k"], false),
                 ("aux", "users", &["name"], true),
             ];
@@ -3575,5 +3771,142 @@ mod tests {
                 .to_string(),
             bound
         );
+    }
+
+    fn needs_binding(sql: &str) -> bool {
+        statement_needs_binding(&parse_single_statement(sql).expect("parses"))
+    }
+
+    /// bd-4j8b4: the ON terms of an UPDATE's FROM of several items belong to
+    /// the nested select stock's parser wraps that FROM in, where the UPDATE
+    /// target is out of sight; the resolvers downstream let it answer.
+    #[test]
+    fn a_reference_only_the_hidden_update_target_answers_is_refused() {
+        for (sql, error) in [
+            ("UPDATE ab SET id = 9 FROM b JOIN t ON ab.w = 3", "ab.w"),
+            ("UPDATE ab SET id = 9 FROM b JOIN t ON id = 1", "id"),
+            ("UPDATE ab AS z SET id = 9 FROM b JOIN t ON z.w = 3", "z.w"),
+            (
+                "UPDATE ab SET id = 9 FROM b JOIN t ON main.ab.w = 3",
+                "main.ab.w",
+            ),
+            (
+                "UPDATE ab SET id = 9 FROM b JOIN t ON ab.rowid = 1",
+                "ab.rowid",
+            ),
+            (
+                "UPDATE ab SET id = 9 FROM b JOIN t ON EXISTS (SELECT 1 WHERE ab.w = 3)",
+                "ab.w",
+            ),
+            (
+                "UPDATE ab SET id = 9 FROM b JOIN t ON id IN (SELECT 1)",
+                "id",
+            ),
+            (
+                "UPDATE ab SET id = 9 FROM b JOIN t ON t.x = 1 JOIN a ON ab.w = a.v",
+                "ab.w",
+            ),
+            (
+                "UPDATE ab SET id = 9 FROM (SELECT 1 AS q) AS s JOIN (SELECT 2 AS r) AS s2 ON rowid = 1",
+                "rowid",
+            ),
+            // The ON terms resolve after the SET column names, before the
+            // SET values and the WHERE.
+            ("UPDATE ab SET zz = 9 FROM b JOIN t ON ab.w = 3", "zz"),
+            ("UPDATE ab SET id = yy FROM b JOIN t ON ab.w = 3", "ab.w"),
+            (
+                "UPDATE ab SET id = 9 FROM b JOIN t ON ab.w = 3 WHERE zz = 1",
+                "ab.w",
+            ),
+        ] {
+            assert_eq!(bind_error(sql), format!("no such column: {error}"), "{sql}");
+        }
+        // The target answers the UPDATE's own terms; a reference to no item,
+        // or to a trigger's NEW, is the resolvers' to report; an inner item
+        // of the target's name answers.
+        for sql in [
+            "UPDATE ab SET id = 9 FROM b JOIN t ON t.x = 1 WHERE ab.w = 3",
+            "UPDATE ab SET id = ab.w FROM b JOIN t ON t.x = 1",
+            "UPDATE ab SET id = 9 FROM b JOIN t ON zz = 1",
+            "UPDATE ab SET id = 9 FROM b JOIN t ON new.x = 1",
+            "UPDATE ab SET id = 9 FROM b JOIN t ON EXISTS (SELECT 1 FROM ab AS z WHERE z.w = 3)",
+        ] {
+            assert!(needs_binding(sql), "{sql}");
+            assert_eq!(bind(sql).expect("binds"), None, "{sql}");
+        }
+        // A single FROM item is not wrapped, and terms without an ON or a
+        // table-function argument have nothing to hide the target from.
+        assert!(!needs_binding(
+            "UPDATE ab SET id = 9 FROM b WHERE ab.w = b.w"
+        ));
+        assert!(!needs_binding(
+            "UPDATE ab SET id = 9 FROM b, t WHERE ab.w = 3"
+        ));
+    }
+
+    /// bd-4j8b4: an unqualified column in those ON terms that one FROM item
+    /// has binds that item. The target, which has it too, must neither make
+    /// it ambiguous downstream nor capture it from a subquery: the rewrite
+    /// qualifies it with the item.
+    #[test]
+    fn a_column_the_hidden_update_target_shares_is_qualified_with_the_from_item() {
+        let bound = |sql: &str| {
+            let bound = bind(sql).expect("binds").expect("rewritten");
+            assert_eq!(
+                parse_single_statement(&bound)
+                    .expect("reparses")
+                    .to_string(),
+                bound
+            );
+            bound
+        };
+        for (sql, expected) in [
+            ("UPDATE ab SET id = 9 FROM b JOIN t ON w = 7", "ON b.w = 7"),
+            (
+                "UPDATE ab SET id = 9 FROM b JOIN (SELECT 1 AS q) AS s ON rowid = 1",
+                "ON b.rowid = 1",
+            ),
+            (
+                "UPDATE ab SET id = 9 FROM t JOIN b AS z ON w = 7 AND z.w = 7",
+                "ON z.w = 7 AND z.w = 7",
+            ),
+            (
+                "UPDATE ab SET id = 9 FROM b JOIN t ON EXISTS (SELECT 1 FROM (SELECT 2 AS q2) WHERE q2 = 2 AND w = 7)",
+                "WHERE q2 = 2 AND b.w = 7",
+            ),
+        ] {
+            let rewritten = bound(sql);
+            assert!(rewritten.contains(expected), "{sql} -> {rewritten}");
+        }
+        // An unaliased subquery is given a name; an item named as the target
+        // is given a synthetic alias.
+        let rewritten = bound("UPDATE ab SET id = 9 FROM t JOIN (SELECT 3 AS w) ON w = 3");
+        assert!(
+            rewritten.contains(r#"(SELECT 3 AS w) AS "subquery@""#),
+            "{rewritten}"
+        );
+        assert!(rewritten.contains(r#"ON "subquery@".w = 3"#), "{rewritten}");
+        let rewritten = bound("UPDATE ab SET id = 9 FROM b AS ab JOIN t ON w = 7");
+        assert!(rewritten.contains(r#"FROM b AS "ab@main""#), "{rewritten}");
+        assert!(rewritten.contains(r#"ON "ab@main".w = 7"#), "{rewritten}");
+        // Left alone: ambiguous among the FROM items (downstream says so too),
+        // a column the target lacks, the UPDATE's own terms, and the rowid of
+        // a WITHOUT ROWID target.
+        for sql in [
+            "UPDATE ab SET id = 9 FROM b JOIN b AS b2 ON w = 7",
+            "UPDATE ab SET id = 9 FROM b JOIN t ON x = 1",
+            "UPDATE ab SET id = 9 FROM b JOIN t ON t.x = 1 WHERE w = 7",
+            "UPDATE wr SET k = 9 FROM b JOIN t ON rowid = 1",
+        ] {
+            assert_eq!(bind(sql).expect("binds"), None, "{sql}");
+        }
+        // TRUE stays the literal: the target's `true` column is out of sight,
+        // though the WHERE sees it.
+        assert_eq!(
+            bind("UPDATE tf SET w = 9 FROM b JOIN t ON true").expect("binds"),
+            None
+        );
+        let rewritten = bound("UPDATE tf SET w = 9 FROM b JOIN t ON t.x = 1 WHERE true");
+        assert!(rewritten.ends_with(r#"WHERE "true""#), "{rewritten}");
     }
 }
