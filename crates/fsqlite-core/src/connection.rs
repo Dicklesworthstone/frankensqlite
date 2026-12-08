@@ -158740,6 +158740,23 @@ fn table_function_hidden_columns(name: &str) -> &'static [&'static str] {
     pragma_table_function_hidden_columns(name)
 }
 
+/// Whether table-valued function `name` has a column named `column`: one a
+/// bare name in its scope binds to (`include_hidden`), or one its `*`
+/// outputs (hidden columns omitted). True when its columns are unknown (an
+/// application's module). bd-38tgy.
+fn table_function_may_expose_column(name: &str, column: &str, include_hidden: bool) -> bool {
+    let Some(columns) = table_function_column_names(name) else {
+        return true;
+    };
+    // Both lists are the same static spellings.
+    let hidden = table_function_hidden_columns(name);
+    columns
+        .iter()
+        .chain(hidden)
+        .filter(|candidate| include_hidden || !hidden.contains(candidate))
+        .any(|candidate| candidate.eq_ignore_ascii_case(column))
+}
+
 fn select_may_need_pragma_tvf_rewrite(select: &SelectStatement) -> bool {
     select_may_need_pragma_tvf_rewrite_iter(select)
 }
@@ -178454,11 +178471,18 @@ fn render_create_trigger_sql(trigger: &TriggerDef, owner: Option<&str>) -> Strin
     render_renamed_object(Statement::CreateTrigger(stmt), &trigger.create_sql, owner)
 }
 
+/// What one FROM list says about a qualifier spelled as the renamed table's
+/// old name.
 #[derive(Default)]
 struct TableRenameScope {
     changed: bool,
+    /// An unaliased source of the renamed table exposes the name.
     renamed_unaliased_source: bool,
+    /// An alias spelled as the old name exposes it, bound elsewhere.
     old_alias_present: bool,
+    /// An unaliased source of that name that is not the renamed table (a
+    /// CTE, or the name in another schema) exposes it.
+    old_name_bound_elsewhere: bool,
 }
 
 impl TableRenameScope {
@@ -178466,10 +178490,21 @@ impl TableRenameScope {
         self.changed |= other.changed;
         self.renamed_unaliased_source |= other.renamed_unaliased_source;
         self.old_alias_present |= other.old_alias_present;
+        self.old_name_bound_elsewhere |= other.old_name_bound_elsewhere;
     }
 
-    const fn should_rename_qualifiers(&self) -> bool {
-        self.renamed_unaliased_source && !self.old_alias_present
+    /// Whether such a qualifier in this scope names the renamed table, as
+    /// stock's name resolution binds it (bd-38tgy): the innermost scope that
+    /// exposes the name decides, and a scope that does not defers to the
+    /// enclosing one (`outer`), so a correlated reference is renamed too.
+    const fn rename_qualifiers(&self, outer: bool) -> bool {
+        if self.old_alias_present || self.old_name_bound_elsewhere {
+            false
+        } else if self.renamed_unaliased_source {
+            true
+        } else {
+            outer
+        }
     }
 }
 
@@ -178521,14 +178556,17 @@ fn rename_table_refs_in_statement(statement: &mut Statement, old: &TableRenameTa
 }
 
 fn rename_table_refs_in_select(select: &mut SelectStatement, old: &TableRenameTarget<'_>, new: &str) -> bool {
-    rename_table_refs_in_select_with_hidden(select, old, new, &HashSet::new())
+    rename_table_refs_in_select_with_hidden(select, old, new, &HashSet::new(), false)
 }
 
+/// `outer`: whether a qualifier spelled as the old name, unbound in this
+/// SELECT, names the renamed table in an enclosing scope.
 fn rename_table_refs_in_select_with_hidden(
     select: &mut SelectStatement,
     old: &TableRenameTarget<'_>,
     new: &str,
     hidden_tables: &HashSet<String>,
+    outer: bool,
 ) -> bool {
     let mut changed = false;
     let scoped_hidden = if let Some(with) = &mut select.with {
@@ -178540,18 +178578,24 @@ fn rename_table_refs_in_select_with_hidden(
         hidden_tables.clone()
     };
 
-    let mut body_scope =
-        rename_table_refs_in_select_core(&mut select.body.select, old, new, &scoped_hidden);
+    let mut body_scope = rename_table_refs_in_select_core(
+        &mut select.body.select,
+        old,
+        new,
+        &scoped_hidden,
+        outer,
+    );
     for (_, core) in &mut select.body.compounds {
         body_scope.merge(rename_table_refs_in_select_core(
             core,
             old,
             new,
             &scoped_hidden,
+            outer,
         ));
     }
     changed |= body_scope.changed;
-    let rename_qualifiers = body_scope.should_rename_qualifiers();
+    let rename_qualifiers = body_scope.rename_qualifiers(outer);
     for term in &mut select.order_by {
         changed |=
             rename_table_refs_in_expr(&mut term.expr, old, new, &scoped_hidden, rename_qualifiers);
@@ -178582,8 +178626,15 @@ fn rename_table_refs_in_with_clause(
     let mut scoped_hidden = hidden_tables.clone();
     scoped_hidden.extend(with.ctes.iter().map(|cte| cte.name.to_ascii_lowercase()));
     for cte in &mut with.ctes {
-        changed |=
-            rename_table_refs_in_select_with_hidden(&mut cte.query, old, new, &scoped_hidden);
+        // Stock's renameWalkWith resolves a CTE body with no outer scope, so
+        // a correlated reference there keeps its name (bd-otn1a).
+        changed |= rename_table_refs_in_select_with_hidden(
+            &mut cte.query,
+            old,
+            new,
+            &scoped_hidden,
+            false,
+        );
     }
     (changed, scoped_hidden)
 }
@@ -178616,7 +178667,8 @@ fn rename_table_refs_in_insert_statement(
             }
         }
         InsertSource::Select(select) => {
-            changed |= rename_table_refs_in_select_with_hidden(select, old, new, &hidden_tables);
+            changed |=
+                rename_table_refs_in_select_with_hidden(select, old, new, &hidden_tables, false);
         }
         InsertSource::DefaultValues => {}
     }
@@ -178685,30 +178737,10 @@ fn rename_table_refs_in_update_statement(
     };
     let mut scope = rename_table_refs_in_qualified_table_ref(&mut update.table, old, new);
     if let Some(from_clause) = &mut update.from {
-        scope.merge(rename_table_refs_in_table_or_subquery(
-            &mut from_clause.source,
-            old,
-            new,
-            &hidden_tables,
-        ));
-        for join in &mut from_clause.joins {
-            scope.merge(rename_table_refs_in_table_or_subquery(
-                &mut join.table,
-                old,
-                new,
-                &hidden_tables,
-            ));
-        }
-        let rename_qualifiers = scope.should_rename_qualifiers();
-        for join in &mut from_clause.joins {
-            if let Some(JoinConstraint::On(expr)) = &mut join.constraint {
-                scope.changed |=
-                    rename_table_refs_in_expr(expr, old, new, &hidden_tables, rename_qualifiers);
-            }
-        }
+        scope = rename_table_refs_in_from_clause(from_clause, old, new, &hidden_tables, scope, false);
     }
     changed |= scope.changed;
-    let rename_qualifiers = scope.should_rename_qualifiers();
+    let rename_qualifiers = scope.rename_qualifiers(false);
     for assignment in &mut update.assignments {
         changed |= rename_table_refs_in_expr(
             &mut assignment.value,
@@ -178762,7 +178794,7 @@ fn rename_table_refs_in_delete_statement(
     };
     let scope = rename_table_refs_in_qualified_table_ref(&mut delete.table, old, new);
     changed |= scope.changed;
-    let rename_qualifiers = scope.should_rename_qualifiers();
+    let rename_qualifiers = scope.rename_qualifiers(false);
     if let Some(where_expr) = &mut delete.where_clause {
         changed |=
             rename_table_refs_in_expr(where_expr, old, new, &hidden_tables, rename_qualifiers);
@@ -178796,14 +178828,16 @@ fn rename_table_refs_in_select_core(
     old: &TableRenameTarget<'_>,
     new: &str,
     hidden_tables: &HashSet<String>,
+    outer: bool,
 ) -> TableRenameScope {
     match core {
         SelectCore::Values(rows) => {
+            // A VALUES row has no FROM list: a qualifier binds outside it.
             let mut scope = TableRenameScope::default();
             for row in rows.iter_mut() {
                 for expr in row {
                     scope.changed |=
-                        rename_table_refs_in_expr(expr, old, new, hidden_tables, false);
+                        rename_table_refs_in_expr(expr, old, new, hidden_tables, outer);
                 }
             }
             scope
@@ -178819,34 +178853,16 @@ fn rename_table_refs_in_select_core(
         } => {
             let mut scope = TableRenameScope::default();
             if let Some(from_clause) = from {
-                scope.merge(rename_table_refs_in_table_or_subquery(
-                    &mut from_clause.source,
+                scope = rename_table_refs_in_from_clause(
+                    from_clause,
                     old,
                     new,
                     hidden_tables,
-                ));
-                for join in &mut from_clause.joins {
-                    scope.merge(rename_table_refs_in_table_or_subquery(
-                        &mut join.table,
-                        old,
-                        new,
-                        hidden_tables,
-                    ));
-                }
-                let rename_qualifiers = scope.should_rename_qualifiers();
-                for join in &mut from_clause.joins {
-                    if let Some(JoinConstraint::On(expr)) = &mut join.constraint {
-                        scope.changed |= rename_table_refs_in_expr(
-                            expr,
-                            old,
-                            new,
-                            hidden_tables,
-                            rename_qualifiers,
-                        );
-                    }
-                }
+                    scope,
+                    outer,
+                );
             }
-            let rename_qualifiers = scope.should_rename_qualifiers();
+            let rename_qualifiers = scope.rename_qualifiers(outer);
             for column in columns {
                 scope.changed |= rename_table_refs_in_result_column(
                     column,
@@ -178882,11 +178898,67 @@ fn rename_table_refs_in_select_core(
     }
 }
 
+/// One FROM list: its sources first, then, knowing which of them exposes the
+/// old name, its table-function arguments and ON clauses, which see the whole
+/// list. `scope` starts with what is in scope already (an UPDATE's target).
+fn rename_table_refs_in_from_clause(
+    from_clause: &mut FromClause,
+    old: &TableRenameTarget<'_>,
+    new: &str,
+    hidden_tables: &HashSet<String>,
+    mut scope: TableRenameScope,
+    outer: bool,
+) -> TableRenameScope {
+    scope.merge(rename_table_refs_in_table_or_subquery(
+        &mut from_clause.source,
+        old,
+        new,
+        hidden_tables,
+        outer,
+    ));
+    for join in &mut from_clause.joins {
+        scope.merge(rename_table_refs_in_table_or_subquery(
+            &mut join.table,
+            old,
+            new,
+            hidden_tables,
+            outer,
+        ));
+    }
+    let rename_qualifiers = scope.rename_qualifiers(outer);
+    scope.changed |= rename_table_refs_in_table_function_args(
+        &mut from_clause.source,
+        old,
+        new,
+        hidden_tables,
+        rename_qualifiers,
+    );
+    for join in &mut from_clause.joins {
+        scope.changed |= rename_table_refs_in_table_function_args(
+            &mut join.table,
+            old,
+            new,
+            hidden_tables,
+            rename_qualifiers,
+        );
+        if let Some(JoinConstraint::On(expr)) = &mut join.constraint {
+            scope.changed |=
+                rename_table_refs_in_expr(expr, old, new, hidden_tables, rename_qualifiers);
+        }
+    }
+    scope
+}
+
+/// A FROM source, without its table-function arguments
+/// ([`rename_table_refs_in_from_clause`] walks those). A subquery's
+/// qualifiers that it leaves unbound fall back to `outer`, the enclosing
+/// query's decision.
 fn rename_table_refs_in_table_or_subquery(
     source: &mut TableOrSubquery,
     old: &TableRenameTarget<'_>,
     new: &str,
     hidden_tables: &HashSet<String>,
+    outer: bool,
 ) -> TableRenameScope {
     let mut scope = TableRenameScope::default();
     match source {
@@ -178897,48 +178969,54 @@ fn rename_table_refs_in_table_or_subquery(
             if rename_qualified_table_name(name, old, new, hidden_tables) {
                 scope.changed = true;
                 scope.renamed_unaliased_source = alias.is_none();
+            } else if alias.is_none() && name.name.eq_ignore_ascii_case(old.name) {
+                scope.old_name_bound_elsewhere = true;
             }
         }
         TableOrSubquery::Subquery { query, alias } => {
             scope.changed |=
-                rename_table_refs_in_select_with_hidden(query, old, new, hidden_tables);
+                rename_table_refs_in_select_with_hidden(query, old, new, hidden_tables, outer);
             scope.old_alias_present = alias
                 .as_deref()
                 .is_some_and(|alias| alias.eq_ignore_ascii_case(old.name));
         }
-        TableOrSubquery::TableFunction { args, alias, .. } => {
-            for expr in args {
-                scope.changed |= rename_table_refs_in_expr(expr, old, new, hidden_tables, false);
-            }
+        TableOrSubquery::TableFunction { alias, .. } => {
             scope.old_alias_present = alias
                 .as_deref()
                 .is_some_and(|alias| alias.eq_ignore_ascii_case(old.name));
         }
         TableOrSubquery::ParenJoin(from_clause) => {
-            scope.merge(rename_table_refs_in_table_or_subquery(
-                &mut from_clause.source,
+            scope = rename_table_refs_in_from_clause(
+                from_clause,
                 old,
                 new,
                 hidden_tables,
-            ));
-            for join in &mut from_clause.joins {
-                scope.merge(rename_table_refs_in_table_or_subquery(
-                    &mut join.table,
-                    old,
-                    new,
-                    hidden_tables,
-                ));
-            }
-            let rename_qualifiers = scope.should_rename_qualifiers();
-            for join in &mut from_clause.joins {
-                if let Some(JoinConstraint::On(expr)) = &mut join.constraint {
-                    scope.changed |=
-                        rename_table_refs_in_expr(expr, old, new, hidden_tables, rename_qualifiers);
-                }
-            }
+                scope,
+                outer,
+            );
         }
     }
     scope
+}
+
+/// A table-valued function's arguments, which see the FROM list it is in.
+fn rename_table_refs_in_table_function_args(
+    source: &mut TableOrSubquery,
+    old: &TableRenameTarget<'_>,
+    new: &str,
+    hidden_tables: &HashSet<String>,
+    rename_qualifiers: bool,
+) -> bool {
+    match source {
+        TableOrSubquery::TableFunction { args, .. } => {
+            args.iter_mut().fold(false, |changed, arg| {
+                rename_table_refs_in_expr(arg, old, new, hidden_tables, rename_qualifiers) | changed
+            })
+        }
+        TableOrSubquery::Table { .. }
+        | TableOrSubquery::Subquery { .. }
+        | TableOrSubquery::ParenJoin(_) => false,
+    }
 }
 
 fn rename_table_refs_in_qualified_table_ref(
@@ -179044,9 +179122,13 @@ fn rename_table_refs_in_expr(
                     rename_table_refs_in_expr(value, old, new, hidden_tables, rename_qualifiers)
                         | changed
                 }),
-                InSet::Subquery(query) => {
-                    rename_table_refs_in_select_with_hidden(query, old, new, hidden_tables)
-                }
+                InSet::Subquery(query) => rename_table_refs_in_select_with_hidden(
+                    query,
+                    old,
+                    new,
+                    hidden_tables,
+                    rename_qualifiers,
+                ),
                 InSet::Table(name) => rename_qualified_table_name(name, old, new, hidden_tables),
             };
             expr_changed | set_changed
@@ -179083,7 +179165,13 @@ fn rename_table_refs_in_expr(
             operand_changed | whens_changed | else_changed
         }
         Expr::Exists { subquery, .. } | Expr::Subquery(subquery, _) => {
-            rename_table_refs_in_select_with_hidden(subquery, old, new, hidden_tables)
+            rename_table_refs_in_select_with_hidden(
+                subquery,
+                old,
+                new,
+                hidden_tables,
+                rename_qualifiers,
+            )
         }
         Expr::FunctionCall {
             args,
@@ -179761,10 +179849,13 @@ fn collect_column_rename_output_sources_from_table_or_subquery(
             sources.add_source(alias.as_deref(), status);
         }
         TableOrSubquery::TableFunction { name, alias, .. } => {
-            sources.add_source(
-                Some(alias.as_deref().unwrap_or(name)),
-                ColumnRenameOutputStatus::old(),
-            );
+            // `*` leaves out its hidden columns.
+            let status = if table_function_may_expose_column(name, old_column, false) {
+                ColumnRenameOutputStatus::old()
+            } else {
+                ColumnRenameOutputStatus::default()
+            };
+            sources.add_source(Some(alias.as_deref().unwrap_or(name)), status);
         }
         TableOrSubquery::ParenJoin(from_clause) => {
             collect_column_rename_output_sources_from_table_or_subquery(
@@ -180115,7 +180206,29 @@ fn rename_column_refs_in_select_core_for_table_with_outer(
                         source_catalog,
                     );
                 }
+                changed |= rename_column_refs_in_from_list_exprs_for_table(
+                    &mut from_clause.source,
+                    table_name,
+                    old_column,
+                    new_column,
+                    hidden_tables,
+                    &bindings,
+                    outer_bindings,
+                    outer_allow_unqualified,
+                    source_catalog,
+                );
                 for join in &mut from_clause.joins {
+                    changed |= rename_column_refs_in_from_list_exprs_for_table(
+                        &mut join.table,
+                        table_name,
+                        old_column,
+                        new_column,
+                        hidden_tables,
+                        &bindings,
+                        outer_bindings,
+                        outer_allow_unqualified,
+                        source_catalog,
+                    );
                     if let Some(JoinConstraint::On(expr)) = &mut join.constraint {
                         changed |= rename_column_refs_in_expr_for_table_with_outer(
                             expr,
@@ -180313,25 +180426,16 @@ fn collect_column_rename_bindings_from_table_or_subquery_with_outer(
                 bindings.add_matching_binding(alias.as_deref().unwrap_or("subquery"));
             }
         }
-        TableOrSubquery::TableFunction {
-            name, args, alias, ..
-        } => {
-            bindings.add_source();
-            bindings.add_source_alias_or_name(alias.as_deref(), name);
-            for expr in args {
-                changed |= rename_column_refs_in_expr_for_table_with_outer(
-                    expr,
-                    table_name,
-                    old_column,
-                    new_column,
-                    &ColumnRenameBindings::default(),
-                    false,
-                    hidden_tables,
-                    outer_bindings,
-                    outer_allow_unqualified,
-                    source_catalog,
-                );
+        TableOrSubquery::TableFunction { name, alias, .. } => {
+            // Its arguments see the whole FROM list:
+            // rename_column_refs_in_from_list_exprs_for_table walks them.
+            // A bare name binds to the function only when one of its columns
+            // (hidden ones included) carries it, as stock resolves names;
+            // `FROM t, json_each(a)` still binds `a` to `t`.
+            if table_function_may_expose_column(name, old_column, true) {
+                bindings.add_source();
             }
+            bindings.add_source_alias_or_name(alias.as_deref(), name);
         }
         TableOrSubquery::ParenJoin(from_clause) => {
             changed |= collect_column_rename_bindings_from_table_or_subquery_with_outer(
@@ -180361,6 +180465,73 @@ fn collect_column_rename_bindings_from_table_or_subquery_with_outer(
         }
     }
     changed
+}
+
+/// The expressions inside one FROM source that see the whole FROM list's
+/// `bindings`: a table-valued function's arguments, and the ON clauses of a
+/// parenthesized join and of the joins nested in it (bd-38tgy). Run after
+/// every source is collected; a top-level join's ON clause is its caller's.
+fn rename_column_refs_in_from_list_exprs_for_table(
+    source: &mut TableOrSubquery,
+    table_name: &str,
+    old_column: &str,
+    new_column: &str,
+    hidden_tables: &HashSet<String>,
+    bindings: &ColumnRenameBindings,
+    outer_bindings: &ColumnRenameBindings,
+    outer_allow_unqualified: bool,
+    source_catalog: &ColumnRenameSourceCatalog,
+) -> bool {
+    let rename_in = |expr: &mut Expr| {
+        rename_column_refs_in_expr_for_table_with_outer(
+            expr,
+            table_name,
+            old_column,
+            new_column,
+            bindings,
+            bindings.can_rename_unqualified(),
+            hidden_tables,
+            outer_bindings,
+            outer_allow_unqualified,
+            source_catalog,
+        )
+    };
+    match source {
+        TableOrSubquery::TableFunction { args, .. } => args
+            .iter_mut()
+            .fold(false, |changed, arg| rename_in(arg) | changed),
+        TableOrSubquery::ParenJoin(from_clause) => {
+            let mut changed = rename_column_refs_in_from_list_exprs_for_table(
+                &mut from_clause.source,
+                table_name,
+                old_column,
+                new_column,
+                hidden_tables,
+                bindings,
+                outer_bindings,
+                outer_allow_unqualified,
+                source_catalog,
+            );
+            for join in &mut from_clause.joins {
+                changed |= rename_column_refs_in_from_list_exprs_for_table(
+                    &mut join.table,
+                    table_name,
+                    old_column,
+                    new_column,
+                    hidden_tables,
+                    bindings,
+                    outer_bindings,
+                    outer_allow_unqualified,
+                    source_catalog,
+                );
+                if let Some(JoinConstraint::On(expr)) = &mut join.constraint {
+                    changed |= rename_in(expr);
+                }
+            }
+            changed
+        }
+        TableOrSubquery::Table { .. } | TableOrSubquery::Subquery { .. } => false,
+    }
 }
 
 fn rename_column_refs_in_statement_for_table(
@@ -180685,7 +180856,29 @@ fn rename_column_refs_in_update_for_table(
                 source_catalog,
             );
         }
+        changed |= rename_column_refs_in_from_list_exprs_for_table(
+            &mut from_clause.source,
+            table_name,
+            old_column,
+            new_column,
+            &hidden_tables,
+            &bindings,
+            &ColumnRenameBindings::default(),
+            false,
+            source_catalog,
+        );
         for join in &mut from_clause.joins {
+            changed |= rename_column_refs_in_from_list_exprs_for_table(
+                &mut join.table,
+                table_name,
+                old_column,
+                new_column,
+                &hidden_tables,
+                &bindings,
+                &ColumnRenameBindings::default(),
+                false,
+                source_catalog,
+            );
             if let Some(JoinConstraint::On(expr)) = &mut join.constraint {
                 changed |= rename_column_refs_in_expr_for_table_with_hidden(
                     expr,

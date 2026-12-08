@@ -8,8 +8,8 @@
 //!   one documented way: stock repeats the reference as written (`new.c`),
 //!   FrankenSQLite names the column (`c`).
 //! - `RENAME TO` / `RENAME COLUMN` leave views, triggers, indexes and foreign
-//!   keys working as stock does. The rewritten `sqlite_schema` text differs
-//!   (README Limitations), so only behaviour is compared.
+//!   keys working as stock does. The first rename test compares behaviour
+//!   only; bd-38tgy's compares the rewritten `sqlite_schema` text too.
 
 use fsqlite_core::connection::Connection;
 use fsqlite_types::value::SqliteValue;
@@ -76,6 +76,15 @@ async fn open_pair(schema: &str) -> (Connection, rusqlite::Connection) {
 
 async fn assert_same_rows(frank: &Connection, stock: &rusqlite::Connection, sql: &str) {
     assert_eq!(frank_rows(frank, sql).await, stock_rows(stock, sql), "{sql}");
+}
+
+/// [`assert_same_rows`] ignoring row order, for a query that sets none.
+async fn assert_same_row_set(frank: &Connection, stock: &rusqlite::Connection, sql: &str) {
+    let mut frank_got = frank_rows(frank, sql).await;
+    let mut stock_got = stock_rows(stock, sql);
+    frank_got.sort();
+    stock_got.sort();
+    assert_eq!(frank_got, stock_got, "{sql}");
 }
 
 #[test]
@@ -410,6 +419,191 @@ fn rename_keeps_dependents_working_like_stock() {
             "SELECT name FROM pragma_table_info('t5')",
         ] {
             assert_same_rows(&frank, &stock, sql).await;
+        }
+    });
+}
+
+/// bd-38tgy: `RENAME TO` rewrites a qualified reference wherever name
+/// resolution binds it to the renamed table, as stock does: in a correlated
+/// scalar, EXISTS or IN subquery (also one aliasing the same table), a VALUES
+/// row, a FROM subquery inside a subquery, an ON-clause subquery, a
+/// table-valued function's arguments and trigger steps. A scope that exposes
+/// the name otherwise keeps it (j3: a CTE named `t`; j4: `u AS t`).
+/// `RENAME COLUMN` reaches a parenthesized join's ON clause and table-valued
+/// function arguments, and a bare name beside a table-valued function that
+/// has no column of that name (also a `*` over one in a derived table); a
+/// name one of the function's columns carries, hidden ones included, stays
+/// bound to it (n1, n2). A view left unrenamed made every later
+/// `ALTER TABLE` fail ("error in view c2: no such column: t.b").
+#[test]
+fn rename_rewrites_correlated_and_nested_references_like_stock() {
+    const DATA: &str = "CREATE TABLE t(a, b); CREATE TABLE u(x);\
+         INSERT INTO t VALUES (1, 10), (2, 20); INSERT INTO u VALUES (1), (20);";
+    const TABLE_FUNCTION_DATA: &str = "CREATE TABLE t(a, b, json, value); CREATE TABLE u(x);\
+         INSERT INTO t VALUES (1, '[5, 0]', 'j', 7), (9, '[3]', NULL, 8);\
+         INSERT INTO u VALUES (1);";
+    let rename_to = [
+        "CREATE VIEW c1 AS SELECT (SELECT max(a) FROM t AS t2 WHERE t2.b = t.b) FROM t",
+        "CREATE VIEW c2 AS SELECT (SELECT 1 FROM u WHERE u.x = t.b) FROM t",
+        "CREATE VIEW c3 AS SELECT * FROM t WHERE EXISTS (SELECT 1 FROM t t2 WHERE t2.a = t.a)",
+        "CREATE VIEW c4 AS SELECT * FROM t AS o WHERE EXISTS (SELECT 1 FROM t WHERE t.a = o.a)",
+        "CREATE VIEW c5 AS SELECT * FROM t WHERE a IN (SELECT t2.a FROM t t2 JOIN u ON u.x = t.b)",
+        "CREATE VIEW c6 AS SELECT (SELECT (SELECT t.b FROM u) FROM t AS t3) FROM t",
+        "CREATE VIEW j1 AS SELECT value FROM t, json_each(t.a)",
+        "CREATE VIEW j2 AS SELECT (VALUES (t.b)) FROM t",
+        "CREATE VIEW j3 AS WITH t AS (SELECT 1 AS b) SELECT (SELECT t.b FROM u) FROM t",
+        "CREATE VIEW j4 AS SELECT (SELECT t.x FROM u AS t) FROM t",
+        "CREATE VIEW j5 AS SELECT (SELECT q FROM (SELECT t.b AS q)) FROM t",
+        "CREATE VIEW j7 AS SELECT * FROM t WHERE b IN (SELECT x FROM u WHERE x = t.a) \
+         ORDER BY (SELECT max(x) FROM u WHERE x < t.a)",
+        "CREATE VIEW j8 AS SELECT * FROM u WHERE x IN (SELECT (SELECT t.b) FROM t)",
+        "CREATE VIEW j9 AS SELECT * FROM t JOIN u ON u.x = (SELECT t.a)",
+        "CREATE TRIGGER k1 AFTER INSERT ON u BEGIN \
+         SELECT (SELECT max(a) FROM t AS t2 WHERE t2.b = t.b) FROM t; END",
+        "CREATE TRIGGER k2 AFTER INSERT ON u BEGIN \
+         UPDATE t SET a = (SELECT max(a) FROM t AS t2 WHERE t2.b = t.b); END",
+        "CREATE TRIGGER g1 AFTER INSERT ON u BEGIN \
+         DELETE FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.x = t.a); \
+         INSERT INTO u SELECT (SELECT t.b) FROM t; END",
+    ];
+    let rename_column = [
+        "CREATE VIEW k1 AS SELECT (SELECT max(x) FROM u WHERE u.x = t.a) FROM t",
+        "CREATE VIEW k2 AS SELECT (SELECT max(x) FROM u WHERE x < a) FROM t",
+        "CREATE VIEW k3 AS SELECT * FROM t WHERE EXISTS \
+         (SELECT 1 FROM t AS t2 WHERE t2.a = t.a AND a > 0)",
+        "CREATE VIEW k4 AS SELECT value FROM t, json_each(t.a)",
+        "CREATE VIEW k5 AS SELECT (VALUES (a)) FROM t",
+        "CREATE VIEW k6 AS SELECT (SELECT q FROM (SELECT a AS q)) FROM t",
+        "CREATE VIEW m1 AS SELECT * FROM (t JOIN u ON t.a = u.x)",
+        "CREATE VIEW m2 AS SELECT * FROM u, (t JOIN u AS u2 ON t.a = u2.x)",
+        "CREATE VIEW m3 AS SELECT * FROM u, (t JOIN u AS u2 ON a = u2.x)",
+        "CREATE VIEW m5 AS SELECT value FROM t, json_each(a)",
+        "CREATE VIEW m6 AS SELECT value FROM t, generate_series(1, a) WHERE a > 0 ORDER BY a",
+        "CREATE VIEW m7 AS SELECT key, a FROM t, json_each(t.b) WHERE a IS NOT NULL",
+        "CREATE VIEW m8 AS SELECT value FROM t AS tt, json_each(tt.b), u WHERE a = x",
+        "CREATE VIEW m9 AS SELECT (SELECT count(*) FROM json_each(a)) FROM t",
+        "CREATE VIEW p3 AS SELECT \
+         (SELECT max(value) FROM generate_series(1, 3) WHERE value < a) FROM t",
+        "CREATE VIEW p4 AS SELECT \
+         (SELECT count(*) FROM generate_series(1, 3) WHERE stop > 0 AND a > 0) FROM t",
+        "CREATE VIEW s1 AS SELECT (SELECT a FROM (SELECT * FROM json_each(t.b))) FROM t",
+        "CREATE VIEW s3 AS SELECT \
+         (SELECT max(key) FROM (SELECT * FROM json_each(t.b)) WHERE key < a) FROM t",
+        "CREATE TRIGGER g2 AFTER INSERT ON u BEGIN \
+         DELETE FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.x = a); \
+         UPDATE t SET b = (SELECT max(x) FROM u WHERE x = t.a); END",
+        "CREATE TRIGGER g3 AFTER INSERT ON u BEGIN \
+         SELECT value FROM t, json_each(a) WHERE b = new.x; END",
+    ];
+    let table_function_columns = [
+        "CREATE VIEW n1 AS SELECT (SELECT value FROM json_each(t.b) WHERE key = 0) FROM t",
+        "CREATE VIEW n2 AS SELECT \
+         (SELECT count(*) FROM json_each(t.b) WHERE json IS NOT NULL) FROM t",
+        "CREATE VIEW n3 AS SELECT (SELECT count(*) FROM json_each(t.b) WHERE value > a) FROM t",
+        "CREATE VIEW n4 AS SELECT \
+         (SELECT max(value) FROM generate_series(1, 3) WHERE value < value + a) FROM t",
+        "CREATE TRIGGER g4 AFTER INSERT ON u BEGIN \
+         SELECT (SELECT value FROM json_each(t.b) WHERE value > a) FROM t; END",
+    ];
+    // (data, objects, ALTERs in order (the last shows the schema still
+    // resolves), one object's stock text after the first ALTER, so the case
+    // cannot pass vacuously).
+    let cases: [(&str, &[&str], &[&str], (&str, &str)); 3] = [
+        (
+            DATA,
+            &rename_to,
+            &["ALTER TABLE t RENAME TO tn", "ALTER TABLE u RENAME TO u2"],
+            (
+                "c2",
+                "CREATE VIEW c2 AS SELECT (SELECT 1 FROM u WHERE u.x = \"tn\".b) FROM \"tn\"",
+            ),
+        ),
+        (
+            DATA,
+            &rename_column,
+            &[
+                "ALTER TABLE t RENAME COLUMN a TO aa",
+                "ALTER TABLE t RENAME TO tn",
+            ],
+            (
+                "m1",
+                "CREATE VIEW m1 AS SELECT * FROM (t JOIN u ON t.aa = u.x)",
+            ),
+        ),
+        (
+            TABLE_FUNCTION_DATA,
+            &table_function_columns,
+            &[
+                "ALTER TABLE t RENAME COLUMN value TO vv",
+                "ALTER TABLE t RENAME COLUMN json TO jj",
+                "ALTER TABLE t RENAME COLUMN a TO aa",
+                "ALTER TABLE t RENAME TO tn",
+            ],
+            (
+                "n1",
+                "CREATE VIEW n1 AS SELECT (SELECT value FROM json_each(t.b) WHERE key = 0) FROM t",
+            ),
+        ),
+    ];
+    let schema_text = "SELECT name, sql FROM sqlite_schema WHERE type IN ('view', 'trigger') \
+                       ORDER BY name";
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        for (n, (data, objects, alters, (pinned_name, pinned_sql))) in cases.iter().enumerate() {
+            let views: Vec<String> = objects
+                .iter()
+                .filter_map(|sql| sql.strip_prefix("CREATE VIEW "))
+                .map(|rest| {
+                    let name = rest.split_whitespace().next().unwrap();
+                    format!("SELECT * FROM {name}")
+                })
+                .collect();
+            let file = dir.path().join(format!("rename-{n}.db"));
+            for target in [":memory:", file.to_str().unwrap()] {
+                let frank = Connection::open(target).await.unwrap();
+                frank.execute_batch(data).await.unwrap();
+                let stock = rusqlite::Connection::open_in_memory().unwrap();
+                // SQLite's shell has generate_series built in; its library does not.
+                rusqlite::vtab::series::load_module(&stock).unwrap();
+                stock.execute_batch(data).unwrap();
+                for sql in *objects {
+                    frank
+                        .execute(sql)
+                        .await
+                        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+                    stock.execute_batch(sql).unwrap();
+                }
+                for (step, alter) in alters.iter().enumerate() {
+                    stock
+                        .execute_batch(alter)
+                        .unwrap_or_else(|e| panic!("stock `{alter}`: {e}"));
+                    frank
+                        .execute(alter)
+                        .await
+                        .unwrap_or_else(|e| panic!("`{alter}` ({target}): {e}"));
+                    if step == 0 {
+                        let pinned =
+                            format!("SELECT sql FROM sqlite_schema WHERE name = '{pinned_name}'");
+                        assert_eq!(
+                            stock_rows(&stock, &pinned),
+                            vec![vec![(*pinned_sql).to_owned()]]
+                        );
+                    }
+                    assert_same_rows(&frank, &stock, schema_text).await;
+                    for view in &views {
+                        assert_same_row_set(&frank, &stock, view).await;
+                    }
+                }
+                drop(frank);
+                if target != ":memory:" {
+                    // The stored text is what a reopened database runs.
+                    let reopened = Connection::open(target).await.unwrap();
+                    assert_same_rows(&reopened, &stock, schema_text).await;
+                    for view in &views {
+                        assert_same_row_set(&reopened, &stock, view).await;
+                    }
+                }
+            }
         }
     });
 }
