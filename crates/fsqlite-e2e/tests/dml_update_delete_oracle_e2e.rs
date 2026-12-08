@@ -34,8 +34,17 @@ async fn frank_rows(conn: &Connection, sql: &str) -> Result<Vec<Vec<String>>, St
         .collect())
 }
 
+/// Stock's own message, without the statement text and offset rusqlite adds.
+fn stock_error(error: rusqlite::Error) -> String {
+    match error {
+        rusqlite::Error::SqliteFailure(_, Some(message))
+        | rusqlite::Error::SqlInputError { msg: message, .. } => message,
+        other => other.to_string(),
+    }
+}
+
 fn sqlite_rows(conn: &rusqlite::Connection, sql: &str) -> Result<Vec<Vec<String>>, String> {
-    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare(sql).map_err(stock_error)?;
     let n = stmt.column_count();
     stmt.query_map([], |row| {
         let mut out = Vec::with_capacity(n);
@@ -54,9 +63,9 @@ fn sqlite_rows(conn: &rusqlite::Connection, sql: &str) -> Result<Vec<Vec<String>
         }
         Ok(out)
     })
-    .map_err(|e| e.to_string())?
+    .map_err(stock_error)?
     .collect::<Result<Vec<_>, _>>()
-    .map_err(|e| e.to_string())
+    .map_err(stock_error)
 }
 
 async fn scenario(stmts: &[&str], queries: &[&str], label: &str) {
@@ -396,5 +405,446 @@ fn delete_all_rows() {
             "delete_all_rows",
         )
         .await;
+    });
+}
+
+/// What one bd-hy0ga statement does in sqlite3 3.54.1.
+enum UfExpect {
+    /// Refused at prepare with exactly this message, changing nothing.
+    Refused(&'static str),
+    /// Runs.
+    Runs,
+}
+
+/// One bd-hy0ga case: statements after the shared setup, the statement
+/// under test, what stock does with it, and the query read afterwards.
+struct UfCase {
+    setup: &'static [&'static str],
+    sql: &'static str,
+    expect: UfExpect,
+    check: &'static str,
+}
+
+const UF_SETUP: &[&str] = &[
+    "CREATE TABLE a(id INTEGER PRIMARY KEY, v)",
+    "INSERT INTO a VALUES (1, 10), (2, 20)",
+    "CREATE TABLE b(w)",
+    "INSERT INTO b VALUES (7)",
+];
+
+const UF_A: &str = "SELECT * FROM a ORDER BY id";
+
+const fn uf(
+    setup: &'static [&'static str],
+    sql: &'static str,
+    expect: UfExpect,
+    check: &'static str,
+) -> UfCase {
+    UfCase {
+        setup,
+        sql,
+        expect,
+        check,
+    }
+}
+
+const UF_TARGET_A: UfExpect =
+    UfExpect::Refused("target object/alias may not appear in FROM clause: a");
+
+const UF_CASES: &[UfCase] = &[
+    // The target named again: same table, same (or no) alias, any database
+    // spelling, including inside a parenthesized join.
+    uf(&[], "UPDATE a SET v = 2 FROM a", UF_TARGET_A, UF_A),
+    uf(&[], "UPDATE main.a SET v = 6 FROM a", UF_TARGET_A, UF_A),
+    uf(
+        &[],
+        "UPDATE a SET v = 3 FROM b JOIN a ON 1",
+        UF_TARGET_A,
+        UF_A,
+    ),
+    uf(
+        &[],
+        "UPDATE a SET v = 5 FROM (SELECT 1) AS z, main.a",
+        UF_TARGET_A,
+        UF_A,
+    ),
+    uf(
+        &[],
+        "WITH c AS (SELECT 1) UPDATE a SET v = 7 FROM c, a",
+        UF_TARGET_A,
+        UF_A,
+    ),
+    uf(
+        &[],
+        "UPDATE a AS X SET v = 1 FROM a AS x",
+        UfExpect::Refused("target object/alias may not appear in FROM clause: X"),
+        UF_A,
+    ),
+    uf(
+        &[],
+        "UPDATE OR IGNORE a SET v = 1 FROM a",
+        UF_TARGET_A,
+        UF_A,
+    ),
+    uf(
+        &[],
+        "UPDATE a SET (id, v) = (SELECT 1, 2) FROM a",
+        UF_TARGET_A,
+        UF_A,
+    ),
+    uf(&[], "UPDATE a SET v = count(*) FROM a", UF_TARGET_A, UF_A),
+    uf(&[], "UPDATE a SET v = 1 FROM a WHERE 0", UF_TARGET_A, UF_A),
+    uf(&[], "UPDATE a SET v = 1 FROM a, a AS z", UF_TARGET_A, UF_A),
+    uf(&[], "UPDATE a SET v = 1 FROM (b JOIN a)", UF_TARGET_A, UF_A),
+    // Stock reads RETURNING, and plans a forced partial index, only later.
+    uf(
+        &[],
+        "UPDATE a SET v = 1 FROM a AS z, a RETURNING nosuch",
+        UF_TARGET_A,
+        UF_A,
+    ),
+    uf(
+        &[],
+        "UPDATE a SET v = 1 FROM a RETURNING (SELECT nosuch)",
+        UF_TARGET_A,
+        UF_A,
+    ),
+    uf(
+        &[],
+        "UPDATE a SET v = 1 FROM a RETURNING abs(1, 2)",
+        UF_TARGET_A,
+        UF_A,
+    ),
+    uf(
+        &["CREATE INDEX p ON a(v) WHERE v > 0"],
+        "UPDATE a INDEXED BY p SET v = 1 FROM a",
+        UF_TARGET_A,
+        UF_A,
+    ),
+    // A TEMP table shadows MAIN for an unqualified name.
+    uf(
+        &[
+            "CREATE TEMP TABLE a(id, v)",
+            "INSERT INTO temp.a VALUES (1, 5)",
+        ],
+        "UPDATE a SET v = 1 FROM temp.a",
+        UF_TARGET_A,
+        "SELECT * FROM temp.a",
+    ),
+    uf(
+        &[
+            "CREATE TEMP TABLE a(id, v)",
+            "INSERT INTO temp.a VALUES (1, 5)",
+        ],
+        "UPDATE temp.a SET v = 1 FROM a",
+        UF_TARGET_A,
+        "SELECT * FROM temp.a",
+    ),
+    uf(
+        &["CREATE TEMP TABLE a(id, v)"],
+        "UPDATE main.a SET v = 1 FROM main.a",
+        UF_TARGET_A,
+        "SELECT * FROM main.a ORDER BY id",
+    ),
+    uf(
+        &[
+            "CREATE TABLE w(k TEXT PRIMARY KEY, v) WITHOUT ROWID",
+            "INSERT INTO w VALUES ('x', 1)",
+        ],
+        "UPDATE w SET v = 2 FROM w",
+        UfExpect::Refused("target object/alias may not appear in FROM clause: w"),
+        "SELECT * FROM w",
+    ),
+    // The table's declared name, not the spelling used.
+    uf(
+        &[
+            "CREATE TABLE \"Mixed\"(id, v)",
+            "INSERT INTO \"Mixed\" VALUES (1, 1)",
+        ],
+        "UPDATE mixed SET v = 2 FROM \"MIXED\"",
+        UfExpect::Refused("target object/alias may not appear in FROM clause: Mixed"),
+        "SELECT * FROM Mixed",
+    ),
+    uf(
+        &[
+            "CREATE VIEW vv AS SELECT * FROM a",
+            "CREATE TRIGGER vt INSTEAD OF UPDATE ON vv BEGIN UPDATE b SET w = w + 1; END",
+        ],
+        "UPDATE vv SET v = 1 FROM vv",
+        UfExpect::Refused("target object/alias may not appear in FROM clause: vv"),
+        "SELECT * FROM b",
+    ),
+    uf(
+        &[
+            "ATTACH ':memory:' AS aux",
+            "CREATE TABLE aux.t(id, v)",
+            "INSERT INTO aux.t VALUES (1, 1)",
+        ],
+        "UPDATE aux.t SET v = 2 FROM aux.t",
+        UfExpect::Refused("target object/alias may not appear in FROM clause: t"),
+        "SELECT * FROM aux.t",
+    ),
+    // A trigger body is checked when the statement that fires it compiles.
+    uf(
+        &[
+            "CREATE TABLE log(x)",
+            "CREATE TRIGGER tr AFTER INSERT ON log BEGIN UPDATE a SET v = new.x FROM a; END",
+        ],
+        "INSERT INTO log VALUES (5)",
+        UF_TARGET_A,
+        "SELECT id, v, (SELECT count(*) FROM log) FROM a ORDER BY id",
+    ),
+    // What the synthesized SELECT's name resolution finds comes first.
+    uf(
+        &[],
+        "UPDATE a SET v = id FROM a",
+        UfExpect::Refused("ambiguous column name: id"),
+        UF_A,
+    ),
+    uf(
+        &[],
+        "UPDATE a SET v = max(v) OVER () FROM a",
+        UfExpect::Refused("ambiguous column name: v"),
+        UF_A,
+    ),
+    uf(
+        &[],
+        "UPDATE a SET v = 1 FROM a WHERE nosuch = 1",
+        UfExpect::Refused("no such column: nosuch"),
+        UF_A,
+    ),
+    uf(
+        &[],
+        "UPDATE a SET nosuch = 1 FROM a",
+        UfExpect::Refused("no such column: nosuch"),
+        UF_A,
+    ),
+    uf(
+        &[],
+        "UPDATE a SET v = 1 FROM a, nosuchtable",
+        UfExpect::Refused("no such table: nosuchtable"),
+        UF_A,
+    ),
+    uf(
+        &[],
+        "UPDATE a SET v = nosuchfn(1) FROM a",
+        UfExpect::Refused("no such function: nosuchfn"),
+        UF_A,
+    ),
+    uf(
+        &[],
+        "UPDATE a SET v = 1 FROM a WHERE abs(1, 2)",
+        UfExpect::Refused("wrong number of arguments to function abs()"),
+        UF_A,
+    ),
+    uf(
+        &[],
+        "UPDATE a SET v = 1 FROM a WHERE count(*) > 0",
+        UfExpect::Refused("misuse of aggregate function count()"),
+        UF_A,
+    ),
+    uf(
+        &[],
+        "UPDATE a SET v = (SELECT nosuch) FROM a",
+        UfExpect::Refused("no such column: nosuch"),
+        UF_A,
+    ),
+    uf(
+        &["CREATE TABLE g(id INTEGER PRIMARY KEY, v GENERATED ALWAYS AS (id))"],
+        "UPDATE g SET v = 1 FROM g",
+        UfExpect::Refused("cannot UPDATE generated column \"v\""),
+        UF_A,
+    ),
+    // Not the target: another alias, another database, a subquery, a CTE or
+    // another table under the target's name. All of these run.
+    uf(
+        &[],
+        "UPDATE a SET v = a.v + 1 FROM a AS z WHERE z.id = a.id",
+        UfExpect::Runs,
+        UF_A,
+    ),
+    uf(&[], "UPDATE a AS x SET v = 2 FROM a", UfExpect::Runs, UF_A),
+    uf(&[], "UPDATE a AS a SET v = 3 FROM a", UfExpect::Runs, UF_A),
+    uf(&[], "UPDATE a SET v = 4 FROM a AS a", UfExpect::Runs, UF_A),
+    uf(
+        &[],
+        "UPDATE a SET v = 5 FROM (SELECT * FROM a) AS a",
+        UfExpect::Runs,
+        UF_A,
+    ),
+    uf(
+        &[],
+        "UPDATE a AS x SET v = 6 FROM (SELECT * FROM a) AS x",
+        UfExpect::Runs,
+        UF_A,
+    ),
+    uf(
+        &[],
+        "UPDATE a AS x SET v = 6 FROM (SELECT * FROM a GROUP BY id) AS x",
+        UfExpect::Runs,
+        UF_A,
+    ),
+    uf(
+        &[],
+        "WITH a AS (SELECT 1 AS k) UPDATE a SET v = 7 FROM a",
+        UfExpect::Runs,
+        UF_A,
+    ),
+    uf(&[], "UPDATE a SET v = 8 FROM b AS a", UfExpect::Runs, UF_A),
+    uf(&[], "UPDATE a SET v = w FROM b", UfExpect::Runs, UF_A),
+    uf(
+        &[
+            "CREATE TEMP TABLE a(id, v)",
+            "INSERT INTO temp.a VALUES (1, 5)",
+        ],
+        "UPDATE main.a SET v = 9 FROM a",
+        UfExpect::Runs,
+        "SELECT 'm', id, v FROM main.a UNION ALL SELECT 't', id, v FROM temp.a ORDER BY 1, 2",
+    ),
+    uf(
+        &[
+            "CREATE TABLE log(x)",
+            "CREATE TRIGGER tr AFTER INSERT ON log BEGIN UPDATE a SET v = new.x FROM a AS z WHERE z.id = a.id; END",
+        ],
+        "INSERT INTO log VALUES (5)",
+        UfExpect::Runs,
+        UF_A,
+    ),
+    // A rename rewrites such a trigger without compiling it (a setup
+    // statement that fails on either engine fails the keeper).
+    uf(
+        &[
+            "CREATE TABLE log(x)",
+            "CREATE TRIGGER tr AFTER INSERT ON log BEGIN UPDATE a SET v = new.x FROM a; END",
+            "ALTER TABLE log RENAME TO log2",
+            "ALTER TABLE a RENAME COLUMN v TO w",
+        ],
+        "UPDATE b SET w = w + 1",
+        UfExpect::Runs,
+        "SELECT name, (SELECT w FROM b) FROM sqlite_schema WHERE type = 'table' ORDER BY name",
+    ),
+];
+
+/// How a bd-hy0ga statement ended on fsqlite.
+#[derive(Debug)]
+enum UfOutcome {
+    Ran,
+    /// Refused by `execute`, or by `prepare` on the prepared path.
+    Refused(String),
+    /// Prepared, then refused when executed: stock refuses at prepare.
+    RefusedAfterPrepare(String),
+}
+
+/// Runs `case` once on a fresh connection: on disk or in memory, through
+/// `execute` or through `prepare` then the prepared statement's `execute`.
+async fn uf_run_frank(
+    case: &UfCase,
+    path: &str,
+    prepared: bool,
+) -> (UfOutcome, Result<Vec<Vec<String>>, String>) {
+    let f = Connection::open(path).await.expect("open frank");
+    for statement in UF_SETUP.iter().chain(case.setup) {
+        f.execute(statement)
+            .await
+            .unwrap_or_else(|e| panic!("bd-hy0ga setup `{statement}` for `{}`: {e}", case.sql));
+    }
+    let outcome = if prepared {
+        match f.prepare(case.sql).await {
+            Ok(statement) => match statement.execute().await {
+                Ok(_) => UfOutcome::Ran,
+                Err(e) => UfOutcome::RefusedAfterPrepare(e.to_string()),
+            },
+            Err(e) => UfOutcome::Refused(e.to_string()),
+        }
+    } else {
+        match f.execute(case.sql).await {
+            Ok(_) => UfOutcome::Ran,
+            Err(e) => UfOutcome::Refused(e.to_string()),
+        }
+    };
+    (outcome, frank_rows(&f, case.check).await)
+}
+
+/// bd-hy0ga: an `UPDATE ... FROM` whose FROM names the target again (the
+/// same table of the same database, under the same alias or with neither
+/// aliased) is refused at prepare with stock's message, changing nothing,
+/// in memory and on disk, ad hoc and prepared, and in a trigger body when
+/// the statement firing it compiles. What the statement's synthesized
+/// SELECT resolves (names, functions, aggregate placement) is reported
+/// first, and RETURNING after. The controls are not the target and must
+/// keep running (a check refusing every FROM that names the target's table
+/// fails them). Every expectation is also checked against rusqlite live.
+#[test]
+fn update_from_naming_the_target_again_is_refused_like_stock_bd_hy0ga() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut failures = Vec::new();
+        for (index, case) in UF_CASES.iter().enumerate() {
+            let r = rusqlite::Connection::open_in_memory().expect("open rusqlite");
+            for statement in UF_SETUP.iter().chain(case.setup) {
+                r.execute_batch(statement).unwrap_or_else(|e| {
+                    panic!("bd-hy0ga stock setup `{statement}` for `{}`: {e}", case.sql)
+                });
+            }
+            let stock = r.execute_batch(case.sql).map_err(stock_error);
+            match (&case.expect, &stock) {
+                (UfExpect::Refused(message), Err(got)) if got == message => {}
+                (UfExpect::Runs, Ok(())) => {}
+                _ => failures.push(format!(
+                    "STOCK DRIFT `{}`: stock {stock:?}, keeper pins {}",
+                    case.sql,
+                    match &case.expect {
+                        UfExpect::Refused(message) => *message,
+                        UfExpect::Runs => "Runs",
+                    }
+                )),
+            }
+            let stock_check = sqlite_rows(&r, case.check);
+            for (mode, path, prepared) in [
+                ("memory/adhoc", ":memory:".to_owned(), false),
+                ("memory/prepared", ":memory:".to_owned(), true),
+                (
+                    "file/adhoc",
+                    dir.path()
+                        .join(format!("hy0ga_{index}_a.db"))
+                        .to_string_lossy()
+                        .into_owned(),
+                    false,
+                ),
+                (
+                    "file/prepared",
+                    dir.path()
+                        .join(format!("hy0ga_{index}_p.db"))
+                        .to_string_lossy()
+                        .into_owned(),
+                    true,
+                ),
+            ] {
+                let (outcome, check) = uf_run_frank(case, &path, prepared).await;
+                let outcome_ok = match (&case.expect, &outcome) {
+                    (UfExpect::Refused(message), UfOutcome::Refused(got)) => got.contains(message),
+                    (UfExpect::Runs, UfOutcome::Ran) => true,
+                    _ => false,
+                };
+                if !outcome_ok {
+                    failures.push(format!(
+                        "{mode} `{}`: frank {outcome:?}, stock {stock:?}",
+                        case.sql
+                    ));
+                }
+                if check != stock_check {
+                    failures.push(format!(
+                        "{mode} `{}` then `{}`: frank {check:?}, stock {stock_check:?}",
+                        case.sql, case.check
+                    ));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "bd-hy0ga: {} failure(s)\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
     });
 }

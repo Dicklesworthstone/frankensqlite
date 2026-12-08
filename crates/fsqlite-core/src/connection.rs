@@ -73010,8 +73010,13 @@ impl Connection {
                         Self::validate_update_target_columns(table_schema, &update.assignments)?;
                     }
                 }
-                // bd-u01ku + bd-x9br8: SET values, then WHERE, ORDER BY/LIMIT, then RETURNING.
+                // bd-u01ku + bd-x9br8: SET values, then WHERE, then ORDER BY/LIMIT.
                 self.validate_update_dml_expr_semantics(update)?;
+                // bd-hy0ga: a FROM term that is the target again, which stock
+                // finds once those names resolve and before it reads RETURNING.
+                self.reject_update_from_repeating_target(update)?;
+                // bd-u01ku + bd-x9br8: then RETURNING.
+                self.validate_update_returning_expr_semantics(update)?;
                 // bd-mqsc4: an aggregate or window call in a SET value or WHERE.
                 self.reject_dml_aggregate_misuse(statement)?;
                 // bd-wlo29 L10: a forced partial INDEXED BY on the UPDATE target
@@ -73315,19 +73320,15 @@ impl Connection {
     }
 
     /// bd-u01ku + bd-x9br8: validate function calls and embedded subqueries in
-    /// an UPDATE's FROM, SET, WHERE, ORDER BY, LIMIT, and RETURNING clauses at
-    /// prepare time.
+    /// an UPDATE's FROM, SET, WHERE, ORDER BY, and LIMIT clauses at prepare
+    /// time ([`Self::validate_update_returning_expr_semantics`] checks its
+    /// RETURNING clause, which stock reads after them).
     #[allow(clippy::too_many_lines)]
     fn validate_update_dml_expr_semantics(
         &self,
         update: &fsqlite_ast::UpdateStatement,
     ) -> Result<()> {
         let target_source = dml_target_source(&update.table);
-        let target_from = FromClause {
-            source: target_source.clone(),
-            joins: Vec::new(),
-        };
-        let target_select = select_of_result_exprs(Vec::new(), Some(target_from));
         let target_and_from_select = select_of_result_exprs(
             Vec::new(),
             Some(row_value_set_scope(
@@ -73338,7 +73339,6 @@ impl Connection {
         );
 
         let mut resolver = SelectColumnReferenceResolver::new(self);
-        let mut target_scope_slot: Option<SelectColumnReferenceScope> = None;
         let mut target_and_from_scope_slot: Option<SelectColumnReferenceScope> = None;
         if let Some(with) = &update.with {
             resolver.cte_scopes.push(&with.ctes);
@@ -73450,7 +73450,31 @@ impl Connection {
                 validate_function_call_modifiers_in_expr(expr)?;
             }
         }
+        Ok(())
+    }
 
+    /// bd-u01ku + bd-x9br8: validate function calls and embedded subqueries in
+    /// an UPDATE's RETURNING clause at prepare time, against the target alone.
+    fn validate_update_returning_expr_semantics(
+        &self,
+        update: &fsqlite_ast::UpdateStatement,
+    ) -> Result<()> {
+        if update.returning.is_empty() {
+            return Ok(());
+        }
+        let target_source = dml_target_source(&update.table);
+        let target_select = select_of_result_exprs(
+            Vec::new(),
+            Some(FromClause {
+                source: target_source.clone(),
+                joins: Vec::new(),
+            }),
+        );
+        let mut resolver = SelectColumnReferenceResolver::new(self);
+        let mut target_scope_slot: Option<SelectColumnReferenceScope> = None;
+        if let Some(with) = &update.with {
+            resolver.cte_scopes.push(&with.ctes);
+        }
         for expr in result_column_exprs(&update.returning) {
             if expr_has_any_subquery(expr) {
                 let scope = if let Some(scope) = target_scope_slot.as_ref() {
@@ -73473,6 +73497,126 @@ impl Connection {
             validate_function_call_modifiers_in_expr(expr)?;
         }
         Ok(())
+    }
+
+    /// bd-hy0ga: refuse an `UPDATE ... FROM` whose FROM names the target again,
+    /// as stock does at prepare ("target object/alias may not appear in FROM
+    /// clause: X", naming the target's alias, else its declared name).
+    ///
+    /// Stock's `updateFromSelect` marks its SELECT `SF_UFSrcCheck`, and once
+    /// `sqlite3SelectPrep` has resolved that SELECT's names, `sameSrcAlias`
+    /// looks for a FROM term (descending into parenthesized joins) that
+    /// resolves to the target's own table under the same alias, two missing
+    /// aliases counting as the same. So a conflicting statement still reports
+    /// first what that name resolution finds (an ambiguous or unknown column,
+    /// an unknown function, a misplaced aggregate), which
+    /// [`Self::validate_update_from_aggregate_window_semantics`] checks against
+    /// the same synthesized SELECT. A subquery, CTE or table-valued-function
+    /// term is never the target.
+    #[inline(never)]
+    fn reject_update_from_repeating_target(
+        &self,
+        update: &fsqlite_ast::UpdateStatement,
+    ) -> Result<()> {
+        let Some(from) = &update.from else {
+            return Ok(());
+        };
+        if !self.from_clause_repeats_update_target(update, from) {
+            return Ok(());
+        }
+        self.validate_update_from_aggregate_window_semantics(update)?;
+        Err(self.update_from_repeated_target_error(update))
+    }
+
+    /// bd-hy0ga: stock's error for an `UPDATE ... FROM` naming its target again.
+    fn update_from_repeated_target_error(
+        &self,
+        update: &fsqlite_ast::UpdateStatement,
+    ) -> FrankenError {
+        let shown = update
+            .table
+            .alias
+            .clone()
+            .unwrap_or_else(|| self.dml_target_declared_name(&update.table.name));
+        FrankenError::FunctionError(format!(
+            "target object/alias may not appear in FROM clause: {shown}"
+        ))
+    }
+
+    /// bd-hy0ga: whether a term of `from` (or of a parenthesized join in it) is
+    /// `update`'s target again: the same table of the same database under the
+    /// same alias, compared without case, two missing aliases being equal.
+    fn from_clause_repeats_update_target(
+        &self,
+        update: &fsqlite_ast::UpdateStatement,
+        from: &FromClause,
+    ) -> bool {
+        std::iter::once(&from.source)
+            .chain(from.joins.iter().map(|join| &join.table))
+            .any(|term| match term {
+                TableOrSubquery::Table { name, alias, .. } => {
+                    !with_defines_relation(update.with.as_ref(), name)
+                        && name.name.eq_ignore_ascii_case(&update.table.name.name)
+                        && match (alias, &update.table.alias) {
+                            (None, None) => true,
+                            (Some(term_alias), Some(target_alias)) => {
+                                term_alias.eq_ignore_ascii_case(target_alias)
+                            }
+                            _ => false,
+                        }
+                        && self.dml_relation_database(name)
+                            == self.dml_relation_database(&update.table.name)
+                }
+                TableOrSubquery::ParenJoin(inner) => {
+                    self.from_clause_repeats_update_target(update, inner)
+                }
+                TableOrSubquery::Subquery { .. } | TableOrSubquery::TableFunction { .. } => false,
+            })
+    }
+
+    /// bd-hy0ga: the database a DML relation name resolves to, lowercased:
+    /// its qualifier, else `temp` for a TEMP table (which shadows MAIN), else
+    /// `main`.
+    fn dml_relation_database(&self, name: &QualifiedName) -> String {
+        match name.schema.as_deref() {
+            Some(schema) => schema.to_ascii_lowercase(),
+            None if self
+                .temp_table_names
+                .borrow()
+                .contains(&name.name.to_ascii_lowercase()) =>
+            {
+                "temp".to_owned()
+            }
+            None => "main".to_owned(),
+        }
+    }
+
+    /// bd-hy0ga: a DML target's name as its table or view declares it (stock
+    /// names `pSTab->zName`), else as written.
+    fn dml_target_declared_name(&self, name: &QualifiedName) -> String {
+        let main = name
+            .schema
+            .as_deref()
+            .is_some_and(|schema| schema.eq_ignore_ascii_case("main"));
+        if main
+            && let Some(table) = self
+                .shadowed_main_tables
+                .borrow()
+                .get(&name.name.to_ascii_lowercase())
+        {
+            return table.name.clone();
+        }
+        if let Some(index) = self.schema_index_of(&name.name)
+            && let Some(table) = self.schema.borrow().get(index)
+        {
+            return table.name.clone();
+        }
+        if let Some(index) = self.view_index_of(&name.name)
+            && let Some(view) = self.views.borrow().get(index)
+        {
+            return view.name.clone();
+        }
+        name.name.clone()
     }
 
     /// bd-u01ku + bd-x9br8: validate function calls and embedded subqueries in
@@ -103787,7 +103931,17 @@ impl Connection {
                     update.limit.as_ref(),
                 );
                 select.with.clone_from(&update.with);
-                self.validate_trigger_select_names_with_span(&select)
+                self.validate_trigger_select_names_with_span(&select)?;
+                // bd-hy0ga: then a FROM term that is the target again, as the
+                // body compiles when it fires. A rename rewrite never compiles
+                // the body, so stock does not refuse it there.
+                if check_target_assignments
+                    && let Some(update_from) = &update.from
+                    && self.from_clause_repeats_update_target(update, update_from)
+                {
+                    return Err((self.update_from_repeated_target_error(update), None));
+                }
+                Ok(())
             }
             Statement::Delete(delete) => {
                 if with_defines_relation(delete.with.as_ref(), &delete.table.name) {
@@ -163819,6 +163973,17 @@ fn try_flatten_update_from_subquery(update: &mut fsqlite_ast::UpdateStatement) -
     else {
         return false; // need a subquery source with an alias to keep refs qualified
     };
+    // bd-hy0ga: a subquery that shares the target's alias is not the target,
+    // but flattened over the target's table it would read as the target named
+    // again in FROM, which stock refuses.
+    if update
+        .table
+        .alias
+        .as_deref()
+        .is_some_and(|target_alias| target_alias.eq_ignore_ascii_case(alias))
+    {
+        return false;
+    }
     if query.with.is_some()
         || !query.body.compounds.is_empty()
         || !query.order_by.is_empty()
