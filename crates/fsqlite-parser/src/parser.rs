@@ -2115,21 +2115,44 @@ impl Parser {
         };
         let mut without_rowid = false;
         let mut strict = false;
-        // Table options after the closing paren.
-        if self.check_kw(&TokenKind::KwWithout) || self.check_kw(&TokenKind::KwStrict) {
+        // Table options after the column list (parse.y table_option_set).
+        // SQLite reads each option as a name and matches the token as written:
+        // only a bare ROWID after WITHOUT and a bare STRICT qualify, and any
+        // other name, quoted "rowid" or [STRICT] included, is refused with the
+        // token as written. A quoted rowid accepted here would be stored
+        // verbatim, and stock could not open the file. Older fsqlite versions
+        // stored such a spelling, so the stored-schema reader still takes it.
+        let reads_options = matches!(body, CreateTableBody::Columns { .. })
+            && (self.check_kw(&TokenKind::KwWithout) || starts_post_dot_identifier(self.peek()));
+        if reads_options {
             loop {
-                if self.check_kw(&TokenKind::KwWithout) {
-                    self.advance();
-                    // Expect "ROWID" as an identifier.
-                    let id = self.parse_identifier()?;
-                    if !id.eq_ignore_ascii_case("ROWID") {
-                        return Err(self.err_expected("ROWID after WITHOUT"));
-                    }
-                    without_rowid = true;
-                } else if self.eat_kw(&TokenKind::KwStrict) {
-                    strict = true;
+                let without = self.eat_kw(&TokenKind::KwWithout);
+                let span = self.current_span();
+                let bare = if without {
+                    // ROWID is not a keyword: the bare word lexes as an Id.
+                    matches!(self.peek(), TokenKind::Id(word) if word.eq_ignore_ascii_case("rowid"))
                 } else {
-                    return Err(self.err_expected("table option"));
+                    self.check_kw(&TokenKind::KwStrict)
+                };
+                let name = self.parse_identifier()?;
+                let stored_quoted_rowid =
+                    without && self.reading_stored_schema && name.eq_ignore_ascii_case("rowid");
+                if !bare && !stored_quoted_rowid {
+                    // Without the source (a caller-built token stream) the
+                    // token's SQL spelling stands in.
+                    let written = self
+                        .source_between(span.start, span.end)
+                        .or_else(|| {
+                            let index = self.pos.checked_sub(1)?;
+                            Some(self.tokens.get(index)?.kind.to_sql())
+                        })
+                        .unwrap_or(name);
+                    return Err(self.err_semantic(format!("unknown table option: {written}")));
+                }
+                if without {
+                    without_rowid = true;
+                } else {
+                    strict = true;
                 }
                 if !self.eat(&TokenKind::Comma) {
                     break;
@@ -5196,6 +5219,101 @@ mod tests {
         };
 
         assert_eq!(statement.to_string(), sql);
+    }
+
+    /// parse.y matches a table option's token as written (bd-gyr6d): only the
+    /// bare words ROWID (after WITHOUT) and STRICT qualify. Any other name,
+    /// quoted spellings included, is "unknown table option: <token as written>",
+    /// and a token that cannot be a name stays a syntax error.
+    #[test]
+    fn test_table_options_match_the_token_as_written() {
+        for (sql, without_rowid, strict) in [
+            ("CREATE TABLE t(a PRIMARY KEY) WITHOUT ROWID", true, false),
+            ("CREATE TABLE t(a PRIMARY KEY) without rowid", true, false),
+            ("CREATE TABLE t(a INT) strict", false, true),
+            (
+                "CREATE TABLE t(a INT PRIMARY KEY) StRiCt, WiThOuT rOwId",
+                true,
+                true,
+            ),
+            ("CREATE TABLE t(a INT)", false, false),
+        ] {
+            let Statement::CreateTable(create) = parse_one(sql) else {
+                unreachable!("expected CREATE TABLE for `{sql}`");
+            };
+            assert_eq!(
+                (create.without_rowid, create.strict),
+                (without_rowid, strict),
+                "{sql}"
+            );
+        }
+        for (sql, message) in [
+            (
+                "CREATE TABLE t(a PRIMARY KEY) WITHOUT \"rowid\"",
+                "unknown table option: \"rowid\"",
+            ),
+            (
+                "CREATE TABLE t(a PRIMARY KEY) WITHOUT 'rowid'",
+                "unknown table option: 'rowid'",
+            ),
+            (
+                "CREATE TABLE t(a PRIMARY KEY) WITHOUT [rowid]",
+                "unknown table option: [rowid]",
+            ),
+            (
+                "CREATE TABLE t(a PRIMARY KEY) WITHOUT `rowid`",
+                "unknown table option: `rowid`",
+            ),
+            (
+                "CREATE TABLE t(a PRIMARY KEY) WITHOUT rowidx",
+                "unknown table option: rowidx",
+            ),
+            (
+                "CREATE TABLE t(a INT) \"strict\"",
+                "unknown table option: \"strict\"",
+            ),
+            (
+                "CREATE TABLE t(a INT) [STRICT]",
+                "unknown table option: [STRICT]",
+            ),
+            ("CREATE TABLE t(a INT) rowid", "unknown table option: rowid"),
+            ("CREATE TABLE t(a INT) key", "unknown table option: key"),
+            (
+                "CREATE TABLE t(a INT) FOO, STRICT",
+                "unknown table option: FOO",
+            ),
+            (
+                "CREATE TABLE t(a INT) STRICT, WITHOUT Rowids",
+                "unknown table option: Rowids",
+            ),
+        ] {
+            let error = parse_first_statement_with_tail(sql).expect_err(sql);
+            assert_eq!(error.kind, ParseErrorKind::Semantic, "{sql}");
+            assert_eq!(error.message, message, "{sql}");
+        }
+        for sql in [
+            "CREATE TABLE t(a INT) select",
+            "CREATE TABLE t(a INT) WITHOUT",
+            "CREATE TABLE t(a INT) STRICT, 5",
+        ] {
+            let error = parse_first_statement_with_tail(sql).expect_err(sql);
+            assert_eq!(error.kind, ParseErrorKind::UnexpectedToken, "{sql}");
+        }
+        // An older fsqlite stored a quoted rowid; those files stay readable.
+        let stored = Parser::parse_stored_schema_statement(
+            "CREATE TABLE t(a PRIMARY KEY, b) WITHOUT \"rowid\"",
+        )
+        .expect("stored quoted rowid");
+        let Statement::CreateTable(create) = stored else {
+            unreachable!("expected CREATE TABLE");
+        };
+        assert!(create.without_rowid);
+        assert!(
+            Parser::parse_stored_schema_statement(
+                "CREATE TABLE t(a PRIMARY KEY) WITHOUT \"rowidx\""
+            )
+            .is_err()
+        );
     }
 
     #[test]

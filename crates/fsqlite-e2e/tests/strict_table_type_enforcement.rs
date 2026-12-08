@@ -70,6 +70,94 @@ fn strict_table_rejects_missing_column_type() {
     });
 }
 
+// ─── Table options as written (bd-gyr6d) ────────────────────────────────
+
+fn stock_error_message(error: rusqlite::Error) -> String {
+    match error {
+        // rusqlite's Display appends "in <sql> at offset N" to a message
+        // stock reports with an error offset.
+        rusqlite::Error::SqliteFailure(_, Some(msg))
+        | rusqlite::Error::SqlInputError { msg, .. } => msg,
+        other => other.to_string(),
+    }
+}
+
+/// SQLite matches a table option's token as written: only a bare ROWID after
+/// WITHOUT and a bare STRICT qualify, and any other name is refused as
+/// "unknown table option: <token as written>". fsqlite accepted a quoted
+/// rowid and stored it verbatim, and stock then could not open the file.
+#[test]
+fn table_options_match_the_token_as_written_like_stock() {
+    asupersync::test_utils::run_test(|| async {
+        let temp = tempdir().expect("tempdir");
+        let db_path = temp.path().join("table-options.db");
+        let stock = rusqlite::Connection::open_in_memory().expect("open stock");
+        let mut mismatches = Vec::new();
+        {
+            let conn = Connection::open(db_path.to_string_lossy().to_string())
+                .await
+                .expect("open frank");
+            for sql in [
+                "CREATE TABLE q(a PRIMARY KEY, b) WITHOUT \"rowid\"",
+                "CREATE TABLE q(a PRIMARY KEY, b) WITHOUT 'rowid'",
+                "CREATE TABLE q(a PRIMARY KEY, b) WITHOUT [rowid]",
+                "CREATE TABLE q(a PRIMARY KEY, b) WITHOUT `rowid`",
+                "CREATE TABLE q(a PRIMARY KEY, b) WITHOUT rowidx",
+                "CREATE TABLE q(a INT) \"strict\"",
+                "CREATE TABLE q(a INT) [STRICT]",
+                "CREATE TABLE q(a INT) STRICTX",
+                "CREATE TABLE q(a INT) rowid",
+                "CREATE TABLE q(a INT) key",
+                "CREATE TABLE q(a INT) FOO, STRICT",
+                // Not names: a syntax error in both engines.
+                "CREATE TABLE q(a INT) select",
+                "CREATE TABLE q(a INT) STRICT, 5",
+                // The bare options in any case, and proof both took effect.
+                "CREATE TABLE v(a INT PRIMARY KEY, b INT) StRiCt, WiThOuT rOwId",
+                "INSERT INTO v VALUES (1, 2)",
+                "INSERT INTO v VALUES (2, 'x')",
+                "SELECT rowid FROM v",
+            ] {
+                let frank = conn
+                    .execute(sql)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string());
+                let csql = stock.execute_batch(sql).map_err(stock_error_message);
+                if frank != csql {
+                    mismatches.push(format!("`{sql}`\n  frank: {frank:?}\n  csql:  {csql:?}"));
+                }
+            }
+            conn.close().await.expect("await frank close");
+        }
+        assert!(
+            mismatches.is_empty(),
+            "{} mismatch(es)\n{}",
+            mismatches.len(),
+            mismatches.join("\n")
+        );
+
+        // A stored WITHOUT "rowid" made every stock statement on the file fail
+        // with "malformed database schema"; the file must open clean.
+        let reopened = rusqlite::Connection::open(&db_path).expect("stock reopen");
+        let integrity: String = reopened
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .expect("integrity_check");
+        assert_eq!(integrity, "ok");
+        let schema: String = reopened
+            .query_row(
+                "SELECT group_concat(sql, ' | ') FROM sqlite_master",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read schema");
+        assert_eq!(
+            schema,
+            "CREATE TABLE v(a INT PRIMARY KEY, b INT) StRiCt, WiThOuT rOwId"
+        );
+    });
+}
+
 // ─── INSERT: Matching Types ─────────────────────────────────────────────
 
 #[test]
