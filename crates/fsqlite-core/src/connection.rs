@@ -119443,12 +119443,20 @@ impl Connection {
                         .map(|c| format!("c.{} IS NOT NULL", quote_identifier(c)))
                         .collect::<Vec<_>>()
                         .join(" AND ");
+                    // SQLite looks the stored child key up in the parent key after
+                    // giving it the parent key's affinity (OP_Affinity, then
+                    // OP_Found or OP_SeekRowid), as FK enforcement does, so a child
+                    // INTEGER 1 has no parent TEXT '01'. A plain `=` would give the
+                    // parent's TEXT value the child column's numeric affinity ('01'
+                    // would compare as 1). Unary `+` drops the child column's
+                    // affinity, so the comparison applies only the parent's (whose
+                    // collation, as the left column operand, is the one used).
                     let join_eq = chk
                         .child_cols
                         .iter()
                         .zip(&chk.parent_cols)
                         .map(|(cc, pc)| {
-                            format!("p.{} = c.{}", quote_identifier(pc), quote_identifier(cc))
+                            format!("p.{} = +c.{}", quote_identifier(pc), quote_identifier(cc))
                         })
                         .collect::<Vec<_>>()
                         .join(" AND ");
