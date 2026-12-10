@@ -22334,7 +22334,7 @@ impl Connection {
                 detail: "rekey source has no initialized database header".to_owned(),
             })?;
         let extra_master_entries = self.vacuum_extra_sqlite_master_entries();
-        let schema = self.schema.borrow().clone();
+        let schema = self.main_table_schema();
         let db = self.db.borrow().clone();
         let ddl = self.original_ddl_sql.borrow().clone();
 
@@ -87864,10 +87864,10 @@ impl Connection {
         }
 
         let schema = self.schema.borrow();
-        let rowid_alias_columns = self.rowid_alias_columns.borrow();
         let autoincrement_tables = self.autoincrement_tables.borrow();
         let without_rowid_pk_desc = self.without_rowid_pk_desc.borrow();
         let temp_names = self.temp_table_names.borrow();
+        let shadowed_main = self.shadowed_main_tables.borrow();
         let mut wr_binary_ascending_roots = Vec::new();
         let mut wr_index_suffix_roots = Vec::new();
         let mut autoincrement_table_name_by_root_page = HbHashMap::new();
@@ -87885,24 +87885,32 @@ impl Connection {
         let mut record_slots_by_root_page: HbHashMap<i32, Arc<[usize]>> = HbHashMap::new();
         let mut real_columns_by_root_page: HbHashMap<i32, Arc<[bool]>> = HbHashMap::new();
 
-        for table in schema.iter() {
+        // bd-9nes7 / bd-fw7xr: a qualified main reference (and an image
+        // rebuild) still opens a root that a same-named TEMP table hides, so
+        // the shadowed main table gets its full cursor layout from its own
+        // schema. TEMP-ness is decided per table, not by name: the shadow and
+        // the main table share one.
+        let tables = schema
+            .iter()
+            .map(|table| (table, false))
+            .chain(shadowed_main.values().map(|table| (table, true)));
+        for (table, is_shadowed_main) in tables {
             let table_name_key = table.name.to_ascii_lowercase();
+            let is_temp = !is_shadowed_main && temp_names.contains(&table_name_key);
             // bd-w4pr1.31 / bd-v6pjf: a table record leaves VIRTUAL generated
             // columns out and leads a WITHOUT ROWID row with its PRIMARY KEY, as
             // stock's does, so the table cursor maps a declared column to its
             // record slot. A TEMP (MemDatabase) row keeps every declared column
             // (bd-01uq7). Tables whose stored columns sit at their declared
             // positions stay out of the map and read for free.
-            if let Some(slots) =
-                table.record_slot_map(!temp_names.contains(&table_name_key))
-            {
+            if let Some(slots) = table.record_slot_map(!is_temp) {
                 record_slots_by_root_page.insert(table.root_page, Arc::from(slots));
             }
             // bd-real-affinity-on-read-lsjei: stock stores an integral real of
             // a REAL column as an integer and reads it back as a real, so a
             // cursor on the table or on an index over such a column does too.
             // TEMP rows live in MemDatabase, which already holds them as reals.
-            if !temp_names.contains(&table_name_key) {
+            if !is_temp {
                 let real: Vec<bool> = table
                     .columns
                     .iter()
@@ -87925,7 +87933,7 @@ impl Connection {
             // A table carries its bound clustered key across live creation and
             // schema reload. Bare-column range probes additionally need the
             // column's comparison to agree with the ascending BINARY key.
-            if table.without_rowid && !temp_names.contains(&table_name_key)
+            if table.without_rowid && !is_temp
                 && !table.without_rowid_pk_terms.is_empty()
                 && let Ok(pk) = without_rowid_pk_indices(table)
                 && pk.len() == table.without_rowid_pk_terms.len()
@@ -87940,7 +87948,7 @@ impl Connection {
                     wr_binary_ascending_roots.push(table.root_page);
                 }
             }
-            let is_autoincrement = if temp_names.contains(&table_name_key) {
+            let is_autoincrement = if is_temp {
                 self.temp_sqlite_sequence.borrow().contains_key(&table_name_key)
             } else {
                 autoincrement_tables.contains(&table_name_key)
@@ -87949,7 +87957,12 @@ impl Connection {
                 autoincrement_table_name_by_root_page
                     .insert(table.root_page, table_name_key.clone());
             }
-            if let Some(&alias_idx) = rowid_alias_columns.get(&table_name_key) {
+            // The rule the full reload uses for `rowid_alias_columns`, applied
+            // to this table's own columns: that map is keyed by name, which a
+            // TEMP table and the main table it shadows share.
+            if !table.without_rowid
+                && let Some(alias_idx) = table.columns.iter().position(|column| column.is_ipk)
+            {
                 rowid_alias_col_by_root_page.insert(table.root_page, alias_idx);
             }
             table_column_count_by_root_page.insert(table.root_page, table.columns.len());
@@ -88067,14 +88080,6 @@ impl Connection {
             }
         }
 
-        for (name, main) in self.shadowed_main_tables.borrow().iter() {
-            if autoincrement_tables.contains(name) {
-                autoincrement_table_name_by_root_page.insert(main.root_page, name.clone());
-            }
-            if let Some(slot) = main.columns.iter().position(|col| col.is_ipk) {
-                rowid_alias_col_by_root_page.insert(main.root_page, slot);
-            }
-        }
         let rowid_alias_col_by_root_page = Arc::new(rowid_alias_col_by_root_page);
         let autoincrement_table_name_by_root_page = Arc::new(autoincrement_table_name_by_root_page);
         let table_column_count_by_root_page = Arc::new(table_column_count_by_root_page);
@@ -93378,7 +93383,7 @@ impl Connection {
             lock_unpoisoned(self.collation_registry.as_ref()).clone(),
         ));
         let persistence_result: Result<Option<(Vec<u8>, DatabaseHeader)>> = {
-            let schema = self.schema.borrow().clone();
+            let schema = self.main_table_schema();
             let db = self.db.borrow().clone();
             let ddl = self.original_ddl_sql.borrow().clone();
 
@@ -106355,15 +106360,22 @@ impl Connection {
         Ok(Some((header, total_pages)))
     }
 
-    /// The main-database tables an integrity walk visits: the connection's
-    /// schema without TEMP tables, plus main tables a TEMP table shadows.
-    fn integrity_schema(&self) -> Vec<TableSchema> {
-        let mut schema = self.schema.borrow().clone();
-        let temp_table_names = self.temp_table_names.borrow();
-        schema.retain(|table| !temp_table_names.contains(&table.name.to_ascii_lowercase()));
-        drop(temp_table_names);
-        schema.extend(self.shadowed_main_tables.borrow().values().cloned());
-        schema
+    /// Tables owned by the main database, including those hidden by TEMP names.
+    /// Image rebuilds and integrity walks must visit the same persistent roots.
+    fn main_table_schema(&self) -> Vec<TableSchema> {
+        let temp_names = self.temp_table_names.borrow();
+        let materialized = self.materialized_temp_root_pages.borrow();
+        self.schema
+            .borrow()
+            .iter()
+            .filter(|table| {
+                !is_sqlite_schema_name(&table.name)
+                    && !temp_names.contains(&table.name.to_ascii_lowercase())
+                    && !materialized.contains(&table.root_page)
+            })
+            .chain(self.shadowed_main_tables.borrow().values())
+            .cloned()
+            .collect()
     }
 
     /// bd-6jf9o, bd-c83wi: a sufficient check, much cheaper than the full
@@ -106693,7 +106705,7 @@ impl Connection {
             else {
                 return Ok(());
             };
-            let schema = self.integrity_schema();
+            let schema = self.main_table_schema();
             // Most databases have no overflow page, and then the interior
             // pages and the freelist alone account for every page; otherwise
             // the overflow chains close the count. Inside a write transaction
@@ -106833,7 +106845,7 @@ impl Connection {
 
                 // Ownership set from the connection's authoritative schema —
                 // exactly the roots integrity_check walks.
-                let schema = self.integrity_schema();
+                let schema = self.main_table_schema();
 
                 let mut owner_map = HashMap::new();
                 let mut owners = PageOwnershipSink::Resident(&mut owner_map);
@@ -108953,7 +108965,7 @@ impl Connection {
         reports: &mut IntegrityCheckReports,
     ) -> Result<()> {
         let auto_vacuum_enabled = largest_root_page != 0;
-        let mut schema = self.integrity_schema();
+        let mut schema = self.main_table_schema();
         if let Some(name) = only_table {
             schema.retain(|table| table.name.eq_ignore_ascii_case(name));
         }
@@ -280497,7 +280509,7 @@ mod first_open_ownership_tests {
                     .integrity_page_extent_in_txn(cx, txn, None)
                     .await?
                     .expect("page 1 is initialized");
-                let schema = conn.integrity_schema();
+                let schema = conn.main_table_schema();
                 Connection::page_ownership_closes_by_accounting(
                     cx,
                     txn,
