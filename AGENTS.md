@@ -81,9 +81,10 @@ directed that the useful work in them be harmonized into `main` and the worktree
   nothing unique in it when you finish.
 - Never leave finished or useful work only in a side checkout. Land it on `main` or record it in a bead.
 - The cleanup was done on 2026-12-10: every registered worktree was removed, and what had not reached `main` was
-  landed (commits 8357113b1..6fd4e611a) or left out on purpose. Every worktree, local branch and stash that existed
-  before the cleanup can be restored from `/data/projects/frankensqlite-branch-worktree-archive-2026-12-10/` (see
-  its `README.md`) and from the `refs/branch-rationalization-backup/*` refs.
+  landed (commits 8357113b1..6fd4e611a) or left out on purpose. What existed before the cleanup is kept in this
+  repository under `refs/branch-rationalization-backup/`: `branch/<name>` (local branches), `stash/<n>` (restore
+  with `git stash store`), `wt/<id>` (each worktree's HEAD) and `wt-dirty/<id>` (its tracked uncommitted changes,
+  parent 1 = that HEAD). Do not delete these refs.
 
 ---
 
