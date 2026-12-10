@@ -9,7 +9,8 @@ an in-memory script, and 8 concurrent writer processes.
 
 Every arm runs the identical SQL; each workload's final answer is compared
 with the first arm (stock sqlite3), so a fast wrong answer is flagged. Each
-run records wall time and peak RSS (wait4), and each arm records the binary's
+run records wall time, CPU time (user + system) and peak RSS (wait4), and each
+arm records the binary's
 SHA-256, its version output, and host load before and after.
 
 Run it in its own memory-capped cgroup. A runaway build (an old release grew to
@@ -149,7 +150,7 @@ def spawn(binp, db, stdin_bytes):
 
 
 def reap(p, deadline):
-    """Wait for p with a deadline; return (rc, timed_out, peak_rss_kib)."""
+    """Wait for p with a deadline; return (rc, timed_out, peak_rss_kib, cpu_s)."""
     fired = threading.Event()
 
     def kill():
@@ -161,7 +162,7 @@ def reap(p, deadline):
     _, status, usage = os.wait4(p.pid, 0)
     timer.cancel()
     p.returncode = os.waitstatus_to_exitcode(status)
-    return p.returncode, fired.is_set(), usage.ru_maxrss
+    return p.returncode, fired.is_set(), usage.ru_maxrss, usage.ru_utime + usage.ru_stime
 
 
 def run(binp, db, script, timeout):
@@ -177,11 +178,11 @@ def run(binp, db, script, timeout):
         p.stdin.close()
     except BrokenPipeError:
         pass
-    rc, timed_out, rss = reap(p, t0 + timeout)
+    rc, timed_out, rss, cpu = reap(p, t0 + timeout)
     wall = time.perf_counter() - t0
     for r in readers:
         r.join()
-    return {"s": wall, "rc": rc, "timeout": timed_out, "rss_kib": rss,
+    return {"s": wall, "cpu_s": cpu, "rc": rc, "timeout": timed_out, "rss_kib": rss,
             "out": b"".join(out).decode(errors="replace").strip(),
             "err": b"".join(err).decode(errors="replace").strip()[:300]}
 
@@ -194,6 +195,10 @@ def last_line(s):
 def summarize(runs):
     ok = [r for r in runs if not r["timeout"] and r["rc"] == 0 and "rror" not in r["err"]]
     return {"median_s": round(statistics.median(r["s"] for r in ok), 4) if ok else None,
+            # CPU time matters beside wall: fsqlite's parallel scan workers (default min(cores, 8))
+            # can win wall time by spending more total CPU than stock's single thread.
+            "median_cpu_s": round(statistics.median(r["cpu_s"] for r in ok), 4) if ok else None,
+            "all_cpu_s": [round(r["cpu_s"], 3) for r in runs],
             "all_s": [round(r["s"], 3) for r in runs],
             "peak_rss_mib": max((r["rss_kib"] for r in runs), default=0) // 1024,
             "timeouts": sum(r["timeout"] for r in runs),
@@ -216,17 +221,17 @@ def multiproc(binp, work, tag, timeout, nproc=8, nrows=500):
         p.stdin.write(("\n".join(body) + "\n").encode())
         p.stdin.close()
         procs.append(p)
-    rss, timed_out, errs = 0, False, 0
+    rss, timed_out, errs, cpu = 0, False, 0, 0.0
     for p in procs:
-        _, to, r = reap(p, t0 + timeout)
-        rss, timed_out = max(rss, r), timed_out or to
+        _, to, r, c = reap(p, t0 + timeout)
+        rss, timed_out, cpu = max(rss, r), timed_out or to, cpu + c
         errs += p.stderr.read().decode(errors="replace").count("rror")
     wall = time.perf_counter() - t0
     count = run(binp, db, "SELECT count(*) FROM e0;\n", timeout)
     # `summarize` fails a run whose `err` mentions an error, so a clean run reports nothing:
     # "0 error lines" marked every arm of this row as failed, stock included.
-    return {"s": wall, "rc": 0 if errs == 0 else 1, "timeout": timed_out, "rss_kib": rss,
-            "out": f"{last_line(count['out'])}of{nproc * nrows}",
+    return {"s": wall, "cpu_s": cpu, "rc": 0 if errs == 0 else 1, "timeout": timed_out,
+            "rss_kib": rss, "out": f"{last_line(count['out'])}of{nproc * nrows}",
             "err": f"{errs} error lines" if errs else ""}
 
 
@@ -324,7 +329,7 @@ def markdown(results):
     labels = list(results)
     base = labels[0]
     workloads = [k for k in results[base] if not k.startswith("_")]
-    head = "| workload | " + " | ".join(f"{l} s (x{base})" for l in labels) + " |"
+    head = "| workload | " + " | ".join(f"{l} wall s (x{base}) / cpu s (x{base})" for l in labels) + " |"
     lines = [head, "|" + "---|" * (len(labels) + 1)]
     for w in workloads:
         b = results[base].get(w, {})
@@ -336,8 +341,13 @@ def markdown(results):
                 continue
             ratio = (f" (x{r['median_s'] / b['median_s']:.2f})"
                      if b.get("median_s") else "")
+            cpu = ""
+            if r.get("median_cpu_s") is not None:
+                cpu = f" / {r['median_cpu_s']:.3f}"
+                if b.get("median_cpu_s"):
+                    cpu += f" (x{r['median_cpu_s'] / b['median_cpu_s']:.2f})"
             wrong = " WRONG ANSWER" if b.get("answer") and r["answer"] != b["answer"] else ""
-            cells.append(f"{r['median_s']:.3f}{ratio}{wrong}")
+            cells.append(f"{r['median_s']:.3f}{ratio}{cpu}{wrong}")
         lines.append(f"| {w} | " + " | ".join(cells) + " |")
     return "\n".join(lines) + "\n"
 
