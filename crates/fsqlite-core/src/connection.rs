@@ -108335,6 +108335,19 @@ impl Connection {
                     ),
                 })?;
 
+                // Every stored SQL record has a header length and at least one
+                // serial type. A table divider has no payload to check.
+                if check_key_order
+                    && matches!(cell.local_payload(page_bytes).first(), Some(0 | 1))
+                {
+                    return Err(FrankenError::DatabaseCorrupt {
+                        detail: format!(
+                            "Tree {} page {} cell {cell_idx}: Bad cell header size",
+                            root_page.get(),
+                            page_no.get()
+                        ),
+                    });
+                }
                 let current_key: Option<Arc<[SqliteValue]>> = if check_key_order && !page_is_table && index_order.is_some() {
                     let mut payload = cell.local_payload(page_bytes).to_vec();
                     if let Some(first_overflow) = cell.overflow_page {
