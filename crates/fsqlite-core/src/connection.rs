@@ -35683,9 +35683,9 @@ impl Connection {
             }
         };
 
-        let busy_timeout_ms = self.pragma_state.borrow().busy_timeout_ms.max(0) as u64;
-        let deadline = Duration::from_millis(busy_timeout_ms);
-        let started = self.busy_budget_start();
+        let budget = self.busy_retry_budget(cx);
+        let deadline = budget.timeout();
+        let started = budget.start();
         let mut handoff = BeginBusyRetryHandoff::default();
 
         while let Some(wait) = handoff.next_wait(started, deadline) {
@@ -35765,25 +35765,37 @@ impl Connection {
         }
     }
 
-    /// Start of the `busy_timeout` budget for a wait loop that begins now:
-    /// the armed statement's first contention if there was one (in the pager
-    /// or here), otherwise now.
-    fn busy_budget_start(&self) -> Instant {
+    /// The retry uses the operation's actual clock and cannot widen either
+    /// its supplied timeout or the connection's configured timeout.
+    fn busy_retry_budget(&self, cx: &Cx) -> BusyWaitBudget {
+        let timeout_ms =
+            u64::try_from(self.pragma_state.borrow().busy_timeout_ms.max(0)).unwrap_or(0);
+        let timeout = Duration::from_millis(timeout_ms);
+        if let Some(budget) = cx.busy_wait_budget() {
+            return budget.with_timeout(timeout);
+        }
         match &*self.busy_budget_scope.borrow() {
-            BusyBudgetScope::Inactive | BusyBudgetScope::InactiveCached(_) => Instant::now(),
-            BusyBudgetScope::Armed(budget) => budget.start(),
+            // A retry runs only after contention, so a fresh budget is cheap
+            // here; the cached one stays for the next uncontended statement.
+            BusyBudgetScope::Inactive | BusyBudgetScope::InactiveCached(_) => {
+                BusyWaitBudget::new(timeout)
+            }
+            BusyBudgetScope::Armed(budget) => budget.with_timeout(timeout),
         }
     }
 
-    /// bd-4qocc: attach the armed statement's budget to `cx` unless it
-    /// already carries one, so the pager's waits count from the same clock.
+    /// Attach the statement budget before the pager's first attempt. A caller
+    /// budget keeps its existing clock and may only become more restrictive.
     fn with_statement_busy_budget(&self, cx: Cx) -> Cx {
-        match &*self.busy_budget_scope.borrow() {
-            BusyBudgetScope::Armed(budget) if cx.busy_wait_budget().is_none() => {
-                cx.with_busy_wait_budget(budget.clone())
-            }
-            _ => cx,
-        }
+        let scope = self.busy_budget_scope.borrow();
+        let BusyBudgetScope::Armed(budget) = &*scope else {
+            return cx;
+        };
+        let effective = cx.busy_wait_budget().map_or_else(
+            || budget.clone(),
+            |provided| provided.with_timeout(budget.timeout()),
+        );
+        cx.with_busy_wait_budget(effective)
     }
 
     fn strict_multi_process_busy_refusal(
@@ -41613,9 +41625,9 @@ impl Connection {
         }
         let retry_cx = self.op_cx_after_background_status();
         retry_cx.checkpoint().map_err(|_| FrankenError::Abort)?;
-        let busy_timeout_ms = self.pragma_state.borrow().busy_timeout_ms.max(0) as u64;
-        let deadline = Duration::from_millis(busy_timeout_ms);
-        let started = self.busy_budget_start();
+        let budget = self.busy_retry_budget(&retry_cx);
+        let deadline = budget.timeout();
+        let started = budget.start();
         let mut handoff = BeginBusyRetryHandoff::default();
         while let Some(wait) = handoff.next_wait(started, deadline) {
             retry_cx.checkpoint().map_err(|_| FrankenError::Abort)?;
@@ -52766,9 +52778,9 @@ impl Connection {
             // without a second attempt.
             let retry_cx = self.op_cx_after_background_status();
             retry_cx.checkpoint().map_err(|_| FrankenError::Abort)?;
-            let busy_timeout_ms = self.pragma_state.borrow().busy_timeout_ms.max(0) as u64;
-            let deadline = Duration::from_millis(busy_timeout_ms);
-            let started = self.busy_budget_start();
+            let budget = self.busy_retry_budget(&retry_cx);
+            let deadline = budget.timeout();
+            let started = budget.start();
             let mut handoff = BeginBusyRetryHandoff::default();
             while let Some(wait) = handoff.next_wait(started, deadline) {
                 retry_cx.checkpoint().map_err(|_| FrankenError::Abort)?;
@@ -104873,10 +104885,9 @@ impl Connection {
             if matches!(commit_res, Err(FrankenError::Busy)) {
                 let busy_timeout_ms = self.pragma_state.borrow().busy_timeout_ms.max(0) as u64;
                 if busy_timeout_ms > 0 {
-                    let deadline = Duration::from_millis(busy_timeout_ms);
-                    // bd-4qocc: the first attempt's pager waits started this
-                    // statement's clock; the retries spend what is left of it.
-                    let started = self.busy_budget_start();
+                    let budget = self.busy_retry_budget(cx);
+                    let deadline = budget.timeout();
+                    let started = budget.start();
                     let mut handoff = BeginBusyRetryHandoff::default();
 
                     while let Some(wait) = handoff.next_wait(started, deadline) {
