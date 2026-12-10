@@ -897,6 +897,16 @@ impl TempTableSpillState {
         )?;
         Ok(values)
     }
+
+    fn account_removed_row(&mut self, row: &MemRow) {
+        if row.spilled.is_some() {
+            self.spilled_row_count = self.spilled_row_count.saturating_sub(1);
+        } else {
+            self.resident_bytes = self
+                .resident_bytes
+                .saturating_sub(estimate_mem_row_values_size(&row.values));
+        }
+    }
 }
 
 fn estimate_mem_row_values_size(values: &[SqliteValue]) -> usize {
@@ -1233,28 +1243,30 @@ impl MemTable {
             return Err(FrankenError::Abort);
         }
         let values = values.into();
-        let row_bytes = estimate_mem_row_values_size(&values);
-        if let Some(spill) = self.temp_spill.as_mut() {
-            if !spill.runtime.is_file_backed() {
-                if !spill.recorded_memory_only {
-                    spill.recorded_memory_only = true;
-                    spill.runtime.stats().record_memory_only_allocation();
-                }
-                let projected = spill.resident_bytes.saturating_add(row_bytes);
-                spill.runtime.check_memory_limit(projected)?;
-                spill.resident_bytes = projected;
-                self.insert(rowid, values);
-                return Ok(());
+        if let Some(spill) = self.temp_spill.as_mut()
+            && !spill.runtime.is_file_backed()
+        {
+            if !spill.recorded_memory_only {
+                spill.recorded_memory_only = true;
+                spill.runtime.stats().record_memory_only_allocation();
             }
+            let old_size = self
+                .rows
+                .binary_search_by_key(&rowid, |r| r.rowid)
+                .ok()
+                .map(|idx| &self.rows[idx])
+                .filter(|row| row.spilled.is_none())
+                .map_or(0, |row| estimate_mem_row_values_size(&row.values));
+            let projected = spill
+                .resident_bytes
+                .saturating_sub(old_size)
+                .saturating_add(estimate_mem_row_values_size(&values));
+            spill.runtime.check_memory_limit(projected)?;
         }
         self.insert(rowid, values);
-        let should_spill = if let Some(spill) = self.temp_spill.as_mut() {
-            spill.resident_bytes = spill.resident_bytes.saturating_add(row_bytes);
-            spill.resident_bytes >= spill.runtime.budget_bytes()
-        } else {
-            false
-        };
-        if should_spill {
+        if self.temp_spill.as_ref().is_some_and(|spill| {
+            spill.runtime.is_file_backed() && spill.resident_bytes >= spill.runtime.budget_bytes()
+        }) {
             self.spill_resident_rows_to_temp_file(cx)?;
         }
         Ok(())
@@ -1663,6 +1675,13 @@ impl MemTable {
             self.next_rowid = rowid.saturating_add(1);
         }
         let new_keys = self.unique_keys_for_values(&values);
+        // Undo reuses this insertion path. Charge the row here so rollback
+        // restores both the data and the cost of keeping it resident.
+        if let Some(spill) = &mut self.temp_spill {
+            spill.resident_bytes = spill
+                .resident_bytes
+                .saturating_add(estimate_mem_row_values_size(&values));
+        }
         if self.rows.last().is_none_or(|row| row.rowid < rowid) {
             self.rows_mut().push(MemRow {
                 rowid,
@@ -1676,8 +1695,8 @@ impl MemTable {
         match self.rows.binary_search_by_key(&rowid, |r| r.rowid) {
             Ok(idx) => {
                 let old = std::mem::replace(&mut self.rows_mut()[idx], MemRow { rowid, values, spilled: None });
-                if old.spilled.is_some() && let Some(spill) = self.temp_spill.as_mut() {
-                    spill.spilled_row_count = spill.spilled_row_count.saturating_sub(1);
+                if let Some(spill) = self.temp_spill.as_mut() {
+                    spill.account_removed_row(&old);
                 }
                 self.forget_unique_row(&old);
                 self.insert_unique_keys(rowid, &new_keys);
@@ -1712,9 +1731,7 @@ impl MemTable {
             let row = self.rows_mut().remove(idx);
             let now_empty = self.rows.is_empty();
             if let Some(spill) = self.temp_spill.as_mut() {
-                if row.spilled.is_some() {
-                    spill.spilled_row_count = spill.spilled_row_count.saturating_sub(1);
-                }
+                spill.account_removed_row(&row);
                 if now_empty {
                     spill.resident_bytes = 0;
                     spill.spilled_row_count = 0;
@@ -1795,7 +1812,7 @@ impl MemTable {
                 row.values.push(default_val.clone());
             }
         }
-        self.rebuild_unique_indexes();
+        self.finish_row_rewrite();
         Ok(())
     }
 
@@ -1816,7 +1833,7 @@ impl MemTable {
                 *cell = value;
             }
         }
-        self.rebuild_unique_indexes();
+        self.finish_row_rewrite();
         Ok(())
     }
 
@@ -1840,7 +1857,7 @@ impl MemTable {
                 }
             }
         }
-        self.rebuild_unique_indexes();
+        self.finish_row_rewrite();
         Ok(())
     }
 
@@ -2155,11 +2172,16 @@ impl MemTable {
         }
     }
 
-    fn rebuild_unique_indexes(&mut self) {
+    fn finish_row_rewrite(&mut self) {
+        debug_assert!(!self.has_spilled_rows(), "DDL hydrates before rebuilding UNIQUE indexes");
+        if let Some(spill) = self.temp_spill.as_mut() {
+            spill.resident_bytes = self.rows.iter().fold(0usize, |bytes, row| {
+                bytes.saturating_add(estimate_mem_row_values_size(&row.values))
+            });
+        }
         if self.unique_constraints.iter().all(|constraint| constraint.index.is_none()) {
             return;
         }
-        debug_assert!(!self.has_spilled_rows(), "DDL hydrates before rebuilding UNIQUE indexes");
         let rows_ref = Arc::clone(&self.rows);
         let encoding = self.unique_key_encoding();
         let constraints = Arc::make_mut(&mut self.unique_constraints);
@@ -10832,7 +10854,6 @@ impl MemDatabase {
         let values = values.into();
         if let Some(table) = self.tables.get_mut(&root_page) {
             let prev_next_rowid = table.next_rowid;
-            let prev_resident_bytes = table.temp_spill.as_ref().map(|s| s.resident_bytes);
             let old_values = table
                 .rows
                 .binary_search_by_key(&rowid, |r| r.rowid)
@@ -10852,11 +10873,6 @@ impl MemDatabase {
                     }
                 }
                 table.next_rowid = prev_next_rowid;
-                if let (Some(spill), Some(prev_bytes)) =
-                    (table.temp_spill.as_mut(), prev_resident_bytes)
-                {
-                    spill.resident_bytes = prev_bytes;
-                }
                 return Err(err);
             }
             self.push_undo(MemDbUndoOp::UpsertRow {
@@ -10919,7 +10935,6 @@ impl MemDatabase {
         let mut values = values.into();
         if let Some(table) = self.tables.get_mut(&root_page) {
             let prev_next_rowid = table.next_rowid;
-            let prev_resident_bytes = table.temp_spill.as_ref().map(|s| s.resident_bytes);
             let rowid = table.next_rowid_hint();
             if let Some(column) = rowid_value_column
                 && let Some(value) = values.get_mut(column)
@@ -10945,11 +10960,6 @@ impl MemDatabase {
                     }
                 }
                 table.next_rowid = prev_next_rowid;
-                if let (Some(spill), Some(prev_bytes)) =
-                    (table.temp_spill.as_mut(), prev_resident_bytes)
-                {
-                    spill.resident_bytes = prev_bytes;
-                }
                 return Err(err);
             }
             self.push_undo(MemDbUndoOp::UpsertRow {
@@ -10978,8 +10988,8 @@ impl MemDatabase {
         let values = values.into_owned();
         let prev_next_rowid = table.next_rowid;
         let row = table.rows_mut().remove(index);
-        if row.spilled.is_some() && let Some(spill) = table.temp_spill.as_mut() {
-            spill.spilled_row_count = spill.spilled_row_count.saturating_sub(1);
+        if let Some(spill) = table.temp_spill.as_mut() {
+            spill.account_removed_row(&row);
         }
         table.remove_unique_entries(row.rowid, &values);
         self.push_undo(MemDbUndoOp::DeleteRow { root_page, rowid: row.rowid, values, prev_next_rowid });
