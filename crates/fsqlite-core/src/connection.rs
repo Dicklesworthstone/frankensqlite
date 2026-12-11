@@ -39017,20 +39017,33 @@ impl Connection {
                 });
             }
             let started = registry.acquired_at();
-            let Ok(plan_ref) = self.plan_concurrent_commit_with_registry(
+            let plan_ref = match self.plan_concurrent_commit_with_registry(
                 &mut registry,
                 &pending_conflict_pages,
                 &freed_pending_pages,
                 false,
                 &mut concurrent_plan,
-            ) else {
-                drop(registry);
-                *self.active_txn.borrow_mut() = Some(txn);
-                self.txn_metrics_mark_started_for_write();
-                return Outcome::Handoff(Handoff::Resolve {
-                    cached_entry,
-                    dispatch,
-                });
+            ) {
+                Ok(plan_ref) => plan_ref,
+                Err(error) => {
+                    drop(registry);
+                    *self.active_txn.borrow_mut() = Some(txn);
+                    self.txn_metrics_mark_started_for_write();
+                    // A rejected plan (FCW conflict, SSI abort) has already
+                    // removed and aborted this transaction's MVCC session, so
+                    // the async resolve would re-plan without one and report
+                    // "missing session" in place of the conflict.
+                    if self.concurrent_session_id.borrow().is_none() {
+                        return Outcome::Handoff(Handoff::RollbackError {
+                            cached_entry,
+                            error,
+                        });
+                    }
+                    return Outcome::Handoff(Handoff::Resolve {
+                        cached_entry,
+                        dispatch,
+                    });
+                }
             };
             let Ok(lease) = Self::mark_concurrent_commit_publication_pending(&mut registry, plan_ref)
             else {
@@ -39385,16 +39398,26 @@ impl Connection {
             }
             let started = want_commit_metrics.then(|| registry.acquired_at());
             let begin_seq = registry.get(session_id).map(|handle| handle.snapshot().high);
-            let Ok(plan_ref) = self.plan_concurrent_commit_with_registry(
+            let plan_ref = match self.plan_concurrent_commit_with_registry(
                 &mut registry,
                 &pending_conflict_pages,
                 &freed_pending_pages,
                 false,
                 &mut concurrent_plan,
-            ) else {
-                drop(registry);
-                *self.active_txn.borrow_mut() = Some(txn);
-                return Outcome::Fallback;
+            ) {
+                Ok(plan_ref) => plan_ref,
+                Err(error) => {
+                    drop(registry);
+                    *self.active_txn.borrow_mut() = Some(txn);
+                    // A rejected plan (FCW conflict, SSI abort) has already
+                    // removed and aborted this transaction's MVCC session: the
+                    // async COMMIT would re-plan without one and report
+                    // "missing session" in place of the conflict.
+                    if self.concurrent_session_id.borrow().is_none() {
+                        return Outcome::RefusedError(error);
+                    }
+                    return Outcome::Fallback;
+                }
             };
             let Ok(lease) = Self::mark_concurrent_commit_publication_pending(&mut registry, plan_ref)
             else {
@@ -47141,7 +47164,7 @@ impl Connection {
         params: Option<&[SqliteValue]>,
         autocommit_hint: Option<&mut Option<AutocommitTableAppendHint>>,
     ) -> Result<SyncDirectInsertOutcome> {
-        match self.try_execute_prepared_direct_simple_insert_row_sync(
+        let outcome = match self.try_execute_prepared_direct_simple_insert_row_sync(
             execution_cx,
             table_name,
             direct,
@@ -47154,7 +47177,14 @@ impl Connection {
                 Ok(SyncDirectInsertOutcome::Completed(None))
             }
             other => other,
+        };
+        // The row ran on the direct lane whether it was written, skipped or
+        // refused (a conflict, a constraint); the async lane counts a row on
+        // entry, so a Fallback is counted there instead.
+        if hot_path_profile_enabled() && !matches!(outcome, Ok(SyncDirectInsertOutcome::Fallback)) {
+            FSQLITE_PREPARED_DIRECT_INSERT_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
         }
+        outcome
     }
 
     /// Cursor-free synchronous fast path for file-backed direct-simple INSERT
@@ -47514,9 +47544,6 @@ impl Connection {
                 }
                 #[cfg(not(debug_assertions))]
                 let _ = used_autocommit_hint;
-                if profile_enabled {
-                    FSQLITE_PREPARED_DIRECT_INSERT_EXECUTIONS.fetch_add(1, AtomicOrdering::Relaxed);
-                }
                 fsqlite_vdbe::engine::record_external_insert_path_metric(true);
                 record_hot_path_duration(
                     &FSQLITE_PREPARED_DIRECT_INSERT_BTREE_INSERT_TIME_NS,
