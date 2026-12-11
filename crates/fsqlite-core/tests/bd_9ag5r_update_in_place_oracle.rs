@@ -426,10 +426,12 @@ fn explain_marks_only_rowid_preserving_updates_for_in_place_rewrite() {
             ("UPDATE h SET v = v * 2", KEEPS_ROWID_NO_RESTORE),
             ("UPDATE h SET rowid = rowid + 1", MOVES_ROWID),
             ("UPDATE h SET _rowid_ = 9 WHERE v = 1", MOVES_ROWID),
-            // A UNIQUE index, even on a column the UPDATE leaves alone, keeps
-            // the restore; a plain index does not need it.
+            // A UNIQUE index the UPDATE modifies keeps the restore: only it can
+            // make the rewrite conflict. One the UPDATE leaves alone is not
+            // touched (f3c99f29d, bd-fpr5g lever 7), so it needs none, like a
+            // plain index.
             ("UPDATE u SET v = v + 1", KEEPS_ROWID),
-            ("UPDATE u SET w = 1", KEEPS_ROWID),
+            ("UPDATE u SET w = 1", KEEPS_ROWID_NO_RESTORE),
             ("UPDATE u SET id = 5 WHERE id = 7", MOVES_ROWID),
             ("UPDATE n SET v = v + 1", KEEPS_ROWID_NO_RESTORE),
         ] {
