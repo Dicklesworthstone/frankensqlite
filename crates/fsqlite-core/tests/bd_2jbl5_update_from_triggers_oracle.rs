@@ -67,11 +67,15 @@ async fn frank_run(conn: &Connection, sql: &str) -> Result<Vec<Vec<SqliteValue>>
         .map_err(|e| e.to_string())
 }
 
-fn stock_run(conn: &rusqlite::Connection, sql: &str) -> Result<Vec<Vec<SqliteValue>>, String> {
+fn stock_run(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    params: &[Value],
+) -> Result<Vec<Vec<SqliteValue>>, String> {
     let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
     let width = stmt.column_count();
     let rows = stmt
-        .query_map([], |row| {
+        .query_map(rusqlite::params_from_iter(params), |row| {
             (0..width)
                 .map(|i| row.get::<_, Value>(i).map(value))
                 .collect::<rusqlite::Result<Vec<_>>>()
@@ -208,7 +212,7 @@ async fn run_case(
     let frank_before = single_integer(&frank_rows(frank, "SELECT total_changes()").await);
     let stock_before = single_integer(&stock_rows(&stock, "SELECT total_changes()"));
     let frank_result = frank_run(frank, sql).await;
-    let stock_result = stock_run(&stock, sql);
+    let stock_result = stock_run(&stock, sql, &[]);
     match (&frank_result, &stock_result) {
         (Ok(f), Ok(s)) if f != s => failures.push(format!(
             "{label} :: RETURNING differs:\n  frank {f:?}\n  stock {s:?}"
@@ -415,5 +419,152 @@ fn replayed_update_or_rollback_reports_the_constraint_error() {
         let check = "SELECT (SELECT group_concat(b) FROM u), (SELECT count(*) FROM log)";
         assert_eq!(frank_rows(&frank, check).await, stock_rows(&stock, check));
         frank.close().await.expect("close");
+    });
+}
+
+const SELECT_FROM_SETUP: &str = "
+    CREATE TABLE b(k, w, g); CREATE TABLE c(w, g, n);
+    INSERT INTO b VALUES (1, 7, 1), (2, 8, 2), (3, 9, 3);
+    INSERT INTO c VALUES (7, 1, 100), (8, 22, 200), (10, 4, 400);
+    CREATE VIEW source_view AS SELECT k, w FROM b;
+    CREATE VIRTUAL TABLE spatial_source USING rtree(id, lo, hi);
+    INSERT INTO spatial_source VALUES (1, 100, 101), (2, 200, 201);
+    CREATE TABLE log(id, old_v, new_v);
+    INSERT INTO u VALUES (1, 10, -99), (2, 20, -99), (3, 30, -99), (4, 40, -99);
+";
+
+const SELECT_FROM_RESET: &str = "BEGIN; DELETE FROM u; DELETE FROM log;
+    INSERT INTO u VALUES (1, 10, -99), (2, 20, -99), (3, 30, -99), (4, 40, -99);
+    COMMIT;";
+
+const SELECT_FROM_CASES: [&str; 16] = [
+    "UPDATE u SET v = c.n + ?1 FROM b JOIN c USING(w) WHERE u.id = b.k",
+    "UPDATE u SET v = c.n + ?1 FROM b JOIN c USING(w, g) WHERE u.id = b.k",
+    "UPDATE u SET v = c.n + ?1 FROM b NATURAL JOIN c WHERE u.id = b.k",
+    "UPDATE u SET v = coalesce(c.n, -1) + ?1 FROM b LEFT JOIN c USING(w) \
+     WHERE u.id = b.k",
+    "UPDATE u SET v = coalesce(c.n, -1) + ?1 FROM b NATURAL LEFT JOIN c \
+     WHERE u.id = b.k",
+    "UPDATE u SET v = c.n + ?1 FROM b RIGHT JOIN c USING(w) WHERE u.id = w - 6",
+    "UPDATE u SET v = coalesce(c.n, -1) + ?1 FROM b FULL JOIN c USING(w) \
+     WHERE u.id = w - 6",
+    "UPDATE u AS target SET v = w + ?1 FROM b JOIN c USING(w) \
+     WHERE target.id = b.k AND w >= 7 RETURNING id, v, g",
+    "UPDATE u SET (v, g) = (w + ?1, coalesce(c.n, 0)) FROM b LEFT JOIN c USING(w) \
+     WHERE u.id = b.k RETURNING id, v, g",
+    "UPDATE u SET v = w + ?1 FROM b JOIN c USING(w) \
+     WHERE u.id = b.k AND w < 0 RETURNING id, v",
+    "UPDATE u SET v = w + ?1 FROM b JOIN c USING(w) \
+     WHERE u.id = b.k AND b.k = 1 RETURNING id, v",
+    // Plain ON joins retain the compiled lane.
+    "UPDATE u SET v = c.n + ?1 FROM b JOIN c ON b.w = c.w WHERE u.id = b.k",
+    "UPDATE u SET v = s.w + ?1 FROM source_view AS s WHERE u.id = s.k RETURNING id, v",
+    "UPDATE u SET v = j.value + ?1 FROM json_each('[100, 200]') AS j \
+     WHERE u.id = CAST(j.key AS INTEGER) + 1 RETURNING id, v",
+    "UPDATE u SET v = c.n + ?1 FROM (b JOIN c ON b.w = c.w) WHERE u.id = b.k",
+    "UPDATE u SET v = s.lo + ?1 FROM spatial_source AS s WHERE u.id = s.id RETURNING id, v",
+];
+
+/// The FROM join's semantics survive both preparation and row replay, with
+/// exactly one statement-level change count and each trigger firing once.
+/// Reuse each database for the cases to keep file-backed coverage inexpensive.
+#[test]
+fn update_from_select_sources_and_coalesced_joins_match_stock() {
+    asupersync::test_utils::run_test(|| async {
+        for without_rowid in [false, true] {
+            for file_backed in [false, true] {
+                for triggers in [false, true] {
+                    let dir = tempfile::tempdir().expect("temp dir");
+                    let path = dir.path().join("from-joins.db");
+                    let frank = Connection::open(if file_backed {
+                        path.to_str().expect("UTF-8 path")
+                    } else {
+                        ":memory:"
+                    })
+                    .await
+                    .expect("open");
+                    frank.execute("PRAGMA synchronous = OFF").await.expect("sync");
+                    let stock = rusqlite::Connection::open_in_memory().expect("stock open");
+                    let suffix = if without_rowid { " WITHOUT ROWID" } else { "" };
+                    let setup = format!(
+                        "CREATE TABLE u(id INTEGER PRIMARY KEY, v, g){suffix}; \
+                         {SELECT_FROM_SETUP}"
+                    );
+                    frank.execute_batch(&setup).await.expect("frank setup");
+                    stock.execute_batch(&setup).expect("stock setup");
+                    if triggers {
+                        let trigger = "CREATE TRIGGER log_update AFTER UPDATE ON u BEGIN
+                            INSERT INTO log VALUES (new.id, old.v, new.v);
+                            END;";
+                        frank.execute(trigger).await.expect("frank trigger");
+                        stock.execute_batch(trigger).expect("stock trigger");
+                    }
+
+                    for prepared in [false, true] {
+                        for sql in SELECT_FROM_CASES {
+                            let label = format!(
+                                "without_rowid={without_rowid}, file={file_backed}, \
+                                 triggers={triggers}, prepared={prepared}: {sql}"
+                            );
+                            frank.execute_batch(SELECT_FROM_RESET).await.expect("frank reset");
+                            stock.execute_batch(SELECT_FROM_RESET).expect("stock reset");
+                            let frank_before =
+                                single_integer(&frank_rows(&frank, "SELECT total_changes()").await);
+                            let stock_before =
+                                single_integer(&stock_rows(&stock, "SELECT total_changes()"));
+                            let params = [SqliteValue::Integer(5)];
+                            let result = if prepared {
+                                frank
+                                    .prepare(sql)
+                                    .await
+                                    .unwrap_or_else(|error| panic!("{label}: prepare: {error}"))
+                                    .query_with_params(&params)
+                                    .await
+                            } else {
+                                frank.query_with_params(sql, &params).await
+                            };
+                            let mut actual: Vec<Vec<SqliteValue>> = result
+                                .unwrap_or_else(|error| panic!("{label}: {error}"))
+                                .iter()
+                                .map(|row| row.values().to_vec())
+                                .collect();
+                            let mut expected = stock_run(&stock, sql, &[Value::Integer(5)])
+                                .unwrap_or_else(|error| panic!("{label}: stock: {error}"));
+                            // SQLite does not promise RETURNING row order.
+                            actual.sort();
+                            expected.sort();
+                            assert_eq!(actual, expected, "{label}: RETURNING");
+                            for query in [
+                                "SELECT id, v, g FROM u ORDER BY id",
+                                "SELECT id, old_v, new_v FROM log ORDER BY id",
+                                "SELECT changes()",
+                            ] {
+                                assert_eq!(
+                                    frank_rows(&frank, query).await,
+                                    stock_rows(&stock, query),
+                                    "{label}: {query}"
+                                );
+                            }
+                            let frank_delta = single_integer(
+                                &frank_rows(&frank, "SELECT total_changes()").await,
+                            ) - frank_before;
+                            let stock_delta =
+                                single_integer(&stock_rows(&stock, "SELECT total_changes()"))
+                                    - stock_before;
+                            assert_eq!(frank_delta, stock_delta, "{label}: total_changes delta");
+                        }
+                    }
+                    frank.close().await.expect("close");
+                    if file_backed {
+                        let checker = rusqlite::Connection::open_with_flags(
+                            path,
+                            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                        )
+                        .expect("stock check file");
+                        assert_eq!(check_stock_integrity(&checker), ["ok"]);
+                    }
+                }
+            }
+        }
     });
 }

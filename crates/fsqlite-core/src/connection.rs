@@ -55328,6 +55328,7 @@ impl Connection {
                 let computes_new_images =
                     has_before_update || has_after_update || self.fk_cascade_propagation_enabled();
                 let update_from_present = effective_update.from.is_some();
+                let from_needs_select_path = self.update_from_needs_select_path(&effective_update);
                 let set_needs_select_path = Self::update_set_pairs(&effective_update)
                     .is_ok_and(|set_pairs| {
                         set_pairs.iter().any(|(_, value)| {
@@ -55376,7 +55377,8 @@ impl Connection {
                         &effective_update.table,
                         effective_update.where_clause.as_ref(),
                     );
-                let needs_row_by_row_replay = set_needs_select_path
+                let needs_row_by_row_replay = from_needs_select_path
+                    || set_needs_select_path
                     || (returning_needs_select_path && !pins_one_row)
                     || ((computes_new_images || update_may_fire_replace_callbacks)
                         && (effective_update.from.is_some() || !pins_one_row));
@@ -55450,12 +55452,15 @@ impl Connection {
                 }
                 if let Some((locator_columns, set_columns, locator_rows)) = replay_locators
                     && (locator_rows.len() > 1
+                        || from_needs_select_path
                         || set_needs_select_path
                         || returning_needs_select_path)
                 {
                     self.log_mem_execution_fallback(
                         "update",
-                        if set_needs_select_path {
+                        if from_needs_select_path {
+                            "update_row_by_row_from_select_fallback"
+                        } else if set_needs_select_path {
                             "update_row_by_row_correlated_set_fallback"
                         } else if returning_needs_select_path {
                             "update_row_by_row_correlated_returning_fallback"
@@ -65735,7 +65740,38 @@ impl Connection {
         Ok(self.targets_shadowed_main(&update.table.name)
             || self.main_target_is_temp_only(&update.table.name)
             || self.view_index_of(&update.table.name.name).is_some()
+            || self.update_from_needs_select_path(update)
             || determine_attached_update_schema(update, &registry)?.is_some())
+    }
+
+    /// The compiled UPDATE join opens named B-trees and supports only inner
+    /// and cross joins with ON predicates. Other FROM shapes use the existing
+    /// SELECT-backed replay, which resolves views and virtual-table sources,
+    /// preserves USING/NATURAL coalescing, and performs outer null extension.
+    /// Keep this decision shared by preparation and execution: preparing must
+    /// not compile a source that execution will materialize through SELECT.
+    fn update_from_needs_select_path(&self, update: &fsqlite_ast::UpdateStatement) -> bool {
+        let source_needs_select = |source: &TableOrSubquery| match source {
+            TableOrSubquery::Table { name, .. } => {
+                self.view_index_of(&name.name).is_some()
+                    || self.has_live_vtab_instance(&name.name)
+            }
+            TableOrSubquery::Subquery { .. }
+            | TableOrSubquery::TableFunction { .. }
+            | TableOrSubquery::ParenJoin(_) => true,
+        };
+        update.from.as_ref().is_some_and(|from| {
+            source_needs_select(&from.source)
+                || from.joins.iter().any(|join| {
+                    source_needs_select(&join.table)
+                        || join.join_type.natural
+                        || matches!(join.constraint, Some(JoinConstraint::Using(_)))
+                        || matches!(
+                            join.join_type.kind,
+                            JoinKind::Left | JoinKind::Right | JoinKind::Full
+                        )
+                })
+        })
     }
 
     fn prepared_delete_requires_deferred_dispatch(
@@ -73003,8 +73039,10 @@ impl Connection {
 
     /// bd-2jbl5: the SELECT that finds the rows an `UPDATE ... FROM` touches.
     /// The target leads and the FROM sources cross-join after it, so the WHERE
-    /// (and any ON) can name both the target and the FROM aliases, as in the
-    /// UPDATE itself. Anonymous placeholders keep their order: projected SET
+    /// can name both the target and the FROM aliases, as in the UPDATE itself.
+    /// USING/NATURAL and outer joins retain their FROM grouping: the target
+    /// must not contribute extra join keys or be null-extended by a source's
+    /// RIGHT/FULL join. Anonymous placeholders keep their order: projected SET
     /// values come before FROM and WHERE in both statements.
     fn build_update_from_target_select(
         update: &fsqlite_ast::UpdateStatement,
@@ -73016,17 +73054,31 @@ impl Connection {
         if let (Some(from), SelectCore::Select { from: Some(target_from), .. }) =
             (&update.from, &mut select.body.select)
         {
+            let preserve_source_group = from.joins.iter().any(|join| {
+                join.join_type.natural
+                    || matches!(join.constraint, Some(JoinConstraint::Using(_)))
+                    || matches!(
+                        join.join_type.kind,
+                        JoinKind::Left | JoinKind::Right | JoinKind::Full
+                    )
+            });
             target_from.joins.reserve(1 + from.joins.len());
             target_from.joins.push(fsqlite_ast::JoinClause {
                 join_type: fsqlite_ast::JoinType {
                     natural: false,
                     kind: JoinKind::Cross,
                 },
-                table: from.source.clone(),
+                table: if preserve_source_group {
+                    TableOrSubquery::ParenJoin(Box::new(from.clone()))
+                } else {
+                    from.source.clone()
+                },
                 constraint: None,
                 omitted_using: Vec::new(),
             });
-            target_from.joins.extend(from.joins.iter().cloned());
+            if !preserve_source_group {
+                target_from.joins.extend(from.joins.iter().cloned());
+            }
         }
         select
     }
