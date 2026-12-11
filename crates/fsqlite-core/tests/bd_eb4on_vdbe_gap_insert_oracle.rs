@@ -52,12 +52,13 @@ fn range_cte_insert(verb: &str, prefix: &str, lo: i64, hi: i64) -> String {
 /// VDBE `Insert` lane, NOT prepared `?1, ?2` parameter binding) and
 /// `INSERT ... SELECT`.
 fn vdbe_gap_script(begin: &str) -> Vec<String> {
-    let mut ops = Vec::new();
-    ops.push("BEGIN".to_owned());
-    ops.push(range_cte_insert("INSERT", "b", 1, 1000));
-    ops.push(range_cte_insert("INSERT", "b", 3001, 4000));
-    ops.push(range_cte_insert("INSERT", "b", 6001, 7000));
-    ops.push("COMMIT".to_owned());
+    let mut ops = vec![
+        "BEGIN".to_owned(),
+        range_cte_insert("INSERT", "b", 1, 1000),
+        range_cte_insert("INSERT", "b", 3001, 4000),
+        range_cte_insert("INSERT", "b", 6001, 7000),
+        "COMMIT".to_owned(),
+    ];
 
     // 1. In-order SQL-text gap inserts below max (fills & splits leaves many times).
     ops.push(begin.to_owned());
