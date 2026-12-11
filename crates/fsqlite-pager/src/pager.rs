@@ -47921,12 +47921,18 @@ mod tests {
 
                 let mut txn = pager.begin(&cx, TransactionMode::Immediate).await.unwrap();
                 let dirty_page = PageNumber::ONE;
+                // Since 3ec355b58 (bd-w4pr1.13.10) the refresh at begin caches
+                // the verified committed page 1 when a buffer is free, which
+                // here is the pool's only one. This case needs a cache holding
+                // nothing but one dirty page, so drop that clean image first.
+                pager.cache.evict(dirty_page);
                 pager
                     .cache
                     .insert_fresh(dirty_page, |bytes| bytes[0] = 0xD1)
                     .unwrap();
                 assert_eq!(pager.pool.total_buffers(), 1);
                 assert_eq!(pager.pool.available(), 0);
+                assert_eq!(pager.cache.metrics_snapshot().cached_pages, 1);
 
                 vfs.arm_after_db_writes(0);
                 let error = txn

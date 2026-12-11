@@ -251608,11 +251608,16 @@ mod tests {
 
     /// GH #340: an unresolvable primary-key collation must FAIL CLOSED.
     ///
-    /// A collation registered on the source connection is not reachable from
-    /// the compatibility builder. Ordering the rebuilt table by BINARY instead
-    /// would produce a tree whose physical order contradicts its own declared
-    /// schema — a malformed image that still reports a successful VACUUM. The
-    /// builder must refuse instead, and must not publish an output.
+    /// Since 394d901ae a rebuild carries the source connection's collation
+    /// registry, so a collation that connection registered is preserved
+    /// (`collation_oracle::vacuum_preserves_application_collations_and_builtin_overrides`
+    /// checks it against stock). A collation the schema declares but the
+    /// connection running VACUUM INTO never registered cannot be resolved.
+    /// Ordering the rebuilt table by BINARY instead would produce a tree whose
+    /// physical order contradicts its own declared schema — a malformed image
+    /// that still reports a successful VACUUM. The builder must refuse
+    /// instead, as stock does ("no such collation sequence"), and must not
+    /// publish an output.
     ///
     /// This is the test that fails if the refusal is downgraded to a silent
     /// BINARY fallback.
@@ -251639,21 +251644,26 @@ mod tests {
             let source_path_str = source_path.to_string_lossy().into_owned();
             let target_path_str = target_path.to_string_lossy().into_owned();
 
-            let conn = Connection::open(&source_path_str).await.unwrap();
-            conn.register_collation_function(AppOrdering);
-            conn.execute(
-                "CREATE TABLE wr (\
-                   k TEXT COLLATE APP_ORDERING NOT NULL, \
-                   v TEXT, \
-                   PRIMARY KEY (k)\
-                 ) WITHOUT ROWID;",
-            )
-            .await
-            .unwrap();
-            conn.execute("INSERT INTO wr(k, v) VALUES ('alpha', 'a'), ('bravo', 'b');")
+            let creator = Connection::open(&source_path_str).await.unwrap();
+            creator.register_collation_function(AppOrdering);
+            creator
+                .execute(
+                    "CREATE TABLE wr (\
+                       k TEXT COLLATE APP_ORDERING NOT NULL, \
+                       v TEXT, \
+                       PRIMARY KEY (k)\
+                     ) WITHOUT ROWID;",
+                )
                 .await
                 .unwrap();
+            creator
+                .execute("INSERT INTO wr(k, v) VALUES ('alpha', 'a'), ('bravo', 'b');")
+                .await
+                .unwrap();
+            creator.close().await.unwrap();
 
+            // A connection that never registered APP_ORDERING.
+            let conn = Connection::open(&source_path_str).await.unwrap();
             let error = conn
                 .execute_with_params(
                     "VACUUM INTO ?1;",
@@ -316836,10 +316846,14 @@ mod pager_routing_tests {
                 profile.pager_publication_refreshes, 0,
                 "single-writer BEGIN should reuse the opened pager txn visibility instead of prebinding pager publication first: {profile:?}"
             );
+            // Nothing changed since the last publication, so pager.begin
+            // writes none: bce37aa55 skips the no-op seqlock write that this
+            // used to count as the one publication. A rebind before begin, or
+            // a second publication, still shows here.
             assert_eq!(
                 publication_writes_after.saturating_sub(publication_writes_before),
-                1,
-                "single-writer BEGIN should publish once through pager.begin instead of rebinding before opening the txn"
+                0,
+                "single-writer BEGIN on an unchanged database should publish nothing, neither a rebind before opening the txn nor a no-op write in pager.begin"
             );
             conn.execute("ROLLBACK;").await.unwrap();
         });
@@ -316881,10 +316895,11 @@ mod pager_routing_tests {
                 profile.memdb_refresh_count, 0,
                 "single-writer autocommit BEGIN should defer stale MemDB reload work until after pager.begin succeeds: {profile:?}"
             );
+            // As above: bce37aa55 skips pager.begin's no-op publication.
             assert_eq!(
                 publication_writes_after.saturating_sub(publication_writes_before),
-                1,
-                "single-writer autocommit BEGIN should publish once via pager.begin, not before and during begin"
+                0,
+                "single-writer autocommit BEGIN on an unchanged database should publish nothing, neither before nor during pager.begin"
             );
             conn.resolve_autocommit_txn_with_capture_and_cx(true, false, false, &cx)
                 .await
