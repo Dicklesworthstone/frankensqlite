@@ -6575,11 +6575,33 @@ where
                 };
                 let header = fsqlite_types::DatabaseHeader::from_bytes(&bytes)
                     .map_err(|_| FrankenError::BusyRecovery)?;
-                if header.read_version != 1
-                    || header.write_version != 1
+                // bd-ffxhe: a WAL-format page one is no peer transition, but
+                // it is this handle's own empty state when the handle last
+                // saw the WAL shorter than its header and caches no frame (a
+                // cleanly closed WAL reopened lazily, bd-w4pr1.13.10, or the
+                // WAL an empty-database page_size change reinstalls). Open
+                // binds exactly that state (bd-yxqs9); refusing it here made
+                // leaving WAL before the first write fail. A handle that
+                // cached frames still needs the rollback header above.
+                let rollback_format = header.read_version == 1 && header.write_version == 1;
+                let own_headerless_wal = !rollback_format
+                    && header.read_version == 2
+                    && header.write_version == 2
+                    && self.inner.wal.is_headerless()
+                    && self.inner.wal.frame_count() == 0;
+                if !(rollback_format || own_headerless_wal)
                     || header.page_size.get() != self.page_size
                 {
                     return Err(FrankenError::BusyRecovery);
+                }
+                if own_headerless_wal {
+                    // A header-less WAL binds only to an index that publishes
+                    // no frame; the view refuses any other and requests
+                    // recovery for it.
+                    self.inner.native_checkpoint_view(cx).await?;
+                    if !self.inner.wal.is_headerless() || self.inner.wal.frame_count() != 0 {
+                        return Err(FrankenError::BusyRecovery);
+                    }
                 }
                 #[cfg(all(feature = "native", any(unix, windows)))]
                 if let Some(binding) = &self.namespace_binding {
@@ -18857,6 +18879,146 @@ mod tests {
             "validation retains the exact main descriptor"
         );
         main.close(&cx).unwrap();
+    }
+
+    /// bd-ffxhe: a handle that last saw the WAL shorter than its header and
+    /// caches no frame retires its own zero-byte WAL while page one is still
+    /// in WAL format, which leaving WAL before the first write requires. The
+    /// same handle still refuses when page one names another page size or the
+    /// shared index publishes a frame (the stale-frames case is the control
+    /// above).
+    #[cfg(all(feature = "native", unix))]
+    #[test]
+    fn test_native_zero_wal_retirement_admits_own_headerless_wal() {
+        use fsqlite_wal::wal_index::publish_shared_wal_index_header;
+
+        let cx = test_cx();
+        for case in ["own_empty_wal", "page_size", "index_frame"] {
+            let vfs = CheckpointHandoffFaultVfs::new();
+            let SyntheticSharedPublication {
+                _pager: pager,
+                adapter,
+                region,
+                baseline,
+            } = synthetic_shared_publication(&vfs, &cx);
+            // The fixture seeds unrelated bytes; nBackfill and the reader
+            // marks must describe the zero-frame index.
+            for offset in [96, 128] {
+                region
+                    .atomic_store_u32_ne(offset, 0, std::sync::atomic::Ordering::Release)
+                    .unwrap();
+            }
+            let mut wal = match adapter.into_inner() {
+                Ok(wal) => wal,
+                Err(retained) => panic!(
+                    "{case}: zero-frame fixture retained state: publication={}, reader={}, recovery={}",
+                    retained.has_pending_publication(),
+                    retained.native_read_binding.is_some(),
+                    retained.native_recovery_requested.is_some(),
+                ),
+            };
+            wal.file_mut().truncate(&cx, 0).unwrap();
+            wal.close(&cx).unwrap();
+            // Rebind as the path refresh does for a WAL shorter than its header.
+            let (wal_file, _) = vfs
+                .open(
+                    &cx,
+                    Some(Path::new("test.db-wal")),
+                    VfsOpenFlags::READWRITE | VfsOpenFlags::WAL,
+                )
+                .unwrap();
+            let db_path = pager.db_path();
+            let mut backend = PathRefreshingWalBackend::new(
+                vfs.clone(),
+                db_path,
+                "test.db-wal",
+                PAGE_SIZE,
+                WalFile::open_headerless(wal_file, PAGE_SIZE),
+                true,
+                None,
+            );
+            backend
+                .attach_wal_index_shm_source(pager.wal_index_shm_source().unwrap())
+                .unwrap();
+            assert!(backend.inner.wal.is_headerless());
+            assert_eq!(backend.inner.wal.frame_count(), 0);
+            let (mut path_file, _) = vfs
+                .open(
+                    &cx,
+                    Some(Path::new("test.db-wal")),
+                    VfsOpenFlags::READWRITE | VfsOpenFlags::WAL,
+                )
+                .unwrap();
+            assert_eq!(
+                path_file.file_identity().unwrap(),
+                backend.inner.wal.file().file_identity().unwrap(),
+                "{case}: the handle and the path name one zero-byte WAL"
+            );
+            path_file.close(&cx).unwrap();
+
+            let (mut main, _) = vfs
+                .open(
+                    &cx,
+                    Some(db_path),
+                    VfsOpenFlags::READWRITE | VfsOpenFlags::MAIN_DB,
+                )
+                .unwrap();
+            let page_size = if case == "page_size" {
+                fsqlite_types::PageSize::new(PAGE_SIZE * 2).unwrap()
+            } else {
+                fsqlite_types::PageSize::new(PAGE_SIZE).unwrap()
+            };
+            let header = fsqlite_types::DatabaseHeader {
+                read_version: 2,
+                write_version: 2,
+                page_count: 1,
+                page_size,
+                ..fsqlite_types::DatabaseHeader::default()
+            };
+            let mut main_image = sample_page(0xA5);
+            main_image[..fsqlite_types::DATABASE_HEADER_SIZE]
+                .copy_from_slice(&header.to_bytes().unwrap());
+            main.write(&cx, &main_image, 0)
+                .expect("seed WAL-format main header");
+            main.sync(&cx, SyncFlags::FULL).unwrap();
+            if case == "index_frame" {
+                let mut published = baseline;
+                published.mx_frame = 1;
+                published.update_checksum().unwrap();
+                publish_shared_wal_index_header(&region, &published).unwrap();
+            }
+            let shared_before = region.lock().to_vec();
+
+            let validated = backend.validate_empty_wal_for_retirement(&cx).wait();
+            let retired = backend.retire_empty_wal(&cx).wait();
+            if case == "own_empty_wal" {
+                validated.expect("own header-less zero-frame WAL may retire");
+                retired.expect("finish own header-less WAL retirement");
+                assert!(backend.inner.native_recovery_requested.is_none());
+            } else {
+                for result in [validated, retired] {
+                    assert!(
+                        matches!(result, Err(FrankenError::BusyRecovery)),
+                        "{case}: refused, got {result:?}"
+                    );
+                }
+                assert_eq!(
+                    backend.inner.native_recovery_requested.is_some(),
+                    case == "index_frame",
+                    "{case}: only a published frame requests recovery"
+                );
+            }
+            assert_eq!(backend.inner.wal.file().file_size(&cx).unwrap(), 0);
+            assert!(!backend.inner.has_pending_publication());
+            assert_eq!(region.lock().to_vec(), shared_before);
+            let mut observed = vec![0; main_image.len()];
+            assert_eq!(
+                main.read(&cx, &mut observed, 0).expect("read main"),
+                main_image.len()
+            );
+            assert_eq!(observed, main_image, "{case}: page one is untouched");
+            main.close(&cx).unwrap();
+        }
     }
 
     /// Synthetic transport + real MemoryFile write-source controls. The pager
