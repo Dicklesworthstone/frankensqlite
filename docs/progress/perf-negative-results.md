@@ -94,6 +94,42 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-11 - KEPT (LANDED; bd-8svl6: blocking `execute(sql, [])` runs literal-only statements through their parameterized program; adhoc_update 3.84x -> 3.01x stock 3.54.1 live, -29.8% fsqlite time, -105k Ir per UPDATE)
+
+- Target: blocking_vs_rusqlite_bench `adhoc_update` (GATE 1 probe B, 3.80x at 3e63f0430):
+  `conn.execute(&format!("UPDATE t SET b = '...' WHERE id = {k}"), [])` in a loop.
+  Touched: `crates/fsqlite/src/blocking.rs` (`Connection::execute`),
+  `crates/fsqlite-core/src/connection.rs` (new `Connection::literal_parameterized_form`),
+  `crates/fsqlite-core/src/connection/literal_params.rs` (drops a `cfg_attr(not(test), allow(dead_code))`).
+- Ledger preflight: 2026-12-06 bd-w4pr1.13.35 v5 already parameterizes literal statements in the engine's own
+  `query()` / `execute()`. The facade's `execute(sql, params)` never reached that path: it called
+  `prepare(sql)?.execute(params)`, so each distinct literal text was parsed, planned and compiled. This entry wires
+  the facade into the existing recognizer (bd-5310l); it does not widen it. Not a retry of the 2026-05 one-entry
+  prepared caches (rejected): the template goes through the existing compiled-program cache.
+- Arms: P = 49cb8d695 (ELF e86333e0), C = P + this change (ELF 2aada375). Both built locally on thinkstation1 in one
+  session; the bench self-reports its ELF sha256. Bundled rusqlite 3.54.1 is live and interleaved in every process.
+- Callgrind, exact, whole process, one process per workload and arm:
+  - adhoc_update -1,467.1M Ir over 14,000 UPDATEs = -105k Ir per UPDATE (prediction -80k).
+  - point_rowid -0.011%, point_index +0.006%, insert_txn +0.034%, insert_autocommit +0.003%.
+- Native: thinkstation1, governor performance, load 1.9-2.5. Arms alternate P C / C P per pass, one workload per
+  process. adhoc_update over 4 passes, insert rows over 12; medians of fsqlite ns per op:
+  - adhoc_update 141,692 -> 99,489 (-29.8%); F/C 3.84x -> 3.01x, per-pass ranges 3.67-3.96 vs 2.60-3.24 do not
+    overlap. Prediction 2.6-3.0x: met at its upper edge.
+  - point_rowid -2.7%, point_index -1.4% (4 passes); insert_txn +0.21%, insert_autocommit +0.11% (12 passes).
+    The insert rows' F/C medians move +2.0% / +1.1% only through the stock arm, which is identical code in both
+    binaries (its A/A twin reads 0.91-1.02).
+  - Kill line (any prepared row worse by more than 1%): not hit on fsqlite time or Ir.
+- Keeper: `crates/fsqlite/tests/bd_8svl6_literal_execute_parameterization_oracle.rs`. Engagement: 20 literal UPDATEs
+  add at most one compiled program, and the parent adds 20. Parity with stock covers change counts,
+  last_insert_rowid, every row as quote() text, a schema change, a non-rowid key, a bound parameter on a literal
+  statement, and a missing column. Gate (rch, on c07aaeee8): clippy clean; the parent fails the keeper on
+  engagement (20 programs), the change passes 2/2; fsqlite lib 773/0, bd_5310l oracle 6/0, literal_params unit 11/0.
+- Still 3.0x stock. What remains per UPDATE is the autocommit transaction around it (begin, commit, WAL append),
+  the same per-commit floor as insert_autocommit (2.3x) and bd-w4pr1.7.
+- Retry condition: none for this seam. Literal shapes the recognizer rejects (RETURNING, OR REPLACE, ON CONFLICT,
+  comments, multiple statements, a non-rowid key in UPDATE/DELETE) still compile per text. Widen the recognizer
+  (literal_params.rs) only with a measured row that uses one of those shapes.
+
 ## 2026-12-07 - KEPT (LANDED; bd-w4pr1.13.10 Lever 1 v5: disk_1m_open_select1 30.092 -> 3.847 ms [-87.2% / 7.82x faster, 1.48x live stock 3.54.1, tot_Ir 14.41M -> 7.95M, pf 1110 -> 593, syscalls 528 -> 281 tied with stock's 281, clone3 3 -> 1, fdatasync/fsync/pwrite64 = 0/0/0], disk_1m_join_no_index_5k 29.464 -> 6.472 ms [-78.0%, 1.31x stock], disk_1m_count_star 19.748 -> 6.771 ms [0.45x stock], tmpfs_1m_open_select1 6.440 -> 3.545 ms [1.48x stock, tot_Ir 7.83M], open_loop_tmpfs_cold 0.583 -> 0.426 ms [1.03x stock, user_Ir 459.0k = 0.69x stock, tot_Ir 1033.9k = 0.72x stock, syscalls 103.3 = 0.69x stock], open_loop_tmpfs_warm 0.286 -> 0.232 ms [0.60x stock], memory_select1 4.706 -> 2.849 ms [-39.5%, 1.54x stock], full 17-row ext4 scorecard all 17/17 <= 1.90x stock with 0 wrong answers [open 35.1 -> 7.7 ms = 1.47x stock], interleaved write controls all <= +2.29% ext4 / -1.23% tmpfs; held L1, L1v2, L1v3, L1v4 recorded below)
 
 - Target: P1 `bd-w4pr1.13.10` (blocks GATE 1 `bd-w4pr1.25`) — cutting fixed open+`SELECT 1` cost on cleanly closed WAL `.db` files (`disk_1m_open_select1` started at `30.092 ms = 11.61x` stock `2.591 ms` on real `ext4`, `open` row on `user_shape_scorecard.py` at `35.1 ms = 6.7x` stock).

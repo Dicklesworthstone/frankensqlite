@@ -1919,6 +1919,25 @@ impl Connection {
     /// A SQL batch is rejected before any of its statements can execute; use
     /// [`Connection::execute_batch`] to run multiple statements.
     pub fn execute<P: Params>(&self, sql: &str, params: P) -> Result<usize> {
+        let text = sql_before_nul(sql);
+        // bd-8svl6: text that differs from earlier statements only in its
+        // literals runs the cached program of its parameterized form instead
+        // of parsing, planning and compiling its own. Any template that does
+        // not prepare, or whose execution meets a schema change, takes the
+        // statement's own path below, which reports exactly as before.
+        if let Some((template, values)) = self.as_async().literal_parameterized_form(text)
+            && let Ok(stmt) = block_on(self.as_async().prepare(&template))
+        {
+            // The text has no parameters, so this rejects exactly the
+            // parameter lists its own statement would reject.
+            params.bind_to(&self.slots(text), &mut [])?;
+            return match block_on(stmt.execute_with_params(&values)).map_err(Error::from) {
+                Err(error) if error.sqlite_error_code() == Some(ErrorCode::SchemaChanged) => {
+                    self.prepare(sql)?.raw_execute()
+                }
+                other => other,
+            };
+        }
         self.prepare(sql)?.execute(params)
     }
 

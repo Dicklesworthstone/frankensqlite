@@ -38137,6 +38137,33 @@ impl Connection {
         }
     }
 
+    /// The parameterized form of one literal statement (bd-8svl6), for a
+    /// caller that prepares `sql` to run it once, as the blocking facade's
+    /// `execute(sql, [])` does. Returns the text with each plan-neutral
+    /// literal replaced by `?N`, which the prepared cache serves for every
+    /// statement of the shape, and the values to bind in `?N` order.
+    ///
+    /// `None` leaves `sql` on its own path: a shape the literal scan does not
+    /// recognize, a schema that does not admit running it parameterized (the
+    /// same admission `query` applies), `PRAGMA count_changes`, or a
+    /// registered trace callback, which must see the text as written.
+    #[must_use]
+    pub fn literal_parameterized_form(
+        &self,
+        sql: &str,
+    ) -> Option<(String, smallvec::SmallVec<[SqliteValue; 4]>)> {
+        if self.pragma_state.borrow().count_changes || self.trace_registration.borrow().is_some() {
+            return None;
+        }
+        let parameterized = literal_params::parameterize_literal_statement(sql)?;
+        if self.literal_statement_may_run_parameterized(&parameterized)
+            == LiteralParamAdmission::Rejected
+        {
+            return None;
+        }
+        Some((parameterized.sql, parameterized.params))
+    }
+
     async fn query_literal_statement_parameterized(&self, sql: &str) -> Result<Option<Vec<Row>>> {
         // Zero-rewrite 1-slot MRU direct-simple INSERT fast path (`bd-ih8ak`
         // Lever 5 v12): fails on byte 0 for SELECT / BEGIN / COMMIT / non-matching

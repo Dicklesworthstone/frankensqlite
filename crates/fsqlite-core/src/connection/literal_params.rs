@@ -386,7 +386,6 @@ fn parse_single_quoted_string_escaped_at(
 
 /// Rewrite `sql` to its parameterized form when it is one of the shapes this
 /// module recognizes; `None` for everything else.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn parameterize_literal_statement(
     sql: &str,
 ) -> Option<ParameterizedLiteralStatement<'_>> {
