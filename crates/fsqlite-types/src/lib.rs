@@ -532,6 +532,27 @@ impl PageData {
         }
     }
 
+    /// Create from the buffer a page fetch copied its image into (bd-w37wf).
+    ///
+    /// Same as [`Self::from_vec`], except that the image is marked as a
+    /// fetch copy: while it is single-owner and unmodified,
+    /// [`Self::give_back_fetch_copy_buffer`] hands its buffer to this
+    /// thread's page-buffer pool for the next [`copy_page_image`] instead of
+    /// to the allocator. Use it only for a buffer the fetch allocated or
+    /// copied for this image alone. Any mutable access drops the mark (the
+    /// image gets a fresh token), so a page the caller goes on to change is
+    /// freed as before.
+    #[must_use]
+    pub fn from_fetch_copy(data: Vec<u8>) -> Self {
+        Self {
+            repr: PageDataRepr::Owned {
+                bytes: data,
+                shared: OnceLock::new(),
+            },
+            image_token: Self::next_image_token() | FETCH_COPY_TOKEN_TAG,
+        }
+    }
+
     /// Create from an already shared immutable page snapshot.
     #[must_use]
     pub fn from_shared(bytes: Arc<[u8]>) -> Self {
@@ -695,6 +716,181 @@ impl PageData {
             PageDataRepr::Shared(bytes) => bytes.as_ref().to_vec(),
         }
     }
+
+    /// bd-w37wf: give this image's buffer to this thread's page-buffer pool
+    /// when the image is a fetch copy ([`Self::from_fetch_copy`]) that is
+    /// still unmodified and owns its bytes, leaving the image empty and
+    /// unmarked; any other image is left as it is. Only the owner of an
+    /// image that is being dropped calls it (the b-tree cursor's stack
+    /// entries, from their `Drop`): `PageData` itself has no `Drop`, so every
+    /// other drop of an image is exactly the plain free it was before.
+    #[inline]
+    pub fn give_back_fetch_copy_buffer(&mut self) {
+        if self.image_token & FETCH_COPY_TOKEN_TAG != 0 {
+            self.recycle_fetch_copy();
+        }
+    }
+
+    /// The marked half of [`Self::give_back_fetch_copy_buffer`], out of line
+    /// so the unmarked test stays one compare and branch in its callers.
+    #[inline(never)]
+    fn recycle_fetch_copy(&mut self) {
+        self.image_token &= !FETCH_COPY_TOKEN_TAG;
+        if let PageDataRepr::Owned { bytes, .. } = &mut self.repr {
+            recycle_page_buffer(std::mem::take(bytes));
+        }
+    }
+}
+
+/// bd-w37wf: the [`PageData::image_token`] bit that marks an image built by
+/// [`PageData::from_fetch_copy`]. Tokens count up from 1 and never reach
+/// it, so tokens stay unique and non-zero with or without it; clones keep it
+/// (with their token), and a mutable access assigns a fresh token without it.
+const FETCH_COPY_TOKEN_TAG: u64 = 1 << 63;
+
+// ---------------------------------------------------------------------------
+// Recycled page-image buffers (bd-w37wf)
+// ---------------------------------------------------------------------------
+//
+// Every page a transaction fetches from the shared page cache (a hit) or from
+// the file (a miss) is copied into a fresh page-size `Vec<u8>`, which the
+// b-tree drops when its cursor moves to another page. For a 4 KiB page each
+// of those is a glibc small-bin malloc and free (about 450 instructions
+// together, next to a 4 KiB copy of 260-410), on every page fetch a
+// file-backed read larger than the cache makes.
+//
+// The pool keeps those buffers instead, per thread (cursors and the pager
+// reads they drive run on the caller's thread), for one page size at a time
+// (the size of the latest buffer it took), bounded by an entry count and a
+// byte budget. Only fetch copies feed it (`PageData::from_fetch_copy`), and
+// only where the b-tree cursor drops a stack entry
+// (`PageData::give_back_fetch_copy_buffer`): `PageData` has no `Drop`, so
+// every other image drop (temporary stores, write sets, staged pages) is the
+// plain free it was, with the same generated drop code, and a stack entry
+// that holds no fetch copy pays one bit test. (C3 v2 and v3 recycled from a
+// `Drop for PageData`; the glue that added to every image drop moved
+// inlining in the cursor's stack truncation and cost join_1M_to_pk_1000
+// +0.15% and w_insert_batch_100k +0.73%.) A buffer handed out is always
+// emptied and refilled by a full copy of the requested image before anyone
+// sees it: the pool never serves bytes of its own.
+
+/// Most buffers the pool keeps.
+const PAGE_BUFFER_POOL_MAX_ENTRIES: usize = 32;
+/// Most bytes the pool keeps (32 buffers of 4 KiB; two of 64 KiB).
+const PAGE_BUFFER_POOL_MAX_BYTES: usize = 128 * 1024;
+/// Fewest buffers the pool keeps, so large pages still recycle.
+const PAGE_BUFFER_POOL_MIN_ENTRIES: usize = 2;
+
+/// One thread's free page-size buffers, all of capacity `size`.
+struct PageBufferPool {
+    /// Capacity of every buffer in `bufs`; 0 before the first one.
+    size: usize,
+    /// Most buffers kept at `size`.
+    limit: usize,
+    bufs: Vec<Vec<u8>>,
+}
+
+impl PageBufferPool {
+    /// Keep `buf` when it has the pool's size and the pool has room;
+    /// otherwise see [`Self::adopt`].
+    #[inline]
+    fn give(&mut self, buf: Vec<u8>) {
+        if buf.capacity() == self.size {
+            if self.bufs.len() < self.limit {
+                self.bufs.push(buf);
+            }
+        } else {
+            self.adopt(buf);
+        }
+    }
+
+    /// A buffer of another capacity: when it is a full buffer of a legal
+    /// page size, the pool switches to that size (freeing the buffers it
+    /// held) and keeps it; anything else is freed. The switch frees each
+    /// kept buffer once, so alternating sizes never cost more frees than
+    /// the allocator would have paid at the drops themselves.
+    #[cold]
+    #[inline(never)]
+    fn adopt(&mut self, buf: Vec<u8>) {
+        let size = buf.capacity();
+        if buf.len() != size
+            || !size.is_power_of_two()
+            || !(PageSize::MIN.as_usize()..=PageSize::MAX.as_usize()).contains(&size)
+        {
+            return;
+        }
+        self.bufs.clear();
+        self.size = size;
+        self.limit = (PAGE_BUFFER_POOL_MAX_BYTES / size)
+            .clamp(PAGE_BUFFER_POOL_MIN_ENTRIES, PAGE_BUFFER_POOL_MAX_ENTRIES);
+        self.bufs.reserve_exact(self.limit);
+        self.bufs.push(buf);
+    }
+
+    /// A kept buffer of capacity `len`, if any.
+    #[inline]
+    fn take(&mut self, len: usize) -> Option<Vec<u8>> {
+        if len == self.size {
+            self.bufs.pop()
+        } else {
+            None
+        }
+    }
+}
+
+thread_local! {
+    static PAGE_BUFFER_POOL: std::cell::RefCell<PageBufferPool> = const {
+        std::cell::RefCell::new(PageBufferPool {
+            size: 0,
+            limit: 0,
+            bufs: Vec::new(),
+        })
+    };
+}
+
+/// Give `buf` to this thread's pool (see [`PageBufferPool::give`]); it is
+/// freed when the pool does not keep it.
+#[inline]
+fn recycle_page_buffer(buf: Vec<u8>) {
+    // `try_with`: a page dropped while this thread's locals are being torn
+    // down is simply freed; `try_borrow_mut` cannot fail (the pool never
+    // drops a page image while borrowed), but a failure would only free.
+    let _ = PAGE_BUFFER_POOL.try_with(|pool| {
+        if let Ok(mut pool) = pool.try_borrow_mut() {
+            pool.give(buf);
+        }
+    });
+}
+
+/// Copy a page image into an owned buffer of exactly its length.
+///
+/// The buffer comes from this thread's pool of page-size buffers that
+/// dropped fetch copies gave back (bd-w37wf), or from the allocator when the
+/// pool has none of that size. Either way the result holds `src`'s bytes and
+/// nothing else: a pooled buffer is emptied when taken and filled by one copy
+/// of all of `src`.
+#[must_use]
+#[inline]
+pub fn copy_page_image(src: &[u8]) -> Vec<u8> {
+    if let Ok(Some(mut buf)) =
+        PAGE_BUFFER_POOL.try_with(|pool| pool.try_borrow_mut().ok()?.take(src.len()))
+    {
+        buf.clear();
+        buf.extend_from_slice(src);
+        return buf;
+    }
+    src.to_vec()
+}
+
+/// This thread's pool: (buffer size, buffers kept).
+#[cfg(test)]
+fn page_buffer_pool_state() -> (usize, usize) {
+    PAGE_BUFFER_POOL
+        .try_with(|pool| {
+            let pool = pool.borrow();
+            (pool.size, pool.bufs.len())
+        })
+        .unwrap_or((0, 0))
 }
 
 impl fmt::Debug for PageData {
@@ -3040,6 +3236,187 @@ mod tests {
         assert_eq!(first_snapshot.as_bytes(), &[9, 8, 7, 6]);
         assert_eq!(second_snapshot.as_bytes(), &[1, 8, 7, 6]);
         assert_eq!(page.as_bytes(), &[1, 8, 7, 6]);
+    }
+
+    /// Empty this thread's page-buffer pool, so a test starts from a known
+    /// state even when the harness reuses its thread.
+    fn drain_page_buffer_pool() {
+        PAGE_BUFFER_POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            pool.bufs.clear();
+            pool.size = 0;
+            pool.limit = 0;
+        });
+    }
+
+    fn fetch_copy(size: usize, byte: u8) -> PageData {
+        PageData::from_fetch_copy(vec![byte; size])
+    }
+
+    /// What a b-tree stack entry does with its image when it is dropped.
+    fn drop_as_stack_entry(mut page: PageData) {
+        page.give_back_fetch_copy_buffer();
+        drop(page);
+    }
+
+    #[test]
+    fn bd_w37wf_copy_reuses_a_dropped_fetch_copy_buffer_and_holds_only_the_new_image() {
+        drain_page_buffer_pool();
+        let mut old = fetch_copy(4096, 0xAA);
+        let old_ptr = old.as_bytes().as_ptr();
+        old.give_back_fetch_copy_buffer();
+        assert!(old.is_empty(), "the image gave its bytes away");
+        assert_eq!(
+            page_buffer_pool_state(),
+            (4096, 1),
+            "a given-back fetch copy is kept"
+        );
+        // A second give-back of the emptied, unmarked image does nothing.
+        old.give_back_fetch_copy_buffer();
+        drop(old);
+        assert_eq!(page_buffer_pool_state(), (4096, 1));
+
+        // Every byte of the new image differs from the dropped one, so a
+        // buffer handed back with any old byte left in it fails here.
+        let src: Vec<u8> = (0..4096_u32).map(|i| (i % 251) as u8 ^ 0x55).collect();
+        let copy = copy_page_image(&src);
+        assert_eq!(copy.as_ptr(), old_ptr, "the copy reuses the dropped buffer");
+        assert_eq!(copy.len(), 4096);
+        assert_eq!(copy.capacity(), 4096);
+        assert_eq!(copy, src, "the reused buffer holds exactly the new image");
+        assert_eq!(page_buffer_pool_state(), (4096, 0));
+
+        // With the pool empty the copy comes from the allocator, same bytes.
+        let fresh = copy_page_image(&src);
+        assert_ne!(fresh.as_ptr(), copy.as_ptr());
+        assert_eq!(fresh, src);
+    }
+
+    #[test]
+    fn bd_w37wf_page_after_page_through_the_pool_never_shows_an_earlier_image() {
+        drain_page_buffer_pool();
+        // A cursor's pattern: fetch a page, drop the previous one, repeat.
+        let mut held = PageData::from_fetch_copy(copy_page_image(&[0_u8; 1024]));
+        for round in 1..=200_u32 {
+            let image: Vec<u8> = (0..1024_u32)
+                .map(|i| (i.wrapping_mul(31).wrapping_add(round * 7) % 256) as u8)
+                .collect();
+            let next = PageData::from_fetch_copy(copy_page_image(&image));
+            assert_eq!(next.as_bytes(), image.as_slice(), "round {round}");
+            drop_as_stack_entry(std::mem::replace(&mut held, next));
+        }
+        assert_eq!(held.len(), 1024);
+        // Each round took one buffer and gave the previous page's back.
+        assert_eq!(page_buffer_pool_state(), (1024, 1));
+        drop_as_stack_entry(held);
+        assert_eq!(page_buffer_pool_state(), (1024, 2));
+    }
+
+    #[test]
+    fn bd_w37wf_only_unmodified_single_owner_fetch_copies_feed_the_pool() {
+        drain_page_buffer_pool();
+        // Images that are no fetch copy never reach the pool: a page built
+        // from a caller's buffer (temporary stores, write sets) and a zeroed
+        // page keep their bytes through a give-back and are freed, so the
+        // pool still has no size.
+        let mut plain = PageData::from_vec(vec![1_u8; 4096]);
+        plain.give_back_fetch_copy_buffer();
+        assert_eq!(
+            plain.as_bytes(),
+            &[1_u8; 4096][..],
+            "a plain image keeps its bytes"
+        );
+        drop(plain);
+        drop_as_stack_entry(PageData::zeroed(PageSize::DEFAULT));
+        assert_eq!(page_buffer_pool_state(), (0, 0), "plain images are freed");
+
+        // A fetch copy the caller changed loses its mark.
+        let mut changed = fetch_copy(4096, 2);
+        let before = changed.image_token();
+        changed.as_bytes_mut()[0] = 9;
+        assert_ne!(changed.image_token(), before);
+        drop_as_stack_entry(changed);
+        assert_eq!(page_buffer_pool_state(), (0, 0), "a changed copy is freed");
+
+        // A fetch copy dropped anywhere but a give-back is freed: `PageData`
+        // has no `Drop` of its own.
+        drop(fetch_copy(4096, 6));
+        assert_eq!(page_buffer_pool_state(), (0, 0), "a plain drop frees");
+
+        // A clone shares an immutable snapshot and has no buffer to give;
+        // its owner still does, and the clone keeps its own bytes.
+        let owner = fetch_copy(4096, 3);
+        let token = owner.image_token();
+        assert_ne!(token, 0);
+        let snapshot = owner.clone();
+        assert_eq!(snapshot.image_token(), token, "a clone keeps the token");
+        drop_as_stack_entry(snapshot.clone());
+        assert_eq!(page_buffer_pool_state(), (0, 0), "a shared clone is freed");
+        drop_as_stack_entry(owner);
+        assert_eq!(
+            page_buffer_pool_state(),
+            (4096, 1),
+            "the owner's buffer is kept"
+        );
+        assert!(snapshot.as_bytes().iter().all(|&b| b == 3));
+        drop_as_stack_entry(snapshot);
+        assert_eq!(page_buffer_pool_state(), (4096, 1));
+
+        // `into_vec` hands the buffer to its caller; nothing is kept.
+        let taken = fetch_copy(4096, 4).into_vec();
+        assert_eq!(taken, vec![4_u8; 4096]);
+        assert_eq!(page_buffer_pool_state(), (4096, 1));
+
+        // Marked and unmarked tokens never collide.
+        let plain = PageData::from_vec(vec![5_u8; 16]);
+        let marked = PageData::from_fetch_copy(vec![5_u8; 16]);
+        assert_ne!(plain.image_token(), marked.image_token());
+    }
+
+    #[test]
+    fn bd_w37wf_pool_keeps_one_page_size_within_its_bound() {
+        drain_page_buffer_pool();
+        // Bounded: 4 KiB keeps 32.
+        for _ in 0..100 {
+            drop_as_stack_entry(fetch_copy(4096, 1));
+        }
+        assert_eq!(page_buffer_pool_state(), (4096, 32), "4 KiB buffers kept");
+
+        // A buffer whose capacity is no page size, or a legal capacity only
+        // partly filled, is freed and leaves the pool as it was.
+        drop_as_stack_entry(fetch_copy(4000, 3));
+        let mut partial = Vec::with_capacity(8192);
+        partial.extend_from_slice(&[3_u8; 100]);
+        drop_as_stack_entry(PageData::from_fetch_copy(partial));
+        assert_eq!(page_buffer_pool_state(), (4096, 32));
+
+        // A copy takes only a buffer of the pool's size: a 2 KiB copy and a
+        // 100-byte copy come from the allocator and leave the pool full.
+        let copy = copy_page_image(&[6_u8; 2048]);
+        assert_eq!(copy.capacity(), 2048);
+        assert_eq!(copy, vec![6_u8; 2048]);
+        let short = copy_page_image(&[7_u8; 100]);
+        assert_eq!(short, vec![7_u8; 100]);
+        assert_eq!(page_buffer_pool_state(), (4096, 32));
+
+        // A full buffer of another page size switches the pool to it, and
+        // that size keeps its own bound: 64 KiB keeps 2, 512 keeps 32.
+        for (size, kept) in [(65536_usize, 2_usize), (512, 32)] {
+            for _ in 0..100 {
+                drop_as_stack_entry(fetch_copy(size, 8));
+            }
+            assert_eq!(
+                page_buffer_pool_state(),
+                (size, kept),
+                "{size}-byte buffers kept"
+            );
+        }
+        let copy = copy_page_image(&[9_u8; 4096]);
+        assert_eq!(copy, vec![9_u8; 4096]);
+        assert_eq!(page_buffer_pool_state(), (512, 32));
+        let copy = copy_page_image(&[10_u8; 512]);
+        assert_eq!(copy, vec![10_u8; 512]);
+        assert_eq!(page_buffer_pool_state(), (512, 31));
     }
 
     #[test]

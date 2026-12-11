@@ -39218,7 +39218,9 @@ where
                     .read_page_copy(cx, &self.cache, &self.wal_backend, page_no)
                     .await?
             };
-            let page = PageData::from_vec(data);
+            // bd-w37wf: this image's buffer is the fetch's own copy, so its
+            // drop hands it back for the next fetch copy on this thread.
+            let page = PageData::from_fetch_copy(data);
             let publish_update = PublishedPagerUpdate {
                 visible_commit_seq: inner.commit_seq,
                 db_size: inner.db_size,

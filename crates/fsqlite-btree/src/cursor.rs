@@ -1919,6 +1919,10 @@ impl StackEntry {
 impl Drop for StackEntry {
     fn drop(&mut self) {
         recycle_cell_pointers(std::mem::take(&mut self.cell_pointers));
+        // bd-w37wf: a page the pager fetched for this cursor gives its buffer
+        // to the next fetch's copy instead of to the allocator (one bit test
+        // for any other image).
+        self.page_data.give_back_fetch_copy_buffer();
     }
 }
 

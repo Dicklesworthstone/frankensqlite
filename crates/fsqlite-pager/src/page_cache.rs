@@ -3364,7 +3364,8 @@ impl FlatPageSlots {
         slot.pgno.load(Ordering::Acquire) == page_no.get() && data.is_some()
     }
 
-    /// Get page data as an owned copy.
+    /// Get page data as an owned copy (into a recycled page buffer when this
+    /// thread has one, bd-w37wf).
     fn get_copy(&self, page_no: PageNumber) -> Option<Vec<u8>> {
         let idx = self.find_slot(page_no)?;
         let slot = self.get_slot(idx)?;
@@ -3373,7 +3374,9 @@ impl FlatPageSlots {
             return None;
         }
         self.hits.fetch_add(1, Ordering::Relaxed);
-        guard.as_ref().map(|entry| entry.as_slice().to_vec())
+        guard
+            .as_ref()
+            .map(|entry| fsqlite_types::copy_page_image(entry.as_slice()))
     }
 
     #[cfg(test)]
@@ -6032,18 +6035,20 @@ impl ShardedPageCache {
     /// Read a page from VFS and return an owned copy.
     ///
     /// This is a convenience method that wraps `read_page` with a copy
-    /// operation, matching the common usage pattern in pager code.
+    /// operation, matching the common usage pattern in pager code. The copy
+    /// goes into a recycled page buffer when this thread has one (bd-w37wf).
     pub async fn read_page_copy(
         &self,
         cx: &Cx,
         file: &impl PageFileRead,
         page_no: PageNumber,
     ) -> Result<Vec<u8>> {
-        self.read_page(cx, file, page_no, |data| data.to_vec())
+        self.read_page(cx, file, page_no, fsqlite_types::copy_page_image)
             .await
     }
 
-    /// Get a cached page and return an owned copy.
+    /// Get a cached page and return an owned copy (into a recycled page
+    /// buffer when this thread has one, bd-w37wf).
     ///
     /// Returns `None` if the page is not cached.
     #[inline]
@@ -6052,7 +6057,10 @@ impl ShardedPageCache {
         if self.use_fast_path.load(Ordering::Relaxed)
             && let Some(ref fast) = self.fast_array
         {
-            let result = fast.lock().get(page_no).map(|data| data.to_vec());
+            let result = fast
+                .lock()
+                .get(page_no)
+                .map(fsqlite_types::copy_page_image);
             if result.is_some() {
                 self.record_eviction_access(page_no);
             }
@@ -6066,7 +6074,7 @@ impl ShardedPageCache {
         // Overflow shard
         let idx = self.shard_index(page_no);
         let mut shard = self.shards[idx].lock();
-        let result = shard.get(page_no).map(|data| data.to_vec());
+        let result = shard.get(page_no).map(fsqlite_types::copy_page_image);
         drop(shard);
         if result.is_some() {
             self.record_eviction_access(page_no);

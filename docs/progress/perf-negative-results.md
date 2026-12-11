@@ -94,6 +94,67 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-11 - LANDED (join_100k -329.5 Ir per extra page read, -6.6%; rowid_lookups_200k -2.05%, tb_join_200k -0.29%; every other row inside its line; stock 3.54.1 live): page fetch copies recycle their buffers through a per-thread pool fed only by fetch copies the b-tree cursor drops (bd-w37wf, lever C3 v4, rebased onto main; supersedes the 2026-12-01 C3 rejection)
+
+- Target: the page-image copies of a page fetch on file-backed reads larger than the cache: a page-size Vec malloc'd
+  per fetch and freed when the cursor moves on. Per extra page read on b3f37229d: 5,044.5 Ir against stock 3.54.1's
+  348.6, of which the copies and their heap lifecycle were 1,427 (bd-ci4kt comment df5f90b2a).
+- Ledger preflight: the 2026-12-01 C3 entry (this lever, rejected on tb_join_200k, join_no_index_5k_x_5k and
+  w_insert_1000_autocommit; v4 meets its retry condition), 2026-11-15 P1 (bd-05xlf: `PageData` keeps its size and
+  fields), 2026-11-14 V2 (bd-i3csr.4: a buffer reuse whose take/refill overhead ate its saving).
+- Touched: `crates/fsqlite-types/src/lib.rs` (`PageData::from_fetch_copy` marks the image with the top bit of its
+  `image_token`, which clones keep and any mutable access clears; `PageData::give_back_fetch_copy_buffer`; the
+  per-thread pool, one page size at a time, at most 32 buffers and 128 KiB, at least 2; `copy_page_image`; unit
+  tests `bd_w37wf_*`), `crates/fsqlite-pager/src/page_cache.rs` (the miss copy-out and the hit copies take a pooled
+  buffer), `crates/fsqlite-pager/src/pager.rs` (`get_nonresident_page` builds its image with `from_fetch_copy`),
+  `crates/fsqlite-btree/src/cursor.rs` (`StackEntry::drop` gives the buffer back), keeper
+  `crates/fsqlite-core/tests/bd_w37wf_page_buffer_recycle_oracle.rs`.
+- Versions (each prediction posted on bd-w37wf before its build): v2 = `Drop for PageData` (per extra read -654.9,
+  but join_no_index +0.26%, join_1M_to_pk_1000 +0.26%, w_insert_batch_100k +1.67%: every `PageData` drop glue went
+  out of line); v3 = the recycle out of line (join_1M_to_pk_1000 +0.149%, w_insert_batch_100k +0.727%: any `Drop` on
+  `PageData` moved drop-glue inlining in the cursor's stack truncation); v4 = no `Drop` on `PageData`; the existing
+  `StackEntry::drop` gives a marked image's buffer back (one bit test for any other image). On 2485e82d8 (2026-12-02)
+  v4 measured -633.1 per extra read (-12.6%), rowid_lookups_200k -1.93%, tb_join_200k -0.84%.
+- Result on main (2026-12-10; P = e761fbf16, C = P + v4, CLI arms built in one rch job, release-perf, not stripped,
+  ELF P b1395d3c28ac1f3f, C 418f1a26b11ec2c5; callgrind on thinkstation1, governor performance, io_uring refused,
+  stock sqlite3 3.54.1 live in the same runs; prediction and kill lines posted on bd-w37wf first; artifacts
+  /data/tmp/fsq_bench/c3v4meas/{run.log,verdict.txt}):
+  - join_100k per extra page read 4,970.7 -> 4,641.3 (-329.5, -6.6%; stock 348.6). Predicted band -350..-680, kill
+    line -300: a band miss, inside the kill line. ten cold (-2000) -1.473%; all cached (-128000) +0.069%.
+  - rowid_lookups_200k -2.053% (band -0.3..-2.0%); tb_join_200k -0.291% (band -0.2..-0.9%).
+  - join_no_index_5k_x_5k -0.050%, join_1M_to_pk_1000 +0.052% (band +-0.05%, kill +0.1%); w_update_point_1000
+    -0.144%, w_insert_batch_100k -0.022% (band -0.2..+0.1%, kill +0.2%).
+  - Answers equal between P and C and equal to stock's on every row; read syscalls equal on every read row.
+  - Why half of the 12-02 gain: 88793d773 (bd-05xlf P1 v2) made shared-cache hits on checkpointed WAL share the
+    cached image instead of copying it, so fewer copies are left to recycle; the miss copy-out is unchanged.
+- Keepers: keeper bd_w37wf_page_buffer_recycle_oracle (green on parent and fix; mutant m1 red) and unit tests bd_w37wf_*
+  (m1, m2, m3 each red); libs types/pager/btree/vdbe/core green on main 0ea52a17c + C3 (hz3, 2026-12-11); the
+  core and e2e keeper batteries' only reds are main's (bd_9ag5r EXPLAIN, fixed 93ad369ca; observed_disjoint_
+  writer_overlap_for_certificate, red on main without C3)
+- Remaining gap and next: about 4,640 Ir per extra read against stock's 349 (13x); bd-w37wf's 3x probe is not met.
+  Next costs on the 12-02 profile: in-flight read and cache-insertion bookkeeping ~1,150, eviction 789, fetch
+  dispatch ~780, the read wrapper 513. A fetched image dropped outside a cursor stack entry (overflow pages,
+  pager-internal reads) is still freed, not recycled.
+
+## 2026-12-11 - NOT BUILT (point_index: the 12,288-byte copy per prepared query is sized by hot awaits, so j0270's box-the-cold-awaits recipe does not apply)
+
+- Target: point_index, the worst single-thread row (F/C 5.6-5.8x; ~16.5 us vs stock's ~2.9 us per query).
+  Callgrind of a symbolized blocking_vs_rusqlite_bench at a32c3c98c (release-perf, frame pointers, not stripped)
+  puts ~12.4 KB of memcpy per query under `query_prepared_with_params_after_background_status`, the same shape
+  bd-j0270 removed from the execute path.
+- Evidence: rustc -Zprint-type-sizes (release-perf, a32c3c98c; /data/tmp/fsq_bench/sym/ts_block.txt). The function's
+  `Box::pin(async { .. })` block is 12,288 bytes. The suspend points that size it are on the read path itself:
+  `execute_program_with_postprocess` 11,664, `try_execute_retained_autocommit_query_fast_path` 11,440,
+  `execute_table_query` 10,704, `prepare_connection_for_prepared_read` 10,296, `finish_prepared_read_autocommit`
+  10,144 (seven sites). The cold ones are small already: `run_prepared_schema_statement` 64, RETURNING DML (boxed) 16,
+  `execute_prepared_autocommit_with_conflict_retry` 544, the memdb fast paths 5,240.
+- Why not built: boxing a hot await moves the same bytes into its own allocation (one more malloc per query, nothing
+  saved). In release `lean_future` is the future inline by design.
+- Worth retrying when: the read path's own futures shrink (a synchronous VDBE run for reads, or the engine state
+  of `execute_program_with_postprocess` kept out of line); the outer copy shrinks with them. Estimated native cost
+  of the copy: ~0.3 us of point_index's ~16.5 us (ERMS rate, not measured). The larger per-query costs on that row
+  are syscalls (two path statx, an -shm fstat, two fcntl; about 7 us) and committed-state refresh.
+
 ## 2026-12-11 - KEPT (LANDED; bd-j0270: the two cold awaits that sized every prepared execute's future are boxed; insert_txn 4.29x -> 3.78x stock 3.54.1 live, -13.2% fsqlite time)
 
 - Target: the `Box::pin(async move { .. })` in `execute_prepared_with_params_after_background_status`, which copies
