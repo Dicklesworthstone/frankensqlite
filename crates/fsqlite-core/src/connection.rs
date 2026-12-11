@@ -38980,7 +38980,11 @@ impl Connection {
                 dispatch,
             });
         };
+        // As in `try_execute_commit_sync`: with another transaction of this
+        // process active, `try_commit_sync` gives up, so plan once, on the
+        // resolve path (bd-2irws).
         if !txn.has_pending_writes()
+            || !txn.is_sole_transaction()
             || (!self.suppress_auto_vacuum_commit.get()
                 && txn.auto_vacuum_mode() == fsqlite_types::AutoVacuumMode::Full)
         {
@@ -39363,7 +39367,13 @@ impl Connection {
         let Some(mut txn) = self.active_txn.borrow_mut().take() else {
             return Outcome::Fallback;
         };
+        // `try_commit_sync` gives up whenever another transaction of this
+        // process is active on the file. Ask before planning: the plan below
+        // records its SSI outcome and commit execution, so planning here and
+        // again on the fallback path would record every concurrent COMMIT twice
+        // and validate it twice under the registry lock (bd-2irws).
         if !txn.has_pending_writes()
+            || !txn.is_sole_transaction()
             || (!self.suppress_auto_vacuum_commit.get()
                 && txn.auto_vacuum_mode() == fsqlite_types::AutoVacuumMode::Full)
         {
