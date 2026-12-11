@@ -103578,7 +103578,23 @@ impl Connection {
         let mirror_reload_deferred =
             is_concurrent && self.concurrent_begin_reloads_mirror_in_its_own_txn();
         let prebound_publication = if is_concurrent {
-            let publication = if mirror_reload_deferred {
+            let publication = if mirror_reload_deferred
+                && self.pager.journal_mode() == JournalMode::Wal
+            {
+                // bd-w4pr1.7: the pager transaction opened below refreshes
+                // from the WAL itself, and its bound visibility replaces this
+                // snapshot (`refresh_concurrent_begin_from_open_txn`). A
+                // standalone refresh here repeats that refresh's path probes,
+                // reader admission and certificate check on every BEGIN after
+                // a peer's commit. Without the refresh the snapshot can only
+                // be older than the pager's view (safe over-abort), and only
+                // stays so when the opened transaction reports no visibility.
+                Ok(BoundPagerPublication {
+                    snapshot: self.pager.published_snapshot(),
+                    read_retry_count: self.pager.published_read_retry_count(),
+                    source: PagerPublicationSource::PagerPlane,
+                })
+            } else if mirror_reload_deferred {
                 self.bind_pager_publication(&cx, "explicit_begin").await
             } else {
                 self.refresh_memdb_if_stale_with_publication_and_mode(
@@ -297150,6 +297166,75 @@ mod pager_routing_tests {
         });
     }
 
+    /// bd-w4pr1.7: a concurrent `BEGIN` after a peer's commit binds the pager's
+    /// in-memory publication without refreshing it first, so its prebound MVCC
+    /// snapshot predates the peer's commit. The opened pager transaction's
+    /// visibility must replace it: B rewrites the row (and page) the peer just
+    /// committed, and that must commit as the peer's successor, not fail
+    /// first-committer-wins against a commit B has already read.
+    #[test]
+    fn test_w4pr1_7_concurrent_begin_snapshot_follows_open_txn_after_peer_commit() {
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("w4pr1_7_begin_bind.db");
+            let path = path.to_str().unwrap();
+            let a = Connection::open(path).await.unwrap();
+            let b = Connection::open(path).await.unwrap();
+            a.execute("PRAGMA journal_mode=WAL;").await.unwrap();
+            a.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);")
+                .await
+                .unwrap();
+            a.execute("INSERT INTO t VALUES (1, 1);").await.unwrap();
+            // B's publication plane is current as of this transaction.
+            b.execute("BEGIN CONCURRENT;").await.unwrap();
+            assert_eq!(b.query("SELECT v FROM t WHERE id = 1;").await.unwrap().len(), 1);
+            b.execute("COMMIT;").await.unwrap();
+
+            for round in 0..3_i64 {
+                a.execute("UPDATE t SET v = v * 10 WHERE id = 1;")
+                    .await
+                    .unwrap();
+                assert!(
+                    b.concurrent_begin_reloads_mirror_in_its_own_txn(),
+                    "round {round}: an idle file-backed connection takes the deferred-mirror BEGIN"
+                );
+                let published_before = b.pager.published_snapshot().visible_commit_seq;
+                b.execute("BEGIN CONCURRENT;").await.unwrap();
+                let seen = match b.query("SELECT v FROM t WHERE id = 1;").await.unwrap()[0].values()
+                {
+                    [SqliteValue::Integer(v)] => *v,
+                    other => panic!("unexpected row {other:?}"),
+                };
+                let session = (*b.concurrent_session_id.borrow()).expect("concurrent session");
+                let snapshot_high = b
+                    .concurrent_registry
+                    .lock()
+                    .unwrap()
+                    .get(session)
+                    .expect("registered session")
+                    .snapshot()
+                    .high;
+                assert!(
+                    snapshot_high > published_before,
+                    "round {round}: the MVCC snapshot must cover the peer's commit \
+                     (high {snapshot_high:?}, stale publication {published_before:?})"
+                );
+                b.execute("UPDATE t SET v = v + 1 WHERE id = 1;")
+                    .await
+                    .unwrap();
+                b.execute("COMMIT;").await.unwrap_or_else(|error| {
+                    panic!("round {round}: B read the peer's row and must commit after it: {error}")
+                });
+                let after = match a.query("SELECT v FROM t WHERE id = 1;").await.unwrap()[0].values()
+                {
+                    [SqliteValue::Integer(v)] => *v,
+                    other => panic!("unexpected row {other:?}"),
+                };
+                assert_eq!(after, seen + 1, "round {round}: B's update applies to the peer's value");
+            }
+        });
+    }
+
     /// bd-bhp83: an already-open file-backed connection must refresh its
     /// connection-local schema image before validating an ad-hoc query.
     #[test]
@@ -316759,9 +316844,12 @@ mod pager_routing_tests {
             reset_hot_path_profile();
             conn.execute("BEGIN;").await.unwrap();
             let profile = hot_path_profile_snapshot();
+            // bd-w4pr1.7: in WAL mode the pager transaction this BEGIN opens
+            // refreshes from the WAL itself and binds the MVCC snapshot, so
+            // the connection runs no publication refresh of its own.
             assert_eq!(
-                profile.pager_publication_refreshes, 1,
-                "file-backed concurrent BEGIN should refresh pager publication once: {profile:?}"
+                profile.pager_publication_refreshes, 0,
+                "file-backed WAL concurrent BEGIN should take its publication from the transaction it opens: {profile:?}"
             );
             conn.execute("ROLLBACK;").await.unwrap();
         });
@@ -316787,8 +316875,8 @@ mod pager_routing_tests {
                 "explicit BEGIN should reuse the dispatcher background gate instead of minting an extra op_cx: {profile:?}"
             );
             assert_eq!(
-                profile.pager_publication_refreshes, 1,
-                "file-backed concurrent BEGIN should still bind pager publication exactly once: {profile:?}"
+                profile.pager_publication_refreshes, 0,
+                "file-backed WAL concurrent BEGIN binds its publication through the transaction it opens (bd-w4pr1.7): {profile:?}"
             );
             conn.execute("ROLLBACK;").await.unwrap();
         });
