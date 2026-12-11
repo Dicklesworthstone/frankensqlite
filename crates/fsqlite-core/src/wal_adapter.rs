@@ -408,27 +408,34 @@ type PublishedHashHints = (
     smallvec::SmallVec<[(u32, u32, usize); 8]>,
 );
 
-/// One-shot receipt recording whether the immediately preceding path check
-/// proved that the open headerless WAL handle names the live `-wal` inode and
-/// that file has length 0 (`bd-w4pr1.13.10`).
+/// One-shot receipt of what the immediately preceding path check of a read
+/// admission proved about the live `-wal` file through the open handle.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum EmptyHeaderlessWalReceipt {
+enum WalPathReceipt {
     #[default]
     Unobserved,
+    /// The open headerless WAL handle names the live `-wal` inode and that
+    /// file has length 0 (`bd-w4pr1.13.10`).
     ZeroBytes,
+    /// The open handle names the live `-wal` inode, and the header it read
+    /// back under the WAL header lock, with a valid checksum, is this
+    /// handle's generation (bd-w4pr1.7). The reader mark of the admission is
+    /// held from before that read until the admission ends, so no writer
+    /// can restart the WAL in between: the admission's refresh reuses this
+    /// header instead of locking and reading it a second time.
+    Header(WalHeader, fsqlite_wal::SqliteWalChecksum),
 }
 
-impl EmptyHeaderlessWalReceipt {
-    const fn from_observed(observed: bool) -> Self {
-        if observed {
-            Self::ZeroBytes
-        } else {
-            Self::Unobserved
-        }
-    }
-
+impl WalPathReceipt {
     const fn is_zero_bytes(self) -> bool {
         matches!(self, Self::ZeroBytes)
+    }
+
+    const fn header(self) -> Option<(WalHeader, fsqlite_wal::SqliteWalChecksum)> {
+        match self {
+            Self::Header(header, checksum) => Some((header, checksum)),
+            Self::Unobserved | Self::ZeroBytes => None,
+        }
     }
 }
 
@@ -577,12 +584,11 @@ pub struct WalBackendAdapter<F: VfsFile> {
     frame_page_cache: std::sync::Mutex<WalFramePageCache>,
     /// Optional page-level AEAD cipher shared with the owning pager.
     page_cipher: PageCipherSlot,
-    /// One-shot receipt set by `PathRefreshingWalBackend` when its path check
-    /// just proved that the open headerless WAL handle names the live `-wal`
-    /// inode and that file has length 0 (`bd-w4pr1.13.10`). Consumed on entry
-    /// by `recover_native_index` and `begin_native_read_inner` so they skip
-    /// redundant 0-byte WAL header lock+read probes.
-    observed_empty_headerless_wal: EmptyHeaderlessWalReceipt,
+    /// One-shot receipt set by `PathRefreshingWalBackend`'s path check (see
+    /// [`WalPathReceipt`]). Consumed on entry by `recover_native_index` and
+    /// `begin_native_read_inner`, so they skip a WAL header lock and read the
+    /// check just made.
+    observed_wal_path: WalPathReceipt,
 }
 
 /// Committed WAL frames never change within their generation: a frame index
@@ -822,7 +828,7 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             appended_tail_index_folds: 0,
             frame_page_cache: std::sync::Mutex::new(WalFramePageCache::default()),
             page_cipher: PageCipherSlot::default(),
-            observed_empty_headerless_wal: EmptyHeaderlessWalReceipt::Unobserved,
+            observed_wal_path: WalPathReceipt::Unobserved,
         }
     }
 
@@ -879,7 +885,7 @@ impl<F: VfsFile> WalBackendAdapter<F> {
             appended_tail_index_folds: 0,
             frame_page_cache: std::sync::Mutex::new(WalFramePageCache::default()),
             page_cipher: PageCipherSlot::default(),
-            observed_empty_headerless_wal: EmptyHeaderlessWalReceipt::Unobserved,
+            observed_wal_path: WalPathReceipt::Unobserved,
         }
     }
 
@@ -2469,7 +2475,7 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         };
 
         let observed_empty_headerless =
-            std::mem::take(&mut self.observed_empty_headerless_wal).is_zero_bytes();
+            std::mem::take(&mut self.observed_wal_path).is_zero_bytes();
         if self.has_pending_publication() || self.native_read_binding.is_some() {
             return Err(FrankenError::BusyRecovery);
         }
@@ -3126,8 +3132,7 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         cx: &Cx,
         binding: WalNativeReadBinding,
     ) -> Result<WalNativeReadOutcome> {
-        let observed_empty_headerless =
-            std::mem::take(&mut self.observed_empty_headerless_wal).is_zero_bytes();
+        let observed_wal_path = std::mem::take(&mut self.observed_wal_path);
         self.passive_checkpoint_view = None;
         if self.has_pending_publication() || self.native_read_binding.is_some() {
             return Err(FrankenError::BusyRecovery);
@@ -3162,10 +3167,18 @@ impl<F: VfsFile> WalBackendAdapter<F> {
                 salts: self.wal.header().salts,
             });
         if !proven {
-            if observed_empty_headerless && self.wal.is_headerless() && header.mx_frame == 0 {
+            if observed_wal_path.is_zero_bytes()
+                && self.wal.is_headerless()
+                && header.mx_frame == 0
+            {
                 self.wal.note_observed_empty_headerless();
             } else {
-                self.wal.refresh(cx).await?;
+                // bd-w4pr1.7: the path check of this admission read the
+                // header through this handle after the reader mark was
+                // taken; see `WalPathReceipt::Header`.
+                self.wal
+                    .refresh_with_observed_header(cx, None, observed_wal_path.header())
+                    .await?;
             }
         }
         let wal_header = self.wal.header();
@@ -6214,7 +6227,7 @@ where
         bound_header: Option<fsqlite_wal::wal_index::WalIndexHdr>,
         at_begin: bool,
     ) -> Result<WalNativeReadOutcome> {
-        self.inner.observed_empty_headerless_wal = EmptyHeaderlessWalReceipt::Unobserved;
+        self.inner.observed_wal_path = WalPathReceipt::Unobserved;
         let observed_wal_path_identity_and_size =
             self.begin_wal_path_identity.take().filter(|_| at_begin);
         if self.inner.has_pending_publication() || self.inner.native_read_binding.is_some() {
@@ -6248,7 +6261,7 @@ where
         } else {
             WalPathGenerationProof::Unproven
         };
-        if let Some((true, _, observed_empty_headerless)) = self
+        if let Some((true, observed_state, observed_empty_headerless)) = self
             .current_handle_names_wal_path_with_observed_and_size(
                 cx,
                 proof,
@@ -6257,8 +6270,16 @@ where
             )
             .await?
         {
-            self.inner.observed_empty_headerless_wal =
-                EmptyHeaderlessWalReceipt::from_observed(observed_empty_headerless);
+            // With `ProvenRead` or `Unproven` the check reports a header only
+            // when it read one, under the WAL header lock with a valid
+            // checksum, that matched this handle's generation.
+            self.inner.observed_wal_path = match observed_state {
+                _ if observed_empty_headerless => WalPathReceipt::ZeroBytes,
+                Some(state) if at_begin => {
+                    WalPathReceipt::Header(state.header, state.header_checksum)
+                }
+                _ => WalPathReceipt::Unobserved,
+            };
             return Ok(WalNativeReadOutcome::Ready);
         }
         let opened = self.vfs.open(cx, Some(&self.wal_path), VfsOpenFlags::READWRITE | VfsOpenFlags::WAL);
@@ -10227,6 +10248,11 @@ mod tests {
         /// (bd-alyrn): writes stay volatile until a successful WAL sync.
         wal_stable: Option<Vec<u8>>,
         wal_unsynced_writes: Vec<(u64, Vec<u8>)>,
+        /// Answer `path_file_identity` from the storage a path names, as a
+        /// file-system VFS does; off by default, like `MemoryVfs`.
+        report_path_identity: bool,
+        /// 32-byte reads at offset 0 of `test.db-wal`.
+        wal_file_header_reads: usize,
     }
 
     #[derive(Clone, Debug)]
@@ -10350,6 +10376,23 @@ mod tests {
                 .expect("WAL stable storage is tracked")
         }
 
+        fn report_path_identity(&self) {
+            self.faults
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .report_path_identity = true;
+        }
+
+        fn take_wal_file_header_reads(&self) -> usize {
+            std::mem::take(
+                &mut self
+                    .faults
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .wal_file_header_reads,
+            )
+        }
+
         fn fail_wal_frame_header_read_after(&self, successful_reads: usize) {
             let mut faults = self
                 .faults
@@ -10405,6 +10448,30 @@ mod tests {
 
         fn access(&self, cx: &Cx, path: &Path, flags: AccessFlags) -> Result<bool> {
             self.inner.access(cx, path, flags)
+        }
+
+        fn path_file_identity(
+            &self,
+            cx: &Cx,
+            path: &Path,
+        ) -> Result<Option<fsqlite_vfs::FileIdentity>> {
+            let report = self
+                .faults
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .report_path_identity;
+            if !report {
+                return Ok(None);
+            }
+            let Ok((mut file, _)) =
+                self.inner
+                    .open(cx, Some(path), VfsOpenFlags::READONLY | VfsOpenFlags::WAL)
+            else {
+                return Ok(None);
+            };
+            let identity = file.file_identity();
+            file.close(cx)?;
+            identity
         }
 
         fn path_entry_exists(&self, cx: &Cx, path: &Path) -> Result<bool> {
@@ -10496,6 +10563,15 @@ mod tests {
                     peer.write(cx, &bytes, 0).await?;
                     peer.close(cx)?;
                 }
+            }
+            if offset == 0
+                && buf.len() == WAL_HEADER_SIZE
+                && self.path.as_deref() == Some(Path::new("test.db-wal"))
+            {
+                self.faults
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .wal_file_header_reads += 1;
             }
             let bytes_read = self.inner.read(cx, buf, offset).await?;
             if observe_header && bytes_read == WAL_FRAME_HEADER_SIZE {
@@ -19518,6 +19594,68 @@ mod tests {
         assert!(vfs.take_sync_observations().is_empty());
         backend.end_native_read(&token).unwrap();
         lease.release().expect("release claim after backend retirement");
+    }
+
+    #[cfg(all(feature = "native", unix))]
+    #[test]
+    fn begin_after_peer_commit_reads_the_wal_header_once() {
+        use fsqlite_wal::wal_index::{WAL_INDEX_VERSION, publish_shared_wal_index_header};
+        use std::sync::atomic::Ordering;
+
+        let cx = test_cx();
+        let vfs = CheckpointHandoffFaultVfs::new();
+        vfs.report_path_identity();
+        let (mut backend, _, _) = make_checkpoint_handoff_fault_backend(&vfs, &cx);
+        let pager = fsqlite_pager::SimplePager::open_with_cx(
+            &cx, vfs.clone(), Path::new("test.db"), PageSize::DEFAULT,
+        ).expect("heap transport pager");
+        let source = pager.wal_index_shm_source().unwrap();
+        let region = source.map_region(&cx, 0, true).expect("explicit initialized fixture index");
+
+        // A peer handle on the same WAL commits a second frame after this
+        // backend last refreshed, and publishes it.
+        let flags = VfsOpenFlags::READWRITE | VfsOpenFlags::WAL;
+        let (peer_file, _) = vfs
+            .open(&cx, Some(Path::new("test.db-wal")), flags)
+            .expect("open the peer's WAL");
+        let mut peer = WalFile::open(&cx, peer_file).expect("peer WAL handle");
+        peer.append_frame(&cx, 2, &sample_page(0x48), 2).expect("peer commit");
+        let wal_header = *peer.header();
+        let (_, terminal) = peer.last_commit_frame_header().unwrap();
+        let mut header = WalIndexHdr {
+            i_version: WAL_INDEX_VERSION, unused: 0, i_change: 2, is_init: 1,
+            big_end_cksum: u8::from(wal_header.big_endian_checksum()),
+            sz_page: u16::try_from(PAGE_SIZE).unwrap(), mx_frame: 2, n_page: 2,
+            a_frame_cksum: [terminal.checksum.s1, terminal.checksum.s2],
+            a_salt: [wal_header.salts.salt1, wal_header.salts.salt2], a_cksum: [0, 0],
+        };
+        header.update_checksum().unwrap();
+        publish_shared_wal_index_header(&region, &header).unwrap();
+        region.atomic_store_u32_ne(104, 2, Ordering::Release).unwrap();
+        backend.attach_wal_index_shm_source(Arc::clone(&source)).unwrap();
+        let mut lease = source.acquire_reader(&cx).expect("reader claim on the peer's commit");
+        let binding = lease.binding().unwrap();
+        let token = *binding.token();
+        assert_eq!(backend.inner.wal.frame_count(), 1, "the peer's frame is not yet absorbed");
+
+        vfs.take_wal_file_header_reads();
+        assert_eq!(
+            backend.begin_native_read(&cx, binding).expect("bind the peer's commit"),
+            WalNativeReadOutcome::Ready
+        );
+        assert_eq!(backend.inner.wal.frame_count(), 2, "the admission absorbed the peer's frame");
+        assert_eq!(
+            backend.inner.wal.last_commit_frame_header().map(|(index, _)| index),
+            Some(1),
+            "the peer's frame is this generation's newest commit"
+        );
+        assert_eq!(
+            vfs.take_wal_file_header_reads(),
+            1,
+            "the refresh reuses the header the path check of the same admission read"
+        );
+        backend.end_native_read(&token).unwrap();
+        lease.release().expect("release claim");
     }
 
     #[cfg(all(feature = "native", unix))]
