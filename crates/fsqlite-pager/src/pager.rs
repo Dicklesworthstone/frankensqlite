@@ -1884,6 +1884,21 @@ struct GroupCommitQueue {
     /// dies with the queue, so a later attachment that outlives a peer's
     /// reclaim publishes again.
     hole_marker_published: Mutex<bool>,
+    /// bd-w4pr1.7: the size floor (see [`DurableDbSizeFloor`]) of the last
+    /// flush any connection of this process published on this file, with the
+    /// maintenance image generation it was published under.
+    ///
+    /// A connection remembers the floor of its own last flush, but with
+    /// several connections committing, the last flush is almost always a
+    /// peer's, so every flusher read the WAL tail, the commit marker and the
+    /// certificate sidecar before the append gate, and again under it, inside
+    /// the serialized section every committer waits on. The floor is a
+    /// function of the published WAL-index header alone, so it holds for any
+    /// connection while that header is the published one; a flusher takes it
+    /// from here only on that equality, exactly as it takes its own, and only
+    /// while no whole-image replacement advanced the image generation (the
+    /// WAL index can stay unchanged across one).
+    published_db_size_floor: Mutex<Option<(u64, DurableDbSizeFloor)>>,
     /// Test-local proof that a resolved wake dropped during post-wake
     /// finalization is classified instead of being silently discarded.
     #[cfg(test)]
@@ -2217,6 +2232,26 @@ fn set_parallel_wal_control_override(control: Option<ParallelWalControlSurface>)
 }
 
 impl GroupCommitQueue {
+    /// bd-w4pr1.7: the floor of this process's last published flush, while
+    /// the maintenance image generation is still the one it was published
+    /// under. The caller still compares its header with the published one.
+    fn published_db_size_floor(&self, image_generation: u64) -> Option<DurableDbSizeFloor> {
+        self.published_db_size_floor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|(published_under, _)| *published_under == image_generation)
+            .map(|(_, floor)| floor.clone())
+    }
+
+    fn publish_db_size_floor(&self, image_generation: u64, floor: Option<DurableDbSizeFloor>) {
+        *self
+            .published_db_size_floor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            floor.map(|floor| (image_generation, floor));
+    }
+
     fn bind_finalization_path(self: &Arc<Self>, path: &Path) {
         let path = lexical_normalize_path(path.to_path_buf());
         {
@@ -2383,6 +2418,7 @@ impl GroupCommitQueue {
             disowned_pen_keys: Mutex::new(HashSet::new()),
             hole_marker_path: OnceLock::new(),
             hole_marker_published: Mutex::new(false),
+            published_db_size_floor: Mutex::new(None),
             #[cfg(test)]
             unaccounted_epoch_wake_drops: AtomicUsize::new(0),
         }
@@ -10689,11 +10725,18 @@ struct OwnFlushPublication {
 /// commit marker is the flush's own publication, and the size that marker and
 /// its certificate carry is `certified_db_size`. This holds for a flush of any
 /// number of batches, with or without a prior signature.
+///
+/// bd-w4pr1.7: the floor is also published to `queue` for every connection
+/// of the process, unless `shares_floor` is false (a flush that shrank or
+/// replaced the image, whose own connection keeps no floor once that is
+/// applied); then the queue keeps none either.
 async fn carry_refresh_state_past_own_flush<F: VfsFile>(
     cx: &Cx,
     wal_backend: &SharedWalBackend,
     db_file: &SharedDbFile<F>,
     inner_arc: &Arc<Mutex<PagerInner<F>>>,
+    queue: &GroupCommitQueue,
+    shares_floor: bool,
     flush: OwnFlushPublication,
 ) {
     // bd-126l1: if this flush established the first real WAL header on a
@@ -10748,6 +10791,11 @@ async fn carry_refresh_state_past_own_flush<F: VfsFile>(
             db_size: flush.certified_db_size,
             certificate: flush.seed_certificate,
         });
+    let shared_floor = inner
+        .durable_db_size_floor
+        .clone()
+        .filter(|_| shares_floor && !inner.image_replaced_by_peer());
+    queue.publish_db_size_floor(inner.image_generation, shared_floor);
     if let Some((previous, committed_seq)) = flush.own_single_commit
         && header.a_salt == previous.shm_header.a_salt
         && header.i_change == previous.shm_header.i_change.wrapping_add(1)
@@ -34657,8 +34705,16 @@ where
                     let inner = inner_arc
                         .lock()
                         .map_err(|_| FrankenError::internal("SimpleTransaction lock poisoned"))?;
+                    // bd-w4pr1.7: the last flush of any connection of this
+                    // process, when there is one, is at least as recent as
+                    // this connection's own. Either is used only while its
+                    // header is the published one, checked below.
+                    let remembered_floor = (!inner.image_replaced_by_peer())
+                        .then(|| queue.published_db_size_floor(inner.image_generation))
+                        .flatten()
+                        .or_else(|| inner.durable_db_size_floor.clone());
                     let floor_matches_begin_signature =
-                        inner.durable_db_size_floor.as_ref().is_some_and(|remembered| {
+                        remembered_floor.as_ref().is_some_and(|remembered| {
                             inner
                                 .wal_refresh_signature
                                 .is_some_and(|sig| sig.shm_header == remembered.shm_header)
@@ -34674,7 +34730,7 @@ where
                     };
                     (
                         inner.db_size,
-                        inner.durable_db_size_floor.clone(),
+                        remembered_floor,
                         Arc::clone(&inner.db_file),
                         inner.page_cipher.is_enabled(),
                         skip_pre_gate_shm_probe,
@@ -36748,6 +36804,8 @@ where
                                     wal_backend,
                                     &db_file,
                                     inner_arc,
+                                    queue,
+                                    !group_explicit_shrink && !group_whole_image_replace,
                                     OwnFlushPublication {
                                         own_single_commit,
                                         published_header,
