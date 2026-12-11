@@ -12168,13 +12168,18 @@ impl PreparedStatement<'_> {
             );
             return Err(FrankenError::SchemaChanged);
         }
+        // bd-j0270: boxed so the ~5.9 KB refresh state machine, which runs
+        // only outside an explicit transaction on a file-backed database, does
+        // not size every prepared execute's future; that future is copied
+        // whole into its Box::pin on each call.
         let prebound_publication = if self.requires_external_schema_refresh() {
-            self.conn
-                .refresh_prepared_schema_state(
+            boxed_future(|| {
+                self.conn.refresh_prepared_schema_state(
                     cx,
                     self.can_use_lightweight_external_schema_refresh(),
                 )
-                .await?
+            })
+            .await?
         } else {
             None
         };
@@ -47581,12 +47586,18 @@ impl Connection {
         {
             return Ok(last_insert_rowid);
         }
-        self.execute_prepared_direct_simple_insert_async_fallback(
-            execution_cx,
-            table_name,
-            direct,
-            params,
-        )
+        // bd-j0270: the fallback runs only when the synchronous append does
+        // not complete the row. Inline, its ~8.7 KB state machine sized every
+        // future on the prepared INSERT path, and the Box::pin that every
+        // prepared execute makes copied all of it per call.
+        boxed_future(|| {
+            self.execute_prepared_direct_simple_insert_async_fallback(
+                execution_cx,
+                table_name,
+                direct,
+                params,
+            )
+        })
         .await
     }
 

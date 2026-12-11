@@ -94,6 +94,34 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-11 - KEPT (LANDED; bd-j0270: the two cold awaits that sized every prepared execute's future are boxed; insert_txn 4.29x -> 3.78x stock 3.54.1 live, -13.2% fsqlite time)
+
+- Target: the `Box::pin(async move { .. })` in `execute_prepared_with_params_after_background_status`, which copies
+  `size_of::<F>()` bytes to the heap on every prepared execute. F was 9,936 bytes (rustc -Zprint-type-sizes,
+  release-perf, 49cb8d695): the inline 8,744-byte `execute_prepared_direct_simple_insert_async_fallback` future and
+  the inline 5,856-byte `refresh_prepared_schema_state` future set its size. Touched:
+  `crates/fsqlite-core/src/connection.rs` (both awaits go through `fsqlite_types::boxed_future`, as the fallback's two
+  other call sites already did).
+- Ledger preflight: 2026-12-06 debug-stack `Box::pin` frame entries (boxed_future / lean_future exist for this);
+  no entry rejected boxing a cold await on the prepared path.
+- Arms: P = 49cb8d695 (ELF e86333e0), L = P + this change (ELF 9a907a36), both built locally with release-perf in one
+  clone; blocking_vs_rusqlite_bench self-reports its ELF sha256; bundled rusqlite 3.54.1 live and interleaved in
+  every process.
+- Native: thinkstation1, governor performance, 6 alternated passes, one workload per process, medians of fsqlite ns:
+  - insert_txn blocking 1,186 -> 1,029 (-13.2%), async 882 -> 788 (-10.6%; prediction -40..-100 ns); F/C 4.29x ->
+    3.78x, per-pass ranges 4.16-4.39 vs 3.56-4.02.
+  - insert_autocommit -1.2%, point_rowid -1.0%, point_index -1.2% (async -3.0%), adhoc_update -0.6%.
+  - Kill line (under 3% on insert_txn, or any row worse by more than 1%): not hit.
+- Callgrind: the whole delta is memcpy (insert_txn 18.70G -> 14.96G Ir; `__memcpy_avx_unaligned_erms` 7.06G ->
+  3.31G). Callgrind counts each byte of an ERMS copy as one Ir, so native time is the measure here.
+- Gate (rch): clippy -D warnings fsqlite-core and fsqlite all targets; bd_5310l 6/0; fsqlite lib 773/0; bd_w9s20 3/0;
+  core lib 4298/5, of which three are red on main and two behave identically with the change reversed in one job
+  on one worker.
+- Remaining: insert_txn is still 3.78x stock. A row that misses the synchronous append now pays one allocation for
+  the boxed fallback.
+- Retry / extend when: -Zprint-type-sizes shows another prepared-path future over ~1 KB that is awaited only on a
+  cold branch, or the `Box::pin` itself can go (the recursion it breaks is triggers and FK cascades).
+
 ## 2026-12-11 - KEPT (LANDED; bd-8svl6: blocking `execute(sql, [])` runs literal-only statements through their parameterized program; adhoc_update 3.84x -> 3.01x stock 3.54.1 live, -29.8% fsqlite time, -105k Ir per UPDATE)
 
 - Target: blocking_vs_rusqlite_bench `adhoc_update` (GATE 1 probe B, 3.80x at 3e63f0430):
