@@ -1,0 +1,33 @@
+T16 showcase (bd_wsw3p t16_fsqlite_outperforms_csqlite_at_16_threads), local build and run, 2026-12-11
+script: /data/tmp/fsq_bench/t16_local.sh; log: /data/tmp/fsq_bench/t16_local/run.log
+feature-graph digest (cargo tree -p fsqlite-e2e -e features,no-dev, default features, host target, perf_regression_gate.sh JSON schema): sha256 c9a6a0a5bc36bdf6f44ce710adf3a4ace6bd6bfb52b419a68e0b1ddfdd3843a4
+=== T16L run begin load 4.72 governor performance 2026-12-11T00:25:59Z
+provenance/source: sha=3e63f0430294dea71c54b26a084c29c285cbb65d branch=detached-or-unknown dirty=false features=default input_tracking=complete
+provenance/toolchain: host=x86_64-unknown-linux-gnu target=x86_64-unknown-linux-gnu profile=release selected_profile=release-perf rustc="rustc 1.100.0-nightly (908501772 2026-08-30) binary: rustc commit-hash: 90850177249efe0321573c569aec5d12b257f8d6 commit-date: 2026-08-30 host: x86_64-unknown-linux-gnu release: 1.100.0-nightly LLVM version: 23.1.0" cargo="cargo 1.100.0-nightly (e8cb624d5 2026-08-22)"
+provenance/flags: rustflags_hex= encoded_rustflags_present=true profile_overrides_hex=434152474f5f494e4352454d454e54414c3d30 native_overrides_hex=4c494253514c495445335f464c4147533d2d4453514c4954455f454e41424c455f4d4154485f46554e4354494f4e53202d44484156455f464441544153594e43 feature_graph_sha256=c9a6a0a5bc36bdf6f44ce710adf3a4ace6bd6bfb52b419a68e0b1ddfdd3843a4
+provenance/binary: path=/data/build/cargo/dd/a13516c43300da/release-perf/build/fsqlite-e2e/0ea9e0e885f5309a/out/bd_wsw3p_concurrent_write_showcase-0ea9e0e885f5309a sha256=e7f1c53f89170922407be4a1e6ad6980d7ada11cb27a9a1725c38d31c83423d2
+provenance/runtime: machine=thinkstation1
+16-thread per-worker-transaction: median F/C=40.4637x, lower bound (order statistic 7 of 22, >=95% confidence)=22.1720x, threshold=1.0000x, wins=22/22, expected_rows_per_sample=3200
+sample 0 (fsqlite_first): csqlite=7446 ops/s, fsqlite=302292 ops/s, F/C=40.6001x, rows=3200/3200
+sample 1 (csqlite_first): csqlite=6042 ops/s, fsqlite=296639 ops/s, F/C=49.0970x, rows=3200/3200
+sample 2 (fsqlite_first): csqlite=7450 ops/s, fsqlite=303818 ops/s, F/C=40.7793x, rows=3200/3200
+sample 3 (csqlite_first): csqlite=6038 ops/s, fsqlite=297970 ops/s, F/C=49.3515x, rows=3200/3200
+sample 4 (fsqlite_first): csqlite=13948 ops/s, fsqlite=309257 ops/s, F/C=22.1720x, rows=3200/3200
+sample 5 (csqlite_first): csqlite=7451 ops/s, fsqlite=303447 ops/s, F/C=40.7232x, rows=3200/3200
+sample 6 (fsqlite_first): csqlite=13923 ops/s, fsqlite=306243 ops/s, F/C=21.9954x, rows=3200/3200
+sample 7 (csqlite_first): csqlite=17844 ops/s, fsqlite=305132 ops/s, F/C=17.1002x, rows=3200/3200
+sample 8 (fsqlite_first): csqlite=6045 ops/s, fsqlite=308189 ops/s, F/C=50.9850x, rows=3200/3200
+sample 9 (csqlite_first): csqlite=7449 ops/s, fsqlite=300387 ops/s, F/C=40.3274x, rows=3200/3200
+sample 10 (fsqlite_first): csqlite=7451 ops/s, fsqlite=309380 ops/s, F/C=41.5239x, rows=3200/3200
+sample 11 (csqlite_first): csqlite=13955 ops/s, fsqlite=304701 ops/s, F/C=21.8352x, rows=3200/3200
+sample 12 (fsqlite_first): csqlite=13922 ops/s, fsqlite=313685 ops/s, F/C=22.5311x, rows=3200/3200
+sample 13 (csqlite_first): csqlite=7444 ops/s, fsqlite=299214 ops/s, F/C=40.1972x, rows=3200/3200
+sample 14 (fsqlite_first): csqlite=17812 ops/s, fsqlite=305636 ops/s, F/C=17.1588x, rows=3200/3200
+sample 15 (csqlite_first): csqlite=6039 ops/s, fsqlite=302177 ops/s, F/C=50.0384x, rows=3200/3200
+sample 16 (fsqlite_first): csqlite=5084 ops/s, fsqlite=306798 ops/s, F/C=60.3488x, rows=3200/3200
+sample 17 (csqlite_first): csqlite=4387 ops/s, fsqlite=306055 ops/s, F/C=69.7716x, rows=3200/3200
+sample 18 (fsqlite_first): csqlite=5084 ops/s, fsqlite=310505 ops/s, F/C=61.0802x, rows=3200/3200
+sample 19 (csqlite_first): csqlite=13908 ops/s, fsqlite=303085 ops/s, F/C=21.7916x, rows=3200/3200
+sample 20 (fsqlite_first): csqlite=17827 ops/s, fsqlite=299505 ops/s, F/C=16.8007x, rows=3200/3200
+sample 21 (csqlite_first): csqlite=7450 ops/s, fsqlite=298642 ops/s, F/C=40.0844x, rows=3200/3200
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 13 filtered out; finished in 13.14s
