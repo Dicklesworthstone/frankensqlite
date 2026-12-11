@@ -122,6 +122,27 @@ share on a named workload, a named redesign or bead it waits for, a gate value t
 - Retry / extend when: -Zprint-type-sizes shows another prepared-path future over ~1 KB that is awaited only on a
   cold branch, or the `Box::pin` itself can go (the recursion it breaks is triggers and FK cascades).
 
+## 2026-12-11 - REJECTED on rebase (bd-fuwx0 lever K8 v2: cheaper child-Cx construction; no row moves on main 0a1013b46)
+
+- Target: pager `cleanup_child_cx` builds a child `Cx` whose e-process oracle `OnceLock` is initialized after
+  construction and which clones the parent's busy-wait budget. K8 passes the parent's oracle into `CxInner::new` and
+  gives the cleanup child no busy budget (`Cx::create_child_without_busy_wait_budget`). Touched (not landed):
+  `crates/fsqlite-types/src/cx.rs`, `crates/fsqlite-pager/src/pager.rs`.
+- Ledger preflight: the 2026-12-01 K8 measurement (bd-fuwx0) was KEEP on the CLI rows of that time: about -950 Ir
+  per autocommit INSERT outside the allocator, -1k per ten-row transaction, -250..-360 per point read.
+- Gate (hz3, rebased by hand): keeper `bd_fuwx0_cleanup_child_keeps_lineage_and_drops_only_the_busy_budget` green,
+  mutants m8a-m8e red, clippy and the types / pager / core libs show only main's reds.
+- Arms: P = 0a1013b46 (ELF 92f01c8b), K = P + K8 (ELF 9514982b), blocking_vs_rusqlite_bench, release-perf, one
+  clone; callgrind exact Ir on thinkstation1, bundled rusqlite 3.54.1 live in every process: insert_autocommit
+  +0.009%, insert_txn +0.017%, point_rowid -0.000%, point_index +0.002%, adhoc_update -0.014%. Prediction not met
+  on any row.
+- Probable reason (not verified; the ELFs are stripped): since 6370a88dc these rows insert and commit on the
+  synchronous paths, which build no pager cleanup child; 20 `cleanup_child_cx` call sites remain on async and
+  fallback paths.
+- Retry when: a measured row's symbolized profile shows `cleanup_child_cx` plus the oracle `OnceLock` initialize at
+  1% of Ir or more (a contended or fallback-heavy commit path). The rebased patch is commit 9f4f3e1d2 in the
+  frankensqlite-land clone (local).
+
 ## 2026-12-11 - KEPT (LANDED; bd-8svl6: blocking `execute(sql, [])` runs literal-only statements through their parameterized program; adhoc_update 3.84x -> 3.01x stock 3.54.1 live, -29.8% fsqlite time, -105k Ir per UPDATE)
 
 - Target: blocking_vs_rusqlite_bench `adhoc_update` (GATE 1 probe B, 3.80x at 3e63f0430):
