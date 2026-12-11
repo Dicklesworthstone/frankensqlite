@@ -5269,6 +5269,63 @@ impl ObservedCertificateHorizon {
     }
 }
 
+/// bd-w4pr1.7: the newest certificate record a backend of this process proved
+/// to authorize its WAL boundary, shared by every backend opened on the same
+/// `-wal` path.
+///
+/// [`PathRefreshingWalBackend::authorized_certificate_record`] caches that
+/// verdict per connection: the verdict depends only on the record, its WAL
+/// generation, the commit marker and the digest of the frames it covers, all
+/// immutable within the generation. With several connections committing, each
+/// one's newest record is a peer's, so every connection re-read and re-hashed
+/// every peer commit's frames at its next begin and commit. This slot carries
+/// the same verdict across the process: it is filled where a backend's own
+/// cache is (its own published commit, or a record it digested), and a reader
+/// accepts a record from it only when the record it read from the sidecar is
+/// equal to it in full and lies inside the reader's frame snapshot, the test
+/// its own cache applies.
+#[derive(Debug, Default)]
+struct InProcessAuthorizedCertificate {
+    record: std::sync::Mutex<Option<ParallelWalDurableCertificateRecord>>,
+}
+
+impl InProcessAuthorizedCertificate {
+    fn for_wal_path(wal_path: &Path) -> Arc<Self> {
+        static SLOTS: std::sync::OnceLock<
+            std::sync::Mutex<HashMap<PathBuf, std::sync::Weak<InProcessAuthorizedCertificate>>>,
+        > = std::sync::OnceLock::new();
+        let mut slots = SLOTS
+            .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(slot) = slots.get(wal_path).and_then(std::sync::Weak::upgrade) {
+            return slot;
+        }
+        slots.retain(|_, slot| slot.strong_count() > 0);
+        let slot = Arc::new(Self::default());
+        slots.insert(wal_path.to_path_buf(), Arc::downgrade(&slot));
+        slot
+    }
+
+    fn holds(&self, record: &ParallelWalDurableCertificateRecord) -> bool {
+        self.record
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            == Some(record)
+    }
+
+    fn store(&self, record: &ParallelWalDurableCertificateRecord) {
+        let mut slot = self
+            .record
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.as_ref() != Some(record) {
+            *slot = Some(record.clone());
+        }
+    }
+}
+
 pub struct PathRefreshingWalBackend<V: Vfs>
 where
     V::File: Send + Sync + 'static,
@@ -5361,6 +5418,9 @@ where
     /// each read statement (which made a read O(frames in the last commit)).
     authorized_certificate_record:
         std::sync::Mutex<Option<ParallelWalDurableCertificateRecord>>,
+    /// The same verdict for every backend of this `-wal` path in the process
+    /// (bd-w4pr1.7, see [`InProcessAuthorizedCertificate`]).
+    in_process_authorized_certificate: Arc<InProcessAuthorizedCertificate>,
     /// The record this backend last appended for a commit it has not yet
     /// published (bd-w4pr1.13.20 lever D). It is never authorized by being
     /// written: the pager appends the certificate before the frames it covers.
@@ -5434,6 +5494,13 @@ where
         let mut db_path_wal = db_path.as_ref().as_os_str().to_owned();
         db_path_wal.push("-wal");
         let wal_path_is_db_path_wal = Path::new(&db_path_wal) == wal_path.as_ref();
+        // A memory VFS is its own namespace: equal paths in two of them name
+        // different files, so its backends keep a slot of their own.
+        let in_process_authorized_certificate = if vfs.is_memory() {
+            Arc::new(InProcessAuthorizedCertificate::default())
+        } else {
+            InProcessAuthorizedCertificate::for_wal_path(wal_path.as_ref())
+        };
         Self {
             vfs,
             db_path: db_path.as_ref().to_path_buf(),
@@ -5449,6 +5516,7 @@ where
             cached_certificate_append: std::sync::Mutex::new(None),
             prepared_certificate_append: std::sync::Mutex::new(None),
             authorized_certificate_record: std::sync::Mutex::new(None),
+            in_process_authorized_certificate,
             own_certificate_record: std::sync::Mutex::new(None),
             certificate_sidecar_capture: None,
             append_gate_proof: None,
@@ -8150,15 +8218,25 @@ where
                 );
                 return Ok(None);
             }
-            if record.wal_frame_end <= valid_frame_count
-                && self
+            if record.wal_frame_end <= valid_frame_count {
+                if self
                     .authorized_certificate_record
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .as_ref()
                     == Some(&record)
-            {
-                return Ok(Some(record));
+                {
+                    return Ok(Some(record));
+                }
+                // bd-w4pr1.7: a backend of this process already proved this
+                // exact record (its own published commit, or a digest).
+                if self.in_process_authorized_certificate.holds(&record) {
+                    *self
+                        .authorized_certificate_record
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(record.clone());
+                    return Ok(Some(record));
+                }
             }
             let frame_index =
                 usize::try_from(record.wal_frame_end.saturating_sub(1)).map_err(|_| {
@@ -8193,6 +8271,7 @@ where
                     actual_digest,
                 )
             }) {
+                self.in_process_authorized_certificate.store(&record);
                 *self
                     .authorized_certificate_record
                     .lock()
@@ -8739,6 +8818,7 @@ where
             && published.generation == record.wal_generation
             && self.inner.inner().generation_identity() == record.wal_generation
         {
+            self.in_process_authorized_certificate.store(&record);
             *self
                 .authorized_certificate_record
                 .get_mut()
@@ -11525,6 +11605,178 @@ mod tests {
                 .expect("read the authorized certificate"),
             Some(next),
             "the promoted record is the one the sidecar's newest record authorizes"
+        );
+    }
+
+    /// bd-w4pr1.7: a record one backend proved (here its own published
+    /// commit) is authorized for the other backends of the same `-wal` path
+    /// in the process without hashing its frames again. The verdict stays on
+    /// that path: a backend of another WAL holding a byte-identical record
+    /// hashes its own frames, and a backend whose read horizon ends before
+    /// the record's commit is not handed the record.
+    #[cfg(all(feature = "native", unix))]
+    #[test]
+    fn authorized_certificate_verdict_is_shared_only_within_one_wal_path() {
+        use std::os::unix::fs::FileExt;
+
+        use fsqlite_vfs::UnixVfs;
+
+        let cx = test_cx();
+        let directory = tempfile::tempdir().expect("tempdir");
+        let wal_path = |name: &str| directory.path().join(format!("{name}.db-wal"));
+        let backend = |name: &str, create: bool| {
+            let mut flags = VfsOpenFlags::READWRITE | VfsOpenFlags::WAL;
+            if create {
+                flags |= VfsOpenFlags::CREATE;
+            }
+            let (file, _) = UnixVfs::new()
+                .open(&cx, Some(&wal_path(name)), flags)
+                .expect("open WAL file");
+            let wal = if create {
+                WalFile::create(&cx, file, PAGE_SIZE, 0, test_salts()).expect("create WAL")
+            } else {
+                WalFile::open(&cx, file).expect("open WAL")
+            };
+            PathRefreshingWalBackend::new(
+                UnixVfs::new(),
+                directory.path().join(format!("{name}.db")),
+                wal_path(name),
+                PAGE_SIZE,
+                wal,
+                true,
+                None,
+            )
+        };
+        let page = sample_page(0x6A);
+        let mut certificate = sample_certificate(1, 1, vec![1]);
+        certificate.wal_frame_payload_digest = test_frame_payload_digest(1, &page, 1);
+        certificate.certificate_crc32c = certificate.computed_crc32c();
+        // One certified commit in each of two WALs, with byte-identical
+        // records: same salts, same page, same certificate. Only the writer of
+        // "shared" publishes its own record as authorized.
+        let commit = |name: &str| {
+            let mut writer = backend(name, true);
+            writer
+                .persist_parallel_wal_commit_certificate(&cx, &certificate, 1, 1)
+                .expect("persist certificate");
+            writer
+                .append_frame(&cx, 1, &page, 1)
+                .expect("append the certified frame");
+            writer.sync(&cx).expect("publish the commit");
+            writer
+        };
+        let mut shared_writer = commit("shared");
+        shared_writer.note_own_certificate_published(1, 1);
+        let _other_writer = commit("other");
+        let shared_reader = backend("shared", false);
+        let horizon_reader = backend("shared", false);
+        let other_reader = backend("other", false);
+
+        // Alter one payload byte of each committed frame after every reader
+        // validated its WAL: only a reader that hashes the frames sees it.
+        for name in ["shared", "other"] {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(wal_path(name))
+                .expect("open WAL bytes");
+            let offset = u64::try_from(WAL_HEADER_SIZE + WAL_FRAME_HEADER_SIZE + 100)
+                .expect("offset fits u64");
+            let mut byte = [0_u8; 1];
+            file.read_exact_at(&mut byte, offset).expect("read payload byte");
+            byte[0] ^= 0xFF;
+            file.write_all_at(&byte, offset).expect("alter payload byte");
+        }
+
+        let certificate_of = |reader: &PathRefreshingWalBackend<UnixVfs>, horizon| {
+            reader
+                .latest_authorized_durable_certificate_record(&cx, horizon)
+                .expect("read the newest authorized certificate")
+                .map(|record| record.certificate)
+        };
+        assert_eq!(
+            certificate_of(&shared_reader, None),
+            Some(certificate.clone()),
+            "a same-path backend's verdict on this exact record is reused"
+        );
+        // Hashing reads the covered frames, and reading the altered one fails
+        // its WAL checksum before the digest is even compared.
+        let other = other_reader
+            .latest_authorized_durable_certificate_record(&cx, None)
+            .wait();
+        assert!(
+            matches!(other, Err(FrankenError::WalCorrupt { .. })),
+            "another WAL's identical record is checked against that WAL's own frames: {other:?}"
+        );
+        let before_commit = WalPublicationSnapshot {
+            publication_seq: 0,
+            generation: horizon_reader.inner.inner().generation_identity(),
+            last_commit_frame: None,
+            commit_count: 0,
+            latest_frame_entries: 0,
+            index_is_partial: false,
+        };
+        assert_eq!(
+            certificate_of(&horizon_reader, Some(before_commit)),
+            None,
+            "a record past the reader's horizon is not authorized from the shared verdict"
+        );
+        assert_eq!(
+            certificate_of(&horizon_reader, None),
+            Some(certificate),
+            "the same reader takes the shared verdict once the commit is inside its horizon"
+        );
+    }
+
+    #[test]
+    fn in_process_certificate_verdict_holds_the_newest_record_exactly() {
+        let generation = WalGenerationIdentity {
+            checkpoint_seq: 0,
+            salts: WalSalts {
+                salt1: 0x1357_9BDF,
+                salt2: 0x2468_ACE0,
+            },
+        };
+        let record_at = |commit: u64| {
+            ParallelWalDurableCertificateRecord::new(
+                generation,
+                commit,
+                commit,
+                [7; 16],
+                sample_certificate(commit, commit, vec![1]),
+            )
+            .expect("valid record")
+        };
+        let verdicts = InProcessAuthorizedCertificate::default();
+        assert!(!verdicts.holds(&record_at(1)), "nothing is vouched for before a proof");
+        verdicts.store(&record_at(1));
+        verdicts.store(&record_at(2));
+        assert!(verdicts.holds(&record_at(2)), "the newest proven record is vouched for");
+        assert!(
+            !verdicts.holds(&record_at(1)),
+            "an older record is proven again by the reader that needs it"
+        );
+
+        let mut altered = record_at(2);
+        altered.certificate.wal_frame_payload_digest[0] ^= 1;
+        assert!(
+            !verdicts.holds(&altered),
+            "a record that differs from the proven one in any byte is not vouched for"
+        );
+        let other_generation = ParallelWalDurableCertificateRecord::new(
+            WalGenerationIdentity {
+                checkpoint_seq: 1,
+                ..generation
+            },
+            2,
+            2,
+            [7; 16],
+            sample_certificate(2, 2, vec![1]),
+        )
+        .expect("valid record");
+        assert!(
+            !verdicts.holds(&other_generation),
+            "the same frames in a later WAL generation need their own proof"
         );
     }
 
