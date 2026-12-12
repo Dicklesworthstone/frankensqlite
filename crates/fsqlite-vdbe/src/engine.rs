@@ -17771,6 +17771,56 @@ impl VdbeEngine {
         self.storage_cursor_memdb_count_shortcuts_safe = false;
     }
 
+    /// `OP_Clear` on a pager-backed b-tree (bd-pjuj8): empty it in one pass
+    /// and return the entries removed, counted as stock counts them for
+    /// `changes()` (see [`BtCursor::clear_tree`]). Every freed page and the
+    /// rewritten root go through the transaction's page I/O, so concurrent
+    /// conflict tracking and statement rollback see them like any other write.
+    async fn clear_storage_btree(&mut self, root_page: i32) -> Result<usize> {
+        let root = u32::try_from(root_page)
+            .ok()
+            .and_then(PageNumber::new)
+            .ok_or_else(|| FrankenError::Internal(format!("Clear: invalid root page {root_page}")))?;
+        let page_io = self.txn_page_io.clone().ok_or_else(|| {
+            FrankenError::Internal("Clear: no pager transaction for a main-database b-tree".to_owned())
+        })?;
+        // A read cursor an earlier statement parked can stand on a page this
+        // frees; a write drops them, as OpenWrite does.
+        self.writable_storage_cursor_opened = true;
+        self.drop_parked_read_cursors();
+        let txn_cx = self.derive_execution_cx();
+        let page_layout =
+            btree_cursor_page_layout_for_reader_or_default(&page_io, &txn_cx, self.page_size)
+                .await?;
+        let root_data = page_io.read_page_data(&txn_cx, root).await?;
+        let root_header = BtreePageHeader::parse(root_data.as_bytes(), header_offset_for_page(root))?;
+        let mut cursor = BtCursor::new(
+            page_io,
+            root,
+            page_layout.usable_size,
+            root_header.page_type.is_table(),
+        );
+        configure_btree_cursor_page_size(&mut cursor, page_layout);
+        let removed = cursor.clear_tree(&txn_cx).await?;
+        drop(cursor);
+        // This engine's own cursors on the b-tree no longer stand on a row.
+        for (_, sc) in self.storage_cursors.iter_mut() {
+            if sc.root_page == root_page {
+                sc.cursor.clear_position();
+                sc.last_successful_insert_rowid = None;
+                invalidate_storage_cursor_row_cache_with_reason(
+                    sc,
+                    self.collect_vdbe_metrics,
+                    DecodeCacheInvalidationReason::WriteMutation,
+                );
+            }
+        }
+        self.clear_verified_rightmost_max_rowids_for_root(root_page, None);
+        Self::clear_cached_gap_visible_max_in(&mut self.cold_state);
+        self.mark_storage_root_page_dirty(root_page);
+        Ok(removed)
+    }
+
     /// Mark the table identified by cursor_id as dirty for lazy MemDB sync
     /// when the caller does not already know the table root page.
     /// Also sets `storage_cursor_memdb_count_shortcuts_safe` to false so the
@@ -23717,10 +23767,31 @@ impl VdbeEngine {
                 }
 
                 Opcode::Clear => {
-                    // Clear all rows from a table. p1 = root page.
-                    self.clear_verified_rightmost_max_rowids_for_root(op.p1, None);
+                    // Empty a table or index b-tree, as stock's OP_Clear: p1 =
+                    // root page, p2 = database (0 main, 1 TEMP). With p3 != 0
+                    // the entries removed count toward changes(), and with
+                    // p3 > 0 they are also added to register p3. DELETE's
+                    // truncate optimization emits it (bd-pjuj8).
+                    let root_page = op.p1;
+                    self.clear_verified_rightmost_max_rowids_for_root(root_page, None);
+                    let removed = if op.p2 == 0 && self.txn_page_io.is_some() {
+                        lean_future(|| self.clear_storage_btree(root_page)).await?
+                    } else {
+                        self.db
+                            .as_ref()
+                            .and_then(|db| db.get_table(root_page))
+                            .map_or(0, MemTable::row_count)
+                    };
                     if let Some(db) = self.db.as_mut() {
-                        db.clear_table(op.p1);
+                        db.clear_table(root_page);
+                    }
+                    if op.p3 != 0 {
+                        self.changes += removed;
+                        if op.p3 > 0 {
+                            let added = i64::try_from(removed).unwrap_or(i64::MAX);
+                            let total = self.get_reg(op.p3).to_integer().saturating_add(added);
+                            self.set_reg(op.p3, SqliteValue::Integer(total));
+                        }
                     }
                     pc += 1;
                 }

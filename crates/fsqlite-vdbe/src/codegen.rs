@@ -2926,6 +2926,11 @@ pub struct CodegenContext {
     /// join drives from the table its WHERE pins only when these say that
     /// side has far fewer rows; `None` keeps the written order.
     pub stat1_row_estimates: Option<Arc<Stat1RowEstimates>>,
+    /// bd-pjuj8: the connection proved that a DELETE on the target table runs
+    /// no trigger and no foreign-key work, so a DELETE with no WHERE,
+    /// RETURNING, ORDER BY or LIMIT may empty the b-trees with `Clear`, as
+    /// stock's truncate optimization does, instead of deleting row by row.
+    pub delete_truncate: bool,
 }
 
 /// Row estimates in `sqlite_stat1`'s shape, keyed by lowercased table and
@@ -39624,12 +39629,21 @@ pub fn codegen_delete(
     b: &mut ProgramBuilder,
     stmt: &DeleteStatement,
     schema: &[TableSchema],
-    _ctx: &CodegenContext,
+    ctx: &CodegenContext,
 ) -> Result<(), CodegenError> {
     let table_name = table_name_from_qualified(&stmt.table);
     let table = find_table(schema, table_name)?;
+    if ctx.delete_truncate
+        && stmt.where_clause.is_none()
+        && stmt.returning.is_empty()
+        && stmt.order_by.is_empty()
+        && stmt.limit.is_none()
+    {
+        codegen_delete_truncate(b, table);
+        return Ok(());
+    }
     if table.without_rowid {
-        return codegen_delete_without_rowid(b, stmt, table, schema, _ctx);
+        return codegen_delete_without_rowid(b, stmt, table, schema, ctx);
     }
     let table_cursor = 0_i32;
 
@@ -40054,6 +40068,37 @@ pub fn codegen_delete(
     b.resolve_label(end_label);
 
     Ok(())
+}
+
+/// DELETE's truncate optimization (bd-pjuj8), as stock emits it: one `Clear`
+/// per b-tree. The table's (for WITHOUT ROWID, its primary-key b-tree's)
+/// counts toward `changes()` (P3 = -1); the indexes' do not.
+fn codegen_delete_truncate(b: &mut ProgramBuilder, table: &TableSchema) {
+    let end_label = b.emit_label();
+    b.emit_jump_to_label(Opcode::Init, 0, 0, end_label, P4::None, 0);
+    b.emit_op(Opcode::Transaction, 0, 1, 0, P4::None, 0);
+    b.emit_op(
+        Opcode::Clear,
+        table.root_page,
+        0,
+        -1,
+        P4::Table(table.name.clone()),
+        0,
+    );
+    for index in &table.indexes {
+        if index.root_page != table.root_page {
+            b.emit_op(
+                Opcode::Clear,
+                index.root_page,
+                0,
+                0,
+                P4::Table(index.name.clone()),
+                0,
+            );
+        }
+    }
+    b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+    b.resolve_label(end_label);
 }
 
 /// Pass 2 of a two-pass DELETE: read each rowid pass 1 collected in

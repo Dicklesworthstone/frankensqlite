@@ -1535,13 +1535,15 @@ fn compute_attached_memdb_requirement_reason(ops: &[VdbeOp]) -> Option<&'static 
                 storage_cursor_ids.remove(&op.p1);
                 sorter_cursor_ids.remove(&op.p1);
             }
+            // A TEMP Clear empties a MemDatabase table; a main-database one
+            // empties the pager b-tree and needs none (bd-pjuj8).
+            Opcode::Clear if op.p2 != 0 => return Some("temp_database_cursor"),
             Opcode::OpenEphemeral
             | Opcode::OpenAutoindex
             | Opcode::OpenPseudo
             | Opcode::OpenDup
             | Opcode::ReopenIdx
             | Opcode::CreateBtree
-            | Opcode::Clear
             | Opcode::Destroy
             | Opcode::Pagecount
             | Opcode::Program
@@ -1630,6 +1632,7 @@ pub enum StorageRootAccess {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StorageRootUsage {
     pub pc: usize,
+    /// The cursor the op opens, or -1 for `Clear`, which opens none.
     pub cursor_id: i32,
     pub root_page: i32,
     pub access: StorageRootAccess,
@@ -1637,9 +1640,11 @@ pub struct StorageRootUsage {
 }
 
 fn storage_root_usage_for_op(pc: usize, op: &VdbeOp) -> Option<StorageRootUsage> {
-    let access = match op.opcode {
-        Opcode::OpenRead => StorageRootAccess::Read,
-        Opcode::OpenWrite | Opcode::FusedOpenWriteLast => StorageRootAccess::Write,
+    let (access, cursor_id, root_page) = match op.opcode {
+        Opcode::OpenRead => (StorageRootAccess::Read, op.p1, op.p2),
+        Opcode::OpenWrite | Opcode::FusedOpenWriteLast => (StorageRootAccess::Write, op.p1, op.p2),
+        // bd-pjuj8: Clear writes its root (P1) without a cursor.
+        Opcode::Clear => (StorageRootAccess::Write, -1, op.p1),
         _ => return None,
     };
     let role = match &op.p4 {
@@ -1650,8 +1655,8 @@ fn storage_root_usage_for_op(pc: usize, op: &VdbeOp) -> Option<StorageRootUsage>
 
     Some(StorageRootUsage {
         pc,
-        cursor_id: op.p1,
-        root_page: op.p2,
+        cursor_id,
+        root_page,
         access,
         role,
     })
@@ -1852,6 +1857,9 @@ impl VdbeProgram {
             ) && temp_roots.contains(&op.p2)
             {
                 op.p3 = 1;
+                routed_any = true;
+            } else if op.opcode == Opcode::Clear && temp_roots.contains(&op.p1) {
+                op.p2 = 1;
                 routed_any = true;
             }
         }

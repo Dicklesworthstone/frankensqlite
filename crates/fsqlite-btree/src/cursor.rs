@@ -9022,6 +9022,128 @@ impl<P: PageWriter> BtCursor<P> {
         pending: &mut Vec<TeardownTask>,
         budget: usize,
     ) -> Result<()> {
+        let mut entries = 0;
+        self.free_teardown_frontier(cx, pending, budget, &mut entries)
+            .await
+    }
+
+    /// Empty this b-tree in one pass, as stock's `sqlite3BtreeClearTable` does
+    /// for `OP_Clear` (the DELETE truncate optimization): free every page
+    /// below the root and every overflow chain, then rewrite the root as an
+    /// empty leaf of the same kind. The root page keeps its number, so the
+    /// schema still points at the (now empty) object.
+    ///
+    /// Returns the entries removed, counted as stock's `clearDatabasePage`
+    /// counts them for `changes()`: the leaf cells of a table b-tree, every
+    /// cell of an index b-tree.
+    pub async fn clear_tree(&mut self, cx: &Cx) -> Result<usize> {
+        let root = self.root_page;
+        let root_data = self.pager.read_btree_page_data(cx, root).await?;
+        let mut pending = Vec::new();
+        let mut entries = 0;
+        let (root_type, overflow_heads) =
+            self.queue_teardown_children(root, root_data.as_bytes(), &mut pending, &mut entries)?;
+        for head in overflow_heads {
+            pending.push(TeardownTask::Overflow {
+                page: head,
+                visited: 1,
+            });
+        }
+        self.free_teardown_frontier(cx, &mut pending, usize::MAX, &mut entries)
+            .await?;
+
+        let header_offset = cell::header_offset_for_page(root);
+        let mut page = vec![0u8; self.page_size as usize];
+        if header_offset > 0 {
+            page[..header_offset].copy_from_slice(&root_data.as_bytes()[..header_offset]);
+        }
+        BtreePageHeader {
+            page_type: if root_type.is_table() {
+                BtreePageType::LeafTable
+            } else {
+                BtreePageType::LeafIndex
+            },
+            first_freeblock: 0,
+            cell_count: 0,
+            cell_content_offset: self.usable_size,
+            fragmented_free_bytes: 0,
+            right_child: None,
+        }
+        .write(&mut page, header_offset);
+        self.pager
+            .write_page_data(cx, root, PageData::from_vec(page))
+            .await?;
+        self.invalidate();
+        Ok(entries)
+    }
+
+    /// Queue everything reachable through one b-tree page on the teardown
+    /// frontier: its children now, and its cells' overflow heads returned for
+    /// the caller to queue once the page itself is dealt with. Adds the page's
+    /// entries to `entries` as stock's `clearDatabasePage` counts them: an
+    /// interior table cell only repeats a rowid and does not count; every
+    /// other cell is a row or an index entry.
+    fn queue_teardown_children(
+        &self,
+        page_no: PageNumber,
+        page: &[u8],
+        pending: &mut Vec<TeardownTask>,
+        entries: &mut usize,
+    ) -> Result<(BtreePageType, Vec<PageNumber>)> {
+        let header = cell::parse_page_header(page, page_no)?;
+        let header_offset = cell::header_offset_for_page(page_no);
+        let ptrs = cell::read_cell_pointers(page, &header, header_offset)?;
+        if header.page_type != BtreePageType::InteriorTable {
+            *entries += ptrs.len();
+        }
+
+        // Collect the overflow heads on ALL cells (both interior and leaf).
+        // Interior cells of index B-trees carry key payloads that can
+        // overflow; table B-tree interior cells only carry rowids. These
+        // are queued on the frontier rather than freed inline, so each
+        // overflow page costs its own budget unit (bd-fmhvo). Capturing the
+        // head page numbers here is what frees this b-tree page to go now:
+        // nothing reads its cells again.
+        let mut overflow_heads = Vec::new();
+        for ptr in &ptrs {
+            let cell = CellRef::parse(page, usize::from(*ptr), header.page_type, self.usable_size)?;
+            if let Some(first_overflow) = cell.overflow_page {
+                overflow_heads.push(first_overflow);
+            }
+            if header.page_type.is_interior() {
+                let left_child = cell
+                    .left_child
+                    .ok_or_else(|| FrankenError::DatabaseCorrupt {
+                        detail: format!(
+                            "interior page {} cell is missing left child",
+                            page_no.get()
+                        ),
+                    })?;
+                pending.push(TeardownTask::Subtree(left_child));
+            }
+        }
+
+        if header.page_type.is_interior() {
+            let right_child = header
+                .right_child
+                .ok_or_else(|| FrankenError::DatabaseCorrupt {
+                    detail: format!("interior page {} is missing right child", page_no.get()),
+                })?;
+            pending.push(TeardownTask::Subtree(right_child));
+        }
+        Ok((header.page_type, overflow_heads))
+    }
+
+    /// The teardown walk behind [`Self::free_subtree_pages_bounded`] and
+    /// [`Self::clear_tree`], adding the entries of every b-tree page it frees
+    /// to `entries`.
+    async fn free_teardown_frontier(
+        &mut self,
+        cx: &Cx,
+        pending: &mut Vec<TeardownTask>,
+        budget: usize,
+        entries: &mut usize,
+    ) -> Result<()> {
         // One masked child for the whole batch, so freeing an overflow page
         // stays atomic between its read and its free without paying a
         // `create_child` per page. Masking the child does not mask `cx`, so the
@@ -9065,60 +9187,8 @@ impl<P: PageWriter> BtCursor<P> {
             };
 
             let page_data = self.pager.read_btree_page_data(cx, current_page).await?;
-            let header = cell::parse_page_header(page_data.as_bytes(), current_page)?;
-            let header_offset = cell::header_offset_for_page(current_page);
-            let ptrs = cell::read_cell_pointers(page_data.as_bytes(), &header, header_offset)?;
-
-            // Collect the overflow heads on ALL cells (both interior and leaf).
-            // Interior cells of index B-trees carry key payloads that can
-            // overflow; table B-tree interior cells only carry rowids. These
-            // are queued on the frontier rather than freed inline, so each
-            // overflow page costs its own budget unit (bd-fmhvo). Capturing the
-            // head page numbers here is what frees this b-tree page to go now:
-            // nothing reads its cells again.
-            let mut overflow_heads = Vec::new();
-            for ptr in &ptrs {
-                let cell = CellRef::parse(
-                    page_data.as_bytes(),
-                    usize::from(*ptr),
-                    header.page_type,
-                    self.usable_size,
-                )?;
-                if let Some(first_overflow) = cell.overflow_page {
-                    overflow_heads.push(first_overflow);
-                }
-            }
-
-            if header.page_type.is_interior() {
-                for ptr in &ptrs {
-                    let cell = CellRef::parse(
-                        page_data.as_bytes(),
-                        usize::from(*ptr),
-                        header.page_type,
-                        self.usable_size,
-                    )?;
-                    let left_child =
-                        cell.left_child
-                            .ok_or_else(|| FrankenError::DatabaseCorrupt {
-                                detail: format!(
-                                    "interior page {} cell is missing left child",
-                                    current_page.get()
-                                ),
-                            })?;
-                    pending.push(TeardownTask::Subtree(left_child));
-                }
-
-                let right_child =
-                    header
-                        .right_child
-                        .ok_or_else(|| FrankenError::DatabaseCorrupt {
-                            detail: format!(
-                                "interior page {} is missing right child",
-                                current_page.get()
-                            ),
-                        })?;
-                pending.push(TeardownTask::Subtree(right_child));
-            }
+            let (_, overflow_heads) =
+                self.queue_teardown_children(current_page, page_data.as_bytes(), pending, entries)?;
 
             self.pager.free_page(cx, current_page).await?;
             if current_page == self.root_page

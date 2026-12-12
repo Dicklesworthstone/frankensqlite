@@ -137912,7 +137912,8 @@ impl Connection {
             )));
         }
         let targets_shadowed_main = self.targets_shadowed_main(&delete.table.name);
-        {
+        let temp_roots = self.temp_storage_roots();
+        let delete_truncate = {
             let visible_schema = self.schema.borrow();
             let shadowed_schema = self.shadowed_main_tables.borrow();
             let table = if targets_shadowed_main {
@@ -137926,15 +137927,16 @@ impl Connection {
                 name: delete.table.name.name.clone(),
             })?;
             self.validate_table_index_runtime_dependencies(table)?;
-        }
+            !targets_shadowed_main && self.delete_may_truncate(delete, table, &temp_roots)
+        };
         let mut builder = ProgramBuilder::new();
         builder.set_trigger_program(self.in_trigger_program());
         let ctx = CodegenContext {
             concurrent_mode: self.is_concurrent_transaction(),
             rowid_alias_col_idx: None,
+            delete_truncate,
             ..CodegenContext::default()
         };
-        let temp_roots = self.temp_storage_roots();
         let temp_schema = if temp_roots.is_empty() && !targets_shadowed_main {
             None
         } else {
@@ -137958,6 +137960,58 @@ impl Connection {
         })?;
         let program = builder.finish()?;
         self.route_temp_roots_in_program(program, &temp_roots)
+    }
+
+    /// bd-pjuj8: whether `delete` may empty `table` with `Clear`, as stock's
+    /// truncate optimization does: no WHERE, RETURNING, ORDER BY or LIMIT, on
+    /// an ordinary main-database table (a real b-tree, not TEMP, not virtual,
+    /// not an internal `sqlite_` table whose contents the connection caches)
+    /// that no DELETE trigger watches and no foreign key touches from either
+    /// side.
+    ///
+    /// Everything this reads is schema, so a cached program is recompiled
+    /// whenever the answer could change. The foreign-key test deliberately
+    /// ignores `PRAGMA foreign_keys`: stock also truncates an FK parent or
+    /// child while enforcement is off, and keeping the row path there costs
+    /// only speed, whereas a program that truncated would stay cached when
+    /// the pragma turned enforcement on.
+    fn delete_may_truncate(
+        &self,
+        delete: &fsqlite_ast::DeleteStatement,
+        table: &TableSchema,
+        temp_roots: &HashSet<i32>,
+    ) -> bool {
+        let delete_event = fsqlite_ast::TriggerEvent::Delete;
+        delete.where_clause.is_none()
+            && delete.returning.is_empty()
+            && delete.order_by.is_empty()
+            && delete.limit.is_none()
+            && delete
+                .table
+                .name
+                .schema
+                .as_deref()
+                .is_none_or(|schema| schema.eq_ignore_ascii_case("main"))
+            && table.root_page > 0
+            && !temp_roots.contains(&table.root_page)
+            && !table
+                .indexes
+                .iter()
+                .any(|index| temp_roots.contains(&index.root_page))
+            && !table.name.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("sqlite_"))
+            && !self.has_live_vtab_instance(&table.name)
+            && table.foreign_keys.is_empty()
+            && !self.table_is_foreign_key_parent(&table.name)
+            && !self.has_matching_triggers(
+                &table.name,
+                fsqlite_ast::TriggerTiming::Before,
+                &delete_event,
+            )
+            && !self.has_matching_triggers(
+                &table.name,
+                fsqlite_ast::TriggerTiming::After,
+                &delete_event,
+            )
     }
 
     /// Attempt to compile any statement into a `VdbeProgram` for EXPLAIN.
