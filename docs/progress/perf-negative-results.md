@@ -94,6 +94,45 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-12 - KEPT (LANDED 5e3cc7119; bd-mue5a: a SeekGE/SeekGT on a pager-backed index whose pages are all resident seeks in the VDBE's sync lane instead of yielding the whole statement to the async interpreter; point_index 5.62x -> 5.01x stock 3.54.1 live, -9.1% fsqlite time, -7.8% Ir)
+
+- Target: `execute_index_seek_hot` (`crates/fsqlite-vdbe/src/engine.rs`, renamed from
+  `execute_sorted_autoindex_seek_hot`) handled only sorted-autoindex cursors. A seek on a b-tree index therefore
+  returned `YieldToAsync` from `run_hot_opcodes_sync`, and `execute_table_program_with_db` boxed
+  `finish_table_program_with_db_async` (an 11.7 KB future) and resumed the program in the async interpreter, once per
+  prepared `point_index` lookup. Touched: `crates/fsqlite-btree/src/cursor.rs` (`try_index_move_to_resident`, the
+  waiting seek's descent over resident pages only, and `try_binary_search_index_page_local`). It declines with the
+  cursor untouched on a nonresident page, a spilled key it would have to compare, a table b-tree, debug tracing, or
+  a landing past a leaf's end that has a successor. The engine change makes `CursorBackend::try_index_move_to_resident`
+  the SeekGE/SeekGT arm for non-table b-trees.
+- Ledger preflight: bd-fpr5g lever 8 (the sync lane) covered table seeks and sorted autoindexes only; no entry tried
+  a resident index seek.
+- Arms: A = f29c326c9 (ELF 26b2b26b0c4cd04a), B = A + this change (ELF af7869eeb00faacc), both release-perf built
+  locally with frame pointers; blocking_vs_rusqlite_bench self-reports its ELF sha256; bundled rusqlite 3.54.1 live
+  and interleaved in every process. thinkstation1 (Threadripper PRO 5975WX), governor performance, 6 ABBA passes.
+  - point_index fsqlite 16,238 -> 14,763 ns, B/A 0.909 (A 15,762-16,795, B 14,123-15,408); async column 0.900;
+    F/C 5.62x -> 5.01x. callgrind, whole process (about 12.5G of it is the bench hashing its own ELF, the same
+    in both arms): 40,496M -> 37,326M Ir (-7.8%); `resume_after_sync_attempt`
+    380,001 -> 101,952 calls (the remaining ones are the setup's inserts), `index_move_to` 280,000 -> 1,109.
+  - Controls: point_rowid B/A 0.979 wall, callgrind 27,929M -> 27,927M Ir (-0.01%); insert_txn 0.991 wall,
+    23,828M -> 23,835M Ir (+0.03%).
+  - Prediction -7% to -12% point_index wall and Ir; kill line under -3%, or a control up more than +0.5% Ir: not hit.
+- Gate (local, thinkstation1, 2026-12-12): clippy -D warnings fsqlite-btree and fsqlite-vdbe all targets; new keeper
+  `test_try_index_move_to_resident_lands_where_the_waiting_seek_does_or_declines_untouched` (1,200 mixed-class keys,
+  three spilled; every probe both biases, answer = waiting seek's page path, cell, payload and witness; declines leave
+  the cursor where it was; resident read errors propagate; mutation-checked: disabling the successor decline or
+  comparing a spilled cell's local payload turns it red); btree lib 613/0; fsqlite-core index targets (26) 302/0;
+  vdbe lib 1329/0; core lib 4309/0; fsqlite 1153/2, both reds also red on the base f29c326c9
+  (eq_rowid_bounded_seek_oracle's partial-index pin, stale against stock 3.54.1's covering plan;
+  gh538_vacuum_peer_extent, VACUUM beside a peer returns BusyRecovery).
+- Remaining: point_index is still 5.0x stock. Per lookup about 52k Ir: the seek itself ~12.5k (cell parsing and
+  record compare ~5k, 3 page fetches ~1.9k, re-decoding every page's cell pointers ~1.8k because the decoded-page memo
+  keys on an image token that `PageData::from_shared` renews on every fetch), read-transaction begin ~10k, finish
+  ~4.7k; and about 6 us of kernel time (3 statx, 2 fcntl).
+- Retry / extend when: a profile shows SeekLE/SeekLT or IdxGE-family opcodes yielding to the async interpreter on a
+  named workload (this change takes SeekGE/SeekGT only), or the decline rate on a workload's seeks is high because
+  its keys spill.
+
 ## 2026-12-12 - KEPT (LANDED a6481b0aa; bd-9olbs: an index search orders a cell by a TEXT leading probe term straight from the page when the term compares with BINARY, as the INTEGER probe does; a TEXT-keyed NOT EXISTS over 200k rows 5.39x -> 4.44x stock 3.54.1 in user instructions (-17.7%), a TEXT join -17.6%, 100k inserts into a TEXT index -7.0%)
 
 - Target: the two index binary searches in `crates/fsqlite-btree/src/cursor.rs`, reached by every index seek and
