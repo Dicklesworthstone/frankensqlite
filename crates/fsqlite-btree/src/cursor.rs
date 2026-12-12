@@ -31,8 +31,9 @@ use fsqlite_pager::{TransactionHandle, prefetch_l1_read};
 use fsqlite_types::cx::Cx;
 use fsqlite_types::limits::BTREE_MAX_DEPTH;
 use fsqlite_types::record::{
-    RecordProfileScope, decode_value_with_encoding, enter_record_profile_scope, parse_record,
-    parse_record_prefix, parse_record_projected_column_offsets, parse_record_with_encoding,
+    RecordProfileScope, decode_scalar_value, decode_value_with_encoding,
+    enter_record_profile_scope, parse_record, parse_record_prefix,
+    parse_record_projected_column_offsets, parse_record_with_encoding,
 };
 use fsqlite_types::serial_type::{
     SerialTypeClass, classify_serial_type, read_varint, serial_type_len, varint_len, write_varint,
@@ -7152,21 +7153,39 @@ impl<P: PageReader> BtCursor<P> {
         let mut lo = 0u16;
         let mut hi = count;
         let leading_probe = self.leading_probe(parsed_target);
+        let local_cells = LocalIndexCells::new(entry);
 
         while lo < hi {
             observe_cursor_cancellation(cx)?;
             let mid = lo + (hi - lo) / 2;
-            // Parsed directly: see `parse_cell_at_uncached`.
-            let cell = self.parse_cell_at_uncached(entry, mid)?;
-            let ord = if let Some(ord) = leading_probe
-                .and_then(|probe| probe.order_local_cell(&cell, entry.page_data.as_bytes()))
-            {
-                ord
+            // A cell held whole on the page is compared from its record bytes
+            // without parsing it first (`LocalIndexCells`).
+            let ord = if let Some(record) = local_cells.record(mid) {
+                leading_probe
+                    .and_then(|probe| probe.order_record(record))
+                    .unwrap_or_else(|| {
+                        let _record_profile_scope =
+                            enter_record_profile_scope(RecordProfileScope::BtreeCursor);
+                        self.compare_index_key_bytes_with_bias(record, target, parsed_target, bias)
+                    })
             } else {
-                let key = self.read_cell_payload(cx, entry, &cell).await?;
-                let _record_profile_scope =
-                    enter_record_profile_scope(RecordProfileScope::BtreeCursor);
-                self.compare_index_key_bytes_with_bias(key.as_ref(), target, parsed_target, bias)
+                // Parsed directly: see `parse_cell_at_uncached`.
+                let cell = self.parse_cell_at_uncached(entry, mid)?;
+                if let Some(ord) = leading_probe
+                    .and_then(|probe| probe.order_local_cell(&cell, entry.page_data.as_bytes()))
+                {
+                    ord
+                } else {
+                    let key = self.read_cell_payload(cx, entry, &cell).await?;
+                    let _record_profile_scope =
+                        enter_record_profile_scope(RecordProfileScope::BtreeCursor);
+                    self.compare_index_key_bytes_with_bias(
+                        key.as_ref(),
+                        target,
+                        parsed_target,
+                        bias,
+                    )
+                }
             };
 
             match ord {
@@ -7200,10 +7219,30 @@ impl<P: PageReader> BtCursor<P> {
         let mut lo = 0u16;
         let mut hi = count;
         let leading_probe = self.leading_probe(parsed_target);
+        let local_cells = LocalIndexCells::new(entry);
+        // One check for the page: the search waits on nothing and probes at
+        // most log2(cell count) + 1 cells.
+        observe_cursor_cancellation(cx)?;
 
         while lo < hi {
-            observe_cursor_cancellation(cx)?;
             let mid = lo + (hi - lo) / 2;
+            // A cell held whole on the page is compared from its record bytes,
+            // as below, without parsing the cell first.
+            if let Some(record) = local_cells.record(mid) {
+                let ord = leading_probe
+                    .and_then(|probe| probe.order_record(record))
+                    .unwrap_or_else(|| {
+                        let _record_profile_scope =
+                            enter_record_profile_scope(RecordProfileScope::BtreeCursor);
+                        self.compare_index_key_bytes_with_bias(record, target, parsed_target, bias)
+                    });
+                match ord {
+                    std::cmp::Ordering::Equal => return Ok(Some(BinarySearchResult::Found(mid))),
+                    std::cmp::Ordering::Less => lo = mid + 1,
+                    std::cmp::Ordering::Greater => hi = mid,
+                }
+                continue;
+            }
             let cell = self.parse_cell_at_uncached(entry, mid)?;
             let ord = if let Some(ord) =
                 leading_probe.and_then(|probe| probe.order_local_cell(&cell, page))
@@ -7301,21 +7340,39 @@ impl<P: PageReader> BtCursor<P> {
         let mut lo = 0u16;
         let mut hi = count;
         let leading_probe = self.leading_probe(parsed_target);
+        let local_cells = LocalIndexCells::new(entry);
 
         while lo < hi {
             observe_cursor_cancellation(cx)?;
             let mid = lo + (hi - lo) / 2;
-            // Parsed directly: see `parse_cell_at_uncached`.
-            let cell = self.parse_cell_at_uncached(entry, mid)?;
-            let ord = if let Some(ord) = leading_probe
-                .and_then(|probe| probe.order_local_cell(&cell, entry.page_data.as_bytes()))
-            {
-                ord
+            // A cell held whole on the page is compared from its record bytes
+            // without parsing it first (`LocalIndexCells`).
+            let ord = if let Some(record) = local_cells.record(mid) {
+                leading_probe
+                    .and_then(|probe| probe.order_record(record))
+                    .unwrap_or_else(|| {
+                        let _record_profile_scope =
+                            enter_record_profile_scope(RecordProfileScope::BtreeCursor);
+                        self.compare_index_key_bytes_with_bias(record, target, parsed_target, bias)
+                    })
             } else {
-                let key = self.read_cell_payload(cx, entry, &cell).await?;
-                let _record_profile_scope =
-                    enter_record_profile_scope(RecordProfileScope::BtreeCursor);
-                self.compare_index_key_bytes_with_bias(key.as_ref(), target, parsed_target, bias)
+                // Parsed directly: see `parse_cell_at_uncached`.
+                let cell = self.parse_cell_at_uncached(entry, mid)?;
+                if let Some(ord) = leading_probe
+                    .and_then(|probe| probe.order_local_cell(&cell, entry.page_data.as_bytes()))
+                {
+                    ord
+                } else {
+                    let key = self.read_cell_payload(cx, entry, &cell).await?;
+                    let _record_profile_scope =
+                        enter_record_profile_scope(RecordProfileScope::BtreeCursor);
+                    self.compare_index_key_bytes_with_bias(
+                        key.as_ref(),
+                        target,
+                        parsed_target,
+                        bias,
+                    )
+                }
             };
 
             // Note: target vs key comparison direction
@@ -8732,6 +8789,7 @@ enum LeadingTerm<'a> {
 /// [`BtCursor::compare_index_key_record_with_values`] checks it, so every
 /// record that comparison falls back on (to byte order) is `None` here and
 /// left to it.
+#[inline]
 fn record_leading_field_checked(record: &[u8]) -> Option<(u64, &[u8])> {
     let (header_size, header_varint_len) = read_varint(record)?;
     let header_size = usize::try_from(header_size).ok()?;
@@ -8782,13 +8840,16 @@ impl LeadingProbe<'_> {
     /// class (an INTEGER for an INTEGER probe, TEXT for a TEXT one), or when
     /// the record is malformed; the full comparison decides those, with its
     /// byte-order fallback for a malformed record.
+    #[inline]
     fn order_record(self, record: &[u8]) -> Option<std::cmp::Ordering> {
         let (serial_type, field) = record_leading_field_checked(record)?;
         let ord = match (self.term, classify_serial_type(serial_type)) {
+            // `decode_scalar_value` returns the value
+            // `decode_value_with_encoding` returns for these classes.
             (
                 LeadingTerm::Integer(value),
                 SerialTypeClass::Integer | SerialTypeClass::Zero | SerialTypeClass::One,
-            ) => match decode_value_with_encoding(serial_type, field, TextEncoding::Utf8, false) {
+            ) => match decode_scalar_value(serial_type, field) {
                 Some(SqliteValue::Integer(stored)) => stored.cmp(&value),
                 _ => return None,
             },
@@ -8810,6 +8871,56 @@ impl LeadingProbe<'_> {
             return None;
         }
         self.order_record(cell.local_payload(page))
+    }
+}
+
+/// The cells of one index page image as a binary search probes them: each
+/// probe reads its cell's record straight from the page bytes instead of
+/// parsing the cell into a [`CellRef`] first.
+#[derive(Clone, Copy)]
+struct LocalIndexCells<'a> {
+    /// The page's usable prefix, the bytes [`CellRef::parse`] reads.
+    page: &'a [u8],
+    /// The page's checked cell pointers.
+    pointers: &'a [u16],
+    /// An interior cell starts with its 4-byte left child.
+    interior: bool,
+    /// The largest payload an index cell holds whole on the page.
+    max_local: usize,
+}
+
+impl<'a> LocalIndexCells<'a> {
+    fn new(entry: &'a StackEntry) -> Self {
+        let page_type = entry.header.page_type;
+        Self {
+            page: entry.usable_bytes(),
+            pointers: &entry.cell_pointers,
+            interior: page_type.is_interior(),
+            max_local: cell::max_local_payload(entry.usable_size, page_type) as usize,
+        }
+    }
+
+    /// The record of cell `idx`, the bytes `CellRef::parse(..).local_payload(..)`
+    /// returns for it, when the cell holds its whole payload on the page and
+    /// parses. `None` for every other cell (one that spills to an overflow
+    /// page, or that `CellRef::parse` refuses), which the caller parses in
+    /// full so that it reports what it reported before.
+    #[inline]
+    fn record(self, idx: u16) -> Option<&'a [u8]> {
+        let mut pos = usize::from(*self.pointers.get(usize::from(idx))?);
+        if self.interior {
+            if self.page.get(pos..pos.checked_add(4)?)? == [0; 4] {
+                return None;
+            }
+            pos += 4;
+        }
+        let (payload_size, varint_len) = read_varint(self.page.get(pos..)?)?;
+        let payload_size = usize::try_from(payload_size).ok()?;
+        if payload_size > self.max_local {
+            return None;
+        }
+        let start = pos + varint_len;
+        self.page.get(start..start.checked_add(payload_size)?)
     }
 }
 
@@ -23694,6 +23805,121 @@ mod tests {
                 None,
                 "{malformed:?}"
             );
+        }
+    }
+
+    #[test]
+    fn test_local_index_cell_records_are_what_parsing_the_cell_finds() {
+        // A probe reads a cell's record straight from the page only where
+        // parsing the cell finds that record held whole on the page; for an
+        // overflowing, truncated or corrupt cell it reads nothing and leaves
+        // the cell to the parse, which reports what it reported before.
+        let usable = USABLE as usize;
+        for interior in [false, true] {
+            let page_type = if interior {
+                BtreePageType::InteriorIndex
+            } else {
+                BtreePageType::LeafIndex
+            };
+            let max_local = cell::max_local_payload(USABLE, page_type) as usize;
+            let min_local = cell::min_local_payload(USABLE) as usize;
+            let mut page = vec![0_u8; usable];
+            let mut pointers = Vec::new();
+            // Writes a cell at `at` (its left child first on an interior page)
+            // whose payload size says `payload_size` and whose bytes after it
+            // are `body`.
+            let put = |page: &mut [u8],
+                       pointers: &mut Vec<u16>,
+                       at: usize,
+                       child: [u8; 4],
+                       payload_size: usize,
+                       body: &[u8]|
+             -> usize {
+                let mut bytes = Vec::new();
+                if interior {
+                    bytes.extend_from_slice(&child);
+                }
+                let mut varint = [0_u8; 9];
+                let len = write_varint(&mut varint, payload_size as u64);
+                bytes.extend_from_slice(&varint[..len]);
+                bytes.extend_from_slice(body);
+                let end = (at + bytes.len()).min(page.len());
+                page[at..end].copy_from_slice(&bytes[..end - at]);
+                pointers.push(u16::try_from(at).unwrap());
+                at + bytes.len() + 4
+            };
+            let body = |len: usize| -> Vec<u8> {
+                (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect()
+            };
+            let mut at = 64_usize;
+            // Held whole: one- and two-byte payload sizes, up to max_local.
+            for len in [1, 5, 127, 128, 300, max_local] {
+                at = put(&mut page, &mut pointers, at, [0, 0, 0, 7], len, &body(len));
+            }
+            // Spills to an overflow page: min_local bytes, then the page number.
+            at = put(
+                &mut page,
+                &mut pointers,
+                at,
+                [0, 0, 0, 7],
+                max_local + 1,
+                &body(min_local + 4),
+            );
+            // An interior cell with no left child.
+            if interior {
+                put(&mut page, &mut pointers, at, [0, 0, 0, 0], 5, &body(5));
+            }
+            // A payload that runs off the end of the page, a cell that starts
+            // at the end, and a payload size cut off by the end.
+            put(
+                &mut page,
+                &mut pointers,
+                usable - 100,
+                [0, 0, 0, 7],
+                max_local,
+                &[],
+            );
+            pointers.push(u16::try_from(usable).unwrap());
+            let cut = usable - 1 - usize::from(interior) * 4;
+            put(&mut page, &mut pointers, cut, [0, 0, 0, 7], 0, &[]);
+            page[usable - 1] = 0x81;
+
+            let cells = LocalIndexCells {
+                page: &page,
+                pointers: &pointers,
+                interior,
+                max_local,
+            };
+            let (mut whole, mut declined) = (0, 0);
+            for idx in 0..u16::try_from(pointers.len()).unwrap() {
+                let expected = match CellRef::parse(
+                    &page,
+                    usize::from(pointers[usize::from(idx)]),
+                    page_type,
+                    USABLE,
+                ) {
+                    Ok(parsed) if parsed.overflow_page.is_none() => {
+                        whole += 1;
+                        Some(parsed.local_payload(&page))
+                    }
+                    _ => {
+                        declined += 1;
+                        None
+                    }
+                };
+                assert_eq!(
+                    cells.record(idx),
+                    expected,
+                    "interior {interior} cell {idx}"
+                );
+            }
+            assert_eq!(whole, 6, "interior {interior}");
+            assert_eq!(
+                declined,
+                if interior { 5 } else { 4 },
+                "interior {interior}"
+            );
+            assert_eq!(cells.record(u16::try_from(pointers.len()).unwrap()), None);
         }
     }
 
