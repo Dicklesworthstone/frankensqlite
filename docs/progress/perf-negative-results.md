@@ -94,6 +94,161 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-11 - KEPT (LANDED; bd-w4pr1.7 L1+L2+L3: one-row-per-transaction writers, mt-mvcc-bench separate tables 8w 18,756 -> 22,501 wps [+20.0%], 4w +22.1%, 2w +16.2%; shared tables 8w +4.3%, 4w +8.9%, 2w +8.9%; writer CPU per transaction -17..-21% at 2-8 writers on separate tables; stock 3.54.1 live in every run and every row still loses [F/C 0.29-0.62]: MAINTENANCE, not a win)
+
+- Target: bd-w4pr1.7, where one-row-per-transaction writers stay flat as the writer count grows. The workload is
+  `mt-mvcc-bench --one-row-per-transaction --iters=3 --stage-profile` on separate and shared tables, at 1/2/4/8
+  writers, with synchronous=NORMAL and the release-perf build. It ran on thinkstation1 (governor performance), with
+  bundled rusqlite 3.54.1 run in the same process and invocation as each fsqlite run.
+- Attribution comes from perf frame-pointer profiles of symbolized release-perf builds of base 54aaf46a8, at
+  8 writers on separate tables, as shares of worker-thread samples:
+  - `execute_begin` 41.6%. Of that, `bind_pager_publication` is 26.5%: a publication refresh repeating the one the
+    pager transaction opened by BEGIN does anyway.
+  - `latest_authorized_durable_certificate_record` 10.9%, including `wal_frame_payload_digest` at 5.2%: each
+    connection re-hashes the newest commit's frames, which another connection of the process has already proven.
+  - `current_parallel_wal_db_size_floor` 6.05%, inside the serialized flush. It reads the WAL tail, the commit
+    marker and the certificate sidecar before the append gate and again under it. A connection remembered only the
+    floor of its own last flush, and with several committers the last flush is a peer's.
+- L1 (`crates/fsqlite-core/src/connection.rs`): a concurrent BEGIN in WAL mode, with the mirror reload deferred,
+  binds the pager's published snapshot. The transaction it opens replaces that snapshot with its own visibility,
+  instead of running a second publication refresh.
+  - Effect: `bind_pager_publication` 26.5% -> 0.03% of worker samples, and `execute_begin` 41.6% -> 35.1%. Both
+    are measured with L1+L2+L3 together.
+  - Keeper `test_w4pr1_7_concurrent_begin_snapshot_follows_open_txn_after_peer_commit`. The mutant that keeps the
+    stale snapshot fails it at round 0, and also fails the bd-eidzn stock oracle.
+  - Two hot-path cost tests now pin 0 publication refreshes for a file-backed WAL BEGIN instead of 1. The refresh
+    they counted is the one removed.
+- L2 (`crates/fsqlite-core/src/wal_adapter.rs`): `InProcessAuthorizedCertificate` keeps one slot per `-wal` path
+  per process, and one per backend on a memory VFS. It holds the newest record a backend digested or published
+  itself. Another backend of that path accepts it only when it is equal in every byte and lies inside the reader's
+  frame snapshot. That is the test the per-backend cache already applies.
+  - Effect: `wal_frame_payload_digest` 5.2% -> 2.0%, and `latest_authorized_durable_certificate_record`
+    10.9% -> 7.2%, of worker samples.
+  - Keeper `authorized_certificate_verdict_is_shared_only_within_one_wal_path`: UnixVfs, two paths, a tampered
+    frame on the other path. Two mutants each fail it: "one slot for every path" and "slot consulted outside the
+    horizon guard".
+  - Keeper `in_process_certificate_verdict_holds_the_newest_record_exactly`.
+- L3 (`crates/fsqlite-pager/src/pager.rs`): `GroupCommitQueue.published_db_size_floor` holds the last flush's
+  `DurableDbSizeFloor`, tagged with the maintenance image generation it was published under. A flush that shrank or
+  replaced the image publishes none. A flusher takes the published floor only while no image replacement
+  intervened, and only under the same header-equality checks it applies to its own floor.
+  - Effect: `current_parallel_wal_db_size_floor` 6.05% -> 0 worker samples.
+  - Keeper `process_floor_is_not_reused_after_another_process_grows_the_file`: a child process grows the file
+    between a writer's BEGIN and COMMIT, over four rounds, with the stock view checked. The mutant that drops the
+    header equality fails it with BusySnapshot "page 109 > snapshot db_size 108", while the older keeper in that
+    file passes.
+- Arms ran on one host, in one invocation, over 5 alternating rounds: H = 54aaf46a8 (ELF sha256 146ad0b8ddd76028)
+  and W3 = H + L1 + L2 + L3 (1f300585123f6339). The shas are `sha256sum` of the copied ELFs, not self-reported by
+  the process. Columns are medians.
+
+  | shape | writers | H wps | W3 wps | change | writer CPU us/txn H -> W3 | BEGIN CPU us/txn H -> W3 | F/C H -> W3 |
+  |---|---|---|---|---|---|---|---|
+  | separate | 1 | 14,845 | 15,384 | +3.6% | 66.9 -> 65.0 | 18.3 -> 16.6 | 0.61 -> 0.56 |
+  | separate | 2 | 11,374 | 13,215 | +16.2% | 159.0 -> 131.8 | 48.1 -> 32.8 | 0.39 -> 0.38 |
+  | separate | 4 | 13,780 | 16,830 | +22.1% | 180.5 -> 142.1 | 66.1 -> 44.2 | 0.40 -> 0.44 |
+  | separate | 8 | 18,756 | 22,501 | +20.0% | 206.3 -> 164.8 | 86.3 -> 57.5 | 0.47 -> 0.53 |
+  | shared | 1 | 14,972 | 15,445 | +3.2% | 66.3 -> 65.1 | 18.0 -> 16.6 | 0.62 -> 0.62 |
+  | shared | 2 | 10,534 | 11,470 | +8.9% | 73.9 -> 73.6 | 20.6 -> 18.7 | 0.36 -> 0.38 |
+  | shared | 4 | 9,202 | 10,022 | +8.9% | 148.1 -> 119.3 | 44.1 -> 30.0 | 0.27 -> 0.29 |
+  | shared | 8 | 11,176 | 11,661 | +4.3% | 204.9 -> 166.8 | 69.4 -> 43.4 | 0.30 -> 0.35 |
+
+  F/C is fsqlite over the stock run of the same invocation. Stock varied between 24k and 42k wps across runs, so
+  the wps and CPU columns measure the change, and F/C measures the remaining gap.
+- Gate, three rch runs:
+  - hz3, tree L1 + L2 v2 + L3 (v2 differs from the landed L2 only inside `InProcessAuthorizedCertificate`):
+    clippy -D warnings clean (fsqlite-pager, fsqlite-core, fsqlite-e2e, fsqlite; all targets); new tests 8,
+    flush-floor keepers 185, core keepers 28, e2e keepers 120 (13 targets), pager lib 1,189, fsqlite lib 773,
+    core lib 4,308; 0 failed.
+  - vmi1152480, final tree (L1-L4): clippy clean; new tests 16, flush-floor keepers 208, 0 failed. e2e keepers
+    119 passed and 1 failed: `concurrent_scaling_ratio_does_not_degrade`, which requires 4-thread wall under 8x
+    1-thread wall. Re-run as a same-worker A/B on hz4 (12 interleaved rounds, ELFs 3df020d1285386bf final and
+    509531e4407c6edc base): final tree median 5.31x (4.75-5.67x), base 54aaf46a8 6.09x (5.77-6.44x), and no
+    failure in either arm. The trip was host noise on a VPS, and the levers lower the ratio.
+  - hz3, the four commits as landed: core lib 4,309, fsqlite lib 773, pager lib 1,189, e2e keepers 120 (13 targets,
+    `concurrent_scaling_ratio_does_not_degrade` among them); 0 failed.
+- Kept. What remains, from the W3 profile at 8 writers on separate tables, as shares of worker samples:
+  - `refresh_runtime_committed_state` 26.1% (the BEGIN and COMMIT refreshes)
+  - `statx` 8.9% (path identity; the owner's floor is once per transaction)
+  - `pread` 9.3%, `pwrite` 4.4%, `fcntl` 4.5%
+
+  Most of it is revalidation that stock does not do. Stock trusts the checksum-valid wal-index header and keeps no
+  per-connection frame proof. Removing that revalidation waits for the owner's answer on what tamper resistance
+  requires (open since 2026-11-23).
+
+## 2026-12-11 - KEPT (LANDED; bd-w4pr1.7 L4: a read admission's WAL refresh reuses the header its path check just read; -0.87 pread64 and -0.61 fcntl per transaction at 8 writers [strace, two repetitions]; time inside noise; stock 3.54.1 live)
+
+- Target: a BEGIN after a peer commit read the WAL header twice through the same handle, within microseconds, each
+  time under the WAL header lock:
+  - once in the path check, `path_header_matches_current_handle_observed` (3.1% of worker samples at 8 writers);
+  - again inside `refresh_with_observed_header` (6.6% in all, which also scans the new frames).
+
+  The admission's reader mark is held across both reads, so no writer can restart the WAL in between.
+- Change (`crates/fsqlite-core/src/wal_adapter.rs`): the one-shot path receipt `WalPathReceipt` already carried
+  bd-w4pr1.13.10's empty-headerless proof. It now also carries the checksum-valid header the path check read on the
+  begin path, and `begin_native_read_inner` hands it to `refresh_with_observed_header`, as bd-ih8ak's writers do
+  under the append gate. A header is recorded only from a fresh locked read that matched this handle's generation;
+  a mismatch still reopens the WAL and records nothing.
+- Keeper `begin_after_peer_commit_reads_the_wal_header_once`: a peer commits a second frame, and the admission must
+  be Ready, absorb that frame as the newest commit, and read the WAL file header exactly once. The mutant that passes no header to the refresh (the pre-L4 behavior) fails it, with 2 reads.
+  The fault
+  VFS reports path identities only when a test asks for them.
+- Arms ran in one invocation over 7 alternating rounds: W3 (L1+L2+L3, ELF 1f300585123f6339) against W4 (+L4,
+  36e21f22f3514d43). Medians, W3 -> W4:
+  - BEGIN CPU us/txn, separate tables: 8w 57.2 -> 55.6, 4w 44.1 -> 43.4, 2w 32.8 -> 33.7.
+  - BEGIN CPU us/txn, shared tables: 8w 43.9 -> 41.6, 4w 33.0 -> 31.6, 2w 18.7 -> 18.7.
+  - Writer CPU us/txn: separate 8w 163.4 -> 163.0, 4w 141.5 -> 143.9, 2w 133.8 -> 138.2; shared 8w 172.9 -> 163.9,
+    4w 134.6 -> 128.5, 2w 73.7 -> 73.9.
+  - wps: -0.5% to +1.1%.
+- Syscalls per 8,000-commit run at 8 writers on separate tables, from `strace -f -c`, two repetitions per arm.
+  The process also runs the stock arm, whose code is the same in both binaries:
+  - pread64: 63,479 / 64,352 -> 56,596 / 57,238
+  - fcntl: 192,106 / 194,726 -> 187,975 / 189,175
+- Kept under the no-discard rule: it is an exact reduction in syscalls with no measured regression.
+- Retry (to get time out of it): not as a standalone lever. The remaining BEGIN header read can go only with an
+  owner decision to trust the checksum-valid shm header for the WAL generation, as stock does.
+
+## 2026-12-11 - NOT BUILT (bd-w4pr1.7: a flusher that keeps flushing promoted epochs instead of handing off; the handoff gap it removes is 12 us of a 95 us epoch at 8 writers on separate tables, and the pipeline is idle for other reasons on shared tables)
+
+- Hypothesis: at 8 writers, 22,501 wps at a mean batch of 2.59 put epochs about 115 us apart, against about 63 us
+  of flusher CPU per epoch. Each
+  completed flush wakes a parked next-epoch waiter to claim the vacancy, so about half the serial pipeline was taken
+  to be handoff wake latency.
+- Measurement: a scratch-only probe in `GroupCommitConsolidator`, never committed, timed `begin_flush` ->
+  `complete_flush` and the idle time from each completion to the next begin. It ran on the landed tree
+  (54aaf46a8 + L1-L4), with mt-mvcc-bench one-row transactions, 1 iteration, thinkstation1.
+
+  | tables, writers | epochs | flush wall per epoch | promoted-handoff gap | idle gap (no promoted batch) | mean batch |
+  |---|---|---|---|---|---|
+  | separate, 8 | 3,000 | 81 us | 12.3 us (2,889 handoffs) | 52 us (110) | 2.59 |
+  | separate, 4 | 2,000 | 62 us | 9.0 us | 27 us | 1.56 |
+  | shared, 8 | 6,000 | 56 us | 9.2 us | 80 us (3,512) | 1.17 |
+  | shared, 4 | 4,000 | 30 us | none | 109 us (3,998) | 1.00 |
+
+  At most about 13% of the 8-writer separate-tables epoch is handoff. On shared tables the pipeline is idle most of
+  the time: same-page conflicts, retries and per-transaction CPU limit throughput there, not the flush.
+- Retry when: the gap probe shows the promoted-handoff gap at 25% of epoch wall or more in some shape. This needs a
+  shorter flush. Chaining must then keep bd-6a8a5's durable-join wait at FULL, and must not fail the flusher's own
+  durable commit when a chained epoch fails.
+
+## 2026-12-11 - REJECTED (bd-w4pr1.7 L2 v2: keep the last 16 proven certificate records per `-wal` path instead of the newest; writer CPU not lower in any row)
+
+- Target: the 2.0% of worker samples still in `wal_frame_payload_digest` with L2 in (W3 profile, 8 writers,
+  separate tables). The working assumption was that these are readers stepping back past a peer's newer commit to
+  a record that is no longer the newest.
+- Change: `InProcessAuthorizedCertificate` held a `VecDeque` of the last 16 proven records, and `holds` scanned it.
+- Arms ran in one invocation over 5 alternating rounds: W3 (L2 v1, ELF 1f300585123f6339) against W3b (v2,
+  408d17bbd9964693). The prediction was -6 us/txn at 8 writers.
+- Measured writer CPU in us, W3 -> W3b. No row improved:
+
+  | tables | 8w | 4w | 2w |
+  |---|---|---|---|
+  | separate | 164.8 -> 168.5 | 142.1 -> 145.5 | 131.8 -> 133.4 |
+  | shared | 166.8 -> 178.4 | 119.3 -> 133.7 | 73.6 -> 73.3 |
+
+- Retry when a profile shows `wal_frame_payload_digest` at 3% of worker samples or more, and the record it hashes is
+  identified as one a peer of the same process already proved. Log the record's frame range against the shared
+  slot's before building a cache for it.
+
 ## 2026-12-11 - LANDED (join_100k -329.5 Ir per extra page read, -6.6%; rowid_lookups_200k -2.05%, tb_join_200k -0.29%; every other row inside its line; stock 3.54.1 live): page fetch copies recycle their buffers through a per-thread pool fed only by fetch copies the b-tree cursor drops (bd-w37wf, lever C3 v4, rebased onto main; supersedes the 2026-12-01 C3 rejection)
 
 - Target: the page-image copies of a page fetch on file-backed reads larger than the cache: a page-size Vec malloc'd
@@ -201,8 +356,8 @@ share on a named workload, a named redesign or bead it waits for, a gate value t
   synchronous paths, which build no pager cleanup child; 20 `cleanup_child_cx` call sites remain on async and
   fallback paths.
 - Retry when: a measured row's symbolized profile shows `cleanup_child_cx` plus the oracle `OnceLock` initialize at
-  1% of Ir or more (a contended or fallback-heavy commit path). The rebased patch is commit 9f4f3e1d2 in the
-  frankensqlite-land clone (local).
+  1% of Ir or more (a contended or fallback-heavy commit path). The rebased patch is commit 9f4f3e1d2, kept as
+  the local ref `refs/salvage/bd-fuwx0-k8v2` in the main checkout (not on origin).
 
 ## 2026-12-11 - KEPT (LANDED; bd-8svl6: blocking `execute(sql, [])` runs literal-only statements through their parameterized program; adhoc_update 3.84x -> 3.01x stock 3.54.1 live, -29.8% fsqlite time, -105k Ir per UPDATE)
 
