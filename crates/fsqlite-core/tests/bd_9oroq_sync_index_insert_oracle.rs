@@ -323,6 +323,11 @@ fn bd_9oroq_concurrent_writers_into_one_index_keep_every_row() {
             Connection::open(path).await.expect("open"),
             Connection::open(path).await.expect("open"),
         ];
+        // One thread drives both writers, so a writer waiting on the other's
+        // page lock waits out its whole busy timeout.
+        for writer in &writers {
+            writer.execute("PRAGMA busy_timeout=20").await.expect("busy_timeout");
+        }
         let batches: Vec<Vec<i64>> = (0..8)
             .map(|batch| scattered(3_001 + batch * 100, 3_100 + batch * 100))
             .collect();
@@ -346,6 +351,12 @@ fn bd_9oroq_concurrent_writers_into_one_index_keep_every_row() {
                                 .execute_with_params(INSERT_T, &params(*id))
                                 .await
                                 .is_err();
+                            // A refused statement leaves its transaction open
+                            // and its page locks held, as in stock: give them
+                            // up now, or the other writer waits on them.
+                            if failed[slot] {
+                                let _ = writers[*writer].execute("ROLLBACK").await;
+                            }
                         }
                     }
                 }
@@ -354,7 +365,9 @@ fn bd_9oroq_concurrent_writers_into_one_index_keep_every_row() {
                     let committed =
                         !failed[slot] && writers[*writer].execute("COMMIT").await.is_ok();
                     if !committed {
-                        let _ = writers[*writer].execute("ROLLBACK").await;
+                        if !failed[slot] {
+                            let _ = writers[*writer].execute("ROLLBACK").await;
+                        }
                         retries += 1;
                         next.push((*writer, *ids));
                     }

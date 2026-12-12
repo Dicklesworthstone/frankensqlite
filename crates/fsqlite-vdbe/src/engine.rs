@@ -8454,6 +8454,20 @@ impl CursorBackend {
         }
     }
 
+    /// The `IdxDelete` probe and delete of `key` without waiting, over
+    /// resident pages (bd-gr02y): `Some(true)` deleted, `Some(false)` not in
+    /// the index, `None` declined. A time-travel cursor never writes, and a
+    /// sorted autoindex is not a b-tree.
+    #[inline]
+    fn try_index_delete_resident_sync(&mut self, cx: &Cx, key: &[u8]) -> Result<Option<bool>> {
+        match self {
+            Self::Mem(c) => c.try_index_delete_resident_sync(cx, key),
+            Self::Temp(c) => c.try_index_delete_resident_sync(cx, key),
+            Self::Txn(c) => c.try_index_delete_resident_sync(cx, key),
+            Self::TimeTravel(_) | Self::SortedAutoindex(_) => Ok(None),
+        }
+    }
+
     /// [`Self::first`] without waiting for a single-leaf resident root.
     #[inline]
     fn try_first_resident(&mut self, cx: &Cx) -> Result<Option<bool>> {
@@ -26677,6 +26691,7 @@ impl VdbeEngine {
                 Opcode::Once
                 | Opcode::Found
                 | Opcode::IdxInsert
+                | Opcode::IdxDelete
                 | Opcode::SeekGE
                 | Opcode::SeekGT
                 | Opcode::SeekLE
@@ -26713,6 +26728,7 @@ impl VdbeEngine {
                 Ok(self.execute_found_membership_hot(op, at))
             }
             Opcode::IdxInsert if op.p5 == 0 => Ok(self.execute_idx_insert_hot(op)?.then_some(at + 1)),
+            Opcode::IdxDelete => Ok(self.execute_idx_delete_hot(op)?.then_some(at + 1)),
             Opcode::SeekGE | Opcode::SeekGT | Opcode::SeekLE | Opcode::SeekLT => {
                 self.execute_index_seek_hot(op, at)
             }
@@ -26823,6 +26839,73 @@ impl VdbeEngine {
             self.mark_storage_table_dirty(cursor_id);
         }
         Ok(true)
+    }
+
+    /// `IdxDelete` of the key in P3 registers from P2, on a B-tree index whose
+    /// pages the transaction holds resident, without leaving this lane
+    /// (bd-gr02y). It does what the interpreter's arm does for a plain
+    /// delete: probe for the exact key, delete it when found (clearing the
+    /// cursor's rightmost unique tracking and row cache and marking the memdb
+    /// mirror stale), and nothing more when not.
+    ///
+    /// `false` leaves the opcode to that arm: any P5 flag (a REPLACE victim or
+    /// an UPDATE's old entry, whose stored entry the arm captures first, or a
+    /// counted WITHOUT ROWID row delete, which codegen emits at the cursor's
+    /// position anyway), a WITHOUT ROWID old-entry capture, a delete at the
+    /// cursor's position (P3 = 0), an index with a non-BINARY collation (the
+    /// arm probes those with the collation registry), a read-only cursor, or
+    /// a delete the b-tree declines.
+    #[inline(never)]
+    fn execute_idx_delete_hot(&mut self, op: &VdbeOp) -> Result<bool> {
+        let cursor_id = op.p1;
+        let key_start_reg = op.p2;
+        let key_count = op.p3;
+        if key_count <= 0
+            || op.p5 != 0
+            || (self.stage_write_on_replace_victims() && !self.replace_victims.is_empty())
+        {
+            return Ok(false);
+        }
+        let Some(sc) = self.storage_cursors.get(&cursor_id) else {
+            return Ok(false);
+        };
+        if !sc.writable
+            || sc.cursor.index_collations().iter().any(|collation| {
+                collation
+                    .as_deref()
+                    .is_some_and(|name| !name.eq_ignore_ascii_case("BINARY"))
+            })
+        {
+            return Ok(false);
+        }
+        // Encoded in the database text encoding, as the arm encodes its probe.
+        let mut key = Vec::new();
+        fsqlite_types::record::serialize_record_iter_into_with_encoding(
+            (0..key_count).map(|i| self.get_reg(key_start_reg + i)),
+            self.text_encoding,
+            &mut key,
+        );
+        let collect_vdbe_metrics = self.collect_vdbe_metrics;
+        let Some(sc) = self.storage_cursors.get_mut(&cursor_id) else {
+            return Ok(false);
+        };
+        match sc.cursor.try_index_delete_resident_sync(&sc.cx, &key)? {
+            None => Ok(false),
+            Some(false) => Ok(true),
+            Some(true) => {
+                sc.last_rightmost_unique_index_prefix = None;
+                sc.last_rightmost_unique_index_position = None;
+                invalidate_storage_cursor_row_cache_with_reason(
+                    sc,
+                    collect_vdbe_metrics,
+                    DecodeCacheInvalidationReason::WriteMutation,
+                );
+                if self.storage_cursor_memdb_count_shortcuts_safe {
+                    self.mark_storage_table_dirty(cursor_id);
+                }
+                Ok(true)
+            }
+        }
     }
 
     /// `SeekGE`/`SeekGT`/`SeekLE`/`SeekLT` on a [`CursorBackend::SortedAutoindex`]

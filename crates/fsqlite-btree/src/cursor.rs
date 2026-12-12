@@ -13034,14 +13034,16 @@ impl<P: PageWriter> BtCursor<P> {
     /// (bd-w4pr1.13.20, lever SD).
     ///
     /// Runs when the cursor stands on a cell of a table leaf it reached from
-    /// the root, the leaf is compact with descending pointers, the cell is
-    /// neither the leaf's only nor its last one and has no overflow chain,
-    /// b-tree tracing is off, and the store holds the leaf staged as the very
-    /// image the cursor shows. The leaf then ends byte for byte as the compact
-    /// descending branch of [`Self::remove_table_cell_from_leaf_deferred`]
-    /// leaves it (only the pointers from the removed index on are written; the
-    /// others are the same there too), and the cursor stands on the removed
-    /// cell's successor, as [`BtreeCursorOps::delete`] leaves it.
+    /// the root, the leaf is compact, the cell is neither the leaf's only nor
+    /// its last one and has no overflow chain, b-tree tracing is off, and the
+    /// store holds the leaf staged as the very image the cursor shows. The leaf
+    /// then ends byte for byte as the compact branches of
+    /// [`Self::remove_table_cell_from_leaf_deferred`] leave it (with descending
+    /// pointers only those from the removed index on are written; the others
+    /// are the same there too; other orders go through
+    /// [`Self::try_remove_compact_leaf_cell_in_staged_image`]), and the cursor
+    /// stands on the removed cell's successor, as [`BtreeCursorOps::delete`]
+    /// leaves it.
     ///
     /// Returns `false`, having changed nothing, in every other case. Those
     /// take the ordinary delete, which balances a drained leaf, repairs the
@@ -13073,9 +13075,13 @@ impl<P: PageWriter> BtCursor<P> {
         let content_offset = header.content_offset(self.usable_size);
         let known_descending = self.cached_leaf_image
             == CachedLeafImage::DescendingDelete(leaf_page_no, top.page_data.image_token());
-        if usize::from(top.cell_pointers[cell_count - 1]) != content_offset
-            || !(known_descending || cell_ptrs_are_descending(&top.cell_pointers))
-        {
+        if !(known_descending || cell_ptrs_are_descending(&top.cell_pointers)) {
+            // A reinsert puts its cell at the top of the cell area and its
+            // pointer mid-array, so a delete-and-reinsert workload's leaves
+            // stop descending after their first reinsert (bd-gr02y).
+            return self.try_remove_compact_leaf_cell_in_staged_image(depth, false, None);
+        }
+        if usize::from(top.cell_pointers[cell_count - 1]) != content_offset {
             return false;
         }
         match self.parse_cell_at_uncached(top, top.cell_idx) {
@@ -13162,6 +13168,189 @@ impl<P: PageWriter> BtCursor<P> {
         instrumentation::set_depth_gauge(depth);
         self.bump_row_image_epoch();
         true
+    }
+
+    /// Removes the cell the cursor stands on from the leaf at `depth`, table
+    /// or index, as [`plan_compact_leaf_removal`] plans it, in the
+    /// transaction's staged image of the leaf (bd-gr02y).
+    ///
+    /// The caller has checked that the entry is a leaf reached from the root,
+    /// its cell count matches its pointers, it has no freeblock or fragmented
+    /// byte, and the cell is neither its only nor its last one; `ptrs_descend`
+    /// says whether its pointers descend. The bytes written are the ones the
+    /// awaited delete of that page type writes (the table delete's compact
+    /// move, or the index delete's in `remove_cell_from_leaf`), scrubbing
+    /// included, and the cursor ends on the removed cell's successor in the
+    /// same leaf. With `first_touch`, a leaf the transaction has not staged is
+    /// staged from its resident image when that is the image the cursor shows.
+    ///
+    /// `false`, having changed nothing, when the lowest cell is not at the
+    /// content offset, the cell has an overflow chain, the planner declines or
+    /// finds the page malformed (the awaited delete rebuilds or reports it),
+    /// or the store refuses.
+    fn try_remove_compact_leaf_cell_in_staged_image(
+        &mut self,
+        depth: usize,
+        ptrs_descend: bool,
+        first_touch: Option<&Cx>,
+    ) -> bool {
+        let top = &self.stack[depth - 1];
+        let header = top.header;
+        let delete_idx = usize::from(top.cell_idx);
+        let lowest_ptr = if ptrs_descend {
+            top.cell_pointers.last().copied()
+        } else {
+            top.cell_pointers.iter().copied().min()
+        };
+        if lowest_ptr.map(usize::from) != Some(header.content_offset(self.usable_size)) {
+            return false;
+        }
+        match self.parse_cell_at_uncached(top, top.cell_idx) {
+            Ok(cell_ref) if cell_ref.overflow_page.is_none() => {}
+            _ => return false,
+        }
+        let leaf_page_no = top.page_no;
+        let header_offset = cell::header_offset_for_page(leaf_page_no);
+        let ptr_array_end = header_offset
+            + usize::from(header.page_type.header_size())
+            + (top.cell_pointers.len() - 1) * 2;
+        let mut ptrs = take_pooled_cell_pointers();
+        ptrs.extend_from_slice(&top.cell_pointers);
+        let mut new_header = header;
+        let plan = match plan_compact_leaf_removal(
+            &mut ptrs,
+            &mut new_header,
+            delete_idx,
+            ptrs_descend,
+            self.usable_size,
+            ptr_array_end,
+            leaf_page_no,
+        ) {
+            Ok(Some(plan)) => plan,
+            Ok(None) | Err(_) => {
+                recycle_cell_pointers(ptrs);
+                return false;
+            }
+        };
+        let scrub_cells = self.pager.secure_delete_mode().scrubs_cells();
+        let is_table = self.is_table;
+        let image = {
+            let mut rewrite = |page: &mut [u8]| {
+                if plan.old_content_offset < plan.removed_cell {
+                    page.copy_within(
+                        plan.old_content_offset..plan.removed_cell,
+                        plan.new_content_offset,
+                    );
+                }
+                new_header.write(page, header_offset);
+                cell::write_cell_pointers(page, header_offset, &new_header, &ptrs);
+                // The awaited table delete scrubs the interval the cells left,
+                // the awaited index delete everything past the pointer array.
+                if scrub_cells {
+                    if is_table {
+                        page[plan.old_content_offset..plan.new_content_offset].fill(0);
+                    } else if plan.new_content_offset > ptr_array_end {
+                        page[ptr_array_end..plan.new_content_offset].fill(0);
+                    }
+                }
+            };
+            if let Some(image) = Self::try_rewrite_entry_page_in_staged_image(
+                &mut self.pager,
+                &mut self.stack[depth - 1],
+                leaf_page_no,
+                &mut rewrite,
+            ) {
+                Some(image)
+            } else if let Some(cx) = first_touch {
+                let shown = self.stack[depth - 1].page_data.as_bytes();
+                let mut is_shown = |source: &[u8]| {
+                    std::ptr::eq(source.as_ptr(), shown.as_ptr()) || source == shown
+                };
+                match self.pager.try_stage_resident_page_and_mutate_checked_sync(
+                    cx,
+                    leaf_page_no,
+                    &mut is_shown,
+                    &mut rewrite,
+                ) {
+                    Ok(true) => match self.pager.read_resident_btree_page_data(cx, leaf_page_no) {
+                        Some(Ok(image)) => Some(image),
+                        _ => {
+                            let mut image = self.stack[depth - 1].page_data.clone();
+                            rewrite(image.as_bytes_mut());
+                            Some(image)
+                        }
+                    },
+                    // The awaited delete repeats the write and reports its error.
+                    Ok(false) | Err(_) => None,
+                }
+            } else {
+                None
+            }
+        };
+        let Some(image) = image else {
+            recycle_cell_pointers(ptrs);
+            return false;
+        };
+        let top = &mut self.stack[depth - 1];
+        recycle_cell_pointers(std::mem::replace(&mut top.cell_pointers, ptrs));
+        top.header = new_header;
+        top.mutation_counter = Self::page_mutation_counter(&image);
+        top.page_data = image;
+        self.at_eof = false;
+        self.cached_leaf_image = CachedLeafImage::None;
+
+        // What `with_btree_op` and `delete` do around the ordinary delete.
+        instrumentation::record_operation(BtreeOpType::Delete);
+        self.clear_rightmost_leaf_cache();
+        self.clear_seek_cache();
+        self.last_known_depth = Some(depth);
+        instrumentation::set_depth_gauge(depth);
+        self.bump_row_image_epoch();
+        true
+    }
+
+    /// The VDBE's `IdxDelete` of a key without waiting (bd-gr02y): the seek
+    /// [`BtreeCursorOps::index_move_to`] makes, over resident pages
+    /// ([`Self::try_index_move_to_resident`], lower bound), then the
+    /// [`BtreeCursorOps::delete`] of the entry it finds, made in place in the
+    /// transaction's staged image of the leaf, or by staging the leaf's
+    /// resident image on its first write.
+    ///
+    /// `Ok(Some(true))`: the entry is gone and the cursor stands on its
+    /// successor in the same leaf. `Ok(Some(false))`: every page was resident,
+    /// the key is not in the index, nothing changed, and the cursor stands
+    /// where the waiting seek leaves it. `Ok(None)` declines: a page not
+    /// resident, a table b-tree, tracing, a match on an interior page or on a
+    /// leaf's only or last cell, a cell with an overflow chain, a leaf with a
+    /// freeblock or fragmented bytes, or a store that refuses. The seek may
+    /// then have moved the cursor, and the awaited arm's own seek moves it
+    /// again.
+    pub fn try_index_delete_resident_sync(&mut self, cx: &Cx, key: &[u8]) -> Result<Option<bool>> {
+        let Some(seek) = self.try_index_move_to_resident(cx, key, false)? else {
+            return Ok(None);
+        };
+        if !seek.is_found() {
+            return Ok(Some(false));
+        }
+        let depth = self.stack.len();
+        if depth == 0 || self.at_eof || self.stack[0].page_no != self.root_page {
+            return Ok(None);
+        }
+        let top = &self.stack[depth - 1];
+        let header = top.header;
+        let cell_count = top.cell_pointers.len();
+        if header.page_type != cell::BtreePageType::LeafIndex
+            || header.first_freeblock != 0
+            || header.fragmented_free_bytes != 0
+            || cell_count != usize::from(header.cell_count)
+            || usize::from(top.cell_idx) + 1 >= cell_count
+        {
+            return Ok(None);
+        }
+        let ptrs_descend = cell_ptrs_are_descending(&top.cell_pointers);
+        Ok(self
+            .try_remove_compact_leaf_cell_in_staged_image(depth, ptrs_descend, Some(cx))
+            .then_some(true))
     }
 
     async fn remove_table_cell_from_leaf_deferred(&mut self, cx: &Cx) -> Result<(PageNumber, u16)> {
@@ -23968,6 +24157,177 @@ mod tests {
     }
 
     #[test]
+    fn test_try_index_delete_resident_sync_deletes_what_the_awaited_idx_delete_deletes() {
+        // bd-gr02y: an index of mixed storage classes with spilled keys, built
+        // out of order so its leaves' pointers do not descend, loses most of
+        // its keys (and is probed for keys it never had), with reinserts in
+        // between. A cursor that deletes through
+        // `try_index_delete_resident_sync`, and through the awaited probe and
+        // delete only when it declines, leaves the same pages as a cursor
+        // using the awaited ones alone, stands where it stands after every
+        // delete and records the same witnesses (a declined delete repeats
+        // its seek's witness). Most deletes answer, on first touch and in
+        // place; spilled keys, interior keys and leaves' last cells decline.
+        run_async(async {
+            let cx = Cx::new();
+            let spilled_tail: Arc<[u8]> = Arc::from(vec![0x5A_u8; 2_000]);
+            let key = |i: i32| {
+                let leading = match i % 10 {
+                    0 => SqliteValue::Float(f64::from(i) / 3.0 - 70.25),
+                    1 => SqliteValue::Text(format!("k{i}").as_str().into()),
+                    2 => SqliteValue::Null,
+                    _ => SqliteValue::Integer(i64::from(i / 5)),
+                };
+                let tail = if matches!(i, 11 | 805 | 1_401) {
+                    SqliteValue::Blob(Arc::clone(&spilled_tail))
+                } else {
+                    SqliteValue::Integer(i64::from(i))
+                };
+                serialize_record(&[leading, tail])
+            };
+            let keys: Vec<Vec<u8>> = (0..1_600_i32).map(key).collect();
+            // A permutation of 0..n for a step coprime with n.
+            let order = |n: usize, step: usize| (0..n).map(move |i| (i * step + 5) % n);
+
+            let mut base = BtCursor::new(
+                MemPageStore::with_empty_index(pn(2), USABLE),
+                pn(2),
+                USABLE,
+                false,
+            );
+            for i in order(1_600, 13) {
+                base.index_insert(&cx, &keys[i]).await.unwrap();
+            }
+            let committed = base.pager.clone();
+            assert!(committed.pages.len() > 3, "the index has interior pages");
+            let mut reference = BtCursor::new(committed.clone(), pn(2), USABLE, false);
+            let mut fast = BtCursor::new(
+                ImageKeepingStore::new(committed, false).with_resident_reads(),
+                pn(2),
+                USABLE,
+                false,
+            );
+
+            let position = |stamp: Option<CursorPositionStamp>| {
+                stamp.map(|stamp| (stamp.page_no(), stamp.cell_idx(), stamp.row_image_epoch()))
+            };
+            let (mut deleted, mut absent, mut declined, mut unordered) = (0, 0, 0, 0);
+            for (step, i) in order(1_600, 7).take(1_300).enumerate() {
+                // Every tenth step probes a key the index never had; every
+                // seventh puts back a key deleted earlier.
+                let probe = if step % 10 == 9 {
+                    serialize_record(&[
+                        SqliteValue::Integer(i64::try_from(i).unwrap() * 1_000 + 7),
+                        SqliteValue::Integer(-1),
+                    ])
+                } else {
+                    keys[i].clone()
+                };
+                let context = format!("step {step}: {:?}", parse_record(&probe));
+                let found = reference
+                    .index_move_to(&cx, &probe)
+                    .await
+                    .unwrap()
+                    .is_found();
+                if found {
+                    reference.delete(&cx).await.unwrap();
+                }
+                match fast.try_index_delete_resident_sync(&cx, &probe).unwrap() {
+                    Some(true) => {
+                        assert!(found, "{context}");
+                        deleted += 1;
+                    }
+                    Some(false) => {
+                        assert!(!found, "{context}");
+                        absent += 1;
+                    }
+                    None => {
+                        declined += 1;
+                        let again = fast.index_move_to(&cx, &probe).await.unwrap().is_found();
+                        assert_eq!(again, found, "{context}");
+                        if again {
+                            fast.delete(&cx).await.unwrap();
+                        }
+                    }
+                }
+                assert_eq!(fast.eof(), reference.eof(), "{context}");
+                assert_eq!(
+                    fast.current_page_path(),
+                    reference.current_page_path(),
+                    "{context}"
+                );
+                assert_eq!(
+                    position(fast.position_stamp()),
+                    position(reference.position_stamp()),
+                    "{context}"
+                );
+                if !fast.eof() {
+                    assert_eq!(
+                        fast.payload(&cx).await.unwrap(),
+                        reference.payload(&cx).await.unwrap(),
+                        "{context}"
+                    );
+                    if !cell_ptrs_are_descending(&fast.stack.last().unwrap().cell_pointers) {
+                        unordered += 1;
+                    }
+                }
+                // The key deleted three steps back, unless that step probed.
+                if step % 7 == 6 && (step - 3) % 10 != 9 {
+                    let back = &keys[order(1_600, 7).nth(step - 3).unwrap()];
+                    reference.index_insert(&cx, back).await.unwrap();
+                    fast.index_insert(&cx, back).await.unwrap();
+                }
+            }
+            assert_eq!(fast.pager.inner.pages, reference.pager.pages);
+            let witnesses = |cursor_witnesses: &[WitnessKey]| {
+                let mut witnesses = cursor_witnesses.to_vec();
+                witnesses.dedup();
+                witnesses
+            };
+            assert_eq!(
+                witnesses(fast.witness_keys()),
+                witnesses(reference.witness_keys())
+            );
+            assert!(absent >= 120, "{absent} absent keys answered");
+            assert!(
+                deleted > 8 * declined,
+                "{deleted} deleted, {declined} declined"
+            );
+            // At least the deleted spilled keys, and some interior keys and
+            // leaves' last cells.
+            assert!(declined >= 10, "{deleted} deleted, {declined} declined");
+            assert!(unordered > 100, "{unordered} deletes on unordered leaves");
+            assert!(
+                fast.pager.first_touch_stages > 0
+                    && fast.pager.in_place_changes > fast.pager.first_touch_stages,
+                "{} first-touch stages, {} in-place changes",
+                fast.pager.first_touch_stages,
+                fast.pager.in_place_changes
+            );
+
+            // A table cursor and a store with no resident pages decline.
+            let mut table = BtCursor::new(MemPageStore::new(USABLE), pn(2), USABLE, true);
+            assert_eq!(
+                table.try_index_delete_resident_sync(&cx, &keys[3]).unwrap(),
+                None
+            );
+            let mut unheld = BtCursor::new(
+                ImageKeepingStore::new(reference.pager.clone(), false),
+                pn(2),
+                USABLE,
+                false,
+            );
+            assert_eq!(
+                unheld
+                    .try_index_delete_resident_sync(&cx, &keys[4])
+                    .unwrap(),
+                None
+            );
+            assert_eq!(unheld.pager.page_writes + unheld.pager.in_place_changes, 0);
+        });
+    }
+
+    #[test]
     fn test_index_seeks_with_a_text_leading_probe_land_where_a_scan_says() {
         // bd-9olbs: a multi-level index whose leading terms mix TEXT (three
         // keys per value, some of them prefixes of others) with INTEGER,
@@ -27628,8 +27988,49 @@ mod tests {
             small.table_insert(&cx, 30, b"after").await.unwrap();
             refused(&mut small, &cx, 20, "a cell with an overflow chain").await;
             small.table_insert(&cx, 15, b"late").await.unwrap();
-            refused(&mut small, &cx, 15, "a leaf whose pointers do not descend").await;
-            refused(&mut small, &cx, 10, "a leaf whose pointers do not descend").await;
+
+            // bd-gr02y: a leaf whose pointers no longer descend is deleted
+            // from as well, and ends as the ordinary delete leaves it.
+            let mut ordinary = BtCursor::new(
+                MemPageStore::with_empty_table(pn(2), USABLE),
+                pn(2),
+                USABLE,
+                true,
+            );
+            let spilled = [b'o'; 6_000];
+            for (rowid, payload) in [
+                (10, &b"only"[..]),
+                (20, &spilled[..]),
+                (30, &b"after"[..]),
+                (15, &b"late"[..]),
+            ] {
+                ordinary.table_insert(&cx, rowid, payload).await.unwrap();
+            }
+            for rowid in [10, 15] {
+                assert!(small.table_move_to(&cx, rowid).await.unwrap().is_found());
+                assert!(
+                    !cell_ptrs_are_descending(&small.stack.last().unwrap().cell_pointers),
+                    "row {rowid}: the pointers do not descend"
+                );
+                assert!(
+                    small.try_delete_table_leaf_cell_in_staged_image(),
+                    "row {rowid}"
+                );
+                assert!(ordinary.table_move_to(&cx, rowid).await.unwrap().is_found());
+                ordinary.delete(&cx).await.unwrap();
+                assert_eq!(
+                    small.rowid(&cx).await.unwrap(),
+                    ordinary.rowid(&cx).await.unwrap(),
+                    "row {rowid}: the cursor stands on the successor"
+                );
+            }
+            for (page_no, bytes) in ordinary.pager.pages_iter() {
+                assert_eq!(
+                    small.pager.page_bytes(*page_no).as_deref(),
+                    Some(bytes),
+                    "page {page_no}"
+                );
+            }
         });
     }
 
