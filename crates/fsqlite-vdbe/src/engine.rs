@@ -8441,6 +8441,19 @@ impl CursorBackend {
         }
     }
 
+    /// [`Self::index_insert`] without waiting, for a key the b-tree puts into
+    /// a resident leaf with room (bd-9oroq); `false` changes nothing the
+    /// awaited insert relies on. A time-travel cursor never writes.
+    #[inline]
+    fn try_index_insert_resident_sync(&mut self, cx: &Cx, key: &[u8]) -> Result<bool> {
+        match self {
+            Self::Mem(c) => c.try_index_insert_resident_sync(cx, key),
+            Self::Temp(c) => c.try_index_insert_resident_sync(cx, key),
+            Self::Txn(c) => c.try_index_insert_resident_sync(cx, key),
+            Self::TimeTravel(_) | Self::SortedAutoindex(_) => Ok(false),
+        }
+    }
+
     /// [`Self::first`] without waiting for a single-leaf resident root.
     #[inline]
     fn try_first_resident(&mut self, cx: &Cx) -> Result<Option<bool>> {
@@ -26699,9 +26712,7 @@ impl VdbeEngine {
             Opcode::Found if (op.p5 & OPFLAG_PROBE_MEMBERSHIP_ONLY) != 0 => {
                 Ok(self.execute_found_membership_hot(op, at))
             }
-            Opcode::IdxInsert if op.p5 == 0 => {
-                Ok(self.execute_idx_insert_staged_or_membership_hot(op).then_some(at + 1))
-            }
+            Opcode::IdxInsert if op.p5 == 0 => Ok(self.execute_idx_insert_hot(op)?.then_some(at + 1)),
             Opcode::SeekGE | Opcode::SeekGT | Opcode::SeekLE | Opcode::SeekLT => {
                 self.execute_index_seek_hot(op, at)
             }
@@ -26754,35 +26765,64 @@ impl VdbeEngine {
         Some(if exists { op.p2 as usize } else { at + 1 })
     }
 
+    /// A plain `IdxInsert` (P5 = 0) without waiting. A staged build or a
+    /// membership set takes the key as before. A B-tree index takes it when
+    /// the b-tree puts it into a resident leaf with room (bd-9oroq); the
+    /// statement then does what the interpreter's arm does after a plain
+    /// insert. `false` leaves the opcode to the interpreter, nothing changed.
     #[inline]
     #[allow(clippy::cast_sign_loss)]
-    fn execute_idx_insert_staged_or_membership_hot(&mut self, op: &VdbeOp) -> bool {
+    fn execute_idx_insert_hot(&mut self, op: &VdbeOp) -> Result<bool> {
+        // A row an earlier IGNORE conflict dropped skips its index inserts in
+        // the interpreter.
+        if self.conflict_skip_idx() {
+            return Ok(false);
+        }
         let cursor_id = op.p1;
         let key_reg = op.p2;
         let Some(sc) = self.storage_cursors.get_mut(&cursor_id) else {
-            return false;
+            return Ok(false);
         };
-        if sc.staged_build.is_none() && sc.membership_set.is_none() {
-            return false;
-        }
-        let key_bytes = if self.make_record_lookaside.sideband_is_armed_for(key_reg) {
+        let sideband_active = self.make_record_lookaside.sideband_is_armed_for(key_reg);
+        let key_bytes = if sideband_active {
             self.make_record_lookaside.buf_bytes()
         } else {
             if key_reg < 0 {
-                return false;
+                return Ok(false);
             }
             match self.registers.get(key_reg as usize) {
                 Some(SqliteValue::Blob(bytes)) => bytes.as_ref(),
-                _ => return false,
+                _ => return Ok(false),
             }
         };
         if let Some(staged) = sc.staged_build.as_deref_mut() {
-            staged.try_push(key_bytes)
-        } else if let Some(set) = sc.membership_set.as_deref_mut() {
-            matches!(set.try_insert_record(key_bytes), Some(true))
-        } else {
-            false
+            return Ok(staged.try_push(key_bytes));
         }
+        if let Some(set) = sc.membership_set.as_deref_mut() {
+            return Ok(matches!(set.try_insert_record(key_bytes), Some(true)));
+        }
+        if !sc.writable || !sc.cursor.try_index_insert_resident_sync(&sc.cx, key_bytes)? {
+            return Ok(false);
+        }
+        // The interpreter's arm takes the rightmost-append tracking on every
+        // plain insert and sets it again only after an insert past the
+        // index's last key, which the b-tree leaves to it.
+        sc.last_rightmost_unique_index_prefix = None;
+        sc.last_rightmost_unique_index_position = None;
+        invalidate_storage_cursor_row_cache_with_reason(
+            sc,
+            self.collect_vdbe_metrics,
+            DecodeCacheInvalidationReason::WriteMutation,
+        );
+        let key = key_bytes.to_vec();
+        self.push_pending_idx_entry(cursor_id, key);
+        if sideband_active {
+            self.make_record_lookaside.clear_buf_and_disarm();
+        }
+        if self.storage_cursor_memdb_count_shortcuts_safe {
+            self.mark_storage_table_dirty(cursor_id);
+        }
+        Ok(true)
     }
 
     /// `SeekGE`/`SeekGT`/`SeekLE`/`SeekLT` on a [`CursorBackend::SortedAutoindex`]

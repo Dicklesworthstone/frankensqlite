@@ -39826,12 +39826,15 @@ where
             };
             staged
         };
-        if staged.published.get().is_some() {
-            return false;
-        }
         let StagedPageBacking::Owned(data) = &mut staged.backing else {
             return false;
         };
+        // The published image a read handed out is a clone of `data`. Drop
+        // the cell's copy so `f` can write in place (bd-9oroq: every b-tree
+        // descent publishes the staged pages it reads); a reader still
+        // holding the image keeps its bytes by copy on write, as when a
+        // write replaces the staged page, and the next read publishes anew.
+        let _ = staged.published.take();
         f(data);
         self.bump_write_epoch();
         true
@@ -55815,6 +55818,38 @@ mod tests {
             assert_eq!(reader.as_bytes()[0], 0x22);
             assert!(txn.accounted_write_pages.contains(&page));
             assert_eq!(txn.write_pages_sorted, vec![page]);
+            txn.rollback(&cx).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn test_staged_page_read_then_mutated_in_place_leaves_the_reader_its_image() {
+        // bd-9oroq: a read of a staged page publishes it; a later in-place
+        // mutation must still run, must not change the bytes the reader
+        // holds, and the next read must see the new bytes under a new token.
+        asupersync::test_utils::run_test(|| async {
+            let (pager, _) = test_pager().await;
+            let cx = Cx::new();
+            let mut txn = pager.begin(&cx, TransactionMode::Concurrent).await.unwrap();
+            let page = txn.allocate_page(&cx).await.unwrap();
+            txn.write_page_data(&cx, page, PageData::from_vec(sample_page(0x11)))
+                .await
+                .unwrap();
+            let reader = txn.get_page(&cx, page).await.unwrap();
+            let token = reader.image_token();
+            assert_eq!(txn.staged_page_image_token(page), Some(token));
+            let mut saw_token = None;
+            assert!(txn.try_mutate_staged_page_data(page, &mut |data| {
+                saw_token = Some(data.image_token());
+                data.as_bytes_mut()[0] = 0x22;
+            }));
+            assert_eq!(saw_token, Some(token));
+            assert_eq!(reader.as_bytes()[0], 0x11);
+            let after = txn.get_page(&cx, page).await.unwrap();
+            assert_eq!(after.as_bytes()[0], 0x22);
+            assert_ne!(after.image_token(), token);
+            assert_eq!(txn.staged_page_image_token(page), Some(after.image_token()));
+            assert_eq!(reader.as_bytes()[0], 0x11);
             txn.rollback(&cx).await.unwrap();
         });
     }
