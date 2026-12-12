@@ -94,6 +94,62 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-12 - KEPT, KILL LINE CROSSED (65fdb4150; bd-2pzjz: a rowid SeekRowid the seek cache misses descends resident pages in the synchronous VDBE lane; fk_delete 0.975 wall, -9.0k Ir a DELETE, 83% of it a copy callgrind counts per byte)
+
+- Target: `execute_seek_rowid_hot` (`crates/fsqlite-vdbe/src/engine.rs`) had only the seek cache's within-leaf seek, so
+  a miss returned YieldToAsync and the statement resumed in the async interpreter. New `BtCursor::
+  try_table_move_to_resident` (`crates/fsqlite-btree/src/cursor.rs`) runs the root-to-leaf descent over pages the
+  transaction holds, declining untouched on a page not held or a successor step.
+- Ledger preflight: bd-mue5a (resident index seek, KEPT 5e3cc7119) is the shape; bd-fpr5g lever 8 covered only a
+  single-leaf root; no entry rejected a resident table descent.
+- Arms: A = main 93cd3bec1 + bd-fq1xx (ELF a9e5ad7b), B = A + this change (ELF 35f6a00e); release-perf, frame
+  pointers, one clone; bundled SQLite 3.54.1 live and interleaved in every process; thinkstation1, 10 alternated ABBA
+  rounds.
+- Native, B/A median [per-round range]: fk_delete 0.975 [0.887, 1.005] (B below A in 9 of 10 rounds), F/C 3.29x ->
+  3.20x; adhoc_update 0.988 (F/C 3.08x -> 2.97x); fk_update 1.000; fk_delete_index 1.008; controls point_rowid 0.992,
+  insert_txn 1.001, insert_index_txn 1.003.
+- Callgrind: fk_delete -314.9M Ir (-9.0k a DELETE, -1.2%), resumes 74,484 -> 44,471; point_rowid +0.13%, insert_txn
+  +0.08% (VDBE path unchanged; the run-to-run floor is about 0.1%).
+- Prediction miss and kill line: predicted fk_delete 0.85-0.95, kill above 0.97; measured 0.975. Attribution: 262.7M
+  of the 314.9M Ir drop (83%) is `__memcpy_avx_unaligned_erms` of the resume future (8.75k "Ir" an avoided resume),
+  which callgrind counts per byte and the CPU copies in about 60 ns; the rest is about 1.5k Ir a DELETE. Together
+  about 0.2 us of the 8.9 us pair, the measured 2.5%. Kept under the owner's 2026-12-01 no-discard rule (real gain,
+  attributed, no control moved).
+- Lesson for ranking: here an avoided resume was worth about 0.3 us natively (0.27 us a pair for 0.86 avoided resumes
+  a pair), far less than its callgrind count suggests; rank sync-lane levers by the non-memcpy Ir they remove.
+- Keepers: fsqlite-btree `test_try_table_move_to_resident_lands_where_the_waiting_seek_does_or_declines_untouched`;
+  mutations (successor decline dropped, root routing miss skipped, kept-key child off by one) each turn it red.
+- Retry / extend: 44,471 resumes remain in fk_delete, from the reinsert's mid-table insert (the synchronous Insert arm
+  takes only appends and in-place overwrites). A synchronous mid-table insert is worth only its non-memcpy Ir (about
+  1.5k a statement by this entry's numbers): retry it once a mid-table insert's async-path Ir, less the resume copy,
+  is above 5% of fk_delete's per-pair Ir.
+
+## 2026-12-12 - KEPT (2c2b25de1; bd-fq1xx: DELETE ... WHERE rowid = <constant> deletes where its seek lands, in one pass, as stock's ONEPASS_SINGLE; fk_delete 3.59x -> 3.25x stock 3.54.1 live)
+
+- Target: `codegen_delete` in `crates/fsqlite-vdbe/src/codegen.rs` compiled a rowid-equality DELETE as two passes
+  (SeekRowid, RowSetAdd; RowSetRead, SeekRowid, index deletes, Delete). The second seek followed a RowSetRead, so it ran
+  the awaited `table_advance_to` (35,000 calls, about 2.2k Ir each, in a fk_delete callgrind) on top of the RowSet
+  opcodes, which have no synchronous arm. `rowid_deletes_in_one_pass` (rowid target, no RETURNING) deletes where the
+  seek landed; RETURNING keeps the two passes.
+- Ledger preflight: no entry rejected a one-pass rowid delete; the scan one-pass landed with the second pass's re-seek
+  named as its cost (3,800 Ir a row).
+- Arms: A = main 93cd3bec1 (ELF e334a7cb), B = A + this change (ELF a9e5ad7b); release-perf, frame pointers, one
+  clone; bundled SQLite 3.54.1 live and interleaved in every process; thinkstation1, 10 alternated ABBA rounds.
+- Native, B/A median [per-round range]: fk_delete 0.940 [0.850, 0.979], F/C 3.59x -> 3.25x; fk_delete_index 0.990
+  [0.785, 1.080]; controls point_rowid 0.993, insert_txn 0.991, insert_index_txn 1.010, adhoc_update 1.011.
+- Callgrind: fk_delete 26,202,268,305 -> 26,052,384,207 Ir (-4,282 a DELETE; prediction -2.5k to -6k met);
+  fk_delete_index -0.02%; point_rowid +0.055%, insert_txn -0.07%.
+- Prediction miss: fk_delete_index was predicted 0.90-0.97. It deletes by an indexed column (`a = ?1`), not by rowid, so
+  this change does not reach it; the prediction named the wrong shape.
+- Keepers: fsqlite-vdbe `test_codegen_delete_by_rowid`, `test_codegen_delete_where_bare_rowid_eq`; fsqlite-core
+  `bd_fq1xx_one_pass_rowid_delete_oracle` (every key storage class, triggers, cascade child, partial and expression
+  indexes, savepoints; digests and integrity_check equal stock). Mutation: dropping the one-pass index deletes turns
+  the oracle red.
+- Retry / extend: fk_delete still resumes into the async interpreter once a DELETE (74,484 resumes, unchanged by this
+  change), and its reinsert is a mid-table insert the synchronous Insert arm declines; see bd-2pzjz and the sync
+  mid-table insert lever. An index-key DELETE (`WHERE a = ?`, fk_delete_index) still compiles two passes: retry a
+  one-pass index-key delete when fk_delete_index's RowSet opcodes and second seek exceed 5% of its Ir.
+
 ## 2026-12-12 - KEPT (LANDED 93cd3bec1; bd-rrzfs: index binary-search probes read the probed cell's record straight from the page instead of parsing the cell; point_index -6.6% Ir a query, insert_index_txn 6.05x -> 5.61x stock 3.54.1 live)
 
 - Target: every probe of an index binary search over a page image (`try_binary_search_index_page_local` and the awaited
