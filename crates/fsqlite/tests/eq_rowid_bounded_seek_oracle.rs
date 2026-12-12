@@ -677,30 +677,75 @@ async fn assert_eq_rowid_bounded_covering_aggregates(path: &str) {
     );
     assert!(!has_rowid_ceiling(&explain_ops(&f, partial_prefix).await));
 
-    // A partial index can supply the equality run, but c = 3 remains
-    // outside the exact prefix/bounds proof and must retain its filter.
+    // A partial index can supply the equality run. Its own `c = 3` pins c in
+    // every entry, so a query term `c = 3` is answered from the index, as
+    // stock 3.54.1 plans it (`SEARCH p USING COVERING INDEX p_a`, bd-4hs1g,
+    // 47a1c06e1). A term on a column the index neither stores nor pins (x)
+    // still reads the table row, and so does `c = 3` through an index whose
+    // predicate (`c > 2`) does not pin c. `a = 7 AND c = 3` holds for
+    // i = 27 (mod 60), so every answer below counts real rows.
     for statement in [
-        "CREATE TABLE p (id INTEGER PRIMARY KEY, a INTEGER, c INTEGER)",
+        "CREATE TABLE p (id INTEGER PRIMARY KEY, a INTEGER, c INTEGER, x TEXT)",
         "CREATE INDEX p_a ON p(a) WHERE c = 3",
-        "INSERT INTO p SELECT id, a, c FROM t",
+        "INSERT INTO p SELECT id, a, c, x FROM t",
+        "CREATE TABLE q (id INTEGER PRIMARY KEY, a INTEGER, c INTEGER)",
+        "CREATE INDEX q_a ON q(a) WHERE c > 2",
+        "INSERT INTO q SELECT id, a, c FROM t",
     ] {
         f.execute(statement).await.unwrap();
         r.execute_batch(statement).unwrap();
     }
-    let partial_index = "SELECT count(*) FROM p WHERE a = 5 AND id > 105 AND c = 3";
-    assert_eq!(
-        frank_rows(&f, partial_index).await,
-        sqlite_rows(&r, partial_index),
-        "`{partial_index}`"
-    );
-    assert!(opens_index(&f, partial_index, "p_a").await);
-    assert!(
-        explain_ops(&f, partial_index)
+    for (sql, without_extra_conjunct, index, stock_covering) in [
+        (
+            "SELECT count(*), sum(id) FROM p WHERE a = 7 AND id > 105 AND c = 3",
+            "SELECT count(*), sum(id) FROM t WHERE a = 7 AND id > 105",
+            "p_a",
+            true,
+        ),
+        (
+            "SELECT count(*), sum(id) FROM p WHERE a = 7 AND id > 105 AND c = 3 AND x <> 'v6'",
+            "SELECT count(*), sum(id) FROM p WHERE a = 7 AND id > 105 AND c = 3",
+            "p_a",
+            false,
+        ),
+        (
+            "SELECT count(*), sum(id) FROM q WHERE a = 7 AND id > 105 AND c = 3",
+            "SELECT count(*), sum(id) FROM q WHERE a = 7 AND id > 105 AND c > 2",
+            "q_a",
+            false,
+        ),
+    ] {
+        assert_eq!(frank_rows(&f, sql).await, sqlite_rows(&r, sql), "`{sql}`");
+        assert_ne!(
+            sqlite_rows(&r, sql),
+            sqlite_rows(&r, without_extra_conjunct),
+            "non-vacuity: `{sql}` must differ from `{without_extra_conjunct}`"
+        );
+        assert_eq!(
+            stock_plan_is_covering(&r, sql),
+            stock_covering,
+            "stock 3.54.1's plan for `{sql}`"
+        );
+        let reads_table = explain_ops(&f, sql)
             .await
             .iter()
-            .any(|(op, _)| op == "SeekRowid"),
-        "bd-qrn03: `{partial_index}` must retain the residual table filter"
-    );
+            .any(|(op, _)| op == "SeekRowid");
+        if stock_covering {
+            assert!(
+                opens_index(&f, sql, index).await,
+                "`{sql}` must seek {index}"
+            );
+            assert!(
+                !reads_table,
+                "bd-4hs1g: `{sql}` must be answered from the covering partial index, as stock does"
+            );
+        } else if opens_index(&f, sql, index).await {
+            assert!(
+                reads_table,
+                "bd-qrn03: `{sql}` through {index} must retain the residual table filter"
+            );
+        }
+    }
 
     // An exclusive maximum bound cannot be implemented by incrementing
     // the integer: it must reject the last representable rowid as well.
