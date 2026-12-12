@@ -55332,6 +55332,45 @@ pub fn correlated_exists_subquery_has_seek_probe(
         || extract_exists_index_probe(where_expr, table, alias.as_deref(), &outer_ctx).is_some()
 }
 
+/// The WHERE terms a multi-column index seek leaves unanswered (bd-6dt1u).
+///
+/// `Some` when the compiled EXISTS emitter answers the correlated `subquery`
+/// with that seek: equalities pin two or more of the index's leading key
+/// terms. The terms returned are every other AND term of the WHERE, bounds
+/// included. SELECT routing keeps such a subquery on the compiled path when
+/// what is left does not reference the outer row.
+#[must_use]
+pub fn correlated_exists_subquery_composite_probe_residuals<'a>(
+    subquery: &'a SelectStatement,
+    outer_table: &TableSchema,
+    outer_alias: Option<&str>,
+    schema: &'a [TableSchema],
+) -> Option<Vec<&'a Expr>> {
+    let SelectCore::Select {
+        from: Some(from),
+        where_clause: Some(where_expr),
+        ..
+    } = &subquery.body.select
+    else {
+        return None;
+    };
+    let TableOrSubquery::Table { name, alias, .. } = &from.source else {
+        return None;
+    };
+    let table = find_table(schema, &name.name).ok()?;
+    let outer_ctx = ScanCtx {
+        cursor: 0,
+        table: outer_table,
+        table_alias: outer_alias,
+        schema: Some(schema),
+        register_base: None,
+        secondaries: &[],
+    };
+    extract_composite_index_probe(where_expr, table, alias.as_deref(), &outer_ctx)
+        .filter(|probe| probe.keys.len() >= 2)
+        .map(|probe| probe.residual_terms)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_once_materialized_exists_subquery(
     b: &mut ProgramBuilder,
@@ -55629,6 +55668,101 @@ fn emit_exists_subquery(
         b.emit_op(Opcode::Integer, found_val, reg, 0, P4::None, 0);
         b.resolve_label(done_label);
         b.emit_op(Opcode::Close, sub_cursor, 0, 0, P4::None, 0);
+        b.resolve_label(early_exit_label);
+        return;
+    }
+
+    // bd-6dt1u: equalities that pin two or more leading key terms of a
+    // multi-column index (a composite foreign key's parent: `p.c = ch.z AND
+    // p.d = ch.w` over UNIQUE(c, d)) seek that index, as the scalar-subquery
+    // walk does (bd-rl7ak). A probe record shorter than the index key compares
+    // as its prefix, so SeekGE lands on the first entry that starts with the
+    // values; the walk stops at the first entry whose leading keys differ.
+    // It is preferred to a single-column probe, which would leave the other
+    // correlated equalities to be checked row by row.
+    if let Some(where_expr) = where_clause
+        && let Some(probe) = extract_composite_index_probe(where_expr, table, sub_alias, outer_ctx)
+            .filter(|probe| probe.keys.len() >= 2)
+    {
+        let reads_table = !probe.residual_terms.is_empty();
+        if reads_table {
+            open_table(b);
+        }
+        let idx_cursor = sub_cursor + 1;
+        let close_label = b.emit_label();
+        let next_label = b.emit_label();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let prefix = probe.keys.len() as i32;
+        let key_regs = b.alloc_regs(prefix);
+        for ((expr, affinity), offset) in probe.keys.iter().copied().zip(0_i32..) {
+            // A NULL value equals nothing.
+            emit_expr_with_fallback(b, expr, key_regs + offset, &sub_ctx, Some(outer_ctx));
+            b.emit_jump_to_label(Opcode::IsNull, key_regs + offset, 0, done_label, P4::None, 0);
+            if let Some(affinity) = affinity {
+                emit_single_column_affinity(b, key_regs + offset, affinity);
+            }
+        }
+        let probe_record = b.alloc_reg();
+        b.emit_op(Opcode::MakeRecord, key_regs, prefix, probe_record, P4::None, 0);
+        b.emit_op(
+            Opcode::OpenRead,
+            idx_cursor,
+            probe.index.root_page,
+            0,
+            P4::Index(probe.index.name.clone()),
+            0,
+        );
+        b.emit_jump_to_label(
+            Opcode::SeekGE,
+            idx_cursor,
+            probe_record,
+            close_label,
+            P4::None,
+            0,
+        );
+        let loop_top = b.current_addr();
+        let key_reg = b.alloc_reg();
+        for (term, column) in (0_i32..).enumerate().take(probe.keys.len()) {
+            b.emit_op(Opcode::Column, idx_cursor, column, key_reg, P4::None, 0);
+            b.emit_jump_to_label(
+                Opcode::Ne,
+                key_regs + column,
+                key_reg,
+                close_label,
+                index_term_comparison_p4(probe.index, term),
+                0x10,
+            );
+        }
+        if reads_table {
+            let rowid_reg = b.alloc_temp();
+            b.emit_op(Opcode::IdxRowid, idx_cursor, rowid_reg, 0, P4::None, 0);
+            b.emit_jump_to_label(
+                Opcode::SeekRowid,
+                sub_cursor,
+                rowid_reg,
+                next_label,
+                P4::None,
+                0,
+            );
+            b.free_temp(rowid_reg);
+            for residual_term in probe.residual_terms {
+                let residual_reg = b.alloc_temp();
+                emit_expr_with_fallback(b, residual_term, residual_reg, &sub_ctx, Some(outer_ctx));
+                b.emit_jump_to_label(Opcode::IfNot, residual_reg, 1, next_label, P4::None, 0);
+                b.free_temp(residual_reg);
+            }
+        }
+        b.emit_op(Opcode::Integer, i32::from(!not), reg, 0, P4::None, 0);
+        b.emit_jump_to_label(Opcode::Goto, 0, 0, close_label, P4::None, 0);
+        b.resolve_label(next_label);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        b.emit_op(Opcode::Next, idx_cursor, loop_top as i32, 0, P4::None, 0);
+        b.resolve_label(close_label);
+        b.emit_op(Opcode::Close, idx_cursor, 0, 0, P4::None, 0);
+        b.resolve_label(done_label);
+        if reads_table {
+            b.emit_op(Opcode::Close, sub_cursor, 0, 0, P4::None, 0);
+        }
         b.resolve_label(early_exit_label);
         return;
     }

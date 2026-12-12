@@ -112850,10 +112850,29 @@ impl Connection {
                 // O(child × parent) without an index (br-xugii). The correlated
                 // NOT EXISTS lets the planner use the parent's rowid/unique index,
                 // and frank's exists-probe memo dedupes repeated child keys.
+                // bd-6dt1u: `main.x` and `x` name the same relation unless a
+                // TEMP table or view shadows `x`. The unqualified name keeps the
+                // anti-join on the compiled EXISTS seek (a schema-qualified
+                // subquery source is answered once per child row instead).
+                let relation = |name: &str| {
+                    if check_scope == PragmaSchemaScope::Main
+                        && !self
+                            .temp_table_names
+                            .borrow()
+                            .contains(&name.to_ascii_lowercase())
+                        && self
+                            .view_index_for_scope(name, PragmaSchemaScope::Temp)
+                            .is_none()
+                    {
+                        quote_identifier(name)
+                    } else {
+                        pragma_qualified_relation(check_scope, name)
+                    }
+                };
                 let mut out: Vec<Row> = Vec::new();
                 for chk in &checks {
-                    let child_q = pragma_qualified_relation(check_scope, &chk.child_table);
-                    let parent_q = pragma_qualified_relation(check_scope, &chk.parent_table);
+                    let child_q = relation(&chk.child_table);
+                    let parent_q = relation(&chk.parent_table);
                     // MATCH SIMPLE: a child FK with any NULL column is satisfied,
                     // so only check rows whose FK columns are all non-NULL.
                     let not_null = chk
@@ -167651,14 +167670,73 @@ fn select_correlated_exists_in_where_all_match_count_semijoin_shape(
     let Some(where_expr) = where_clause.as_deref() else {
         return false;
     };
-    let outer = single_table_scan_source(select, schema).filter(|_| admit_index_probe);
+    let scan = single_table_scan_source(select, schema);
+    let outer = scan.filter(|_| admit_index_probe);
     !expr_contains_subquery_match(where_expr, &mut |sub| {
         matches!(
             sub,
             SubqueryExprRef::Exists(inner)
                 if is_correlated_subquery_with_schema(inner, schema)
+                    && !correlated_exists_matches_composite_probe_shape(inner, schema, scan)
                     && !correlated_exists_matches_count_semijoin_shape(inner, schema, outer)
         )
+    })
+}
+
+/// Whether the compiled EXISTS emitter answers `sub` with one composite seek.
+///
+/// The correlated `sub` is read against rows of the single table `outer`
+/// scans (bd-6dt1u). Its equalities must pin two or more leading key terms of
+/// a multi-column index, and leave at most one term that does not reference
+/// the outer row. A composite foreign key check is this shape.
+///
+/// Unlike the single-column probe (GH#432) it is taken with the rows loaded in
+/// memory too: the fallback then scans the inner table once per outer row,
+/// ~150 us per row at 50,000 rows against stock's ~0.2 us.
+fn correlated_exists_matches_composite_probe_shape(
+    sub: &SelectStatement,
+    schema: &[TableSchema],
+    outer: Option<(&TableSchema, Option<&str>)>,
+) -> bool {
+    let Some((outer_table, outer_alias)) = outer else {
+        return false;
+    };
+    if sub.with.is_some()
+        || !sub.body.compounds.is_empty()
+        || !sub.order_by.is_empty()
+        || sub.limit.is_some()
+    {
+        return false;
+    }
+    let SelectCore::Select {
+        from: Some(from),
+        group_by,
+        having,
+        windows,
+        ..
+    } = &sub.body.select
+    else {
+        return false;
+    };
+    if !group_by.is_empty()
+        || having.is_some()
+        || !windows.is_empty()
+        || !from.joins.is_empty()
+        || !matches!(&from.source, TableOrSubquery::Table { .. })
+    {
+        return false;
+    }
+    fsqlite_vdbe::codegen::correlated_exists_subquery_composite_probe_residuals(
+        sub,
+        outer_table,
+        outer_alias,
+        schema,
+    )
+    .is_some_and(|residuals| {
+        residuals.len() <= 1
+            && residuals.iter().all(|term| {
+                !expr_has_external_column_ref_with_schema_in_core(term, &sub.body.select, schema)
+            })
     })
 }
 
