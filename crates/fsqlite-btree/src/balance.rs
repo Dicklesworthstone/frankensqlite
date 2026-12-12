@@ -15,14 +15,14 @@
 
 use crate::cell::{
     BtreePageHeader, BtreePageType, CellRef, MIN_CELL_ALLOCATION, header_offset_for_page,
-    parse_page_header, read_cell_pointers, usable_prefix, write_cell_pointers,
+    max_local_payload, parse_page_header, read_cell_pointers, usable_prefix, write_cell_pointers,
 };
 use crate::cursor::PageWriter;
 use crate::instrumentation;
 use fsqlite_error::{FrankenError, Result};
 use fsqlite_types::cx::Cx;
 use fsqlite_types::limits::{BTREE_LEAF_HEADER_SIZE, CELL_POINTER_SIZE};
-use fsqlite_types::serial_type::write_varint;
+use fsqlite_types::serial_type::{read_varint, write_varint};
 use fsqlite_types::{PageData, PageNumber};
 use std::borrow::Cow;
 use tracing::trace;
@@ -749,6 +749,7 @@ pub(crate) async fn balance_nonroot<W: PageWriter>(
     )?;
 
     let total_children = parent_header.cell_count as usize + 1;
+    let parent_max_local = max_local_payload(usable_size, parent_header.page_type);
 
     // Determine the range of siblings to balance.
     // We want at most NB (3) siblings centered on child_idx.
@@ -774,14 +775,15 @@ pub(crate) async fn balance_nonroot<W: PageWriter>(
         if i < sibling_count - 1 {
             let div_idx = first_child + i; // Parent cell index for this divider.
             let div_offset = parent_ptrs[div_idx] as usize;
-            let div_cell = CellRef::parse(
-                parent_data.as_bytes(),
-                div_offset,
-                parent_header.page_type,
-                usable_size,
-            )?;
             // Extract the raw divider cell bytes.
-            let div_end = div_offset + cell_on_page_size_from_ref(&div_cell, div_offset);
+            let div_end = div_offset
+                + gathered_cell_span(
+                    parent_data.as_bytes(),
+                    div_offset,
+                    parent_header.page_type,
+                    usable_size,
+                    parent_max_local,
+                )?;
             divider_cells.push(parent_data.as_bytes()[div_offset..div_end].to_vec());
         }
     }
@@ -812,6 +814,7 @@ pub(crate) async fn balance_nonroot<W: PageWriter>(
         let page_header = *page_header;
         let page_offset = header_offset_for_page(pgno);
         let ptrs = read_cell_pointers(page_data.as_bytes(), &page_header, page_offset)?;
+        let max_local = max_local_payload(usable_size, page_header.page_type);
 
         sibling_types.push(page_header.page_type);
         old_right_children.push(page_header.right_child);
@@ -819,13 +822,14 @@ pub(crate) async fn balance_nonroot<W: PageWriter>(
         // Gather cells from this sibling.
         let relative_sib = child_idx.saturating_sub(first_child);
         for (cell_idx, &ptr) in ptrs.iter().enumerate() {
-            let cell_ref = CellRef::parse(
-                page_data.as_bytes(),
-                ptr as usize,
-                page_header.page_type,
-                usable_size,
-            )?;
-            let cell_end = ptr as usize + cell_on_page_size_from_ref(&cell_ref, ptr as usize);
+            let cell_end = ptr as usize
+                + gathered_cell_span(
+                    page_data.as_bytes(),
+                    ptr as usize,
+                    page_header.page_type,
+                    usable_size,
+                    max_local,
+                )?;
             let raw = &page_data.as_bytes()[ptr as usize..cell_end];
 
             // Insert overflow cells at the correct position.
@@ -1187,6 +1191,71 @@ fn cell_on_page_size_from_ref(cell: &CellRef, cell_start: usize) -> usize {
     size
 }
 
+/// The on-page byte span of the cell at `offset`, as a balance gathers it
+/// (bd-9hfsp): the same span `CellRef::parse` + [`cell_on_page_size_from_ref`]
+/// give (no `MIN_CELL_ALLOCATION` floor), with every rejection
+/// `CellRef::parse` makes. It reads only the size varints, which a split's
+/// ~1,000 gathered cells otherwise paid a full parse for. A payload over
+/// `max_local` (the page type's [`max_local_payload`]) spills, so that cell
+/// goes through `CellRef::parse`, which also checks its overflow pointer.
+fn gathered_cell_span(
+    page: &[u8],
+    offset: usize,
+    page_type: BtreePageType,
+    usable_size: u32,
+    max_local: u32,
+) -> Result<usize> {
+    let corrupt = |detail: &str| FrankenError::DatabaseCorrupt {
+        detail: detail.to_owned(),
+    };
+    let page = &page[..page.len().min(usable_size as usize)];
+    if offset > page.len() {
+        return Err(FrankenError::DatabaseCorrupt {
+            detail: format!(
+                "cell offset {offset} extends past page length {}",
+                page.len()
+            ),
+        });
+    }
+    let mut pos = offset;
+    if page_type.is_interior() {
+        let Some(left_child) = page.get(pos..pos + 4) else {
+            return Err(corrupt("cell extends past page (left child)"));
+        };
+        if left_child == [0; 4] {
+            return Err(corrupt("cell has zero left-child pointer"));
+        }
+        pos += 4;
+        if page_type == BtreePageType::InteriorTable {
+            let (_, rowid_len) = read_varint(&page[pos..])
+                .ok_or_else(|| corrupt("truncated varint in interior table cell (rowid)"))?;
+            return Ok(pos + rowid_len - offset);
+        }
+    }
+    let (payload_size, payload_size_len) = read_varint(&page[pos..])
+        .ok_or_else(|| corrupt("truncated varint in cell (payload size)"))?;
+    let payload_size = u32::try_from(payload_size)
+        .map_err(|_| corrupt("cell payload size exceeds 32-bit range"))?;
+    pos += payload_size_len;
+    if page_type.is_table() {
+        let (_, rowid_len) = read_varint(&page[pos..])
+            .ok_or_else(|| corrupt("truncated varint in table cell (rowid)"))?;
+        pos += rowid_len;
+    }
+    if payload_size > max_local {
+        let cell = CellRef::parse(page, offset, page_type, usable_size)?;
+        return Ok(cell_on_page_size_from_ref(&cell, offset));
+    }
+    // `page` already ends at the usable size.
+    let local_end = pos + payload_size as usize;
+    if local_end > page.len() {
+        return Err(corrupt(
+            "cell extends past usable page size (payload bytes)",
+        ));
+    }
+    Ok(local_end - offset)
+}
+
 async fn restore_pages_best_effort<W: PageWriter>(
     cx: &Cx,
     writer: &mut W,
@@ -1313,7 +1382,7 @@ fn choose_leaf_table_split_index(
     let mut cell_costs = Vec::with_capacity(cells.len());
     let mut total_cost = 0usize;
     for cell in cells {
-        let cost = cell_cost(cell)?;
+        let cost = cell_cost(cell);
         total_cost = total_cost.checked_add(cost)?;
         cell_costs.push(cost);
     }
@@ -1957,10 +2026,7 @@ pub(crate) async fn balance_table_leaf_sibling_repack<W: PageWriter>(
             let mut move_count = 0usize;
             let mut moved_bytes = 0usize;
             for cell in &leaf_cells[..leaf_cells.len() - 1] {
-                let Some(cost) = cell_cost(cell) else {
-                    move_count = 0;
-                    break;
-                };
+                let cost = cell_cost(cell);
                 if left_used.saturating_add(cost) <= usable {
                     left_used += cost;
                     moved_bytes += cost;
@@ -2013,10 +2079,7 @@ pub(crate) async fn balance_table_leaf_sibling_repack<W: PageWriter>(
             let mut move_count = 0usize;
             let mut moved_bytes = 0usize;
             for cell in leaf_cells[1..].iter().rev() {
-                let Some(cost) = cell_cost(cell) else {
-                    move_count = 0;
-                    break;
-                };
+                let cost = cell_cost(cell);
                 if right_used.saturating_add(cost) <= usable {
                     right_used += cost;
                     moved_bytes += cost;
@@ -2161,13 +2224,7 @@ fn compute_leaf_distribution(
     }
 
     // Calculate total space needed.
-    let total_size: usize = cells
-        .iter()
-        .map(cell_cost)
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| FrankenError::internal("balance: cell size overflow while sizing page"))?
-        .into_iter()
-        .sum();
+    let total_size: usize = cells.iter().map(cell_cost).sum();
 
     // Estimate number of pages needed.
     let space_per_page = usable_space - hdr_size;
@@ -2180,8 +2237,7 @@ fn compute_leaf_distribution(
     // Greedy first-fit: assign cells to pages left-to-right.
     let mut current_page = 0;
     for (i, cell) in cells.iter().enumerate() {
-        let cell_cost = cell_cost(cell)
-            .ok_or_else(|| FrankenError::internal(format!("balance: cell {} size overflow", i)))?;
+        let cell_cost = cell_cost(cell);
         if hdr_size + cell_cost > usable_space {
             return Err(FrankenError::DatabaseCorrupt {
                 detail: format!(
@@ -2237,10 +2293,7 @@ fn compute_leaf_distribution(
                 // the byte-usage difference between page `i` and page `i + 1`.
                 while distribution[i] > 1 {
                     let right_start = left_start + distribution[i];
-                    let last_cell = &cells[right_start - 1];
-                    let Some(cost) = cell_cost(last_cell) else {
-                        break;
-                    };
+                    let cost = cell_cost(&cells[right_start - 1]);
 
                     let left_usage = page_sizes[i].saturating_sub(cost);
                     let Some(right_usage) = page_sizes[i + 1].checked_add(cost) else {
@@ -2265,10 +2318,7 @@ fn compute_leaf_distribution(
                 // the byte-usage difference between page `i` and page `i + 1`.
                 while distribution[i + 1] > 1 {
                     let right_start = left_start + distribution[i];
-                    let first_cell = &cells[right_start];
-                    let Some(cost) = cell_cost(first_cell) else {
-                        break;
-                    };
+                    let cost = cell_cost(&cells[right_start]);
 
                     let Some(left_usage) = page_sizes[i].checked_add(cost) else {
                         break;
@@ -2344,15 +2394,7 @@ fn compute_interior_distribution_with_mode(
                     "balance: page header {hdr_size} exceeds usable space {usable_space}"
                 ),
             })?;
-    let costs = cells
-        .iter()
-        .enumerate()
-        .map(|(idx, cell)| {
-            cell_cost(cell).ok_or_else(|| {
-                FrankenError::internal(format!("balance: interior cell {idx} size overflow"))
-            })
-        })
-        .collect::<Result<Vec<usize>>>()?;
+    let costs: Vec<usize> = cells.iter().map(cell_cost).collect();
 
     // Pass 1: left-pack. `ends[i]` is the exclusive end of page i's cells; for
     // every page but the last it is also the index of the divider promoted
@@ -2484,14 +2526,11 @@ fn validate_distribution(
             });
         }
 
-        let required = cells[cursor..slice_end]
-            .iter()
-            .try_fold(hdr_size, |used, cell| {
-                cell_cost(cell).and_then(|cost| used.checked_add(cost))
-            })
-            .ok_or_else(|| {
-                FrankenError::internal(format!("balance: distribution page {} size overflow", i))
-            })?;
+        let required = hdr_size
+            + cells[cursor..slice_end]
+                .iter()
+                .map(cell_cost)
+                .sum::<usize>();
         if required > usable_space {
             return Err(FrankenError::DatabaseCorrupt {
                 detail: format!(
@@ -2530,13 +2569,12 @@ fn validate_distribution(
     Ok(())
 }
 
-fn cell_cost(cell: &GatheredCell) -> Option<usize> {
+fn cell_cost(cell: &GatheredCell) -> usize {
     // Account cells at the SQLite MIN_CELL_ALLOCATION floor (bd-bfnlm) so
-    // distribution sizing matches what build_page actually allocates.
-    cell.data
-        .len()
-        .max(MIN_CELL_ALLOCATION)
-        .checked_add(CELL_POINTER_SIZE as usize)
+    // distribution sizing matches what build_page actually allocates. A
+    // slice's length is at most `isize::MAX`, so the sum cannot overflow
+    // (bd-9hfsp: the checked form cost every caller a fallible collect).
+    cell.data.len().max(MIN_CELL_ALLOCATION) + CELL_POINTER_SIZE as usize
 }
 
 // ---------------------------------------------------------------------------
@@ -2810,18 +2848,20 @@ pub(crate) async fn apply_child_replacement<W: PageWriter>(
     // Collect cells to keep: everything except the old dividers.
     let mut kept_cells: Vec<GatheredCell<'_>> =
         Vec::with_capacity(ptrs.len().saturating_sub(old_divider_count));
+    let max_local = max_local_payload(usable_size, header.page_type);
 
     for (i, &ptr) in ptrs.iter().enumerate() {
         if i >= first_child && i < first_child + old_divider_count {
             continue; // Skip old divider.
         }
-        let cell_ref = CellRef::parse(
-            page_data.as_bytes(),
-            ptr as usize,
-            header.page_type,
-            usable_size,
-        )?;
-        let cell_end = ptr as usize + cell_on_page_size_from_ref(&cell_ref, ptr as usize);
+        let cell_end = ptr as usize
+            + gathered_cell_span(
+                page_data.as_bytes(),
+                ptr as usize,
+                header.page_type,
+                usable_size,
+                max_local,
+            )?;
         let raw = &page_data.as_bytes()[ptr as usize..cell_end];
         kept_cells.push(GatheredCell {
             size: u16::try_from(raw.len()).unwrap_or(u16::MAX),
@@ -5526,6 +5566,147 @@ mod tests {
             }
             proptest::prop_assert_eq!(cursor, cells.len());
         }
+    }
+
+    // -- gathered_cell_span (bd-9hfsp) --
+
+    const SPAN_PAGE_TYPES: [BtreePageType; 4] = [
+        BtreePageType::LeafIndex,
+        BtreePageType::InteriorIndex,
+        BtreePageType::LeafTable,
+        BtreePageType::InteriorTable,
+    ];
+
+    /// The gather sizing must give exactly the full parse's span, and refuse
+    /// exactly what the full parse refuses.
+    fn assert_span_matches_full_parse(
+        page: &[u8],
+        offset: usize,
+        page_type: BtreePageType,
+        usable_size: u32,
+    ) -> std::result::Result<(), proptest::test_runner::TestCaseError> {
+        let expected = CellRef::parse(page, offset, page_type, usable_size)
+            .map(|cell| cell_on_page_size_from_ref(&cell, offset));
+        let actual = gathered_cell_span(
+            page,
+            offset,
+            page_type,
+            usable_size,
+            max_local_payload(usable_size, page_type),
+        );
+        match (expected, actual) {
+            (Ok(expected), Ok(actual)) => proptest::prop_assert_eq!(expected, actual),
+            (Err(_), Err(_)) => {}
+            (expected, actual) => proptest::prop_assert!(
+                false,
+                "{page_type:?} at {offset}: full parse {expected:?}, gather span {actual:?}"
+            ),
+        }
+        Ok(())
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn test_gathered_cell_span_matches_full_parse_on_random_bytes(
+            page in proptest::collection::vec(proptest::num::u8::ANY, 0..700),
+            offset in 0usize..720,
+            type_idx in 0usize..4,
+            usable_size in proptest::sample::select(vec![480_u32, 512, 4096]),
+        ) {
+            assert_span_matches_full_parse(&page, offset, SPAN_PAGE_TYPES[type_idx], usable_size)?;
+        }
+
+        #[test]
+        fn test_gathered_cell_span_matches_full_parse_on_encoded_cells(
+            left_child in proptest::prop_oneof![
+                proptest::strategy::Just(0_u32),
+                proptest::num::u32::ANY
+            ],
+            payload_size in proptest::prop_oneof![
+                0_u64..600,
+                0_u64..5000,
+                proptest::strategy::Just(u64::from(u32::MAX) + 1)
+            ],
+            rowid in proptest::num::u64::ANY,
+            overflow_page in proptest::prop_oneof![
+                proptest::strategy::Just(0_u32),
+                1_u32..100
+            ],
+            page_len in 0usize..1100,
+            offset in 0usize..1100,
+            type_idx in 0usize..4,
+            usable_size in proptest::sample::select(vec![512_u32, 1024]),
+        ) {
+            let page_type = SPAN_PAGE_TYPES[type_idx];
+            let mut cell = Vec::new();
+            if page_type.is_interior() {
+                cell.extend_from_slice(&left_child.to_be_bytes());
+            }
+            let mut varint = [0_u8; 9];
+            if page_type != BtreePageType::InteriorTable {
+                let width = write_varint(&mut varint, payload_size);
+                cell.extend_from_slice(&varint[..width]);
+            }
+            if page_type.is_table() {
+                let width = write_varint(&mut varint, rowid);
+                cell.extend_from_slice(&varint[..width]);
+            }
+            if page_type != BtreePageType::InteriorTable {
+                let local = u32::try_from(payload_size).map_or(0, |size| {
+                    crate::cell::local_payload_size(size, usable_size, page_type)
+                });
+                cell.resize(cell.len() + local as usize, 0x5A);
+                if u64::from(local) < payload_size {
+                    cell.extend_from_slice(&overflow_page.to_be_bytes());
+                }
+            }
+            // The cell sits at `offset` of a `page_len`-byte page and may run
+            // off its end or past the usable size.
+            let mut page = vec![0xA5_u8; page_len];
+            for (byte, value) in page.iter_mut().skip(offset).zip(&cell) {
+                *byte = *value;
+            }
+            assert_span_matches_full_parse(&page, offset, page_type, usable_size)?;
+        }
+    }
+
+    #[test]
+    fn test_gathered_cell_span_refuses_what_the_full_parse_refuses() {
+        let usable = 512_u32;
+        let interior = BtreePageType::InteriorIndex;
+        let leaf = BtreePageType::LeafIndex;
+        let span = |page: &[u8], offset: usize, page_type: BtreePageType| {
+            gathered_cell_span(
+                page,
+                offset,
+                page_type,
+                usable,
+                max_local_payload(usable, page_type),
+            )
+        };
+        // Interior index cell with a zero left child.
+        let mut page = vec![0_u8; 512];
+        page[100..104].copy_from_slice(&0_u32.to_be_bytes());
+        page[104] = 3;
+        assert!(span(&page, 100, interior).is_err());
+        page[100..104].copy_from_slice(&7_u32.to_be_bytes());
+        assert_eq!(span(&page, 100, interior).unwrap(), 4 + 1 + 3);
+        // Leaf index payload running past the usable size.
+        page[505] = 9;
+        assert!(span(&page, 505, leaf).is_err());
+        // A spilled payload whose overflow pointer is zero.
+        let payload = max_local_payload(usable, leaf) + 50;
+        let mut varint = [0_u8; 9];
+        let width = write_varint(&mut varint, u64::from(payload));
+        page[200..200 + width].copy_from_slice(&varint[..width]);
+        let local = crate::cell::local_payload_size(payload, usable, leaf) as usize;
+        let pointer_at = 200 + width + local;
+        page[pointer_at..pointer_at + 4].copy_from_slice(&0_u32.to_be_bytes());
+        assert!(span(&page, 200, leaf).is_err());
+        page[pointer_at..pointer_at + 4].copy_from_slice(&9_u32.to_be_bytes());
+        assert_eq!(span(&page, 200, leaf).unwrap(), width + local + 4);
+        // An offset past the page.
+        assert!(span(&page[..300], 301, leaf).is_err());
     }
 
     // -- compute_sibling_range tests --
