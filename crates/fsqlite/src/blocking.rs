@@ -43,7 +43,7 @@ use std::fmt;
 use std::future::Future;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -90,11 +90,18 @@ pub use types::{FromSql, ToSql};
 ///
 /// It is public for other synchronous boundaries over [`crate::Connection`],
 /// such as the C ABI shim (bd-zqr9h).
+///
+/// The future is pinned where the caller built it, and the stack check and the
+/// poll loop get only a pointer to it. Moving it into them copied the whole
+/// state machine twice per call, 6,664 bytes each time for a prepared execute;
+/// a prepared INSERT inside a transaction went from 1,056 to 886 ns without
+/// those copies (bd-w4pr1.23).
 pub fn block_on<F: Future>(future: F) -> F::Output {
+    let mut future = pin!(future);
     fsqlite_core::native_stack::maybe_grow(
         BLOCKING_CALL_STACK_RED_ZONE_BYTES,
         BLOCKING_CALL_STACK_SEGMENT_BYTES,
-        || drive_on_current_stack(future),
+        || drive_on_current_stack(future.as_mut()),
     )
 }
 
@@ -115,7 +122,7 @@ const BLOCKING_CALL_STACK_RED_ZONE_BYTES: usize = 1024 * 1024;
 const BLOCKING_CALL_STACK_SEGMENT_BYTES: usize = 8 * 1024 * 1024;
 
 /// [`block_on`] on whatever stack the caller is running on.
-fn drive_on_current_stack<F: Future>(future: F) -> F::Output {
+fn drive_on_current_stack<F: Future>(mut future: Pin<&mut F>) -> F::Output {
     /// Wakes the thread that is driving the future.
     struct Unpark {
         thread: Thread,
@@ -139,7 +146,6 @@ fn drive_on_current_stack<F: Future>(future: F) -> F::Output {
     });
     let waker = Waker::from(Arc::clone(&unpark));
     let mut context = Context::from_waker(&waker);
-    let mut future = pin!(future);
     loop {
         if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
             return output;
