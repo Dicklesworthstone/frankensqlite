@@ -1928,6 +1928,12 @@ impl RoutingKeyMemo {
         self.root_searches >= ROUTING_KEY_FIRST_MIN_SEARCHES
     }
 
+    /// [`Self::is_ready`] once the next descent is counted.
+    #[inline]
+    fn ready_after_next_descent(&self) -> bool {
+        self.root_searches.saturating_add(1) >= ROUTING_KEY_FIRST_MIN_SEARCHES
+    }
+
     /// Kept routing keys and child pointers for `entry`'s exact immutable image.
     #[inline]
     fn lookup(&self, entry: &StackEntry) -> Option<(&[i64], &[PageNumber])> {
@@ -6890,6 +6896,147 @@ impl<P: PageReader> BtCursor<P> {
                 btree_root: self.root_page,
                 leaf_page,
                 tag: Self::cell_tag_from_index_key(target_key),
+            },
+        );
+        self.last_known_depth = Some(self.stack.len());
+        instrumentation::set_depth_gauge(self.stack.len());
+        Ok(Some(if found {
+            SeekResult::Found
+        } else {
+            SeekResult::NotFound
+        }))
+    }
+
+    /// [`BtreeCursorOps::table_move_to`] without waiting, for a descent over
+    /// pages the transaction already holds, so a rowid seek the seek cache
+    /// cannot answer (a fresh cursor's first seek, a target off the cached
+    /// leaves, a leaf this transaction changed) need not leave the VDBE's
+    /// synchronous lane.
+    ///
+    /// `Ok(None)` leaves the cursor untouched, routing-key memo included, and
+    /// the seek to `table_move_to`: an index cursor, btree debug tracing on, a
+    /// page on the path the reader does not hold
+    /// (`read_resident_btree_page_data`), or a target past the last key of its
+    /// leaf while a parent still has a key after it (`table_seek` steps to that
+    /// successor). Otherwise it lands where `table_seek`'s descent lands: the
+    /// same root-to-leaf path, cell and EOF state, the landing remembered in the
+    /// seek cache, the same point witness, the routing-key memo advanced as the
+    /// descent advances it, and the depth gauge refreshed as the seek's
+    /// postlude refreshes it.
+    pub fn try_table_move_to_resident(
+        &mut self,
+        cx: &Cx,
+        target_rowid: i64,
+    ) -> Result<Option<SeekResult>> {
+        if !self.is_table || tracing::enabled!(target: "fsqlite.btree", Level::DEBUG) {
+            return Ok(None);
+        }
+        observe_cursor_cancellation(cx)?;
+        // `table_seek_for_insert` counts the descent before it starts and,
+        // once the memo is warm, searches interior pages through it. Here the
+        // memo is only read during the descent; the counting and the misses it
+        // records (`missed_levels`, one bit a depth) are applied once the seek
+        // is answered, in path order, which leaves it as the descent would.
+        let routing_ready = self.routing_keys.ready_after_next_descent();
+        let mut missed_levels = 0_u32;
+        // The path is built aside and becomes the cursor's stack only once the
+        // seek is answered, so a decline leaves the cursor where it stood.
+        let mut path = CursorStack::new();
+        let mut current_page = self.root_page;
+        let (found, at_eof, landed_idx) = loop {
+            observe_cursor_cancellation(cx)?;
+            if path.len() >= BTREE_MAX_DEPTH as usize {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: format!("B-tree depth exceeds maximum of {}", BTREE_MAX_DEPTH),
+                });
+            }
+            let page_data = match self.pager.read_resident_btree_page_data(cx, current_page) {
+                Some(resident) => resident?,
+                None => return Ok(None),
+            };
+            self.note_page_visit(current_page);
+            let mut entry = self.stack_entry_for_page(current_page, page_data)?;
+            if !entry.header.page_type.is_table() {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: format!(
+                        "table_seek called on index page (type {:?}, page {}, root {}): \
+                         cursor is_table flag likely incorrect",
+                        entry.header.page_type, current_page, self.root_page
+                    ),
+                });
+            }
+            if entry.header.page_type.is_leaf() {
+                let cell_count = entry.header.cell_count;
+                match Self::search_integer_key_table_leaf(cx, &entry, target_rowid)? {
+                    BinarySearchResult::Found(idx) => {
+                        entry.cell_idx = idx;
+                        path.push(entry);
+                        break (true, false, idx);
+                    }
+                    BinarySearchResult::NotFound(idx) if idx < cell_count => {
+                        entry.cell_idx = idx;
+                        path.push(entry);
+                        break (false, false, idx);
+                    }
+                    BinarySearchResult::NotFound(_) => {
+                        // Past the leaf's last key. `table_seek` steps to the
+                        // next key up the tree when a parent has one.
+                        if path
+                            .iter()
+                            .any(|parent| parent.cell_idx < parent.header.cell_count)
+                        {
+                            return Ok(None);
+                        }
+                        let idx = cell_count.saturating_sub(1);
+                        entry.cell_idx = idx;
+                        path.push(entry);
+                        break (false, true, idx);
+                    }
+                }
+            }
+            let kept = if routing_ready {
+                self.routing_keys.lookup(&entry)
+            } else {
+                None
+            };
+            let (child_idx, child) = if let Some((keys, children)) = kept {
+                let child_idx = Self::binary_search_routing_keys(keys, target_rowid)?;
+                (child_idx, children[usize::from(child_idx)])
+            } else {
+                if routing_ready {
+                    missed_levels |= 1 << path.len();
+                }
+                let child_idx = Self::binary_search_table_interior(cx, &entry, target_rowid)?;
+                (
+                    child_idx,
+                    Self::read_interior_child_inline(&entry, child_idx)?,
+                )
+            };
+            entry.cell_idx = child_idx;
+            path.push(entry);
+            self.issue_prefetch_hint(cx, child);
+            current_page = child;
+        };
+        self.routing_keys.note_descent();
+        for (depth, interior) in path.iter().enumerate() {
+            if missed_levels & (1 << depth) != 0 {
+                self.routing_keys.note_miss_cold(interior);
+            }
+        }
+        instrumentation::record_operation(BtreeOpType::Seek);
+        let leaf_page = path.last().map_or(self.root_page, |leaf| leaf.page_no);
+        self.stack = path;
+        self.at_eof = at_eof;
+        // The slot scan hint `try_table_seek_within_leaf` left for this probe
+        // is the seek cache's, which this descent did not consult.
+        let _ = self.seek_cache.take_hint(target_rowid);
+        self.remember_table_landing(target_rowid, leaf_page, landed_idx);
+        self.record_point_witness(
+            cx,
+            WitnessKey::Cell {
+                btree_root: self.root_page,
+                leaf_page,
+                tag: Self::cell_tag_from_rowid(target_rowid),
             },
         );
         self.last_known_depth = Some(self.stack.len());
@@ -19107,6 +19254,10 @@ mod tests {
         resident: Rc<RefCell<Vec<u32>>>,
         /// A page whose resident answer is an error.
         resident_refusal: Rc<RefCell<Option<u32>>>,
+        /// When set, a resident page is answered as the same image every
+        /// time (as a transaction answers a page it holds), not as a new
+        /// image a read.
+        stable_images: Rc<RefCell<Option<std::collections::HashMap<u32, PageData>>>>,
     }
 
     impl SeekProbeStore {
@@ -19116,6 +19267,7 @@ mod tests {
                 read_pages: Rc::new(RefCell::new(Vec::new())),
                 resident: Rc::new(RefCell::new(Vec::new())),
                 resident_refusal: Rc::new(RefCell::new(None)),
+                stable_images: Rc::new(RefCell::new(None)),
             }
         }
 
@@ -19152,13 +19304,23 @@ mod tests {
             if !self.resident.borrow().contains(&page_no.get()) {
                 return None;
             }
-            Some(
-                self.inner
-                    .pages
-                    .get(&page_no.get())
-                    .map(|page| PageData::from_vec(page.clone()))
-                    .ok_or_else(|| FrankenError::internal("page not found")),
-            )
+            let mut stable = self.stable_images.borrow_mut();
+            if let Some(image) = stable
+                .as_ref()
+                .and_then(|images| images.get(&page_no.get()))
+            {
+                return Some(Ok(image.clone()));
+            }
+            let image = self
+                .inner
+                .pages
+                .get(&page_no.get())
+                .map(|page| PageData::from_vec(page.clone()))
+                .ok_or_else(|| FrankenError::internal("page not found"));
+            if let (Some(images), Ok(image)) = (stable.as_mut(), &image) {
+                images.insert(page_no.get(), image.clone());
+            }
+            Some(image)
         }
 
         fn prefetch_page_hint(&self, cx: &Cx, page_no: PageNumber) {
@@ -24232,6 +24394,253 @@ mod tests {
                     .try_index_move_to_resident(&cx, &last_key, false)
                     .unwrap(),
                 None
+            );
+        });
+    }
+
+    #[test]
+    fn test_try_table_move_to_resident_lands_where_the_waiting_seek_does_or_declines_untouched() {
+        // A table of three or more levels with a few spilled rows, rowids 10,
+        // 20, .., whose rightmost leaf the reader does not hold and whose
+        // first leaf lost its last cell below an unchanged divider, so a target
+        // between that leaf's keys and its divider lands past the leaf's end
+        // with a successor. For
+        // every probe, a fresh cursor seeking through
+        // `try_table_move_to_resident`, and through the waiting seek only when
+        // it declines, stands where a fresh cursor using `table_move_to`
+        // stands: same result, EOF state, page path, cell, row, witnesses and
+        // seek-cache landings. A decline leaves the cursor untouched, and the
+        // declines are the ones the contract names. Two long-lived cursors
+        // then keep the same routing-key memo through its warm-up.
+        run_async(async {
+            let cx = Cx::new();
+            let mut store = MemPageStore::new(USABLE);
+            store.pages.insert(2, build_leaf_table(&[]));
+            let mut builder = BtCursor::new(store, pn(2), USABLE, true);
+            for i in 1..=6_000_i64 {
+                let len = if i % 997 == 0 {
+                    9_000
+                } else {
+                    200 + usize::try_from(i % 200).unwrap()
+                };
+                let payload = vec![u8::try_from(i % 251).unwrap(); len];
+                builder.table_insert(&cx, i * 10, &payload).await.unwrap();
+            }
+            assert!(builder.first(&cx).await.unwrap());
+            let first_leaf = *builder.current_page_path().last().unwrap();
+            let mut first_leaf_last = builder.rowid(&cx).await.unwrap();
+            while builder.next(&cx).await.unwrap()
+                && builder.current_page_path().last() == Some(&first_leaf)
+            {
+                first_leaf_last = builder.rowid(&cx).await.unwrap();
+            }
+            // Cut the first leaf's last cell off below its divider, which still
+            // names it: what stock leaves after deleting a leaf's maximum (it
+            // does not tighten a table divider; our delete does).
+            let mut pages = builder.pager.pages.clone();
+            let leaf = pages.get_mut(&first_leaf.get()).unwrap();
+            let count_at = cell::header_offset_for_page(first_leaf) + 3;
+            let count = u16::from_be_bytes([leaf[count_at], leaf[count_at + 1]]);
+            leaf[count_at..count_at + 2].copy_from_slice(&(count - 1).to_be_bytes());
+            let mut inner = MemPageStore::new(USABLE);
+            inner.pages.clone_from(&pages);
+            let held = SeekProbeStore::new(inner);
+            let mut scout = BtCursor::new(held.clone(), pn(2), USABLE, true);
+            assert!(scout.last(&cx).await.unwrap());
+            // The path below the root: an interior level, then the leaf.
+            let path = scout.current_page_path();
+            assert!(path.len() >= 2, "the table has three levels: {path:?}");
+            let rightmost_leaf = *path.last().unwrap();
+            assert_ne!(first_leaf, rightmost_leaf);
+            held.resident.borrow_mut().extend(
+                pages
+                    .keys()
+                    .copied()
+                    .filter(|page| *page != rightmost_leaf.get()),
+            );
+
+            let position = |stamp: Option<CursorPositionStamp>| {
+                stamp.map(|stamp| (stamp.page_no(), stamp.cell_idx(), stamp.row_image_epoch()))
+            };
+            // Each cursor's reads are its own images, so two cursors' memos
+            // are compared without their image tokens.
+            let memo_shape = |memo: &RoutingKeyMemo| {
+                let text = format!("{memo:?}");
+                let mut pieces = text.split("image_token: ");
+                let mut shape = pieces.next().unwrap_or_default().to_owned();
+                for piece in pieces {
+                    shape.push_str(piece.trim_start_matches(|c: char| c.is_ascii_digit()));
+                }
+                shape
+            };
+            let mut probes: Vec<i64> = vec![i64::MIN, -1, 0, 5, 10, 11, 60_000, 60_001, i64::MAX];
+            probes.extend((0..=6_002_i64).step_by(13).map(|i| i * 10));
+            probes.extend((0..=6_002_i64).step_by(17).map(|i| i * 10 + 3));
+            // Past the trimmed leaf's last key, below its divider: the waiting
+            // seek steps to the next leaf.
+            probes.extend([first_leaf_last - 5, first_leaf_last]);
+            let (mut answered, mut declined) = (0_usize, 0_usize);
+            for &target in &probes {
+                let mut reference = BtCursor::new(held.clone(), pn(2), USABLE, true);
+                let expected = reference.table_move_to(&cx, target).await.unwrap();
+                let mut fast = BtCursor::new(held.clone(), pn(2), USABLE, true);
+                let landed = match fast.try_table_move_to_resident(&cx, target) {
+                    Ok(Some(result)) => {
+                        answered += 1;
+                        result
+                    }
+                    Ok(None) => {
+                        assert_eq!(fast.position_stamp(), None, "{target}");
+                        assert!(fast.current_page_path().is_empty(), "{target}");
+                        assert!(fast.witness_keys().is_empty(), "{target}");
+                        assert_eq!(fast.routing_keys.root_searches, 0, "{target}");
+                        declined += 1;
+                        fast.table_move_to(&cx, target).await.unwrap()
+                    }
+                    Err(err) => panic!("{target}: {err}"),
+                };
+                assert_eq!(landed.is_found(), expected.is_found(), "{target}");
+                assert_eq!(fast.eof(), reference.eof(), "{target}");
+                assert_eq!(
+                    fast.current_page_path(),
+                    reference.current_page_path(),
+                    "{target}"
+                );
+                // Each read of a page is a new image (its token); the position
+                // is the page, the cell and the row-image epoch.
+                assert_eq!(
+                    position(fast.position_stamp()),
+                    position(reference.position_stamp()),
+                    "{target}"
+                );
+                assert_eq!(fast.witness_keys(), reference.witness_keys(), "{target}");
+                assert_eq!(
+                    fast.seek_cache.iter().collect::<Vec<_>>(),
+                    reference.seek_cache.iter().collect::<Vec<_>>(),
+                    "{target}"
+                );
+                assert_eq!(
+                    memo_shape(&fast.routing_keys),
+                    memo_shape(&reference.routing_keys),
+                    "{target}"
+                );
+                if !fast.eof() {
+                    assert_eq!(
+                        fast.rowid(&cx).await.unwrap(),
+                        reference.rowid(&cx).await.unwrap(),
+                        "{target}"
+                    );
+                }
+            }
+            assert!(
+                answered > 10 * declined,
+                "{answered} answered, {declined} declined"
+            );
+            // At least 60,000, 60,001 and i64::MAX on the unheld rightmost
+            // leaf, and a target in the trimmed leaf's gap.
+            assert!(declined >= 4, "{answered} answered, {declined} declined");
+
+            // The declines the contract names leave a positioned cursor where
+            // it stood: the rightmost leaf not held, and a target past the
+            // trimmed leaf's last key with a key after it up the tree.
+            let mut fast = BtCursor::new(held.clone(), pn(2), USABLE, true);
+            assert!(fast.table_move_to(&cx, 30_000).await.unwrap().is_found());
+            for target in [60_000, first_leaf_last - 5] {
+                let before = (
+                    fast.position_stamp(),
+                    fast.eof(),
+                    fast.current_page_path(),
+                    fast.witness_keys().to_vec(),
+                    format!("{:?}", fast.routing_keys),
+                );
+                assert_eq!(
+                    fast.try_table_move_to_resident(&cx, target).unwrap(),
+                    None,
+                    "{target}"
+                );
+                assert_eq!(
+                    (
+                        fast.position_stamp(),
+                        fast.eof(),
+                        fast.current_page_path(),
+                        fast.witness_keys().to_vec(),
+                        format!("{:?}", fast.routing_keys),
+                    ),
+                    before,
+                    "{target}"
+                );
+            }
+
+            // Long-lived cursors: with the seek cache emptied before every
+            // seek, both descend from the root each time, and the resident
+            // descent keeps the routing-key memo the waiting one keeps, through
+            // its warm-up and once it searches kept keys.
+            // Every page is held now, each as one image, so kept keys stay
+            // valid from one descent to the next.
+            held.resident.borrow_mut().push(rightmost_leaf.get());
+            *held.stable_images.borrow_mut() = Some(std::collections::HashMap::new());
+            let mut warm_fast = BtCursor::new(held.clone(), pn(2), USABLE, true);
+            let mut warm_reference = BtCursor::new(held.clone(), pn(2), USABLE, true);
+            let mut warm_answered = 0_usize;
+            for step in 0..600_i64 {
+                let target = (step * 7_919) % 60_100;
+                warm_fast.clear_seek_cache();
+                warm_reference.clear_seek_cache();
+                let expected = warm_reference.table_move_to(&cx, target).await.unwrap();
+                // Only a target in the trimmed leaf's gap can decline now.
+                let landed = if let Some(landed) =
+                    warm_fast.try_table_move_to_resident(&cx, target).unwrap()
+                {
+                    warm_answered += 1;
+                    landed
+                } else {
+                    warm_fast.table_move_to(&cx, target).await.unwrap()
+                };
+                assert_eq!(landed.is_found(), expected.is_found(), "{target}");
+                assert_eq!(
+                    warm_fast.current_page_path(),
+                    warm_reference.current_page_path(),
+                    "{target}"
+                );
+                assert_eq!(warm_fast.eof(), warm_reference.eof(), "{target}");
+                assert_eq!(
+                    format!("{:?}", warm_fast.routing_keys),
+                    format!("{:?}", warm_reference.routing_keys),
+                    "{target}"
+                );
+            }
+            assert!(warm_answered >= 595, "{warm_answered} of 600 answered");
+            assert!(
+                warm_fast.routing_keys.lookup(&warm_fast.stack[0]).is_some(),
+                "the warm descents searched kept routing keys"
+            );
+            assert_eq!(warm_fast.witness_keys(), warm_reference.witness_keys());
+
+            // A resident read that fails is the seek's error, as it is for the
+            // waiting seek; an index cursor is left to `index_move_to`; an
+            // empty table lands where the waiting seek lands.
+            *held.resident_refusal.borrow_mut() = Some(2);
+            assert!(fast.try_table_move_to_resident(&cx, 60_000).is_err());
+            assert!(fast.table_move_to(&cx, 60_000).await.is_err());
+            let mut index = BtCursor::new(MemPageStore::new(USABLE), pn(2), USABLE, false);
+            assert_eq!(index.try_table_move_to_resident(&cx, 1).unwrap(), None);
+            let mut empty_store = MemPageStore::new(USABLE);
+            empty_store.pages.insert(2, build_leaf_table(&[]));
+            let empty = SeekProbeStore::new(empty_store);
+            empty.resident.borrow_mut().push(2);
+            let mut fast = BtCursor::new(empty.clone(), pn(2), USABLE, true);
+            let mut reference = BtCursor::new(empty, pn(2), USABLE, true);
+            assert!(
+                !fast
+                    .try_table_move_to_resident(&cx, 7)
+                    .unwrap()
+                    .unwrap()
+                    .is_found()
+            );
+            assert!(!reference.table_move_to(&cx, 7).await.unwrap().is_found());
+            assert_eq!(
+                (fast.eof(), fast.current_page_path()),
+                (reference.eof(), reference.current_page_path())
             );
         });
     }

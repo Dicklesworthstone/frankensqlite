@@ -8329,6 +8329,20 @@ impl CursorBackend {
         }
     }
 
+    /// [`Self::table_move_to`] without waiting, for a descent over pages the
+    /// transaction already holds. `None` means the cursor is untouched and
+    /// `table_move_to` must run.
+    #[inline]
+    fn try_table_move_to_resident(&mut self, cx: &Cx, rowid: i64) -> Result<Option<SeekResult>> {
+        match self {
+            Self::Mem(c) => c.try_table_move_to_resident(cx, rowid),
+            Self::Temp(c) => c.try_table_move_to_resident(cx, rowid),
+            Self::Txn(c) => c.try_table_move_to_resident(cx, rowid),
+            Self::TimeTravel(c) => c.try_table_move_to_resident(cx, rowid),
+            Self::SortedAutoindex(_) => Ok(None),
+        }
+    }
+
     /// [`Self::index_move_to`] (`upper_bound` false) or
     /// [`Self::index_move_to_upper_bound`] (true) without waiting, for a
     /// descent over pages the transaction already holds (bd-mue5a). `Some`
@@ -27617,8 +27631,14 @@ impl VdbeEngine {
         let Some(sc) = self.storage_cursors.get_mut(&cursor_id) else {
             return Ok(None);
         };
-        let Some(seek_result) = sc.cursor.try_table_seek_within_leaf(&sc.cx, rowid_val)? else {
-            return Ok(None);
+        // The seek cache's leaf, else a descent over resident pages; a page the
+        // transaction does not hold leaves the seek to the async interpreter.
+        let seek_result = match sc.cursor.try_table_seek_within_leaf(&sc.cx, rowid_val)? {
+            Some(landed) => landed,
+            None => match sc.cursor.try_table_move_to_resident(&sc.cx, rowid_val)? {
+                Some(landed) => landed,
+                None => return Ok(None),
+            },
         };
         self.pending_next_after_delete.remove(cursor_id);
         Ok(Some(seek_result.is_found()))
