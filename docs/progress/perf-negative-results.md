@@ -94,6 +94,74 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-12 - KEPT (LANDED c53231f2c; bd-589a3: a concurrent statement savepoint no longer counts the transaction's whole page-state map for a field only a unit test read; fk_delete -4.4% fsqlite time, 3.95x stock 3.54.1 live; `concurrent_savepoint` 3,725 -> 146 Ir a call)
+
+- Target: `concurrent_savepoint` (`crates/fsqlite-mvcc/src/begin_concurrent.rs`) filled
+  `ConcurrentSavepoint.write_set_len` with `handle.write_set_len()`, a filter-count over every `page_states` entry.
+  `with_internal_statement_savepoint_and_cx` opens one for every DML statement of a concurrent transaction, so a
+  transaction touching N pages paid O(N) per statement. Only `captured_len()` read the field, and only
+  `test_savepoint_within_concurrent` called that. Removed both; the test asserts the handle's write set instead.
+- Ledger preflight: no entry on statement-savepoint cost in concurrent transactions.
+- Arms: A = b3c71a6e4 + bd-9oroq (ELF 939fee3ca522216c), B = A + this change (ELF 2bfb58594a3fe735), release-perf
+  built locally with frame pointers, bundled rusqlite 3.54.1 live and interleaved in every process, thinkstation1
+  (Threadripper PRO 5975WX), governor performance, 6 ABBA passes.
+  - fk_delete B/A 0.956 [0.932, 1.003], F/C 4.13x -> 3.95x; insert_index_txn 0.977 [0.949, 0.984];
+    fk_delete_index 0.982 [0.951, 1.025].
+  - callgrind fk_delete: `concurrent_savepoint` 633.3M -> 24.9M Ir over 170,000 calls; whole process
+    27,578M -> 26,974M.
+  - Controls: point_rowid B/A 1.017 [0.998, 1.026] (read-only, opens no statement savepoint), insert_txn 0.988;
+    insert_txn whole-process Ir 22,405.5M -> 22,403.1M (-0.01%).
+  - Prediction fk_delete -1.5% to -3.5%, insert_index_txn -0.5% to -3%; kill line fk_delete above 0.995: not hit.
+    The predicted quadratic growth did not show at A: a CLI probe of one transaction of 20,000 vs 80,000 two-row
+    INSERT statements into an indexed table ran 27 vs 24 us a statement. The cost is per statement, not growth
+    the probe could see at these sizes.
+- Gate: mvcc lib 1190/0 (with the reworded `test_savepoint_within_concurrent`); the bd-9oroq gate below ran with
+  this change in the tree.
+- Retry/extend when: another per-statement walk of the write set appears in the statement savepoint
+  (`refresh_savepoint_snapshot_cache` is O(pages dirtied since the last savepoint) and stays).
+
+## 2026-12-12 - KEPT (LANDED b6a3eddf7; bd-9oroq: a plain IdxInsert whose index pages are resident inserts in the VDBE's sync lane, and a staged page a read has published can still be rewritten in place; insert_index_txn 7.30x -> 6.06x stock 3.54.1 live, -16.3% fsqlite time, -18.5% fsqlite Ir; fk_delete -5.8% fsqlite time)
+
+- Target: every plain `IdxInsert` (p5 == 0) left `run_hot_opcodes_sync`, so each prepared INSERT into an indexed
+  table boxed `finish_table_program_with_db_async` (8.7 KB) and ran `BtCursor::index_insert` through the async
+  interpreter. Touched: `crates/fsqlite-btree/src/cursor.rs` (`try_index_insert_resident_sync`: the insert seek's
+  descent over resident pages, the leaf plan `try_insert_on_leaf` uses, then an in-place rewrite of the staged leaf
+  or a first-touch stage), `crates/fsqlite-vdbe/src/engine.rs` (`execute_idx_insert_hot`, which then does what the
+  async arm does after a plain insert), and `crates/fsqlite-pager/src/pager.rs` (`try_mutate_staged_page_data`).
+  It declines with the cursor untouched on a nonresident page, a key or compared cell that spills, an interior
+  match, an insert past the index's rightmost key, a leaf with no room, a table b-tree, tracing, or conflict-skip.
+- The pager half: the first build answered in place almost never (callgrind: ~116k of 240k inserts went through
+  first-touch staging, a 4 KB copy each, and the bench's 100k-row setup declined ~99.6k times at ~10k Ir apiece,
+  so controls rose ~+0.9G Ir). Every descent reads the staged leaf through `published_page()`, and
+  `try_mutate_staged_page_data` refused any page a read had published. It now drops the published copy and writes
+  in place; a reader holding the image keeps its bytes by copy on write, as when a write replaces the page. The
+  same refusal had been turning away the table gap insert (bd-eb4on).
+- Ledger preflight: bd-mue5a (resident index seek) and bd-fpr5g lever 8 (sync lane) covered seeks and table
+  inserts; no entry tried a sync index insert or the published-page refusal.
+- Arms: A = b3c71a6e4 (ELF 70f68e77f3f39157), B = A + this change (ELF 939fee3ca522216c), release-perf built
+  locally with frame pointers; blocking_vs_rusqlite_bench self-reports its ELF sha256; bundled rusqlite 3.54.1 live
+  and interleaved in every process. thinkstation1 (Threadripper PRO 5975WX), governor performance, 6 ABBA passes.
+  - insert_index_txn fsqlite 5,200 -> 4,324 ns/row, B/A 0.837 [0.812, 0.875], F/C 7.30x -> 6.06x.
+  - fk_delete B/A 0.942 [0.873, 0.961]; fk_delete_index 0.925 [0.810, 1.032]. (Their F/C columns moved more, 4.59x ->
+    3.58x and 3.30x -> 2.83x, because stock ran slower in the B passes; B/A is the figure.)
+  - callgrind insert_index_txn: fsqlite `raw_execute` 15,633M -> 12,744M Ir (-18.5%); boxed finish-future polls
+    240,016 -> 10,026, awaited `index_insert` 239,975 -> 8,881 (leaf splits); whole process 31,974M -> 29,090M.
+  - Controls: point_rowid B/A 1.000, insert_txn 0.997, adhoc_update 0.984 wall; whole-process Ir point_rowid
+    27,694M -> 26,520M, insert_txn 23,578M -> 22,405M (the setup's index inserts; the timed rows under callgrind
+    fell too: 242,556 -> 231,522 and 40,243 -> 37,893).
+  - Prediction B/A 0.88-0.94, fsqlite Ir -10% to -16%; kill line above 0.97, or a no-IdxInsert row up more than
+    0.5% Ir: not hit (beat the prediction).
+- Gate (local, thinkstation1, 2026-12-12): clippy -D warnings btree, vdbe, pager, mvcc all targets and fsqlite-core lib
+  + the new keeper; btree lib 617/0 (keeper mutation-checked: at_eof handling, past-rightmost decline and the witness
+  each turn it red); pager lib 1700/0 (`test_staged_page_read_then_mutated_in_place_leaves_the_reader_its_image`, red
+  with the old refusal restored); vdbe lib + golden_bytecode_snapshots + hot_arm_stream_reachability 1340/0; mvcc lib
+  1190/0; 23 fsqlite-core index, savepoint and upsert targets 89/0, including the new
+  `bd_9oroq_sync_index_insert_oracle` against stock 3.54.1 (red with the pending index entry skipped); fsqlite-core
+  lib 4309/0; fsqlite-e2e concurrent-writer and savepoint targets 48/0; harness native_historical_queries 8/0.
+- Remaining: insert_index_txn is still 6.1x stock. A leaf split costs ~270k Ir (`balance_nonroot` 2.39G for 8,806
+  calls; stock's `balance_nonroot` self is 184M for the same work), and the split path still yields to the async
+  interpreter. Past-rightmost (ascending) index inserts and UNIQUE indexes (p5 & 1) still take the async arm.
+
 ## 2026-12-12 - REJECTED (bd-m1zet: the compact leaf delete planner's out-of-order branch without early exits or checked conversions; fk_delete B/A 1.014, fk_delete_index 1.007, kill line under -2%; the planner's own Ir fell only 9.7%)
 
 - Target: `plan_compact_leaf_removal` (`crates/fsqlite-btree/src/cursor.rs`), the branch for a leaf whose pointers do
