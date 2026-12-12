@@ -1386,16 +1386,6 @@ pub struct ConcurrentSavepoint {
     /// (bd-5310l): creating a statement savepoint no longer rebuilds this
     /// map — it clones the `Arc` after an O(dirty-pages) refresh.
     page_states_snapshot: Arc<PageMap<SavepointPageState>>,
-    /// Number of pages in write_set at savepoint creation.
-    write_set_len: usize,
-}
-
-impl ConcurrentSavepoint {
-    /// Returns the number of pages captured in this savepoint.
-    #[must_use]
-    pub fn captured_len(&self) -> usize {
-        self.write_set_len
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5213,11 +5203,12 @@ pub fn concurrent_savepoint(
     }
     // bd-5310l: O(dirty-since-last-savepoint) refresh + Arc clone, instead of
     // rebuilding the whole conflict-tracking snapshot per statement.
+    // bd-589a3: nothing here may walk the whole write set; every DML
+    // statement of a concurrent transaction opens one of these.
     let page_states_snapshot = handle.refresh_savepoint_snapshot_cache();
     Ok(ConcurrentSavepoint {
         name: name.to_owned(),
         page_states_snapshot,
-        write_set_len: handle.write_set_len(),
     })
 }
 
@@ -6468,6 +6459,7 @@ mod tests {
         {
             let mut handle = registry.get_mut(s1).expect("handle");
             concurrent_write_page(&mut handle, &lock_table, test_page(1), test_data()).unwrap();
+            assert_eq!(handle.write_set_len(), 1);
         }
 
         // Create savepoint.
@@ -6475,7 +6467,6 @@ mod tests {
             let mut handle = registry.get(s1).expect("handle");
             concurrent_savepoint(&mut handle, "sp1").unwrap()
         };
-        assert_eq!(sp.captured_len(), 1);
 
         // Write page 2 (INSERT B).
         {
