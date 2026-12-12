@@ -7026,7 +7026,7 @@ impl<P: PageReader> BtCursor<P> {
 
         let mut lo = 0u16;
         let mut hi = count;
-        let leading_probe = self.leading_integer_probe(parsed_target);
+        let leading_probe = self.leading_probe(parsed_target);
 
         while lo < hi {
             observe_cursor_cancellation(cx)?;
@@ -7053,23 +7053,32 @@ impl<P: PageReader> BtCursor<P> {
         Ok(BinarySearchResult::NotFound(lo))
     }
 
-    /// The probe's leading term as a [`LeadingIntegerProbe`], when it is an
-    /// INTEGER and this index compares stored keys as their bytes (the
-    /// precondition of [`Self::compare_index_key_record_with_values`]). The
-    /// binary searches then order a cell held whole on its page from the page
-    /// bytes whenever that term decides it, with nothing awaited.
-    fn leading_integer_probe(
+    /// The probe's leading term as a [`LeadingProbe`], when this index
+    /// compares stored keys as their bytes (the precondition of
+    /// [`Self::compare_index_key_record_with_values`]) and the term is an
+    /// INTEGER, or TEXT on a key term with no named collation (which that
+    /// comparison orders with BINARY). The binary searches then order a cell
+    /// held whole on its page from the page bytes whenever that term decides
+    /// it, with nothing awaited.
+    fn leading_probe<'a>(
         &self,
-        parsed_target: Option<&[SqliteValue]>,
-    ) -> Option<LeadingIntegerProbe> {
-        let Some([SqliteValue::Integer(value), ..]) = parsed_target else {
-            return None;
-        };
+        parsed_target: Option<&'a [SqliteValue]>,
+    ) -> Option<LeadingProbe<'a>> {
+        let first = parsed_target?.first()?;
         if !matches!(self.index_key_compare_encoding(), TextEncoding::Utf8) {
             return None;
         }
-        Some(LeadingIntegerProbe {
-            value: *value,
+        let term = match first {
+            SqliteValue::Integer(value) => LeadingTerm::Integer(*value),
+            SqliteValue::Text(text)
+                if self.index_collations.first().is_none_or(Option::is_none) =>
+            {
+                LeadingTerm::Text(text.as_bytes_direct())
+            }
+            _ => return None,
+        };
+        Some(LeadingProbe {
+            term,
             descending: self.index_desc_flags.first().copied().unwrap_or(false),
         })
     }
@@ -7113,7 +7122,7 @@ impl<P: PageReader> BtCursor<P> {
 
         let mut lo = 0u16;
         let mut hi = count;
-        let leading_probe = self.leading_integer_probe(parsed_target);
+        let leading_probe = self.leading_probe(parsed_target);
 
         while lo < hi {
             observe_cursor_cancellation(cx)?;
@@ -8518,24 +8527,34 @@ impl IndexSeekBias {
     }
 }
 
-/// The leading term of an index probe key that is an INTEGER, on an index
-/// whose keys are compared as their stored bytes (bd-w4pr1.13.15).
+/// The leading term of an index probe key, on an index whose keys are
+/// compared as their stored bytes: an INTEGER (bd-w4pr1.13.15), or TEXT whose
+/// key term has no named collation (bd-9olbs).
 ///
 /// Most cells an index binary search visits differ from the probe in the
 /// leading term, and that term alone then orders them. Stock picks a
-/// comparator for this shape too (`vdbeRecordCompareInt`).
+/// comparator for these shapes too (`vdbeRecordCompareInt`,
+/// `vdbeRecordCompareString`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LeadingIntegerProbe {
-    value: i64,
+struct LeadingProbe<'a> {
+    term: LeadingTerm<'a>,
     descending: bool,
 }
 
-/// The leading field of the index key `record` when it is an INTEGER (serial
-/// types 1-6, 8, 9) and the record is well formed. The whole header is
-/// checked, as [`BtCursor::compare_index_key_record_with_values`] checks it,
-/// so every record that comparison falls back on (to byte order) is `None`
-/// here and left to it.
-fn record_leading_integer(record: &[u8]) -> Option<i64> {
+/// The value of a [`LeadingProbe`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeadingTerm<'a> {
+    Integer(i64),
+    /// UTF-8 bytes, ordered as BINARY orders them.
+    Text(&'a [u8]),
+}
+
+/// The leading field of the index key `record`, its serial type and value
+/// bytes, when the record is well formed. The whole header is checked, as
+/// [`BtCursor::compare_index_key_record_with_values`] checks it, so every
+/// record that comparison falls back on (to byte order) is `None` here and
+/// left to it.
+fn record_leading_field_checked(record: &[u8]) -> Option<(u64, &[u8])> {
     let (header_size, header_varint_len) = read_varint(record)?;
     let header_size = usize::try_from(header_size).ok()?;
     if header_size > record.len() || header_size < header_varint_len {
@@ -8559,21 +8578,7 @@ fn record_leading_integer(record: &[u8]) -> Option<i64> {
         return None;
     }
     let (serial_type, start, len) = leading?;
-    if !matches!(
-        classify_serial_type(serial_type),
-        SerialTypeClass::Integer | SerialTypeClass::Zero | SerialTypeClass::One
-    ) {
-        return None;
-    }
-    match decode_value_with_encoding(
-        serial_type,
-        &record[start..start + len],
-        TextEncoding::Utf8,
-        false,
-    ) {
-        Some(SqliteValue::Integer(value)) => Some(value),
-        _ => None,
-    }
+    Some((serial_type, &record[start..start + len]))
 }
 
 /// The leading field of `record`: its serial type and value bytes, when both
@@ -8590,17 +8595,31 @@ fn record_leading_field(record: &[u8]) -> Option<(u64, &[u8])> {
     Some((serial_type, body))
 }
 
-impl LeadingIntegerProbe {
+impl LeadingProbe<'_> {
     /// The order of the stored key `record` against the probe, when its
     /// leading term decides it: what
     /// [`BtCursor::compare_index_key_record_with_values`] returns for that
     /// record, read without collecting its fields. `None` when the leading
-    /// terms are equal, when the stored leading term is not an integer, or
-    /// when the record is malformed; the full comparison decides those, with
-    /// its byte-order fallback for a malformed record.
+    /// terms are equal, when the stored leading term is not of the probe's
+    /// class (an INTEGER for an INTEGER probe, TEXT for a TEXT one), or when
+    /// the record is malformed; the full comparison decides those, with its
+    /// byte-order fallback for a malformed record.
     fn order_record(self, record: &[u8]) -> Option<std::cmp::Ordering> {
-        let stored = record_leading_integer(record)?;
-        match stored.cmp(&self.value) {
+        let (serial_type, field) = record_leading_field_checked(record)?;
+        let ord = match (self.term, classify_serial_type(serial_type)) {
+            (
+                LeadingTerm::Integer(value),
+                SerialTypeClass::Integer | SerialTypeClass::Zero | SerialTypeClass::One,
+            ) => match decode_value_with_encoding(serial_type, field, TextEncoding::Utf8, false) {
+                Some(SqliteValue::Integer(stored)) => stored.cmp(&value),
+                _ => return None,
+            },
+            (LeadingTerm::Text(probe), SerialTypeClass::Text) => {
+                binary_text_cmp(field, probe, TextEncoding::Utf8)
+            }
+            _ => return None,
+        };
+        match ord {
             std::cmp::Ordering::Equal => None,
             ord if self.descending => Some(ord.reverse()),
             ord => Some(ord),
@@ -22727,7 +22746,7 @@ mod tests {
             );
             for probe in &probes {
                 let leading_probe = cursor
-                    .leading_integer_probe(Some(probe.as_slice()))
+                    .leading_probe(Some(probe.as_slice()))
                     .expect("an INTEGER leading probe term on a UTF-8 index");
                 for record in &records {
                     let stored = parse_record(record).expect("stored record");
@@ -22752,7 +22771,7 @@ mod tests {
                         Some(ord) => {
                             decided += 1;
                             if desc {
-                                let ascending = LeadingIntegerProbe {
+                                let ascending = LeadingProbe {
                                     descending: false,
                                     ..leading_probe
                                 };
@@ -22774,7 +22793,7 @@ mod tests {
             BtCursor::new_with_index_desc(MemPageStore::new(USABLE), pn(2), USABLE, false, vec![]);
         let probe = [SqliteValue::Integer(0)];
         let leading_probe = cursor
-            .leading_integer_probe(Some(&probe[..]))
+            .leading_probe(Some(&probe[..]))
             .expect("an INTEGER leading probe term");
         for malformed in [
             vec![],
@@ -22800,14 +22819,17 @@ mod tests {
             );
         }
 
-        // No leading-integer comparison for a probe that does not start with
-        // an INTEGER, or for an index that compares canonical UTF-16 text.
-        assert_eq!(
-            cursor.leading_integer_probe(Some(&[SqliteValue::Float(1.0)][..])),
-            None
-        );
-        assert_eq!(cursor.leading_integer_probe(Some(&[][..])), None);
-        assert_eq!(cursor.leading_integer_probe(None), None);
+        // No leading comparison for a probe that starts with a REAL, BLOB or
+        // NULL, or for an index that compares canonical UTF-16 text.
+        for first in [
+            SqliteValue::Float(1.0),
+            SqliteValue::Blob(Arc::from(&[0x01_u8][..])),
+            SqliteValue::Null,
+        ] {
+            assert_eq!(cursor.leading_probe(Some(&[first][..])), None);
+        }
+        assert_eq!(cursor.leading_probe(Some(&[][..])), None);
+        assert_eq!(cursor.leading_probe(None), None);
         let mut utf16 =
             BtCursor::new_with_index_desc(MemPageStore::new(USABLE), pn(2), USABLE, false, vec![]);
         utf16.set_index_collation_context(
@@ -22815,7 +22837,155 @@ mod tests {
             Arc::new(Mutex::new(CollationRegistry::new())),
             fsqlite_types::TextEncoding::Utf16le,
         );
-        assert_eq!(utf16.leading_integer_probe(Some(&probe[..])), None);
+        assert_eq!(utf16.leading_probe(Some(&probe[..])), None);
+    }
+
+    #[test]
+    fn test_leading_text_order_agrees_with_the_record_comparison() {
+        // bd-9olbs: whenever a TEXT leading probe term decides a stored key,
+        // the order read from the stored bytes is the record comparison's
+        // order, under both directions and both biases. It decides every
+        // stored key whose leading term is a different TEXT and nothing else:
+        // not an equal leading text (the later terms decide), not a NULL,
+        // INTEGER, REAL or BLOB leading term, not a malformed record.
+        let utf8 = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).expect("UTF-8");
+        // Two-byte and four-byte UTF-8 (U+00E9, U+1F600): byte order is code
+        // point order, and the first sorts after every ASCII text.
+        let accented = utf8(&[0x63, 0x61, 0x66, 0xC3, 0xA9]);
+        let emoji = utf8(&[0xF0, 0x9F, 0x98, 0x80]);
+        let texts: Vec<String> = ["", "a", "ab", "abc", "abd", "b", "B", "7", "zz"]
+            .iter()
+            .map(|text| (*text).to_owned())
+            .chain([accented.clone(), emoji.clone()])
+            .collect();
+        let mut leading: Vec<SqliteValue> = vec![
+            SqliteValue::Null,
+            SqliteValue::Integer(-1),
+            SqliteValue::Integer(7),
+            SqliteValue::Float(1.5),
+            SqliteValue::Blob(Arc::from(&b"ab"[..])),
+        ];
+        leading.extend(
+            texts
+                .iter()
+                .map(|text| SqliteValue::Text(text.as_str().into())),
+        );
+        let tails = [SqliteValue::Integer(5), SqliteValue::Text("x".into())];
+        let mut records: Vec<Vec<u8>> = Vec::new();
+        for first in &leading {
+            records.push(serialize_record(std::slice::from_ref(first)));
+            for tail in &tails {
+                records.push(serialize_record(&[first.clone(), tail.clone()]));
+            }
+        }
+        let mut probes = Vec::new();
+        for text in texts.iter().map(String::as_str).chain(["aa", "c", "caf"]) {
+            let text = SqliteValue::Text(text.into());
+            probes.push(vec![text.clone()]);
+            probes.push(vec![text.clone(), SqliteValue::Integer(5)]);
+            probes.push(vec![text, SqliteValue::Integer(4)]);
+        }
+
+        let mut decided = 0_usize;
+        let mut tied = 0_usize;
+        let mut reversed_by_desc = 0_usize;
+        for desc in [false, true] {
+            let cursor = BtCursor::new_with_index_desc(
+                MemPageStore::new(USABLE),
+                pn(2),
+                USABLE,
+                false,
+                vec![desc, false],
+            );
+            for probe in &probes {
+                let leading_probe = cursor
+                    .leading_probe(Some(probe.as_slice()))
+                    .expect("a TEXT leading probe term on a BINARY UTF-8 index");
+                for record in &records {
+                    let stored = parse_record(record).expect("stored record");
+                    let fast = leading_probe.order_record(record);
+                    for bias in [IndexSeekBias::LowerBound, IndexSeekBias::UpperBound] {
+                        if let Some(ord) = fast {
+                            assert_eq!(
+                                cursor.compare_index_key_record_with_values(record, probe, bias),
+                                Some(ord),
+                                "{stored:?} vs {probe:?}, desc {desc}, {bias:?}"
+                            );
+                        }
+                    }
+                    let stored_text = matches!(stored.first(), Some(SqliteValue::Text(_)));
+                    let leading_differs = stored.first() != probe.first();
+                    assert_eq!(
+                        fast.is_some(),
+                        stored_text && leading_differs,
+                        "{stored:?} vs {probe:?}, desc {desc}"
+                    );
+                    match fast {
+                        Some(ord) => {
+                            decided += 1;
+                            if desc {
+                                let ascending = LeadingProbe {
+                                    descending: false,
+                                    ..leading_probe
+                                };
+                                assert_eq!(ascending.order_record(record), Some(ord.reverse()));
+                                reversed_by_desc += 1;
+                            }
+                        }
+                        None if stored_text => tied += 1,
+                        None => {}
+                    }
+                }
+            }
+        }
+        assert!(decided > 0 && tied > 0 && reversed_by_desc > 0);
+
+        // A leading term with a named collation is not ordered by its bytes:
+        // under NOCASE "B" equals "b", which BINARY orders after "B". An
+        // INTEGER probe is unaffected by the collation.
+        let mut nocase =
+            BtCursor::new_with_index_desc(MemPageStore::new(USABLE), pn(2), USABLE, false, vec![]);
+        nocase.set_index_collation_context(
+            vec![Some("NOCASE".to_owned())],
+            Arc::new(Mutex::new(CollationRegistry::new())),
+            fsqlite_types::TextEncoding::Utf8,
+        );
+        let upper = [SqliteValue::Text("B".into())];
+        assert_eq!(nocase.leading_probe(Some(&upper[..])), None);
+        assert_eq!(
+            nocase.compare_index_key_record_with_values(
+                &serialize_record(&[SqliteValue::Text("b".into())]),
+                &upper,
+                IndexSeekBias::LowerBound
+            ),
+            Some(std::cmp::Ordering::Equal)
+        );
+        assert!(
+            nocase
+                .leading_probe(Some(&[SqliteValue::Integer(3)][..]))
+                .is_some()
+        );
+        // A later term's collation does not matter.
+        let mut second_nocase =
+            BtCursor::new_with_index_desc(MemPageStore::new(USABLE), pn(2), USABLE, false, vec![]);
+        second_nocase.set_index_collation_context(
+            vec![None, Some("NOCASE".to_owned())],
+            Arc::new(Mutex::new(CollationRegistry::new())),
+            fsqlite_types::TextEncoding::Utf8,
+        );
+        assert!(second_nocase.leading_probe(Some(&upper[..])).is_some());
+
+        // Malformed records are left to the full comparison.
+        let leading_probe = second_nocase
+            .leading_probe(Some(&upper[..]))
+            .expect("a TEXT leading probe term");
+        for malformed in [vec![], vec![0, 1, 5], vec![2, 15], vec![2, 15, 0x41, 0x42]] {
+            assert_eq!(
+                leading_probe.order_record(&malformed),
+                None,
+                "{malformed:?}"
+            );
+        }
     }
 
     #[test]
@@ -22887,6 +23057,98 @@ mod tests {
                             ),
                         ],
                     ] {
+                        let probe_key = serialize_record(&probe);
+                        for bias in [IndexSeekBias::LowerBound, IndexSeekBias::UpperBound] {
+                            let expected = ordered.iter().find(|stored| {
+                                cursor.compare_index_key_values(stored, &probe, bias)
+                                    != Some(std::cmp::Ordering::Less)
+                            });
+                            if bias == IndexSeekBias::LowerBound {
+                                cursor.index_move_to(&cx, &probe_key).await.unwrap();
+                            } else {
+                                cursor
+                                    .index_move_to_upper_bound(&cx, &probe_key)
+                                    .await
+                                    .unwrap();
+                            }
+                            let landed = if cursor.eof() {
+                                None
+                            } else {
+                                Some(parse_record(&cursor.payload(&cx).await.unwrap()).unwrap())
+                            };
+                            assert_eq!(
+                                landed.as_ref(),
+                                expected,
+                                "{probe:?}, desc {desc}, {bias:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn test_index_seeks_with_a_text_leading_probe_land_where_a_scan_says() {
+        // bd-9olbs: a multi-level index whose leading terms mix TEXT (three
+        // keys per value, some of them prefixes of others) with INTEGER,
+        // REAL, BLOB and NULL, built out of order, in both directions: every
+        // lower- and upper-bound seek for a TEXT-led probe lands on the key a
+        // scan in decoded order picks.
+        run_async(async {
+            let cx = Cx::new();
+            let text = |n: i32| {
+                if n % 7 == 0 {
+                    format!("k{}", n / 10)
+                } else {
+                    format!("k{n:04}")
+                }
+            };
+            for desc in [false, true] {
+                let mut store = MemPageStore::new(USABLE);
+                store.pages.insert(2, build_leaf_index(&[]));
+                let mut cursor =
+                    BtCursor::new_with_index_desc(store, pn(2), USABLE, false, vec![desc, false]);
+                let keys: Vec<Vec<u8>> = (0..1_500_i32)
+                    .map(|i| {
+                        let leading = match i % 10 {
+                            0 => SqliteValue::Float(f64::from(i) / 4.0 - 150.5),
+                            1 => SqliteValue::Integer(i64::from(i)),
+                            2 => SqliteValue::Null,
+                            3 => SqliteValue::Blob(Arc::from(text(i).as_bytes())),
+                            _ => SqliteValue::Text(text(i / 3).as_str().into()),
+                        };
+                        serialize_record(&[leading, SqliteValue::Integer(i64::from(i))])
+                    })
+                    .collect();
+                for step in 0..keys.len() {
+                    cursor
+                        .index_insert(&cx, &keys[(step * 7 + 3) % keys.len()])
+                        .await
+                        .unwrap();
+                }
+                assert!(cursor.pager.pages.len() > 3, "the index has interior pages");
+
+                let mut ordered = Vec::new();
+                if cursor.first(&cx).await.unwrap() {
+                    loop {
+                        ordered.push(parse_record(&cursor.payload(&cx).await.unwrap()).unwrap());
+                        if !cursor.next(&cx).await.unwrap() {
+                            break;
+                        }
+                    }
+                }
+                assert_eq!(ordered.len(), keys.len());
+
+                let mut probe_texts: Vec<String> = (0..520).step_by(3).map(text).collect();
+                probe_texts.extend(["", "a", "k", "k0", "k00", "kz", "l"].map(str::to_owned));
+                for probe_text in probe_texts {
+                    let leading = SqliteValue::Text(probe_text.as_str().into());
+                    for probe in [
+                        vec![leading.clone()],
+                        vec![leading.clone(), SqliteValue::Integer(700)],
+                    ] {
+                        assert!(cursor.leading_probe(Some(&probe[..])).is_some());
                         let probe_key = serialize_record(&probe);
                         for bias in [IndexSeekBias::LowerBound, IndexSeekBias::UpperBound] {
                             let expected = ordered.iter().find(|stored| {
