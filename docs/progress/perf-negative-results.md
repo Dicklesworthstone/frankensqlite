@@ -94,6 +94,58 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-12 - KEPT (LANDED 62243d0cf; bd-nbmnl: deleting an index entry moves only the cells stored below it instead of sorting the pointers and rebuilding the leaf; fk_delete (delete a row by id and reinsert it, one index) 5.79x -> 4.99x stock 3.54.1 live, -17.8% fsqlite time; fk_delete_index 4.39x -> 3.64x, -17.0%)
+
+- Target: `remove_cell_from_leaf` in `crates/fsqlite-btree/src/cursor.rs`, which every index-entry delete reaches.
+  It sorted the cell pointers and defragmented the whole content area on each delete. Now a leaf with no freeblock
+  or fragmented byte whose content area is packed takes `plan_compact_leaf_removal`, already used by table leaves
+  (bd-w4pr1.7 CompactMove), now shared: the cells physically below the removed one move up by its size
+  (`copy_within`), one pointer is dropped and the shifted pointers are adjusted. When the pointers descend in
+  content order the neighbor gives the bound directly; otherwise a 64-word bitmap over the page finds it; pages
+  over 4,096 bytes and leaves with gaps keep the old path. Secure delete scrubs the vacated bytes.
+- Ledger preflight: 2026-05-06 single-freeblock compact table-leaf DELETE (rejected: a different, per-row
+  freeblock lever); bd-w4pr1.7 CompactMove for table leaves (this extends it to index leaves).
+- Arms: A = ca1e0a741 plus the four FK bench workloads (ELF 12f3263570ca5cc4), B = A + this change (ELF
+  749e0223578f43da), both built locally with release-perf; blocking_vs_rusqlite_bench self-reports its ELF
+  sha256; stock 3.54.1 live and interleaved in every process. thinkstation1 (Threadripper PRO 5975WX), governor
+  performance, 8 alternated passes; B/A of fsqlite ns, median [min, max]:
+  - fk_delete 16,570 -> 13,569 ns/op, 0.822 [0.798, 0.842]; F/C 5.79x -> 4.99x.
+  - fk_delete_index 18,948 -> 15,506, 0.830 [0.795, 0.855]; F/C 4.39x -> 3.64x.
+  - controls: fk_update_index 0.998 (no index entry changes), point_rowid 0.998, insert_txn 0.986. A/A 0.96-1.00.
+  - Prediction fk_delete -8% to -15%; kill line under 4% or a control past 1.5%: not hit.
+- Gate (rch hz3, 2026-12-12, and again on the rebased commit): clippy -D warnings fsqlite-btree all targets and
+  fsqlite-core with the new test; new test bd_nbmnl_index_delete_compact_oracle 1/0 (2,000 rows through 3,000
+  DELETE/UPDATE/REPLACE steps over four indexes and a WITHOUT ROWID table, then stock's integrity_check on fsqlite's
+  file); btree lib 610/0, with a unit test checking every delete of 40 keys against defragmentation for ordered,
+  disturbed and gapped leaves, secure delete off and on (each compact branch, mutated to skip its copy, fails it);
+  13 index suites 122/0; vdbe lib 1329/0; core lib 4309/0.
+- Remaining: fk_delete is still 4.99x stock.
+- Retry / extend when: a profile of a named delete-heavy workload shows `remove_cell_from_leaf`'s defragment path
+  (a fragmented leaf, or pages over 4,096 bytes) above 5% of its time.
+
+## 2026-12-12 - REJECTED (bd-eywmw: with foreign_keys=ON, skip the general UPDATE/DELETE arm's row-collecting SELECT on tables no foreign key touches; no measured shape reaches that arm: fk_update 0.990, fk_delete 1.017, fk_update_index 1.008, fk_delete_index 1.000 B/A, kill line a 10% move)
+
+- Target: the Statement::Update and Statement::Delete arms of `Connection`'s dispatch
+  (`crates/fsqlite-core/src/connection.rs`). With foreign_keys=ON they collect every target row through
+  `collect_update_trigger_rows` / `collect_delete_trigger_rows` for `check_fk_on_update` / `check_fk_on_delete`,
+  which find no work on a table outside every foreign key. The change gated the collection on
+  `table_is_foreign_key_parent` (DELETE) and `table_has_foreign_key_work` (UPDATE).
+- Why nothing moved: prepared UPDATE and DELETE, by rowid and by an indexed column, run through
+  `execute_precompiled_prepared_update_or_delete`, whose `PreparedUpdateDeleteFastPath::foreign_key_work` already
+  makes this test. A perf profile of fk_delete_index and fk_update_index on the base arm has no sample in
+  `collect_*_trigger_rows`: the statements never reach the arm the change edits.
+- Arms: A = ca1e0a741 plus the four FK bench workloads (ELF 12f3263570ca5cc4), B = A + the change (ELF
+  f0a73680b8cb7866), both built locally with release-perf; stock 3.54.1 live in every process; thinkstation1,
+  governor performance, 8 alternated passes. B/A of fsqlite ns, median [min, max]: fk_update 0.990 [0.952, 1.037],
+  fk_delete 1.017 [0.988, 1.066], fk_update_index 1.008 [0.943, 1.043], fk_delete_index 1.000 [0.979, 1.036];
+  controls point_rowid 0.982, insert_txn 0.991.
+- Correctness gate passed (rch hetzner2): stock differential with a CASCADE child and a NO ACTION child 2/0, the FK
+  suites 116/0, the DML suites 128/0. Not landed. The FK bench workloads landed with bd-nbmnl (62243d0cf), whose A/B uses them:
+  fk_delete measures an index-leaf delete.
+- Retry when: a profile of a named workload with foreign_keys=ON shows `collect_update_trigger_rows` or
+  `collect_delete_trigger_rows` on a table with no foreign-key work, that is a statement the prepared lanes refuse
+  (a multi-row WHERE, a correlated SET subquery).
+
 ## 2026-12-12 - KEPT (LANDED 74d1d801c; bd-pjuj8: `DELETE FROM t` with no WHERE empties the table and index b-trees with Clear instead of deleting row by row; insert_txn, whose rounds each open with `DELETE FROM u` of 20,000 rows, 3.54x -> 2.86x stock 3.54.1 live, -16.8% fsqlite time, about 3.7 ms less per 20,000-row DELETE)
 
 - Target: a DELETE with no WHERE, RETURNING, ORDER BY or LIMIT on a main-schema rowid or WITHOUT ROWID table that
