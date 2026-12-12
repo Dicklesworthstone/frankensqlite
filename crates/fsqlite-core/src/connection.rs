@@ -12433,11 +12433,11 @@ impl PreparedStatement<'_> {
                 if !replace_victims.is_empty()
                     && let Some(fast_path) = self.prepared_update_delete_fast_path()
                 {
-                    let victim_table = fast_path.table_name.clone();
+                    let victim_table = QualifiedName::bare(fast_path.table_name.clone());
                     *self.conn.last_replace_victims.borrow_mut() = replace_victims;
-                    let _ = self
-                        .conn
-                        .enforce_fk_on_replace_victims(&QualifiedName::bare(victim_table))
+                    // Boxed: only REPLACE victims reach it, and inline its
+                    // future would size every prepared UPDATE/DELETE (bd-go24j).
+                    let _ = boxed_future(|| self.conn.enforce_fk_on_replace_victims(&victim_table))
                         .await?;
                 }
                 if track_last_insert_rowid && let Some(last_insert_rowid) = last_insert_rowid {
@@ -12755,16 +12755,20 @@ impl PreparedStatement<'_> {
                 memdb_count_shortcuts_safe_after_exec,
             )
         } else {
+            // The autocommit begin and resolve here are boxed (bd-go24j):
+            // prepared DML always arrives with its transaction open, and inline
+            // these futures would size every prepared statement's.
             let was_auto = if inherited_implicit_read_txn {
                 true
             } else {
-                self.conn
-                    .ensure_autocommit_txn_mode_with_cx(
+                boxed_future(|| {
+                    self.conn.ensure_autocommit_txn_mode_with_cx(
                         TransactionMode::ReadOnly,
                         op_cx,
                         prebound_publication,
                     )
-                    .await?
+                })
+                .await?
             };
             let txn = self.conn.active_txn.borrow_mut().take();
             let prepared = self.conn.prepare_table_program_engine(
@@ -12824,10 +12828,17 @@ impl PreparedStatement<'_> {
         }
 
         *self.conn.active_txn.borrow_mut() = txn_back;
-        if !had_owned_txn {
-            self.conn
-                .resolve_autocommit_txn_with_capture_and_cx(was_auto, result.is_ok(), false, op_cx)
-                .await?;
+        // A resolve with `was_auto` false returns at its first test.
+        if !had_owned_txn && was_auto {
+            boxed_future(|| {
+                self.conn.resolve_autocommit_txn_with_capture_and_cx(
+                    was_auto,
+                    result.is_ok(),
+                    false,
+                    op_cx,
+                )
+            })
+            .await?;
         }
 
         match result {
@@ -27795,6 +27806,12 @@ impl Connection {
             Ok(active_txn) => active_txn.is_some(),
             Err(_) => true,
         }
+    }
+
+    /// Whether an autocommit begin would return at its first test: a
+    /// transaction is open, or its handle is borrowed.
+    fn autocommit_begin_is_noop(&self) -> bool {
+        self.in_transaction.get() || self.active_txn_is_open_or_borrowed()
     }
 
     fn savepoints_are_open_or_borrowed(&self) -> bool {
@@ -45695,8 +45712,77 @@ impl Connection {
         }
     }
 
+    /// Run one prepared DML statement, beginning and resolving an autocommit
+    /// transaction around it when none is open.
+    ///
+    /// The statement and the autocommit entry are boxed apart (bd-go24j). In
+    /// an open transaction the autocommit begin and resolve return at their
+    /// first test, so that path boxes only the statement: copying a boxed
+    /// future costs its whole size, and the begin's and commit's futures are
+    /// most of the autocommit entry's.
     #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
     async fn execute_prepared_dml_entry<F>(
+        &self,
+        execution_cx: &Cx,
+        statement_kind: &'static str,
+        dirty_table_name: Option<&str>,
+        rollback_on_constraint_violation: bool,
+        preserve_prior_changes_on_constraint_violation: bool,
+        preserve_last_insert_rowid_on_immediate_fk_failure: bool,
+        skip_statement_savepoint_in_explicit_txn: bool,
+        stmt_journal_abort_profile: StmtJournalAbortProfile,
+        capture_time_travel_snapshot: bool,
+        prebound_publication: Option<BoundPagerPublication>,
+        autocommit_profile_mode: PreparedDmlAutocommitProfileMode,
+        execute_body: F,
+    ) -> PreparedDmlEntryExecutionOutcome
+    where
+        F: std::ops::AsyncFnOnce() -> Result<usize>,
+    {
+        if self.autocommit_begin_is_noop() {
+            let (result, execution_ok) = boxed_future(|| {
+                self.execute_prepared_dml_statement(
+                    execution_cx,
+                    statement_kind,
+                    false,
+                    rollback_on_constraint_violation,
+                    preserve_prior_changes_on_constraint_violation,
+                    preserve_last_insert_rowid_on_immediate_fk_failure,
+                    skip_statement_savepoint_in_explicit_txn,
+                    stmt_journal_abort_profile,
+                    execute_body,
+                )
+            })
+            .await;
+            return PreparedDmlEntryExecutionOutcome {
+                result,
+                execution_ok,
+                resolve_succeeded: true,
+            };
+        }
+        boxed_future(|| {
+            self.execute_prepared_dml_autocommit_entry(
+                execution_cx,
+                statement_kind,
+                dirty_table_name,
+                rollback_on_constraint_violation,
+                preserve_prior_changes_on_constraint_violation,
+                preserve_last_insert_rowid_on_immediate_fk_failure,
+                skip_statement_savepoint_in_explicit_txn,
+                stmt_journal_abort_profile,
+                capture_time_travel_snapshot,
+                prebound_publication,
+                autocommit_profile_mode,
+                execute_body,
+            )
+        })
+        .await
+    }
+
+    /// [`Self::execute_prepared_dml_entry`] with no transaction open: begin an
+    /// autocommit transaction, run the statement, then commit or roll back.
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+    async fn execute_prepared_dml_autocommit_entry<F>(
         &self,
         execution_cx: &Cx,
         statement_kind: &'static str,
@@ -45743,6 +45829,71 @@ impl Connection {
             }
         }
 
+        let (result, execution_ok) = self
+            .execute_prepared_dml_statement(
+                execution_cx,
+                statement_kind,
+                was_auto,
+                rollback_on_constraint_violation,
+                preserve_prior_changes_on_constraint_violation,
+                preserve_last_insert_rowid_on_immediate_fk_failure,
+                skip_statement_savepoint_in_explicit_txn,
+                stmt_journal_abort_profile,
+                execute_body,
+            )
+            .await;
+        let autocommit_resolve_start =
+            (direct_insert_autocommit_candidate && was_auto).then(Instant::now);
+        let resolve_result = self
+            .resolve_autocommit_txn_with_dirty_table_and_capture_and_cx(
+                was_auto,
+                execution_ok,
+                dirty_table_name,
+                capture_time_travel_snapshot,
+                false,
+                execution_cx,
+            )
+            .await;
+        if direct_insert_autocommit_candidate && was_auto {
+            record_hot_path_duration(
+                &FSQLITE_PREPARED_DIRECT_INSERT_AUTOCOMMIT_RESOLVE_TIME_NS,
+                autocommit_resolve_start,
+            );
+        }
+
+        match resolve_result {
+            Ok(()) => PreparedDmlEntryExecutionOutcome {
+                result,
+                execution_ok,
+                resolve_succeeded: true,
+            },
+            Err(error) => PreparedDmlEntryExecutionOutcome {
+                result: Err(error),
+                execution_ok,
+                resolve_succeeded: false,
+            },
+        }
+    }
+
+    /// The statement part of [`Self::execute_prepared_dml_entry`], under
+    /// `was_auto` from the autocommit begin. Returns the statement's result and
+    /// whether its transaction should commit.
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+    async fn execute_prepared_dml_statement<F>(
+        &self,
+        execution_cx: &Cx,
+        statement_kind: &'static str,
+        was_auto: bool,
+        rollback_on_constraint_violation: bool,
+        preserve_prior_changes_on_constraint_violation: bool,
+        preserve_last_insert_rowid_on_immediate_fk_failure: bool,
+        skip_statement_savepoint_in_explicit_txn: bool,
+        stmt_journal_abort_profile: StmtJournalAbortProfile,
+        execute_body: F,
+    ) -> (Result<usize>, bool)
+    where
+        F: std::ops::AsyncFnOnce() -> Result<usize>,
+    {
         let previous_changes = self.last_changes.get();
         let previous_total_changes = self.total_changes.get();
         let previous_trigger_step_changes = self.trigger_step_changes.get();
@@ -45821,37 +45972,7 @@ impl Connection {
             && (preserved_constraint_failure_rows
                 || result.as_ref().is_err_and(raise_keeps_statement_rows));
         let execution_ok = result.is_ok() || commit_autocommit_on_error;
-        let autocommit_resolve_start =
-            (direct_insert_autocommit_candidate && was_auto).then(Instant::now);
-        let resolve_result = self
-            .resolve_autocommit_txn_with_dirty_table_and_capture_and_cx(
-                was_auto,
-                execution_ok,
-                dirty_table_name,
-                capture_time_travel_snapshot,
-                false,
-                execution_cx,
-            )
-            .await;
-        if direct_insert_autocommit_candidate && was_auto {
-            record_hot_path_duration(
-                &FSQLITE_PREPARED_DIRECT_INSERT_AUTOCOMMIT_RESOLVE_TIME_NS,
-                autocommit_resolve_start,
-            );
-        }
-
-        match resolve_result {
-            Ok(()) => PreparedDmlEntryExecutionOutcome {
-                result,
-                execution_ok,
-                resolve_succeeded: true,
-            },
-            Err(error) => PreparedDmlEntryExecutionOutcome {
-                result: Err(error),
-                execution_ok,
-                resolve_succeeded: false,
-            },
-        }
+        (result, execution_ok)
     }
 
     #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
@@ -46034,9 +46155,9 @@ impl Connection {
             .map_or(StmtJournalAbortProfile::ALWAYS, |dml| {
                 dml.stmt_journal_abort_profile
             });
-        // Boxed: the general DML entry's 24 KB future would otherwise size the
-        // direct paths that every prepared DML statement embeds.
-        let outcome = Box::pin(self.execute_prepared_dml_entry(
+        // Awaited inline: the entry boxes the statement itself (bd-go24j).
+        let outcome = self
+            .execute_prepared_dml_entry(
                 execution_cx,
                 "insert",
                 Some(table_name),
@@ -46057,7 +46178,7 @@ impl Connection {
                         params,
                     )
                 },
-            ))
+            )
             .await;
         if outcome.resolve_succeeded && (statement_reuse_enabled || compat_trace_profile_enabled) {
             let elapsed_ns = execution_started
@@ -46322,9 +46443,9 @@ impl Connection {
             .map_or(StmtJournalAbortProfile::ALWAYS, |dml| {
                 dml.stmt_journal_abort_profile
             });
-        // Boxed: the general DML entry's 24 KB future would otherwise size the
-        // direct-insert path above.
-        let outcome = Box::pin(self.execute_prepared_dml_entry(
+        // Awaited inline: the entry boxes the statement itself (bd-go24j).
+        let outcome = self
+            .execute_prepared_dml_entry(
                 execution_cx,
                 "insert",
                 Some(table_name),
@@ -46349,7 +46470,7 @@ impl Connection {
                         params,
                     )
                 },
-            ))
+            )
             .await;
         outcome.result
     }
@@ -46410,13 +46531,18 @@ impl Connection {
                     }
                     Err(FrankenError::NotImplemented(_)) => {
                         self.clear_prepared_direct_insert_append_hint();
-                        let outcome = self
-                            .execute_prepared_insert_table_program_after_direct_fallback(
+                        // This and the FK and AUTOINCREMENT awaits below are
+                        // boxed: each runs only for some tables, and inline
+                        // their futures would size every prepared INSERT's
+                        // (bd-go24j).
+                        let outcome = boxed_future(|| {
+                            self.execute_prepared_insert_table_program_after_direct_fallback(
                                 execution_cx,
                                 stmt,
                                 params,
                             )
-                            .await?;
+                        })
+                        .await?;
                         // The fallback already enforces FK at its own exit
                         // (see s76h fix in
                         // execute_prepared_insert_table_program_after_direct_fallback).
@@ -46466,9 +46592,10 @@ impl Connection {
                     .precompiled_dml()
                     .and_then(|dml| dml.prepared_insert_fk_plan.as_ref())
             {
-                match self
-                    .validate_prepared_insert_fk_plan(table_name, fk_plan, params)
-                    .await
+                match boxed_future(|| {
+                    self.validate_prepared_insert_fk_plan(table_name, fk_plan, params)
+                })
+                .await
                 {
                     Ok(handled) => handled,
                     Err(error) => {
@@ -46491,22 +46618,23 @@ impl Connection {
                         "prepared INSERT FK enforcement expected canonical INSERT SQL",
                     ));
                 };
-                self.enforce_fk_on_insert(&insert, table_name, params)
-                    .await?;
+                boxed_future(|| self.enforce_fk_on_insert(&insert, table_name, params)).await?;
             }
         }
         match post_write_action {
             PreparedInsertPostWriteAction::None => {}
             PreparedInsertPostWriteAction::RefreshSqliteSequenceCache => {
-                self.refresh_sqlite_sequence_cache().await?;
+                boxed_future(|| self.refresh_sqlite_sequence_cache()).await?;
             }
             PreparedInsertPostWriteAction::RefreshAutoincrementSequence => {
-                self.refresh_autoincrement_sequence_after_insert(
-                    table_name,
-                    None,
-                    affected,
-                    last_insert_rowid,
-                )
+                boxed_future(|| {
+                    self.refresh_autoincrement_sequence_after_insert(
+                        table_name,
+                        None,
+                        affected,
+                        last_insert_rowid,
+                    )
+                })
                 .await?;
             }
         }
@@ -50247,9 +50375,9 @@ impl Connection {
         }
         let execution_started = (statement_reuse_enabled || compat_trace_profile_enabled)
             .then(fsqlite_types::sync_primitives::Instant::now);
-        // Boxed: the general DML entry's 24 KB future would otherwise size the
-        // direct paths that every prepared DML statement embeds.
-        let outcome = Box::pin(self.execute_prepared_dml_entry(
+        // Awaited inline: the entry boxes the statement itself (bd-go24j).
+        let outcome = self
+            .execute_prepared_dml_entry(
                 execution_cx,
                 kind.statement_kind(),
                 stmt.precompiled_dml()
@@ -50273,7 +50401,7 @@ impl Connection {
                         params,
                     )
                 },
-            ))
+            )
             .await;
         if outcome.resolve_succeeded && (statement_reuse_enabled || compat_trace_profile_enabled) {
             let elapsed_ns = execution_started
@@ -52336,7 +52464,11 @@ impl Connection {
                             )
                             .await);
                     }
-                    if let Err(reload_error) = self.refresh_memdb_after_savepoint_rollback(cx).await
+                    // Boxed: only a failed statement rolls back to its
+                    // savepoint, and inline this future would size every
+                    // statement's that runs under one (bd-go24j).
+                    if let Err(reload_error) =
+                        boxed_future(|| self.refresh_memdb_after_savepoint_rollback(cx)).await
                     {
                         let boundary_error = FrankenError::Internal(format!(
                             "statement savepoint MemDatabase reload failed after {purpose}: \
@@ -81445,7 +81577,7 @@ impl Connection {
         cx: &Cx,
         prebound_publication: Option<BoundPagerPublication>,
     ) -> Result<bool> {
-        if self.in_transaction.get() || self.active_txn_is_open_or_borrowed() {
+        if self.autocommit_begin_is_noop() {
             return Ok(false);
         }
         // Sample before any snapshot binds, and before the reuse fast paths
@@ -96171,7 +96303,9 @@ impl Connection {
         self.last_fk_violation_was_deferred.set(false);
         let _rechecking_guard =
             BoolCellRestoreGuard::new(&self.statement_fk_validation_rechecking, true);
-        let validation_result = async {
+        // Boxed: only statements with foreign keys get here, and inline this
+        // future would size every prepared DML statement's (bd-go24j).
+        let validation_result = boxed_future(|| async move {
             // Table-scoped pass: only paths that cannot name their affected
             // rows (SET DEFAULT cascades) queue a whole table; the former
             // unconditional `SELECT *` rescan per statement was the #111
@@ -96223,7 +96357,7 @@ impl Connection {
                 }
             }
             Ok(())
-        }
+        })
         .await;
         if let Err(error) = validation_result {
             let error_last_insert_rowid = if preserve_last_insert_rowid_on_immediate_fk_failure
@@ -97881,9 +98015,10 @@ impl Connection {
             return Ok(());
         }
         *self.last_replace_victims.borrow_mut() = victims;
-        let _ = self
-            .enforce_fk_on_replace_victims(&QualifiedName::bare(table_name))
-            .await?;
+        // Boxed: every prepared INSERT/UPDATE/DELETE awaits this function, and
+        // only REPLACE victims get this far (bd-go24j).
+        let victim_table = QualifiedName::bare(table_name);
+        let _ = boxed_future(|| self.enforce_fk_on_replace_victims(&victim_table)).await?;
         Ok(())
     }
 
@@ -281636,6 +281771,71 @@ mod autocommit_txn_tests {
 
     fn row_values(row: &Row) -> Vec<SqliteValue> {
         row.values().to_vec()
+    }
+
+    /// bd-go24j: inside an open transaction a prepared DML statement boxes
+    /// only its statement future, and a boxed future is copied whole. An
+    /// await that most statements skip (the autocommit begin and commit,
+    /// foreign-key or AUTOINCREMENT work, REPLACE victims, a savepoint
+    /// rollback) must stay out of that future: inline, any one of them made it
+    /// the autocommit entry's size again (15,392 bytes per prepared INSERT).
+    #[test]
+    fn prepared_dml_statement_future_stays_small_beside_the_autocommit_entry() {
+        asupersync::test_utils::run_test(|| async {
+            let conn = Connection::open(":memory:").await.unwrap();
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER);")
+                .await
+                .unwrap();
+            conn.execute("CREATE INDEX t_a ON t(a);").await.unwrap();
+            let stmt = conn
+                .prepare("INSERT INTO t(a) VALUES(?1);")
+                .await
+                .unwrap();
+            let cx = conn.op_cx().unwrap();
+            let params = [SqliteValue::Integer(7)];
+            let body = || {
+                conn.execute_precompiled_prepared_insert_dispatch(
+                    &cx,
+                    &stmt,
+                    "t",
+                    PreparedInsertPostWriteAction::None,
+                    Some(&params),
+                )
+            };
+            let statement = conn.execute_prepared_dml_statement(
+                &cx,
+                "insert",
+                false,
+                false,
+                false,
+                false,
+                false,
+                StmtJournalAbortProfile::ALWAYS,
+                body,
+            );
+            let autocommit = conn.execute_prepared_dml_autocommit_entry(
+                &cx,
+                "insert",
+                Some("t"),
+                false,
+                false,
+                false,
+                false,
+                StmtJournalAbortProfile::ALWAYS,
+                false,
+                None,
+                PreparedDmlAutocommitProfileMode::None,
+                body,
+            );
+            let statement_size = std::mem::size_of_val(&statement);
+            let autocommit_size = std::mem::size_of_val(&autocommit);
+            assert!(
+                statement_size * 2 < autocommit_size,
+                "statement future {statement_size} B beside the autocommit entry's \
+                 {autocommit_size} B: an await most statements skip is inline in the \
+                 statement path"
+            );
+        });
     }
 
     fn forced_retained_flush_failure() -> FrankenError {
