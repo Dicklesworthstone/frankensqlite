@@ -6775,6 +6775,131 @@ impl<P: PageReader> BtCursor<P> {
         Ok(res)
     }
 
+    /// Synchronous [`BtreeCursorOps::index_move_to`] (`upper_bound` false) or
+    /// [`BtreeCursorOps::index_move_to_upper_bound`] (`upper_bound` true) for a
+    /// descent over pages the transaction already holds, so an indexed lookup
+    /// need not leave the VDBE's synchronous lane (bd-mue5a).
+    ///
+    /// Returns `Ok(None)` with the cursor untouched whenever the general path
+    /// is needed: a table cursor, btree debug tracing on, a page on the path
+    /// the reader does not hold (`read_resident_btree_page_data`), a compared
+    /// key that spills to an overflow page, or a target past the last key of
+    /// its leaf while a parent still has a key after it (the general path
+    /// steps to that key). Otherwise it does what `index_seek_with_bias` does:
+    /// the same descent and comparisons, the cursor landed on the same cell
+    /// with the same EOF state, the same point witness, and the depth gauge
+    /// refreshed as the seek's postlude would.
+    pub fn try_index_move_to_resident(
+        &mut self,
+        cx: &Cx,
+        target_key: &[u8],
+        upper_bound: bool,
+    ) -> Result<Option<SeekResult>> {
+        if self.is_table || tracing::enabled!(target: "fsqlite.btree", Level::DEBUG) {
+            return Ok(None);
+        }
+        observe_cursor_cancellation(cx)?;
+        let bias = if upper_bound {
+            IndexSeekBias::UpperBound
+        } else {
+            IndexSeekBias::LowerBound
+        };
+        let parsed_target = {
+            let _record_profile_scope = enter_record_profile_scope(RecordProfileScope::BtreeCursor);
+            self.decode_index_key_for_compare(target_key)
+        };
+        // The path is built aside and becomes the cursor's stack only once the
+        // seek is answered, so a decline leaves the cursor where it stood.
+        let mut path = CursorStack::new();
+        let mut current_page = self.root_page;
+        let (found, at_eof) = loop {
+            observe_cursor_cancellation(cx)?;
+            if path.len() >= BTREE_MAX_DEPTH as usize {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: format!("B-tree depth exceeds maximum of {}", BTREE_MAX_DEPTH),
+                });
+            }
+            let page_data = match self.pager.read_resident_btree_page_data(cx, current_page) {
+                Some(resident) => resident?,
+                None => return Ok(None),
+            };
+            self.note_page_visit(current_page);
+            let mut entry = self.stack_entry_for_page(current_page, page_data)?;
+            if entry.header.page_type.is_table() {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: format!(
+                        "index_seek called on table page (type {:?}, page {}, root {}): \
+                         cursor is_table flag likely incorrect",
+                        entry.header.page_type, current_page, self.root_page
+                    ),
+                });
+            }
+            let Some(search) = self.try_binary_search_index_page_local(
+                cx,
+                &entry,
+                target_key,
+                parsed_target.as_deref(),
+                bias,
+            )?
+            else {
+                return Ok(None);
+            };
+            match search {
+                BinarySearchResult::Found(idx) => {
+                    entry.cell_idx = idx;
+                    path.push(entry);
+                    break (true, false);
+                }
+                BinarySearchResult::NotFound(idx) if entry.header.page_type.is_leaf() => {
+                    if idx < entry.header.cell_count {
+                        entry.cell_idx = idx;
+                        path.push(entry);
+                        break (false, false);
+                    }
+                    // Past the leaf's last key. `index_seek_with_bias` steps to
+                    // the next key up the tree when a parent has one.
+                    if path
+                        .iter()
+                        .any(|parent| parent.cell_idx < parent.header.cell_count)
+                    {
+                        return Ok(None);
+                    }
+                    entry.cell_idx = entry.header.cell_count.saturating_sub(1);
+                    path.push(entry);
+                    break (false, true);
+                }
+                BinarySearchResult::NotFound(idx) => {
+                    let child = Self::read_interior_child_inline(&entry, idx)?;
+                    entry.cell_idx = idx;
+                    path.push(entry);
+                    self.issue_prefetch_hint(cx, child);
+                    current_page = child;
+                }
+            }
+        };
+        instrumentation::record_operation(BtreeOpType::Seek);
+        let leaf_page = path
+            .last()
+            .map_or(self.root_page, |landing| landing.page_no);
+        self.stack = path;
+        self.at_eof = at_eof;
+        self.record_point_witness(
+            cx,
+            WitnessKey::Cell {
+                btree_root: self.root_page,
+                leaf_page,
+                tag: Self::cell_tag_from_index_key(target_key),
+            },
+        );
+        self.last_known_depth = Some(self.stack.len());
+        instrumentation::set_depth_gauge(self.stack.len());
+        Ok(Some(if found {
+            SeekResult::Found
+        } else {
+            SeekResult::NotFound
+        }))
+    }
+
     /// Internal seek used by INSERT that anchors the cursor on the leaf where
     /// the target belongs, even if it falls off the right edge.
     async fn index_seek_for_insert(&mut self, cx: &Cx, target_key: &[u8]) -> Result<SeekResult> {
@@ -7051,6 +7176,59 @@ impl<P: PageReader> BtCursor<P> {
             }
         }
         Ok(BinarySearchResult::NotFound(lo))
+    }
+
+    /// The binary search of [`Self::binary_search_index_leaf_with_bias`] and
+    /// [`Self::binary_search_index_interior_with_bias`] (the two searches are
+    /// the same) for a caller that cannot wait, comparing only keys held whole
+    /// on the page. `None` when a compared cell's key spills to an overflow
+    /// page, which only the waiting search reads.
+    fn try_binary_search_index_page_local(
+        &self,
+        cx: &Cx,
+        entry: &StackEntry,
+        target: &[u8],
+        parsed_target: Option<&[SqliteValue]>,
+        bias: IndexSeekBias,
+    ) -> Result<Option<BinarySearchResult>> {
+        let count = entry.header.cell_count;
+        if count == 0 {
+            return Ok(Some(BinarySearchResult::NotFound(0)));
+        }
+
+        let page = entry.page_data.as_bytes();
+        let mut lo = 0u16;
+        let mut hi = count;
+        let leading_probe = self.leading_probe(parsed_target);
+
+        while lo < hi {
+            observe_cursor_cancellation(cx)?;
+            let mid = lo + (hi - lo) / 2;
+            let cell = self.parse_cell_at_uncached(entry, mid)?;
+            let ord = if let Some(ord) =
+                leading_probe.and_then(|probe| probe.order_local_cell(&cell, page))
+            {
+                ord
+            } else if cell.overflow_page.is_none() {
+                let _record_profile_scope =
+                    enter_record_profile_scope(RecordProfileScope::BtreeCursor);
+                self.compare_index_key_bytes_with_bias(
+                    cell.local_payload(page),
+                    target,
+                    parsed_target,
+                    bias,
+                )
+            } else {
+                return Ok(None);
+            };
+
+            match ord {
+                std::cmp::Ordering::Equal => return Ok(Some(BinarySearchResult::Found(mid))),
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+            }
+        }
+        Ok(Some(BinarySearchResult::NotFound(lo)))
     }
 
     /// The probe's leading term as a [`LeadingProbe`], when this index
@@ -23085,6 +23263,219 @@ mod tests {
                     }
                 }
             }
+        });
+    }
+
+    #[test]
+    fn test_try_index_move_to_resident_lands_where_the_waiting_seek_does_or_declines_untouched() {
+        // bd-mue5a: a multi-level index of mixed storage classes in which some
+        // keys spill to overflow pages, and whose rightmost leaf the reader
+        // does not hold. A cursor that seeks through
+        // `try_index_move_to_resident` first, and through the waiting seek
+        // only when it declines, stands where a cursor using the waiting
+        // seeks alone stands after every lower- and upper-bound seek, with the
+        // same witnesses. A decline leaves the cursor untouched, and the
+        // declines are the ones the contract names.
+        run_async(async {
+            let cx = Cx::new();
+            let mut store = MemPageStore::new(USABLE);
+            store.pages.insert(2, build_leaf_index(&[]));
+            let mut builder = BtCursor::new(store, pn(2), USABLE, false);
+            let spilled_tail: Arc<[u8]> = Arc::from(vec![0xA5_u8; 2_000]);
+            let mut spilled = Vec::new();
+            let keys: Vec<Vec<u8>> = (0..1_200_i32)
+                .map(|i| {
+                    let leading = match i % 12 {
+                        0 => SqliteValue::Float(f64::from(i) / 4.0 - 100.5),
+                        1 => SqliteValue::Text(format!("t{i}").as_str().into()),
+                        2 => SqliteValue::Null,
+                        _ => SqliteValue::Integer(i64::from(i / 4)),
+                    };
+                    // Three keys spill (a 2,000-byte BLOB). Few, because a
+                    // spilled divider declines every descent compared with it.
+                    let key = if matches!(i, 7 | 603 | 1_195) {
+                        let key = vec![leading, SqliteValue::Blob(Arc::clone(&spilled_tail))];
+                        spilled.push(key.clone());
+                        key
+                    } else {
+                        vec![leading, SqliteValue::Integer(i64::from(i))]
+                    };
+                    serialize_record(&key)
+                })
+                .collect();
+            for step in 0..keys.len() {
+                builder
+                    .index_insert(&cx, &keys[(step * 7 + 3) % keys.len()])
+                    .await
+                    .unwrap();
+            }
+            let pages = builder.pager.pages.clone();
+            assert!(pages.len() > 3, "the index has interior pages");
+            let store_of_the_index = || {
+                let mut inner = MemPageStore::new(USABLE);
+                inner.pages.clone_from(&pages);
+                SeekProbeStore::new(inner)
+            };
+
+            let mut scout = BtCursor::new(store_of_the_index(), pn(2), USABLE, false);
+            assert!(scout.first(&cx).await.unwrap());
+            let leftmost_leaf = *scout.current_page_path().last().unwrap();
+            let mut leftmost_leaf_last_key = scout.payload(&cx).await.unwrap();
+            while scout.next(&cx).await.unwrap()
+                && scout.current_page_path().last() == Some(&leftmost_leaf)
+            {
+                leftmost_leaf_last_key = scout.payload(&cx).await.unwrap();
+            }
+            assert!(scout.last(&cx).await.unwrap());
+            let rightmost_leaf = *scout.current_page_path().last().unwrap();
+            let last_key = scout.payload(&cx).await.unwrap();
+            assert_ne!(leftmost_leaf, rightmost_leaf);
+            let mut reference = BtCursor::new(store_of_the_index(), pn(2), USABLE, false);
+            assert!(reference.first(&cx).await.unwrap());
+
+            let fast_store = store_of_the_index();
+            fast_store.resident.borrow_mut().extend(
+                pages
+                    .keys()
+                    .copied()
+                    .filter(|page| *page != rightmost_leaf.get()),
+            );
+            let mut fast = BtCursor::new(fast_store.clone(), pn(2), USABLE, false);
+
+            // A seek the resident pages cannot answer declines untouched.
+            let assert_declines = |fast: &mut BtCursor<SeekProbeStore>, key: &[u8], upper| {
+                let before = (fast.position_stamp(), fast.eof(), fast.current_page_path());
+                assert_eq!(
+                    fast.try_index_move_to_resident(&cx, key, upper).unwrap(),
+                    None,
+                    "{:?}",
+                    parse_record(key)
+                );
+                assert_eq!(
+                    (fast.position_stamp(), fast.eof(), fast.current_page_path()),
+                    before
+                );
+            };
+            assert!(fast.first(&cx).await.unwrap());
+            // The rightmost leaf is not held.
+            assert_declines(&mut fast, &last_key, false);
+            // Past the leftmost leaf's last key, with the next key up the tree.
+            assert_declines(&mut fast, &leftmost_leaf_last_key, true);
+            // A spilled key is compared with its own cell, on an overflow page.
+            for key in &spilled {
+                assert_declines(&mut fast, &serialize_record(key), false);
+            }
+
+            let position = |stamp: Option<CursorPositionStamp>| {
+                stamp.map(|stamp| (stamp.page_no(), stamp.cell_idx(), stamp.row_image_epoch()))
+            };
+            let mut probes: Vec<Vec<SqliteValue>> = Vec::new();
+            for value in (-5_i64..=305).step_by(3) {
+                probes.push(vec![SqliteValue::Integer(value)]);
+                probes.push(vec![
+                    SqliteValue::Integer(value),
+                    SqliteValue::Integer(value * 4 + 1),
+                ]);
+            }
+            probes.extend([
+                vec![SqliteValue::Null],
+                vec![SqliteValue::Float(-50.25)],
+                vec![SqliteValue::Text("t49".into())],
+                vec![SqliteValue::Text("u".into())],
+                vec![SqliteValue::Blob(Arc::from(&b"\x01"[..]))],
+            ]);
+            probes.extend(spilled.iter().cloned());
+            probes.push(parse_record(&leftmost_leaf_last_key).unwrap());
+            probes.push(parse_record(&last_key).unwrap());
+            let (mut answered, mut declined) = (0_usize, 0_usize);
+            for probe in &probes {
+                let key = serialize_record(probe);
+                for upper_bound in [false, true] {
+                    let expected = if upper_bound {
+                        reference
+                            .index_move_to_upper_bound(&cx, &key)
+                            .await
+                            .unwrap();
+                        None
+                    } else {
+                        Some(reference.index_move_to(&cx, &key).await.unwrap())
+                    };
+                    let before = fast.position_stamp();
+                    let landed = match fast.try_index_move_to_resident(&cx, &key, upper_bound) {
+                        Ok(Some(result)) => {
+                            answered += 1;
+                            Some(result)
+                        }
+                        Ok(None) => {
+                            assert_eq!(fast.position_stamp(), before, "{probe:?}");
+                            declined += 1;
+                            if upper_bound {
+                                fast.index_move_to_upper_bound(&cx, &key).await.unwrap();
+                                None
+                            } else {
+                                Some(fast.index_move_to(&cx, &key).await.unwrap())
+                            }
+                        }
+                        Err(err) => panic!("{probe:?}: {err}"),
+                    };
+                    let context = format!("{probe:?}, upper bound {upper_bound}");
+                    if let (Some(landed), Some(expected)) = (landed, expected) {
+                        assert_eq!(landed.is_found(), expected.is_found(), "{context}");
+                    }
+                    assert_eq!(fast.eof(), reference.eof(), "{context}");
+                    assert_eq!(
+                        fast.current_page_path(),
+                        reference.current_page_path(),
+                        "{context}"
+                    );
+                    assert_eq!(
+                        position(fast.position_stamp()),
+                        position(reference.position_stamp()),
+                        "{context}"
+                    );
+                    if !fast.eof() {
+                        assert_eq!(
+                            fast.payload(&cx).await.unwrap(),
+                            reference.payload(&cx).await.unwrap(),
+                            "{context}"
+                        );
+                    }
+                }
+            }
+            assert!(
+                answered > 3 * declined,
+                "{answered} answered, {declined} declined"
+            );
+            assert!(
+                declined > spilled.len(),
+                "{answered} answered, {declined} declined"
+            );
+            assert_eq!(fast.witness_keys(), reference.witness_keys());
+
+            // Held, the rightmost leaf answers like the waiting seek.
+            fast_store.resident.borrow_mut().push(rightmost_leaf.get());
+            assert!(
+                fast.try_index_move_to_resident(&cx, &last_key, false)
+                    .unwrap()
+                    .is_some_and(|result| result.is_found())
+            );
+            assert_eq!(fast.payload(&cx).await.unwrap(), last_key);
+
+            // A resident read that fails is the seek's error, as it is for the
+            // waiting seek, and a table cursor is left to `table_move_to`.
+            *fast_store.resident_refusal.borrow_mut() = Some(2);
+            assert!(
+                fast.try_index_move_to_resident(&cx, &last_key, false)
+                    .is_err()
+            );
+            assert!(fast.index_move_to(&cx, &last_key).await.is_err());
+            let mut table = BtCursor::new(MemPageStore::new(USABLE), pn(2), USABLE, true);
+            assert_eq!(
+                table
+                    .try_index_move_to_resident(&cx, &last_key, false)
+                    .unwrap(),
+                None
+            );
         });
     }
 

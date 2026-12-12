@@ -8329,6 +8329,28 @@ impl CursorBackend {
         }
     }
 
+    /// [`Self::index_move_to`] (`upper_bound` false) or
+    /// [`Self::index_move_to_upper_bound`] (true) without waiting, for a
+    /// descent over pages the transaction already holds (bd-mue5a). `Some`
+    /// carries whether the cursor stands on a row; `None` means the cursor is
+    /// untouched and the seek must run.
+    #[inline]
+    fn try_index_move_to_resident(
+        &mut self,
+        cx: &Cx,
+        key: &[u8],
+        upper_bound: bool,
+    ) -> Result<Option<bool>> {
+        let seek = match self {
+            Self::Mem(c) => c.try_index_move_to_resident(cx, key, upper_bound)?,
+            Self::Temp(c) => c.try_index_move_to_resident(cx, key, upper_bound)?,
+            Self::Txn(c) => c.try_index_move_to_resident(cx, key, upper_bound)?,
+            Self::TimeTravel(c) => c.try_index_move_to_resident(cx, key, upper_bound)?,
+            Self::SortedAutoindex(_) => None,
+        };
+        Ok(seek.map(|_| !self.eof()))
+    }
+
     /// bd-wwqen.1: Count all rows by walking leaf page headers without
     /// decoding cell payloads. Much cheaper than first()/while next().
     async fn count_all_rows(&mut self, cx: &Cx) -> Result<i64> {
@@ -26666,8 +26688,8 @@ impl VdbeEngine {
     }
 
     /// Unified out-of-line sync-lane dispatcher for `Once`, membership-only
-    /// `Found`, non-spilling staged/membership `IdxInsert`, and
-    /// [`CursorBackend::SortedAutoindex`] seeks (bd-w4pr1.13.15). Keeping a
+    /// `Found`, non-spilling staged/membership `IdxInsert`, and index seeks
+    /// (bd-w4pr1.13.15, bd-mue5a; see `execute_index_seek_hot`). Keeping a
     /// single call site in `run_hot_opcodes_sync` preserves register allocation
     /// (`ops.ptr`/`ops.len`/`at`) for unrelated scan and lookup loops.
     #[inline(never)]
@@ -26681,7 +26703,7 @@ impl VdbeEngine {
                 Ok(self.execute_idx_insert_staged_or_membership_hot(op).then_some(at + 1))
             }
             Opcode::SeekGE | Opcode::SeekGT | Opcode::SeekLE | Opcode::SeekLT => {
-                self.execute_sorted_autoindex_seek_hot(op, at)
+                self.execute_index_seek_hot(op, at)
             }
             _ => Ok(None),
         }
@@ -26763,18 +26785,26 @@ impl VdbeEngine {
         }
     }
 
+    /// `SeekGE`/`SeekGT`/`SeekLE`/`SeekLT` on a [`CursorBackend::SortedAutoindex`]
+    /// cursor, and `SeekGE`/`SeekGT` on a B-tree index cursor whose descent the
+    /// transaction's resident pages answer (bd-mue5a), with the general
+    /// interpreter's semantics: a NULL key jumps to P2, the seek drops the
+    /// cursor's pending step-after-delete, and the jump is taken when no row
+    /// is at or after the key. `None` leaves everything to that interpreter:
+    /// a table cursor, `SeekLE`/`SeekLT` on a B-tree (they step back after the
+    /// seek), a key that is not a record, or a descent the B-tree declines.
     #[inline]
     #[allow(clippy::cast_sign_loss)]
-    fn execute_sorted_autoindex_seek_hot(
-        &mut self,
-        op: &VdbeOp,
-        at: usize,
-    ) -> Result<Option<usize>> {
+    fn execute_index_seek_hot(&mut self, op: &VdbeOp, at: usize) -> Result<Option<usize>> {
         let cursor_id = op.p1;
         let Some(cursor) = self.storage_cursors.get_mut(&cursor_id) else {
             return Ok(None);
         };
-        if !cursor.cursor.is_sorted_autoindex() {
+        let sorted_autoindex = cursor.cursor.is_sorted_autoindex();
+        if !sorted_autoindex
+            && (cursor.cursor.is_table_btree()
+                || !matches!(op.opcode, Opcode::SeekGE | Opcode::SeekGT))
+        {
             return Ok(None);
         }
         let key_bytes = if self.make_record_lookaside.sideband_is_armed_for(op.p3) {
@@ -26794,12 +26824,23 @@ impl VdbeEngine {
                 Some(_) => return Ok(None),
             }
         };
+        let found = if sorted_autoindex {
+            cursor
+                .cursor
+                .try_sorted_autoindex_seek(&cursor.cx, key_bytes, op.opcode)?
+        } else {
+            match cursor.cursor.try_index_move_to_resident(
+                &cursor.cx,
+                key_bytes,
+                op.opcode == Opcode::SeekGT,
+            )? {
+                Some(found) => found,
+                None => return Ok(None),
+            }
+        };
         if !self.pending_next_after_delete.is_empty() {
             self.pending_next_after_delete.remove(cursor_id);
         }
-        let found = cursor
-            .cursor
-            .try_sorted_autoindex_seek(&cursor.cx, key_bytes, op.opcode)?;
         Ok(Some(if found { at + 1 } else { op.p2 as usize }))
     }
 
