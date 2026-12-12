@@ -328,20 +328,40 @@ Max stack size            unlimited            unlimited            bytes
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_spawned_thread_reports_its_own_stack() {
-        let (left, ran) = std::thread::Builder::new()
+        // An 8 MiB thread that has ended leaves its stack in glibc's cache,
+        // so the reuse described below happens on every run, not only when
+        // the test order produces it.
+        std::thread::Builder::new()
+            .stack_size(8 * MIB)
+            .spawn(|| ())
+            .expect("spawn")
+            .join()
+            .expect("join");
+        let (left, c_library, ran) = std::thread::Builder::new()
             .stack_size(4 * MIB)
             .spawn(|| {
                 let left = super::remaining();
+                let c_library = stacker::remaining_stack();
                 let ran = super::maybe_grow(64 * 1024, MIB, || 7);
-                (left, ran)
+                (left, c_library, ran)
             })
             .expect("spawn")
             .join()
             .expect("join");
         let left = left.expect("a spawned thread's stack bounds are known");
+        let c_library = c_library.expect("the C library knows a spawned thread's stack");
+        // glibc may give the thread the cached stack of one that exited, up
+        // to four times the size asked for: after an 8 MiB test thread ends,
+        // a 4 MiB request gets its 8 MiB stack. So the bound is the request
+        // up to four times it, and the answer must be the C library's own,
+        // not one measured from the main thread's floor.
         assert!(
-            (3 * MIB..=4 * MIB).contains(&left),
+            (3 * MIB..16 * MIB).contains(&left),
             "a 4 MiB thread reported {left} bytes left"
+        );
+        assert!(
+            left.abs_diff(c_library) < 64 * 1024,
+            "a spawned thread reported {left} bytes left, the C library {c_library}"
         );
         assert_eq!(ran, 7);
     }
