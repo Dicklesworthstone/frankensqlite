@@ -94,6 +94,38 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-12 - KEPT (LANDED 4a194c6c7; bd-6dt1u: a correlated EXISTS whose equalities pin two leading key terms of a multi-column index seeks that index; a composite foreign key's NOT EXISTS on 50,000 x 50,000 rows 2.196 s -> 0.068 s on a file, stock 3.54.1 0.0128 s live; PRAGMA foreign_key_check 2.262 s -> 0.072 s, stock 0.0096 s)
+
+- Target: `emit_exists_subquery` in `crates/fsqlite-vdbe/src/codegen.rs` had a rowid probe and a single-column
+  index probe (GH#432), so SELECT routing (`select_correlated_exists_where_requires_fallback`,
+  `crates/fsqlite-core/src/connection.rs`) sent `EXISTS (SELECT 1 FROM p WHERE p.c = ch.z AND p.d = ch.w)` over
+  UNIQUE(c, d) to the per-outer-row fallback, a nested statement per child row. The emitter now takes
+  `extract_composite_index_probe` (bd-rl7ak's scalar-subquery probe) when it pins two or more key terms: a prefix
+  record, SeekGE, a walk that stops at the first entry whose leading keys differ, the table read only for at most
+  one non-correlated residual. Routing admits the same shape through
+  `correlated_exists_subquery_composite_probe_residuals`, on files and with rows loaded in memory. PRAGMA
+  foreign_key_check wrote `main."p"`, which the subquery gate refuses; it now writes the bare name unless a TEMP
+  table or view shadows it.
+- Ledger preflight: GH#432 (single-column probe, kept); bd-rl7ak (composite probe for scalar subqueries, kept);
+  no entry tried a composite EXISTS probe.
+- Arms: the fsqlite CLI built locally with release-perf, base ca1e0a741 (ELF a8aa9f3be253ff13) and base + this
+  change (ELF f48f241cce66da45), against the stock 3.54.1 shell (ELF e82be4ba9f1c98b4), each query its own process,
+  3 runs each, median, same run on thinkstation1. Parent p(c, d) UNIQUE(c, d) and child ch(z, w), 50,000 rows each,
+  3 orphans; every answer equal to stock's.
+  - file NOT EXISTS: stock 0.0128 s, base 2.196 s, change 0.0677 s. EXISTS: 0.0100, 2.207, 0.0675.
+  - file PRAGMA foreign_key_check (pragma_foreign_key_check TVF): 0.0096, 2.262, 0.0715.
+  - :memory: (setup in the same process, setup-only run 0.032 / 0.140 / 0.142 s): foreign_key_check 0.0368,
+    2.408, 0.1997; NOT EXISTS 0.0396, 0.2508, 0.1981.
+- Gate (rch, 2026-12-12, on the tree that landed): clippy -D warnings fsqlite-vdbe all targets and fsqlite-core
+  with the new test; new test bd_6dt1u_composite_exists_probe_oracle 2/0 (file and :memory:: six seek shapes pinned
+  off the fallback, three kept on it, NULL keys, affinity, a TEMP parent shadowing main's); vdbe 1355/0 with the
+  golden bytecode snapshots; 24 correlated-EXISTS suites 99/0; 16 foreign_key_check suites 1359/0; e2e FK and
+  pragma oracles 43/0; core lib foreign_key 13/0; core lib 4308/1 (the native_stack test, fixed in cbcee4a5e).
+- Remaining: about 1.2 us per outer row against stock's 0.2 us, so still about 6x on a file: a MakeRecord and a
+  SeekGE per row.
+- Retry / extend when: a composite EXISTS with a correlated residual, or a schema-qualified subquery source
+  (`main.p` written by a user), shows the fallback in EXPLAIN QUERY PLAN on a named workload.
+
 ## 2026-12-12 - KEPT (LANDED 62243d0cf; bd-nbmnl: deleting an index entry moves only the cells stored below it instead of sorting the pointers and rebuilding the leaf; fk_delete (delete a row by id and reinsert it, one index) 5.79x -> 4.99x stock 3.54.1 live, -17.8% fsqlite time; fk_delete_index 4.39x -> 3.64x, -17.0%)
 
 - Target: `remove_cell_from_leaf` in `crates/fsqlite-btree/src/cursor.rs`, which every index-entry delete reaches.
