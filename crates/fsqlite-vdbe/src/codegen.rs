@@ -39701,16 +39701,25 @@ pub fn codegen_delete(
     // Two-pass DELETE (matches C SQLite behavior):
     //   Pass 1: Scan table, evaluate WHERE, collect matching rowids into a RowSet.
     //   Pass 2: Iterate collected rowids, seek, and delete.
-    // This prevents WHERE subqueries from seeing partially-deleted state.
+    // This prevents WHERE subqueries from seeing partially-deleted state. A
+    // single rowid target and a scan nothing can observe delete in one pass
+    // (`rowid_deletes_in_one_pass`, `scan_deletes_in_one_pass`).
     let rowset_reg = b.alloc_reg();
     let rowid_reg = b.alloc_reg();
-
-    // Initialize rowset register to NULL.
-    b.emit_op(Opcode::Null, 0, rowset_reg, 0, P4::None, 0);
-
-    // --- Pass 1: collect matching rowids ---
     let collect_done_label = b.emit_label();
     let rowid_target = extract_rowid_target_expr(stmt.where_clause.as_ref(), Some(table), None);
+    // `WHERE rowid = <constant>` names at most one row, so it is deleted where
+    // its seek lands, as stock does (ONEPASS_SINGLE): there is no second pass to
+    // protect, since the constant is evaluated once before the seek. RETURNING
+    // stays on the two passes, as for a scan.
+    let rowid_deletes_in_one_pass = rowid_target.is_some() && stmt.returning.is_empty();
+
+    if !rowid_deletes_in_one_pass {
+        // Initialize rowset register to NULL.
+        b.emit_op(Opcode::Null, 0, rowset_reg, 0, P4::None, 0);
+    }
+
+    // --- Pass 1: collect matching rowids ---
     // bd-delete-rowid-in / bd-delete-rowid-in-residual: `DELETE ... WHERE <rowid> IN (<int literals>)
     // [AND <residual>]` collects the listed rows with one `SeekRowid` each instead of full-scanning; when a
     // residual is present it is re-applied per seeked row before adding to the RowSet. After `rowid = const`.
@@ -39833,7 +39842,21 @@ pub fn codegen_delete(
             P4::None,
             0,
         );
-        b.emit_op(Opcode::RowSetAdd, rowset_reg, rowid_reg, 0, P4::None, 0);
+        if rowid_deletes_in_one_pass {
+            // Index maintenance, then the row, where the seek landed.
+            emit_index_deletes(b, table, table_cursor);
+            // P5 bit 0 = OPFLAG_NCHANGE: count this deletion in changes().
+            b.emit_op(
+                Opcode::Delete,
+                table_cursor,
+                0,
+                0,
+                P4::Table(table.name.clone()),
+                1,
+            );
+        } else {
+            b.emit_op(Opcode::RowSetAdd, rowset_reg, rowid_reg, 0, P4::None, 0);
+        }
     } else if let Some((values, has_residual)) = rowid_in_list {
         // One `SeekRowid` per listed value; a miss skips to the next value. When there is a residual, the
         // full WHERE is re-applied per seeked row (the placeholder base is reset each iteration so a `?` in
@@ -40048,7 +40071,7 @@ pub fn codegen_delete(
 
     b.resolve_label(collect_done_label);
 
-    if !scan_deletes_in_one_pass {
+    if !scan_deletes_in_one_pass && !rowid_deletes_in_one_pass {
         emit_delete_collected_rowids(b, stmt, table, schema, table_cursor, rowset_reg, rowid_reg)?;
     }
 
@@ -64695,24 +64718,27 @@ mod tests {
         codegen_delete(&mut b, &stmt, &schema, &ctx).unwrap();
         let prog = b.finish().unwrap();
 
-        // Rowid equality should use a direct probe in pass 1, then delete via
-        // the collected rowset in pass 2.
+        // Rowid equality deletes the row where the direct probe lands, in one
+        // pass: no rowset, no second seek.
         assert!(has_opcodes(
             &prog,
             &[
                 Opcode::Init,
                 Opcode::Transaction,
                 Opcode::OpenWrite,
-                Opcode::Variable,   // target rowid
-                Opcode::SeekRowid,  // direct probe
-                Opcode::RowSetAdd,  // into rowset
-                Opcode::RowSetRead, // pass 2: iterate collected rowids
-                Opcode::SeekRowid,  // seek to rowid
-                Opcode::Delete,     // delete row
+                Opcode::Variable,  // target rowid
+                Opcode::SeekRowid, // direct probe
+                Opcode::Delete,    // delete row
                 Opcode::Close,
                 Opcode::Halt,
             ]
         ));
+        assert!(
+            !has_opcodes(&prog, &[Opcode::RowSetAdd])
+                && !has_opcodes(&prog, &[Opcode::SeekRowid, Opcode::SeekRowid]),
+            "{:?}",
+            opcode_sequence(&prog)
+        );
     }
 
     fn gh541_raw_text_key_dml_program(sql: &str) -> crate::VdbeProgram {
@@ -79481,44 +79507,84 @@ mod tests {
 
     #[test]
     fn test_codegen_delete_where_bare_rowid_eq() {
-        // DELETE FROM t WHERE rowid = ?1
-        // Ensures unqualified rowid in Eq fast-path emits Rowid opcode.
-        let stmt = DeleteStatement {
-            with: None,
-            table: QualifiedTableRef {
-                name: QualifiedName::bare("t"),
-                alias: None,
-                index_hint: None,
-                time_travel: None,
-            },
-            where_clause: Some(Expr::BinaryOp {
-                left: Box::new(Expr::Column(ColumnRef::bare("rowid"), Span::ZERO)),
-                op: AstBinaryOp::Eq,
-                right: Box::new(placeholder(1)),
-                span: Span::ZERO,
-            }),
-            returning: vec![],
-            order_by: vec![],
-            limit: None,
+        // DELETE FROM t WHERE rowid = ?1 names at most one row: it is deleted
+        // where the direct probe lands, in one pass, as stock compiles it
+        // (Variable, MustBeInt, SeekRowid, Delete). With RETURNING it keeps
+        // the two passes.
+        let delete = |returning: Vec<ResultColumn>| {
+            let stmt = DeleteStatement {
+                with: None,
+                table: QualifiedTableRef {
+                    name: QualifiedName::bare("t"),
+                    alias: None,
+                    index_hint: None,
+                    time_travel: None,
+                },
+                where_clause: Some(Expr::BinaryOp {
+                    left: Box::new(Expr::Column(ColumnRef::bare("rowid"), Span::ZERO)),
+                    op: AstBinaryOp::Eq,
+                    right: Box::new(placeholder(1)),
+                    span: Span::ZERO,
+                }),
+                returning,
+                order_by: vec![],
+                limit: None,
+            };
+            let schema = test_schema();
+            let ctx = CodegenContext::default();
+            let mut b = ProgramBuilder::new();
+            codegen_delete(&mut b, &stmt, &schema, &ctx).unwrap();
+            opcode_sequence(&b.finish().unwrap())
         };
-        let schema = test_schema();
-        let ctx = CodegenContext::default();
-        let mut b = ProgramBuilder::new();
-        codegen_delete(&mut b, &stmt, &schema, &ctx).unwrap();
-        let prog = b.finish().unwrap();
 
-        // Bare rowid in DELETE WHERE Eq should use the direct rowid probe path.
-        assert!(has_opcodes(
-            &prog,
-            &[
+        let one_pass = delete(vec![]);
+        let seek = one_pass
+            .iter()
+            .position(|op| *op == Opcode::SeekRowid)
+            .expect("direct rowid probe");
+        assert_eq!(
+            one_pass[seek - 2..=seek + 1],
+            [
                 Opcode::Variable,
-                Opcode::SeekRowid, // direct probe
-                Opcode::RowSetAdd,
-                Opcode::RowSetRead, // pass 2: delete collected rows
+                Opcode::MustBeInt,
                 Opcode::SeekRowid,
-                Opcode::Delete,
-            ]
-        ));
+                Opcode::Delete
+            ],
+            "{one_pass:?}"
+        );
+        assert_eq!(
+            one_pass
+                .iter()
+                .filter(|op| **op == Opcode::SeekRowid)
+                .count(),
+            1,
+            "{one_pass:?}"
+        );
+        assert!(
+            !one_pass
+                .iter()
+                .any(|op| matches!(op, Opcode::Null | Opcode::RowSetAdd | Opcode::RowSetRead)),
+            "a one-pass rowid delete collects no rowids: {one_pass:?}"
+        );
+
+        let returning = delete(vec![ResultColumn::Expr {
+            expr: Expr::Column(ColumnRef::bare("a"), Span::ZERO),
+            alias: None,
+        }]);
+        let expected = [
+            Opcode::Variable,
+            Opcode::SeekRowid,
+            Opcode::RowSetAdd,
+            Opcode::RowSetRead,
+            Opcode::SeekRowid,
+            Opcode::ResultRow,
+            Opcode::Delete,
+        ];
+        let mut rest = returning.iter();
+        assert!(
+            expected.iter().all(|want| rest.any(|op| op == want)),
+            "RETURNING keeps the two passes: {returning:?}"
+        );
     }
 
     #[test]
