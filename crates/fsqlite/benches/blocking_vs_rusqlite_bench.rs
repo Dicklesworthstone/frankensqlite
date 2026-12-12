@@ -1,6 +1,7 @@
 //! `fsqlite::blocking` against rusqlite on what a Rust application does: a
 //! prepared rowid lookup, a prepared index lookup, prepared INSERTs in one
-//! transaction, autocommit INSERTs, ad hoc UPDATE text, and prepared UPDATEs
+//! transaction (into a table without and with a secondary index), autocommit
+//! INSERTs, ad hoc UPDATE text, and prepared UPDATEs
 //! and DELETEs with foreign keys enabled. Each workload is
 //! written once and compiled against both APIs, so both engines run the same
 //! code, in this process, on file-backed WAL databases of the same contents,
@@ -43,7 +44,9 @@ macro_rules! open_loaded {
             "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
              CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT);
              CREATE INDEX t_a ON t(a);
-             CREATE TABLE u(id INTEGER PRIMARY KEY, a INTEGER, b TEXT);",
+             CREATE TABLE u(id INTEGER PRIMARY KEY, a INTEGER, b TEXT);
+             CREATE TABLE v(id INTEGER PRIMARY KEY, a INTEGER, b TEXT);
+             CREATE INDEX v_a ON v(a);",
         )
         .expect("schema");
         let tx = conn.transaction().expect("begin");
@@ -111,6 +114,34 @@ macro_rules! workload {
                     .query_row("SELECT count(*), sum(a) FROM u", [], |row| {
                         Ok(row.get::<_, i64>(0)? * 1_000_003 + row.get::<_, i64>(1)?)
                     })
+                    .expect("count");
+                (20_000_u64, rows as u64)
+            }
+            "insert_index_txn" => {
+                // insert_txn into a table with a secondary index: the rowid
+                // appends, the index key lands anywhere in the index.
+                conn.execute("DELETE FROM v", []).expect("clear");
+                conn.execute_batch("BEGIN").expect("begin");
+                {
+                    let mut stmt = conn
+                        .prepare("INSERT INTO v(a, b) VALUES (?1, ?2)")
+                        .expect("prepare");
+                    for i in 0..20_000_i64 {
+                        stmt.execute($m::params![(i * 7_919 + round) % 20_000, "payload"])
+                            .expect("insert");
+                    }
+                }
+                conn.execute_batch("COMMIT").expect("commit");
+                let rows: i64 = conn
+                    .query_row(
+                        "SELECT count(*), sum(a), (SELECT count(*) FROM v INDEXED BY v_a WHERE a >= 0) FROM v",
+                        [],
+                        |row| {
+                            Ok(row.get::<_, i64>(0)? * 1_000_003
+                                + row.get::<_, i64>(1)?
+                                + row.get::<_, i64>(2)? * 7)
+                        },
+                    )
                     .expect("count");
                 (20_000_u64, rows as u64)
             }
@@ -301,6 +332,7 @@ const WORKLOADS: &[&str] = &[
     "point_rowid",
     "point_index",
     "insert_txn",
+    "insert_index_txn",
     "insert_autocommit",
     "adhoc_update",
     "fk_update",
