@@ -6363,9 +6363,9 @@ where
 
     /// Validate an attached native descriptor without creating or replacing it.
     /// Existing-path rebinding belongs to fresh read/recovery admission only,
-    /// except for an append whose snapshot read no WAL frame, which may follow
-    /// a generation started in place on the same file
-    /// ([`Self::rebind_append_to_in_place_generation`]).
+    /// except for an append whose snapshot read no WAL frame, or a header-less
+    /// handle with no read claim, which may follow a generation started in
+    /// place on the same file ([`Self::rebind_to_in_place_generation`]).
     ///
     /// `for_append`: frames written through a handle whose path no longer
     /// names a file land in an unlinked inode — acknowledged, then lost
@@ -6416,7 +6416,7 @@ where
     /// from fresh read admission. An unresolved physical publication still
     /// owns its original generation and must retain its recovery obligation.
     /// A pin that read no WAL frame is rebound instead
-    /// ([`Self::rebind_append_to_in_place_generation`]); this refusal covers
+    /// ([`Self::rebind_to_in_place_generation`]); this refusal covers
     /// every pin that cannot be.
     fn native_wal_path_mismatch(&self, for_append: bool) -> FrankenError {
         if for_append
@@ -6523,7 +6523,22 @@ where
                     && self.inner.native_read_admits_no_wal_frame()
                     && !self.inner.has_pending_publication() =>
             {
-                return self.rebind_append_to_in_place_generation(cx).await;
+                return self.rebind_to_in_place_generation(cx, true).await;
+            }
+            // bd-wbukj: since the lazy header-less open (3ec355b58) a handle
+            // can stay header-less while a peer's first commit binds a header
+            // on the same inode. A handle with no read claim, publication or
+            // recovery obligation holds no view of any generation, so it binds
+            // that header the way any refresh of a header-less WAL does
+            // (bd-yxqs9) instead of refusing every later maintenance begin and
+            // checkpoint with `BusyRecovery`.
+            Some((false, _))
+                if self.inner.wal.is_headerless()
+                    && self.inner.native_read_binding.is_none()
+                    && !self.inner.has_pending_publication()
+                    && self.inner.native_recovery_requested.is_none() =>
+            {
+                return self.rebind_to_in_place_generation(cx, for_append).await;
             }
             Some((false, _)) => return Err(self.native_wal_path_mismatch(for_append)),
             None => {}
@@ -6582,11 +6597,14 @@ where
     /// written page's snapshot image with its newest committed one
     /// ([`Self::conflicts_after_generation_change`]), so a page the peer
     /// changed is still refused with `BusySnapshot`.
-    async fn rebind_append_to_in_place_generation(&mut self, cx: &Cx) -> Result<()> {
+    ///
+    /// bd-wbukj: a header-less handle with no read claim at all binds the
+    /// header a peer wrote on the same inode the same way, for any caller.
+    async fn rebind_to_in_place_generation(&mut self, cx: &Cx, for_append: bool) -> Result<()> {
         self.inner.wal.refresh(cx).await?;
         match self.current_handle_names_wal_path(cx, false, None).await? {
             Some(true) => Ok(()),
-            Some(false) | None => Err(self.native_wal_path_mismatch(true)),
+            Some(false) | None => Err(self.native_wal_path_mismatch(for_append)),
         }
     }
 
