@@ -284,6 +284,160 @@ fn cell_ptrs_are_descending(ptrs: &[u16]) -> bool {
     ptrs.windows(2).all(|pair| pair[0] > pair[1])
 }
 
+/// A compact leaf delete's move: the content from `old_content_offset` up to
+/// the removed cell, which starts at `removed_cell`, moves to
+/// `new_content_offset`.
+#[derive(Debug, Clone, Copy)]
+struct CompactLeafRemoval {
+    old_content_offset: usize,
+    removed_cell: usize,
+    new_content_offset: usize,
+}
+
+/// Plans removing cell `delete_idx` from a leaf, table or index, whose cell
+/// area is compact (no freeblock, no fragmented byte, its lowest cell at the
+/// content offset): the cells below the removed one move up by its size, which
+/// leaves the page byte for byte as a full defragmentation would.
+///
+/// On success `ptrs` has lost the removed pointer, the pointers below it have
+/// risen by its size, and `header` holds the new count and content offset.
+/// `Ok(None)` when the pointers do not descend and the page is larger than the
+/// 4,096 offsets the physical-neighbor scan tracks: the caller rebuilds then.
+/// `ptr_array_end` is where the pointer array ends once the cell is gone.
+fn plan_compact_leaf_removal(
+    ptrs: &mut Vec<u16>,
+    header: &mut BtreePageHeader,
+    delete_idx: usize,
+    ptrs_descend: bool,
+    usable_size: u32,
+    ptr_array_end: usize,
+    leaf_page_no: PageNumber,
+) -> Result<Option<CompactLeafRemoval>> {
+    let usable = usable_size as usize;
+    let deleted_ptr = usize::from(ptrs[delete_idx]);
+    // The removed cell ends where the next higher cell begins (or at the end
+    // of the usable space): in a leaf whose pointers descend that is the
+    // previous pointer.
+    let deleted_upper = if ptrs_descend {
+        if delete_idx == 0 {
+            usable
+        } else {
+            usize::from(ptrs[delete_idx - 1])
+        }
+    } else if usable_size <= 4096 {
+        // Updates and out-of-order index keys disturb the pointer order, so
+        // a linear scan for the next higher physical offset finds the same
+        // bound without sorting every pointer. The bitmap refuses a
+        // duplicated offset.
+        let mut seen_offsets = [0_u64; 64];
+        let mut deleted_upper = usable;
+        for (idx, &off) in ptrs.iter().enumerate() {
+            let ptr = usize::from(off);
+            if ptr >= usable {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: "compact leaf cell offset exceeds usable page size".to_owned(),
+                });
+            }
+            let seen_word = &mut seen_offsets[ptr / 64];
+            let seen_bit = 1_u64 << (ptr % 64);
+            if (*seen_word & seen_bit) != 0 {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: "compact leaf cell offsets are not monotone: duplicate offset"
+                        .to_owned(),
+                });
+            }
+            *seen_word |= seen_bit;
+            if idx != delete_idx && ptr > deleted_ptr && ptr < deleted_upper {
+                deleted_upper = ptr;
+            }
+        }
+        deleted_upper
+    } else {
+        return Ok(None);
+    };
+    if deleted_ptr >= deleted_upper {
+        return Err(FrankenError::DatabaseCorrupt {
+            detail: "compact leaf cell offsets are not monotone".to_owned(),
+        });
+    }
+    let deleted_size = deleted_upper - deleted_ptr;
+    let old_content_offset = header.content_offset(usable_size);
+    if old_content_offset > deleted_ptr {
+        return Err(FrankenError::DatabaseCorrupt {
+            detail: "compact leaf content offset exceeds deleted cell".to_owned(),
+        });
+    }
+    let new_content_offset = old_content_offset
+        .checked_add(deleted_size)
+        .ok_or_else(|| FrankenError::DatabaseCorrupt {
+            detail: "leaf cell size overflow during delete defragmentation".to_owned(),
+        })?;
+    if new_content_offset > usable || new_content_offset < ptr_array_end {
+        return Err(FrankenError::DatabaseCorrupt {
+            detail: "leaf cell content overlaps pointer array during delete defragmentation"
+                .to_owned(),
+        });
+    }
+    if ptrs_descend {
+        // The pointers below the removed one follow it in the array and are
+        // all lower than it, so each raised pointer stays below
+        // `deleted_upper`, itself a pointer or the usable size: none can leave
+        // the u16 range. Converting each pointer separately cost 2,300
+        // instructions per delete on a 150-cell leaf.
+        let pointer_shift =
+            u16::try_from(deleted_size).map_err(|_| FrankenError::DatabaseCorrupt {
+                detail: format!(
+                    "leaf cell size {} exceeds u16 range on page {}",
+                    deleted_size,
+                    leaf_page_no.get()
+                ),
+            })?;
+        for ptr_slot in &mut ptrs[delete_idx + 1..] {
+            *ptr_slot += pointer_shift;
+        }
+    } else {
+        for ptr_slot in ptrs.iter_mut() {
+            let ptr = usize::from(*ptr_slot);
+            if ptr < deleted_ptr {
+                let adjusted =
+                    ptr.checked_add(deleted_size)
+                        .ok_or_else(|| FrankenError::DatabaseCorrupt {
+                            detail: "leaf cell offset overflow during delete".to_owned(),
+                        })?;
+                *ptr_slot = u16::try_from(adjusted).map_err(|_| FrankenError::DatabaseCorrupt {
+                    detail: format!(
+                        "leaf cell offset {} exceeds u16 range on page {}",
+                        adjusted,
+                        leaf_page_no.get()
+                    ),
+                })?;
+            }
+        }
+    }
+    ptrs.remove(delete_idx);
+    header.first_freeblock = 0;
+    header.fragmented_free_bytes = 0;
+    header.cell_content_offset =
+        u32::try_from(new_content_offset).map_err(|_| FrankenError::DatabaseCorrupt {
+            detail: format!(
+                "leaf cell content offset {} exceeds u32 range on page {}",
+                new_content_offset,
+                leaf_page_no.get()
+            ),
+        })?;
+    header.cell_count = u16::try_from(ptrs.len()).map_err(|_| FrankenError::DatabaseCorrupt {
+        detail: format!(
+            "leaf page {} cell count exceeds u16 range during delete",
+            leaf_page_no.get()
+        ),
+    })?;
+    Ok(Some(CompactLeafRemoval {
+        old_content_offset,
+        removed_cell: deleted_ptr,
+        new_content_offset,
+    }))
+}
+
 // ---------------------------------------------------------------------------
 // Page reader trait (for testability)
 // ---------------------------------------------------------------------------
@@ -8489,14 +8643,9 @@ pub enum TeardownTask {
 /// How a table-leaf delete changes its page, decided after every check that
 /// can refuse the delete.
 enum TableLeafDeleteRewrite {
-    /// The cell area is compact: the content from `old_content_offset` up to
-    /// the removed cell at `removed_offset` moves to `new_content_offset`,
-    /// then the header and the pointer array are rewritten.
-    CompactMove {
-        old_content_offset: usize,
-        removed_offset: usize,
-        new_content_offset: usize,
-    },
+    /// The cell area is compact: the move is made, then the header and the
+    /// pointer array are rewritten.
+    CompactMove(CompactLeafRemoval),
     /// The page was rebuilt into this new image.
     Rebuilt(PageData),
 }
@@ -12618,187 +12767,21 @@ impl<P: PageWriter> BtCursor<P> {
         // Every check that can refuse the delete runs before any page byte
         // changes: the compact branches only plan the move, which may then be
         // made in the transaction's own staged image of the leaf.
-        let rewrite = if compact_cell_area && ptrs_descend {
-            let deleted_ptr = usize::from(ptrs[delete_idx]);
-            let deleted_upper = if delete_idx == 0 {
-                self.usable_size as usize
-            } else {
-                usize::from(ptrs[delete_idx - 1])
-            };
-            if deleted_ptr >= deleted_upper {
-                return Err(FrankenError::DatabaseCorrupt {
-                    detail: "compact table leaf cell offsets are not monotone".to_owned(),
-                });
-            }
-            let deleted_size = deleted_upper - deleted_ptr;
-            let old_content_offset = header.content_offset(self.usable_size);
-            if old_content_offset > deleted_ptr {
-                return Err(FrankenError::DatabaseCorrupt {
-                    detail: "compact table leaf content offset exceeds deleted cell".to_owned(),
-                });
-            }
-            let new_content_offset =
-                old_content_offset
-                    .checked_add(deleted_size)
-                    .ok_or_else(|| FrankenError::DatabaseCorrupt {
-                        detail: "table leaf cell size overflow during delete defragmentation"
-                            .to_owned(),
-                    })?;
-            if new_content_offset > self.usable_size as usize || new_content_offset < ptr_array_end
-            {
-                return Err(FrankenError::DatabaseCorrupt {
-                    detail: "table leaf cell content overlaps pointer array during delete defragmentation"
-                        .to_owned(),
-                });
-            }
-
-            // The cells below the removed one move up by its size. Their
-            // pointers follow it in the array and are all lower than it (the
-            // order was checked above), so each raised pointer stays below
-            // `deleted_upper`, itself a pointer or the usable size: none can
-            // leave the u16 range. Converting each pointer separately cost
-            // 2,300 instructions per delete on a 150-cell leaf.
-            let pointer_shift =
-                u16::try_from(deleted_size).map_err(|_| FrankenError::DatabaseCorrupt {
-                    detail: format!(
-                        "table leaf cell size {} exceeds u16 range on page {}",
-                        deleted_size,
-                        leaf_page_no.get()
-                    ),
-                })?;
-            for ptr_slot in &mut ptrs[delete_idx + 1..] {
-                *ptr_slot += pointer_shift;
-            }
-            ptrs.remove(delete_idx);
-            header.first_freeblock = 0;
-            header.fragmented_free_bytes = 0;
-            header.cell_content_offset =
-                u32::try_from(new_content_offset).map_err(|_| FrankenError::DatabaseCorrupt {
-                    detail: format!(
-                        "table leaf cell content offset {} exceeds u32 range on page {}",
-                        new_content_offset,
-                        leaf_page_no.get()
-                    ),
-                })?;
-
-            header.cell_count =
-                u16::try_from(ptrs.len()).map_err(|_| FrankenError::DatabaseCorrupt {
-                    detail: format!(
-                        "table leaf page {} cell count exceeds u16 range during delete",
-                        leaf_page_no.get()
-                    ),
-                })?;
-
-            TableLeafDeleteRewrite::CompactMove {
-                old_content_offset,
-                removed_offset: deleted_ptr,
-                new_content_offset,
-            }
-        } else if compact_cell_area && self.usable_size <= 4096 {
-            let deleted_ptr = usize::from(ptrs[delete_idx]);
-
-            // Compact table leaves have a contiguous physical cell-content
-            // interval. The deleted cell's byte extent is bounded by the next
-            // higher physical cell pointer (or the usable page end), independent
-            // of logical/key pointer order. Updates often disturb pointer order,
-            // so use this linear physical-neighbor scan instead of sorting all
-            // cell pointers just to recover the same interval.
-            let mut seen_offsets = [0_u64; 64];
-            let mut deleted_upper = self.usable_size as usize;
-            for (idx, &off) in ptrs.iter().enumerate() {
-                let ptr = usize::from(off);
-                if ptr >= self.usable_size as usize {
-                    return Err(FrankenError::DatabaseCorrupt {
-                        detail: "compact table leaf cell offset exceeds usable page size"
-                            .to_owned(),
-                    });
-                }
-                let seen_word = &mut seen_offsets[ptr / 64];
-                let seen_bit = 1_u64 << (ptr % 64);
-                if (*seen_word & seen_bit) != 0 {
-                    return Err(FrankenError::DatabaseCorrupt {
-                        detail:
-                            "compact table leaf cell offsets are not monotone: duplicate offset"
-                                .to_owned(),
-                    });
-                }
-                *seen_word |= seen_bit;
-
-                if idx != delete_idx && ptr > deleted_ptr && ptr < deleted_upper {
-                    deleted_upper = ptr;
-                }
-            }
-
-            if deleted_ptr >= deleted_upper {
-                return Err(FrankenError::DatabaseCorrupt {
-                    detail: "compact table leaf cell offsets are not monotone".to_owned(),
-                });
-            }
-            let deleted_size = deleted_upper - deleted_ptr;
-            let old_content_offset = header.content_offset(self.usable_size);
-            if old_content_offset > deleted_ptr {
-                return Err(FrankenError::DatabaseCorrupt {
-                    detail: "compact table leaf content offset exceeds deleted cell".to_owned(),
-                });
-            }
-            let new_content_offset =
-                old_content_offset
-                    .checked_add(deleted_size)
-                    .ok_or_else(|| FrankenError::DatabaseCorrupt {
-                        detail: "table leaf cell size overflow during delete defragmentation"
-                            .to_owned(),
-                    })?;
-            if new_content_offset > self.usable_size as usize || new_content_offset < ptr_array_end
-            {
-                return Err(FrankenError::DatabaseCorrupt {
-                    detail: "table leaf cell content overlaps pointer array during delete defragmentation"
-                        .to_owned(),
-                });
-            }
-            for ptr_slot in &mut ptrs {
-                let ptr = usize::from(*ptr_slot);
-                if ptr < deleted_ptr {
-                    let adjusted = ptr.checked_add(deleted_size).ok_or_else(|| {
-                        FrankenError::DatabaseCorrupt {
-                            detail: "table leaf cell offset overflow during delete".to_owned(),
-                        }
-                    })?;
-                    *ptr_slot =
-                        u16::try_from(adjusted).map_err(|_| FrankenError::DatabaseCorrupt {
-                            detail: format!(
-                                "table leaf cell offset {} exceeds u16 range on page {}",
-                                adjusted,
-                                leaf_page_no.get()
-                            ),
-                        })?;
-                }
-            }
-
-            ptrs.remove(delete_idx);
-            header.first_freeblock = 0;
-            header.fragmented_free_bytes = 0;
-            header.cell_content_offset =
-                u32::try_from(new_content_offset).map_err(|_| FrankenError::DatabaseCorrupt {
-                    detail: format!(
-                        "table leaf cell content offset {} exceeds u32 range on page {}",
-                        new_content_offset,
-                        leaf_page_no.get()
-                    ),
-                })?;
-
-            header.cell_count =
-                u16::try_from(ptrs.len()).map_err(|_| FrankenError::DatabaseCorrupt {
-                    detail: format!(
-                        "table leaf page {} cell count exceeds u16 range during delete",
-                        leaf_page_no.get()
-                    ),
-                })?;
-
-            TableLeafDeleteRewrite::CompactMove {
-                old_content_offset,
-                removed_offset: deleted_ptr,
-                new_content_offset,
-            }
+        let compact_move = if compact_cell_area {
+            plan_compact_leaf_removal(
+                &mut ptrs,
+                &mut header,
+                delete_idx,
+                ptrs_descend,
+                self.usable_size,
+                ptr_array_end,
+                leaf_page_no,
+            )?
+        } else {
+            None
+        };
+        let rewrite = if let Some(plan) = compact_move {
+            TableLeafDeleteRewrite::CompactMove(plan)
         } else {
             let mut page_data = self.stack[depth - 1].page_data.clone();
             let mut cells_to_move = std::mem::take(&mut self.defrag_cells_scratch);
@@ -12913,20 +12896,18 @@ impl<P: PageWriter> BtCursor<P> {
         };
 
         let (refreshed_page_data, page_to_write) = match rewrite {
-            TableLeafDeleteRewrite::CompactMove {
-                old_content_offset,
-                removed_offset,
-                new_content_offset,
-            } => {
+            TableLeafDeleteRewrite::CompactMove(plan) => {
                 let mut move_cells = |page_bytes: &mut [u8]| {
-                    if old_content_offset < removed_offset {
-                        page_bytes
-                            .copy_within(old_content_offset..removed_offset, new_content_offset);
+                    if plan.old_content_offset < plan.removed_cell {
+                        page_bytes.copy_within(
+                            plan.old_content_offset..plan.removed_cell,
+                            plan.new_content_offset,
+                        );
                     }
                     header.write(page_bytes, header_offset);
                     cell::write_cell_pointers(page_bytes, header_offset, &header, &ptrs);
                     if scrub_cells {
-                        page_bytes[old_content_offset..new_content_offset].fill(0);
+                        page_bytes[plan.old_content_offset..plan.new_content_offset].fill(0);
                     }
                 };
                 if let Some(rewritten) =
@@ -13058,12 +13039,72 @@ impl<P: PageWriter> BtCursor<P> {
             self.defrag_ptrs_scratch = ptrs;
             return Err(err);
         }
-        ptrs.remove(delete_idx);
 
-        // Defragment the page to reclaim the space used by the deleted cell.
-        // This avoids maintaining a complex freeblock list and keeps fragmented_free_bytes at 0.
+        // Reclaim the deleted cell's space by compacting the page, so it keeps
+        // no freeblock list and fragmented_free_bytes stays 0.
         let ptr_array_end =
-            header_offset + usize::from(header.page_type.header_size()) + ptrs.len() * 2;
+            header_offset + usize::from(header.page_type.header_size()) + (ptrs.len() - 1) * 2;
+        let scrub_cells = self.pager.secure_delete_mode().scrubs_cells();
+
+        // A compact page (bd-nbmnl): only the cells below the removed one move,
+        // as one block, which is the page the defragmentation below would
+        // write. Index keys arrive out of order, so an index leaf's pointers
+        // rarely descend and take the physical-neighbor scan.
+        let no_free_gaps = header.first_freeblock == 0 && header.fragmented_free_bytes == 0;
+        let ptrs_descend = no_free_gaps && cell_ptrs_are_descending(&ptrs);
+        let lowest_ptr = if ptrs_descend {
+            ptrs.last().copied()
+        } else {
+            ptrs.iter().copied().min()
+        };
+        let compact_cell_area = no_free_gaps
+            && lowest_ptr.is_some_and(|lowest| {
+                usize::from(lowest) == header.content_offset(self.usable_size)
+            });
+        let compact_move = if compact_cell_area {
+            match plan_compact_leaf_removal(
+                &mut ptrs,
+                &mut header,
+                delete_idx,
+                ptrs_descend,
+                self.usable_size,
+                ptr_array_end,
+                leaf_page_no,
+            ) {
+                Ok(plan) => plan,
+                Err(err) => {
+                    self.defrag_ptrs_scratch = ptrs;
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(plan) = compact_move {
+            let page_bytes = page_data.as_bytes_mut();
+            if plan.old_content_offset < plan.removed_cell {
+                page_bytes.copy_within(
+                    plan.old_content_offset..plan.removed_cell,
+                    plan.new_content_offset,
+                );
+            }
+            if scrub_cells && plan.new_content_offset > ptr_array_end {
+                page_bytes[ptr_array_end..plan.new_content_offset].fill(0);
+            }
+            header.write(page_bytes, header_offset);
+            cell::write_cell_pointers(page_bytes, header_offset, &header, &ptrs);
+            return self
+                .finish_leaf_cell_removal(
+                    cx,
+                    leaf_page_no,
+                    page_data,
+                    ptrs,
+                    delete_idx,
+                    overflow_head,
+                )
+                .await;
+        }
+        ptrs.remove(delete_idx);
 
         // OPT-A4: reuse the cursor-owned cells-to-move scratch; clear keeps
         // the backing allocation.
@@ -13133,8 +13174,7 @@ impl<P: PageWriter> BtCursor<P> {
 
             // Both secure modes erase the removed key and the stale copies
             // left behind by compaction on this already-modified page.
-            if self.pager.secure_delete_mode().scrubs_cells() && new_content_offset > ptr_array_end
-            {
+            if scrub_cells && new_content_offset > ptr_array_end {
                 page_bytes[ptr_array_end..new_content_offset].fill(0);
             }
 
@@ -13149,12 +13189,29 @@ impl<P: PageWriter> BtCursor<P> {
             header.write(page_bytes, header_offset);
             cell::write_cell_pointers(page_bytes, header_offset, &header, &ptrs);
         }
+        self.defrag_cells_scratch = cells_to_move;
+        self.finish_leaf_cell_removal(cx, leaf_page_no, page_data, ptrs, delete_idx, overflow_head)
+            .await
+    }
+
+    /// Writes the leaf a delete rewrote, gives the pointer scratch back, moves
+    /// the cursor to the entry after the removed one (or EOF), then frees the
+    /// removed cell's overflow chain.
+    async fn finish_leaf_cell_removal(
+        &mut self,
+        cx: &Cx,
+        leaf_page_no: PageNumber,
+        page_data: PageData,
+        ptrs: Vec<u16>,
+        delete_idx: usize,
+        overflow_head: Option<PageNumber>,
+    ) -> Result<(PageNumber, u16)> {
+        let depth = self.stack.len();
         let write_result = self
             .pager
             .write_page_data(cx, leaf_page_no, page_data)
             .await;
         self.defrag_ptrs_scratch = ptrs;
-        self.defrag_cells_scratch = cells_to_move;
         write_result?;
 
         // Refresh the stack entry.
@@ -25749,6 +25806,164 @@ mod tests {
                 "the late row's cell is the lowest on the page"
             );
             assert_each_delete_closes_exactly_its_own_gap(&disturbed, &rows).await;
+        });
+    }
+
+    /// The page a full defragmentation writes when it removes cell `removed`
+    /// from the leaf `original` (bd-nbmnl): every remaining cell sized from
+    /// its varints, then packed against the end of the usable space in
+    /// descending offset order, the scrub (when on) zeroing the free gap. This
+    /// is what every index-leaf delete wrote before the compact move.
+    fn defragmented_without(original: &[u8], removed: usize, scrub: bool) -> Vec<u8> {
+        let mut header = BtreePageHeader::parse(original, 0).unwrap();
+        let mut ptrs = cell::read_cell_pointers(original, &header, 0).unwrap();
+        ptrs.remove(removed);
+        let mut cells: Vec<(usize, usize, usize)> = ptrs
+            .iter()
+            .enumerate()
+            .map(|(index, &ptr)| {
+                let ptr = usize::from(ptr);
+                let size =
+                    cell::cell_on_page_size_fast(original, ptr, header.page_type, USABLE).unwrap();
+                (ptr, size, index)
+            })
+            .collect();
+        cells.sort_unstable_by_key(|cell| std::cmp::Reverse(cell.0));
+        let mut page = original.to_vec();
+        let mut end = USABLE as usize;
+        for (ptr, size, index) in cells {
+            end -= size;
+            page.copy_within(ptr..ptr + size, end);
+            ptrs[index] = u16::try_from(end).unwrap();
+        }
+        let ptr_array_end = usize::from(header.page_type.header_size()) + ptrs.len() * 2;
+        if scrub && end > ptr_array_end {
+            page[ptr_array_end..end].fill(0);
+        }
+        header.cell_count = u16::try_from(ptrs.len()).unwrap();
+        header.cell_content_offset = u32::try_from(end).unwrap();
+        header.first_freeblock = 0;
+        header.fragmented_free_bytes = 0;
+        header.write(&mut page, 0);
+        cell::write_cell_pointers(&mut page, 0, &header, &ptrs);
+        page
+    }
+
+    /// Delete each key of the root index leaf `original` in turn, each from a
+    /// fresh copy, and require the page the delete writes to equal
+    /// [`defragmented_without`] byte for byte, with the remaining keys read
+    /// back in order.
+    async fn assert_each_index_delete_matches_defragmentation(
+        original: &[u8],
+        keys: &[Vec<u8>],
+        mode: SecureDeleteMode,
+    ) {
+        let header = BtreePageHeader::parse(original, 0).unwrap();
+        let ptrs = cell::read_cell_pointers(original, &header, 0).unwrap();
+        assert_eq!(ptrs.len(), keys.len());
+        for (removed, removed_key) in keys.iter().enumerate() {
+            let mut store = MemPageStore::new(USABLE);
+            store.set_secure_delete_mode(mode);
+            store.pages.insert(2, original.to_vec());
+            let cx = Cx::new();
+            let mut cursor = BtCursor::new(store, pn(2), USABLE, false);
+            assert!(
+                cursor
+                    .index_move_to(&cx, removed_key)
+                    .await
+                    .unwrap()
+                    .is_found()
+            );
+            cursor.delete(&cx).await.unwrap();
+            let page = cursor.pager.read_page(&cx, pn(2)).await.unwrap();
+            assert!(
+                page == defragmented_without(original, removed, mode.scrubs_cells()),
+                "mode {mode:?}, removing key {removed}: the page differs from the defragmented one"
+            );
+            let mut remaining = keys.iter().filter(|key| *key != removed_key);
+            let mut positioned = cursor.first(&cx).await.unwrap();
+            while positioned {
+                let expected = remaining
+                    .next()
+                    .expect("the leaf holds a key the fixture does not");
+                assert_eq!(&cursor.payload(&cx).await.unwrap(), expected);
+                positioned = cursor.next(&cx).await.unwrap();
+            }
+            assert!(
+                remaining.next().is_none(),
+                "removing key {removed}: a key was lost"
+            );
+        }
+    }
+
+    #[test]
+    fn test_index_delete_moves_only_the_cells_below_the_removed_one() {
+        run_async(async {
+            // Distinct lengths: a pointer raised by any size but the removed
+            // cell's own lands inside another cell. More than 20 keys, so the
+            // full defragmentation's sort is the general one.
+            let keys: Vec<Vec<u8>> = (0_u8..40)
+                .map(|n| {
+                    let mut key = format!("{n:03}").into_bytes();
+                    key.extend(std::iter::repeat_n(b'a' + n % 26, usize::from(n % 11) + 1));
+                    key
+                })
+                .collect();
+            let modes = [SecureDeleteMode::Off, SecureDeleteMode::On];
+
+            // A leaf written in key order: its pointers descend.
+            let slices: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+            let ordered = build_leaf_index(&slices);
+            let ordered_header = BtreePageHeader::parse(&ordered, 0).unwrap();
+            let ordered_ptrs = cell::read_cell_pointers(&ordered, &ordered_header, 0).unwrap();
+            assert!(cell_ptrs_are_descending(&ordered_ptrs));
+            for mode in modes {
+                assert_each_index_delete_matches_defragmentation(&ordered, &keys, mode).await;
+            }
+
+            // The same keys inserted out of order, as index keys arrive: the
+            // pointers follow key order, the cells insertion order.
+            let mut store = MemPageStore::with_empty_index(pn(2), USABLE);
+            store.set_secure_delete_mode(SecureDeleteMode::Off);
+            let cx = Cx::new();
+            let mut cursor = BtCursor::new(store, pn(2), USABLE, false);
+            for step in 0..keys.len() {
+                cursor
+                    .index_insert(&cx, &keys[(step * 17) % keys.len()])
+                    .await
+                    .unwrap();
+            }
+            let disturbed = cursor.pager.read_page(&cx, pn(2)).await.unwrap();
+            let disturbed_header = BtreePageHeader::parse(&disturbed, 0).unwrap();
+            let disturbed_ptrs =
+                cell::read_cell_pointers(&disturbed, &disturbed_header, 0).unwrap();
+            assert_eq!(disturbed_header.cell_count, 40, "one leaf holds every key");
+            assert!(!cell_ptrs_are_descending(&disturbed_ptrs));
+            assert_eq!(disturbed_header.first_freeblock, 0);
+            assert_eq!(disturbed_header.fragmented_free_bytes, 0);
+            for mode in modes {
+                assert_each_index_delete_matches_defragmentation(&disturbed, &keys, mode).await;
+            }
+
+            // Negative case: a page with fragmented bytes is not compact. Open
+            // a 3-byte gap above the lowest cell and record it: only the full
+            // defragmentation closes it, so a compact move taken here would
+            // leave the gap and differ from the reference page.
+            let mut gapped = ordered.clone();
+            let lowest = usize::from(*ordered_ptrs.last().unwrap());
+            let lowest_size =
+                cell::cell_on_page_size_fast(&ordered, lowest, ordered_header.page_type, USABLE)
+                    .unwrap();
+            gapped.copy_within(lowest..lowest + lowest_size, lowest - 3);
+            let mut gapped_header = ordered_header;
+            gapped_header.cell_content_offset = u32::try_from(lowest - 3).unwrap();
+            gapped_header.fragmented_free_bytes = 3;
+            gapped_header.write(&mut gapped, 0);
+            let mut gapped_ptrs = ordered_ptrs.clone();
+            *gapped_ptrs.last_mut().unwrap() -= 3;
+            cell::write_cell_pointers(&mut gapped, 0, &gapped_header, &gapped_ptrs);
+            assert_each_index_delete_matches_defragmentation(&gapped, &keys, SecureDeleteMode::Off)
+                .await;
         });
     }
 

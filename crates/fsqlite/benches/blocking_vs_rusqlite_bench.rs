@@ -1,6 +1,7 @@
 //! `fsqlite::blocking` against rusqlite on what a Rust application does: a
 //! prepared rowid lookup, a prepared index lookup, prepared INSERTs in one
-//! transaction, autocommit INSERTs, and ad hoc UPDATE text. Each workload is
+//! transaction, autocommit INSERTs, ad hoc UPDATE text, and prepared UPDATEs
+//! and DELETEs with foreign keys enabled. Each workload is
 //! written once and compiled against both APIs, so both engines run the same
 //! code, in this process, on file-backed WAL databases of the same contents,
 //! interleaved per round (the incumbent is live, never a remembered number).
@@ -130,6 +131,85 @@ macro_rules! workload {
                 }
                 (2_000_u64, changed as u64)
             }
+            // An application that turns foreign keys on, as ORMs do, writing
+            // a table no foreign key touches (bd-eywmw).
+            "fk_update" => {
+                conn.execute_batch("PRAGMA foreign_keys = ON; BEGIN").expect("begin");
+                let mut changed = 0_usize;
+                {
+                    let mut stmt = conn
+                        .prepare("UPDATE t SET b = ?1 WHERE id = ?2")
+                        .expect("prepare");
+                    for i in 0..5_000 {
+                        changed += stmt
+                            .execute($m::params![format!("f{i}-{round}"), key(i)])
+                            .expect("update");
+                    }
+                }
+                conn.execute_batch("COMMIT; PRAGMA foreign_keys = OFF").expect("commit");
+                (5_000_u64, changed as u64)
+            }
+            "fk_delete" => {
+                conn.execute_batch("PRAGMA foreign_keys = ON; BEGIN").expect("begin");
+                let mut changed = 0_usize;
+                {
+                    let mut delete = conn
+                        .prepare("DELETE FROM t WHERE id = ?1")
+                        .expect("prepare");
+                    let mut insert = conn
+                        .prepare("INSERT INTO t VALUES (?1, ?2, ?3)")
+                        .expect("prepare");
+                    for i in 0..5_000 {
+                        let id = key(i);
+                        changed += delete.execute([id]).expect("delete");
+                        insert
+                            .execute($m::params![id, (id * 7_919) % ROWS, format!("row-{id}")])
+                            .expect("reinsert");
+                    }
+                }
+                conn.execute_batch("COMMIT; PRAGMA foreign_keys = OFF").expect("commit");
+                (10_000_u64, changed as u64)
+            }
+            // The same two through the indexed column `a` (a permutation of
+            // 0..ROWS, so each key names one row): a WHERE the prepared rowid
+            // lanes do not take.
+            "fk_update_index" => {
+                conn.execute_batch("PRAGMA foreign_keys = ON; BEGIN").expect("begin");
+                let mut changed = 0_usize;
+                {
+                    let mut stmt = conn
+                        .prepare("UPDATE t SET b = ?1 WHERE a = ?2")
+                        .expect("prepare");
+                    for i in 0..2_000 {
+                        changed += stmt
+                            .execute($m::params![format!("g{i}-{round}"), (key(i) * 7_919) % ROWS])
+                            .expect("update");
+                    }
+                }
+                conn.execute_batch("COMMIT; PRAGMA foreign_keys = OFF").expect("commit");
+                (2_000_u64, changed as u64)
+            }
+            "fk_delete_index" => {
+                conn.execute_batch("PRAGMA foreign_keys = ON; BEGIN").expect("begin");
+                let mut changed = 0_usize;
+                {
+                    let mut delete = conn
+                        .prepare("DELETE FROM t WHERE a = ?1")
+                        .expect("prepare");
+                    let mut insert = conn
+                        .prepare("INSERT INTO t VALUES (?1, ?2, ?3)")
+                        .expect("prepare");
+                    for i in 0..2_000 {
+                        let id = key(i);
+                        changed += delete.execute([(id * 7_919) % ROWS]).expect("delete");
+                        insert
+                            .execute($m::params![id, (id * 7_919) % ROWS, format!("row-{id}")])
+                            .expect("reinsert");
+                    }
+                }
+                conn.execute_batch("COMMIT; PRAGMA foreign_keys = OFF").expect("commit");
+                (4_000_u64, changed as u64)
+            }
             other => panic!("unknown workload {other}"),
         }
     }};
@@ -223,6 +303,10 @@ const WORKLOADS: &[&str] = &[
     "insert_txn",
     "insert_autocommit",
     "adhoc_update",
+    "fk_update",
+    "fk_delete",
+    "fk_update_index",
+    "fk_delete_index",
 ];
 
 fn elf_sha256() -> String {
