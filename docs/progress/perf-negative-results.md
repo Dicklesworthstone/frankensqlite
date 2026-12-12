@@ -94,6 +94,55 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-12 - KEPT (LANDED 74d1d801c; bd-pjuj8: `DELETE FROM t` with no WHERE empties the table and index b-trees with Clear instead of deleting row by row; insert_txn, whose rounds each open with `DELETE FROM u` of 20,000 rows, 3.54x -> 2.86x stock 3.54.1 live, -16.8% fsqlite time, about 3.7 ms less per 20,000-row DELETE)
+
+- Target: a DELETE with no WHERE, RETURNING, ORDER BY or LIMIT on a main-schema rowid or WITHOUT ROWID table that
+  no trigger, foreign key (as child or parent) or virtual table involves. Stock compiles it to `OP_Clear` per b-tree
+  (its truncate optimization); fsqlite deleted every row and index entry through the cursor. Touched:
+  `crates/fsqlite-btree/src/cursor.rs` (`clear_tree`: frees every page below the root and empties the root; the
+  bounded subtree teardown now shares its frontier walk), `crates/fsqlite-vdbe/src/engine.rs` (Opcode::Clear on
+  storage b-trees, change count through p3), `crates/fsqlite-vdbe/src/lib.rs` (Clear is no longer memdb-only; root
+  usage is a write), `crates/fsqlite-vdbe/src/codegen.rs` (`codegen_delete_truncate`),
+  `crates/fsqlite-core/src/connection.rs` (`delete_may_truncate`, the eligibility check).
+- Ledger preflight: no entry tried a storage-backed Clear for DELETE. The 2026-05-06 single-freeblock compact
+  table-leaf DELETE rejection is a different lever (per-row).
+- Arms: A = ca1e0a741 (ELF 710331616f537bee), B = A + this change (ELF e881d0b231a5f554), both built locally with
+  release-perf; blocking_vs_rusqlite_bench self-reports its ELF sha256; bundled rusqlite 3.54.1 live and
+  interleaved in every process. thinkstation1 (Threadripper PRO 5975WX), governor performance, 8 alternated passes.
+  - insert_txn fsqlite 1,081 -> 898 ns/row, B/A median 0.832 [0.810, 0.856]; F/C 3.54x -> 2.86x. The workload
+    times `DELETE FROM u` of the previous round's 20,000 rows, BEGIN, 20,000 prepared INSERTs, COMMIT and a count,
+    so the saving is the DELETE's: (1,081 - 898) x 20,000 = 3.7 ms per DELETE. Stock runs the same statement.
+  - point_rowid control 1.003 [0.982, 1.009]. A/A 0.99-1.00.
+  - Prediction -18% insert_txn; kill line under 5%: not hit.
+- Gate (rch hz4, 2026-12-12): clippy -D warnings fsqlite-btree, fsqlite-vdbe, fsqlite-core; new test
+  bd_pjuj8_delete_truncate_clear 8/0 (truncate vs stock with overflow rows and a UNIQUE index, next rowid,
+  AUTOINCREMENT sequence kept, rollback, WITHOUT ROWID change count, triggers/FK/filters keep the row path, two
+  concurrent-writer cases); the delete suites 44/2, the two failures being real_reader_gauge_tracks_held_snapshots,
+  red on base (bd-63bdn); btree lib 609/0; vdbe lib 1355/0; core lib 4309/0; fsqlite lib 773/0.
+- Remaining: insert_txn is still 2.86x stock; the prepared INSERT itself is the rest.
+- Retry / extend when: a profile shows a whole-table DELETE that `delete_may_truncate` refuses (a trigger, a
+  foreign key, a WHERE that is always true) costing a named workload, with stock's plan for the same statement
+  checked first.
+
+## 2026-12-12 - KEPT (LANDED c5de53e2c; bd-w4pr1.23: `fsqlite::blocking::block_on` pins the caller's future in place instead of moving it twice; insert_txn 3.44x -> 2.89x stock 3.54.1 live, -15.3% fsqlite time; point_rowid -7.9%)
+
+- Target: `block_on` moved its future into the `maybe_grow` closure and again into `drive_on_current_stack`, which
+  pinned it: two copies of the whole state machine per blocking call, 6,664 bytes each for a prepared execute.
+  Touched: `crates/fsqlite/src/blocking.rs` (pin once in `block_on`, pass `Pin<&mut F>`).
+- Ledger preflight: 2026-12-11 bd-j0270 (boxing cold awaits shrank the future, the copies stayed); 2026-11-10
+  facade-driver entry (the park-based driver this keeps).
+- Arms: A = ca1e0a741 (ELF 710331616f537bee), B = A + this change (ELF aa745813d2a26cda), both built locally with
+  release-perf in one clone; stock 3.54.1 live and interleaved in every process. thinkstation1, governor
+  performance, 8 alternated passes; B/A of fsqlite ns, median [min, max]:
+  - insert_txn 1,056 -> 886, 0.847 [0.807, 0.898]; F/C 3.44x -> 2.89x.
+  - point_rowid 2,395 -> 2,202, 0.921 [0.900, 0.952] (a blocking call per row, so the copies were per row too).
+  - point_index 0.971 [0.909, 1.042]; insert_autocommit 0.946 [0.892, 1.004]; adhoc_update 0.966 [0.906, 1.003].
+  - A/A 0.97-1.00.
+- Gate (rch hz3, 2026-12-12): blocking-facade targets (bd_8svl6, bd_w9s20, compat_tests) 103/0; fsqlite-c-api 77/0;
+  fsqlite lib 773/0; clippy -D warnings fsqlite and fsqlite-c-api all targets.
+- Remaining: the async API inside one block_on is still 824 ns per prepared INSERT; that is engine time.
+- Retry / extend when: fsqlite-c-api's per-call driver shows the same move in a profile (it has its own driver).
+
 ## 2026-12-11 - KEPT (LANDED; bd-w4pr1.7 L1+L2+L3: one-row-per-transaction writers, mt-mvcc-bench separate tables 8w 18,756 -> 22,501 wps [+20.0%], 4w +22.1%, 2w +16.2%; shared tables 8w +4.3%, 4w +8.9%, 2w +8.9%; writer CPU per transaction -17..-21% at 2-8 writers on separate tables; stock 3.54.1 live in every run and every row still loses [F/C 0.29-0.62]: MAINTENANCE, not a win)
 
 - Target: bd-w4pr1.7, where one-row-per-transaction writers stay flat as the writer count grows. The workload is
