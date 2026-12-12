@@ -94,6 +94,41 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-12 - KEPT (LANDED c1de6ce29; bd-gr02y: a keyed IdxDelete on a resident index leaf runs in the synchronous VDBE lane; fk_delete 4.12x -> 3.54x stock 3.54.1 live, fk_delete_index 3.08x -> 2.56x)
+
+- Target: the DELETE-then-reinsert rows (fk_delete, fk_delete_index), whose DELETE program left the synchronous lane at
+  its first IdxDelete (no synchronous arm) and resumed the awaited interpreter for every index entry. Touched:
+  `crates/fsqlite-btree/src/cursor.rs` (`try_index_delete_resident_sync`; `try_delete_table_leaf_cell_in_staged_image`
+  removes a cell whose pointers do not descend through `try_remove_compact_leaf_cell_in_staged_image`),
+  `crates/fsqlite-vdbe/src/engine.rs` (`execute_idx_delete_hot`, routed from `run_hot_opcodes_sync`).
+- Ledger preflight: bd-9oroq (the synchronous IdxInsert, landed b6a3eddf7) is the shape this follows; no entry
+  rejected a synchronous IdxDelete.
+- Arms: A = E (b3c71a6e4 + bd-9oroq + bd-589a3, ELF 2bfb5859), B = A + this change (ELF 9036a1f7); release-perf,
+  frame pointers, one clone; blocking_vs_rusqlite_bench self-reports its ELF sha256; bundled SQLite 3.54.1 live and
+  interleaved in every process.
+- Native (thinkstation1, 6 alternated ABBA passes): fk_delete B/A 0.860 [0.809, 0.895] (prediction 0.88-0.94, kill
+  0.97), F/C 4.12x -> 3.54x; fk_delete_index 0.882 [0.853, 0.913], F/C 3.08x -> 2.56x; controls point_rowid 1.005,
+  insert_txn 1.006, insert_index_txn 0.987, adhoc_update 0.979.
+- Callgrind: fk_delete 26,974M -> 26,755M Ir (-0.8%); insert_txn 22,403.1M -> 22,405.96M (+0.013%, under the 0.5%
+  kill). The wall gain is far larger than the Ir gain: the DELETE still yields at its first SeekRowid
+  (`try_table_seek_within_leaf` declines a dirty leaf and a fresh cursor's empty seek cache; awaited table_move_to and
+  table_advance_to run 35,000 times each), so the new IdxDelete and Delete arms run inside the async resume (74,484
+  resumes, unchanged). What went is the awaited index delete and its futures.
+- Keepers: fsqlite-btree `test_try_index_delete_resident_sync_deletes_what_the_awaited_idx_delete_deletes` and the
+  updated leaf-delete keeper; fsqlite-core `bd_gr02y_sync_index_delete_oracle` (local only). Mutations: skipping the
+  index pointer rewrite (btree keeper red at step 1, both oracle tests red); an off-by-one cell bound (keeper red at
+  step 148). A change count gated on an impossible p5 survived the oracle, because no keyed IdxDelete carries p5; the
+  shipped arm declines any p5 instead.
+- Test lesson: a two-writer oracle driven from one thread must roll a writer back as soon as its statement is refused
+  (and give both writers a short busy timeout). A refused statement keeps its transaction and page locks, as in stock,
+  and the other writer waited them out: 201 page-lock timeouts and a 1,005 s failure, on trunc without this change too.
+- Retry / extend: `DELETE FROM t WHERE id = ?` on a table with an index compiles to two passes (SeekRowid, RowSetAdd,
+  RowSetRead, a second SeekRowid, then the deletes) where stock 3.46/3.54 compiles one (SeekRowid, IdxDelete, Delete):
+  the rowid-target branch of `codegen_delete` never takes the one-pass route the scan branch has. A one-pass rowid
+  DELETE removes a seek and two opcodes without a synchronous arm per row. After that: a resident table descent for a
+  rowid seek the seek cache cannot answer, and a synchronous mid-table Insert for the reinsert (needs the concurrent
+  rowid claim and the rowid floor bump).
+
 ## 2026-12-12 - KEPT (LANDED c53231f2c; bd-589a3: a concurrent statement savepoint no longer counts the transaction's whole page-state map for a field only a unit test read; fk_delete -4.4% fsqlite time, 3.95x stock 3.54.1 live; `concurrent_savepoint` 3,725 -> 146 Ir a call)
 
 - Target: `concurrent_savepoint` (`crates/fsqlite-mvcc/src/begin_concurrent.rs`) filled
