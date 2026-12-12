@@ -94,6 +94,27 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-12 - REJECTED (bd-m1zet: the compact leaf delete planner's out-of-order branch without early exits or checked conversions; fk_delete B/A 1.014, fk_delete_index 1.007, kill line under -2%; the planner's own Ir fell only 9.7%)
+
+- Target: `plan_compact_leaf_removal` (`crates/fsqlite-btree/src/cursor.rs`), the branch for a leaf whose pointers do
+  not descend, which every fk_delete delete takes after its leaf's first reinsert. A callgrind line profile of fk_delete
+  put ~23 Ir a pointer and ~8.2k a call on it (70,000 calls, all timed: the table leaf and the index leaf of each
+  delete). The change split the scan into an exit-free min/max loop and a bitmap loop with a deferred duplicate check,
+  and shifted pointers with an unchecked u16 add behind a select, every corruption refusal kept.
+- Arms: A = f29c326c9 (ELF 26b2b26b0c4cd04a), B = a41e8768d + this change (ELF af3705b2ff435064; a41e8768d only
+  touched .beads), release-perf locally with frame pointers, stock 3.54.1 live and interleaved, thinkstation1,
+  6 ABBA passes: fk_delete 12,406 -> 12,583 ns (1.014), fk_delete_index 1.007, adhoc_update 0.992, insert_txn 0.976,
+  point_rowid 0.993.
+- Why: the loops did not vectorize. The release-perf baseline is SSE2, which has no unsigned 16-bit min or compare, so
+  the rewrite still cost ~22 Ir a pointer (self 575M -> 519M Ir). And the branches it removed were never mispredicted:
+  in wall time the planner is a few hundred nanoseconds of a 26 us pair, which callgrind's flat instruction count
+  overstates.
+- Retry when: a sampled profile (perf, not callgrind) puts plan_compact_leaf_removal above 5% of a named workload's
+  cycles, or the leaf keeps its pointers in descending order through reinserts (the descending branch is already
+  O(cells below)). The keeper written for it compares the planner with a sorting reference over shuffled compact
+  leaves and refuses duplicated and out-of-range offsets; it passes on the old planner too and can be revived with
+  any retry.
+
 ## 2026-12-12 - KEPT (LANDED 5e3cc7119; bd-mue5a: a SeekGE/SeekGT on a pager-backed index whose pages are all resident seeks in the VDBE's sync lane instead of yielding the whole statement to the async interpreter; point_index 5.62x -> 5.01x stock 3.54.1 live, -9.1% fsqlite time, -7.8% Ir)
 
 - Target: `execute_index_seek_hot` (`crates/fsqlite-vdbe/src/engine.rs`, renamed from
