@@ -6102,11 +6102,13 @@ impl ShardedPageCache {
 
     /// bd-05xlf / bd-i9v91: Return a shared immutable `Arc<[u8]>` instead of
     /// copying the page bytes or constructing a 48-byte `PageData` on misses.
-    /// `Option<Arc<[u8]>>` is 16 bytes (returned in two registers on x86_64),
-    /// narrower than `get_copy`'s 24-byte `Option<Vec<u8>>`.
+    /// `Option<Arc<[u8]>>` is two words (16 bytes, returned in two registers
+    /// on x86_64), narrower than `get_copy`'s three-word `Option<Vec<u8>>`.
     #[inline]
     pub fn get_shared_bytes(&self, page_no: PageNumber) -> Option<Arc<[u8]>> {
-        const _: () = assert!(std::mem::size_of::<Option<Arc<[u8]>>>() == 16);
+        const _: () = assert!(
+            std::mem::size_of::<Option<Arc<[u8]>>>() == 2 * std::mem::size_of::<usize>()
+        );
         // Fast path (bd-fzr07)
         if self.use_fast_path.load(Ordering::Relaxed)
             && let Some(ref fast) = self.fast_array

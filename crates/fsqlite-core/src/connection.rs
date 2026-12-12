@@ -16235,6 +16235,8 @@ struct CompiledCacheEntry {
 // bd-4ixqn: keep `CompiledCacheEntry` packed in its original 40-byte size
 // class (`String` 24B + `Arc` 8B + `Option<NonZeroU32>` 4B + 3x 1B flags +
 // 1B padding) so `Arc<CompiledCacheEntry>` never shifts glibc allocator bins.
+// The sizes are the 64-bit ones; wasm32 halves the pointer-sized fields.
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<CompiledCacheEntry>() == 40);
 
 /// How many statement trees of each kind [`RenderedStatements`] keeps.

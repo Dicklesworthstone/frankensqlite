@@ -6224,7 +6224,7 @@ type SharedDbFile<F> = Arc<AsyncRwLock<F>>;
 type LocalPagerFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + 'a>>;
 
 type CachedWalIndexHeaderSlot = Arc<
-    parking_lot::Mutex<
+    fsqlite_types::sync_primitives::Mutex<
         Option<(
             fsqlite_wal::wal_index::WalIndexHdr,
             [u8; fsqlite_wal::wal_index::WAL_INDEX_HDR_BYTES],
@@ -6944,7 +6944,7 @@ struct FastAsyncRwLockState<T> {
 }
 
 pub struct FastAsyncRwLock<T> {
-    state: parking_lot::Mutex<FastAsyncRwLockState<T>>,
+    state: fsqlite_types::sync_primitives::Mutex<FastAsyncRwLockState<T>>,
 }
 
 type AsyncRwLock<T> = FastAsyncRwLock<T>;
@@ -6963,7 +6963,7 @@ impl<T> std::fmt::Debug for FastAsyncRwLock<T> {
 impl<T> FastAsyncRwLock<T> {
     fn new(value: T) -> Self {
         Self {
-            state: parking_lot::Mutex::new(FastAsyncRwLockState {
+            state: fsqlite_types::sync_primitives::Mutex::new(FastAsyncRwLockState {
                 value: Some(Arc::new(value)),
                 readers: 0,
                 writer_active: false,
@@ -7053,7 +7053,7 @@ impl<T> std::ops::Deref for FastAsyncRwLockReadGuard<'_, T> {
 #[cold]
 #[inline(never)]
 fn wake_fast_async_rwlock_waiters<T>(
-    mut state: parking_lot::MutexGuard<'_, FastAsyncRwLockState<T>>,
+    mut state: fsqlite_types::sync_primitives::MutexGuard<'_, FastAsyncRwLockState<T>>,
 ) {
     let wakers: smallvec::SmallVec<[std::task::Waker; 4]> =
         state.waiters.drain(..).map(|(_, waker)| waker).collect();
@@ -28215,7 +28215,7 @@ where
                 freelist_repair_pending: open_freelist_entries_dropped > 0,
                 freelist_repair_dropped: open_freelist_entries_dropped,
                 wal_reader: None,
-                cached_wal_index_header: Arc::new(parking_lot::Mutex::new(None)),
+                cached_wal_index_header: Arc::new(fsqlite_types::sync_primitives::Mutex::new(None)),
                 wal_reader_join: WalReaderJoin::Open,
                 disowned_page_ledger: Some(Arc::clone(&group_commit_queue.disowned_pages)),
                 disowned_page_ledger_generation: Some(Arc::clone(
@@ -28781,7 +28781,7 @@ where
                 freelist_repair_pending: false,
                 freelist_repair_dropped: 0,
                 wal_reader: None,
-                cached_wal_index_header: Arc::new(parking_lot::Mutex::new(None)),
+                cached_wal_index_header: Arc::new(fsqlite_types::sync_primitives::Mutex::new(None)),
                 wal_reader_join: WalReaderJoin::Open,
                 disowned_page_ledger: Some(Arc::clone(&group_commit_queue.disowned_pages)),
                 disowned_page_ledger_generation: Some(Arc::clone(

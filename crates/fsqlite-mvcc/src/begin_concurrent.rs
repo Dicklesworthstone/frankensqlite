@@ -2834,6 +2834,9 @@ pub enum SsiResult {
 const PREPARED_PAGE_SET_INLINE_CAP: usize = 4;
 type PreparedPageSet = smallvec::SmallVec<[PageNumber; PREPARED_PAGE_SET_INLINE_CAP]>;
 
+// On 32-bit targets the inline buffer (16 bytes) outgrows a 12-byte `Vec`;
+// the layout claim above is about the 64-bit hosts the commit path runs on.
+#[cfg(target_pointer_width = "64")]
 const _: () =
     assert!(std::mem::size_of::<PreparedPageSet>() == std::mem::size_of::<Vec<PageNumber>>());
 const _: () = assert!(
