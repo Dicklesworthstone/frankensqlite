@@ -94,6 +94,35 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-12 - KEPT (LANDED ce9d13ce9; bd-go24j: a prepared DML statement is boxed apart from its autocommit begin and commit; insert_index_txn 5.65x -> 5.31x stock 3.54.1 live)
+
+- Target: every prepared INSERT, UPDATE and DELETE boxed `execute_prepared_dml_entry`, a 15,392-byte future
+  (rustc -Zprint-type-sizes, release-perf), so each statement copied 15 KB to the heap. Its size came from awaits
+  the statement does not suspend in with a transaction open: the autocommit begin and resolve, the table-program
+  lane's own begin and resolve, REPLACE-victim FK enforcement, the insert dispatcher's direct-insert fallback, FK
+  and AUTOINCREMENT awaits, statement-end FK validation and the memdb reload after a failed statement. Touched:
+  `crates/fsqlite-core/src/connection.rs` (`execute_prepared_dml_entry` boxes either `execute_prepared_dml_statement`
+  or `execute_prepared_dml_autocommit_entry`; the cold awaits go through `fsqlite_types::boxed_future`).
+- Ledger preflight: bd-j0270 (2026-12-11, KEPT) boxed the two cold awaits of the prepared execute path; the
+  2026-12-11 NOT BUILT entry rejects boxing a hot await. Every await boxed here is cold with a transaction open.
+- Arms: A = df4b3caed (ELF 65e3b91f), B = A + this change (ELF e48baf34); release-perf, frame pointers, one clone;
+  bundled SQLite 3.54.1 live and interleaved in every process.
+- Sizes: an in-transaction INSERT copies 2,624 bytes (was 15,392), an in-transaction UPDATE/DELETE 1,712; the
+  autocommit entry is 10,456.
+- Native, B/A median of fsqlite ns [per-round range], 8 alternated rounds: insert_index_txn 0.920 [0.878, 0.945],
+  F/C 5.65x -> 5.31x; insert_txn 0.991; point_rowid 0.997; adhoc_update 0.990; 16 rounds: point_index 1.005
+  [0.984, 1.050], insert_autocommit 0.997 [0.902, 1.075].
+- Callgrind of the timed loop: insert_index_txn 7.20G -> 5.03G Ir (-30%, mostly the copy, which callgrind counts per
+  byte); insert_txn -0.3%; point_index +0.009%; insert_autocommit -0.14%.
+- Prediction miss: insert_txn was predicted -8% to -20%. Its rows take the synchronous direct-append lane and never
+  enter the DML entry.
+- Keeper: `autocommit_txn_tests::prepared_dml_statement_future_stays_small_beside_the_autocommit_entry` requires the
+  statement future under half the autocommit entry's; with the REPLACE-victim await put back inline it fails
+  (12,392 B beside 12,624 B).
+- Retry / extend: the autocommit entry (10,456 B) still copies its whole future once per autocommit statement; its
+  size is the begin and resolve chain, whose largest awaitee is the write commit (bd-bvlwy, the same commit future
+  sizes every prepared query).
+
 ## 2026-12-12 - KEPT, KILL LINE CROSSED (65fdb4150; bd-2pzjz: a rowid SeekRowid the seek cache misses descends resident pages in the synchronous VDBE lane; fk_delete 0.975 wall, -9.0k Ir a DELETE, 83% of it a copy callgrind counts per byte)
 
 - Target: `execute_seek_rowid_hot` (`crates/fsqlite-vdbe/src/engine.rs`) had only the seek cache's within-leaf seek, so
