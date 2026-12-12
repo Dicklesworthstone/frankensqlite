@@ -101,13 +101,15 @@ fn cases() -> Vec<(&'static str, Vec<SqliteValue>, usize, usize)> {
             2,
             2,
         ),
-        // On m the planner picks m_ak, whose second term this WHERE does not
-        // pin, so the leading term probes alone.
+        // On m, stock 3.54.1 ranks m_ax first for this WHERE (`SEARCH m USING
+        // INDEX m_ax (a=? AND x=?)`, SeekGE and IdxGT over 2), as fsqlite
+        // does since bd-j7m37; x is typeless, so the bind joins the prefix.
+        // (Pinned at 1 while fsqlite picked m_ak and probed `a` alone.)
         (
             "SELECT id, v FROM m WHERE a = ?1 AND x = ?2 AND v > 0",
             vec![int(1), int(7)],
-            1,
-            1,
+            2,
+            2,
         ),
         // A typeless column compares raw, so a bind there is seek-safe
         // without coercion: 7 finds the integer rows, '7' the text rows.

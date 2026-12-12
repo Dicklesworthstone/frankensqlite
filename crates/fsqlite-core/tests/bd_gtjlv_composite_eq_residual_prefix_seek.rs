@@ -66,10 +66,14 @@ const QUERIES: &[(&str, usize)] = &[
     ("SELECT id, v FROM n WHERE a = 1 AND k = 7 AND v IS NOT NULL", 2),
     // A NOCASE key term compared under NOCASE (the column's own collation) joins
     // the prefix, as in stock 3.54.1 (`SEARCH m USING INDEX m_ak (a=? AND k=?)`,
-    // SeekGE over 2 fields). Typeless second terms stay out of the prefix.
+    // SeekGE over 2 fields).
     ("SELECT id, v FROM m WHERE a = 1 AND k = 'k1' AND v > 0", 2),
-    ("SELECT id, v FROM m WHERE a = 1 AND x = 7 AND v > 0", 1),
-    ("SELECT id, v FROM m WHERE a = 1 AND x = '7' AND v > 0", 1),
+    // A typeless key term compares raw, so `x = 7` and `x = '7'` pin m_ax's
+    // second field, and stock 3.54.1 ranks m_ax first for them (`SEARCH m
+    // USING INDEX m_ax (a=? AND x=?)`, SeekGE over 2), as fsqlite does since
+    // bd-j7m37. (Pinned at 1 while fsqlite picked m_ak and probed `a` alone.)
+    ("SELECT id, v FROM m WHERE a = 1 AND x = 7 AND v > 0", 2),
+    ("SELECT id, v FROM m WHERE a = 1 AND x = '7' AND v > 0", 2),
 ];
 
 async fn rows_f(conn: &Connection, sql: &str) -> Vec<Vec<String>> {
