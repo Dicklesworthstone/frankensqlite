@@ -94,6 +94,38 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-12 - KEPT (LANDED 93cd3bec1; bd-rrzfs: index binary-search probes read the probed cell's record straight from the page instead of parsing the cell; point_index -6.6% Ir a query, insert_index_txn 6.05x -> 5.61x stock 3.54.1 live)
+
+- Target: every probe of an index binary search over a page image (`try_binary_search_index_page_local` and the awaited
+  leaf and interior searches in `crates/fsqlite-btree/src/cursor.rs`) ran `CellRef::parse` and built the leading
+  value: about 390 Ir a probe on point_index, against about 40 for stock's record compare. `LocalIndexCells::record`
+  reads the record from the cell pointer, optional left child and payload-size varint, and answers only where the
+  record lies whole on the page; any other cell goes to the parse path unchanged. The leading term decodes with
+  `decode_scalar_value`.
+- Ledger preflight: 2026-11-14 rejected stripping frames from the table seek (LTO had inlined them; what stayed was the
+  varint decode, the bounds checks and per-probe cancellation). This removes the parse and the value construction. The
+  2026-05-14 revert hoisted cancellation out of a retained DELETE search; here the synchronous search checks once a
+  page, and its caller checks every page.
+- Arms: A = main + bd-gr02y (ELF 9036a1f7), B = A + this change (ELF e334a7cb); release-perf, frame pointers, one
+  clone; bundled SQLite 3.54.1 live and interleaved in every process; thinkstation1, 10 alternated ABBA rounds.
+- Native, B/A median [per-round range]: point_index 0.989 [0.961, 1.035]; insert_index_txn 0.963 [0.888, 0.993],
+  F/C 6.05x -> 5.61x; fk_update_index 0.950; fk_delete_index 0.974; controls point_rowid 1.005 [0.984, 1.019],
+  insert_txn 1.010 [0.932, 1.083].
+- Callgrind: point_index 53,045 -> 49,562 Ir a query (-6.6%; prediction -2.0k to -4.5k met), the binary search 2,341 ->
+  1,144 Ir a call; insert_index_txn 51,904 -> 49,069 Ir an insert (-5.5%), the synchronous index insert 10.6k -> 7.8k;
+  point_rowid -0.08% a query, insert_txn -0.13% on its inserts.
+- Prediction miss: point_index wall was predicted -3% to -8% and came in at -1.1%. Its wall is mostly the read
+  transaction's begin and commit (about 44k cycles a query, largely kernel), which the Ir count does not see.
+- Keepers: fsqlite-btree `test_local_index_cell_records_are_what_parsing_the_cell_finds` (every cell shape on leaf and
+  interior pages, including overflow, a zero left child, a payload past the page end, a cell at the page end and a cut
+  payload-size varint). Mutations: accepting a payload a million bytes past max_local, and declining a left child of
+  [9; 4] instead of [0; 4], each turn it red.
+- Retry / extend: point_index's remaining cost is the read transaction's begin and commit (begin_pager_txn 8.7k Ir,
+  the autocommit commit 4.6k) and `DecodedPageMemo::remember` for one-shot cursors; the first waits for the owner's
+  tamper-resistance decision (path-identity probes, the WAL certificate), the second is an open lever. A probe
+  now costs about 190 Ir (1,144 Ir a search, about 6 probes a search) against stock's 40: retry the probe only once
+  point_index's binary search is again above 5% of its Ir.
+
 ## 2026-12-12 - KEPT (LANDED c1de6ce29; bd-gr02y: a keyed IdxDelete on a resident index leaf runs in the synchronous VDBE lane; fk_delete 4.12x -> 3.54x stock 3.54.1 live, fk_delete_index 3.08x -> 2.56x)
 
 - Target: the DELETE-then-reinsert rows (fk_delete, fk_delete_index), whose DELETE program left the synchronous lane at
