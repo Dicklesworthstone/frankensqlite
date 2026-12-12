@@ -94,6 +94,43 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-12 - KEPT (LANDED a6481b0aa; bd-9olbs: an index search orders a cell by a TEXT leading probe term straight from the page when the term compares with BINARY, as the INTEGER probe does; a TEXT-keyed NOT EXISTS over 200k rows 5.39x -> 4.44x stock 3.54.1 in user instructions (-17.7%), a TEXT join -17.6%, 100k inserts into a TEXT index -7.0%)
+
+- Target: the two index binary searches in `crates/fsqlite-btree/src/cursor.rs`, reached by every index seek and
+  every index insert. A probe whose first term is TEXT took the full comparison on every step: an awaited payload
+  read, the record-profile scope twice, a header walk into a SmallVec and the per-term collation lookup, about
+  700 Ir a step (callgrind, symbolized CLI: 17.8 steps and 3 page loads per seek, 14,000 Ir per seek). The
+  INTEGER leading probe (bd-w4pr1.13.15) becomes `LeadingProbe` with a TEXT term: when the index compares stored
+  UTF-8 bytes and its first key term has no named collation, a cell held whole on its page whose validated leading
+  field is TEXT is ordered by `binary_text_cmp` of the field against the probe text, reversed for DESC. Equal
+  texts, a non-TEXT stored term, a malformed record, an overflowing cell and a collated first term keep the full
+  comparison.
+- Ledger preflight: 2026-11-12 WIN bd-w4pr1.13.15 (the INTEGER probe; its "still open" is that probe's own cost,
+  not TEXT); no entry tried a TEXT leading order.
+- Arms: the fsqlite CLI built locally with release-perf, A = main 7d57230d4 (ELF e4c7b95627f50573), B = A + this
+  change (ELF 485b65f27b4b0da4), against the stock 3.54.1 shell (ELF e82be4ba9f1c98b4), alternated, 5 runs each,
+  median, thinkstation1; user instructions from perf stat (spread under 0.03%) and wall; every answer equal to
+  stock's. Files built by stock: p(c TEXT UNIQUE) and ch(z TEXT), 200,000 rows each.
+  - NOT EXISTS (SELECT 1 FROM p WHERE p.c = ch.z): 3,535.2M -> 2,909.4M Ir, B/A 0.823; stock 655.3M (5.39x ->
+    4.44x); wall 0.348 -> 0.301 s, stock 0.071 s.
+  - ch JOIN p ON p.c = ch.z: 3,561.7M -> 2,935.9M, 0.824 (6.36x -> 5.24x); wall 0.347 -> 0.293 s, stock 0.062.
+  - 100,000 out-of-order inserts into a TEXT-indexed table (:memory:): 4,256.2M -> 3,959.0M, 0.930 (5.44x ->
+    5.06x); wall 0.414 -> 0.388 s.
+  - controls, Ir B/A 1.0000 both: an INTEGER PRIMARY KEY NOT EXISTS (445.1M, 1.25x stock) and 200k rowid
+    lookups into a 1M-row table (1,829.8M, 3.98x stock).
+  - Prediction -20% to -30% on the NOT EXISTS: missed (-17.7%). Kill line under -10%: not hit.
+- Gate (local thinkstation1, rch hz4 offline, 2026-12-12): clippy -D warnings fsqlite-btree all targets; btree lib
+  612/0 three runs; 26 index suites 294 passed, and the two bd_gtjlv probe-width pins red on 7d57230d4 without this
+  change (stale since bd-j7m37 picks stock's m_ax; re-pinned in 53a0570fc); vdbe lib 1329/0; core lib 4309/0.
+  Mutation: swapping binary_text_cmp's arguments fails both new tests. The commit also makes
+  copy_profile_thread_override_isolates_concurrent_threads tolerate other threads' records (it failed 3 of 3
+  full btree runs once the new seek test existed; base 3 of 3 clean); an override-ignoring mutant still fails it.
+- Remaining: a TEXT seek is still 4.4x stock; the fast order still validates the whole header and the loop still
+  parses each visited cell (`parse_cell_at_uncached`, ~108 Ir) and checks cancellation every step.
+- Retry / extend when: a profile of a named workload shows the full comparison on a collated (NOCASE, RTRIM)
+  first key term above 10% of its time; or bd-w4pr1.13.15's step cost is attacked (one-byte header and serial-type
+  shortcut, cell parse) for both probe classes.
+
 ## 2026-12-12 - KEPT (LANDED 4a194c6c7; bd-6dt1u: a correlated EXISTS whose equalities pin two leading key terms of a multi-column index seeks that index; a composite foreign key's NOT EXISTS on 50,000 x 50,000 rows 2.196 s -> 0.068 s on a file, stock 3.54.1 0.0128 s live; PRAGMA foreign_key_check 2.262 s -> 0.072 s, stock 0.0096 s)
 
 - Target: `emit_exists_subquery` in `crates/fsqlite-vdbe/src/codegen.rs` had a rowid probe and a single-column
