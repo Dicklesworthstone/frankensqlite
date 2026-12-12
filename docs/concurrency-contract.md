@@ -27,9 +27,10 @@ issues whose common cause was never named.
   The two-writer receipt in `bd-6hdwo.7/.8` proves overlapping disjoint-page
   transactions, not arbitrary high-concurrency churn.
 - **Single-process, single-Connection across threads**: *not supported by
-  API*. `Connection` is `!Send + !Sync` by construction. Spawn one
-  Connection per OS thread against the same file-backed database and
-  coordinate below the Connection API.
+  API*. `Connection` is `Send` but not `Sync` by construction: it can move to
+  another thread between operations, but two threads cannot use it at once.
+  Spawn one Connection per concurrently working OS thread against the same
+  file-backed database and coordinate below the Connection API.
 - **Multi-process, multi-writer WAL**: *partial, bounded by measured harness
   scale*.
   The `swarm_multiprocess` harness exists (`crates/fsqlite-e2e/src/bin/swarm_multiprocess.rs`)
@@ -295,7 +296,7 @@ see "Intended: multi-reader, single-writer WAL" below.
 
 **Obligation on callers**: open one Connection per logical worker;
 do not try to share a single `Connection` across OS threads — it is
-`!Send + !Sync` and will not compile.
+not `Sync` and will not compile.
 
 ### Intended: multi-reader, single-writer WAL
 

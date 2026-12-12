@@ -8,10 +8,10 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
-fn latest(conn: &Connection) -> (u64, Rc<TimeTravelImage>) {
+fn latest(conn: &Connection) -> (u64, Arc<TimeTravelImage>) {
     let snapshots = conn.time_travel_snapshots.borrow();
     let snapshot = snapshots.last().expect("committed history");
-    (snapshot.commit_seq, Rc::clone(&snapshot.image))
+    (snapshot.commit_seq, Arc::clone(&snapshot.image))
 }
 
 async fn exec(conn: &Connection, statements: &[&str]) {

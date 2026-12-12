@@ -121,7 +121,7 @@ pub(super) struct TxnReplayState {
     /// Reusable transaction replay buffer; `log.active` tracks whether it holds
     /// an active recording so steady-state `BEGIN ... COMMIT` transactions reuse
     /// `entries`, `rowid_reads`, and `sql_arena` heap capacity without per-call
-    /// `Rc<str>` allocations (bd-ih8ak).
+    /// `Arc<str>` allocations (bd-ih8ak).
     log: RefCell<TxnReplayLog>,
     /// Depth of public SQL calls in progress; only the outermost one records.
     call_depth: Cell<u32>,
@@ -244,7 +244,7 @@ struct ReplayCall {
 
 struct CommitReplayCall {
     kind: ReplayCallKind,
-    sql: Rc<str>,
+    sql: Arc<str>,
     params: Vec<SqliteValue>,
 }
 
@@ -874,7 +874,7 @@ impl Connection {
             {
                 let commit_call = CommitReplayCall {
                     kind,
-                    sql: Rc::from(sql),
+                    sql: Arc::from(sql),
                     params: params.to_vec(),
                 };
                 let started = scope.started.unwrap_or_else(Instant::now);

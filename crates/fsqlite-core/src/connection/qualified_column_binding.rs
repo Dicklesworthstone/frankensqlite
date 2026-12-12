@@ -323,7 +323,7 @@ impl Connection {
                     &mut query,
                     None,
                 );
-                let _view_sql = self.enter_source_sql(Rc::clone(&view.create_sql));
+                let _view_sql = self.enter_source_sql(Arc::clone(&view.create_sql));
                 let resolved = Self::deduplicate_relation_column_names(
                     self.select_result_column_names(&query, &[], &mut Vec::new()),
                 );

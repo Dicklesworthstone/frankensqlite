@@ -13,13 +13,12 @@
 //! no write commit became visible since the allocating transaction's snapshot
 //! (see [`ConcurrentRowIdAllocator::allocate_one_above_visible_max`]).
 
-use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use foldhash::fast::FixedState;
-use fsqlite_types::sync_primitives::Mutex;
+use fsqlite_types::sync_primitives::{Mutex, MutexGuard, OwnerCell};
 use fsqlite_types::{RowId, RowIdMode, SchemaEpoch, TableId};
 use tracing::{debug, error, info, warn};
 
@@ -895,17 +894,22 @@ impl SessionRowIdCache {
     }
 }
 
-/// Single-threaded connection-scoped cell wrapping [`SessionRowIdCache`] with
-/// zero-borrow `has_ranges` + `last_single_session` fast gates (bd-w4pr1.9).
+/// Connection-scoped cell wrapping [`SessionRowIdCache`] with lock-free
+/// `has_ranges` + `last_single_session` fast gates (bd-w4pr1.9).
 ///
-/// 1-row autocommit and 1-row explicit transactions bypass `RefCell` completely
+/// 1-row autocommit and 1-row explicit transactions bypass the lock completely
 /// on both allocation (`allocate_one_above_visible_max`) and commit teardown
-/// (`has_ranges() == false`), paying zero `RefCell` borrows and zero slot setup.
+/// (`has_ranges() == false`), paying no lock and no slot setup.
+///
+/// One connection uses it at a time; it is `Sync` only so the connection that
+/// owns it can move between threads (bd-a85uz). The gates are relaxed atomics
+/// (plain loads and stores on x86-64), and the cache is an [`OwnerCell`],
+/// whose conflicting borrow fails loudly as the `RefCell` it replaces did.
 #[derive(Debug, Default)]
 pub struct SharedSessionRowIdCache {
-    has_ranges: Cell<bool>,
-    last_single_session: Cell<u64>,
-    inner: RefCell<SessionRowIdCache>,
+    has_ranges: AtomicBool,
+    last_single_session: AtomicU64,
+    inner: OwnerCell<SessionRowIdCache>,
 }
 
 impl SharedSessionRowIdCache {
@@ -913,9 +917,9 @@ impl SharedSessionRowIdCache {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            has_ranges: Cell::new(false),
-            last_single_session: Cell::new(0),
-            inner: RefCell::new(SessionRowIdCache::new()),
+            has_ranges: AtomicBool::new(false),
+            last_single_session: AtomicU64::new(0),
+            inner: OwnerCell::new(SessionRowIdCache::new()),
         }
     }
 
@@ -924,7 +928,29 @@ impl SharedSessionRowIdCache {
     #[inline]
     #[must_use]
     pub fn has_ranges(&self) -> bool {
-        self.has_ranges.get()
+        self.has_ranges.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    #[track_caller]
+    fn inner(&self) -> MutexGuard<'_, SessionRowIdCache> {
+        self.inner.borrow_mut()
+    }
+
+    #[inline]
+    fn last_single_session(&self) -> u64 {
+        self.last_single_session.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn set_last_single_session(&self, session_id: u64) {
+        self.last_single_session
+            .store(session_id, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn set_has_ranges(&self, has_ranges: bool) {
+        self.has_ranges.store(has_ranges, Ordering::Relaxed);
     }
 
     /// Allocate one implicit rowid through the zero-borrow row-1 fast path or
@@ -942,7 +968,7 @@ impl SharedSessionRowIdCache {
         statement: u64,
         begin_generation: u64,
     ) -> Result<RowId, RowIdAllocError> {
-        if !self.has_ranges.get() && self.last_single_session.get() != session_id {
+        if !self.has_ranges() && self.last_single_session() != session_id {
             let rowid = allocator.allocate_one_above_visible_max(
                 key,
                 visible_max,
@@ -952,12 +978,12 @@ impl SharedSessionRowIdCache {
                 statement,
                 begin_generation,
             )?;
-            self.last_single_session.set(session_id);
+            self.set_last_single_session(session_id);
             return Ok(rowid);
         }
-        let mut inner = self.inner.borrow_mut();
-        if !self.has_ranges.get() {
-            inner.last_single_session = self.last_single_session.get();
+        let mut inner = self.inner();
+        if !self.has_ranges() {
+            inner.last_single_session = self.last_single_session();
         }
         let res = inner.allocate_above_visible_max(
             allocator,
@@ -969,14 +995,14 @@ impl SharedSessionRowIdCache {
             statement,
             begin_generation,
         );
-        if !self.has_ranges.get() && !inner.is_empty() {
-            self.has_ranges.set(true);
+        if !self.has_ranges() && !inner.is_empty() {
+            self.set_has_ranges(true);
         }
         res
     }
 
-    /// Reclaim an unlanded implicit rowid, skipping the `RefCell` completely
-    /// when no batch ranges are active.
+    /// Reclaim an unlanded implicit rowid, skipping the lock completely when
+    /// no batch ranges are active.
     #[inline]
     pub fn rewind_unlanded_one(
         &self,
@@ -985,17 +1011,16 @@ impl SharedSessionRowIdCache {
         key: AllocatorKey,
         unlanded_rowid: i64,
     ) {
-        if !self.has_ranges.get() {
+        if !self.has_ranges() {
             allocator.rewind_unlanded_one(session_id, key, unlanded_rowid);
             return;
         }
-        self.inner
-            .borrow_mut()
+        self.inner()
             .rewind_unlanded_one(allocator, session_id, key, unlanded_rowid);
     }
 
-    /// Rewind all allocations for `statement`, skipping the `RefCell` when no
-    /// batch ranges are active.
+    /// Rewind all allocations for `statement`, skipping the lock when no batch
+    /// ranges are active.
     #[inline]
     pub fn rewind_statement(
         &self,
@@ -1003,12 +1028,11 @@ impl SharedSessionRowIdCache {
         session_id: u64,
         statement: u64,
     ) {
-        if !self.has_ranges.get() {
+        if !self.has_ranges() {
             allocator.rewind_statement(session_id, statement);
             return;
         }
-        self.inner
-            .borrow_mut()
+        self.inner()
             .rewind_statement(allocator, session_id, statement);
     }
 
@@ -1021,19 +1045,17 @@ impl SharedSessionRowIdCache {
         session_id: u64,
         key: AllocatorKey,
     ) -> bool {
-        if !self.has_ranges.get() {
+        if !self.has_ranges() {
             return false;
         }
-        self.inner
-            .borrow_mut()
-            .flush_key_to(allocator, session_id, key)
+        self.inner().flush_key_to(allocator, session_id, key)
     }
 
     /// Flush all unused cached tails for `session_id` and clear the cache.
     /// Zero-cost no-op when `has_ranges()` is `false`.
     #[inline]
     pub fn flush_all_to(&self, allocator: &ConcurrentRowIdAllocator, session_id: u64) {
-        if !self.has_ranges.get() {
+        if !self.has_ranges() {
             return;
         }
         self.flush_all_to_slow(allocator, session_id);
@@ -1042,15 +1064,15 @@ impl SharedSessionRowIdCache {
     #[cold]
     #[inline(never)]
     fn flush_all_to_slow(&self, allocator: &ConcurrentRowIdAllocator, session_id: u64) {
-        self.inner.borrow_mut().flush_all_to(allocator, session_id);
-        self.last_single_session.set(0);
-        self.has_ranges.set(false);
+        self.inner().flush_all_to(allocator, session_id);
+        self.set_last_single_session(0);
+        self.set_has_ranges(false);
     }
 
     /// Drop all locally cached ranges without touching the shared allocator.
     #[inline]
     pub fn clear(&self) {
-        if !self.has_ranges.get() {
+        if !self.has_ranges() {
             return;
         }
         self.clear_slow();
@@ -1059,9 +1081,9 @@ impl SharedSessionRowIdCache {
     #[cold]
     #[inline(never)]
     fn clear_slow(&self) {
-        self.inner.borrow_mut().clear();
-        self.last_single_session.set(0);
-        self.has_ranges.set(false);
+        self.inner().clear();
+        self.set_last_single_session(0);
+        self.set_has_ranges(false);
     }
 }
 

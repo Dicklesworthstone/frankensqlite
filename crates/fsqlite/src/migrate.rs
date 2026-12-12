@@ -1039,9 +1039,8 @@ mod tests {
                 let db_path_str = db_path_str.clone();
                 let barrier = Arc::clone(&barrier);
                 let migration = migration.clone();
-                // Each OS thread drives its own runtime: `Connection` is
-                // !Send + !Sync, so the connection must be opened, used, and
-                // dropped entirely inside the thread that owns it.
+                // Each OS thread drives its own runtime and opens, uses and
+                // drops its own connection, as concurrent writers do.
                 thread::spawn(move || {
                     let mut applied = false;
                     asupersync::test_utils::run_test(|| async {

@@ -39,8 +39,8 @@ use fsqlite_types::{
 // instead of PureFunc. Arity is part of the key: a custom max/1 must not turn
 // scalar max(x,y) into an aggregate, while a custom max/2 must replace that
 // scalar-shaped built-in call. A thread-local avoids threading the keys through
-// dozens of internal codegen helpers. Connection is !Send/!Sync so all codegen
-// runs on a single thread.
+// dozens of internal codegen helpers. The keys are installed and restored
+// around each synchronous codegen call, so they never outlive it on a thread.
 
 thread_local! {
     static CUSTOM_AGG_KEYS: RefCell<Vec<(String, FunctionArity)>> = const { RefCell::new(Vec::new()) };

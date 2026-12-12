@@ -260,7 +260,7 @@ use fsqlite_types::serial_type::{
     serial_type_for_blob, serial_type_for_integer, serial_type_for_text, serial_type_len,
     varint_len, write_varint,
 };
-use fsqlite_types::sync_primitives::{Instant, SystemTime};
+use fsqlite_types::sync_primitives::{Instant, OwnerCell, SharedOwnerCell, SystemTime};
 use fsqlite_types::value::{
     SqlLikeFastPathKind, SqlLikeFastPathMatcher, SqliteValue, binary_text_cmp,
     classify_sql_like_fast_path, format_sqlite_float, sql_like_cased,
@@ -9832,7 +9832,9 @@ struct PreparedDirectSimpleInsert {
     row_values: Vec<Expr>,
     compiled_row_values: Option<Vec<PreparedDirectSimpleInsertExpr>>,
     prebuilt_constant_record: Option<Vec<u8>>,
-    cached_record_header: RefCell<Option<PrecomputedRecordHeader>>,
+    /// An owner cell: the plan is shared by `Arc` and must leave the
+    /// connection `Send` (bd-a85uz).
+    cached_record_header: OwnerCell<Option<PrecomputedRecordHeader>>,
     cursor_page_size: PageSize,
     cursor_reserved_per_page: u8,
     columns: Vec<ColumnInfo>,
@@ -10070,11 +10072,11 @@ enum SyncDirectInsertOutcome {
 enum SyncAutocommitDirectInsertHandoff {
     Resolve {
         cached_entry: Arc<PreparedCacheEntry>,
-        dispatch: Rc<PreparedPrecompiledDml>,
+        dispatch: Arc<PreparedPrecompiledDml>,
     },
     InsertFallback {
         cached_entry: Arc<PreparedCacheEntry>,
-        dispatch: Rc<PreparedPrecompiledDml>,
+        dispatch: Arc<PreparedPrecompiledDml>,
         prior_error: Option<FrankenError>,
     },
     RollbackError {
@@ -11029,16 +11031,16 @@ enum PreparedDmlDispatch {
     Deferred(Arc<Statement>),
     /// Execute through a dedicated prepared-DML helper that reuses the cached
     /// program without keeping the full AST alive.
-    Precompiled(Rc<PreparedPrecompiledDml>),
+    Precompiled(Arc<PreparedPrecompiledDml>),
 }
 
 #[derive(Clone)]
 struct PreparedStatementTemplate {
-    canonical_sql: Rc<str>,
+    canonical_sql: Arc<str>,
     /// Original user SQL text (see `PreparedStatement::original_sql`); carried
     /// through the prepared cache so cache-instantiated handles can also
     /// transparently re-prepare on same-connection DDL (GH #239).
-    original_sql: Rc<str>,
+    original_sql: Arc<str>,
     program: Arc<VdbeProgram>,
     expression_postprocess: Option<ExpressionPostprocess>,
     distinct: bool,
@@ -11068,8 +11070,8 @@ struct PreparedStatementTemplate {
 impl PreparedStatementTemplate {
     fn from_statement(stmt: &PreparedStatement<'_>, commit_epoch: u64) -> Self {
         Self {
-            canonical_sql: Rc::clone(&stmt.sql),
-            original_sql: Rc::clone(&stmt.original_sql),
+            canonical_sql: Arc::clone(&stmt.sql),
+            original_sql: Arc::clone(&stmt.original_sql),
             program: Arc::clone(&stmt.program),
             expression_postprocess: stmt.expression_postprocess.clone(),
             distinct: stmt.distinct,
@@ -11148,14 +11150,14 @@ impl PreparedStatementTemplate {
 
     fn instantiate<'conn>(&self, conn: &'conn Connection) -> PreparedStatement<'conn> {
         PreparedStatement {
-            sql: Rc::clone(&self.canonical_sql),
-            original_sql: Rc::clone(&self.original_sql),
+            sql: Arc::clone(&self.canonical_sql),
+            original_sql: Arc::clone(&self.original_sql),
             program: Arc::clone(&self.program),
             func_registry: Some(Arc::clone(&*conn.func_registry.borrow())),
             expression_postprocess: self.expression_postprocess.clone(),
             distinct: self.distinct,
             distinct_collations: self.distinct_collations.clone(),
-            db: self.table_backed.then(|| Rc::clone(&conn.db)),
+            db: self.table_backed.then(|| Arc::clone(&conn.db)),
             schema_cookie: self.schema_cookie,
             schema_generation: self.schema_generation,
             local_ddl_epoch: self.local_ddl_epoch,
@@ -11182,13 +11184,13 @@ struct PreparedCacheEntry {
 }
 
 pub struct PreparedStatement<'conn> {
-    sql: Rc<str>,
+    sql: Arc<str>,
     /// Original user SQL text passed to `Connection::prepare` (before any
     /// canonicalization). Retained so the statement can be transparently
     /// re-prepared against the current schema on SQLITE_SCHEMA (GH #239),
     /// mirroring stock SQLite's `sqlite3Reprepare`, which recompiles from the
     /// original text so `SELECT *` re-expands to include newly added columns.
-    original_sql: Rc<str>,
+    original_sql: Arc<str>,
     program: Arc<VdbeProgram>,
     func_registry: Option<Arc<FunctionRegistry>>,
     expression_postprocess: Option<ExpressionPostprocess>,
@@ -11196,7 +11198,7 @@ pub struct PreparedStatement<'conn> {
     distinct_collations: Vec<Option<String>>,
     /// For table-backed SELECT, the statement must execute against the same
     /// MemDatabase as the Connection that prepared it.
-    db: Option<Rc<RefCell<MemDatabase>>>,
+    db: Option<Arc<SharedOwnerCell<MemDatabase>>>,
     /// Schema cookie captured at prepare time (bd-3mmj). Used by the
     /// engine's `ReadCookie` opcode and prepared-statement invalidation.
     schema_cookie: u32,
@@ -11565,6 +11567,10 @@ impl<'conn> PreparedStatement<'conn> {
     {
         let swapped = self.reprepared_statement();
         let current = swapped.as_deref().unwrap_or(self);
+        // The prepared paths below copy the connection's statement state only
+        // when they detect a use of the change counters, and several fast
+        // paths copy nothing, so it is projected here, once per call.
+        current.conn.sync_change_tracking_context();
         match op(current).await {
             Err(FrankenError::SchemaChanged)
                 if current.schema_change_is_reprepareable() && can_retry() => {}
@@ -12047,14 +12053,14 @@ impl PreparedStatement<'_> {
 
     fn clone_with_program(&self, program: Arc<VdbeProgram>) -> Self {
         Self {
-            sql: Rc::clone(&self.sql),
-            original_sql: Rc::clone(&self.original_sql),
+            sql: Arc::clone(&self.sql),
+            original_sql: Arc::clone(&self.original_sql),
             program,
             func_registry: self.func_registry.clone(),
             expression_postprocess: self.expression_postprocess.clone(),
             distinct: self.distinct,
             distinct_collations: self.distinct_collations.clone(),
-            db: self.db.as_ref().map(Rc::clone),
+            db: self.db.as_ref().map(Arc::clone),
             schema_cookie: self.schema_cookie,
             schema_generation: self.schema_generation,
             local_ddl_epoch: self.local_ddl_epoch,
@@ -13230,7 +13236,7 @@ struct ViewDef {
     /// The canonical `CREATE VIEW ...` SQL text (as stored in `sqlite_master` /
     /// `sqlite_temp_master`) whose bytes `query`'s AST spans index (`bd-onefg`,
     /// `bd-i95tk`).
-    create_sql: Rc<str>,
+    create_sql: Arc<str>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -13607,7 +13613,7 @@ struct TriggerFrameSchema {
 struct CachedTriggerFrameSchema {
     target_schema: Option<String>,
     target_name: String,
-    schema: Rc<TriggerFrameSchema>,
+    schema: Arc<TriggerFrameSchema>,
 }
 
 /// bd-fpr5g lever 4: boxed per-connection cache of static `TriggerFrameSchema`
@@ -13647,7 +13653,7 @@ fn value_matches_column_affinity(value: &SqliteValue, affinity: Option<TypeAffin
 
 #[derive(Debug, Clone)]
 struct TriggerFrame<'a> {
-    schema: Rc<TriggerFrameSchema>,
+    schema: Arc<TriggerFrameSchema>,
     old_row: Option<Cow<'a, [SqliteValue]>>,
     new_row: Option<Cow<'a, [SqliteValue]>>,
     /// Actual rowid of the OLD/NEW row, used to resolve the `rowid`/`oid`/
@@ -13859,12 +13865,12 @@ impl Drop for StatementSavepointDepthGuard<'_> {
 /// `finish` unwinds (`end_statement(true)`) so early `?` returns or cancelled
 /// futures cannot leave a stale mark on `MemDatabase::statement_undo_marks`.
 struct MemDbStatementGuard<'a> {
-    db: &'a Rc<RefCell<MemDatabase>>,
+    db: &'a Arc<SharedOwnerCell<MemDatabase>>,
     active: bool,
 }
 
 impl<'a> MemDbStatementGuard<'a> {
-    fn enter(db: &'a Rc<RefCell<MemDatabase>>) -> Self {
+    fn enter(db: &'a Arc<SharedOwnerCell<MemDatabase>>) -> Self {
         db.borrow_mut().begin_statement();
         Self { db, active: true }
     }
@@ -14150,13 +14156,13 @@ fn trigger_when_template_truth(
         schema_generation,
         frame,
     );
-    let template = Rc::new(TriggerWhenTemplate::bind(shape, when, frame));
+    let template = Arc::new(TriggerWhenTemplate::bind(shape, when, frame));
     let mut templates = connection.trigger_when_templates.borrow_mut();
     templates.retain(|kept| kept.shape.schema_generation == schema_generation);
     if templates.len() >= TRIGGER_BODY_TEMPLATE_LIMIT {
         templates.clear();
     }
-    templates.push(Rc::clone(&template));
+    templates.push(Arc::clone(&template));
     drop(templates);
     let guard = template.guard.as_ref()?;
     #[cfg(test)]
@@ -16300,7 +16306,7 @@ impl Drop for TopLevelStatementGuard<'_> {
 /// Pushes one SQL text onto `Connection::source_sql_stack` for the lifetime of
 /// a derived-table column-name resolution or view expansion scope (`bd-onefg`).
 struct SourceSqlGuard<'a> {
-    stack: &'a RefCell<Vec<Rc<str>>>,
+    stack: &'a RefCell<Vec<Arc<str>>>,
 }
 
 impl Drop for SourceSqlGuard<'_> {
@@ -16324,7 +16330,7 @@ struct RenderedStatement<T> {
     /// address check cannot suffer ABA reuse and skips deep AST `PartialEq`.
     source_guard: Option<(Arc<Statement>, usize)>,
     tree: T,
-    text: Rc<str>,
+    text: Arc<str>,
     key: u64,
 }
 
@@ -16351,7 +16357,7 @@ struct RenderedStatements {
 /// or shared with an earlier one of the same tree.
 enum DispatchStatementText {
     Rendered(String),
-    Remembered(Rc<str>),
+    Remembered(Arc<str>),
 }
 
 impl std::ops::Deref for DispatchStatementText {
@@ -16415,7 +16421,7 @@ mod rendered_statement_tests {
                         (
                             DispatchStatementText::Remembered(first),
                             DispatchStatementText::Remembered(second),
-                        ) => assert!(Rc::ptr_eq(first, second), "one text, not two renderings"),
+                        ) => assert!(Arc::ptr_eq(first, second), "one text, not two renderings"),
                         _ => panic!("a statement with bound parameters is remembered"),
                     }
                     assert_eq!(key, again_key);
@@ -16803,7 +16809,7 @@ struct TableExecutionRuntimeInputs {
 struct TimeTravelSnapshotEntry {
     commit_seq: u64,
     timestamp_ns: u64,
-    image: Rc<TimeTravelImage>,
+    image: Arc<TimeTravelImage>,
 }
 
 /// The committed state a time-travel snapshot reproduces.
@@ -17114,7 +17120,7 @@ struct DirectSimpleInsertMruEntry {
     reverse_unordered_selects: bool,
     ignore_check_constraints: bool,
     cached_entry: Arc<PreparedCacheEntry>,
-    dispatch: Rc<PreparedPrecompiledDml>,
+    dispatch: Arc<PreparedPrecompiledDml>,
 }
 
 /// bd-o7leh: the leaf the last prepared direct insert below its table's
@@ -17566,7 +17572,7 @@ pub struct Connection {
     path: String,
     /// In-memory execution image shared with the VDBE engine.
     /// Kept in sync with pager-backed state and used for compatibility fallback paths.
-    db: Rc<RefCell<MemDatabase>>,
+    db: Arc<SharedOwnerCell<MemDatabase>>,
     /// Pager-backed storage backend used by default execution paths.
     #[allow(dead_code)] // Referenced by selected runtime paths depending on query shape.
     pager: PagerBackend,
@@ -18371,7 +18377,7 @@ pub struct Connection {
     /// first concurrent VDBE execution and shared with `VdbeEngine` via `Rc` so
     /// direct-insert-only and 1-row autocommit paths pay zero heap allocation
     /// and zero `RefCell` borrow overhead.
-    concurrent_rowid_cache: std::cell::OnceCell<Rc<SharedSessionRowIdCache>>,
+    concurrent_rowid_cache: std::cell::OnceCell<Arc<SharedSessionRowIdCache>>,
     /// Private `:memory:` direct-DML roots already registered with the
     /// concurrent write surface for the current session. Direct mutation
     /// fast paths can update transaction-local state before any page bytes are
@@ -18712,7 +18718,7 @@ pub struct Connection {
     /// derived-table (view, FROM-subquery, CTE) expression column names
     /// resolved. The top entry is the innermost active scope: a view's
     /// `create_sql` while inside a view body, or the active statement's SQL.
-    source_sql_stack: RefCell<Vec<Rc<str>>>,
+    source_sql_stack: RefCell<Vec<Arc<str>>>,
     /// bd-5310l: validated-statement cache lookups that hit / missed.
     validated_statement_hits: Cell<u64>,
     validated_statement_misses: Cell<u64>,
@@ -18751,10 +18757,10 @@ pub struct Connection {
     prepared_cache: RefCell<LruCache<u64, Arc<PreparedCacheEntry>>>,
     /// bd-fpr5g lever 3a: trigger body statements bound once for every
     /// firing row of the same frame shape (`Connection::trigger_body_template`).
-    trigger_body_templates: RefCell<Vec<Rc<TriggerBodyTemplate>>>,
+    trigger_body_templates: RefCell<Vec<Arc<TriggerBodyTemplate>>>,
     /// bd-fpr5g W2: trigger WHEN guards bound once for every firing row of
     /// the same frame shape (`trigger_when_template_truth`).
-    trigger_when_templates: RefCell<Vec<Rc<TriggerWhenTemplate>>>,
+    trigger_when_templates: RefCell<Vec<Arc<TriggerWhenTemplate>>>,
     /// bd-fpr5g lever 4: boxed per-connection cache of static `TriggerFrameSchema`
     /// descriptors keyed by `(schema_generation, schema.version,
     /// temp_table_names.version, shadowed_main_tables.version)`.
@@ -18836,7 +18842,7 @@ pub struct Connection {
     /// against one snapshot decode its pages once (bd-jdjee). Holding the
     /// image `Rc` keys the cache by identity and keeps it valid after the ring
     /// evicts that snapshot.
-    time_travel_materialized: RefCell<Option<(Rc<TimeTravelImage>, MemDatabase)>>,
+    time_travel_materialized: RefCell<Option<(Arc<TimeTravelImage>, MemDatabase)>>,
     /// Armed when a `:memory:` time-travel capture point (DDL or explicit
     /// COMMIT) leaves the row mirror stale; consumed by the next read
     /// statement outside a transaction, which rebuilds the mirror once
@@ -19738,12 +19744,12 @@ impl<T> Drop for RefCellRestoreGuard<'_, T> {
 }
 
 struct MemDatabaseRestoreGuard<'a> {
-    db: &'a RefCell<MemDatabase>,
+    db: &'a SharedOwnerCell<MemDatabase>,
     live_db: Option<MemDatabase>,
 }
 
 impl<'a> MemDatabaseRestoreGuard<'a> {
-    fn new(db: &'a RefCell<MemDatabase>, snapshot: MemDatabase) -> Self {
+    fn new(db: &'a SharedOwnerCell<MemDatabase>, snapshot: MemDatabase) -> Self {
         Self {
             db,
             live_db: Some(db.replace(snapshot)),
@@ -20542,7 +20548,7 @@ impl Connection {
         let collation_registry = Arc::new(Mutex::new(default_collation_registry()));
         let mut conn = Self {
             path,
-            db: Rc::new(RefCell::new(MemDatabase::new())),
+            db: Arc::new(SharedOwnerCell::new(MemDatabase::new())),
             pager,
             active_txn: RefCell::new(None),
             recycled_txn: RefCell::new(None),
@@ -21358,7 +21364,7 @@ impl Connection {
         let collation_registry = Arc::new(Mutex::new(default_collation_registry()));
         let mut conn = Self {
             path,
-            db: Rc::new(RefCell::new(MemDatabase::new())),
+            db: Arc::new(SharedOwnerCell::new(MemDatabase::new())),
             pager,
             active_txn: RefCell::new(None),
             recycled_txn: RefCell::new(None),
@@ -26097,9 +26103,15 @@ impl Connection {
     }
 
     /// Project this connection's per-statement state into the `fsqlite-func`
-    /// thread-locals that scalar functions and LIKE evaluation read. Called
-    /// before every statement executes (all ad-hoc and prepared paths), so the
-    /// thread-locals always reflect the connection currently running.
+    /// thread-locals that scalar functions and LIKE evaluation read: the
+    /// statement's `'now'`, the change counters, `PRAGMA case_sensitive_like`
+    /// and the database text encoding. Every statement runs this, prepared
+    /// ones included (once per call in
+    /// `with_same_connection_schema_reprepare_if`): the thread-locals belong
+    /// to the thread, so a statement that skipped it read whatever the last
+    /// connection to run on this thread left there, whether another connection
+    /// used in turn or this one before it moved threads, and a prepared
+    /// `julianday('now')` kept its first run's clock (bd-a85uz).
     fn sync_change_tracking_context(&self) {
         // GH #175: a new statement re-reads the wall clock exactly once. Clear
         // the cached `'now'` so the first `julianday('now')` / `CURRENT_*` in
@@ -27750,7 +27762,7 @@ impl Connection {
     fn pragma_table_list_view_column_count(&self, view: &ViewDef) -> usize {
         if view.columns.is_empty() {
             let query = self.view_metadata_query(view);
-            let _view_sql = self.enter_source_sql(Rc::clone(&view.create_sql));
+            let _view_sql = self.enter_source_sql(Arc::clone(&view.create_sql));
             self.select_result_column_names(&query, &[], &mut Vec::new())
                 .len()
         } else {
@@ -33893,7 +33905,7 @@ impl Connection {
                     );
                     let rowid_cache = self
                         .concurrent_rowid_cache
-                        .get_or_init(|| Rc::new(SharedSessionRowIdCache::new()));
+                        .get_or_init(|| Arc::new(SharedSessionRowIdCache::new()));
                     engine.set_concurrent_rowid_allocator_and_cache_ref(
                         &self._shared_mvcc_state.rowid_allocator,
                         rowid_cache,
@@ -34496,7 +34508,7 @@ impl Connection {
         let snapshot = TimeTravelSnapshotEntry {
             commit_seq,
             timestamp_ns,
-            image: Rc::new(image),
+            image: Arc::new(image),
         };
         if snaps.len() >= MAX_TIME_TRAVEL_SNAPSHOTS {
             snaps.remove(0);
@@ -34711,7 +34723,7 @@ impl Connection {
             .time_travel_snapshots
             .borrow()
             .last()
-            .map(|entry| Rc::clone(&entry.image));
+            .map(|entry| Arc::clone(&entry.image));
         // Taken first, so a recorded delta serves at most the one capture
         // that follows its commit.
         let delta = self.time_travel_commit_delta.borrow_mut().take();
@@ -37491,7 +37503,7 @@ impl Connection {
     }
 
     async fn prepare_uncached(&self, sql: &str, original_sql: &str) -> Result<PreparedStatement<'_>> {
-        let _source_sql = self.enter_source_sql(Rc::from(sql));
+        let _source_sql = self.enter_source_sql(Arc::from(sql));
         let name_source = if sql == original_sql {
             None
         } else {
@@ -37797,7 +37809,7 @@ impl Connection {
         if let Ok(statement) = self.cached_parse_single(sql)
             && let Statement::Select(select) = statement.as_ref()
         {
-            let _source_sql = self.enter_source_sql(Rc::from(sql));
+            let _source_sql = self.enter_source_sql(Arc::from(sql));
             let mut resolver = SelectColumnReferenceResolver::new(self);
             let result = self.with_fallback_function_registry(|| resolver.validate_select(select));
             if let Err(FrankenError::NoSuchColumn { name }) = result {
@@ -38456,7 +38468,7 @@ impl Connection {
     fn cached_entry_direct_simple_insert_dispatch(
         &self,
         cached_entry: &PreparedCacheEntry,
-    ) -> Option<Rc<PreparedPrecompiledDml>> {
+    ) -> Option<Arc<PreparedPrecompiledDml>> {
         if !self.cached_entry_direct_simple_insert_runtime_ok(cached_entry) {
             return None;
         }
@@ -38477,7 +38489,7 @@ impl Connection {
                 .as_ref()
                 .is_some_and(|direct| !Self::direct_simple_insert_prefers_reusable_table_program(direct))
         {
-            Some(Rc::clone(dispatch))
+            Some(Arc::clone(dispatch))
         } else {
             None
         }
@@ -38527,7 +38539,7 @@ impl Connection {
         &self,
         raw_sql: &str,
         out_params: &mut smallvec::SmallVec<[SqliteValue; 4]>,
-    ) -> Option<Rc<PreparedPrecompiledDml>> {
+    ) -> Option<Arc<PreparedPrecompiledDml>> {
         let mru = self.direct_simple_insert_mru.borrow();
         let entry = mru.as_ref()?;
         let segments = entry.template_segments.as_deref()?;
@@ -38539,7 +38551,7 @@ impl Connection {
         #[cfg(debug_assertions)]
         self.sync_direct_insert_mru_template_hits
             .set(self.sync_direct_insert_mru_template_hits.get() + 1);
-        Some(Rc::clone(&entry.dispatch))
+        Some(Arc::clone(&entry.dispatch))
     }
 
     #[inline]
@@ -38547,7 +38559,7 @@ impl Connection {
         &self,
         raw_sql: &str,
         out_params: &mut smallvec::SmallVec<[SqliteValue; 4]>,
-    ) -> Option<(Arc<PreparedCacheEntry>, Rc<PreparedPrecompiledDml>)> {
+    ) -> Option<(Arc<PreparedCacheEntry>, Arc<PreparedPrecompiledDml>)> {
         let mru = self.direct_simple_insert_mru.borrow();
         let entry = mru.as_ref()?;
         let segments = entry.template_segments.as_deref()?;
@@ -38559,7 +38571,7 @@ impl Connection {
         #[cfg(debug_assertions)]
         self.sync_direct_insert_mru_template_hits
             .set(self.sync_direct_insert_mru_template_hits.get() + 1);
-        Some((Arc::clone(&entry.cached_entry), Rc::clone(&entry.dispatch)))
+        Some((Arc::clone(&entry.cached_entry), Arc::clone(&entry.dispatch)))
     }
 
     /// Resolve a parameterized direct-simple INSERT `(PreparedCacheEntry, dispatch)`
@@ -38569,7 +38581,7 @@ impl Connection {
         &self,
         sql: &str,
         template_segments: Option<smallvec::SmallVec<[(u16, u16); 6]>>,
-    ) -> Option<(Arc<PreparedCacheEntry>, Rc<PreparedPrecompiledDml>)> {
+    ) -> Option<(Arc<PreparedCacheEntry>, Arc<PreparedPrecompiledDml>)> {
         let catalog_version = self.catalog_version();
         let schema_cookie = self.schema_cookie();
         let schema_generation = self.schema_generation();
@@ -38595,7 +38607,7 @@ impl Connection {
                 && entry.sql == sql
                 && self.cached_entry_direct_simple_insert_runtime_ok(&entry.cached_entry)
             {
-                return Some((Arc::clone(&entry.cached_entry), Rc::clone(&entry.dispatch)));
+                return Some((Arc::clone(&entry.cached_entry), Arc::clone(&entry.dispatch)));
             }
         }
         self.refresh_parse_cache_if_needed(sql);
@@ -38624,7 +38636,7 @@ impl Connection {
                 reverse_unordered_selects,
                 ignore_check_constraints,
                 cached_entry: Arc::clone(&cached_entry),
-                dispatch: Rc::clone(&dispatch),
+                dispatch: Arc::clone(&dispatch),
             });
         }
         Some((cached_entry, dispatch))
@@ -38787,7 +38799,7 @@ impl Connection {
     fn try_query_literal_insert_via_prepared_direct_autocommit_sync_resolved(
         &self,
         cached_entry: Arc<PreparedCacheEntry>,
-        dispatch: Rc<PreparedPrecompiledDml>,
+        dispatch: Arc<PreparedPrecompiledDml>,
         params: &[SqliteValue],
     ) -> SyncAutocommitDirectInsertOutcome {
         use SyncAutocommitDirectInsertHandoff as Handoff;
@@ -45986,7 +45998,7 @@ impl Connection {
             .as_ref()
             .is_some_and(|trace| trace.mask.contains(TraceMask::PROFILE));
         let compat_trace_sql = (compat_trace_stmt_enabled || compat_trace_profile_enabled)
-            .then(|| Rc::clone(&stmt.sql));
+            .then(|| Arc::clone(&stmt.sql));
         let statement_span = statement_trace_enabled.then(|| {
             let span = tracing::span!(
                 target: "fsqlite.statement",
@@ -46006,7 +46018,7 @@ impl Connection {
                 TraceEvent::Statement {
                     sql: compat_trace_sql
                         .clone()
-                        .unwrap_or_else(|| Rc::clone(&stmt.sql))
+                        .unwrap_or_else(|| Arc::clone(&stmt.sql))
                         .as_ref()
                         .to_owned(),
                 },
@@ -46075,7 +46087,7 @@ impl Connection {
                     trace_registration.as_ref(),
                     TraceEvent::Profile {
                         sql: compat_trace_sql
-                            .unwrap_or_else(|| Rc::clone(&stmt.sql))
+                            .unwrap_or_else(|| Arc::clone(&stmt.sql))
                             .as_ref()
                             .to_owned(),
                         elapsed_ns,
@@ -50207,7 +50219,7 @@ impl Connection {
             .as_ref()
             .is_some_and(|trace| trace.mask.contains(TraceMask::PROFILE));
         let compat_trace_sql = (compat_trace_stmt_enabled || compat_trace_profile_enabled)
-            .then(|| Rc::clone(&stmt.sql));
+            .then(|| Arc::clone(&stmt.sql));
         let statement_span = statement_trace_enabled.then(|| {
             let span = tracing::span!(
                 target: "fsqlite.statement",
@@ -50227,7 +50239,7 @@ impl Connection {
                 TraceEvent::Statement {
                     sql: compat_trace_sql
                         .clone()
-                        .unwrap_or_else(|| Rc::clone(&stmt.sql))
+                        .unwrap_or_else(|| Arc::clone(&stmt.sql))
                         .as_ref()
                         .to_owned(),
                 },
@@ -50291,7 +50303,7 @@ impl Connection {
                     trace_registration.as_ref(),
                     TraceEvent::Profile {
                         sql: compat_trace_sql
-                            .unwrap_or_else(|| Rc::clone(&stmt.sql))
+                            .unwrap_or_else(|| Arc::clone(&stmt.sql))
                             .as_ref()
                             .to_owned(),
                         elapsed_ns,
@@ -50635,7 +50647,7 @@ impl Connection {
     /// Push `sql` onto `self.source_sql_stack` for the lifetime of the returned
     /// guard so derived-table column names (views, FROM-subqueries, CTEs) can
     /// recover unaliased expression source text with span provenance (`bd-onefg`).
-    fn enter_source_sql(&self, sql: Rc<str>) -> SourceSqlGuard<'_> {
+    fn enter_source_sql(&self, sql: Arc<str>) -> SourceSqlGuard<'_> {
         self.source_sql_stack.borrow_mut().push(sql);
         SourceSqlGuard {
             stack: &self.source_sql_stack,
@@ -50650,16 +50662,16 @@ impl Connection {
         statements
             .iter()
             .any(|statement| statement_may_need_derived_column_source_sql(statement.as_ref()))
-            .then(|| self.enter_source_sql(Rc::from(sql)))
+            .then(|| self.enter_source_sql(Arc::from(sql)))
     }
 
     fn enter_source_sql_rc_if_needed(
         &self,
-        sql: &Rc<str>,
+        sql: &Arc<str>,
         statement: &Statement,
     ) -> Option<SourceSqlGuard<'_>> {
         statement_may_need_derived_column_source_sql(statement)
-            .then(|| self.enter_source_sql(Rc::clone(sql)))
+            .then(|| self.enter_source_sql(Arc::clone(sql)))
     }
 
     /// Re-parse a view's canonical stored `CREATE VIEW ...` SQL and freeze its
@@ -50690,14 +50702,14 @@ impl Connection {
         &self,
         expr: &Expr,
         visible_ctes: &[&[fsqlite_ast::Cte]],
-        cached_tokens: &mut Option<(Rc<str>, Vec<fsqlite_parser::Token>)>,
+        cached_tokens: &mut Option<(Arc<str>, Vec<fsqlite_parser::Token>)>,
     ) -> Option<String> {
         let sql = self.source_sql_stack.borrow().last().cloned()?;
         let tokens = match cached_tokens {
-            Some((cached_sql, tokens)) if Rc::ptr_eq(cached_sql, &sql) => tokens.as_slice(),
+            Some((cached_sql, tokens)) if Arc::ptr_eq(cached_sql, &sql) => tokens.as_slice(),
             slot => {
                 let tokenized = Lexer::tokenize(&sql);
-                &slot.insert((Rc::clone(&sql), tokenized)).1
+                &slot.insert((Arc::clone(&sql), tokenized)).1
             }
         };
         let text = result_expression_source_text(expr, &sql, tokens)?;
@@ -50791,14 +50803,14 @@ impl Connection {
     fn resolve_view_query_dqs(
         &self,
         dqs_quoted_spans: &[(u32, u32)],
-        create_sql: &Rc<str>,
+        create_sql: &Arc<str>,
         query: &mut SelectStatement,
         view_state: Option<Rc<RefCell<SelectViewValidationState>>>,
     ) {
         if !self.dqs_enabled.get() || dqs_quoted_spans.is_empty() {
             return;
         }
-        let _view_sql = self.enter_source_sql(Rc::clone(create_sql));
+        let _view_sql = self.enter_source_sql(Arc::clone(create_sql));
         for _ in 0..dqs_quoted_spans.len() {
             let mut resolver = match &view_state {
                 Some(state) => {
@@ -51766,7 +51778,7 @@ impl Connection {
             }
             let entry = &seen[0];
             return (
-                DispatchStatementText::Remembered(Rc::clone(&entry.text)),
+                DispatchStatementText::Remembered(Arc::clone(&entry.text)),
                 entry.key,
             );
         }
@@ -51779,7 +51791,7 @@ impl Connection {
                 let end = base.saturating_add(std::mem::size_of::<Statement>());
                 (tree_addr >= base && tree_addr < end).then(|| (Arc::clone(arc), tree_addr))
             });
-        let text: Rc<str> = Rc::from(tree.to_string());
+        let text: Arc<str> = Arc::from(tree.to_string());
         let key = Self::sql_hash(&text);
         seen.truncate(RENDERED_STATEMENTS_PER_KIND - 1);
         seen.insert(
@@ -51787,7 +51799,7 @@ impl Connection {
             RenderedStatement {
                 source_guard,
                 tree: tree.clone(),
-                text: Rc::clone(&text),
+                text: Arc::clone(&text),
                 key,
             },
         );
@@ -63946,8 +63958,8 @@ impl Connection {
             }
         }
         Ok(PreparedStatement {
-            sql: Rc::<str>::from(sql),
-            original_sql: Rc::<str>::from(sql),
+            sql: Arc::<str>::from(sql),
+            original_sql: Arc::<str>::from(sql),
             program: build_placeholder_program()?,
             func_registry: Some(Arc::clone(&*self.func_registry.borrow())),
             expression_postprocess: None,
@@ -64273,8 +64285,8 @@ impl Connection {
         may_observe_change_tracking: bool,
     ) -> Result<PreparedStatement<'conn>> {
         Ok(PreparedStatement {
-            sql: Rc::<str>::from(sql),
-            original_sql: Rc::<str>::from(original_sql),
+            sql: Arc::<str>::from(sql),
+            original_sql: Arc::<str>::from(original_sql),
             program: build_placeholder_program()?,
             func_registry,
             expression_postprocess: None,
@@ -64320,8 +64332,8 @@ impl Connection {
         // names and a width from different registry snapshots.
         let column_count = column_names.len();
         Ok(PreparedStatement {
-            sql: Rc::<str>::from(sql),
-            original_sql: Rc::<str>::from(original_sql),
+            sql: Arc::<str>::from(sql),
+            original_sql: Arc::<str>::from(original_sql),
             program: build_placeholder_program()?,
             func_registry: registry,
             expression_postprocess: None,
@@ -64329,7 +64341,7 @@ impl Connection {
             distinct_collations: Vec::new(),
             db: prepared_query_fast_path
                 .as_ref()
-                .map(|_| Rc::clone(&self.db)),
+                .map(|_| Arc::clone(&self.db)),
             schema_cookie: self.schema_cookie(),
             local_ddl_epoch: self.local_ddl_epoch(),
             schema_generation: self.schema_generation(),
@@ -64369,7 +64381,7 @@ impl Connection {
             &result_column_widths,
             prepared_column_names.len(),
         ) {
-            let _orig_sql = name_source.map(|_| self.enter_source_sql(Rc::from(original_sql)));
+            let _orig_sql = name_source.map(|_| self.enter_source_sql(Arc::from(original_sql)));
             result_column_widths = self.prepared_statement_column_names(source_statement).1;
         }
         let (full_column_names, short_column_names) = {
@@ -64383,7 +64395,7 @@ impl Connection {
                 && (result_column_widths.len() != columns.len()
                     || result_column_widths.iter().sum::<usize>() != prepared_column_names.len())
             {
-                let _orig_sql = name_source.map(|_| self.enter_source_sql(Rc::from(original_sql)));
+                let _orig_sql = name_source.map(|_| self.enter_source_sql(Arc::from(original_sql)));
                 result_column_widths = self.prepared_statement_column_names(source_statement).1;
             }
             self.apply_select_column_name_pragmas(
@@ -64468,8 +64480,8 @@ impl Connection {
                     Vec::new()
                 };
                 Ok(PreparedStatement {
-                    sql: Rc::<str>::from(sql),
-                    original_sql: Rc::<str>::from(original_sql),
+                    sql: Arc::<str>::from(sql),
+                    original_sql: Arc::<str>::from(original_sql),
                     program,
                     func_registry: registry,
                     expression_postprocess,
@@ -64538,14 +64550,14 @@ impl Connection {
                     Err(error) => return Err(error),
                 };
                 Ok(PreparedStatement {
-                    sql: Rc::<str>::from(sql),
-                    original_sql: Rc::<str>::from(original_sql),
+                    sql: Arc::<str>::from(sql),
+                    original_sql: Arc::<str>::from(original_sql),
                     program,
                     func_registry: registry,
                     expression_postprocess: None,
                     distinct,
                     distinct_collations: prep_collations,
-                    db: Some(Rc::clone(&self.db)),
+                    db: Some(Arc::clone(&self.db)),
                     schema_cookie: self.schema_cookie(),
                     local_ddl_epoch: self.local_ddl_epoch(),
                     schema_generation: self.schema_generation(),
@@ -64616,21 +64628,21 @@ impl Connection {
                         .await?
                     };
                     Ok(PreparedStatement {
-                        sql: Rc::<str>::from(sql),
-                        original_sql: Rc::<str>::from(original_sql),
+                        sql: Arc::<str>::from(sql),
+                        original_sql: Arc::<str>::from(original_sql),
                         program,
                         func_registry: registry,
                         expression_postprocess: None,
                         distinct: false,
                         distinct_collations: Vec::new(),
-                        db: Some(Rc::clone(&self.db)),
+                        db: Some(Arc::clone(&self.db)),
                         schema_cookie: self.schema_cookie(),
                         local_ddl_epoch: self.local_ddl_epoch(),
                         schema_generation: self.schema_generation(),
                         function_registry_generation,
                         dml_dispatch: Some(if supports_direct_dispatch {
                             let runtime_requirements = self.insert_runtime_requirements(insert)?;
-                            PreparedDmlDispatch::Precompiled(Rc::new(PreparedPrecompiledDml {
+                            PreparedDmlDispatch::Precompiled(Arc::new(PreparedPrecompiledDml {
                                 kind: PreparedDmlKind::Insert,
                                 table_name: insert.table.name.clone(),
                                 post_write_action: self
@@ -64679,8 +64691,8 @@ impl Connection {
                     // the deferred path so execution can route through the
                     // statement dispatcher instead of main-schema bytecode.
                     Ok(PreparedStatement {
-                        sql: Rc::<str>::from(sql),
-                        original_sql: Rc::<str>::from(original_sql),
+                        sql: Arc::<str>::from(sql),
+                        original_sql: Arc::<str>::from(original_sql),
                         program: build_placeholder_program()?,
                         func_registry: registry,
                         expression_postprocess: None,
@@ -64733,12 +64745,12 @@ impl Connection {
                                 conn.compile_table_update(update)
                             })
                             .await?,
-                            Some(Rc::clone(&self.db)),
+                            Some(Arc::clone(&self.db)),
                         )
                     };
                     Ok(PreparedStatement {
-                        sql: Rc::<str>::from(sql),
-                        original_sql: Rc::<str>::from(original_sql),
+                        sql: Arc::<str>::from(sql),
+                        original_sql: Arc::<str>::from(original_sql),
                         program,
                         func_registry: registry,
                         expression_postprocess: None,
@@ -64765,8 +64777,8 @@ impl Connection {
                     })
                 } else {
                     Ok(PreparedStatement {
-                        sql: Rc::<str>::from(sql),
-                        original_sql: Rc::<str>::from(original_sql),
+                        sql: Arc::<str>::from(sql),
+                        original_sql: Arc::<str>::from(original_sql),
                         program: build_placeholder_program()?,
                         func_registry: registry,
                         expression_postprocess: None,
@@ -64819,12 +64831,12 @@ impl Connection {
                                 conn.compile_table_delete(delete)
                             })
                             .await?,
-                            Some(Rc::clone(&self.db)),
+                            Some(Arc::clone(&self.db)),
                         )
                     };
                     Ok(PreparedStatement {
-                        sql: Rc::<str>::from(sql),
-                        original_sql: Rc::<str>::from(original_sql),
+                        sql: Arc::<str>::from(sql),
+                        original_sql: Arc::<str>::from(original_sql),
                         program,
                         func_registry: registry,
                         expression_postprocess: None,
@@ -64851,8 +64863,8 @@ impl Connection {
                     })
                 } else {
                     Ok(PreparedStatement {
-                        sql: Rc::<str>::from(sql),
-                        original_sql: Rc::<str>::from(original_sql),
+                        sql: Arc::<str>::from(sql),
+                        original_sql: Arc::<str>::from(original_sql),
                         program: build_placeholder_program()?,
                         func_registry: registry,
                         expression_postprocess: None,
@@ -64880,8 +64892,8 @@ impl Connection {
                 }
             }
             Statement::Pragma(_) => Ok(PreparedStatement {
-                sql: Rc::<str>::from(sql),
-                original_sql: Rc::<str>::from(original_sql),
+                sql: Arc::<str>::from(sql),
+                original_sql: Arc::<str>::from(original_sql),
                 program: build_placeholder_program()?,
                 func_registry: registry,
                 expression_postprocess: None,
@@ -65211,7 +65223,7 @@ impl Connection {
             row_values,
             compiled_row_values,
             prebuilt_constant_record,
-            cached_record_header: RefCell::new(None),
+            cached_record_header: OwnerCell::new(None),
             cursor_page_size,
             cursor_reserved_per_page,
             columns: table.columns.clone(),
@@ -70341,7 +70353,7 @@ impl Connection {
 
         let mut resolved = Vec::with_capacity(columns.len());
         let mut widths = Vec::with_capacity(columns.len());
-        let mut cached_tokens: Option<(Rc<str>, Vec<fsqlite_parser::Token>)> = None;
+        let mut cached_tokens: Option<(Arc<str>, Vec<fsqlite_parser::Token>)> = None;
         for (i, column) in columns.iter().enumerate() {
             let start = resolved.len();
             match column {
@@ -70716,7 +70728,7 @@ impl Connection {
 
     fn view_metadata_names(&self, view: &ViewDef, query: &SelectStatement) -> Vec<String> {
         let columns = if view.columns.is_empty() {
-            let _view_sql = self.enter_source_sql(Rc::clone(&view.create_sql));
+            let _view_sql = self.enter_source_sql(Arc::clone(&view.create_sql));
             self.select_result_column_names(query, &[], &mut Vec::new())
         } else {
             view.columns.clone()
@@ -72591,7 +72603,7 @@ impl Connection {
         }
         let mut query = view.query.clone();
         let temporary = view.temporary;
-        let create_sql = Rc::clone(&view.create_sql);
+        let create_sql = Arc::clone(&view.create_sql);
         let dqs_quoted_spans = view.dqs_quoted_spans.clone();
         drop(views);
         // A stored view starts a new CTE scope and a persistent view uses
@@ -86539,7 +86551,6 @@ impl Connection {
                 let row_count = self
                     .db
                     .try_borrow()
-                    .ok()
                     .and_then(|db| db.tables.get(&table.root_page).map(|t| t.row_count() as u64));
                 if let Some(rows) = row_count {
                     // bd-w4pr1.7 / bd-4ixqn: the plan being compiled reads row statistics.
@@ -92348,7 +92359,7 @@ impl Connection {
                 let sql = rename.apply(stored.as_deref(), render_create_view_sql(view));
                 view.query = self.parse_canonical_view_query(&sql, &view.query);
                 view.dqs_quoted_spans = collect_view_dqs_quoted_spans(&mut view.query, &sql);
-                view.create_sql = Rc::from(sql.as_str());
+                view.create_sql = Arc::from(sql.as_str());
                 if !view.temporary {
                     updates.push((view.name.clone(), sql));
                 }
@@ -92592,7 +92603,7 @@ impl Connection {
             let sql = rename.apply(stored.as_deref(), render_create_view_sql(view));
             view.query = self.parse_canonical_view_query(&sql, &view.query);
             view.dqs_quoted_spans = collect_view_dqs_quoted_spans(&mut view.query, &sql);
-            view.create_sql = Rc::from(sql.as_str());
+            view.create_sql = Arc::from(sql.as_str());
             if !view.temporary {
                 updates.push((view.name.clone(), sql));
             }
@@ -95023,7 +95034,7 @@ impl Connection {
             query: canonical_query,
             dqs_quoted_spans,
             temporary: target_is_temp,
-            create_sql: Rc::from(create_sql.as_str()),
+            create_sql: Arc::from(create_sql.as_str()),
         });
         self.rebuild_schema_indices();
 
@@ -95288,7 +95299,7 @@ impl Connection {
     fn cached_trigger_frame_schema(
         &self,
         target: &QualifiedName,
-    ) -> Result<Rc<TriggerFrameSchema>> {
+    ) -> Result<Arc<TriggerFrameSchema>> {
         let epoch = self.trigger_frame_schema_epoch();
         {
             let cache_slot = self.trigger_frame_schemas.borrow();
@@ -95305,7 +95316,7 @@ impl Connection {
             {
                 #[cfg(test)]
                 TRIGGER_FRAME_SCHEMA_CACHE_HITS.with(|hits| hits.set(hits.get() + 1));
-                return Ok(Rc::clone(&entry.schema));
+                return Ok(Arc::clone(&entry.schema));
             }
         }
         let stored = self
@@ -95348,7 +95359,7 @@ impl Connection {
             .columns
             .iter()
             .any(|column| column.generated_expr.is_some());
-        let schema = Rc::new(TriggerFrameSchema {
+        let schema = Arc::new(TriggerFrameSchema {
             table_name: table_schema.name.clone(),
             column_names,
             column_collations,
@@ -95373,7 +95384,7 @@ impl Connection {
         cache.entries.push(CachedTriggerFrameSchema {
             target_schema: target.schema.clone(),
             target_name: target.name.clone(),
-            schema: Rc::clone(&schema),
+            schema: Arc::clone(&schema),
         });
         Ok(schema)
     }
@@ -95405,7 +95416,7 @@ impl Connection {
     fn make_trigger_frame_with_schema<'a>(
         &self,
         target: &QualifiedName,
-        schema: Rc<TriggerFrameSchema>,
+        schema: Arc<TriggerFrameSchema>,
         old_values: Option<&'a [SqliteValue]>,
         new_values: Option<&'a [SqliteValue]>,
         old_rowid: Option<i64>,
@@ -98902,7 +98913,7 @@ impl Connection {
                         &mut query,
                         Some(Rc::clone(&column_view_state)),
                     );
-                    let _view_sql = self.enter_source_sql(Rc::clone(&view.create_sql));
+                    let _view_sql = self.enter_source_sql(Arc::clone(&view.create_sql));
                     self.with_fallback_function_registry(|| {
                         SelectColumnReferenceResolver::with_view_state(self, column_view_state)
                             .validate_select(&query)
@@ -99148,7 +99159,7 @@ impl Connection {
         let has_old = matches!(trigger.event, TriggerEvent::Update(_) | TriggerEvent::Delete);
         let has_new = matches!(trigger.event, TriggerEvent::Update(_) | TriggerEvent::Insert);
         Some(TriggerFrame {
-            schema: Rc::new(TriggerFrameSchema {
+            schema: Arc::new(TriggerFrameSchema {
                 table_name: trigger.table_name.clone(),
                 column_names,
                 column_collations: Vec::new(),
@@ -99863,7 +99874,7 @@ impl Connection {
                             }
                             _ => trigger_body_where_guards(&statement, out_params.len()),
                         };
-                        let template = Rc::new(TriggerBodyTemplate {
+                        let template = Arc::new(TriggerBodyTemplate {
                             shape: TriggerBindingShape::new(
                                 trigger,
                                 pin_main_relations,
@@ -99875,16 +99886,16 @@ impl Connection {
                             conflict,
                             statement,
                             slots,
-                            kernel: RefCell::new(insert_batch::TriggerBodyKernelSlot::Pending),
+                            kernel: OwnerCell::new(insert_batch::TriggerBodyKernelSlot::Pending),
                             where_guards,
-                            where_guards_armed: Cell::new(false),
+                            where_guards_armed: AtomicBool::new(false),
                         });
                         let mut templates = self.trigger_body_templates.borrow_mut();
                         templates.retain(|kept| kept.shape.schema_generation == schema_generation);
                         if templates.len() >= TRIGGER_BODY_TEMPLATE_LIMIT {
                             templates.clear();
                         }
-                        templates.push(Rc::clone(&template));
+                        templates.push(Arc::clone(&template));
                         return BoundTriggerStatement::Template(template);
                     }
                     return BoundTriggerStatement::Owned(Box::new(statement));
@@ -100061,7 +100072,7 @@ impl Connection {
         // it reads a row (stock raises those when it compiles the trigger)
         // must still be raised on every firing.
         if let Some(template) = template
-            && template.where_guards_armed.get()
+            && template.where_guards_armed.load(AtomicOrdering::Relaxed)
             && template.where_rules_out_every_row(params)
         {
             self.set_statement_change_count(0);
@@ -100121,7 +100132,9 @@ impl Connection {
             return self.reached_trigger_raise(error).await;
         }
         if let Some(template) = template {
-            template.where_guards_armed.set(true);
+            template
+                .where_guards_armed
+                .store(true, AtomicOrdering::Relaxed);
         }
         Ok(TriggerStatementOutcome::Continue)
     }
@@ -100139,7 +100152,7 @@ impl Connection {
         params: Option<&[SqliteValue]>,
     ) -> Result<()> {
         let kernel = match &*template.kernel.borrow() {
-            insert_batch::TriggerBodyKernelSlot::Ready(kernel) => Some(Rc::clone(kernel)),
+            insert_batch::TriggerBodyKernelSlot::Ready(kernel) => Some(Arc::clone(kernel)),
             insert_batch::TriggerBodyKernelSlot::Pending
             | insert_batch::TriggerBodyKernelSlot::Refused => None,
         };
@@ -100349,7 +100362,7 @@ impl Connection {
     async fn fire_after_triggers_with_cached_plan(
         &self,
         target: &QualifiedName,
-        schema: &Rc<TriggerFrameSchema>,
+        schema: &Arc<TriggerFrameSchema>,
         matching: &[Arc<TriggerDef>],
         new_values: &[SqliteValue],
         new_rowid: i64,
@@ -100362,7 +100375,7 @@ impl Connection {
         let _materialized_scope = MaterializedBindingsVisibilityGuard::for_trigger_scope(self);
         let base_frame = self.make_trigger_frame_with_schema(
             target,
-            Rc::clone(schema),
+            Arc::clone(schema),
             None,
             Some(new_values),
             None,
@@ -100510,7 +100523,7 @@ impl Connection {
             (
                 view.query.clone(),
                 view.temporary,
-                Rc::clone(&view.create_sql),
+                Arc::clone(&view.create_sql),
                 view.dqs_quoted_spans.clone(),
             )
         };
@@ -100948,7 +100961,7 @@ impl Connection {
             })
             .unwrap_or_default();
         let base_frame = TriggerFrame {
-            schema: Rc::new(TriggerFrameSchema {
+            schema: Arc::new(TriggerFrameSchema {
                 table_name: view_name.to_owned(),
                 column_names: column_names.to_vec(),
                 column_collations,
@@ -102645,7 +102658,7 @@ impl Connection {
                     // while expanding `*`, yielding column metadata that does
                     // not match the rows produced below.
                     let (inferred_col_names, view_rows) = {
-                        let _view_sql = self.enter_source_sql(Rc::clone(&view.create_sql));
+                        let _view_sql = self.enter_source_sql(Arc::clone(&view.create_sql));
                         let inferred_col_names = view.columns.is_empty().then(|| {
                             Self::deduplicate_relation_column_names(
                                 self.select_result_column_names(
@@ -105565,7 +105578,7 @@ impl Connection {
             let snaps = self.time_travel_snapshots.borrow();
             let snapshot = resolve_time_travel_snapshot_entry(&snaps, target)?;
             (
-                Rc::clone(&snapshot.image),
+                Arc::clone(&snapshot.image),
                 snapshot.commit_seq,
                 snapshot.timestamp_ns,
             )
@@ -105666,16 +105679,16 @@ impl Connection {
     /// The decoded MemDatabase for a snapshot, served from the one-entry cache
     /// when the same snapshot was decoded last. The returned copy shares row
     /// storage with the cache, so handing it to a query costs O(tables).
-    async fn time_travel_snapshot_db(&self, image: &Rc<TimeTravelImage>) -> Result<MemDatabase> {
+    async fn time_travel_snapshot_db(&self, image: &Arc<TimeTravelImage>) -> Result<MemDatabase> {
         let cx = self.op_cx()?;
         if let Some((cached_image, cached_db)) = self.time_travel_materialized.borrow().as_ref()
-            && Rc::ptr_eq(cached_image, image)
+            && Arc::ptr_eq(cached_image, image)
         {
             return cached_db.clone_for_snapshot(&cx);
         }
         let db = self.materialize_time_travel_image(&cx, image).await?;
         let handed_out = db.clone_for_snapshot(&cx)?;
-        *self.time_travel_materialized.borrow_mut() = Some((Rc::clone(image), db));
+        *self.time_travel_materialized.borrow_mut() = Some((Arc::clone(image), db));
         Ok(handed_out)
     }
 
@@ -141960,7 +141973,7 @@ impl Connection {
                         query: view_query,
                         dqs_quoted_spans,
                         temporary: false,
-                        create_sql: Rc::from(create_sql.as_str()),
+                        create_sql: Arc::from(create_sql.as_str()),
                     });
                     continue;
                 }
@@ -143933,7 +143946,7 @@ impl<'a> CteResultMetadataResolver<'a> {
         // Use a short-lived resolver for the cloned query while sharing only
         // the view cache/cycle state needed by nested views.
         let mut metadata = {
-            let _view_sql = self.connection.enter_source_sql(Rc::clone(&view.create_sql));
+            let _view_sql = self.connection.enter_source_sql(Arc::clone(&view.create_sql));
             with_view_expansion_stack(|| {
                 resolve_select_metadata_with_view_state(
                     self.connection,
@@ -144105,7 +144118,7 @@ impl<'a> CteResultMetadataResolver<'a> {
         let mut collations = Vec::new();
         let mut affinity_terms = Vec::new();
 
-        let mut cached_tokens: Option<(Rc<str>, Vec<fsqlite_parser::Token>)> = None;
+        let mut cached_tokens: Option<(Arc<str>, Vec<fsqlite_parser::Token>)> = None;
         for (result_index, column) in columns.iter().enumerate() {
             match column {
                 ResultColumn::Expr { expr, alias } => {
@@ -157023,7 +157036,7 @@ fn result_column_widths_fit(original: &Statement, widths: &[usize], name_count: 
 /// expression column names against the statement's own SQL text (`bd-onefg`).
 ///
 /// Plain single-table `SELECT`/`INSERT`/`UPDATE`/`DELETE` statements return
-/// `false` in O(1) without allocating an `Rc<str>` on `Connection::source_sql_stack`.
+/// `false` in O(1) without allocating an `Arc<str>` on `Connection::source_sql_stack`.
 fn statement_may_need_derived_column_source_sql(statement: &Statement) -> bool {
     match statement {
         Statement::Select(select) => select_may_need_derived_column_source_sql(select),
@@ -189349,7 +189362,7 @@ fn default_vfs_temp_file_backend(
 fn finish_table_program_outcome(
     mut engine: Box<VdbeEngine>,
     program: &VdbeProgram,
-    db: &Rc<RefCell<MemDatabase>>,
+    db: &Arc<SharedOwnerCell<MemDatabase>>,
     attach_memdb: bool,
     collect_rows: bool,
     elide_stmt_journal_on_abort: bool,
@@ -189452,7 +189465,7 @@ async fn finish_table_program_with_db_async(
     attach_memdb: bool,
     program: &VdbeProgram,
     params: Option<&[SqliteValue]>,
-    db: &Rc<RefCell<MemDatabase>>,
+    db: &Arc<SharedOwnerCell<MemDatabase>>,
     collect_rows: bool,
     mut row_sink: Option<TableRowSink<'_, '_>>,
     stage_write_on_replace_victims: bool,
@@ -189531,7 +189544,7 @@ async fn execute_table_program_with_db(
     prepared: PreparedTableProgramEngine,
     program: &VdbeProgram,
     params: Option<&[SqliteValue]>,
-    db: &Rc<RefCell<MemDatabase>>,
+    db: &Arc<SharedOwnerCell<MemDatabase>>,
     collect_rows: bool,
     mut row_sink: Option<TableRowSink<'_, '_>>,
     stage_write_on_replace_victims: bool,
@@ -189609,7 +189622,7 @@ async fn execute_table_program_with_db(
 fn finish_table_program_single_row_outcome(
     mut engine: Box<VdbeEngine>,
     program: &VdbeProgram,
-    db: &Rc<RefCell<MemDatabase>>,
+    db: &Arc<SharedOwnerCell<MemDatabase>>,
     attach_memdb: bool,
     elide_stmt_journal_on_abort: bool,
     exec_res: Result<ExecOutcome>,
@@ -189686,7 +189699,7 @@ async fn finish_table_program_exactly_one_row_with_db_async(
     attach_memdb: bool,
     program: &VdbeProgram,
     params: Option<&[SqliteValue]>,
-    db: &Rc<RefCell<MemDatabase>>,
+    db: &Arc<SharedOwnerCell<MemDatabase>>,
     elide_stmt_journal_on_abort: bool,
     resume_state: Option<SyncResumeState>,
 ) -> (TableProgramSingleRowExecOutcome, Option<Box<VdbeEngine>>) {
@@ -189739,7 +189752,7 @@ async fn execute_table_program_exactly_one_row_with_db(
     prepared: PreparedTableProgramEngine,
     program: &VdbeProgram,
     params: Option<&[SqliteValue]>,
-    db: &Rc<RefCell<MemDatabase>>,
+    db: &Arc<SharedOwnerCell<MemDatabase>>,
     elide_stmt_journal_on_abort: bool,
 ) -> (TableProgramSingleRowExecOutcome, Option<Box<VdbeEngine>>) {
     let (mut engine, attach_memdb) = match prepared {
@@ -197021,7 +197034,7 @@ impl<'connection, 'select> SelectRelationResolver<'connection, 'select> {
                     &mut query,
                     Some(Rc::clone(&column_view_state)),
                 );
-                let _view_sql = self.connection.enter_source_sql(Rc::clone(&view.create_sql));
+                let _view_sql = self.connection.enter_source_sql(Arc::clone(&view.create_sql));
                 self.connection.with_fallback_function_registry(|| {
                     SelectColumnReferenceResolver::with_view_state(
                         self.connection,
@@ -198591,7 +198604,7 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
         );
         let view_state = Rc::clone(&self.view_state);
         let result = {
-            let _view_sql = self.connection.enter_source_sql(Rc::clone(&view.create_sql));
+            let _view_sql = self.connection.enter_source_sql(Arc::clone(&view.create_sql));
             with_view_expansion_stack(|| {
                 self.connection.with_fallback_function_registry(|| {
                     SelectColumnReferenceResolver::with_view_state(self.connection, view_state)
@@ -198816,7 +198829,7 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
         );
         let view_state = Rc::clone(&self.view_state);
         let result = {
-            let _view_sql = self.connection.enter_source_sql(Rc::clone(&view.create_sql));
+            let _view_sql = self.connection.enter_source_sql(Arc::clone(&view.create_sql));
             with_view_expansion_stack(|| {
                 SelectColumnReferenceResolver::with_view_state(self.connection, view_state)
                     .metadata_select_column_names(&query)
@@ -199046,7 +199059,7 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
                 let mut approximate_names = Vec::with_capacity(columns.len());
                 let mut generated_suffix_upper_bounds = Vec::with_capacity(columns.len());
                 let mut width_is_exact = true;
-                let mut cached_tokens: Option<(Rc<str>, Vec<fsqlite_parser::Token>)> = None;
+                let mut cached_tokens: Option<(Arc<str>, Vec<fsqlite_parser::Token>)> = None;
                 for column in columns {
                     match column {
                         ResultColumn::Star => {
@@ -208586,7 +208599,7 @@ struct TriggerBindingShape {
     pin_main_relations: bool,
     dqs_enabled: bool,
     schema_generation: u64,
-    frame_schema: Rc<TriggerFrameSchema>,
+    frame_schema: Arc<TriggerFrameSchema>,
     rows: [bool; 4],
 }
 
@@ -208603,7 +208616,7 @@ impl TriggerBindingShape {
             pin_main_relations,
             dqs_enabled,
             schema_generation,
-            frame_schema: Rc::clone(&frame.schema),
+            frame_schema: Arc::clone(&frame.schema),
             rows: Self::frame_rows(frame),
         }
     }
@@ -208634,7 +208647,7 @@ impl TriggerBindingShape {
         {
             return false;
         }
-        if Rc::ptr_eq(&self.frame_schema, &frame.schema) {
+        if Arc::ptr_eq(&self.frame_schema, &frame.schema) {
             return true;
         }
         self.frame_schema.column_names.len() == frame.schema.column_names.len()
@@ -209130,13 +209143,16 @@ struct TriggerBodyTemplate {
     statement: Statement,
     slots: SmallVec<[TriggerValueSlot; 4]>,
     /// bd-fpr5g lever 3b: the statement's compiled program, once captured.
-    kernel: RefCell<insert_batch::TriggerBodyKernelSlot>,
+    /// Templates are shared by `Arc`, so this is an owner cell, not a
+    /// `RefCell`, and the connection holding them stays `Send` (bd-a85uz).
+    kernel: OwnerCell<insert_batch::TriggerBodyKernelSlot>,
     /// bd-fpr5g W3: the statement's WHERE conjuncts over OLD / NEW alone
     /// (see [`trigger_body_where_guards`]).
     where_guards: Vec<TriggerBodyWhereGuard>,
     /// bd-fpr5g W3: set once the statement has run through its program
-    /// without error; `where_guards` skip no firing before that.
-    where_guards_armed: Cell<bool>,
+    /// without error; `where_guards` skip no firing before that. A relaxed
+    /// atomic, a plain load and store.
+    where_guards_armed: AtomicBool,
 }
 
 /// bd-fpr5g W3 / lever 4: an AND conjunct of a body UPDATE's or DELETE's WHERE
@@ -209357,7 +209373,7 @@ impl TriggerWhenTemplate {
 /// A bound trigger body statement: a shared template's, or one bound for this
 /// row alone.
 enum BoundTriggerStatement {
-    Template(Rc<TriggerBodyTemplate>),
+    Template(Arc<TriggerBodyTemplate>),
     Owned(Box<Statement>),
 }
 
@@ -246748,7 +246764,7 @@ mod tests {
         )
         .unwrap();
         let frame = super::TriggerFrame {
-            schema: std::rc::Rc::new(super::TriggerFrameSchema {
+            schema: std::sync::Arc::new(super::TriggerFrameSchema {
                 table_name: "t".to_owned(),
                 column_names: vec!["id".to_owned(), "name".to_owned()],
                 column_collations: Vec::new(),
@@ -311807,7 +311823,7 @@ mod pager_routing_tests {
                 "prepared cache should reuse the same compiled program"
             );
             assert!(
-                Rc::ptr_eq(&stmt1.sql, &stmt2.sql),
+                Arc::ptr_eq(&stmt1.sql, &stmt2.sql),
                 "prepared cache hit should share the canonical SQL allocation"
             );
             assert_eq!(
@@ -312521,11 +312537,11 @@ mod pager_routing_tests {
             };
 
             assert!(
-                Rc::ptr_eq(dispatch1, dispatch2),
+                Arc::ptr_eq(dispatch1, dispatch2),
                 "prepared cache hit should share precompiled DML metadata"
             );
             assert!(
-                Rc::ptr_eq(&stmt1.sql, &stmt2.sql),
+                Arc::ptr_eq(&stmt1.sql, &stmt2.sql),
                 "prepared cache hit should share canonical SQL allocation for INSERT templates"
             );
         });
@@ -323416,11 +323432,11 @@ mod pager_routing_tests {
                 .unwrap();
             conn.execute("COMMIT;").await.unwrap();
 
-            let snaps: Vec<(u64, u64, Rc<TimeTravelImage>)> = conn
+            let snaps: Vec<(u64, u64, Arc<TimeTravelImage>)> = conn
                 .time_travel_snapshots
                 .borrow()
                 .iter()
-                .map(|snap| (snap.commit_seq, snap.timestamp_ns, Rc::clone(&snap.image)))
+                .map(|snap| (snap.commit_seq, snap.timestamp_ns, Arc::clone(&snap.image)))
                 .collect();
             eprintln!("snapshot count: {}", snaps.len());
             for (commit_seq, timestamp_ns, image) in &snaps {
@@ -323470,7 +323486,7 @@ mod pager_routing_tests {
                 .push(TimeTravelSnapshotEntry {
                     commit_seq: 41,
                     timestamp_ns: future_timestamp,
-                    image: Rc::new(seed_image),
+                    image: Arc::new(seed_image),
                 });
 
             conn.capture_time_travel_snapshot(42).await;
@@ -323542,7 +323558,7 @@ mod pager_routing_tests {
                 }
                 conn.execute("COMMIT;").await.unwrap();
                 let captured =
-                    Rc::clone(&conn.time_travel_snapshots.borrow().last().unwrap().image);
+                    Arc::clone(&conn.time_travel_snapshots.borrow().last().unwrap().image);
                 // No delta is pending now, so this reads every page.
                 let full = conn.capture_time_travel_image().await.unwrap();
                 assert_eq!(full.pages_read, full.db_size as usize, "{statements:?}");
@@ -357979,7 +357995,7 @@ mod pager_routing_tests {
     }
 
     #[test]
-    fn test_prepared_change_tracking_simple_point_read_skips_sync() {
+    fn test_prepared_simple_point_read_projects_its_own_change_tracking_state() {
         asupersync::test_utils::run_test(|| async {
             let conn = Connection::open(":memory:").await.unwrap();
             conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER);")
@@ -357993,15 +358009,18 @@ mod pager_routing_tests {
                 .unwrap();
             assert!(
                 !stmt.may_observe_change_tracking,
-                "simple point reads should not force change-tracking sync"
+                "simple point reads should not be classified as observing change tracking"
             );
 
-            let sentinel = ChangeTrackingState {
+            // Another connection's values, left on this thread by its last
+            // statement (bd-a85uz: connections share a thread in turn, and a
+            // connection can move between threads).
+            let other_connection = ChangeTrackingState {
                 last_insert_rowid: -71,
                 last_changes: -72,
                 total_changes: -73,
             };
-            set_change_tracking_state(sentinel);
+            set_change_tracking_state(other_connection);
 
             let rows = stmt
                 .query_with_params(&[SqliteValue::Integer(1)])
@@ -358011,8 +358030,13 @@ mod pager_routing_tests {
             assert_eq!(rows[0].values()[0], SqliteValue::Integer(10));
             assert_eq!(
                 get_change_tracking_state(),
-                sentinel,
-                "point reads without change-tracking functions must not mutate the TLS state"
+                ChangeTrackingState {
+                    last_insert_rowid: 1,
+                    last_changes: 1,
+                    total_changes: 1,
+                },
+                "a prepared statement runs with its own connection's change-tracking state, \
+                 whatever ran on the thread before it"
             );
         });
     }
@@ -367726,9 +367750,8 @@ mod pager_routing_tests {
 
             // Connection A on its own thread: open, write, commit, close. Its
             // commit will pause inside the validate→publish window via the hook.
-            // `Connection` is `!Send`, so it is created, used, and dropped entirely
-            // within the worker thread; only the `Send` commit `Result` crosses
-            // the channel.
+            // The connection is created, used, and dropped entirely within the
+            // worker thread; only the commit `Result` crosses the channel.
             let path_a = db_path.clone();
             let (a_done_tx, a_done_rx) = mpsc::channel::<Result<()>>();
             let a_target_thread = Arc::clone(&target_thread);

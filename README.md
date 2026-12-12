@@ -1459,8 +1459,10 @@ savepoints, scalar user-defined functions (`create_scalar_function`, which also
 serves the `REGEXP` operator), and an `Error` with rusqlite's variants and
 `ErrorCode`s. Unit tests run the same rusqlite-style code, including user-defined
 functions, against rusqlite and against `fsqlite::blocking` and require identical
-results, and another moves a database file between the two. Differences: a
-`Connection` is not `Send` (give each thread its own), and aggregate and window
+results, and another moves a database file between the two. As with rusqlite, a
+`Connection` is `Send` and not `Sync`: it can move to another thread between
+calls (a pool, `spawn_blocking`, `Mutex<Connection>`), which a unit test checks
+mid-transaction against rusqlite. Differences: aggregate and window
 user-defined functions, online backup, blob I/O, hooks and the
 `chrono`/`uuid`/`serde_json` conversions are not there yet.
 
@@ -1523,8 +1525,9 @@ async fn write_batch(db_path: &str, writer_id: i64) -> Result<(), FrankenError> 
 ```
 
 Run one `write_batch` future per OS thread, with that thread's caller-owned
-executor and its own `Connection`. `Connection` is `!Send + !Sync`, so do not
-move a connection-owning future onto a `Send`-only task lane. To drive several
+executor and its own `Connection`. `Connection` is `Send` but not `Sync`, so the
+futures that borrow it are not `Send`: do not move a connection-owning future
+onto a `Send`-only task lane. To drive several
 connections on one thread, use asupersync's pinned local lane
 (`Cx::spawn_local_in` or `JoinSet::spawn_local`). Production callers should add
 bounded backoff appropriate to their runtime between transient retries.

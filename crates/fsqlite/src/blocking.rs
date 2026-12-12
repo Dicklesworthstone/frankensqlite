@@ -14,10 +14,10 @@
 //!
 //! Every call drives the engine on a current-thread runtime owned by the
 //! calling thread (the same synchronous boundary as the C API), so there is
-//! no thread hop per statement. Like the engine's [`crate::Connection`], a
-//! [`Connection`] is not `Send`: open it on the thread that uses it, or give
-//! each worker thread its own connection. Unlike rusqlite it cannot be moved
-//! into another thread or a `Send` connection pool.
+//! no thread hop per statement. As with rusqlite, a [`Connection`] is `Send`
+//! but not `Sync`: it can move to another thread between calls (a connection
+//! pool, `spawn_blocking`, `Arc<Mutex<Connection>>`), and one thread uses it
+//! at a time.
 //!
 //! Covered: opening (`open`, `open_in_memory`, `open_with_flags`), `execute`,
 //! `execute_batch`, [`Batch`], `prepare`/`prepare_cached`, `query_row`, statements
@@ -44,7 +44,6 @@ use std::future::Future;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
@@ -158,12 +157,13 @@ fn drive_on_current_stack<F: Future>(mut future: Pin<&mut F>) -> F::Output {
     }
 }
 
-/// The environment of a blocking connection: one whose whole life, open to
-/// close, is spent on the thread that opened it.
+/// The environment of a blocking connection: each of its operations runs to
+/// completion on the thread that calls it, one at a time.
 ///
-/// The type guarantees that (a [`Connection`] is not `Send`), which is the
-/// condition under which the engine may run bounded page reads and writes
-/// inline instead of handing each one to another thread.
+/// The type guarantees that (a [`Connection`] is `Send` but not `Sync`, so it
+/// changes threads only between calls, and every call blocks its caller until
+/// it is done), which is the condition under which the engine may run bounded
+/// page reads and writes inline instead of handing each one to another thread.
 fn dedicated_thread_env() -> crate::ConnectionEnv {
     let mut env = crate::ConnectionEnv::default();
     env.mark_blocking_io_inline_safe();
@@ -1837,8 +1837,8 @@ where
 pub struct Connection {
     /// Boxed: the engine connection is kilobytes, and this handle is moved.
     inner: Option<Box<crate::Connection>>,
-    parameter_slots: RefCell<HashMap<Box<str>, Rc<BindParameterSlots>>>,
-    no_parameters: Rc<BindParameterSlots>,
+    parameter_slots: RefCell<HashMap<Box<str>, Arc<BindParameterSlots>>>,
+    no_parameters: Arc<BindParameterSlots>,
 }
 
 impl fmt::Debug for Connection {
@@ -1854,7 +1854,7 @@ impl Connection {
         Self {
             inner: Some(Box::new(inner)),
             parameter_slots: RefCell::new(HashMap::new()),
-            no_parameters: Rc::new(BindParameterSlots::default()),
+            no_parameters: Arc::new(BindParameterSlots::default()),
         }
     }
 
@@ -1902,22 +1902,22 @@ impl Connection {
     }
 
     /// The parameter layout of `sql`, cached per SQL text.
-    fn slots(&self, sql: &str) -> Rc<BindParameterSlots> {
+    fn slots(&self, sql: &str) -> Arc<BindParameterSlots> {
         if !sql
             .bytes()
             .any(|byte| matches!(byte, b'?' | b':' | b'@' | b'$' | b'#'))
         {
-            return Rc::clone(&self.no_parameters);
+            return Arc::clone(&self.no_parameters);
         }
         if let Some(slots) = self.parameter_slots.borrow().get(sql) {
-            return Rc::clone(slots);
+            return Arc::clone(slots);
         }
-        let slots = Rc::new(bind_parameter_slots(sql));
+        let slots = Arc::new(bind_parameter_slots(sql));
         let mut cache = self.parameter_slots.borrow_mut();
         if cache.len() >= PARAMETER_CACHE_LIMIT {
             cache.clear();
         }
-        cache.insert(sql.into(), Rc::clone(&slots));
+        cache.insert(sql.into(), Arc::clone(&slots));
         slots
     }
 
@@ -2586,7 +2586,7 @@ pub struct Statement<'conn> {
     conn: &'conn Connection,
     sql: String,
     stmt: Box<dyn EngineStatement + 'conn>,
-    slots: Rc<BindParameterSlots>,
+    slots: Arc<BindParameterSlots>,
     bindings: Vec<SqliteValue>,
     names: Vec<String>,
     reprepare_count: u64,
@@ -3291,6 +3291,8 @@ impl<T> OptionalExtension<T> for Result<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::rc::Rc;
+
     use super::*;
 
     mod stock {
@@ -7035,6 +7037,273 @@ mod tests {
             );
             assert_eq!(mine, theirs, "file_backed={file_backed}");
         }
+    }
+
+    /// bd-a85uz: a connection is `Send` and not `Sync`, as rusqlite's is. The
+    /// second check is a compile-time negative: if `Connection` were `Sync`,
+    /// both impls of `AmbiguousIfSync` would apply and `_` could not be
+    /// inferred.
+    #[test]
+    fn connection_is_send_and_not_sync_like_rusqlite() {
+        fn assert_send<T: Send>() {}
+        trait AmbiguousIfSync<A> {
+            fn some_item() {}
+        }
+        impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+        struct IsSync;
+        impl<T: ?Sized + Sync> AmbiguousIfSync<IsSync> for T {}
+
+        assert_send::<stock::Connection>();
+        assert_send::<ours::Connection>();
+        <stock::Connection as AmbiguousIfSync<_>>::some_item();
+        <ours::Connection as AmbiguousIfSync<_>>::some_item();
+    }
+
+    /// Opens a connection on one thread, moves it with an open transaction
+    /// and a warm statement cache to a second, and drops it on a third.
+    macro_rules! moved_connection_scenario {
+        ($m:ident, $path:expr) => {{
+            let path: String = $path;
+            let mut trace: Vec<String> = Vec::new();
+            let (conn, line) = std::thread::spawn(move || {
+                let conn = $m::Connection::open(&path).unwrap();
+                conn.execute_batch(
+                    "CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b INTEGER);
+                     CREATE INDEX t_b ON t(b);
+                     CREATE TABLE audit(n INTEGER);
+                     CREATE TRIGGER t_ins AFTER INSERT ON t
+                         BEGIN INSERT INTO audit VALUES (new.id); END;
+                     BEGIN;",
+                )
+                .unwrap();
+                {
+                    let mut insert = conn
+                        .prepare_cached("INSERT INTO t(a, b) VALUES (?1, ?2)")
+                        .unwrap();
+                    for i in 0..50_i64 {
+                        insert.execute((format!("a{i}"), i % 7)).unwrap();
+                    }
+                }
+                let line = format!(
+                    "a rowid={} changes={}",
+                    conn.last_insert_rowid(),
+                    conn.changes()
+                );
+                (conn, line)
+            })
+            .join()
+            .unwrap();
+            trace.push(line);
+            // Another connection on the second thread writes first: state the
+            // moved connection kept per thread, not per connection, would
+            // show up here as the other connection's rowid or change count.
+            let (conn, line) = std::thread::spawn(move || {
+                let other = $m::Connection::open_in_memory().unwrap();
+                other
+                    .execute_batch(
+                        "CREATE TABLE o(id INTEGER PRIMARY KEY);
+                         INSERT INTO o VALUES (9001), (9002), (9003);",
+                    )
+                    .unwrap();
+                let mut line = format!(
+                    "b other rowid={} changes={}; moved rowid={} changes={} select={}",
+                    other.last_insert_rowid(),
+                    other.changes(),
+                    conn.last_insert_rowid(),
+                    conn.changes(),
+                    conn.query_row("SELECT last_insert_rowid()", [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .unwrap(),
+                );
+                {
+                    let mut insert = conn
+                        .prepare_cached("INSERT INTO t(a, b) VALUES (?1, ?2)")
+                        .unwrap();
+                    for i in 50..100_i64 {
+                        insert.execute((format!("a{i}"), i % 7)).unwrap();
+                    }
+                }
+                conn.execute_batch("COMMIT").unwrap();
+                line.push_str(&format!(
+                    "; rows={} rowid={}",
+                    conn.query_row("SELECT count(*) FROM t", [], |row| row.get::<_, i64>(0))
+                        .unwrap(),
+                    conn.last_insert_rowid(),
+                ));
+                (conn, line)
+            })
+            .join()
+            .unwrap();
+            trace.push(line);
+            let line = std::thread::spawn(move || {
+                let by_b: Vec<(i64, i64)> = {
+                    let mut by_b = conn
+                        .prepare_cached("SELECT count(*), sum(id) FROM t WHERE b = ?1")
+                        .unwrap();
+                    (0..7_i64)
+                        .map(|b| {
+                            by_b.query_row([b], |row| Ok((row.get(0)?, row.get(1)?)))
+                                .unwrap()
+                        })
+                        .collect()
+                };
+                let audit: i64 = conn
+                    .query_row("SELECT count(*) FROM audit", [], |row| row.get(0))
+                    .unwrap();
+                let integrity: String = conn
+                    .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                    .unwrap();
+                drop(conn);
+                format!("c {by_b:?} audit={audit} integrity={integrity}")
+            })
+            .join()
+            .unwrap();
+            trace.push(line);
+            trace
+        }};
+    }
+
+    /// bd-a85uz: a connection moved between threads mid-transaction keeps
+    /// its transaction, statement cache, triggers, index and per-connection
+    /// counters, the same as rusqlite's, on a file and in memory.
+    #[test]
+    fn connection_moves_between_threads_like_rusqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        for (stock_path, our_path) in [
+            (
+                temp_path(&dir, "moved_stock.db"),
+                temp_path(&dir, "moved_ours.db"),
+            ),
+            (":memory:".to_owned(), ":memory:".to_owned()),
+        ] {
+            let theirs = moved_connection_scenario!(stock, stock_path);
+            let mine = moved_connection_scenario!(ours, our_path);
+            assert_eq!(mine, theirs);
+            assert!(
+                theirs[1].contains("moved rowid=50 changes=1 select=50"),
+                "the moved connection keeps its own rowid and count: {theirs:?}"
+            );
+        }
+    }
+
+    /// Connections used in turn on one thread each keep their own
+    /// `case_sensitive_like`, text encoding and statement time. The engine
+    /// copies those into thread-locals that functions and LIKE read; a
+    /// prepared statement that skipped the copy read the previous
+    /// connection's values (bd-a85uz thread-local audit).
+    macro_rules! interleaved_statement_context_scenario {
+        ($m:ident, $dir:expr, $tag:expr) => {{
+            let dir: &tempfile::TempDir = $dir;
+            let mut trace: Vec<String> = Vec::new();
+            let sensitive =
+                $m::Connection::open(temp_path(dir, &format!("{}_like.db", $tag))).unwrap();
+            sensitive
+                .execute_batch(
+                    "PRAGMA case_sensitive_like = ON;
+                     CREATE TABLE t(x TEXT);
+                     INSERT INTO t VALUES ('abc'), ('ABC'), ('Abc');",
+                )
+                .unwrap();
+            let utf16 = $m::Connection::open(temp_path(dir, &format!("{}_u16.db", $tag))).unwrap();
+            utf16
+                .execute_batch(
+                    "PRAGMA encoding = 'UTF-16le';
+                     CREATE TABLE u(s TEXT);
+                     INSERT INTO u VALUES ('h\u{e9}llo');",
+                )
+                .unwrap();
+            let plain =
+                $m::Connection::open(temp_path(dir, &format!("{}_plain.db", $tag))).unwrap();
+            plain
+                .execute_batch(
+                    "CREATE TABLE t(x TEXT);
+                     INSERT INTO t VALUES ('abc'), ('ABC'), ('Abc');
+                     CREATE TABLE n(s TEXT);
+                     INSERT INTO n VALUES ('h\u{e9}llo');
+                     CREATE VIEW lr AS SELECT last_insert_rowid() AS r;",
+                )
+                .unwrap();
+
+            let count = |stmt: &mut $m::Statement<'_>| -> i64 {
+                stmt.query_row(["a%"], |row| row.get(0)).unwrap()
+            };
+            let mut like = sensitive
+                .prepare("SELECT count(*) FROM t WHERE x LIKE ?1")
+                .unwrap();
+            let mut plain_like = plain
+                .prepare("SELECT count(*) FROM t WHERE x LIKE ?1")
+                .unwrap();
+            trace.push(format!("sensitive {}", count(&mut like)));
+            trace.push(format!("plain {}", count(&mut plain_like)));
+            trace.push(format!("sensitive again {}", count(&mut like)));
+            trace.push(format!("plain again {}", count(&mut plain_like)));
+
+            let octets = |conn: &$m::Connection, sql: &str| -> i64 {
+                conn.prepare(sql)
+                    .unwrap()
+                    .query_row([], |row| row.get(0))
+                    .unwrap()
+            };
+            let mut plain_octets = plain.prepare("SELECT octet_length(s) FROM n").unwrap();
+            let mut plain_max = plain.prepare("SELECT max(s) FROM n").unwrap();
+            trace.push(format!(
+                "utf16 {}",
+                octets(&utf16, "SELECT octet_length(s) FROM u")
+            ));
+            trace.push(format!(
+                "plain {} {}",
+                plain_octets
+                    .query_row([], |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                plain_max
+                    .query_row([], |row| row.get::<_, String>(0))
+                    .unwrap(),
+            ));
+            trace.push(format!(
+                "utf16 again {}",
+                octets(&utf16, "SELECT octet_length(s) FROM u")
+            ));
+
+            let mut now = plain.prepare("SELECT julianday('now')").unwrap();
+            let first: f64 = now.query_row([], |row| row.get(0)).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            let second: f64 = now.query_row([], |row| row.get(0)).unwrap();
+            trace.push(format!("now advances {}", second > first));
+
+            // A view hides the `last_insert_rowid()` call from the statement
+            // text, so the read cannot be detected from it.
+            plain.execute("INSERT INTO n VALUES ('x')", []).unwrap();
+            sensitive.execute("INSERT INTO t VALUES ('y')", []).unwrap();
+            let mut view = plain.prepare("SELECT r FROM lr").unwrap();
+            trace.push(format!(
+                "view rowid {}",
+                view.query_row([], |row| row.get::<_, i64>(0)).unwrap()
+            ));
+            trace
+        }};
+    }
+
+    #[test]
+    fn interleaved_connections_keep_their_own_statement_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let theirs = interleaved_statement_context_scenario!(stock, &dir, "stock");
+        let mine = interleaved_statement_context_scenario!(ours, &dir, "ours");
+        assert_eq!(
+            theirs,
+            [
+                "sensitive 1",
+                "plain 3",
+                "sensitive again 1",
+                "plain again 3",
+                "utf16 10",
+                "plain 6 h\u{e9}llo",
+                "utf16 again 10",
+                "now advances true",
+                "view rowid 2",
+            ]
+        );
+        assert_eq!(mine, theirs);
     }
 
     /// A future that is pending until another thread wakes it must resume: a

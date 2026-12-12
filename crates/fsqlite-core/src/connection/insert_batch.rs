@@ -29,14 +29,14 @@ struct SyncAfterTriggersCacheKey {
 }
 
 struct SyncAfterTriggerBodyEntry {
-    template: Rc<TriggerBodyTemplate>,
-    kernel: Rc<TriggerBodyKernel>,
+    template: Arc<TriggerBodyTemplate>,
+    kernel: Arc<TriggerBodyKernel>,
     is_insert: bool,
     or_conflict: Option<fsqlite_ast::ConflictAction>,
 }
 
 struct SyncAfterTriggerEntry {
-    when_template: Option<Rc<TriggerWhenTemplate>>,
+    when_template: Option<Arc<TriggerWhenTemplate>>,
     bodies: SmallVec<[SyncAfterTriggerBodyEntry; 4]>,
 }
 
@@ -74,8 +74,8 @@ pub(super) enum SyncInsertReplayYield {
         patched_values: Option<Vec<SqliteValue>>,
         trigger_idx: usize,
         body_idx: usize,
-        body_template: Rc<TriggerBodyTemplate>,
-        body_kernel: Rc<TriggerBodyKernel>,
+        body_template: Arc<TriggerBodyTemplate>,
+        body_kernel: Arc<TriggerBodyKernel>,
         body_is_insert: bool,
         body_or_conflict: Option<fsqlite_ast::ConflictAction>,
         bound_params: Vec<SqliteValue>,
@@ -126,9 +126,9 @@ struct CompiledInsertReplayDirectPlan {
     rowid_alias_col_idx: Option<usize>,
     triggers_version: u64,
     trigger_frame_schema_epoch: (u64, u64, u64, u64),
-    trigger_frame_schema: Rc<TriggerFrameSchema>,
+    trigger_frame_schema: Arc<TriggerFrameSchema>,
     after_triggers: SmallVec<[Arc<TriggerDef>; 2]>,
-    sync_trigger_cache: RefCell<Option<Rc<SyncAfterTriggersCache>>>,
+    sync_trigger_cache: RefCell<Option<Arc<SyncAfterTriggersCache>>>,
 }
 
 pub(super) struct CompiledInsertReplay {
@@ -166,13 +166,15 @@ struct TriggerBodyDirectInsert {
 pub(super) struct TriggerBodyKernel {
     program: Arc<VdbeProgram>,
     sql_key: u64,
-    sql_text: Rc<str>,
+    sql_text: Arc<str>,
     identity: InsertReplayIdentity,
     /// bd-fpr5g lever 5: `compiled_cache_mutation_epoch` at which `program` was
     /// last verified live in `compiled_cache`, plus the entry's runtime guards
     /// so `trigger_body_kernel_is_current` skips the `RefCell` + LRU probe +
-    /// SQL comparison while `compiled_cache` is unchanged.
-    compiled_cache_epoch: std::cell::Cell<u64>,
+    /// SQL comparison while `compiled_cache` is unchanged. A relaxed atomic
+    /// (a plain load and store) so the kernel can be shared by `Arc` and the
+    /// connection holding it stays `Send` (bd-a85uz).
+    compiled_cache_epoch: AtomicU64,
     reverse_unordered_selects: bool,
     ignore_check_constraints: bool,
     concurrent_mode: Option<bool>,
@@ -211,7 +213,7 @@ thread_local! {
 pub(super) enum TriggerBodyKernelSlot {
     /// None yet: the next ordinary run that succeeds captures one.
     Pending,
-    Ready(Rc<TriggerBodyKernel>),
+    Ready(Arc<TriggerBodyKernel>),
     /// The statement's shape is not admitted; it always runs the ordinary way.
     Refused,
 }
@@ -555,7 +557,7 @@ impl Connection {
         plan: &CompiledInsertReplay,
         insert: &fsqlite_ast::InsertStatement,
         direct: &CompiledInsertReplayDirectPlan,
-    ) -> Option<Rc<SyncAfterTriggersCache>> {
+    ) -> Option<Arc<SyncAfterTriggersCache>> {
         if direct.after_triggers.is_empty() {
             return None;
         }
@@ -580,7 +582,7 @@ impl Connection {
         if let Some(cached) = direct.sync_trigger_cache.borrow().as_ref()
             && cached.key == key
         {
-            return Some(Rc::clone(cached));
+            return Some(Arc::clone(cached));
         }
 
         let expected_rows = [false, true, false, true];
@@ -597,10 +599,10 @@ impl Connection {
                         && template.shape.dqs_enabled == key.dqs_enabled
                         && template.shape.schema_generation == key.identity.schema_generation
                         && template.shape.rows == expected_rows
-                        && Rc::ptr_eq(&template.shape.frame_schema, &direct.trigger_frame_schema)
+                        && Arc::ptr_eq(&template.shape.frame_schema, &direct.trigger_frame_schema)
                         && template.guard.is_some()
                 })?;
-                Some(Rc::clone(found))
+                Some(Arc::clone(found))
             } else {
                 None
             };
@@ -623,12 +625,12 @@ impl Connection {
                             && template.shape.dqs_enabled == key.dqs_enabled
                             && template.shape.schema_generation == key.identity.schema_generation
                             && template.shape.rows == expected_rows
-                            && Rc::ptr_eq(
+                            && Arc::ptr_eq(
                                 &template.shape.frame_schema,
                                 &direct.trigger_frame_schema,
                             )
                     })?;
-                    Rc::clone(found)
+                    Arc::clone(found)
                 };
                 if trigger_statement_raise_directive(&template.statement).is_some()
                     || statement_is_raise_select(&template.statement)
@@ -636,7 +638,7 @@ impl Connection {
                     return None;
                 }
                 let kernel = match &*template.kernel.borrow() {
-                    TriggerBodyKernelSlot::Ready(kernel) => Rc::clone(kernel),
+                    TriggerBodyKernelSlot::Ready(kernel) => Arc::clone(kernel),
                     TriggerBodyKernelSlot::Pending | TriggerBodyKernelSlot::Refused => {
                         return None;
                     }
@@ -671,8 +673,8 @@ impl Connection {
                 bodies,
             });
         }
-        let cache = Rc::new(SyncAfterTriggersCache { key, entries });
-        *direct.sync_trigger_cache.borrow_mut() = Some(Rc::clone(&cache));
+        let cache = Arc::new(SyncAfterTriggersCache { key, entries });
+        *direct.sync_trigger_cache.borrow_mut() = Some(Arc::clone(&cache));
         Some(cache)
     }
 
@@ -972,7 +974,7 @@ impl Connection {
             let _materialized_scope = MaterializedBindingsVisibilityGuard::for_trigger_scope(self);
             let base_frame = match self.make_trigger_frame_with_schema(
                 &insert.table,
-                Rc::clone(&direct.trigger_frame_schema),
+                Arc::clone(&direct.trigger_frame_schema),
                 None,
                 Some(new_values_slice),
                 None,
@@ -1088,7 +1090,10 @@ impl Connection {
                             },
                         ));
                     }
-                    if cached_body.template.where_guards_armed.get()
+                    if cached_body
+                        .template
+                        .where_guards_armed
+                        .load(AtomicOrdering::Relaxed)
                         && cached_body
                             .template
                             .where_rules_out_every_row(&bound_params)
@@ -1163,7 +1168,10 @@ impl Connection {
                             self.trigger_step_changes.set(
                                 body_prev_trigger_step_changes.saturating_add(step_total_delta),
                             );
-                            cached_body.template.where_guards_armed.set(true);
+                            cached_body
+                                .template
+                                .where_guards_armed
+                                .store(true, AtomicOrdering::Relaxed);
                         }
                         Ok(SyncExecuteAttempt::YieldToAsync(resume_state)) => {
                             let (trigger_saved_changes, trigger_saved_last_insert_rowid) =
@@ -1178,8 +1186,8 @@ impl Connection {
                                     patched_values: patched_values.map(SmallVec::into_vec),
                                     trigger_idx,
                                     body_idx,
-                                    body_template: Rc::clone(&cached_body.template),
-                                    body_kernel: Rc::clone(&cached_body.kernel),
+                                    body_template: Arc::clone(&cached_body.template),
+                                    body_kernel: Arc::clone(&cached_body.kernel),
                                     body_is_insert: cached_body.is_insert,
                                     body_or_conflict: cached_body.or_conflict,
                                     bound_params: bound_params.into_vec(),
@@ -1589,7 +1597,7 @@ impl Connection {
                         MaterializedBindingsVisibilityGuard::for_trigger_scope(self);
                     let base_frame = self.make_trigger_frame_with_schema(
                         &insert.table,
-                        Rc::clone(&direct.trigger_frame_schema),
+                        Arc::clone(&direct.trigger_frame_schema),
                         None,
                         Some(new_values_slice),
                         None,
@@ -1671,7 +1679,9 @@ impl Connection {
                             self.trigger_step_changes.set(
                                 body_prev_trigger_step_changes.saturating_add(step_total_delta),
                             );
-                            body_template.where_guards_armed.set(true);
+                            body_template
+                                .where_guards_armed
+                                .store(true, AtomicOrdering::Relaxed);
                         }
                         let pin_main_relations = self.trigger_pins_main_relations(trigger);
                         let mut rest_params = SmallVec::<[SqliteValue; 4]>::new();
@@ -1750,7 +1760,7 @@ impl Connection {
                         MaterializedBindingsVisibilityGuard::for_trigger_scope(self);
                     let base_frame = self.make_trigger_frame_with_schema(
                         &insert.table,
-                        Rc::clone(&direct.trigger_frame_schema),
+                        Arc::clone(&direct.trigger_frame_schema),
                         None,
                         Some(new_values_slice),
                         None,
@@ -2196,12 +2206,12 @@ impl Connection {
             }
             _ => None,
         };
-        TriggerBodyKernelSlot::Ready(Rc::new(TriggerBodyKernel {
+        TriggerBodyKernelSlot::Ready(Arc::new(TriggerBodyKernel {
             program: Arc::clone(&entry.program),
             sql_key,
-            sql_text: Rc::from(&*sql_text),
+            sql_text: Arc::from(&*sql_text),
             identity: self.insert_replay_identity(),
-            compiled_cache_epoch: std::cell::Cell::new(self.compiled_cache_mutation_epoch.get()),
+            compiled_cache_epoch: AtomicU64::new(self.compiled_cache_mutation_epoch.get()),
             reverse_unordered_selects: entry.reverse_unordered_selects,
             ignore_check_constraints: entry.ignore_check_constraints,
             concurrent_mode: entry.concurrent_mode,
@@ -2218,7 +2228,7 @@ impl Connection {
             return false;
         }
         let current_epoch = self.compiled_cache_mutation_epoch.get();
-        if current_epoch == kernel.compiled_cache_epoch.get() {
+        if current_epoch == kernel.compiled_cache_epoch.load(AtomicOrdering::Relaxed) {
             let (reverse_unordered_selects, ignore_check_constraints) = {
                 let state = self.pragma_state.borrow();
                 (
@@ -2239,7 +2249,9 @@ impl Connection {
             .lookup_compiled_cache(kernel.sql_key, &kernel.sql_text)
             .is_some_and(|entry| Arc::ptr_eq(&entry.program, &kernel.program));
         if still_cached {
-            kernel.compiled_cache_epoch.set(current_epoch);
+            kernel
+                .compiled_cache_epoch
+                .store(current_epoch, AtomicOrdering::Relaxed);
         }
         still_cached
     }

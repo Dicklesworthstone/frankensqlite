@@ -2768,7 +2768,7 @@ pub enum TransactionKind {
     /// In-memory mock transaction used by cross-crate tests.
     MemoryMock(Box<MemoryMockTransaction>),
     /// bd-perf: Sentinel used by SharedTxnPageIo::drain() when the real
-    /// transaction is extracted while retaining cursor Rc references.
+    /// transaction is extracted while retaining cursor Arc references.
     /// Any page read/write through this variant panics — it should only
     /// exist transiently between drain and the next refill.
     Drained,

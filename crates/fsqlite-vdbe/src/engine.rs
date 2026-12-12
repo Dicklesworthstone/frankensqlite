@@ -20,7 +20,7 @@
 use hashbrown::{HashMap, HashSet};
 use std::any::Any;
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -29,7 +29,6 @@ use fsqlite_btree::swiss_index::SwissIndex;
 // own temporary in the interpreter's poll frame (bd-w4pr1.28).
 use fsqlite_types::lean_future;
 use fsqlite_types::{PageSize, TxnId};
-use std::rc::Rc;
 
 /// bd-perf (V1.6): Flat array replacing HashMap for cursor storage.
 /// Cursor IDs are small non-negative integers (0-15 typical). Direct array
@@ -312,7 +311,7 @@ struct SpareStorageCursorPool {
     #[allow(clippy::vec_box)]
     empty_boxes: Vec<Box<Option<StorageCursor>>>,
 }
-use fsqlite_types::sync_primitives::{Duration, Instant};
+use fsqlite_types::sync_primitives::{Duration, Instant, OwnerCell, SharedOwnerCell};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -4134,8 +4133,8 @@ impl SorterMergeTree {
 // ── Shared Transaction Page I/O ─────────────────────────────────────────
 //
 // Phase 5 (bd-2a3y): Adapter that lets multiple `BtCursor` instances
-// share a single pager transaction via `Rc<RefCell<…>>`.  The
-// `PageReader`/`PageWriter` impls delegate through the `RefCell` borrow
+// share a single pager transaction via an `Arc` of owner cells (bd-a85uz).
+// The `PageReader`/`PageWriter` impls delegate through the cell borrow
 // so that cursors can read/write pages on the real MVCC stack.
 
 // ── MVCC Concurrent Context (bd-kivg / 5E.2) ────────────────────────────
@@ -4221,10 +4220,15 @@ impl ConcurrentContext {
     }
 }
 
+/// The transaction and MVCC state a connection's cursors share. Owner cells,
+/// not `RefCell`s, so the `Arc` holding them is `Send` and the connection can
+/// move between threads (bd-a85uz). Every `txn` borrow is exclusive (the
+/// pager transaction is not `Sync`); `state` borrows nest, as they do on the
+/// write paths that pass the concurrent context down.
 struct SharedTxnInner {
-    txn: RefCell<TransactionKind>,
+    txn: OwnerCell<TransactionKind>,
     /// MVCC concurrent context + drain stamp (bd-kivg / bd-fpr5g lever 5 v3).
-    state: RefCell<SharedTxnState>,
+    state: SharedOwnerCell<SharedTxnState>,
 }
 
 /// Shared wrapper around a boxed [`TransactionHandle`] so multiple
@@ -4233,13 +4237,13 @@ struct SharedTxnInner {
 /// Optionally includes a `ConcurrentContext` for MVCC page-level locking
 /// (bd-kivg / 5E.2).
 ///
-/// Both `RefCell`s live inside a single `Rc<SharedTxnInner>` allocation so
-/// constructing, cloning, and dropping `SharedTxnPageIo` does one `Rc` heap
+/// Both cells live inside a single `Arc<SharedTxnInner>` allocation so
+/// constructing, cloning, and dropping `SharedTxnPageIo` does one heap
 /// allocation and one refcount update instead of two while keeping `txn` and
 /// `state` borrows independently checked (`bd-ih8ak` Lever 5 v5).
 #[derive(Clone)]
 pub struct SharedTxnPageIo {
-    inner: Rc<SharedTxnInner>,
+    inner: Arc<SharedTxnInner>,
     /// Database-owned conflict-topology split-policy domain (bd-1dp9.6.7.13.2 / bd-grdqk).
     conflict_topology_domain: Option<Arc<fsqlite_btree::ConflictTopologyDomain>>,
 }
@@ -4256,8 +4260,8 @@ enum ConcurrentWriteTier {
 
 #[cfg(test)]
 std::thread_local! {
-    static CONCURRENT_PAGE_LOCK_WINDOW_HOOK: RefCell<Option<Box<dyn FnOnce()>>> =
-        RefCell::new(None);
+    static CONCURRENT_PAGE_LOCK_WINDOW_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
 }
 
 #[cfg(test)]
@@ -4284,7 +4288,7 @@ fn fire_concurrent_page_lock_window_hook() {
 impl std::fmt::Debug for SharedTxnPageIo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SharedTxnPageIo")
-            .field("rc_count", &Rc::strong_count(&self.inner))
+            .field("rc_count", &Arc::strong_count(&self.inner))
             .field("concurrent", &self.inner.state.borrow().concurrent.is_some())
             .field(
                 "conflict_topology_domain",
@@ -4301,9 +4305,9 @@ impl SharedTxnPageIo {
         conflict_topology_domain: Option<Arc<fsqlite_btree::ConflictTopologyDomain>>,
     ) -> Self {
         Self {
-            inner: Rc::new(SharedTxnInner {
-                txn: RefCell::new(txn),
-                state: RefCell::new(SharedTxnState {
+            inner: Arc::new(SharedTxnInner {
+                txn: OwnerCell::new(txn),
+                state: SharedOwnerCell::new(SharedTxnState {
                     concurrent,
                     retained_concurrent_infra: None,
                     last_drained_stamp: None,
@@ -4372,19 +4376,19 @@ impl SharedTxnPageIo {
     }
 
     /// Unwrap back to the owned transaction handle.
-    /// Returns an error if other Rc clones still exist.
+    /// Returns an error if other Arc clones still exist.
     pub fn into_inner(self) -> Result<TransactionKind> {
-        match Rc::try_unwrap(self.inner) {
+        match Arc::try_unwrap(self.inner) {
             Ok(inner) => Ok(inner.txn.into_inner()),
-            Err(rc) => Err(FrankenError::Internal(format!(
-                "SharedTxnPageIo: {} outstanding Rc references",
-                Rc::strong_count(&rc),
+            Err(shared) => Err(FrankenError::Internal(format!(
+                "SharedTxnPageIo: {} outstanding Arc references",
+                Arc::strong_count(&shared),
             ))),
         }
     }
 
-    /// bd-perf: Swap the inner transaction without breaking Rc references.
-    /// Retained StorageCursors hold clones of the same Rc, so replacing
+    /// bd-perf: Swap the inner transaction without breaking Arc references.
+    /// Retained StorageCursors hold clones of the same Arc, so replacing
     /// the inner value keeps them valid. Returns the old transaction.
     fn refill(
         &self,
@@ -4491,7 +4495,7 @@ impl SharedTxnPageIo {
 
     /// bd-perf: Extract the inner transaction without consuming self.
     /// Used by take_transaction when cursors are retained — we need to
-    /// return the txn to the connection while keeping the Rc alive for
+    /// return the txn to the connection while keeping the Arc alive for
     /// retained cursors (they'll get a fresh txn via refill next time).
     pub fn drain_with_stamp(&self, schema_cookie: u32) -> TransactionKind {
         let txn = self.inner.txn.replace(TransactionKind::Drained);
@@ -5211,9 +5215,10 @@ impl SharedTxnPageIo {
     /// write-time commit-index check are taken here: the commit plan tracks,
     /// locks and checks every page the pager writes, and refuses the later of
     /// two growers that took the same number.
-    // bd-h9o9r: the RefCell borrow is held across the pager await, as in the
-    // other tiers.
-    #[allow(clippy::await_holding_refcell_ref)]
+    // bd-h9o9r: the transaction borrow is held across the pager await, as in
+    // the other tiers. It is an `OwnerCell` guard (bd-a85uz): a conflicting
+    // borrow panics, as a `RefCell`'s would, and never waits on the lock.
+    #[allow(clippy::await_holding_lock)]
     async fn write_page_private_eof(
         &self,
         cx: &Cx,
@@ -5237,9 +5242,9 @@ impl SharedTxnPageIo {
     /// records `page_no` in `freed_pages`, so COMMIT's conservative conflict
     /// surface tracks, locks, and checks it (and page 1 when in-range) before
     /// publishing.
-    // bd-h9o9r: the RefCell borrow is held across the pager await, matching
-    // `write_page_private_eof`.
-    #[allow(clippy::await_holding_refcell_ref)]
+    // bd-h9o9r: the transaction borrow is held across the pager await,
+    // matching `write_page_private_eof`.
+    #[allow(clippy::await_holding_lock)]
     async fn free_page_private_eof(&self, cx: &Cx, page_no: PageNumber) -> Result<()> {
         self.inner.txn.borrow_mut().free_page(cx, page_no).await?;
         self.clear_stale_synthetic_pending_commit_surface(cx, "free_page_private_eof")
@@ -5878,11 +5883,11 @@ impl PageReader for SharedTxnPageIo {
         self.inner.txn.borrow().get_page(cx, page_no).await
     }
 
-    // bd-h9o9r: a RefCell borrow is held across an await in this function's
-    // body. The engine executes strictly sequentially per connection, but the
-    // reachable-reentrancy audit and borrow-scope repair belong to the Phase-C
-    // reconstruction.
-    #[allow(clippy::await_holding_refcell_ref)]
+    // bd-h9o9r: an owner-cell borrow is held across an await in this
+    // function's body. The engine executes strictly sequentially per
+    // connection, but the reachable-reentrancy audit and borrow-scope repair
+    // belong to the Phase-C reconstruction.
+    #[allow(clippy::await_holding_lock)]
     async fn read_btree_page_data(&self, cx: &Cx, page_no: PageNumber) -> Result<PageData> {
         self.refuse_page_freed_in_concurrent_transaction(page_no)?;
         self.inner.txn.borrow().get_page(cx, page_no).await
@@ -5926,7 +5931,7 @@ impl PageReader for SharedTxnPageIo {
 
     // The resident answer just made the concurrent-context check; see the
     // bd-h9o9r note on `read_btree_page_data` for the borrow held here.
-    #[allow(clippy::await_holding_refcell_ref)]
+    #[allow(clippy::await_holding_lock)]
     async fn read_nonresident_btree_page_data(
         &self,
         cx: &Cx,
@@ -6275,7 +6280,7 @@ impl PageWriter for SharedTxnPageIo {
         self.inner.txn.borrow_mut().note_freed_page_zeroed(page_no);
     }
 
-    #[allow(clippy::await_holding_refcell_ref)]
+    #[allow(clippy::await_holding_lock)]
     async fn write_page(&mut self, cx: &Cx, page_no: PageNumber, data: &[u8]) -> Result<()> {
         let page_size = self.inner.txn.borrow().page_size().as_usize();
         let page_data = normalize_owned_page_data(page_size, data)?;
@@ -6301,7 +6306,7 @@ impl PageWriter for SharedTxnPageIo {
         Ok(())
     }
 
-    #[allow(clippy::await_holding_refcell_ref)]
+    #[allow(clippy::await_holding_lock)]
     async fn write_page_data(
         &mut self,
         cx: &Cx,
@@ -6960,7 +6965,7 @@ impl PageWriter for SharedTxnPageIo {
         self.inner.txn.borrow().is_sole_transaction()
     }
 
-    #[allow(clippy::await_holding_refcell_ref)]
+    #[allow(clippy::await_holding_lock)]
     async fn read_ptrmap_entry(
         &self,
         cx: &Cx,
@@ -6973,7 +6978,7 @@ impl PageWriter for SharedTxnPageIo {
             .await
     }
 
-    #[allow(clippy::await_holding_refcell_ref)]
+    #[allow(clippy::await_holding_lock)]
     async fn write_ptrmap_entry(
         &mut self,
         cx: &Cx,
@@ -12947,7 +12952,7 @@ pub struct VdbeEngine {
     /// Shared allocator used for implicit rowid assignment in concurrent mode.
     concurrent_rowid_allocator: Option<Arc<ConcurrentRowIdAllocator>>,
     /// Per-connection session-scoped range cache backed by `LocalRowIdCache` (bd-w4pr1.9).
-    concurrent_rowid_cache: Option<Rc<SharedSessionRowIdCache>>,
+    concurrent_rowid_cache: Option<Arc<SharedSessionRowIdCache>>,
     /// Schema epoch namespace for concurrent rowid reservations.
     concurrent_rowid_schema_epoch: SchemaEpoch,
     /// Concurrent session id owning implicit rowid reservations (bd-gh-147), so
@@ -18234,7 +18239,7 @@ impl VdbeEngine {
     pub fn set_concurrent_rowid_allocator_and_cache_ref(
         &mut self,
         allocator: &Arc<ConcurrentRowIdAllocator>,
-        cache: &Rc<SharedSessionRowIdCache>,
+        cache: &Arc<SharedSessionRowIdCache>,
         schema_epoch: SchemaEpoch,
         session_id: u64,
         statement: u64,
@@ -18250,9 +18255,9 @@ impl VdbeEngine {
         if self
             .concurrent_rowid_cache
             .as_ref()
-            .is_none_or(|current| !Rc::ptr_eq(current, cache))
+            .is_none_or(|current| !Arc::ptr_eq(current, cache))
         {
-            self.concurrent_rowid_cache = Some(Rc::clone(cache));
+            self.concurrent_rowid_cache = Some(Arc::clone(cache));
         }
         self.concurrent_rowid_schema_epoch = schema_epoch;
         self.concurrent_rowid_session_id = session_id;
@@ -18770,7 +18775,7 @@ impl VdbeEngine {
     /// All storage cursors must be dropped first (cleared during execution
     /// cleanup).
     pub fn take_transaction(&mut self) -> Result<Option<TransactionKind>> {
-        // Drop all storage cursors first to release Rc references.
+        // Drop all storage cursors first to release Arc references.
         self.storage_cursors.clear();
         self.clear_spare_storage_cursors();
         Self::clear_cached_gap_visible_max_in(&mut self.cold_state);
@@ -18781,8 +18786,8 @@ impl VdbeEngine {
         }
     }
 
-    /// bd-perf: Swap the inner transaction without dropping the Rc.
-    /// Retained StorageCursors hold Rc clones that remain valid.
+    /// bd-perf: Swap the inner transaction without dropping the Arc.
+    /// Retained StorageCursors hold Arc clones that remain valid.
     /// Returns the old transaction.
     pub fn refill_transaction(
         &mut self,
@@ -18794,8 +18799,8 @@ impl VdbeEngine {
             .map(|io| io.refill(txn.into(), None))
     }
 
-    /// bd-perf: Extract the transaction while keeping the Rc alive for
-    /// retained cursors. The Rc inner becomes TransactionKind::Drained
+    /// bd-perf: Extract the transaction while keeping the Arc alive for
+    /// retained cursors. The Arc inner becomes TransactionKind::Drained
     /// until the next refill_transaction call.
     pub fn drain_transaction(&mut self) -> Option<TransactionKind> {
         self.drop_parked_read_cursors();
