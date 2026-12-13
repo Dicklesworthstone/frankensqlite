@@ -19,8 +19,13 @@
 //! 4. R commits.
 //! 5. R's held lookups of rows 7 and 3900 must answer what stock reads.
 //!
+//! Since bd-956o7 the mirror's rows are rebuilt once prepared reads have paid
+//! for it, so steps 1 and 5 repeat their lookups until the mirror serves one;
+//! every answer of step 5, pager-backed or not, must be stock's.
+//!
 //! Non-vacuity, asserted: step 1 is served by the direct rowid lookup over the
-//! mirror (the hot-path profile's `direct_rowid_lookup_query_hits` moves), and
+//! mirror (the hot-path profile's `direct_rowid_lookup_query_hits` moves),
+//! step 5's lookups reach the mirror again, and
 //! in the fsqlite arm step 4 is a jump (the pager's
 //! `fsqlite_pager::own_commit_jump` event fires once, with a first sequence
 //! above `commit_seq + 1`). A stock peer's commit is caught up before R records
@@ -47,6 +52,9 @@ mod unix_only {
     const CHILD_TEST: &str = "unix_only::bd_kcf1h_child";
     const LOOKUP: &str = "SELECT b FROM k WHERE id = ?1";
     const SEED_ROWS: i64 = 4000;
+    /// More prepared reads than the mirror's row rebuild charges on the
+    /// seeded image (two a page past 16 pages, bd-956o7).
+    const MAX_READS_TO_MIRROR: usize = 1000;
 
     /// The jumps the pager reports (`fsqlite_pager::own_commit_jump`), and the
     /// first-sequence / commit_seq pair of the last one.
@@ -262,16 +270,23 @@ mod unix_only {
                 .unwrap();
             let stmt = conn.prepare(LOOKUP).await.unwrap();
 
-            // 1. The held lookup, from the mirror.
+            // 1. The held lookup, from the mirror. On an image this size the
+            // mirror's rows are rebuilt once prepared reads have paid for it
+            // (bd-956o7); until then a read runs pager-backed.
             set_hot_path_profile_enabled(true);
             reset_hot_path_profile();
-            let before_peer = lookup(&stmt, 7).await;
-            let direct_hits = hot_path_profile_snapshot().direct_rowid_lookup_query_hits;
-            assert_eq!(before_peer, "Tseed-7", "[{peer_role}] the seeded row");
+            let (mut reads, mut direct_hits) = (0, 0);
+            while direct_hits == 0 && reads < MAX_READS_TO_MIRROR {
+                let before_peer = lookup(&stmt, 7).await;
+                assert_eq!(before_peer, "Tseed-7", "[{peer_role}] the seeded row, read {reads}");
+                reads += 1;
+                direct_hits = hot_path_profile_snapshot().direct_rowid_lookup_query_hits;
+            }
             assert!(
                 direct_hits >= 1,
                 "[{peer_role}] non-vacuity: the held lookup must be served by the direct rowid \
-                 lookup over the row mirror (direct_rowid_lookup_query_hits = {direct_hits})"
+                 lookup over the row mirror (direct_rowid_lookup_query_hits = {direct_hits} \
+                 after {reads} reads)"
             );
 
             // 2. R's transaction, open across P's commit.
@@ -314,28 +329,49 @@ mod unix_only {
                 );
             }
 
-            // 5. The held lookups answer what stock reads.
-            reset_hot_path_profile();
-            let got = vec![lookup(&stmt, 7).await, lookup(&stmt, 3900).await];
-            let profile = hot_path_profile_snapshot();
-            set_hot_path_profile_enabled(false);
+            // 5. The held lookups answer what stock reads: through the pager
+            // while the rebuild is unpaid, and from the mirror once it is (a
+            // mirror stamped with R's own commit answers wrong at once).
             let want = stock_lookups(&db, &[7, 3900]);
             assert_eq!(
                 want,
                 vec![format!("T{peer_value}"), "Tr-own".to_owned()],
                 "[{peer_role}] stock reads both commits"
             );
+            reset_hot_path_profile();
+            let mut got = Vec::new();
+            let mut wrong = None;
+            let mut rounds = 0;
+            while rounds < MAX_READS_TO_MIRROR {
+                got = vec![lookup(&stmt, 7).await, lookup(&stmt, 3900).await];
+                rounds += 1;
+                if got != want {
+                    wrong = Some(rounds);
+                    break;
+                }
+                if hot_path_profile_snapshot().direct_rowid_lookup_query_hits >= 2 {
+                    break;
+                }
+            }
+            let profile = hot_path_profile_snapshot();
+            set_hot_path_profile_enabled(false);
             eprintln!(
                 "event=bd_kcf1h arm={peer_role} jumps_in_commit={jumps_in_commit} jump={jump:?} \
-                 got={got:?} direct_rowid_lookup_query_hits={} memdb_pager_reloads={} \
-                 memdb_refresh_count={}",
+                 got={got:?} rounds={rounds} wrong_at={wrong:?} \
+                 direct_rowid_lookup_query_hits={} memdb_pager_reloads={} memdb_refresh_count={}",
                 profile.direct_rowid_lookup_query_hits,
                 profile.memdb_pager_reloads,
                 profile.memdb_refresh_count
             );
+            assert!(
+                wrong.is_some() || profile.direct_rowid_lookup_query_hits >= 2,
+                "[{peer_role}] non-vacuity: after R's commit the held lookups must reach the row \
+                 mirror ({rounds} rounds)"
+            );
             assert_eq!(
                 got, want,
-                "[{peer_role}] after R's commit the held lookups must read P's commit and R's own"
+                "[{peer_role}] after R's commit the held lookups must read P's commit and R's own \
+                 (round {rounds})"
             );
             conn.close().await.unwrap();
         });
