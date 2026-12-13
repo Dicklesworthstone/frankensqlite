@@ -86,10 +86,6 @@ struct GatheredCell<'a> {
     /// unchanged borrows them from the page it was read from; only cells
     /// that are rewritten own their bytes.
     data: Cow<'a, [u8]>,
-    /// Size of this cell including left-child pointer, varints, local
-    /// payload, and overflow pointer.
-    #[allow(dead_code)]
-    size: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,12 +279,13 @@ pub async fn balance_deeper<W: PageWriter>(
         )?;
         let cell_end = cell_offset + cell_on_page_size_from_ref(&cell_ref, cell_offset);
         let data = &root_data.as_bytes()[cell_offset..cell_end];
-        let size = u16::try_from(data.len()).map_err(|_| FrankenError::DatabaseCorrupt {
-            detail: "cell too large during balance_deeper".to_owned(),
-        })?;
+        if data.len() > usize::from(u16::MAX) {
+            return Err(FrankenError::DatabaseCorrupt {
+                detail: "cell too large during balance_deeper".to_owned(),
+            });
+        }
         root_cells.push(GatheredCell {
             data: Cow::Borrowed(data),
-            size,
         });
     }
 
@@ -804,6 +801,7 @@ pub(crate) async fn balance_nonroot<W: PageWriter>(
     let mut all_cells: Vec<GatheredCell<'_>> = Vec::with_capacity(gathered_capacity);
     let mut sibling_types: Vec<BtreePageType> = Vec::with_capacity(sibling_count);
     let mut old_right_children: Vec<Option<PageNumber>> = Vec::with_capacity(sibling_count);
+    let relative_sib = child_idx.saturating_sub(first_child);
 
     for (sib_idx, ((pgno, page_data), page_header)) in original_sibling_pages
         .iter()
@@ -813,50 +811,45 @@ pub(crate) async fn balance_nonroot<W: PageWriter>(
         let pgno = *pgno;
         let page_header = *page_header;
         let page_offset = header_offset_for_page(pgno);
-        let ptrs = read_cell_pointers(page_data.as_bytes(), &page_header, page_offset)?;
+        let page_bytes = page_data.as_bytes();
+        let ptrs = read_cell_pointers(page_bytes, &page_header, page_offset)?;
         let max_local = max_local_payload(usable_size, page_header.page_type);
 
         sibling_types.push(page_header.page_type);
         old_right_children.push(page_header.right_child);
 
-        // Gather cells from this sibling.
-        let relative_sib = child_idx.saturating_sub(first_child);
-        for (cell_idx, &ptr) in ptrs.iter().enumerate() {
-            let cell_end = ptr as usize
-                + gathered_cell_span(
-                    page_data.as_bytes(),
-                    ptr as usize,
-                    page_header.page_type,
-                    usable_size,
-                    max_local,
-                )?;
-            let raw = &page_data.as_bytes()[ptr as usize..cell_end];
-
-            // Insert overflow cells at the correct position.
-            if sib_idx == relative_sib && cell_idx == overflow_insert_idx {
-                for ov in overflow_cells {
-                    all_cells.push(GatheredCell {
-                        size: u16::try_from(ov.len()).unwrap_or(u16::MAX),
-                        data: Cow::Borrowed(ov),
-                    });
-                }
-            }
-
-            all_cells.push(GatheredCell {
-                size: u16::try_from(raw.len()).unwrap_or(u16::MAX),
-                data: Cow::Borrowed(raw),
-            });
-        }
-
-        // Handle overflow cells after the last cell.
-        if sib_idx == relative_sib && overflow_insert_idx >= ptrs.len() {
+        // Gather cells from this sibling. The overflow cells go in before
+        // the overflowing sibling's cell `overflow_insert_idx`, or after its
+        // last cell when that index is past the end.
+        let overflow_at = if sib_idx == relative_sib {
+            overflow_insert_idx.min(ptrs.len())
+        } else {
+            ptrs.len()
+        };
+        let (before_overflow, after_overflow) = ptrs.split_at(overflow_at);
+        gather_sibling_cells(
+            &mut all_cells,
+            page_bytes,
+            before_overflow,
+            page_header.page_type,
+            usable_size,
+            max_local,
+        )?;
+        if sib_idx == relative_sib {
             for ov in overflow_cells {
                 all_cells.push(GatheredCell {
-                    size: u16::try_from(ov.len()).unwrap_or(u16::MAX),
                     data: Cow::Borrowed(ov),
                 });
             }
         }
+        gather_sibling_cells(
+            &mut all_cells,
+            page_bytes,
+            after_overflow,
+            page_header.page_type,
+            usable_size,
+            max_local,
+        )?;
 
         // Add divider cell (for non-leaf pages and index leaves, the divider becomes a regular cell).
         if sib_idx < sibling_count - 1 {
@@ -878,7 +871,6 @@ pub(crate) async fn balance_nonroot<W: PageWriter>(
                     });
                 }
                 all_cells.push(GatheredCell {
-                    size: u16::try_from(div.len()).unwrap_or(u16::MAX),
                     data: Cow::Owned(div),
                 });
             } else if page_type == BtreePageType::LeafIndex {
@@ -889,7 +881,6 @@ pub(crate) async fn balance_nonroot<W: PageWriter>(
                 if div.len() >= 4 {
                     let leaf_cell_data = &div[4..];
                     all_cells.push(GatheredCell {
-                        size: u16::try_from(leaf_cell_data.len()).unwrap_or(u16::MAX),
                         data: Cow::Borrowed(leaf_cell_data),
                     });
                 } else {
@@ -1189,6 +1180,64 @@ fn cell_on_page_size_from_ref(cell: &CellRef, cell_start: usize) -> usize {
         size += 4;
     }
     size
+}
+
+/// Push the cells at `ptrs` of one sibling page, borrowed from `page`, onto
+/// `all_cells` (bd-e7101). A leaf cell whose payload stays on the page is
+/// sized inline by [`local_leaf_cell_span`]; every other cell, and every cell
+/// that check declines, goes through [`gathered_cell_span`], which keeps
+/// every rejection.
+#[inline]
+fn gather_sibling_cells<'a>(
+    all_cells: &mut Vec<GatheredCell<'a>>,
+    page: &'a [u8],
+    ptrs: &[u16],
+    page_type: BtreePageType,
+    usable_size: u32,
+    max_local: u32,
+) -> Result<()> {
+    let usable_page = &page[..page.len().min(usable_size as usize)];
+    let is_leaf = page_type.is_leaf();
+    let is_table = page_type.is_table();
+    for &ptr in ptrs {
+        let offset = usize::from(ptr);
+        let span = match local_leaf_cell_span(usable_page, offset, is_leaf, is_table, max_local) {
+            Some(span) => span,
+            None => gathered_cell_span(page, offset, page_type, usable_size, max_local)?,
+        };
+        all_cells.push(GatheredCell {
+            data: Cow::Borrowed(&page[offset..offset + span]),
+        });
+    }
+    Ok(())
+}
+
+/// The span of a leaf cell whose payload is at most `max_local` and ends
+/// inside `usable_page`: the span [`gathered_cell_span`] returns for it.
+/// `None` for an interior cell, a spilling payload, a truncated varint or a
+/// cell past the page, all of which [`gathered_cell_span`] sizes or rejects.
+#[inline]
+fn local_leaf_cell_span(
+    usable_page: &[u8],
+    offset: usize,
+    is_leaf: bool,
+    is_table: bool,
+    max_local: u32,
+) -> Option<usize> {
+    if !is_leaf {
+        return None;
+    }
+    let (payload_size, payload_size_len) = read_varint(usable_page.get(offset..)?)?;
+    let mut pos = offset + payload_size_len;
+    if is_table {
+        let (_, rowid_len) = read_varint(usable_page.get(pos..)?)?;
+        pos += rowid_len;
+    }
+    if payload_size > u64::from(max_local) {
+        return None;
+    }
+    let local_end = pos + usize::try_from(payload_size).ok()?;
+    (local_end <= usable_page.len()).then_some(local_end - offset)
 }
 
 /// The on-page byte span of the cell at `offset`, as a balance gathers it
@@ -1496,7 +1545,6 @@ async fn prepare_leaf_table_local_split<W: PageWriter>(
     for (cell_idx, &ptr) in ptrs.iter().enumerate() {
         if cell_idx == insert_idx {
             all_cells.push(GatheredCell {
-                size: u16::try_from(overflow_cell.len()).unwrap_or(u16::MAX),
                 data: Cow::Borrowed(overflow_cell),
             });
             overflow_inserted = true;
@@ -1512,14 +1560,12 @@ async fn prepare_leaf_table_local_split<W: PageWriter>(
         let cell_end = ptr + cell_on_page_size_from_ref(&cell_ref, ptr);
         let raw = &leaf_page.as_bytes()[ptr..cell_end];
         all_cells.push(GatheredCell {
-            size: u16::try_from(raw.len()).unwrap_or(u16::MAX),
             data: Cow::Borrowed(raw),
         });
     }
 
     if !overflow_inserted {
         all_cells.push(GatheredCell {
-            size: u16::try_from(overflow_cell.len()).unwrap_or(u16::MAX),
             data: Cow::Borrowed(overflow_cell),
         });
     }
@@ -1808,7 +1854,6 @@ fn gather_table_leaf_cells<'a>(
                 .checked_add(cost)
                 .ok_or_else(|| FrankenError::internal("balance: total cell bytes overflow"))?;
             cells.push(GatheredCell {
-                size: u16::try_from(overflow.len()).unwrap_or(u16::MAX),
                 data: Cow::Borrowed(overflow),
             });
             overflow_inserted = true;
@@ -1827,7 +1872,6 @@ fn gather_table_leaf_cells<'a>(
             .checked_add(cost)
             .ok_or_else(|| FrankenError::internal("balance: total cell bytes overflow"))?;
         cells.push(GatheredCell {
-            size: u16::try_from(raw.len()).unwrap_or(u16::MAX),
             data: Cow::Borrowed(raw),
         });
     }
@@ -1844,7 +1888,6 @@ fn gather_table_leaf_cells<'a>(
             .checked_add(cost)
             .ok_or_else(|| FrankenError::internal("balance: total cell bytes overflow"))?;
         cells.push(GatheredCell {
-            size: u16::try_from(overflow.len()).unwrap_or(u16::MAX),
             data: Cow::Borrowed(overflow),
         });
     }
@@ -2864,7 +2907,6 @@ pub(crate) async fn apply_child_replacement<W: PageWriter>(
             )?;
         let raw = &page_data.as_bytes()[ptr as usize..cell_end];
         kept_cells.push(GatheredCell {
-            size: u16::try_from(raw.len()).unwrap_or(u16::MAX),
             data: Cow::Borrowed(raw),
         });
     }
@@ -2878,7 +2920,6 @@ pub(crate) async fn apply_child_replacement<W: PageWriter>(
 
     for (_, div_data) in new_dividers {
         final_cells.push(GatheredCell {
-            size: u16::try_from(div_data.len()).unwrap_or(u16::MAX),
             data: Cow::Borrowed(div_data),
         });
     }
@@ -3061,12 +3102,13 @@ async fn balance_shallower<W: PageWriter>(
         )?;
         let cell_end = cell_offset + cell_on_page_size_from_ref(&cell_ref, cell_offset);
         let data = &child_data.as_bytes()[cell_offset..cell_end];
-        let size = u16::try_from(data.len()).map_err(|_| FrankenError::DatabaseCorrupt {
-            detail: "cell too large during balance_shallower".to_owned(),
-        })?;
+        if data.len() > usize::from(u16::MAX) {
+            return Err(FrankenError::DatabaseCorrupt {
+                detail: "cell too large during balance_shallower".to_owned(),
+            });
+        }
         child_cells.push(GatheredCell {
             data: Cow::Borrowed(data),
-            size,
         });
     }
 
@@ -3233,7 +3275,6 @@ async fn split_overflowing_root<W: PageWriter>(
     let root_cells: Vec<GatheredCell<'_>> = dividers
         .into_iter()
         .map(|data| GatheredCell {
-            size: u16::try_from(data.len()).unwrap_or(u16::MAX),
             data: Cow::Owned(data),
         })
         .collect();
@@ -3899,7 +3940,6 @@ mod tests {
         (0..count)
             .map(|_| GatheredCell {
                 data: Cow::Owned(vec![0x5A; payload_len]),
-                size: u16::try_from(payload_len).unwrap_or(u16::MAX),
             })
             .collect()
     }
@@ -3953,7 +3993,6 @@ mod tests {
             .map(|key| {
                 let data = build_leaf_index_cell(key);
                 GatheredCell {
-                    size: u16::try_from(data.len()).expect("test index cell fits in u16"),
                     data: Cow::Owned(data),
                 }
             })
@@ -3974,7 +4013,6 @@ mod tests {
                 data.extend_from_slice(&left_child.get().to_be_bytes());
                 data.extend_from_slice(&leaf_cell);
                 GatheredCell {
-                    size: u16::try_from(data.len()).expect("test divider cell fits in u16"),
                     data: Cow::Owned(data),
                 }
             })
@@ -5238,7 +5276,6 @@ mod tests {
         let cells: Vec<GatheredCell> = (0..3)
             .map(|_| GatheredCell {
                 data: Cow::Owned(vec![0u8; 10]),
-                size: 10,
             })
             .collect();
         let payload = 30usize; // 3 cells * 10 payload bytes
@@ -5287,7 +5324,6 @@ mod tests {
         let divider_for = |rowid: i64| -> Vec<u8> {
             let data = build_leaf_table_cell(rowid, b"payload");
             let cell = GatheredCell {
-                size: u16::try_from(data.len()).unwrap(),
                 data: Cow::Owned(data),
             };
             table_leaf_divider_bytes(left, &cell, USABLE).unwrap()
@@ -5320,7 +5356,6 @@ mod tests {
         let cells: Vec<GatheredCell> = (0..5)
             .map(|_| GatheredCell {
                 data: Cow::Owned(vec![0; 20]),
-                size: 20,
             })
             .collect();
 
@@ -5336,7 +5371,6 @@ mod tests {
         let cells: Vec<GatheredCell> = (0..6)
             .map(|_| GatheredCell {
                 data: Cow::Owned(vec![0; 2000]),
-                size: 2000,
             })
             .collect();
 
@@ -5358,7 +5392,6 @@ mod tests {
         let cells: Vec<GatheredCell> = (0..15)
             .map(|_| GatheredCell {
                 data: Cow::Owned(vec![0; 300]),
-                size: 300,
             })
             .collect();
 
@@ -5380,15 +5413,12 @@ mod tests {
         let cells = vec![
             GatheredCell {
                 data: Cow::Owned(vec![0; 1_500]),
-                size: 1_500,
             },
             GatheredCell {
                 data: Cow::Owned(vec![0; 1_500]),
-                size: 1_500,
             },
             GatheredCell {
                 data: Cow::Owned(vec![0; 3_000]),
-                size: 3_000,
             },
         ];
 
@@ -5412,7 +5442,6 @@ mod tests {
         let cells: Vec<GatheredCell> = (0..27)
             .map(|_| GatheredCell {
                 data: Cow::Owned(vec![0; 498]),
-                size: 498,
             })
             .collect();
 
@@ -5433,12 +5462,10 @@ mod tests {
         let mut cells: Vec<GatheredCell> = (0..10)
             .map(|_| GatheredCell {
                 data: Cow::Owned(vec![0; 498]),
-                size: 498,
             })
             .collect();
         cells[7] = GatheredCell {
             data: Cow::Owned(vec![0; 1_998]),
-            size: 1_998,
         };
 
         let dist = compute_distribution(&cells, USABLE, 8, BtreePageType::LeafIndex).unwrap();
@@ -5455,7 +5482,6 @@ mod tests {
         let small: Vec<GatheredCell> = (0..6)
             .map(|_| GatheredCell {
                 data: Cow::Owned(vec![0; 100]),
-                size: 100,
             })
             .collect();
         assert_eq!(
@@ -5469,7 +5495,6 @@ mod tests {
         let wide: Vec<GatheredCell> = (0..3)
             .map(|_| GatheredCell {
                 data: Cow::Owned(vec![0; 2_500]),
-                size: 2_500,
             })
             .collect();
         assert_eq!(
@@ -5540,7 +5565,6 @@ mod tests {
             let hdr_size = usize::from(page_type.header_size());
             let cells: Vec<GatheredCell> = sizes.iter().map(|&size| GatheredCell {
                 data: Cow::Owned(vec![0x5A; size]),
-                size: u16::try_from(size).unwrap(),
             }).collect();
             let dist = compute_distribution(&cells, 512, hdr_size, page_type).unwrap();
             proptest::prop_assert_eq!(
@@ -5587,6 +5611,26 @@ mod tests {
     ) -> std::result::Result<(), proptest::test_runner::TestCaseError> {
         let expected = CellRef::parse(page, offset, page_type, usable_size)
             .map(|cell| cell_on_page_size_from_ref(&cell, offset));
+        // Where the gather's inline span answers (bd-e7101), the full parse
+        // must accept the cell with that span.
+        let usable_page = &page[..page.len().min(usable_size as usize)];
+        if let Some(inline_span) = local_leaf_cell_span(
+            usable_page,
+            offset,
+            page_type.is_leaf(),
+            page_type.is_table(),
+            max_local_payload(usable_size, page_type),
+        ) {
+            proptest::prop_assert_eq!(
+                expected.as_ref().ok().copied(),
+                Some(inline_span),
+                "{:?} at {}: inline span {} beside full parse {:?}",
+                page_type,
+                offset,
+                inline_span,
+                expected
+            );
+        }
         let actual = gathered_cell_span(
             page,
             offset,
@@ -5709,6 +5753,53 @@ mod tests {
         assert!(span(&page[..300], 301, leaf).is_err());
     }
 
+    #[test]
+    fn test_local_leaf_cell_span_declines_what_it_cannot_size() {
+        let usable = 512_u32;
+        let max_local = max_local_payload(usable, BtreePageType::LeafIndex);
+        let mut page = vec![0_u8; 512];
+        let mut varint = [0_u8; 9];
+        // A local index cell at the payload limit: its size varint, then the
+        // payload.
+        let width = write_varint(&mut varint, u64::from(max_local));
+        page[100..100 + width].copy_from_slice(&varint[..width]);
+        assert_eq!(
+            local_leaf_cell_span(&page, 100, true, false, max_local),
+            Some(width + max_local as usize)
+        );
+        // One byte more spills, and a spilled cell's span includes an
+        // overflow pointer the inline sizing does not read: it declines.
+        let width = write_varint(&mut varint, u64::from(max_local) + 1);
+        page[100..100 + width].copy_from_slice(&varint[..width]);
+        assert_eq!(
+            local_leaf_cell_span(&page, 100, true, false, max_local),
+            None
+        );
+        // An interior cell, a payload running past the page, an offset at
+        // the page end.
+        page[505] = 9;
+        assert_eq!(
+            local_leaf_cell_span(&page, 505, false, false, max_local),
+            None
+        );
+        assert_eq!(
+            local_leaf_cell_span(&page, 505, true, false, max_local),
+            None
+        );
+        assert_eq!(
+            local_leaf_cell_span(&page, 512, true, false, max_local),
+            None
+        );
+        // A table leaf cell: a payload size, a two-byte rowid, the payload.
+        page[300] = 3;
+        page[301..303].copy_from_slice(&[0x81, 0x00]);
+        let table_max_local = max_local_payload(usable, BtreePageType::LeafTable);
+        assert_eq!(
+            local_leaf_cell_span(&page, 300, true, true, table_max_local),
+            Some(1 + 2 + 3)
+        );
+    }
+
     // -- compute_sibling_range tests --
 
     #[test]
@@ -5739,11 +5830,9 @@ mod tests {
         let cells: Vec<GatheredCell> = vec![
             GatheredCell {
                 data: Cow::Owned(vec![5, 1, b'a', b'b', b'c', b'd', b'e']),
-                size: 7,
             },
             GatheredCell {
                 data: Cow::Owned(vec![3, 2, b'x', b'y', b'z']),
-                size: 5,
             },
         ];
 
@@ -5770,11 +5859,9 @@ mod tests {
         let cells: Vec<GatheredCell> = vec![
             GatheredCell {
                 data: Cow::Owned(vec![0xAA; 2_000]),
-                size: 2_000,
             },
             GatheredCell {
                 data: Cow::Owned(vec![0xBB; 2_000]),
-                size: 2_000,
             },
         ];
 
@@ -5956,7 +6043,6 @@ mod tests {
                         let mut data = pn(1_000 + u32::from(ordinal)).get().to_be_bytes().to_vec();
                         data.extend(build_leaf_index_cell(&key));
                         GatheredCell {
-                            size: u16::try_from(data.len()).unwrap(),
                             data: Cow::Owned(data),
                         }
                     })
@@ -6037,7 +6123,6 @@ mod tests {
                 .map(|ordinal| {
                     let data = build_interior_table_cell(pn(1_000 + ordinal), i64::from(ordinal));
                     GatheredCell {
-                        size: u16::try_from(data.len()).unwrap(),
                         data: Cow::Owned(data),
                     }
                 })
@@ -6121,10 +6206,8 @@ mod tests {
                             let cell_end =
                                 cell_offset + cell_on_page_size_from_ref(&cell_ref, cell_offset);
                             let data = candidate[cell_offset..cell_end].to_vec();
-                            let size = u16::try_from(data.len()).expect("cell size");
                             cells.push(GatheredCell {
                                 data: Cow::Owned(data),
-                                size,
                             });
                         }
                         if page_fits(&cells, header.page_type, 0, USABLE)
@@ -6264,7 +6347,6 @@ mod tests {
                     let rowid = i64::from(i + 1);
                     let data = build_interior_table_cell(left_child, rowid);
                     GatheredCell {
-                        size: u16::try_from(data.len()).unwrap_or(u16::MAX),
                         data: Cow::Owned(data),
                     }
                 })
@@ -6307,7 +6389,6 @@ mod tests {
             let existing_cell_bytes = build_leaf_table_cell(10, &vec![b'a'; 2_500]);
             let existing_leaf = build_page(
                 &[GatheredCell {
-                    size: u16::try_from(existing_cell_bytes.len()).unwrap(),
                     data: Cow::Owned(existing_cell_bytes),
                 }],
                 BtreePageType::LeafTable,
@@ -6371,7 +6452,6 @@ mod tests {
             let existing_cell_3 = build_leaf_table_cell(5, &vec![b'a'; 2_500]);
             let leaf_3 = build_page(
                 &[GatheredCell {
-                    size: u16::try_from(existing_cell_3.len()).unwrap(),
                     data: Cow::Owned(existing_cell_3),
                 }],
                 BtreePageType::LeafTable,
@@ -6384,7 +6464,6 @@ mod tests {
             let existing_cell_4 = build_leaf_table_cell(10, &vec![b'b'; 2_500]);
             let leaf_4 = build_page(
                 &[GatheredCell {
-                    size: u16::try_from(existing_cell_4.len()).unwrap(),
                     data: Cow::Owned(existing_cell_4),
                 }],
                 BtreePageType::LeafTable,
@@ -6743,7 +6822,6 @@ mod tests {
             .iter()
             .map(|bytes| GatheredCell {
                 data: Cow::Borrowed(bytes.as_slice()),
-                size: u16::try_from(bytes.len()).unwrap(),
             })
             .collect();
 
