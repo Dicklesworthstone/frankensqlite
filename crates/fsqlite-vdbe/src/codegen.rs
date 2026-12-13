@@ -15188,9 +15188,13 @@ fn codegen_join_aggregate_select(
         }) {
             return Err(unsupported());
         }
-        if let Some(plan) =
-            resolve_multi_join_lookup_plan(left_table, left_alias, &join_tables, where_clause)
-        {
+        if let Some(plan) = resolve_multi_join_lookup_plan(
+            left_table,
+            left_alias,
+            &join_tables,
+            where_clause,
+            false,
+        ) {
             return codegen_multi_join_lookup_select(
                 b,
                 stmt,
@@ -15212,7 +15216,7 @@ fn codegen_join_aggregate_select(
             && let Some((driver, driver_alias, reordered)) =
                 reordered_comma_join(left_table, left_alias, &join_tables, where_clause)
             && let Some(plan) =
-                resolve_multi_join_lookup_plan(driver, driver_alias, &reordered, where_clause)
+                resolve_multi_join_lookup_plan(driver, driver_alias, &reordered, where_clause, true)
         {
             return codegen_multi_join_lookup_select(
                 b,
@@ -16676,7 +16680,7 @@ pub fn join_select_reorders_for_lookups(stmt: &SelectStatement, schema: &[TableS
     let where_clause = where_clause.as_deref();
     reordered_comma_join(left_table, left_alias.as_deref(), &join_tables, where_clause).is_some_and(
         |(driver, driver_alias, reordered)| {
-            resolve_multi_join_lookup_plan(driver, driver_alias, &reordered, where_clause)
+            resolve_multi_join_lookup_plan(driver, driver_alias, &reordered, where_clause, true)
                 .is_some()
         },
     )
@@ -18154,15 +18158,47 @@ fn codegen_single_join_lookup_select(
 
 /// Plan for a multi-table join where every right-side table is reached via a
 /// rowid lookup or an indexed equality lookup (unique or non-unique, single-
-/// column or leading composite prefix) against an already-bound table.
+/// column or leading composite prefix) against an already-bound table, or,
+/// in a reordered comma join, by a full scan where no table has a lookup
+/// (bd-gixsh).
 struct MultiJoinLookupPlan<'a> {
     steps: Vec<MultiJoinLookupStep<'a>>,
     /// Remaining `WHERE` conjuncts not consumed as join-equality lookups.
     where_terms: Vec<&'a Expr>,
 }
 
+/// How one step of a multi-join reaches its table's rows.
+enum MultiJoinStepAccess<'a> {
+    /// A rowid or indexed equality lookup keyed by a probe over the tables
+    /// before the step.
+    Lookup(MultiJoinEqCandidate<'a>),
+    /// bd-gixsh: every row of the table, for each row of the tables before it
+    /// (a nested loop, as stock runs a join level no index serves). Only a
+    /// reordered comma join plans one, and only where no unplaced table has a
+    /// lookup from the placed ones.
+    Scan,
+}
+
 struct MultiJoinLookupStep<'a> {
     join_kind: fsqlite_ast::JoinKind,
+    access: MultiJoinStepAccess<'a>,
+    /// Additional conjunctive predicates from this step's `ON` clause that
+    /// were not consumed as the lookup key.
+    on_residual: Vec<&'a Expr>,
+}
+
+/// Rank of a multi-join step lookup candidate (higher is preferred).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum MultiJoinCandidateRank {
+    CompositeIndex = 1,
+    NonUniqueSingleIndex = 2,
+    UniqueSingleIndex = 3,
+    Rowid = 4,
+}
+
+/// A candidate equality lookup for one step of a multi-join chain.
+struct MultiJoinEqCandidate<'a> {
+    rank: MultiJoinCandidateRank,
     /// Which already-introduced table (0 = driver / left_table,
     /// 1..=i = join_tables[0..i]) carries the probe column when `probe_expr`
     /// is `None`.
@@ -18184,30 +18220,6 @@ struct MultiJoinLookupStep<'a> {
     /// True when probing a composite index's leading column with a 1-field
     /// prefix record instead of a 2-field `[key, i64::MIN]` record.
     prefix_probe: bool,
-    /// Additional conjunctive predicates from this step's `ON` clause that
-    /// were not consumed as the lookup key.
-    on_residual: Vec<&'a Expr>,
-}
-
-/// Rank of a multi-join step lookup candidate (higher is preferred).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum MultiJoinCandidateRank {
-    CompositeIndex = 1,
-    NonUniqueSingleIndex = 2,
-    UniqueSingleIndex = 3,
-    Rowid = 4,
-}
-
-/// A candidate equality lookup for one step of a multi-join chain.
-struct MultiJoinEqCandidate<'a> {
-    rank: MultiJoinCandidateRank,
-    probe_table_index: usize,
-    probe_source: SortKeySource,
-    probe_expr: Option<&'a Expr>,
-    probe_affinity: Option<char>,
-    lookup_target: SingleJoinLookupTarget<'a>,
-    is_unique_lookup: bool,
-    prefix_probe: bool,
 }
 
 /// Resolve an equality `left = right` between `right_table` and one or more of
@@ -18219,13 +18231,23 @@ fn resolve_multi_join_eq_candidate<'a>(
     right_table: &'a TableSchema,
     right_alias: Option<&'a str>,
 ) -> Option<MultiJoinEqCandidate<'a>> {
-    // Reject unqualified columns that match more than one table in scope so
-    // the general validator reports the ambiguity cleanly.
     let comparison_tables: Vec<(&TableSchema, Option<&str>)> = tables
         .iter()
         .copied()
         .chain(std::iter::once((right_table, right_alias)))
         .collect();
+    let candidate = resolve_multi_join_eq_lookup(
+        left,
+        right,
+        tables,
+        right_table,
+        right_alias,
+        &comparison_tables,
+    )?;
+    // Reject unqualified columns that match more than one table in scope so
+    // the general validator reports the ambiguity cleanly. Checked last: it
+    // searches every table in scope, and most equalities key no lookup (a
+    // 64-table join resolves each one against every partial order).
     let is_ambiguous = |expr: &Expr| {
         let inner = match expr {
             Expr::Collate { expr, .. } => expr.as_ref(),
@@ -18240,29 +18262,45 @@ fn resolve_multi_join_eq_candidate<'a>(
         comparison_tables
             .iter()
             .filter(|(t, a)| resolve_column_ref(inner, t, *a).is_some())
-            .count()
-            > 1
+            .nth(1)
+            .is_some()
     };
     if is_ambiguous(left) || is_ambiguous(right) {
         return None;
     }
+    Some(candidate)
+}
 
+/// The lookup [`resolve_multi_join_eq_candidate`] takes for `left = right`
+/// before its ambiguity check; `comparison_tables` is `tables` and then
+/// `right_table`.
+fn resolve_multi_join_eq_lookup<'a>(
+    left: &'a Expr,
+    right: &'a Expr,
+    tables: &[(&'a TableSchema, Option<&'a str>)],
+    right_table: &'a TableSchema,
+    right_alias: Option<&'a str>,
+    comparison_tables: &[(&'a TableSchema, Option<&'a str>)],
+) -> Option<MultiJoinEqCandidate<'a>> {
     let mut probe_expr = None;
     let mut found: Option<(usize, SortKeySource, SortKeySource)> = None;
-    for (probe_idx, (probe_table, probe_alias)) in tables.iter().enumerate() {
-        if let (Some(left_probe), Some(right_lookup)) = (
-            resolve_column_ref(left, probe_table, *probe_alias),
-            resolve_column_ref(right, right_table, right_alias),
-        ) {
-            found = Some((probe_idx, left_probe, right_lookup));
-            break;
-        }
-        if let (Some(left_lookup), Some(right_probe)) = (
-            resolve_column_ref(left, right_table, right_alias),
-            resolve_column_ref(right, probe_table, *probe_alias),
-        ) {
-            found = Some((probe_idx, right_probe, left_lookup));
-            break;
+    // Which side reads `right_table` does not depend on the probe table.
+    let right_lookup = resolve_column_ref(right, right_table, right_alias);
+    let left_lookup = resolve_column_ref(left, right_table, right_alias);
+    if right_lookup.is_some() || left_lookup.is_some() {
+        for (probe_idx, (probe_table, probe_alias)) in tables.iter().enumerate() {
+            if let Some(right_lookup) = &right_lookup
+                && let Some(left_probe) = resolve_column_ref(left, probe_table, *probe_alias)
+            {
+                found = Some((probe_idx, left_probe, right_lookup.clone()));
+                break;
+            }
+            if let Some(left_lookup) = &left_lookup
+                && let Some(right_probe) = resolve_column_ref(right, probe_table, *probe_alias)
+            {
+                found = Some((probe_idx, right_probe, left_lookup.clone()));
+                break;
+            }
         }
     }
     if found.is_none()
@@ -18285,7 +18323,7 @@ fn resolve_multi_join_eq_candidate<'a>(
     }
 
     let (probe_table_index, probe_source, lookup_source) = found?;
-    let comparison_collation = join_lookup_effective_collation(left, right, &comparison_tables);
+    let comparison_collation = join_lookup_effective_collation(left, right, comparison_tables);
 
     match lookup_source {
         SortKeySource::Rowid => Some(MultiJoinEqCandidate {
@@ -18349,6 +18387,10 @@ fn resolve_multi_join_eq_candidate<'a>(
 ///   right table's rowid or indexed column to an already-bound table.
 /// - **At most one LEFT JOIN is allowed, and it must be the final step in the
 ///   chain.** Non-terminal LEFT JOINs stay on the general path.
+///
+/// With `allow_scans` (a comma join in the order
+/// [`connected_comma_join_order`] found), a constraintless INNER step whose
+/// WHERE offers no lookup scans its table instead (bd-gixsh).
 #[allow(clippy::too_many_lines)]
 fn resolve_multi_join_lookup_plan<'a>(
     left_table: &'a TableSchema,
@@ -18360,6 +18402,7 @@ fn resolve_multi_join_lookup_plan<'a>(
         Option<&'a Expr>,
     )],
     where_clause: Option<&'a Expr>,
+    allow_scans: bool,
 ) -> Option<MultiJoinLookupPlan<'a>> {
     use fsqlite_ast::{BinaryOp, JoinKind};
 
@@ -18400,7 +18443,7 @@ fn resolve_multi_join_lookup_plan<'a>(
         };
         let right_alias = right_alias_opt.as_deref();
 
-        let (chosen, on_residual): (MultiJoinEqCandidate<'a>, Vec<&'a Expr>) =
+        let (access, on_residual): (MultiJoinStepAccess<'a>, Vec<&'a Expr>) =
             if let Some(on_expr) = *on_expr {
                 let mut on_conjuncts = Vec::new();
                 collect_conjunctive_terms(on_expr, &mut on_conjuncts);
@@ -18434,13 +18477,16 @@ fn resolve_multi_join_lookup_plan<'a>(
                     .enumerate()
                     .filter_map(|(idx, term)| (idx != chosen_idx).then_some(term))
                     .collect();
-                (cand, on_residual)
+                (MultiJoinStepAccess::Lookup(cand), on_residual)
             } else {
                 // Constraintless INNER / comma / CROSS join: pick a join equality
                 // from the remaining WHERE conjuncts.
                 let mut best: Option<(usize, MultiJoinEqCandidate<'a>)> = None;
                 for (idx, term) in where_conjuncts.iter().enumerate() {
-                    if used_where[idx] {
+                    // A lookup's key column is one of this table's, so an
+                    // equality that does not read it keys nothing here; the
+                    // resolution below costs a column search per bound table.
+                    if used_where[idx] || !expr_references_scan(term, right_table, right_alias) {
                         continue;
                     }
                     let Expr::BinaryOp {
@@ -18465,20 +18511,21 @@ fn resolve_multi_join_lookup_plan<'a>(
                         best = Some((idx, cand));
                     }
                 }
-                let (chosen_idx, cand) = best?;
-                used_where[chosen_idx] = true;
-                (cand, Vec::new())
+                match best {
+                    Some((chosen_idx, cand)) => {
+                        used_where[chosen_idx] = true;
+                        (MultiJoinStepAccess::Lookup(cand), Vec::new())
+                    }
+                    None if allow_scans && normalized_kind == JoinKind::Inner => {
+                        (MultiJoinStepAccess::Scan, Vec::new())
+                    }
+                    None => return None,
+                }
             };
 
         steps.push(MultiJoinLookupStep {
             join_kind: normalized_kind,
-            probe_table_index: chosen.probe_table_index,
-            probe_source: chosen.probe_source,
-            probe_expr: chosen.probe_expr,
-            probe_affinity: chosen.probe_affinity,
-            lookup_target: chosen.lookup_target,
-            is_unique_lookup: chosen.is_unique_lookup,
-            prefix_probe: chosen.prefix_probe,
+            access,
             on_residual,
         });
 
@@ -18519,6 +18566,19 @@ type JoinTableEntry<'a> = (
 /// lookup (rowid, unique index, ...) against those already placed comes next,
 /// ties going to the written order. Placing a table only adds lookups for the
 /// rest, so this finds a complete order from a driver whenever one exists.
+///
+/// bd-gixsh: where no unplaced table has a lookup, the next table is scanned
+/// (a nested loop, as stock runs such a join), so a join whose tables are not
+/// all linked still runs as loops instead of materializing its product. Only
+/// a table that shares no unused equality with the placed ones is scanned: an
+/// equality no index serves is a hash join on the executor's path, which a
+/// scan level would turn into a product. Among those, a table whose placement
+/// gives another table a lookup goes first, then one a WHERE term filters,
+/// then the written order. An order of lookups alone wins as before;
+/// otherwise the one with the fewest scans, counting its driver as one
+/// unless a rowid pin seeks it; among those, one whose driver a WHERE term on
+/// it alone filters (its rows are pruned once, outside every loop), then the
+/// order above.
 ///
 /// `None` also when a `SELECT *` could not be rewritten to columns in written
 /// order ([`join_star_columns_in_written_order`]): two tables share a
@@ -18570,79 +18630,200 @@ fn connected_comma_join_order<'a>(
 
     let mut conjuncts = Vec::new();
     collect_conjunctive_terms(where_clause, &mut conjuncts);
-    let eq_terms: Vec<(&'a Expr, &'a Expr)> = conjuncts
-        .into_iter()
-        .filter_map(|term| match term {
+    // The tables each WHERE conjunct reads.
+    let conjunct_tables: Vec<Vec<usize>> = conjuncts
+        .iter()
+        .map(|term| {
+            (0..written.len())
+                .filter(|&pos| {
+                    let (table, alias) = written[pos];
+                    expr_references_scan(term, table, alias)
+                })
+                .collect()
+        })
+        .collect();
+    // The equalities, with the tables each reads (its conjunct's): it can
+    // place a table only once every other table it reads is placed.
+    let (eq_terms, term_tables): (Vec<(&'a Expr, &'a Expr)>, Vec<Vec<usize>>) = conjuncts
+        .iter()
+        .zip(&conjunct_tables)
+        .filter_map(|(&term, tables)| match term {
             Expr::BinaryOp {
                 left,
                 op: BinaryOp::Eq,
                 right,
                 ..
-            } => Some((left.as_ref(), right.as_ref())),
+            } => Some(((left.as_ref(), right.as_ref()), tables.clone())),
             _ => None,
         })
-        .collect();
-    // The tables each equality reads: it can place a table only once every
-    // other table it reads is placed.
-    let term_tables: Vec<Vec<usize>> = eq_terms
+        .unzip();
+    let pins_rowid: Vec<bool> = written
         .iter()
-        .map(|(left, right)| {
-            (0..written.len())
-                .filter(|&pos| {
+        .map(|&(table, alias)| {
+            eq_terms.iter().any(|(left, right)| {
+                [(left, right), (right, left)].iter().any(|(column, value)| {
+                    is_rowid_expr(column, Some(table), alias)
+                        && matches!(value, Expr::Literal(Literal::Integer(_), _))
+                })
+            })
+        })
+        .collect();
+    let count = written.len();
+    // The lookups each equality can key, as (table, rank): one for a table it
+    // reads once every other table it reads is placed. Whether the lookup
+    // exists and its rank depend only on those tables, so each pair is
+    // resolved once here rather than for every partial order (a 64-table
+    // join tries every driver).
+    let term_lookups: Vec<Vec<(usize, MultiJoinCandidateRank)>> = eq_terms
+        .iter()
+        .zip(&term_tables)
+        .map(|(&(left, right), tables)| {
+            tables
+                .iter()
+                .filter_map(|&pos| {
+                    let bound: Vec<(&'a TableSchema, Option<&'a str>)> = tables
+                        .iter()
+                        .filter(|&&other| other != pos)
+                        .map(|&other| written[other])
+                        .collect();
                     let (table, alias) = written[pos];
-                    expr_references_scan(left, table, alias)
-                        || expr_references_scan(right, table, alias)
+                    resolve_multi_join_eq_candidate(left, right, &bound, table, alias)
+                        .map(|candidate| (pos, candidate.rank))
                 })
                 .collect()
         })
         .collect();
-    let pins_rowid = |pos: usize| {
-        let (table, alias) = written[pos];
-        eq_terms.iter().any(|(left, right)| {
-            [(left, right), (right, left)].iter().any(|(column, value)| {
-                is_rowid_expr(column, Some(table), alias)
-                    && matches!(value, Expr::Literal(Literal::Integer(_), _))
-            })
-        })
-    };
-    let order_from = |driver: usize| -> Option<Vec<usize>> {
-        let mut order = vec![driver];
-        let mut placed = vec![false; written.len()];
-        placed[driver] = true;
-        let mut used = vec![false; eq_terms.len()];
-        while order.len() < written.len() {
-            let bound: Vec<(&'a TableSchema, Option<&'a str>)> =
-                order.iter().map(|&pos| written[pos]).collect();
-            let mut best: Option<(MultiJoinCandidateRank, usize, usize)> = None;
-            for pos in (0..written.len()).filter(|&pos| !placed[pos]) {
-                let (table, alias) = written[pos];
-                for (term, &(left, right)) in eq_terms.iter().enumerate() {
-                    if used[term]
-                        || !term_tables[term].contains(&pos)
-                        || term_tables[term]
-                            .iter()
-                            .any(|&other| other != pos && !placed[other])
-                    {
-                        continue;
-                    }
-                    if let Some(candidate) =
-                        resolve_multi_join_eq_candidate(left, right, &bound, table, alias)
-                        && best.is_none_or(|(rank, ..)| candidate.rank > rank)
-                    {
-                        best = Some((candidate.rank, pos, term));
-                    }
+    // The equalities and the conjuncts that read each table. A partial order
+    // keeps how many of the tables each equality (`term_unplaced`) and each
+    // conjunct (`conjunct_unplaced`) reads are unplaced, so the tests below
+    // look only at the terms of the table they ask about.
+    let mut pos_terms: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for (term, tables) in term_tables.iter().enumerate() {
+        for &pos in tables {
+            pos_terms[pos].push(term);
+        }
+    }
+    let mut pos_conjuncts: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for (conjunct, tables) in conjunct_tables.iter().enumerate() {
+        for &pos in tables {
+            pos_conjuncts[pos].push(conjunct);
+        }
+    }
+    let conjunct_reads: Vec<usize> = conjunct_tables.iter().map(Vec::len).collect();
+    // The best lookup an unplaced table has from the placed ones, as its
+    // position and the equality that keys it: the best rank, then the first
+    // table in written order, then the first equality. An equality keys a
+    // lookup once the table it looks up is the only one it reads unplaced.
+    let best_lookup = |placed: &[bool], used: &[bool], term_unplaced: &[usize]| {
+        let mut best: Option<(MultiJoinCandidateRank, usize, usize)> = None;
+        for (term, lookups) in term_lookups.iter().enumerate() {
+            if used[term] || term_unplaced[term] != 1 {
+                continue;
+            }
+            for &(pos, rank) in lookups {
+                if placed[pos] {
+                    continue;
+                }
+                if best.is_none_or(|(best_rank, best_pos, _)| {
+                    rank > best_rank || (rank == best_rank && pos < best_pos)
+                }) {
+                    best = Some((rank, pos, term));
                 }
             }
-            let (_, pos, term) = best?;
-            used[term] = true;
+        }
+        best.map(|(_, pos, term)| (pos, term))
+    };
+    // An unplaced scan candidate shares no unused equality with a placed
+    // table (one that reads a placed table besides it).
+    let linked_to_placed = |pos: usize, used: &[bool], term_unplaced: &[usize]| {
+        pos_terms[pos]
+            .iter()
+            .any(|&term| !used[term] && term_unplaced[term] < term_tables[term].len())
+    };
+    // Placing the unplaced `pos` gives the one other unplaced table an
+    // equality reads a lookup.
+    let opens_lookup = |pos: usize, placed: &[bool], used: &[bool], term_unplaced: &[usize]| {
+        pos_terms[pos].iter().any(|&term| {
+            if used[term] || term_unplaced[term] != 2 {
+                return false;
+            }
+            term_tables[term]
+                .iter()
+                .find(|&&other| other != pos && !placed[other])
+                .is_some_and(|&other| {
+                    term_lookups[term]
+                        .iter()
+                        .any(|&(lookup_pos, _)| lookup_pos == other)
+                })
+        })
+    };
+    // A WHERE term reads the unplaced `pos` and placed tables only, so it
+    // filters there.
+    let filtered = |pos: usize, conjunct_unplaced: &[usize]| {
+        pos_conjuncts[pos]
+            .iter()
+            .any(|&conjunct| conjunct_unplaced[conjunct] == 1)
+    };
+    // The order from `driver` and how many tables it scans after the driver.
+    let order_from = |driver: usize| -> Option<(Vec<usize>, usize)> {
+        let mut order = Vec::with_capacity(count);
+        let mut placed = vec![false; count];
+        let mut used = vec![false; eq_terms.len()];
+        let mut term_unplaced: Vec<usize> = term_tables.iter().map(Vec::len).collect();
+        let mut conjunct_unplaced = conjunct_reads.clone();
+        let mut scans = 0;
+        let mut pos = driver;
+        loop {
             placed[pos] = true;
             order.push(pos);
+            for &term in &pos_terms[pos] {
+                term_unplaced[term] -= 1;
+            }
+            for &conjunct in &pos_conjuncts[pos] {
+                conjunct_unplaced[conjunct] -= 1;
+            }
+            if order.len() == count {
+                return Some((order, scans));
+            }
+            pos = if let Some((lookup_pos, term)) = best_lookup(&placed, &used, &term_unplaced) {
+                used[term] = true;
+                lookup_pos
+            } else {
+                scans += 1;
+                (0..count)
+                    .filter(|&pos| !placed[pos] && !linked_to_placed(pos, &used, &term_unplaced))
+                    .max_by_key(|&pos| {
+                        (
+                            opens_lookup(pos, &placed, &used, &term_unplaced),
+                            filtered(pos, &conjunct_unplaced),
+                            std::cmp::Reverse(pos),
+                        )
+                    })?
+            };
         }
-        Some(order)
     };
-    let mut drivers: Vec<usize> = (0..written.len()).collect();
-    drivers.sort_by_key(|&pos| !pins_rowid(pos));
-    drivers.into_iter().find_map(order_from)
+    let mut drivers: Vec<usize> = (0..count).collect();
+    drivers.sort_by_key(|&pos| !pins_rowid[pos]);
+    let mut best: Option<(Vec<usize>, (bool, usize, bool))> = None;
+    for driver in drivers {
+        let Some((order, scans)) = order_from(driver) else {
+            continue;
+        };
+        // With nothing placed, a conjunct filters the driver when the driver
+        // is all it reads.
+        let key = (
+            scans > 0,
+            scans + usize::from(!pins_rowid[driver]),
+            !filtered(driver, &conjunct_reads),
+        );
+        if best.as_ref().is_none_or(|(_, best_key)| key < *best_key) {
+            best = Some((order, key));
+            if scans == 0 {
+                break;
+            }
+        }
+    }
+    best.map(|(order, _)| order)
 }
 
 /// bd-9nh8k: the comma join `left_table, join_tables` in the order
@@ -18655,7 +18836,8 @@ fn reordered_comma_join<'a>(
     join_tables: &'a [JoinTableEntry<'a>],
     where_clause: Option<&'a Expr>,
 ) -> Option<(&'a TableSchema, Option<&'a str>, Vec<JoinTableEntry<'a>>)> {
-    if resolve_multi_join_lookup_plan(left_table, left_alias, join_tables, where_clause).is_some()
+    if resolve_multi_join_lookup_plan(left_table, left_alias, join_tables, where_clause, false)
+        .is_some()
     {
         return None;
     }
@@ -19012,7 +19194,9 @@ fn codegen_multi_join_lookup_select(
 
     struct MultiJoinLoopFrame {
         advance_label: Label,
-        idx_cursor: i32,
+        /// The cursor the loop steps: an index cursor over a lookup's run of
+        /// equal keys, or a scanned table's cursor.
+        cursor: i32,
         loop_top: usize,
     }
 
@@ -19073,16 +19257,22 @@ fn codegen_multi_join_lookup_select(
         .iter()
         .enumerate()
         .map(|(i, step)| {
-            if matches!(step.lookup_target, SingleJoinLookupTarget::Rowid) || accum_base.is_none() {
+            let MultiJoinStepAccess::Lookup(lookup) = &step.access else {
+                return true;
+            };
+            if matches!(lookup.lookup_target, SingleJoinLookupTarget::Rowid)
+                || accum_base.is_none()
+            {
                 return true;
             }
             let table_idx = i + 1;
             let (table, alias) = all_tables[table_idx];
-            plan.steps.iter().skip(i + 1).any(|later| {
-                later.probe_expr.map_or(
+            plan.steps.iter().skip(i + 1).any(|later| match &later.access {
+                MultiJoinStepAccess::Lookup(later) => later.probe_expr.map_or(
                     later.probe_table_index == table_idx,
                     |expr| expr_references_scan(expr, table, alias),
-                )
+                ),
+                MultiJoinStepAccess::Scan => false,
             })
                 || plan.steps.iter().any(|s| {
                     s.on_residual
@@ -19130,7 +19320,11 @@ fn codegen_multi_join_lookup_select(
     let data_cursor_count = (join_tables.len() + 1) as i32;
     let mut next_aux_cursor = data_cursor_count;
     for step in &plan.steps {
-        if let SingleJoinLookupTarget::Index(index) = &step.lookup_target {
+        if let MultiJoinStepAccess::Lookup(MultiJoinEqCandidate {
+            lookup_target: SingleJoinLookupTarget::Index(index),
+            ..
+        }) = &step.access
+        {
             let cursor = next_aux_cursor;
             next_aux_cursor += 1;
             b.emit_op(
@@ -19171,11 +19365,16 @@ fn codegen_multi_join_lookup_select(
     };
     let limit = emit_join_output_limit(b, stmt, done_label);
 
-    // Pre-allocate each step's probe register block outside the loops and hoist
-    // the constant `i64::MIN` rowid floor for 2-field single-column index seeks.
-    let mut step_probe_bases: Vec<i32> = Vec::with_capacity(plan.steps.len());
+    // Pre-allocate each lookup step's probe register block outside the loops
+    // and hoist the constant `i64::MIN` rowid floor for 2-field single-column
+    // index seeks. A scan step has no probe.
+    let mut step_probe_bases: Vec<Option<i32>> = Vec::with_capacity(plan.steps.len());
     for (i, step) in plan.steps.iter().enumerate() {
-        let needs_rowid_floor = index_cursors[i].is_some() && !step.prefix_probe;
+        let MultiJoinStepAccess::Lookup(lookup) = &step.access else {
+            step_probe_bases.push(None);
+            continue;
+        };
+        let needs_rowid_floor = index_cursors[i].is_some() && !lookup.prefix_probe;
         let probe_base = b.alloc_regs(if needs_rowid_floor { 2 } else { 1 });
         if needs_rowid_floor {
             b.emit_op(
@@ -19187,7 +19386,7 @@ fn codegen_multi_join_lookup_select(
                 0,
             );
         }
-        step_probe_bases.push(probe_base);
+        step_probe_bases.push(Some(probe_base));
     }
 
     // Extract an optional driving-table rowid range (`WHERE c.id <= 2000`,
@@ -19292,24 +19491,30 @@ fn codegen_multi_join_lookup_select(
 
     let emit_probe_value =
         |b: &mut ProgramBuilder,
-         step: &MultiJoinLookupStep<'_>,
+         lookup: &MultiJoinEqCandidate<'_>,
          probe_base: i32|
          -> Result<(), CodegenError> {
-            if let Some(key) = step.probe_expr {
+            if let Some(key) = lookup.probe_expr {
                 emit_join_expr(b, key, probe_base, &all_tables, ctx, None)?;
             } else {
-                let probe_cursor = step.probe_table_index as i32;
+                let probe_cursor = lookup.probe_table_index as i32;
                 let probe_scan = ScanCtx {
                     cursor: probe_cursor,
-                    table: all_tables[step.probe_table_index].0,
-                    table_alias: all_tables[step.probe_table_index].1,
+                    table: all_tables[lookup.probe_table_index].0,
+                    table_alias: all_tables[lookup.probe_table_index].1,
                     schema: None,
                     register_base: None,
                     secondaries: &[],
                 };
-                emit_resolved_column(b, &step.probe_source, probe_cursor, probe_base, &probe_scan);
+                emit_resolved_column(
+                    b,
+                    &lookup.probe_source,
+                    probe_cursor,
+                    probe_base,
+                    &probe_scan,
+                );
             }
-            if let Some(affinity) = step.probe_affinity {
+            if let Some(affinity) = lookup.probe_affinity {
                 b.emit_op(
                     Opcode::Affinity,
                     probe_base,
@@ -19325,8 +19530,41 @@ fn codegen_multi_join_lookup_select(
     let last_step_idx = plan.steps.len() - 1;
     for (i, step) in plan.steps.iter().enumerate() {
         let right_cursor = (i + 1) as i32;
-        let probe_base = step_probe_bases[i];
         let table_where_terms = &where_at_table[i + 1];
+
+        let (MultiJoinStepAccess::Lookup(lookup), Some(probe_base)) =
+            (&step.access, step_probe_bases[i])
+        else {
+            // bd-gixsh: a scan level loops over every row of its table for
+            // each row of the levels before it; its WHERE terms filter there.
+            // Only an INNER step scans (`resolve_multi_join_lookup_plan`).
+            if matches!(step.join_kind, JoinKind::Left) {
+                return Err(CodegenError::Unsupported(
+                    "multi-join LEFT JOIN step with no lookup".to_owned(),
+                ));
+            }
+            let scan_advance = b.emit_label();
+            b.emit_jump_to_label(
+                Opcode::Rewind,
+                right_cursor,
+                0,
+                current_advance,
+                P4::None,
+                0,
+            );
+            loop_stack.push(MultiJoinLoopFrame {
+                advance_label: scan_advance,
+                cursor: right_cursor,
+                loop_top: b.current_addr(),
+            });
+            current_advance = scan_advance;
+            for &term in table_where_terms {
+                let cond_reg = b.alloc_reg();
+                emit_join_expr(b, term, cond_reg, &all_tables, ctx, None)?;
+                b.emit_jump_to_label(Opcode::IfNot, cond_reg, 1, scan_advance, P4::None, 0);
+            }
+            continue;
+        };
 
         if matches!(step.join_kind, JoinKind::Left) {
             debug_assert_eq!(i, last_step_idx);
@@ -19335,16 +19573,16 @@ fn codegen_multi_join_lookup_select(
             let after_search_label = b.emit_label();
             let final_where_placeholder_base;
 
-            emit_probe_value(b, step, probe_base)?;
+            emit_probe_value(b, lookup, probe_base)?;
 
-            match &step.lookup_target {
+            match &lookup.lookup_target {
                 SingleJoinLookupTarget::Auto { .. } => {
                     return Err(CodegenError::Unsupported(
                         "multi-join lookup step has no automatic index".to_owned(),
                     ));
                 }
                 SingleJoinLookupTarget::Rowid => {
-                    if step.probe_expr.is_some() {
+                    if lookup.probe_expr.is_some() {
                         b.emit_jump_to_label(
                             Opcode::IsNull,
                             probe_base,
@@ -19432,7 +19670,7 @@ fn codegen_multi_join_lookup_select(
                         })
                         .filter(|coll| !coll.eq_ignore_ascii_case("BINARY"))
                         .map_or(P4::None, |coll| P4::Collation(coll.to_owned()));
-                    let probe_fields = if step.prefix_probe { 1 } else { 2 };
+                    let probe_fields = if lookup.prefix_probe { 1 } else { 2 };
                     let probe_record_reg = b.alloc_reg();
                     b.emit_op(
                         Opcode::MakeRecord,
@@ -19461,7 +19699,7 @@ fn codegen_multi_join_lookup_select(
                         comparison_p4,
                         0,
                     );
-                    let match_advance = if step.is_unique_lookup {
+                    let match_advance = if lookup.is_unique_lookup {
                         after_search_label
                     } else {
                         b.emit_label()
@@ -19513,7 +19751,7 @@ fn codegen_multi_join_lookup_select(
                         limit,
                         None,
                     )?;
-                    if !step.is_unique_lookup {
+                    if !lookup.is_unique_lookup {
                         b.resolve_label(match_advance);
                         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
                         b.emit_op(Opcode::Next, idx_cursor, loop_top as i32, 0, P4::None, 0);
@@ -19555,16 +19793,16 @@ fn codegen_multi_join_lookup_select(
         }
 
         // INNER step: probe and seek (unique or non-unique index loop).
-        emit_probe_value(b, step, probe_base)?;
+        emit_probe_value(b, lookup, probe_base)?;
 
-        match &step.lookup_target {
+        match &lookup.lookup_target {
             SingleJoinLookupTarget::Auto { .. } => {
                 return Err(CodegenError::Unsupported(
                     "multi-join lookup step has no automatic index".to_owned(),
                 ));
             }
             SingleJoinLookupTarget::Rowid => {
-                if step.probe_expr.is_some() {
+                if lookup.probe_expr.is_some() {
                     b.emit_jump_to_label(
                         Opcode::IsNull,
                         probe_base,
@@ -19623,7 +19861,7 @@ fn codegen_multi_join_lookup_select(
                     })
                     .filter(|coll| !coll.eq_ignore_ascii_case("BINARY"))
                     .map_or(P4::None, |coll| P4::Collation(coll.to_owned()));
-                let probe_fields = if step.prefix_probe { 1 } else { 2 };
+                let probe_fields = if lookup.prefix_probe { 1 } else { 2 };
                 let probe_record_reg = b.alloc_reg();
                 b.emit_op(
                     Opcode::MakeRecord,
@@ -19652,13 +19890,13 @@ fn codegen_multi_join_lookup_select(
                     comparison_p4,
                     0,
                 );
-                let step_advance = if step.is_unique_lookup {
+                let step_advance = if lookup.is_unique_lookup {
                     current_advance
                 } else {
                     let lbl = b.emit_label();
                     loop_stack.push(MultiJoinLoopFrame {
                         advance_label: lbl,
-                        idx_cursor,
+                        cursor: idx_cursor,
                         loop_top,
                     });
                     current_advance = lbl;
@@ -19702,13 +19940,14 @@ fn codegen_multi_join_lookup_select(
         )?;
     }
 
-    // Unwind any non-unique index loops from innermost to outermost.
+    // Unwind the non-unique index loops and scan loops from innermost to
+    // outermost.
     while let Some(frame) = loop_stack.pop() {
         b.resolve_label(frame.advance_label);
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         b.emit_op(
             Opcode::Next,
-            frame.idx_cursor,
+            frame.cursor,
             frame.loop_top as i32,
             0,
             P4::None,
@@ -19944,8 +20183,13 @@ fn codegen_join_select(
     // or non-unique) against an already-bound table, avoid the Cartesian
     // nested-loop scan below.
     if join_tables.len() >= 2
-        && let Some(plan) =
-            resolve_multi_join_lookup_plan(left_table, left_alias, &join_tables, where_clause)
+        && let Some(plan) = resolve_multi_join_lookup_plan(
+            left_table,
+            left_alias,
+            &join_tables,
+            where_clause,
+            false,
+        )
     {
         return codegen_multi_join_lookup_select(
             b,
@@ -19966,7 +20210,7 @@ fn codegen_join_select(
         && let Some((driver, driver_alias, reordered)) =
             reordered_comma_join(left_table, left_alias, &join_tables, where_clause)
         && let Some(plan) =
-            resolve_multi_join_lookup_plan(driver, driver_alias, &reordered, where_clause)
+            resolve_multi_join_lookup_plan(driver, driver_alias, &reordered, where_clause, true)
     {
         let written: Vec<(&TableSchema, Option<&str>)> = std::iter::once((left_table, left_alias))
             .chain(join_tables.iter().map(|(t, a, _, _)| (*t, a.as_deref())))

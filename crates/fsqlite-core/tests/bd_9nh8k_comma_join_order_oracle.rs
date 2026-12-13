@@ -18,6 +18,18 @@
 //! chain through EXPLAIN QUERY PLAN: one SCAN and a SEARCH for every other
 //! table. A CROSS JOIN must keep its written order (the negative case: a
 //! reordering that ignores CROSS fails it), and a LEFT JOIN is left alone.
+//!
+//! bd-gixsh: a comma join whose tables are not all linked by lookups
+//! (select5.test's `SELECT count(*) FROM t17, t56, ... WHERE a56=b5 AND a2=5`,
+//! a 10^6-row product) materialized its product on the executor: 1.6 GB and
+//! seconds where stock streams nested loops in 7 MB. The VDBE join now scans
+//! such a table in a nested loop, testing its WHERE terms at its level, as
+//! long as it shares no equality with the tables before it (that equality is
+//! a hash join on the executor, which stays). The added shapes compare
+//! products, theta terms, a table joined to itself, an empty table and
+//! aggregates with stock; the plan keeper pins the scan levels and their
+//! order, and the negative case that an unindexed equality keeps the
+//! executor.
 
 use fsqlite_core::connection::Connection;
 use fsqlite_types::value::SqliteValue;
@@ -111,8 +123,15 @@ fn schema() -> String {
            (5, NULL, '7');\
          INSERT INTO f2 VALUES (1, 'x'), (2, 'Y'), (3, 'z'), (4, NULL);",
     );
+    // An empty table, for a scan level with no rows.
+    sql.push_str("CREATE TABLE e(id INTEGER PRIMARY KEY, v INTEGER);");
     sql
 }
+
+/// bd-gixsh: a product of select5 tables with a lookup chain inside it and a
+/// rowid pin. 1 x 10 x 1 x 10 x 10 x 10 = 10^4 rows.
+const PRODUCT_FROM: &str = "t1, t6, t3, t5, t2, t7";
+const PRODUCT_WHERE: &str = "a6=b5 AND a2=5";
 
 /// The chain t6 -> t2 -> t8 -> t1 -> t4 -> t7 -> t3 -> t5 of rowid lookups
 /// (`aX = bY` looks `tX` up from `tY`), written so that no prefix of the FROM
@@ -168,6 +187,20 @@ fn unordered_shapes() -> Vec<String> {
         // old route.
         "SELECT x5, x3, x6 FROM t5 CROSS JOIN t3 CROSS JOIN t6 WHERE a5=b3 AND a3=b6".to_owned(),
         "SELECT x5, x3, x6 FROM t5, t3 LEFT JOIN t6 ON a3 = b6 WHERE a5 = b3".to_owned(),
+        // bd-gixsh: scan levels. A product around a lookup chain, its rows
+        // and `*` in written order.
+        "SELECT x2, x5, x6, a1, a3 FROM t1, t6, t3, t5, t2 WHERE a6=b5 AND a2=5".to_owned(),
+        "SELECT * FROM t3, t6, t5 WHERE a6=b5".to_owned(),
+        // Theta and single-table terms tested at the scanned table's level.
+        "SELECT a1, a3, a4, x4 FROM t1, t3, t4 \
+         WHERE a3 = b1 AND b4 < a1 AND x4 > 'table t4 row 5'"
+            .to_owned(),
+        "SELECT a1, a4, a8 FROM t1, t4, t8 WHERE b4 < a1 AND a8 > b4 AND b1 <> 3".to_owned(),
+        // A table joined to itself, one copy scanned and filtered.
+        "SELECT x.a1, y.a1, t2.x2 FROM t1 AS x, t2, t1 AS y WHERE t2.a2 = x.b1 AND y.b1 > 7"
+            .to_owned(),
+        // NULL keys and a NULL operand of a theta term.
+        "SELECT p.id, c.w, t1.a1 FROM p, c, t1 WHERE c.pid = p.id AND t1.a1 < p.n".to_owned(),
     ]
 }
 
@@ -192,6 +225,17 @@ fn ordered_shapes() -> Vec<String> {
         "SELECT count(*), max(c.w) FROM t1, c, p WHERE c.pid = p.id AND p.n = t1.a1 AND p.id = 4"
             .to_owned(),
         "SELECT count(*), sum(a6) FROM t5 CROSS JOIN t3 CROSS JOIN t6 WHERE a5=b3 AND a3=b6"
+            .to_owned(),
+        // bd-gixsh: aggregates and ordered output over scan levels, and a
+        // scan level with no rows.
+        format!(
+            "SELECT count(*), sum(a3), max(x7), min(b1), total(a6) \
+             FROM {PRODUCT_FROM} WHERE {PRODUCT_WHERE}"
+        ),
+        "SELECT count(*), sum(a4) FROM t1, t3, t4 WHERE a3 = b1 AND b4 < a1".to_owned(),
+        "SELECT count(*) FROM t1, e, t6, t5 WHERE a6=b5".to_owned(),
+        "SELECT a5, a1, x6 FROM t1, t6, t5, t2 WHERE a6=b5 AND a2=5 \
+         ORDER BY a1 DESC, a5 LIMIT 7 OFFSET 3"
             .to_owned(),
     ]
 }
@@ -308,6 +352,11 @@ fn comma_join_parameters_match_stock() {
             "SELECT t1.x1, c.w FROM t1, c, p WHERE c.pid = p.id AND p.n = t1.a1 AND c.id > ?"
                 .to_owned(),
             vec![2],
+        ),
+        // bd-gixsh: numbered parameters in the terms of scan levels.
+        (
+            "SELECT a5, a1 FROM t1, t6, t5, t2 WHERE a6=b5 AND a2=?1 AND b1 > ?2".to_owned(),
+            vec![5, 6],
         ),
     ];
     asupersync::test_utils::run_test(|| async {
@@ -441,6 +490,51 @@ fn comma_join_plan_is_a_lookup_chain_and_cross_join_keeps_its_order() {
                 cross.first().map(String::as_str),
                 Some("SCAN t5"),
                 "file_backed={file_backed}: a CROSS JOIN must keep its written order: {cross:?}"
+            );
+
+            // bd-gixsh: the rowid pin drives, t5 is scanned before t6 (its
+            // rows key t6's lookup), the rest are scanned in written order.
+            let product = eqp(
+                &f,
+                &format!("SELECT count(*) FROM {PRODUCT_FROM} WHERE {PRODUCT_WHERE}"),
+            )
+            .await;
+            assert_eq!(
+                product,
+                [
+                    "SEARCH t2 USING INTEGER PRIMARY KEY (rowid=?)",
+                    "SCAN t5",
+                    "SEARCH t6 USING INTEGER PRIMARY KEY (rowid=?)",
+                    "SCAN t1",
+                    "SCAN t3",
+                    "SCAN t7",
+                ],
+                "file_backed={file_backed}"
+            );
+            // A table a WHERE term on it alone filters drives the loops.
+            let theta = eqp(
+                &f,
+                "SELECT a1, a3, a4 FROM t1, t3, t4 \
+                 WHERE a3 = b1 AND b4 < a1 AND x4 > 'table t4 row 5'",
+            )
+            .await;
+            assert_eq!(
+                theta,
+                [
+                    "SCAN t4",
+                    "SCAN t1",
+                    "SEARCH t3 USING INTEGER PRIMARY KEY (rowid=?)",
+                ],
+                "file_backed={file_backed}"
+            );
+            // Negative case: an equality no index serves (b2 = b3) is the
+            // executor's hash join, not a scan level comparing every pair;
+            // the VDBE would start from the rowid pin on t1.
+            let hashed = eqp(&f, "SELECT x1, x2, x3 FROM t1, t2, t3 WHERE a1 = 2 AND b2 = b3").await;
+            assert_eq!(
+                hashed.first().map(String::as_str),
+                Some("SCAN t1"),
+                "file_backed={file_backed}: an unindexed equality must stay a hash join: {hashed:?}"
             );
             f.close().await.unwrap();
         }
