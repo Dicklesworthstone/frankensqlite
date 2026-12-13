@@ -94,6 +94,35 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-13 - WIN (LANDED 7cfa3ea6e; bd-y9frs: an unfiltered `count(*), sum(col)` runs as the parallel aggregate; 200k rows :memory: 13.2 -> 1.33 ms, stock 3.54.1 live 7.07 ms: x0.19 stock wall at x0.97 stock CPU; file 15.7 -> 1.19 ms, stock 8.69 ms; v1's REAL-column regression removed in v2)
+
+- Target: `codegen_select_count_star_plus_sum` (the unfiltered `count(*)` plus one `sum`) emitted `Count` and a
+  serial SUM loop and attached no `ParallelAggregatePlan`, so it read every row on one thread while a sum
+  alone, or the same pair with a WHERE, ran on the bd-w4pr1.13.11 parallel walk. Touched:
+  `crates/fsqlite-vdbe/src/codegen.rs` (attach CountStar + Sum(column) in output order at the OpenRead; the
+  engine jumps to the plan's ResultRow or runs the serial program unchanged), keepers in
+  `crates/fsqlite-core/tests/bd_w4pr1_13_11_parallel_scan_oracle.rs`.
+- Prediction: at most 4.5 ms against 13-14 ms serial; kill line under 2x. Came out at 1.19-1.33 ms (x10-13).
+- v1 attached the plan for a sum over a REAL column too. The walk reads such a column as floats and gives a
+  float sum back to the serial loop at its first row, so `count(*), sum(c)` paid thread start-up for nothing:
+  +3% wall, +6% CPU on :memory:. main already paid the same for `sum(c)` alone (15.5 / 16.0 ms at 8 workers
+  against 15.0 / 15.0 ms at 1). v2 refuses the plan in `parallel_scan_plan` when a summed column has affinity
+  'E', the engine's `real_columns` rule, so no walk starts (keeper asserts no walk record; mutant caught).
+- Arms: base 3253263201c11660 (main 6d850234e), cand 15c36c9d7db214e0 (v2), stock d4b2b9543e3a000b,
+  release-perf CLIs, thinkstation1, governor performance, load 8.5-9.2, 64 CPUs, default
+  fsqlite.parallel_workers 8, 7 interleaved rounds, 20 statements per run net of the same arm's setup,
+  answers equal across arms. Per statement, wall / CPU ms:
+  - :memory: `count(*), sum(a)` 13.21 / 13.21 -> 1.33 / 6.85, stock 7.07 / 7.08; `sum(a), count(*)` 12.92 ->
+    1.32, stock 6.90; `count(*), sum(id)` 8.34 -> 1.20, stock 5.36.
+  - file (WAL, /dev/shm) `count(*), sum(a)` 15.67 / 18.60 -> 1.19 / 7.56, stock 8.69 / 8.68; `sum(a),
+    count(*)` 15.52 -> 1.17; `count(*), sum(id)` 10.81 -> 1.04, stock 7.05.
+  - controls: `sum(a)` alone, `count(*), sum(a) WHERE a >= 0` and every row at parallel_workers=1 within
+    +-2%; REAL `count(*), sum(c)` 15.27 -> 15.20 (:memory:), 18.88 -> 18.54 (file).
+- Remaining: a REAL sum stays serial, x2.1 stock (15.2 vs 7.4 ms). A parallel float sum is not bit-identical
+  to the serial order, so it is not a candidate without an exact merge.
+- Retry condition: none for the integer shape. For REAL sums, only with a summation whose merged result is
+  provably equal to stock's serial result for every input.
+
 ## 2026-12-13 - KEPT (LANDED 6d850234e; bd-w4pr1.13.11.2: :memory: databases run the parallel scans on their committed image; 200k rows filtered aggregate x5 91 -> 10 ms and top-N x5 76 -> 10 ms, stock 3.54.1 live 33.3 / 34.4 ms: WIN x3.3 / x3.4; count(*) 581 -> 176 us, stock 23 us: still x7.5 stock)
 
 - Target: a private `:memory:` database never reached the bd-w4pr1.13.11 parallel count, aggregate or top-N:
