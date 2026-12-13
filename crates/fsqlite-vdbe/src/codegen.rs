@@ -33450,88 +33450,89 @@ fn codegen_select_group_by_aggregate(
         && minmax_aggregates
             .all(|agg| !agg.distinct && builtin_aggregate_semantics_available(&agg.name, 1));
 
-    // Collect unique table-column indices needed for aggregate arguments.
+    // bd-7xuxu: every argument that reads the row must travel with it. Share
+    // plain columns across all argument positions, so covers_grouping also
+    // checks the value of json_group_object and the separator of group_concat.
+    let extra_column = |expr: &Expr| match resolve_column_ref(expr, table, table_alias) {
+        Some(SortKeySource::Column(ci)) if table.columns[ci].generated_expr.is_none() => Some(ci),
+        _ => None,
+    };
     let mut agg_arg_table_cols: Vec<usize> = Vec::new();
     for agg in &agg_columns {
-        if let Some(ci) = agg.arg_col_index
-            && !agg_arg_table_cols.contains(&ci)
+        for ci in agg
+            .arg_col_index
+            .into_iter()
+            .chain(agg.extra_args.iter().filter_map(extra_column))
         {
-            agg_arg_table_cols.push(ci);
+            if !agg_arg_table_cols.contains(&ci) {
+                agg_arg_table_cols.push(ci);
+            }
         }
     }
 
-    // Count expression-arg aggregates (each gets its own sorter slot).
-    let num_expr_args = agg_columns.iter().filter(|a| a.arg_expr.is_some()).count();
-
-    // Rowid-argument aggregates (e.g. SUM(rowid)) need one shared sorter slot.
+    // Row layout: keys, shared columns, optional rowid, expressions, FILTER
+    // booleans, bare columns. Streamed groups use the identical register layout.
+    let column_slot = |ci| {
+        agg_arg_table_cols
+            .iter()
+            .position(|&x| x == ci)
+            .map(|pos| num_group_keys + pos)
+            .expect("every aggregate column has a shared slot")
+    };
     let needs_rowid = agg_columns.iter().any(|a| a.arg_is_rowid);
-    let num_rowid_slots: usize = usize::from(needs_rowid);
-
-    // Count aggregates with FILTER clauses (each gets a boolean sorter slot).
-    let num_filter_cols = agg_columns.iter().filter(|a| a.filter.is_some()).count();
-
-    // Count non-grouped columns (from SELECT * expansion) and assign sorter slots.
-    let num_nongrouped = output_cols
-        .iter()
-        .filter(|c| matches!(c, GroupByOutputCol::NonGroupedColumn { .. }))
-        .count();
-    let nongrouped_start = num_group_keys
-        + agg_arg_table_cols.len()
-        + num_expr_args
-        + num_rowid_slots
-        + num_filter_cols;
-    let mut next_nongrouped_slot = nongrouped_start;
-    for col in &mut output_cols {
-        if let GroupByOutputCol::NonGroupedColumn { sorter_col, .. } = col {
-            *sorter_col = next_nongrouped_slot;
-            next_nongrouped_slot += 1;
-        }
-    }
-
-    // Sorter layout: [group_keys..., col_args..., expr_args..., rowid_slot?, filter_bools..., nongrouped_cols...]
-    let total_sorter_cols = num_group_keys
-        + agg_arg_table_cols.len()
-        + num_expr_args
-        + num_rowid_slots
-        + num_filter_cols
-        + num_nongrouped;
-
-    // Map each aggregate's arg to its sorter column index.
-    let mut agg_sorter_col: Vec<Option<usize>> = Vec::with_capacity(agg_columns.len());
-    let mut next_expr_slot = num_group_keys + agg_arg_table_cols.len();
-    let rowid_slot = num_group_keys + agg_arg_table_cols.len() + num_expr_args;
-    for agg in &agg_columns {
-        let sorter_col = if agg.arg_expr.is_some() {
-            let slot = next_expr_slot;
-            next_expr_slot += 1;
+    let rowid_slot = num_group_keys + agg_arg_table_cols.len();
+    let expr_start = rowid_slot + usize::from(needs_rowid);
+    let mut arg_exprs = Vec::new();
+    let mut agg_sorter_col = Vec::with_capacity(num_aggs);
+    let mut extra_slots = Vec::new();
+    for (i, agg) in agg_columns.iter().enumerate() {
+        let first = if let Some(expr) = agg.arg_expr.as_deref() {
+            let slot = expr_start + arg_exprs.len();
+            arg_exprs.push((i, expr));
             Some(slot)
         } else if agg.arg_is_rowid {
             Some(rowid_slot)
-        } else if let Some(ci) = agg.arg_col_index {
-            let Some(pos) = agg_arg_table_cols.iter().position(|&x| x == ci) else {
-                return Err(CodegenError::Unsupported(
-                    "internal: aggregate argument column missing from sorter layout".to_owned(),
-                ));
-            };
-            Some(num_group_keys + pos)
         } else {
-            None
+            agg.arg_col_index.map(column_slot)
         };
-        agg_sorter_col.push(sorter_col);
-    }
-
-    // Map each FILTER-bearing aggregate to its boolean sorter column.
-    let mut filter_sorter_col: Vec<Option<usize>> = Vec::with_capacity(agg_columns.len());
-    let mut next_filter_slot =
-        num_group_keys + agg_arg_table_cols.len() + num_expr_args + num_rowid_slots;
-    for agg in &agg_columns {
-        if agg.filter.is_some() {
-            filter_sorter_col.push(Some(next_filter_slot));
-            next_filter_slot += 1;
-        } else {
-            filter_sorter_col.push(None);
+        agg_sorter_col.push(first);
+        for expr in &agg.extra_args {
+            // Only row-independent values can be loaded directly at AggStep.
+            let slot = if matches!(
+                expr,
+                Expr::Literal(..) | Expr::Placeholder(..) | Expr::BoundOuterValue { .. }
+            ) {
+                None
+            } else if let Some(ci) = extra_column(expr) {
+                Some(column_slot(ci))
+            } else {
+                let slot = expr_start + arg_exprs.len();
+                arg_exprs.push((i, expr));
+                Some(slot)
+            };
+            extra_slots.push(slot);
         }
     }
+
+    let mut next_slot = expr_start + arg_exprs.len();
+    let mut filter_sorter_col = Vec::with_capacity(num_aggs);
+    for agg in &agg_columns {
+        filter_sorter_col.push(agg.filter.as_ref().map(|_| {
+            let slot = next_slot;
+            next_slot += 1;
+            slot
+        }));
+    }
+
+    let nongrouped_start = next_slot;
+    for col in &mut output_cols {
+        if let GroupByOutputCol::NonGroupedColumn { sorter_col, .. } = col {
+            *sorter_col = next_slot;
+            next_slot += 1;
+        }
+    }
+    let num_nongrouped = next_slot - nongrouped_start;
+    let total_sorter_cols = next_slot;
 
     // Sorter cursor.
     let sorter_cursor = cursor + 1;
@@ -33576,13 +33577,13 @@ fn codegen_select_group_by_aggregate(
     // residual. TEXT and INTEGER columns only: their index values read back
     // as the table's do.
     let index_fed_aggregates = num_nongrouped == 0
+        && arg_exprs.is_empty()
         && agg_columns.iter().all(|agg| {
             let count_star = agg.name.eq_ignore_ascii_case("count")
                 && agg.num_args == 0
                 && agg.arg_col_index.is_none();
             (count_star || agg.arg_col_index.is_some())
                 && !agg.arg_is_rowid
-                && agg.arg_expr.is_none()
                 && agg.filter.is_none()
                 && agg.wrapper_expr.is_none()
                 && agg.multi_agg_indices.is_empty()
@@ -34100,24 +34101,44 @@ fn codegen_select_group_by_aggregate(
             }
             reg += 1;
         }
-        // Expression-arg aggregates: evaluate each expression into its sorter slot.
-        for agg in &agg_columns {
-            if let Some(ref expr) = agg.arg_expr {
-                emit_expr(b, expr, reg, Some(&scan_ctx));
-                reg += 1;
-            }
-        }
         // Rowid slot: store rowid if any aggregate references it (e.g. SUM(rowid)).
         if needs_rowid {
             b.emit_op(Opcode::Rowid, cursor, reg, 0, P4::None, 0);
             reg += 1;
         }
-        // FILTER clause booleans: evaluate each filter and store 0/1 in sorter.
+        // Evaluate each FILTER once, before any argument expression it guards.
+        // Filtering only at AggStep would still run a rejected row's functions.
+        let mut expr_reg = reg;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        {
+            reg += arg_exprs.len() as i32;
+        }
         for agg in &agg_columns {
             if let Some(ref filter_expr) = agg.filter {
                 emit_expr(b, filter_expr, reg, Some(&scan_ctx));
                 reg += 1;
             }
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        for &(i, expr) in &arg_exprs {
+            let skip = filter_sorter_col[i].map(|slot| {
+                let skip = b.emit_label();
+                b.emit_op(Opcode::Null, 0, expr_reg, 0, P4::None, 0);
+                b.emit_jump_to_label(
+                    Opcode::IfNot,
+                    sorter_base + slot as i32,
+                    1,
+                    skip,
+                    P4::None,
+                    0,
+                );
+                skip
+            });
+            emit_expr(b, expr, expr_reg, Some(&scan_ctx));
+            if let Some(skip) = skip {
+                b.resolve_label(skip);
+            }
+            expr_reg += 1;
         }
 
         // Non-grouped columns (from SELECT * expansion): store in sorter.
@@ -34694,6 +34715,7 @@ fn codegen_select_group_by_aggregate(
     }
 
     // AggStep for each aggregate.
+    let mut extra_slots = extra_slots.into_iter();
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     for (i, agg) in agg_columns.iter().enumerate() {
         let accum_reg = accum_base + i as i32;
@@ -34737,12 +34759,13 @@ fn codegen_select_group_by_aggregate(
                 ));
             };
             read_slot(b, sorter_col, arg_base);
-            // Extra arguments (e.g. separator for group_concat):
-            // re-evaluate inline since they are typically constant expressions.
             for (j, extra_expr) in agg.extra_args.iter().enumerate() {
-                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
                 let extra_reg = arg_base + 1 + j as i32;
-                emit_expr(b, extra_expr, extra_reg, None);
+                if let Some(slot) = extra_slots.next().expect("one slot per extra argument") {
+                    read_slot(b, slot, extra_reg);
+                } else {
+                    emit_expr(b, extra_expr, extra_reg, None);
+                }
             }
             let step_p5 = u16::try_from(agg.num_args).unwrap_or_default();
             // bd-36aed: SQLite's OP_CollSeq before a min()/max() step names
