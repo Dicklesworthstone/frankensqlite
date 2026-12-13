@@ -366,6 +366,14 @@ impl Fts5StructureSegment {
         self.entry_count = entry_count;
         self
     }
+
+    /// Whether this segment's id lies in the range new segments are given
+    /// (`1..=2000`, [`Fts5StructureRecord::allocate_segid`]). Builds before
+    /// bd-0lh6x handed out ids past it, up to the 16-bit limit.
+    #[must_use]
+    pub fn segid_in_allocation_range(&self) -> bool {
+        self.segid >= 1 && u64::from(self.segid) <= FTS5_MAX_SEGMENT_U64
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -416,6 +424,41 @@ impl Fts5StructureRecord {
     #[must_use]
     pub fn segment_count(&self) -> usize {
         self.levels.iter().map(|level| level.segments.len()).sum()
+    }
+
+    /// The segid for a new segment: the smallest id in `1..=2000` that no
+    /// segment of this structure uses, as stock FTS5 allocates
+    /// (`fts5AllocateSegid`). Ids freed by a merge come back, so the id space
+    /// stays bounded however many segments a table writes over its life; a
+    /// segid also lives in 16 bits of every `_data` rowid, and allocating
+    /// `max + 1` ran past that after ~49k single-row INSERTs (bd-0lh6x).
+    /// A structure that already holds 2000 segments is full, as in stock.
+    /// Ids above 2000 (written by older builds) are never handed out again and
+    /// do not block the low range.
+    ///
+    /// # Errors
+    ///
+    /// [`FrankenError::DatabaseFull`] when the structure holds 2000 segments
+    /// or more.
+    pub fn allocate_segid(&self) -> Result<u32> {
+        let max_segment = usize::try_from(FTS5_MAX_SEGMENT_U64).unwrap_or(usize::MAX);
+        if self.segment_count() >= max_segment {
+            return Err(FrankenError::DatabaseFull);
+        }
+        let mut used = vec![false; max_segment + 1];
+        for segment in self.levels.iter().flat_map(|level| level.segments.iter()) {
+            if let Some(slot) = usize::try_from(segment.segid)
+                .ok()
+                .and_then(|segid| used.get_mut(segid))
+            {
+                *slot = true;
+            }
+        }
+        used.iter()
+            .skip(1)
+            .position(|in_use| !in_use)
+            .and_then(|index| u32::try_from(index + 1).ok())
+            .ok_or(FrankenError::DatabaseFull)
     }
 
     #[must_use]
@@ -10845,7 +10888,8 @@ impl Fts5Table {
     /// table (`Connection::promote_lazy_fts5_table` -> `rebuild_documents` +
     /// [`Self::clear_lazy_on_disk`]); the genuinely-lazy contentless-INSERT path
     /// instead APPENDS a new segment via [`Self::encode_incremental_insert_flush`]
-    /// (`next_segid = max + 1`, existing leaves untouched) and never lands here.
+    /// (a free segid from [`Fts5StructureRecord::allocate_segid`], existing
+    /// leaves untouched) and never lands here.
     /// The debug assert pins that contract (bd-fts5-lazy-shadow-reads-itcc4.3).
     pub fn encode_data_rows(&self) -> Result<(Vec<Fts5DataRow>, Vec<Fts5IdxRow>)> {
         debug_assert!(
@@ -10934,7 +10978,8 @@ impl Fts5Table {
     /// of O(table^2), which is the root cause of the cass#301 `index --full`
     /// wedge (bd-sf8dx).
     ///
-    /// The caller passes a fresh `next_segid` (one past the current max) and,
+    /// The caller passes a free `next_segid`
+    /// ([`Fts5StructureRecord::allocate_segid`]) and,
     /// on success, appends `leaf_data_rows`, replaces `structure_data_row` and
     /// `averages_data_row`, and appends `docsize_rows` to `_docsize`. Live
     /// MATCH keeps reading the in-memory `self.index`; reopen rehydrates from
@@ -14665,6 +14710,89 @@ mod tests {
         let empty = Fts5AveragesRecord::new(0, vec![0, 0]);
         assert!(empty.encode().is_empty());
         assert_eq!(Fts5AveragesRecord::decode(&[], 2).unwrap(), empty);
+    }
+
+    fn structure_with_segids(segids: &[u32]) -> Fts5StructureRecord {
+        Fts5StructureRecord {
+            cookie: 1,
+            write_counter: 0,
+            origin_counter: 0,
+            levels: vec![Fts5StructureLevel::new(
+                0,
+                segids
+                    .iter()
+                    .map(|&segid| Fts5StructureSegment::new(segid, 1, 1))
+                    .collect(),
+            )],
+        }
+    }
+
+    /// bd-0lh6x: the smallest free segid in `1..=2000`, as stock allocates;
+    /// `max + 1` (the old allocator) gives 4 for `{1, 3}` and 40001 for
+    /// `{40000}`.
+    #[test]
+    fn test_fts5_allocate_segid_takes_smallest_free_id() {
+        assert_eq!(structure_with_segids(&[]).allocate_segid().unwrap(), 1);
+        assert_eq!(
+            structure_with_segids(&[1, 2, 3]).allocate_segid().unwrap(),
+            4
+        );
+        assert_eq!(structure_with_segids(&[3, 1]).allocate_segid().unwrap(), 2);
+        assert_eq!(
+            structure_with_segids(&[40_000]).allocate_segid().unwrap(),
+            1
+        );
+        let mut spread = structure_with_segids(&[1, 2]);
+        spread.levels.push(Fts5StructureLevel::new(
+            0,
+            vec![Fts5StructureSegment::new(4, 1, 1)],
+        ));
+        assert_eq!(
+            spread.allocate_segid().unwrap(),
+            3,
+            "ids on every level count"
+        );
+
+        let all_but_seven: Vec<u32> = (1..=2_000).filter(|&segid| segid != 7).collect();
+        assert_eq!(
+            structure_with_segids(&all_but_seven)
+                .allocate_segid()
+                .unwrap(),
+            7
+        );
+        let mut low_full_high_one: Vec<u32> = (1..=1_999).collect();
+        low_full_high_one.push(40_000);
+        assert!(
+            matches!(
+                structure_with_segids(&low_full_high_one).allocate_segid(),
+                Err(FrankenError::DatabaseFull)
+            ),
+            "2000 segments fill the structure, as in stock"
+        );
+        let mut low_full: Vec<u32> = (1..=1_998).collect();
+        low_full.push(40_000);
+        assert_eq!(
+            structure_with_segids(&low_full).allocate_segid().unwrap(),
+            1_999,
+            "an id past the range does not block the low range"
+        );
+    }
+
+    #[test]
+    fn test_fts5_segid_in_allocation_range() {
+        for (segid, in_range) in [
+            (0, false),
+            (1, true),
+            (2_000, true),
+            (2_001, false),
+            (65_535, false),
+        ] {
+            assert_eq!(
+                Fts5StructureSegment::new(segid, 1, 1).segid_in_allocation_range(),
+                in_range,
+                "segid {segid}"
+            );
+        }
     }
 
     #[test]

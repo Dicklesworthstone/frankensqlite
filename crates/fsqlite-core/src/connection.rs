@@ -29733,7 +29733,9 @@ impl Connection {
     /// segment written since GH#404 keys its first page by the empty term,
     /// and no pre-GH#404 segment has any — so `'optimize'` rewrites a legacy
     /// index into stock-verifiable shape instead of leaving it as is
-    /// (bd-aks56). Decided BEFORE the promote-on-lazy fallback so a routine
+    /// (bd-aks56), and a segid in the allocation range `1..=2000`, so it
+    /// renumbers a lone segment an older build gave a high segid (bd-0lh6x).
+    /// Decided BEFORE the promote-on-lazy fallback so a routine
     /// `'optimize'` on a healthy index never hydrates the corpus.
     #[cfg(feature = "ext-fts5")]
     async fn fts5_persisted_index_is_optimized(&self, table_name: &str) -> Result<bool> {
@@ -29756,7 +29758,9 @@ impl Connection {
             else {
                 return Ok(false);
             };
-            if segment.tombstone_page_count != 0 {
+            // bd-0lh6x: a lone segment an older build numbered past the
+            // allocation range is rewritten, so the merge gives it a low segid.
+            if segment.tombstone_page_count != 0 || !segment.segid_in_allocation_range() {
                 return Ok(false);
             }
             Ok(reader
@@ -76933,14 +76937,7 @@ impl Connection {
         if !contentless_delete && structure.uses_origin_tracking() {
             structure.strip_origin_tracking();
         }
-        let next_segid = structure
-            .levels
-            .iter()
-            .flat_map(|level| level.segments.iter())
-            .map(|segment| segment.segid)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
+        let next_segid = structure.allocate_segid()?;
 
         let (flush, content_rows, has_docsize) = {
             let instances = self.vtab_instances.borrow();
@@ -77230,14 +77227,10 @@ impl Connection {
         reason: &'static str,
     ) -> Result<()> {
         let merged_segids: Vec<u32> = merged.iter().map(|segment| segment.segid).collect();
-        let new_segid = structure
-            .levels
-            .iter()
-            .flat_map(|level| level.segments.iter())
-            .map(|segment| segment.segid)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
+        // Allocated while the inputs are still in `structure`, so the new
+        // segid is never one of `merged_segids`, whose `_data` and `%_idx`
+        // rows are deleted below.
+        let new_segid = structure.allocate_segid()?;
         let sub_structure = Fts5StructureRecord {
             cookie: structure.cookie,
             write_counter: structure.write_counter,
