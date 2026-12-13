@@ -154,6 +154,40 @@ macro_rules! workload {
                 }
                 (1_000_u64, 1)
             }
+            // Read-after-write: each lookup follows an autocommit INSERT, so
+            // every read runs against a commit it has not seen.
+            "rw_point_rowid" => {
+                let mut insert = conn
+                    .prepare("INSERT INTO u(a, b) VALUES (?1, ?2)")
+                    .expect("prepare");
+                let mut stmt = conn
+                    .prepare("SELECT b FROM t WHERE id = ?1")
+                    .expect("prepare");
+                let mut sum = 0_usize;
+                for i in 0..500 {
+                    insert.execute($m::params![i, "rw"]).expect("insert");
+                    let b: String = stmt.query_row([key(i)], |row| row.get(0)).expect("row");
+                    sum += b.len();
+                }
+                (500_u64, sum as u64)
+            }
+            "rw_point_index" => {
+                let mut insert = conn
+                    .prepare("INSERT INTO u(a, b) VALUES (?1, ?2)")
+                    .expect("prepare");
+                let mut stmt = conn
+                    .prepare("SELECT id FROM t WHERE a = ?1")
+                    .expect("prepare");
+                let mut sum = 0_i64;
+                for i in 0..500 {
+                    insert.execute($m::params![i, "rw"]).expect("insert");
+                    let mut rows = stmt.query([key(i) - 1]).expect("query");
+                    while let Some(row) = rows.next().expect("next") {
+                        sum += row.get::<_, i64>(0).expect("id");
+                    }
+                }
+                (500_u64, sum as u64)
+            }
             "adhoc_update" => {
                 let mut changed = 0_usize;
                 for i in 0..2_000 {
@@ -334,6 +368,8 @@ const WORKLOADS: &[&str] = &[
     "insert_txn",
     "insert_index_txn",
     "insert_autocommit",
+    "rw_point_rowid",
+    "rw_point_index",
     "adhoc_update",
     "fk_update",
     "fk_delete",
